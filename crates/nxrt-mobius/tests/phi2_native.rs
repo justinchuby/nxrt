@@ -320,10 +320,9 @@ fn assert_outputs(
         }
     }
 }
-fn options(dtype: DataType) -> BuildOptions {
+fn options() -> BuildOptions {
     BuildOptions {
         sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
-        cache_dtype: dtype,
         context_limit: None,
         max_layers: 16,
         max_tensors: 1000,
@@ -362,7 +361,7 @@ fn assert_fixture_with_ffn(layout: Layout, dtype: DataType, export: bool, feed_f
         || Ok(()),
     )
     .unwrap();
-    let model = gguf::build(&admitted_group, options(dtype)).unwrap();
+    let model = runtime_cache::apply(gguf::build(&admitted_group, options()).unwrap(),dtype);
     let original_rotary = index
         .metadata
         .insert(
@@ -372,14 +371,14 @@ fn assert_fixture_with_ffn(layout: Layout, dtype: DataType, export: bool, feed_f
         .unwrap();
     // Counterfactual interpretation of the same original weights: rotate every
     // head channel instead of the actual declared four-channel prefix.
-    let wrong_full_graph = gguf::inspect_headers(&index, options(dtype), None)
+    let wrong_full_graph = gguf::inspect_headers(&index, options(), None)
         .unwrap()
         .graph()
         .clone();
     index
         .metadata
         .insert("phi2.rope.dimension_count", original_rotary);
-    let full_graph = gguf::build(&admitted_group, options(dtype)).unwrap().graph;
+    let full_graph = runtime_cache::apply(gguf::build(&admitted_group, options()).unwrap(),dtype).graph;
     let make_session = |graph| {
         InferenceSession::builder()
             .model_graph_with_keyed_weights(
@@ -543,17 +542,17 @@ fn phi2_missing_bias_partial_geometry_and_duplicate_layout_refuse_then_retry() {
             nxrt_loader::GgufMetadataValue::Uint32(3),
         )
         .unwrap();
-    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
+    assert!(gguf::inspect_headers(&index, options(), None).is_err());
     index.metadata.insert("phi2.rope.dimension_count", original);
     let bias = index.tensors.remove("output.bias").unwrap();
-    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
+    assert!(gguf::inspect_headers(&index, options(), None).is_err());
     index.tensors.insert("output.bias".into(), bias);
     // Rename a real stored weight role to introduce an ambiguous fused layout;
     // no fake tensor descriptor, payload or default parameter is invented.
     let tensor = index.tensors.remove("blk.0.ffn_up.weight").unwrap();
     index.tensors.insert("blk.0.attn_qkv.weight".into(), tensor);
     assert!(
-        gguf::inspect_headers(&index, options(DataType::Float32), None)
+        gguf::inspect_headers(&index, options(), None)
             .err()
             .unwrap()
             .to_string()
@@ -565,12 +564,14 @@ fn phi2_missing_bias_partial_geometry_and_duplicate_layout_refuse_then_retry() {
         "phi2.unimplemented_fact",
         nxrt_loader::GgufMetadataValue::Bool(true),
     );
-    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
+    assert!(gguf::inspect_headers(&index, options(), None).is_err());
     index.metadata.remove("phi2.unimplemented_fact");
-    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_ok());
+    assert!(gguf::inspect_headers(&index, options(), None).is_ok());
 }
 
 #[test]
 fn phi2_declared_nonfourfold_ffn_executes_original_geometry() {
     assert_fixture_with_ffn(Layout::Fused, DataType::Float32, false, 40);
 }
+
+#[path="support/runtime_cache.rs"] mod runtime_cache;

@@ -5,7 +5,6 @@ use crate::{
     builder::{Input, OpBuilder, Value},
     nn::ProjectionValues,
 };
-use nxrt_ir::DataType;
 
 pub(super) struct Positions {
     pub write_start: Value,
@@ -41,7 +40,6 @@ pub(super) struct Geometry {
     pub heads: usize,
     pub kv_heads: usize,
     pub head_width: usize,
-    pub cache_dtype: DataType,
 }
 impl Geometry {
     pub fn forward(
@@ -57,18 +55,9 @@ impl Geometry {
             op.transpose(&v, &[0, 2, 1, 3])
         };
         let q = to_4d(op, p.query, self.heads)?;
-        let mut k = to_4d(op, p.key, self.kv_heads)?;
-        let mut v = to_4d(op, p.value, self.kv_heads)?;
-        let value_dtype = op
-            .type_info(&cache.value)?
-            .ok_or_else(|| crate::MobiusError::InvalidArgument("missing V cache dtype".into()))?
-            .dtype;
-        if self.cache_dtype != DataType::Float32 {
-            k = op.cast(&k, self.cache_dtype)?;
-        }
-        if value_dtype != DataType::Float32 {
-            v = op.cast(&v, value_dtype)?;
-        }
+        let k = to_4d(op, p.key, self.kv_heads)?;
+        let v = to_4d(op, p.value, self.kv_heads)?;
+
         let scatter = |op: &mut OpBuilder<'_>, past: &Value, upd: &Value| -> Result<Value> {
             op.onnx(
                 "TensorScatter",
@@ -81,16 +70,7 @@ impl Geometry {
         };
         let present_key = scatter(op, &cache.key, &k)?;
         let present_value = scatter(op, &cache.value, &v)?;
-        let k_attn = if self.cache_dtype == DataType::Float32 {
-            present_key.clone()
-        } else {
-            op.cast(&present_key, DataType::Float32)?
-        };
-        let v_attn = if value_dtype == DataType::Float32 {
-            present_value.clone()
-        } else {
-            op.cast(&present_value, DataType::Float32)?
-        };
+let k_attn=present_key.clone();let v_attn=present_value.clone();
         let ctx_4d = op.onnx(
             "Attention",
             &[

@@ -673,7 +673,7 @@ impl Engine {
         shared_decoder_source: Option<crate::native_model_source::NativeModelSource>,
     ) -> anyhow::Result<Box<Self>> {
         let config = admit_native_only_device_backend(config)?;
-        prepared.validate_authority(&config, authority_provider.as_ref())?;
+        prepared.validate_authority(&config, authority_provider.as_ref())?;let prepared=prepared.for_execution(&config.gguf_import)?;
         let (config, shared_kv) = {
             let mut config = config;
             if let Some(imported) = prepared.import() {
@@ -1159,7 +1159,7 @@ impl Engine {
             .map(|admission| {
                 match prepared.import() {
                     Some(imported) => super::fixed_weights::CpuPlanningGraph::from_keyed_graph(
-                        imported.graph.clone(),
+                        prepared.execution_graph(imported).clone(),
                         keyed_weight_files,
                         Arc::clone(admission),
                         &config.onnx_load_limits,
@@ -1238,7 +1238,7 @@ impl Engine {
                 });
             let recurrent_bytes = if let Some(imported) = prepared.import() {
                 crate::native_decode::recurrent_state_bytes_from_graph(
-                    &imported.graph,
+                    prepared.execution_graph(imported),
                     decoder_abi,
                 )?
             } else {
@@ -1660,7 +1660,7 @@ impl Engine {
             );
         }
         if config.gguf_import.fixed_attention && native_adapters.is_none() {
-            native_session.fixed_prefix_identity = prepared.import().map(|import| import.identity);
+            native_session.fixed_prefix_identity = prepared.execution_identity();
         }
         native_session.fixed_pipeline = pipeline;
         native_session.prefill_load = config.prefill_load.clone();
@@ -2151,7 +2151,6 @@ impl Engine {
         let sidecar_load_context = Some(super::model::SidecarLoadContext {
             device: native_device.clone(),
             context_limit: config.context_limit,
-            kv_storage: config.gguf_import.cache_types().0,
             gguf_import: config.gguf_import.clone(),
             onnx_load_limits: config.onnx_load_limits,
             trunk_gguf_sources: trunk_gguf_sources.clone(),
@@ -2257,7 +2256,6 @@ fn build_sidecar_proposer_pool(
             trunk_gguf_sources,
             native_device.clone(),
             config.context_limit,
-            config.gguf_import.cache_types().0,
             &config.gguf_import,
             &config.onnx_load_limits,
             governor,
@@ -2275,7 +2273,6 @@ fn build_sidecar_proposer_pool(
             dflash_path,
             trunk_gguf_sources,
             native_device.clone(),
-            config.gguf_import.cache_types().0,
             &config.gguf_import,
             &config.onnx_load_limits,
             governor,
@@ -2302,7 +2299,6 @@ fn build_sidecar_proposer_pool(
             trunk_tap_layers,
             native_device.clone(),
             config.context_limit,
-            config.gguf_import.cache_types().0,
             &config.gguf_import,
             &config.onnx_load_limits,
             governor,

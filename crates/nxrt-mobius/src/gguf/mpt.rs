@@ -344,7 +344,6 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
             epsilon,
             position,
             attention_scale: None,
-            cache_dtype: options.cache_dtype,
             weights: DenseWeights {
                 embedding: "token_embd.weight".into(),
                 output_norm,

@@ -326,8 +326,6 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Ge
             kv_heads: kh,
             head_width,
             epsilon,
-            cache_dtype: options.cache_dtype,
-            value_cache_dtype: options.cache_dtype,
             window,
         };
 

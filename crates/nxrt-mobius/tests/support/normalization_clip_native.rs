@@ -110,7 +110,6 @@ fn config(
         declared_input_vocab: Some(f.vocab),
         epsilon: 1e-5,
         activation: nxrt_mobius::nn::Activation::Silu,
-        cache_dtype: DataType::Float32,
         attention_scale: None,
         position: dense::PositionEncoding::Rotary {
             base: 10000.,

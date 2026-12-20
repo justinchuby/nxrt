@@ -8,7 +8,6 @@ use crate::models::dense::{
 };
 use crate::nn::{Routing, SelectedNormalization};
 use crate::{MobiusError, Result};
-use nxrt_ir::DataType;
 use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 use std::collections::BTreeMap;
 fn invalid(field: &str, reason: impl std::fmt::Display) -> MobiusError {
@@ -245,7 +244,6 @@ pub(super) fn bindings(index: &GgufIndex<'_>) -> BTreeMap<String, TensorBinding>
 pub(super) fn resolve_dense(
     index: &GgufIndex<'_>,
     profile: DenseProfile,
-    cache_dtype: DataType,
     max_layers: usize,
     max_tensors: usize,
 ) -> Result<ResolvedDenseModel> {
@@ -523,7 +521,6 @@ pub(super) fn resolve_dense(
             .map(|v| numeric(*v, &key("attention.scale")).map(|n| n as f32))
             .transpose()?
             .filter(|v| *v != 0.),
-        cache_dtype,
         weights,
         layers,
         tensors,
@@ -532,6 +529,7 @@ pub(super) fn resolve_dense(
 }
 #[cfg(test)]
 mod tests {
+    use nxrt_ir::DataType;
     use super::*;
     use nxrt_ir::{Attribute, Dim, WeightRef};
     use nxrt_loader::{GgufTensorMetadata, KeyedTensorMetadata};
@@ -606,9 +604,9 @@ mod tests {
     }
     #[test]
     fn direct_dense_builds_real_gqa_cache_bias_and_output_vocabulary_contracts() -> Result<()> {
-        for cache in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        {let cache=DataType::Float32;
             let index = fixture(false, true);
-            let config = resolve_dense(&index, DenseProfile::Llama, cache, 4, 64)?;
+            let config = resolve_dense(&index, DenseProfile::Llama, 4, 64)?;
             let model = lower(&config, 1024, 4096)?;
             assert_eq!((model.input_vocab, model.output_vocab), (13, 7));
             assert_eq!(model.decoder.kv_inputs.as_ref().unwrap().len(), 2);
@@ -663,7 +661,7 @@ mod tests {
     #[test]
     fn direct_dense_tied_output_keeps_single_original_embedding_source() -> Result<()> {
         let index = fixture(true, false);
-        let config = resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64)?;
+        let config = resolve_dense(&index, DenseProfile::Llama, 4, 64)?;
         let model = lower(&config, 1024, 4096)?;
         assert_eq!(model.output_vocab, 13);
         assert_eq!(
@@ -688,18 +686,18 @@ mod tests {
         index
             .metadata
             .insert("llama.attention.head_count", M::Bool(true));
-        assert!(resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64).is_err());
+        assert!(resolve_dense(&index, DenseProfile::Llama, 4, 64).is_err());
         let mut index = fixture(false, false);
         index
             .metadata
             .insert("llama.rope.dimension_count", M::Uint32(2));
-        assert!(resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64).is_err());
+        assert!(resolve_dense(&index, DenseProfile::Llama, 4, 64).is_err());
         index.metadata.remove("llama.rope.dimension_count");
         let extra = index.tensors.remove("output.weight").unwrap();
         index
             .tensors
             .insert("unmodeled.branch.weight".into(), extra);
-        assert!(resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64).is_err());
+        assert!(resolve_dense(&index, DenseProfile::Llama, 4, 64).is_err());
     }
     #[test]
     fn llama_explicit_uniform_window_masks_only_when_declared_and_rejects_pattern() -> Result<()> {
@@ -712,7 +710,7 @@ mod tests {
                     .insert("llama.attention.sliding_window", M::Uint32(window));
             }
             let model = lower(
-                &resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64)?,
+                &resolve_dense(&index, DenseProfile::Llama, 4, 64)?,
                 2048,
                 8192,
             )?;
@@ -732,12 +730,12 @@ mod tests {
             ("llama.attention.sliding_window", M::Bool(true)),
         ] {
             index.metadata.insert(field, value);
-            let error = resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64)
+            let error = resolve_dense(&index, DenseProfile::Llama, 4, 64)
                 .unwrap_err()
                 .to_string();
             assert!(error.contains(field), "{error}");
             index.metadata.remove(field);
-            assert!(resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64).is_ok());
+            assert!(resolve_dense(&index, DenseProfile::Llama, 4, 64).is_ok());
         }
         Ok(())
     }
@@ -750,7 +748,7 @@ mod tests {
             "llama.new_residual_semantics",
         ] {
             index.metadata.insert(field, M::Float32(30.));
-            let error = match resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64) {
+            let error = match resolve_dense(&index, DenseProfile::Llama, 4, 64) {
                 Ok(_) => panic!("unimplemented architecture field {field} unexpectedly admitted"),
                 Err(error) => error,
             };
@@ -760,7 +758,7 @@ mod tests {
                 "{message}"
             );
             index.metadata.remove(field);
-            let config = resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64)?;
+            let config = resolve_dense(&index, DenseProfile::Llama, 4, 64)?;
             let model = lower(&config, 1024, 4096)?;
             assert!(
                 model
@@ -775,11 +773,11 @@ mod tests {
     #[test]
     fn direct_dense_expansion_is_bounded_before_graph_construction() {
         let index = fixture(false, false);
-        let config = resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64).unwrap();
+        let config = resolve_dense(&index, DenseProfile::Llama, 4, 64).unwrap();
         assert!(lower(&config, 1, 4096).is_err());
         assert!(lower(&config, 1024, 4).is_err());
-        assert!(resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 0, 64).is_err());
-        assert!(resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 1).is_err());
+        assert!(resolve_dense(&index, DenseProfile::Llama, 0, 64).is_err());
+        assert!(resolve_dense(&index, DenseProfile::Llama, 4, 1).is_err());
     }
     #[test]
     fn qwen2_frontend_resolves_actual_namespace_biases_and_split_half_then_retries() -> Result<()> {
@@ -794,7 +792,7 @@ mod tests {
             ("qwen2.attention.layer_norm_rms_epsilon", M::Float32(1e-5)),
         ]);
         let model = lower(
-            &resolve_dense(&index, DenseProfile::Qwen2, DataType::Float32, 4, 64)?,
+            &resolve_dense(&index, DenseProfile::Qwen2, 4, 64)?,
             1024,
             4096,
         )?;
@@ -820,16 +818,16 @@ mod tests {
             .metadata
             .insert("qwen2.attention.logit_softcap", M::Float32(30.));
         let error =
-            resolve_dense(&index, DenseProfile::Qwen2, DataType::Float32, 4, 64).unwrap_err();
+            resolve_dense(&index, DenseProfile::Qwen2, 4, 64).unwrap_err();
         assert!(error.to_string().contains("qwen2.attention.logit_softcap"));
         index.metadata.remove("qwen2.attention.logit_softcap");
-        assert!(resolve_dense(&index, DenseProfile::Qwen2, DataType::Float32, 4, 64).is_ok());
+        assert!(resolve_dense(&index, DenseProfile::Qwen2, 4, 64).is_ok());
         // Declaring qwen2 must not search a reconstructed/aliased llama map.
         index.metadata.remove("qwen2.embedding_length");
         index
             .metadata
             .insert("llama.embedding_length", M::Uint32(16));
-        assert!(resolve_dense(&index, DenseProfile::Qwen2, DataType::Float32, 4, 64).is_err());
+        assert!(resolve_dense(&index, DenseProfile::Qwen2, 4, 64).is_err());
         Ok(())
     }
     #[test]
@@ -855,7 +853,7 @@ mod tests {
             decoded_shape: None,
         };
         assert!(
-            resolve_dense(&index, DenseProfile::Qwen3, DataType::Float32, 4, 64)
+            resolve_dense(&index, DenseProfile::Qwen3, 4, 64)
                 .unwrap_err()
                 .to_string()
                 .contains("attn_q_norm.weight")
@@ -864,7 +862,7 @@ mod tests {
             .tensors
             .insert("blk.0.attn_q_norm.weight".into(), scale());
         assert!(
-            resolve_dense(&index, DenseProfile::Qwen3, DataType::Float32, 4, 64)
+            resolve_dense(&index, DenseProfile::Qwen3, 4, 64)
                 .unwrap_err()
                 .to_string()
                 .contains("attn_k_norm.weight")
@@ -873,7 +871,7 @@ mod tests {
             .tensors
             .insert("blk.0.attn_k_norm.weight".into(), scale());
         let model = lower(
-            &resolve_dense(&index, DenseProfile::Qwen3, DataType::Float32, 4, 64)?,
+            &resolve_dense(&index, DenseProfile::Qwen3, 4, 64)?,
             1024,
             4096,
         )?;
@@ -924,24 +922,24 @@ mod tests {
             .storage
             .shape = vec![8];
         let error =
-            resolve_dense(&index, DenseProfile::Qwen3, DataType::Float32, 4, 64).unwrap_err();
+            resolve_dense(&index, DenseProfile::Qwen3, 4, 64).unwrap_err();
         assert!(error.to_string().contains("per-head query/key RMS"));
         index
             .tensors
             .insert("blk.0.attn_k_norm.weight".into(), scale());
-        assert!(resolve_dense(&index, DenseProfile::Qwen3, DataType::Float32, 4, 64).is_ok());
-        assert!(resolve_dense(&index, DenseProfile::Qwen2, DataType::Float32, 4, 64).is_err());
+        assert!(resolve_dense(&index, DenseProfile::Qwen3, 4, 64).is_ok());
+        assert!(resolve_dense(&index, DenseProfile::Qwen2, 4, 64).is_err());
         index
             .metadata
             .insert("qwen3.attention.logit_softcap", M::Float32(30.));
         assert!(
-            resolve_dense(&index, DenseProfile::Qwen3, DataType::Float32, 4, 64)
+            resolve_dense(&index, DenseProfile::Qwen3, 4, 64)
                 .unwrap_err()
                 .to_string()
                 .contains("qwen3.attention.logit_softcap")
         );
         index.metadata.remove("qwen3.attention.logit_softcap");
-        assert!(resolve_dense(&index, DenseProfile::Qwen3, DataType::Float32, 4, 64).is_ok());
+        assert!(resolve_dense(&index, DenseProfile::Qwen3, 4, 64).is_ok());
         Ok(())
     }
     #[test]
@@ -957,7 +955,7 @@ mod tests {
             ("gemma.attention.layer_norm_rms_epsilon", M::Float32(1e-5)),
             ("gemma.rope.freq_base", M::Float32(10000.)),
         ]);
-        let config = resolve_dense(&index, DenseProfile::Gemma, DataType::Float32, 4, 64)?;
+        let config = resolve_dense(&index, DenseProfile::Gemma, 4, 64)?;
         let model = lower(&config, 1024, 4096)?;
         assert_eq!(model.output_vocab, 13);
         assert!(model.graph.nodes().values().any(|n| n.op_type == "Gelu"
@@ -999,7 +997,7 @@ mod tests {
         };
         index.tensors.insert("output.weight".into(), extra);
         assert!(
-            resolve_dense(&index, DenseProfile::Gemma, DataType::Float32, 4, 64)
+            resolve_dense(&index, DenseProfile::Gemma, 4, 64)
                 .unwrap_err()
                 .to_string()
                 .contains("output.weight")
@@ -1008,18 +1006,18 @@ mod tests {
         index
             .metadata
             .insert("gemma.attention.scale", M::Float32(0.5));
-        assert!(resolve_dense(&index, DenseProfile::Gemma, DataType::Float32, 4, 64).is_err());
+        assert!(resolve_dense(&index, DenseProfile::Gemma, 4, 64).is_err());
         index.metadata.remove("gemma.attention.scale");
         index
             .metadata
             .insert("gemma.attention.sliding_window", M::Uint32(16));
-        assert!(resolve_dense(&index, DenseProfile::Gemma, DataType::Float32, 4, 64).is_err());
+        assert!(resolve_dense(&index, DenseProfile::Gemma, 4, 64).is_err());
         index.metadata.remove("gemma.attention.sliding_window");
-        assert!(resolve_dense(&index, DenseProfile::Gemma, DataType::Float32, 4, 64).is_ok());
+        assert!(resolve_dense(&index, DenseProfile::Gemma, 4, 64).is_ok());
         index
             .metadata
             .insert("general.architecture", M::String("gemma2"));
-        assert!(resolve_dense(&index, DenseProfile::Gemma, DataType::Float32, 4, 64).is_err());
+        assert!(resolve_dense(&index, DenseProfile::Gemma, 4, 64).is_err());
         Ok(())
     }
 }

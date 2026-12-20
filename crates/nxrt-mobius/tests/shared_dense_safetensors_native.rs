@@ -163,7 +163,6 @@ fn definition(
             cos_sin_scale: 1.,
         },
         attention_scale: None,
-        cache_dtype: DataType::Float32,
         weights: DenseWeights {
             embedding: roles["token_embd.weight"].clone(),
             output_norm: nxrt_mobius::models::dense::NormalizationWeights::Affine {

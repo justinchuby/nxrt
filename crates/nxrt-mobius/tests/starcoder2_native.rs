@@ -238,19 +238,18 @@ fn assert_fixture(dtype: DataType, export: bool, window: Option<usize>) {
         || Ok(()),
     )
     .unwrap();
-    let model = gguf::build(
+    let model = runtime_cache::apply(gguf::build(
         &admitted_group,
         BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit: None,
-            cache_dtype: dtype,
             max_layers: 16,
             max_tensors: 1000,
             max_nodes: 3000,
             max_inline_bytes: 65536,
         },
     )
-    .unwrap();
+    .unwrap(),dtype);
     assert_eq!(model.input_vocab, fixture.vocab);
     let mut wrong_graph = model.graph.clone();
     for id in wrong_graph
@@ -388,19 +387,18 @@ fn assert_fixture(dtype: DataType, export: bool, window: Option<usize>) {
     assert_eq!(policy.live.load(Ordering::SeqCst), 0);
 }
 fn session_graph(group: &nxrt_loader::AdmittedGgufGroup<'_>, dtype: DataType) -> nxrt_ir::Graph {
-    gguf::build(
+    runtime_cache::apply(gguf::build(
         group,
         BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit: None,
-            cache_dtype: dtype,
             max_layers: 16,
             max_tensors: 1000,
             max_nodes: 3000,
             max_inline_bytes: 65536,
         },
     )
-    .unwrap()
+    .unwrap(),dtype)
     .graph
 }
 #[test]
@@ -432,7 +430,6 @@ fn starcoder2_missing_window_unknown_fact_and_norm_geometry_refuse_then_retry() 
     let options = BuildOptions {
         sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
         context_limit: None,
-        cache_dtype: DataType::Float32,
         max_layers: 16,
         max_tensors: 1000,
         max_nodes: 3000,
@@ -530,3 +527,5 @@ fn check_independent_golden(
         }
     }
 }
+
+#[path="support/runtime_cache.rs"] mod runtime_cache;

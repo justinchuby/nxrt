@@ -431,7 +431,6 @@ impl ExternalMappingAdmission for Mapping {
 fn options() -> BuildOptions {
     BuildOptions {
         sequence_source: SequenceInputKind::TokenIds,
-        cache_dtype: DataType::Float32,
         context_limit: None,
         max_layers: 4,
         max_tensors: 64,

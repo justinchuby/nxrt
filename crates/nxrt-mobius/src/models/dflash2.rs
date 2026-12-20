@@ -35,7 +35,6 @@ pub struct BuiltDFlash2Models {
     pub draft_graph: Graph,
     pub draft_bindings: Vec<TensorBinding>,
     pub metadata: DFlash2Metadata,
-    pub cache_dtype: DataType,
 }
 
 fn slice_axis(
@@ -204,7 +203,6 @@ fn build_dflash2_conv(
 fn build_inject_graph(
     facts: &DFlash2Facts,
     limits: Limits,
-    cache_dtype: DataType,
 ) -> Result<Graph> {
     let m = &facts.metadata;
     let enc_in = m.target_layers.len() * m.hidden_size;
@@ -262,16 +260,8 @@ fn build_inject_graph(
             &[(&v).into()],
             &[("perm", Attribute::Ints(vec![0, 2, 1, 3]))],
         )?;
-        let k = if cache_dtype != DataType::Float32 {
-            op.cast(&k, cache_dtype)?
-        } else {
-            k
-        };
-        let v = if cache_dtype != DataType::Float32 {
-            op.cast(&v, cache_dtype)?
-        } else {
-            v
-        };
+        let k = k;
+        let v = v;
         outs.push((format!("inject_k.{i}"), k));
         outs.push((format!("inject_v.{i}"), v));
     }
@@ -281,7 +271,7 @@ fn build_inject_graph(
     graph.finish()
 }
 
-fn build_draft_graph(facts: &DFlash2Facts, limits: Limits, cache_dtype: DataType) -> Result<Graph> {
+fn build_draft_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
     let m = &facts.metadata;
     let b = m.block_size as i64;
     let q_width = (m.num_heads * m.head_dim) as i64;
@@ -309,12 +299,12 @@ fn build_draft_graph(facts: &DFlash2Facts, limits: Limits, cache_dtype: DataType
     for i in 0..m.num_layers {
         let ck = graph.input(
             &format!("ctx_k.{i}"),
-            cache_dtype,
+            DataType::Float32,
             vec![1.into(), m.num_kv_heads.into(), ctx_seq, m.head_dim.into()],
         )?;
         let cv = graph.input(
             &format!("ctx_v.{i}"),
-            cache_dtype,
+            DataType::Float32,
             vec![1.into(), m.num_kv_heads.into(), ctx_seq, m.head_dim.into()],
         )?;
         ctx_kv.push((ck, cv));
@@ -413,16 +403,8 @@ fn build_draft_graph(facts: &DFlash2Facts, limits: Limits, cache_dtype: DataType
         )?;
 
         let (ck, cv) = &ctx_kv[i];
-        let ck_f32 = if cache_dtype != DataType::Float32 {
-            op.cast(ck, DataType::Float32)?
-        } else {
-            ck.clone()
-        };
-        let cv_f32 = if cache_dtype != DataType::Float32 {
-            op.cast(cv, DataType::Float32)?
-        } else {
-            cv.clone()
-        };
+        let ck_f32 = ck.clone();
+        let cv_f32 = cv.clone();
         let k_all = op.onnx(
             "Concat",
             &[(&ck_f32).into(), (&k).into()],
@@ -572,22 +554,16 @@ fn build_draft_graph(facts: &DFlash2Facts, limits: Limits, cache_dtype: DataType
 pub fn build_dflash2_models(
     facts: &DFlash2Facts,
     limits: Limits,
-    cache_dtype: DataType,
 ) -> Result<BuiltDFlash2Models> {
-    if !matches!(cache_dtype, DataType::Float16 | DataType::Float32) {
-        return Err(invalid(format!(
-            "DFlash2 KV cache requires Float16 or Float32, got {cache_dtype:?}"
-        )));
-    }
-    let inject_graph = build_inject_graph(facts, limits, cache_dtype)?;
-    let draft_graph = build_draft_graph(facts, limits, cache_dtype)?;
+    
+    let inject_graph = build_inject_graph(facts, limits)?;
+    let draft_graph = build_draft_graph(facts, limits)?;
     Ok(BuiltDFlash2Models {
         inject_graph,
         inject_bindings: facts.inject_bindings(),
         draft_graph,
         draft_bindings: facts.draft_bindings(),
         metadata: facts.metadata.clone(),
-        cache_dtype,
     })
 }
 
@@ -673,7 +649,7 @@ mod tests {
             max_nodes: 4096,
             max_inline_bytes: 1 << 20,
         };
-        let built = build_dflash2_models(&facts, limits, DataType::Float16).unwrap();
+        let built = build_dflash2_models(&facts, limits).unwrap();
         assert_eq!(built.inject_graph.inputs().len(), 2);
         assert_eq!(built.inject_graph.outputs().len(), 4);
         assert_eq!(built.draft_graph.inputs().len(), 3 + 4);

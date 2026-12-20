@@ -1,7 +1,6 @@
 //! Real original public headers only; never truncate/synthesize model weights.
 //! Config fixtures are explicitly DERIVED from pinned Google source facts and
 //! matching original header geometry, not claimed downloaded HF config files.
-use nxrt_ir::DataType;
 use nxrt_loader::{AdmittedWeightSource, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions, CompanionModelConfig};
@@ -72,7 +71,6 @@ fn gemma2_real_9b_27b_headers_require_matching_companion_and_construct_bounded_g
         let options = BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit: std::num::NonZeroUsize::new(16),
-            cache_dtype: DataType::Float32,
             max_layers: 128,
             max_tensors: 4096,
             max_nodes: 100000,

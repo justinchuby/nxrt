@@ -402,7 +402,7 @@ impl WindowedImageSession {
     ) -> anyhow::Result<Self> {
         ensure!(
             options.build.sequence_source == SequenceInputKind::InputsEmbeds
-                && options.build.cache_dtype == DataType::Float32,
+                ,
             "windowed CPU image requests require an InputsEmbeds decoder and Float32 append KV"
         );
         let vision = resolve_vision(projector, options.build)?;
@@ -551,7 +551,7 @@ impl WindowedImagePreparation {
             );
             kv_bytes_per_row = heads
                 .checked_mul(*width)
-                .and_then(|elements| elements.checked_mul(options.build.cache_dtype.byte_size()))
+                .and_then(|elements| elements.checked_mul(DataType::Float32.byte_size()))
                 .and_then(|bytes| kv_bytes_per_row.checked_add(bytes))
                 .with_context(|| {
                     format!(

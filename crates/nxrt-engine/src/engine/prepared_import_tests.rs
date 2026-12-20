@@ -4439,12 +4439,17 @@ fn bare_gguf_mixed_kv_replays_native_and_connector_snapshots() {
         oracle::Fixture::new(12, vec![4, 4, 4]).bare_container(),
     )
     .unwrap();
+    let prepared=Engine::prepare_model_source(&path,&config(),None,ModelLoadControl::uncancelled()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let mut identities=std::collections::HashSet::new();
+    assert!(prepared.inference_metadata().unwrap().decoder_io().unwrap().state_groups.iter().flat_map(|g|&g.ports).all(|p|p.contract.dtype=="float32"));
     let types = [Float16, Bfloat16, F8, Float32];
     for (key, value) in types.into_iter().flat_map(|k| types.map(|v| (k, v))) {
         let mut policy = config();
         policy.gguf_import.cache_type_k = Some(key);
         policy.gguf_import.cache_type_v = Some(value);
-        let mut engine = Engine::from_dir(&path, policy).unwrap();
+        let mut engine=Engine::from_prepared(prepared.clone(),policy).unwrap();
+        assert!(identities.insert(engine._prepared_model.as_ref().unwrap().execution_identity().unwrap()));
         let model = engine.kv_model.clone().unwrap();
         let session = engine.native_decode_session_mut().unwrap();
         assert!(session.admits_connector(&model), "{model:?}");

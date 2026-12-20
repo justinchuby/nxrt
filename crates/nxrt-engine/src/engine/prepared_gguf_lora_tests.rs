@@ -274,7 +274,6 @@ fn original_gguf_scope_refuses_existing_generated_linear_initializer_physical_fa
         nxrt_mobius::gguf::BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit: None,
-            cache_dtype: DataType::Float32,
             max_layers: 16,
             max_tensors: 1000,
             max_nodes: 10000,

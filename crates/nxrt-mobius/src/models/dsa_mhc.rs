@@ -248,8 +248,6 @@ pub struct DsaMhcDefinition {
 }
 
 pub struct DsaMhcDecoder {
-    cache_dtype: DataType,
-    pub(crate) value_cache_dtype: DataType,
     def: DsaMhcDefinition,
 }
 
@@ -262,24 +260,9 @@ impl DsaMhcDecoder {
         }
         Ok(Self {
             def,
-            cache_dtype: DataType::Float32,
-            value_cache_dtype: DataType::Float32,
         })
     }
 
-    pub(crate) fn with_cache_dtype(mut self, dtype: DataType) -> Result<Self> {
-        if !matches!(
-            dtype,
-            DataType::Float16 | DataType::Float32 | DataType::BFloat16 | DataType::Float8E4M3FN
-        ) {
-            return Err(bad(format!(
-                "unsupported attention cache dtype {dtype:?}. Select F16, BF16, FP8 or F32"
-            )));
-        }
-        self.cache_dtype = dtype;
-        self.value_cache_dtype = dtype;
-        Ok(self)
-    }
 
     pub fn source_context(&self) -> usize {
         self.def.context
@@ -1013,7 +996,7 @@ impl DsaMhcDecoder {
                         i,
                         "key",
                         &[1, m.heads as i64, 0, k_w],
-                        self.cache_dtype,
+                        DataType::Float32,
                         PortMode::Append {
                             max: context,
                             role: StatePortRole::Key,
@@ -1024,7 +1007,7 @@ impl DsaMhcDecoder {
                         i,
                         "value",
                         &[1, m.heads as i64, 0, v_w],
-                        self.value_cache_dtype,
+                        DataType::Float32,
                         PortMode::Append {
                             max: context,
                             role: StatePortRole::Value,
@@ -1062,7 +1045,7 @@ impl DsaMhcDecoder {
                         i,
                         "key",
                         &[1, g.kv_heads as i64, 0, g.head_width as i64],
-                        self.cache_dtype,
+                        DataType::Float32,
                         PortMode::Append {
                             max: context,
                             role: StatePortRole::Key,
@@ -1073,7 +1056,7 @@ impl DsaMhcDecoder {
                         i,
                         "value",
                         &[1, g.kv_heads as i64, 0, g.head_width as i64],
-                        self.value_cache_dtype,
+                        DataType::Float32,
                         PortMode::Append {
                             max: context,
                             role: StatePortRole::Value,
@@ -1400,13 +1383,13 @@ impl DsaMhcDecoder {
                                 op,
                                 past_k,
                                 &k_cat,
-                                self.cache_dtype,
+                                DataType::Float32,
                             )?;
                             let pres_v = super::state_ports::append_kv(
                                 op,
                                 past_v,
                                 &v_bhtd,
-                                self.value_cache_dtype,
+                                DataType::Float32,
                             )?;
                             outputs_to_bind.push((format!("present.{i}.key"), pres_k.clone()));
                             outputs_to_bind.push((format!("present.{i}.value"), pres_v.clone()));
@@ -1542,12 +1525,12 @@ impl DsaMhcDecoder {
                                 k = rotary.rotate(op, &k, &cos, &sin, g.kv_heads)?;
                             }
                             let pres_k =
-                                super::state_ports::append_kv(op, past_k, &k, self.cache_dtype)?;
+                                super::state_ports::append_kv(op, past_k, &k, DataType::Float32)?;
                             let pres_v = super::state_ports::append_kv(
                                 op,
                                 past_v,
                                 &v,
-                                self.value_cache_dtype,
+                                DataType::Float32,
                             )?;
                             outputs_to_bind.push((format!("present.{i}.key"), pres_k.clone()));
                             outputs_to_bind.push((format!("present.{i}.value"), pres_v.clone()));

@@ -373,7 +373,6 @@ fn options() -> BuildOptions {
     BuildOptions {
         sequence_source: SequenceInputKind::TokenIds,
         context_limit: None,
-        cache_dtype: DataType::Float32,
         max_layers: 100,
         max_tensors: 4096,
         max_nodes: 16384,
@@ -402,14 +401,11 @@ fn nemo_wide_residual_gdp_sparse_mqa_and_latent_moe_execute_and_carry() {
             Ok(())
         })
         .unwrap();
-    let half = gguf::build(
+    let half = runtime_cache::apply(gguf::build(
         &group,
-        BuildOptions {
-            cache_dtype: DataType::Float16,
-            ..options()
-        },
+        options(),
     )
-    .unwrap();
+    .unwrap(),DataType::Float16);
     for state in &half.decoder.state_groups {
         for port in &state.ports {
             if matches!(
@@ -586,3 +582,5 @@ fn nemo_wide_residual_gdp_sparse_mqa_and_latent_moe_execute_and_carry() {
         assert!(a.is_finite() && (a - b).abs() < 1e-4, "{a} vs {b}");
     }
 }
+
+#[path="support/runtime_cache.rs"] mod runtime_cache;

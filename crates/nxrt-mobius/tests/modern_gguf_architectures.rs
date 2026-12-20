@@ -223,7 +223,6 @@ fn build_and_run_prefill_decode(
         .unwrap();
     let opts = BuildOptions {
         sequence_source: SequenceInputKind::TokenIds,
-        cache_dtype: DataType::Float32,
         context_limit: None,
         max_layers: 16,
         max_tensors: 512,
@@ -1111,7 +1110,6 @@ fn build_graph_from_gguf(
         .unwrap();
     let opts = BuildOptions {
         sequence_source: SequenceInputKind::TokenIds,
-        cache_dtype: DataType::Float32,
         context_limit: None,
         max_layers: 16,
         max_tensors: 512,
@@ -2019,7 +2017,6 @@ fn swa_array_pattern_and_mamba2_converter_layouts_and_apertus_xielu_metadata_wor
             &group,
             BuildOptions {
                 sequence_source: SequenceInputKind::TokenIds,
-                cache_dtype: DataType::Float32,
                 context_limit: None,
                 max_layers: 16,
                 max_tensors: 512,
@@ -2216,7 +2213,6 @@ fn exaone4_64_layer_defaults_apply_sliding_window_and_global_nope() {
             .unwrap();
         let opts = BuildOptions {
             sequence_source: SequenceInputKind::TokenIds,
-            cache_dtype: DataType::Float32,
             context_limit: None,
             max_layers: 64,
             max_tensors: 2048,
@@ -2285,7 +2281,6 @@ fn gemma3n_rejects_with_actionable_error() {
         &group,
         BuildOptions {
             sequence_source: SequenceInputKind::TokenIds,
-            cache_dtype: DataType::Float32,
             context_limit: None,
             max_layers: 16,
             max_tensors: 512,
@@ -2486,7 +2481,6 @@ fn gemma3_27b_default_attention_scale_uses_hidden_over_heads() {
             .unwrap();
     let opts = BuildOptions {
         sequence_source: SequenceInputKind::TokenIds,
-        cache_dtype: DataType::Float32,
         context_limit: None,
         max_layers: 64,
         max_tensors: 2048,
@@ -2673,7 +2667,6 @@ fn alibi_fused_qkv_rejects_oversized_head_count_before_slope_allocation() {
         &group,
         BuildOptions {
             sequence_source: SequenceInputKind::TokenIds,
-            cache_dtype: DataType::Float32,
             context_limit: None,
             max_layers: 16,
             max_tensors: 512,
@@ -2744,7 +2737,6 @@ fn nemotron_h_accepts_one_sided_square_latent_projection_and_rejects_mismatched_
             &group,
             BuildOptions {
                 sequence_source: SequenceInputKind::TokenIds,
-                cache_dtype: DataType::Float32,
                 context_limit: None,
                 max_layers: 16,
                 max_tensors: 512,
@@ -2797,7 +2789,6 @@ fn alibi_rejects_invalid_head_counts_cleanly() {
             .unwrap();
     let opts = BuildOptions {
         sequence_source: SequenceInputKind::TokenIds,
-        cache_dtype: DataType::Float32,
         context_limit: None,
         max_layers: 4,
         max_tensors: 128,
@@ -4093,7 +4084,6 @@ fn gemma4_kv_shared_layers_run_only_the_output_row_suffix() {
             .unwrap();
     let opts = BuildOptions {
         sequence_source: SequenceInputKind::TokenIds,
-        cache_dtype: DataType::Float32,
         context_limit: None,
         max_layers: 16,
         max_tensors: 512,

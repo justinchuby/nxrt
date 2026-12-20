@@ -29,8 +29,6 @@ pub(crate) struct Attention {
     pub(crate) heads: usize,
     pub(crate) kv_heads: usize,
     pub(crate) head_width: usize,
-    pub(crate) cache_dtype: DataType,
-    pub(crate) value_cache_dtype: DataType,
     pub(crate) window: Option<SlidingWindowMask>,
 }
 
@@ -76,7 +74,6 @@ impl Attention {
             CausalAttentionOptions {
                 query_heads: self.heads,
                 kv_heads: self.kv_heads,
-                cache_dtype: self.cache_dtype,
                 scale: None,
                 softcap: None,
                 sinks: None,
@@ -106,7 +103,6 @@ impl Attention {
             heads: self.heads,
             kv_heads: self.kv_heads,
             head_width: self.head_width,
-            cache_dtype: self.cache_dtype,
         }
         .forward(op, p, write_start, fixed_mask, cache)?;
         Ok((self.finish(op, x, ctx)?, cache))
@@ -268,7 +264,7 @@ impl Lfm3 {
                         i,
                         "key",
                         &shape,
-                        m.cache_dtype,
+                        DataType::Float32,
                         PortMode::Fixed(0),
                     )?;
                     let (value, mut v) = port(
@@ -276,7 +272,7 @@ impl Lfm3 {
                         i,
                         "value",
                         &shape,
-                        m.value_cache_dtype,
+                        DataType::Float32,
                         PortMode::Fixed(0),
                     )?;
                     k.role = Some(StatePortRole::Key);
@@ -297,22 +293,24 @@ impl Lfm3 {
                         },
                         None => PortMode::Append { max: context, role },
                     };
-                    let (key, k) = port(
+                    let (key, mut k) = port(
                         &mut graph,
                         i,
                         "key",
                         &shape,
-                        m.cache_dtype,
+                        DataType::Float32,
                         mode(StatePortRole::Key),
                     )?;
-                    let (value, v) = port(
+                    let (value, mut v) = port(
                         &mut graph,
                         i,
                         "value",
                         &shape,
-                        m.value_cache_dtype,
+                        DataType::Float32,
                         mode(StatePortRole::Value),
                     )?;
+                    k.role = Some(StatePortRole::Key);
+                    v.role = Some(StatePortRole::Value);
                     (
                         BoundMixer::Attention(m, KvValues { key, value }),
                         group(format!("lfm3.{i}.kv"), vec![k, v], m.window.is_none()),

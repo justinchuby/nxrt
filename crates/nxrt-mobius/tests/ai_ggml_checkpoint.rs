@@ -164,7 +164,6 @@ fn compare_checkpoint(
         BuildOptions {
             sequence_source: SequenceInputKind::TokenIds,
             context_limit: std::num::NonZeroUsize::new(64),
-            cache_dtype: DataType::Float32,
             max_layers: 64,
             max_tensors: 2048,
             max_nodes: 16384,

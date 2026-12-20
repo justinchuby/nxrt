@@ -115,7 +115,6 @@ fn prefix_window_dense_export_executes_attention_with_discontinuous_history() ->
         CausalAttentionOptions {
             query_heads: 1,
             kv_heads: 1,
-            cache_dtype: DataType::Float32,
             scale: None,
             softcap: None,
             sinks: None,

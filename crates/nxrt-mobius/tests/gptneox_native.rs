@@ -45,7 +45,7 @@ impl ExternalMappingAdmission for MappingPolicy {
         Ok(Box::new(MappingLease(self.live.clone())))
     }
 }
-fn options(dtype: DataType, embeds: bool) -> BuildOptions {
+fn options(embeds: bool) -> BuildOptions {
     BuildOptions {
         sequence_source: if embeds {
             nxrt_metadata::SequenceInputKind::InputsEmbeds
@@ -53,7 +53,6 @@ fn options(dtype: DataType, embeds: bool) -> BuildOptions {
             nxrt_metadata::SequenceInputKind::TokenIds
         },
         context_limit: std::num::NonZeroUsize::new(4),
-        cache_dtype: dtype,
         max_layers: 16,
         max_tensors: 1000,
         max_nodes: 10000,
@@ -111,13 +110,13 @@ fn check(parallel: bool, kv: usize, rotary: Option<usize>, dtype: DataType) {
     )
     .unwrap();
     assert_eq!(
-        gguf::resolve(&admitted_group, options(dtype, false), None)
+        gguf::resolve(&admitted_group, options(false), None)
             .unwrap()
             .source_context(),
         19
     );
     let make = |embeds| {
-        let model = gguf::build(&admitted_group, options(dtype, embeds)).unwrap();
+        let model = runtime_cache::apply(gguf::build(&admitted_group, options(embeds)).unwrap(),dtype);
         assert_eq!(model.max_sequence_length, 4);
         assert_eq!(model.graph.opset_imports().get(""), Some(&29));
         let expected_inputs: Vec<String> = (0..2)
@@ -279,7 +278,7 @@ fn check(parallel: bool, kv: usize, rotary: Option<usize>, dtype: DataType) {
         .remove("gptneox.use_parallel_residual")
         .unwrap();
     assert!(
-        gguf::inspect_headers(&index, options(dtype, false), None)
+        gguf::inspect_headers(&index, options(false), None)
             .err()
             .unwrap()
             .to_string()
@@ -287,10 +286,10 @@ fn check(parallel: bool, kv: usize, rotary: Option<usize>, dtype: DataType) {
     );
     index.metadata.insert("gptneox.use_parallel_residual", flag);
     let bias = index.tensors.remove("blk.0.ffn_norm.bias").unwrap();
-    assert!(gguf::inspect_headers(&index, options(dtype, false), None).is_err());
+    assert!(gguf::inspect_headers(&index, options(false), None).is_err());
     index.tensors.insert("blk.0.ffn_norm.bias".into(), bias);
     assert!(
-        gguf::inspect_headers(&index, options(dtype, false), None).is_ok(),
+        gguf::inspect_headers(&index, options(false), None).is_ok(),
         "healthy retry after source metadata refusal"
     );
     assert_eq!(std::fs::read(&file).unwrap(), bytes);
@@ -360,3 +359,5 @@ fn gptneox_dual_norm_and_original_qkv_layout_have_strong_wrong_controls() {
         );
     }
 }
+
+#[path="support/runtime_cache.rs"] mod runtime_cache;

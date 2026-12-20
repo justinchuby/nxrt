@@ -194,12 +194,6 @@ fn qwen4_mixed_task_refuses_changed_state_precision_then_healthy_build() {
     let error = gguf::inspect_headers(&index, options, None).err().unwrap();
     assert!(error.to_string().contains("lexical IDs"), "{error}");
     options.sequence_source = SequenceInputKind::TokenIds;
-    options.cache_dtype = DataType::Float16;
-    assert!(gguf::inspect_headers(&index, options, None).is_ok());
-    options.cache_dtype = DataType::Float8E4M3FN;
-    let error = gguf::inspect_headers(&index, options, None).err().unwrap();
-    assert!(error.to_string().contains("fixed-capacity"), "{error}");
-    options.cache_dtype = DataType::Float32;
     assert!(gguf::inspect_headers(&index, options, None).is_ok());
 }
 

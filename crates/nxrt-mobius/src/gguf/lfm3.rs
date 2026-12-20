@@ -134,18 +134,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Lf
             ));
         }
     }
-    if !matches!(
-        options.cache_dtype,
-        DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
-    ) {
-        return Err(bad(
-            "state dtype",
-            format!(
-                "{:?}; select Float32, Float16, Float8E4M3FN or BFloat16 attention KV storage; short-convolution history remains Float32",
-                options.cache_dtype
-            ),
-        ));
-    }
+
     let layers = dim(scalar(index, "lfm3.block_count")?, "lfm3.block_count")?;
     if layers > options.max_layers || index.tensors.len() > options.max_tensors {
         return Err(bad(
@@ -349,8 +338,6 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Lf
                 heads,
                 kv_heads,
                 head_width,
-                cache_dtype: options.cache_dtype,
-                value_cache_dtype: options.cache_dtype,
                 window: local.then(|| window_mask.clone()),
             }))
         };

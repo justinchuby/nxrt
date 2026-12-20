@@ -2423,3 +2423,4 @@ pub(crate) use runtime::{NativeCommittedTurn, NativeTurnOutputAuthority, native_
 
 #[cfg(test)]
 pub(crate) use runtime::NativeDecoderTurnParticipant;
+pub(crate) mod kv_storage;

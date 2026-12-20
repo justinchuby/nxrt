@@ -173,8 +173,6 @@ pub(crate) struct Gemma4Attention {
     pub(crate) kv_heads: usize,
     pub(crate) head_width: usize,
     pub(crate) epsilon: f32,
-    pub(crate) cache_dtype: DataType,
-    pub(crate) value_cache_dtype: DataType,
     pub(crate) window: Option<SlidingWindowMask>,
 }
 
@@ -311,7 +309,7 @@ impl Gemma4 {
                         i,
                         "key",
                         &shape,
-                        layer.attn.cache_dtype,
+                        DataType::Float32,
                         mode(StatePortRole::Key),
                     )?;
                     let (value, v_meta) = port(
@@ -319,7 +317,7 @@ impl Gemma4 {
                         i,
                         "value",
                         &shape,
-                        layer.attn.value_cache_dtype,
+                        DataType::Float32,
                         mode(StatePortRole::Value),
                     )?;
                     let g_idx = groups.len();
@@ -480,7 +478,6 @@ impl Gemma4 {
                                     CausalAttentionOptions {
                                         query_heads: a.heads,
                                         kv_heads: a.kv_heads,
-                                        cache_dtype: a.cache_dtype,
                                         scale: Some(1.0),
                                         softcap: None,
                                         sinks: None,
@@ -520,16 +517,8 @@ impl Gemma4 {
                                     &[0, 0, a.heads as i64, a.head_width as i64],
                                 )?;
                                 let q_4d = op.transpose(&q_4d, &[0, 2, 1, 3])?;
-                                let k_4d = if a.cache_dtype != DataType::Float32 {
-                                    op.cast(&src.key, DataType::Float32)?
-                                } else {
-                                    src.key.clone()
-                                };
-                                let v_4d = if a.value_cache_dtype != DataType::Float32 {
-                                    op.cast(&src.value, DataType::Float32)?
-                                } else {
-                                    src.value.clone()
-                                };
+                                let k_4d = src.key.clone();
+                                let v_4d = src.value.clone();
                                 let ctx_4d = if let Some(valid_len) = valid_len_1d.as_ref() {
                                     // A negative shifted length means every block row
                                     // already has an empty causal window.

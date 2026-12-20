@@ -102,7 +102,6 @@ fn assert_same_python_source(
         BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit: None,
-            cache_dtype: DataType::Float32,
             max_layers: 8,
             max_tensors: 256,
             max_nodes: 1024,

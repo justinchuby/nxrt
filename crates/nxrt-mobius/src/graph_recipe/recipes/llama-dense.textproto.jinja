@@ -12,7 +12,6 @@
 {% set kv_heads = metadata.get(ns ~ '.attention.head_count_kv', heads) %}
 {% set rotary_base = metadata.get(ns ~ '.rope.freq_base', 10000.0) %}
 {% set rotary_scale = metadata.get(ns ~ '.rope.scaling.factor', metadata.get(ns ~ '.rope.scale_linear', 1.0)) %}
-{% set cache_dtype = policy.cache_dtype %}
 {% set _ = require(ns ~ '.block_count', count is integer and count > 0, 'supply a positive integer GGUF block count, not bool or floating geometry') %}
 {% set _ = require(ns ~ '.embedding_length', hidden is integer and hidden > 0, 'supply a positive integer GGUF embedding width, not bool or floating geometry') %}
 {% for field, value in [(ns ~ '.attention.layer_norm_rms_epsilon', eps), (ns ~ '.rope.freq_base', rotary_base), (ns ~ '.rope.scaling.factor', rotary_scale)] %}
@@ -20,7 +19,6 @@
 {% endfor %}
 {% set _ = require('expert_count', metadata.get(ns ~ '.expert_count', 0) == 0, 'select the routed-expert recipe for expert weights') %}
 {% set _ = require('rope.scaling.type', metadata.get(ns ~ '.rope.scaling.type', 'none') in ['none', 'linear'], 'select the matching declared rotary-scaling recipe') %}
-{% set _ = require('cache dtype', cache_dtype in [1, 10, 16], 'select an admitted FLOAT/FLOAT16/BFLOAT16 cache policy') %}
 {% set _ = require('attention.sliding_window', metadata.get(ns ~ '.attention.sliding_window', 0) == 0 and metadata.get(ns ~ '.attention.sliding_window_pattern', 0) == 0, 'select a recipe with an explicitly declared sliding-window mode and layer pattern') %}
 {% set _ = require('embedding geometry', tensors['token_embd.weight'].shape[1] == hidden, 'make metadata and source tensor dimensions agree') %}
 {% set _ = require('vocab_size', metadata.get(ns ~ '.vocab_size', tensors['token_embd.weight'].shape[0]) == tensors['token_embd.weight'].shape[0], 'make declared vocabulary size agree with the source embedding rows') %}
@@ -127,8 +125,8 @@ graph {
 
  {% set _ = require(stem ~ '.grouped heads', qh >= kh and qh % kh == 0, 'supply an integral query-to-KV head grouping') %}
  {% for kind in ['key', 'value'] %}
- input { name: {{ ('past_key_values.' ~ i ~ '.' ~ kind) | tojson }} type { tensor_type { elem_type: {{ cache_dtype }} shape { dim { dim_param: "batch" } dim { dim_value: {{ kh }} } dim { dim_param: "past_tokens" } dim { dim_value: {{ kdim if kind == 'key' else vdim }} } } } } }
- output { name: {{ ('present.' ~ i ~ '.' ~ kind) | tojson }} type { tensor_type { elem_type: {{ cache_dtype }} shape { dim { dim_param: "batch" } dim { dim_value: {{ kh }} } dim { dim_param: "total_tokens" } dim { dim_value: {{ kdim if kind == 'key' else vdim }} } } } } }
+ input { name: {{ ('past_key_values.' ~ i ~ '.' ~ kind) | tojson }} type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: {{ kh }} } dim { dim_param: "past_tokens" } dim { dim_value: {{ kdim if kind == 'key' else vdim }} } } } } }
+ output { name: {{ ('present.' ~ i ~ '.' ~ kind) | tojson }} type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: {{ kh }} } dim { dim_param: "total_tokens" } dim { dim_value: {{ kdim if kind == 'key' else vdim }} } } } } }
  {% endfor %}
  initializer { name: {{ (layer ~ '.inverse_frequencies') | tojson }} data_type: 1 dims: {{ half }}
  {% for frequency in range(half) %} float_data: {{ rotary_base ** (-2.0 * frequency / rot) }} {% endfor %}
@@ -152,20 +150,16 @@ graph {
  }
  {% endfor %}
  {% for kind, current in [('key', layer ~ '.k.rotated'), ('value', layer ~ '.v')] %}
- {% if cache_dtype != 1 %}
- node { op_type: "Cast" input: {{ current | tojson }} output: {{ (layer ~ '.' ~ kind ~ '.stored') | tojson }} attribute { name: "to" type: INT i: {{ cache_dtype }} } }
- node { op_type: "Cast" input: {{ (layer ~ '.' ~ kind ~ '.stored') | tojson }} output: {{ (layer ~ '.' ~ kind ~ '.compute') | tojson }} attribute { name: "to" type: INT i: 1 } }
- node { op_type: "Cast" input: {{ ('past_key_values.' ~ i ~ '.' ~ kind) | tojson }} output: {{ (layer ~ '.past.' ~ kind) | tojson }} attribute { name: "to" type: INT i: 1 } }
- {% endif %}
+ 
  {% endfor %}
  node { op_type: "Attention" input: {{ (layer ~ '.q.rotated') | tojson }}
-   input: {{ (layer ~ '.key.compute' if cache_dtype != 1 else layer ~ '.k.rotated') | tojson }}
-   input: {{ (layer ~ '.value.compute' if cache_dtype != 1 else layer ~ '.v') | tojson }} input: ""
-   input: {{ (layer ~ '.past.key' if cache_dtype != 1 else 'past_key_values.' ~ i ~ '.key') | tojson }}
-   input: {{ (layer ~ '.past.value' if cache_dtype != 1 else 'past_key_values.' ~ i ~ '.value') | tojson }}
+   input: {{ (layer ~ '.k.rotated') | tojson }}
+   input: {{ (layer ~ '.v') | tojson }} input: ""
+   input: {{ ('past_key_values.' ~ i ~ '.key') | tojson }}
+   input: {{ ('past_key_values.' ~ i ~ '.value') | tojson }}
    output: {{ (layer ~ '.attention') | tojson }}
-   output: {{ (layer ~ '.present.key' if cache_dtype != 1 else 'present.' ~ i ~ '.key') | tojson }}
-   output: {{ (layer ~ '.present.value' if cache_dtype != 1 else 'present.' ~ i ~ '.value') | tojson }}
+   output: {{ ('present.' ~ i ~ '.key') | tojson }}
+   output: {{ ('present.' ~ i ~ '.value') | tojson }}
    attribute { name: "is_causal" type: INT i: 1 }
    attribute { name: "q_num_heads" type: INT i: {{ qh }} }
    attribute { name: "kv_num_heads" type: INT i: {{ kh }} }
@@ -173,11 +167,7 @@ graph {
    attribute { name: "scale" type: FLOAT f: {{ metadata[ns ~ '.attention.scale'] }} }
    {% endif %}
  }
- {% if cache_dtype != 1 %}
- {% for kind in ['key', 'value'] %}
- node { op_type: "Cast" input: {{ (layer ~ '.present.' ~ kind) | tojson }} output: {{ ('present.' ~ i ~ '.' ~ kind) | tojson }} attribute { name: "to" type: INT i: {{ cache_dtype }} } }
- {% endfor %}
- {% endif %}
+ 
  {{ linear(layer ~ '.attention', stem ~ '.attn_output', layer ~ '.attention.output') }}
  node { op_type: "Add" input: {{ (layer ~ '.input') | tojson }} input: {{ (layer ~ '.attention.output') | tojson }} output: {{ (layer ~ '.residual') | tojson }} }
  {{ norm(layer ~ '.residual', stem ~ '.ffn_norm', layer ~ '.ffn.normalized') }}

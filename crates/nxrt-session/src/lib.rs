@@ -4813,3 +4813,4 @@ pub use nxrt_tensor::{HostElement, OwnedHostArray, PendingHostArray};
 
 #[cfg(all(test, target_os = "macos"))]
 mod mlx_controlflow_semantic_tests;
+pub mod kv_storage;

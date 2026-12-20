@@ -90,7 +90,6 @@ impl HybridMtpTask {
         logits_indices_input: Option<&str>,
         prefer_fixed_qsa: bool,
         prefer_fixed_sparse_qsa: bool,
-        cache_dtype: DataType,
     ) -> Result<BuiltModel> {
         let g = facts.geometry();
         let context = task.effective_context(g.context);
@@ -100,11 +99,7 @@ impl HybridMtpTask {
         let fixed_sparse_qsa =
             prefer_fixed_sparse_qsa && !fixed_qsa && context > 0 && i64::try_from(context).is_ok();
         let fixed_kv = fixed_qsa || fixed_sparse_qsa;
-        if cache_dtype == DataType::Float8E4M3FN && !fixed_kv {
-            return Err(invalid(
-                "FP8 MTP QSA K/V requires a fixed-capacity cache profile",
-            ));
-        }
+
         let frequency_bytes = (g.rope_width / 2)
             .checked_mul(std::mem::size_of::<f32>())
             .ok_or_else(|| invalid("rotary frequency byte extent overflows"))?;
@@ -139,7 +134,7 @@ impl HybridMtpTask {
                 0,
                 "fixed_key",
                 &[1, g.kv_heads as i64, capacity, g.key_width as i64],
-                cache_dtype,
+                DataType::Float32,
                 PortMode::Fixed(0),
             )?;
             let (value, mut v) = port(
@@ -147,7 +142,7 @@ impl HybridMtpTask {
                 0,
                 "fixed_value",
                 &[1, g.kv_heads as i64, capacity, g.value_width as i64],
-                cache_dtype,
+                DataType::Float32,
                 PortMode::Fixed(0),
             )?;
             k.role = Some(StatePortRole::Key);
@@ -165,7 +160,7 @@ impl HybridMtpTask {
                     0,
                     "pooled",
                     &[1, pool_cap, g.index_width as i64],
-                    cache_dtype,
+                    DataType::Float32,
                     PortMode::Fixed(0),
                 )?;
                 groups.push(group("mtp.0.pooled".into(), vec![p], false));
@@ -199,9 +194,9 @@ impl HybridMtpTask {
                     &[(
                         "value",
                         Attribute::Tensor(TensorData::from_raw(
-                            cache_dtype,
+                            DataType::Float32,
                             vec![1],
-                            vec![0u8; cache_dtype.byte_size()],
+                            vec![0u8; DataType::Float32.byte_size()],
                         )),
                     )],
                 )?;
@@ -234,7 +229,7 @@ impl HybridMtpTask {
                 0,
                 "key",
                 &[1, g.kv_heads as i64, 0, g.key_width as i64],
-                cache_dtype,
+                DataType::Float32,
                 PortMode::Append {
                     max: context,
                     role: StatePortRole::Key,
@@ -245,7 +240,7 @@ impl HybridMtpTask {
                 0,
                 "value",
                 &[1, g.kv_heads as i64, 0, g.value_width as i64],
-                cache_dtype,
+                DataType::Float32,
                 PortMode::Append {
                     max: context,
                     role: StatePortRole::Value,

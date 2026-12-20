@@ -253,19 +253,18 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
         || Ok(()),
     )
     .unwrap();
-    let model = gguf::build(
+    let model = runtime_cache::apply(gguf::build(
         &admitted_group,
         BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit: None,
-            cache_dtype: dtype,
             max_layers: 16,
             max_tensors: 1000,
             max_nodes: 2000,
             max_inline_bytes: 65536,
         },
     )
-    .unwrap();
+    .unwrap(),dtype);
     assert_eq!(model.input_vocab, fixture.vocab);
     let io = model.graph_info().unwrap();
     assert_eq!(io.inputs.len(), 2 + 2 * fixture.head_dims.len());
@@ -421,3 +420,5 @@ fn qwen2_native_authored_q4_bias_matches_split_half_scalar_multistep() {
         assert_fixture(fixture, dtype, false);
     }
 }
+
+#[path="support/runtime_cache.rs"] mod runtime_cache;

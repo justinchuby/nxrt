@@ -339,7 +339,6 @@ fn options() -> BuildOptions {
     BuildOptions {
         sequence_source: SequenceInputKind::TokenIds,
         context_limit: NonZeroUsize::new(8),
-        cache_dtype: DataType::Float32,
         max_layers: 64,
         max_tensors: 512,
         max_nodes: 4096,
@@ -393,14 +392,11 @@ fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weigh
             || Ok(()),
         )
         .unwrap();
-        let built = gguf::build(
+        let built = runtime_cache::apply(gguf::build(
             &group,
-            BuildOptions {
-                cache_dtype,
-                ..options()
-            },
+            options(),
         )
-        .unwrap();
+        .unwrap(),cache_dtype);
         assert_eq!(built.max_sequence_length, 8);
         assert_eq!(built.decoder.state_groups.len(), 3);
         for (i, group) in built.decoder.state_groups.iter().enumerate() {
@@ -592,24 +588,7 @@ fn rejects_inconsistent_lfm3_roles_and_noncausal_profiles() {
     field.2[12] = 1;
     assert!(inspect(&bad_window).contains("layer 0 is short convolution"));
 
-    let fixture = Fixture::new(false);
-    let bytes = fixture.bytes();
-    let index = gguf_index(&bytes, bytes.len() as u64).unwrap();
-    for cache_dtype in [DataType::Int8, DataType::Float64] {
-        let error = gguf::inspect_headers(
-            &index,
-            BuildOptions {
-                cache_dtype,
-                ..options()
-            },
-            None,
-        )
-        .err()
-        .unwrap()
-        .to_string();
-        assert!(error.contains("select Float32, Float16 or BFloat16 attention KV storage"));
-        assert!(error.contains("short-convolution history remains Float32"));
-    }
+
 }
 
 #[test]
@@ -1123,3 +1102,5 @@ fn vendor_lfm3(
         eprintln!("{label}: greedy token {best}, packed Native CPU");
     }
 }
+
+#[path="support/runtime_cache.rs"] mod runtime_cache;

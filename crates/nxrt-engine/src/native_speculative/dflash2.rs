@@ -24,7 +24,7 @@ use nxrt_mobius::gguf as mobius_gguf;
 use nxrt_session::{DevicePreference, InferenceSession, KeyedWeightFile, Tensor};
 
 use crate::TokenId;
-use crate::engine::{EngineResourceGovernor, GgufImportPolicy, ImportedKvStorage};
+use crate::engine::{EngineResourceGovernor, GgufImportPolicy};
 
 const MASK_NEG_INF: f32 = -1.0e9;
 const MAX_INJECT_CHUNK: usize = 512;
@@ -289,7 +289,6 @@ fn allocate_ctx_kv_tensor(dtype: DataType, shape: &[usize]) -> anyhow::Result<Te
 pub(crate) struct DFlash2Runner {
     path: PathBuf,
     metadata: mobius_gguf::dflash::DFlash2Metadata,
-    cache_dtype: DataType,
     inject_session: InferenceSession,
     draft_session: InferenceSession,
     /// Pre-allocated SWA ring KV buffers `[1, num_kv_heads, sliding_window, head_dim]`
@@ -310,7 +309,6 @@ impl DFlash2Runner {
         path: &Path,
         trunk_sources: &[AdmittedWeightSource],
         device: crate::NativeDecodeDevice,
-        kv_storage: ImportedKvStorage,
         policy: &GgufImportPolicy,
         onnx_load_limits: &nxrt_loader::OnnxLoadLimits,
         governor: &Arc<EngineResourceGovernor>,
@@ -366,39 +364,32 @@ impl DFlash2Runner {
         };
 
         // DFlash2 SWA KV cache uses F16 (10 MiB total) or F32 (20 MiB total).
-        anyhow::ensure!(
-            policy.cache_types().0 == policy.cache_types().1,
-            "this speculative GGUF graph requires a shared K/V dtype. Disable speculation or select matching cache types"
-        );
-        let cache_dtype = match kv_storage {
-            ImportedKvStorage::Float32 => DataType::Float32,
-            ImportedKvStorage::Float16
-            | ImportedKvStorage::Bfloat16
-            | ImportedKvStorage::Float8E4M3Fn => DataType::Float16,
-        };
+        let (k,v)=policy.cache_types(); let (key_dtype,value_dtype)=(k.data_type(),v.data_type());
         let options = mobius_gguf::BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit: None,
-            cache_dtype,
             max_layers: onnx_load_limits.expanded_nodes.get(),
             max_tensors: policy.max_fact_values.get(),
             max_nodes: onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: policy.graph_bytes.get(),
         };
-        let built =
+        let mut built =
             mobius_gguf::build_dflash2_sidecar(&dflash_group, trunk_group.as_ref(), options)
                 .with_context(|| format!("build DFlash2 graphs from '{}'", path.display()))?;
 
         // Validate total SWA KV ring footprint against a strict hard bound
         // before building sessions or allocating buffers.
-        let m = &built.metadata;
-        let per_tensor_bytes = [1, m.num_kv_heads, m.sliding_window, m.head_dim]
+        use nxrt_session::kv_storage::{specialize,CachePort};
+let names=(0..built.metadata.num_layers).flat_map(|i|[("k",key_dtype),("v",value_dtype)].map(move |(role,dtype)|(format!("ctx_{role}.{i}"),format!("inject_{role}.{i}"),dtype))).collect::<Vec<_>>();
+specialize(&mut built.inject_graph,names.iter().map(|(_,out,dtype)|CachePort{input:None,output:Some(out),dtype:*dtype})).map_err(anyhow::Error::msg)?;
+specialize(&mut built.draft_graph,names.iter().map(|(input,_,dtype)|CachePort{input:Some(input),output:None,dtype:*dtype})).map_err(anyhow::Error::msg)?;
+let m = &built.metadata;
+        let per_layer_bytes = [1, m.num_kv_heads, m.sliding_window, m.head_dim]
             .iter()
-            .try_fold(built.cache_dtype.byte_size(), |acc, &d| acc.checked_mul(d))
-            .context("DFlash2 KV ring per-tensor byte size overflow")?;
-        let total_ring_bytes = per_tensor_bytes
+            .try_fold(key_dtype.byte_size()+value_dtype.byte_size(), |acc, &d| acc.checked_mul(d))
+            .context("DFlash2 KV ring per-layer byte size overflow")?;
+        let total_ring_bytes = per_layer_bytes
             .checked_mul(m.num_layers)
-            .and_then(|n| n.checked_mul(2))
             .context("DFlash2 total KV ring byte size overflow")?;
         anyhow::ensure!(
             total_ring_bytes <= MAX_DFLASH2_KV_RING_BYTES,
@@ -491,13 +482,13 @@ impl DFlash2Runner {
         )
         .with_context(|| format!("load DFlash2 draft session from '{}'", path.display()))?;
 
-        let m = &built.metadata;
+let m = &built.metadata;
         let kv_shape = [1, m.num_kv_heads, m.sliding_window, m.head_dim];
         let mut ctx_k = Vec::with_capacity(m.num_layers);
         let mut ctx_v = Vec::with_capacity(m.num_layers);
         for _ in 0..m.num_layers {
-            ctx_k.push(allocate_ctx_kv_tensor(built.cache_dtype, &kv_shape)?);
-            ctx_v.push(allocate_ctx_kv_tensor(built.cache_dtype, &kv_shape)?);
+            ctx_k.push(allocate_ctx_kv_tensor(key_dtype, &kv_shape)?);
+            ctx_v.push(allocate_ctx_kv_tensor(value_dtype, &kv_shape)?);
         }
 
         tracing::info!(
@@ -514,7 +505,6 @@ impl DFlash2Runner {
         Ok(Self {
             path: path.to_path_buf(),
             metadata: built.metadata,
-            cache_dtype: built.cache_dtype,
             inject_session,
             draft_session,
             ctx_k,
@@ -612,11 +602,6 @@ impl DFlash2Runner {
             target_features.len()
         );
         let swa = self.metadata.sliding_window;
-        let kv_heads = self.metadata.num_kv_heads;
-        let head_dim = self.metadata.head_dim;
-        let elem_bytes = self.cache_dtype.byte_size();
-        let row_bytes = head_dim * elem_bytes;
-
         // The inject graph is stateless: when `rows > swa` (e.g. long prefill),
         // older rows would immediately be overwritten in the SWA ring, so only
         // inject the final `swa` rows. Decompose along power-of-two chunk widths
@@ -650,43 +635,10 @@ impl DFlash2Runner {
 
             // Scatter `[1, kv_heads, chunk, head_dim]` into ring slots `(pos0 + r) % swa`.
             for l in 0..self.metadata.num_layers {
-                let k_out = &outputs[l * 2];
-                let v_out = &outputs[l * 2 + 1];
-                let k_src = k_out.as_bytes();
-                let v_src = v_out.as_bytes();
-                let k_dst = self.ctx_k[l]
-                    .unique_host_bytes_mut()
-                    .context("DFlash2 ctx_k buffer not host-writable")?;
-                let v_dst = self.ctx_v[l]
-                    .unique_host_bytes_mut()
-                    .context("DFlash2 ctx_v buffer not host-writable")?;
-                for h in 0..kv_heads {
-                    let src_head_base = h * chunk * row_bytes;
-                    let dst_head_base = h * swa * row_bytes;
-                    // Copy in at most 2 contiguous runs across ring wrap.
-                    let start_slot = pos0 % swa;
-                    let first_run = chunk.min(swa - start_slot);
-                    let first_bytes = first_run * row_bytes;
-                    k_dst[dst_head_base + start_slot * row_bytes
-                        ..dst_head_base + start_slot * row_bytes + first_bytes]
-                        .copy_from_slice(&k_src[src_head_base..src_head_base + first_bytes]);
-                    v_dst[dst_head_base + start_slot * row_bytes
-                        ..dst_head_base + start_slot * row_bytes + first_bytes]
-                        .copy_from_slice(&v_src[src_head_base..src_head_base + first_bytes]);
-                    if first_run < chunk {
-                        let rem_bytes = (chunk - first_run) * row_bytes;
-                        k_dst[dst_head_base..dst_head_base + rem_bytes].copy_from_slice(
-                            &k_src[src_head_base + first_bytes
-                                ..src_head_base + first_bytes + rem_bytes],
-                        );
-                        v_dst[dst_head_base..dst_head_base + rem_bytes].copy_from_slice(
-                            &v_src[src_head_base + first_bytes
-                                ..src_head_base + first_bytes + rem_bytes],
-                        );
-                    }
-                }
-            }
-            offset += chunk;
+                super::kv_rows::write(&mut self.ctx_k[l], &outputs[l*2],pos0,chunk)?;
+super::kv_rows::write(&mut self.ctx_v[l], &outputs[l*2+1],pos0,chunk)?;
+}
+offset += chunk;
         }
         self.ctx_len = start_pos + rows;
         Ok(())
@@ -790,30 +742,13 @@ impl DFlash2Runner {
             .collect();
 
         // Slice leading `active_ctx` rows per head when `active_ctx < swa`.
-        let elem_bytes = self.cache_dtype.byte_size();
-        let row_bytes = self.metadata.head_dim * elem_bytes;
-        let kv_heads = self.metadata.num_kv_heads;
         let sliced_kv: Vec<(Tensor, Tensor)> = if active_ctx < swa {
-            let mut out = Vec::with_capacity(self.metadata.num_layers);
-            let mut k_buf = vec![0u8; kv_heads * active_ctx * row_bytes];
-            let mut v_buf = vec![0u8; kv_heads * active_ctx * row_bytes];
-            for l in 0..self.metadata.num_layers {
-                let k_src = self.ctx_k[l].as_bytes();
-                let v_src = self.ctx_v[l].as_bytes();
-                for h in 0..kv_heads {
-                    let src_off = h * swa * row_bytes;
-                    let dst_off = h * active_ctx * row_bytes;
-                    let len = active_ctx * row_bytes;
-                    k_buf[dst_off..dst_off + len].copy_from_slice(&k_src[src_off..src_off + len]);
-                    v_buf[dst_off..dst_off + len].copy_from_slice(&v_src[src_off..src_off + len]);
-                }
-                let shape = vec![1, kv_heads, active_ctx, self.metadata.head_dim];
-                out.push((
-                    Tensor::from_raw(self.cache_dtype, shape.clone(), &k_buf)?,
-                    Tensor::from_raw(self.cache_dtype, shape, &v_buf)?,
-                ));
-            }
-            out
+let mut out = Vec::with_capacity(self.metadata.num_layers);
+let mut scratch=Vec::new();
+for l in 0..self.metadata.num_layers {
+out.push((super::kv_rows::prefix(&self.ctx_k[l],active_ctx,active_ctx,&mut scratch)?,super::kv_rows::prefix(&self.ctx_v[l],active_ctx,active_ctx,&mut scratch)?));
+}
+out
         } else {
             Vec::new()
         };

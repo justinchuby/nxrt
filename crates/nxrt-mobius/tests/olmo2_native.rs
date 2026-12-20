@@ -155,10 +155,9 @@ fn assert_outputs(
         }
     }
 }
-fn options(dtype: DataType) -> BuildOptions {
+fn options() -> BuildOptions {
     BuildOptions {
         sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
-        cache_dtype: dtype,
         context_limit: None,
         max_layers: 16,
         max_tensors: 1000,
@@ -185,7 +184,7 @@ fn check(fused: bool) {
         || Ok(()),
     )
     .unwrap();
-    let model = gguf::build(&admitted_group, options(DataType::Float32)).unwrap();
+    let model = gguf::build(&admitted_group, options()).unwrap();
     assert_eq!(model.source_bindings.len(), index.tensors.len());
     let make = |graph| {
         InferenceSession::builder()
@@ -252,7 +251,7 @@ fn check(fused: bool) {
     }
     let ids = [1i64, 3, 2, 5];
     let mut full = make(
-        gguf::build(&admitted_group, options(DataType::Float32))
+        gguf::build(&admitted_group, options())
             .unwrap()
             .graph,
     );
@@ -338,19 +337,19 @@ fn olmo2_partial_rotary_full_norm_shape_swa_and_source_extras_refuse_then_retry(
         "olmo2.rope.dimension_count",
         nxrt_loader::GgufMetadataValue::Uint32(4),
     );
-    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
+    assert!(gguf::inspect_headers(&index, options(), None).is_err());
     index.metadata.remove("olmo2.rope.dimension_count");
     index.metadata.insert(
         "olmo2.attention.sliding_window",
         nxrt_loader::GgufMetadataValue::Uint32(4),
     );
-    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
+    assert!(gguf::inspect_headers(&index, options(), None).is_err());
     index.metadata.remove("olmo2.attention.sliding_window");
     index.metadata.insert(
         "olmo2.attention.sliding_window_pattern",
         nxrt_loader::GgufMetadataValue::Bool(false),
     );
-    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
+    assert!(gguf::inspect_headers(&index, options(), None).is_err());
     index
         .metadata
         .remove("olmo2.attention.sliding_window_pattern");
@@ -358,7 +357,7 @@ fn olmo2_partial_rotary_full_norm_shape_swa_and_source_extras_refuse_then_retry(
         .tensors
         .remove("blk.0.post_attention_norm.weight")
         .unwrap();
-    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
+    assert!(gguf::inspect_headers(&index, options(), None).is_err());
     index
         .tensors
         .insert("blk.0.post_attention_norm.weight".into(), post);
@@ -372,7 +371,7 @@ fn olmo2_partial_rotary_full_norm_shape_swa_and_source_extras_refuse_then_retry(
     let wrong_bytes = wrong.olmo2_bytes(false);
     let wrong_index = nxrt_loader::gguf_index(&wrong_bytes, wrong_bytes.len() as u64).unwrap();
     assert!(
-        gguf::inspect_headers(&wrong_index, options(DataType::Float32), None).is_err(),
+        gguf::inspect_headers(&wrong_index, options(), None).is_err(),
         "flat Q scale must not be reinterpreted as head-specific rank-two scale"
     );
     let mut wrong = Fixture::olmo2();
@@ -385,12 +384,12 @@ fn olmo2_partial_rotary_full_norm_shape_swa_and_source_extras_refuse_then_retry(
     let wrong_bytes = wrong.olmo2_bytes(false);
     let wrong_index = nxrt_loader::gguf_index(&wrong_bytes, wrong_bytes.len() as u64).unwrap();
     assert!(
-        gguf::inspect_headers(&wrong_index, options(DataType::Float32), None).is_err(),
+        gguf::inspect_headers(&wrong_index, options(), None).is_err(),
         "an unexpected original pre-norm tensor cannot be silently discarded"
     );
-    let mut limited = options(DataType::Float32);
+    let mut limited = options();
     limited.max_tensors = 0;
     let error = gguf::inspect_headers(&index, limited, None).err().unwrap();
     assert!(error.to_string().contains("max_tensors"));
-    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_ok());
+    assert!(gguf::inspect_headers(&index, options(), None).is_ok());
 }

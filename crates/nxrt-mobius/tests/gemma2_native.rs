@@ -182,11 +182,10 @@ fn assert_outputs(
         }
     }
 }
-fn options(dtype: DataType) -> BuildOptions {
+fn options() -> BuildOptions {
     BuildOptions {
         sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
         context_limit: None,
-        cache_dtype: dtype,
         max_layers: 16,
         max_tensors: 1000,
         max_nodes: 6000,
@@ -233,12 +232,12 @@ fn execute_fixture_layout(
         || Ok(()),
     )
     .unwrap();
-    let graph = gguf::build(&admitted_group, options(dtype)).unwrap().graph;
+    let graph = runtime_cache::apply(gguf::build(&admitted_group, options()).unwrap(),dtype).graph;
     index.metadata.insert(
         "gemma2.attention.sliding_window_pattern",
         nxrt_loader::GgufMetadataValue::Uint32(1),
     );
-    let full_attention_graph = gguf::inspect_headers(&index, options(dtype), None)
+    let full_attention_graph = gguf::inspect_headers(&index, options(), None)
         .unwrap()
         .graph()
         .clone();
@@ -303,7 +302,7 @@ fn execute_fixture_layout(
             .filter(|(name, _)| name.starts_with("present."))
             .collect();
     }
-    let mut whole = make_session(gguf::build(&admitted_group, options(dtype)).unwrap().graph);
+    let mut whole = make_session(runtime_cache::apply(gguf::build(&admitted_group, options()).unwrap(),dtype).graph);
     let whole_outputs = execute(&mut whole, &ids, 0, &BTreeMap::new(), &fixture, dtype);
     assert_outputs(
         &whole_outputs,
@@ -423,7 +422,7 @@ fn gemma2_source_geometry_proves_implicit_scale_and_exact_unrounded_embedding_ga
 fn gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_retry() {
     let bytes = Fixture::gemma2(64).gguf_bytes();
     let mut index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
-    let config = options(DataType::Float32);
+    let config = options();
     let original = index
         .metadata
         .remove("gemma2.attention.query_pre_attn_scalar")
@@ -564,7 +563,7 @@ fn gemma2_architecture_default_and_explicit_scalar_window_patterns_execute_actua
             || Ok(()),
         )
         .unwrap();
-        let graph = gguf::build(&admitted_group, options(DataType::Float32))
+        let graph = gguf::build(&admitted_group, options())
             .unwrap()
             .graph;
         let mut session = InferenceSession::builder()
@@ -674,7 +673,7 @@ fn gemma2_explicit_companion_closes_missing_scale_with_native_complete_states_an
         || Ok(()),
     )
     .unwrap();
-    let mut opts = options(DataType::Float32);
+    let mut opts = options();
     opts.context_limit = std::num::NonZeroUsize::new(7);
     assert!(
         gguf::inspect_headers(&index, opts, None)
@@ -818,3 +817,5 @@ fn gemma2_explicit_companion_closes_missing_scale_with_native_complete_states_an
     assert!(gguf::inspect_headers(&index, opts, Some(&config)).is_ok());
     source.verify_unchanged().unwrap();
 }
+
+#[path="support/runtime_cache.rs"] mod runtime_cache;

@@ -3394,3 +3394,4 @@ fn block_flag(value: bool) -> anyhow::Result<nxrt_model_io::Value> {
     nxrt_model_io::Value::from_raw_bytes(vec![u8::from(value)], &[1], nxrt_model_io::DataType::Bool)
         .map_err(Into::into)
 }
+mod kv_rows;

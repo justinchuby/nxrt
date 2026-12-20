@@ -177,10 +177,9 @@ fn assert_outputs(
         }
     }
 }
-fn options(dtype: DataType) -> BuildOptions {
+fn options() -> BuildOptions {
     BuildOptions {
         sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
-        cache_dtype: dtype,
         context_limit: None,
         max_layers: 16,
         max_tensors: 1000,
@@ -243,7 +242,7 @@ fn check_with_missing_qk(
         || Ok(()),
     )
     .unwrap();
-    let model = gguf::build(&admitted_group, options(DataType::Float32)).unwrap();
+    let model = gguf::build(&admitted_group, options()).unwrap();
     let make = |graph| {
         InferenceSession::builder()
             .model_graph_with_keyed_weights(
@@ -309,7 +308,7 @@ fn check_with_missing_qk(
     }
     let ids = [1i64, 3, 2, 5];
     let mut full = make(
-        gguf::build(&admitted_group, options(DataType::Float32))
+        gguf::build(&admitted_group, options())
             .unwrap()
             .graph,
     );
@@ -337,7 +336,7 @@ fn check_with_missing_qk(
         )
         .unwrap();
     let mut wrong = make(
-        gguf::inspect_headers(&index, options(DataType::Float32), None)
+        gguf::inspect_headers(&index, options(), None)
             .unwrap()
             .graph()
             .clone(),
@@ -410,9 +409,9 @@ fn check_with_missing_qk(
             nxrt_loader::GgufMetadataValue::Bool(!parallel),
         )
         .unwrap();
-    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
+    assert!(gguf::inspect_headers(&index, options(), None).is_err());
     index.metadata.insert("stablelm.use_parallel_residual", old);
-    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_ok());
+    assert!(gguf::inspect_headers(&index, options(), None).is_ok());
 }
 #[test]
 fn stablelm_native_sequential_parallel_head_layernorm_and_original_fused_sources() {
@@ -445,24 +444,24 @@ fn stablelm_invalid_norm_geometry_fact_and_container_refuse_then_retry() {
             nxrt_loader::GgufMetadataValue::Uint32(0),
         )
         .unwrap();
-    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
+    assert!(gguf::inspect_headers(&index, options(), None).is_err());
     index.metadata.insert("stablelm.attention.head_count", old);
     let q = index.tensors.remove("blk.0.attn_q_norm.weight").unwrap();
-    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_ok());
+    assert!(gguf::inspect_headers(&index, options(), None).is_ok());
     index.tensors.insert("blk.0.attn_q_norm.weight".into(), q);
     index.metadata.insert(
         "stablelm.unimplemented_fact",
         nxrt_loader::GgufMetadataValue::Uint32(1),
     );
-    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
+    assert!(gguf::inspect_headers(&index, options(), None).is_err());
     index.metadata.remove("stablelm.unimplemented_fact");
     index.metadata.insert(
         "general.type",
         nxrt_loader::GgufMetadataValue::String("adapter"),
     );
-    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
+    assert!(gguf::inspect_headers(&index, options(), None).is_err());
     index.metadata.remove("general.type");
-    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_ok());
+    assert!(gguf::inspect_headers(&index, options(), None).is_ok());
     let mut wrong_shape = Fixture::stablelm(false, true);
     wrong_shape
         .wire
@@ -473,7 +472,7 @@ fn stablelm_invalid_norm_geometry_fact_and_container_refuse_then_retry() {
     let wrong_bytes = wrong_shape.stablelm_bytes(false);
     let wrong_index = nxrt_loader::gguf_index(&wrong_bytes, wrong_bytes.len() as u64).unwrap();
     assert!(
-        gguf::inspect_headers(&wrong_index, options(DataType::Float32), None).is_err(),
+        gguf::inspect_headers(&wrong_index, options(), None).is_err(),
         "rank-one same-count shared scale must not impersonate original head-specific scale"
     );
 }
