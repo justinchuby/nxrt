@@ -40,14 +40,16 @@ use crate::{
     SpeculativeMode,
 };
 use anyhow::Context;
+use nxrt_decode::feature_draft::Eagle3DecodeSession;
+use nxrt_decode::recurrent_head::MtpDecodeSession;
 use nxrt_ir::DataType as IrDataType;
 use nxrt_ir::WeightRef;
 use nxrt_kv::KvCacheOps;
 use nxrt_loader::WeightStore;
 use nxrt_metadata::decoder_workflow::IterationPolicy;
-use nxrt_ort::{
-    Eagle3DecodeOptions, Eagle3DecodeSession, MtpDecodeOptions, MtpDecodeSession, Session,
-};
+use nxrt_mobius::proposal::eagle3::Eagle3DecodeOptions;
+use nxrt_mobius::proposal::mtp::MtpDecodeOptions;
+use nxrt_ort::Session;
 use std::sync::Arc;
 
 pub mod tree;
@@ -1201,8 +1203,8 @@ where
         lm_head: L,
         cache_scope: MtpCacheScope,
     ) -> anyhow::Result<Self> {
-        let session =
-            MtpDecodeSession::new(head, options).context("Failed to create MTP decode session")?;
+        let session = MtpDecodeSession::from_executor(head.proposal_executor()?, options)
+            .context("Failed to create MTP decode session")?;
         Self::from_decode_session(session, embedder, lm_head, cache_scope)
     }
 
@@ -1223,12 +1225,12 @@ where
     ) -> anyhow::Result<R> {
         run(&mut self.session, &self.embedder, &self.lm_head)
     }
-    pub(crate) fn tensor_snapshot(&self) -> nxrt_ort::MtpPastSnapshot {
+    pub(crate) fn tensor_snapshot(&self) -> nxrt_decode::recurrent_head::MtpPastSnapshot {
         self.session.snapshot_past()
     }
     pub(crate) fn restore_tensor_snapshot(
         &mut self,
-        state: &nxrt_ort::MtpPastSnapshot,
+        state: &nxrt_decode::recurrent_head::MtpPastSnapshot,
     ) -> anyhow::Result<()> {
         self.session.restore_past(state).map_err(Into::into)
     }
@@ -1266,7 +1268,7 @@ where
         lm_head: L,
         cache_scope: MtpCacheScope,
     ) -> anyhow::Result<Self> {
-        let session = MtpDecodeSession::new_owned(head, options)
+        let session = MtpDecodeSession::from_executor(head.owned_proposal_executor()?, options)
             .context("Failed to create MTP decode session")?;
         Self::from_decode_session(session, embedder, lm_head, cache_scope)
     }
@@ -1390,7 +1392,7 @@ where
         options: Eagle3DecodeOptions,
         embedder: E,
     ) -> anyhow::Result<Self> {
-        let session = Eagle3DecodeSession::new(head, options)
+        let session = Eagle3DecodeSession::from_executor(head.proposal_executor()?, options)
             .map_err(|error| anyhow::anyhow!("Failed to create EAGLE-3 decode session: {error}"))?;
         if session.signature().hidden_size != embedder.hidden_size() {
             anyhow::bail!(
@@ -1447,7 +1449,7 @@ where
         options: Eagle3DecodeOptions,
         embedder: E,
     ) -> anyhow::Result<Self> {
-        let session = Eagle3DecodeSession::new_owned(head, options)
+        let session = Eagle3DecodeSession::from_executor(head.owned_proposal_executor()?, options)
             .map_err(|error| anyhow::anyhow!("Failed to create EAGLE-3 decode session: {error}"))?;
         if session.signature().hidden_size != embedder.hidden_size() {
             anyhow::bail!(

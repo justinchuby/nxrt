@@ -12,7 +12,9 @@ use crate::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray, T
 use anyhow::Context;
 mod artifact;
 mod portable;
-use nxrt_ort::{Eagle3DecodeOptions, Eagle3DecodeSession, Eagle3PastSnapshot};
+use nxrt_decode::feature_draft::Eagle3DecodeSession;
+use nxrt_decode::feature_draft::Eagle3PastSnapshot;
+use nxrt_mobius::proposal::eagle3::Eagle3DecodeOptions;
 use portable::EaglePortableMetadata;
 pub(crate) use portable::{NativeEaglePortableLayout, ValidatedNativeEaglePortableLayout};
 use std::cell::{RefCell, RefMut};

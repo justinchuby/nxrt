@@ -2,7 +2,7 @@ use super::cache_owner::CacheOwner;
 use crate::speculative::{LmHead, TokenEmbedder, argmax};
 use crate::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray, TokenId};
 use anyhow::Context;
-use nxrt_ort::MtpDecodeSession;
+use nxrt_decode::recurrent_head::MtpDecodeSession;
 use std::{mem::size_of, rc::Rc};
 
 pub(super) struct MtpInputPosition(pub(super) usize);
@@ -127,7 +127,7 @@ pub(super) fn forward<E: TokenEmbedder, L: LmHead>(
     let result = session
         .step_with_recurrence(embedding.as_slice(), request.state, position, &cell_inputs, |name, value| {
             if let Some(pending) = &mut pending_cells {
-                pending.capture_output(name, value).map_err(|error| nxrt_ort::OrtError::BackendExecution {
+                pending.capture_output(name, value).map_err(|error| nxrt_model_io::ModelIoError::BackendExecution {
                     backend: "Native",
                     operation: format!("capture actual MTP fixed-cell output '{name}'; restore complete prepared undo on failure"),
                     source: error.into_boxed_dyn_error(),

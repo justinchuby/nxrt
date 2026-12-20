@@ -103,3 +103,18 @@ The decode profiler consumes the GenAI configuration snapshot and reads
 the tracer clock. This keeps the general runtime tracer independent of
 product configuration. Serving and Server have no direct ORT dependency.
 The engine still has execution paths to migrate.
+
+### Batch and proposal execution
+
+Use `nxrt_decode::batch` for row snapshots, transfer accounting, device
+sampling and packed or split host logits. A packed row read borrows its
+host tensor and copies only the selected vocabulary. Native and reference
+implementations use the same fallible row contract.
+
+For MTP and EAGLE-3, use the signature and option types under
+`nxrt_mobius::proposal::{mtp,eagle3}`. The signature's `detect` method
+needs only graph I/O. A runner in `nxrt_decode::recurrent_head` or
+`nxrt_decode::feature_draft` accepts a `ProposerGraphExecution` via
+`from_executor`. It owns rollback state and validates outputs before
+committing a step. A reference session supplies `proposal_executor()`
+for a borrow or `owned_proposal_executor()` to retain a shared session.

@@ -360,7 +360,7 @@ impl ResolvedMtpConfig {
     /// admissions are needed to inspect the actual immutable graph contract.
     pub(crate) fn require_native_head_contract(
         &self,
-        session: &nxrt_ort::MtpDecodeSession<'_>,
+        session: &nxrt_decode::recurrent_head::MtpDecodeSession<'_>,
     ) -> anyhow::Result<()> {
         for port in session.input_metadata() {
             let bindings = self

@@ -613,7 +613,7 @@ fn batched_static_cache_matches_unbatched_rows_and_reuses_slots() {
     assert_eq!(batched.active_rows(), vec![0, 1, 2]);
 
     batched.rewind_row(1, 2).expect("rewind row 1");
-    let baseline = nxrt_ort::decode::BatchedDecodeSession::snapshot_row(&mut batched, 1)
+    let baseline = nxrt_decode::batch::BatchedDecodeSession::snapshot_row(&mut batched, 1)
         .expect("snapshot row 1");
     let replay = batched
         .step_select(
@@ -625,7 +625,7 @@ fn batched_static_cache_matches_unbatched_rows_and_reuses_slots() {
     let replay_row = BatchedStaticCacheDecodeSession::row_logits(&replay, 1, 0).expect("row 1");
     assert_batched_matches_individual(&replay_row, &expected[1].logits[2]);
     assert_eq!(batched.row_len(1).expect("row 1 len"), 3);
-    nxrt_ort::decode::BatchedDecodeSession::restore_row(&mut batched, 1, &baseline)
+    nxrt_decode::batch::BatchedDecodeSession::restore_row(&mut batched, 1, &baseline)
         .expect("restore row 1 baseline");
     assert_eq!(
         batched.row_lens(),

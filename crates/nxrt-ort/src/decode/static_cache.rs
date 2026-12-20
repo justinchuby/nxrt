@@ -700,26 +700,7 @@ impl<'a> BatchedStaticCacheDecodeSession<'a> {
     /// Extract logits for one row/sequence position from a `[B, S, vocab]`
     /// logits tensor.
     pub fn row_logits(logits: &Value, row: usize, seq_index: usize) -> Result<Vec<f32>> {
-        if logits.dtype() != DataType::Float32 || logits.shape().len() != 3 {
-            return Err(OrtError::InvalidArgument(format!(
-                "expected Float32 logits [B, S, V], got {:?} {:?}",
-                logits.dtype(),
-                logits.shape()
-            )));
-        }
-        let shape = logits.shape();
-        let batch = shape[0] as usize;
-        let seq_len = shape[1] as usize;
-        let vocab = shape[2] as usize;
-        if row >= batch || seq_index >= seq_len {
-            return Err(OrtError::InvalidArgument(format!(
-                "logits row/seq ({row}, {seq_index}) out of range for shape {:?}",
-                logits.shape()
-            )));
-        }
-        let data = logits.to_vec_f32()?;
-        let start = (row * seq_len + seq_index) * vocab;
-        Ok(data[start..start + vocab].to_vec())
+        nxrt_decode::batch::row_logits(logits, row, seq_index).map_err(Into::into)
     }
 
     fn seq_len_from_flat_input(&self, input_ids: &[i64]) -> Result<usize> {
@@ -1287,36 +1268,40 @@ impl<'a> BatchedDecodeSession<'a> for BatchedStaticCacheDecodeSession<'a> {
     fn max_len(&self) -> usize {
         BatchedStaticCacheDecodeSession::max_len(self)
     }
-    fn row_len(&self, row: usize) -> Result<usize> {
-        BatchedStaticCacheDecodeSession::row_len(self, row)
+    fn row_len(&self, row: usize) -> nxrt_model_io::Result<usize> {
+        BatchedStaticCacheDecodeSession::row_len(self, row).map_err(super::batch_error)
     }
     fn active_rows(&self) -> Vec<usize> {
         BatchedStaticCacheDecodeSession::active_rows(self)
     }
-    fn deactivate_row(&mut self, row: usize) -> Result<()> {
-        BatchedStaticCacheDecodeSession::deactivate_row(self, row)
+    fn deactivate_row(&mut self, row: usize) -> nxrt_model_io::Result<()> {
+        BatchedStaticCacheDecodeSession::deactivate_row(self, row).map_err(super::batch_error)
     }
-    fn assign_row(&mut self, row: usize) -> Result<()> {
-        BatchedStaticCacheDecodeSession::assign_row(self, row)
+    fn assign_row(&mut self, row: usize) -> nxrt_model_io::Result<()> {
+        BatchedStaticCacheDecodeSession::assign_row(self, row).map_err(super::batch_error)
     }
-    fn snapshot_row(&mut self, row: usize) -> Result<crate::decode::BatchedRowSnapshot> {
-        Ok(crate::decode::BatchedRowSnapshot::new(
+    fn snapshot_row(
+        &mut self,
+        row: usize,
+    ) -> nxrt_model_io::Result<nxrt_decode::batch::BatchedRowSnapshot> {
+        Ok(nxrt_decode::batch::BatchedRowSnapshot::new(
             row,
-            self.row_len(row)?,
-            self.is_active(row)?,
+            self.row_len(row).map_err(super::batch_error)?,
+            self.is_active(row).map_err(super::batch_error)?,
         ))
     }
     fn restore_row(
         &mut self,
         row: usize,
-        snapshot: &crate::decode::BatchedRowSnapshot,
-    ) -> Result<()> {
+        snapshot: &nxrt_decode::batch::BatchedRowSnapshot,
+    ) -> nxrt_model_io::Result<()> {
         snapshot.validate_row(row)?;
-        self.rewind_row(row, snapshot.logical_len())?;
+        self.rewind_row(row, snapshot.logical_len())
+            .map_err(super::batch_error)?;
         if snapshot.active() {
-            self.activate_row(row)
+            self.activate_row(row).map_err(super::batch_error)
         } else {
-            self.deactivate_row(row)
+            self.deactivate_row(row).map_err(super::batch_error)
         }
     }
     fn step_select(
@@ -1324,22 +1309,24 @@ impl<'a> BatchedDecodeSession<'a> for BatchedStaticCacheDecodeSession<'a> {
         next_token_ids: &[i64],
         position_ids: &[i64],
         advance_rows: &[bool],
-    ) -> Result<crate::decode::BatchStepLogits> {
+    ) -> nxrt_model_io::Result<nxrt_decode::batch::BatchStepLogits> {
         BatchedStaticCacheDecodeSession::step_select(
             self,
             next_token_ids,
             position_ids,
             advance_rows,
         )
-        .map(crate::decode::BatchStepLogits::Ort)
+        .map(nxrt_decode::batch::BatchStepLogits::HostTensor)
+        .map_err(super::batch_error)
     }
     fn step_active(
         &mut self,
         next_token_ids: &[i64],
         position_ids: &[i64],
-    ) -> Result<crate::decode::BatchStepLogits> {
+    ) -> nxrt_model_io::Result<nxrt_decode::batch::BatchStepLogits> {
         BatchedStaticCacheDecodeSession::step_active(self, next_token_ids, position_ids)
-            .map(crate::decode::BatchStepLogits::Ort)
+            .map(nxrt_decode::batch::BatchStepLogits::HostTensor)
+            .map_err(super::batch_error)
     }
 }
 

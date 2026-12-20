@@ -209,3 +209,57 @@ pub fn cache_mode(state: &nxrt_metadata::ProposalState) -> nxrt_metadata::Propos
         ProposalState::AcceptedPrefix { .. } => ProposalCacheMode::GrowCache,
     }
 }
+
+/// Graph bindings and cache policy for the Mtp head.
+#[derive(Debug, Clone)]
+pub struct MtpDecodeOptions {
+    /// Draft-cache strategy. Defaults to [`nxrt_metadata::ProposalCacheMode::HiddenThreaded`],
+    /// which is safe for both the tiny fixture and any head that only needs the
+    /// hidden state threaded forward.
+    pub kv_mode: nxrt_metadata::ProposalCacheMode,
+    /// Batch size for the head forward. Speculation uses 1.
+    pub batch_size: i64,
+    /// Number of Hyper-Connection lanes in `hidden_states`.
+    pub hc_mult: usize,
+    /// Bind `hidden_states` as rank 4 `[B,S,C,H]` instead of legacy rank 3.
+    pub hidden_state_rank4: bool,
+    /// Exact graph input receiving the previous token embedding.
+    pub embedding_input: String,
+    /// Exact graph input receiving target or recurrent hidden features.
+    pub hidden_input: String,
+    /// Exact sidecar output consumed by the target LM head.
+    pub hidden_output: String,
+    /// Exact recurrent HC-state output. Legacy `hc_mult == 1` heads may omit it.
+    pub state_output: Option<String>,
+}
+
+impl Default for MtpDecodeOptions {
+    fn default() -> Self {
+        Self {
+            kv_mode: nxrt_metadata::ProposalCacheMode::HiddenThreaded,
+            batch_size: 1,
+            hc_mult: 1,
+            hidden_state_rank4: false,
+            embedding_input: "inputs_embeds".into(),
+            hidden_input: "hidden_states".into(),
+            hidden_output: "mtp_hidden".into(),
+            state_output: None,
+        }
+    }
+}
+
+impl MtpHeadSignature {
+    /// Detect the default export using the same port defaults as binding.
+    pub fn detect(graph: &impl GraphIo) -> Result<Option<MtpHeadSignature>> {
+        let opts = MtpDecodeOptions::default();
+        Ok(detect_mtp_head(
+            graph,
+            &opts.embedding_input,
+            &opts.hidden_input,
+            &opts.hidden_output,
+            opts.state_output.as_deref(),
+            &[],
+        )?
+        .map(|(signature, _, _)| signature))
+    }
+}

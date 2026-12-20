@@ -16,13 +16,12 @@ use crate::logits::{ProcessorChain, ProcessorContext, TokenId};
 use crate::processors::{build_processor_chain, select_next_token_with_rng};
 use crate::sampling::SamplingRng;
 use anyhow::Context;
+use nxrt_decode::batch::BatchedDecodeSession;
 use nxrt_metadata::decoder_workflow::{CONTINUOUS_BATCH_CONTRACT, IterationPolicy};
 use nxrt_model_io::DataType;
 use nxrt_model_io::Tokenizer;
 use nxrt_model_io::Value;
-use nxrt_ort::decode::{
-    BatchedDecodeSession, BatchedSharedBufferDecodeSession, SharedBufferBatchOptions,
-};
+use nxrt_ort::decode::{BatchedSharedBufferDecodeSession, SharedBufferBatchOptions};
 use nxrt_ort::{BatchedStaticCacheDecodeSession, StaticCacheDecodeOptions};
 use nxrt_scheduler::{PreemptionPolicy, Priority, PriorityPolicy, Scheduler};
 use std::collections::{HashMap, VecDeque};
@@ -147,7 +146,7 @@ impl ContinuousBatchRowBaseline {
 struct ContinuousBatchTurn {
     authority: crate::pipeline::TurnTransaction,
     baseline: ContinuousBatchRowBaseline,
-    backend: nxrt_ort::decode::BatchedRowSnapshot,
+    backend: nxrt_decode::batch::BatchedRowSnapshot,
     output_baseline: usize,
     /// Offset into `staged_tokens` marking where the current workflow pass's
     /// provisional emits begin (0 initially; advanced on pass rollover so
@@ -257,12 +256,12 @@ pub struct ContinuousBatchManager<'a> {
     next_handle: usize,
     /// Device→host logits transfer accounting for the per-row router. Populated
     /// only when the backend hands back a device-resident buffer
-    /// ([`nxrt_ort::decode::BatchStepLogits::Device`]); it counts the full
+    /// ([`nxrt_decode::batch::BatchStepLogits::Device`]); it counts the full
     /// vocabulary copies paid for host-required rows separately from the 4-byte
     /// token ids read back for device-sampled rows, so a caller can prove a
     /// mixed batch moved `(host-required rows) x vocab x 4` bytes rather than
     /// `(all rows) x vocab x 4`.
-    routed_stats: nxrt_ort::decode::LogitsD2hStats,
+    routed_stats: nxrt_decode::batch::LogitsD2hStats,
     used_device_routing: bool,
     occupancy: BatchOccupancy,
     /// The interpreter over this package's loop, re-authored to declare
@@ -475,7 +474,7 @@ impl<'a> ContinuousBatchManager<'a> {
             admissions: VecDeque::new(),
             events: VecDeque::new(),
             next_handle: 0,
-            routed_stats: nxrt_ort::decode::LogitsD2hStats::default(),
+            routed_stats: nxrt_decode::batch::LogitsD2hStats::default(),
             used_device_routing: false,
             occupancy: BatchOccupancy {
                 max_batch,
@@ -1112,7 +1111,7 @@ impl<'a> ContinuousBatchManager<'a> {
     /// each step, and the ORT backends keep logits host-side and report `None`,
     /// so a caller can quote the manager's honest D2H cost or tell that the
     /// backend pays none.
-    pub fn logits_d2h_stats(&self) -> Option<nxrt_ort::decode::LogitsD2hStats> {
+    pub fn logits_d2h_stats(&self) -> Option<nxrt_decode::batch::LogitsD2hStats> {
         if self.used_device_routing {
             Some(self.routed_stats)
         } else {
@@ -1356,8 +1355,8 @@ impl<'a> ContinuousBatchManager<'a> {
 
     /// Note that a decode step produced device-resident logits so the manager's
     /// D2H accounting (not the backend's) is authoritative for `logits_d2h_stats`.
-    fn account_device_step(&mut self, logits: &nxrt_ort::decode::BatchStepLogits) {
-        if matches!(logits, nxrt_ort::decode::BatchStepLogits::Device(_)) {
+    fn account_device_step(&mut self, logits: &nxrt_decode::batch::BatchStepLogits) {
+        if matches!(logits, nxrt_decode::batch::BatchStepLogits::Device(_)) {
             self.used_device_routing = true;
             self.routed_stats.steps += 1;
         }
@@ -1375,11 +1374,11 @@ impl<'a> ContinuousBatchManager<'a> {
     /// realized only when the backend hands back a `Device` buffer.
     fn take_row_pending(
         &mut self,
-        logits: &mut nxrt_ort::decode::BatchStepLogits,
+        logits: &mut nxrt_decode::batch::BatchStepLogits,
         row_index: usize,
         buf_index: usize,
     ) -> anyhow::Result<()> {
-        let device_available = matches!(logits, nxrt_ort::decode::BatchStepLogits::Device(_));
+        let device_available = matches!(logits, nxrt_decode::batch::BatchStepLogits::Device(_));
         let row = self.rows[row_index]
             .as_mut()
             .context("continuous row is not assigned")?;
@@ -1709,7 +1708,7 @@ impl<'a> ContinuousBatchManager<'a> {
                     )
                 })?;
                 let mut wrapped =
-                    nxrt_ort::decode::BatchStepLogits::HostRows(vec![Some(row_logits)]);
+                    nxrt_decode::batch::BatchStepLogits::HostRows(vec![Some(row_logits)]);
                 self.take_row_pending(&mut wrapped, row_index, 0)?;
             }
         }
@@ -2487,7 +2486,7 @@ fn collect_finished_events(
 /// backend adds no logits copy beyond the single device→host read the seam
 /// already performs.
 fn take_row_logits(
-    logits: &mut nxrt_ort::decode::BatchStepLogits,
+    logits: &mut nxrt_decode::batch::BatchStepLogits,
     row: usize,
     seq_index: usize,
 ) -> anyhow::Result<Vec<f32>> {
@@ -2503,15 +2502,15 @@ const TOKEN_ID_BYTES: u32 = 4;
 
 /// Sample one row entirely on the device from a device-resident step buffer,
 /// returning the selected token id (only 4 bytes cross the bus). Only ever
-/// called for the [`nxrt_ort::decode::BatchStepLogits::Device`] variant,
+/// called for the [`nxrt_decode::batch::BatchStepLogits::Device`] variant,
 /// which the per-row router selects via [`crate::processors::device_sampling_plan`].
 fn device_sample_row(
-    logits: &mut nxrt_ort::decode::BatchStepLogits,
+    logits: &mut nxrt_decode::batch::BatchStepLogits,
     row: usize,
     params: &nxrt_ir::sample_logits::DeviceSampleParams,
 ) -> anyhow::Result<TokenId> {
     match logits {
-        nxrt_ort::decode::BatchStepLogits::Device(device) => device
+        nxrt_decode::batch::BatchStepLogits::Device(device) => device
             .sample_row(row, params)
             .map_err(|e| anyhow::anyhow!("Failed to device-sample continuous row {row}: {e}")),
         _ => anyhow::bail!("device_sample_row requires a device-resident logits buffer"),
@@ -2525,16 +2524,16 @@ fn device_sample_row(
 /// can drive the native backend exactly as it drives the ORT sessions.
 ///
 /// The per-row host logits the seam already reads back are handed to the manager
-/// as [`nxrt_ort::decode::BatchStepLogits::HostRows`], which `take_row`
+/// as [`nxrt_decode::batch::BatchStepLogits::HostRows`], which `take_row`
 /// *moves* out — the throughput path pays only its single `[B, 1, vocab]`
 /// device→host read, no extra copy. The cumulative cost of that read is exposed
-/// through [`nxrt_ort::decode::BatchedDecodeSession::logits_d2h_stats`] so
+/// through [`nxrt_decode::batch::BatchedDecodeSession::logits_d2h_stats`] so
 /// a caller can report the manager's honest D2H cost.
 struct NativeBatchedDecodeSession<'a> {
     session: &'a mut crate::native_decode::NativeDecodeSession,
     batch: usize,
     max_len: usize,
-    d2h: nxrt_ort::decode::LogitsD2hStats,
+    d2h: nxrt_decode::batch::LogitsD2hStats,
 }
 
 impl<'a> NativeBatchedDecodeSession<'a> {
@@ -2564,7 +2563,7 @@ impl<'a> NativeBatchedDecodeSession<'a> {
             session,
             batch,
             max_len,
-            d2h: nxrt_ort::decode::LogitsD2hStats::default(),
+            d2h: nxrt_decode::batch::LogitsD2hStats::default(),
         })
     }
 
@@ -2575,12 +2574,12 @@ impl<'a> NativeBatchedDecodeSession<'a> {
     }
 }
 
-fn native_token_ids(next_token_ids: &[i64]) -> nxrt_ort::Result<Vec<crate::logits::TokenId>> {
+fn native_token_ids(next_token_ids: &[i64]) -> nxrt_model_io::Result<Vec<crate::logits::TokenId>> {
     next_token_ids
         .iter()
         .map(|&id| {
             crate::logits::TokenId::try_from(id).map_err(|_| {
-                nxrt_ort::OrtError::InvalidArgument(format!(
+                nxrt_model_io::ModelIoError::InvalidArgument(format!(
                     "native continuous batch token id {id} is out of range for u32"
                 ))
             })
@@ -2588,12 +2587,12 @@ fn native_token_ids(next_token_ids: &[i64]) -> nxrt_ort::Result<Vec<crate::logit
         .collect()
 }
 
-fn native_past_lens(position_ids: &[i64]) -> nxrt_ort::Result<Vec<usize>> {
+fn native_past_lens(position_ids: &[i64]) -> nxrt_model_io::Result<Vec<usize>> {
     position_ids
         .iter()
         .map(|&pos| {
             usize::try_from(pos).map_err(|_| {
-                nxrt_ort::OrtError::InvalidArgument(format!(
+                nxrt_model_io::ModelIoError::InvalidArgument(format!(
                     "native continuous batch position id {pos} is negative or out of range"
                 ))
             })
@@ -2601,8 +2600,8 @@ fn native_past_lens(position_ids: &[i64]) -> nxrt_ort::Result<Vec<usize>> {
         .collect()
 }
 
-fn native_err(context: &str, err: anyhow::Error) -> nxrt_ort::OrtError {
-    nxrt_ort::OrtError::InvalidArgument(format!("{context}: {err:#}"))
+fn native_err(context: &str, err: anyhow::Error) -> nxrt_model_io::ModelIoError {
+    nxrt_model_io::ModelIoError::InvalidArgument(format!("{context}: {err:#}"))
 }
 
 impl<'a> BatchedDecodeSession<'a> for NativeBatchedDecodeSession<'a> {
@@ -2614,7 +2613,7 @@ impl<'a> BatchedDecodeSession<'a> for NativeBatchedDecodeSession<'a> {
         self.max_len
     }
 
-    fn row_len(&self, row: usize) -> nxrt_ort::Result<usize> {
+    fn row_len(&self, row: usize) -> nxrt_model_io::Result<usize> {
         self.session
             .batch_row_len(row)
             .map_err(|e| native_err("native continuous row_len", e))
@@ -2624,13 +2623,13 @@ impl<'a> BatchedDecodeSession<'a> for NativeBatchedDecodeSession<'a> {
         self.session.active_batch_rows()
     }
 
-    fn deactivate_row(&mut self, row: usize) -> nxrt_ort::Result<()> {
+    fn deactivate_row(&mut self, row: usize) -> nxrt_model_io::Result<()> {
         self.session
             .deactivate_batch_row(row)
             .map_err(|e| native_err("native continuous deactivate_row", e))
     }
 
-    fn assign_row(&mut self, row: usize) -> nxrt_ort::Result<()> {
+    fn assign_row(&mut self, row: usize) -> nxrt_model_io::Result<()> {
         self.session
             .assign_batch_row(row)
             .map_err(|e| native_err("native continuous assign_row", e))
@@ -2639,16 +2638,16 @@ impl<'a> BatchedDecodeSession<'a> for NativeBatchedDecodeSession<'a> {
     fn snapshot_row(
         &mut self,
         row: usize,
-    ) -> nxrt_ort::Result<nxrt_ort::decode::BatchedRowSnapshot> {
+    ) -> nxrt_model_io::Result<nxrt_decode::batch::BatchedRowSnapshot> {
         if !self.session.snapshot_batch_row_supported() {
-            return Err(nxrt_ort::OrtError::InvalidArgument(
+            return Err(nxrt_model_io::ModelIoError::InvalidArgument(
                 "native continuous batching cannot admit an atomic row turn because this \
                  decoder carries fixed recurrent/convolution state without an independent \
                  row-slice snapshot; use isolated execution"
                     .to_string(),
             ));
         }
-        Ok(nxrt_ort::decode::BatchedRowSnapshot::new(
+        Ok(nxrt_decode::batch::BatchedRowSnapshot::new(
             row,
             self.session
                 .batch_row_len(row)
@@ -2662,8 +2661,8 @@ impl<'a> BatchedDecodeSession<'a> for NativeBatchedDecodeSession<'a> {
     fn restore_row(
         &mut self,
         row: usize,
-        snapshot: &nxrt_ort::decode::BatchedRowSnapshot,
-    ) -> nxrt_ort::Result<()> {
+        snapshot: &nxrt_decode::batch::BatchedRowSnapshot,
+    ) -> nxrt_model_io::Result<()> {
         snapshot.validate_row(row)?;
         self.session
             .restore_batch_row(row, snapshot.logical_len(), snapshot.active())
@@ -2675,7 +2674,7 @@ impl<'a> BatchedDecodeSession<'a> for NativeBatchedDecodeSession<'a> {
         next_token_ids: &[i64],
         position_ids: &[i64],
         advance_rows: &[bool],
-    ) -> nxrt_ort::Result<nxrt_ort::decode::BatchStepLogits> {
+    ) -> nxrt_model_io::Result<nxrt_decode::batch::BatchStepLogits> {
         let tokens = native_token_ids(next_token_ids)?;
         let past_lens = native_past_lens(position_ids)?;
         let step = self
@@ -2685,7 +2684,7 @@ impl<'a> BatchedDecodeSession<'a> for NativeBatchedDecodeSession<'a> {
         self.accumulate_d2h(&step);
         // Physical-row indexed: `logits[slot]` is slot `slot`'s row. Move each
         // row into the trait's owned container — no per-row copy.
-        Ok(nxrt_ort::decode::BatchStepLogits::HostRows(
+        Ok(nxrt_decode::batch::BatchStepLogits::HostRows(
             step.logits.into_iter().map(Some).collect(),
         ))
     }
@@ -2694,10 +2693,10 @@ impl<'a> BatchedDecodeSession<'a> for NativeBatchedDecodeSession<'a> {
         &mut self,
         next_token_ids: &[i64],
         position_ids: &[i64],
-    ) -> nxrt_ort::Result<nxrt_ort::decode::BatchStepLogits> {
+    ) -> nxrt_model_io::Result<nxrt_decode::batch::BatchStepLogits> {
         let active = self.session.active_batch_rows();
         if next_token_ids.len() != active.len() || position_ids.len() != active.len() {
-            return Err(nxrt_ort::OrtError::InvalidArgument(format!(
+            return Err(nxrt_model_io::ModelIoError::InvalidArgument(format!(
                 "native continuous step_active expects one input per active row: {} active, \
                  {} tokens, {} positions",
                 active.len(),
@@ -2729,10 +2728,10 @@ impl<'a> BatchedDecodeSession<'a> for NativeBatchedDecodeSession<'a> {
         for &slot in &active {
             rows.push(Some(std::mem::take(&mut step.logits[slot])));
         }
-        Ok(nxrt_ort::decode::BatchStepLogits::HostRows(rows))
+        Ok(nxrt_decode::batch::BatchStepLogits::HostRows(rows))
     }
 
-    fn logits_d2h_stats(&self) -> Option<nxrt_ort::decode::LogitsD2hStats> {
+    fn logits_d2h_stats(&self) -> Option<nxrt_decode::batch::LogitsD2hStats> {
         Some(self.d2h)
     }
 }
@@ -2787,9 +2786,9 @@ impl<'a> NativeSlotBatchedDecodeSession<'a> {
         })
     }
 
-    fn slot(&self, row: usize) -> nxrt_ort::Result<&crate::native_decode::NativeSlotState> {
+    fn slot(&self, row: usize) -> nxrt_model_io::Result<&crate::native_decode::NativeSlotState> {
         self.slots.get(row).ok_or_else(|| {
-            nxrt_ort::OrtError::InvalidArgument(format!(
+            nxrt_model_io::ModelIoError::InvalidArgument(format!(
                 "native slot continuous batch row {row} out of range for max_batch {}",
                 self.slots.len()
             ))
@@ -2799,10 +2798,10 @@ impl<'a> NativeSlotBatchedDecodeSession<'a> {
     fn slot_mut(
         &mut self,
         row: usize,
-    ) -> nxrt_ort::Result<&mut crate::native_decode::NativeSlotState> {
+    ) -> nxrt_model_io::Result<&mut crate::native_decode::NativeSlotState> {
         let len = self.slots.len();
         self.slots.get_mut(row).ok_or_else(|| {
-            nxrt_ort::OrtError::InvalidArgument(format!(
+            nxrt_model_io::ModelIoError::InvalidArgument(format!(
                 "native slot continuous batch row {row} out of range for max_batch {len}"
             ))
         })
@@ -2813,19 +2812,19 @@ impl<'a> NativeSlotBatchedDecodeSession<'a> {
         row: usize,
         token: crate::logits::TokenId,
         past_len: usize,
-    ) -> nxrt_ort::Result<Vec<f32>> {
+    ) -> nxrt_model_io::Result<Vec<f32>> {
         let slot = self.slots.get_mut(row).ok_or_else(|| {
-            nxrt_ort::OrtError::InvalidArgument(format!(
+            nxrt_model_io::ModelIoError::InvalidArgument(format!(
                 "native slot continuous batch row {row} out of range"
             ))
         })?;
         if !slot.is_active() {
-            return Err(nxrt_ort::OrtError::InvalidArgument(format!(
+            return Err(nxrt_model_io::ModelIoError::InvalidArgument(format!(
                 "native slot continuous batch row {row} is not active"
             )));
         }
         if slot.current_len() != past_len {
-            return Err(nxrt_ort::OrtError::InvalidArgument(format!(
+            return Err(nxrt_model_io::ModelIoError::InvalidArgument(format!(
                 "native slot continuous batch row {row} expected past_len {} but received {past_len}",
                 slot.current_len()
             )));
@@ -2837,7 +2836,7 @@ impl<'a> NativeSlotBatchedDecodeSession<'a> {
         let last = logits
             .last()
             .ok_or_else(|| {
-                nxrt_ort::OrtError::InvalidArgument(format!(
+                nxrt_model_io::ModelIoError::InvalidArgument(format!(
                     "native slot continuous batch row {row} produced empty logits"
                 ))
             })?
@@ -2862,7 +2861,7 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
         self.max_len
     }
 
-    fn row_len(&self, row: usize) -> nxrt_ort::Result<usize> {
+    fn row_len(&self, row: usize) -> nxrt_model_io::Result<usize> {
         Ok(self.slot(row)?.current_len())
     }
 
@@ -2874,15 +2873,15 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
             .collect()
     }
 
-    fn deactivate_row(&mut self, row: usize) -> nxrt_ort::Result<()> {
+    fn deactivate_row(&mut self, row: usize) -> nxrt_model_io::Result<()> {
         self.slot_mut(row)?.deactivate();
         Ok(())
     }
 
-    fn assign_row(&mut self, row: usize) -> nxrt_ort::Result<()> {
+    fn assign_row(&mut self, row: usize) -> nxrt_model_io::Result<()> {
         let slot = self.slot_mut(row)?;
         if slot.is_active() {
-            return Err(nxrt_ort::OrtError::InvalidArgument(format!(
+            return Err(nxrt_model_io::ModelIoError::InvalidArgument(format!(
                 "native slot continuous batch row {row} is already active"
             )));
         }
@@ -2893,13 +2892,13 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
     fn snapshot_row(
         &mut self,
         row: usize,
-    ) -> nxrt_ort::Result<nxrt_ort::decode::BatchedRowSnapshot> {
+    ) -> nxrt_model_io::Result<nxrt_decode::batch::BatchedRowSnapshot> {
         let slot = self.slot(row)?;
         let cloned = self
             .session
             .clone_slot_state(slot)
             .map_err(|e| native_err("native slot snapshot_row", e))?;
-        Ok(nxrt_ort::decode::BatchedRowSnapshot::with_backend_state(
+        Ok(nxrt_decode::batch::BatchedRowSnapshot::with_backend_state(
             row,
             cloned.current_len(),
             cloned.is_active(),
@@ -2910,10 +2909,10 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
     fn restore_row(
         &mut self,
         row: usize,
-        snapshot: &nxrt_ort::decode::BatchedRowSnapshot,
-    ) -> nxrt_ort::Result<()> {
+        snapshot: &nxrt_decode::batch::BatchedRowSnapshot,
+    ) -> nxrt_model_io::Result<()> {
         if snapshot.row() != row {
-            return Err(nxrt_ort::OrtError::InvalidArgument(format!(
+            return Err(nxrt_model_io::ModelIoError::InvalidArgument(format!(
                 "native slot snapshot belongs to row {}, not row {row}",
                 snapshot.row()
             )));
@@ -2921,7 +2920,7 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
         let saved = snapshot
             .backend_state::<crate::native_decode::NativeSlotState>()
             .ok_or_else(|| {
-                nxrt_ort::OrtError::InvalidArgument(format!(
+                nxrt_model_io::ModelIoError::InvalidArgument(format!(
                     "native slot snapshot for row {row} is missing backend state"
                 ))
             })?;
@@ -2938,13 +2937,13 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
         next_token_ids: &[i64],
         position_ids: &[i64],
         advance_rows: &[bool],
-    ) -> nxrt_ort::Result<nxrt_ort::decode::BatchStepLogits> {
+    ) -> nxrt_model_io::Result<nxrt_decode::batch::BatchStepLogits> {
         let batch = self.slots.len();
         if next_token_ids.len() != batch
             || position_ids.len() != batch
             || advance_rows.len() != batch
         {
-            return Err(nxrt_ort::OrtError::InvalidArgument(format!(
+            return Err(nxrt_model_io::ModelIoError::InvalidArgument(format!(
                 "native slot step_select expects length {batch}, got tokens={} pos={} mask={}",
                 next_token_ids.len(),
                 position_ids.len(),
@@ -2957,30 +2956,30 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
                 continue;
             }
             let token = crate::logits::TokenId::try_from(next_token_ids[row]).map_err(|_| {
-                nxrt_ort::OrtError::InvalidArgument(format!(
+                nxrt_model_io::ModelIoError::InvalidArgument(format!(
                     "native slot token id {} is out of range for u32",
                     next_token_ids[row]
                 ))
             })?;
             let past_len = usize::try_from(position_ids[row]).map_err(|_| {
-                nxrt_ort::OrtError::InvalidArgument(format!(
+                nxrt_model_io::ModelIoError::InvalidArgument(format!(
                     "native slot position id {} is negative or out of range",
                     position_ids[row]
                 ))
             })?;
             rows[row] = Some(self.decode_one_slot(row, token, past_len)?);
         }
-        Ok(nxrt_ort::decode::BatchStepLogits::HostRows(rows))
+        Ok(nxrt_decode::batch::BatchStepLogits::HostRows(rows))
     }
 
     fn step_active(
         &mut self,
         next_token_ids: &[i64],
         position_ids: &[i64],
-    ) -> nxrt_ort::Result<nxrt_ort::decode::BatchStepLogits> {
+    ) -> nxrt_model_io::Result<nxrt_decode::batch::BatchStepLogits> {
         let active = self.active_rows();
         if next_token_ids.len() != active.len() || position_ids.len() != active.len() {
-            return Err(nxrt_ort::OrtError::InvalidArgument(format!(
+            return Err(nxrt_model_io::ModelIoError::InvalidArgument(format!(
                 "native slot step_active expects {} active rows, got tokens={} pos={}",
                 active.len(),
                 next_token_ids.len(),
@@ -2997,7 +2996,7 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
                 past_lens[idx],
             )?));
         }
-        Ok(nxrt_ort::decode::BatchStepLogits::HostRows(rows))
+        Ok(nxrt_decode::batch::BatchStepLogits::HostRows(rows))
     }
 
     fn supports_chunked_prefill(&self) -> bool {
@@ -3008,7 +3007,7 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
         &mut self,
         row: usize,
         prompt_tokens: &[u32],
-    ) -> nxrt_ort::Result<usize> {
+    ) -> nxrt_model_io::Result<usize> {
         let Some(store) = self.tiered_prefix_store.as_ref() else {
             return Ok(0);
         };
@@ -3029,7 +3028,7 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
             return Ok(0);
         };
         let slot = self.slots.get_mut(row).ok_or_else(|| {
-            nxrt_ort::OrtError::InvalidArgument(format!(
+            nxrt_model_io::ModelIoError::InvalidArgument(format!(
                 "native slot continuous batch row {row} out of range"
             ))
         })?;
@@ -3066,25 +3065,25 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
         token_ids: &[i64],
         start_pos: usize,
         want_logits: bool,
-    ) -> nxrt_ort::Result<Option<Vec<f32>>> {
+    ) -> nxrt_model_io::Result<Option<Vec<f32>>> {
         if token_ids.is_empty() {
-            return Err(nxrt_ort::OrtError::InvalidArgument(
+            return Err(nxrt_model_io::ModelIoError::InvalidArgument(
                 "native slot prefill_row_chunk requires at least one token".to_string(),
             ));
         }
         let tokens = native_token_ids(token_ids)?;
         let slot = self.slots.get_mut(row).ok_or_else(|| {
-            nxrt_ort::OrtError::InvalidArgument(format!(
+            nxrt_model_io::ModelIoError::InvalidArgument(format!(
                 "native slot continuous batch row {row} out of range"
             ))
         })?;
         if !slot.is_active() {
-            return Err(nxrt_ort::OrtError::InvalidArgument(format!(
+            return Err(nxrt_model_io::ModelIoError::InvalidArgument(format!(
                 "native slot continuous batch row {row} is not active"
             )));
         }
         if slot.current_len() != start_pos {
-            return Err(nxrt_ort::OrtError::InvalidArgument(format!(
+            return Err(nxrt_model_io::ModelIoError::InvalidArgument(format!(
                 "native slot prefill_row_chunk row {row} expected start_pos {} but got {start_pos}",
                 slot.current_len()
             )));
@@ -3097,7 +3096,7 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
             let last = logits
                 .last()
                 .ok_or_else(|| {
-                    nxrt_ort::OrtError::InvalidArgument(format!(
+                    nxrt_model_io::ModelIoError::InvalidArgument(format!(
                         "native slot prefill_row_chunk row {row} produced empty logits"
                     ))
                 })?
@@ -3142,8 +3141,8 @@ mod tests {
 
     use super::*;
     use crate::sampling::sample_categorical;
-    use nxrt_ort::OrtError;
-    use nxrt_ort::decode::BatchedDecodeSession;
+    use nxrt_decode::batch::BatchedDecodeSession;
+    use nxrt_model_io::ModelIoError;
     use std::path::Path;
 
     struct RejectAssignDecode;
@@ -3157,7 +3156,7 @@ mod tests {
             32
         }
 
-        fn row_len(&self, _row: usize) -> nxrt_ort::Result<usize> {
+        fn row_len(&self, _row: usize) -> nxrt_model_io::Result<usize> {
             Ok(0)
         }
 
@@ -3165,12 +3164,12 @@ mod tests {
             Vec::new()
         }
 
-        fn deactivate_row(&mut self, _row: usize) -> nxrt_ort::Result<()> {
+        fn deactivate_row(&mut self, _row: usize) -> nxrt_model_io::Result<()> {
             Ok(())
         }
 
-        fn assign_row(&mut self, _row: usize) -> nxrt_ort::Result<()> {
-            Err(OrtError::InvalidArgument(
+        fn assign_row(&mut self, _row: usize) -> nxrt_model_io::Result<()> {
+            Err(ModelIoError::InvalidArgument(
                 "deliberate row assignment failure".to_string(),
             ))
         }
@@ -3178,15 +3177,15 @@ mod tests {
         fn snapshot_row(
             &mut self,
             row: usize,
-        ) -> nxrt_ort::Result<nxrt_ort::decode::BatchedRowSnapshot> {
-            Ok(nxrt_ort::decode::BatchedRowSnapshot::new(row, 0, false))
+        ) -> nxrt_model_io::Result<nxrt_decode::batch::BatchedRowSnapshot> {
+            Ok(nxrt_decode::batch::BatchedRowSnapshot::new(row, 0, false))
         }
 
         fn restore_row(
             &mut self,
             _row: usize,
-            _snapshot: &nxrt_ort::decode::BatchedRowSnapshot,
-        ) -> nxrt_ort::Result<()> {
+            _snapshot: &nxrt_decode::batch::BatchedRowSnapshot,
+        ) -> nxrt_model_io::Result<()> {
             Ok(())
         }
 
@@ -3195,7 +3194,7 @@ mod tests {
             _next_token_ids: &[i64],
             _position_ids: &[i64],
             _advance_rows: &[bool],
-        ) -> nxrt_ort::Result<nxrt_ort::decode::BatchStepLogits> {
+        ) -> nxrt_model_io::Result<nxrt_decode::batch::BatchStepLogits> {
             unreachable!("a rejected row must never decode")
         }
 
@@ -3203,7 +3202,7 @@ mod tests {
             &mut self,
             _next_token_ids: &[i64],
             _position_ids: &[i64],
-        ) -> nxrt_ort::Result<nxrt_ort::decode::BatchStepLogits> {
+        ) -> nxrt_model_io::Result<nxrt_decode::batch::BatchStepLogits> {
             unreachable!("a rejected row must never decode")
         }
     }
@@ -3219,7 +3218,7 @@ mod tests {
             32
         }
 
-        fn row_len(&self, _row: usize) -> nxrt_ort::Result<usize> {
+        fn row_len(&self, _row: usize) -> nxrt_model_io::Result<usize> {
             Ok(0)
         }
 
@@ -3227,26 +3226,26 @@ mod tests {
             Vec::new()
         }
 
-        fn deactivate_row(&mut self, _row: usize) -> nxrt_ort::Result<()> {
+        fn deactivate_row(&mut self, _row: usize) -> nxrt_model_io::Result<()> {
             Ok(())
         }
 
-        fn assign_row(&mut self, _row: usize) -> nxrt_ort::Result<()> {
+        fn assign_row(&mut self, _row: usize) -> nxrt_model_io::Result<()> {
             Ok(())
         }
 
         fn snapshot_row(
             &mut self,
             row: usize,
-        ) -> nxrt_ort::Result<nxrt_ort::decode::BatchedRowSnapshot> {
-            Ok(nxrt_ort::decode::BatchedRowSnapshot::new(row, 0, true))
+        ) -> nxrt_model_io::Result<nxrt_decode::batch::BatchedRowSnapshot> {
+            Ok(nxrt_decode::batch::BatchedRowSnapshot::new(row, 0, true))
         }
 
         fn restore_row(
             &mut self,
             _row: usize,
-            _snapshot: &nxrt_ort::decode::BatchedRowSnapshot,
-        ) -> nxrt_ort::Result<()> {
+            _snapshot: &nxrt_decode::batch::BatchedRowSnapshot,
+        ) -> nxrt_model_io::Result<()> {
             Ok(())
         }
 
@@ -3255,7 +3254,7 @@ mod tests {
             _next_token_ids: &[i64],
             _position_ids: &[i64],
             _advance_rows: &[bool],
-        ) -> nxrt_ort::Result<nxrt_ort::decode::BatchStepLogits> {
+        ) -> nxrt_model_io::Result<nxrt_decode::batch::BatchStepLogits> {
             unreachable!("admission must not require backend generation")
         }
 
@@ -3263,7 +3262,7 @@ mod tests {
             &mut self,
             _next_token_ids: &[i64],
             _position_ids: &[i64],
-        ) -> nxrt_ort::Result<nxrt_ort::decode::BatchStepLogits> {
+        ) -> nxrt_model_io::Result<nxrt_decode::batch::BatchStepLogits> {
             unreachable!("admission must not require backend generation")
         }
     }
@@ -3458,7 +3457,7 @@ mod tests {
     // ---- Per-row device routing (#1022) ---------------------------------
 
     use crate::sampling::sample_greedy;
-    use nxrt_ort::decode::{BatchStepLogits, DeviceRowLogits};
+    use nxrt_decode::batch::{BatchStepLogits, DeviceRowLogits};
     use std::collections::HashMap;
 
     /// A device-resident logits buffer stand-in.
@@ -3486,7 +3485,7 @@ mod tests {
             &mut self,
             row: usize,
             params: &nxrt_ir::sample_logits::DeviceSampleParams,
-        ) -> nxrt_ort::Result<u32> {
+        ) -> nxrt_model_io::Result<u32> {
             let logits = &self.logits[row];
             let token = if params.greedy {
                 sample_greedy(logits)
@@ -3496,7 +3495,7 @@ mod tests {
             Ok(token)
         }
 
-        fn copy_row_to_host(&mut self, row: usize) -> nxrt_ort::Result<Vec<f32>> {
+        fn copy_row_to_host(&mut self, row: usize) -> nxrt_model_io::Result<Vec<f32>> {
             Ok(self.logits[row].clone())
         }
     }
@@ -3538,11 +3537,11 @@ mod tests {
             self
         }
 
-        fn begin_step(&mut self) -> nxrt_ort::Result<()> {
+        fn begin_step(&mut self) -> nxrt_model_io::Result<()> {
             self.steps += 1;
             if self.fail_on_step == Some(self.steps) {
                 self.fail_on_step = None;
-                return Err(OrtError::InvalidArgument(format!(
+                return Err(ModelIoError::InvalidArgument(format!(
                     "deliberate batched forward failure at step {}",
                     self.steps
                 )));
@@ -3571,7 +3570,7 @@ mod tests {
             self.max_len
         }
 
-        fn row_len(&self, row: usize) -> nxrt_ort::Result<usize> {
+        fn row_len(&self, row: usize) -> nxrt_model_io::Result<usize> {
             Ok(self.row_len[row])
         }
 
@@ -3579,12 +3578,12 @@ mod tests {
             (0..self.batch).filter(|&r| self.active[r]).collect()
         }
 
-        fn deactivate_row(&mut self, row: usize) -> nxrt_ort::Result<()> {
+        fn deactivate_row(&mut self, row: usize) -> nxrt_model_io::Result<()> {
             self.active[row] = false;
             Ok(())
         }
 
-        fn assign_row(&mut self, row: usize) -> nxrt_ort::Result<()> {
+        fn assign_row(&mut self, row: usize) -> nxrt_model_io::Result<()> {
             self.active[row] = true;
             self.row_len[row] = 0;
             Ok(())
@@ -3593,8 +3592,8 @@ mod tests {
         fn snapshot_row(
             &mut self,
             row: usize,
-        ) -> nxrt_ort::Result<nxrt_ort::decode::BatchedRowSnapshot> {
-            Ok(nxrt_ort::decode::BatchedRowSnapshot::new(
+        ) -> nxrt_model_io::Result<nxrt_decode::batch::BatchedRowSnapshot> {
+            Ok(nxrt_decode::batch::BatchedRowSnapshot::new(
                 row,
                 self.row_len[row],
                 self.active[row],
@@ -3604,11 +3603,11 @@ mod tests {
         fn restore_row(
             &mut self,
             row: usize,
-            snapshot: &nxrt_ort::decode::BatchedRowSnapshot,
-        ) -> nxrt_ort::Result<()> {
+            snapshot: &nxrt_decode::batch::BatchedRowSnapshot,
+        ) -> nxrt_model_io::Result<()> {
             snapshot.validate_row(row)?;
             if snapshot.logical_len() > self.row_len[row] {
-                return Err(OrtError::InvalidArgument(format!(
+                return Err(ModelIoError::InvalidArgument(format!(
                     "cannot restore scripted row {row} forward from {} to {}",
                     self.row_len[row],
                     snapshot.logical_len()
@@ -3624,7 +3623,7 @@ mod tests {
             _next_token_ids: &[i64],
             _position_ids: &[i64],
             advance_rows: &[bool],
-        ) -> nxrt_ort::Result<BatchStepLogits> {
+        ) -> nxrt_model_io::Result<BatchStepLogits> {
             self.begin_step()?;
             // Physical-row indexed buffer.
             let buffer = (0..self.batch)
@@ -3642,7 +3641,7 @@ mod tests {
             &mut self,
             _next_token_ids: &[i64],
             _position_ids: &[i64],
-        ) -> nxrt_ort::Result<BatchStepLogits> {
+        ) -> nxrt_model_io::Result<BatchStepLogits> {
             self.begin_step()?;
             // Active-row ordered buffer.
             let active = self.active_rows();
@@ -4642,7 +4641,7 @@ mod tests {
             4096
         }
 
-        fn row_len(&self, row: usize) -> nxrt_ort::Result<usize> {
+        fn row_len(&self, row: usize) -> nxrt_model_io::Result<usize> {
             Ok(self.row_len[row])
         }
 
@@ -4654,14 +4653,14 @@ mod tests {
                 .collect()
         }
 
-        fn deactivate_row(&mut self, row: usize) -> nxrt_ort::Result<()> {
+        fn deactivate_row(&mut self, row: usize) -> nxrt_model_io::Result<()> {
             self.active[row] = false;
             self.row_len[row] = 0;
             self.row_tokens[row].clear();
             Ok(())
         }
 
-        fn assign_row(&mut self, row: usize) -> nxrt_ort::Result<()> {
+        fn assign_row(&mut self, row: usize) -> nxrt_model_io::Result<()> {
             self.active[row] = true;
             self.row_len[row] = 0;
             self.row_tokens[row].clear();
@@ -4671,8 +4670,8 @@ mod tests {
         fn snapshot_row(
             &mut self,
             row: usize,
-        ) -> nxrt_ort::Result<nxrt_ort::decode::BatchedRowSnapshot> {
-            Ok(nxrt_ort::decode::BatchedRowSnapshot::with_backend_state(
+        ) -> nxrt_model_io::Result<nxrt_decode::batch::BatchedRowSnapshot> {
+            Ok(nxrt_decode::batch::BatchedRowSnapshot::with_backend_state(
                 row,
                 self.row_len[row],
                 self.active[row],
@@ -4683,8 +4682,8 @@ mod tests {
         fn restore_row(
             &mut self,
             row: usize,
-            snapshot: &nxrt_ort::decode::BatchedRowSnapshot,
-        ) -> nxrt_ort::Result<()> {
+            snapshot: &nxrt_decode::batch::BatchedRowSnapshot,
+        ) -> nxrt_model_io::Result<()> {
             self.row_len[row] = snapshot.logical_len();
             self.active[row] = snapshot.active();
             if let Some(tokens) = snapshot.backend_state::<Vec<i64>>() {
@@ -4699,7 +4698,7 @@ mod tests {
             next_token_ids: &[i64],
             position_ids: &[i64],
             advance_rows: &[bool],
-        ) -> nxrt_ort::Result<BatchStepLogits> {
+        ) -> nxrt_model_io::Result<BatchStepLogits> {
             let mut stepped = Vec::new();
             let mut rows = vec![None; self.batch];
             for row in 0..self.batch {
@@ -4723,7 +4722,7 @@ mod tests {
             &mut self,
             next_token_ids: &[i64],
             position_ids: &[i64],
-        ) -> nxrt_ort::Result<BatchStepLogits> {
+        ) -> nxrt_model_io::Result<BatchStepLogits> {
             let active = self.active_rows();
             let mut rows = Vec::with_capacity(active.len());
             for (idx, &row) in active.iter().enumerate() {
@@ -4744,7 +4743,7 @@ mod tests {
             &mut self,
             row: usize,
             prompt_tokens: &[u32],
-        ) -> nxrt_ort::Result<usize> {
+        ) -> nxrt_model_io::Result<usize> {
             if self.prefix_restore_len > 0 && prompt_tokens.len() > self.prefix_restore_len {
                 self.row_len[row] = self.prefix_restore_len;
                 self.row_tokens[row] = prompt_tokens[..self.prefix_restore_len]
@@ -4763,7 +4762,7 @@ mod tests {
             token_ids: &[i64],
             start_pos: usize,
             want_logits: bool,
-        ) -> nxrt_ort::Result<Option<Vec<f32>>> {
+        ) -> nxrt_model_io::Result<Option<Vec<f32>>> {
             assert_eq!(start_pos, self.row_len[row]);
             self.row_tokens[row].extend_from_slice(token_ids);
             self.row_len[row] += token_ids.len();

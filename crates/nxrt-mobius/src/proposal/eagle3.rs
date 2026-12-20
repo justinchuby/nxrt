@@ -151,3 +151,30 @@ fn last_positive_dim(shape: &[i64]) -> Option<usize> {
         .filter(|&&dim| dim > 0)
         .and_then(|&dim| usize::try_from(dim).ok())
 }
+
+/// Graph bindings and cache policy for the Eagle3 head.
+#[derive(Debug, Clone)]
+pub struct Eagle3DecodeOptions {
+    /// Internal draft-cache strategy.
+    pub kv_mode: nxrt_metadata::ProposalCacheMode,
+    /// Leading batch axis for activation and cache tensors in this proposal ABI.
+    /// The speculative proposer currently admits one sequence; all remaining
+    /// cache geometry is resolved independently from each declared tensor.
+    pub batch_size: i64,
+}
+
+impl Default for Eagle3DecodeOptions {
+    fn default() -> Self {
+        Self {
+            kv_mode: nxrt_metadata::ProposalCacheMode::HiddenThreaded,
+            batch_size: 1,
+        }
+    }
+}
+
+impl Eagle3HeadSignature {
+    /// Inspect graph geometry without retaining port bindings or creating an executor.
+    pub fn detect(graph: &(impl GraphIo + ?Sized)) -> Result<Option<Self>> {
+        Ok(detect_eagle3_head(graph)?.map(|(signature, _, _)| signature))
+    }
+}

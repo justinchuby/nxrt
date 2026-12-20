@@ -2,7 +2,7 @@
 //! Every replacement keeps only the one fixed initial/origin owner, never a
 //! chain of preceding maps. Tensor payload stays with the graph's real owner.
 use crate::ProcessorAllocationScope;
-use nxrt_ort::MtpPastSnapshot;
+use nxrt_decode::recurrent_head::MtpPastSnapshot;
 use std::rc::Rc;
 
 struct MapOwner {

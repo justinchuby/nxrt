@@ -4187,7 +4187,7 @@ fn build_mtp_model_from_resolved(
             "Reference MTP kv_mode accepted_prefix remains gated: this backend has not admitted the complete target-history, KV/cursor, cancellation, correction-input replay and portable participant; preserve the declared contract and select a profile with complete validated alignment support"
         );
     }
-    let decode_options = nxrt_ort::MtpDecodeOptions {
+    let decode_options = nxrt_mobius::proposal::mtp::MtpDecodeOptions {
         kv_mode: mtp_config.public_config.kv_mode,
         batch_size: 1,
         hc_mult: mtp_config.hc_mult,
@@ -4535,9 +4535,10 @@ fn load_eagle3_model(
             )
             .map_err(|error| anyhow::anyhow!("Failed to load EAGLE-3 head: {error}"))?,
         );
-        let head_signature = Eagle3DecodeSession::detect(head_session.as_ref())
-            .map_err(|error| anyhow::anyhow!("Failed to inspect EAGLE-3 head: {error}"))?
-            .context("configured EAGLE-3 head model does not expose EAGLE-3 head I/O")?;
+        let head_signature =
+            nxrt_mobius::proposal::eagle3::Eagle3HeadSignature::detect(head_session.as_ref())
+                .map_err(|error| anyhow::anyhow!("Failed to inspect EAGLE-3 head: {error}"))?
+                .context("configured EAGLE-3 head model does not expose EAGLE-3 head I/O")?;
         if head_signature.hidden_size != eagle_config.hidden_size {
             anyhow::bail!(
                 "EAGLE-3 head hidden size {} does not match configured target hidden size {}",

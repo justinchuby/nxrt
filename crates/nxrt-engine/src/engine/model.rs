@@ -393,16 +393,16 @@ pub(crate) enum MtpHeadModel {
 impl MtpHeadModel {
     pub(crate) fn decode_with_config(
         &self,
-        options: nxrt_ort::MtpDecodeOptions,
+        options: nxrt_mobius::proposal::mtp::MtpDecodeOptions,
         config: &ResolvedMtpConfig,
-    ) -> anyhow::Result<nxrt_ort::MtpDecodeSession<'static>> {
+    ) -> anyhow::Result<nxrt_decode::recurrent_head::MtpDecodeSession<'static>> {
         let bindings = config.indexed_state_bindings();
         if bindings.is_empty() {
             return self.decode(options);
         }
         match self {
             Self::Native(head) => Ok(
-                nxrt_ort::MtpDecodeSession::from_executor_with_state_bindings(
+                nxrt_decode::recurrent_head::MtpDecodeSession::from_executor_with_state_bindings(
                     head.executor(),
                     options,
                     &bindings,
@@ -415,15 +415,17 @@ impl MtpHeadModel {
     }
     pub(crate) fn decode(
         &self,
-        options: nxrt_ort::MtpDecodeOptions,
-    ) -> anyhow::Result<nxrt_ort::MtpDecodeSession<'static>> {
+        options: nxrt_mobius::proposal::mtp::MtpDecodeOptions,
+    ) -> anyhow::Result<nxrt_decode::recurrent_head::MtpDecodeSession<'static>> {
         Ok(match self {
-            Self::Ort(session) => {
-                nxrt_ort::MtpDecodeSession::new_owned(Arc::clone(session), options)?
-            }
-            Self::Native(head) => {
-                nxrt_ort::MtpDecodeSession::from_executor(head.executor(), options)?
-            }
+            Self::Ort(session) => nxrt_decode::recurrent_head::MtpDecodeSession::from_executor(
+                Arc::clone(session).owned_proposal_executor()?,
+                options,
+            )?,
+            Self::Native(head) => nxrt_decode::recurrent_head::MtpDecodeSession::from_executor(
+                head.executor(),
+                options,
+            )?,
         })
     }
 }
@@ -618,7 +620,7 @@ impl MtpModel {
     ) -> anyhow::Result<crate::speculative::MtpProposer<'static, MtpEmbedder, MtpLmHead>> {
         crate::speculative::MtpProposer::from_decode_session(
             session.decode_with_config(
-                nxrt_ort::MtpDecodeOptions {
+                nxrt_mobius::proposal::mtp::MtpDecodeOptions {
                     kv_mode,
                     batch_size: 1,
                     hc_mult: config.hc_mult,
