@@ -7,11 +7,10 @@
 //!    `(embd_norm, g_norm)` Q/K/V, maintaining a bounded power-of-two bucketed
 //!    1-layer KV cache and optional `d2t` draft-to-target token remapping.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::AdmittedWeightSource;
 use nxrt_mobius::gguf as mobius_gguf;
@@ -120,53 +119,6 @@ fn build_eagle3_session(
     builder.build().context("build EAGLE-3 sidecar session")
 }
 
-fn read_d2t_table(
-    group: &nxrt_loader::AdmittedGgufGroup<'_>,
-    draft_vocab: usize,
-    target_vocab: usize,
-) -> anyhow::Result<Vec<TokenId>> {
-    let view = group
-        .tensor_view("d2t")
-        .context("borrow EAGLE-3 d2t vocabulary mapping table")?;
-    let mut out = Vec::with_capacity(draft_vocab);
-    match view.dtype {
-        DataType::Int64 => {
-            anyhow::ensure!(view.data.len() >= draft_vocab * 8);
-            for (idx, chunk) in view.data[..draft_vocab * 8].chunks_exact(8).enumerate() {
-                let raw = i64::from_le_bytes([
-                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-                ]);
-                let mapped = usize::try_from(raw)
-                    .ok()
-                    .filter(|&v| v < target_vocab)
-                    .with_context(|| {
-                        format!(
-                            "EAGLE-3 d2t[{idx}] = {raw} out of range for target vocab {target_vocab}"
-                        )
-                    })?;
-                out.push(mapped as TokenId);
-            }
-        }
-        DataType::Int32 => {
-            anyhow::ensure!(view.data.len() >= draft_vocab * 4);
-            for (idx, chunk) in view.data[..draft_vocab * 4].chunks_exact(4).enumerate() {
-                let raw = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                let mapped = usize::try_from(raw)
-                    .ok()
-                    .filter(|&v| v < target_vocab)
-                    .with_context(|| {
-                        format!(
-                            "EAGLE-3 d2t[{idx}] = {raw} out of range for target vocab {target_vocab}"
-                        )
-                    })?;
-                out.push(mapped as TokenId);
-            }
-        }
-        other => bail!("unsupported EAGLE-3 d2t dtype {other:?}"),
-    }
-    Ok(out)
-}
-
 pub(crate) struct GgufEagle3Runner {
     path: PathBuf,
     metadata: mobius_gguf::eagle3::Eagle3Metadata,
@@ -225,20 +177,11 @@ impl GgufEagle3Runner {
         )
         .with_context(|| format!("index EAGLE-3 sidecar GGUF '{}'", path.display()))?;
 
-        let needs_trunk = !eagle_group
-            .index()
-            .index
-            .tensors
-            .contains_key("token_embd.weight")
-            || !eagle_group
-                .index()
-                .index
-                .tensors
-                .contains_key("output.weight");
+        let needs_trunk = mobius_gguf::eagle3::needs_trunk(&eagle_group.index().index);
         let trunk_group = if needs_trunk {
             anyhow::ensure!(
                 !trunk_sources.is_empty(),
-                "EAGLE-3 sidecar '{}' omits token_embd.weight/output.weight and requires an admitted GGUF trunk companion",
+                "EAGLE-3 sidecar '{}' requires an admitted GGUF trunk companion",
                 path.display()
             );
             Some(
@@ -272,22 +215,10 @@ impl GgufEagle3Runner {
         let built = mobius_gguf::build_eagle3_sidecar(&eagle_group, trunk_group.as_ref(), options)
             .with_context(|| format!("build EAGLE-3 graphs from '{}'", path.display()))?;
 
-        // Map this EAGLE-3 sidecar's 3 required target layers onto slots of
-        // the trunk's exported `hidden_tap_features`.
-        let mut trunk_tap_slots = [0usize; 3];
-        for (i, &req_layer) in built.metadata.target_layers.iter().enumerate() {
-            let slot = trunk_tap_layers
-                .iter()
-                .position(|&l| l == req_layer)
-                .with_context(|| {
-                    format!(
-                        "EAGLE-3 sidecar '{}' requires target layer {req_layer} (from {:?}), which is not in trunk's exported tap layers {trunk_tap_layers:?}",
-                        path.display(),
-                        built.metadata.target_layers
-                    )
-                })?;
-            trunk_tap_slots[i] = slot;
-        }
+        let trunk_tap_slots = built
+            .metadata
+            .trunk_slots(trunk_tap_layers)
+            .with_context(|| format!("bind EAGLE-3 sidecar '{}' to target", path.display()))?;
 
         let max_len = context_limit.map_or(DEFAULT_EAGLE3_MAX_LEN, |n| n.get());
         let m = &built.metadata;
@@ -303,46 +234,9 @@ impl GgufEagle3Runner {
             "EAGLE-3 KV footprint ({total_kv_bytes} bytes for max_len={max_len}) exceeds limit ({MAX_EAGLE3_KV_BYTES} bytes)"
         );
 
-        let d2t = if built.metadata.has_d2t {
-            Some(read_d2t_table(
-                &eagle_group,
-                built.metadata.draft_vocab_size,
-                built.metadata.target_vocab_size,
-            )?)
-        } else {
-            None
-        };
-
+        let d2t = built.metadata.draft_to_target(&eagle_group)?;
         let enc_keyed = eagle_group.keyed_files();
-        let dec_binding_names: HashSet<&str> = built
-            .decoder_bindings
-            .iter()
-            .map(|b| b.name.as_str())
-            .collect();
-        let mut dec_keyed = Vec::new();
-        for (pos, mut kf) in eagle_group.keyed_files().into_iter().enumerate() {
-            let member_ordinal = eagle_group.index().source_order[pos];
-            for (name, &ord) in &eagle_group.index().tensor_sources {
-                if ord == member_ordinal && dec_binding_names.contains(name.as_str()) {
-                    kf = kf.rename(name.clone(), name.clone());
-                }
-            }
-            dec_keyed.push(kf);
-        }
-        if let Some(tg) = &trunk_group {
-            let tied_ord = if built.metadata.shared_tied_output_head {
-                tg.index().tensor_sources.get("token_embd.weight").copied()
-            } else {
-                None
-            };
-            for (pos, mut kf) in tg.keyed_files().into_iter().enumerate() {
-                let member_ordinal = tg.index().source_order[pos];
-                if tied_ord == Some(member_ordinal) {
-                    kf = kf.rename("token_embd.weight", "trunk.tied_output.weight");
-                }
-                dec_keyed.push(kf);
-            }
-        }
+        let dec_keyed = built.decoder_files(&eagle_group, trunk_group.as_ref());
 
         let mut keep_sources: Vec<AdmittedWeightSource> = eagle_group
             .index()

@@ -232,3 +232,11 @@ Persistent CPU bindings retain their physical head stride when moving
 individual chunks. Connector isolation still partitions keys by session
 or explicit shared domain. This exchange is separate from the tiered
 full-state checkpoint codec.
+
+### Speculative companions
+
+Mobius resolves GGUF target and draft compatibility, graph inputs, hidden
+width, layer order, vocabulary mapping and weight aliases. Engine admits
+the source files and owns sessions, memory limits, verification, rollback
+and token generation. The metadata crate only describes portable contracts.
+Old wire discriminators remain readable.
