@@ -25,7 +25,7 @@
 
 #![allow(clippy::missing_safety_doc)] // FFI callbacks documented at call sites
 
-use nxrt_ort_sys as ort;
+use nxrt_api as ort;
 
 mod compile_optimizer;
 pub mod compute;
@@ -49,16 +49,16 @@ mod workspace;
 pub use ep::ExportedEp;
 pub use factory::ExportedFactory;
 
-/// Re-export of `nxrt_ort_sys` for use by the `export_ep_factories!` macro.
+/// Re-export of `nxrt_api` for use by the `export_ep_factories!` macro.
 #[doc(hidden)]
-pub use nxrt_ort_sys;
+pub use nxrt_api;
 
 /// Produce a fail-closed `OrtStatus` from a panic caught at a C ABI boundary.
 ///
 /// `#[doc(hidden)]` — used only by the `export_ep_factories!` macro expansion.
 /// Must be `pub` so it is reachable from consumer crates that invoke the macro.
 #[doc(hidden)]
-pub fn panic_to_fail_status(message: &str) -> *mut nxrt_ort_sys::OrtStatus {
+pub fn panic_to_fail_status(message: &str) -> *mut nxrt_api::OrtStatus {
     status::fail_status(message)
 }
 
@@ -120,12 +120,12 @@ macro_rules! export_ep_factories {
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn CreateEpFactories(
             _registration_name: *const ::std::ffi::c_char,
-            api_base: *const $crate::nxrt_ort_sys::OrtApiBase,
-            _logger: *const $crate::nxrt_ort_sys::OrtLogger,
-            out_factories: *mut *mut $crate::nxrt_ort_sys::OrtEpFactory,
+            api_base: *const $crate::nxrt_api::OrtApiBase,
+            _logger: *const $crate::nxrt_api::OrtLogger,
+            out_factories: *mut *mut $crate::nxrt_api::OrtEpFactory,
             max_factories: usize,
             out_num: *mut usize,
-        ) -> *mut $crate::nxrt_ort_sys::OrtStatus {
+        ) -> *mut $crate::nxrt_api::OrtStatus {
             // Capture the raw pointers by copy so they can be used inside the
             // AssertUnwindSafe closure without borrowing `self`.
             let out_factories_raw = out_factories;
@@ -180,8 +180,8 @@ macro_rules! export_ep_factories {
         /// `OrtStatus`. Unwinding into ORT would be undefined behaviour.
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn ReleaseEpFactory(
-            factory: *mut $crate::nxrt_ort_sys::OrtEpFactory,
-        ) -> *mut $crate::nxrt_ort_sys::OrtStatus {
+            factory: *mut $crate::nxrt_api::OrtEpFactory,
+        ) -> *mut $crate::nxrt_api::OrtStatus {
             let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
                 // SAFETY: caller guarantees the pointer was returned by
                 // CreateEpFactories from this library.

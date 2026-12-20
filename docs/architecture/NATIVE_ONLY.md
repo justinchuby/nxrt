@@ -10,8 +10,8 @@ and suggest a supported configuration. Never silently load ONNX Runtime (ORT).
 Keep two independent compatibility checks. Run identical supported models
 against a real ORT installation as a numerical reference. Separately load EPs
 through the supported ORT plugin ABI and verify claims, execution, ownership,
-failure reporting and teardown. The ABI declarations in `nxrt-ort-sys` can
-remain in Native plugin bridges. The safe ORT execution wrapper and testkit
+failure reporting and teardown. Native plugin bridges share the checked-in Rust ABI
+declarations in `nxrt-api`. The safe ORT execution wrapper and testkit
 belong in explicit reference tools and test dependencies only.
 
 ## Starting point
@@ -320,9 +320,8 @@ an accelerator executes a graph correctly.
 
 ### ABI-only builds
 
-Workspace users of `nxrt-ort-sys` disable default features. The reference
-adapter explicitly enables `reference-runtime`. Standalone tests of the
-bindings crate also enable it. Build shipping artifacts from the product
-packages without selecting the reference packages in the same Cargo
-invocation, since Cargo unifies dependency features across selected roots.
-The dependency check also rejects an enabled ORT loader in the raw bindings.
+Native products and plugins use the dependency-free [nxrt-api](../../crates/nxrt-api).
+The production dependency check rejects nxrt-ort-sys, nxrt-ort and nxrt-ort-testkit
+even when their optional features are disabled. Reference tests explicitly
+provision ORT. Official headers are fixtures for C conformance tests and
+`bash scripts/check_plugin_abi.sh` during CI and ABI upgrades.

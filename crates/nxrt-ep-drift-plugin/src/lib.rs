@@ -3309,7 +3309,7 @@ impl Kernel for DriftKernel {
     }
 }
 
-use nxrt_ep_plugin::nxrt_ort_sys as ort;
+use nxrt_ep_plugin::nxrt_api as ort;
 
 // The factory can fail before the shared EP helper stores the host API.
 unsafe fn factory_error(api_base: *const ort::OrtApiBase, error: &str) -> *mut ort::OrtStatus {

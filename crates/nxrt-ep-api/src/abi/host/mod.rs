@@ -6,8 +6,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+use nxrt_api as ort;
 use nxrt_ir::{DataType, Dim, Graph};
-use nxrt_ort_sys as ort;
 
 use super::ffi_helpers::*;
 use crate::error::{EpError, Result};

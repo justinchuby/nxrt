@@ -1,5 +1,6 @@
 """Keep ORT execution out of shipped NXRT dependency trees."""
 
+import json
 import subprocess
 
 PRODUCTS = (
@@ -12,8 +13,21 @@ PRODUCTS = (
     "nxrt-genai-capi",
     "nxrt-python",
 )
-# ABI declarations in nxrt-ort-sys are needed to host existing EP plugins.
-REFERENCE_ONLY = {"nxrt-ort", "nxrt-ort-testkit"}
+REFERENCE_ONLY = {"nxrt-ort-sys", "nxrt-ort", "nxrt-ort-testkit"}
+
+
+def check_abi_leaf():
+    metadata = json.loads(
+        subprocess.check_output(
+            ["cargo", "metadata", "--no-deps", "--locked", "--format-version", "1"]
+        )
+    )
+    defaults = set(metadata["workspace_default_members"])
+    if any(p["id"] in defaults and p["name"] in REFERENCE_ONLY for p in metadata["packages"]):
+        raise SystemExit("Keep ORT reference packages out of default-members")
+    abi = next(p for p in metadata["packages"] if p["name"] == "nxrt-api")
+    if abi["dependencies"] or any("custom-build" in t["kind"] for t in abi["targets"]):
+        raise SystemExit("Keep nxrt-api dependency-free and move ABI tooling to nxrt-ort-sys examples")
 
 
 def check(label, *features):
@@ -23,9 +37,6 @@ def check(label, *features):
         command.extend(("-p", product))
     output = subprocess.check_output([*command, *features], text=True)
     packages = {line.split()[0] for line in output.splitlines() if line.strip()}
-    for line in output.splitlines():
-        if line.startswith("nxrt-ort-sys ") and "reference-runtime" in line.rsplit("[", 1)[-1]:
-            raise SystemExit(f"{label} enables ORT discovery via {line}")
     if missing := set(PRODUCTS) - packages:
         raise SystemExit(f"{label} missing product roots {sorted(missing)}")
     if leaked := packages & REFERENCE_ONLY:
@@ -34,6 +45,7 @@ def check(label, *features):
 
 
 if __name__ == "__main__":
+    check_abi_leaf()
     check("default")
     check("minimal", "--no-default-features")
     check("CUDA", "--features", "nxrt-engine/native-cuda,nxrt-python/cuda,nxrt/cuda")

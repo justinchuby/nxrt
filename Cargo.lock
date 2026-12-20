@@ -2524,6 +2524,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nxrt-api"
+version = "0.1.0-dev.9"
+
+[[package]]
 name = "nxrt-apple-placement"
 version = "0.1.0-dev.9"
 dependencies = [
@@ -2833,12 +2837,12 @@ version = "0.1.0-dev.9"
 dependencies = [
  "getrandom 0.3.4",
  "libloading 0.8.9",
+ "nxrt-api",
  "nxrt-cost-model",
  "nxrt-ir",
  "nxrt-loader",
  "nxrt-memory-api",
  "nxrt-memory-governor",
- "nxrt-ort-sys",
  "nxrt-tracer",
  "sha2",
  "thiserror 2.0.21",
@@ -2879,13 +2883,13 @@ name = "nxrt-ep-cpu-plugin"
 version = "0.1.0-dev.9"
 dependencies = [
  "libloading 0.8.9",
+ "nxrt-api",
  "nxrt-ep-api",
  "nxrt-ep-cpu",
  "nxrt-ep-plugin",
  "nxrt-executor",
  "nxrt-ir",
  "nxrt-loader",
- "nxrt-ort-sys",
  "nxrt-ort-testkit",
  "nxrt-session",
  "nxrt-shape-inference",
@@ -2927,12 +2931,12 @@ name = "nxrt-ep-cuda-plugin"
 version = "0.1.0-dev.9"
 dependencies = [
  "libloading 0.8.9",
+ "nxrt-api",
  "nxrt-cuda-memory",
  "nxrt-ep-api",
  "nxrt-ep-cuda",
  "nxrt-ep-plugin",
  "nxrt-ir",
- "nxrt-ort-sys",
  "nxrt-ort-testkit",
  "onnx-std",
  "prost",
@@ -2988,6 +2992,7 @@ version = "0.1.0-dev.9"
 dependencies = [
  "libc",
  "libloading 0.8.9",
+ "nxrt-api",
  "nxrt-ep-api",
  "nxrt-ep-cpu",
  "nxrt-ir",
@@ -2995,7 +3000,6 @@ dependencies = [
  "nxrt-memory-api",
  "nxrt-memory-governor",
  "nxrt-optimizer",
- "nxrt-ort-sys",
  "nxrt-ort-testkit",
  "nxrt-shape-inference",
  "nxrt-tracer",
@@ -3033,12 +3037,12 @@ name = "nxrt-ep-shared-mock-plugin"
 version = "0.1.0-dev.9"
 dependencies = [
  "libloading 0.8.9",
+ "nxrt-api",
  "nxrt-ep-api",
  "nxrt-ep-cpu",
  "nxrt-ep-plugin",
  "nxrt-ir",
  "nxrt-memory-governor",
- "nxrt-ort-sys",
  "nxrt-ort-testkit",
  "nxrt-session",
  "onnx-std",
@@ -3377,6 +3381,7 @@ version = "0.1.0-dev.9"
 dependencies = [
  "bindgen",
  "libloading 0.8.9",
+ "nxrt-api",
  "sha2",
  "zip",
 ]
@@ -3386,8 +3391,8 @@ name = "nxrt-ort-testkit"
 version = "0.1.0-dev.9"
 dependencies = [
  "libloading 0.8.9",
+ "nxrt-api",
  "nxrt-ir",
- "nxrt-ort-sys",
 ]
 
 [[package]]
@@ -3604,6 +3609,7 @@ dependencies = [
  "half",
  "libc",
  "libloading 0.8.9",
+ "nxrt-api",
  "nxrt-cost-model",
  "nxrt-cuda-memory",
  "nxrt-ep-api",
@@ -3618,7 +3624,6 @@ dependencies = [
  "nxrt-memory-api",
  "nxrt-memory-governor",
  "nxrt-optimizer",
- "nxrt-ort-sys",
  "nxrt-ort-testkit",
  "nxrt-shape-inference",
  "nxrt-tensor",

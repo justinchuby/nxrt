@@ -55,7 +55,7 @@ test-command = 'python "{package}/tests/python_wheel_smoke.py" "{project}/tests/
 
 [tool.cibuildwheel.linux]
 # Linux wheel builds run inside a manylinux container, so provision Rust and
-# libclang (bindgen needs libclang.so to generate nxrt-ort-sys bindings).
+# libclang (nxrt-cpuinfo uses bindgen).
 # ONNX Runtime headers/import library for the build come from the ort-sys auto-download.
 before-all = "dnf install -y clang-devel && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
 environment = { PATH = "$HOME/.cargo/bin:$PATH" }

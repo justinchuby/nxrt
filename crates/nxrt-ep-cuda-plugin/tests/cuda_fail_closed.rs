@@ -6,7 +6,7 @@
 
 use std::ptr;
 
-use nxrt_ort_sys as ort;
+use nxrt_api as ort;
 
 /// Call CreateEpFactories on the CUDA plugin via its public Rust API.
 ///

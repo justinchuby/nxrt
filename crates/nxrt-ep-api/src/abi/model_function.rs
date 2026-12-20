@@ -5,7 +5,7 @@ use std::{
     ptr,
 };
 
-use nxrt_ort_sys as ort;
+use nxrt_api as ort;
 
 use super::host::HostNode;
 

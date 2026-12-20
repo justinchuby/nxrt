@@ -43,7 +43,7 @@ mod cuda_impl {
     use nxrt_ep_cuda::CudaExecutionProvider;
     use nxrt_ep_plugin::device::DeviceSupport;
     use nxrt_ep_plugin::ep::KernelRegistryEntry;
-    use nxrt_ep_plugin::nxrt_ort_sys as ort;
+    use nxrt_ep_plugin::nxrt_api as ort;
 
     /// NVIDIA vendor ID (PCI).
     const NVIDIA_VENDOR_ID: u32 = 0x10DE;
@@ -500,24 +500,24 @@ mod cuda_impl {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn CreateEpFactories(
     _registration_name: *const ::std::ffi::c_char,
-    api_base: *const nxrt_ep_plugin::nxrt_ort_sys::OrtApiBase,
-    _logger: *const nxrt_ep_plugin::nxrt_ort_sys::OrtLogger,
-    out_factories: *mut *mut nxrt_ep_plugin::nxrt_ort_sys::OrtEpFactory,
+    api_base: *const nxrt_ep_plugin::nxrt_api::OrtApiBase,
+    _logger: *const nxrt_ep_plugin::nxrt_api::OrtLogger,
+    out_factories: *mut *mut nxrt_ep_plugin::nxrt_api::OrtEpFactory,
     max_factories: usize,
     out_num: *mut usize,
-) -> *mut nxrt_ep_plugin::nxrt_ort_sys::OrtStatus {
+) -> *mut nxrt_ep_plugin::nxrt_api::OrtStatus {
     unsafe { create_factories(api_base, out_factories, max_factories, out_num, None, None) }
 }
 
 unsafe fn create_factories(
-    api_base: *const nxrt_ep_plugin::nxrt_ort_sys::OrtApiBase,
-    out_factories: *mut *mut nxrt_ep_plugin::nxrt_ort_sys::OrtEpFactory,
+    api_base: *const nxrt_ep_plugin::nxrt_api::OrtApiBase,
+    out_factories: *mut *mut nxrt_ep_plugin::nxrt_api::OrtEpFactory,
     max_factories: usize,
     out_num: *mut usize,
     governed: Option<nxrt_ep_api::abi::ForeignDeviceGovernor>,
     per_factory_config: Option<PluginPreFactoryConfig>,
-) -> *mut nxrt_ep_plugin::nxrt_ort_sys::OrtStatus {
-    use nxrt_ep_plugin::nxrt_ort_sys as ort;
+) -> *mut nxrt_ep_plugin::nxrt_api::OrtStatus {
+    use nxrt_ep_plugin::nxrt_api as ort;
 
     let out_num_raw = out_num;
     // Used only with `cuda` feature; suppress warnings for non-cuda builds.
@@ -537,7 +537,7 @@ unsafe fn create_factories(
             unsafe {
                 let get_api = (*api_base).GetApi;
                 if let Some(get_api_fn) = get_api {
-                    let api = get_api_fn(nxrt_ep_plugin::nxrt_ort_sys::ORT_API_VERSION);
+                    let api = get_api_fn(nxrt_ep_plugin::nxrt_api::ORT_API_VERSION);
                     if !api.is_null() {
                         let mut binding = HOST_BINDING
                             .lock()
@@ -625,7 +625,7 @@ unsafe fn create_factories(
                     unsafe {
                         (*api_base)
                             .GetApi
-                            .map(|get_api| get_api(nxrt_ep_plugin::nxrt_ort_sys::ORT_API_VERSION))
+                            .map(|get_api| get_api(nxrt_ep_plugin::nxrt_api::ORT_API_VERSION))
                             .unwrap_or(std::ptr::null())
                     }
                 };
@@ -666,7 +666,7 @@ unsafe fn create_factories(
                 let api = unsafe {
                     (*api_base)
                         .GetApi
-                        .map(|get_api| get_api(nxrt_ep_plugin::nxrt_ort_sys::ORT_API_VERSION))
+                        .map(|get_api| get_api(nxrt_ep_plugin::nxrt_api::ORT_API_VERSION))
                         .unwrap_or(std::ptr::null())
                 };
                 let domain_status = unsafe { cuda_impl::attach_dsa_custom_domain(factory, api) };
@@ -1166,8 +1166,8 @@ mod wheel_search_tests {
 /// `OrtStatus`. Unwinding into ORT would be undefined behaviour.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ReleaseEpFactory(
-    factory: *mut nxrt_ep_plugin::nxrt_ort_sys::OrtEpFactory,
-) -> *mut nxrt_ep_plugin::nxrt_ort_sys::OrtStatus {
+    factory: *mut nxrt_ep_plugin::nxrt_api::OrtEpFactory,
+) -> *mut nxrt_ep_plugin::nxrt_api::OrtStatus {
     let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
         #[cfg(feature = "cuda")]
         let released_host_reservation = if !factory.is_null()
@@ -1269,7 +1269,7 @@ pub unsafe extern "C" fn nxrt_ep_cuda_legacy_stream_fence_v1(
     ordinal: u32,
     address: usize,
     bytes: usize,
-) -> *mut nxrt_ep_plugin::nxrt_ort_sys::OrtStatus {
+) -> *mut nxrt_ep_plugin::nxrt_api::OrtStatus {
     let error = match std::panic::catch_unwind(|| {
         WHEEL_SEARCH
             .lock()
@@ -1291,7 +1291,7 @@ pub unsafe extern "C" fn nxrt_ep_cuda_legacy_stream_fence_v1(
         }
     };
     let message = std::ffi::CString::new(error.replace('\0', "\\0")).unwrap_or_default();
-    unsafe { create_status(nxrt_ep_plugin::nxrt_ort_sys::ORT_FAIL, message.as_ptr()) }
+    unsafe { create_status(nxrt_ep_plugin::nxrt_api::ORT_FAIL, message.as_ptr()) }
 }
 
 /// Metadata-only validation for a live stream from this plugin image.
@@ -1301,10 +1301,10 @@ pub unsafe extern "C" fn nxrt_ep_cuda_legacy_stream_fence_v1(
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nxrt_ep_validate_external_device_range_v1(
-    stream: *mut nxrt_ep_plugin::nxrt_ort_sys::OrtSyncStreamImpl,
+    stream: *mut nxrt_ep_plugin::nxrt_api::OrtSyncStreamImpl,
     address: usize,
     bytes: usize,
-) -> *mut nxrt_ep_plugin::nxrt_ort_sys::OrtStatus {
+) -> *mut nxrt_ep_plugin::nxrt_api::OrtStatus {
     match std::panic::catch_unwind(|| unsafe {
         nxrt_ep_plugin::device::validate_external_device_range(stream, address, bytes)
     }) {
@@ -1325,9 +1325,9 @@ pub unsafe extern "C" fn nxrt_ep_validate_external_device_range_v1(
 pub unsafe extern "C" fn nxrt_ep_create_governed_factory_v1(
     context: *const nxrt_ep_api::abi::GovernedDeviceV1,
     _name: *const std::ffi::c_char,
-    api: *const nxrt_ep_plugin::nxrt_ort_sys::OrtApiBase,
-    out: *mut *mut nxrt_ep_plugin::nxrt_ort_sys::OrtEpFactory,
-) -> *mut nxrt_ep_plugin::nxrt_ort_sys::OrtStatus {
+    api: *const nxrt_ep_plugin::nxrt_api::OrtApiBase,
+    out: *mut *mut nxrt_ep_plugin::nxrt_api::OrtEpFactory,
+) -> *mut nxrt_ep_plugin::nxrt_api::OrtStatus {
     if out.is_null() {
         return std::ptr::null_mut();
     }
@@ -1343,10 +1343,10 @@ pub unsafe extern "C" fn nxrt_ep_create_governed_factory_v1(
 const _: nxrt_ep_api::abi::CreateGovernedFactoryV1 = nxrt_ep_create_governed_factory_v1;
 
 fn create_status_for_api_base(
-    api_base: *const nxrt_ep_plugin::nxrt_ort_sys::OrtApiBase,
+    api_base: *const nxrt_ep_plugin::nxrt_api::OrtApiBase,
     message: &str,
-) -> *mut nxrt_ep_plugin::nxrt_ort_sys::OrtStatus {
-    use nxrt_ep_plugin::nxrt_ort_sys as ort;
+) -> *mut nxrt_ep_plugin::nxrt_api::OrtStatus {
+    use nxrt_ep_plugin::nxrt_api as ort;
     if !api_base.is_null() {
         // Use the caller's own `OrtApiBase` (trying current version, then stable v1);
         // never fall back to a process-global API belonging to a different host.
@@ -1382,12 +1382,12 @@ fn create_status_for_api_base(
 pub unsafe extern "C" fn nxrt_ep_create_configured_factory_v1(
     governed: *const nxrt_ep_api::abi::GovernedDeviceV1,
     _name: *const std::ffi::c_char,
-    api_base: *const nxrt_ep_plugin::nxrt_ort_sys::OrtApiBase,
+    api_base: *const nxrt_ep_plugin::nxrt_api::OrtApiBase,
     keys: *const *const std::ffi::c_char,
     values: *const *const std::ffi::c_char,
     count: usize,
-    out: *mut *mut nxrt_ep_plugin::nxrt_ort_sys::OrtEpFactory,
-) -> *mut nxrt_ep_plugin::nxrt_ort_sys::OrtStatus {
+    out: *mut *mut nxrt_ep_plugin::nxrt_api::OrtEpFactory,
+) -> *mut nxrt_ep_plugin::nxrt_api::OrtStatus {
     if out.is_null() {
         return create_status_for_api_base(
             api_base,
@@ -1504,7 +1504,7 @@ mod cuda_ext_hooks {
     use nxrt_ep_api::{
         ArgmaxTieBreak, DeviceBuffer, DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken,
     };
-    use nxrt_ep_plugin::nxrt_ort_sys as ort;
+    use nxrt_ep_plugin::nxrt_api as ort;
     use nxrt_ir::DataType;
 
     use std::sync::atomic::Ordering;
@@ -2928,7 +2928,7 @@ mod tests {
     #[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]
     #[test]
     fn cuda_factory_advertises_linear_attention_only_through_28() {
-        use nxrt_ort_sys as ort;
+        use nxrt_api as ort;
         use std::ptr;
 
         let host = nxrt_ort_testkit::ort_test_process().expect("pinned ORT test host");

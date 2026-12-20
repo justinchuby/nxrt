@@ -12,7 +12,7 @@ use nxrt_ep_api::abi::extensions::{
 };
 use nxrt_ep_plugin::device::DeviceSupport;
 use nxrt_ep_plugin::factory::{self, ExportedFactory};
-use nxrt_ep_plugin::nxrt_ort_sys as ort;
+use nxrt_ep_plugin::nxrt_api as ort;
 
 // The shared outbound adapter caches the host API for the life of the image.
 static BOUND_HOST: Mutex<Option<usize>> = Mutex::new(None);

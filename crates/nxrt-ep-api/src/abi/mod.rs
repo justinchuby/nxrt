@@ -18,8 +18,8 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use nxrt_api as ort;
 use nxrt_ir::{Graph, GraphView, NodeId, NodeIndex, ValueId, ValueIndex};
-use nxrt_ort_sys as ort;
 
 use crate::error::{EpError, Result};
 use crate::kernel::{Kernel, KernelMatch};
@@ -66,9 +66,9 @@ pub type CudaLegacyStreamFenceV1 =
 pub type CreateGovernedFactoryV1 = unsafe extern "C" fn(
     *const GovernedDeviceV1,
     *const std::ffi::c_char,
-    *const nxrt_ort_sys::OrtApiBase,
-    *mut *mut nxrt_ort_sys::OrtEpFactory,
-) -> *mut nxrt_ort_sys::OrtStatus;
+    *const nxrt_api::OrtApiBase,
+    *mut *mut nxrt_api::OrtEpFactory,
+) -> *mut nxrt_api::OrtStatus;
 mod partition_artifact;
 pub mod shared_tensor;
 mod weights;

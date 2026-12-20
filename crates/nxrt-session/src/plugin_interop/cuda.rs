@@ -10,8 +10,8 @@ use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use nxrt_api as ort;
 use nxrt_ir::{DataType, DeviceId};
-use nxrt_ort_sys as ort;
 
 use nxrt_ep_api::abi::extensions::EP_EXTENSIONS_VERSION;
 use nxrt_ep_api::abi::extensions::{
