@@ -5,7 +5,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## Owns
 - Keep the compiled workflow and its state plan consistent. Execution provider grouping and capture handles stay out of the metadata IR.
 - Model-independent proposal state, recurrence, port and rollback contracts. Model-specific graph recognition and metadata generation belong to Mobius. Never introduce an architecture-specific cache policy here.
-- Preserve registered wire IDs and versioned semantics when changing internal names. Use structural proposal types for recurrence and masked blocks.
+- Use structural names for proposal kinds and extension IDs. Update producers, fixtures and the schema together. Do not add legacy package aliases.
 - Canonical `InferenceMetadata` schema, parsing, validation, and lowering of model-declared workflow/decoder/adapter/realtime contracts.
 - Transport-neutral tool protocol declarations, argument schema normalization, generation spelling and envelope grammar sources, and output parsing. Compilation and request policy stay above this crate.
 - Actual tokenizer ID membership shared by model loading and grammar projection.

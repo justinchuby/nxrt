@@ -544,7 +544,7 @@ speculative:
   proposer: mtp
   target: decoder
   proposal_execution:
-    kind: mtp
+    kind: recurrent_head
     target_hidden: {component: decoder, output: hidden_states.0}
     target_hidden_input: hidden_states
     token_embedding_input: inputs_embeds

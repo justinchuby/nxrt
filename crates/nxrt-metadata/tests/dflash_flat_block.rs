@@ -250,7 +250,7 @@ speculative:
   proposer: arbitrary_drafter_name
   target: arbitrary_target_name
   proposal_execution:
-    kind: dflash_flat_block
+    kind: masked_block
     version: "{contract_version}"
     conditioning:
       sources:
@@ -302,10 +302,14 @@ fn dflash_uses_exact_version_schema_and_extension_registry() {
     let wire = serde_json::to_value(&metadata).expect("serialize existing package");
     assert_eq!(
         wire["speculative"]["proposal_execution"]["kind"],
-        "dflash_flat_block"
+        "masked_block"
     );
-    assert_eq!(MASKED_BLOCK_V1.identity, "onnx-genai.dflash-flat-block");
+    assert_eq!(MASKED_BLOCK_V1.identity, "onnx-genai.masked-block");
     assert_eq!(MASKED_BLOCK_V1.version, "1");
+    let retired =
+        document("v1", "1", true).replace("kind: masked_block", "kind: dflash_flat_block");
+    assert!(parse_metadata(&retired, Some("yaml")).is_err());
+    assert!(find("onnx-genai.dflash-flat-block", "1").is_none());
     assert!(
         find(MASKED_BLOCK_V1.identity, MASKED_BLOCK_V1.version).is_some(),
         "DFlash v1 must be an exact registered semantic extension"

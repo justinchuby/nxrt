@@ -3258,7 +3258,7 @@ fn resolve_native_mtp_proposer_config(
     if contract.is_none() {
         anyhow::ensure!(
             !explicitly_selected,
-            "MTP was requested but this package declares no canonical MTP proposal contract; declare speculative.proposal_execution.kind: mtp before selecting it"
+            "MTP was requested but this package declares no canonical MTP proposal contract; declare speculative.proposal_execution.kind: recurrent_head before selecting it"
         );
         return Ok(None);
     }

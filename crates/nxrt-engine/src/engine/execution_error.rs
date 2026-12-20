@@ -113,16 +113,12 @@ pub enum PackageExecutionError {
         /// Public operation that was refused before component execution.
         operation: String,
     },
-    /// The package declares a DFlash ABI/backend pair this runtime has not
-    /// implemented. The production driver accepts only the base v1 contract
-    /// through the portable ORT component execution seam.
+    /// The Native driver implements only the base masked-block contract.
     #[error(
-        "package declares DFlash flat-block semantic extension \
-         (onnx-genai.dflash-flat-block@{version}), but this \
-         runtime implements only the exact v1/base contract through the Native or ORT component backend. \
-         Refusing before workflow mutation rather than silently running a different speculative \
-         mode. Re-export the package as v1/base for a supported component backend or use a runtime that \
-         implements this version/backend pair."
+        "package declares masked-block extension {identity}@{version}. \
+         Native supports only version 1. Workflow state is unchanged. \
+         Export a version 1 package or use a runtime that implements the declared version.",
+        identity = nxrt_metadata::extensions::MASKED_BLOCK_V1.identity
     )]
     DFlashExecutionUnavailable {
         /// Exact DFlash contract version declared by the package.

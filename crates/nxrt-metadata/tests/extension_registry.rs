@@ -78,7 +78,7 @@ fn registry_lists_exact_current_optional_semantic_extensions() {
         "every extension identity/version pair must have exactly one authoritative row"
     );
     assert!(BUILTIN_EXTENSIONS.iter().any(|descriptor| {
-        descriptor.id.identity == "onnx-genai.dflash-flat-block"
+        descriptor.id.identity == "onnx-genai.masked-block"
             && descriptor.status == SupportStatus::KnownButUnavailable
     }));
     for id in [
