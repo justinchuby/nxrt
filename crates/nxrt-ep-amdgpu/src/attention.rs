@@ -33,6 +33,28 @@ pub(crate) enum Cache {
     Float16,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MaskBinding {
+    Raw,
+    Converted,
+}
+
+impl MaskBinding {
+    pub(crate) fn dtype(self) -> DataType {
+        match self {
+            Self::Raw => DataType::Int64,
+            Self::Converted => DataType::Bool,
+        }
+    }
+
+    fn last_axis(self) -> usize {
+        match self {
+            Self::Raw => 1,
+            Self::Converted => 3,
+        }
+    }
+}
+
 impl Cache {
     fn dtype(self) -> DataType {
         match self {
@@ -230,7 +252,11 @@ impl Spec {
         Ok(())
     }
 
-    pub(crate) fn supports_flash_mask(&self, shapes: &[Shape; 6]) -> Result<()> {
+    pub(crate) fn supports_flash_mask(
+        &self,
+        shapes: &[Shape; 6],
+        binding: MaskBinding,
+    ) -> Result<()> {
         let [q, k, v, mask, pk, pv] = shapes;
         if q[2].as_static().and_then(|n| n.checked_div(self.q_heads)) != Some(64)
             || [k, v]
@@ -239,10 +265,15 @@ impl Spec {
             || [pk, pv]
                 .iter()
                 .any(|x| x[3].as_static().is_some_and(|n| n != 64))
-            || mask.len() != 2
+            || match binding {
+                MaskBinding::Raw => mask.len() != 2,
+                MaskBinding::Converted => {
+                    !matches!(mask.as_slice(), [_, Dim::Static(1), Dim::Static(1), _])
+                }
+            }
         {
             return Err(unavailable(
-                "masked Flash requires 64-element heads and a dense INT64 [B,P+S] source mask",
+                "masked Flash requires 64-element heads and a dense mask matching the admitted raw or converted layout",
             ));
         }
         Self::check_mask_extents(
@@ -250,7 +281,7 @@ impl Spec {
             q[1].as_static(),
             pk[2].as_static(),
             mask[0].as_static(),
-            mask[1].as_static(),
+            mask[binding.last_axis()].as_static(),
         )
     }
 
@@ -455,7 +486,7 @@ pub(crate) struct Attention {
     pub(crate) device: DeviceId,
     pub(crate) cache: Cache,
     pub(crate) wave64_decode: Option<Arc<HipKernel>>,
-    pub(crate) masked_graph: Option<GraphApi>,
+    pub(crate) masked_graph: Option<(GraphApi, MaskBinding)>,
 }
 
 impl Attention {
@@ -466,10 +497,15 @@ impl Attention {
         shape: &[usize],
         g: &Geometry,
     ) -> Result<()> {
-        if self.masked_graph.is_some() {
-            if !present || dtype != DataType::Int64 || shape != [g.y[0], g.present_key[2]] {
+        if let Some((_, binding)) = &self.masked_graph {
+            let (batch, total) = (g.y[0], g.present_key[2]);
+            let matches = match binding {
+                MaskBinding::Raw => shape == [batch, total],
+                MaskBinding::Converted => shape == [batch, 1, 1, total],
+            };
+            if !present || dtype != binding.dtype() || !matches {
                 return Err(unavailable(
-                    "masked Flash requires an INT64 [B,P+S] source mask matching the logical KV length",
+                    "masked Flash requires its admitted dense INT64 [B,P+S] or internal BOOL [B,1,1,P+S] mask at the current logical KV length",
                 ));
             }
         } else if present {
@@ -522,20 +558,20 @@ impl Kernel for Attention {
         let flash = self
             .masked_graph
             .as_ref()
-            .map(|api| {
+            .map(|(api, binding)| {
                 mask.validate()?;
                 if mask.device != self.device
                     || !mask.is_contiguous()
                     || !mask
                         .data_ptr::<c_void>()
                         .addr()
-                        .is_multiple_of(align_of::<i64>())
+                        .is_multiple_of(binding.dtype().byte_size())
                 {
                     return Err(unavailable(
-                        "bind a dense, aligned INT64 mask on the same AMD GPU as Q/K/V",
+                        "bind a dense, aligned mask on the same AMD GPU as Q/K/V",
                     ));
                 }
-                Ok((api, self.spec.flash_grid(&geometry)?))
+                Ok((api, *binding, self.spec.flash_grid(&geometry)?))
             })
             .transpose()?;
         let mask_ptr = mask.data_ptr::<c_void>();
@@ -621,7 +657,7 @@ impl Kernel for Attention {
             geometry.key_elements as u64,
             geometry.value_elements as u64,
         ];
-        let mut copy_blocks = flash.map_or(geometry.copy_blocks, |(_, (_, _, copies))| copies);
+        let mut copy_blocks = flash.map_or(geometry.copy_blocks, |(_, _, (_, _, copies))| copies);
         let mut root_scale = self
             .spec
             .scale
@@ -659,18 +695,33 @@ impl Kernel for Attention {
             ptr_arg(&mut copy_blocks),
             ptr_arg(&mut root_scale),
         ];
-        if let Some((api, (blocks, threads, _))) = flash {
+        if let Some((api, binding, (blocks, threads, _))) = flash {
             // SAFETY: In strict Device execution the checked operands stay
             // bound through the fence, or are quarantined on unknown completion.
             return unsafe {
-                self.kernel.launch_masked_graph(
-                    api,
-                    blocks,
-                    threads,
-                    args,
-                    mask_ptr.cast(),
-                    mask.numel(),
-                )
+                match binding {
+                    MaskBinding::Raw => self.kernel.launch_masked_graph(
+                        api,
+                        blocks,
+                        threads,
+                        args,
+                        mask_ptr.cast(),
+                        mask.numel(),
+                    ),
+                    MaskBinding::Converted => {
+                        let mut converted = mask_ptr;
+                        let mut bound = [std::ptr::null_mut(); 19];
+                        bound[..18].copy_from_slice(&args);
+                        bound[18] = ptr_arg(&mut converted);
+                        self.kernel.launch_graph_node(
+                            api,
+                            "shared-mask Flash",
+                            blocks,
+                            threads,
+                            &mut bound,
+                        )
+                    }
+                }
             };
         }
         let kernel = if geometry.is_wave64_decode() {

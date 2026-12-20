@@ -2605,7 +2605,7 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
         query_device_graph_api: Some(cuda_ext_hooks::query_device_graph_api),
         create_configured_factory: Some(nxrt_ep_create_configured_factory_v1),
         query_device_runtime_api: Some(cuda_ext_hooks::query_device_runtime_api),
-        retain_model_function: Some(retain_packed_projection),
+        retain_model_function: Some(retain_packed_function),
         ..NxrtEpExtensionsV1::default()
     };
     #[cfg(not(feature = "cuda"))]
@@ -2628,13 +2628,13 @@ const _: nxrt_ep_api::abi::extensions::QueryEpExtensionsV1 = nxrt_ep_query_exten
 
 #[cfg(all(test, feature = "cuda"))]
 #[test]
-fn configured_cuda_retains_only_the_canonical_packed_projection() {
+fn configured_cuda_retains_only_supported_canonical_packed_functions() {
     use nxrt_ir::{dequantize_packed::Format, gguf_functions};
     use prost::Message;
 
     let classify = |f: &nxrt_ir::onnx::FunctionProto, version| {
         let bytes = f.encode_to_vec();
-        unsafe { retain_packed_projection(bytes.as_ptr(), bytes.len(), version) }
+        unsafe { retain_packed_function(bytes.as_ptr(), bytes.len(), version) }
     };
     let mut canonical = gguf_functions::packed_mul_mat(Format::Q8_0, 2, 32).unwrap();
     assert_eq!(classify(&canonical, 1), gguf_functions::PACKED_MUL_MAT_TAG);
@@ -2644,10 +2644,35 @@ fn configured_cuda_retains_only_the_canonical_packed_projection() {
     assert_eq!(classify(&oversized, 1), 0);
     canonical.node.last_mut().unwrap().op_type = "Add".into();
     assert_eq!(classify(&canonical, 1), 0);
+
+    let rows = gguf_functions::PackedGetRows {
+        format: Format::Q8_0,
+        shape: vec![2, 32],
+        batch_dims: 0,
+        output_dtype: nxrt_ir::DataType::Float32,
+    };
+    assert_eq!(
+        classify(&rows.function().unwrap(), 1),
+        gguf_functions::PACKED_GET_ROWS_TAG
+    );
+    let mut tampered = rows.function().unwrap();
+    tampered.node.last_mut().unwrap().attribute[0].i = Some(1);
+    assert_eq!(classify(&tampered, 1), 0);
+    let narrow = gguf_functions::PackedGetRows {
+        output_dtype: nxrt_ir::DataType::Float16,
+        ..rows.clone()
+    };
+    assert_eq!(classify(&narrow.function().unwrap(), 1), 0);
+    let batched = gguf_functions::PackedGetRows {
+        shape: vec![1, 2, 32],
+        batch_dims: 1,
+        ..rows
+    };
+    assert_eq!(classify(&batched.function().unwrap(), 1), 0);
 }
 
 #[cfg(feature = "cuda")]
-unsafe extern "C" fn retain_packed_projection(function: *const u8, len: usize, opset: u64) -> u8 {
+unsafe extern "C" fn retain_packed_function(function: *const u8, len: usize, opset: u64) -> u8 {
     use prost::Message;
 
     if function.is_null() || len == 0 || len > 16 * 1024 {
@@ -2658,9 +2683,7 @@ unsafe extern "C" fn retain_packed_projection(function: *const u8, len: usize, o
         let bytes = unsafe { std::slice::from_raw_parts(function, len) };
         match nxrt_ir::onnx::FunctionProto::decode(bytes) {
             Ok(function) => {
-                nxrt_ep_cuda::CudaExecutionProvider::classify_packed_projection_function(
-                    &function, opset,
-                )
+                nxrt_ep_cuda::CudaExecutionProvider::classify_packed_function(&function, opset)
             }
             Err(_) => 0,
         }

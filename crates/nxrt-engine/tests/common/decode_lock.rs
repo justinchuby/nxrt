@@ -1,8 +1,10 @@
 use std::path::PathBuf;
 
+#[path = "reference.rs"]
+mod reference;
+
 use nxrt_engine::{
-    DecodePrecision, Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
-    NativeDecodeDevice,
+    DecodePrecision, Engine, EngineConfig, GeneratePrompt, GenerateRequest, NativeDecodeDevice,
 };
 
 #[allow(dead_code)]
@@ -16,7 +18,6 @@ pub fn assert_native_matches_ort_greedy(
     };
     let ort = generate(
         &model_dir,
-        EngineDecodeBackend::Ort,
         None,
         DecodePrecision::Model,
         prompt,
@@ -29,7 +30,6 @@ pub fn assert_native_matches_ort_greedy(
 
     let native = generate(
         &model_dir,
-        EngineDecodeBackend::Native,
         Some(NativeDecodeDevice::Cuda { index: Some(0) }),
         DecodePrecision::Model,
         prompt,
@@ -62,7 +62,6 @@ pub fn assert_native_fp16_matches_ort_greedy(
     };
     let ort = generate(
         &model_dir,
-        EngineDecodeBackend::Ort,
         None,
         DecodePrecision::Model,
         prompt,
@@ -75,7 +74,6 @@ pub fn assert_native_fp16_matches_ort_greedy(
 
     let native_fp16 = generate(
         &model_dir,
-        EngineDecodeBackend::Native,
         Some(NativeDecodeDevice::Cuda { index: Some(0) }),
         DecodePrecision::Fp16,
         prompt,
@@ -103,7 +101,6 @@ pub fn assert_native_matches_golden(
     };
     let native = generate(
         &model_dir,
-        EngineDecodeBackend::Native,
         Some(NativeDecodeDevice::Cuda { index: Some(0) }),
         DecodePrecision::Model,
         prompt,
@@ -139,7 +136,6 @@ pub fn assert_native_matches_golden_eager(
     }
     let native = generate(
         &model_dir,
-        EngineDecodeBackend::Native,
         Some(NativeDecodeDevice::Cuda { index: Some(0) }),
         DecodePrecision::Model,
         prompt,
@@ -167,7 +163,6 @@ pub fn assert_native_long_context_eager_and_capture_match_prefix(
     }
     let eager = generate(
         &model_dir,
-        EngineDecodeBackend::Native,
         Some(NativeDecodeDevice::Cuda { index: Some(0) }),
         DecodePrecision::Model,
         prompt,
@@ -189,7 +184,6 @@ pub fn assert_native_long_context_eager_and_capture_match_prefix(
     }
     let captured = generate(
         &model_dir,
-        EngineDecodeBackend::Native,
         Some(NativeDecodeDevice::Cuda { index: Some(0) }),
         DecodePrecision::Model,
         prompt,
@@ -232,7 +226,6 @@ pub fn assert_generation_completes(
     };
     let tokens = generate(
         &model_dir,
-        EngineDecodeBackend::Native,
         Some(NativeDecodeDevice::Cuda { index: Some(0) }),
         DecodePrecision::Model,
         prompt,
@@ -273,16 +266,22 @@ fn cuda_model_dir(model_dir_env: &str) -> Option<PathBuf> {
 
 fn generate(
     model_dir: &std::path::Path,
-    backend: EngineDecodeBackend,
+
     native_device: Option<NativeDecodeDevice>,
     decode_precision: DecodePrecision,
     prompt: &str,
     token_count: usize,
-) -> anyhow::Result<nxrt_engine::TokenIds> {
+) -> anyhow::Result<Vec<u32>> {
+    if native_device.is_none() {
+        return reference::Oracle::open(model_dir)?.greedy(
+            GeneratePrompt::Text(prompt.to_owned()),
+            token_count,
+            |_| Ok(()),
+        );
+    }
     let mut engine = Engine::from_dir(
         model_dir,
         EngineConfig {
-            decode_backend: backend,
             native_device,
             decode_precision,
             ..EngineConfig::default()
@@ -293,5 +292,5 @@ fn generate(
     request.options.temperature = 0.0;
     request.options.greedy = true;
     request.options.stop_on_eos = false;
-    Ok(engine.generate(request)?.token_ids)
+    Ok(engine.generate(request)?.token_ids.to_vec())
 }

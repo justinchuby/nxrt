@@ -2,7 +2,10 @@ use nxrt_engine::{
     Engine, EngineConfig, GeneratePrompt, GenerateRequest, MtpConfig, SpeculativeMode,
 };
 use nxrt_metadata::ProposalCacheMode;
-use nxrt_ort::SessionOptions;
+#[path = "common/reference.rs"]
+mod reference;
+// The provider trace destination is process-global.
+static TRACE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use std::path::{Path, PathBuf};
 
 fn fixture() -> anyhow::Result<PathBuf> {
@@ -27,14 +30,12 @@ fn resolve_model(binary: &Path) -> PathBuf {
 }
 
 fn engine(fixture: &Path, speculative_mode: SpeculativeMode) -> anyhow::Result<Engine> {
-    Engine::from_dir_with_session_options(
+    Engine::from_dir(
         fixture,
         EngineConfig {
-            decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
             speculative_mode,
             ..Default::default()
         },
-        SessionOptions::default().with_intra_op_threads(1),
     )
 }
 
@@ -67,8 +68,8 @@ fn pre_phase1_mtp_config_literal_remains_source_compatible() {
 }
 
 #[test]
-#[ignore = "random Mobius fixture; run explicitly to exercise target -> MTP head -> verify"]
 fn mtp_speculative_generation_matches_plain_greedy() -> anyhow::Result<()> {
+    let _guard = TRACE.lock().unwrap();
     let fixture = fixture()?;
     let mut baseline = engine(&fixture, SpeculativeMode::None)?;
     let mut mtp = engine(&fixture, pre_phase1_mtp_mode(&fixture))?;
@@ -118,32 +119,21 @@ fn assert_mtp_metrics(
     );
 }
 
-/// The reference verifier physically runs the entire seeded window. Keep the
-/// exact seed-plus-draft conservation assertion for this actual batch path.
+/// Run the target independently without speculative head state.
 #[test]
-fn actual_mtp_head_seed_metrics_reconcile_reference_batch_stats() -> anyhow::Result<()> {
-    use nxrt_engine::execution_metrics::{ExecutionMetrics, ExecutionObservation};
-    use std::sync::Arc;
+#[ignore = "requires real ORT"]
+fn native_mtp_matches_stock_ort_target() -> anyhow::Result<()> {
+    let _guard = TRACE.lock().unwrap();
     let fixture = fixture()?;
-    let mut plain = engine(&fixture, SpeculativeMode::None)?;
-    let expected = plain.generate(request())?;
-    let mut engine = engine(&fixture, pre_phase1_mtp_mode(&fixture))?;
-    let metrics = Arc::new(ExecutionMetrics::default());
-    let _worker = ExecutionObservation::Enabled(metrics.clone()).enter_worker();
-    let owner = metrics.queued();
-    let mut request = request();
-    request.options.execution_ticket = Some(owner.ticket());
-    let actual = engine.generate(request)?;
-    assert_eq!(actual.token_ids, expected.token_ids);
-    assert_eq!(actual.finish_reason, expected.finish_reason);
-    let stats = engine.last_speculative_stats();
-    let observed = metrics.snapshot();
-    assert_mtp_metrics(&actual, stats, &observed);
-    assert_eq!(
-        observed.verification_input_tokens,
-        observed.draft_tokens + observed.verification_steps,
-        "reference batch verification physically consumes each proposal plus its guaranteed seed"
-    );
+    let expected = reference::Oracle::open(&fixture)?.greedy(
+        request().prompt,
+        request().options.max_new_tokens,
+        |_| Ok(()),
+    )?;
+    let mut mtp = engine(&fixture, pre_phase1_mtp_mode(&fixture))?;
+    let actual = mtp.generate(request())?;
+    assert_eq!(actual.token_ids.as_slice(), expected);
+    assert!(mtp.last_speculative_stats().proposed_tokens > 0);
     Ok(())
 }
 
@@ -154,6 +144,7 @@ fn actual_mtp_head_seed_metrics_reconcile_reference_batch_stats() -> anyhow::Res
 fn actual_mtp_head_seed_metrics_count_only_native_sequential_inputs() -> anyhow::Result<()> {
     use nxrt_engine::execution_metrics::{ExecutionMetrics, ExecutionObservation};
     use std::sync::Arc;
+    let _guard = TRACE.lock().unwrap();
     let fixture = fixture()?;
     let metadata: serde_yaml::Value =
         serde_yaml::from_slice(&std::fs::read(fixture.join("inference_metadata.yaml"))?)?;
@@ -161,18 +152,7 @@ fn actual_mtp_head_seed_metrics_count_only_native_sequential_inputs() -> anyhow:
         metadata["model"].get("target_verification").is_none(),
         "this fixture must retain the default Sequential target policy"
     );
-    let load = |mode| {
-        Engine::from_dir_with_session_options(
-            &fixture,
-            EngineConfig {
-                decode_backend: nxrt_engine::EngineDecodeBackend::Native,
-                native_device: Some(nxrt_engine::native_decode_device::NativeDecodeDevice::Cpu),
-                speculative_mode: mode,
-                ..Default::default()
-            },
-            SessionOptions::default().with_intra_op_threads(1),
-        )
-    };
+    let load = |mode| engine(&fixture, mode);
     let mut request = request();
     request.options.max_new_tokens = 2;
     let mut plain = load(SpeculativeMode::None)?;
@@ -186,8 +166,6 @@ fn actual_mtp_head_seed_metrics_count_only_native_sequential_inputs() -> anyhow:
 
     // The existing real provider-boundary span independently witnesses Native
     // execution, without a fake provider or a new production observation API.
-    // Other tests in this binary use ORT, never native.session_run, so they
-    // cannot contribute matching events even when the Rust harness runs them.
     struct TraceDestination(Option<PathBuf>);
     impl Drop for TraceDestination {
         fn drop(&mut self) {

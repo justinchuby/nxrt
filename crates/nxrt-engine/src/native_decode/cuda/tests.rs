@@ -1,5 +1,233 @@
 use super::*;
 
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+mod named_prompt_lookup {
+    use super::*;
+    use crate::{
+        Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
+        GenerationBoundary, GenerationControl, SessionId, SessionPosition, SessionPromptMode,
+        SpeculativeMode,
+    };
+
+    fn setup() -> anyhow::Result<(Engine, SessionId, Vec<TokenId>)> {
+        anyhow::ensure!(
+            std::env::var("NXRT_REQUIRE_CUDA").as_deref() == Ok("1"),
+            "set NXRT_REQUIRE_CUDA=1 to run the stock CUDA fixture without fallback"
+        );
+        anyhow::ensure!(
+            std::env::var("NXRT_CUDA_GRAPH").as_deref() == Ok("0"),
+            "set NXRT_CUDA_GRAPH=0 to exercise eager CUDA verification"
+        );
+        let model = std::env::var_os("QWEN25_CUDA_GGUF_TEST_FILE")
+            .context("set QWEN25_CUDA_GGUF_TEST_FILE to the Qwen2.5-0.5B Q4_K_M GGUF")?;
+        let mut engine = Engine::from_dir(
+            std::path::Path::new(&model),
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(NativeDecodeDevice::Cuda { index: Some(0) }),
+                ..EngineConfig::default()
+            },
+        )?;
+        let phrase = engine.tokenize("The cat sat on the mat.")?;
+        let id = engine.create_session()?;
+        Ok((engine, id, phrase))
+    }
+
+    fn request(phrase: &[TokenId], repeats: usize, count: usize, spec: bool) -> GenerateRequest {
+        let mut prompt = phrase.repeat(repeats);
+        prompt.extend_from_slice(&phrase[..2]);
+        let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(prompt));
+        request.options.session_prompt_mode = SessionPromptMode::Append;
+        request.options.max_new_tokens = count;
+        request.options.temperature = 0.0;
+        request.options.greedy = true;
+        request.options.stop_on_eos = false;
+        request.options.speculative_mode = Some(if spec {
+            SpeculativeMode::PromptLookup {
+                ngram: 2,
+                max_tokens: 4,
+            }
+        } else {
+            SpeculativeMode::None
+        });
+        request
+    }
+
+    fn check_owner(engine: &mut Engine, id: SessionId) -> anyhow::Result<()> {
+        assert_eq!(engine.native_active_session, Some(id));
+        let identity = NativeLogicalStateIdentity {
+            session_id: id,
+            generation: engine.native_sessions[&id].generation,
+        };
+        engine
+            .native_decode_session_mut()
+            .context("expected stock CUDA decoder")?
+            .ensure_logical_state(identity)
+    }
+
+    fn committed_kv(engine: &mut Engine) -> anyhow::Result<Vec<Vec<u8>>> {
+        let decoder = engine
+            .native_decode_session_mut()
+            .context("expected stock CUDA decoder")?;
+        let cuda = decoder.cuda.as_mut().context("expected CUDA KV bindings")?;
+        assert_eq!(cuda.batch, 1);
+        assert!(!cuda.kv_layout.is_seq_major());
+        let mut stripes = Vec::new();
+        for binding in &mut cuda.bindings[cuda.kv_binding_range.clone()] {
+            let [1, heads, capacity, width] = binding.kernel_input_shape() else {
+                anyhow::bail!("expected a head-major CUDA KV binding");
+            };
+            assert!(!binding.exposes_logical_input_shape());
+            assert_eq!(binding.dtype, DataType::Float16);
+            assert!(*heads >= 2 && *capacity > cuda.logical_len && cuda.logical_len > 0);
+            let row = binding.dtype.storage_bytes(*width);
+            let stride = *capacity * row;
+            let heads = *heads;
+            let bytes = row * cuda.logical_len;
+            for head in 0..heads {
+                stripes.push(binding.read_bytes_range(head * stride, bytes)?);
+            }
+        }
+        assert!(
+            stripes.len() >= 4,
+            "fixture must capture both K and V across heads"
+        );
+        Ok(stripes)
+    }
+
+    fn continue_named(warm: bool, fault: bool) -> anyhow::Result<(Vec<TokenId>, Vec<TokenId>)> {
+        let (mut engine, id, phrase) = setup()?;
+        if warm {
+            let result = engine.generate_in_session(id, request(&phrase, 1, 1, false))?;
+            assert!(result.retained_cache_tokens > 0);
+            assert_eq!(engine.last_speculative_stats().proposed_tokens, 0);
+        }
+        let first = engine.generate_in_session(id, request(&phrase, 4, 20, true))?;
+        assert_eq!(first.prefix_cache_hit_len > 0, warm);
+        let stats = engine.last_speculative_stats();
+        assert!(
+            stats.proposed_tokens > 0 && stats.accepted_tokens > 0 && stats.verification_steps > 0
+        );
+        eprintln!("named CUDA warm={warm} first={stats:?}");
+        let before = engine
+            .native_cuda_debug_stats()
+            .context("expected stock CUDA KV")?;
+        if fault {
+            let history = engine.native_sessions[&id].tokens.clone();
+            let kv = committed_kv(&mut engine)?;
+            let control = GenerationControl::new().with_checkpoint(|boundary| {
+                if boundary == GenerationBoundary::AfterVerifier {
+                    anyhow::bail!("stop after actual CUDA verification");
+                }
+                Ok(())
+            });
+            let mut callbacks = 0;
+            let err = engine
+                .generate_in_session_with_control_callbacks(
+                    id,
+                    request(&phrase, 3, 10, true),
+                    control,
+                    None,
+                    Some(&mut |_| {
+                        callbacks += 1;
+                        Ok(())
+                    }),
+                )
+                .expect_err("the named continuation must stop at the verifier");
+            assert!(
+                format!("{err:#}").contains("stop after actual CUDA verification"),
+                "cold speculative first turn did not retain its CUDA owner: {err:#}"
+            );
+            assert_eq!(callbacks, 0);
+            assert_eq!(engine.native_sessions[&id].tokens, history);
+            check_owner(&mut engine, id)?;
+            let restored = engine
+                .native_cuda_debug_stats()
+                .context("expected restored CUDA KV")?;
+            assert_eq!(restored.logical_len, before.logical_len);
+            assert_eq!(restored.kv_growth_events, before.kv_growth_events);
+            assert!(
+                committed_kv(&mut engine)? == kv,
+                "abort changed committed K/V"
+            );
+        }
+        let next = engine.generate_in_session(id, request(&phrase, 3, 10, true))?;
+        check_owner(&mut engine, id)?;
+        assert_eq!(next.prefix_cache_hit_len, before.logical_len);
+        assert!(engine.last_speculative_stats().proposed_tokens > 0);
+        let after = engine
+            .native_cuda_debug_stats()
+            .context("expected continuing CUDA KV")?;
+        assert_eq!(after.max_len, before.max_len);
+        assert_eq!(after.kv_growth_events, before.kv_growth_events);
+        assert_eq!((after.graph.captures, after.graph.replays), (0, 0));
+        eprintln!(
+            "named CUDA warm={warm} fault={fault} retry={:?}",
+            next.token_ids.as_slice()
+        );
+        Ok((first.token_ids.to_vec(), next.token_ids.to_vec()))
+    }
+
+    #[test]
+    #[ignore = "requires stock native CUDA and the GGUF at QWEN25_CUDA_GGUF_TEST_FILE"]
+    fn cold_first_retains_owner_and_rolls_back() -> anyhow::Result<()> {
+        let retry = continue_named(false, true)?;
+        assert_eq!(retry, continue_named(false, false)?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires stock native CUDA and the GGUF at QWEN25_CUDA_GGUF_TEST_FILE"]
+    fn warmed_owner_control() -> anyhow::Result<()> {
+        assert_eq!(continue_named(true, true)?, continue_named(true, false)?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires stock native CUDA and the GGUF at QWEN25_CUDA_GGUF_TEST_FILE"]
+    fn rewound_zero_retains_checkpoint_generation() -> anyhow::Result<()> {
+        let (mut engine, id, phrase) = setup()?;
+        engine.generate_in_session(id, request(&phrase, 1, 1, false))?;
+        engine.rewind_session_to(id, SessionPosition::new(0))?;
+        check_owner(&mut engine, id)?;
+        assert_eq!(engine.session_token_count(id)?, 0);
+
+        let control = GenerationControl::new().with_checkpoint(|boundary| {
+            if boundary == GenerationBoundary::AfterVerifier {
+                anyhow::bail!("stop after verifier at a rewound empty boundary");
+            }
+            Ok(())
+        });
+        let error = engine
+            .generate_in_session_with_control_callbacks(
+                id,
+                request(&phrase, 4, 20, true),
+                control,
+                None,
+                None,
+            )
+            .expect_err("the rewound turn must stop after actual verification");
+        assert!(format!("{error:#}").contains("stop after verifier at a rewound empty boundary"));
+        check_owner(&mut engine, id)
+            .context("zero-prefix verifier abort must retain its admitted CUDA generation")?;
+        assert_eq!(engine.session_token_count(id)?, 0);
+        assert_eq!(
+            engine
+                .native_cuda_debug_stats()
+                .context("expected CUDA")?
+                .logical_len,
+            0
+        );
+
+        let retry = engine.generate_in_session(id, request(&phrase, 4, 20, true))?;
+        check_owner(&mut engine, id)?;
+        let (mut reference, fresh, phrase) = setup()?;
+        let expected = reference.generate_in_session(fresh, request(&phrase, 4, 20, true))?;
+        assert_eq!(retry.token_ids, expected.token_ids);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod device_kv_view_tests {
     use super::device_present_kv_view;

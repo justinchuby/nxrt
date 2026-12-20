@@ -98,13 +98,12 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
         Default::default(),
     )?);
-    let build = |tamper: bool, extra: bool, short: bool| -> SessionResult {
+    let build = |gather: bool, tamper: bool, extra: bool, short: bool| -> SessionResult {
         let mut graph = Graph::new();
         graph.set_opset_import("", 29);
         graph.set_opset_import(gguf_functions::DOMAIN, gguf_functions::VERSION as u64);
         let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 32]));
         let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2]));
-        graph.add_input(x);
         graph.add_output(y);
         let mut quant = Vec::new();
         for code in [1u8, 2] {
@@ -121,6 +120,34 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
                 quant,
             ))),
         );
+        if gather {
+            let ids = graph.create_named_value("ids", DataType::Int64, static_shape([2]));
+            graph.add_input(ids);
+            let rows = gguf_functions::PackedGetRows {
+                format: Format::Q8_0,
+                shape: vec![2, 32],
+                batch_dims: 0,
+                output_dtype: DataType::Float32,
+            }
+            .function()
+            .unwrap();
+            let mut call = Node::new(
+                NodeId(0),
+                &rows.name,
+                vec![Some(weight), Some(ids)],
+                vec![x],
+            );
+            call.set_domain(&rows.domain);
+            call.overload.clone_from(&rows.overload);
+            call.version = Some(gguf_functions::VERSION);
+            graph.insert_node(call);
+            graph.model_functions.insert(
+                ModelFunctionKey::from_function(&rows),
+                nxrt_loader::build_model_function(&rows, Some(12), Arc::from([]))?,
+            );
+        } else {
+            graph.add_input(x);
+        }
         let declaration = gguf_functions::packed_mul_mat(Format::Q8_0, 2, 32).unwrap();
         let mut f = declaration.clone();
         if tamper {
@@ -167,7 +194,7 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
         Ok(builder.model_bytes(bytes).build()?)
     };
 
-    let mut session = build(false, false, false)?;
+    let mut session = build(false, false, false, false)?;
     assert!(session.execution_provider_fallback_report().is_none());
     assert_eq!(session.graph().num_nodes(), 1);
     let artifact = session
@@ -200,17 +227,47 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
     assert_eq!(output.len(), 1);
     assert_eq!(output[0].to_vec_f32(), [32., 64., 32., 64.]);
     assert!(
-        build(true, false, false).is_err(),
+        build(false, true, false, false).is_err(),
         "tampered body must not be retained"
     );
     assert!(
-        build(false, true, false).is_err(),
+        build(false, false, true, false).is_err(),
         "extra operand must not become a CUDA bias"
     );
     assert!(
-        build(false, false, true).is_err(),
+        build(false, false, false, true).is_err(),
         "short weight must be refused at load"
     );
+    let mut decoder = build(true, false, false, false)?;
+    assert!(decoder.execution_provider_fallback_report().is_none());
+    assert_eq!(decoder.graph().num_nodes(), 1);
+    let artifact = decoder
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("configured CUDA decoder partition");
+    let projected = artifact.shape_graph();
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    assert_eq!(
+        projected.inputs().len(),
+        1,
+        "the table remains owned by the plugin"
+    );
+    assert_eq!(projected.num_nodes(), 2);
+    assert!(projected.nodes().values().any(|node| {
+        node.domain() == gguf_functions::DOMAIN && node.op_type == gguf_functions::PACKED_GET_ROWS
+    }));
+    for (ids, expected) in [
+        ([1, 0], [64., 128., 32., 64.]),
+        ([0, 1], [32., 64., 64., 128.]),
+    ] {
+        let ids = Tensor::from_i64(&[2], &ids)?;
+        let output = decoder.run(&[("ids", &ids)])?;
+        assert_eq!(output[0].to_vec_f32(), expected);
+    }
     Ok(())
 }
 

@@ -59,8 +59,9 @@ continue to use the built-in CUDA EP, including its capture and binding APIs.
 The default plugin cutover is deferred.
 
 The configured CUDA route retains canonical FP32 `pkg.gguf::MulMat`
-projections over an owned immutable packed initializer rather than expanding
-their portable bodies into dense weights. Native checks the verified body,
+projections and unbatched `pkg.gguf::GetRows` embeddings over owned immutable
+packed initializers rather than expanding their portable bodies into dense
+weights. `GetRows` takes INT32 or INT64 indices. Native checks the verified body,
 ordered operands, types and packed extent before claim and again before
 compilation. This is packed operator support for authored graphs, not bare
 GGUF support or a change to external ORT admission.

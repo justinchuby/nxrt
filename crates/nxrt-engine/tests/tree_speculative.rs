@@ -16,7 +16,7 @@ use nxrt_engine::speculative::{
 use nxrt_engine::{
     Engine, EngineConfig, GeneratePrompt, GenerateRequest, SpeculativeMode, TokenId,
 };
-use nxrt_ort::SessionOptions;
+
 use std::path::{Path, PathBuf};
 
 fn tiny_llm() -> anyhow::Result<PathBuf> {
@@ -26,13 +26,12 @@ fn tiny_llm() -> anyhow::Result<PathBuf> {
 }
 
 fn deterministic_engine(fixture: &Path) -> anyhow::Result<Engine> {
-    Engine::from_dir_with_session_options(
+    Engine::from_dir(
         fixture,
         EngineConfig {
             speculative_mode: SpeculativeMode::None,
             ..Default::default()
         },
-        SessionOptions::default().with_intra_op_threads(1),
     )
 }
 

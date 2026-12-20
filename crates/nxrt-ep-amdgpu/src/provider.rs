@@ -62,6 +62,7 @@ pub struct AmdGpuExecutionProvider {
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     cache_attention_module: OnceLock<Result<Arc<HipKernel>>>,
     masked_flash_module: OnceLock<Result<Arc<HipKernel>>>,
+    flash_mask_conversion_module: OnceLock<Result<Arc<HipKernel>>>,
     masked_flash_graph: bool,
     cache_attention_wave64_module: OnceLock<Option<Arc<HipKernel>>>,
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -126,6 +127,7 @@ impl AmdGpuExecutionProvider {
             attention_module: OnceLock::new(),
             cache_attention_module: OnceLock::new(),
             masked_flash_module: OnceLock::new(),
+            flash_mask_conversion_module: OnceLock::new(),
             masked_flash_graph: false,
             cache_attention_wave64_module: OnceLock::new(),
             rms_norm_module: OnceLock::new(),
@@ -366,7 +368,10 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             if self.masked_flash_graph && !cache_attention::is_masked(node) {
                 continue;
             }
-            if rotary_phase::matches(node) {
+            if self.masked_flash_graph && cache_attention::is_mask_conversion(node) {
+                cache_attention::check_conversion(graph, node, opset)?;
+                claims.push(node.id());
+            } else if rotary_phase::matches(node) {
                 rotary_phase::check_node(graph, node, opset)?;
                 claims.push(node.id());
             } else if swiglu::matches(node) {
@@ -405,6 +410,20 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 "AMD masked Flash requires its graph-only Device factory; other operators cannot run eagerly in that factory".into(),
             ));
         }
+        if cache_attention::is_mask_conversion(request.node) {
+            cache_attention::check_conversion(request.graph, request.node, opset)?;
+            let kernel = self.hip_kernel(
+                &self.flash_mask_conversion_module,
+                concat!(include_str!("masked_flash.hip"), "\0"),
+                c"nxrt_flash_mask_cast_i64_bool",
+            )?;
+            let graph_api = kernel.graph_api()?;
+            return Ok(Box::new(cache_attention::MaskConversion {
+                kernel,
+                graph_api,
+                device: self.device,
+            }));
+        }
         if swiglu::matches(request.node) {
             swiglu::check_node(request.graph, request.node, opset)
                 .map_err(|why| fp32_pair::unsupported(swiglu::OP, why))?;
@@ -435,7 +454,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         }
         if cache_attention::matches(request.node) {
             let spec = cache_attention::check_node(request.graph, request.node, opset)?;
-            if cache_attention::is_masked(request.node) {
+            if let Some(binding) = cache_attention::mask_binding(request.node) {
                 let kernel = self.hip_kernel(
                     &self.masked_flash_module,
                     concat!(include_str!("masked_flash.hip"), "\0"),
@@ -448,7 +467,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     device: self.device,
                     cache: attention::Cache::Float16,
                     wave64_decode: None,
-                    masked_graph: Some(graph_api),
+                    masked_graph: Some((graph_api, binding)),
                 }));
             }
             return Ok(Box::new(Attention {

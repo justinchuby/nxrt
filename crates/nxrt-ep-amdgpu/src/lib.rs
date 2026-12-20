@@ -72,6 +72,7 @@ pub fn is_stateless_kernel(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
         || kernel.as_any().is::<packed_projection::Projection>()
         || kernel.as_any().is::<packed_get_rows::GetRows>()
         || kernel.as_any().is::<attention::Attention>()
+        || kernel.as_any().is::<cache_attention::MaskConversion>()
         || kernel.as_any().is::<rms_norm::RmsNorm>()
         || kernel.as_any().is::<group_normalization::GroupNorm>()
         || kernel.as_any().is::<gather::Gather>()

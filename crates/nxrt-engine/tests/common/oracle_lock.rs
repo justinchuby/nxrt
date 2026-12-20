@@ -12,12 +12,12 @@
 //! Both the deepseek `"capital of France"` lock and the benchmark-prompt lock
 //! reuse these helpers so the adjudication logic lives in exactly one place.
 
+#[path = "scored.rs"]
+mod scored;
+
 use std::path::{Path, PathBuf};
 
-use nxrt_engine::{
-    Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest, GenerateResult,
-    NativeDecodeDevice,
-};
+use nxrt_engine::{GeneratePrompt, GenerateRequest, NativeDecodeDevice};
 
 /// Resolve a model directory from `env`, falling back to `default`. Returns
 /// `None` (with a skip message) when the directory is absent, so the ignored
@@ -58,22 +58,16 @@ pub fn generate(
     dir: &Path,
     prompt: &str,
     max_new_tokens: usize,
-    backend: EngineDecodeBackend,
+
     device: Option<NativeDecodeDevice>,
-) -> anyhow::Result<GenerateResult> {
-    let config = EngineConfig {
-        decode_backend: backend,
-        native_device: device,
-        ..EngineConfig::default()
-    };
-    let mut engine = Engine::from_dir(dir, config)?;
+) -> anyhow::Result<scored::Observation> {
     let mut request = GenerateRequest::new(GeneratePrompt::Text(prompt.to_string()));
     request.options.max_new_tokens = max_new_tokens;
     request.options.temperature = 0.0;
     request.options.greedy = true;
     request.options.stop_on_eos = false;
     request.options.top_logprobs = Some(8);
-    engine.generate(request)
+    scored::generate(dir, device, request)
 }
 
 /// Assert `result` reproduced the fp32-oracle-correct greedy stream:
@@ -87,7 +81,7 @@ pub fn generate(
 #[allow(dead_code)]
 pub fn assert_oracle_argmax(
     label: &str,
-    result: &GenerateResult,
+    result: &scored::Observation,
     expected_tokens: &[u32],
     index: usize,
     oracle_token: u32,
@@ -98,22 +92,16 @@ pub fn assert_oracle_argmax(
         result.token_ids, expected_tokens,
         "{label} greedy stream drifted from the fp32-oracle-correct sequence"
     );
-    let top = &result
-        .logprobs
-        .as_ref()
-        .expect("top_logprobs requested but absent")
-        .get(index)
-        .expect("scored token must exist")
-        .top();
+    let top = &result.top[index];
     assert_eq!(
-        top.first().map(|(token, _)| token),
+        top.first().copied().map(|(token, _)| token),
         Some(oracle_token),
         "{label} argmax at index {index} is not the oracle token: {top:?}"
     );
     let logprob = |token: u32| {
         top.iter()
             .find(|(id, _)| *id == token)
-            .map(|(_, value)| value)
+            .map(|(_, value)| *value)
             .unwrap_or_else(|| {
                 panic!("token {token} missing from {label} top-8 at index {index}: {top:?}")
             })

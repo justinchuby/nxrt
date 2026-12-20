@@ -1280,6 +1280,97 @@ impl NativeDecodeSession {
                 state_pairs.push((pair.output.clone(), pair.input.clone()));
             }
         }
+        // Fixed TensorScatter caches publish complete replacement tensors. Keep
+        // these separate from growing KV and never infer aliasing from the ABI.
+        let scatter = io.and_then(|abi| abi.static_cache.as_ref());
+        let mut scatter_capacity = None;
+        if let Some(ports) = scatter {
+            anyhow::ensure!(
+                session.device_id().is_host_accessible(),
+                "fixed TensorScatter decoder ports require Native CPU"
+            );
+            anyhow::ensure!(
+                !io.is_some_and(|abi| abi.aliasing == Some(nxrt_metadata::StateAliasing::Required)),
+                "fixed cache replacement cannot satisfy required buffer aliasing"
+            );
+            let layers = ports.key_cache_inputs.len();
+            anyhow::ensure!(
+                layers > 0
+                    && [
+                        ports.value_cache_inputs.len(),
+                        ports.key_cache_outputs.len(),
+                        ports.value_cache_outputs.len()
+                    ]
+                    .into_iter()
+                    .all(|n| n == layers),
+                "fixed cache requires paired K and V ports on every layer"
+            );
+            for name in [&ports.write_indices_input, &ports.kv_sequence_length_input] {
+                anyhow::ensure!(
+                    !kv_inputs.contains(name)
+                        && session.inputs().iter().any(|m| m.name == *name
+                            && m.dtype == DataType::Int64
+                            && m.shape.len() == 1
+                            && !matches!(m.shape[0],Dim::Static(n) if n!=1)),
+                    "fixed cache coordinate '{name}' requires a single-row Int64 vector"
+                );
+            }
+            for (input, output) in ports
+                .key_cache_inputs
+                .iter()
+                .zip(&ports.key_cache_outputs)
+                .chain(
+                    ports
+                        .value_cache_inputs
+                        .iter()
+                        .zip(&ports.value_cache_outputs),
+                )
+            {
+                let meta = session
+                    .inputs()
+                    .iter()
+                    .find(|m| m.name == *input)
+                    .with_context(|| format!("missing fixed cache input '{input}'"))?;
+                let out = session
+                    .outputs()
+                    .iter()
+                    .find(|m| m.name == *output)
+                    .with_context(|| format!("missing fixed cache output '{output}'"))?;
+                let rank = meta.shape.len();
+                anyhow::ensure!(
+                    matches!(rank, 3 | 4)
+                        && out.shape.len() == rank
+                        && meta.dtype == out.dtype
+                        && !matches!(meta.shape[0],Dim::Static(n) if n!=1)
+                        && meta
+                            .shape
+                            .iter()
+                            .skip(1)
+                            .all(|d| matches!(d,Dim::Static(n) if *n>0))
+                        && meta
+                            .shape
+                            .iter()
+                            .zip(out.shape.iter())
+                            .all(|(a, b)| !matches!((a,b),(Dim::Static(x),Dim::Static(y)) if x!=y))
+                        && input != &ports.write_indices_input
+                        && input != &ports.kv_sequence_length_input
+                        && !kv_inputs.contains(input)
+                        && !present_outputs.contains(output),
+                    "fixed cache '{input}' requires a distinct, matching rank-three or rank-four output '{output}'"
+                );
+                let Dim::Static(capacity) = meta.shape[rank - 2] else {
+                    bail!("fixed cache '{input}' requires a static penultimate capacity")
+                };
+                anyhow::ensure!(
+                    capacity > 0 && scatter_capacity.is_none_or(|n| n == capacity),
+                    "inconsistent fixed cache capacity on '{input}'"
+                );
+                scatter_capacity = Some(capacity);
+                kv_inputs.push(input.clone());
+                present_outputs.push(output.clone());
+                state_pairs.push((output.clone(), input.clone()));
+            }
+        }
         // Validate the canonical compressed-attention groups against the graph's
         // typed IO and retain only the record-axis properties the executor needs.
         // Carries have already lowered into `state_pairs`; append-updated records
@@ -1378,6 +1469,9 @@ impl NativeDecodeSession {
                     })
                 })
         });
+        let fixed_attention_context = scatter_capacity
+            .map(|limit| cuda_options.metadata_max_len.unwrap_or(limit).min(limit))
+            .or(fixed_attention_context);
         fixed_state_inputs.extend(state_bindings.replacements().cloned());
         if !session.device_id().is_host_accessible() && state_bindings.requires_host_seed() {
             bail!(
@@ -1427,6 +1521,14 @@ impl NativeDecodeSession {
             (position_ids.as_deref(), NativeStepInputSource::PositionIds),
             (logits_indices, NativeStepInputSource::LogitsIndices),
             (valid_tokens, NativeStepInputSource::ValidTokens),
+            (
+                scatter.map(|s| s.write_indices_input.as_str()),
+                NativeStepInputSource::CacheWriteStart,
+            ),
+            (
+                scatter.map(|s| s.kv_sequence_length_input.as_str()),
+                NativeStepInputSource::CacheValidLength,
+            ),
         ] {
             let Some(name) = name else {
                 continue;
