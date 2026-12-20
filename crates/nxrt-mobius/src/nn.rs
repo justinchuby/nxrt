@@ -725,8 +725,7 @@ impl Module for XIeluMlp {
         let ap_x2 = op.mul(&ap, &x_sq)?;
         let pos = op.add(&ap_x2, &beta_x)?;
         let clamped = op.onnx("Min", &[Input::Value(&x), Input::F32(self.eps)], &[])?;
-        let exp_x = op.unary("Exp", &clamped)?;
-        let exp_m1 = op.onnx("Sub", &[Input::Value(&exp_x), Input::F32(1.0)], &[])?;
+        let exp_m1 = op.unary("Expm1", &clamped)?;
         let an_exp = op.mul(&an, &exp_m1)?;
         let an_x = op.mul(&an, &x)?;
         let neg_base = op.sub(&an_exp, &an_x)?;

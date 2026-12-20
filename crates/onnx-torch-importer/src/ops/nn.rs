@@ -582,15 +582,13 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let dt = ctx.builder.dtype(x);
             let y = ctx.builder.cast(y, dt);
             let zero = ctx.builder.const_scalar(0.0, dt)?;
-            let one = ctx.builder.const_scalar(1.0, dt)?;
-            // Stable BCE: max(x, 0) - x*y + log(1 + exp(-|x|))
-            let max_x = ctx.builder.max2(x, zero);
+            // Both branches have the same stable softplus correction.
             let abs_x = ctx.builder.abs(x);
             let neg_abs = ctx.builder.neg(abs_x);
             let exp_neg = ctx.builder.exp(neg_abs);
-            let one_plus_exp = ctx.builder.add(one, exp_neg);
-            let log_term = ctx.builder.log(one_plus_exp);
+            let log_term = ctx.builder.log1p(exp_neg);
             let mut loss = if let Some(pw) = pos_weight {
+                let one = ctx.builder.const_scalar(1.0, dt)?;
                 let pw = ctx.builder.cast(pw, dt);
                 let pw_minus_1 = ctx.builder.sub(pw, one);
                 let pw_y = ctx.builder.mul(pw_minus_1, y);
@@ -599,16 +597,11 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
                 let part1 = ctx.builder.mul(one_minus_y, x);
                 let neg_x = ctx.builder.neg(x);
                 let max_neg_x = ctx.builder.max2(neg_x, zero);
-                let neg_m = ctx.builder.neg(max_neg_x);
-                let exp1 = ctx.builder.exp(neg_m);
-                let diff_m = ctx.builder.sub(neg_x, max_neg_x);
-                let exp2 = ctx.builder.exp(diff_m);
-                let sum_exp = ctx.builder.add(exp1, exp2);
-                let log_sum = ctx.builder.log(sum_exp);
-                let term = ctx.builder.add(log_sum, max_neg_x);
+                let term = ctx.builder.add(log_term, max_neg_x);
                 let weighted = ctx.builder.mul(log_w, term);
                 ctx.builder.add(part1, weighted)
             } else {
+                let max_x = ctx.builder.max2(x, zero);
                 let xy = ctx.builder.mul(x, y);
                 let diff = ctx.builder.sub(max_x, xy);
                 ctx.builder.add(diff, log_term)

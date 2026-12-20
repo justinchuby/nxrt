@@ -242,6 +242,11 @@ fn build_and_run_prefill_decode(
         )
         .unwrap_or_else(|e| panic!("build {expected_arch} failed: {e}"));
 
+    if expected_arch == "apertus" {
+        let ops = built.graph.nodes();
+        assert!(ops.values().any(|node| node.op_type == "Expm1"));
+        assert!(!ops.values().any(|node| node.op_type == "Exp"));
+    }
     if expected_arch == "llama4" {
         let ops = built.graph.nodes();
         assert!(ops.values().any(|node| node.op_type == "Log1p"));

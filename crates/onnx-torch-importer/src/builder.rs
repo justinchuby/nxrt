@@ -545,6 +545,11 @@ impl<'g> IrBuilder<'g> {
         self.emit1("Exp", vec![Some(x)], dt, Vec::new())
     }
 
+    pub fn log1p(&mut self, x: ValueId) -> ValueId {
+        let dt = self.dtype(x);
+        self.emit1("Log1p", vec![Some(x)], dt, Vec::new())
+    }
+
     pub fn log(&mut self, x: ValueId) -> ValueId {
         let dt = self.dtype(x);
         self.emit1("Log", vec![Some(x)], dt, Vec::new())

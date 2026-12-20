@@ -3409,3 +3409,82 @@ fn unique_inverse_only_restores_flattened_non_vectors() {
         assert_eq!(session.run(&[("x", &x)]).unwrap()[1].to_vec_i64(), inverse);
     }
 }
+
+#[test]
+fn log_corrections_survive_below_float32_unit_roundoff() {
+    let tensor = |name: &str| json!({"as_tensor":{"name":name}});
+    for (op, weighted, expected) in [
+        ("logaddexp", false, (-30.0_f32).exp().ln_1p()),
+        (
+            "logaddexp2",
+            false,
+            2.0_f32.powi(-30).ln_1p() / std::f32::consts::LN_2,
+        ),
+        (
+            "binary_cross_entropy_with_logits",
+            false,
+            (-30.0_f32).exp().ln_1p(),
+        ),
+        (
+            "binary_cross_entropy_with_logits",
+            true,
+            2.0 * (-30.0_f32).exp().ln_1p(),
+        ),
+    ] {
+        let bce = op == "binary_cross_entropy_with_logits";
+        let second = if bce { "target" } else { "other" };
+        let names = if weighted {
+            vec!["x", "y", "pw"]
+        } else {
+            vec!["x", "y"]
+        };
+        let mut args = vec![
+            json!({"name":"self","arg":tensor("x"),"kind":1}),
+            json!({"name":second,"arg":tensor("y"),"kind":1}),
+        ];
+        if bce {
+            args.push(json!({"name":"weight","arg":{"as_none":true},"kind":2}));
+            let pw = if weighted {
+                tensor("pw")
+            } else {
+                json!({"as_none":true})
+            };
+            args.push(json!({"name":"pos_weight","arg":pw,"kind":2}));
+            args.push(json!({"name":"reduction","arg":{"as_int":0},"kind":2}));
+        }
+        let meta = dense_meta(7, &[1]);
+        let ep = wrap_ep(
+            json!({
+                "inputs":names.iter().map(|n|tensor(n)).collect::<Vec<_>>(), "outputs":[tensor("out")],
+                "nodes":[{"target":format!("torch.ops.aten.{op}.default"),"inputs":args,
+                          "outputs":[tensor("out")],"metadata":{},"name":"loss"}],
+                "tensor_values":{"x":meta,"y":meta,"pw":meta,"out":meta},
+                "sym_int_values":{},"sym_bool_values":{}
+            }),
+            json!({
+                "input_specs":names.iter().map(|n|json!({"user_input":{"arg":tensor(n)}})).collect::<Vec<_>>(),
+                "output_specs":[{"user_output":{"arg":tensor("out")}}]
+            }),
+            Some(names),
+        );
+        let mut b = Pt2FixtureBuilder::new("package/");
+        b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
+        let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
+        let nodes = imported.graph.nodes();
+        assert_eq!(nodes.values().filter(|n| n.op_type == "Log1p").count(), 1);
+        assert!(!nodes.values().any(|n| n.op_type == "Log"));
+        let mut session = native_cpu_session(imported);
+        let x = Tensor::from_f32(&[1], &[if bce { 30.0 } else { -30.0 }]).unwrap();
+        let y = Tensor::from_f32(&[1], &[if bce { 1.0 } else { 0.0 }]).unwrap();
+        let pw = Tensor::from_f32(&[1], &[2.0]).unwrap();
+        let mut feeds = vec![("x", &x), ("y", &y)];
+        if weighted {
+            feeds.push(("pw", &pw));
+        }
+        let actual = session.run(&feeds).unwrap()[0].to_vec_f32()[0];
+        assert!(
+            (actual / expected - 1.0).abs() < 1e-5,
+            "{op} weighted={weighted} got {actual}, expected {expected}"
+        );
+    }
+}
