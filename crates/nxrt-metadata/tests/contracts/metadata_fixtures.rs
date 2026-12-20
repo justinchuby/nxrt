@@ -445,62 +445,33 @@ pipeline:
 }
 
 #[test]
-fn legacy_pipeline_control_fields_are_rejected() {
-    let error = serde_yaml::from_str::<InferenceMetadata>(
-        r#"
-pipeline:
-  strategy:
-    kind: autoregressive
-  phases: {}
-"#,
-    )
-    .expect_err("legacy strategy/phases must not deserialize");
-    let message = error.to_string();
-    assert!(message.contains("unknown field") || message.contains("missing field `workflow`"));
-}
-
-#[test]
-fn removed_top_level_execution_surfaces_are_rejected() {
-    for field in ["strategy", "structured_output", "speculator_config"] {
-        let document = format!("{field}: {{}}\n");
-        let error = serde_yaml::from_str::<InferenceMetadata>(&document)
-            .expect_err("removed top-level execution metadata must not deserialize");
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    // `generation` and `speculative` exist again, but as typed declarations of
-    // facts, not as runtime knobs. The legacy free-form shapes still fail.
-    for (document, expected) in [
-        ("generation:\n  do_sample: true\n", "unknown field"),
-        (
-            "speculative:\n  num_speculative_tokens: 4\n",
-            "unknown field",
-        ),
-        ("speculative: {}\n", "missing field"),
+fn execution_policy_is_not_package_metadata() {
+    for document in [
+        "strategy: {}",
+        "structured_output: {}",
+        "speculator_config: {}",
+        "generation: { do_sample: true }",
+        "speculative: { num_speculative_tokens: 4 }",
+        "kv_cache: { native_dtype: float16 }",
+        "model: { runtime_configurable: { kv_cache: { dtype: [float16] } } }",
     ] {
-        let error = serde_yaml::from_str::<InferenceMetadata>(document)
-            .expect_err("legacy execution knobs must not deserialize");
+        let error = serde_yaml::from_str::<InferenceMetadata>(document).unwrap_err();
         assert!(
-            error.to_string().contains(expected),
-            "expected {expected}: {error}"
+            error.to_string().contains("unknown field"),
+            "{document}: {error}"
         );
     }
-}
-
-#[test]
-fn removed_legacy_kv_selection_surfaces_are_rejected() {
-    // `model.io` is no longer among these: the whole block is retired, so it is
-    // refused at the loader with an error naming the conversion rather than as
-    // an unknown field inside a block that no longer exists. See
-    // `canonical_graph_abi::a_package_declaring_the_retired_block_is_refused`.
-    for document in [
-        "kv_cache: { native_dtype: float16 }\n",
-        "model:\n  runtime_configurable:\n    kv_cache: { dtype: [float16] }\n",
-    ] {
-        let error = serde_yaml::from_str::<InferenceMetadata>(document)
-            .expect_err("legacy KV selection metadata must not deserialize");
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
+    let missing = serde_yaml::from_str::<InferenceMetadata>("speculative: {}").unwrap_err();
+    assert!(missing.to_string().contains("missing field"), "{missing}");
+    let pipeline = serde_yaml::from_str::<InferenceMetadata>(
+        "pipeline: { strategy: { kind: autoregressive }, phases: {} }",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        pipeline.contains("unknown field") || pipeline.contains("missing field `workflow`"),
+        "{pipeline}"
+    );
 }
 
 #[test]

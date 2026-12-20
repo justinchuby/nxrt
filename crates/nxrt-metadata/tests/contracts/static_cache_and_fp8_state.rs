@@ -666,11 +666,18 @@ fn cache_group(metadata: &InferenceMetadata) -> &nxrt_metadata::schema::StateGro
         .groups["decoder_cache"]
 }
 
-/// The fixed-capacity declaration is accepted as written.
 #[test]
-fn indexed_scatter_group_validates() {
-    let metadata = parse(&workflow("float32"));
-    validate_metadata(&metadata).expect("a fixed-capacity cache is a legal declaration");
+fn state_updates_without_ports_serialize_as_tags() {
+    use nxrt_metadata::StateUpdate;
+    for (update, tag) in [
+        (StateUpdate::Append, "append"),
+        (StateUpdate::Replace, "replace"),
+    ] {
+        assert_eq!(
+            serde_json::to_value(update).unwrap(),
+            serde_json::json!({"kind":tag})
+        );
+    }
 }
 
 /// The parts of the declaration survive a round trip through YAML.
@@ -681,6 +688,7 @@ fn indexed_scatter_group_validates() {
 #[test]
 fn indexed_scatter_group_round_trips() {
     let document = workflow("float32");
+    validate_metadata(&parse(&document)).expect("fixed capacity cache");
     let rewritten = rewrite(&document);
     assert_eq!(
         semantic_identity_of_str(&document).expect("identity"),
@@ -772,21 +780,6 @@ fn indexed_scatter_rejects_a_varying_buffer() {
     );
 }
 
-/// An FP8 cache is a legal declaration.
-///
-/// Nothing in the contract depends on the element type: the capacity, the
-/// cursor, and the valid prefix mean the same thing at one byte per element as
-/// at four. Refusing FP8 here would be the schema answering a question about
-/// kernels.
-#[test]
-fn fp8_state_group_validates() {
-    for dtype in ["float8_e4m3fn", "float8_e5m2"] {
-        let metadata = parse(&workflow(dtype));
-        validate_metadata(&metadata)
-            .unwrap_or_else(|errors| panic!("{dtype} state must validate: {errors:?}"));
-    }
-}
-
 /// An FP8 cache keeps its exact dtype through a round trip.
 ///
 /// A cache silently widened to float16 on the way out would still load and still
@@ -797,6 +790,7 @@ fn fp8_state_group_validates() {
 fn fp8_state_group_round_trips_without_widening() {
     for dtype in ["float8_e4m3fn", "float8_e5m2"] {
         let document = workflow(dtype);
+        validate_metadata(&parse(&document)).unwrap_or_else(|errors| panic!("{dtype}: {errors:?}"));
         let rewritten = rewrite(&document);
         assert_eq!(
             semantic_identity_of_str(&document).expect("identity"),

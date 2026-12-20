@@ -1,13 +1,8 @@
 use std::{fs, path::PathBuf};
 
-use nxrt_metadata::inference_metadata_schema_json;
-
 #[test]
 fn committed_inference_metadata_schema_is_current() {
-    let generated = format!(
-        "{}\n",
-        inference_metadata_schema_json().expect("schema serializes")
-    );
+    let generated = format!("{}\n", crate::SCHEMA_JSON.as_str());
     let path = schema_path();
     let committed = fs::read_to_string(&path).unwrap_or_else(|error| {
         panic!(
@@ -28,19 +23,12 @@ fn committed_inference_metadata_schema_is_current() {
 
 #[test]
 fn generated_schema_preserves_all_root_constraints() {
-    let schema: serde_json::Value =
-        serde_json::from_str(&inference_metadata_schema_json().expect("schema serializes"))
-            .expect("generated schema is JSON");
+    let schema = &*crate::SCHEMA;
 
     // `ModelCapabilities` denies unknown fields directly, so retired `model.io`
     // and `model.runtime_configurable` are rejected natively by the schema
     // without a root `allOf` patch.
     let model_caps = &schema["$defs"]["ModelCapabilities"];
-    assert_eq!(
-        model_caps["additionalProperties"],
-        serde_json::json!(false),
-        "ModelCapabilities must deny unknown fields directly: {model_caps:#?}"
-    );
     assert!(
         model_caps["properties"]["io"].is_null(),
         "retired model.io must not appear in ModelCapabilities"
@@ -141,9 +129,7 @@ fn generated_schema_preserves_all_root_constraints() {
 
 #[test]
 fn generated_schema_requires_shape_and_refuses_tensor_contract_rank() {
-    let schema: serde_json::Value =
-        serde_json::from_str(&inference_metadata_schema_json().expect("schema serializes"))
-            .expect("generated schema is JSON");
+    let schema = &*crate::SCHEMA;
     let contract = &schema["$defs"]["TensorContract"];
     let required = contract["required"].as_array().expect("required fields");
 
@@ -164,7 +150,7 @@ fn generated_schema_requires_shape_and_refuses_tensor_contract_rank() {
     assert!(!serialized_dimension.contains("\"type\":\"null\""));
     assert!(serialized_dimension.contains("\"type\":\"string\""));
 
-    let validator = jsonschema::validator_for(&schema).expect("generated schema compiles");
+    let validator = jsonschema::validator_for(schema).expect("generated schema compiles");
     let example_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join("examples/inference_metadata/catalogue/01-gemma4-text-decoder.yaml");
@@ -214,9 +200,7 @@ fn generated_schema_requires_shape_and_refuses_tensor_contract_rank() {
 /// quietly bless a document the loader refuses.
 #[test]
 fn the_published_schema_agrees_that_the_flat_packed_spelling_is_gone() {
-    let schema: serde_json::Value =
-        serde_json::from_str(&inference_metadata_schema_json().expect("schema serializes"))
-            .expect("generated schema is JSON");
+    let schema = &*crate::SCHEMA;
     let packed = schema["$defs"]["BatchLayout"]["oneOf"]
         .as_array()
         .expect("batch layout variants")

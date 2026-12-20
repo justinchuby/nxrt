@@ -8,7 +8,7 @@
 
 use nxrt_metadata::{InferenceMetadata, validate_metadata};
 
-fn document(state: &str, _manifest: &str) -> String {
+fn document(state: &str) -> String {
     format!(
         r#"
 schema_version: v1
@@ -111,39 +111,17 @@ fn rejects(document: &str, fragment: &str) {
 
 #[test]
 fn a_well_formed_conversation_validates() {
-    let reported = errors(&document(
-        &conversation_cell(&[]),
-        "session_state_lease, bounded_state_recurrence",
-    ));
+    let reported = errors(&document(&conversation_cell(&[])));
     assert!(reported.is_empty(), "{reported:?}");
-}
-
-/// Session leasing is a core consequence of typed session state, not an entry
-/// in the retired workflow capability list.
-#[test]
-fn a_conversation_lease_is_derived_without_a_capability_flag() {
-    for retired_manifest_spelling in [
-        "typed_emit",
-        "session_state_lease, bounded_state_recurrence",
-    ] {
-        let reported = errors(&document(
-            &conversation_cell(&[]),
-            retired_manifest_spelling,
-        ));
-        assert!(
-            reported.is_empty(),
-            "retired manifest spelling must not control typed lease semantics: {reported:?}"
-        );
-    }
 }
 
 #[test]
 fn a_continuation_must_be_session_scoped() {
     rejects(
-        &document(
-            &conversation_cell(&[("scope", "invocation"), ("release_boundary", "invocation")]),
-            "session_state_lease",
-        ),
+        &document(&conversation_cell(&[
+            ("scope", "invocation"),
+            ("release_boundary", "invocation"),
+        ])),
         "not session-scoped",
     );
 }
@@ -152,10 +130,7 @@ fn a_continuation_must_be_session_scoped() {
 #[test]
 fn a_continuation_must_survive_its_invocation() {
     rejects(
-        &document(
-            &conversation_cell(&[("release_boundary", "invocation")]),
-            "session_state_lease",
-        ),
+        &document(&conversation_cell(&[("release_boundary", "invocation")])),
         "release_boundary: session",
     );
 }
@@ -164,10 +139,7 @@ fn a_continuation_must_survive_its_invocation() {
 #[test]
 fn a_continuation_must_be_semantic() {
     rejects(
-        &document(
-            &conversation_cell(&[("class", "advisory")]),
-            "session_state_lease, advisory_state",
-        ),
+        &document(&conversation_cell(&[("class", "advisory")])),
         "class: semantic",
     );
 }
@@ -175,10 +147,7 @@ fn a_continuation_must_be_semantic() {
 #[test]
 fn a_continuation_must_grow() {
     rejects(
-        &document(
-            &conversation_cell(&[("recurrence", "{ kind: invariant }")]),
-            "session_state_lease",
-        ),
+        &document(&conversation_cell(&[("recurrence", "{ kind: invariant }")])),
         "a conversation grows with every turn",
     );
 }
@@ -187,25 +156,19 @@ fn a_continuation_must_grow() {
 #[test]
 fn a_continuation_must_name_the_prompt_tokens_input() {
     rejects(
-        &document(
-            &conversation_cell(&[(
-                "session",
-                "{ policy: exclusive, continuation: { kind: prompt_prefix, prompt_input: \
+        &document(&conversation_cell(&[(
+            "session",
+            "{ policy: exclusive, continuation: { kind: prompt_prefix, prompt_input: \
                  package.max_context, tokens_output: tokens } }",
-            )]),
-            "session_state_lease",
-        ),
+        )])),
         "does not carry the prompt_tokens runtime role",
     );
     rejects(
-        &document(
-            &conversation_cell(&[(
-                "session",
-                "{ policy: exclusive, continuation: { kind: prompt_prefix, prompt_input: \
+        &document(&conversation_cell(&[(
+            "session",
+            "{ policy: exclusive, continuation: { kind: prompt_prefix, prompt_input: \
                  request.nothing, tokens_output: tokens } }",
-            )]),
-            "session_state_lease",
-        ),
+        )])),
         "not a declared workflow input",
     );
 }
@@ -213,14 +176,11 @@ fn a_continuation_must_name_the_prompt_tokens_input() {
 #[test]
 fn a_continuation_must_name_the_tokens_output_it_accumulates() {
     rejects(
-        &document(
-            &conversation_cell(&[(
-                "session",
-                "{ policy: exclusive, continuation: { kind: prompt_prefix, prompt_input: \
+        &document(&conversation_cell(&[(
+            "session",
+            "{ policy: exclusive, continuation: { kind: prompt_prefix, prompt_input: \
                  request.input_ids, tokens_output: nothing } }",
-            )]),
-            "session_state_lease",
-        ),
+        )])),
         "not a declared workflow output",
     );
 }
@@ -233,10 +193,7 @@ fn two_continuations_leave_no_answer_about_which_one_a_turn_continues() {
         conversation_cell(&[]),
         conversation_cell(&[]).replace("conversation:", "second_conversation:")
     );
-    rejects(
-        &document(&two, "session_state_lease, bounded_state_recurrence"),
-        "one conversation",
-    );
+    rejects(&document(&two), "one conversation");
 }
 
 /// A leased cell that binds a state service group must reach one.
@@ -249,7 +206,7 @@ fn two_continuations_leave_no_answer_about_which_one_a_turn_continues() {
 fn a_session_cell_binding_an_unknown_state_group_is_refused() {
     let cell = conversation_cell(&[("service_group", "decoder_cache")]);
     rejects(
-        &document(&cell, "session_state_lease, bounded_state_recurrence"),
+        &document(&cell),
         "which pipeline.workflow.serving.state_service.groups does not declare",
     );
 }
@@ -264,13 +221,10 @@ fn a_session_cell_binding_an_unknown_state_group_is_refused() {
 #[test]
 fn a_continuations_bound_must_name_a_declared_input() {
     rejects(
-        &document(
-            &conversation_cell(&[(
-                "recurrence",
-                "{ kind: bounded, axis: 1, max: package.context_window }",
-            )]),
-            "session_state_lease, bounded_state_recurrence",
-        ),
+        &document(&conversation_cell(&[(
+            "recurrence",
+            "{ kind: bounded, axis: 1, max: package.context_window }",
+        )])),
         "not a declared workflow input",
     );
 }
@@ -278,11 +232,7 @@ fn a_continuations_bound_must_name_a_declared_input() {
 /// A bound a request may omit is not a bound either.
 #[test]
 fn a_continuations_bound_must_have_a_value_by_the_time_a_turn_is_admitted() {
-    let no_default = document(
-        &conversation_cell(&[]),
-        "session_state_lease, bounded_state_recurrence",
-    )
-    .replace(
+    let no_default = document(&conversation_cell(&[])).replace(
         "        required: false\n        default: 64\n",
         "        required: false\n",
     );
@@ -293,10 +243,10 @@ fn a_continuations_bound_must_have_a_value_by_the_time_a_turn_is_admitted() {
 #[test]
 fn a_continuation_must_be_runtime_managed() {
     rejects(
-        &document(
-            &conversation_cell(&[("management", "workflow"), ("release_boundary", "session")]),
-            "session_state_lease, bounded_state_recurrence",
-        ),
+        &document(&conversation_cell(&[
+            ("management", "workflow"),
+            ("release_boundary", "session"),
+        ])),
         "management: runtime",
     );
 }
@@ -329,11 +279,8 @@ fn a_continuation_cannot_also_be_loop_carried() {
             output: tokens
             mode: replace
 "#;
-    let looping = document(
-        &conversation_cell(&[]),
-        "session_state_lease, bounded_state_recurrence, nested_control_flow",
-    )
-    .replace("      package.max_context:\n", LOOPING_INPUT);
+    let looping =
+        document(&conversation_cell(&[])).replace("      package.max_context:\n", LOOPING_INPUT);
     let looping = looping[..looping.find("    steps:").expect("steps")].to_string() + LOOP_STEPS;
     let reported = errors(&looping);
     assert!(
@@ -348,13 +295,10 @@ fn a_continuation_cannot_also_be_loop_carried() {
 #[test]
 fn a_continuation_grows_on_the_axis_tokens_accumulate_on() {
     rejects(
-        &document(
-            &conversation_cell(&[(
-                "recurrence",
-                "{ kind: bounded, axis: 0, max: package.max_context }",
-            )]),
-            "session_state_lease, bounded_state_recurrence",
-        ),
+        &document(&conversation_cell(&[(
+            "recurrence",
+            "{ kind: bounded, axis: 0, max: package.max_context }",
+        )])),
         "tokens accumulate",
     );
 }
@@ -362,23 +306,16 @@ fn a_continuation_grows_on_the_axis_tokens_accumulate_on() {
 /// A prefix has to be the same kind of tensor as what it prefixes.
 #[test]
 fn a_continuation_contract_must_match_the_prompt_it_prefixes() {
-    let wrong_dtype = document(
-        &conversation_cell(&[]),
-        "session_state_lease, bounded_state_recurrence",
-    )
-    .replace(
+    let wrong_dtype = document(&conversation_cell(&[])).replace(
         "conversation:\n        contract: { dtype: int64, shape:",
         "conversation:\n        contract: { dtype: int32, shape:",
     );
     rejects(&wrong_dtype, "same kind of tensor as what it prefixes");
 
-    let wrong_rank = document(
-        &conversation_cell(&[(
-            "recurrence",
-            "{ kind: bounded, axis: 0, max: package.max_context }",
-        )]),
-        "session_state_lease, bounded_state_recurrence",
-    )
+    let wrong_rank = document(&conversation_cell(&[(
+        "recurrence",
+        "{ kind: bounded, axis: 0, max: package.max_context }",
+    )]))
     .replace(
         "conversation:\n        contract: { dtype: int64, shape: [batch, \
          conversation_length]",
@@ -391,11 +328,7 @@ fn a_continuation_contract_must_match_the_prompt_it_prefixes() {
 /// publishes.
 #[test]
 fn a_continuation_output_dtype_must_match_the_cell() {
-    let wrong = document(
-        &conversation_cell(&[]),
-        "session_state_lease, bounded_state_recurrence",
-    )
-    .replace(
+    let wrong = document(&conversation_cell(&[])).replace(
         "      tokens:\n        contract: { dtype: int64, shape: [batch, generated]",
         "      tokens:\n        contract: { dtype: int32, shape: [batch, generated]",
     );
@@ -438,12 +371,9 @@ fn a_session_cell_whose_group_has_no_alias_for_it_is_refused() {
             ports: {}
     state:
 "#;
-    let group_without_alias = document(
-        &conversation_cell(&[("service_group", "decoder_cache")]),
-        "session_state_lease, bounded_state_recurrence, serving_service_contract",
-    )
-    .replace("      package.max_context:\n", SERVING_INPUTS)
-    .replace("    state:\n", EMPTY_GROUP);
+    let group_without_alias = document(&conversation_cell(&[("service_group", "decoder_cache")]))
+        .replace("      package.max_context:\n", SERVING_INPUTS)
+        .replace("    state:\n", EMPTY_GROUP);
     rejects(
         &group_without_alias,
         "no component alias in that group names it",

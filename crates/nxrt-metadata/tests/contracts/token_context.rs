@@ -34,7 +34,7 @@ fn contract(dtype: &str, shape: &[&str]) -> TensorContract {
 
 fn fixture() -> InferenceMetadata {
     let mut metadata: InferenceMetadata = serde_yaml::from_str(include_str!(
-        "../../../examples/inference_metadata/catalogue/17-causal-convolution-recurrent.yaml"
+        "../../../../examples/inference_metadata/catalogue/17-causal-convolution-recurrent.yaml"
     ))
     .expect("causal-convolution catalogue fixture parses");
     metadata.schema_version = Some("v1".to_string());
@@ -567,7 +567,7 @@ fn graph_internal_token_context_uses_generic_ports_and_state_groups() {
         );
     }
 
-    let schema = nxrt_metadata::inference_metadata_schema_json().expect("schema serializes");
+    let schema = crate::SCHEMA_JSON.as_str();
     assert!(
         !schema.to_lowercase().contains("qwen"),
         "the conformance model name must never become schema vocabulary"

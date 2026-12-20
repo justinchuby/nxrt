@@ -21,12 +21,12 @@ use nxrt_metadata::{
 };
 
 const TARGET: &str =
-    include_str!("../../../examples/inference_metadata/catalogue/23-gemma4-e2b-decoder.yaml");
+    include_str!("../../../../examples/inference_metadata/catalogue/23-gemma4-e2b-decoder.yaml");
 const ASSISTANT: &str = include_str!(
-    "../../../examples/inference_metadata/catalogue/24-gemma4-e2b-assistant-speculative.yaml"
+    "../../../../examples/inference_metadata/catalogue/24-gemma4-e2b-assistant-speculative.yaml"
 );
 const QWEN3: &str = include_str!(
-    "../../../examples/inference_metadata/catalogue/22-qwen3-chained-speculative-decoding.yaml"
+    "../../../../examples/inference_metadata/catalogue/22-qwen3-chained-speculative-decoding.yaml"
 );
 
 fn parse(doc: &str) -> InferenceMetadata {
@@ -670,7 +670,7 @@ fn a_recurrence_output_must_match_its_alias() {
 #[test]
 fn recurrent_chained_form_remains_valid() {
     let doc = include_str!(
-        "../../../examples/inference_metadata/catalogue/22-qwen3-chained-speculative-decoding.yaml"
+        "../../../../examples/inference_metadata/catalogue/22-qwen3-chained-speculative-decoding.yaml"
     );
     let metadata = serde_yaml::from_str::<InferenceMetadata>(doc).expect("qwen3 chained parses");
     validate_metadata(&metadata).expect("the recurrent chained form still validates");

@@ -229,7 +229,7 @@ speculative contract wires the rest generically:
 - `rollback_state` lists every rewound target KV cell; the folded carry has no
   state cell and is recomputed from committed tokens, so it is not rewound.
 
-`crates/nxrt-metadata/tests/gemma4_e2b_workflow.rs` resolves both examples
+`crates/nxrt-metadata/tests/contracts/gemma4_e2b_workflow.rs` resolves both examples
 and asserts this ownership, the read-only-versus-read-write split on the shared
 groups, the layer-less merged borrow, the folded chained carry (and that it fails
 closed and stays backward-compatible with the `recurrent` form), the identical

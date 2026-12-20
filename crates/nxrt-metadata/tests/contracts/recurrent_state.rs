@@ -8,7 +8,7 @@ use nxrt_metadata::{
 #[test]
 fn resolved_recurrent_group_preserves_seed_and_graph_abi() {
     let metadata: InferenceMetadata = serde_yaml::from_str(include_str!(
-        "../../../examples/inference_metadata/catalogue/16-linear-attention-recurrent.yaml"
+        "../../../../examples/inference_metadata/catalogue/16-linear-attention-recurrent.yaml"
     ))
     .expect("metadata parses");
     validate_metadata(&metadata).expect("catalogue workflow validates");
@@ -87,7 +87,7 @@ update:
 #[test]
 fn replace_state_rejects_a_sequence_axis() {
     let mut metadata: InferenceMetadata = serde_yaml::from_str(include_str!(
-        "../../../examples/inference_metadata/catalogue/16-linear-attention-recurrent.yaml"
+        "../../../../examples/inference_metadata/catalogue/16-linear-attention-recurrent.yaml"
     ))
     .expect("metadata parses");
     metadata

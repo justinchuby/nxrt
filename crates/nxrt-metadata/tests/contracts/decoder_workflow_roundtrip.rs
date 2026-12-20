@@ -20,7 +20,7 @@ use nxrt_metadata::schema::{
     CompressedRecordFormat, CompressionRatio, StateAliasing, StateGroupContract,
     StateGroupProperties, StateKind, WorkflowComponent, WorkflowSpec,
 };
-use nxrt_metadata::{DecoderAbi, load_metadata, sole_decoder_component};
+use nxrt_metadata::{load_metadata, sole_decoder_component};
 
 /// Every single-decoder fixture this repository maintains.
 fn converted_packages() -> Vec<PathBuf> {
@@ -46,21 +46,6 @@ fn converted_packages() -> Vec<PathBuf> {
     .iter()
     .map(|relative| root.join(relative))
     .collect()
-}
-
-fn abi_of(package: &Path) -> DecoderAbi {
-    let path = package.join("inference_metadata.yaml");
-    let metadata = load_metadata(&path)
-        .unwrap_or_else(|error| panic!("{}: metadata must load: {error}", package.display()));
-    metadata
-        .decoder_io()
-        .unwrap_or_else(|| {
-            panic!(
-                "{}: a converted single-decoder package must resolve an ABI from its workflow",
-                package.display()
-            )
-        })
-        .clone()
 }
 
 fn state_group_semantics(
@@ -185,38 +170,6 @@ fn assert_heterogeneous_compressed_fixture(
     }
 }
 
-/// Every converted package resolves its ABI from its workflow, and from nothing
-/// else.
-#[test]
-fn every_converted_package_resolves_its_abi_from_its_workflow() {
-    for package in converted_packages() {
-        let path = package.join("inference_metadata.yaml");
-        let metadata = load_metadata(&path)
-            .unwrap_or_else(|error| panic!("{}: must load: {error}", package.display()));
-        let workflow = &metadata
-            .pipeline
-            .as_ref()
-            .unwrap_or_else(|| panic!("{}: must declare a workflow", package.display()))
-            .workflow;
-        assert!(
-            sole_decoder_component(workflow).is_some(),
-            "{}: must present exactly one decoder component",
-            package.display()
-        );
-        let abi = abi_of(&package);
-        assert!(
-            abi.token_input.is_some() || abi.inputs_embeds_input.is_some(),
-            "{}: must name the sequence that drives its loop",
-            package.display()
-        );
-        assert!(
-            abi.logits_output.is_some(),
-            "{}: must name the output its token policy scores",
-            package.display()
-        );
-    }
-}
-
 /// Rebuilding each package's workflow from its own resolved ABI reproduces that
 /// ABI exactly.
 ///
@@ -230,12 +183,23 @@ fn rebuilding_each_package_reproduces_its_abi() {
     use nxrt_metadata::decoder_workflow::{DecoderFacts, decoder_workflow};
 
     for package in converted_packages() {
-        let abi = abi_of(&package);
         // Carry the real port contracts across so the rebuild states the same
         // graph the fixture does; the ranks differ per cache discipline and a
         // default would make this test assert a shape no graph has.
         let path = package.join("inference_metadata.yaml");
-        let metadata = load_metadata(&path).expect("loads");
+        let metadata =
+            load_metadata(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        let abi = metadata.decoder_io().expect("decoder ABI").clone();
+        assert!(
+            abi.token_input.is_some() || abi.inputs_embeds_input.is_some(),
+            "{}: must name the sequence that drives its loop",
+            package.display()
+        );
+        assert!(
+            abi.logits_output.is_some(),
+            "{}: must name the output its token policy scores",
+            package.display()
+        );
         let workflow = &metadata.pipeline.as_ref().expect("workflow").workflow;
         let component = sole_decoder_component(workflow).expect("decoder");
         let declaration = &workflow.components[component];
@@ -356,7 +320,7 @@ fn rebuilding_preserves_each_state_groups_alias_contract() {
     let workflow = &metadata.pipeline.as_ref().expect("workflow").workflow;
     let component = sole_decoder_component(workflow).expect("decoder");
     let declaration = &workflow.components[component];
-    let mut abi = abi_of(&package);
+    let mut abi = metadata.decoder_io().expect("decoder ABI").clone();
     let group = abi
         .state_groups
         .iter_mut()

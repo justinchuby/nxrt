@@ -4,7 +4,7 @@ use nxrt_metadata::{
 
 fn fixture(mode: WorkflowEmitMode) -> InferenceMetadata {
     let mut metadata: InferenceMetadata = serde_yaml::from_str(include_str!(
-        "../../../examples/inference_metadata/catalogue/01-gemma4-text-decoder.yaml"
+        "../../../../examples/inference_metadata/catalogue/01-gemma4-text-decoder.yaml"
     ))
     .expect("catalogue fixture parses");
     metadata.schema_version = Some("v1".to_string());
