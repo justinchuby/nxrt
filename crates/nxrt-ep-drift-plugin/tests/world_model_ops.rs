@@ -864,6 +864,48 @@ fn drift_metal_matches_cpu_for_conv3d_conv_transpose1d_and_bidirectional_flash_a
     Ok(())
 }
 
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
+fn drift_lstm_saturates_large_finite_candidates() -> anyhow::Result<()> {
+    let drift = drift_plugin_provider()
+        .ok_or_else(|| anyhow::anyhow!("set NXRT_ML_DRIFT_TEST_PLUGIN for LSTM parity"))?;
+    let mut g = Graph::new();
+    g.set_opset_import(String::new(), 29);
+    let x = g.create_named_value("x", DataType::Float32, static_shape([2, 1, 1]));
+    let w = make_f32_initializer(
+        &mut g,
+        "w",
+        &[1, 8, 1],
+        &[0., 0., 0., 0., 0., 0., 100., -100.],
+    );
+    let r = make_f32_initializer(&mut g, "r", &[1, 8, 2], &[0.; 16]);
+    let y = g.create_named_value("y", DataType::Float32, static_shape([2, 1, 1, 2]));
+    g.add_input(x);
+    g.add_output(y);
+    let mut n = Node::new(NodeId(0), "LSTM", vec![Some(x), Some(w), Some(r)], vec![y]);
+    n.attributes.insert("hidden_size".into(), Attribute::Int(2));
+    g.insert_node(n);
+    let mut session = InferenceSession::builder()
+        .model_graph(g, Arc::new(Default::default()))
+        .execution_provider(drift)
+        .build()?;
+    assert!(
+        session
+            .graph()
+            .nodes()
+            .values()
+            .any(|n| n.op_type == "NativePluginFused")
+    );
+    let input = Tensor::from_f32(&[2, 1, 1], &[1., -1.])?;
+    let actual = session.run(&[("x", &input)])?[0].to_vec_f32();
+    // All gates are 1/2. Cell state goes from ±1/2 to ∓1/4.
+    assert_eq!(actual.len(), 4);
+    for (v, cell) in actual.iter().zip([0.5f32, -0.5, -0.25, 0.25]) {
+        assert!((v - 0.5 * cell.tanh()).abs() < 1e-6, "{actual:?}");
+    }
+    Ok(())
+}
+
 fn make_f32_initializer(
     graph: &mut Graph,
     name: &str,

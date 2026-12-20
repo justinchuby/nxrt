@@ -531,6 +531,13 @@ fn inline_const(graph: &Graph, value: ValueId) -> Option<&TensorData> {
 
 /// Materialize a `Constant` node's value into a concrete [`TensorData`].
 fn eval_constant(node: &nxrt_ir::Node) -> Option<TensorData> {
+    if let Some(Attribute::Float(value)) = node.attr("value_float") {
+        return Some(TensorData::from_raw(
+            DataType::Float32,
+            vec![],
+            value.to_le_bytes().to_vec(),
+        ));
+    }
     if let Some(Attribute::Tensor(t)) = node.attr("value") {
         return Some(t.clone());
     }
@@ -3017,6 +3024,25 @@ mod tests {
 
         ConstantFolding.run(&mut g, &PassContext::new()).unwrap();
         assert_eq!(g.num_nodes(), 1, "overflow must abort the fold");
+    }
+
+    #[test]
+    fn folds_scalar_float_constant_preserving_signed_zero() {
+        let mut g = Graph::new();
+        g.set_opset_import(String::new(), 29);
+        let out = g.create_named_value("c", DataType::Float32, static_shape([]));
+        let mut node = Node::new(NodeId(0), "Constant", vec![], vec![out]);
+        node.attributes
+            .insert("value_float".into(), Attribute::Float(-0.0));
+        g.insert_node(node);
+        let sink = g.create_named_value("sink", DataType::Float32, static_shape([]));
+        g.insert_node(Node::new(NodeId(0), "Sin", vec![Some(out)], vec![sink]));
+        g.add_output(sink);
+        ConstantFolding.run(&mut g, &PassContext::new()).unwrap();
+        let t = inline_const(&g, out).unwrap();
+        assert!(t.dims.is_empty());
+        assert_eq!(t.dtype, DataType::Float32);
+        assert_eq!(&t.data[..], &(-0.0f32).to_le_bytes());
     }
 
     #[test]
