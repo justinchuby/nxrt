@@ -681,23 +681,19 @@ fn explicit_cuda_disposable_resident_turns_match_host_control() -> anyhow::Resul
     wait_for_bytes(0)
 }
 #[cfg(all(target_os = "linux", feature = "native-cuda"))]
-fn authored_symbolic_resident_package() -> anyhow::Result<tempfile::TempDir> {
+fn authored_symbolic_resident_package(indexed: bool) -> anyhow::Result<tempfile::TempDir> {
     use nxrt_metadata::decoder_workflow::{DecoderFacts, decoder_workflow};
     use nxrt_metadata::*;
     let directory = tempfile::tempdir()?;
     let path = directory.path();
     let artifact = "model.onnx.textproto";
-    std::fs::write(
-        path.join(artifact),
-        r#"
+    let graph = r#"
         ir_version: 10
         opset_import { domain: "" version: 11 }
         graph {
           name: "resident-query-prefill"
           initializer { name: "threshold" data_type: 1 dims: 1 dims: 1 float_data: 10 }
-          node { input: "ids" output: "token_float" op_type: "Cast" attribute { name: "to" type: INT i: 1 } }
-          node { input: "position_ids" output: "position_float" op_type: "Cast" attribute { name: "to" type: INT i: 1 } }
-          node { input: "token_float" input: "position_float" output: "q" op_type: "Add" }
+          TOKEN_NODES
           node { input: "q" output: "rows" op_type: "Unsqueeze" attribute { name: "axes" type: INTS ints: 1 ints: 3 } }
           node { input: "past_key" input: "rows" output: "next_key" op_type: "Concat" attribute { name: "axis" type: INT i: 2 } }
           node { input: "past_value" input: "rows" output: "next_value" op_type: "Concat" attribute { name: "axis" type: INT i: 2 } }
@@ -706,20 +702,44 @@ fn authored_symbolic_resident_package() -> anyhow::Result<tempfile::TempDir> {
           node { input: "total_column" input: "threshold" output: "yes" op_type: "Sub" }
           node { input: "yes" output: "no" op_type: "Neg" }
           node { input: "yes" input: "no" output: "scores" op_type: "Concat" attribute { name: "axis" type: INT i: 1 } }
-          node { input: "scores" output: "expanded" op_type: "Unsqueeze" attribute { name: "axes" type: INTS ints: 1 } }
-          node { input: "expanded" input: "logits_indices" output: "logits" op_type: "Gather" attribute { name: "axis" type: INT i: 1 } }
+          LOGITS_NODES
           input { name: "ids" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } dim { dim_param: "query" } } } } }
-          input { name: "position_ids" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } dim { dim_param: "query" } } } } }
-          input { name: "logits_indices" type { tensor_type { elem_type: 7 shape { dim { dim_param: "logit_rows" } } } } }
+          INDEXED_INPUTS
           input { name: "past_key" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: 1 } dim { dim_param: "past" } dim { dim_value: 1 } } } } }
           input { name: "past_value" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: 1 } dim { dim_param: "past" } dim { dim_value: 1 } } } } }
-          output { name: "logits" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_param: "logit_rows" } dim { dim_value: 2 } } } } }
+          output { name: "logits" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } LOGIT_ROWS dim { dim_value: 2 } } } } }
           output { name: "next_key" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: 1 } dim { dim_param: "present" } dim { dim_value: 1 } } } } }
           output { name: "next_value" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: 1 } dim { dim_param: "present" } dim { dim_value: 1 } } } } }
         }
-
-    "#,
-    )?;
+    "#;
+    let graph = if indexed {
+        graph
+            .replace("TOKEN_NODES", r#"
+          node { input: "ids" output: "token_float" op_type: "Cast" attribute { name: "to" type: INT i: 1 } }
+          node { input: "position_ids" output: "position_float" op_type: "Cast" attribute { name: "to" type: INT i: 1 } }
+          node { input: "token_float" input: "position_float" output: "q" op_type: "Add" }
+        "#)
+            .replace("INDEXED_INPUTS", r#"
+          input { name: "position_ids" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } dim { dim_param: "query" } } } } }
+          input { name: "logits_indices" type { tensor_type { elem_type: 7 shape { dim { dim_param: "logit_rows" } } } } }
+        "#)
+            .replace("LOGITS_NODES", r#"
+          node { input: "scores" output: "opposite" op_type: "Neg" }
+          node { input: "opposite" output: "first_row" op_type: "Unsqueeze" attribute { name: "axes" type: INTS ints: 1 } }
+          node { input: "scores" output: "last_row" op_type: "Unsqueeze" attribute { name: "axes" type: INTS ints: 1 } }
+          node { input: "first_row" input: "last_row" output: "all_scores" op_type: "Concat" attribute { name: "axis" type: INT i: 1 } }
+          node { input: "all_scores" input: "logits_indices" output: "logits" op_type: "Gather" attribute { name: "axis" type: INT i: 1 } }
+        "#)
+            .replace("LOGIT_ROWS", r#"dim { dim_param: "logit_rows" }"#)
+    } else {
+        graph
+            .replace("TOKEN_NODES", r#"node { input: "ids" output: "q" op_type: "Cast" attribute { name: "to" type: INT i: 1 } }"#)
+            .replace("LOGITS_NODES", r#"node { input: "scores" output: "logits" op_type: "Identity" }"#)
+            .replace("INDEXED_INPUTS", "")
+            .replace("LOGIT_ROWS", "")
+            .replace(r#"dim_param: "batch""#, "dim_value: 1")
+    };
+    std::fs::write(path.join(artifact), graph)?;
     let contract = |shape| TensorContract {
         dtype: "float32".into(),
         shape,
@@ -732,8 +752,8 @@ fn authored_symbolic_resident_package() -> anyhow::Result<tempfile::TempDir> {
     let seed = contract(vec![fixed(1), fixed(1), fixed(0), fixed(1)]);
     let io = DecoderAbi {
         token_input: Some("ids".into()),
-        position_ids_input: Some("position_ids".into()),
-        logits_indices_input: Some("logits_indices".into()),
+        position_ids_input: indexed.then(|| "position_ids".into()),
+        logits_indices_input: indexed.then(|| "logits_indices".into()),
         logits_output: Some("logits".into()),
         state_groups: vec![DecoderStateGroup {
             name: "kv".into(),
@@ -789,7 +809,11 @@ fn authored_symbolic_resident_package() -> anyhow::Result<tempfile::TempDir> {
                 max_sequence_length: Some(16),
                 port_contracts: [(
                     "logits".into(),
-                    contract(vec![fixed(1), TensorDimension::Any, fixed(2)]),
+                    contract(if indexed {
+                        vec![fixed(1), TensorDimension::Any, fixed(2)]
+                    } else {
+                        vec![fixed(1), fixed(2)]
+                    }),
                 )]
                 .into(),
             },
@@ -807,9 +831,18 @@ fn authored_symbolic_resident_package() -> anyhow::Result<tempfile::TempDir> {
 #[test]
 #[ignore = "requires device 0 and the configured CUDA cdylib discoverable by ordinary Engine selection"]
 fn explicit_cuda_symbolic_prefill_commits_chunks_and_restores_prior_owner() -> anyhow::Result<()> {
+    for indexed in [false, true] {
+        check_cuda_symbolic_prefill(indexed)
+            .with_context(|| format!("symbolic prefill with indexed roles = {indexed}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "native-cuda"))]
+fn check_cuda_symbolic_prefill(indexed: bool) -> anyhow::Result<()> {
     use crate::native_decode::resident::take_prefill_rows;
     use crate::pipeline::{GenerationBoundary, GenerationControl};
-    let package = authored_symbolic_resident_package()?;
+    let package = authored_symbolic_resident_package(indexed)?;
     let config = |device| {
         let mut config = EngineConfig {
             native_device: Some(device),
@@ -846,6 +879,11 @@ fn explicit_cuda_symbolic_prefill_commits_chunks_and_restores_prior_owner() -> a
     let expected = host.generate_in_session(host_id, first.clone())?;
     let actual = cuda.generate_in_session(id, first)?;
     assert_eq!(actual.token_ids, expected.token_ids);
+    if indexed {
+        // Position IDs add 0+1+2+3+4 to the token sum 9. Only the last
+        // logits row favors token 0 when the sum exceeds the threshold 10.
+        assert_eq!(actual.token_ids, [0]);
+    }
     assert_eq!(actual.logprobs, expected.logprobs);
     assert_eq!(actual.retained_cache_tokens, 5);
     assert_eq!(take_prefill_rows(), [5]);
@@ -889,20 +927,28 @@ fn explicit_cuda_symbolic_prefill_commits_chunks_and_restores_prior_owner() -> a
     assert_eq!(actual.retained_cache_tokens, 10);
     assert_eq!(take_prefill_rows(), [2, 2, 1]);
     assert!(prior());
+    if indexed {
+        assert_eq!(actual.token_ids, [0]);
+    }
     let continuation = request(vec![]);
     let expected = host.generate_in_session(host_id, continuation.clone())?;
     let actual = cuda.generate_in_session(id, continuation)?;
     assert_eq!(actual.logprobs, expected.logprobs);
     assert_eq!(actual.retained_cache_tokens, 11);
     assert_eq!(take_prefill_rows(), [1]);
+    let last = cuda
+        .resident_decoder_state
+        .retirement_probe()
+        .context("expected committed continuation state")?;
     cuda.close_session(id)?;
+    assert!(last());
     Ok(())
 }
 
 #[cfg(all(target_os = "linux", feature = "native-cuda"))]
 #[test]
 fn symbolic_cuda_prefill_authored_package_metadata() -> anyhow::Result<()> {
-    let package = authored_symbolic_resident_package()?;
+    let package = authored_symbolic_resident_package(true)?;
     let metadata = nxrt_metadata::load_metadata(&package.path().join("inference_metadata.yaml"))?;
     let io = metadata
         .decoder_io()
@@ -925,112 +971,31 @@ fn symbolic_cuda_prefill_authored_package_metadata() -> anyhow::Result<()> {
 
 #[cfg(all(target_os = "linux", feature = "native-cuda"))]
 #[test]
-#[ignore = "diagnostic on a pinned original trained GGUF and configured CUDA cdylib"]
-fn probe_original_qwen_indexed_cuda_boundary() -> anyhow::Result<()> {
-    use crate::native_decode::{NativeDecodeLoadOptions, NativeDecodeSession};
-    use nxrt_ep_api::abi::PluginDeviceGeometry;
-    let path = PathBuf::from(
-        std::env::var_os("QWEN25_CUDA_GGUF_TEST_FILE").context("set the pinned GGUF source")?,
-    );
-    let source = nxrt_model_io::gguf_source::GgufSourceSelection::exact(vec![path])?;
-    let mut config = EngineConfig {
-        native_device: Some(crate::NativeDecodeDevice::Cuda { index: Some(0) }),
-        context_limit: std::num::NonZeroUsize::new(128),
-        ..Default::default()
-    };
-    let Err(ingress) = Engine::prepare_gguf_source(
-        &source,
-        &config,
-        None,
-        crate::ModelLoadControl::uncancelled(),
-    ) else {
-        anyhow::bail!("explicit original-GGUF ingress unexpectedly widened");
-    };
-    eprintln!("GGUF_INGRESS_REFUSAL {ingress:#}");
-    let cuda = crate::engine::governor::explicit_cuda_selection(&config)?
-        .context("resolve CUDA selector")?;
-    config.native_device = Some(crate::NativeDecodeDevice::Cpu);
-    let prepared = Engine::prepare_gguf_source(
-        &source,
-        &config,
-        None,
-        crate::ModelLoadControl::uncancelled(),
-    )?
-    .for_execution(&config.gguf_import)?;
-    let original = prepared
-        .import()
-        .context("expected original imported source")?;
-    let metadata = prepared
-        .inference_metadata()
-        .context("expected imported metadata")?;
+fn indexed_cuda_prefill_rejects_conflicting_declared_logits_axis() -> anyhow::Result<()> {
+    use crate::engine::load::validate_symbolic_cuda_indexed_logits;
+
+    let package = authored_symbolic_resident_package(true)?;
+    let metadata = nxrt_metadata::load_metadata(&package.path().join("inference_metadata.yaml"))?;
     let io = metadata
         .decoder_io()
         .context("expected indexed decoder ABI")?;
-    let graph = prepared.execution_graph(original);
-    eprintln!(
-        "GGUF_ROLES ids={:?} pos={:?} indices={:?} mask={:?}",
-        io.token_input, io.position_ids_input, io.logits_indices_input, io.attention_mask_input
-    );
-    for &id in graph
-        .inputs()
-        .iter()
-        .take(7)
-        .chain(graph.outputs().iter().take(3))
-    {
-        let port = graph.value(id);
-        eprintln!(
-            "GGUF_PORT {:?} {:?} {:?}",
-            port.name,
-            port.dtype(),
-            port.shape()
-        );
-    }
-    let counts =
-        graph
-            .nodes()
-            .values()
-            .fold(std::collections::BTreeMap::new(), |mut counts, node| {
-                *counts
-                    .entry((node.domain(), node.op_type.as_str()))
-                    .or_insert(0usize) += 1;
-                counts
-            });
-    eprintln!(
-        "GGUF_OPERATOR_COUNTS {counts:?}; initializers={} keyed_files={}",
-        graph.initializers().len(),
-        original.keyed_files.len()
-    );
-    let engine = tiny_native_cold_engine()?;
-    let governor = engine.governor();
-    let authority =
-        crate::DeviceMemoryAuthority::new(crate::DeviceCompatibilityDomain::Cuda(0), 2u64 << 30);
-    let spec = cuda.spec(authority.clone(), PluginDeviceGeometry::Symbolic)?;
-    let result = NativeDecodeSession::load_symbolic_cuda_resident(
-        prepared.native_source(),
-        crate::NativeDecodeDevice::TrustedDevicePlugin(spec),
-        NativeDecodeLoadOptions {
-            onnx_load_limits: &config.onnx_load_limits,
-            state_scope: crate::ProcessorAllocationScope::external_host(
-                Arc::new(governor.memory().clone()),
-                &governor.process_memory_manager(),
-            )?,
-            parameter_overlay_sources: &[],
-            external_mapping_admission: Some(original.mapping.clone()),
-            keyed_weight_files: &original.keyed_files,
-            cpu_resources: governor.cpu_memory_resources(Default::default()),
-            cuda_offload_policy: None,
-            cuda_memory_governor: Arc::new(authority),
-            process_memory_manager: governor.process_memory_manager(),
-            io: Some(io),
-            metadata_max_len: Some(128),
-            key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,
-            decode_precision: nxrt_session::DecodePrecision::Model,
-            decode_batch: Some(1),
-        },
-    );
-    match result {
-        Ok(_) => eprintln!("GGUF_STRICT_LOAD_ADMITTED"),
-        Err(error) => eprintln!("GGUF_STRICT_LOAD_REFUSAL {error:#}"),
+    let model = package.path().join("model.onnx.textproto");
+    let source = std::fs::read_to_string(&model)?;
+    validate_symbolic_cuda_indexed_logits(&model, &Default::default(), io)?;
+    let output_dims = r#"dim { dim_param: "logit_rows" } dim { dim_value: 2 }"#;
+    assert!(source.contains(output_dims));
+    for incompatible in [r#"dim_param: "query""#, "dim_value: 2"] {
+        std::fs::write(
+            &model,
+            source.replace(
+                output_dims,
+                &format!("dim {{ {incompatible} }} dim {{ dim_value: 2 }}"),
+            ),
+        )?;
+        let error = validate_symbolic_cuda_indexed_logits(&model, &Default::default(), io)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("logits 'logits' axis 1"), "{error}");
     }
     Ok(())
 }

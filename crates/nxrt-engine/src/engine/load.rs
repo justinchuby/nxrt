@@ -1500,6 +1500,15 @@ impl Engine {
                     && config.fixed_pipeline.is_none()),
             "symbolic explicit CUDA prefill requires a single strict decoder; remove Host prefill, placement or split execution"
         );
+        if explicit_geometry == Some(PluginDeviceGeometry::Symbolic)
+            && let Some(io) = decoder_abi
+        {
+            validate_symbolic_cuda_indexed_logits(
+                &model_directory.model_path,
+                &config.onnx_load_limits,
+                io,
+            )?;
+        }
         let native_device = match explicit_cuda {
             Some(selection) => crate::NativeDecodeDevice::TrustedDevicePlugin(selection.spec(
                 governor.device_authority(),
@@ -2420,6 +2429,47 @@ fn compute_model_artifact_fingerprint(model_path: &Path, vocab_size: u64) -> Vec
         }
     }
     h.finalize().to_vec()
+}
+
+/// Check the declared output before permissive loader inference can replace its
+/// axes (for example, replacing `query` with `logit_rows` after a Gather).
+pub(super) fn validate_symbolic_cuda_indexed_logits(
+    model_path: &std::path::Path,
+    limits: &nxrt_loader::OnnxLoadLimits,
+    io: &nxrt_metadata::DecoderAbi,
+) -> anyhow::Result<()> {
+    use nxrt_metadata::TensorDimension::{Any, Fixed, Symbol};
+
+    let Some(indices) = io.logits_indices_input.as_deref() else {
+        return Ok(());
+    };
+    let tokens = io.token_input.as_deref().context(
+        "indexed CUDA prefill requires a declared token input; set the decoder token role",
+    )?;
+    let logits = io.logits_output.as_deref().context(
+        "indexed CUDA prefill requires a declared logits output; set the decoder logits role",
+    )?;
+    let contracts = crate::graph_port_contracts(model_path, limits)?;
+    let shape = |name: &str| {
+        contracts
+            .get(name)
+            .map(|port| port.shape.as_slice())
+            .with_context(|| format!("indexed CUDA prefill requires port '{name}'; correct its decoder role or export the missing port"))
+    };
+    let fixed_axes = [shape(tokens)?.first(), shape(indices)?.first()];
+    let shape = shape(logits)?;
+    anyhow::ensure!(
+        matches!(shape.len(), 2 | 3),
+        "indexed CUDA logits '{logits}' have declared shape {shape:?}; export [1, vocab] or [1, 1, vocab]"
+    );
+    for (axis, dim) in shape[..shape.len() - 1].iter().enumerate() {
+        anyhow::ensure!(
+            matches!(dim, Fixed(1) | Any)
+                || matches!(dim, Symbol(_)) && fixed_axes.contains(&Some(dim)),
+            "indexed CUDA logits '{logits}' axis {axis} is declared as {dim:?}; declare extent 1 or share the unit axis of '{tokens}' or '{indices}', not a query or state axis"
+        );
+    }
+    Ok(())
 }
 
 /// Fill the resolved decode ABI from the ONNX graph's declared ports when the
