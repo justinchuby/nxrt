@@ -234,8 +234,7 @@ impl NativeDecodeSession {
                 .context("trusted Device decoder position overflow; shorten the conversation")?;
             ensure!(
                 candidate.current.is_some() == (position != 0),
-                "trusted Device recurrent owners and decoder cursor disagree at position {}; reload the decoder",
-                position
+                "trusted Device recurrent owners and decoder cursor disagree at position {position}; reload the decoder"
             );
             self.check_fixed_attention_context(position, 1)?;
             let mut tensors = self.prepare_cpu_step_inputs(

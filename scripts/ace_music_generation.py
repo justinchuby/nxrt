@@ -426,6 +426,35 @@ def _text_workflows(out_dir, codes, tokenizer, seed):
         yield name, workflow, "lm_prelude"
 
 
+def _resident_text_program(root, workflow):
+    """Share sessions by component identity, keeping independent state per program."""
+    program = copy.deepcopy(workflow)
+    registry = root["components"]
+    aliases = {}
+    for key, component in program.pop("components").items():
+        # The policy, prefix helper and tied text head occupy the same logical
+        # slots as their music counterparts but have different graphs.
+        alias = key if registry.get(key) == component else component["implementation"]["artifact"].removesuffix(".onnx")
+        if registry.setdefault(alias, component) != component:
+            raise ValueError(f"Conflicting resident component {alias}. Use distinct graph artifacts.")
+        aliases[key] = alias
+
+    def bind(steps):
+        for step in steps:
+            if step["kind"] == "invoke":
+                step["component"] = aliases[step["component"]]
+            elif step["kind"] == "loop":
+                bind(step["steps"])
+
+    bind(program["steps"])
+    for group in program["serving"]["state_service"]["groups"].values():
+        if "port_templates" in group:
+            group["port_templates"] = {
+                aliases[key]: ports for key, ports in group["port_templates"].items()
+            }
+    return program
+
+
 def _planned_song(out_dir, root, seed):
     """Use a completed LM prefix and independent DiT token rows supplied by the caller."""
     workflow = copy.deepcopy(root)
@@ -909,8 +938,15 @@ def _publish_variants(
         ("continue_codes", _continuation(out_dir, codes), "lm_prelude"),
     ]
     if text_variants is not None:
-        entries.extend(_text_workflows(out_dir, codes, *text_variants))
-        entries.append(("planned", _planned_song(out_dir, root, text_variants[1]), "lm_prelude"))
+        text_entries = list(_text_workflows(out_dir, codes, *text_variants))
+        entries.extend(text_entries)
+        planned = _planned_song(out_dir, root, text_variants[1])
+        text_programs = {
+            name: _resident_text_program(planned, spec) for name, spec, _ in text_entries
+        }
+        planned.setdefault("manifest", {})["resident_programs"] = list(text_programs)
+        learned.add("text_coda")
+        entries.append(("planned", planned, "lm_prelude"))
     if draft_depth is not None:
         if __package__:
             from . import ace_music_speculative
@@ -928,6 +964,8 @@ def _publish_variants(
             if name == "generate"
             else {**package, "pipeline": {"workflow": workflow}}
         )
+        if name == "planned":
+            doc["pipeline"]["additional_workflows"] = text_programs
         if name in ("plan", "abc", "planned"):
             doc["package"] = {"tokenizer": {
                 **package["package"]["tokenizer"],

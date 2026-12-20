@@ -100,15 +100,17 @@ cargo build --release -p nxrt-engine --no-default-features --example run_workflo
 python scripts/run_ace_music_planned.py "$MODEL" "A gentle solo piano waltz" out
 ```
 
-The reference runner launches a fresh Native CPU process per variant
-by default. For a plugin with mapped weight support, append
+The reference runner opens `planned` once. Its named `plan` and `abc`
+workflows share the prelude, recurrent block and text projection sessions.
+The root then uses the same prelude and recurrent block for music tokens.
+Native CPU is the default. For a plugin with mapped weight support, append
 `--mapped-plugin PROVIDER LIBRARY`, e.g.
 `--mapped-plugin ml_drift:metal "$DRIFT_PLUGIN"`.
 It writes the generated plan, score, raw tensors, stage timings and
 `song.wav` under the output directory. It uses the score header to
 resolve the tempo, key and metre. Supply `--lyrics lyrics.txt` and
 `--lyrics-language en` for vocals. This path rejects incomplete stages
-and uses the exported seed. It does not reuse KV between processes.
+and uses the exported seed. Each program starts with its own empty KV, convolution and recurrent state.
 
 For lyrics with a fixed plan, add `--lyrics-language en` (or another lowercase language
 code) at export. Send the caption in `input` and lyrics in `instructions`
