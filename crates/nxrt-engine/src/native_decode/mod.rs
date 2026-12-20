@@ -4192,8 +4192,7 @@ impl NativeDecodeSession {
             let position = candidate.position();
             anyhow::ensure!(
                 prefix.tokens() == position && position < prompt_tokens.len(),
-                "trusted Device decoder requires a nonempty append at position {}; extend the committed prefix",
-                position
+                "trusted Device decoder requires a nonempty append at position {position}; extend the committed prefix"
             );
             position
         } else if let PreparedPrompt::Exact { tokens } = prefix {
