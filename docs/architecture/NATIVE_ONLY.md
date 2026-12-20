@@ -253,3 +253,12 @@ work without appending the previous turn a second time. In continuous
 batching, report each physical interleaved row forward separately. Busy
 slots count all active requests when a forward runs. Two active CPU slots
 can therefore yield two busy slots per forward with one row advancing.
+
+### Reference benchmarks
+
+Use `profile_native` for product measurements and `profile_decode` for
+the direct ORT reference. The comparison tools open an independent ORT
+session. They share sampling primitives with Native but omit product
+scheduling and output transactions, so timings include different host
+work. Both multi-turn arms render the whole conversation. Compare token
+IDs before reusing a prefix and replay the last unprocessed token once.

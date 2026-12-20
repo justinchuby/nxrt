@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Direct ORT benchmark loops and sampling configuration. Compare against Native through its public API.
 - Criterion and decode-gap benchmark harness for `nxrt` and native runtime throughput/latency measurement.
 - Native checkpoint probes, offline placement experiments and replay of calibrated plans.
 

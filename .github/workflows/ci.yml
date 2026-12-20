@@ -862,6 +862,8 @@ jobs:
           test -n "$packages" || { echo "::error::lane 'ort-backed' resolved to an empty package set"; exit 1; }
           cargo test --locked $packages -- --test-threads=1
           . ./scripts/test_step.sh
+          run_test_step "ORT prefix reference" \
+            cargo test --locked -p nxrt-bench --no-default-features --features bench-ort --lib ort_reference::tests::reference_append_matches_cold_replay -- --ignored --exact
           run_test_step "ORT package reference" \
             cargo test --locked -p nxrt-serving --lib model_hub::package::tests::ort_reference_package_lifecycle -- --ignored --exact
           run_test_step "ORT paged KV reference" \

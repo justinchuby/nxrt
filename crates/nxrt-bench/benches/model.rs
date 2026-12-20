@@ -2,8 +2,7 @@ use criterion::{
     BatchSize, BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main,
 };
 use nxrt_bench::fixture_path;
-use nxrt_engine::{Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest};
-use nxrt_ort::SessionOptions;
+use nxrt_engine::{Engine, EngineConfig, GeneratePrompt, GenerateRequest};
 
 fn request(prompt: impl Into<GeneratePrompt>, max_new_tokens: usize) -> GenerateRequest {
     let mut request = GenerateRequest::new(prompt);
@@ -15,15 +14,7 @@ fn request(prompt: impl Into<GeneratePrompt>, max_new_tokens: usize) -> Generate
 
 fn engine(fixture: &str) -> Engine {
     let fixture = fixture_path(fixture);
-    Engine::from_dir_with_session_options(
-        &fixture,
-        EngineConfig {
-            decode_backend: EngineDecodeBackend::Ort,
-            ..Default::default()
-        },
-        SessionOptions::default().with_intra_op_threads(1),
-    )
-    .expect("tiny model fixture must load")
+    Engine::from_dir(&fixture, EngineConfig::default()).expect("tiny model fixture must load")
 }
 
 fn e2e_tokens_per_second(c: &mut Criterion) {

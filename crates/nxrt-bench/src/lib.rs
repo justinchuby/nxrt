@@ -167,3 +167,6 @@ mod tokenizer_tests {
         );
     }
 }
+
+#[cfg(any(feature = "bench-ort", feature = "bench-native"))]
+pub mod ort_reference;
