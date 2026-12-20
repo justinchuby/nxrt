@@ -639,6 +639,9 @@ fn admits_source_node<'g>(
             || crate::packed_matmul::accepts_graph(effective)
             || crate::packed_grouped::accepts_graph(effective);
     }
+    if effective.op_type == "Pad" {
+        return matches!(effective.outputs(), [Some(output)] if constant_pad_schema(graph,effective,*output,version));
+    }
     if effective.op_type == "MatMul" {
         return graph_float_matmul_fits_primitive(graph, effective)
             || matmul_result_is_shape_only(graph, effective);
@@ -8520,6 +8523,18 @@ fn constant_pad_tail(graph: &Graph, value: ValueId, shape: &[usize]) -> Option<u
     extent.checked_sub(tail)
 }
 
+// Whole-graph lowering supports only constant padding. The standalone
+// kernel also implements edge and reflection, so leave those nodes to it.
+fn constant_pad_schema(graph: &Graph, node: &Node, output: ValueId, opset: u64) -> bool {
+    use nxrt_ir::Attribute;
+    graph.value(output).dtype() == DataType::Float32
+        && opset >= 11
+        && (2..=if opset >= 18 { 4 } else { 3 }).contains(&node.inputs().len())
+        && node.attributes.iter().all(|(key, attr)| {
+            key == "mode" && matches!(attr, Attribute::String(mode) if mode == b"constant")
+        })
+}
+
 fn emit_pad(
     graph: &Graph,
     builder: &mut Builder,
@@ -8529,14 +8544,7 @@ fn emit_pad(
     output: ValueId,
     opset: u64,
 ) -> Result<Value> {
-    use nxrt_ir::Attribute;
-    if graph.value(output).dtype() != DataType::Float32
-        || opset < 11
-        || !(2..=if opset >= 18 { 4 } else { 3 }).contains(&node.inputs().len())
-        || !node.attributes.iter().all(|(key, attr)| {
-            key == "mode" && matches!(attr, Attribute::String(mode) if mode == b"constant")
-        })
-    {
+    if !constant_pad_schema(graph, node, output, opset) {
         return Err(unsupported(node, "Pad requires constant FP32 padding"));
     }
     let pads = constant_i64(graph, node, 1)?;
@@ -15390,4 +15398,23 @@ fn metal_batched_convolution_preserves_tiles_and_tails() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn nonconstant_padding_is_left_to_the_standalone_kernel() {
+    use nxrt_ir::{Attribute, NodeId, static_shape};
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_value(DataType::Float32, static_shape([4]));
+    let pads = graph.create_value(DataType::Int64, static_shape([2]));
+    let out = graph.create_value(DataType::Float32, static_shape([6]));
+    let mut n = Node::new(NodeId(0), "Pad", vec![Some(x), Some(pads)], vec![out]);
+    for mode in ["constant", "edge", "reflect"] {
+        n.attributes
+            .insert("mode".into(), Attribute::String(mode.as_bytes().to_vec()));
+        assert_eq!(
+            admits_source_node(&graph, &n, &OnceCell::new(), &|| true),
+            mode == "constant"
+        );
+    }
 }
