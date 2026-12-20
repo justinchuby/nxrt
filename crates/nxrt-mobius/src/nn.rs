@@ -20,6 +20,20 @@ fn compute_dtype(dtype: DataType) -> Result<()> {
         )))
     }
 }
+/// Construct state or padding in its final storage type, including empty KV axes.
+pub(crate) fn zeros(op: &mut OpBuilder<'_>, shape: Input<'_>, dtype: DataType) -> Result<Value> {
+    compute_dtype(dtype)?;
+    if dtype == DataType::Float32 {
+        return op.onnx("ConstantOfShape", &[shape], &[]);
+    }
+    let zero = nxrt_ir::TensorData::from_raw(dtype, vec![1], vec![0; dtype.byte_size()]);
+    op.onnx(
+        "ConstantOfShape",
+        &[shape],
+        &[("value", Attribute::Tensor(zero))],
+    )
+}
+
 /// Read an original parameter using an explicit computation precision policy.
 /// This constructs graph operations; the canonical loader retains the payload.
 pub fn read_parameter(
@@ -826,6 +840,7 @@ pub use compression_boundaries::{
     CompressionQueryBoundaries, CompressionQueryInputs, CompressionQueryOutputs,
 };
 mod indexed_sparse_attention;
+pub(crate) mod sparse_mask;
 pub use indexed_sparse_attention::{
     IndexedSparseAttention, IndexedSparseAttentionConfig, IndexedSparseAttentionInputs,
     IndexedSparseAttentionOutputs,

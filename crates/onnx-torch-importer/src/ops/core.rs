@@ -1438,15 +1438,26 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
                 .opt_ints_arg("shifts", 1)?
                 .ok_or_else(|| ctx.err("aten.roll requires shifts"))?;
             let dims = ctx.opt_ints_arg("dims", 2)?;
-            match dims {
+            match dims.filter(|ds| !ds.is_empty()) {
                 None => {
+                    let [shift] = shifts.as_slice() else {
+                        return Err(
+                            ctx.err("aten.roll without dimensions requires exactly one shift")
+                        );
+                    };
+                    if ctx.builder.rank(x) == Some(1) {
+                        return Ok(vec![roll_axis(ctx, x, *shift, 0)?]);
+                    }
                     let orig_shape = ctx.builder.shape(x, None, None);
                     let neg1 = ctx.builder.const_i64_vec(&[-1]);
                     let flat = ctx.builder.reshape(x, neg1, false);
-                    let rolled = roll_axis(ctx, flat, shifts[0], 0)?;
+                    let rolled = roll_axis(ctx, flat, *shift, 0)?;
                     Ok(vec![ctx.builder.reshape(rolled, orig_shape, true)])
                 }
                 Some(ds) => {
+                    if shifts.len() != ds.len() {
+                        return Err(ctx.err("aten.roll requires one shift per dimension"));
+                    }
                     for (&sh, &d) in shifts.iter().zip(ds.iter()) {
                         x = roll_axis(ctx, x, sh, d)?;
                     }
@@ -2214,28 +2225,46 @@ fn axis_dim_size(ctx: &mut LoweringCtx<'_, '_>, x: ValueId, dim: i64) -> Result<
 }
 
 fn roll_axis(ctx: &mut LoweringCtx<'_, '_>, x: ValueId, shift: i64, dim: i64) -> Result<ValueId> {
-    let (norm_dim, dim_size) = axis_dim_size(ctx, x, dim)?;
+    let norm_dim = match ctx.builder.rank(x) {
+        Some(rank) => ctx.normalize_axis(dim, rank)?,
+        None => dim,
+    };
+    if shift == 0 {
+        return Ok(x);
+    }
+    let extent = ctx
+        .builder
+        .known_shape(x)
+        .and_then(|s| s.get(norm_dim as usize))
+        .and_then(|d| d.as_static())
+        .and_then(|n| i64::try_from(n).ok());
+    let (dim_size, split_pt) = if let Some(n) = extent {
+        let right = shift.rem_euclid(n.max(1));
+        if right == 0 {
+            return Ok(x);
+        }
+        (
+            ctx.builder.const_i64_vec(&[n]),
+            ctx.builder.const_i64_vec(&[n - right]),
+        )
+    } else if matches!(shift, -1 | 1) {
+        // A single step fits every nonempty axis. Slice clamps both bounds
+        // to zero for an empty input, so this also works without Shape.
+        (
+            ctx.builder.const_i64_vec(&[i64::MAX]),
+            ctx.builder.const_i64_vec(&[-shift]),
+        )
+    } else {
+        let (_, size) = axis_dim_size(ctx, x, dim)?;
+        // Slice accepts negative offsets. Floor Mod gives a right rotation
+        // in [0,n), so negating it is safe even when shift is i64::MIN.
+        let one = ctx.builder.const_i64_vec(&[1]);
+        let safe_dim = ctx.builder.max2(size, one);
+        let shift_t = ctx.builder.const_i64_vec(&[shift]);
+        let right = ctx.builder.remainder(shift_t, safe_dim)?;
+        (size, ctx.builder.neg(right))
+    };
     let zero = ctx.builder.const_i64_vec(&[0]);
-    let one = ctx.builder.const_i64_vec(&[1]);
-    // Guard against Mod-by-zero when the rolled axis has extent 0.
-    let safe_dim = ctx.builder.max2(dim_size, one);
-    let shift_t = ctx.builder.const_i64_vec(&[shift]);
-    // split_pt = (safe_dim - (shift % safe_dim)) % safe_dim, clamped to 0 when dim_size == 0.
-    let rem = ctx.builder.emit1(
-        "Mod",
-        vec![Some(shift_t), Some(safe_dim)],
-        DataType::Int64,
-        vec![("fmod", Attribute::Int(0))],
-    );
-    let raw_split = ctx.builder.sub(safe_dim, rem);
-    let raw_pt = ctx.builder.emit1(
-        "Mod",
-        vec![Some(raw_split), Some(safe_dim)],
-        DataType::Int64,
-        vec![("fmod", Attribute::Int(0))],
-    );
-    let is_empty = ctx.builder.equal(dim_size, zero);
-    let split_pt = ctx.builder.where_op(is_empty, zero, raw_pt);
     let axes = ctx.builder.const_i64_vec(&[norm_dim]);
     let tail = ctx.builder.slice(x, split_pt, dim_size, Some(axes), None);
     let head = ctx.builder.slice(x, zero, split_pt, Some(axes), None);

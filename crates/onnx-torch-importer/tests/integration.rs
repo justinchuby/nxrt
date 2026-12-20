@@ -3529,3 +3529,83 @@ fn one_hot_uses_native_depth_and_typed_values() {
         assert_eq!(outs[0].to_vec_i64(), [0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
     }
 }
+
+#[test]
+fn roll_uses_static_offsets_or_one_floor_mod() {
+    for (dynamic, shift, dims) in [
+        (false, 1, vec![-1]),
+        (false, 5, vec![0]),
+        (true, -7, vec![0]),
+        (true, 1, vec![0]),
+        (true, -1, vec![0]),
+        (true, 0, vec![0]),
+        (true, i64::MIN, vec![0]),
+        (false, -1, vec![]),
+    ] {
+        let tensor = |n: &str| json!({"as_tensor":{"name":n}});
+        let mut meta = dense_meta(7, &[5]);
+        if dynamic {
+            meta["sizes"][0] = json!({"as_expr":{"expr_str":"Symbol('s0')"}});
+        }
+        let ep = wrap_ep(
+            json!({
+                "inputs":[tensor("x")],"outputs":[tensor("y")],
+                "nodes":[{"target":"torch.ops.aten.roll.default","inputs":[
+                    {"name":"self","arg":tensor("x"),"kind":1},
+                    {"name":"shifts","arg":{"as_ints":[shift]},"kind":1},
+                    {"name":"dims","arg":{"as_ints":dims},"kind":1}],
+                    "outputs":[tensor("y")],"metadata":{},"name":"roll"}],
+                "tensor_values":{"x":meta,"y":meta},"sym_int_values":{},"sym_bool_values":{}
+            }),
+            json!({"input_specs":[{"user_input":{"arg":tensor("x")}}],
+                   "output_specs":[{"user_output":{"arg":tensor("y")}}]}),
+            Some(vec!["x"]),
+        );
+        let import = |model: &Value| {
+            let mut b = Pt2FixtureBuilder::new("package/");
+            b.add_model("model", model, &json!({"config":{}}), &json!({"config":{}}));
+            import_pt2_bytes(&b.build(), &ImportOptions::default())
+        };
+        if dims.is_empty() {
+            for (axes, message) in [
+                (vec![], "exactly one shift"),
+                (vec![0], "one shift per dimension"),
+            ] {
+                let mut invalid = ep.clone();
+                let inputs = &mut invalid["graph_module"]["graph"]["nodes"][0]["inputs"];
+                inputs[1]["arg"] = json!({"as_ints":[1,2]});
+                inputs[2]["arg"] = json!({"as_ints":axes});
+                let error = import(&invalid)
+                    .err()
+                    .expect("malformed roll must fail")
+                    .to_string();
+                assert!(error.contains(message), "{error}");
+            }
+        }
+        let imported = import(&ep).unwrap();
+        let count = |op: &str| {
+            imported
+                .graph
+                .nodes()
+                .values()
+                .filter(|n| n.op_type == op)
+                .count()
+        };
+        assert_eq!(
+            count("Mod"),
+            usize::from(dynamic && shift.unsigned_abs() > 1)
+        );
+        assert_eq!(count("Where"), 0);
+        if shift == 5 || shift == 0 {
+            assert_eq!(count("Slice"), 0);
+        }
+        let mut session = native_cpu_session(imported);
+        for n in if dynamic { vec![5, 0, 1, 3] } else { vec![5] } {
+            let mut values = (0..n).map(|i| i as f32).collect::<Vec<_>>();
+            let x = Tensor::from_f32(&[n], &values).unwrap();
+            let out = session.run(&[("x", &x)]).unwrap();
+            values.rotate_right(shift.rem_euclid(n.max(1) as i64) as usize);
+            assert_eq!(out[0].to_vec_f32(), values);
+        }
+    }
+}
