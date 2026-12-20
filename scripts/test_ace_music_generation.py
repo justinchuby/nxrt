@@ -222,18 +222,21 @@ class PackageTest(FloatWorkflowTest):
                 )
 
     def test_stream_prefix_and_tail_are_contiguous(self):
-        for first, chunk in [(96, None), (None, 112), (96, 112), (33, 64)]:
+        for first, chunk, expected in [
+            (None, None, 96), (None, 112, 80), (None, 64, 48), (None, 33, 33),
+            (96, None, 96), (96, 112, 96), (33, 64, 33),
+        ]:
             with self.subTest(first=first, chunk=chunk):
-                self.check_stream_windows(first, chunk)
+                self.check_stream_windows(first, chunk, expected)
 
-    def check_stream_windows(self, first, chunk):
+    def check_stream_windows(self, first, chunk, expected):
         import json
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.publish(root, first, chunk=chunk)
             chunk = chunk or 128
-            first = first or chunk
+            first = expected
             stride = chunk - 32
             stream = json.loads((root / "stream.yaml").read_text())["pipeline"][
                 "workflow"
@@ -480,9 +483,9 @@ class PackageTest(FloatWorkflowTest):
                     (edge["first"], edge["stride"])
                     for edge in stream["manifest"]["window_edges"]
                 ],
-                [(144, 96), (128, 96)],
+                [(112, 96), (96, 96)],
             )
-            self.assertNotIn("stream_open_codec_window", full["components"])
+            self.assertIn("stream_open_codec_window", full["components"])
             self.assertNotIn("lm_coda", workflows["render"]["components"])
             self.assertNotIn("audio_decoder", workflows["codes"]["components"])
             adapter = full["components"]["speech_text_assembly"]
@@ -495,6 +498,7 @@ class PackageTest(FloatWorkflowTest):
                     "speech_text_assembly",
                     "stream_audio_plan",
                     "stream_open_denoise_window",
+                    "stream_open_codec_window",
                 }:
                     for variant in ("codes", "render"):
                         self.assertNotIn(name, workflows[variant]["components"])
