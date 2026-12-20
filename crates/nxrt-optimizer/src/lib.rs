@@ -60,7 +60,7 @@ pub use fusion::{CONTRIB_DOMAIN, FusionPattern, OpFusion, PatternMatch, default_
 pub use grouped_matmul::GroupedMatMulTransposeFusion;
 pub use microsoft_lowering::{MicrosoftDomainLowering, MicrosoftDomainLoweringConfig};
 use nxrt_ir::graph_rewrite::{OptimizationPass, OptimizerError, PassContext, Result};
-pub use pass::run_passes;
+pub use pass::{run_folding_passes, run_passes};
 pub use recognition::RecognitionRule;
 pub use standard_fusion::{StandardOpFusion, StandardOpFusionConfig};
 

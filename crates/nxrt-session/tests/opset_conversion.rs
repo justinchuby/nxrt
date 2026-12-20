@@ -36,12 +36,19 @@ struct ReluVersionProvider {
     seen: Arc<Mutex<Vec<u64>>>,
     compiled: Arc<Mutex<Vec<u64>>>,
     max_opset: u64,
-    preparation: nxrt_ep_api::GraphPreparation,
+    optimize: bool,
 }
 
 impl nxrt_ep_api::ExecutionProvider for ReluVersionProvider {
-    fn graph_preparation(&self, _: &Graph) -> nxrt_ep_api::GraphPreparation {
-        self.preparation
+    fn optimize_graph(
+        &self,
+        graph: &mut Graph,
+        ctx: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        if self.optimize {
+            nxrt_ep_ops::optimize::standard(graph, ctx, self)?;
+        }
+        Ok(())
     }
 
     fn name(&self) -> &str {
@@ -2862,7 +2869,7 @@ fn compatible_opset_bumps_keep_layout_sensitive_primary() {
     let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
     let compiled = Arc::new(Mutex::new(Vec::new()));
     let primary = Arc::new(ReluVersionProvider {
-        preparation: nxrt_ep_api::GraphPreparation::STANDARD,
+        optimize: true,
         cpu: cpu.clone(),
         seen: Default::default(),
         compiled: compiled.clone(),
@@ -2898,7 +2905,7 @@ fn compatible_opset_bumps_check_primary_and_additional_provider_claims() {
     let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let primary = Arc::new(ReluVersionProvider {
-        preparation: nxrt_ep_api::GraphPreparation::STANDARD,
+        optimize: true,
         cpu: cpu.clone(),
         seen: seen.clone(),
         compiled: Default::default(),
@@ -2953,7 +2960,7 @@ fn configured_cpu_fallback_participates_in_opset_checks() {
     let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
     let limited = |max_opset| {
         Arc::new(ReluVersionProvider {
-            preparation: nxrt_ep_api::GraphPreparation::STANDARD,
+            optimize: true,
             cpu: cpu.clone(),
             seen: Default::default(),
             compiled: Default::default(),
@@ -3021,7 +3028,7 @@ fn strict_conversion_checks_if_bodies_but_does_not_require_an_if_kernel() {
     let limited = InferenceSession::builder()
         .model_graph(graph, weights)
         .execution_provider(Arc::new(ReluVersionProvider {
-            preparation: nxrt_ep_api::GraphPreparation::STANDARD,
+            optimize: true,
             cpu: Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
             seen: Default::default(),
             compiled: Default::default(),
@@ -3053,7 +3060,7 @@ fn source_provider_retains_imports_attributes_optional_slots_and_dead_nodes() {
         seen: seen.clone(),
         compiled: Default::default(),
         max_opset: 29,
-        preparation: Default::default(),
+        optimize: false,
     });
     let session = InferenceSession::builder()
         .model_graph(g, Default::default())
@@ -3080,14 +3087,14 @@ fn declined_candidate_does_not_upgrade_the_next_provider() {
         seen: Default::default(),
         compiled: Default::default(),
         max_opset: 0,
-        preparation: nxrt_ep_api::GraphPreparation::STANDARD,
+        optimize: true,
     });
     let second = Arc::new(ReluVersionProvider {
         cpu,
         seen: Default::default(),
         compiled: Default::default(),
         max_opset: 29,
-        preparation: Default::default(),
+        optimize: false,
     });
     // Folding removes this dead node even if version conversion declines.
     // The next candidate must receive both original nodes.
@@ -3132,7 +3139,7 @@ fn raw_schema_decline_allows_later_upgrade() {
         seen: Default::default(),
         compiled: Default::default(),
         max_opset: 29,
-        preparation: Default::default(),
+        optimize: false,
     });
     let session = InferenceSession::builder()
         .model_graph(g, Default::default())
@@ -3140,4 +3147,29 @@ fn raw_schema_decline_allows_later_upgrade() {
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import(""), Some(29));
+}
+
+#[test]
+fn folding_respects_optimization_level_with_pinned_opsets() {
+    for (level, folded) in [("none", false), ("basic", true), ("all", true)] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 17);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 3]));
+        let y = graph.create_named_value("y", DataType::Int64, static_shape([2]));
+        graph.add_input(x);
+        graph.add_output(y);
+        graph.insert_node(Node::new(NodeId(0), "Shape", vec![Some(x)], vec![y]));
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("optimization", level)
+            .option("opset_conversion", "none")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import(""), Some(17));
+        assert_eq!(session.graph().is_initializer(y), folded, "{level}");
+        assert_eq!(session.graph().num_nodes(), usize::from(!folded), "{level}");
+        let x = Tensor::from_f32(&[2, 3], &[0.; 6]).unwrap();
+        let result = session.run(&[("x", &x)]).unwrap();
+        assert_eq!(result[0].to_vec_i64(), [2, 3]);
+    }
 }

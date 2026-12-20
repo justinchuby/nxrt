@@ -9,6 +9,29 @@ pub struct FallbackRequest<'a> {
     pub report: &'a ExecutionProviderFallbackReport,
 }
 
+fn optimize_candidate(
+    graph: &mut Graph,
+    ep: &dyn ExecutionProvider,
+    options: &SelectedBuildOptions,
+) -> Result<()> {
+    let Some(ctx) = &options.pass_context else {
+        return Ok(());
+    };
+    ep.optimize_graph(graph, ctx)
+        .map_err(crate::PreparationError::from)?;
+    if let Err(error) = nxrt_loader::validate_native_operators(graph) {
+        // A later provider may support a newer schema for these operands.
+        // Shared structural errors were already rejected before placement.
+        if options.ordered_probe {
+            return Err(RuntimeError::OrderedProviderDeclined {
+                reason: format!("{}: {error}", ep.name()),
+            });
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 pub(super) fn prepare(
     mut graph: Graph,
     weights: Arc<WeightStore>,
@@ -113,9 +136,7 @@ fn place_graph(
     // Save the source before any provider-owned work, including weight
     // derivation. A fallback must see the same graph as the first provider.
     let graph_before_ep_passes = (ep.device_type() == DeviceType::Cuda).then(|| graph.clone());
-    if let Some(prepare) = &options.prepare_candidate {
-        prepare(graph, weights, ep)?;
-    }
+    optimize_candidate(graph, ep.as_ref(), options)?;
     // Fold pure weight derivations before EP partitioning so they do not
     // allocate accelerator buffers or recompute constant weights on each run.
     if options.allow_weight_precomputation
@@ -193,9 +214,7 @@ fn place_graph(
         artifact_transaction.rebind(Arc::clone(&cpu))?;
         *graph = graph_before_ep_passes;
         *ep = cpu;
-        if let Some(prepare) = &options.prepare_candidate {
-            prepare(graph, weights, ep)?;
-        }
+        optimize_candidate(graph, ep.as_ref(), options)?;
         crate::run_ep_scoped_passes(
             graph,
             weights,

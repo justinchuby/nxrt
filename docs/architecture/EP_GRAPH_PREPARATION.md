@@ -79,17 +79,29 @@ global and a provider-selected optimization pipeline.
 
 | Entry point | Default behavior |
 | --- | --- |
-| Native CPU | Select `GraphPreparation::STANDARD` for automatic per-domain conversion, folding and portable fusions. Refresh inferred facts through `GraphPipeline`. |
-| Native CUDA and AMD GPU | Select the same recipe and separately allow accelerator weight precomputation. CUDA fallback restores the pre-rewrite graph and asks the replacement provider for its recipe. |
+| Native CPU | Call `nxrt_ep_ops::optimize::standard` for automatic per-domain conversion, folding and portable fusions. Refresh inferred facts through `GraphPipeline`. |
+| Native CUDA and AMD GPU | Call the same helper and separately allow accelerator weight precomputation. CUDA fallback restores the pre-rewrite graph and runs the replacement provider’s own optimization code. |
 | Drift plugin | Keep source opsets and physical arities. Match GGUF and projection patterns before applying literal attribute defaults to the private region. The plugin checks the resulting executable partition against the original boundary. |
-| QNN, ANE and providers without a recipe | Keep source versions and topology for their own matching and compilation. A provider can still request custom passes. |
-| External plugin | No new C ABI dependency. Preserve the existing composite contract for dedicated fallback boundary passes. Keep fallback compute fusions after plugin claims. Never inherit the fallback's portable recipe. |
+| QNN, ANE and providers using the default hook | Keep source versions and topology for their own matching and compilation. A provider can still request custom passes. |
+| External plugin | No new C ABI dependency. Preserve the existing composite contract for dedicated fallback boundary passes. Keep fallback compute fusions after plugin claims. Never inherit the fallback's native optimization passes. |
 | Ordered and heterogeneous placement | Give each ordered probe an independent source candidate. Plan mixed placement in source IDs and prepare extracted partitions after assignment. Copy IR and domain imports into each scope. |
 
-`ExecutionProvider::graph_preparation` defaults to all fields off. A native
-provider can select just folding with `GraphPreparation { fold_constants:
-true, ..Default::default() }`. Providers needing other targets can use the
-ONNX tooling directly. `Canonicalization` also implements the IR
+`ExecutionProvider::optimize_graph` receives a private mutable graph and an
+IR pass context. The default implementation leaves the graph unchanged.
+An EP that wants only version conversion can call
+`nxrt_ep_ops::optimize::upgrade(graph, ctx, self)`. Providers can also
+compose their own `GraphPipeline` stages. The optional `onnx-passes`
+feature in `nxrt-ep-ops` supplies the shared native helpers.
+
+`optimization=all` invokes the provider hook. The shared standard helper
+retains bounded folding and dead-node elimination before and after fusion.
+An explicit `optimization=basic` runs only the existing folding and cleanup
+pipeline at ingress. `optimization=none` skips both paths. The separate
+accelerator weight precomputation still requires host and provider permission.
+Strict conversion pins the resulting imports for subsequent automatic passes.
+Disabled conversion and export also pin imports.
+
+`Canonicalization` also implements the IR
 `OptimizationPass` interface for existing provider pass lists. Apply it to a
 private scope. Optional input and output padding remain independent because
 some kernels inspect physical operand counts.

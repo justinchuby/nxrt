@@ -124,7 +124,7 @@ fn build_selected(
         environment,
         SelectedBuildOptions {
             allow_weight_precomputation: true,
-            prepare_candidate: None,
+            pass_context: None,
             require_cuda,
             ordered_probe: false,
             preserve_single_opset: false,

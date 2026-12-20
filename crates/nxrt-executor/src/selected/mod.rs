@@ -739,49 +739,8 @@ fn scan_list_attr(node: &Node, name: &str, count: usize, default: i64) -> Result
 
 pub use crate::is_control_flow_op;
 
-/// Whether `(op_type, domain)` is an ONNX sequence op the executor handles
-/// directly. Like control-flow ops these are handled
-/// at the executor level rather than as leaf [`Kernel`](nxrt_ep_api::Kernel)s
-/// because a `Kernel` sees only tensor views, never a sequence
-/// runtime value. Kept as a small self-contained routing predicate (mirroring
-/// [`is_control_flow_op`]) so it never collides with the EP kernel registry.
-pub fn is_sequence_op(op_type: &str, domain: &str) -> bool {
-    is_zip_map(op_type, domain)
-        || domain.is_empty()
-            && matches!(
-                op_type,
-                "SequenceEmpty"
-                    | "SequenceConstruct"
-                    | "SequenceInsert"
-                    | "SequenceErase"
-                    | "SequenceAt"
-                    | "SequenceLength"
-                    | "SplitToSequence"
-                    | "ConcatFromSequence"
-            )
-}
-
-fn is_zip_map(op_type: &str, domain: &str) -> bool {
-    use nxrt_ir::ml_maps::MapOperator;
-    MapOperator::from_tag(op_type, domain) == Some(MapOperator::ZipMap)
-}
-
-fn is_dict_vectorizer(op_type: &str, domain: &str) -> bool {
-    use nxrt_ir::ml_maps::MapOperator;
-    MapOperator::from_tag(op_type, domain) == Some(MapOperator::DictVectorizer)
-}
-
-fn is_cast_map(op_type: &str, domain: &str) -> bool {
-    use nxrt_ir::ml_maps::MapOperator;
-    MapOperator::from_tag(op_type, domain) == Some(MapOperator::CastMap)
-}
-
-pub fn is_container_op(op_type: &str, domain: &str) -> bool {
-    is_sequence_op(op_type, domain)
-        || is_dict_vectorizer(op_type, domain)
-        || is_cast_map(op_type, domain)
-        || optional_ops::is_optional_op(op_type, domain)
-}
+use nxrt_ep_api::capability::{is_cast_map, is_dict_vectorizer, is_zip_map};
+pub use nxrt_ep_api::capability::{is_container_op, is_sequence_op};
 
 pub fn executor_owns_node(node: &Node) -> bool {
     is_control_flow_op(&node.op_type, node.domain())

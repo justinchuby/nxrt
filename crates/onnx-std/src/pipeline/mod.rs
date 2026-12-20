@@ -351,5 +351,67 @@ fn upgrade_scope(graph: &mut Graph, source: i64, target: i64) -> Result<()> {
     Ok(())
 }
 
+/// Whether this scope or a nested definition uses the given domain.
+pub fn has_opset_domain_nodes(graph: &nxrt_ir::Graph, domain: OpsetDomain) -> bool {
+    graph
+        .nodes()
+        .values()
+        .any(|node| domain.matches(node.domain()))
+        || graph.nodes().values().any(|node| {
+            node.attributes
+                .iter()
+                .any(|(name, attribute)| match attribute {
+                    nxrt_ir::Attribute::Graph(body) => {
+                        graph
+                            .subgraph(node.id(), &nxrt_ir::GraphAttribute::single(name))
+                            .is_none()
+                            && has_opset_domain_nodes(body, domain)
+                    }
+                    nxrt_ir::Attribute::Graphs(bodies) => {
+                        bodies.iter().enumerate().any(|(index, body)| {
+                            graph
+                                .subgraph(node.id(), &nxrt_ir::GraphAttribute::element(name, index))
+                                .is_none()
+                                && has_opset_domain_nodes(body, domain)
+                        })
+                    }
+                    _ => false,
+                })
+        })
+        || graph
+            .subgraphs()
+            .values()
+            .any(|body| has_opset_domain_nodes(body, domain))
+        || graph
+            .model_functions
+            .values()
+            .any(|function| has_opset_domain_nodes(&function.body, domain))
+}
+
+/// Refresh inferred facts after a folding pass. Return whether another
+/// iteration can now evaluate a Shape node with fully known geometry.
+pub fn refresh_after_folding(graph: &mut Graph, nodes_before: usize) -> bool {
+    if let Ok(refreshed) = GraphPipeline::new(graph)
+        .infer_shapes()
+        .and_then(|pipeline| pipeline.finish())
+    {
+        *graph = refreshed.into_graph();
+    }
+    // Shape inference can resolve a runtime tensor's geometry after its
+    // shape arguments were folded. Revisit Shape consumers of those facts.
+    graph.num_nodes() < nodes_before
+        && graph.nodes().values().any(|node| {
+            node.is_default_domain()
+                && node.op_type == "Shape"
+                && node.input_values().next().is_some_and(|input| {
+                    graph.try_value(input).is_some_and(|value| {
+                        value
+                            .tensor_shape()
+                            .is_some_and(|shape| nxrt_ir::is_fully_static(shape))
+                    })
+                })
+        })
+}
+
 #[cfg(test)]
 mod tests;

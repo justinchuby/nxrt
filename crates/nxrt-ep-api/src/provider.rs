@@ -1628,36 +1628,17 @@ impl WorkspaceUpgradeAttempts {
     }
 }
 
-/// Portable transformations requested by one provider on its private graph.
-/// The host intersects these requests with caller and export constraints.
-/// A provider can inspect the source first and use its own passes for a
-/// different target, pass order or normalization policy.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GraphPreparation {
-    /// Upgrade standard ONNX and ML independently to the latest supported opsets.
-    pub upgrade_opsets: bool,
-    /// Fold constant expressions and remove dead nodes.
-    pub fold_constants: bool,
-    /// Run portable fusions, including their prerequisite constant folding.
-    pub standard_fusions: bool,
-}
-
-impl GraphPreparation {
-    /// Shared first-party recipe. Optional slot padding is deliberately opt-in
-    /// through provider passes since kernels can inspect physical arity.
-    pub const STANDARD: Self = Self {
-        upgrade_opsets: true,
-        fold_constants: true,
-        standard_fusions: true,
-    };
-}
-
 /// The core EP interface. Every backend crate implements this (§4.1).
 pub trait ExecutionProvider: Send + Sync {
-    /// Called for this candidate only. The default keeps authored imports,
-    /// optional slots, attributes and topology for source matching.
-    fn graph_preparation(&self, _source: &Graph) -> GraphPreparation {
-        GraphPreparation::default()
+    /// Rewrite this private native candidate before kernel selection. The
+    /// default preserves the source. Providers run their own passes here,
+    /// respecting the caller's opset constraints and the source boundary.
+    fn optimize_graph(
+        &self,
+        _graph: &mut Graph,
+        _ctx: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        Ok(())
     }
 
     /// Validate metadata only for an external address on this provider's native stream.

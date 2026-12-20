@@ -726,6 +726,9 @@ fn build_selected_for_session(
     placement: BuildPlacement,
     environment: BuildEnvironment,
 ) -> Result<Executor> {
+    let pass_context = placement
+        .preparation
+        .pass_context(&weights, placement.preserve_single_opset);
     Ok(Executor::build_selected(
         graph,
         weights,
@@ -734,22 +737,7 @@ fn build_selected_for_session(
         SelectedBuildOptions {
             allow_weight_precomputation: placement.preparation.level
                 != crate::OptimizationLevel::None,
-            prepare_candidate: Some(Box::new(move |graph, weights, ep| {
-                placement
-                    .preparation
-                    .prepare(graph, weights, ep, placement.preserve_single_opset)
-                    .map_err(|error| {
-                        // The next candidate can select a newer schema for
-                        // the same operands. Structural errors were already
-                        // rejected before entering the ordered probe loop.
-                        if placement.ordered_probe && matches!(error, SessionError::Load(_)) {
-                            return nxrt_executor::RuntimeError::OrderedProviderDeclined {
-                                reason: format!("{}: {error}", ep.name()),
-                            };
-                        }
-                        policy_error(error)
-                    })
-            })),
+            pass_context,
             require_cuda: placement.require_cuda,
             ordered_probe: placement.ordered_probe,
             preserve_single_opset: placement.preserve_single_opset,

@@ -38,6 +38,7 @@ pub mod affine_gather;
 pub mod attention_window;
 pub mod bit_cast;
 pub mod bitshift;
+pub mod capability;
 pub mod det;
 pub mod epcontext;
 pub mod expert_banks;
@@ -114,7 +115,7 @@ pub use provider::{
     DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken, DeviceValidationCompletion,
     DeviceValidationOwner, DeviceValidationRegistration, DeviceValidationToken, EpConfig, EpId,
     ExecutionProvider, ExternalDeviceAllocation, Fence, GraphKernelClaims, GraphKernelCompiler,
-    GraphKernelRequest, GraphKernelScope, GraphPreparation, HostPayloadFunding, HostToDeviceCopier,
+    GraphKernelRequest, GraphKernelScope, HostPayloadFunding, HostToDeviceCopier,
     HostWorkspaceExecutionProof, NestedGraphPolicy, RawDeviceAllocationSiteStats,
     SealedDeviceAllocation, StableInputBacking, StructuralCaptureDecline, SynchronousHostWorkspace,
     TensorBodyOutputStorage, TensorBodyRequest, WorkspaceAllocation, WorkspaceUpgradeAttempts,

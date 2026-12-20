@@ -1029,8 +1029,8 @@ assert!(report.is_success(), "{}", report.diagnostics());
 ```
 
 Under full optimization, `opset_conversion=auto` permits each native provider
-to request upgrades on its own candidate via `ExecutionProvider::graph_preparation`.
-CPU, CUDA and AMD GPU opt in. A provider using the default sees the source
+to upgrade its own candidate inside `ExecutionProvider::optimize_graph`.
+CPU, CUDA and AMD GPU call the shared EP helper directly. A provider using the default sees the source
 graph. A declined conversion leaves that domain at the source version.
 See [EP graph preparation](EP_GRAPH_PREPARATION.md) for placement and export rules.
 Automatic conversion accepts later operand types when the upgrade preserves

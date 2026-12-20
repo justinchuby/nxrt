@@ -70,6 +70,7 @@ pub struct PassContext {
     initializer_resolver: Option<Arc<dyn InitializerResolver>>,
     model_path: Option<std::path::PathBuf>,
     require_serializable_graph: bool,
+    preserve_opsets: bool,
     // Phase 2b (deferred): pub cost_model: Arc<CostModel>,
     //                      pub ep_registry: Arc<EpRegistry>,
     //                      pub target_devices: Vec<DeviceId>,
@@ -83,6 +84,7 @@ impl std::fmt::Debug for PassContext {
                 &self.initializer_resolver.as_ref().map(|_| "<resolver>"),
             )
             .field("model_path", &self.model_path)
+            .field("preserve_opsets", &self.preserve_opsets)
             .field(
                 "require_serializable_graph",
                 &self.require_serializable_graph,
@@ -120,6 +122,17 @@ impl PassContext {
 
     pub fn requires_serializable_graph(&self) -> bool {
         self.require_serializable_graph
+    }
+
+    /// Keep operator versions fixed when the caller has pinned the imports.
+    #[must_use]
+    pub fn with_preserved_opsets(mut self) -> Self {
+        self.preserve_opsets = true;
+        self
+    }
+
+    pub fn preserves_opsets(&self) -> bool {
+        self.preserve_opsets
     }
 
     /// Attach the resolver that exposes inline or externally mapped initializer
