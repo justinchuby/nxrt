@@ -3115,7 +3115,7 @@ fn speculative_workspace_rows_follow_the_exact_runtime_plan() {
         lm_head_weights: PathBuf::from("lm_head.bin"),
         vocab_size: 1,
         hidden_size: 1,
-        kv_mode: nxrt_ort::MtpDraftKvMode::GrowCache,
+        kv_mode: nxrt_metadata::ProposalCacheMode::GrowCache,
         num_speculative_tokens: 3,
     }));
     let mtp = native_speculation_plan(&options, &chain).unwrap();

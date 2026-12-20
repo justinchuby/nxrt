@@ -135,6 +135,7 @@ cuda-13000 = [
 ]
 
 [dependencies]
+onnx-model-package = { workspace = true }
 nxrt-model-io = { workspace = true }
 nxrt-memory-api = { workspace = true }
 nxrt-metadata = { workspace = true }
@@ -153,6 +154,7 @@ nxrt-ir = { workspace = true }
 nxrt-loader = { workspace = true }
 onnx-std = { workspace = true }
 nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.8", optional = true, default-features = false }
+nxrt-decode = { workspace = true }
 nxrt-tracer = { workspace = true, optional = true }
 prost = { workspace = true }
 memmap2 = { workspace = true }

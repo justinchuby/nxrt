@@ -7,7 +7,7 @@
 //! [`report`] renders as a table.
 //!
 //! This exists to answer one question: for each generated token, how much wall
-//! time is spent inside the ORT kernels (`session.run`) versus our own
+//! time is spent inside model execution versus our own
 //! orchestration (tensor binding, KV rotation, logits copy, sampling,
 //! detokenization). See `docs/benchmarks` and the CPU profiling decision note.
 
@@ -18,8 +18,7 @@ use std::time::{Duration, Instant};
 
 use nxrt_runtime_config::runtime_config;
 
-/// How much detail a timeline records. Re-exported so callers can name a level
-/// without depending on the tracer crate directly.
+/// How much detail a timeline records.
 pub use nxrt_tracer::TraceVerbosity;
 
 /// Returns whether profiling is enabled, reading `ONNX_GENAI_PROFILE` once.
@@ -328,7 +327,7 @@ impl Drop for Span {
     }
 }
 
-/// Open a profiling [`Span`] for the given static stage name.
+/// Open a profiling [`Span`](crate::profile::Span) for the given static stage name.
 #[macro_export]
 macro_rules! prof_span {
     ($stage:expr) => {
@@ -351,14 +350,14 @@ pub fn reset() {
     }
 }
 
-/// Render the accumulated per-stage statistics as a text table.
-///
-/// `tokens` scales the per-token column; pass the number of generated tokens.
 /// One stage's accumulated cost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StageSnapshot {
+    /// Static label supplied by the caller.
     pub stage: &'static str,
+    /// Sum of completed span durations in nanoseconds.
     pub total_ns: u128,
+    /// Number of completed spans.
     pub calls: u64,
 }
 
@@ -383,6 +382,7 @@ pub fn snapshot() -> Vec<StageSnapshot> {
     rows
 }
 
+/// Render a table with per-token costs based on the generated token count.
 pub fn report(tokens: u64) -> String {
     let reg = match registry().lock() {
         Ok(reg) => reg,

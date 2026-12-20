@@ -10,11 +10,11 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use nxrt_ep_api::ExecutionProvider;
+use nxrt_ir::sample_logits::DeviceSampleParams;
 use nxrt_ir::{
     DataType, Dim, Graph, Node, NodeId, RUNTIME_DOMAIN, Shape,
     sample_logits::{self, MAX_FAST_TOP_K, PARAMS_LEN, RESULT_LEN},
 };
-use nxrt_ort::DeviceSampleParams;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 
 use crate::logits::TokenId;
@@ -112,15 +112,12 @@ impl DeviceLogitsSampler {
                 let greedy = p.greedy
                     || p.temperature <= 0.0
                     || (p.top_k == 1 && (p.temperature_last || p.temperature == 1.0));
-                sample_logits::encode_params(
-                    p.temperature,
-                    if greedy { 1 } else { p.top_k },
-                    p.top_p,
-                    p.min_p,
+                DeviceSampleParams {
                     greedy,
-                    p.rng_value,
-                    p.temperature_last,
-                )
+                    top_k: if greedy { 1 } else { p.top_k },
+                    ..*p
+                }
+                .encode()
             }
         };
 

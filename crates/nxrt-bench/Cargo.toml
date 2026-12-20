@@ -21,7 +21,7 @@ checkpoint = [
 ane = ["checkpoint"]
 staged-kv-tail-test-probe = ["checkpoint", "nxrt-engine/staged-kv-tail-test-probe"]
 default = ["cuda-13000"]
-bench-ort = ["dep:nxrt-ort"]
+bench-ort = ["dep:nxrt-ort", "dep:nxrt-decode"]
 bench-native = [
     "nxrt-engine/native-backend",
     "dep:nxrt-ort",
@@ -32,6 +32,7 @@ bench-native = [
     "dep:nxrt-ir",
     "dep:nxrt-session",
     "dep:nxrt-tracer",
+    "dep:nxrt-decode",
 ]
 gqa_phase_profile = ["nxrt-ep-cpu/gqa_phase_profile"]
 native-cuda = ["bench-native", "nxrt-engine/native-cuda", "nxrt-session/cuda", "dep:nxrt-ep-api"]
@@ -125,6 +126,7 @@ nxrt-loader = { workspace = true }
 prost = { workspace = true }
 nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.8", optional = true, default-features = false }
 nxrt-tracer = { workspace = true, optional = true }
+nxrt-decode = { workspace = true, optional = true }
 serde_json = { workspace = true }
 tokenizers = { workspace = true }
 tokio = { workspace = true }

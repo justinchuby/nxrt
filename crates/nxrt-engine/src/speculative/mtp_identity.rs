@@ -111,8 +111,8 @@ struct Binding<'a> {
     hidden_size: usize,
     vocab_size: usize,
     grow_cache: bool,
-    proposal: &'a nxrt_metadata::MtpProposalState,
-    kernel_lifetime: nxrt_metadata::MtpKernelStateLifetime,
+    proposal: &'a nxrt_metadata::ProposalState,
+    kernel_lifetime: nxrt_metadata::ProposalKernelStateLifetime,
     cells: &'a [crate::config::ResolvedMtpCell],
 }
 fn scalar(hash: &mut Sha256, value: &nxrt_metadata::ScalarValue) {
@@ -158,7 +158,7 @@ pub(crate) fn execution_identity(
         hc_mult: config.hc_mult,
         hidden_size: config.public_config.hidden_size,
         vocab_size: config.public_config.vocab_size,
-        grow_cache: config.public_config.kv_mode == nxrt_ort::MtpDraftKvMode::GrowCache,
+        grow_cache: config.public_config.kv_mode == nxrt_metadata::ProposalCacheMode::GrowCache,
         proposal: &config.proposal_state,
         kernel_lifetime: config.kernel_state_lifetime,
         cells: &config.recurrent_cells,

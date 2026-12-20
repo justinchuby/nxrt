@@ -506,7 +506,7 @@ impl Engine {
         };
         if !matches!(
             speculative.proposal_execution,
-            nxrt_metadata::SpeculativeProposalExecution::Mtp { .. }
+            nxrt_metadata::SpeculativeProposalExecution::RecurrentHead { .. }
         ) {
             return false;
         }
@@ -633,7 +633,7 @@ impl Engine {
     pub(crate) fn decode_core_covers_declared_workflow(
         model_dir: &Path,
         backend: EngineDecodeBackend,
-        selection: &nxrt_ort::ModelPackageSelection,
+        selection: &onnx_model_package::SelectionRequest,
         limits: &nxrt_loader::OnnxLoadLimits,
     ) -> anyhow::Result<bool> {
         // File framing/recipe admission belongs to the shared preparation
@@ -1236,7 +1236,7 @@ impl Engine {
             }
         };
         let decode_backend = {
-            let _span = nxrt_ort::prof_span!("engine.resolve_decode_backend");
+            let _span = nxrt_decode::prof_span!("engine.resolve_decode_backend");
             if prepared.is_imported() {
                 EngineDecodeBackend::Native
             } else {
@@ -1466,12 +1466,12 @@ impl Engine {
         )?;
 
         let environment = Arc::new({
-            let _span = nxrt_ort::prof_span!("engine.ort_environment");
+            let _span = nxrt_decode::prof_span!("engine.ort_environment");
             Environment::new("nxrt-engine")
                 .map_err(|e| anyhow::anyhow!("Failed to create ORT environment: {e}"))?
         });
         let session = Arc::new({
-            let _span = nxrt_ort::prof_span!("engine.ort_session_load");
+            let _span = nxrt_decode::prof_span!("engine.ort_session_load");
             augment_backend_error(
                 Session::new(
                     &environment,
@@ -1496,7 +1496,7 @@ impl Engine {
         } = resolve_metadata_and_decode_path(metadata, shared_kv, session.graph_capture())?;
 
         let tokenizer = {
-            let _span = nxrt_ort::prof_span!("engine.tokenizer_load");
+            let _span = nxrt_decode::prof_span!("engine.tokenizer_load");
             model_directory
                 .tokenizer_asset
                 .load()
@@ -1526,7 +1526,7 @@ impl Engine {
         let canonical_mtp = metadata.speculative.as_ref().is_some_and(|contract| {
             matches!(
                 contract.proposal_execution,
-                nxrt_metadata::SpeculativeProposalExecution::Mtp { .. }
+                nxrt_metadata::SpeculativeProposalExecution::RecurrentHead { .. }
             )
         });
         let mtp_requested = matches!(&config.speculative_mode, SpeculativeMode::Mtp(_));
@@ -1579,7 +1579,7 @@ impl Engine {
             load_eagle3_model(&speculative_mode, &session, &environment, &session_options)?;
 
         let connector = {
-            let _span = nxrt_ort::prof_span!("engine.connector_bridge");
+            let _span = nxrt_decode::prof_span!("engine.connector_bridge");
             build_connector_bridge(&config.kv_connector, &model_directory, kv_model.as_ref())?
         };
 
@@ -1778,7 +1778,7 @@ impl Engine {
             load_fim_config_from_model_dir(&model_directory.root, &metadata, &tokenizer)?
         };
         let kv_model = {
-            let _span = nxrt_ort::prof_span!("engine.native_kv_model_info");
+            let _span = nxrt_decode::prof_span!("engine.native_kv_model_info");
             let decoder_abi = metadata.decoder_io();
             let kv_inputs = decoder_abi
                 .and_then(|io| io.kv_inputs.clone())
@@ -2124,7 +2124,7 @@ impl Engine {
             governor_kv_config.page_size_bytes,
         );
         let governor = Arc::new({
-            let _span = nxrt_ort::prof_span!("engine.resource_governor");
+            let _span = nxrt_decode::prof_span!("engine.resource_governor");
             EngineResourceGovernor::new_with_shared_cpu_derived_weights(
                 config.limits.clone(),
                 config.allow_runtime_override,
@@ -2194,10 +2194,10 @@ impl Engine {
         let native_kv_pages = BOOKKEEPING_POOL_PAGES;
         populate_scheduler_bytes_per_token(&mut scheduler_config, governor_kv_config)?;
         let connector = {
-            let _span = nxrt_ort::prof_span!("engine.connector_bridge");
+            let _span = nxrt_decode::prof_span!("engine.connector_bridge");
             build_connector_bridge(&config.kv_connector, &model_directory, kv_model.as_ref())?
         };
-        let startup_trace = nxrt_ort::profile::tracing_enabled()
+        let startup_trace = nxrt_decode::profile::tracing_enabled()
             .then(crate::runtime_trace::context)
             .flatten();
         let resolved_native_proposer =
@@ -2245,7 +2245,7 @@ impl Engine {
             .windowed_cuda_image_max_peak_kv_bytes
             .is_some();
         let (native_session, prefill_session, pipeline) = {
-            let _span = nxrt_ort::prof_span!("engine.native_session_load");
+            let _span = nxrt_decode::prof_span!("engine.native_session_load");
             let decoder_source = shared_decoder_source.unwrap_or_else(|| prepared.native_source());
             let options = crate::native_decode::NativeDecodeLoadOptions {
                 onnx_load_limits: &config.onnx_load_limits,
@@ -3110,7 +3110,7 @@ pub(super) fn maybe_fill_hybrid_io_from_graph(
 fn mtp_seeded_decoder_io(metadata: &InferenceMetadata) -> Option<nxrt_metadata::DecoderAbi> {
     let io = metadata.decoder_io()?;
     let speculative = metadata.speculative.as_ref()?;
-    let nxrt_metadata::SpeculativeProposalExecution::Mtp { target_hidden, .. } =
+    let nxrt_metadata::SpeculativeProposalExecution::RecurrentHead { target_hidden, .. } =
         &speculative.proposal_execution
     else {
         return None;
@@ -3143,7 +3143,7 @@ fn decoder_io_seeded_with(
 fn package_selection_from_session_options(
     session_options: &SessionOptions,
     variant: Option<&str>,
-) -> nxrt_ort::ModelPackageSelection {
+) -> onnx_model_package::SelectionRequest {
     let execution_provider = session_options.execution_providers.first().map(|provider| {
         match provider.selection.name.as_str() {
             "cpu" => "CPUExecutionProvider".to_string(),
@@ -3155,7 +3155,7 @@ fn package_selection_from_session_options(
             name => format!("{name}ExecutionProvider"),
         }
     });
-    nxrt_ort::ModelPackageSelection {
+    onnx_model_package::SelectionRequest {
         variant: variant.map(str::to_owned),
         execution_provider,
         ..Default::default()
@@ -3172,7 +3172,7 @@ struct MetadataResolution {
 pub(super) fn load_inference_metadata(
     model_directory: &ModelDirectory,
 ) -> anyhow::Result<InferenceMetadata> {
-    let _span = nxrt_ort::prof_span!("engine.metadata_load");
+    let _span = nxrt_decode::prof_span!("engine.metadata_load");
     if let Some(metadata_path) = &model_directory.metadata_path {
         return nxrt_metadata::load_metadata(metadata_path)
             .map_err(|e| anyhow::anyhow!("Failed to load metadata: {e}"));
@@ -3281,7 +3281,7 @@ fn resolve_metadata_and_decode_path(
     let sliding_window = crate::decode::sliding_window_from_metadata(&metadata)?;
     let sink_tokens = crate::decode::sink_tokens_from_metadata(&metadata);
     let decode_path = {
-        let _span = nxrt_ort::prof_span!("engine.detect_decode_path");
+        let _span = nxrt_decode::prof_span!("engine.detect_decode_path");
         detect_model_decode_path(
             metadata.decoder_io(),
             sliding_window,
@@ -3387,7 +3387,7 @@ fn build_governor_and_scheduler(
         _ => governor_kv_config(kv_model, config)?,
     };
     let governor = Arc::new({
-        let _span = nxrt_ort::prof_span!("engine.resource_governor");
+        let _span = nxrt_decode::prof_span!("engine.resource_governor");
         EngineResourceGovernor::new_with_authority(
             config.limits.clone(),
             config.allow_runtime_override,
@@ -4154,7 +4154,7 @@ fn allocate_kv_cache(
             kv_model.tensor_config.dtype,
             &kv_model.layer_configs,
         );
-        let mut span = nxrt_ort::prof_span!("engine.kv_cache_alloc");
+        let mut span = nxrt_decode::prof_span!("engine.kv_cache_alloc");
         span.set_arg("page_size", kv_model.tensor_config.page_size as u64);
         span.set_arg("num_gpu_pages", num_pages as u64);
         span.set_arg("kv_budget_bytes", budget.kv_bytes);
@@ -4182,7 +4182,7 @@ fn allocate_kv_cache(
             )
         })
     } else {
-        let mut span = nxrt_ort::prof_span!("engine.kv_cache_alloc");
+        let mut span = nxrt_decode::prof_span!("engine.kv_cache_alloc");
         span.set_arg("page_size", config.page_size as u64);
         span.set_arg("num_gpu_pages", BOOKKEEPING_POOL_PAGES as u64);
         Ok(PagedKvCache::new(config.page_size, BOOKKEEPING_POOL_PAGES))
@@ -4221,7 +4221,7 @@ fn load_mtp_model(
         validate_resolved_mtp_config(&mtp_config)?;
         if mtp_config.cache_scope() == MtpCacheScope::AcceptedPrefix
             || mtp_config.kernel_state_lifetime
-                == nxrt_metadata::MtpKernelStateLifetime::AcceptedPrefix
+                == nxrt_metadata::ProposalKernelStateLifetime::AcceptedPrefix
         {
             anyhow::bail!(
                 "MTP kv_mode accepted_prefix remains gated: this Engine backend has not admitted the complete target-history, KV/cursor, cancellation, correction-input replay and portable participant; preserve the declared contract and select a profile with complete validated alignment support"
@@ -4320,7 +4320,7 @@ fn build_mtp_model_from_resolved(
 ) -> anyhow::Result<MtpModel> {
     if (mtp_config.cache_scope() == MtpCacheScope::AcceptedPrefix
         || mtp_config.kernel_state_lifetime
-            == nxrt_metadata::MtpKernelStateLifetime::AcceptedPrefix)
+            == nxrt_metadata::ProposalKernelStateLifetime::AcceptedPrefix)
         && matches!(&head_session, MtpHeadModel::Ort(_))
     {
         anyhow::bail!(
@@ -4464,7 +4464,7 @@ fn resolve_native_mtp_proposer_config(
     let contract = metadata.speculative.as_ref().filter(|contract| {
         matches!(
             contract.proposal_execution,
-            nxrt_metadata::SpeculativeProposalExecution::Mtp { .. }
+            nxrt_metadata::SpeculativeProposalExecution::RecurrentHead { .. }
         )
     });
     if contract.is_none() {
@@ -5200,7 +5200,7 @@ mod decode_core_coverage_tests {
                 root.path(),
                 &hosted_pcm_config(),
                 &SessionOptions::default(),
-                &nxrt_ort::ModelPackageSelection::default()
+                &onnx_model_package::SelectionRequest::default()
             )?
             .is_none()
         );
@@ -5227,7 +5227,7 @@ mod decode_core_coverage_tests {
                 root.path(),
                 &hosted_pcm_config(),
                 &SessionOptions::default(),
-                &nxrt_ort::ModelPackageSelection::default()
+                &onnx_model_package::SelectionRequest::default()
             )?
             .is_none()
         );
@@ -5239,7 +5239,7 @@ mod decode_core_coverage_tests {
             root.path(),
             &hosted_pcm_config(),
             &SessionOptions::default(),
-            &nxrt_ort::ModelPackageSelection::default(),
+            &onnx_model_package::SelectionRequest::default(),
         ) {
             Err(error) => error,
             Ok(_) => anyhow::bail!("invalid original decoder roles were admitted"),
@@ -5254,7 +5254,7 @@ mod decode_core_coverage_tests {
                 root.path(),
                 &hosted_pcm_config(),
                 &SessionOptions::default(),
-                &nxrt_ort::ModelPackageSelection::default()
+                &onnx_model_package::SelectionRequest::default()
             )?
             .is_some()
         );

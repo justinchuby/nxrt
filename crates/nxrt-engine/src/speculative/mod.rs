@@ -1381,7 +1381,7 @@ where
 
     fn accept(&mut self, context: &SpeculativeAcceptContext<'_>) -> anyhow::Result<()> {
         if self.cache_scope == MtpCacheScope::ProposalLocal
-            || self.session.mode() == nxrt_ort::MtpDraftKvMode::HiddenThreaded
+            || self.session.mode() == nxrt_metadata::ProposalCacheMode::HiddenThreaded
         {
             self.session.reset();
             return Ok(());
@@ -4061,7 +4061,7 @@ mod tests {
         let mut proposer = MtpProposer::new(
             &head,
             MtpDecodeOptions {
-                kv_mode: nxrt_ort::MtpDraftKvMode::HiddenThreaded,
+                kv_mode: nxrt_metadata::ProposalCacheMode::HiddenThreaded,
                 batch_size: 1,
                 hc_mult: 2,
                 hidden_state_rank4: true,
@@ -4509,7 +4509,7 @@ mod tests {
             lm_head_weights: "lm_head.f32".into(),
             vocab_size: 32,
             hidden_size: 16,
-            kv_mode: nxrt_ort::MtpDraftKvMode::HiddenThreaded,
+            kv_mode: nxrt_metadata::ProposalCacheMode::HiddenThreaded,
             num_speculative_tokens: 4,
         });
         let selected = match mode {
@@ -4538,7 +4538,7 @@ mod tests {
             token_map: None,
             vocab_size: 32,
             hidden_size: 16,
-            kv_mode: nxrt_ort::Eagle3DraftKvMode::HiddenThreaded,
+            kv_mode: nxrt_metadata::ProposalCacheMode::HiddenThreaded,
             num_speculative_tokens: 4,
         });
         let selected = match mode {

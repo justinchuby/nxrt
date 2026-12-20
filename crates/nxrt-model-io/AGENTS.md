@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Build session-free GraphIoMetadata from graph declarations using the typed port contract in nxrt-ir.
 - GGUF model tokenization, legacy tokenizer layout adapters, and bounded decoder stages shared with the engine. Use the upstream tokenizers crate directly.
 - Backend-neutral model asset discovery, config/tokenizer/chat-template loading, decoder I/O role contracts, and source format inspection. Owns exact/discover GGUF role identity and the default bounds for GGUF header/group inspection; callers own opening members.
 - GGUF catalog primary and sidecar ranking, filename shard grouping, selected-role validation, and whole-role companion changes. Callers admit and bound the catalog and control file access.

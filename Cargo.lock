@@ -2552,6 +2552,7 @@ dependencies = [
  "half",
  "libc",
  "nxrt-apple-placement",
+ "nxrt-decode",
  "nxrt-engine",
  "nxrt-ep-ane",
  "nxrt-ep-api",
@@ -2601,6 +2602,7 @@ dependencies = [
  "image",
  "libc",
  "nix 0.31.3",
+ "nxrt-decode",
  "nxrt-engine",
  "nxrt-ir",
  "nxrt-kv",
@@ -2680,6 +2682,15 @@ name = "nxrt-cuda-version-guard"
 version = "0.1.0-dev.8"
 
 [[package]]
+name = "nxrt-decode"
+version = "0.1.0-dev.8"
+dependencies = [
+ "nxrt-runtime-config",
+ "nxrt-tracer",
+ "serde_json",
+]
+
+[[package]]
 name = "nxrt-dlpack"
 version = "0.1.0-dev.8"
 
@@ -2719,6 +2730,7 @@ dependencies = [
  "libc",
  "memmap2",
  "nxrt-cuda-memory",
+ "nxrt-decode",
  "nxrt-ep-api",
  "nxrt-ep-cpu",
  "nxrt-ep-cuda",
@@ -2741,6 +2753,7 @@ dependencies = [
  "nxrt-toktrie-hf-tokenizers",
  "nxrt-tracer",
  "nxrt-virtual-memory",
+ "onnx-model-package",
  "onnx-std",
  "proptest",
  "prost",
@@ -3324,16 +3337,17 @@ dependencies = [
  "half",
  "libloading 0.8.9",
  "nxrt-cuda-memory",
+ "nxrt-decode",
+ "nxrt-ir",
  "nxrt-kv",
  "nxrt-loader",
  "nxrt-memory-api",
  "nxrt-memory-governor",
  "nxrt-metadata",
+ "nxrt-mobius",
  "nxrt-model-io",
  "nxrt-ort-sys",
  "nxrt-runtime-config",
- "nxrt-tracer",
- "onnx-model-package",
  "onnx-std",
  "prost",
  "serde",
@@ -3504,7 +3518,6 @@ dependencies = [
  "nxrt-memory-governor",
  "nxrt-metadata",
  "nxrt-model-io",
- "nxrt-ort",
  "nxrt-preprocess",
  "nxrt-serving",
  "prost",
@@ -3540,6 +3553,7 @@ dependencies = [
  "half",
  "image",
  "libc",
+ "nxrt-decode",
  "nxrt-engine",
  "nxrt-fancy-regex",
  "nxrt-loader",
@@ -3547,7 +3561,6 @@ dependencies = [
  "nxrt-memory-governor",
  "nxrt-metadata",
  "nxrt-model-io",
- "nxrt-ort",
  "nxrt-preprocess",
  "nxrt-scheduler",
  "onnx-model-package",

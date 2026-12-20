@@ -993,7 +993,7 @@ fn bare_gguf_prepared_auto_placement_is_frozen_and_rejects_explicit_device_chang
     policy.gguf_import = Default::default();
     policy.native_device = None;
     let session_options = SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cpu"));
-    let selection = nxrt_ort::ModelPackageSelection {
+    let selection = onnx_model_package::SelectionRequest {
         execution_provider: Some("CPUExecutionProvider".to_owned()),
         ..Default::default()
     };
@@ -1070,7 +1070,7 @@ fn bare_gguf_plugin_preparation_preserves_exact_placement_authority() {
         )),
     });
     let options = SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cpu"));
-    let selection = nxrt_ort::ModelPackageSelection {
+    let selection = onnx_model_package::SelectionRequest {
         execution_provider: Some("CPUExecutionProvider".into()),
         ..Default::default()
     };

@@ -59,7 +59,9 @@ fn prefill_latency(c: &mut Criterion) {
                         let prompt = (0..context_length)
                             .map(|index| 4 + (index as u32 % 20))
                             .collect::<Vec<_>>();
-                        engine.generate(black_box(request(prompt, 1))).unwrap()
+                        engine
+                            .generate(black_box(request(GeneratePrompt::TokenIds(prompt), 1)))
+                            .unwrap()
                     },
                     BatchSize::LargeInput,
                 )
@@ -88,7 +90,11 @@ fn prefix_cache_prefill(c: &mut Criterion) {
     group.bench_function("cold_prefill", |b| {
         b.iter_batched(
             || (engine("tiny-llm"), full_prompt.clone()),
-            |(mut engine, prompt)| engine.generate(black_box(request(prompt, 1))).unwrap(),
+            |(mut engine, prompt)| {
+                engine
+                    .generate(black_box(request(GeneratePrompt::TokenIds(prompt), 1)))
+                    .unwrap()
+            },
             BatchSize::LargeInput,
         )
     });
@@ -100,11 +106,15 @@ fn prefix_cache_prefill(c: &mut Criterion) {
             || {
                 let mut engine = engine("tiny-llm");
                 engine
-                    .generate(request(shared_prefix.clone(), 1))
+                    .generate(request(GeneratePrompt::TokenIds(shared_prefix.clone()), 1))
                     .expect("warm-up generate must succeed");
                 (engine, full_prompt.clone())
             },
-            |(mut engine, prompt)| engine.generate(black_box(request(prompt, 1))).unwrap(),
+            |(mut engine, prompt)| {
+                engine
+                    .generate(black_box(request(GeneratePrompt::TokenIds(prompt), 1)))
+                    .unwrap()
+            },
             BatchSize::LargeInput,
         )
     });

@@ -1092,7 +1092,7 @@ impl RunProfile {
             }
         }
 
-        let stages = nxrt_ort::profile::report(self.timings.tokens() as u64);
+        let stages = nxrt_decode::profile::report(self.timings.tokens() as u64);
         if stages.lines().count() > 2 {
             let _ = writeln!(out, "\nper-stage breakdown:");
             let _ = write!(out, "{stages}");

@@ -247,7 +247,7 @@ impl CaptureState {
         self.mask_valid_len = valid_len;
         // Order the host->device input copies above before ORT's non-blocking
         // captured-graph replay reads these buffers (see the doc comment).
-        let _sync_span = crate::prof_span!("ort.write_step_inputs.device_sync");
+        let _sync_span = nxrt_decode::prof_span!("ort.write_step_inputs.device_sync");
         let _guard = nxrt_cuda_memory::cudart::DeviceGuard::set(device_id)?;
         nxrt_cuda_memory::cudart::device_synchronize()?;
         Ok(())
@@ -567,7 +567,7 @@ impl<'a> DecodeSession<'a> {
             StepLogits::Token(token) => Ok(token),
             // The standard (non-captured) path returns a Value; reduce it here.
             StepLogits::Value(logits) => {
-                let _sampling_span = crate::prof_span!("ort.sampling");
+                let _sampling_span = nxrt_decode::prof_span!("ort.sampling");
                 logits.argmax_last_row().map_err(Into::into)
             }
         }
@@ -733,7 +733,7 @@ impl<'a> DecodeSession<'a> {
             );
         }
 
-        let bind_span = crate::prof_span!("ort.bind_inputs");
+        let bind_span = nxrt_decode::prof_span!("ort.bind_inputs");
         self.binding.clear()?;
         // This step re-binds fresh per-step Values, so any persistent captured
         // binding is now stale and must be re-established before the next
@@ -762,7 +762,7 @@ impl<'a> DecodeSession<'a> {
         drop(bind_span);
 
         {
-            let _run_span = crate::prof_span!("ort.session_run");
+            let _run_span = nxrt_decode::prof_span!("ort.session_run");
             // When graph capture is enabled, prompt/prefill runs use annotation
             // -1 so ORT executes them normally instead of capturing them as the
             // (differently-shaped) decode graph.
@@ -772,7 +772,7 @@ impl<'a> DecodeSession<'a> {
                 self.session.run_with_binding(&self.binding)?;
             }
         }
-        let _extract_span = crate::prof_span!("ort.extract_outputs");
+        let _extract_span = nxrt_decode::prof_span!("ort.extract_outputs");
         let mut logits = None;
         if self.mode == DecodeKvMode::SharedBuffer {
             let outputs = self.binding.output_values_or_borrowed(&borrowed_outputs)?;
@@ -834,7 +834,7 @@ impl<'a> DecodeSession<'a> {
         // host->device copy (the captured graph reads them directly on replay);
         // host inputs are updated with a plain memcpy and ORT re-copies them on
         // the re-bind below.
-        let write_span = crate::prof_span!("ort.write_step_inputs");
+        let write_span = nxrt_decode::prof_span!("ort.write_step_inputs");
         if cap.inputs_on_device {
             #[cfg(feature = "cuda")]
             {
@@ -867,7 +867,7 @@ impl<'a> DecodeSession<'a> {
         //   input host->device on (re)bind, so the mutated inputs must be cleared
         //   and re-bound each step; clearing inputs also drops the KV input
         //   bindings, so those are re-bound too (cheap: device-resident, no copy).
-        let bind_span = crate::prof_span!("ort.bind_inputs");
+        let bind_span = nxrt_decode::prof_span!("ort.bind_inputs");
         if self.capture_bound {
             if !cap.inputs_on_device {
                 self.binding
@@ -910,7 +910,7 @@ impl<'a> DecodeSession<'a> {
         drop(bind_span);
 
         {
-            let _run_span = crate::prof_span!("ort.session_run");
+            let _run_span = nxrt_decode::prof_span!("ort.session_run");
             let graph_id = self.capture_graph_id.ok_or_else(|| {
                 CapturedStepError::PreRun(OrtError::InvalidArgument(
                     "capture graph id assigned in ensure_capture_state".into(),
@@ -935,7 +935,7 @@ impl<'a> DecodeSession<'a> {
         // never leaves the tensor. Without `params` (plain `step`) snapshot it
         // into an owned Value so the caller can consume it while the captured
         // buffer is reused next step.
-        let _extract_span = crate::prof_span!("ort.extract_outputs");
+        let _extract_span = nxrt_decode::prof_span!("ort.extract_outputs");
         #[cfg(feature = "cuda")]
         if cap.logits_on_device {
             let dtype = cap.logits.dtype();

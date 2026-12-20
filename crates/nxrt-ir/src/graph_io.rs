@@ -19,3 +19,23 @@ pub struct ModelGraphInfo {
     pub inputs: Vec<GraphTensorInfo>,
     pub outputs: Vec<GraphTensorInfo>,
 }
+
+/// A typed port in graph order. Negative extents denote dynamic axes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorInfo {
+    pub name: String,
+    pub dtype: crate::DataType,
+    pub shape: Vec<i64>,
+}
+
+/// Borrow the ordered port declarations without requiring an execution session.
+pub trait GraphIo {
+    /// Declared input tensor metadata.
+    fn inputs(&self) -> &[TensorInfo];
+    /// Declared output tensor metadata.
+    fn outputs(&self) -> &[TensorInfo];
+    /// Declared input names, in graph order.
+    fn input_names(&self) -> &[String];
+    /// Declared output names, in graph order.
+    fn output_names(&self) -> &[String];
+}

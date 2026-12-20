@@ -1075,30 +1075,32 @@ pub enum SpeculativeProposalExecution {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token_embedding: Option<TokenEmbeddingSource>,
     },
-    /// A multi-token-prediction head conditioned on an explicitly named target
+    /// A recurrent proposal head conditioned on an explicitly named target
     /// hidden-state output. Its head inputs, outputs, shared weights, and
     /// private-state lifetime are all declared here; it is not selected by a
     /// model family or a legacy sidecar.
-    Mtp {
-        /// Target output that seeds the first MTP step of each proposal unless
+    // Preserve the published wire discriminator for existing model packages.
+    #[serde(rename = "mtp")]
+    RecurrentHead {
+        /// Target output that seeds the first step of each proposal unless
         /// a recurrent conditioning owner is explicitly declared. Such an owner
         /// adopts this seed only on its typed cold/reset event, then carries its
         /// actual aligned state output across proposal boundaries.
         target_hidden: SpeculativeValueRef,
-        /// MTP-head input receiving `target_hidden`.
+        /// Proposal head input receiving `target_hidden`.
         #[schemars(length(min = 1))]
         target_hidden_input: String,
-        /// MTP-head input receiving the selected token embedding.
+        /// Proposal head input receiving the selected token embedding.
         #[schemars(length(min = 1))]
         token_embedding_input: String,
-        /// MTP-head output projected through the declared shared LM head.
+        /// Proposal head output projected through the declared shared LM head.
         #[schemars(length(min = 1))]
         hidden_output: String,
-        /// Shape of the target hidden state and MTP-head hidden-state input.
+        /// Shape of the target hidden state and proposal head hidden-state input.
         /// `bsh` is `[batch, sequence, hidden]`; `bshc` additionally carries
         /// `hc_mult` before the feature axis.
         #[serde(default)]
-        hidden_layout: MtpHiddenStateLayout,
+        hidden_layout: ProposalHiddenLayout,
         /// Feature width of the declared hidden-state binding.
         #[schemars(range(min = 1))]
         hidden_size: usize,
@@ -1107,20 +1109,20 @@ pub enum SpeculativeProposalExecution {
         #[serde(default = "one")]
         #[schemars(range(min = 1))]
         hc_mult: usize,
-        /// Optional MTP-head replacement-state output.
+        /// Optional proposal head replacement-state output.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         state_output: Option<String>,
-        /// The target embedding and LM-head initializers MTP shares. Their
+        /// The target embedding and LM-head initializers the head shares. Their
         /// component ownership is explicit so no loader searches artifacts.
-        weights: MtpSharedWeights,
-        /// MTP private-state behavior between proposal blocks.
+        weights: ProposalSharedWeights,
+        /// Private state behavior between proposal blocks.
         #[serde(default)]
-        state: MtpProposalState,
+        state: ProposalState,
         /// Optional independent lifetime for the head's kernel execution state.
         /// Omission follows `state`: proposal-local kernels reset on every
         /// outcome; accepted-prefix kernels require accepted-prefix alignment.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        kernel_state_lifetime: Option<MtpKernelStateLifetime>,
+        kernel_state_lifetime: Option<ProposalKernelStateLifetime>,
     },
     /// A generic branching candidate tree.
     ///
@@ -1157,10 +1159,10 @@ fn one() -> usize {
     1
 }
 
-/// Layout of the target activation consumed by an MTP head.
+/// Layout of the target activation consumed by a proposal head.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum MtpHiddenStateLayout {
+pub enum ProposalHiddenLayout {
     /// `[batch, sequence, hidden]`.
     #[default]
     Bsh,
@@ -1168,18 +1170,18 @@ pub enum MtpHiddenStateLayout {
     Bshc,
 }
 
-/// Exact immutable weight sharing used by an MTP head.
+/// Exact immutable weight sharing used by a proposal head.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct MtpSharedWeights {
+pub struct ProposalSharedWeights {
     pub embedding: SpeculativeInitializerRef,
     pub lm_head: SpeculativeInitializerRef,
 }
 
-/// Whether MTP private state is reset or retained after a proposal.
+/// Whether proposal private state is reset or retained after a proposal.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum MtpProposalState {
+pub enum ProposalState {
     /// Private tensors reset on every outcome. Without an explicit independent
     /// kernel lifetime, the entire head also resets on every outcome and cannot
     /// become a hidden transaction participant.
@@ -1194,18 +1196,18 @@ pub enum MtpProposalState {
         /// Its explicit cold/reset event replaces the workflow literal seed;
         /// aligned subsequent steps use this one cell's actual carried output.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        conditioning: Option<MtpConditioningState>,
+        conditioning: Option<ProposalConditioningState>,
     },
 }
 
-/// One declared owner for an MTP conditioning port that is also recurrent.
+/// One declared owner for a proposal conditioning port that is also recurrent.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct MtpConditioningState {
+pub struct ProposalConditioningState {
     /// The same workflow cell named by exactly one recurrent input binding.
     #[schemars(length(min = 1))]
     pub state: String,
-    pub initialization: MtpConditioningInitialization,
+    pub initialization: ProposalConditioningInitialization,
 }
 
 /// The workflow initializer materializes cold/reset backing. The first actual
@@ -1213,14 +1215,14 @@ pub struct MtpConditioningState {
 /// later aligned inputs consume the cell's real output, never a second feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum MtpConditioningInitialization {
+pub enum ProposalConditioningInitialization {
     TargetHiddenOnColdOrReset,
 }
 
-/// Declared lifetime of opaque MTP kernel state, separate from tensor recurrence.
+/// Declared lifetime of opaque proposal kernel state, separate from tensor recurrence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum MtpKernelStateLifetime {
+pub enum ProposalKernelStateLifetime {
     /// Restore the declared initial kernel boundary on every proposal outcome.
     ProposalLocal,
     /// Keep only state aligned to the accepted prefix through an explicit participant.
@@ -1229,12 +1231,12 @@ pub enum MtpKernelStateLifetime {
     SessionRetained,
 }
 
-impl MtpProposalState {
+impl ProposalState {
     /// Preserve the original whole-head lifetime when no override is authored.
-    pub fn default_kernel_state_lifetime(&self) -> MtpKernelStateLifetime {
+    pub fn default_kernel_state_lifetime(&self) -> ProposalKernelStateLifetime {
         match self {
-            Self::ProposalLocal => MtpKernelStateLifetime::ProposalLocal,
-            Self::AcceptedPrefix { .. } => MtpKernelStateLifetime::AcceptedPrefix,
+            Self::ProposalLocal => ProposalKernelStateLifetime::ProposalLocal,
+            Self::AcceptedPrefix { .. } => ProposalKernelStateLifetime::AcceptedPrefix,
         }
     }
 }

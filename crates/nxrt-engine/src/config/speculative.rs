@@ -36,11 +36,11 @@ pub enum MtpHiddenLayout {
     Bshc,
 }
 
-impl From<nxrt_metadata::MtpHiddenStateLayout> for MtpHiddenLayout {
-    fn from(value: nxrt_metadata::MtpHiddenStateLayout) -> Self {
+impl From<nxrt_metadata::ProposalHiddenLayout> for MtpHiddenLayout {
+    fn from(value: nxrt_metadata::ProposalHiddenLayout) -> Self {
         match value {
-            nxrt_metadata::MtpHiddenStateLayout::Bsh => Self::Bsh,
-            nxrt_metadata::MtpHiddenStateLayout::Bshc => Self::Bshc,
+            nxrt_metadata::ProposalHiddenLayout::Bsh => Self::Bsh,
+            nxrt_metadata::ProposalHiddenLayout::Bshc => Self::Bshc,
         }
     }
 }
@@ -76,7 +76,7 @@ pub struct MtpConfig {
     /// Target hidden size.
     pub hidden_size: usize,
     /// MTP-head cache strategy.
-    pub kv_mode: MtpDraftKvMode,
+    pub kv_mode: ProposalCacheMode,
     /// Number of speculative tokens produced after the guaranteed target token.
     pub num_speculative_tokens: usize,
 }
@@ -93,8 +93,8 @@ pub(crate) struct ResolvedMtpConfig {
     pub(crate) mtp_embedding_input: String,
     pub(crate) mtp_hidden_output: String,
     pub(crate) mtp_state_output: Option<String>,
-    pub(crate) proposal_state: nxrt_metadata::MtpProposalState,
-    pub(crate) kernel_state_lifetime: nxrt_metadata::MtpKernelStateLifetime,
+    pub(crate) proposal_state: nxrt_metadata::ProposalState,
+    pub(crate) kernel_state_lifetime: nxrt_metadata::ProposalKernelStateLifetime,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -221,8 +221,8 @@ fn validate_mtp_literal_ports(
 impl ResolvedMtpConfig {
     pub(crate) fn cache_scope(&self) -> MtpCacheScope {
         match &self.proposal_state {
-            nxrt_metadata::MtpProposalState::ProposalLocal => MtpCacheScope::ProposalLocal,
-            nxrt_metadata::MtpProposalState::AcceptedPrefix { .. } => MtpCacheScope::AcceptedPrefix,
+            nxrt_metadata::ProposalState::ProposalLocal => MtpCacheScope::ProposalLocal,
+            nxrt_metadata::ProposalState::AcceptedPrefix { .. } => MtpCacheScope::AcceptedPrefix,
         }
     }
 
@@ -491,7 +491,8 @@ impl ResolvedMtpConfig {
     #[cfg(feature = "native-backend")]
     pub(crate) fn needs_target_history_replay(&self) -> bool {
         self.cache_scope() == MtpCacheScope::AcceptedPrefix
-            || self.kernel_state_lifetime == nxrt_metadata::MtpKernelStateLifetime::AcceptedPrefix
+            || self.kernel_state_lifetime
+                == nxrt_metadata::ProposalKernelStateLifetime::AcceptedPrefix
     }
 
     #[cfg(feature = "native-backend")]
@@ -527,8 +528,8 @@ impl ResolvedMtpConfig {
             mtp_embedding_input: "inputs_embeds".into(),
             mtp_hidden_output: "mtp_hidden".into(),
             mtp_state_output: None,
-            proposal_state: nxrt_metadata::MtpProposalState::ProposalLocal,
-            kernel_state_lifetime: nxrt_metadata::MtpKernelStateLifetime::ProposalLocal,
+            proposal_state: nxrt_metadata::ProposalState::ProposalLocal,
+            kernel_state_lifetime: nxrt_metadata::ProposalKernelStateLifetime::ProposalLocal,
         }
     }
 
@@ -542,15 +543,13 @@ impl ResolvedMtpConfig {
         vocab_size: usize,
         requested_drafts: usize,
     ) -> anyhow::Result<Self> {
-        use nxrt_metadata::{
-            ComponentImplementation, MtpProposalState, SpeculativeProposalExecution,
-        };
+        use nxrt_metadata::{ComponentImplementation, ProposalState, SpeculativeProposalExecution};
 
         let speculative = metadata
             .speculative
             .as_ref()
             .context("MTP loading requires a workflow-native speculative declaration")?;
-        let SpeculativeProposalExecution::Mtp {
+        let SpeculativeProposalExecution::RecurrentHead {
             target_hidden,
             target_hidden_input,
             token_embedding_input,
@@ -598,16 +597,8 @@ impl ResolvedMtpConfig {
                  plus one draft)"
         );
         let num_speculative_tokens = requested_drafts.min(max_drafts).max(1);
-        let (target_hidden_layout, kv_mode) = match state {
-            MtpProposalState::ProposalLocal => (
-                MtpHiddenLayout::from(*hidden_layout),
-                MtpDraftKvMode::HiddenThreaded,
-            ),
-            MtpProposalState::AcceptedPrefix { .. } => (
-                MtpHiddenLayout::from(*hidden_layout),
-                MtpDraftKvMode::GrowCache,
-            ),
-        };
+        let target_hidden_layout = MtpHiddenLayout::from(*hidden_layout);
+        let kv_mode = nxrt_mobius::proposal::mtp::cache_mode(state);
         let public_config = MtpConfig {
             head_model: package_root.join(artifact),
             target_hidden_output: target_hidden.output.clone(),
@@ -619,8 +610,8 @@ impl ResolvedMtpConfig {
             num_speculative_tokens,
         };
         let recurrent_cells = match state {
-            MtpProposalState::ProposalLocal => Vec::new(),
-            MtpProposalState::AcceptedPrefix { recurrent, .. } => recurrent
+            ProposalState::ProposalLocal => Vec::new(),
+            ProposalState::AcceptedPrefix { recurrent, .. } => recurrent
                 .iter()
                 .map(|binding| {
                     let cell = workflow.state.get(&binding.state).with_context(|| {
@@ -717,7 +708,7 @@ pub struct Eagle3Config {
     /// Width of each target hidden state and token embedding.
     pub hidden_size: usize,
     /// EAGLE-3 head cache strategy.
-    pub kv_mode: Eagle3DraftKvMode,
+    pub kv_mode: ProposalCacheMode,
     /// Number of speculative tokens produced after the guaranteed target token.
     pub num_speculative_tokens: usize,
 }
@@ -1013,7 +1004,7 @@ mod mtp_config_tests {
                 lm_head_weights: "lm_head.f32".into(),
                 vocab_size: 32,
                 hidden_size: 16,
-                kv_mode: MtpDraftKvMode::HiddenThreaded,
+                kv_mode: ProposalCacheMode::HiddenThreaded,
                 num_speculative_tokens: 4,
             },
             target_hidden_layout: MtpHiddenLayout::Bshc,
@@ -1024,8 +1015,8 @@ mod mtp_config_tests {
             mtp_embedding_input: "inputs_embeds".into(),
             mtp_hidden_output: "mtp_hidden".into(),
             mtp_state_output: Some("mtp_state".into()),
-            proposal_state: nxrt_metadata::MtpProposalState::ProposalLocal,
-            kernel_state_lifetime: nxrt_metadata::MtpKernelStateLifetime::ProposalLocal,
+            proposal_state: nxrt_metadata::ProposalState::ProposalLocal,
+            kernel_state_lifetime: nxrt_metadata::ProposalKernelStateLifetime::ProposalLocal,
         };
         assert!(
             validate_resolved_mtp_config(&config)

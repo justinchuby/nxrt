@@ -254,8 +254,8 @@ fn validate_header(
     let steps = layout.history - layout.anchor;
     let signature = physical.session.signature();
     let expected_cache = match physical.session.mode() {
-        nxrt_ort::Eagle3DraftKvMode::GrowCache => steps,
-        nxrt_ort::Eagle3DraftKvMode::HiddenThreaded => 0,
+        nxrt_metadata::ProposalCacheMode::GrowCache => steps,
+        nxrt_metadata::ProposalCacheMode::HiddenThreaded => 0,
     };
     anyhow::ensure!(
         (active || layout.history == 0)

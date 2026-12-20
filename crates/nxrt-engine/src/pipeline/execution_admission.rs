@@ -194,7 +194,7 @@ impl WorkflowExecutionAdmission {
             },
             SpeculativeProposalExecution::Block
             | SpeculativeProposalExecution::Chained { .. }
-            | SpeculativeProposalExecution::Mtp { .. } => Self::Admitted,
+            | SpeculativeProposalExecution::RecurrentHead { .. } => Self::Admitted,
         }
     }
 

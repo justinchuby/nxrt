@@ -729,13 +729,22 @@ pub(crate) mod tests {
     use std::sync::Mutex;
     #[tokio::test]
     async fn selected_package_plan_downloads_only_the_authored_variant_and_keeps_its_identity() {
-        package_lifecycle(false).await;
+        package_lifecycle(false, nxrt_engine::EngineDecodeBackend::Native).await;
     }
     #[tokio::test]
     async fn default_package_plan_preserves_runtime_candidates_and_resume_identity() {
-        package_lifecycle(true).await;
+        package_lifecycle(true, nxrt_engine::EngineDecodeBackend::Native).await;
     }
-    async fn package_lifecycle(default_selection: bool) {
+
+    #[tokio::test]
+    #[ignore = "runs explicitly with the real ORT reference runtime"]
+    async fn ort_reference_package_lifecycle() {
+        for default_selection in [false, true] {
+            package_lifecycle(default_selection, nxrt_engine::EngineDecodeBackend::Ort).await;
+        }
+    }
+
+    async fn package_lifecycle(default_selection: bool, backend: nxrt_engine::EngineDecodeBackend) {
         let id = if default_selection {
             "owner/package"
         } else {
@@ -919,7 +928,7 @@ pub(crate) mod tests {
                             "large/model.onnx.textproto",
                         ),
                     ] {
-                        let selection = nxrt_ort::ModelPackageSelection {
+                        let selection = onnx_model_package::SelectionRequest {
                             execution_provider: Some(provider.into()),
                             precision: Some(precision.into()),
                             ..Default::default()
@@ -936,10 +945,7 @@ pub(crate) mod tests {
                 }
                 #[cfg(feature = "native-backend")]
                 {
-                    for backend in [
-                        nxrt_engine::EngineDecodeBackend::Native,
-                        nxrt_engine::EngineDecodeBackend::Ort,
-                    ] {
+                    {
                         let paths = std::iter::once(spec.path.as_ref())
                             .chain(control.as_ref().map(|(_, _, transfer)| transfer.path()));
                         for path in paths {
@@ -1565,7 +1571,7 @@ pub(crate) mod tests {
                 .expect("authored executable variant");
             let selected = nxrt_model_io::ModelDirectory::load_with_package_selection(
                 &spec.path,
-                &nxrt_ort::ModelPackageSelection {
+                &onnx_model_package::SelectionRequest {
                     variant: Some(variant.into()),
                     ..Default::default()
                 },

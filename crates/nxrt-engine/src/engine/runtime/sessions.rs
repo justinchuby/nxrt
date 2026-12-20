@@ -1491,7 +1491,7 @@ impl DecodeLoopBackend for SessionDecodeLoopBackend<'_> {
 
     fn next_token_sampled(
         &mut self,
-        params: &nxrt_ort::DeviceSampleParams,
+        params: &nxrt_ir::sample_logits::DeviceSampleParams,
     ) -> anyhow::Result<Option<TokenId>> {
         next_session_token_sampled(
             self.session,

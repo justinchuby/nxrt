@@ -492,6 +492,7 @@ GENAI_LAYER_PACKAGES = frozenset(
         "nxrt-bench",
         "nxrt-cli",
         "nxrt-comfyui-config",
+        "nxrt-decode",
         "nxrt-engine",
         "nxrt-genai-capi",
         "nxrt-kv",

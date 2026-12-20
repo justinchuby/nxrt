@@ -208,7 +208,7 @@ impl NativeDecodeSession {
         &mut self,
         token: TokenId,
         past_len: usize,
-        params: &nxrt_ort::DeviceSampleParams,
+        params: &nxrt_ir::sample_logits::DeviceSampleParams,
     ) -> anyhow::Result<TokenId> {
         self.check_fixed_attention_context(past_len, 1)?;
         self.maybe_enable_decode_inline(&[token]);
@@ -697,7 +697,7 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
 
     fn next_token_sampled(
         &mut self,
-        params: &nxrt_ort::DeviceSampleParams,
+        params: &nxrt_ir::sample_logits::DeviceSampleParams,
     ) -> anyhow::Result<Option<TokenId>> {
         if self.state.pending_tokens.len() != 1 || !tensor::supports_fast_sample(params) {
             return Ok(None);

@@ -41,7 +41,7 @@ use cudarc::driver::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKe
 use crate::error::{OrtError, Result};
 use nxrt_model_io::DataType;
 
-use crate::decode::DeviceSampleParams;
+use nxrt_ir::sample_logits::DeviceSampleParams;
 
 /// Device-side token selection over logits that remain in device memory.
 ///

@@ -829,7 +829,7 @@ fn assert_mtp_stream_abort_after_second_verifier(root: &Path) -> anyhow::Result<
         "the committed first quantum must execute a real head"
     );
     if reference_model.runtime_config.kernel_state_lifetime
-        == nxrt_metadata::MtpKernelStateLifetime::ProposalLocal
+        == nxrt_metadata::ProposalKernelStateLifetime::ProposalLocal
     {
         assert_eq!(peek_head(&reference)?, before_head);
     } else {
@@ -1722,7 +1722,7 @@ fn assert_accepted_mtp_metadata_none_and_fork(
         if kernel.is_none() {
             assert_eq!(
                 resolved.kernel_state_lifetime,
-                nxrt_metadata::MtpKernelStateLifetime::AcceptedPrefix,
+                nxrt_metadata::ProposalKernelStateLifetime::AcceptedPrefix,
                 "omitted kernel metadata must retain its authored AcceptedPrefix meaning"
             );
         }

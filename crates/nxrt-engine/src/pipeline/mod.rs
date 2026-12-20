@@ -993,7 +993,7 @@ impl PreparedFileWorkflow {
         root: &Path,
         config: &EngineConfig,
         options: &SessionOptions,
-        selection: &nxrt_ort::ModelPackageSelection,
+        selection: &onnx_model_package::SelectionRequest,
     ) -> anyhow::Result<Option<Self>> {
         if !root.is_dir() {
             return Ok(None);
@@ -1670,7 +1670,7 @@ impl WorkflowRuntime {
         let mut admitted_execution = None;
         let directory = match PipelineModelDirectory::load_with_metadata_preflight_and_selection(
             pipeline_dir,
-            &nxrt_ort::ModelPackageSelection {
+            &onnx_model_package::SelectionRequest {
                 variant: config.package_variant.clone(),
                 ..Default::default()
             },

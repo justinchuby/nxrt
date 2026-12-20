@@ -896,6 +896,8 @@ jobs:
           packages="$(python .github/scripts/workspace_test_packages.py cargo-args ort-backed)"
           test -n "$packages" || { echo "::error::lane 'ort-backed' resolved to an empty package set"; exit 1; }
           cargo test --locked $packages -- --test-threads=1
+          cargo test --locked -p nxrt-serving --lib -- --ignored --exact model_hub::package::tests::ort_reference_package_lifecycle | tee ort-package.log
+          grep -F '1 passed; 0 failed' ort-package.log
 
       # Validate the native plugin cdylib on this platform.
       - name: Build the native CPU plugin cdylib

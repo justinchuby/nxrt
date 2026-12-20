@@ -45,7 +45,7 @@ pub(crate) fn next_session_token_argmax(
     let input_len = input_tokens.len();
     let token = run_decode_session_argmax(&mut state.decode_state, &input_tokens, past_len)?
         .context("argmax-capable decode runner returned no token")?;
-    let _kv_span = nxrt_ort::prof_span!("engine.kv_bookkeeping");
+    let _kv_span = nxrt_decode::prof_span!("engine.kv_bookkeeping");
     kv_cache
         .append(seq, input_len)
         .map_err(|e| anyhow::anyhow!("Failed to advance KV sequence {seq}: {e}"))?;

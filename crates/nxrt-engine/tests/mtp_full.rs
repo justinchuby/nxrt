@@ -1,7 +1,8 @@
 use nxrt_engine::{
     Engine, EngineConfig, GeneratePrompt, GenerateRequest, MtpConfig, SpeculativeMode,
 };
-use nxrt_ort::{MtpDraftKvMode, SessionOptions};
+use nxrt_metadata::ProposalCacheMode;
+use nxrt_ort::SessionOptions;
 use std::path::{Path, PathBuf};
 
 fn fixture() -> anyhow::Result<PathBuf> {
@@ -54,7 +55,7 @@ fn pre_phase1_mtp_mode(fixture: &Path) -> SpeculativeMode {
         lm_head_weights: fixture.join("lm_head.f32"),
         vocab_size: 32,
         hidden_size: 16,
-        kv_mode: MtpDraftKvMode::HiddenThreaded,
+        kv_mode: ProposalCacheMode::HiddenThreaded,
         num_speculative_tokens: 4,
     })
 }
@@ -191,13 +192,13 @@ fn actual_mtp_head_seed_metrics_count_only_native_sequential_inputs() -> anyhow:
     struct TraceDestination(Option<PathBuf>);
     impl Drop for TraceDestination {
         fn drop(&mut self) {
-            nxrt_ort::profile::set_trace_path(self.0.take());
+            nxrt_decode::profile::set_trace_path(self.0.take());
         }
     }
     let trace_directory = tempfile::tempdir()?;
-    let _trace_destination = TraceDestination(nxrt_ort::profile::trace_destination());
-    nxrt_ort::profile::set_trace_path(Some(trace_directory.path().join("native-mtp.json")));
-    let before = nxrt_ort::profile::trace_document()["traceEvents"]
+    let _trace_destination = TraceDestination(nxrt_decode::profile::trace_destination());
+    nxrt_decode::profile::set_trace_path(Some(trace_directory.path().join("native-mtp.json")));
+    let before = nxrt_decode::profile::trace_document()["traceEvents"]
         .as_array()
         .expect("real trace event array")
         .len();
@@ -227,7 +228,7 @@ fn actual_mtp_head_seed_metrics_count_only_native_sequential_inputs() -> anyhow:
         observed.verification_input_tokens,
         observed.draft_tokens + observed.verification_steps
     );
-    let trace = nxrt_ort::profile::trace_document();
+    let trace = nxrt_decode::profile::trace_document();
     let forwards = trace["traceEvents"]
         .as_array()
         .expect("trace event array")

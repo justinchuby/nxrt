@@ -17,13 +17,14 @@ use crate::processors::select_next_token_with_rng;
 use crate::sampling::SamplingRng;
 use crate::session::{DraftModel, DraftSession, EngineSession};
 use anyhow::Context;
+use nxrt_ir::sample_logits::DeviceSampleParams;
 use nxrt_kv::{KvCacheOps, PagedKvCache};
 use nxrt_metadata::{InferenceMetadata, LoopStatePair, PositionProgram};
 use nxrt_model_io::Value;
 use nxrt_model_io::{DataType, GraphIo, TensorInfo};
 use nxrt_ort::{
-    DecodeKvMode, DecodeSession, DecodeSessionOptions, DeviceSampleParams, Session,
-    StaticCacheDecodeOptions, StaticCacheDecodeSession,
+    DecodeKvMode, DecodeSession, DecodeSessionOptions, Session, StaticCacheDecodeOptions,
+    StaticCacheDecodeSession,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -253,7 +254,7 @@ impl DecodeBackend for DecodeSession<'static> {
         let logits = observed_provider_step(token_ids.len(), total_len, || {
             self.step(&input_ids, &attention_mask, &position_ids)
         })?;
-        let _extract = nxrt_ort::prof_span!("engine.logits_to_vec");
+        let _extract = nxrt_decode::prof_span!("engine.logits_to_vec");
         extract_logits_value_sequence(&logits).map(LogitsBatch::from_host_rows)
     }
 
@@ -262,7 +263,7 @@ impl DecodeBackend for DecodeSession<'static> {
         token_ids: &[TokenId],
         past_len: usize,
     ) -> anyhow::Result<Option<u32>> {
-        let prepare_span = nxrt_ort::prof_span!("engine.ort_prepare_inputs");
+        let prepare_span = nxrt_decode::prof_span!("engine.ort_prepare_inputs");
         let total_len = past_len + token_ids.len();
         let input_ids = token_ids
             .iter()

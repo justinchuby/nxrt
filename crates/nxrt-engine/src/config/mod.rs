@@ -12,9 +12,9 @@ pub use ngram_mod::{
 use crate::logits::{LogitBias, StopSequence, TokenId};
 use anyhow::Context as _;
 use nxrt_kv::{CachePriority, DEFAULT_CHUNK_SIZE, KvDType, LocalTieredConfig, SequenceId};
+use nxrt_metadata::ProposalCacheMode;
 use nxrt_metadata::{GenerationContract, GenerationDefaults};
 use nxrt_model_io::gguf_source::GgufSourceSelection;
-use nxrt_ort::{Eagle3DraftKvMode, MtpDraftKvMode};
 use nxrt_scheduler::{Priority, ResourceLimit, ResourceLimits, SchedulerConfig};
 use serde::Deserialize;
 use std::collections::BTreeSet;

@@ -3103,7 +3103,7 @@ onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),component_name:"mtp_he
             (
                 root.join("tests/fixtures/tiny-growing-mtp/model.onnx.textproto"),
                 MtpDecodeOptions {
-                    kv_mode: nxrt_ort::MtpDraftKvMode::GrowCache,
+                    kv_mode: nxrt_metadata::ProposalCacheMode::GrowCache,
                     ..Default::default()
                 },
             ),
@@ -3176,7 +3176,7 @@ onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),component_name:"mtp_he
                 count == 3,
                 "expected three actual native head graph runs, got {count}"
             );
-            if options.kv_mode == nxrt_ort::MtpDraftKvMode::GrowCache {
+            if options.kv_mode == nxrt_metadata::ProposalCacheMode::GrowCache {
                 anyhow::ensure!(native.past_len() == 3, "native MTP cache did not grow");
                 native.rewind(2)?;
                 anyhow::ensure!(

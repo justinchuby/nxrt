@@ -268,7 +268,7 @@ impl ProfileArgs {
     /// startup. The timeline does not: a session can pick a destination later
     /// with `/profile trace`, and having asked for one *is* the request.
     fn emit_when(&self, show_text: bool, profile: &mut RunProfile) -> anyhow::Result<()> {
-        let trace = nxrt_ort::profile::trace_destination();
+        let trace = nxrt_decode::profile::trace_destination();
         if !self.requested() && !show_text && trace.is_none() {
             return Ok(());
         }

@@ -12,6 +12,7 @@ pub mod io;
 pub mod metadata;
 pub mod models;
 pub mod nn;
+pub mod proposal;
 use nxrt_ir::graph_io::{GraphTensorInfo, ModelGraphInfo};
 
 #[derive(Debug, thiserror::Error)]
