@@ -181,9 +181,8 @@ use cuda::DecodeCudaState;
 use cuda::*;
 pub use cuda::{CudaGraphDebugStats, CudaKvDebugStats, RaggedLogitsStep};
 
-#[cfg(feature = "native-cuda")]
 pub(crate) fn configured_cuda_kv_max_len() -> anyhow::Result<Option<usize>> {
-    cuda::cuda_kv_max_len_from_env()
+    cuda_policy::cuda_kv_max_len_from_env()
 }
 use io::*;
 pub(crate) use load::NativeDecodeLoadOptions;

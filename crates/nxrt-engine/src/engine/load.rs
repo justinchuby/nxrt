@@ -15,6 +15,7 @@ pub(crate) fn session_options_with_load_limits(limits: nxrt_loader::OnnxLoadLimi
 }
 
 struct NativeLoadAuthority<'a> {
+    explicit_cuda: Option<super::governor::ExplicitCudaSelection>,
     provider: Option<&'a SharedMemoryAuthorityProvider>,
     domain: &'a DeviceCompatibilityDomain,
     shared_cpu_derived_weights: Option<&'a nxrt_ep_cpu::CpuMemoryResources>,
@@ -692,6 +693,13 @@ impl Engine {
                     "shared KV package load currently requires native_decode_batch=1"
                 );
                 config.native_decode_batch = Some(1);
+                anyhow::ensure!(
+                    !matches!(
+                        config.native_device,
+                        Some(crate::NativeDecodeDevice::Cuda { .. })
+                    ),
+                    "explicit Native CUDA plugin does not support shared KV package profiles; remove native_shared_kv_axes or select another device"
+                );
                 let device =
                     resolve_native_decode_device(config.native_device.clone(), &session_options)?;
                 device.require_retained_state_support()?;
@@ -914,6 +922,11 @@ impl Engine {
             decode_backend == EngineDecodeBackend::Native,
             "ORT decoder execution is available through nxrt-ort reference sessions only"
         );
+        let explicit_cuda = if prepared.is_imported() {
+            None
+        } else {
+            super::governor::explicit_cuda_selection(&config)?
+        };
         let native_device =
             resolve_native_decode_device(config.native_device.clone(), &session_options)?;
         // An imported GGUF retains original keyed mappings under its
@@ -938,6 +951,7 @@ impl Engine {
             metadata,
             native_device,
             NativeLoadAuthority {
+                explicit_cuda,
                 provider: authority_provider.as_ref(),
                 domain: &domain,
                 shared_cpu_derived_weights,
@@ -974,6 +988,7 @@ impl Engine {
             );
         }
         let NativeLoadAuthority {
+            explicit_cuda,
             provider: authority_provider,
             domain: authority_domain,
             shared_cpu_derived_weights,
@@ -1198,13 +1213,18 @@ impl Engine {
         // residency ceiling stays `None`).
         let resolved_vram_bytes =
             resolve_vram_limit_bytes(&config.limits, native_device.cuda_index())?;
+        anyhow::ensure!(
+            explicit_cuda.is_none() || resolved_vram_bytes.is_some(),
+            "cannot resolve the Device memory budget for explicit Native CUDA; verify the NVIDIA driver and selected ordinal or set an explicit VRAM byte limit"
+        );
         let residency_ceiling_bytes =
             resolve_memory_strategy_hot_tier_bytes(&config.limits, native_device.cuda_index())?;
         #[cfg(feature = "native-cuda")]
-        let required_device_non_weight_bytes = if matches!(
-            native_device,
-            crate::native_decode::NativeDecodeDevice::Cuda { .. }
-        ) {
+        let required_device_non_weight_bytes = if explicit_cuda.is_none()
+            && matches!(
+                native_device,
+                crate::native_decode::NativeDecodeDevice::Cuda { .. }
+            ) {
             let metadata_max_len = metadata
                 .model
                 .as_ref()
@@ -1241,10 +1261,11 @@ impl Engine {
         let memory_strategy_overrides = memory_strategy_overrides_from_cuda_env(cuda_env_policy);
         #[cfg(not(feature = "native-cuda"))]
         let memory_strategy_overrides = MemoryStrategyOverrides::default();
-        let native_cuda_load = matches!(
-            native_device,
-            crate::native_decode::NativeDecodeDevice::Cuda { .. }
-        );
+        let native_cuda_load = explicit_cuda.is_none()
+            && matches!(
+                native_device,
+                crate::native_decode::NativeDecodeDevice::Cuda { .. }
+            );
         // #971: on the native CPU path the MatMulNBits kernel builds a resident
         // dequantised f32 weight cache for models whose quantisation takes the
         // f32 decode path. That cache is held for the whole session, so the plan
@@ -1361,8 +1382,11 @@ impl Engine {
         let cache_retention =
             nxrt_ep_cpu::CpuCacheRetention::new(memory_strategy_plan.f32_weight_cache_admitted);
         #[cfg(feature = "native-cuda")]
-        let cuda_offload_resolution =
-            cuda_offload_resolution_from_plan(&native_device, &memory_strategy_plan);
+        let cuda_offload_resolution = if explicit_cuda.is_some() {
+            None
+        } else {
+            cuda_offload_resolution_from_plan(&native_device, &memory_strategy_plan)
+        };
         #[cfg(feature = "native-cuda")]
         let cuda_offload_policy = cuda_offload_resolution.map(|resolution| resolution.policy);
         #[cfg(feature = "native-cuda")]
@@ -1399,6 +1423,12 @@ impl Engine {
             None,
             governor_kv_config.page_size_bytes,
         );
+        // The configured plugin charges real allocations to this same ledger.
+        let weight_reservation_bytes = if explicit_cuda.is_some() {
+            0
+        } else {
+            weight_reservation_bytes
+        };
         let governor = Arc::new({
             let _span = nxrt_tracer::prof_span!("engine.resource_governor");
             EngineResourceGovernor::new_with_shared_cpu_derived_weights(
@@ -1415,6 +1445,12 @@ impl Engine {
             )
             .context("initialize Native Resource Governor/process admission; release Host owners or increase the configured memory budget")?
         });
+        let native_device = match explicit_cuda {
+            Some(selection) => crate::NativeDecodeDevice::TrustedDevicePlugin(
+                selection.spec(governor.device_authority())?,
+            ),
+            None => native_device,
+        };
         let startup_sources = if config.startup_lora.is_empty() {
             None
         } else {

@@ -345,12 +345,6 @@ fn int16_quantization_rejects_newer_revision_features() {
 #[ignore = "requires a CUDA device; asserts native CUDA without CPU fallback"]
 fn int16_quantization_cuda_no_fallback() {
     for case in cases() {
-        case.check(
-            DevicePreference::Explicit {
-                device_type: DeviceType::Cuda,
-                index: 0,
-            },
-            DeviceType::Cuda,
-        );
+        case.check(DevicePreference::Gpu { index: Some(0) }, DeviceType::Cuda);
     }
 }

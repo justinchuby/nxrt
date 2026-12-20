@@ -7,6 +7,73 @@ use crate::memory_authority::{
     SharedMemoryAuthorityProvider,
 };
 
+pub(super) fn explicit_cuda_selection(
+    config: &EngineConfig,
+) -> anyhow::Result<Option<ExplicitCudaSelection>> {
+    if let Some(crate::NativeDecodeDevice::Cuda { index }) = config.native_device {
+        anyhow::ensure!(
+            nxrt_runtime_config::runtime_config().cuda_graph != Some(true),
+            "explicit Native CUDA plugin decode does not support graph capture; disable capture or select another device"
+        );
+        anyhow::ensure!(
+            crate::config::resolve_native_decode_batch(config.native_decode_batch)? == 1,
+            "explicit Native CUDA plugin decode requires native_decode_batch=1; select a single sequence or another device"
+        );
+        anyhow::ensure!(
+            matches!(config.speculative_mode, SpeculativeMode::None)
+                && config.draft_model.is_none(),
+            "explicit Native CUDA plugin decode does not support speculative modes; disable speculation or select another device"
+        );
+        anyhow::ensure!(
+            !nxrt_ep_api::offload::DeviceOffloadPolicy::from_env().enabled
+                && crate::native_decode::configured_cuda_kv_max_len()?.is_none(),
+            "explicit Native CUDA plugin decode requires device-resident weights and authored state capacity; disable weight offload and clear the CUDA KV capacity override or select another device"
+        );
+        return ExplicitCudaSelection::discover(index.unwrap_or(0)).map(Some);
+    }
+    Ok(None)
+}
+
+pub(crate) struct ExplicitCudaSelection {
+    ordinal: u32,
+    library: std::path::PathBuf,
+}
+
+impl ExplicitCudaSelection {
+    pub(crate) fn discover(ordinal: u32) -> anyhow::Result<Self> {
+        #[cfg(feature = "native-cuda")]
+        {
+            let library = nxrt_ep_api::abi::cuda_plugin::discover_cuda_plugin_library().with_context(|| {
+                format!("explicit Native CUDA:{ordinal} requires the CUDA plugin; no fallback was performed")
+            })?;
+            Ok(Self { ordinal, library })
+        }
+        #[cfg(not(feature = "native-cuda"))]
+        {
+            anyhow::bail!(
+                "explicit Native CUDA:{ordinal} requires a CUDA-enabled plugin and a build with `--features native-cuda`; rebuild and install the plugin or select CPU explicitly"
+            )
+        }
+    }
+
+    pub(crate) fn spec(
+        self,
+        authority: DeviceMemoryAuthority,
+    ) -> anyhow::Result<crate::StrictDevicePluginSpec> {
+        use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginDeviceGeometry};
+        let memory = GovernedDeviceMemory::new(self.ordinal, Arc::new(authority))?;
+        // SAFETY: discovery selects the trusted first-party CUDA plugin image.
+        unsafe {
+            crate::StrictDevicePluginSpec::configured_cuda(
+                self.library,
+                memory,
+                PluginDeviceGeometry::Static,
+            )
+        }
+        .with_context(|| format!("configure the strict Native CUDA:{} plugin", self.ordinal))
+    }
+}
+
 pub(crate) fn resolve_native_decode_device(
     configured: Option<crate::native_decode::NativeDecodeDevice>,
     session_options: &LoadOptions,

@@ -8,8 +8,8 @@ provider the selected backend will use.
 
 | Path | How to enable it | Who executes the graph? |
 | --- | --- | --- |
-| Native CUDA built into the CLI or server | Build with `native-cuda` and select a CUDA device with `--device cuda`. | nxrt's `nxrt-ep-cuda`. |
-| Native CUDA plugin | Load the `nxrt-ep-cuda-plugin` library through a supported native host interface. See the [plugin guide](architecture/EP_PLUGIN_ABI.md). | The same nxrt CUDA provider, delivered as a separate library. |
+| Native CUDA plugin | Build with `native-cuda`, install the CUDA-enabled `nxrt-ep-cuda-plugin` beside the executable, and select `--device cuda[:N]`. See the [plugin guide](architecture/EP_PLUGIN_ABI.md). | Strict CUDA plugin; unsupported requests fail without fallback. |
+| Built-in Native CUDA | Leave device selection automatic in a build with `native-cuda`. | nxrt's `nxrt-ep-cuda` when auto-detection selects NVIDIA. |
 | ONNX Runtime CUDA reference | Use the separate `nxrt-bench` reference tools with `ort-cuda` and a GPU ONNX Runtime installation. | ONNX Runtime's CUDA execution provider. |
 
 The CLI and server wheels use Native CPU execution. Build the CLI with

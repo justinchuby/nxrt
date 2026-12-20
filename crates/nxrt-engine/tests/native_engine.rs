@@ -154,14 +154,18 @@ fn native_backend_rejects_cuda_without_cuda_feature() {
 
 #[cfg(feature = "native-cuda")]
 fn native_cuda_engine(model_dir: &Path) -> anyhow::Result<Engine> {
-    Engine::from_dir(
+    let engine = Engine::from_dir(
         model_dir,
         EngineConfig {
             decode_backend: EngineDecodeBackend::Native,
-            native_device: Some(NativeDecodeDevice::Cuda { index: Some(0) }),
             ..EngineConfig::default()
         },
-    )
+    )?;
+    anyhow::ensure!(
+        engine.native_cuda_debug_stats().is_some(),
+        "automatic selection must load the built-in CUDA decoder for this fixture"
+    );
+    Ok(engine)
 }
 
 #[cfg(feature = "native-cuda")]
@@ -184,23 +188,13 @@ fn native_sub4_cuda_fallback_generates_coherent_decode() -> anyhow::Result<()> {
 
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
-    let mut explicit = native_cuda_engine(&fixture)?;
-    let mut routed = Engine::from_dir(
-        &fixture,
-        EngineConfig {
-            native_device: Some(parse_native_device("cuda").unwrap()),
-            ..Default::default()
-        },
-    )?;
-
-    for engine in [&mut explicit, &mut routed] {
-        assert_eq!(
-            engine
-                .generate(greedy_request(GeneratePrompt::TokenIds(vec![0, 0]), 3))?
-                .token_ids,
-            vec![1, 1, 1]
-        );
-    }
+    let mut engine = native_cuda_engine(&fixture)?;
+    assert_eq!(
+        engine
+            .generate(greedy_request(GeneratePrompt::TokenIds(vec![0, 0]), 3))?
+            .token_ids,
+        vec![1, 1, 1]
+    );
     Ok(())
 }
 
@@ -213,7 +207,7 @@ fn engine_native_cuda_matches_cpu_tokens() -> anyhow::Result<()> {
     }
 
     let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-cuda-engine");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
     let config = |native_device| EngineConfig {
         decode_backend: EngineDecodeBackend::Native,
         native_device: Some(native_device),
@@ -221,29 +215,17 @@ fn engine_native_cuda_matches_cpu_tokens() -> anyhow::Result<()> {
     };
     let generate = |engine: &mut Engine| -> anyhow::Result<nxrt_engine::TokenIds> {
         Ok(engine
-            .generate(greedy_request(
-                GeneratePrompt::Text("Hello".to_string()),
-                16,
-            ))?
+            .generate(greedy_request(GeneratePrompt::TokenIds(vec![0, 0]), 8))?
             .token_ids)
     };
 
     let mut cpu = Engine::from_dir(&fixture, config(NativeDecodeDevice::Cpu))?;
     let mut cuda = native_cuda_engine(&fixture)?;
-    let mut parsed_cuda = Engine::from_dir(
-        &fixture,
-        EngineConfig {
-            native_device: Some(parse_native_device("cuda").unwrap()),
-            ..Default::default()
-        },
-    )?;
     let cpu_tokens = generate(&mut cpu)?;
     let cuda_tokens = generate(&mut cuda)?;
-    let parsed_tokens = generate(&mut parsed_cuda)?;
 
-    assert_eq!(cpu_tokens.len(), 16);
+    assert_eq!(cpu_tokens.len(), 8);
     assert_eq!(cuda_tokens, cpu_tokens);
-    assert_eq!(parsed_tokens, cpu_tokens);
     assert!(cuda_tokens.iter().all(|&token| token == 1));
     Ok(())
 }
@@ -310,10 +292,7 @@ fn engine_native_scalar_gqa_runs_without_metadata_permission() -> anyhow::Result
     };
 
     let mut cpu = Engine::from_dir(&fixture, config(NativeDecodeDevice::Cpu))?;
-    let mut cuda = Engine::from_dir(
-        &fixture,
-        config(NativeDecodeDevice::Cuda { index: Some(0) }),
-    )?;
+    let mut cuda = native_cuda_engine(&fixture)?;
     let cpu_tokens = generate(&mut cpu)?;
     let cuda_tokens = generate(&mut cuda)?;
     assert_eq!(cpu_tokens, vec![1, 1, 1, 1]);

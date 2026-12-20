@@ -717,14 +717,16 @@ mod tests {
     fn parked_cuda_restore_fence_failure_quarantines_only_parked_owner() -> anyhow::Result<()> {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-native-scalar-gqa");
-        let mut engine = Engine::from_dir(
+        let mut engine = Engine::from_dir_with_session_options(
             &fixture,
             EngineConfig {
                 decode_backend: EngineDecodeBackend::Native,
-                native_device: Some(crate::NativeDecodeDevice::Cuda { index: Some(0) }),
                 native_decode_batch: Some(1),
                 ..EngineConfig::default()
             },
+            crate::engine::LoadOptions::with_execution_provider(
+                nxrt_runtime_config::EpSelection::new("cuda"),
+            ),
         )?;
         let parked = engine.create_session()?;
         let peer = engine.create_session()?;

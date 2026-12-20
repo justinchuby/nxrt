@@ -39,9 +39,12 @@ fn model_with_dtypes(
 fn load(bytes: &[u8], device: DeviceId) -> Result<InferenceSession, Box<SessionError>> {
     InferenceSession::builder()
         .model_bytes(bytes.to_vec())
-        .device(DevicePreference::Explicit {
-            device_type: device.device_type,
-            index: device.index,
+        .device(if device.device_type == nxrt_ir::DeviceType::Cuda {
+            DevicePreference::Gpu {
+                index: Some(device.index),
+            }
+        } else {
+            DevicePreference::Cpu
         })
         .build()
         .map_err(Box::new)

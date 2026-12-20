@@ -625,6 +625,13 @@ impl PreparedModel {
                     "prepared model companion source selection changed; prepare a fresh capability instead of adding/removing/replacing its admitted member role"
                 );
                 ensure!(
+                    !matches!(
+                        config.native_device,
+                        Some(crate::NativeDecodeDevice::Cuda { .. })
+                    ),
+                    "prepared bare GGUF does not support the explicit Native CUDA plugin; leave the device unset to inherit the admitted placement or prepare a compatible authored ONNX package"
+                );
+                ensure!(
                     config.decode_backend == EngineDecodeBackend::Native
                         && config.native_device.as_ref().is_none_or(
                             |requested| requested == &self.imported.as_ref().unwrap().device
@@ -871,6 +878,14 @@ impl PreparedImport {
         ensure!(
             config.decode_backend == EngineDecodeBackend::Native,
             "bare GGUF source '{}' requires Native graph import with original Host source ownership; ORT is an explicit reference backend and cannot consume this admitted keyed-source capability",
+            path.display()
+        );
+        ensure!(
+            !matches!(
+                config.native_device,
+                Some(crate::NativeDecodeDevice::Cuda { .. })
+            ),
+            "bare GGUF '{}' is not supported by the explicit Native CUDA plugin route; use an authored compatible ONNX package or select Native CPU explicitly",
             path.display()
         );
         let device = resolve_native_decode_device(config.native_device.clone(), session_options)

@@ -51,12 +51,18 @@ in a host that cannot use one. It declares statelessness only after inspecting
 every compiled kernel for private node state. Use a host and CUDA plugin from
 the same build for this path. External ORT retains its dispatcher registry.
 
-This route is for compatible authored token-input decoders with declared state
-and fixed single-row logits. It does not opt bare GGUF, CUDA graph replay,
-weight offload, or speculative streaming into the strict plugin contract.
-Ordinary `--device cuda`, `NativeDecodeDevice::Cuda` and Session GPU selection
-continue to use the built-in CUDA EP, including its capture and binding APIs.
-The default plugin cutover is deferred.
+The explicit CUDA device selector supports compatible authored token-input
+decoders with invariant state and fixed single-row logits in buffered named
+turns. It does not support bare GGUF, interpreted workflows, graph replay,
+weight offload, or speculative streaming.
+Explicit Native `--device cuda[:N]`, `EngineConfig.native_device =
+Some(NativeDecodeDevice::Cuda { .. })`, and Session
+`DevicePreference::Explicit { device_type: DeviceType::Cuda, .. }` use the strict plugin without
+CPU, built-in CUDA, or ORT fallback. Engine auto-detection and model-declared
+CUDA placement still use the built-in provider. Session's generic GPU
+preference keeps its existing placement and Session's default remains CPU.
+Applications that supply a concrete execution provider directly keep that
+provider's selection and binding contract.
 
 The configured CUDA route retains canonical FP32 `pkg.gguf::MulMat`
 projections and unbatched `pkg.gguf::GetRows` embeddings over owned immutable
