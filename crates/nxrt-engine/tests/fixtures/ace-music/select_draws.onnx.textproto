@@ -1,0 +1,221 @@
+ir_version: 14
+graph {
+  node {
+    input: "draws"
+    output: "v_Shape_0"
+    name: "Shape_node_0"
+    op_type: "Shape"
+  }
+  node {
+    input: "v_Shape_0"
+    input: "const_1d_0"
+    output: "v_Squeeze_1"
+    name: "Squeeze_node_1"
+    op_type: "Squeeze"
+  }
+  node {
+    input: "const_0_i64"
+    input: "v_Squeeze_1"
+    input: "const_1_i64"
+    output: "v_Range_2"
+    name: "Range_node_2"
+    op_type: "Range"
+  }
+  node {
+    input: "offset"
+    input: "v_Shape_0"
+    output: "v_Mod_3"
+    name: "Mod_node_3"
+    op_type: "Mod"
+  }
+  node {
+    input: "v_Range_2"
+    input: "v_Mod_3"
+    output: "v_Add_4"
+    name: "Add_node_4"
+    op_type: "Add"
+  }
+  node {
+    input: "v_Add_4"
+    input: "v_Shape_0"
+    output: "v_Mod_5"
+    name: "Mod_node_5"
+    op_type: "Mod"
+  }
+  node {
+    input: "draws"
+    input: "v_Mod_5"
+    output: "selected"
+    name: "Gather_node_6"
+    op_type: "Gather"
+  }
+  name: "select_draws"
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_0"
+    raw_data: "\000\000\000\000\000\000\000\000"
+  }
+  initializer {
+    data_type: 7
+    name: "const_0_i64"
+    raw_data: "\000\000\000\000\000\000\000\000"
+  }
+  initializer {
+    data_type: 7
+    name: "const_1_i64"
+    raw_data: "\001\000\000\000\000\000\000\000"
+  }
+  input {
+    name: "draws"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "frames"
+          }
+        }
+      }
+    }
+  }
+  input {
+    name: "offset"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "selected"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "frames"
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_0"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_0_i64"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1_i64"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Shape_0"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Squeeze_1"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Range_2"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Mod_3"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Add_4"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Mod_5"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+          }
+        }
+      }
+    }
+  }
+}
+opset_import {
+  domain: ""
+  version: 29
+}
+metadata_props {
+  key: "nxrt.export.fp32_reason"
+  value: "Weight-free Native CPU workflow fixture with FP32 audio ports"
+}
