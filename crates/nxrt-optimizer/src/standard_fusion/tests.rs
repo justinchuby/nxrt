@@ -71,6 +71,83 @@ fn count_op(g: &Graph, op_type: &str) -> usize {
 // ─── Swish ───────────────────────────────────────────────────────────────────
 
 #[test]
+fn standard_glu_preserves_gate_order_attributes_and_boundaries() {
+    for (act, glu, version, key, attr) in [
+        ("Swish", "SwiGLU", 28, "alpha", Attribute::Float(1.702)),
+        (
+            "Gelu",
+            "GeGLU",
+            29,
+            "approximate",
+            Attribute::String(b"tanh".to_vec()),
+        ),
+    ] {
+        for case in [
+            "left",
+            "right",
+            "escape",
+            "broadcast",
+            "narrow",
+            "square",
+            "ceiling",
+        ] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let dt = if case == "narrow" {
+                DataType::Float16
+            } else {
+                DataType::Float32
+            };
+            let x = g.create_value(dt, static_shape([2, 4]));
+            let up = g.create_value(
+                dt,
+                static_shape([if case == "broadcast" { 1 } else { 2 }, 4]),
+            );
+            g.set_inputs(vec![x, up]);
+            let gate = op_attrs(
+                &mut g,
+                act,
+                &[x],
+                dt,
+                &[2, 4],
+                HashMap::from([(key.into(), attr.clone())]),
+            );
+            let inputs = match case {
+                "right" => [up, gate],
+                "square" => [gate, gate],
+                _ => [gate, up],
+            };
+            let y = op(&mut g, "Mul", &inputs, dt, &[2, 4]);
+            g.add_output(y);
+            if case == "escape" {
+                g.add_output(gate);
+            }
+            StandardOpFusion::with_config(StandardOpFusionConfig {
+                max_opset: Some(if case == "ceiling" {
+                    version - 1
+                } else {
+                    version
+                }),
+                ..Default::default()
+            })
+            .run(&mut g, &PassContext::new())
+            .unwrap();
+            g.validate().unwrap();
+            let node = g.node(g.value(y).producer().unwrap());
+            if matches!(case, "left" | "right") {
+                assert_eq!(node.op_type, glu);
+                assert_eq!(node.inputs(), [Some(x), Some(up)]);
+                let actual = node.attr(key).unwrap();
+                assert_eq!(actual.as_float(), attr.as_float());
+                assert_eq!(actual.as_str(), attr.as_str());
+            } else {
+                assert_eq!(node.op_type, "Mul", "{act} {case}");
+            }
+        }
+    }
+}
+
+#[test]
 fn fuses_silu_and_swish_alpha() {
     let mut g = Graph::new();
     g.set_opset_import("", 17);

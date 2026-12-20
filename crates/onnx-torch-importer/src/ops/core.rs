@@ -423,33 +423,8 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         "aten.remainder.Tensor" | "aten.remainder.Scalar" | "aten.remainder.Scalar_Tensor" => {
             let a = ctx.scalar_or_tensor_arg("self", 0)?;
             let b = ctx.scalar_or_tensor_arg("other", 1)?;
-            let (a_v, b_v, dt) = ctx.promote_pair_values(&a, &b, PromotionKind::Default)?;
-            if dt.is_float() {
-                // PyTorch float remainder via native Mod(fmod=1) + divisor adjustment when
-                // remainder is nonzero and has opposite sign from divisor.
-                let r = ctx.builder.emit1(
-                    "Mod",
-                    vec![Some(a_v), Some(b_v)],
-                    dt,
-                    vec![("fmod", Attribute::Int(1))],
-                );
-                let zero = ctx.builder.const_scalar(0.0, dt)?;
-                let r_eq_0 = ctx.builder.equal(r, zero);
-                let r_nz = ctx.builder.not(r_eq_0);
-                let r_lt_0 = ctx.builder.less(r, zero);
-                let b_lt_0 = ctx.builder.less(b_v, zero);
-                let diff_sign = ctx.builder.xor(r_lt_0, b_lt_0);
-                let adjust = ctx.builder.and(r_nz, diff_sign);
-                let r_plus_b = ctx.builder.add(r, b_v);
-                Ok(vec![ctx.builder.where_op(adjust, r_plus_b, r)])
-            } else {
-                Ok(vec![ctx.builder.emit1(
-                    "Mod",
-                    vec![Some(a_v), Some(b_v)],
-                    dt,
-                    vec![("fmod", Attribute::Int(0))],
-                )])
-            }
+            let (a_v, b_v, _) = ctx.promote_pair_values(&a, &b, PromotionKind::Default)?;
+            Ok(vec![ctx.builder.remainder(a_v, b_v)?])
         }
         "aten.fmod.Tensor" | "aten.fmod.Scalar" => {
             let a = ctx.scalar_or_tensor_arg("self", 0)?;
@@ -954,29 +929,45 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let x = ctx.tensor_arg("self", 0)?;
             let mask_raw = ctx.tensor_arg("mask", 1)?;
             let mask = ctx.builder.cast(mask_raw, DataType::Bool);
-            // Broadcast x and mask to a common shape, flatten both, then Compress.
-            let m_shape = ctx.builder.shape(mask, None, None);
-            let x_shape = ctx.builder.shape(x, None, None);
-            let ones_x = ctx
-                .builder
-                .constant_of_shape(x_shape, 1.0, DataType::Bool)?;
-            let ones_m = ctx
-                .builder
-                .constant_of_shape(m_shape, 1.0, DataType::Bool)?;
-            let b_and = ctx.builder.and(ones_x, ones_m);
-            let b_shape = ctx.builder.shape(b_and, None, None);
-            let x_b = ctx.builder.expand(x, b_shape);
-            let m_b = ctx.builder.expand(mask, b_shape);
-            let neg1 = ctx.builder.const_i64_vec(&[-1]);
-            let x_flat = ctx.builder.reshape(x_b, neg1, false);
-            let m_flat = ctx.builder.reshape(m_b, neg1, false);
-            let dt = ctx.builder.dtype(x);
-            Ok(vec![ctx.builder.emit1(
-                "Compress",
-                vec![Some(x_flat), Some(m_flat)],
-                dt,
-                vec![("axis", Attribute::Int(0))],
-            )])
+            // Expand performs multidirectional broadcasting with the supplied
+            // shape. Skip either side already known to have the result shape.
+            let covers = |a, b| {
+                let (Some(a), Some(b)) = (ctx.builder.known_shape(a), ctx.builder.known_shape(b))
+                else {
+                    return false;
+                };
+                a.len() >= b.len()
+                    && a.iter()
+                        .rev()
+                        .zip(b.iter().rev())
+                        .all(|(x, y)| x == y || y.as_static() == Some(1))
+            };
+            let expand_x = !covers(x, mask);
+            let expand_mask = !covers(mask, x);
+            let data = if expand_x {
+                let shape = ctx.builder.shape(mask, None, None);
+                ctx.builder.expand(x, shape)
+            } else {
+                x
+            };
+            let mask = if expand_mask {
+                let shape = ctx.builder.shape(x, None, None);
+                ctx.builder.expand(mask, shape)
+            } else {
+                mask
+            };
+            // Omitting axis flattens the data inside Compress. Only the
+            // condition needs to be a vector at the graph boundary.
+            let condition = if ctx.builder.rank(mask) == Some(1) {
+                mask
+            } else {
+                let flat = ctx.builder.const_i64_vec(&[-1]);
+                ctx.builder.reshape(mask, flat, false)
+            };
+            Ok(vec![
+                ctx.builder
+                    .emit1_same("Compress", vec![Some(data), Some(condition)]),
+            ])
         }
 
         // ── Casting / alias / copy ──────────────────────────────────────────
