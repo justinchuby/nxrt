@@ -1,0 +1,1052 @@
+ir_version: 14
+graph {
+  node {
+    input: "logits"
+    input: "const_1d_0"
+    output: "v_Reshape_0"
+    name: "Reshape_node_0"
+    op_type: "Reshape"
+  }
+  node {
+    input: "index"
+    input: "const_1d_1"
+    output: "v_Sub_1"
+    name: "Sub_node_1"
+    op_type: "Sub"
+  }
+  node {
+    input: "const_1d_2"
+    input: "v_Sub_1"
+    output: "v_Max_2"
+    name: "Max_node_2"
+    op_type: "Max"
+  }
+  node {
+    input: "codes"
+    input: "v_Max_2"
+    input: "index"
+    input: "const_1d_2"
+    output: "v_Slice_3"
+    name: "Slice_node_3"
+    op_type: "Slice"
+  }
+  node {
+    input: "const_1d_3"
+    input: "const_1d_4"
+    output: "v_Expand_4"
+    name: "Expand_node_4"
+    op_type: "Expand"
+  }
+  node {
+    input: "v_Slice_3"
+    output: "v_Shape_5"
+    name: "Shape_node_5"
+    op_type: "Shape"
+  }
+  node {
+    input: "const_1d_5"
+    input: "v_Shape_5"
+    output: "v_Expand_6"
+    name: "Expand_node_6"
+    op_type: "Expand"
+  }
+  node {
+    input: "v_Expand_4"
+    input: "v_Slice_3"
+    input: "v_Expand_6"
+    output: "v_ScatterElements_7"
+    name: "ScatterElements_node_7"
+    op_type: "ScatterElements"
+    attribute {
+      name: "reduction"
+      s: "mul"
+      type: STRING
+    }
+  }
+  node {
+    input: "v_Reshape_0"
+    input: "const_0.0_f32"
+    output: "v_Greater_8"
+    name: "Greater_node_8"
+    op_type: "Greater"
+  }
+  node {
+    input: "v_Reshape_0"
+    input: "v_ScatterElements_7"
+    output: "v_Div_9"
+    name: "Div_node_9"
+    op_type: "Div"
+  }
+  node {
+    input: "v_Reshape_0"
+    input: "v_ScatterElements_7"
+    output: "v_Mul_10"
+    name: "Mul_node_10"
+    op_type: "Mul"
+  }
+  node {
+    input: "v_Greater_8"
+    input: "v_Div_9"
+    input: "v_Mul_10"
+    output: "v_Where_11"
+    name: "Where_node_11"
+    op_type: "Where"
+  }
+  node {
+    input: "v_Where_11"
+    input: "const_1d_7"
+    output: "v_TopK_12_0"
+    output: "v_TopK_12_1"
+    name: "TopK_node_12"
+    op_type: "TopK"
+    attribute {
+      name: "sorted"
+      i: 1
+      type: INT
+    }
+    attribute {
+      name: "largest"
+      i: 1
+      type: INT
+    }
+    attribute {
+      name: "axis"
+      i: 0
+      type: INT
+    }
+  }
+  node {
+    input: "v_TopK_12_0"
+    output: "v_Softmax_13"
+    name: "Softmax_node_13"
+    op_type: "Softmax"
+    attribute {
+      name: "axis"
+      i: 0
+      type: INT
+    }
+  }
+  node {
+    input: "v_Softmax_13"
+    input: "const_0_i64"
+    output: "v_CumSum_14"
+    name: "CumSum_node_14"
+    op_type: "CumSum"
+  }
+  node {
+    input: "v_CumSum_14"
+    input: "const_0.95_f32"
+    output: "v_GreaterOrEqual_15"
+    name: "GreaterOrEqual_node_15"
+    op_type: "GreaterOrEqual"
+  }
+  node {
+    input: "v_GreaterOrEqual_15"
+    output: "v_Cast_16"
+    name: "Cast_node_16"
+    op_type: "Cast"
+    attribute {
+      name: "to"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "v_Cast_16"
+    output: "v_ArgMax_17"
+    name: "ArgMax_node_17"
+    op_type: "ArgMax"
+    attribute {
+      name: "keepdims"
+      i: 1
+      type: INT
+    }
+    attribute {
+      name: "axis"
+      i: 0
+      type: INT
+    }
+  }
+  node {
+    input: "v_CumSum_14"
+    input: "v_ArgMax_17"
+    output: "v_Gather_18"
+    name: "Gather_node_18"
+    op_type: "Gather"
+  }
+  node {
+    input: "draws"
+    input: "index"
+    output: "v_Gather_19"
+    name: "Gather_node_19"
+    op_type: "Gather"
+  }
+  node {
+    input: "v_Gather_19"
+    input: "v_Gather_18"
+    output: "v_Mul_20"
+    name: "Mul_node_20"
+    op_type: "Mul"
+  }
+  node {
+    input: "v_CumSum_14"
+    input: "v_Mul_20"
+    output: "v_GreaterOrEqual_21"
+    name: "GreaterOrEqual_node_21"
+    op_type: "GreaterOrEqual"
+  }
+  node {
+    input: "v_GreaterOrEqual_21"
+    output: "v_Cast_22"
+    name: "Cast_node_22"
+    op_type: "Cast"
+    attribute {
+      name: "to"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "v_Cast_22"
+    output: "v_ArgMax_23"
+    name: "ArgMax_node_23"
+    op_type: "ArgMax"
+    attribute {
+      name: "keepdims"
+      i: 1
+      type: INT
+    }
+    attribute {
+      name: "axis"
+      i: 0
+      type: INT
+    }
+  }
+  node {
+    input: "v_TopK_12_1"
+    input: "v_ArgMax_23"
+    output: "v_Gather_24"
+    name: "Gather_node_24"
+    op_type: "Gather"
+  }
+  node {
+    input: "v_Gather_24"
+    input: "const_1d_10"
+    output: "v_Add_25"
+    name: "Add_node_25"
+    op_type: "Add"
+  }
+  node {
+    input: "v_Add_25"
+    input: "const_1d_2"
+    output: "token"
+    name: "Unsqueeze_node_26"
+    op_type: "Unsqueeze"
+  }
+  node {
+    input: "codes"
+    input: "index"
+    input: "v_Gather_24"
+    output: "updated"
+    name: "ScatterElements_node_27"
+    op_type: "ScatterElements"
+  }
+  node {
+    input: "index"
+    input: "const_1d_11"
+    output: "v_Add_28"
+    name: "Add_node_28"
+    op_type: "Add"
+  }
+  node {
+    input: "codes"
+    output: "v_Shape_29"
+    name: "Shape_node_29"
+    op_type: "Shape"
+  }
+  node {
+    input: "v_Add_28"
+    input: "v_Shape_29"
+    output: "active"
+    name: "Less_node_30"
+    op_type: "Less"
+  }
+  node {
+    input: "index"
+    input: "const_1d_11"
+    output: "v_Add_31"
+    name: "Add_node_31"
+    op_type: "Add"
+  }
+  node {
+    input: "codes"
+    output: "v_Shape_32"
+    name: "Shape_node_32"
+    op_type: "Shape"
+  }
+  node {
+    input: "v_Add_31"
+    input: "v_Shape_32"
+    output: "done"
+    name: "Equal_node_33"
+    op_type: "Equal"
+  }
+  node {
+    input: "const_1d_11"
+    output: "accepted_len"
+    name: "Identity_node_34"
+    op_type: "Identity"
+  }
+  name: "token_policy"
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_0"
+    raw_data: "\377\377\377\377\377\377\377\377"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_1"
+    raw_data: "2\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_2"
+    raw_data: "\000\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 1
+    name: "const_1d_3"
+    raw_data: "\000\000\200?"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_4"
+    raw_data: "\000\200\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 1
+    name: "const_1d_5"
+    raw_data: "\232\231\231?"
+  }
+  initializer {
+    data_type: 1
+    name: "const_0.0_f32"
+    raw_data: "\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_7"
+    raw_data: "d\000\000\000\000\000\000\000"
+  }
+  initializer {
+    data_type: 7
+    name: "const_0_i64"
+    raw_data: "\000\000\000\000\000\000\000\000"
+  }
+  initializer {
+    data_type: 1
+    name: "const_0.95_f32"
+    raw_data: "33s?"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_10"
+    raw_data: "\r\311\003\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_11"
+    raw_data: "\001\000\000\000\000\000\000\000"
+  }
+  input {
+    name: "logits"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 32768
+          }
+        }
+      }
+    }
+  }
+  input {
+    name: "codes"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_param: "frames"
+          }
+        }
+      }
+    }
+  }
+  input {
+    name: "index"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  input {
+    name: "draws"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "frames"
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "token"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "updated"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_param: "frames"
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "active"
+    type {
+      tensor_type {
+        elem_type: 9
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "done"
+    type {
+      tensor_type {
+        elem_type: 9
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "accepted_len"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_0"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_1"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_2"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_3"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_4"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_5"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_0.0_f32"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_7"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_0_i64"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_0.95_f32"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_10"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_11"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Reshape_0"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 32768
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Sub_1"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Max_2"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Slice_3"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Expand_4"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 32768
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Shape_5"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Expand_6"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_ScatterElements_7"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 32768
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Greater_8"
+    type {
+      tensor_type {
+        elem_type: 9
+        shape {
+          dim {
+            dim_value: 32768
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Div_9"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 32768
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Mul_10"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 32768
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Where_11"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 32768
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_TopK_12_0"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 100
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_TopK_12_1"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 100
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Softmax_13"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 100
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_CumSum_14"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 100
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_GreaterOrEqual_15"
+    type {
+      tensor_type {
+        elem_type: 9
+        shape {
+          dim {
+            dim_value: 100
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Cast_16"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 100
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_ArgMax_17"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Gather_18"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Gather_19"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Mul_20"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_GreaterOrEqual_21"
+    type {
+      tensor_type {
+        elem_type: 9
+        shape {
+          dim {
+            dim_value: 100
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Cast_22"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 100
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_ArgMax_23"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Gather_24"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Add_25"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Add_28"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Shape_29"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Add_31"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Shape_32"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+}
+opset_import {
+  domain: ""
+  version: 29
+}
+metadata_props {
+  key: "nxrt.export.fp32_reason"
+  value: "Weight-free Native CPU workflow fixture with FP32 audio ports"
+}

@@ -1,0 +1,417 @@
+ir_version: 14
+graph {
+  node {
+    input: "frames"
+    input: "const_1d_0"
+    output: "v_Squeeze_0"
+    name: "Squeeze_node_0"
+    op_type: "Squeeze"
+  }
+  node {
+    input: "const_0_i64"
+    input: "v_Squeeze_0"
+    input: "const_1_i64"
+    output: "v_Range_1"
+    name: "Range_node_1"
+    op_type: "Range"
+  }
+  node {
+    input: "v_Range_1"
+    input: "const_1d_3"
+    output: "v_Mul_2"
+    name: "Mul_node_2"
+    op_type: "Mul"
+  }
+  node {
+    input: "v_Mul_2"
+    input: "const_1d_4"
+    output: "v_Mod_3"
+    name: "Mod_node_3"
+    op_type: "Mod"
+  }
+  node {
+    input: "v_Mod_3"
+    output: "v_Cast_4"
+    name: "Cast_node_4"
+    op_type: "Cast"
+    attribute {
+      name: "to"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "v_Cast_4"
+    input: "const_1d_5"
+    output: "draws"
+    name: "Div_node_5"
+    op_type: "Div"
+  }
+  node {
+    input: "tokens"
+    output: "prefix"
+    name: "Identity_node_6"
+    op_type: "Identity"
+  }
+  node {
+    input: "tokens"
+    output: "prompt_ids"
+    name: "Identity_node_7"
+    op_type: "Identity"
+  }
+  node {
+    input: "tokens"
+    output: "lyric_ids"
+    name: "Identity_node_8"
+    op_type: "Identity"
+  }
+  node {
+    input: "frames"
+    input: "const_1d_6"
+    output: "v_Concat_9"
+    name: "Concat_node_9"
+    op_type: "Concat"
+    attribute {
+      name: "axis"
+      i: 0
+      type: INT
+    }
+  }
+  node {
+    input: "v_Concat_9"
+    output: "noise"
+    name: "ConstantOfShape_node_10"
+    op_type: "ConstantOfShape"
+  }
+  node {
+    input: "const_1d_0"
+    input: "frames"
+    output: "empty_codes"
+    name: "Expand_node_11"
+    op_type: "Expand"
+  }
+  name: "condition"
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_0"
+    raw_data: "\000\000\000\000\000\000\000\000"
+  }
+  initializer {
+    data_type: 7
+    name: "const_0_i64"
+    raw_data: "\000\000\000\000\000\000\000\000"
+  }
+  initializer {
+    data_type: 7
+    name: "const_1_i64"
+    raw_data: "\001\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_3"
+    raw_data: "\007\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_4"
+    raw_data: "\021\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 1
+    name: "const_1d_5"
+    raw_data: "\000\000\210A"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_6"
+    raw_data: "\200\000\000\000\000\000\000\000"
+  }
+  input {
+    name: "tokens"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+          dim {
+            dim_param: "caption_length"
+          }
+        }
+      }
+    }
+  }
+  input {
+    name: "frames"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "prefix"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+          dim {
+            dim_param: "sequence"
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "prompt_ids"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_param: "prompt_seq"
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "lyric_ids"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_param: "lyric_seq"
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "noise"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "frames"
+          }
+          dim {
+            dim_value: 128
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "draws"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "frames"
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "empty_codes"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_param: "frames"
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_0"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_0_i64"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1_i64"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_3"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_4"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_5"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_6"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Squeeze_0"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Range_1"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Mul_2"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Mod_3"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Cast_4"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Concat_9"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 2
+          }
+        }
+      }
+    }
+  }
+}
+opset_import {
+  domain: ""
+  version: 29
+}
+metadata_props {
+  key: "nxrt.export.fp32_reason"
+  value: "Weight-free Native CPU workflow fixture with FP32 audio ports"
+}

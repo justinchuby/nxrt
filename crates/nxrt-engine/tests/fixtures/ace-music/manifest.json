@@ -1,0 +1,60 @@
+{
+  "schema_version": "1.0",
+  "components": {
+    "model": {
+      "component_name": "model",
+      "variants": {
+        "generate": {
+          "ep": "CPUExecutionProvider",
+          "variant_directory": ".",
+          "executor_info": {
+            "nxrt": {
+              "model_file": "lm_prelude.onnx.textproto",
+              "inference_metadata": "inference_metadata.yaml"
+            }
+          }
+        },
+        "codes": {
+          "ep": "CPUExecutionProvider",
+          "variant_directory": ".",
+          "executor_info": {
+            "nxrt": {
+              "model_file": "lm_prelude.onnx.textproto",
+              "inference_metadata": "codes.yaml"
+            }
+          }
+        },
+        "render": {
+          "ep": "CPUExecutionProvider",
+          "variant_directory": ".",
+          "executor_info": {
+            "nxrt": {
+              "model_file": "dit_step.onnx.textproto",
+              "inference_metadata": "render.yaml"
+            }
+          }
+        },
+        "stream": {
+          "ep": "CPUExecutionProvider",
+          "variant_directory": ".",
+          "executor_info": {
+            "nxrt": {
+              "model_file": "lm_prelude.onnx.textproto",
+              "inference_metadata": "stream.yaml"
+            }
+          }
+        },
+        "continue_codes": {
+          "ep": "CPUExecutionProvider",
+          "variant_directory": ".",
+          "executor_info": {
+            "nxrt": {
+              "model_file": "lm_prelude.onnx.textproto",
+              "inference_metadata": "continue_codes.yaml"
+            }
+          }
+        }
+      }
+    }
+  }
+}

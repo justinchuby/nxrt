@@ -1,0 +1,67 @@
+ir_version: 14
+graph {
+  node {
+    input: "codes"
+    input: "const_1d_0"
+    output: "row"
+    name: "Unsqueeze_node_0"
+    op_type: "Unsqueeze"
+  }
+  name: "code_row"
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_0"
+    raw_data: "\000\000\000\000\000\000\000\000"
+  }
+  input {
+    name: "codes"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_param: "frames"
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "row"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_param: "frames"
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_0"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+}
+opset_import {
+  domain: ""
+  version: 29
+}
+metadata_props {
+  key: "nxrt.export.fp32_reason"
+  value: "Weight-free Native CPU workflow fixture with FP32 audio ports"
+}

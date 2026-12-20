@@ -28,6 +28,10 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+fn music_package() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ace-music")
+}
+
 fn native_cpu_config() -> EngineConfig {
     EngineConfig {
         decode_backend: EngineDecodeBackend::Native,
@@ -277,41 +281,35 @@ fn ace_music_v1_flash_opset29_looped_transformer_and_streaming_dit_executes_nati
     Ok(())
 }
 
-/// Use the full-weight package written by the Mobius converter with seed 42.
+/// Exercise the catalogue workflow with the exported token policy and tiny graphs.
 /// No prepared token arrays, noise files or model-specific session calls.
 #[test]
-#[ignore = "requires a local ACE-Music V1 Flash opset-29 package"]
 fn instrumental_caption_to_wav_from_metadata() -> anyhow::Result<()> {
-    let path = std::env::var_os("NXRT_ACE_PACKAGE").ok_or_else(|| {
-        anyhow::anyhow!("set NXRT_ACE_PACKAGE to the directory containing inference_metadata.yaml")
-    })?;
-    let loading = std::time::Instant::now();
-    let mut engine = Engine::from_dir(Path::new(&path), native_cpu_config())?;
-    eprintln!("load {:?}", loading.elapsed());
+    let mut engine = Engine::from_dir(&music_package(), native_cpu_config())?;
+    let frames = 8;
     let mut previous = None;
-    for _ in 0..3 {
-        let start = std::time::Instant::now();
+    for _ in 0..2 {
         let caption =
             "Warm jazzy piano, soft brushed drums and a swinging acoustic bass, instrumental";
         let mut req = GenerateRequest::new(GeneratePrompt::Text(caption.into()));
-        req.options.max_new_tokens = 64;
+        req.options.max_new_tokens = frames;
         let outputs = engine.run_generation_outputs(req.into())?;
         let wav =
             engine.encode_audio_output(&outputs, "audio", nxrt_engine::AudioOutputFormat::Wav)?;
-        let elapsed = start.elapsed();
-        let diagnostic = engine.workflow_performance_diagnostic();
-        eprintln!("render {elapsed:?} {:?}", diagnostic.last_stage_elapsed_ns);
         let codes = outputs
             .aggregate("tokens")
             .or_else(|| outputs.rows("tokens").first().map(|(_, v)| *v))
             .expect("music tokens")
             .to_vec_i64()?;
-        assert_eq!(codes.len(), 64);
+        assert_eq!(codes.len(), frames);
         assert!(codes.iter().all(|id| (248077..=280844).contains(id)));
-        assert_eq!(engine.component_invocations()["token_policy"], 64);
+        assert_eq!(
+            engine.component_invocations()["token_policy"],
+            frames as u64
+        );
         assert_eq!((wav.sample_rate_hz, wav.channels), (48000, 2));
         assert_eq!(&wav.bytes[..4], b"RIFF");
-        assert_eq!(wav.bytes.len(), 44 + 64 * 1920 * 4);
+        assert_eq!(wav.bytes.len(), 44 + frames * 1920 * 4);
         let pcm = outputs
             .aggregate("audio")
             .expect("stereo samples")
@@ -329,14 +327,11 @@ fn instrumental_caption_to_wav_from_metadata() -> anyhow::Result<()> {
 /// The split schedule releases the LM before allocating the audio decoder.
 /// Bind the returned tensor directly. The renderer derives duration from it.
 #[test]
-#[ignore = "requires NXRT_ACE_PACKAGE with the multi-variant ACE-Music export"]
 fn music_variants_preserve_code_rows_and_pcm() -> anyhow::Result<()> {
-    let dir = std::env::var_os("NXRT_ACE_PACKAGE").ok_or_else(|| {
-        anyhow::anyhow!("set NXRT_ACE_PACKAGE to the exported directory containing manifest.json")
-    })?;
+    let dir = music_package();
     let open = |variant: Option<&str>| {
         Engine::from_dir(
-            Path::new(&dir),
+            &dir,
             EngineConfig {
                 package_variant: variant.map(String::from),
                 ..native_cpu_config()
@@ -348,8 +343,10 @@ fn music_variants_preserve_code_rows_and_pcm() -> anyhow::Result<()> {
         request.options.max_new_tokens = frames;
         PipelineGenerateRequest::new(request)
     };
-    let frames = 64;
-    let expected = {
+    // Cross the first streaming denoising boundary (6 frames + 16 held back)
+    // and force a partial final codec window.
+    let frames = 25;
+    let (expected, expected_codes) = {
         let mut default = open(None)?;
         let outputs = default.run_generation_outputs(request(frames))?;
         let pcm = outputs["audio"].to_vec_f32()?;
@@ -369,7 +366,7 @@ fn music_variants_preserve_code_rows_and_pcm() -> anyhow::Result<()> {
             )?;
             assert!(cached["audio"].to_vec_f32()? == pcm);
         }
-        pcm
+        (pcm, shared.to_vec_i64()?)
     };
     let codes = {
         let mut lm = open(Some("codes"))?;
@@ -379,7 +376,8 @@ fn music_variants_preserve_code_rows_and_pcm() -> anyhow::Result<()> {
             .remove("music_codes")
             .expect("missing code row");
         assert_eq!(codes.shape(), [1, frames as i64]);
-        assert!(codes.to_vec_i64()?.iter().all(|id| (0..32768).contains(id)));
+        assert_eq!(codes.to_vec_i64()?, expected_codes);
+        assert!(expected_codes.iter().all(|id| (0..32768).contains(id)));
         assert!(!lm.component_invocations().contains_key("dit_step"));
         codes
     };
@@ -392,6 +390,9 @@ fn music_variants_preserve_code_rows_and_pcm() -> anyhow::Result<()> {
     }
     let mut stream = open(Some("stream"))?;
     let outputs = stream.run_generation_outputs(request(frames))?;
+    assert_eq!(stream.component_invocations()["audio_decoder"], 5);
+    assert_eq!(stream.component_invocations()["dit_prepare"], 2);
+    assert_eq!(expected.len(), 2 * frames * 1920);
     assert!(outputs["audio"].to_vec_f32()? == expected);
     Ok(())
 }
@@ -526,11 +527,10 @@ fn resident_window_pipeline_matches_serial_render_and_resets() -> anyhow::Result
 }
 
 #[test]
-#[ignore = "requires NXRT_ACE_PACKAGE with resumable music codes"]
 fn music_code_checkpoint_resumes_and_forks_at_the_committed_token() -> anyhow::Result<()> {
-    let dir = std::env::var_os("NXRT_ACE_PACKAGE").unwrap();
+    let dir = music_package();
     let mut engine = Engine::from_dir(
-        Path::new(&dir),
+        &dir,
         EngineConfig {
             package_variant: Some("continue_codes".into()),
             ..native_cpu_config()

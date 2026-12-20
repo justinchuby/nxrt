@@ -1,0 +1,367 @@
+ir_version: 14
+graph {
+  node {
+    input: "music_tokens"
+    output: "v_Shape_0"
+    name: "Shape_node_0"
+    op_type: "Shape"
+  }
+  node {
+    input: "music_tokens"
+    output: "v_Cast_1"
+    name: "Cast_node_1"
+    op_type: "Cast"
+    attribute {
+      name: "to"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "v_Cast_1"
+    input: "const_1d_0"
+    output: "v_Unsqueeze_2"
+    name: "Unsqueeze_node_2"
+    op_type: "Unsqueeze"
+  }
+  node {
+    input: "const_1d_1"
+    output: "prefix_h"
+    name: "ConstantOfShape_node_3"
+    op_type: "ConstantOfShape"
+  }
+  node {
+    input: "v_Shape_0"
+    input: "const_1d_2"
+    output: "v_Concat_4"
+    name: "Concat_node_4"
+    op_type: "Concat"
+    attribute {
+      name: "axis"
+      i: 0
+      type: INT
+    }
+  }
+  node {
+    input: "v_Concat_4"
+    output: "static_tail"
+    name: "ConstantOfShape_node_5"
+    op_type: "ConstantOfShape"
+  }
+  node {
+    input: "v_Unsqueeze_2"
+    input: "const_1d_3"
+    output: "v_Div_6"
+    name: "Div_node_6"
+    op_type: "Div"
+  }
+  node {
+    input: "v_Shape_0"
+    input: "const_1d_4"
+    output: "v_Concat_7"
+    name: "Concat_node_7"
+    op_type: "Concat"
+    attribute {
+      name: "axis"
+      i: 0
+      type: INT
+    }
+  }
+  node {
+    input: "v_Div_6"
+    input: "v_Concat_7"
+    output: "music_h"
+    name: "Expand_node_8"
+    op_type: "Expand"
+  }
+  name: "dit_prepare"
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_0"
+    raw_data: "\001\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 3
+    data_type: 7
+    name: "const_1d_1"
+    raw_data: "\001\000\000\000\000\000\000\000\001\000\000\000\000\000\000\000\000\010\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_2"
+    raw_data: "\000\030\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 1
+    name: "const_1d_3"
+    raw_data: "\000\000\200C"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_4"
+    raw_data: "\000\010\000\000\000\000\000\000"
+  }
+  input {
+    name: "prompt_h"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_param: "prompt_seq"
+          }
+          dim {
+            dim_value: 1024
+          }
+        }
+      }
+    }
+  }
+  input {
+    name: "lyric_h"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_param: "lyric_seq"
+          }
+          dim {
+            dim_value: 1024
+          }
+        }
+      }
+    }
+  }
+  input {
+    name: "music_tokens"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_param: "frames"
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "prefix_h"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_param: "prefix_len"
+          }
+          dim {
+            dim_value: 2048
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "static_tail"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "frames"
+          }
+          dim {
+            dim_value: 6144
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "music_h"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "frames"
+          }
+          dim {
+            dim_value: 2048
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_0"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_1"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 3
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_2"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_3"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_4"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Shape_0"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Cast_1"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "frames"
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Unsqueeze_2"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "frames"
+          }
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Concat_4"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 2
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Div_6"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "frames"
+          }
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Concat_7"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 2
+          }
+        }
+      }
+    }
+  }
+}
+opset_import {
+  domain: ""
+  version: 29
+}
+metadata_props {
+  key: "nxrt.export.fp32_reason"
+  value: "Weight-free Native CPU workflow fixture with FP32 audio ports"
+}

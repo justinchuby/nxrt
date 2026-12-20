@@ -4,8 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import numpy as np
 import export_precision
+import numpy as np
 from ace_music_generation import CODE_COUNT, _write_policy
 from onnx.reference import ReferenceEvaluator
 
@@ -519,3 +519,35 @@ class PackageTest(FloatWorkflowTest):
             )
             np.testing.assert_array_equal(restored, codes)
             np.testing.assert_array_equal(frames, [4500])
+
+
+class PackageFixtureTest(unittest.TestCase):
+    def test_native_fixture_tracks_variant_publisher(self):
+        import json
+
+        import onnx
+        import yaml
+        from build_ace_music_package_fixture import DEST, build
+
+        def contents(path):
+            if path.suffix == ".textproto":
+                # Compare the executable graph, excluding producer annotations.
+                return onnx.load(path, format="textproto").graph
+            if path.suffix == ".yaml":
+                return yaml.safe_load(path.read_text())
+            return json.loads(path.read_text())
+
+        with tempfile.TemporaryDirectory() as directory:
+            generated = Path(directory)
+            build(generated)
+            self.assertEqual(
+                {p.name for p in generated.iterdir()},
+                {p.name for p in DEST.iterdir()},
+            )
+            for path in generated.iterdir():
+                with self.subTest(artifact=path.name):
+                    self.assertEqual(
+                        contents(path),
+                        contents(DEST / path.name),
+                        "Regenerate with python scripts/build_ace_music_package_fixture.py",
+                    )
