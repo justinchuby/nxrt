@@ -39,7 +39,7 @@ def target_taps(config, layout, depth):
     return [ports[i] for i in ids]
 
 
-def export_graphs(out, config, taps, music_ids, max_pos, tensor):
+def export_graphs(out, config, taps, music_ids, max_pos, tensor, *, sample=None):
     """The tensor callback returns source views, including contiguous vocabulary slices."""
     width = config["hidden_size"]
     heads, kv, dim = (config[k] for k in ("num_attention_heads", "num_key_value_heads", "head_dim"))
@@ -93,16 +93,33 @@ def export_graphs(out, config, taps, music_ids, max_pos, tensor):
             value.shape = ir.Shape(shape)
             gb.add_output(value, port)
 
+        def condition(previous, base):
+            row = op.Gather(weight("markov_head.markov_w1.weight", (vocab, rank)), previous)
+            bias = linear(row, "markov_head.markov_w2", scores, rank, music_ids)
+            return op.Add(base, bias)
+
         if name == "draft_condition":
             previous = gb.input("previous", dtype=ir.DataType.INT64, shape=["batch", 1])
             base = gb.input("base", dtype=dtype, shape=["batch", 1, scores])
-            row = op.Gather(weight("markov_head.markov_w1.weight", (vocab, rank)), previous)
-            bias = linear(row, "markov_head.markov_w2", scores, rank, music_ids)
-            output(op.Add(base, bias), "logits", ["batch", 1, scores])
+            output(condition(previous, base), "logits", ["batch", 1, scores])
         else:
-            append = name == "draft_append"
+            extend = name == "draft_extend"
+            propose = name == "draft_propose"
+            append = name == "draft_append" or extend
             length = "committed" if append else block
-            positions = gb.input("positions", dtype=ir.DataType.INT64, shape=["batch", length])
+            history = {}
+            if extend or propose:
+                for layer in range(layers):
+                    for port in ("key", "value"):
+                        key = f"{port}.{layer}"
+                        history[key] = gb.input("past." + key, dtype=dtype, shape=[1, kv, "past", dim])
+                start = op.Shape(history["key.0"], start=2, end=3)
+                count = gb.input("accepted_len", dtype=ir.DataType.INT64, shape=[1]) if extend else [block]
+                offsets = op.Range(op.Squeeze(start, [0]), op.Squeeze(op.Add(start, count), [0]), 1)
+                # Tail queries beyond the requested score are discarded.
+                positions = op.Unsqueeze(op.Min(offsets, [max_pos - 1]) if propose else offsets, [0])
+            else:
+                positions = gb.input("positions", dtype=ir.DataType.INT64, shape=["batch", length])
             cos, sin = (
                 op.Cast(op.Constant(value=ir.tensor(fn(angles))), to=dtype)
                 for fn in (np.cos, np.sin)
@@ -115,9 +132,11 @@ def export_graphs(out, config, taps, music_ids, max_pos, tensor):
 
             if append:
                 features = [
-                    gb.input(f"{stage}.{run}.{port}", dtype=ir.DataType.FLOAT, shape=["batch", length, width])
+                    gb.input(f"{stage}.{run}.{port}", dtype=ir.DataType.FLOAT, shape=["batch", "sequence" if extend else length, width])
                     for stage, run, port in taps
                 ]
+                if extend:
+                    features = [op.Slice(value, [0], count, [1]) for value in features]
                 joined = op.Concat(*features, axis=-1) if len(features) > 1 else features[0]
                 hidden = linear(op.Cast(joined, to=dtype), "fc", width, width * len(taps))
             else:
@@ -149,11 +168,15 @@ def export_graphs(out, config, taps, music_ids, max_pos, tensor):
                 v = project(source, "v", kv, key_pos)
                 if append:
                     for port, delta in (("key", k), ("value", v)):
-                        output(delta, f"{port}.{layer}", ["batch", kv, length, dim])
+                        key = f"{port}.{layer}"
+                        if extend:
+                            delta = op.Concat(history[key], delta, axis=2)
+                        output(delta, key, ["batch", kv, "total" if extend else length, dim])
                     continue
 
                 def with_history(port, value):
-                    past = gb.input(f"{port}.{layer}", dtype=dtype, shape=["batch", kv, "past", dim])
+                    key = f"{port}.{layer}"
+                    past = history[key] if propose else gb.input(key, dtype=dtype, shape=["batch", kv, "past", dim])
                     return op.Concat(past, value, axis=2)
 
                 q = project(x, "q", heads, positions)
@@ -166,7 +189,33 @@ def export_graphs(out, config, taps, music_ids, max_pos, tensor):
                 hidden = op.Add(hidden, linear(op.SwiGLU(gate, up), prefix + "mlp.down_proj", width, mid))
             if not append:
                 logits = linear(norm(hidden, "norm"), "lm_head", scores, width, music_ids)
-                output(logits, "base_logits", ["batch", block, scores])
+                if propose:
+                    # Keep the Markov dependency inside one invocation. The
+                    # target and drafter consume the same absolute draw stream.
+                    index = gb.input("index", dtype=ir.DataType.INT64, shape=[1])
+                    codes = gb.input("codes", dtype=ir.DataType.INT64, shape=["frames"])
+                    draws = gb.input("draws", dtype=ir.DataType.FLOAT, shape=["frames"])
+                    limit = op.Min(op.Sub(op.Sub(op.Shape(codes), index), [1]), [block])
+                    codes = op.Concat(codes, [0] * block, axis=0)
+                    draws = op.Concat(draws, [0.0] * block, axis=0)
+                    previous = anchor
+                    proposals = []
+                    for i in range(block):
+                        row = condition(previous, op.Gather(logits, [i], axis=1))
+                        if dtype != ir.DataType.FLOAT:
+                            row = op.Cast(row, to=ir.DataType.FLOAT)
+                        previous, codes = sample(op, row, codes, op.Add(index, [i]), draws)
+                        proposals.append(previous)
+                    seq = op.Slice(op.Concat(*proposals, axis=1), [0], limit, [1])
+                    for value, port, shape in (
+                        (op.Squeeze(seq, [0]), "proposals", ["draft"]),
+                        (op.Concat(anchor, seq, axis=1), "input_ids", [1, "sequence"]),
+                    ):
+                        value.type = ir.TensorType(ir.DataType.INT64)
+                        value.shape = ir.Shape(shape)
+                        gb.add_output(value, port)
+                else:
+                    output(logits, "base_logits", ["batch", block, scores])
 
         path = Path(out) / (name + ".onnx")
         export_precision.save_model(ir.Model(graph, ir_version=14), path)
@@ -174,3 +223,6 @@ def export_graphs(out, config, taps, music_ids, max_pos, tensor):
 
     for name in ("draft_append", "draft_block", "draft_condition"):
         build(name)
+    if sample is not None:
+        build("draft_propose")
+        build("draft_extend")
