@@ -152,15 +152,6 @@ fn mobius_parameter_adapters_preserve_order_rows_and_compaction() -> anyhow::Res
 const POLICY_COMPONENTS: [&str; 3] = ["token_sampler", "termination", "token_state_update"];
 
 fn assert_policy_components_keep_admission_boundaries(engine: &Engine) {
-    let diagnostics = engine.execution_island_diagnostics();
-    assert!(
-        diagnostics.iter().all(|island| {
-            POLICY_COMPONENTS
-                .iter()
-                .all(|component| !island.components.iter().any(|item| item == component))
-        }),
-        "request-batched policy components must remain outside execution islands: {diagnostics:#?}"
-    );
     let invocations = engine.component_invocations();
     for component in POLICY_COMPONENTS {
         assert!(
@@ -696,10 +687,6 @@ fn mobius_tts_workflow_executes_real_producer_graphs() -> anyhow::Result<()> {
     let compacted_waveform = compacted["waveform"].to_vec_f32()?;
     assert_eq!(&compacted_waveform[..frames], second);
     assert_eq!(&compacted_waveform[frames..], first);
-    assert!(
-        engine.execution_island_diagnostics().is_empty(),
-        "request-batched TTS components must retain their admission boundaries"
-    );
     let invocations = engine.component_invocations();
     for component in ["tts_state_initializer", "talker", "code_predictor", "codec"] {
         assert!(

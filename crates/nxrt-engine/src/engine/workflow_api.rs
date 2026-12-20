@@ -747,11 +747,6 @@ impl Engine {
         WorkflowRuntime::adapter_cache_max_entries(&self.workflow)
     }
 
-    /// Execution-island diagnostics for a workflow package, empty otherwise.
-    pub fn execution_island_diagnostics(&self) -> Vec<crate::pipeline::ExecutionIslandDiagnostic> {
-        WorkflowRuntime::execution_island_diagnostics(&self.workflow)
-    }
-
     /// Restore a workflow session checkpoint.
     pub fn restore_workflow_session_checkpoint(
         &mut self,

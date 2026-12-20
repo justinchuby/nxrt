@@ -177,10 +177,6 @@ fn an_in_graph_body_selects_no_runtime_executor() -> anyhow::Result<()> {
             "the declared component '{component}' must have been invoked: {components:?}"
         );
     }
-    assert!(
-        engine.execution_island_diagnostics().is_empty(),
-        "request-batched policy components must retain their admission boundaries"
-    );
     Ok(())
 }
 
@@ -228,10 +224,6 @@ fn a_speculative_body_selects_its_declared_components() -> anyhow::Result<()> {
             "the declared component '{component}' must have been invoked: {components:?}"
         );
     }
-    assert!(
-        engine.execution_island_diagnostics().is_empty(),
-        "request-batched proposer and verifier must retain their admission boundaries"
-    );
     Ok(())
 }
 

@@ -1,5 +1,11 @@
 # Native backend for the universal `pipeline.workflow` runtime
 
+> **Implementation update.** The ORT execution islands, graph capture ID
+> allocator, stable component bindings and per-pass binding IDs described
+> below are historical. Native owns component execution. See the
+> [current execution boundary](NATIVE_ONLY.md#workflow-components).
+
+
 Status: **implemented for the covered hermetic workflow fixtures** — this
 document tracks the architecture and the incremental landing plan. The first
 increment (a backend-neutral component-execution seam, a native executor, and

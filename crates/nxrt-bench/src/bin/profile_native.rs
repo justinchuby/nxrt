@@ -3441,30 +3441,6 @@ fn run_pipeline(args: &Args, model_dir: &Path) -> Result<()> {
                 }
             );
         }
-        for island in diagnostic.islands {
-            println!(
-                "workflow_island {}: components={:?} runs={} session_runs={} eager={} stable={} \
-                 captures={} replays={} syncs={} h2d={}/{}B d2h={}/{}B d2d={}/{}B \
-                 elapsed={:.3}ms fallback={:?}",
-                island.id,
-                island.components,
-                island.runs,
-                island.session_runs,
-                island.eager_runs,
-                island.stable_binding_runs,
-                island.captures,
-                island.replays,
-                island.device_synchronizations,
-                island.host_to_device_copies,
-                island.host_to_device_bytes,
-                island.device_to_host_copies,
-                island.device_to_host_bytes,
-                island.device_to_device_copies,
-                island.device_to_device_bytes,
-                island.total_run_ns as f64 / 1_000_000.0,
-                island.fallback_reason
-            );
-        }
         if let Some(tokens) = reference_tokens {
             println!("generated_token_ids: {tokens:?}");
         }

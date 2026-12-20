@@ -287,7 +287,6 @@ impl Dataflow {
                     .or_default()
                     .insert(input.clone());
             }
-            WorkflowNode::ExecutionIsland { .. } => {}
         }
     }
 }

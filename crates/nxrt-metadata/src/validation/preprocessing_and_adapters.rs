@@ -322,8 +322,7 @@ pub(super) fn validate_preprocessing_program(
             }
             WorkflowNode::Invoke { .. }
             | WorkflowNode::Emit { .. }
-            | WorkflowNode::Transfer { .. }
-            | WorkflowNode::ExecutionIsland { .. } => {}
+            | WorkflowNode::Transfer { .. } => {}
         }
     }
     let Ok(compiled) = crate::lowering::compile_workflow((workflow).view()) else {

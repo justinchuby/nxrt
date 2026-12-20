@@ -1,5 +1,11 @@
 # Workflow-runtime unification: making `pipeline.workflow` the sole runtime
 
+> **Implementation update.** The ORT execution islands, graph capture ID
+> allocator, stable component bindings and per-pass binding IDs described
+> below are historical. Native owns component execution. See the
+> [current execution boundary](NATIVE_ONLY.md#workflow-components).
+
+
 Status: **all three loop algorithms are interpreter-driven.**
 
 There is one runtime type, one interpreter and one drive. Every package

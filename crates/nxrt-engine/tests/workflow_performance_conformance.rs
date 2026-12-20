@@ -1,4 +1,4 @@
-//! Performance conformance for metadata-linked policy execution islands.
+//! Performance conformance for Native policy workflows against a direct reference.
 //!
 //! Run on an otherwise idle machine so both paths see the same EP and clocks:
 //!
@@ -510,30 +510,17 @@ fn benchmark_case(
     let native_steps = native_rates[native_rates.len() / 2];
     let ratio = ratios[ratios.len() / 2];
     let diagnostic = engine.workflow_performance_diagnostic();
-    let island = diagnostic
-        .islands
-        .first()
-        .expect("policy chain must lower into an execution island");
     eprintln!(
         "{label}: median workflow={workflow_steps:.2} step/s native={native_steps:.2} step/s \
          paired_ratio={ratio:.3} samples={samples} workflow_ttft={workflow_ttft:?} \
          native_ttft={native_ttft:?} workflow_cold_start={workflow_cold_start:?} \
          native_cold_start={native_cold_start:?}\n\
-         island={island:?}"
+workflow={diagnostic:?}"
     );
-    assert_eq!(island.components.len(), 3);
-    assert_eq!(island.component_boundaries_elided, 2);
-    if island.capture_eligible {
-        assert!(island.captures >= 1, "{label} never captured");
-        assert!(
-            island.replays >= iterations as u64,
-            "{label} did not replay"
-        );
-    }
     assert!(
         ratio >= minimum_ratio,
         "{label} workflow is {:.1}% slower than the equivalent native composite \
-         (ratio {ratio:.3}, required {minimum_ratio:.3}); inspect island copy/sync/session counters",
+         (ratio {ratio:.3}, required {minimum_ratio:.3}); inspect workflow component counters",
         (1.0 - ratio) * 100.0
     );
     let ttft_overhead_ms = workflow_ttft.saturating_sub(native_ttft).as_secs_f64() * 1000.0;
@@ -597,7 +584,7 @@ fn prepared_workflow_refreshes_replaced_input_slots() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "performance conformance is hardware-sensitive and must run on an idle benchmark host"]
-fn workflow_islands_are_competitive_with_native_composites() -> anyhow::Result<()> {
+fn native_workflows_are_competitive_with_direct_composites() -> anyhow::Result<()> {
     let (ep, _) = configure_ep();
     let iterations = std::env::var("NXRT_WORKFLOW_PERF_ITERS")
         .ok()
@@ -704,10 +691,6 @@ fn real_muse_policy_chain_matches_direct_ort() -> anyhow::Result<()> {
         .context("native benchmark has no TTFT")?;
 
     let mut engine = Engine::from_dir(root, EngineConfig::default())?;
-    println!(
-        "real Muse planned islands: {:?}",
-        engine.workflow_performance_diagnostic().islands
-    );
 
     let mut run_workflow = || -> anyhow::Result<(Vec<i64>, f64, f64)> {
         let options = GenerateOptions {
@@ -785,8 +768,5 @@ fn real_muse_policy_chain_matches_direct_ort() -> anyhow::Result<()> {
          ratio={:.3} workflow_ttft={workflow_ttft_ms:.3} ms native_ttft={native_ttft_ms:.3} ms",
         workflow_rate / native_rate,
     );
-    for island in engine.workflow_performance_diagnostic().islands {
-        println!("island={island:?}");
-    }
     Ok(())
 }

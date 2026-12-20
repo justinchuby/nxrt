@@ -689,8 +689,7 @@ fn encoded_preprocessing_endpoint<'a>(
             }
             WorkflowNode::Invoke { .. }
             | WorkflowNode::Emit { .. }
-            | WorkflowNode::Transfer { .. }
-            | WorkflowNode::ExecutionIsland { .. } => {}
+            | WorkflowNode::Transfer { .. } => {}
         }
     }
     let compiled = nxrt_metadata::lowering::compile_workflow((workflow).view())

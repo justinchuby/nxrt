@@ -451,10 +451,8 @@ impl ModelMemoryPlan {
     /// holder never held that many -- a caller correcting a double count needs
     /// to know what it actually corrected.
     ///
-    /// One holder may have several entries: workflow source sessions and their
-    /// linked execution islands are admitted in separate phases. Release spans
-    /// those entries so refunding a declined island maximum cannot stop at the
-    /// source-session claim.
+    /// A holder can reserve memory in several phases. Release spans all
+    /// matching entries until the requested refund is complete.
     pub(crate) fn release(&mut self, holder: Holder, bytes: u64) -> u64 {
         let mut remaining = bytes;
         let mut released = 0_u64;
