@@ -2,6 +2,10 @@ use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, NodeId};
 use nxrt_session::{InferenceSession, Tensor};
 
 fn matrix_graph(op: &str, metric: Option<&str>) -> Graph {
+    typed_graph(op, metric, DataType::Float64)
+}
+
+fn typed_graph(op: &str, metric: Option<&str>, dtype: DataType) -> Graph {
     let mut graph = Graph::new();
     graph.set_opset_import("com.microsoft", 1);
     let mut dim = |name| Dim::Symbolic(graph.intern_symbol(name));
@@ -13,13 +17,13 @@ fn matrix_graph(op: &str, metric: Option<&str>) -> Graph {
         let shape = vec![b, n, n];
         (shape.clone(), shape, None)
     };
-    let x = graph.create_named_value("x", DataType::Float64, input);
-    let y = graph.create_named_value("y", DataType::Float64, output);
+    let x = graph.create_named_value("x", dtype, input);
+    let y = graph.create_named_value("y", dtype, output);
     graph.add_input(x);
     graph.add_output(y);
     let mut inputs = vec![Some(x)];
     if let Some(shape) = second {
-        let b = graph.create_named_value("b", DataType::Float64, shape);
+        let b = graph.create_named_value("b", dtype, shape);
         graph.add_input(b);
         inputs.push(Some(b));
     }
@@ -163,4 +167,32 @@ fn cdist_cpu_session_rejects_an_unknown_metric() {
         format!("{error:#}").contains("metric must be sqeuclidean or euclidean"),
         "{error:#}"
     );
+}
+
+#[test]
+fn pinned_inverse_supports_fp32_above_the_drift_order_limit_and_retries() {
+    let mut session = InferenceSession::builder()
+        .model_graph(
+            typed_graph("Inverse", None, DataType::Float32),
+            Default::default(),
+        )
+        .option("opset_conversion", "none")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("pkg.torch.aten"), None);
+    let singular = Tensor::from_f32(&[1, 2, 2], &[1., 2., 2., 4.]).unwrap();
+    assert!(session.run(&[("x", &singular)]).is_err());
+    let pivot = Tensor::from_f32(&[1, 2, 2], &[0., 2., 1., 0.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &pivot)]).unwrap()[0].to_vec_f32(),
+        [0., 1., 0.5, 0.]
+    );
+    let n = 257;
+    let mut identity = vec![0.; n * n];
+    for i in 0..n {
+        identity[i * (n + 1)] = 1.;
+    }
+    let x = Tensor::from_f32(&[1, n, n], &identity).unwrap();
+    let outputs = session.run(&[("x", &x)]).unwrap();
+    assert_eq!(outputs[0].as_bytes(), x.as_bytes());
 }

@@ -487,7 +487,7 @@ impl Kernel for LinalgKernel {
         let op_name = self.0.name();
         check_host_accessible(op_name, inputs, outputs)?;
         match self.0 {
-            LinalgOp::Inv { complex: false } => exec_inv(inputs, outputs),
+            LinalgOp::Inv { complex: false } => exec_inv(op_name, inputs, outputs),
             LinalgOp::Inv { complex: true } => complex_exec::exec_inv_complex(inputs, outputs),
             LinalgOp::Cholesky {
                 upper,
@@ -581,18 +581,17 @@ enum InvertBatchError {
     },
 }
 
-fn exec_inv(inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-    const OP: &str = "linalg_inv";
+pub(super) fn exec_inv(op: &str, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
     let [input] = inputs else {
-        return Err(failure(OP, "expected 1 input A[..., N, N]"));
+        return Err(failure(op, "expected 1 input A[..., N, N]"));
     };
     let [output] = outputs else {
-        return Err(failure(OP, "expected 1 output X[..., N, N]"));
+        return Err(failure(op, "expected 1 output X[..., N, N]"));
     };
-    check_float_dtype(OP, input.dtype)?;
+    check_float_dtype(op, input.dtype)?;
     if output.dtype != input.dtype {
         return Err(failure(
-            OP,
+            op,
             format_args!(
                 "output dtype {:?} must match input dtype {:?}",
                 output.dtype, input.dtype
@@ -601,13 +600,13 @@ fn exec_inv(inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
     }
     let [.., m, n] = input.shape else {
         return Err(failure(
-            OP,
+            op,
             format_args!("input A must have rank >= 2, got shape {:?}", input.shape),
         ));
     };
     if m != n || output.shape != input.shape {
         return Err(failure(
-            OP,
+            op,
             format_args!(
                 "input trailing dimensions must be square and output must match input shape; got input {:?}, output {:?}",
                 input.shape, output.shape
@@ -617,21 +616,21 @@ fn exec_inv(inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
     let count = input.validate()?;
     output.validate()?;
     if count == 0 {
-        return write_empty_float(OP, output);
+        return write_empty_float(op, output);
     }
     let n = *n;
     match input.dtype {
         DataType::Float64 => {
             let mut source = to_dense::<f64>(input)?;
-            let mut result = try_zeros::<f64>(OP, count)?;
-            invert_batches(OP, &mut source, &mut result, n)?;
+            let mut result = try_zeros::<f64>(op, count)?;
+            invert_batches(op, &mut source, &mut result, n)?;
             write_dense(output, &result)
         }
         DataType::Float32 | DataType::Float16 | DataType::BFloat16 => {
-            let mut source = read_f32(OP, input)?;
-            let mut result = try_zeros::<f32>(OP, count)?;
-            invert_batches(OP, &mut source, &mut result, n)?;
-            write_f32(OP, output, &result)
+            let mut source = read_f32(op, input)?;
+            let mut result = try_zeros::<f32>(op, count)?;
+            invert_batches(op, &mut source, &mut result, n)?;
+            write_f32(op, output, &result)
         }
         _ => unreachable!(),
     }
