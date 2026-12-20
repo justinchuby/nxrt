@@ -75,8 +75,9 @@ be proven). It is always enabled.
 
 Explicit `--device cuda` or `--device cuda:1` requires a `native-cuda` build
 and a separately built CUDA plugin. It never falls back. Buffered Engine
-generation supports compatible authored decoders. Bare GGUF, capture, weight
-lending, and resumable streaming with this plugin are not supported yet. Leave
+generation and named committed-batch streaming support compatible authored
+decoders. Bare GGUF, capture, weight lending, and legacy per-token streaming
+callbacks with this plugin are not supported yet. Leave
 device selection automatic for the existing built-in CUDA route, or use
 `--device cpu` for CPU execution.
 

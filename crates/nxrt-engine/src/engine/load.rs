@@ -1481,7 +1481,7 @@ impl Engine {
             )
             .context("initialize Native Resource Governor/process admission; release Host owners or increase the configured memory budget")?
         });
-        let admit_disposable_cuda_turns = explicit_cuda.is_some();
+        let explicit_fixed_cuda_turns = explicit_cuda.is_some();
         let native_device = match explicit_cuda {
             Some(selection) => crate::NativeDecodeDevice::TrustedDevicePlugin(
                 selection.spec(governor.device_authority())?,
@@ -1689,8 +1689,8 @@ impl Engine {
             })
             .transpose()?;
         let mut native_session = native_session;
-        if admit_disposable_cuda_turns {
-            native_session.admit_disposable_cuda_turns()?;
+        if explicit_fixed_cuda_turns {
+            native_session.admit_explicit_fixed_cuda_turns()?;
         }
         if connector.is_active() {
             anyhow::ensure!(

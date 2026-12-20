@@ -680,7 +680,7 @@ impl Engine {
             anyhow::ensure!(
                 self.native_session
                     .as_ref()
-                    .is_some_and(|native| native.supports_disposable_resident_turn()),
+                    .is_some_and(|native| native.supports_explicit_fixed_resident_turns()),
                 "buffered stateless generation requires fixed resident state geometry; use a buffered named session for growing Device state"
             );
             anyhow::ensure!(
