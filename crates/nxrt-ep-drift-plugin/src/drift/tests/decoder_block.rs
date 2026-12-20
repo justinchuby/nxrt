@@ -14330,3 +14330,82 @@ fn metal_v5_host_copy_async_completes_before_returning_its_fence() -> anyhow::Re
     assert_eq!(output, [0x01, 0x02, 0x03, 0xff]);
     Ok(())
 }
+
+fn snake_graph(batch: i32) -> nxrt_ir::Graph {
+    use nxrt_ir::{Node, NodeId};
+    let mut g = ir();
+    g.set_opset_import(String::new(), 29);
+    let x = value(&mut g, 0, [batch, 2, 3, 5]);
+    let a = value(&mut g, 1, [1, 1, 1, 5]);
+    let gain = value(&mut g, 2, [1, 1, 1, 5]);
+    for id in [x, a, gain] {
+        g.add_input(id);
+    }
+    let [p, s, sq, r, y] = [3, 4, 5, 6, 7].map(|i| value(&mut g, i, [batch, 2, 3, 5]));
+    for (op, args, out) in [
+        ("Mul", vec![x, a], p),
+        ("Sin", vec![p], s),
+        ("Mul", vec![s, s], sq),
+        ("Mul", vec![sq, gain], r),
+        ("Add", vec![x, r], y),
+    ] {
+        g.insert_node(Node::new(
+            NodeId(0),
+            op,
+            args.into_iter().map(Some).collect(),
+            vec![out],
+        ));
+    }
+    g.add_output(y);
+    g
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn snake_activation_is_one_dispatch() -> anyhow::Result<()> {
+    super::assert_single_shader(&snake_graph(1))
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_snake_activation_preserves_tails_and_shared_sine() -> anyhow::Result<()> {
+    let device = metal_device()?;
+    for (batch, shared) in [(1, false), (1, true), (2, false)] {
+        let count = 30 * batch as usize;
+        let mut g = snake_graph(batch);
+        if shared {
+            let wave = g
+                .nodes()
+                .values()
+                .find(|n| n.op_type == "Sin")
+                .unwrap()
+                .output_values()
+                .next()
+                .unwrap();
+            g.add_output(wave);
+        }
+        let exe = crate::drift::graph::compile(&device, &g)?;
+        let mut v = vec![
+            (0..count).map(|i| (i as f32 - 15.) * 0.25).collect(),
+            vec![1., 2., 3., 4., 5.],
+            vec![0.1, 0.2, 0.3, 0.4, 0.5],
+            vec![0.; count],
+            vec![0.; count],
+        ];
+        host_run(
+            &exe,
+            &mut v,
+            &[0, 1, 2],
+            if shared { &[3, 4] } else { &[3] },
+        )?;
+        for i in 0..count {
+            let wave = (v[0][i] * v[1][i % 5]).sin();
+            let want = v[0][i] + wave * wave * v[2][i % 5];
+            assert!((v[3][i] - want).abs() < 2e-6);
+            if shared {
+                assert!((v[4][i] - wave).abs() < 2e-6);
+            }
+        }
+    }
+    Ok(())
+}
