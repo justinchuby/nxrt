@@ -199,6 +199,52 @@ impl AttentionSpec {
         } else {
             bind(builder, 2, kh, keys, vd)?
         };
+        // For one query, every preceding token and the current token are
+        // causal. Read the append directly in the split-K shader, avoiding
+        // two full cache transposes and concatenations per step.
+        let total = keys + past;
+        if metal_subgroup
+            && batch == 1
+            && queries == 1
+            && keys == 1
+            && past > 0
+            && !self.present
+            && bool_mask
+            && window <= 0
+            && scalar == 0
+            && f32::from_bits(softcap as u32) == 0.
+            && total % 4 == 0
+            && (260..=1_048_576).contains(&total)
+            && (4..=512).contains(&depth)
+            && depth % 4 == 0
+            && (4..=512).contains(&vd)
+            && vd % 4 == 0
+            && matches!(geometry.mask,Some([1,1,1,n]) if n==total)
+            && flat_key.is_none()
+            && flat_value.is_none()
+            && builder.supports_x_workgroup((((vd / 4 + 31) / 32) * 32) as u32)?
+            && let Some(k_words) = kh.checked_mul(past).and_then(|n| n.checked_mul(depth))
+            && let Some(v_words) = kh.checked_mul(past).and_then(|n| n.checked_mul(vd))
+            && port(4)?.storage_view()?.shape() == [1, 1, 1, k_words]
+            && port(5)?.storage_view()?.shape() == [1, 1, 1, v_words]
+        {
+            let mask = builder.reshape(port(3)?, [1, 1, 1, total])?;
+            let out = lowering::score_softmax_value_decode_split_k(
+                builder,
+                query,
+                port(4)?.storage_view()?,
+                mask,
+                f32::from_bits(scale as u32),
+                None,
+                Some(([1, kh, total, depth], FlatCache::Float32)),
+                port(5)?.storage_view()?,
+                Some(([1, kh, total, vd], FlatCache::Float32)),
+                Some((key, value)),
+            )?;
+            return Ok(vec![
+                builder.reshape(&out, bhwc(&geometry.outputs[0]).ok_or_else(fail)?)?,
+            ]);
+        }
         if past > 0 {
             let past_k = builder.reshape(port(4)?, [1, batch * kh, past, depth])?;
             let past_v = builder.reshape(port(5)?, [1, batch * kh, past, vd])?;
@@ -286,6 +332,7 @@ impl AttentionSpec {
                     key_layout,
                     value.clone(),
                     value_layout,
+                    None,
                 )?
             } else {
                 lowering::score_softmax_value_decode(
