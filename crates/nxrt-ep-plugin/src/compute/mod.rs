@@ -647,6 +647,57 @@ impl ExportedComputeInfo {
         )
     }
 
+    /// Certify two outputs from equal prior scratch geometry and a Compile-owned
+    /// operand. Matching boundary source IDs prove equal live leading extents.
+    #[doc(hidden)]
+    pub fn replay_scratch_pair_from_two_prior_and_weight(
+        &self,
+        entry: usize,
+        prior: &[nxrt_ep_api::device_recording::ReplayScratchSpec],
+        trailing_width: usize,
+    ) -> Option<[nxrt_ep_api::device_recording::ReplayScratchSpec; 2]> {
+        let routing = self.routing.as_ref()?;
+        let (
+            [
+                NodeInputSource::Buffer(lhs),
+                NodeInputSource::Buffer(rhs),
+                NodeInputSource::Weight(_),
+            ],
+            [
+                NodeOutputSink::Buffer(first),
+                NodeOutputSink::Buffer(second),
+            ],
+            [first_dtype, second_dtype],
+        ) = (
+            routing.input_sources.get(entry)?.as_slice(),
+            routing.output_sinks.get(entry)?.as_slice(),
+            self.entries.get(entry)?.output_dtypes.as_slice(),
+        )
+        else {
+            return None;
+        };
+        let (a, b) = (prior.get(*lhs)?, prior.get(*rhs)?);
+        if lhs == rhs
+            || a.slot != *lhs
+            || b.slot != *rhs
+            || a.source_input != b.source_input
+            || trailing_width == 0
+            || a.trailing_width != trailing_width
+            || b.trailing_width != trailing_width
+            || a.onnx_dtype != first_dtype.to_onnx()
+            || b.onnx_dtype != first_dtype.to_onnx()
+            || first_dtype != second_dtype
+            || *first != prior.len()
+            || first.checked_add(1) != Some(*second)
+        {
+            return None;
+        }
+        Some(
+            [*first, *second]
+                .map(|slot| nxrt_ep_api::device_recording::ReplayScratchSpec { slot, ..*a }),
+        )
+    }
+
     /// Return the exact three certified source slots in compiled operand
     /// order, and a new result with the first source's shape geometry.
     #[doc(hidden)]

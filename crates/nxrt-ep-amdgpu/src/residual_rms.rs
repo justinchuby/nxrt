@@ -4,7 +4,10 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use nxrt_ep_api::{Kernel, Result, TensorMetadata, TensorMut, TensorView};
+use nxrt_ep_api::{
+    Kernel, Result, TensorMetadata, TensorMut, TensorView,
+    device_recording::{DeviceRecording, DeviceRecordingKernel},
+};
 use nxrt_ir::{
     DataType, DeviceId, Graph, Node, ValueId,
     graph_rewrite::{self, ClosedReplacement, OptimizationPass, PassContext},
@@ -13,12 +16,18 @@ use nxrt_ir::{
 
 use crate::{
     fp32_pair,
-    hip::{HipKernel, overlaps, ptr_arg},
+    hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg},
     pointwise, rms_norm,
 };
 
 const DOMAIN: &str = "pkg.nxrt._private.amdgpu";
 pub(crate) const OP: &str = "ResidualRms";
+pub(crate) const SOURCE: &str = concat!(
+    "#define NXRT_RESIDUAL_RMS\n",
+    include_str!("rms_norm.hip"),
+    "\0"
+);
+const SHARED_BYTES: u32 = rms_norm::THREADS * size_of::<f32>() as u32;
 
 static PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
     Pattern::parse_ort(
@@ -191,10 +200,69 @@ pub(crate) fn check_node(graph: &Graph, node: &Node, opset: u64) -> Result<rms_n
     Ok(proof.spec)
 }
 
+pub(crate) fn replay_spec(
+    graph: &Graph,
+    node: &Node,
+    opset: u64,
+) -> Result<(rms_norm::Spec, usize)> {
+    let spec = check_node(graph, node, opset)?;
+    let ([Some(lhs), Some(rhs), Some(scale)], [Some(residual), Some(norm)]) =
+        (node.inputs(), node.outputs())
+    else {
+        return Err(unsupported(
+            "bind the verified residual and normalized route",
+        ));
+    };
+    if lhs == rhs
+        || [lhs, rhs].iter().any(|id| {
+            graph.inputs().contains(id)
+                || graph.outputs().contains(id)
+                || graph.value(**id).producer().is_none()
+        })
+        || [residual, norm]
+            .iter()
+            .any(|id| graph.outputs().contains(id) || graph.uses(**id).is_empty())
+        || graph.inputs().contains(scale)
+        || graph.initializer(*scale).is_none()
+        || graph.value(*scale).producer().is_some()
+    {
+        return Err(unsupported(
+            "retained ResidualRms needs two distinct certified scratch inputs, two live private outputs, and an immutable Compile-owned scale",
+        ));
+    }
+    let width = graph
+        .value(*lhs)
+        .shape()
+        .last()
+        .and_then(|dim| dim.as_static())
+        .ok_or_else(|| unsupported("bind the compile-known residual width"))?;
+    Ok((spec, width))
+}
+
 pub(crate) struct ResidualRms {
     pub(crate) spec: rms_norm::Spec,
     pub(crate) kernel: Arc<HipKernel>,
     pub(crate) device: DeviceId,
+    pub(crate) retained: Option<(GraphApi, usize)>,
+}
+
+impl ResidualRms {
+    pub(crate) fn replay_width(&self) -> Option<usize> {
+        self.retained
+            .filter(|_| self.kernel.replay_supported())
+            .map(|(_, width)| width)
+    }
+
+    fn check_replay_geometry(&self, width: usize, blocks: u32) -> Result<()> {
+        if let Some((_, compiled_width)) = self.retained
+            && (width != compiled_width || blocks == 0)
+        {
+            return Err(unsupported(format!(
+                "bind nonempty residual rows with retained width {compiled_width}; got width {width}, rows {blocks}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Kernel for ResidualRms {
@@ -218,17 +286,63 @@ impl Kernel for ResidualRms {
                 "bind equal FP32 residual operands and FP32 scale; got {inputs:?}"
             )));
         }
-        self.spec.geometry(lhs.shape, scale.shape)?;
+        let (width, blocks) = self.spec.geometry(lhs.shape, scale.shape)?;
+        self.check_replay_geometry(width, blocks)?;
         Ok(Some(vec![lhs.shape.to_vec(), lhs.shape.to_vec()]))
     }
 
+    fn device_recording(&self) -> Option<&dyn DeviceRecordingKernel> {
+        self.retained.map(|_| self as &dyn DeviceRecordingKernel)
+    }
+
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        if self.retained.is_some() {
+            return Err(unsupported(
+                "direct execution is disabled for retained ResidualRms",
+            ));
+        }
+        self.execute_bound(inputs, outputs, None)
+    }
+}
+
+impl DeviceRecordingKernel for ResidualRms {
+    fn begin_recording(&self, stream: std::num::NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
+        let (api, _) = self
+            .retained
+            .ok_or_else(|| unsupported("ordinary ResidualRms cannot record"))?;
+        InvocationGraph::for_partition(&self.kernel, api, stream)
+    }
+
+    unsafe fn record(
+        &self,
+        recording: &mut dyn DeviceRecording,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+    ) -> Result<()> {
+        let recording = InvocationGraph::from_recording(recording)?;
+        if self.retained.is_none() || !recording.is_retained() {
+            return Err(unsupported(
+                "use the certified Native retained ResidualRms route",
+            ));
+        }
+        self.execute_bound(inputs, outputs, Some(recording))
+    }
+}
+
+impl ResidualRms {
+    fn execute_bound(
+        &self,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+        recording: Option<&mut InvocationGraph>,
+    ) -> Result<()> {
         let ([lhs, rhs, scale], [residual, normalized]) = (inputs, outputs) else {
             return Err(unsupported(
                 "bind lhs, rhs, scale, residual output and normalized output",
             ));
         };
         let (width, blocks) = self.spec.geometry(lhs.shape, scale.shape)?;
+        self.check_replay_geometry(width, blocks)?;
         let shape = lhs.shape;
         if rhs.shape != shape || residual.shape != shape || normalized.shape != shape {
             return Err(unsupported(format!(
@@ -303,14 +417,24 @@ impl Kernel for ResidualRms {
             ptr_arg(&mut width),
             ptr_arg(&mut epsilon),
         ];
+        if let Some(recording) = recording {
+            // SAFETY: The original fused ABI and shared memory are unchanged.
+            // Native pins every checked input and both outputs through its fence.
+            return unsafe {
+                self.kernel.record_graph_node_with_shared(
+                    recording,
+                    "retained ResidualRms",
+                    blocks,
+                    rms_norm::THREADS,
+                    SHARED_BYTES,
+                    &mut args,
+                )
+            };
+        }
         // SAFETY: All buffers were checked for shape, device, extent, alignment and aliasing.
         unsafe {
-            self.kernel.launch_with_shared(
-                blocks,
-                rms_norm::THREADS,
-                rms_norm::THREADS * size_of::<f32>() as u32,
-                &mut args,
-            )
+            self.kernel
+                .launch_with_shared(blocks, rms_norm::THREADS, SHARED_BYTES, &mut args)
         }
     }
 }

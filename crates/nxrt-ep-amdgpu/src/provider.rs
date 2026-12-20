@@ -375,6 +375,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             vec![
                 Box::new(rotary_phase::Fuse),
                 Box::new(cache_attention::MaskedFuse),
+                Box::new(residual_rms::Fuse),
             ]
         } else if self.masked_flash_graph {
             vec![Box::new(cache_attention::MaskedFuse)]
@@ -416,6 +417,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             }
             if self.masked_flash_aggregate && rotary_embedding::matches(node) {
                 rotary_embedding::replay_spec(graph, node, opset)?;
+                claims.push(node.id());
+                continue;
+            }
+            if self.masked_flash_aggregate && residual_rms::matches(node) {
+                residual_rms::replay_spec(graph, node, opset)?;
                 claims.push(node.id());
                 continue;
             }
@@ -539,6 +545,20 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 device: self.device,
             }));
         }
+        if self.masked_flash_aggregate && residual_rms::matches(request.node) {
+            let (spec, width) = residual_rms::replay_spec(request.graph, request.node, opset)?;
+            let kernel = self.hip_kernel(
+                &self.residual_rms_module,
+                residual_rms::SOURCE,
+                c"residual_rms",
+            )?;
+            return Ok(Box::new(ResidualRms {
+                spec,
+                retained: Some((kernel.graph_api()?, width)),
+                kernel,
+                device: self.device,
+            }));
+        }
         if self.masked_flash_graph != cache_attention::is_masked(request.node) {
             return Err(EpError::KernelFailed(
                 "AMD masked Flash requires its graph-only Device factory; other operators cannot run eagerly in that factory".into(),
@@ -577,14 +597,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 spec: residual_rms::check_node(request.graph, request.node, opset)?,
                 kernel: self.hip_kernel(
                     &self.residual_rms_module,
-                    concat!(
-                        "#define NXRT_RESIDUAL_RMS\n",
-                        include_str!("rms_norm.hip"),
-                        "\0"
-                    ),
+                    residual_rms::SOURCE,
                     c"residual_rms",
                 )?,
                 device: self.device,
+                retained: None,
             }));
         }
         if cache_attention::matches(request.node) {

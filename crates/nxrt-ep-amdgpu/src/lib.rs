@@ -122,6 +122,15 @@ pub fn is_retained_rms_norm(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
 
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
+pub fn retained_residual_rms_width(kernel: &dyn nxrt_ep_api::Kernel) -> Option<usize> {
+    kernel
+        .as_any()
+        .downcast_ref::<residual_rms::ResidualRms>()?
+        .replay_width()
+}
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
 pub fn retained_get_rows_width(kernel: &dyn nxrt_ep_api::Kernel) -> Option<usize> {
     kernel
         .as_any()
