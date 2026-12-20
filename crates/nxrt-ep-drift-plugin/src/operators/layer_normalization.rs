@@ -583,6 +583,18 @@ MAIN_FUNCTION($0) {{
                 && scale.iter().rev().skip(1).all(|dim| extent(dim) == Some(1)))
     }
 
+    pub(crate) fn last_axis_rms_epsilon(node: &Node, opset: u64, rank: usize) -> Option<f32> {
+        let spec = Self::rms(node, opset, rank)?;
+        (matches!(
+            spec.kind,
+            Kind::Rms {
+                simplified: false,
+                stash: 0
+            }
+        ) && spec.axis + 1 == rank)
+            .then_some(spec.epsilon)
+    }
+
     pub(super) fn claim_rms(node: &Node, graph: &Graph, opset: u64) -> Option<Self> {
         let ([Some(x), Some(scale)], [Some(y), stats @ ..]) = (node.inputs(), node.outputs())
         else {

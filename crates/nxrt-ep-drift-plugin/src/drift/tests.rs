@@ -120,7 +120,7 @@ fn device() -> Device {
 // Exercise whole-graph lowering in macOS CI without a GPU. Numerical checks alone
 // cannot tell whether Drift silently fell back to several separate shaders.
 #[cfg(target_os = "macos")]
-fn assert_single_shader(graph: &nxrt_ir::Graph) -> anyhow::Result<()> {
+pub(super) fn assert_single_shader(graph: &nxrt_ir::Graph) -> anyhow::Result<()> {
     let ports = record_shader_ports(|api| {
         let device = Device::open_device(api, 0)?;
         super::graph::compile(&device, graph).map_err(|error| {
