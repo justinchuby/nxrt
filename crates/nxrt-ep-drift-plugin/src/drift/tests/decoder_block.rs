@@ -8007,17 +8007,21 @@ fn metal_v5_whole_graph_rebinds_flat_shared_input() -> anyhow::Result<()> {
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_host_plane_packing_preserves_rows_and_channel_tails() -> anyhow::Result<()> {
     let device = metal_device()?;
-    // Swap H and W to make every row and channel observable. The last two
-    // cases exercise the batched fallback and the large input staging path.
-    for (scalar, batch, channels) in [
-        (Scalar::F32, 1, 1),
-        (Scalar::I32, 1, 6),
-        (Scalar::F32, 1, 11),
-        (Scalar::F32, 1, 128),
-        (Scalar::F32, 2, 7),
-        (Scalar::F32, 1, 1024),
+    // Swap H and W to make every row and channel observable. Cross the
+    // staging threshold with single-channel planes with and without a batch
+    // stride, plus channel-aligned and partial slices.
+    for (scalar, batch, height, width, channels) in [
+        (Scalar::F32, 1, 3, 7, 1),
+        (Scalar::I32, 1, 3, 7, 6),
+        (Scalar::F32, 1, 3, 7, 11),
+        (Scalar::F32, 1, 3, 7, 128),
+        (Scalar::F32, 2, 3, 7, 7),
+        (Scalar::F32, 1, 3, 7, 1024),
+        (Scalar::I32, 1, 8, 17, 128),
+        (Scalar::F32, 1, 7, 19, 132),
+        (Scalar::F32, 1, 129, 131, 1),
+        (Scalar::I32, 2, 91, 97, 1),
     ] {
-        let (height, width) = (3, 7);
         let mut builder = device.builder()?;
         let input = builder.input(Tensor::new([batch, height, width, channels], scalar)?)?;
         let output = builder.transpose(&input, [0, 2, 1, 3])?;

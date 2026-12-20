@@ -103,6 +103,12 @@ threshold use four-word channel slices with zero-filled tail lanes. The
 logical input still needs a layout conversion. This path skips the temporary
 packed descriptor and its subsequent copy.
 
+For a single transfer, a dense single-channel input plane with an aligned
+destination can use a dedicated GPU kernel. Each thread writes a four-word
+slice including three padding zeros. Grouped transfers, batched inputs and
+strided planes retain general indexing. Both paths still convert the layout
+and are included in the shared copy counters.
+
 ### Packed SwiGLU on Metal
 
 For a closed pair of Q4_0 or Q8_0 projections with a common input, matching
