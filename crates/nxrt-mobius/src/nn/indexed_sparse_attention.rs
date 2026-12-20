@@ -165,16 +165,9 @@ impl IndexedSparseAttention {
 
         let key = update(op, past_key, &key)?;
         let value = update(op, past_value, &value)?;
-        let attention_key = op.cast(&key, DataType::Float32)?;
-        let attention_value = op.cast(&value, DataType::Float32)?;
         let context = op.onnx(
             "Attention",
-            &[
-                (&query).into(),
-                (&attention_key).into(),
-                (&attention_value).into(),
-                mask.into(),
-            ],
+            &[(&query).into(), (&key).into(), (&value).into(), mask.into()],
             &[("scale", Attribute::Float(self.config.attention_scale))],
         )?;
         let context = op.onnx(
@@ -246,7 +239,8 @@ impl IndexedSparseAttention {
             .type_info(&input.past_value)?
             .cloned()
             .ok_or_else(|| invalid("indexed past value needs actual shape contract"))?;
-        if key.dtype != DataType::Float32 || value.dtype != DataType::Float32
+        if key.dtype != DataType::Float32
+            || value.dtype != DataType::Float32
             || key.rank() != 4
             || key.shape != value.shape
             || key.shape[0] != hidden.shape[0]
@@ -364,28 +358,20 @@ impl IndexedSparseAttention {
                 &mask,
             )?
         } else {
-            // Match the stored precision for both current and past K/V,
-            // so splitting the prompt cannot change the rounding boundary.
-            let current_key = op.cast(&input.key, key.dtype)?;
-            let current_value = op.cast(&input.value, value.dtype)?;
-            let current_key = op.cast(&current_key, DataType::Float32)?;
-            let current_value = op.cast(&current_value, DataType::Float32)?;
-            let past_key = op.cast(&input.past_key, DataType::Float32)?;
-            let past_value = op.cast(&input.past_value, DataType::Float32)?;
             let output = op.onnx_multi(
                 "Attention",
                 3,
                 &[
                     (&input.query).into(),
-                    (&current_key).into(),
-                    (&current_value).into(),
+                    (&input.key).into(),
+                    (&input.value).into(),
                     if all_visible {
                         Input::Missing
                     } else {
                         (&mask).into()
                     },
-                    (&past_key).into(),
-                    (&past_value).into(),
+                    (&input.past_key).into(),
+                    (&input.past_value).into(),
                 ],
                 &[
                     ("is_causal", Attribute::Int(i64::from(all_visible))),
@@ -400,8 +386,7 @@ impl IndexedSparseAttention {
             let result: [Value; 3] = output.try_into().map_err(|_| {
                 invalid("canonical Attention must return context and complete present K/V")
             })?;
-            let [context, k, v] = result;
-            [context, op.cast(&k, key.dtype)?, op.cast(&v, value.dtype)?]
+            result
         };
         Ok(IndexedSparseAttentionOutputs {
             context,

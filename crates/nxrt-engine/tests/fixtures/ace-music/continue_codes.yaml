@@ -1,0 +1,413 @@
+schema_version: v1
+hardware_requirements:
+  weight_memory_mb: 6.4849853515625e-05
+  max_activation_memory_mb: 16
+  static_shapes_only: false
+  required_dtypes: [float32]
+pipeline:
+  workflow:
+    inputs:
+      request.input_ids:
+        contract:
+          dtype: int64
+          shape: [batch, caption_length]
+          batch_layout: {kind: request_aligned, axis: 0}
+        role: {kind: runtime, version: '1.0', role: prompt_tokens}
+        source: {kind: request}
+      request.max_iterations:
+        contract:
+          dtype: int64
+          shape: [1]
+        role: {kind: runtime, version: '1.0', role: max_iterations}
+        source: {kind: request}
+        required: false
+        default: 150
+      package.sequence_capacity:
+        contract:
+          dtype: int64
+          shape: [1]
+        role: {kind: opaque}
+        source: {kind: literal}
+        required: false
+        default: 2048
+      package.kv_empty_seed:
+        contract:
+          dtype: float32
+          shape: [batch, 2, 0, 256]
+          batch_layout: {kind: request_aligned, axis: 0}
+        role: {kind: opaque}
+        source: {kind: literal}
+        required: false
+        default: 0.0
+      package.active:
+        contract:
+          dtype: bool
+          shape: [batch]
+          batch_layout: {kind: request_aligned, axis: 0}
+        role: {kind: opaque}
+        source: {kind: literal}
+        required: false
+        default: true
+      package.done:
+        contract:
+          dtype: bool
+          shape: [batch]
+          batch_layout: {kind: request_aligned, axis: 0}
+        role: {kind: opaque}
+        source: {kind: literal}
+        required: false
+        default: false
+      package.accepted_len:
+        contract:
+          dtype: int64
+          shape: [batch]
+          batch_layout: {kind: request_aligned, axis: 0}
+        role: {kind: opaque}
+        source: {kind: literal}
+        required: false
+        default: 0
+      request.frames:
+        role: {kind: opaque}
+        source: {kind: application, name: total_frames}
+        contract:
+          dtype: int64
+          shape: [1]
+      request.offset:
+        role: {kind: opaque}
+        source: {kind: application, name: draw_offset}
+        contract:
+          dtype: int64
+          shape: [1]
+        required: false
+        default: 0
+      package.zero:
+        role: {kind: opaque}
+        source: {kind: literal}
+        contract:
+          dtype: int64
+          shape: [1]
+        required: false
+        default: 0
+    outputs:
+      tokens:
+        contract:
+          dtype: int64
+          shape: [batch, generated]
+          batch_layout: {kind: request_aligned, axis: 0}
+        role: tokens
+        stage: pre_adapter
+      music_codes:
+        contract:
+          dtype: int64
+          shape: [1, generated]
+          batch_layout: {kind: request_aligned, axis: 0}
+        role: tensor
+        stage: pre_adapter
+    components:
+      lm_prelude:
+        implementation: {kind: onnx, artifact: lm_prelude.onnx.textproto}
+        ports:
+          inputs:
+            input_ids:
+              dtype: int64
+              shape: [batch, sequence]
+              batch_layout: {kind: request_aligned, axis: 0}
+          outputs:
+            hidden:
+              dtype: float32
+              shape: [batch, sequence, 1]
+              batch_layout: {kind: request_aligned, axis: 0}
+            init_state:
+              dtype: float32
+              shape: [batch, sequence, 1]
+              batch_layout: {kind: request_aligned, axis: 0}
+          roles: {input_ids: token_ids}
+      lm_recurrent_block:
+        implementation: {kind: onnx, artifact: lm_recurrent_block.onnx.textproto}
+        ports:
+          inputs:
+            state_in:
+              dtype: float32
+              shape: [batch, sequence, 1]
+              batch_layout: {kind: request_aligned, axis: 0}
+            prelude_write:
+              dtype: float32
+              shape: [batch, sequence, 1]
+              batch_layout: {kind: request_aligned, axis: 0}
+          outputs:
+            hidden:
+              dtype: float32
+              shape: [batch, sequence, 1]
+              batch_layout: {kind: request_aligned, axis: 0}
+      lm_coda:
+        implementation: {kind: onnx, artifact: lm_coda.onnx.textproto}
+        ports:
+          inputs:
+            hidden:
+              dtype: float32
+              shape: [batch, sequence, 1]
+              batch_layout: {kind: request_aligned, axis: 0}
+          outputs:
+            logits:
+              dtype: float32
+              shape: [batch, 1, 32768]
+              batch_layout: {kind: request_aligned, axis: 0}
+          roles: {logits: logits}
+      condition:
+        implementation: {kind: onnx, artifact: condition.onnx.textproto}
+        ports:
+          inputs:
+            tokens:
+              dtype: int64
+              shape: [batch, caption_length]
+              batch_layout: {kind: request_aligned, axis: 0}
+            frames:
+              dtype: int64
+              shape: [1]
+          outputs:
+            prefix:
+              dtype: int64
+              shape: [batch, sequence]
+              batch_layout: {kind: request_aligned, axis: 0}
+            prompt_ids:
+              dtype: int64
+              shape: [1, prompt_seq]
+            lyric_ids:
+              dtype: int64
+              shape: [1, lyric_seq]
+            noise:
+              dtype: float32
+              shape: [frames, 128]
+            draws:
+              dtype: float32
+              shape: [frames]
+            empty_codes:
+              dtype: int64
+              shape: [frames]
+      token_policy:
+        implementation: {kind: onnx, artifact: token_policy.onnx.textproto}
+        ports:
+          inputs:
+            logits:
+              dtype: float32
+              shape: [batch, 1, 32768]
+              batch_layout: {kind: request_aligned, axis: 0}
+            codes:
+              dtype: int64
+              shape: [frames]
+            index:
+              dtype: int64
+              shape: [1]
+            draws:
+              dtype: float32
+              shape: [frames]
+          outputs:
+            token:
+              dtype: int64
+              shape: [batch, 1]
+              batch_layout: {kind: request_aligned, axis: 0}
+            updated:
+              dtype: int64
+              shape: [frames]
+            active:
+              dtype: bool
+              shape: [batch]
+              batch_layout: {kind: request_aligned, axis: 0}
+            done:
+              dtype: bool
+              shape: [batch]
+              batch_layout: {kind: request_aligned, axis: 0}
+            accepted_len:
+              dtype: int64
+              shape: [batch]
+              batch_layout: {kind: request_aligned, axis: 0}
+      select_draws:
+        implementation: {kind: onnx, artifact: select_draws.onnx.textproto}
+        ports:
+          inputs:
+            draws:
+              dtype: float32
+              shape: [frames]
+            offset:
+              dtype: int64
+              shape: [1]
+          outputs:
+            selected:
+              dtype: float32
+              shape: [frames]
+      advance_cursor:
+        implementation: {kind: onnx, artifact: advance_cursor.onnx.textproto}
+        ports:
+          inputs:
+            index:
+              dtype: int64
+              shape: [1]
+          outputs:
+            next_index:
+              dtype: int64
+              shape: [1]
+      score_prefix:
+        implementation: {kind: onnx, artifact: score_prefix.onnx.textproto}
+        ports:
+          inputs:
+            codes:
+              dtype: int64
+              shape: [frames]
+            index:
+              dtype: int64
+              shape: [1]
+          outputs:
+            row:
+              dtype: int64
+              shape: [1, generated]
+              batch_layout: {kind: request_aligned, axis: 0}
+    state:
+      sequence:
+        contract:
+          dtype: int64
+          shape: [batch, sequence]
+          batch_layout: {kind: request_aligned, axis: 0}
+        scope: session
+        initializer: prefix
+        recurrence: {kind: bounded, axis: 1, max: package.sequence_capacity}
+      active:
+        contract:
+          dtype: bool
+          shape: [batch]
+          batch_layout: {kind: request_aligned, axis: 0}
+        scope: session
+        initializer: package.active
+        recurrence: {kind: invariant}
+      done:
+        contract:
+          dtype: bool
+          shape: [batch]
+          batch_layout: {kind: request_aligned, axis: 0}
+        scope: session
+        initializer: package.done
+        recurrence: {kind: invariant}
+      accepted_len:
+        contract:
+          dtype: int64
+          shape: [batch]
+          batch_layout: {kind: request_aligned, axis: 0}
+        scope: session
+        initializer: package.accepted_len
+        recurrence: {kind: invariant}
+      caption_key:
+        contract:
+          dtype: int64
+          shape: [batch, caption_length]
+          batch_layout: {kind: request_aligned, axis: 0}
+        scope: session
+        initializer: request.input_ids
+        recurrence: {kind: invariant}
+      frames_key:
+        contract:
+          dtype: int64
+          shape: [1]
+        scope: session
+        initializer: request.frames
+        recurrence: {kind: invariant}
+      score:
+        contract:
+          dtype: int64
+          shape: [frames]
+        scope: session
+        initializer: empty_codes
+        recurrence: {kind: invariant}
+      cursor:
+        contract:
+          dtype: int64
+          shape: [1]
+        scope: session
+        initializer: package.zero
+        recurrence: {kind: invariant}
+    serving:
+      active: active
+      done: done
+      accepted_len: accepted_len
+      state_service:
+        groups:
+          prelude_conv:
+            kind: recurrent
+            layout: bck
+            aliasing: permitted
+            update: {kind: replace}
+            port_templates:
+              lm_prelude:
+              - input: conv_in.{layer}
+                output: conv_out.{layer}
+                contract:
+                  dtype: float32
+                  shape: [batch, 1, 1]
+                  batch_layout: {kind: request_aligned, axis: 0}
+                recurrence: {kind: invariant}
+                layers:
+                  kind: explicit
+                  indices: [0]
+                scope: session
+                release_boundary: session
+    steps:
+    - kind: invoke
+      component: condition
+      inputs: {tokens: request.input_ids, frames: request.frames}
+      outputs: {prefix: prefix, prompt_ids: prompt_ids, lyric_ids: lyric_ids, noise: noise, draws: draws, empty_codes: empty_codes}
+    - kind: invoke
+      component: select_draws
+      inputs: {draws: draws, offset: request.offset}
+      outputs: {selected: segment.draws}
+    - kind: loop
+      continue_when: active
+      max_iterations: request.max_iterations
+      carried:
+      - {cell: sequence, next: step.token}
+      - {cell: score, next: sample.updated}
+      - {cell: active, next: body.active}
+      - {cell: done, next: body.done}
+      - {cell: accepted_len, next: body.accepted_len}
+      - {cell: caption_key, next: request.input_ids}
+      - {cell: frames_key, next: request.frames}
+      - {cell: cursor, next: next.cursor}
+      carried_groups: [prelude_conv]
+      steps:
+      - kind: invoke
+        component: lm_prelude
+        inputs: {input_ids: sequence}
+        outputs: {hidden: step.prelude_h, init_state: step.init_state}
+        state_groups: [prelude_conv]
+      - kind: invoke
+        component: lm_recurrent_block
+        inputs: {state_in: step.init_state, prelude_write: step.prelude_h}
+        outputs: {hidden: step.recur0_h}
+      - kind: invoke
+        component: lm_recurrent_block
+        inputs: {state_in: step.recur0_h, prelude_write: step.prelude_h}
+        outputs: {hidden: step.recur1_h}
+      - kind: invoke
+        component: lm_coda
+        inputs: {hidden: step.recur1_h}
+        outputs: {logits: step.logits}
+      - kind: invoke
+        component: token_policy
+        inputs: {logits: step.logits, codes: score, index: cursor, draws: segment.draws}
+        outputs: {updated: sample.updated, token: step.token, active: body.active, done: body.done, accepted_len: body.accepted_len}
+      - kind: invoke
+        component: advance_cursor
+        inputs: {index: cursor}
+        outputs: {next_index: next.cursor}
+      - {kind: emit, value: step.token, when: active, output: tokens, mode: append}
+    - kind: invoke
+      component: score_prefix
+      inputs: {codes: score, index: cursor}
+      outputs: {row: final.codes}
+    - {kind: emit, value: final.codes, output: music_codes, mode: replace}
+    manifest:
+      session_input_cells: [caption_key, frames_key]
+package:
+  tokenizer:
+    algorithm: bpe
+    vocab_size: 256
+    byte_level: true
+    artifacts:
+    - {location: tokenizer.json}

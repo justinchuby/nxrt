@@ -401,11 +401,7 @@ fn nemo_wide_residual_gdp_sparse_mqa_and_latent_moe_execute_and_carry() {
             Ok(())
         })
         .unwrap();
-    let half = runtime_cache::apply(gguf::build(
-        &group,
-        options(),
-    )
-    .unwrap(),DataType::Float16);
+    let half = runtime_cache::apply(gguf::build(&group, options()).unwrap(), DataType::Float16);
     for state in &half.decoder.state_groups {
         for port in &state.ports {
             if matches!(
@@ -469,6 +465,22 @@ fn nemo_wide_residual_gdp_sparse_mqa_and_latent_moe_execute_and_carry() {
             .values()
             .any(|n| n.domain() == ai_ggml::DOMAIN && n.op_type == ai_ggml::LIGHTNING_INDEXER)
     );
+    let unit_scales = built
+        .graph
+        .nodes()
+        .values()
+        .filter(|n| n.op_type == "RMSNormalization")
+        .filter_map(|n| n.inputs()[1])
+        .filter(|&id| {
+            built
+                .graph
+                .value(id)
+                .tensor_shape()
+                .is_some_and(|s| s.is_empty())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(unit_scales.len(), 2);
+    assert_eq!(unit_scales[0], unit_scales[1]);
     assert_eq!(
         built
             .graph
@@ -583,4 +595,5 @@ fn nemo_wide_residual_gdp_sparse_mqa_and_latent_moe_execute_and_carry() {
     }
 }
 
-#[path="support/runtime_cache.rs"] mod runtime_cache;
+#[path = "support/runtime_cache.rs"]
+mod runtime_cache;

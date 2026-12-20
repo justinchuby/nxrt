@@ -61,14 +61,16 @@ impl GgufBuilder {
             .push((key.to_owned(), 6, val.to_le_bytes().to_vec()));
     }
     fn add_f32(&mut self, name: &str, shape: &[usize], seed: usize, scale: f32) {
-        let n: usize = shape.iter().product();
-        let data: Vec<f32> = (0..n)
+        let data = Self::samples(shape.iter().product(), seed, scale);
+        self.add_f32_exact(name, shape, &data);
+    }
+    fn samples(n: usize, seed: usize, scale: f32) -> Vec<f32> {
+        (0..n)
             .map(|i| {
                 (((i.wrapping_mul(31).wrapping_add(seed.wrapping_mul(17))) % 29) as f32 - 14.0)
                     * scale
             })
-            .collect();
-        self.add_f32_exact(name, shape, &data);
+            .collect()
     }
     fn add_ones(&mut self, name: &str, shape: &[usize]) {
         self.add_f32_exact(name, shape, &vec![1.0f32; shape.iter().product()]);
@@ -256,7 +258,8 @@ fn wavtokenizer_kokoro_tiny_voca_and_cohere_asr_v2_execute_on_native_cpu() {
         b.u32("tiny-voca.block_count", 2);
         b.u32("tiny-voca.attention.head_count", 2);
         b.f32("tiny-voca.attention.layer_norm_epsilon", 1e-5);
-        b.add_f32("token_embd.weight", &[vocab, h], 1, 0.08);
+        let table = GgufBuilder::samples(vocab * h, 1, 0.08);
+        b.add_f32_exact("token_embd.weight", &[vocab, h], &table);
         b.add_ones("output_norm.weight", &[h]);
         b.add_zeros("output_norm.bias", &[h]);
         for i in 0..2 {
@@ -319,10 +322,16 @@ fn wavtokenizer_kokoro_tiny_voca_and_cohere_asr_v2_execute_on_native_cpu() {
             .option("optimization", "none")
             .build()
             .unwrap();
-        let e1 = Tensor::from_f32(&[1, 3, h], &vec![0.1f32; 3 * h]).unwrap();
-        let e2 = Tensor::from_f32(&[1, 3, h], &vec![0.5f32; 3 * h]).unwrap();
+        // LayerNorm cancels a uniform channel offset. Compare the token
+        // lookup with the same embeddings, then condition one channel.
+        let mut embeddings = table[h..4 * h].to_vec();
+        let e1 = Tensor::from_f32(&[1, 3, h], &embeddings).unwrap();
+        embeddings[h] += 0.5;
+        let e2 = Tensor::from_f32(&[1, 3, h], &embeddings).unwrap();
         let v1 = emb_session.run(&[("inputs_embeds", &e1)]).unwrap()[0].to_vec_f32();
         let v2 = emb_session.run(&[("inputs_embeds", &e2)]).unwrap()[0].to_vec_f32();
+        assert_eq!(v1, vals);
+        assert!(v2.iter().all(|v| v.is_finite()));
         let max_d = v1
             .iter()
             .zip(&v2)

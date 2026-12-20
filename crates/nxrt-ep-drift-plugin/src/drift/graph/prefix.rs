@@ -1,0 +1,438 @@
+//! Compile metadata-sized regions on either side of value-dependent views.
+use super::*;
+use std::{collections::HashSet, sync::Arc};
+
+pub(crate) struct Fuse;
+struct Body(Graph);
+const OP: &str = "ComputePrefix";
+
+pub(crate) fn body<'a>(g: &Graph, n: &'a Node) -> Option<&'a Graph> {
+    if n.op_type != OP
+        || n.domain() != crate::drift::DRIFT_DOMAIN
+        || !g.owns_required_runtime_artifact(n)
+    {
+        return None;
+    }
+    let Body(inner) = n.runtime_artifact::<Body>()?;
+    (n.input_values().eq(inner.inputs().iter().copied())
+        && n.output_values().eq(inner.outputs().iter().copied()))
+    .then_some(inner)
+}
+
+impl OptimizationPass for Fuse {
+    fn name(&self) -> &str {
+        "DriftComputePrefix"
+    }
+    fn run(&self, g: &mut Graph, _: &PassContext) -> nxrt_ir::graph_rewrite::Result<()> {
+        if !g
+            .nodes()
+            .values()
+            .any(|n| runtime_parameter(g, n).is_some())
+            || !g.captured_inputs_by_node().is_empty()
+        {
+            return Ok(());
+        }
+        let Ok(order) = g.topological_order() else {
+            return Ok(());
+        };
+        let positions = order
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, id)| (id, i))
+            .collect::<HashMap<_, _>>();
+        let mut groups = plan(g, &order).into_iter().collect::<Vec<_>>();
+        let mut claimed = groups
+            .iter()
+            .flat_map(|(ids, _)| ids.iter().copied())
+            .collect::<HashSet<_>>();
+        for &id in &order {
+            if g.node(id).op_type == "TopK"
+                && !claimed.contains(&id)
+                && let Some(group) = selection(g, id, &positions, &claimed)
+            {
+                claimed.extend(group.0.iter().copied());
+                groups.push(group);
+            }
+        }
+        if !groups.is_empty() {
+            g.ensure_opset_import(crate::drift::DRIFT_DOMAIN, 1);
+            g.replace_node_groups(groups, &g.outputs().iter().copied().collect());
+        }
+        Ok(())
+    }
+}
+
+fn plan(g: &Graph, order: &[NodeId]) -> Option<(Vec<NodeId>, Node)> {
+    if !has_gpu_compute(g) || !admits_source_on_backend(g, || true) {
+        return None;
+    }
+    // Only hoist producer-closed chains. A runtime-sized result blocks every
+    // descendant, even when the consumer has an apparently static output.
+    let mut blocked = HashSet::new();
+    let mut downstream = HashSet::new();
+    let mut chained = false;
+    let mut members = HashSet::new();
+    for &id in order {
+        let n = g.node(id);
+        if runtime_parameter(g, n).is_some()
+            || n.input_values()
+                .any(|v| g.value(v).producer().is_some_and(|p| blocked.contains(&p)))
+        {
+            blocked.insert(id);
+            continue;
+        }
+        let follows_product = n.input_values().any(|v| {
+            g.value(v)
+                .producer()
+                .is_some_and(|p| downstream.contains(&p))
+        });
+        if follows_product {
+            downstream.insert(id);
+        }
+        if n.is_default_domain() && matches!(n.op_type.as_str(), "Attention" | "Gemm" | "MatMul") {
+            chained |= follows_product;
+            downstream.insert(id);
+            members.insert(id);
+        }
+    }
+    if !chained {
+        return None;
+    }
+    for &id in order.iter().rev() {
+        if members.contains(&id) {
+            members.extend(
+                g.node(id)
+                    .input_values()
+                    .filter_map(|v| g.value(v).producer()),
+            );
+        }
+    }
+    extract(
+        g,
+        order
+            .iter()
+            .copied()
+            .filter(|v| members.contains(v))
+            .collect(),
+        &members,
+    )
+}
+
+// Restrict the score path to packed projections, layout operations and
+// pointwise work, and the result path to probabilities and index selection.
+// Value-dependent shape parameters and unsupported payloads stay outside.
+fn selection_op(g: &Graph, n: &Node, upstream: bool) -> bool {
+    if !n.is_default_domain() || runtime_parameter(g, n).is_some() {
+        return false;
+    }
+    let data = || n.input_values().next().map(|v| g.value(v).dtype());
+    match n.op_type.as_str() {
+        "Gather" => {
+            matches!(
+                data(),
+                Some(DataType::Float32 | DataType::Int64 | DataType::Float16 | DataType::BFloat16)
+            ) && matches!(n.inputs(),[Some(_),Some(i)] if g.value(*i).dtype()==DataType::Int64)
+        }
+        "Cast" | "Where" => true,
+        "Greater" | "GreaterOrEqual" | "Less" | "LessOrEqual" | "Equal" => {
+            matches!(data(), Some(DataType::Float32 | DataType::Int64))
+        }
+        "Div" | "Mul" | "Sub" => data() == Some(DataType::Float32),
+        "Add" | "Gemm" | "Reshape" => upstream,
+        "Softmax" | "CumSum" | "CumProd" | "ArgMax" | "ArgMin" => {
+            !upstream && data() == Some(DataType::Float32)
+        }
+        _ => false,
+    }
+}
+
+// Contract at the TopK position. Private ancestors have no outside uses,
+// and every new boundary input must be available before that position.
+// This excludes cycles through a runtime-sized view or another selection.
+fn selection(
+    g: &Graph,
+    root: NodeId,
+    positions: &HashMap<NodeId, usize>,
+    claimed: &HashSet<NodeId>,
+) -> Option<(Vec<NodeId>, Node)> {
+    let top = g.node(root);
+    let [Some(scores), Some(k)] = top.inputs() else {
+        return None;
+    };
+    let shape = g.value(*scores).tensor_shape()?;
+    let spec = crate::top_k::TopK::parse(top, g.effective_opset(top)?, shape.len())?;
+    let [width]: [i64; 1] = constant_i64(g, top, 1).ok()?.as_slice().try_into().ok()?;
+    let width = usize::try_from(width).ok()?;
+    let [Some(values), Some(indices)] = top.outputs() else {
+        return None;
+    };
+    if g.value(*values).dtype() != DataType::Float32
+        || g.value(*indices).dtype() != DataType::Int64
+        || !spec.last_axis()
+        || !g.is_constant_initializer(*k)
+        || width == 0
+        || shape.last()?.as_static().is_some_and(|n| n < width)
+        || g.value(*scores).dtype() != DataType::Float32
+    {
+        return None;
+    }
+    let before = |v| {
+        g.value(v)
+            .producer()
+            .is_none_or(|p| positions[&p] < positions[&root])
+    };
+    let mut members = HashSet::from([root]);
+    let mut pending = vec![root];
+    while let Some(id) = pending.pop() {
+        for pred in g
+            .node(id)
+            .input_values()
+            .filter_map(|v| g.value(v).producer())
+        {
+            let n = g.node(pred);
+            if !claimed.contains(&pred)
+                && selection_op(g, n, true)
+                && n.output_values().all(|v| {
+                    !g.outputs().contains(&v) && g.consumers(v).iter().all(|c| members.contains(c))
+                })
+                && members.insert(pred)
+            {
+                pending.push(pred);
+            }
+        }
+    }
+    pending.push(root);
+    while let Some(id) = pending.pop() {
+        for next in g.node(id).output_values().flat_map(|v| g.consumers(v)) {
+            let n = g.node(next);
+            if claimed.contains(&next) || members.contains(&next) || !selection_op(g, n, false) {
+                continue;
+            }
+            let mut leaves = Vec::new();
+            let closed = n.input_values().all(|v| {
+                if before(v) {
+                    return true;
+                }
+                let Some(p) = g.value(v).producer() else {
+                    return false;
+                };
+                if members.contains(&p) {
+                    return true;
+                }
+                let leaf = g.node(p);
+                if !claimed.contains(&p)
+                    && leaf.op_type == "Gather"
+                    && selection_op(g, leaf, true)
+                    && !g.outputs().contains(&v)
+                    && g.consumers(v) == [next]
+                    && leaf.input_values().all(before)
+                {
+                    leaves.push(p);
+                    return true;
+                }
+                false
+            });
+            if closed {
+                members.extend(leaves);
+                members.insert(next);
+                pending.push(next);
+            }
+        }
+    }
+    if members.len() < 2 {
+        return None;
+    }
+    let mut nodes = members.iter().copied().collect::<Vec<_>>();
+    nodes.sort_unstable_by_key(|id| positions[id]);
+    extract(g, nodes, &members)
+}
+
+fn extract(
+    g: &Graph,
+    nodes: Vec<NodeId>,
+    members: &HashSet<NodeId>,
+) -> Option<(Vec<NodeId>, Node)> {
+    let mut boundary = BTreeSet::new();
+    let mut outputs = Vec::new();
+    for &id in &nodes {
+        let n = g.node(id);
+        boundary.extend(
+            n.input_values()
+                .filter(|&x| !g.value(x).producer().is_some_and(|p| members.contains(&p))),
+        );
+        outputs.extend(n.output_values().filter(|&y| {
+            g.outputs().contains(&y) || g.consumers(y).iter().any(|c| !members.contains(c))
+        }));
+    }
+    if outputs.is_empty() {
+        return None;
+    }
+    let boundary = boundary.into_iter().collect::<Vec<_>>();
+    let mut inner = g.isolate_region(&nodes, &boundary, &outputs).ok()?;
+    let inputs = boundary
+        .into_iter()
+        .filter(|&v| {
+            !g.is_constant_initializer(v) || !matches!(g.initializer(v), Some(WeightRef::Inline(_)))
+        })
+        .collect::<Vec<_>>();
+    inner.set_inputs(inputs.clone());
+    for &id in &inputs {
+        inner.remove_initializer(id);
+    }
+    if !admits_source_on_backend(&inner, || true) || !allows_graph_grouping(&inner) {
+        return None;
+    }
+    let mut n = Node::new(
+        *nodes.last()?,
+        OP,
+        inputs.into_iter().map(Some).collect(),
+        outputs,
+    );
+    n.set_domain(crate::drift::DRIFT_DOMAIN);
+    n.version = Some(1);
+    n.set_required_runtime_artifact(Arc::new(Body(inner)));
+    Some((nodes, n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ir::static_shape;
+
+    fn index(g: &mut Graph, value: i64, dims: Vec<usize>) -> ValueId {
+        let id = g.create_value(DataType::Int64, static_shape(dims.clone()));
+        let data =
+            nxrt_ir::TensorData::from_raw(DataType::Int64, dims, value.to_le_bytes().to_vec());
+        g.set_initializer(id, WeightRef::Inline(data.into()));
+        id
+    }
+
+    #[test]
+    fn selection_keeps_shared_scores_and_runtime_slice_outside() {
+        for (axis, dynamic_k, expected) in [(-1, false, true), (0, false, false), (-1, true, false)]
+        {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let x = g.create_value(DataType::Float32, static_shape([4, 5]));
+            let scale = g.create_value(DataType::Float32, static_shape([]));
+            let scaled = g.create_value(DataType::Float32, static_shape([4, 5]));
+            let [values, prob, scan, tail, merged] =
+                std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([4, 3])));
+            let indices = g.create_value(DataType::Int64, static_shape([4, 3]));
+            let start = g.create_value(DataType::Int64, static_shape([1]));
+            let end = index(&mut g, 4, vec![1]);
+            let k = index(&mut g, 3, vec![1]);
+            let dim = index(&mut g, -1, vec![]);
+            g.set_inputs(vec![x, scale, start]);
+            if dynamic_k {
+                g.remove_initializer(k);
+                g.add_input(k);
+            }
+            g.set_outputs(vec![scaled, indices, scan, merged]);
+            for (i, op, inputs, outputs) in [
+                (0, "Mul", vec![x, scale], vec![scaled]),
+                (1, "TopK", vec![scaled, k], vec![values, indices]),
+                (2, "Softmax", vec![values], vec![prob]),
+                (3, "CumSum", vec![prob, dim], vec![scan]),
+                (4, "Slice", vec![scan, start, end], vec![tail]),
+                (5, "Mul", vec![scan, tail], vec![merged]),
+            ] {
+                let mut n = Node::new(
+                    NodeId(i),
+                    op,
+                    inputs.into_iter().map(Some).collect(),
+                    outputs,
+                );
+                if op == "TopK" {
+                    n.attributes
+                        .insert("axis".into(), nxrt_ir::Attribute::Int(axis));
+                }
+                g.insert_node(n);
+            }
+            Fuse.run(&mut g, &PassContext::new()).unwrap();
+            g.validate().unwrap();
+            let inner = g.nodes().values().find_map(|n| body(&g, n));
+            assert_eq!(inner.is_some(), expected);
+            if let Some(inner) = inner {
+                inner.validate().unwrap();
+                assert_eq!(inner.inputs(), &[scaled]);
+                assert_eq!(inner.outputs(), &[indices, scan]);
+                assert_eq!(inner.num_nodes(), 3);
+                assert!(inner.is_constant_initializer(k));
+                assert!(inner.is_constant_initializer(dim));
+                assert_eq!(g.num_nodes(), 4);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn floating_scans_emit_one_shader_with_static_axis() -> anyhow::Result<()> {
+        for name in ["CumSum", "CumProd"] {
+            for axis in [-1, 1] {
+                let mut g = Graph::new();
+                g.set_opset_import("", 29);
+                let [x, y] = std::array::from_fn(|_| {
+                    g.create_value(DataType::Float32, static_shape([2, 1, 5]))
+                });
+                let dim = index(&mut g, axis, vec![]);
+                g.set_inputs(vec![x]);
+                g.set_outputs(vec![y]);
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    name,
+                    vec![Some(x), Some(dim)],
+                    vec![y],
+                ));
+                crate::drift::tests::assert_single_shader(&g)?;
+                g.remove_initializer(dim);
+                g.add_input(dim);
+                assert!(graph_reduction(&g, g.node(NodeId(0))).is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_chain_before_value_sized_slice_is_hoisted() {
+        for chained in [false, true] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let [x, w, p, q, r, y] =
+                std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([4, 4])));
+            let [a, b] =
+                std::array::from_fn(|_| g.create_value(DataType::Int64, static_shape([1])));
+            g.set_inputs(vec![x, w, a, b]);
+            g.set_outputs(vec![p, y]);
+            for (id, op, inputs, out) in [
+                (0, "MatMul", vec![x, w], p),
+                (1, "MatMul", vec![if chained { p } else { x }, w], q),
+                (2, "Slice", vec![q, a, b], r),
+                (3, "MatMul", vec![r, w], y),
+            ] {
+                g.insert_node(Node::new(
+                    NodeId(id),
+                    op,
+                    inputs.into_iter().map(Some).collect(),
+                    vec![out],
+                ));
+            }
+            Fuse.run(&mut g, &PassContext::new()).unwrap();
+            g.validate().unwrap();
+            assert_eq!(g.outputs(), &[p, y]);
+            assert_eq!(g.num_nodes(), if chained { 3 } else { 4 });
+            if chained {
+                let n = g.nodes().values().find(|n| n.op_type == OP).unwrap();
+                let inner = body(&g, n).unwrap();
+                inner.validate().unwrap();
+                assert_eq!(inner.inputs(), &[x, w]);
+                assert_eq!(inner.outputs(), &[p, q]);
+                assert_eq!(inner.num_nodes(), 2);
+                let mut fake = Node::new(NodeId(1), OP, vec![Some(x), Some(w)], vec![p, q]);
+                fake.set_domain(crate::drift::DRIFT_DOMAIN);
+                assert!(body(&g, &fake).is_none());
+            }
+        }
+    }
+}

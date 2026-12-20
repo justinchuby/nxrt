@@ -401,8 +401,7 @@ impl WindowedImageSession {
         cpu: Arc<CpuExecutionProvider>,
     ) -> anyhow::Result<Self> {
         ensure!(
-            options.build.sequence_source == SequenceInputKind::InputsEmbeds
-                ,
+            options.build.sequence_source == SequenceInputKind::InputsEmbeds,
             "windowed CPU image requests require an InputsEmbeds decoder and Float32 append KV"
         );
         let vision = resolve_vision(projector, options.build)?;

@@ -236,6 +236,13 @@ fn host_placement_is_per_graph_and_reused_only_by_its_sibling() -> anyhow::Resul
     )?;
     let policy = Policy::default();
     let file = root.path().join("file.onnx.textproto");
+    let manager = governor.process_memory_manager();
+    let placement: Option<HostBinding<'_>> = Some((&policy, &scope));
+    assert!(
+        crate::pipeline::file_mapping_admission(&NativeDecodeDevice::Cpu, None, &governor)
+            .is_none()
+    );
+    std::fs::write(root.path().join("bias.bin"), [0u8; 128])?;
     std::fs::write(
         &file,
         r#"
@@ -243,7 +250,13 @@ ir_version: 9
 opset_import { domain: "" version: 19 }
 graph {
  name: "placement"
- node { op_type: "Relu" input: "x" output: "y" }
+ node { op_type: "Add" input: "x" input: "bias" output: "y" }
+ initializer {
+  name: "bias" dims: 3 data_type: 1 data_location: EXTERNAL
+  external_data { key: "location" value: "bias.bin" }
+  external_data { key: "offset" value: "0" }
+  external_data { key: "length" value: "12" }
+ }
  input { name: "x" type { tensor_type { elem_type: 1 shape { dim { dim_value: 3 } } } } }
  output { name: "y" type { tensor_type { elem_type: 1 shape { dim { dim_value: 3 } } } } }
 }
@@ -252,19 +265,23 @@ graph {
     let files = NativeComponentSet::load(
         NativeComponentSources::Files {
             models: &BTreeMap::from([("offload".into(), file.clone()), ("cpu_only".into(), file)]),
-            placement: Some((&policy, &scope)),
+            placement,
             weights: &Default::default(),
         },
         &NativeDecodeDevice::Cpu,
         governor.managed_cpu_memory_resources(Default::default())?,
-        Some(governor.mapping_admission()),
+        crate::pipeline::file_mapping_admission(&NativeDecodeDevice::Cpu, placement, &governor),
         &Default::default(),
     )?;
     assert!(files.components["offload"].placement_run.is_some());
     assert!(files.components["cpu_only"].placement_run.is_none());
     assert_eq!(policy.owners.load(SeqCst), 1);
     assert_eq!(policy.commits.load(SeqCst), 1);
+    let capacities = manager.snapshot()?.external_capacities;
+    assert_eq!(capacities.len(), 1);
+    assert_eq!(capacities[0].bytes, 128);
     drop(files);
+    assert!(manager.snapshot()?.external_capacities.is_empty());
     let policy = Policy::default();
     let load = |scope: &crate::ProcessorAllocationScope| {
         NativeComponentSet::load(

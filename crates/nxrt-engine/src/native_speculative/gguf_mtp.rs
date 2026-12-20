@@ -74,7 +74,8 @@ impl GgufMtpRunner {
         )
         .with_context(|| format!("index MTP sidecar GGUF '{}'", path.display()))?;
 
-        let (k,v)=policy.cache_types(); let (key_dtype,value_dtype)=(k.data_type(),v.data_type());
+        let (k, v) = policy.cache_types();
+        let (key_dtype, value_dtype) = (k.data_type(), v.data_type());
         let options = mobius_gguf::BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit,
@@ -92,7 +93,13 @@ impl GgufMtpRunner {
         )
         .with_context(|| format!("build MTP sidecar graph from '{}'", path.display()))?;
 
-        crate::engine::kv_storage::apply(&mut product.graph,&mut product.decoder,(key_dtype,value_dtype)).map_err(anyhow::Error::msg)?;let keyed_files = group.keyed_files();
+        crate::engine::kv_storage::apply(
+            &mut product.graph,
+            &mut product.decoder,
+            (key_dtype, value_dtype),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let keyed_files = group.keyed_files();
         let ordered_sources = group
             .index()
             .source_order

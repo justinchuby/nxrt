@@ -250,11 +250,7 @@ fn check(fused: bool) {
             .collect();
     }
     let ids = [1i64, 3, 2, 5];
-    let mut full = make(
-        gguf::build(&admitted_group, options())
-            .unwrap()
-            .graph,
-    );
+    let mut full = make(gguf::build(&admitted_group, options()).unwrap().graph);
     let out = execute(
         &mut full,
         &ids,

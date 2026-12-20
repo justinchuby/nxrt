@@ -38,3 +38,7 @@ Keep connector key policy in `connector_bridge` and physical row layout in
 `native_decode::connector`. Admit only complete representable state. Publish
 after turn commit and test restored rows as well as generated tokens across
 separate sessions. Prompt-only evaluation uses Native turn admission.
+
+## KV storage boundary
+
+Resolve independent K/V storage from execution policy. Bind by semantic state roles, specialize a private execution graph and its derived contracts together, and include both types in execution identities. Use the actual per-port byte width for allocation, migration, rollback, connectors and speculative history. Preserve the reusable logical source.

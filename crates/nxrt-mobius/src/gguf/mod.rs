@@ -814,10 +814,7 @@ impl ResolvedDecoder {
                     "non-causal encoder / masked diffusion / wavtokenizer GGUF requires build_encoder() or build_wavtokenizer() rather than the causal KV-cached decoder task".into(),
                 ));
             }
-            ResolvedKind::Hybrid {
-                facts,
-                module,
-            } => {
+            ResolvedKind::Hybrid { facts, module } => {
                 if sequence_source != nxrt_metadata::SequenceInputKind::TokenIds {
                     return Err(MobiusError::InvalidArgument("hybrid text task requires true token IDs; InputsEmbeds additionally needs explicit lexical IDs and actual media-position/mask producers, which this task does not declare".into()));
                 }
@@ -1231,7 +1228,6 @@ fn resolve_header_topology(
         index.metadata.get("general.architecture"),
         Some(GgufMetadataValue::String("qwen4exp"))
     ) {
-
         let facts = qwen4exp_facts::Qwen4ExpDefinition::from_index(
             index,
             qwen4exp_facts::FactLimits {

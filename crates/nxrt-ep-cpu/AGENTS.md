@@ -15,3 +15,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Dependency boundary
 - Concrete EP; depends downward on `ep-api`, `ep-ops`, `ir`, `optimizer`, `quantization`, `memory-api`, `memory-governor`, and `nxrt-tracer` for profiling settings and traces. Must not depend on `nxrt-session`, other EPs, or `onnx-genai-*`.
+
+## KV storage boundary
+
+Claim typed attention only for supported storage pairs and validated layouts. Fold storage conversions into direct cache reads with FP32 accumulation. Preserve current-row rounding and unit-scale saturating E4M3FN semantics.

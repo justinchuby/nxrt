@@ -364,7 +364,8 @@ impl DFlash2Runner {
         };
 
         // DFlash2 SWA KV cache uses F16 (10 MiB total) or F32 (20 MiB total).
-        let (k,v)=policy.cache_types(); let (key_dtype,value_dtype)=(k.data_type(),v.data_type());
+        let (k, v) = policy.cache_types();
+        let (key_dtype, value_dtype) = (k.data_type(), v.data_type());
         let options = mobius_gguf::BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit: None,
@@ -376,17 +377,51 @@ impl DFlash2Runner {
         let mut built =
             mobius_gguf::build_dflash2_sidecar(&dflash_group, trunk_group.as_ref(), options)
                 .with_context(|| format!("build DFlash2 graphs from '{}'", path.display()))?;
+        for graph in [&mut built.inject_graph, &mut built.draft_graph] {
+            policy
+                .packed_activation_arithmetic
+                .stamp_model_metadata(graph);
+        }
 
         // Validate total SWA KV ring footprint against a strict hard bound
         // before building sessions or allocating buffers.
-        use nxrt_session::kv_storage::{specialize,CachePort};
-let names=(0..built.metadata.num_layers).flat_map(|i|[("k",key_dtype),("v",value_dtype)].map(move |(role,dtype)|(format!("ctx_{role}.{i}"),format!("inject_{role}.{i}"),dtype))).collect::<Vec<_>>();
-specialize(&mut built.inject_graph,names.iter().map(|(_,out,dtype)|CachePort{input:None,output:Some(out),dtype:*dtype})).map_err(anyhow::Error::msg)?;
-specialize(&mut built.draft_graph,names.iter().map(|(input,_,dtype)|CachePort{input:Some(input),output:None,dtype:*dtype})).map_err(anyhow::Error::msg)?;
-let m = &built.metadata;
+        use nxrt_session::kv_storage::{CachePort, specialize};
+        let names = (0..built.metadata.num_layers)
+            .flat_map(|i| {
+                [("k", key_dtype), ("v", value_dtype)].map(move |(role, dtype)| {
+                    (
+                        format!("ctx_{role}.{i}"),
+                        format!("inject_{role}.{i}"),
+                        dtype,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        specialize(
+            &mut built.inject_graph,
+            names.iter().map(|(_, out, dtype)| CachePort {
+                input: None,
+                output: Some(out),
+                dtype: *dtype,
+            }),
+        )
+        .map_err(anyhow::Error::msg)?;
+        specialize(
+            &mut built.draft_graph,
+            names.iter().map(|(input, _, dtype)| CachePort {
+                input: Some(input),
+                output: None,
+                dtype: *dtype,
+            }),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let m = &built.metadata;
         let per_layer_bytes = [1, m.num_kv_heads, m.sliding_window, m.head_dim]
             .iter()
-            .try_fold(key_dtype.byte_size()+value_dtype.byte_size(), |acc, &d| acc.checked_mul(d))
+            .try_fold(
+                key_dtype.byte_size() + value_dtype.byte_size(),
+                |acc, &d| acc.checked_mul(d),
+            )
             .context("DFlash2 KV ring per-layer byte size overflow")?;
         let total_ring_bytes = per_layer_bytes
             .checked_mul(m.num_layers)
@@ -482,7 +517,7 @@ let m = &built.metadata;
         )
         .with_context(|| format!("load DFlash2 draft session from '{}'", path.display()))?;
 
-let m = &built.metadata;
+        let m = &built.metadata;
         let kv_shape = [1, m.num_kv_heads, m.sliding_window, m.head_dim];
         let mut ctx_k = Vec::with_capacity(m.num_layers);
         let mut ctx_v = Vec::with_capacity(m.num_layers);
@@ -635,10 +670,10 @@ let m = &built.metadata;
 
             // Scatter `[1, kv_heads, chunk, head_dim]` into ring slots `(pos0 + r) % swa`.
             for l in 0..self.metadata.num_layers {
-                super::kv_rows::write(&mut self.ctx_k[l], &outputs[l*2],pos0,chunk)?;
-super::kv_rows::write(&mut self.ctx_v[l], &outputs[l*2+1],pos0,chunk)?;
-}
-offset += chunk;
+                super::kv_rows::write(&mut self.ctx_k[l], &outputs[l * 2], pos0, chunk)?;
+                super::kv_rows::write(&mut self.ctx_v[l], &outputs[l * 2 + 1], pos0, chunk)?;
+            }
+            offset += chunk;
         }
         self.ctx_len = start_pos + rows;
         Ok(())
@@ -743,12 +778,15 @@ offset += chunk;
 
         // Slice leading `active_ctx` rows per head when `active_ctx < swa`.
         let sliced_kv: Vec<(Tensor, Tensor)> = if active_ctx < swa {
-let mut out = Vec::with_capacity(self.metadata.num_layers);
-let mut scratch=Vec::new();
-for l in 0..self.metadata.num_layers {
-out.push((super::kv_rows::prefix(&self.ctx_k[l],active_ctx,active_ctx,&mut scratch)?,super::kv_rows::prefix(&self.ctx_v[l],active_ctx,active_ctx,&mut scratch)?));
-}
-out
+            let mut out = Vec::with_capacity(self.metadata.num_layers);
+            let mut scratch = Vec::new();
+            for l in 0..self.metadata.num_layers {
+                out.push((
+                    super::kv_rows::prefix(&self.ctx_k[l], active_ctx, active_ctx, &mut scratch)?,
+                    super::kv_rows::prefix(&self.ctx_v[l], active_ctx, active_ctx, &mut scratch)?,
+                ));
+            }
+            out
         } else {
             Vec::new()
         };

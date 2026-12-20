@@ -20,7 +20,6 @@ use crate::{
     nn::{Activation, Linear, RmsNorm, read_parameter_rows},
 };
 
-
 pub struct BuiltEagle3Models {
     pub encoder_graph: Graph,
     pub encoder_bindings: Vec<TensorBinding>,
@@ -144,10 +143,7 @@ fn build_encoder_graph(facts: &Eagle3Facts, limits: Limits) -> Result<Graph> {
     graph.finish()
 }
 
-fn build_decoder_graph(
-    facts: &Eagle3Facts,
-    limits: Limits,
-) -> Result<Graph> {
+fn build_decoder_graph(facts: &Eagle3Facts, limits: Limits) -> Result<Graph> {
     let m = &facts.metadata;
     let q_width = (m.num_heads * m.head_dim) as i64;
     let kq_scale = 1.0f32 / (m.head_dim as f32).sqrt();
@@ -254,16 +250,14 @@ fn build_decoder_graph(
         &[("perm", Attribute::Ints(vec![0, 2, 1, 3]))],
     )?;
 
-    let ck_f32 = ctx_k;
-    let cv_f32 = ctx_v;
     let k_all = op.onnx(
         "Concat",
-        &[(&ck_f32).into(), (&k_cur).into()],
+        &[(&ctx_k).into(), (&k_cur).into()],
         &[("axis", Attribute::Int(2))],
     )?;
     let v_all = op.onnx(
         "Concat",
-        &[(&cv_f32).into(), (&v_cur).into()],
+        &[(&ctx_v).into(), (&v_cur).into()],
         &[("axis", Attribute::Int(2))],
     )?;
 
@@ -308,9 +302,8 @@ fn build_decoder_graph(
         DataType::Float32,
     )?;
     let gate_act = w_gate.forward(&mut op, h.clone())?;
-    let gate_act = Activation::Silu.forward(&mut op, gate_act)?;
     let up_act = w_up.forward(&mut op, h)?;
-    let gated = op.onnx("Mul", &[(&gate_act).into(), (&up_act).into()], &[])?;
+    let gated = Activation::Silu.gated(&mut op, gate_act, up_act)?;
     let ffn_out = w_down.forward(&mut op, gated)?;
     let prenorm = op.add(&ffn_out, &ffn_inp)?;
 
@@ -341,21 +334,14 @@ fn build_decoder_graph(
     )?;
     let top1_id = top1_out[1].clone();
 
-    let present_k = k_cur;
-    let present_v = v_cur;
-
     graph.output("prenorm", &prenorm)?;
-    graph.output("present_k", &present_k)?;
-    graph.output("present_v", &present_v)?;
+    graph.output("present_k", &k_cur)?;
+    graph.output("present_v", &v_cur)?;
     graph.output("top1_id", &top1_id)?;
     graph.finish()
 }
 
-pub fn build_eagle3_models(
-    facts: &Eagle3Facts,
-    limits: Limits,
-) -> Result<BuiltEagle3Models> {
-    
+pub fn build_eagle3_models(facts: &Eagle3Facts, limits: Limits) -> Result<BuiltEagle3Models> {
     let encoder_graph = build_encoder_graph(facts, limits)?;
     let decoder_graph = build_decoder_graph(facts, limits)?;
     Ok(BuiltEagle3Models {

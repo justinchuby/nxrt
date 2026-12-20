@@ -198,15 +198,26 @@ share Model I/O's default bounds: 256 members per role and 64 MiB per header.
 construction, major inline numeric graph constants and logical expansion
 inventory. These are coarse safeguards, not per-node or ordinary-header quota
 accounting. `ImportedKvStorage` declares
-graph KV storage separately from the paged mirror codec. Input embedding capacity, output logits width and tokenizer inventory
+execution KV storage separately from the paged mirror codec. Input embedding capacity, output logits width and tokenizer inventory
 remain independent; input-only IDs are legal when their real embedding row exists.
 
-For LFM3, the selected graph KV storage applies to attention keys and values,
+For LFM3, the selected execution KV storage applies to attention keys and values,
 not short-convolution history. Keys are rounded after normalization/RoPE and
 values after projection, before attention; attention accumulation remains
 Float32. Short-convolution history and audio-component state remain Float32.
 
 ### Independent attention cache precision
+
+Mobius emits one logical Float32 graph with key and value roles. A token-only
+decoder prepared once with `Engine::prepare_model_source` can run through
+`Engine::from_prepared` with different K/V settings. Native specializes a
+private graph and its state contracts before placement. Each pair has its own
+execution identity. EPs decide whether to fuse the conversion boundaries.
+A supported graph alone does not guarantee a fused kernel.
+
+Hosted companion workflows seal their execution contracts during preparation.
+Prepare them again to change precision. Windowed image execution requires
+Float32 for both components. Explicitly typed ONNX packages retain their ABI.
 
 Bare GGUF attention defaults to Float16 for both components. Set the common
 default with `--gguf-kv-storage` or `NXRT_GGUF_KV_STORAGE`. Each explicit
@@ -246,16 +257,20 @@ Existing ONNX packages declare their own port types. The component flags
 apply to GGUF import. Speculative GGUF sidecars currently require matching
 K/V types and the windowed image worker requires Float32 for both.
 
-Native packed projections default to Float32 activation arithmetic.
-Set `NXRT_PACKED_ACTIVATION_ARITHMETIC=q8_k,q8_0` before starting the
-process to opt into integer activation dots: Q8_K for supported K-quant
-weights (including Q2_K on CPU, but not on CUDA), then Q8_0 for supported
-Q4_0/Q5_0/Q8_0 weights. Each projection selects the first choice its execution
-provider implements; other weight formats retain Float32 arithmetic. See the
+Native packed projections default to integer activation dots, like llama.cpp:
+Q8_K for supported K-quant weights (including Q2_K on CPU, but not on CUDA),
+then Q8_0 for supported Q4_0/Q5_0/Q8_0 weights. Each projection selects the
+first choice its execution provider implements; other weight formats retain
+Float32 arithmetic. See the
 [provider capability table](quantization/PACKED_ACTIVATION_ARITHMETIC.md).
-Invalid or duplicate choices fail admission. This policy is independent of
-`--gguf-kv-storage f16`; both choices can change generated output and must be
-included in correctness and performance comparisons.
+The import records the choice in the graph's
+`pkg.nxrt.packed_activation_arithmetic` model metadata, where execution
+providers read it. Select it with `GgufImportPolicy::packed_activation_arithmetic`
+or `--gguf-activation-arithmetic` (`float32`, `q8_k`, `q8_0`, or an ordered
+list such as `q8_k,q8_0`). Invalid or duplicate choices fail admission. This
+policy is independent of `--gguf-kv-storage f16`; both choices can change
+generated output and must be included in correctness and performance
+comparisons.
 
 ## Tiered RAM+SSD prefix KV caching
 

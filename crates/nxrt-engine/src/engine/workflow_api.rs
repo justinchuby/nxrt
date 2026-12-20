@@ -330,12 +330,30 @@ impl Engine {
         &mut self,
         request: PipelineGenerateRequest,
     ) -> anyhow::Result<PipelineOutputs> {
-        self.run_generation_with_host(request, None)
+        self.run_generation_with_host(self.workflow_runtime(), request, None)
+    }
+
+    /// Generate with an additional workflow on this worker. Unlike the raw
+    /// tensor API, this uses the selected program's prompt tokenizer and
+    /// token policy. Application tensors can carry a previous result into a
+    /// later stage without reopening the package.
+    pub fn run_named_generation_outputs(
+        &mut self,
+        name: &str,
+        request: PipelineGenerateRequest,
+    ) -> anyhow::Result<PipelineOutputs> {
+        if let Some(control) = &request.generation_control {
+            control.check(crate::pipeline::GenerationBoundary::BeforeWorkflowNode)?;
+        }
+        let runtime = self.workflow_runtime().named_program(name)?;
+        self.run_generation_with_host(&runtime, request, None)
     }
 
     /// Resolve a graph-owned delivery slot before queuing a streaming request.
     pub fn graph_pcm_output(&self) -> Option<String> {
-        let spec = self.package_workflow()?;
+        let shared = self.workflow_runtime().streaming_program();
+        let runtime = shared.as_deref().unwrap_or_else(|| self.workflow_runtime());
+        let spec = runtime.workflow_spec();
         let names = crate::pipeline::streaming_pcm_output_names(spec).ok()?;
         let [name] = names.as_slice() else {
             return None;
@@ -346,7 +364,7 @@ impl Engine {
             crate::pipeline::AudioOutputFormat::PcmF32Le,
         )
         .ok()?;
-        crate::pipeline::validate_graph_pcm(self.workflow_runtime(), &output).ok()?;
+        crate::pipeline::validate_graph_pcm(runtime, &output).ok()?;
         Some(output.name)
     }
 
@@ -375,7 +393,8 @@ impl Engine {
                 )
                 .map(drop);
         }
-        let runtime = self.workflow_runtime();
+        let shared = self.workflow_runtime().streaming_program();
+        let runtime = shared.as_deref().unwrap_or_else(|| self.workflow_runtime());
         let output = StreamingPcmOutput::resolve(runtime.workflow_spec(), output_name, format)
             .map_err(crate::ProcessorConfigurationError::classify)?;
         validate_graph_pcm(runtime, &output)
@@ -391,30 +410,24 @@ impl Engine {
             authority: &authority,
             sink,
         };
-        self.run_generation_with_host(
-            PipelineGenerateRequest::new(request).with_generation_control(control),
-            Some(&mut host),
-        )?;
+        let request = PipelineGenerateRequest::new(request).with_generation_control(control);
+        self.run_generation_with_host(runtime, request, Some(&mut host))?;
         authority.finish_response()?;
         Ok(())
     }
 
     fn run_generation_with_host(
-        &mut self,
+        &self,
+        runtime: &WorkflowRuntime,
         request: PipelineGenerateRequest,
         host: Option<&mut dyn crate::pipeline::WorkflowNodeHost>,
     ) -> anyhow::Result<PipelineOutputs> {
         self.reject_candidate_tree_raw_workflow_api("Engine::run_generation_outputs")?;
         self.reject_dflash_raw_workflow_api("Engine::run_generation_outputs")?;
         let request = self.apply_pipeline_request_defaults(request)?;
-        let request = self.apply_interpreted_context_limit(request)?;
+        let request = self.apply_interpreted_context_limit(runtime, request)?;
         let scope = self.processor_allocation_scope()?;
-        crate::pipeline::token_policy::run_structured_generation(
-            self.workflow_runtime(),
-            host,
-            request,
-            scope,
-        )
+        crate::pipeline::token_policy::run_structured_generation(runtime, host, request, scope)
     }
 
     /// Take the ordered workflow publications produced by the most recently
@@ -578,7 +591,7 @@ impl Engine {
             Some(session_id) if self.workflow_sessions.contains_key(&session_id) => session_id,
             _ => self.workflow_session_ids.mint(),
         };
-        let request = self.apply_interpreted_context_limit(request)?;
+        let request = self.apply_interpreted_context_limit(self.workflow_runtime(), request)?;
         let (budget_cap, max_new_tokens) = self.admit_interpreted_generate_request(
             scheduler_session_id,
             &request.request.prompt,
@@ -602,6 +615,7 @@ impl Engine {
 
     fn apply_interpreted_context_limit(
         &self,
+        runtime: &WorkflowRuntime,
         mut request: PipelineGenerateRequest,
     ) -> anyhow::Result<PipelineGenerateRequest> {
         if self.context_limit.is_none() {
@@ -609,8 +623,7 @@ impl Engine {
         }
         // Preserve existing per-request fallback semantics unless the Engine has
         // an explicit global ceiling, then pass the resolved bound to the host.
-        let prompt =
-            crate::pipeline::token_policy::context_cap_prompt_len(&self.workflow, &request)?;
+        let prompt = crate::pipeline::token_policy::context_cap_prompt_len(runtime, &request)?;
         self.apply_generation_context_limit(prompt, &mut request.request.options)?;
         Ok(request)
     }

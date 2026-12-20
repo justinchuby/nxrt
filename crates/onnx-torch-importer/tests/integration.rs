@@ -566,6 +566,20 @@ fn stateless_mlp_conv_and_transformer_sdpa_execute_with_ir14_opset29_roundtrip()
     let imported = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
     assert_eq!(imported.graph.ir_version, None);
     assert_eq!(imported.graph.opset_imports().get(""), Some(&29));
+    assert!(
+        imported
+            .graph
+            .nodes()
+            .values()
+            .any(|node| nxrt_ir::packed_matmul::is_transposed_gemm(&imported.graph, node))
+    );
+    assert!(
+        imported
+            .graph
+            .nodes()
+            .values()
+            .all(|node| !matches!(node.op_type.as_str(), "Transpose" | "MatMul"))
+    );
     assert!(imported.stateful_io.is_empty());
     assert!(imported.inference_metadata.is_none());
 
@@ -1514,6 +1528,143 @@ fn emits_and_executes_native_opset29_ops_and_4d_gqa_attention() {
     let v = Tensor::from_f32(&[1, 2, 2, 2], &[2.0; 8]).unwrap();
     let gqa_out = gqa_sess.run(&[("q", &q), ("k", &k), ("v", &v)]).unwrap();
     assert_close(&gqa_out[0].to_vec_f32(), &[2.0; 16], 1e-4);
+}
+
+#[test]
+fn masked_select_only_expands_broadcast_inputs() {
+    for (xs, ms, expands, expected) in [
+        (vec![2], vec![2], 0, vec![1.]),
+        (vec![2, 2], vec![2], 1, vec![1., 3.]),
+        (vec![2, 1], vec![1, 2], 2, vec![1., 2.]),
+    ] {
+        let tensor = |name: &str| json!({"as_tensor":{"name":name}});
+        let ep = wrap_ep(
+            json!({
+                "inputs":[tensor("x"),tensor("mask")], "outputs":[tensor("y")],
+                "nodes":[{"target":"torch.ops.aten.masked_select.default","inputs":[
+                    {"name":"self","arg":tensor("x"),"kind":1},
+                    {"name":"mask","arg":tensor("mask"),"kind":1}],
+                    "outputs":[tensor("y")],"metadata":{},"name":"select"}],
+                "tensor_values":{"x":dense_meta(7,&xs),"mask":dense_meta(12,&ms),"y":dense_meta(7,&[expected.len() as i64])},
+                "sym_int_values":{}, "sym_bool_values":{}
+            }),
+            json!({
+                "input_specs":(["x","mask"].map(|n| json!({"user_input":{"arg":tensor(n)}}))),
+                "output_specs":[{"user_output":{"arg":tensor("y")}}]
+            }),
+            Some(vec!["x", "mask"]),
+        );
+        let mut b = Pt2FixtureBuilder::new("package/");
+        b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
+        let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
+        let nodes = imported.graph.nodes();
+        assert_eq!(
+            nodes.values().filter(|n| n.op_type == "Expand").count(),
+            expands
+        );
+        assert!(
+            nodes
+                .values()
+                .any(|n| n.op_type == "Compress" && n.attr("axis").is_none())
+        );
+        if expands == 0 {
+            assert_eq!(nodes.len(), 1);
+        }
+        let mut session = native_cpu_session(imported);
+        let xs: Vec<_> = xs.iter().map(|&n| n as usize).collect();
+        let x = Tensor::from_f32(&xs, &[1., 2., 3., 4.][..xs.iter().product()]).unwrap();
+        let mask = Tensor::from_raw(
+            DataType::Bool,
+            ms.iter().map(|&n| n as usize).collect(),
+            &[1, 0],
+        )
+        .unwrap();
+        let outs = session.run(&[("x", &x), ("mask", &mask)]).unwrap();
+        assert_eq!(outs[0].to_vec_f32(), expected);
+    }
+}
+
+#[test]
+fn opset29_imports_private_gates_and_floor_remainders() {
+    let tensor = |name: &str| json!({"as_tensor":{"name":name}});
+    let arg = |name: &str, value: &str| json!({"name":name,"arg":tensor(value),"kind":1});
+    let node = |target: &str, inputs: Vec<Value>, name: &str| {
+        json!({
+            "target":target, "inputs":inputs, "outputs":[tensor(name)], "metadata":{}, "name":name
+        })
+    };
+    let inputs = ["a", "b"];
+    let outputs = ["product", "rem", "prims_rem", "python_mod", "trunc"];
+    let meta = inputs
+        .into_iter()
+        .chain(outputs)
+        .chain(["gate"])
+        .map(|name| (name.to_string(), dense_meta(7, &[4])))
+        .collect::<serde_json::Map<_, _>>();
+    let ep = wrap_ep(
+        json!({
+            "inputs":inputs.map(tensor), "outputs":outputs.map(tensor),
+            "nodes":[
+                node("torch.ops.aten.silu.default", vec![arg("self","a")], "gate"),
+                node("torch.ops.aten.mul.Tensor", vec![arg("self","b"),arg("other","gate")],"product"),
+                node("torch.ops.aten.remainder.Tensor", vec![arg("self","a"),arg("other","b")],"rem"),
+                node("torch.ops.prims.remainder.default", vec![arg("a","a"),arg("b","b")],"prims_rem"),
+                node("operator.mod", vec![arg("a","a"),arg("b","b")],"python_mod"),
+                node("torch.ops.aten.fmod.Tensor", vec![arg("self","a"),arg("other","b")],"trunc")
+            ],
+            "tensor_values":meta, "sym_int_values":{}, "sym_bool_values":{}
+        }),
+        json!({
+            "input_specs": inputs.map(|n| json!({"user_input":{"arg":tensor(n)}})),
+            "output_specs": outputs.map(|n| json!({"user_output":{"arg":tensor(n)}}))
+        }),
+        Some(inputs.to_vec()),
+    );
+    let mut b = Pt2FixtureBuilder::new("package/");
+    b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
+    let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
+    let ops: Vec<_> = imported
+        .graph
+        .nodes()
+        .values()
+        .map(|n| n.op_type.as_str())
+        .collect();
+    assert!(ops.contains(&"SwiGLU"), "{ops:?}");
+    assert!(
+        !ops.iter()
+            .any(|op| matches!(*op, "Swish" | "Xor" | "Less" | "And")),
+        "{ops:?}"
+    );
+    let mut session = native_cpu_session(imported);
+    let a = [-3.5_f32, 5.5, -4., 4.];
+    let b = [2., -2., 2., -2.];
+    let outs = session
+        .run(&[
+            ("a", &Tensor::from_f32(&[4], &a).unwrap()),
+            ("b", &Tensor::from_f32(&[4], &b).unwrap()),
+        ])
+        .unwrap();
+    let want: Vec<_> = a
+        .into_iter()
+        .zip(b)
+        .map(|(x, y)| x / (1. + (-x).exp()) * y)
+        .collect();
+    assert_close(&outs[0].to_vec_f32(), &want, 1e-5);
+    for (output, expected) in outs[1..].iter().zip([
+        [0.5_f32, -0.5, -0., 0.],
+        [0.5, -0.5, -0., 0.],
+        [0.5, -0.5, 0., -0.],
+        [-1.5, 1.5, -0., 0.],
+    ]) {
+        assert_eq!(
+            output
+                .to_vec_f32()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            expected.map(f32::to_bits)
+        );
+    }
 }
 
 #[test]
@@ -2650,6 +2801,14 @@ fn math_alpha_empty_dims_int8_scatter_gn_and_complex_copy() {
     let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
     assert_eq!(imported.signature.user_outputs[13].dtype, DataType::Float64);
 
+    let src = imported.graph.inputs()[9];
+    assert!(
+        imported
+            .graph
+            .nodes()
+            .values()
+            .any(|n| n.op_type == "ScatterElements" && n.inputs()[2] == Some(src))
+    );
     let mut session = native_cpu_session(imported);
 
     let f_special = Tensor::from_f32(&[2], &[f32::INFINITY, -0.0]).unwrap();
@@ -2846,7 +3005,28 @@ fn sdpa_zero_scale_split_scale_causal_plus_mask_and_efficient_lse_rejection() {
     let out0 = sess0.run(&[("q", &q0), ("k", &k0), ("v", &v0)]).unwrap();
     assert_close(&out0[0].to_vec_f32(), &[20.0, 30.0], 1e-4);
 
-    // 2. Fallback split sqrt(abs(scale)) across Q and K prevents overflow on large Q * tiny K
+    // Rectangular Torch SDPA masks from the upper left. ONNX is_causal
+    // would allow both keys for this single query.
+    let mut rectangular = zero_scale_ep.clone();
+    let inputs = &mut rectangular["graph_module"]["graph"]["nodes"][0]["inputs"];
+    inputs[5]["arg"] = json!({"as_bool": true});
+    inputs[6]["arg"] = json!({"as_float": 1.0});
+    let mut fixture = Pt2FixtureBuilder::new("package/");
+    fixture.add_model(
+        "model",
+        &rectangular,
+        &json!({"config": {}}),
+        &json!({"config": {}}),
+    );
+    let imported = import_pt2_bytes(&fixture.build(), &ImportOptions::default()).unwrap();
+    let mut session = native_cpu_session(imported);
+    let query = Tensor::from_f32(&[1, 1, 1, 2], &[0.0, 0.0]).unwrap();
+    let outputs = session
+        .run(&[("q", &query), ("k", &k0), ("v", &v0)])
+        .unwrap();
+    assert_close(&outputs[0].to_vec_f32(), &[10.0, 20.0], 1e-4);
+
+    // 2. Native and fallback split sqrt(abs(scale)) across Q and K prevents overflow on large Q * tiny K
     //    with large scale (Q=1e25, K=1e-25, scale=1e15 on 3D; negative scale -1e15 on 4D).
     let split_ep = wrap_ep(
         json!({
@@ -2944,6 +3124,14 @@ fn sdpa_zero_scale_split_scale_causal_plus_mask_and_efficient_lse_rejection() {
         &json!({"config": {}}),
     );
     let imp1 = import_pt2_bytes(&b1.build(), &ImportOptions::default()).unwrap();
+    assert_eq!(
+        imp1.graph
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "Attention")
+            .count(),
+        1
+    );
     let mut sess1 = native_cpu_session(imp1);
     let q3 = Tensor::from_f32(&[1, 2, 2], &[1e25, 0.0, 1e25, 0.0]).unwrap();
     let k3 = Tensor::from_f32(&[1, 2, 2], &[1e-25, 0.0, 0.0, 0.0]).unwrap();
@@ -3031,4 +3219,393 @@ fn sdpa_zero_scale_split_scale_causal_plus_mask_and_efficient_lse_rejection() {
         msg.contains("logsumexp") && msg.contains("32-element"),
         "unexpected error: {msg}"
     );
+}
+
+#[test]
+fn embedding_renorm_keeps_index_width_and_prefix() {
+    for (dtype, shape) in [(4, vec![1, 2]), (5, vec![2])] {
+        let tensor = |name: &str| json!({"as_tensor":{"name":name}});
+        let ep = wrap_ep(
+            json!({
+                "inputs":[tensor("w"),tensor("i")], "outputs":[tensor("y")],
+                "nodes":[{"target":"torch.ops.aten.embedding_renorm.default","inputs":[
+                    {"name":"self","arg":tensor("w"),"kind":1},
+                    {"name":"indices","arg":tensor("i"),"kind":1},
+                    {"name":"max_norm","arg":{"as_float":1.0},"kind":1}],
+                    "outputs":[tensor("y")],"metadata":{},"name":"renorm"}],
+                "tensor_values":{"w":dense_meta(7,&[3,2]),"i":dense_meta(dtype,&shape),"y":dense_meta(7,&[3,2])},
+                "sym_int_values":{}, "sym_bool_values":{}
+            }),
+            json!({
+                "input_specs":(["w","i"].map(|n| json!({"user_input":{"arg":tensor(n)}}))),
+                "output_specs":[{"user_output":{"arg":tensor("y")}}]
+            }),
+            Some(vec!["w", "i"]),
+        );
+        let mut b = Pt2FixtureBuilder::new("package/");
+        b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
+        let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
+        let nodes = imported.graph.nodes();
+        assert!(nodes.values().any(|n| n.op_type == "ScatterND"));
+        assert!(
+            !nodes
+                .values()
+                .any(|n| matches!(n.op_type.as_str(), "Cast" | "Reshape"))
+        );
+        let mut session = native_cpu_session(imported);
+        let w = Tensor::from_f32(&[3, 2], &[3., 4., 2., 3., 0., 0.5]).unwrap();
+        let i = if dtype == 4 {
+            Tensor::from_raw(
+                DataType::Int32,
+                vec![1, 2],
+                &[0_i32, 2].map(i32::to_le_bytes).concat(),
+            )
+            .unwrap()
+        } else {
+            Tensor::from_i64(&[2], &[0, 2]).unwrap()
+        };
+        let outs = session.run(&[("w", &w), ("i", &i)]).unwrap();
+        for (v, e) in outs[0].to_vec_f32().iter().zip([0.6, 0.8, 2., 3., 0., 0.5]) {
+            assert!((v - e).abs() < 1e-6, "{v} vs {e}");
+        }
+    }
+}
+
+#[test]
+fn advanced_indexing_broadcasts_only_missing_dimensions() {
+    for (rows, cols, output, col_dtype, expected) in [
+        (vec![2], vec![2], vec![2], 4, vec![2., 3.]),
+        (vec![2, 1], vec![2], vec![2, 2], 4, vec![2., 1., 4., 3.]),
+        (vec![2], vec![1], vec![2], 5, vec![2., 4.]),
+    ] {
+        let tensor = |n: &str| json!({"as_tensor":{"name":n}});
+        let indices = json!({"name":"indices","arg":{"as_optional_tensors":[tensor("r"),tensor("c")]},"kind":1});
+        let x = json!({"name":"self","arg":tensor("x"),"kind":1});
+        let ep = wrap_ep(
+            json!({
+                "inputs":[tensor("x"),tensor("r"),tensor("c"),tensor("v")],"outputs":[tensor("y"),tensor("z")],
+                "nodes":[
+                    {"target":"torch.ops.aten.index.Tensor","inputs":[x,indices],"outputs":[tensor("y")],"metadata":{},"name":"read"},
+                    {"target":"torch.ops.aten.index_put.default","inputs":[x,indices,{"name":"values","arg":tensor("v"),"kind":1}],"outputs":[tensor("z")],"metadata":{},"name":"write"}
+                ],
+                "tensor_values":{"x":dense_meta(7,&[2,2]),"r":dense_meta(4,&rows),"c":dense_meta(col_dtype,&cols),"v":dense_meta(7,&[1]),"y":dense_meta(7,&output),"z":dense_meta(7,&[2,2])},
+                "sym_int_values":{},"sym_bool_values":{}
+            }),
+            json!({
+                "input_specs":(["x","r","c","v"].map(|n| json!({"user_input":{"arg":tensor(n)}}))),
+                "output_specs":(["y","z"].map(|n| json!({"user_output":{"arg":tensor(n)}})))
+            }),
+            Some(vec!["x", "r", "c", "v"]),
+        );
+        let mut b = Pt2FixtureBuilder::new("package/");
+        b.add_model("model", &ep, &json!({"config":{}}), &json!({"config":{}}));
+        let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
+        let nodes = imported.graph.nodes();
+        assert!(
+            !nodes
+                .values()
+                .any(|n| matches!(n.op_type.as_str(), "Mul" | "Add"))
+        );
+        if col_dtype == 4 {
+            assert!(!nodes.values().any(|n| n.op_type == "Cast"));
+        }
+        if rows == cols {
+            assert_eq!(nodes.values().filter(|n| n.op_type == "Expand").count(), 1);
+        }
+        let mut session = native_cpu_session(imported);
+        let x = Tensor::from_f32(&[2, 2], &[1., 2., 3., 4.]).unwrap();
+        let v = Tensor::from_f32(&[1], &[9.]).unwrap();
+        let r = Tensor::from_raw(
+            DataType::Int32,
+            rows.iter().map(|&n| n as usize).collect(),
+            &[0i32, 1].map(i32::to_le_bytes).concat(),
+        )
+        .unwrap();
+        let c = if col_dtype == 4 {
+            Tensor::from_raw(
+                DataType::Int32,
+                vec![2],
+                &[1i32, 0].map(i32::to_le_bytes).concat(),
+            )
+            .unwrap()
+        } else {
+            Tensor::from_i64(&[1], &[1]).unwrap()
+        };
+        let out = session
+            .run(&[("x", &x), ("r", &r), ("c", &c), ("v", &v)])
+            .unwrap();
+        assert_eq!(out[0].to_vec_f32(), expected);
+        let mut written = [1., 2., 3., 4.];
+        for item in expected {
+            written[item as usize - 1] = 9.;
+        }
+        assert_eq!(out[1].to_vec_f32(), written);
+    }
+}
+
+#[test]
+fn unique_inverse_only_restores_flattened_non_vectors() {
+    for (shape, axis, values_shape, inverse_shape, inverse) in [
+        (vec![4], None, vec![2], vec![4], vec![1, 0, 1, 0]),
+        (vec![2, 2], None, vec![2], vec![2, 2], vec![1, 0, 1, 0]),
+        (vec![2, 2], Some(-1), vec![2, 2], vec![2], vec![1, 0]),
+    ] {
+        let tensor = |name: &str| json!({"as_tensor":{"name":name}});
+        let mut args = vec![json!({"name":"self","arg":tensor("x"),"kind":1})];
+        let target = if let Some(dim) = axis {
+            args.push(json!({"name":"dim","arg":{"as_int":dim},"kind":1}));
+            "torch.ops.aten.unique_dim.default"
+        } else {
+            "torch.ops.aten._unique2.default"
+        };
+        for (name, value) in [
+            ("sorted", true),
+            ("return_inverse", true),
+            ("return_counts", false),
+        ] {
+            args.push(json!({"name":name,"arg":{"as_bool":value},"kind":1}));
+        }
+        let ep = wrap_ep(
+            json!({
+                "inputs":[tensor("x")], "outputs":[tensor("y"),tensor("inv")],
+                "nodes":[{"target":target,"inputs":args,"outputs":[tensor("y"),tensor("inv"),{"as_none":true}],
+                    "metadata":{},"name":"unique"}],
+                "tensor_values":{"x":dense_meta(5,&shape),"y":dense_meta(5,&values_shape),"inv":dense_meta(5,&inverse_shape)},
+                "sym_int_values":{}, "sym_bool_values":{}
+            }),
+            json!({
+                "input_specs":[{"user_input":{"arg":tensor("x")}}],
+                "output_specs":(["y","inv"].map(|n| json!({"user_output":{"arg":tensor(n)}})))
+            }),
+            Some(vec!["x"]),
+        );
+        let mut b = Pt2FixtureBuilder::new("package/");
+        b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
+        let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
+        let nodes = imported.graph.nodes();
+        assert!(nodes.values().any(|n| n.op_type == "Unique"));
+        if axis.is_some() || shape.len() == 1 {
+            assert_eq!(nodes.len(), 1);
+        }
+        let mut session = native_cpu_session(imported);
+        let dims: Vec<_> = shape.iter().map(|&n| n as usize).collect();
+        let x = Tensor::from_i64(&dims, &[2, 1, 2, 1]).unwrap();
+        let outs = session.run(&[("x", &x)]).unwrap();
+        assert_eq!(
+            outs[1].shape,
+            inverse_shape
+                .iter()
+                .map(|&n| n as usize)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(outs[1].to_vec_i64(), inverse);
+        let repeated = Tensor::from_i64(&dims, &[7; 4]).unwrap();
+        let next = session.run(&[("x", &repeated)]).unwrap();
+        assert_eq!(
+            next[0].shape,
+            if axis.is_some() { vec![2, 1] } else { vec![1] }
+        );
+        assert_eq!(next[1].to_vec_i64(), vec![0; inverse.len()]);
+        assert_eq!(session.run(&[("x", &x)]).unwrap()[1].to_vec_i64(), inverse);
+    }
+}
+
+#[test]
+fn log_corrections_survive_below_float32_unit_roundoff() {
+    let tensor = |name: &str| json!({"as_tensor":{"name":name}});
+    for (op, weighted, expected) in [
+        ("logaddexp", false, (-30.0_f32).exp().ln_1p()),
+        (
+            "logaddexp2",
+            false,
+            2.0_f32.powi(-30).ln_1p() / std::f32::consts::LN_2,
+        ),
+        (
+            "binary_cross_entropy_with_logits",
+            false,
+            (-30.0_f32).exp().ln_1p(),
+        ),
+        (
+            "binary_cross_entropy_with_logits",
+            true,
+            2.0 * (-30.0_f32).exp().ln_1p(),
+        ),
+    ] {
+        let bce = op == "binary_cross_entropy_with_logits";
+        let second = if bce { "target" } else { "other" };
+        let names = if weighted {
+            vec!["x", "y", "pw"]
+        } else {
+            vec!["x", "y"]
+        };
+        let mut args = vec![
+            json!({"name":"self","arg":tensor("x"),"kind":1}),
+            json!({"name":second,"arg":tensor("y"),"kind":1}),
+        ];
+        if bce {
+            args.push(json!({"name":"weight","arg":{"as_none":true},"kind":2}));
+            let pw = if weighted {
+                tensor("pw")
+            } else {
+                json!({"as_none":true})
+            };
+            args.push(json!({"name":"pos_weight","arg":pw,"kind":2}));
+            args.push(json!({"name":"reduction","arg":{"as_int":0},"kind":2}));
+        }
+        let meta = dense_meta(7, &[1]);
+        let ep = wrap_ep(
+            json!({
+                "inputs":names.iter().map(|n|tensor(n)).collect::<Vec<_>>(), "outputs":[tensor("out")],
+                "nodes":[{"target":format!("torch.ops.aten.{op}.default"),"inputs":args,
+                          "outputs":[tensor("out")],"metadata":{},"name":"loss"}],
+                "tensor_values":{"x":meta,"y":meta,"pw":meta,"out":meta},
+                "sym_int_values":{},"sym_bool_values":{}
+            }),
+            json!({
+                "input_specs":names.iter().map(|n|json!({"user_input":{"arg":tensor(n)}})).collect::<Vec<_>>(),
+                "output_specs":[{"user_output":{"arg":tensor("out")}}]
+            }),
+            Some(names),
+        );
+        let mut b = Pt2FixtureBuilder::new("package/");
+        b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
+        let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
+        let nodes = imported.graph.nodes();
+        assert_eq!(nodes.values().filter(|n| n.op_type == "Log1p").count(), 1);
+        assert!(!nodes.values().any(|n| n.op_type == "Log"));
+        let mut session = native_cpu_session(imported);
+        let x = Tensor::from_f32(&[1], &[if bce { 30.0 } else { -30.0 }]).unwrap();
+        let y = Tensor::from_f32(&[1], &[if bce { 1.0 } else { 0.0 }]).unwrap();
+        let pw = Tensor::from_f32(&[1], &[2.0]).unwrap();
+        let mut feeds = vec![("x", &x), ("y", &y)];
+        if weighted {
+            feeds.push(("pw", &pw));
+        }
+        let actual = session.run(&feeds).unwrap()[0].to_vec_f32()[0];
+        assert!(
+            (actual / expected - 1.0).abs() < 1e-5,
+            "{op} weighted={weighted} got {actual}, expected {expected}"
+        );
+    }
+}
+
+#[test]
+fn one_hot_uses_native_depth_and_typed_values() {
+    for classes in [Some(3), None, Some(-1), Some(0)] {
+        let tensor = |name: &str| json!({"as_tensor":{"name":name}});
+        let mut args = vec![json!({"name":"self","arg":tensor("x"),"kind":1})];
+        if let Some(n) = classes {
+            args.push(json!({"name":"num_classes","arg":{"as_int":n},"kind":1}));
+        }
+        let ep = wrap_ep(
+            json!({
+                "inputs":[tensor("x")], "outputs":[tensor("y")],
+                "nodes":[{"target":"torch.ops.aten.one_hot.default","inputs":args,"outputs":[tensor("y")],
+                    "metadata":{},"name":"one_hot"}],
+                "tensor_values":{"x":dense_meta(5,&[2,2]),"y":dense_meta(5,&[2,2,3])},
+                "sym_int_values":{}, "sym_bool_values":{}
+            }),
+            json!({
+                "input_specs":[{"user_input":{"arg":tensor("x")}}],
+                "output_specs":[{"user_output":{"arg":tensor("y")}}]
+            }),
+            Some(vec!["x"]),
+        );
+        let mut b = Pt2FixtureBuilder::new("package/");
+        b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
+        let imported = import_pt2_bytes(&b.build(), &ImportOptions::default());
+        if classes == Some(0) {
+            assert!(imported.is_err());
+            continue;
+        }
+        let imported = imported.unwrap();
+        let nodes = imported.graph.nodes();
+        assert!(nodes.values().any(|n| n.op_type == "OneHot"));
+        assert_eq!(nodes.len(), if classes == Some(3) { 1 } else { 3 });
+        let mut session = native_cpu_session(imported);
+        let x = Tensor::from_i64(&[2, 2], &[2, 0, 1, 2]).unwrap();
+        let outs = session.run(&[("x", &x)]).unwrap();
+        assert_eq!(outs[0].shape, [2, 2, 3]);
+        assert_eq!(outs[0].to_vec_i64(), [0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    }
+}
+
+#[test]
+fn roll_uses_static_offsets_or_one_floor_mod() {
+    for (dynamic, shift, dims) in [
+        (false, 1, vec![-1]),
+        (false, 5, vec![0]),
+        (true, -7, vec![0]),
+        (true, 1, vec![0]),
+        (true, -1, vec![0]),
+        (true, 0, vec![0]),
+        (true, i64::MIN, vec![0]),
+        (false, -1, vec![]),
+    ] {
+        let tensor = |n: &str| json!({"as_tensor":{"name":n}});
+        let mut meta = dense_meta(7, &[5]);
+        if dynamic {
+            meta["sizes"][0] = json!({"as_expr":{"expr_str":"Symbol('s0')"}});
+        }
+        let ep = wrap_ep(
+            json!({
+                "inputs":[tensor("x")],"outputs":[tensor("y")],
+                "nodes":[{"target":"torch.ops.aten.roll.default","inputs":[
+                    {"name":"self","arg":tensor("x"),"kind":1},
+                    {"name":"shifts","arg":{"as_ints":[shift]},"kind":1},
+                    {"name":"dims","arg":{"as_ints":dims},"kind":1}],
+                    "outputs":[tensor("y")],"metadata":{},"name":"roll"}],
+                "tensor_values":{"x":meta,"y":meta},"sym_int_values":{},"sym_bool_values":{}
+            }),
+            json!({"input_specs":[{"user_input":{"arg":tensor("x")}}],
+                   "output_specs":[{"user_output":{"arg":tensor("y")}}]}),
+            Some(vec!["x"]),
+        );
+        let import = |model: &Value| {
+            let mut b = Pt2FixtureBuilder::new("package/");
+            b.add_model("model", model, &json!({"config":{}}), &json!({"config":{}}));
+            import_pt2_bytes(&b.build(), &ImportOptions::default())
+        };
+        if dims.is_empty() {
+            for (axes, message) in [
+                (vec![], "exactly one shift"),
+                (vec![0], "one shift per dimension"),
+            ] {
+                let mut invalid = ep.clone();
+                let inputs = &mut invalid["graph_module"]["graph"]["nodes"][0]["inputs"];
+                inputs[1]["arg"] = json!({"as_ints":[1,2]});
+                inputs[2]["arg"] = json!({"as_ints":axes});
+                let error = import(&invalid)
+                    .err()
+                    .expect("malformed roll must fail")
+                    .to_string();
+                assert!(error.contains(message), "{error}");
+            }
+        }
+        let imported = import(&ep).unwrap();
+        let count = |op: &str| {
+            imported
+                .graph
+                .nodes()
+                .values()
+                .filter(|n| n.op_type == op)
+                .count()
+        };
+        assert_eq!(
+            count("Mod"),
+            usize::from(dynamic && shift.unsigned_abs() > 1)
+        );
+        assert_eq!(count("Where"), 0);
+        if shift == 5 || shift == 0 {
+            assert_eq!(count("Slice"), 0);
+        }
+        let mut session = native_cpu_session(imported);
+        for n in if dynamic { vec![5, 0, 1, 3] } else { vec![5] } {
+            let mut values = (0..n).map(|i| i as f32).collect::<Vec<_>>();
+            let x = Tensor::from_f32(&[n], &values).unwrap();
+            let out = session.run(&[("x", &x)]).unwrap();
+            values.rotate_right(shift.rem_euclid(n.max(1) as i64) as usize);
+            assert_eq!(out[0].to_vec_f32(), values);
+        }
+    }
 }

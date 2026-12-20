@@ -62,6 +62,16 @@ impl WorkflowNodeHost for ControlledWorkflowHost<'_, '_> {
         Ok(())
     }
 
+    fn check_wait(&self) -> anyhow::Result<()> {
+        if self.control.cancellation_requested() {
+            return Err(GenerationCancelled {
+                boundary: GenerationBoundary::BeforeWorkflowNode,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     fn observe_boundary(&mut self, boundary: GenerationBoundary) -> anyhow::Result<()> {
         self.control.check(boundary)?;
         if let Some(host) = self.inner.as_deref_mut() {
@@ -258,6 +268,25 @@ impl WorkflowRuntime {
         }
         match node {
             WorkflowNode::Sequence { nodes } => {
+                if !workflow.manifest.window_edges.is_empty()
+                    && std::ptr::eq(node, self.plan.compiled_workflow.graph())
+                    && self.backend.native_components.is_some()
+                {
+                    return self.run_windows(
+                        nodes,
+                        workflow,
+                        values,
+                        symbols,
+                        dynamic_symbols,
+                        workflow_request_count,
+                        emit_counts,
+                        final_state_refs,
+                        component_overrides,
+                        publication_journal,
+                        telemetry,
+                        host,
+                    );
+                }
                 for node in nodes {
                     self.run_workflow_node(
                         node,
@@ -710,7 +739,38 @@ impl WorkflowRuntime {
                 if let Some(host) = host.as_deref_mut() {
                     host.observe_boundary(GenerationBoundary::AfterLoopSetup)?;
                 }
+                // Only the inner compute loop participates. No session borrow,
+                // scheduler mutex or window channel is held while waiting.
+                let group = iteration.as_ref().and_then(|i| i.locality_group.as_deref());
+                let locality = group.and_then(|_| {
+                    self.backend
+                        .native_components
+                        .as_ref()
+                        .map(|set| set.borrow().loop_locality.clone())
+                });
+                let mut lease = if let (Some(group), Some(locality)) = (group, locality.as_ref())
+                    && limit > 1
+                {
+                    use nxrt_scheduler::locality::LoopPriority;
+                    let priority = if host.as_deref().is_some_and(WorkflowNodeHost::first_window) {
+                        LoopPriority::FirstWindow
+                    } else {
+                        LoopPriority::Regular
+                    };
+                    locality.enter(group, priority, || {
+                        host.as_deref().map_or(Ok(()), WorkflowNodeHost::check_wait)
+                    })?
+                } else {
+                    None
+                };
                 for index in 0..limit {
+                    if index > 0
+                        && let Some(active) = lease.take()
+                    {
+                        lease = active.between_iterations(|| {
+                            host.as_deref().map_or(Ok(()), WorkflowNodeHost::check_wait)
+                        })?;
+                    }
                     if !self.advance_workflow_loop(
                         &plan,
                         workflow,
@@ -1491,18 +1551,31 @@ impl WorkflowRuntime {
                              '{selected_component}' for '{component}' has no native session"
                     )
                 })?;
-                set.borrow_mut().run_component(
-                    selected_component,
-                    resolved,
-                    selected_outputs,
-                    output_shapes,
-                    observation,
-                    if private_host_workspace {
-                        super::native_component::NativeHostInvocationStorage::PrivateScratch
-                    } else {
-                        super::native_component::NativeHostInvocationStorage::CompletedReusable
-                    },
-                )
+                let execute = || {
+                    set.borrow_mut().run_component(
+                        selected_component,
+                        resolved,
+                        selected_outputs,
+                        output_shapes,
+                        observation,
+                        if private_host_workspace {
+                            super::native_component::NativeHostInvocationStorage::PrivateScratch
+                        } else {
+                            super::native_component::NativeHostInvocationStorage::CompletedReusable
+                        },
+                    )
+                };
+                let manifest = &self.plan.workflow.manifest;
+                if !private_host_workspace
+                    && component == selected_component
+                    && (manifest.exact_cache_components.contains(component)
+                        || (manifest.prefill_cache_components.contains(component)
+                            && resolved.iter().any(|(_, value)| value.shape().contains(&0))))
+                    && let Some(cache) = { set.borrow().cache_for(component) }
+                {
+                    return cache.run(component, resolved, execute);
+                }
+                execute()
             }
             #[cfg(test)]
             EngineDecodeBackend::Ort => {

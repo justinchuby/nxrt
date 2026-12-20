@@ -33,12 +33,12 @@ pub(crate) fn build_mtp_sidecar(
         })
         .transpose()
         .context("index the complete target GGUF group for MTP pairing")?;
-    Ok(speculative::build_mtp_sidecar(
-        group,
-        target.as_ref(),
-        options,
-        prefer_fixed_kv,
-    )?)
+    let (mut built, context) =
+        speculative::build_mtp_sidecar(group, target.as_ref(), options, prefer_fixed_kv)?;
+    policy
+        .packed_activation_arithmetic
+        .stamp_model_metadata(&mut built.graph);
+    Ok((built, context))
 }
 
 fn open(

@@ -300,18 +300,21 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
         || Ok(()),
     )
     .unwrap();
-    let model = runtime_cache::apply(gguf::build(
-        &admitted_group,
-        BuildOptions {
-            sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
-            context_limit: None,
-            max_layers: 16,
-            max_tensors: 1000,
-            max_nodes: 2000,
-            max_inline_bytes: 65536,
-        },
-    )
-    .unwrap(),dtype);
+    let model = runtime_cache::apply(
+        gguf::build(
+            &admitted_group,
+            BuildOptions {
+                sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
+                context_limit: None,
+                max_layers: 16,
+                max_tensors: 1000,
+                max_nodes: 2000,
+                max_inline_bytes: 65536,
+            },
+        )
+        .unwrap(),
+        dtype,
+    );
     assert_eq!(model.input_vocab, fixture.vocab);
     let io = model.graph_info().unwrap();
     assert_eq!(io.inputs.len(), 2 + 2 * fixture.head_dims.len());
@@ -642,4 +645,5 @@ fn qwen3moe_invalid_expert_source_and_topk_refuse_then_valid_retry() {
     assert_fixture(valid, DataType::Float32, false);
 }
 
-#[path="support/runtime_cache.rs"] mod runtime_cache;
+#[path = "support/runtime_cache.rs"]
+mod runtime_cache;

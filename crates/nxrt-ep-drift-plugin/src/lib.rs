@@ -1,4 +1,4 @@
-//! ORT-style plugin callbacks backed by an explicitly selected ML Drift library.
+//! ORT-style plugin callbacks backed by a bundled or explicitly selected ML Drift library.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use nxrt_ep_api::{
     DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, GraphKernelCompiler,
-    GraphKernelScope, Kernel, KernelMatch, Result, TensorMut, TensorView, WorkspacePlanning,
-    resources::ExecutionResources,
+    GraphKernelScope, Kernel, KernelFactory, KernelMatch, Result, TensorMut, TensorView,
+    WorkspacePlanning, resources::ExecutionResources,
 };
 use nxrt_ep_ops::tensor_metadata::TensorMetadataQuery;
 use nxrt_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape};
@@ -669,6 +669,29 @@ fn drift_shape(shapes: &[Vec<usize>]) -> Option<Vec<i32>> {
     checked_dims(first)
 }
 
+// A standalone Constant has no activation inputs. Its output still costs
+// the full payload size when a graph cannot fold it into a consumer.
+fn constant_bytes(node: &Node, opset: u64) -> Option<u64> {
+    if !node.is_default_domain()
+        || node.op_type != "Constant"
+        || opset == 0
+        || !node.inputs().is_empty()
+        || !matches!(node.outputs(), [Some(_)])
+        || node.attributes.len() != 1
+    {
+        return None;
+    }
+    if opset < 12 && node.attr("value").is_none() {
+        return None;
+    }
+    let value = nxrt_ep_ops::constant::numeric_value(node)?;
+    let bytes = value.checked_expected_bytes()?;
+    (value.dtype.byte_size() != 0
+        && !value.dtype.is_sub_byte()
+        && bytes == value.data.as_slice().len())
+    .then_some(bytes as u64)
+}
+
 fn checked_dims(shape: &[usize]) -> Option<Vec<i32>> {
     let mut elements = 1usize;
     shape
@@ -1123,6 +1146,9 @@ impl ExecutionProvider for DriftProvider {
         // Match the authored GGUF and projection topology first. Region
         // lowering can rely on literal ONNX defaults, but Drift still uses
         // physical arity to select kernels. Keep optional ports untouched.
+        if whole_partition_enabled() && self.backend.supports_whole_graph() {
+            passes.push(Box::new(drift::graph::prefix::Fuse));
+        }
         passes.push(Box::new(region_defaults()));
         passes.push(Box::new(region::FuseRegions));
         passes.push(Box::new(elementwise::FuseSigmoidMul));
@@ -1134,7 +1160,8 @@ impl ExecutionProvider for DriftProvider {
             .nodes()
             .values()
             .filter(|node| {
-                region::is_region(node)
+                drift::graph::prefix::body(graph, node).is_some()
+                    || region::is_region(node)
                     || region::is_cast_view(node)
                     || elementwise::claims_sigmoid_mul(node, graph)
                     || elementwise::claims_narrow_add(
@@ -1144,6 +1171,8 @@ impl ExecutionProvider for DriftProvider {
                     )
                     || reduction::collapsible(graph, node).is_some()
                     || causal_conv::claims_dilated(node, graph)
+                    || (drift::graph::standalone_graph_op(graph, node)
+                        && self.backend.supports_whole_graph())
                     || fused_matmul::claims_private(graph, node)
                     || fused_matmul::claims_onnx_matrix_product(graph, node)
                     || nonzero::claims(node, graph, graph.effective_opset(node).unwrap_or(0))
@@ -1260,6 +1289,9 @@ impl ExecutionProvider for DriftProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if let Some(body) = drift::graph::prefix::body(request.graph, request.node) {
+            return self.prepare_graph(body, request.execution_resources, request.scope);
+        }
         if is_control_flow(request.node) {
             let compiler = self.graph_compiler.as_ref().ok_or_else(|| {
                 EpError::KernelFailed(format!(
@@ -1268,6 +1300,15 @@ impl ExecutionProvider for DriftProvider {
                 ))
             })?;
             return compiler.compile(request, Arc::new(self.control_flow_leaf()), shapes, opset);
+        }
+        if drift::graph::standalone_graph_op(request.graph, request.node)
+            && self.backend.supports_whole_graph()
+        {
+            return drift::graph::prepare_graph_op(
+                self.backend.primitive_api.clone(),
+                request.graph,
+                request.node,
+            );
         }
         if fused_matmul::is_private(request.node, opset) {
             return fused_matmul::prepare(request.node, Arc::clone(&self.backend));
@@ -1354,13 +1395,14 @@ impl ExecutionProvider for DriftProvider {
         dtypes: &[DataType],
         _layouts: &[TensorLayout],
     ) -> KernelMatch {
-        // These operators only inspect tensor descriptors. Keep their work
-        // in the Session's host metadata path without moving activation data.
-        if TensorMetadataQuery::for_node(node, opset).is_some() {
+        let host_bytes = constant_bytes(node, opset).or_else(|| {
+            TensorMetadataQuery::for_node(node, opset)
+                .map(|_| nxrt_ep_api::structural_input_bytes(shapes, dtypes))
+        });
+        if let Some(bytes) = host_bytes {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::None,
-                cost: nxrt_ep_api::Cost::ZERO
-                    .with_bytes_moved(nxrt_ep_api::structural_input_bytes(shapes, dtypes)),
+                cost: nxrt_ep_api::Cost::ZERO.with_bytes_moved(bytes),
                 required_input_layouts: None,
                 output_layouts: vec![TensorLayout::contiguous()],
             };
@@ -1411,8 +1453,8 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
-        if rotary::is_multimodal(node, opset) {
-            if let Err(error) = rotary::admit_multimodal(node, shapes, dtypes) {
+        if rotary::dynamic(node, opset) {
+            if let Err(error) = rotary::admit_dynamic(node, opset, shapes, dtypes) {
                 return KernelMatch::unsupported(error.to_string());
             }
             return KernelMatch::Supported {
@@ -2096,20 +2138,51 @@ impl ExecutionProvider for DriftProvider {
                 elementwise::supports(2, shapes, dtypes),
                 "ML Drift FP32 pointwise arithmetic needs compatible broadcast shapes",
             ))
+        } else if matches!(node.op_type.as_str(), "ArgMax" | "ArgMin") {
+            Some((
+                arg_reduce::supports(node, opset, shapes, dtypes),
+                "ML Drift ArgMax and ArgMin need dense FP32 or INT64 inputs with a nonempty axis",
+            ))
+        } else if node.is_default_domain() && node.op_type == "Split" {
+            let admitted = nxrt_ir::split::Split::parse(node, opset).is_ok_and(|spec| {
+                let Some(data) = shapes.first() else {
+                    return false;
+                };
+                let Some(axis) = nxrt_ir::try_resolve_axis(spec.axis, data.len()) else {
+                    return false;
+                };
+                if !data[axis].is_static() && !matches!(spec.parts, nxrt_ir::split::Parts::Input) {
+                    return false;
+                }
+                let concrete = shapes
+                    .iter()
+                    .map(|shape| {
+                        shape
+                            .iter()
+                            .map(|dim| dim.as_static().unwrap_or(1))
+                            .collect()
+                    })
+                    .collect::<Vec<_>>();
+                region::SplitKernel::admits(&spec, &concrete, dtypes)
+            });
+            Some((
+                admitted,
+                "ML Drift Split needs a rank 1–4 FP32 tensor with valid split sizes",
+            ))
         } else if slice::is_slice(node, opset) {
             Some((
                 slice::supports(node, shapes, dtypes),
-                "ML Drift Slice needs rank 1–4 FP32 or INT64 data and equally sized INT64 bound vectors",
+                "ML Drift Slice needs rank 1–4 FP16, BF16, FP32 or INT64 data and equally sized INT64 bound vectors",
             ))
         } else if gather_elements::is_gather_elements(node, opset) {
             Some((
                 gather_elements::supports(node, shapes, dtypes),
                 "ML Drift GatherElements needs compatible rank 1–4 whole-word data and INT32 or INT64 indices",
             ))
-        } else if scatter::is_scatter_elements(node, opset) {
+        } else if scatter::is_indexed_scatter(node, opset) {
             Some((
-                scatter::supports_elements(node, opset, shapes, dtypes),
-                "ML Drift ScatterElements needs compatible data, indices, updates and reduction",
+                scatter::supports_indexed(node, opset, shapes, dtypes),
+                "ML Drift ScatterElements or ScatterND needs compatible data, indices, updates and reduction",
             ))
         } else if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
             Some((
@@ -2124,7 +2197,7 @@ impl ExecutionProvider for DriftProvider {
         } else if matches!(opcode(node, opset), Some(Lowering::Concat)) {
             Some((
                 concat::supports(node, shapes, dtypes),
-                "ML Drift Concat needs compatible rank 1–4 FP32 or INT64 inputs",
+                "ML Drift Concat needs compatible rank 1–4 FP16, BF16, FP32 or INT64 inputs",
             ))
         } else if node.is_default_domain() && node.op_type == "RMSNormalization" {
             Some((
@@ -2204,6 +2277,26 @@ impl ExecutionProvider for DriftProvider {
                     .ok()
                     .is_some_and(|spec| region::PadKernel::supports(&spec, shapes, dtypes)),
                 "ML Drift Pad needs rank at most four FP32 data and valid padding inputs",
+            ))
+        } else if is_cast_like(node, opset) {
+            // Only the type of the second operand matters. Its dimensions
+            // may depend on the prompt even when the source is a scalar.
+            let supported = match (shapes, dtypes) {
+                ([data, _], [from, to]) => {
+                    let dims = [data.iter().map(|d| d.as_static().unwrap_or(1)).collect()];
+                    if from == to {
+                        WordLayout::Identity.word_count(&dims, *from).is_some()
+                    } else {
+                        cfg!(target_endian = "little")
+                            && cast_supported(*from, *to)
+                            && cast_elements_or_empty(&dims).is_some()
+                    }
+                }
+                _ => false,
+            };
+            Some((
+                supported,
+                "ML Drift CastLike needs a supported data conversion and type template",
             ))
         } else if let Some(target) = cast_target(node, opset) {
             Some((
@@ -2331,18 +2424,6 @@ impl ExecutionProvider for DriftProvider {
                         |(geometry, dtype)| trilu.storage_bytes(geometry, *dtype).is_some(),
                     );
             }
-            if is_cast_like(node, opset) {
-                return match (shapes, dtypes) {
-                    ([data, _], [from, to]) if from == to => WordLayout::Identity
-                        .word_count(std::slice::from_ref(data), *from)
-                        .is_some(),
-                    ([data, _], [DataType::Int64 | DataType::Bool, DataType::Float32]) => {
-                        cfg!(target_endian = "little")
-                            && cast_elements(std::slice::from_ref(data)).is_some()
-                    }
-                    _ => false,
-                };
-            }
             if node.op_type == "GroupQueryAttention" {
                 return group_query_attention::GroupQueryAttention::parse(node, opset, shapes)
                     .is_some_and(|spec| spec.supports(dtypes));
@@ -2378,10 +2459,6 @@ impl ExecutionProvider for DriftProvider {
             if matches!(node.op_type.as_str(), "DequantizeLinear" | "QuantizeLinear") {
                 return affine_quantization::AffineQuantization::parse(node, opset, shapes)
                     .is_some_and(|spec| spec.supports(dtypes));
-            }
-            if matches!(node.op_type.as_str(), "ArgMax" | "ArgMin") {
-                return float_inputs
-                    && arg_reduce::ArgReduction::parse(node, opset, shapes).is_some();
             }
             if node.op_type == "BiasGelu" {
                 return float_inputs && region::BiasGelu::new(node, opset, shapes).is_some();
@@ -2430,11 +2507,6 @@ impl ExecutionProvider for DriftProvider {
             }
             if matches!(node.op_type.as_str(), "AveragePool" | "MaxPool" | "LpPool") {
                 return float_inputs && region::WindowPool::new(node, opset, shapes).is_some();
-            }
-            if node.op_type == "Split" {
-                return nxrt_ir::split::Split::parse(node, opset)
-                    .ok()
-                    .is_some_and(|spec| region::SplitKernel::admits(&spec, shapes, dtypes));
             }
             if node.op_type == "CenterCropPad" {
                 return dtypes == [DataType::Float32, DataType::Int64]
@@ -2485,6 +2557,9 @@ impl ExecutionProvider for DriftProvider {
                 arithmetic,
             ));
         }
+        if constant_bytes(node, opset).is_some() {
+            return nxrt_ep_ops::constant::ConstantFactory.create(node, shapes);
+        }
         if let Some(query) = TensorMetadataQuery::for_node(node, opset) {
             return Ok(Box::new(query));
         }
@@ -2516,10 +2591,10 @@ impl ExecutionProvider for DriftProvider {
                 compiled: Mutex::new(None),
             }));
         }
-        if scatter::is_scatter_elements(node, opset)
+        if scatter::is_indexed_scatter(node, opset)
             && shapes.iter().flatten().any(|&extent| extent == 0)
         {
-            return Ok(scatter::prepare_elements(
+            return Ok(scatter::prepare_indexed(
                 node,
                 opset,
                 Arc::clone(&self.backend),
@@ -2831,11 +2906,7 @@ impl ExecutionProvider for DriftProvider {
             }));
         }
         if slice::is_slice(node, opset) {
-            return Ok(Box::new(slice::SliceKernel::new(
-                node,
-                shapes,
-                Arc::clone(&self.backend),
-            )?));
+            return Ok(Box::new(slice::SliceKernel::new(Arc::clone(&self.backend))));
         }
         if is_expand(node, opset) || is_tile(node, opset) {
             return Ok(Box::new(RepeatKernel {
@@ -2845,19 +2916,33 @@ impl ExecutionProvider for DriftProvider {
             }));
         }
         if is_cast_like(node, opset) {
-            let [data, _] = shapes else {
-                return Err(EpError::KernelFailed(
-                    "ML Drift CastLike requires two input shapes".into(),
-                ));
-            };
-            return Ok(Box::new(CastLikeKernel {
-                input_shape: data.clone(),
-                copy: WordLayoutKernel {
-                    backend: Arc::clone(&self.backend),
-                    compiled: Mutex::new(None),
-                    layout: WordLayout::Identity,
-                },
-                convert: Mutex::new(None),
+            let backend = Arc::clone(&self.backend);
+            return Ok(runtime_geometry::prepare("CastLike", move |shapes| {
+                let [data, _] = shapes else {
+                    return Err(EpError::KernelFailed(
+                        "ML Drift CastLike requires two input shapes".into(),
+                    ));
+                };
+                Ok(Box::new(CastLikeKernel {
+                    input_shape: data.clone(),
+                    copy: WordLayoutKernel {
+                        backend: Arc::clone(&backend),
+                        compiled: Mutex::new(None),
+                        layout: WordLayout::Identity,
+                    },
+                    convert: Mutex::new(None),
+                }))
+            }));
+        }
+        if matches!(node.op_type.as_str(), "ArgMax" | "ArgMin") {
+            return Ok(arg_reduce::prepare(node, opset, Arc::clone(&self.backend)));
+        }
+        if node.is_default_domain() && node.op_type == "Split" {
+            let spec = nxrt_ir::split::Split::parse(node, opset)
+                .map_err(|reason| EpError::KernelFailed(reason.into()))?;
+            let backend = Arc::clone(&self.backend);
+            return Ok(runtime_geometry::prepare("Split", move |shapes| {
+                region::SplitKernel::prepare(Arc::clone(&backend), spec.clone(), shapes)
             }));
         }
         if let Some(target) = cast_target(node, opset) {
@@ -2903,8 +2988,12 @@ impl ExecutionProvider for DriftProvider {
         if packed_attention::matches(node, opset) {
             return packed_attention::prepare(node, Arc::clone(&self.backend));
         }
-        if rotary::is_multimodal(node, opset) {
-            return Ok(rotary::prepare_multimodal(node, Arc::clone(&self.backend)));
+        if rotary::dynamic(node, opset) {
+            return Ok(rotary::prepare_dynamic(
+                node,
+                opset,
+                Arc::clone(&self.backend),
+            ));
         }
         if let Some(spec) = rotary::Rotary::parse(node, opset, shapes) {
             return spec.compile(Arc::clone(&self.backend));
@@ -2935,9 +3024,6 @@ impl ExecutionProvider for DriftProvider {
             .and_then(|shape| top_k::TopK::parse(node, opset, shape.len()))
         {
             return Ok(top_k.prepare(Arc::clone(&self.backend)));
-        }
-        if let Some(arg) = arg_reduce::ArgReduction::parse(node, opset, shapes) {
-            return arg.compile(Arc::clone(&self.backend), shapes[0].clone());
         }
         if let Some(bias_gelu) = region::BiasGelu::new(node, opset, shapes) {
             return bias_gelu.compile(&self.backend, shapes);
@@ -3024,11 +3110,6 @@ impl ExecutionProvider for DriftProvider {
                     })?
                     .compile(&backend, shapes)
             }));
-        }
-        if node.op_type == "Split" {
-            let spec = nxrt_ir::split::Split::parse(node, opset)
-                .map_err(|reason| EpError::KernelFailed(reason.into()))?;
-            return region::SplitKernel::prepare(Arc::clone(&self.backend), spec, shapes);
         }
         if let Some(crop) = region::CenterCropPad::parse(node, opset, shapes) {
             return Ok(crop.prepare(Arc::clone(&self.backend)));
@@ -3330,19 +3411,55 @@ unsafe fn factory_error(api_base: *const ort::OrtApiBase, error: &str) -> *mut o
     unsafe { create_status(ort::ORT_FAIL, message.as_ptr()) }
 }
 
+#[cfg(feature = "bundle-runtime")]
+fn bundled_backend(
+    dir: Option<&Path>,
+    expected: Option<&[u8]>,
+) -> std::result::Result<PathBuf, String> {
+    let dir = dir.ok_or_else(|| {
+        format!("Cannot locate the Drift plugin. Register its absolute path or set {BACKEND_PATH}")
+    })?;
+    // Registration names are supplied by the host. Only fixed filenames may
+    // reach the loader, even for malformed or non-UTF-8 registrations.
+    let candidates = ["metal", "opencl", "opengl_es", "webgpu"];
+    let mut paths = candidates
+        .iter()
+        .filter(|name| expected.is_none_or(|id| id == name.as_bytes()))
+        .map(|name| dir.join(libloading::library_filename(format!("nxrt_drift_{name}"))))
+        .filter(|path| path.is_file());
+    match (paths.next(), paths.next()) {
+        (Some(path), None) => Ok(path),
+        (Some(_), Some(_)) => Err(format!(
+            "Multiple Drift backends in {}. Register ml_drift:<backend> or set {BACKEND_PATH}",
+            dir.display()
+        )),
+        _ => Err(format!(
+            "Missing Drift backend {} beside the plugin in {}. Install the matching runtime or set {BACKEND_PATH}",
+            expected.map(String::from_utf8_lossy).unwrap_or_default(),
+            dir.display()
+        )),
+    }
+}
+
 fn selected_backend(
     registration: Option<&CStr>,
 ) -> std::result::Result<(PathBuf, Backend), String> {
-    let path = std::env::var_os(BACKEND_PATH)
-        .map(PathBuf::from)
-        .ok_or_else(|| format!("Set {BACKEND_PATH} to a built ML Drift backend library"))?;
+    let expected = registration.and_then(|name| name.to_bytes().strip_prefix(b"ml_drift:"));
+    let path = match std::env::var_os(BACKEND_PATH) {
+        Some(path) => PathBuf::from(path),
+        #[cfg(feature = "bundle-runtime")]
+        None => bundled_backend(nxrt_ep_plugin::pin::plugin_directory().as_deref(), expected)?,
+        #[cfg(not(feature = "bundle-runtime"))]
+        None => return Err(format!("Set {BACKEND_PATH} or rebuild with bundle-runtime")),
+    };
     let backend = Backend::load(&path).map_err(|error| error.to_string())?;
-    if let Some(expected) = registration.and_then(|name| name.to_bytes().strip_prefix(b"ml_drift:"))
+    if let Some(expected) = expected
         && expected != backend.name.as_bytes()
     {
         return Err(format!(
-            "Requested ML Drift backend '{}' but {BACKEND_PATH} points to '{}'; select the matching library",
+            "Requested ML Drift backend '{}' but {} provides '{}'; select the matching library",
             String::from_utf8_lossy(expected),
+            path.display(),
             backend.name,
         ));
     }
@@ -3454,6 +3571,78 @@ pub unsafe extern "C" fn ReleaseEpFactory(factory: *mut ort::OrtEpFactory) -> *m
 mod tests {
     use super::*;
     use nxrt_ir::{Attribute, NodeId, ValueId};
+
+    #[test]
+    fn constant_admission_checks_payload_and_syntax_revision() {
+        let mut node = Node::new(NodeId(0), "Constant", vec![], vec![ValueId(0)]);
+        node.attributes
+            .insert("value_int".into(), Attribute::Int(2));
+        assert_eq!(constant_bytes(&node, 11), None);
+        assert_eq!(constant_bytes(&node, 12), Some(8));
+        node.attributes.clear();
+        node.attributes.insert(
+            "value".into(),
+            Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![2],
+                vec![0; 4],
+            )),
+        );
+        assert_eq!(constant_bytes(&node, 29), None);
+    }
+
+    #[cfg(feature = "bundle-runtime")]
+    #[test]
+    fn bundled_backend_selects_only_known_siblings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Some(tmp.path());
+        let metal = tmp
+            .path()
+            .join(libloading::library_filename("nxrt_drift_metal"));
+        let cl = tmp
+            .path()
+            .join(libloading::library_filename("nxrt_drift_opencl"));
+        assert!(
+            bundled_backend(dir, None)
+                .unwrap_err()
+                .contains(BACKEND_PATH)
+        );
+        std::fs::write(&metal, []).unwrap();
+        assert_eq!(bundled_backend(dir, None).unwrap(), metal);
+        assert!(bundled_backend(dir, Some(b"opencl")).is_err());
+        assert!(bundled_backend(dir, Some(b"../metal")).is_err());
+        std::fs::write(&cl, []).unwrap();
+        assert!(bundled_backend(dir, None).unwrap_err().contains("Multiple"));
+        assert_eq!(bundled_backend(dir, Some(b"opencl")).unwrap(), cl);
+        assert_eq!(bundled_backend(dir, Some(b"metal")).unwrap(), metal);
+    }
+
+    #[test]
+    fn canonical_cast_round_mode_keeps_half_conversion_available() {
+        use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
+        for version in [25, 28, 29] {
+            let mut g = nxrt_ir::Graph::new();
+            g.set_opset_import("", version);
+            let x = g.create_value(DataType::BFloat16, nxrt_ir::static_shape([7]));
+            let y = g.create_value(DataType::Float32, nxrt_ir::static_shape([7]));
+            g.set_inputs(vec![x]);
+            g.set_outputs(vec![y]);
+            let mut node = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![y]);
+            node.attributes.insert("to".into(), Attribute::Int(1));
+            let id = g.insert_node(node);
+            region_defaults().run(&mut g, &PassContext::new()).unwrap();
+            assert_eq!(
+                g.node(id).attr("round_mode").and_then(Attribute::as_str),
+                Some("up")
+            );
+            assert_eq!(cast_target(g.node(id), version), Some(DataType::Float32));
+            assert_eq!(cast_target(g.node(id), 23), None);
+            g.node_mut(id)
+                .attributes_mut()
+                .insert("round_mode".into(), Attribute::String(b"invalid".to_vec()));
+            assert_eq!(cast_target(g.node(id), version), None);
+        }
+    }
 
     #[test]
     fn region_defaults_resolve_version_without_padding_ports() {

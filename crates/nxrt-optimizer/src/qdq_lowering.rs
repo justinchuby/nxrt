@@ -1,9 +1,9 @@
 //! Lossless lowering of uniform block-quantized packed projections (`q4_0`, `q8_0`)
-//! into standard ONNX opset 21 QDQ (`DequantizeLinear(block_size=32) -> MatMul`).
+//! into standard ONNX block QDQ followed by Gemm-29 or pre-29 MatMul.
 //!
 //! Emits strictly standard ONNX operators (zero `com.microsoft::MatMulNBits` or
 //! runtime-private ops) so every execution provider (CPU, CUDA, Drift, NPU
-//! plugins) can fuse `DequantizeLinear -> MatMul` inside its own claim/compile
+//! plugins) can fuse the projection inside their own claim/compile
 //! path.
 
 use std::collections::HashSet;
@@ -20,7 +20,7 @@ const BLOCK_SIZE: usize = 32;
 const Q4_0_BLOCK_BYTES: usize = 18;
 const Q8_0_BLOCK_BYTES: usize = 34;
 
-/// Optional activation/output QDQ wrapper around each lowered `MatMul`, for
+/// Optional activation/output QDQ wrapper around each lowered projection, for
 /// execution providers that require quantized activations alongside blocked
 /// weight `DequantizeLinear` (standard ONNX opset 21 `QuantizeLinear ->
 /// DequantizeLinear`).
@@ -54,18 +54,18 @@ impl ActivationQdqConfig {
 }
 
 /// Rewrites uniform block-quantized packed projections (`q4_0`, `q8_0`) into
-/// pure standard ONNX opset 21 `DequantizeLinear -> MatMul` QDQ form.
+/// standard block QDQ with Gemm at opset 29 and MatMul on older graphs.
 #[derive(Clone, Debug)]
 pub struct StandardBlockQuantizedQdqLowering {
     /// When `true` (default), transpose weights from `[N, K]` to `[K, N]` and
-    /// emit `DequantizeLinear(axis=0, block_size=32) -> MatMul`, eliminating
-    /// the extra `Transpose(perm=[1, 0])` node.
+    /// use axis 0. When false, keep rows in [N,K] order and use Gemm transB
+    /// at opset 29 or an explicit Transpose on older graphs.
     pub transpose_weights_to_kn: bool,
     /// Emit explicit all-zero `zero_point` tensors on weight `DequantizeLinear`
     /// (required by some strict QDQ consumers even for symmetric `INT4`/`INT8`).
     pub emit_explicit_zero_point: bool,
     /// Optional pure-ONNX `QuantizeLinear -> DequantizeLinear` wrapper on
-    /// `MatMul` activation input and output.
+    /// projection input and output.
     pub activation_qdq: Option<ActivationQdqConfig>,
 }
 
@@ -501,7 +501,7 @@ fn insert_activation_qdq(
     Some(dq_val)
 }
 
-/// Recognize `DequantizePacked -> [Cast] -> Transpose([1,0]) -> MatMul` when
+/// Recognize a packed RHS with an optional Cast feeding Gemm transB or Transpose and MatMul when
 /// activations/outputs are `Float16` (not covered by `PackedMatMul::recognize`,
 /// which is Float32-only).
 fn recognize_fp16_packed_matmul(
@@ -509,7 +509,14 @@ fn recognize_fp16_packed_matmul(
     matmul: &Node,
     captured: &HashSet<ValueId>,
 ) -> Option<PackedMatMul> {
-    if !matmul.is_default_domain() || matmul.op_type != "MatMul" {
+    let trans_b = nxrt_ir::packed_matmul::is_transposed_gemm(graph, matmul);
+    if !trans_b
+        && (!matmul.is_default_domain()
+            || matmul.op_type != "MatMul"
+            || !matmul.attributes.is_empty()
+            || !matmul.overload.is_empty()
+            || matmul.has_runtime_artifact())
+    {
         return None;
     }
     let [Some(activation), Some(rhs)] = matmul.inputs() else {
@@ -546,22 +553,23 @@ fn recognize_fp16_packed_matmul(
             graph.value(val).producer()
         };
     let mut removed = Vec::new();
-    let tr_id = single_consumer_slot(*rhs, matmul.id(), 1)?;
-    let tr = graph.node(tr_id);
-    if !tr.is_default_domain()
-        || tr.op_type != "Transpose"
-        || tr.attr("perm").and_then(Attribute::as_ints) != Some(&[1, 0])
-    {
-        return None;
-    }
-    let [Some(tr_in)] = tr.inputs() else {
-        return None;
+    let rhs_id = single_consumer_slot(*rhs, matmul.id(), 1)?;
+    let (mut cur_val, mut prod_id) = if trans_b {
+        (*rhs, rhs_id)
+    } else {
+        let tr = graph.node(rhs_id);
+        if !tr.is_default_domain()
+            || tr.op_type != "Transpose"
+            || tr.attr("perm").and_then(Attribute::as_ints) != Some(&[1, 0])
+        {
+            return None;
+        }
+        let [Some(tr_in)] = tr.inputs() else {
+            return None;
+        };
+        removed.push(rhs_id);
+        (*tr_in, single_consumer_slot(*tr_in, rhs_id, 0)?)
     };
-    removed.push(tr_id);
-
-    let mut cur_val = *tr_in;
-    let mut cur_consumer = tr_id;
-    let mut prod_id = single_consumer_slot(cur_val, cur_consumer, 0)?;
     if graph.node(prod_id).is_default_domain() && graph.node(prod_id).op_type == "Cast" {
         let cast = graph.node(prod_id);
         let [Some(cast_in)] = cast.inputs() else {
@@ -577,8 +585,7 @@ fn recognize_fp16_packed_matmul(
         }
         removed.push(prod_id);
         cur_val = *cast_in;
-        cur_consumer = prod_id;
-        prod_id = single_consumer_slot(cur_val, cur_consumer, 0)?;
+        prod_id = single_consumer_slot(cur_val, prod_id, 0)?;
     }
 
     let dq = graph.node(prod_id);
@@ -745,7 +752,8 @@ impl OptimizationPass for StandardBlockQuantizedQdqLowering {
                 .insert("block_size".to_string(), Attribute::Int(BLOCK_SIZE as i64));
             graph.insert_node(dq_node);
 
-            let rhs = if self.transpose_weights_to_kn {
+            let gemm = graph_default_opset >= nxrt_ir::gemm::ND_GEMM_OPSET;
+            let rhs = if gemm || self.transpose_weights_to_kn {
                 dq_out
             } else {
                 let transposed =
@@ -776,6 +784,18 @@ impl OptimizationPass for StandardBlockQuantizedQdqLowering {
                 packed.activation
             };
 
+            let projection = |output| {
+                let mut node = Node::new(
+                    NodeId(0),
+                    if gemm { "Gemm" } else { "MatMul" },
+                    vec![Some(act), Some(rhs)],
+                    vec![output],
+                );
+                if gemm && !self.transpose_weights_to_kn {
+                    node.attributes.insert("transB".into(), Attribute::Int(1));
+                }
+                node
+            };
             if let Some(cfg) = self.activation_qdq {
                 let out_shape = graph.value(packed.output).shape().to_vec();
                 let mm_out = graph.create_value(compute_dtype, out_shape.clone());
@@ -785,15 +805,7 @@ impl OptimizationPass for StandardBlockQuantizedQdqLowering {
                     continue;
                 };
                 let q_out = graph.create_value(cfg.dtype, out_shape);
-                graph.replace_node(
-                    id,
-                    Node::new(
-                        NodeId(0),
-                        "MatMul",
-                        vec![Some(act), Some(rhs)],
-                        vec![mm_out],
-                    ),
-                );
+                graph.replace_node(id, projection(mm_out));
                 let mut q_node = Node::new(
                     NodeId(0),
                     "QuantizeLinear",
@@ -811,15 +823,7 @@ impl OptimizationPass for StandardBlockQuantizedQdqLowering {
                 dq_out_node.version = local_qdq_version;
                 graph.insert_node(dq_out_node);
             } else {
-                graph.replace_node(
-                    id,
-                    Node::new(
-                        NodeId(0),
-                        "MatMul",
-                        vec![Some(act), Some(rhs)],
-                        vec![packed.output],
-                    ),
-                );
+                graph.replace_node(id, projection(packed.output));
             }
 
             graph.remove_nodes(&packed.removed);
@@ -971,7 +975,43 @@ mod tests {
     }
 
     #[test]
-    fn q4_0_lowers_losslessly_to_standard_onnx_int4_dq_matmul_without_matmulnbits() {
+    fn qdq_gemm_keeps_output_rows_and_rejects_nonunit_scaling() {
+        for dtype in [DataType::Float32, DataType::Float16] {
+            let (raw, _) = make_q4_0_bytes(4, 64);
+            let mut g = build_packed_matmul_graph("gguf:q4_0", raw, 4, 64, dtype);
+            let y = g.outputs()[0];
+            let id = g.value(y).producer().unwrap();
+            let x = g.inputs()[0];
+            let transpose = g.value(g.node(id).inputs()[1].unwrap()).producer().unwrap();
+            let rhs = g.node(transpose).inputs()[0];
+            let mut gemm = Node::new(id, "Gemm", vec![Some(x), rhs], vec![y]);
+            gemm.attributes.insert("transB".into(), Attribute::Int(1));
+            g.replace_node(id, gemm);
+            g.remove_node(transpose);
+            StandardBlockQuantizedQdqLowering {
+                transpose_weights_to_kn: false,
+                ..Default::default()
+            }
+            .run(&mut g, &PassContext::new())
+            .unwrap();
+            assert_eq!(g.num_nodes(), 2);
+            assert!(nxrt_ir::packed_matmul::is_transposed_gemm(&g, g.node(id)));
+            let info = AffineMatMul::recognize(&g, g.node(id), &HashSet::new()).unwrap();
+            assert_eq!(
+                (info.k, info.n, info.transposed, info.compute_dtype),
+                (64, 4, true, dtype)
+            );
+            g.validate().unwrap();
+            let mut scaled = g.node(id).clone();
+            scaled
+                .attributes
+                .insert("alpha".into(), Attribute::Float(0.25));
+            assert!(AffineMatMul::recognize(&g, &scaled, &HashSet::new()).is_err());
+        }
+    }
+
+    #[test]
+    fn q4_0_lowers_losslessly_to_standard_onnx_int4_dq_gemm_without_matmulnbits() {
         let (n, k) = (4, 64);
         let (raw, expected_nk) = make_q4_0_bytes(n, k);
         let mut g = build_packed_matmul_graph("gguf:q4_0", raw, n, k, DataType::Float32);
@@ -986,12 +1026,12 @@ mod tests {
                 .values()
                 .all(|node| node.op_type != "DequantizePacked")
         );
-        assert_eq!(g.num_nodes(), 2); // DequantizeLinear + MatMul (no Transpose!)
+        assert_eq!(g.num_nodes(), 2); // DequantizeLinear + Gemm (no Transpose!)
 
         let matmul = g
             .nodes()
             .values()
-            .find(|node| node.op_type == "MatMul")
+            .find(|node| node.op_type == "Gemm")
             .unwrap();
         let recognized = AffineMatMul::recognize(&g, matmul, &HashSet::new()).unwrap();
         assert_eq!(
@@ -1029,7 +1069,7 @@ mod tests {
     }
 
     #[test]
-    fn q8_0_lowers_losslessly_to_standard_onnx_int8_dq_matmul_and_fp16_scales() {
+    fn q8_0_lowers_losslessly_to_standard_onnx_int8_dq_gemm_and_fp16_scales() {
         let (n, k) = (4, 64);
         let (raw, expected_nk) = make_q8_0_bytes(n, k);
         let mut g = build_packed_matmul_graph("gguf:q8_0", raw, n, k, DataType::Float16);
@@ -1042,7 +1082,7 @@ mod tests {
         let matmul = g
             .nodes()
             .values()
-            .find(|node| node.op_type == "MatMul")
+            .find(|node| node.op_type == "Gemm")
             .unwrap();
         let recognized = AffineMatMul::recognize(&g, matmul, &HashSet::new()).unwrap();
         assert_eq!(
@@ -1088,7 +1128,7 @@ mod tests {
         let ops: Vec<&str> = g.nodes().values().map(|n| n.op_type.as_str()).collect();
         assert_eq!(ops.iter().filter(|&&o| o == "QuantizeLinear").count(), 2);
         assert_eq!(ops.iter().filter(|&&o| o == "DequantizeLinear").count(), 3);
-        assert_eq!(ops.iter().filter(|&&o| o == "MatMul").count(), 1);
+        assert_eq!(ops.iter().filter(|&&o| o == "Gemm").count(), 1);
         assert!(g.validate().is_ok());
     }
 
@@ -1115,6 +1155,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(g.opset_imports().get("").copied(), Some(17));
+        assert!(g.nodes().values().any(|node| node.op_type == "MatMul"));
         let qdq_nodes: Vec<_> = g
             .nodes()
             .values()

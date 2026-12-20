@@ -1,3 +1,5 @@
+mod build_ep;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,6 +19,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Task {
+    /// Build a relocatable plugin directory, optionally including its user-space runtime.
+    BuildEp(build_ep::Arguments),
     /// Generate a deterministic operator-selection manifest from an operator list.
     OperatorManifest(ManifestArguments),
     /// Generate or consume a manifest and build a minimal CPU execution provider.
@@ -87,6 +91,7 @@ fn main() -> Result<()> {
                 manifest.cargo_features.join(",")
             );
         }
+        Task::BuildEp(arguments) => build_ep::run(arguments)?,
         Task::MinimalBuild(arguments) => minimal_build(arguments)?,
     }
     Ok(())

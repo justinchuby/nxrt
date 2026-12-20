@@ -423,33 +423,8 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         "aten.remainder.Tensor" | "aten.remainder.Scalar" | "aten.remainder.Scalar_Tensor" => {
             let a = ctx.scalar_or_tensor_arg("self", 0)?;
             let b = ctx.scalar_or_tensor_arg("other", 1)?;
-            let (a_v, b_v, dt) = ctx.promote_pair_values(&a, &b, PromotionKind::Default)?;
-            if dt.is_float() {
-                // PyTorch float remainder via native Mod(fmod=1) + divisor adjustment when
-                // remainder is nonzero and has opposite sign from divisor.
-                let r = ctx.builder.emit1(
-                    "Mod",
-                    vec![Some(a_v), Some(b_v)],
-                    dt,
-                    vec![("fmod", Attribute::Int(1))],
-                );
-                let zero = ctx.builder.const_scalar(0.0, dt)?;
-                let r_eq_0 = ctx.builder.equal(r, zero);
-                let r_nz = ctx.builder.not(r_eq_0);
-                let r_lt_0 = ctx.builder.less(r, zero);
-                let b_lt_0 = ctx.builder.less(b_v, zero);
-                let diff_sign = ctx.builder.xor(r_lt_0, b_lt_0);
-                let adjust = ctx.builder.and(r_nz, diff_sign);
-                let r_plus_b = ctx.builder.add(r, b_v);
-                Ok(vec![ctx.builder.where_op(adjust, r_plus_b, r)])
-            } else {
-                Ok(vec![ctx.builder.emit1(
-                    "Mod",
-                    vec![Some(a_v), Some(b_v)],
-                    dt,
-                    vec![("fmod", Attribute::Int(0))],
-                )])
-            }
+            let (a_v, b_v, _) = ctx.promote_pair_values(&a, &b, PromotionKind::Default)?;
+            Ok(vec![ctx.builder.remainder(a_v, b_v)?])
         }
         "aten.fmod.Tensor" | "aten.fmod.Scalar" => {
             let a = ctx.scalar_or_tensor_arg("self", 0)?;
@@ -517,18 +492,15 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let ab_diff = ctx.builder.sub(a_v, b_v);
             let abs_diff = ctx.builder.abs(ab_diff);
             let diff = ctx.builder.neg(abs_diff);
-            let one = ctx.builder.const_scalar(1.0, dt)?;
             if target == "aten.logaddexp.default" {
                 let e = ctx.builder.exp(diff);
-                let one_e = ctx.builder.add(one, e);
-                let l = ctx.builder.log(one_e);
+                let l = ctx.builder.log1p(e);
                 Ok(vec![ctx.builder.add(m, l)])
             } else {
                 let two = ctx.builder.const_scalar(2.0, dt)?;
                 let ln2 = ctx.builder.const_scalar(std::f64::consts::LN_2, dt)?;
                 let p = ctx.builder.pow(two, diff);
-                let one_p = ctx.builder.add(one, p);
-                let log_p = ctx.builder.log(one_p);
+                let log_p = ctx.builder.log1p(p);
                 let l = ctx.builder.div(log_p, ln2);
                 Ok(vec![ctx.builder.add(m, l)])
             }
@@ -954,29 +926,34 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let x = ctx.tensor_arg("self", 0)?;
             let mask_raw = ctx.tensor_arg("mask", 1)?;
             let mask = ctx.builder.cast(mask_raw, DataType::Bool);
-            // Broadcast x and mask to a common shape, flatten both, then Compress.
-            let m_shape = ctx.builder.shape(mask, None, None);
-            let x_shape = ctx.builder.shape(x, None, None);
-            let ones_x = ctx
-                .builder
-                .constant_of_shape(x_shape, 1.0, DataType::Bool)?;
-            let ones_m = ctx
-                .builder
-                .constant_of_shape(m_shape, 1.0, DataType::Bool)?;
-            let b_and = ctx.builder.and(ones_x, ones_m);
-            let b_shape = ctx.builder.shape(b_and, None, None);
-            let x_b = ctx.builder.expand(x, b_shape);
-            let m_b = ctx.builder.expand(mask, b_shape);
-            let neg1 = ctx.builder.const_i64_vec(&[-1]);
-            let x_flat = ctx.builder.reshape(x_b, neg1, false);
-            let m_flat = ctx.builder.reshape(m_b, neg1, false);
-            let dt = ctx.builder.dtype(x);
-            Ok(vec![ctx.builder.emit1(
-                "Compress",
-                vec![Some(x_flat), Some(m_flat)],
-                dt,
-                vec![("axis", Attribute::Int(0))],
-            )])
+            // Expand performs multidirectional broadcasting with the supplied
+            // shape. Skip either side already known to have the result shape.
+            let expand_x = !ctx.builder.covers_broadcast(x, mask);
+            let expand_mask = !ctx.builder.covers_broadcast(mask, x);
+            let data = if expand_x {
+                let shape = ctx.builder.shape(mask, None, None);
+                ctx.builder.expand(x, shape)
+            } else {
+                x
+            };
+            let mask = if expand_mask {
+                let shape = ctx.builder.shape(x, None, None);
+                ctx.builder.expand(mask, shape)
+            } else {
+                mask
+            };
+            // Omitting axis flattens the data inside Compress. Only the
+            // condition needs to be a vector at the graph boundary.
+            let condition = if ctx.builder.rank(mask) == Some(1) {
+                mask
+            } else {
+                let flat = ctx.builder.const_i64_vec(&[-1]);
+                ctx.builder.reshape(mask, flat, false)
+            };
+            Ok(vec![
+                ctx.builder
+                    .emit1_same("Compress", vec![Some(data), Some(condition)]),
+            ])
         }
 
         // ── Casting / alias / copy ──────────────────────────────────────────
@@ -1461,15 +1438,26 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
                 .opt_ints_arg("shifts", 1)?
                 .ok_or_else(|| ctx.err("aten.roll requires shifts"))?;
             let dims = ctx.opt_ints_arg("dims", 2)?;
-            match dims {
+            match dims.filter(|ds| !ds.is_empty()) {
                 None => {
+                    let [shift] = shifts.as_slice() else {
+                        return Err(
+                            ctx.err("aten.roll without dimensions requires exactly one shift")
+                        );
+                    };
+                    if ctx.builder.rank(x) == Some(1) {
+                        return Ok(vec![roll_axis(ctx, x, *shift, 0)?]);
+                    }
                     let orig_shape = ctx.builder.shape(x, None, None);
                     let neg1 = ctx.builder.const_i64_vec(&[-1]);
                     let flat = ctx.builder.reshape(x, neg1, false);
-                    let rolled = roll_axis(ctx, flat, shifts[0], 0)?;
+                    let rolled = roll_axis(ctx, flat, *shift, 0)?;
                     Ok(vec![ctx.builder.reshape(rolled, orig_shape, true)])
                 }
                 Some(ds) => {
+                    if shifts.len() != ds.len() {
+                        return Err(ctx.err("aten.roll requires one shift per dimension"));
+                    }
                     for (&sh, &d) in shifts.iter().zip(ds.iter()) {
                         x = roll_axis(ctx, x, sh, d)?;
                     }
@@ -1501,14 +1489,14 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let x = ctx.tensor_arg("self", 0)?;
             let dim = ctx.int_arg("dim", 1, None)?;
             let idx_raw = ctx.tensor_arg("index", 2)?;
-            let index = ctx.builder.cast(idx_raw, DataType::Int64);
+            let index = ctx.builder.index_tensor(idx_raw);
             Ok(vec![ctx.builder.gather(x, index, dim)])
         }
         "aten.gather.default" => {
             let x = ctx.tensor_arg("self", 0)?;
             let dim = ctx.int_arg("dim", 1, None)?;
             let idx_raw = ctx.tensor_arg("index", 2)?;
-            let index = ctx.builder.cast(idx_raw, DataType::Int64);
+            let index = ctx.builder.index_tensor(idx_raw);
             Ok(vec![ctx.builder.gather_elements(x, index, dim)])
         }
         "aten.index.Tensor" | "aten._unsafe_index.Tensor" => emit_index_tensor(ctx),
@@ -1552,7 +1540,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let x = ctx.tensor_arg("self", 0)?;
             let dim = ctx.int_arg("dim", 1, None)?;
             let idx_raw = ctx.tensor_arg("index", 2)?;
-            let idx = ctx.builder.cast(idx_raw, DataType::Int64);
+            let idx = ctx.builder.index_tensor(idx_raw);
             let src_raw = ctx.tensor_arg("src", 3)?;
             let src_cast = ctx.builder.cast_like(src_raw, x);
             let src = slice_src_to_index_shape(ctx, src_cast, idx);
@@ -1571,7 +1559,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let x = ctx.tensor_arg("self", 0)?;
             let dim = ctx.int_arg("dim", 1, None)?;
             let idx_raw = ctx.tensor_arg("index", 2)?;
-            let idx = ctx.builder.cast(idx_raw, DataType::Int64);
+            let idx = ctx.builder.index_tensor(idx_raw);
             let val = ctx.scalar_or_tensor_arg("value", 3)?;
             let dt = ctx.builder.dtype(x);
             let idx_shape = ctx.builder.shape(idx, None, None);
@@ -1585,7 +1573,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let x = ctx.tensor_arg("self", 0)?;
             let dim = ctx.int_arg("dim", 1, None)?;
             let idx_raw = ctx.tensor_arg("index", 2)?;
-            let idx = ctx.builder.cast(idx_raw, DataType::Int64);
+            let idx = ctx.builder.index_tensor(idx_raw);
             let src_raw = ctx.tensor_arg("src", 3)?;
             let src_cast = ctx.builder.cast_like(src_raw, x);
             let src = slice_src_to_index_shape(ctx, src_cast, idx);
@@ -1603,7 +1591,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let x = ctx.tensor_arg("self", 0)?;
             let dim = ctx.int_arg("dim", 1, None)?;
             let idx_raw = ctx.tensor_arg("index", 2)?;
-            let idx = ctx.builder.cast(idx_raw, DataType::Int64);
+            let idx = ctx.builder.index_tensor(idx_raw);
             let src_raw = ctx.tensor_arg("source", 3)?;
             let src = ctx.builder.cast_like(src_raw, x);
             let rank = ctx
@@ -2237,28 +2225,46 @@ fn axis_dim_size(ctx: &mut LoweringCtx<'_, '_>, x: ValueId, dim: i64) -> Result<
 }
 
 fn roll_axis(ctx: &mut LoweringCtx<'_, '_>, x: ValueId, shift: i64, dim: i64) -> Result<ValueId> {
-    let (norm_dim, dim_size) = axis_dim_size(ctx, x, dim)?;
+    let norm_dim = match ctx.builder.rank(x) {
+        Some(rank) => ctx.normalize_axis(dim, rank)?,
+        None => dim,
+    };
+    if shift == 0 {
+        return Ok(x);
+    }
+    let extent = ctx
+        .builder
+        .known_shape(x)
+        .and_then(|s| s.get(norm_dim as usize))
+        .and_then(|d| d.as_static())
+        .and_then(|n| i64::try_from(n).ok());
+    let (dim_size, split_pt) = if let Some(n) = extent {
+        let right = shift.rem_euclid(n.max(1));
+        if right == 0 {
+            return Ok(x);
+        }
+        (
+            ctx.builder.const_i64_vec(&[n]),
+            ctx.builder.const_i64_vec(&[n - right]),
+        )
+    } else if matches!(shift, -1 | 1) {
+        // A single step fits every nonempty axis. Slice clamps both bounds
+        // to zero for an empty input, so this also works without Shape.
+        (
+            ctx.builder.const_i64_vec(&[i64::MAX]),
+            ctx.builder.const_i64_vec(&[-shift]),
+        )
+    } else {
+        let (_, size) = axis_dim_size(ctx, x, dim)?;
+        // Slice accepts negative offsets. Floor Mod gives a right rotation
+        // in [0,n), so negating it is safe even when shift is i64::MIN.
+        let one = ctx.builder.const_i64_vec(&[1]);
+        let safe_dim = ctx.builder.max2(size, one);
+        let shift_t = ctx.builder.const_i64_vec(&[shift]);
+        let right = ctx.builder.remainder(shift_t, safe_dim)?;
+        (size, ctx.builder.neg(right))
+    };
     let zero = ctx.builder.const_i64_vec(&[0]);
-    let one = ctx.builder.const_i64_vec(&[1]);
-    // Guard against Mod-by-zero when the rolled axis has extent 0.
-    let safe_dim = ctx.builder.max2(dim_size, one);
-    let shift_t = ctx.builder.const_i64_vec(&[shift]);
-    // split_pt = (safe_dim - (shift % safe_dim)) % safe_dim, clamped to 0 when dim_size == 0.
-    let rem = ctx.builder.emit1(
-        "Mod",
-        vec![Some(shift_t), Some(safe_dim)],
-        DataType::Int64,
-        vec![("fmod", Attribute::Int(0))],
-    );
-    let raw_split = ctx.builder.sub(safe_dim, rem);
-    let raw_pt = ctx.builder.emit1(
-        "Mod",
-        vec![Some(raw_split), Some(safe_dim)],
-        DataType::Int64,
-        vec![("fmod", Attribute::Int(0))],
-    );
-    let is_empty = ctx.builder.equal(dim_size, zero);
-    let split_pt = ctx.builder.where_op(is_empty, zero, raw_pt);
     let axes = ctx.builder.const_i64_vec(&[norm_dim]);
     let tail = ctx.builder.slice(x, split_pt, dim_size, Some(axes), None);
     let head = ctx.builder.slice(x, zero, split_pt, Some(axes), None);
@@ -2310,6 +2316,11 @@ fn emit_slice_scatter(
 }
 
 fn slice_src_to_index_shape(ctx: &mut LoweringCtx<'_, '_>, src: ValueId, idx: ValueId) -> ValueId {
+    if let (Some(s), Some(i)) = (ctx.builder.known_shape(src), ctx.builder.known_shape(idx))
+        && s == i
+    {
+        return src;
+    }
     let idx_shape = ctx.builder.shape(idx, None, None);
     let starts = if let Some(rank) = ctx.builder.rank(idx).or_else(|| ctx.builder.rank(src)) {
         ctx.builder.const_i64_vec(&vec![0i64; rank])
@@ -2388,7 +2399,7 @@ fn emit_scatter_reduce(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let x = ctx.tensor_arg("self", 0)?;
     let dim = ctx.int_arg("dim", 1, None)?;
     let idx_raw = ctx.tensor_arg("index", 2)?;
-    let idx = ctx.builder.cast(idx_raw, DataType::Int64);
+    let idx = ctx.builder.index_tensor(idx_raw);
     let src_raw = ctx.tensor_arg("src", 3)?;
     let src_cast = ctx.builder.cast_like(src_raw, x);
     let src = slice_src_to_index_shape(ctx, src_cast, idx);
@@ -2507,6 +2518,53 @@ fn is_mask_dtype(dt: DataType) -> bool {
     matches!(dt, DataType::Bool | DataType::Uint8)
 }
 
+/// Stack a broadcast index tuple without manufacturing a tensor of zeros.
+/// Expand is multidirectional, so each step grows the first index to the
+/// common prefix. Only indices missing dimensions need a final expansion.
+fn index_coordinates(ctx: &mut LoweringCtx<'_, '_>, indices: &[(usize, ValueId)]) -> ValueId {
+    let dtype = if indices
+        .iter()
+        .all(|&(_, v)| ctx.builder.dtype(v) == DataType::Int32)
+    {
+        DataType::Int32
+    } else {
+        DataType::Int64
+    };
+    let mut owner = indices[0].1;
+    let mut prefix = owner;
+    for &(_, v) in &indices[1..] {
+        if ctx.builder.covers_broadcast(prefix, v) {
+            continue;
+        }
+        if ctx.builder.covers_broadcast(v, prefix) {
+            owner = v;
+            prefix = v;
+            continue;
+        }
+        let shape = ctx.builder.shape(v, None, None);
+        prefix = ctx.builder.expand(prefix, shape);
+    }
+    let mut shape = None;
+    let mut parts = Vec::with_capacity(indices.len());
+    for &(_, v) in indices {
+        let expanded = if v == owner {
+            prefix
+        } else if ctx.builder.covers_broadcast(v, prefix) {
+            v
+        } else {
+            let dims = *shape.get_or_insert_with(|| ctx.builder.shape(prefix, None, None));
+            ctx.builder.expand(v, dims)
+        };
+        let part = ctx.builder.cast(expanded, dtype);
+        parts.push(ctx.builder.unsqueeze(part, &[-1]));
+    }
+    if parts.len() == 1 {
+        parts[0]
+    } else {
+        ctx.builder.concat(&parts, -1)
+    }
+}
+
 fn emit_index_tensor(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let x = ctx.tensor_arg("self", 0)?;
     let indices = ctx.opt_tensor_list_arg("indices", 1)?;
@@ -2521,7 +2579,7 @@ fn emit_index_tensor(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     // Single integer index tensor on one axis (excluding Bool/Uint8 masks): direct Gather!
     if non_none.len() == 1 && !is_mask_dtype(ctx.builder.dtype(non_none[0].1)) {
         let (axis, idx) = non_none[0];
-        let idx = ctx.builder.cast(idx, DataType::Int64);
+        let idx = ctx.builder.index_tensor(idx);
         return Ok(vec![ctx.builder.gather(x, idx, axis as i64)]);
     }
     // Single Bool or Uint8 mask on any single axis:
@@ -2554,26 +2612,7 @@ fn emit_index_tensor(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         .enumerate()
         .all(|(k, &(ax, v))| ax == k && !is_mask_dtype(ctx.builder.dtype(v)));
     if contiguous_leading {
-        let casted: Vec<ValueId> = non_none
-            .iter()
-            .map(|&(_, v)| ctx.builder.cast(v, DataType::Int64))
-            .collect();
-        // Broadcast all index tensors to a common shape by summing zero-multiplied copies.
-        let mut b_shape_acc = casted[0];
-        let zero = ctx.builder.const_i64(0);
-        for &c in &casted[1..] {
-            let z = ctx.builder.mul(c, zero);
-            b_shape_acc = ctx.builder.add(b_shape_acc, z);
-        }
-        let b_shape = ctx.builder.shape(b_shape_acc, None, None);
-        let stacked: Vec<ValueId> = casted
-            .into_iter()
-            .map(|c| {
-                let exp = ctx.builder.expand(c, b_shape);
-                ctx.builder.unsqueeze(exp, &[-1])
-            })
-            .collect();
-        let coords = ctx.builder.concat(&stacked, -1);
+        let coords = index_coordinates(ctx, &non_none);
         return Ok(vec![ctx.builder.gather_nd(x, coords, 0)]);
     }
 
@@ -2611,25 +2650,8 @@ fn emit_index_put(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         .enumerate()
         .all(|(k, &(ax, v))| ax == k && !is_mask_dtype(ctx.builder.dtype(v)));
     if leading_contiguous {
-        let casted: Vec<ValueId> = non_none
-            .iter()
-            .map(|&(_, v)| ctx.builder.cast(v, DataType::Int64))
-            .collect();
-        let zero = ctx.builder.const_i64(0);
-        let mut b_acc = casted[0];
-        for &c in &casted[1..] {
-            let cz = ctx.builder.mul(c, zero);
-            b_acc = ctx.builder.add(b_acc, cz);
-        }
-        let b_shape = ctx.builder.shape(b_acc, None, None);
-        let stacked: Vec<ValueId> = casted
-            .into_iter()
-            .map(|c| {
-                let exp = ctx.builder.expand(c, b_shape);
-                ctx.builder.unsqueeze(exp, &[-1])
-            })
-            .collect();
-        let coords = ctx.builder.concat(&stacked, -1);
+        let coords = index_coordinates(ctx, &non_none);
+        let b_shape = ctx.builder.shape(coords, None, Some(-1));
         let trailing = ctx.builder.shape(x, Some(non_none.len() as i64), None);
         let upd_shape = ctx.builder.concat(&[b_shape, trailing], 0);
         let updates = ctx.builder.expand(values, upd_shape);
@@ -2657,9 +2679,9 @@ fn emit_index_put(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             inv_perm[old_pos as usize] = new_pos as i64;
         }
         let x_p = ctx.builder.transpose(x, to_front);
-        let idx_i64 = ctx.builder.cast(idx, DataType::Int64);
-        let coords = ctx.builder.unsqueeze(idx_i64, &[-1]);
-        let idx_shape = ctx.builder.shape(idx_i64, None, None);
+        let idx_native = ctx.builder.index_tensor(idx);
+        let coords = ctx.builder.unsqueeze(idx_native, &[-1]);
+        let idx_shape = ctx.builder.shape(idx_native, None, None);
 
         let mut indexed_parts = Vec::new();
         if axis > 0 {

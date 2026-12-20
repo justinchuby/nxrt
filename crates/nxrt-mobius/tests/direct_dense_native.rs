@@ -246,18 +246,21 @@ fn assert_fixture(
         || Ok(()),
     )
     .unwrap();
-    let model = runtime_cache::apply(gguf::build(
-        &admitted_group,
-        BuildOptions {
-            sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
-            context_limit: None,
-            max_layers: 16,
-            max_tensors: 1000,
-            max_nodes: 2000,
-            max_inline_bytes: 65536,
-        },
-    )
-    .unwrap(),dtype);
+    let model = runtime_cache::apply(
+        gguf::build(
+            &admitted_group,
+            BuildOptions {
+                sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
+                context_limit: None,
+                max_layers: 16,
+                max_tensors: 1000,
+                max_nodes: 2000,
+                max_inline_bytes: 65536,
+            },
+        )
+        .unwrap(),
+        dtype,
+    );
     assert_eq!(model.input_vocab, fixture.vocab);
     let io = model.graph_info().unwrap();
     assert_eq!(io.inputs.len(), 2 + 2 * fixture.head_dims.len());
@@ -349,18 +352,21 @@ fn assert_fixture(
     if fixture.attention_window.is_some() {
         // Execute the wrong full-causal graph, rather than only evaluating a
         // scalar control. The same original mappings and RoPE positions remain.
-        let mut wrong_graph = runtime_cache::apply(gguf::build(
-            &admitted_group,
-            BuildOptions {
-                sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
-                context_limit: None,
-                max_layers: 16,
-                max_tensors: 1000,
-                max_nodes: 2000,
-                max_inline_bytes: 65536,
-            },
+        let mut wrong_graph = runtime_cache::apply(
+            gguf::build(
+                &admitted_group,
+                BuildOptions {
+                    sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
+                    context_limit: None,
+                    max_layers: 16,
+                    max_tensors: 1000,
+                    max_nodes: 2000,
+                    max_inline_bytes: 65536,
+                },
+            )
+            .unwrap(),
+            dtype,
         )
-        .unwrap(),dtype)
         .graph;
         let attention_nodes = wrong_graph
             .nodes()
@@ -368,8 +374,15 @@ fn assert_fixture(
             .filter_map(|(id, node)| (node.op_type == "Attention").then_some(id))
             .collect::<Vec<_>>();
         for id in attention_nodes {
-            assert!(wrong_graph.node(id).inputs()[3].is_some());
-            wrong_graph.replace_input(id, 3, None);
+            assert!(wrong_graph.node(id).inputs()[3].is_none());
+            let left = wrong_graph
+                .node_mut(id)
+                .attributes_mut()
+                .remove("left_window_size");
+            assert_eq!(
+                left.and_then(|v| v.as_int()),
+                fixture.attention_window.map(|n| n as i64 - 1)
+            );
         }
         let mut wrong = InferenceSession::builder()
             .model_graph_with_keyed_weights(
@@ -472,4 +485,5 @@ mod scaled_profiles {
     ));
 }
 
-#[path="support/runtime_cache.rs"] mod runtime_cache;
+#[path = "support/runtime_cache.rs"]
+mod runtime_cache;

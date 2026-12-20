@@ -70,7 +70,8 @@ impl Geometry {
         };
         let present_key = scatter(op, &cache.key, &k)?;
         let present_value = scatter(op, &cache.value, &v)?;
-let k_attn=present_key.clone();let v_attn=present_value.clone();
+        let k_attn = present_key.clone();
+        let v_attn = present_value.clone();
         let ctx_4d = op.onnx(
             "Attention",
             &[

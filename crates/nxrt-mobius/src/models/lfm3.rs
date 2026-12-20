@@ -78,6 +78,7 @@ impl Attention {
                 softcap: None,
                 sinks: None,
                 mask: CausalAttentionMask::AppendOrder {
+                    mask: None,
                     window: self.window.as_ref(),
                 },
             },

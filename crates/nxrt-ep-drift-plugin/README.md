@@ -11,22 +11,30 @@ Use the ML Drift revision pinned in the [build workflow](../../.github/workflows
 Build and deploy the backend and plugin from the same nxrt revision.
 
 ```sh
-crates/nxrt-ep-drift-plugin/native/build-backend.sh \
-  /path/to/ml-drift metal "$PWD/libnxrt_drift_metal.dylib"
-cargo build --locked --release -p nxrt-ep-drift-plugin --lib
+mkdir -p drift-runtime
+crates/nxrt-ep-drift-plugin/native/build-backend.sh /path/to/ml-drift metal drift-runtime/libnxrt_drift_metal.dylib
+cp /path/to/ml-drift/LICENSE drift-runtime/ML-Drift-LICENSE
+cargo xtask build-ep drift --bundle-runtime drift-runtime --output drift-artifacts
 ```
-
-The build workflow also covers OpenCL, OpenGL ES, and WebGPU.
 
 ## Load the plugin
 
-Set `NXRT_ML_DRIFT_BACKEND_LIBRARY` to the backend library and register the
-Rust plugin as `ml_drift:metal` through `PluginExecutionProvider`.
-For native GenAI applications using environment configuration, set:
+Move the directory as a unit. Register the absolute path to the plugin as
+`ml_drift:metal` through `PluginExecutionProvider`. The default Cargo feature
+`bundle-runtime` resolves the selected backend beside the loaded plugin.
+A registration without a backend name works if there is exactly one backend.
+Use `NXRT_ML_DRIFT_BACKEND_LIBRARY` only to override discovery or when building
+with `--no-default-features`. The backend must match the registration name.
+
+The [native build command](../../docs/architecture/PLUGIN_DISTRIBUTION.md) also
+supports external runtimes. To build the [Python wheel](../../python/nxrt-ep-drift),
+run `python -m pip wheel --no-deps ./python/nxrt-ep-drift` from the workspace root
+after staging the plugin, backend and ML Drift license.
+
+For native GenAI applications using environment configuration, set
 
 ```sh
-export NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/libnxrt_drift_metal.dylib"
-export NXRT_EP="plugin:$PWD/target/release/libnxrt_ep_drift_plugin.dylib|name=ml_drift:metal|device=GPU"
+export NXRT_EP="plugin:$PWD/drift-artifacts/libnxrt_ep_drift_plugin.dylib|name=ml_drift:metal|device=GPU"
 export NXRT_ORT_SESSION_OPTIONS='session.disable_cpu_ep_fallback=1'
 ```
 
@@ -96,12 +104,60 @@ overwrite it. Use a separate `NXRT_DRIFT_METAL_TIMING=1` run to compare
 on the host. The `in_copies` and `out_copies` counters alone cannot
 establish that all weights stayed mapped.
 
+Whole-graph Metal accepts opset 29 Expm1, Log1p and LogCumSumExp on
+matching FP32, FP16 or BF16 ports. Each scan keeps its running maximum
+and sum in FP32. FP16 and BF16 projections can feed GeGLU or SwiGLU
+directly in the same graph, with no intermediate host conversion.
+
+Whole-graph Metal projections accept matching FP16 or BF16 activations,
+weights and outputs. MatMul uses a rank-two right operand. Unscaled
+Gemm-29 also accepts stored [N, K] weights via `transB=1` and an optional
+per-channel bias of the same type. Both paths read two 16-bit elements
+per I32 transport word, accumulate in FP32 and round once on output.
+They need no separate transpose or FP32 weight buffer. An odd final
+element requires staging with padding. Certified, word-aligned weight
+mappings can be reused across changes in the leading dimensions.
+Run the ignored `strict_mapped_half_projection` test with Metal timing
+enabled to check weight uploads and mapped fallback bytes for 1, 37
+and 1 rows in sequence.
+
+The optional `nxrt_drift_matrix_input_v1` entry lets Drift request dense
+rows for a private FP32 matrix used as the right operand of MatMul. Metal
+can bind an existing shared buffer directly when every row contains whole
+four-word slices. Other consumers, channel tails and backends without this
+entry retain the ordinary input path. This avoids repeated input packing
+for eligible resident matrices. Shape specializations can also import a
+certified immutable weight mapping directly, avoiding the initial upload.
+Metal checks the physical strides and backing alignment. The cache budget
+still allows for a packed copy if the backend declines direct binding.
+Compare `host_weight_upload_bytes`, `mapped_inputs`, `mapped_fallback_bytes`,
+`shared_inputs` and `in_copies` with `NXRT_DRIFT_METAL_TIMING=1`. Measure input GPU
+time with `NXRT_DRIFT_METAL_TRANSFER_TIMING=1` in the same diagnostic run.
+
 For host inputs requiring layout conversion, `direct_pack_bytes` counts the
 logical bytes within `repacked_bytes` written directly into shared Metal
 storage. Eligible single-batch FP32 and INT32 planes below the staging
 threshold use four-word channel slices with zero-filled tail lanes. The
 logical input still needs a layout conversion. This path skips the temporary
 packed descriptor and its subsequent copy.
+
+For a single transfer, a dense single-channel input plane with an aligned
+destination can use a dedicated GPU kernel. Each thread writes a four-word
+slice including three padding zeros. Grouped transfers, batched inputs and
+strided planes retain general indexing. Both paths still convert the layout
+and are included in the shared copy counters.
+
+### Convolution filter matrices
+
+For convolutions lowered to matrix products, Drift can bind a private Float32
+filter as one contiguous row per leading channel. Each row includes the
+remaining channels and all spatial taps. Four-lane backends then pad the end
+of each row instead of padding each short tap sequence separately.
+
+This applies to eligible unpadded 1D convolutions, pointwise 2D and 3D
+convolutions, and 1D and 2D transposed convolutions. Direct kernels, shared
+filters and graph outputs keep their original input descriptors. ONNX shapes
+and byte order stay intact.
 
 ### Packed SwiGLU on Metal
 

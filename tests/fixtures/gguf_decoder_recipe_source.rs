@@ -5,10 +5,10 @@ use nxrt_mobius::graph_recipe::{
     render_graph_recipe_into,
 };
 use nxrt_loader::{gguf_index, proto::textproto_to_binary};
-use serde_json::json;
+
 use std::num::NonZeroU64;
 impl Fixture {
-    pub fn model(&self, factors: bool, cache_dtype: i32) -> (Vec<u8>, Vec<u8>) {
+    pub fn model(&self, factors: bool) -> (Vec<u8>, Vec<u8>) {
         let heads = self
             .head_dims
             .iter()
@@ -78,7 +78,7 @@ impl Fixture {
                 required: true,
             })
             .collect::<Vec<_>>();
-        let mut facts = gguf_graph_facts(
+        let facts = gguf_graph_facts(
             &index,
             &metadata,
             &tensors,
@@ -88,7 +88,7 @@ impl Fixture {
             },
         )
         .unwrap();
-        facts["policy"] = json!({"cache_dtype":cache_dtype});
+
         let mut scratch = vec![0; 256 * 1024];
         let len = render_graph_recipe_into(
             LLAMA_DENSE_GRAPH_RECIPE,

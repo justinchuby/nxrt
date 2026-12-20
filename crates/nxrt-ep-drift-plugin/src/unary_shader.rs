@@ -137,7 +137,7 @@ const ROUND: &str = r#"
   }
 "#;
 
-const SOFTPLUS: &str = r#"
+pub(super) const SOFTPLUS: &str = r#"
   float exponential = exp(-fabs(value));
   float correction = exponential < 0.0001f
       ? exponential * (1.0f - 0.5f * exponential)

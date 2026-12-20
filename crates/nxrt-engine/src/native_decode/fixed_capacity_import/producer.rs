@@ -152,7 +152,7 @@ impl CapacityPair {
                 max_nodes: 16384,
                 max_inline_bytes: 1024 * 1024,
             },
-            (DataType::Float16,DataType::Float16),
+            (DataType::Float16, DataType::Float16),
             old,
             new,
         )
@@ -161,7 +161,7 @@ impl CapacityPair {
     pub(super) fn build_sources(
         sources: &[AdmittedWeightSource],
         options: BuildOptions,
-        types: (DataType,DataType),
+        types: (DataType, DataType),
         old: usize,
         new: usize,
     ) -> Result<Self, String> {
@@ -185,7 +185,7 @@ impl CapacityPair {
             };
             gguf::resolve(&group, options, None)
                 .and_then(|resolved| {
-                    
+
                     if capacity > resolved.source_context() {
                         return Err(nxrt_mobius::MobiusError::InvalidArgument(format!(
                             "requested fixed capacity {capacity} exceeds source context {}; choose buckets within the original model context",

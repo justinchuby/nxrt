@@ -81,7 +81,7 @@ graph {
     input: "pw"
     output: "text_cond"
     name: "n5"
-    op_type: "MatMul"
+    op_type: "Gemm"
   }
   name: "text_tower"
   input {

@@ -622,7 +622,12 @@ impl HybridBackbone {
                 (Mixer::Indexed(module), MixerState::Indexed(state)) => {
                     let c = module.config;
                     tensor(&state.key, DataType::Float32, 4, Some(c.head_width as i64))?;
-                    tensor(&state.value, DataType::Float32, 4, Some(c.head_width as i64))?;
+                    tensor(
+                        &state.value,
+                        DataType::Float32,
+                        4,
+                        Some(c.head_width as i64),
+                    )?;
                     tensor(
                         &state.pooled_keys,
                         DataType::Float32,

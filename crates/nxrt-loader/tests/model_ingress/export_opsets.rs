@@ -144,8 +144,8 @@ fn function_body_imports_cannot_override_the_serialized_declaration() {
 
 #[test]
 fn generated_default_model_import_is_used_for_version_checks() {
-    let encoded = encode_model_proto(&Model::new(&identity(Some(24)))).unwrap();
-    assert_eq!(encoded.opset_import[0].version, 24);
+    let encoded = encode_model_proto(&Model::new(&identity(Some(29)))).unwrap();
+    assert_eq!(encoded.opset_import[0].version, 29);
 }
 
 #[test]

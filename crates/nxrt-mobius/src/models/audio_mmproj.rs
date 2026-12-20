@@ -720,9 +720,8 @@ impl AudioFfnMod {
                 activation,
             } => {
                 let g_raw = gate.forward(op, input.clone())?;
-                let g = activation.forward(op, g_raw)?;
                 let u = up.forward(op, input)?;
-                let gu = op.mul(&g, &u)?;
+                let gu = activation.gated(op, g_raw, u)?;
                 down.forward(op, gu)
             }
         }
@@ -845,7 +844,6 @@ impl AudioMmprojModel {
         let hidden = d.hidden as i64;
         let heads = d.heads as i64;
         let head_dim = (d.hidden / d.heads) as i64;
-        let kq_scale = 1.0f32 / (head_dim as f32).sqrt();
 
         let mut graph = GraphBuilder::new(limits);
         let frames_dim = match mel_frames {
@@ -1179,27 +1177,20 @@ impl AudioMmprojModel {
                         (q, k, v)
                     }
                 };
-                let q = op.reshape_to(&q, &[0, -1, heads, head_dim])?;
-                let mut q = op.transpose(&q, &[0, 2, 1, 3])?;
-                let k = op.reshape_to(&k, &[0, -1, heads, head_dim])?;
-                let mut k = op.transpose(&k, &[0, 2, 1, 3])?;
-                if let Some((cos, sin)) = &rope_pair {
-                    q = apply_1d_rope(op, &q, cos, sin, head_dim)?;
-                    k = apply_1d_rope(op, &k, cos, sin, head_dim)?;
-                }
-                let k_t = op.transpose(&k, &[0, 1, 3, 2])?;
-                let v = op.reshape_to(&v, &[0, -1, heads, head_dim])?;
-                let v = op.transpose(&v, &[0, 2, 1, 3])?;
-                let qk = op.matmul(&q, &k_t)?;
-                let scores = op.onnx("Mul", &[Input::Value(&qk), Input::F32(kq_scale)], &[])?;
-                let probs = op.onnx(
-                    "Softmax",
-                    &[Input::Value(&scores)],
-                    &[("axis", Attribute::Int(-1))],
-                )?;
-                let pv = op.matmul(&probs, &v)?;
-                let pv_t = op.transpose(&pv, &[0, 2, 1, 3])?;
-                let ctx = op.reshape_to(&pv_t, &[0, -1, hidden])?;
+                let ctx = if let Some((cos, sin)) = &rope_pair {
+                    let mut split = |x: &Value| {
+                        let x = op.reshape_to(x, &[0, -1, heads, head_dim])?;
+                        op.transpose(&x, &[0, 2, 1, 3])
+                    };
+                    let (q, k, v) = (split(&q)?, split(&k)?, split(&v)?);
+                    let q = apply_1d_rope(op, &q, cos, sin, head_dim)?;
+                    let k = apply_1d_rope(op, &k, cos, sin, head_dim)?;
+                    let pv = op.onnx("Attention", &[(&q).into(), (&k).into(), (&v).into()], &[])?;
+                    let pv_t = op.transpose(&pv, &[0, 2, 1, 3])?;
+                    op.reshape_to(&pv_t, &[0, -1, hidden])?
+                } else {
+                    op.packed_attention(&q, &k, &v, heads, None)?
+                };
                 let attn_out = linear_mod(d, &layer.attention_output)?.forward(op, ctx)?;
                 cur = op.add(&cur, &attn_out)?;
 
@@ -1386,11 +1377,9 @@ impl AudioMmprojModel {
                         &[],
                     )?;
                     let gated = if *swapped {
-                        let sb = Activation::Silu.forward(op, b)?;
-                        op.mul(&sb, &a)?
+                        Activation::Silu.gated(op, b, a)?
                     } else {
-                        let sa = Activation::Silu.forward(op, a)?;
-                        op.mul(&sa, &b)?
+                        Activation::Silu.gated(op, a, b)?
                     };
                     let mid =
                         AudioNorm::new(d, mid_norm, d.projector_epsilon)?.forward(op, gated)?;

@@ -210,7 +210,7 @@ fn resolve_for_task(
     draft: bool,
 ) -> Result<NemoChonk> {
     let layers = validate_common_header(index, P, options)?;
-    
+
     let nextn = opt_usize(index, &field("nextn_predict_layers"))?.unwrap_or(0);
     if nextn != usize::from(draft) || (draft && layers < 2) {
         return Err(invalid(
@@ -675,46 +675,44 @@ fn resolve_for_task(
             ffn,
         });
     }
-    NemoChonk::new(
-        Definition {
-            hidden,
-            context,
-            input_vocab,
-            output_vocab,
-            epsilon,
-            idx_epsilon,
-            lanes,
-            groups,
-            state,
-            inner,
-            conv,
-            decay_min,
-            idx_heads,
-            idx_dim,
-            top_k,
-            attn_heads,
-            attn_dim,
-            selected,
-            moe_scale,
-            moe_norm,
-            bias_logit: bias_space,
-            embedding,
-            output,
-            topology: if let Some((head, output_norm)) = trunk_head {
-                Topology::Trunk {
-                    head,
-                    output_norm,
-                    layers: resolved,
-                }
-            } else {
-                Topology::Draft(
-                    draft_block
-                        .ok_or_else(|| invalid("MTP topology", "missing resolved draft block"))?,
-                )
-            },
-            tensors,
+    NemoChonk::new(Definition {
+        hidden,
+        context,
+        input_vocab,
+        output_vocab,
+        epsilon,
+        idx_epsilon,
+        lanes,
+        groups,
+        state,
+        inner,
+        conv,
+        decay_min,
+        idx_heads,
+        idx_dim,
+        top_k,
+        attn_heads,
+        attn_dim,
+        selected,
+        moe_scale,
+        moe_norm,
+        bias_logit: bias_space,
+        embedding,
+        output,
+        topology: if let Some((head, output_norm)) = trunk_head {
+            Topology::Trunk {
+                head,
+                output_norm,
+                layers: resolved,
+            }
+        } else {
+            Topology::Draft(
+                draft_block
+                    .ok_or_else(|| invalid("MTP topology", "missing resolved draft block"))?,
+            )
         },
-    )
+        tensors,
+    })
 }
 
 fn resolved_stream(

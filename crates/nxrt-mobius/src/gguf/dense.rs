@@ -529,8 +529,8 @@ pub(super) fn resolve_dense(
 }
 #[cfg(test)]
 mod tests {
-    use nxrt_ir::DataType;
     use super::*;
+    use nxrt_ir::DataType;
     use nxrt_ir::{Attribute, Dim, WeightRef};
     use nxrt_loader::{GgufTensorMetadata, KeyedTensorMetadata};
     fn fixture(tied: bool, biases: bool) -> GgufIndex<'static> {
@@ -604,7 +604,8 @@ mod tests {
     }
     #[test]
     fn direct_dense_builds_real_gqa_cache_bias_and_output_vocabulary_contracts() -> Result<()> {
-        {let cache=DataType::Float32;
+        {
+            let cache = DataType::Float32;
             let index = fixture(false, true);
             let config = resolve_dense(&index, DenseProfile::Llama, 4, 64)?;
             let model = lower(&config, 1024, 4096)?;
@@ -702,7 +703,8 @@ mod tests {
     #[test]
     fn llama_explicit_uniform_window_masks_only_when_declared_and_rejects_pattern() -> Result<()> {
         let mut index = fixture(false, false);
-        for window in [None, Some(0), Some(2)] {
+        let mut baseline = None;
+        for window in [None, Some(0), Some(1), Some(2)] {
             index.metadata.remove("llama.attention.sliding_window");
             if let Some(window) = window {
                 index
@@ -721,7 +723,14 @@ mod tests {
                 .find(|(_, node)| node.op_type == "Attention")
                 .unwrap()
                 .1;
-            assert_eq!(attention.inputs()[3].is_some(), window == Some(2));
+            assert!(attention.inputs()[3].is_none());
+            assert_eq!(attention.attr("is_causal").unwrap().as_int(), Some(1));
+            assert_eq!(
+                attention.attr("left_window_size").and_then(|v| v.as_int()),
+                window.filter(|&n| n > 0).map(|n| i64::from(n) - 1)
+            );
+            let count = model.graph.num_nodes();
+            assert_eq!(count, *baseline.get_or_insert(count));
         }
         for (field, value) in [
             ("llama.attention.sliding_window_pattern", M::Uint32(2)),
@@ -817,8 +826,7 @@ mod tests {
         index
             .metadata
             .insert("qwen2.attention.logit_softcap", M::Float32(30.));
-        let error =
-            resolve_dense(&index, DenseProfile::Qwen2, 4, 64).unwrap_err();
+        let error = resolve_dense(&index, DenseProfile::Qwen2, 4, 64).unwrap_err();
         assert!(error.to_string().contains("qwen2.attention.logit_softcap"));
         index.metadata.remove("qwen2.attention.logit_softcap");
         assert!(resolve_dense(&index, DenseProfile::Qwen2, 4, 64).is_ok());
@@ -921,8 +929,7 @@ mod tests {
             .unwrap()
             .storage
             .shape = vec![8];
-        let error =
-            resolve_dense(&index, DenseProfile::Qwen3, 4, 64).unwrap_err();
+        let error = resolve_dense(&index, DenseProfile::Qwen3, 4, 64).unwrap_err();
         assert!(error.to_string().contains("per-head query/key RMS"));
         index
             .tensors
@@ -958,9 +965,15 @@ mod tests {
         let config = resolve_dense(&index, DenseProfile::Gemma, 4, 64)?;
         let model = lower(&config, 1024, 4096)?;
         assert_eq!(model.output_vocab, 13);
-        assert!(model.graph.nodes().values().any(|n| n.op_type == "Gelu"
+        assert!(model.graph.nodes().values().any(|n| n.op_type == "GeGLU"
             && matches!(&n.attributes["approximate"], Attribute::String(v) if v == b"tanh")));
-        assert!(!model.graph.nodes().values().any(|n| n.op_type == "Swish"));
+        assert!(
+            !model
+                .graph
+                .nodes()
+                .values()
+                .any(|n| matches!(n.op_type.as_str(), "Gelu" | "Swish" | "SwiGLU"))
+        );
         assert!(
             model
                 .graph

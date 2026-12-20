@@ -501,6 +501,20 @@ impl<'g> IrBuilder<'g> {
         self.emit1("Mul", vec![Some(a), Some(b)], dt, Vec::new())
     }
 
+    /// Mod-28 computes floor remainder directly. ATen retains the dividend
+    /// sign for exact zeros, while ONNX floor Mod uses the divisor sign.
+    pub fn remainder(&mut self, a: ValueId, b: ValueId) -> Result<ValueId> {
+        let dt = self.dtype(a);
+        let rem = self.emit1("Mod", vec![Some(a), Some(b)], dt, Vec::new());
+        if !dt.is_float() {
+            return Ok(rem);
+        }
+        let zero = self.const_scalar(0.0, dt)?;
+        let exact = self.equal(rem, zero);
+        let signed_zero = self.mul(a, zero);
+        Ok(self.where_op(exact, signed_zero, rem))
+    }
+
     pub fn div(&mut self, a: ValueId, b: ValueId) -> ValueId {
         let dt = self.dtype(a);
         self.emit1("Div", vec![Some(a), Some(b)], dt, Vec::new())
@@ -529,6 +543,11 @@ impl<'g> IrBuilder<'g> {
     pub fn exp(&mut self, x: ValueId) -> ValueId {
         let dt = self.dtype(x);
         self.emit1("Exp", vec![Some(x)], dt, Vec::new())
+    }
+
+    pub fn log1p(&mut self, x: ValueId) -> ValueId {
+        let dt = self.dtype(x);
+        self.emit1("Log1p", vec![Some(x)], dt, Vec::new())
     }
 
     pub fn log(&mut self, x: ValueId) -> ValueId {
@@ -736,6 +755,28 @@ impl<'g> IrBuilder<'g> {
         self.emit1("Slice", inputs, dt, Vec::new())
     }
 
+    /// All opset 29 Gather and Scatter variants accept both signed index widths.
+    pub fn index_tensor(&mut self, id: ValueId) -> ValueId {
+        match self.dtype(id) {
+            DataType::Int32 | DataType::Int64 => id,
+            _ => self.cast(id, DataType::Int64),
+        }
+    }
+
+    pub fn covers_broadcast(&self, a: ValueId, b: ValueId) -> bool {
+        if a == b {
+            return true;
+        }
+        let (Some(a), Some(b)) = (self.known_shape(a), self.known_shape(b)) else {
+            return false;
+        };
+        a.len() >= b.len()
+            && a.iter()
+                .rev()
+                .zip(b.iter().rev())
+                .all(|(x, y)| x == y || y.as_static() == Some(1))
+    }
+
     pub fn gather(&mut self, data: ValueId, indices: ValueId, axis: i64) -> ValueId {
         let dt = self.dtype(data);
         self.emit1(
@@ -810,6 +851,29 @@ impl<'g> IrBuilder<'g> {
     pub fn tile(&mut self, x: ValueId, repeats: ValueId) -> ValueId {
         let dt = self.dtype(x);
         self.emit1("Tile", vec![Some(x), Some(repeats)], dt, Vec::new())
+    }
+
+    /// OneHot-28 accepts the output dtype directly, including BF16.
+    pub fn one_hot(
+        &mut self,
+        indices: ValueId,
+        depth: ValueId,
+        axis: i64,
+        dtype: DataType,
+    ) -> Result<ValueId> {
+        let off = scalar_tensor_data(0.0, dtype, vec![])?;
+        let on = scalar_tensor_data(1.0, dtype, vec![])?;
+        let values = self.constant_tensor(TensorData::from_raw(
+            dtype,
+            vec![2],
+            [off.data.as_ref(), on.data.as_ref()].concat(),
+        ));
+        Ok(self.emit1(
+            "OneHot",
+            vec![Some(indices), Some(depth), Some(values)],
+            dtype,
+            vec![("axis", Attribute::Int(axis))],
+        ))
     }
 
     pub fn range(&mut self, start: ValueId, limit: ValueId, delta: ValueId) -> ValueId {

@@ -5,6 +5,7 @@ use std::{fmt, ops::Deref, sync::Arc};
 #[derive(Clone)]
 enum Storage {
     Bytes(Vec<u8>),
+    Provider(Arc<HostAllocation>),
     Retained(Arc<dyn AsRef<[u8]> + Send + Sync>),
 }
 
@@ -26,11 +27,92 @@ impl<T> AsRef<[u8]> for RetainedBytes<T> {
     }
 }
 
-/// Host bytes owning either their vector or the object that owns their backing.
-/// Retained owners must expose stable, immutable bytes for their lifetime.
+pub(crate) struct HostAllocation {
+    ep: Arc<dyn crate::ExecutionProvider>,
+    buffer: Option<crate::DeviceBuffer>,
+}
+
+impl HostAllocation {
+    pub(crate) fn new(ep: &Arc<dyn crate::ExecutionProvider>, len: usize) -> crate::Result<Self> {
+        let alignment = nxrt_ir::TensorLayout::contiguous().alignment;
+        if len > isize::MAX as usize {
+            return Err(crate::EpError::KernelFailed(format!(
+                "dynamic output needs {len} bytes, exceeding the Host addressable slice limit; reduce the output dimensions"
+            )));
+        }
+        let mut buffer = ep.allocate(len, alignment)?;
+        if buffer.device() != ep.device_id()
+            || !buffer.device().is_host_accessible()
+            || buffer.is_borrowed()
+            || buffer.len() != len
+            || buffer.alignment() < alignment
+        {
+            ep.deallocate(buffer)?;
+            return Err(crate::EpError::KernelFailed(format!(
+                "provider '{}' returned incompatible storage for {len} dynamic output bytes; supply exact owned Host storage aligned to {alignment}",
+                ep.name()
+            )));
+        }
+        // SAFETY: unique host allocation of exactly len bytes. Preserve the
+        // initialized contents guaranteed by the vector-backed ABI path.
+        unsafe { buffer.as_mut_ptr().cast::<u8>().write_bytes(0, len) };
+        Ok(Self {
+            ep: ep.clone(),
+            buffer: Some(buffer),
+        })
+    }
+
+    pub(crate) fn buffer(&self) -> &crate::DeviceBuffer {
+        self.buffer.as_ref().expect("live Host output")
+    }
+
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut std::ffi::c_void {
+        self.buffer.as_mut().expect("live Host output").as_mut_ptr()
+    }
+}
+
+impl AsRef<[u8]> for HostAllocation {
+    fn as_ref(&self) -> &[u8] {
+        let buf = self.buffer();
+        // SAFETY: initialized above, borrowed only while the owner is live.
+        unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), buf.len()) }
+    }
+}
+
+impl Drop for HostAllocation {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            let _ = self.ep.deallocate(buffer);
+        }
+    }
+}
+
+/// Immutable host output with a stable owner.
 #[derive(Clone)]
 pub struct HostOutputBytes(Storage);
 impl HostOutputBytes {
+    pub(crate) fn from_allocation(owner: HostAllocation) -> Self {
+        Self(Storage::Provider(Arc::new(owner)))
+    }
+
+    /// Move only unique backing issued by this exact provider. Retained
+    /// snapshots, other allocators and shared payloads keep their copy path.
+    pub fn take_allocation(
+        &mut self,
+        ep: &Arc<dyn crate::ExecutionProvider>,
+    ) -> Option<crate::DeviceBuffer> {
+        let Storage::Provider(owner) = &mut self.0 else {
+            return None;
+        };
+        let owner = Arc::get_mut(owner)?;
+        if !Arc::ptr_eq(ep, &owner.ep) {
+            return None;
+        }
+        let buffer = owner.buffer.take();
+        self.0 = Storage::Bytes(Vec::new());
+        buffer
+    }
+
     pub fn retain(owner: impl AsRef<[u8]> + Send + Sync + 'static) -> Self {
         let mut snapshot = Arc::new(RetainedBytes {
             owner,
@@ -51,7 +133,7 @@ impl HostOutputBytes {
     pub fn try_into_vec(self) -> Result<Vec<u8>, Self> {
         match self.0 {
             Storage::Bytes(bytes) => Ok(bytes),
-            Storage::Retained(_) => Err(self),
+            Storage::Retained(_) | Storage::Provider(_) => Err(self),
         }
     }
 }
@@ -69,6 +151,7 @@ impl AsRef<[u8]> for HostOutputBytes {
     fn as_ref(&self) -> &[u8] {
         match &self.0 {
             Storage::Bytes(bytes) => bytes,
+            Storage::Provider(owner) => owner.as_ref().as_ref(),
             Storage::Retained(bytes) => bytes.as_ref().as_ref(),
         }
     }

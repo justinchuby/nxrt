@@ -462,14 +462,9 @@ impl Attention {
                 scale: self.scale,
                 softcap: self.softcap,
                 sinks: self.sinks.as_ref(),
-                mask: match attention_mask {
-                    Some(mask) => dense::CausalAttentionMask::AppendOrderMasked {
-                        mask,
-                        window: self.window.as_ref(),
-                    },
-                    None => dense::CausalAttentionMask::AppendOrder {
-                        window: self.window.as_ref(),
-                    },
+                mask: dense::CausalAttentionMask::AppendOrder {
+                    mask: attention_mask,
+                    window: self.window.as_ref(),
                 },
             },
         )?;
@@ -634,11 +629,9 @@ impl Mla {
                         scale: Some(scale),
                         softcap: None,
                         sinks: None,
-                        mask: match attention_mask {
-                            Some(mask) => {
-                                dense::CausalAttentionMask::AppendOrderMasked { mask, window: None }
-                            }
-                            None => dense::CausalAttentionMask::AppendOrder { window: None },
+                        mask: dense::CausalAttentionMask::AppendOrder {
+                            mask: attention_mask,
+                            window: None,
                         },
                     },
                 )?;
@@ -709,11 +702,9 @@ impl Mla {
                         scale: self.attention_scale,
                         softcap: None,
                         sinks: None,
-                        mask: match attention_mask {
-                            Some(mask) => {
-                                dense::CausalAttentionMask::AppendOrderMasked { mask, window: None }
-                            }
-                            None => dense::CausalAttentionMask::AppendOrder { window: None },
+                        mask: dense::CausalAttentionMask::AppendOrder {
+                            mask: attention_mask,
+                            window: None,
                         },
                     },
                 )?;
@@ -818,7 +809,6 @@ pub struct SequentialHybrid {
     sources: Vec<TensorBinding>,
 }
 impl SequentialHybrid {
-
     pub fn source_context(&self) -> usize {
         self.context
     }

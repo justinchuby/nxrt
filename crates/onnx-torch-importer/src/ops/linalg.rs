@@ -1049,17 +1049,7 @@ fn build_perm_matrix_from_pivots(
     )[0];
 
     // Convert `perm_2d[B, M]` into matrix `P[B, M, M]` via `OneHot(perm_2d, M, axis=1)`.
-    let zero_f = ctx.builder.const_scalar(0.0, dt)?;
-    let one_f = ctx.builder.const_scalar(1.0, dt)?;
-    let z_1d = ctx.builder.unsqueeze(zero_f, &[0]);
-    let o_1d = ctx.builder.unsqueeze(one_f, &[0]);
-    let vals = ctx.builder.concat(&[z_1d, o_1d], 0);
-    let p_3d = ctx.builder.emit1(
-        "OneHot",
-        vec![Some(perm_2d), Some(m_s), Some(vals)],
-        dt,
-        vec![("axis", Attribute::Int(1))],
-    );
+    let p_3d = ctx.builder.one_hot(perm_2d, m_s, 1, dt)?;
     let out_sh = if log_rank == 2 {
         ctx.builder.concat(&[m_1d, m_1d], 0)
     } else {

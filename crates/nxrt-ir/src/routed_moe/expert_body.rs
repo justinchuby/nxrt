@@ -6,6 +6,25 @@ use crate::{
     Attribute, DataType, Dim, Graph, Node, NodeId, ValueId, as_static_shape, static_shape,
 };
 
+fn append_gemm(
+    graph: &mut Graph,
+    input: ValueId,
+    weight: ValueId,
+    output: ValueId,
+    transposed: bool,
+) {
+    let mut node = Node::new(
+        NodeId(0),
+        "Gemm",
+        vec![Some(input), Some(weight)],
+        vec![output],
+    );
+    if transposed {
+        node.attributes.insert("transB".into(), Attribute::Int(1));
+    }
+    graph.insert_node(node);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceInputSlot(usize);
 impl SourceInputSlot {
@@ -318,7 +337,7 @@ impl ExpertTensorProgram {
     }
 
     /// Export a FLOAT source projection, retaining physical bank orientation
-    /// and the separately rounded MatMul -> Add boundary for optional bias.
+    /// and the separately rounded Gemm -> Add boundary for optional bias.
     pub fn from_dense_projection(source: &Graph, node: &Node) -> Result<Self, String> {
         let fail = |detail: &str| {
             format!(
@@ -398,7 +417,7 @@ impl ExpertTensorProgram {
         let mut graph = Graph::new();
         graph.ir_version = source.ir_version;
         graph.model_metadata_props = source.model_metadata_props.clone();
-        graph.set_opset_import(String::new(), 29);
+        graph.set_opset_import(String::new(), crate::TARGET_ONNX_OPSET);
         let rows = graph.intern_symbol("expert_rows");
         let activation = graph.create_named_value(
             "expert_input",
@@ -420,25 +439,9 @@ impl ExpertTensorProgram {
             )
             .map_err(|detail| fail(&detail))?,
         ];
-        let matrix = if transposed {
-            let matrix = graph.create_value(DataType::Float32, static_shape([depth, width]));
-            let mut transpose = Node::new(NodeId(0), "Transpose", vec![Some(weight)], vec![matrix]);
-            transpose
-                .attributes
-                .insert("perm".into(), Attribute::Ints(vec![1, 0]));
-            graph.insert_node(transpose);
-            matrix
-        } else {
-            weight
-        };
         let output_shape = vec![Dim::Symbolic(rows), Dim::Static(width)];
         let product = graph.create_value(DataType::Float32, output_shape.clone());
-        graph.insert_node(Node::new(
-            NodeId(0),
-            "MatMul",
-            vec![Some(activation), Some(matrix)],
-            vec![product],
-        ));
+        append_gemm(&mut graph, activation, weight, product, transposed);
         let output = if bias.is_some() {
             let bias =
                 graph.create_named_value("expert_bias", DataType::Float32, static_shape([width]));
@@ -543,7 +546,7 @@ impl ExpertTensorProgram {
         let mut graph = Graph::new();
         graph.ir_version = source.ir_version;
         graph.model_metadata_props = source.model_metadata_props.clone();
-        graph.set_opset_import(String::new(), 29);
+        graph.set_opset_import(String::new(), crate::TARGET_ONNX_OPSET);
         graph.set_opset_import("com.microsoft", 1);
         let rows = graph.intern_symbol("expert_rows");
         let activation = graph.create_named_value(
@@ -656,7 +659,7 @@ impl ExpertTensorProgram {
         let mut graph = Graph::new();
         graph.ir_version = source.ir_version;
         graph.model_metadata_props = source.model_metadata_props.clone();
-        graph.set_opset_import(String::new(), 29);
+        graph.set_opset_import(String::new(), crate::TARGET_ONNX_OPSET);
         let rows = graph.intern_symbol("expert_rows");
         let activation = graph.create_named_value(
             "expert_input",
@@ -700,27 +703,11 @@ impl ExpertTensorProgram {
         decode.inputs = vec![Some(encoded)];
         decode.outputs = vec![Some(decoded)];
         graph.insert_node(decode);
-        let transposed = graph.create_value(metadata.dtype(), static_shape([*depth, *width]));
-        let mut transpose = Node::new(
-            NodeId(0),
-            "Transpose",
-            vec![Some(decoded)],
-            vec![transposed],
-        );
-        transpose
-            .attributes
-            .insert("perm".into(), Attribute::Ints(vec![1, 0]));
-        graph.insert_node(transpose);
         let output = graph.create_value(
             metadata.dtype(),
             vec![Dim::Symbolic(rows), Dim::Static(*width)],
         );
-        graph.insert_node(Node::new(
-            NodeId(0),
-            "MatMul",
-            vec![Some(activation), Some(transposed)],
-            vec![output],
-        ));
+        append_gemm(&mut graph, activation, decoded, output, true);
         graph.add_output(output);
         graph.validate().map_err(|errors| {
             fail(&format!(
@@ -873,7 +860,7 @@ impl SelectedExpertBody {
         let mut graph = Graph::new();
         graph.ir_version = source.ir_version;
         graph.model_metadata_props = source.model_metadata_props.clone();
-        graph.set_opset_import(String::new(), 29);
+        graph.set_opset_import(String::new(), crate::TARGET_ONNX_OPSET);
         graph.set_opset_import("com.microsoft", 1);
         let rows = graph.intern_symbol("expert_rows");
         let activation = graph.create_named_value(
@@ -955,28 +942,11 @@ impl SelectedExpertBody {
                 decode.inputs = vec![Some(encoded)];
                 decode.outputs = vec![Some(decoded)];
                 graph.insert_node(decode);
-                let transposed =
-                    graph.create_value(DataType::Float32, static_shape([depth, width]));
-                let mut transpose = Node::new(
-                    NodeId(0),
-                    "Transpose",
-                    vec![Some(decoded)],
-                    vec![transposed],
-                );
-                transpose
-                    .attributes
-                    .insert("perm".into(), Attribute::Ints(vec![1, 0]));
-                graph.insert_node(transpose);
                 let output = graph.create_value(
                     DataType::Float32,
                     vec![Dim::Symbolic(rows), Dim::Static(width)],
                 );
-                graph.insert_node(Node::new(
-                    NodeId(0),
-                    "MatMul",
-                    vec![Some(input), Some(transposed)],
-                    vec![output],
-                ));
+                append_gemm(graph, input, decoded, output, true);
                 return Ok(output);
             }
             let BankEncoding::Affine { block, zero } = encoding else {
@@ -1143,7 +1113,7 @@ mod tests {
         width: usize,
     ) -> (Graph, NodeId) {
         let mut graph = Graph::new();
-        graph.set_opset_import(String::new(), 29);
+        graph.set_opset_import(String::new(), crate::TARGET_ONNX_OPSET);
         let weights = if transposed {
             vec![3, width, depth]
         } else {
@@ -1202,11 +1172,14 @@ mod tests {
                         .iter()
                         .map(|&id| program.graph().node(id).op_type.as_str())
                         .collect::<Vec<_>>();
-                    let mut expected = Vec::new();
-                    if transposed {
-                        expected.push("Transpose");
-                    }
-                    expected.push("MatMul");
+                    let mut expected = vec!["Gemm"];
+                    assert_eq!(
+                        crate::gemm::projection_trans_b(
+                            program.graph(),
+                            program.graph().node(order[0])
+                        ),
+                        Some(transposed)
+                    );
                     if biased {
                         expected.push("Add");
                     }
@@ -1257,7 +1230,7 @@ mod tests {
             }
         }
         // A bias-seeded dot loses this bias to cancellation. The exported
-        // graph must instead feed a completed MatMul into a separate Add.
+        // graph must instead feed a completed Gemm into a separate Add.
         let dot = [1.0e20f32, -1.0e20]
             .into_iter()
             .fold(0.0f32, |sum, v| sum + v);
@@ -1619,7 +1592,11 @@ mod tests {
                 .iter()
                 .map(|&id| program.graph().node(id).op_type.as_str())
                 .collect();
-            assert_eq!(ops, ["DequantizePacked", "Transpose", "MatMul"]);
+            assert_eq!(ops, ["DequantizePacked", "Gemm"]);
+            assert!(crate::packed_matmul::is_transposed_gemm(
+                program.graph(),
+                program.graph().node(order[1])
+            ));
             let decoded = Metadata::from_node(program.graph().node(order[0])).unwrap();
             assert_eq!(decoded.format(), format);
             assert_eq!(decoded.shape(), &[5, format.block().0 * 2]);
@@ -1769,7 +1746,7 @@ mod tests {
     }
 
     #[test]
-    fn q4_body_preserves_flat_expert_ranges_and_standard_decoding_before_transpose() {
+    fn q4_body_preserves_flat_expert_ranges_and_standard_decoding_before_gemm() {
         use crate::dequantize_packed::{Format, Metadata};
         let (graph, id) = packed_source(Format::Q4_0, Format::Q4_0);
         let body = SelectedExpertBody::from_source(&graph, graph.node(id)).unwrap();
@@ -1810,25 +1787,14 @@ mod tests {
             body.graph()
                 .nodes()
                 .values()
-                .filter(|n| n.op_type == "MatMul")
+                .filter(|n| crate::packed_matmul::is_transposed_gemm(body.graph(), n))
                 .count(),
             2
         );
-        assert_eq!(
-            body.graph()
-                .nodes()
-                .values()
-                .filter(|n| n.op_type == "Transpose"
-                    && n.attr("perm").and_then(Attribute::as_ints) == Some(&[1, 0][..]))
-                .count(),
-            2
-        );
-        assert!(
-            body.graph()
-                .nodes()
-                .values()
-                .all(|n| !matches!(n.op_type.as_str(), "MatMulNBits" | "TopK" | "Softmax"))
-        );
+        assert!(body.graph().nodes().values().all(|n| !matches!(
+            n.op_type.as_str(),
+            "Transpose" | "MatMul" | "MatMulNBits" | "TopK" | "Softmax"
+        )));
         assert!(
             body.graph()
                 .initializers()

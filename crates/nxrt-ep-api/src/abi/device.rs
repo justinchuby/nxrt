@@ -1356,6 +1356,87 @@ fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput<'stati
         .map(|value| SubmissionInput::Staged(Some(value)))
 }
 
+fn seal_host_indices(staged: &HostOrtValue, spec: &TensorSpec, bound: i64) -> Result<()> {
+    let HostOrtValueStorage::Staging(storage) = &staged.storage else {
+        return Err(kernel_error(
+            "retained index validation requires the owned Host staging allocation",
+        ));
+    };
+    let width = spec.dtype.byte_size();
+    if bound <= 0
+        || !matches!(spec.dtype, DataType::Int32 | DataType::Int64)
+        || spec.len == 0
+        || storage.len() != spec.len
+        || !spec.len.is_multiple_of(width)
+    {
+        return Err(kernel_error(
+            "retained index validation requires exact nonempty signed Host bytes and a positive packed table row bound",
+        ));
+    }
+
+    // SAFETY: stage_input just copied all initialized bytes into this owner.
+    let bytes = unsafe { std::slice::from_raw_parts(storage.ptr(), storage.len()) };
+    for (offset, word) in bytes.chunks_exact(width).enumerate() {
+        let raw = if spec.dtype == DataType::Int32 {
+            i64::from(i32::from_ne_bytes(
+                word.try_into().expect("four-byte Index32"),
+            ))
+        } else {
+            i64::from_ne_bytes(word.try_into().expect("eight-byte Index64"))
+        };
+        if !(-bound..bound).contains(&raw) {
+            return Err(EpError::InvalidTensorData {
+                reason: format!(
+                    "retained packed GetRows index {offset} is {raw}, outside [{}, {bound}); supply in-range signed Host indices",
+                    -bound
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn retained_signed_index_seal_checks_owned_staging_bytes() {
+    for dtype in [DataType::Int32, DataType::Int64] {
+        let generate = |indices: [i64; 2]| {
+            indices
+                .into_iter()
+                .flat_map(|index| {
+                    if dtype == DataType::Int32 {
+                        (index as i32).to_ne_bytes().to_vec()
+                    } else {
+                        index.to_ne_bytes().to_vec()
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let spec = TensorSpec {
+            dtype,
+            shape: vec![2],
+            len: 2 * dtype.byte_size(),
+        };
+        let mut intended = generate([-7, 6]);
+        let SubmissionInput::Staged(Some(owned)) = stage_input(&spec, &intended).unwrap() else {
+            panic!("must seal a Host staging allocation");
+        };
+        intended.copy_from_slice(&generate([-8, 7]));
+        seal_host_indices(&owned, &spec, 7).unwrap();
+        for invalid in [[-8, 0], [0, 7], [i64::from(i32::MIN), 0]] {
+            let SubmissionInput::Staged(Some(owned)) =
+                stage_input(&spec, &generate(invalid)).unwrap()
+            else {
+                panic!("must seal a Host staging allocation");
+            };
+            assert!(matches!(
+                seal_host_indices(&owned, &spec, 7),
+                Err(EpError::InvalidTensorData { .. })
+            ));
+        }
+    }
+}
+
 fn submit(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
@@ -2329,6 +2410,26 @@ mod tests {
                         Ok(allocator) => allocator,
                         Err(error) => return status_error(&error),
                     };
+                let seal = crate::device_recording::ReplayIndexSeal {
+                    input: 0,
+                    onnx_dtype: DataType::Int32.to_onnx(),
+                    rows: 128,
+                };
+                if !scratch.verify_index(seal, seed_data.addr())
+                    || scratch.verify_index(seal, prior_data.addr())
+                    || scratch.verify_index(
+                        crate::device_recording::ReplayIndexSeal { rows: 129, ..seal },
+                        seed_data.addr(),
+                    )
+                    || scratch.verify_index(
+                        crate::device_recording::ReplayIndexSeal { input: 1, ..seal },
+                        seed_data.addr(),
+                    )
+                {
+                    return status_error(
+                        "mock retained index seal did not distinguish exact port, address and table bound",
+                    );
+                }
                 if token == 92 {
                     return match scratch.allocate(descriptor, 1, DataType::Uint8.to_onnx(), 1) {
                         Ok(_) => status_error("mock unexpectedly accepted swapped scratch"),
@@ -2779,7 +2880,7 @@ mod tests {
             dtype,
             dims,
         };
-        let scalar = shape("token".into(), DataType::Uint32, vec![1.into()]);
+        let scalar = shape("token".into(), DataType::Int32, vec![1.into()]);
         let inner = Arc::get_mut(&mut compiled).unwrap();
         inner.compute = compute_replay;
         inner.device_contract = Some(DeviceContract::Explicit(PartitionTemplate {
@@ -2813,15 +2914,28 @@ mod tests {
                 slot: 0,
                 source_input: 0,
                 onnx_dtype: DataType::Uint32.to_onnx(),
+                trailing_width: 0,
             },
             crate::device_recording::ReplayScratchSpec {
                 slot: 1,
                 source_input: 0,
                 onnx_dtype: DataType::Uint8.to_onnx(),
+                trailing_width: 0,
             },
         ];
-        let mut replay =
-            replay::prepare_authorized(&compiled, &[0, 1], &capacity, &[(1, 1)], &scratch).unwrap();
+        let mut replay = replay::prepare_authorized(
+            &compiled,
+            &[0, 1],
+            &capacity,
+            &[(1, 1)],
+            &scratch,
+            Some(crate::device_recording::ReplayIndexSeal {
+                input: 0,
+                onnx_dtype: DataType::Int32.to_onnx(),
+                rows: 128,
+            }),
+        )
+        .unwrap();
         let input = |value: u32| value.to_ne_bytes();
         let mask = Some(&[1u8, 2, 3][..]);
         assert!(
@@ -2834,6 +2948,14 @@ mod tests {
                 .run(&[Some(&input(9)), Some(&[]), mask], &bindings(0, 1))
                 .is_err()
         );
+        REPLAY_CALLS.with_borrow(|calls| assert!(calls.is_empty()));
+        let invalid = 128i32.to_ne_bytes();
+        let uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            replay.run(&[Some(&invalid), None, mask], &bindings(0, 1)),
+            Err(EpError::InvalidTensorData { .. })
+        ));
+        assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), uploads);
         REPLAY_CALLS.with_borrow(|calls| assert!(calls.is_empty()));
         for p in 0..3 {
             let bytes = input(p as u32 + 1);

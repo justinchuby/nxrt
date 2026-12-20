@@ -19,6 +19,60 @@ pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String
             return;
         }
     };
+    let manifest = &workflow.manifest;
+    for name in manifest
+        .prefill_cache_components
+        .intersection(&manifest.exact_cache_components)
+    {
+        errors.push(format!("pipeline.workflow.manifest declares '{name}' in both prefill_cache_components and exact_cache_components. Select one cache policy per component"));
+    }
+    for (field, names) in [
+        (
+            "prefill_cache_components",
+            &manifest.prefill_cache_components,
+        ),
+        ("exact_cache_components", &manifest.exact_cache_components),
+    ] {
+        for name in names {
+            if !workflow.components.get(name).is_some_and(|c| {
+                matches!(
+                    c.implementation,
+                    crate::ComponentImplementation::Onnx { .. }
+                        | crate::ComponentImplementation::Graph
+                ) && c.effects.is_empty()
+                    && c.cache_affects_state.is_empty()
+                    && !c.application_overridable
+                    && c.row_scope.is_none()
+            }) {
+                errors.push(format!("pipeline.workflow.manifest.{field} '{name}' requires a deterministic, non-overridable graph component without effects, row scope or external state dependencies. Remove it from the cache declaration"));
+            }
+        }
+    }
+    for name in &workflow.manifest.session_input_cells {
+        let valid = workflow.state.get(name).is_some_and(|state| {
+            let mut carries = workflow
+                .steps
+                .iter()
+                .flat_map(|step| match step {
+                    crate::WorkflowStep::Loop { carried, .. } => carried.as_slice(),
+                    _ => &[],
+                })
+                .filter(|carry| carry.cell == *name);
+            state.scope == crate::WorkflowStateScope::Session
+                && state.class == crate::WorkflowStateClass::Semantic
+                && workflow.inputs.contains_key(&state.initializer)
+                && carries
+                    .next()
+                    .is_some_and(|carry| carry.next == state.initializer && carry.initial.is_none())
+                && carries.next().is_none()
+        });
+        if !valid {
+            errors.push(format!("pipeline.workflow.manifest.session_input_cells '{name}' requires one semantic session carry of an unchanged workflow input"));
+        }
+    }
+    if !workflow.manifest.window_edges.is_empty() {
+        validate_window_edges(workflow, compiled.graph(), errors);
+    }
     /// Check that a workflow tensor names a dtype this format can talk about.
     ///
     /// This is a vocabulary check, not a capability check. Metadata is portable:
@@ -198,11 +252,20 @@ pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String
             }
             if media.prevent_clipping
                 && (output.stage != crate::schema::OutputStage::PreAdapter
-                    || media.delivery != crate::schema::MediaDelivery::Buffered
-                    || media.container != crate::schema::MediaContainer::Wav
-                    || media.encoding != crate::schema::MediaEncoding::PcmS16Le)
+                    || !matches!(
+                        (media.delivery, media.container, media.encoding),
+                        (
+                            crate::schema::MediaDelivery::Buffered,
+                            crate::schema::MediaContainer::Wav,
+                            crate::schema::MediaEncoding::PcmS16Le
+                        ) | (
+                            crate::schema::MediaDelivery::Streaming,
+                            crate::schema::MediaContainer::Raw,
+                            crate::schema::MediaEncoding::PcmF32Le
+                        )
+                    ))
             {
-                errors.push(format!("workflow output '{name}' media.prevent_clipping requires buffered pre-adapter PCM16 WAV delivery. Disable it or provide the complete float waveform before encoding"));
+                errors.push(format!("workflow output '{name}' media.prevent_clipping requires pre-adapter audio with buffered WAV/pcm_s16_le or streaming raw/pcm_f32_le delivery. Disable it or supply a compatible waveform"));
             }
             if media.channels == Some(0) {
                 errors.push(format!(
@@ -1528,6 +1591,25 @@ pub(super) fn validate_workflow_node(
                 body_effects.insert(domain.clone(), merge.body_input.clone());
             }
             if let Some(iteration) = iteration {
+                if let Some(group) = &iteration.locality_group {
+                    let graph_call = |node: &WorkflowNode| {
+                        matches!(node,
+                            WorkflowNode::Invoke { component, effects, .. }
+                            if effects.is_empty() && workflow.components.get(component).is_some_and(|c|
+                                matches!(c.implementation, crate::ComponentImplementation::Onnx { .. } | crate::ComponentImplementation::Graph)
+                            )
+                        )
+                    };
+                    let flat = match body.as_ref() {
+                        WorkflowNode::Sequence { nodes } => {
+                            !nodes.is_empty() && nodes.iter().all(graph_call)
+                        }
+                        node => graph_call(node),
+                    };
+                    if group.trim().is_empty() || !flat {
+                        errors.push(format!("{path}.iteration.locality_group '{group}' needs a nonblank name and a flat body of effect-free graph calls. Remove the hint or place it on an inner compute loop"));
+                    }
+                }
                 if iteration.contract.dtype != "int64"
                     || !matches!(iteration.contract.rank(), 0 | 1)
                 {
@@ -3063,6 +3145,92 @@ pub(super) fn apply_effect_transition(
         ));
     }
     effects.insert(effect.to_string(), transition.produces.clone());
+}
+
+fn validate_window_edges(workflow: &WorkflowSpec, graph: &WorkflowNode, errors: &mut Vec<String>) {
+    let path = "pipeline.workflow.manifest.window_edges";
+    let edges = &workflow.manifest.window_edges;
+    if workflow
+        .state
+        .values()
+        .any(|s| s.scope != crate::WorkflowStateScope::Invocation)
+        || !workflow.effects.is_empty()
+        || workflow.components.values().any(|c| !c.effects.is_empty())
+    {
+        errors.push(format!(
+            "{path} requires invocation-local state and effect-free components"
+        ));
+    }
+    let WorkflowNode::Sequence { nodes } = graph else {
+        errors.push(format!("{path} requires a sequence of counted loops"));
+        return;
+    };
+    let Some(start) = nodes.len().checked_sub(edges.len() + 1) else {
+        errors.push(format!(
+            "{path} requires a source loop and one consumer loop per edge"
+        ));
+        return;
+    };
+    for (i, edge) in edges.iter().enumerate() {
+        let WorkflowNode::Loop { carried, .. } = &nodes[start + i] else {
+            errors.push(format!("{path}[{i}] requires a producer loop"));
+            continue;
+        };
+        if !carried.iter().any(|c| c.cell == edge.cell) {
+            errors.push(format!(
+                "{path}[{i}].cell '{}' is not carried by its producer",
+                edge.cell
+            ));
+        }
+        if edge.inputs.iter().collect::<BTreeSet<_>>().len() != edge.inputs.len()
+            || edge.inputs.contains(&edge.cell)
+        {
+            errors.push(format!(
+                "{path}[{i}].inputs must be distinct setup bindings excluding the carried cell"
+            ));
+        }
+        if edge.hold_back >= edge.first.get() || (i + 1 == edges.len() && edge.hold_back != 0) {
+            errors.push(format!(
+                "{path}[{i}].hold_back must leave a stable prefix and be zero at the terminal stage"
+            ));
+        }
+        let WorkflowNode::Loop { setup, body, .. } = &nodes[start + i + 1] else {
+            errors.push(format!("{path}[{i}] requires a consumer loop"));
+            continue;
+        };
+        let mut publications = Vec::new();
+        fn collect<'a>(n: &'a WorkflowNode, out: &mut Vec<&'a WorkflowNode>) {
+            match n {
+                WorkflowNode::Emit { .. } => out.push(n),
+                WorkflowNode::Sequence { nodes } => {
+                    for n in nodes {
+                        collect(n, out);
+                    }
+                }
+                WorkflowNode::Loop { setup, body, .. } => {
+                    collect(setup, out);
+                    collect(body, out);
+                }
+                WorkflowNode::Branch { cases, default, .. } => {
+                    for n in cases.values().chain(default.as_deref()) {
+                        collect(n, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        collect(setup, &mut publications);
+        collect(body, &mut publications);
+        let valid = if i + 1 == edges.len() {
+            matches!(body.as_ref(), WorkflowNode::Sequence{nodes} if matches!(nodes.last(),Some(WorkflowNode::Emit{mode:crate::WorkflowEmitMode::Append,when:None,valid_length:None,..})))
+                && publications.len() == 1
+        } else {
+            publications.is_empty()
+        };
+        if !valid {
+            errors.push(format!("{path}[{i}] consumers can publish only one unconditional append at the end of the last loop"));
+        }
+    }
 }
 
 #[cfg(test)]

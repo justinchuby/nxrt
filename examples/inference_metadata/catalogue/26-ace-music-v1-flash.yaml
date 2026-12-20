@@ -134,6 +134,8 @@ pipeline:
           sample_rate_hz: 48000
           channels: 2
           delivery: streaming
+          # Link channel peaks when the caller requests PCM16. Float samples pass through.
+          prevent_clipping: true
     components:
       text_tower:
         implementation: { kind: onnx, artifact: ace_music_v1_flash/text_tower.onnx.textproto }

@@ -539,17 +539,7 @@ fn private_fp32_producer<'a>(
 
 /// A bias-free projection with the right matrix supplied in `[N,K]` order.
 pub fn is_transposed_gemm(graph: &Graph, node: &Node) -> bool {
-    node.is_default_domain()
-        && node.op_type == "Gemm"
-        && node.overload.is_empty()
-        && !node.has_runtime_artifact()
-        && matches!(node.inputs.as_slice(), [Some(_), Some(_)])
-        && matches!(node.outputs.as_slice(), [Some(_)])
-        && node.attributes.len() == 1
-        && node.attr("transB").and_then(Attribute::as_int) == Some(1)
-        && graph
-            .effective_opset(node)
-            .is_some_and(|v| v >= crate::gemm::ND_GEMM_OPSET)
+    crate::gemm::projection_trans_b(graph, node) == Some(true)
 }
 
 fn projection_rhs(

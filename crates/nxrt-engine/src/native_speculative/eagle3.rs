@@ -195,7 +195,8 @@ impl GgufEagle3Runner {
             None
         };
 
-        let (k,v)=policy.cache_types(); let (key_dtype,value_dtype)=(k.data_type(),v.data_type());
+        let (k, v) = policy.cache_types();
+        let (key_dtype, value_dtype) = (k.data_type(), v.data_type());
         let options = mobius_gguf::BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit,
@@ -204,8 +205,14 @@ impl GgufEagle3Runner {
             max_nodes: onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: policy.graph_bytes.get(),
         };
-        let mut built = mobius_gguf::build_eagle3_sidecar(&eagle_group, trunk_group.as_ref(), options)
-            .with_context(|| format!("build EAGLE-3 graphs from '{}'", path.display()))?;
+        let mut built =
+            mobius_gguf::build_eagle3_sidecar(&eagle_group, trunk_group.as_ref(), options)
+                .with_context(|| format!("build EAGLE-3 graphs from '{}'", path.display()))?;
+        for graph in [&mut built.encoder_graph, &mut built.decoder_graph] {
+            policy
+                .packed_activation_arithmetic
+                .stamp_model_metadata(graph);
+        }
 
         let trunk_tap_slots = built
             .metadata
@@ -213,14 +220,27 @@ impl GgufEagle3Runner {
             .with_context(|| format!("bind EAGLE-3 sidecar '{}' to target", path.display()))?;
 
         let max_len = context_limit.map_or(DEFAULT_EAGLE3_MAX_LEN, |n| n.get());
-        use nxrt_session::kv_storage::{specialize,CachePort};
-specialize(&mut built.decoder_graph,[("ctx_k","present_k",key_dtype),("ctx_v","present_v",value_dtype)].map(|(input,output,dtype)|CachePort{input:Some(input),output:Some(output),dtype})).map_err(anyhow::Error::msg)?;
-let m = &built.metadata;
+        use nxrt_session::kv_storage::{CachePort, specialize};
+        specialize(
+            &mut built.decoder_graph,
+            [
+                ("ctx_k", "present_k", key_dtype),
+                ("ctx_v", "present_v", value_dtype),
+            ]
+            .map(|(input, output, dtype)| CachePort {
+                input: Some(input),
+                output: Some(output),
+                dtype,
+            }),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let m = &built.metadata;
         let elements = [1, m.num_kv_heads, max_len, m.head_dim]
             .iter()
             .try_fold(1usize, |acc, &d| acc.checked_mul(d))
             .context("EAGLE-3 KV cache byte size overflow")?;
-        let total_kv_bytes = elements.checked_mul(key_dtype.byte_size()+value_dtype.byte_size())
+        let total_kv_bytes = elements
+            .checked_mul(key_dtype.byte_size() + value_dtype.byte_size())
             .context("EAGLE-3 total KV byte size overflow")?;
         anyhow::ensure!(
             total_kv_bytes <= MAX_EAGLE3_KV_BYTES,
@@ -264,14 +284,23 @@ let m = &built.metadata;
         )
         .with_context(|| format!("load EAGLE-3 decoder session from '{}'", path.display()))?;
 
-        let per_kv_bytes=elements*key_dtype.byte_size().max(value_dtype.byte_size()); let mut zeros = Vec::new();
+        let per_kv_bytes = elements * key_dtype.byte_size().max(value_dtype.byte_size());
+        let mut zeros = Vec::new();
         zeros
             .try_reserve_exact(per_kv_bytes)
             .with_context(|| format!("fallibly reserve {per_kv_bytes} bytes for EAGLE-3 KV"))?;
         zeros.resize(per_kv_bytes, 0u8);
         let kv_shape = vec![1, m.num_kv_heads, max_len, m.head_dim];
-        let kv_k = Tensor::from_raw(key_dtype, kv_shape.clone(), &zeros[..elements*key_dtype.byte_size()])?;
-        let kv_v = Tensor::from_raw(value_dtype, kv_shape, &zeros[..elements*value_dtype.byte_size()])?;
+        let kv_k = Tensor::from_raw(
+            key_dtype,
+            kv_shape.clone(),
+            &zeros[..elements * key_dtype.byte_size()],
+        )?;
+        let kv_v = Tensor::from_raw(
+            value_dtype,
+            kv_shape,
+            &zeros[..elements * value_dtype.byte_size()],
+        )?;
 
         tracing::info!(
             path = %path.display(),
@@ -385,10 +414,10 @@ let m = &built.metadata;
         }
         let ids: Vec<i64> = tokens.iter().map(|&t| i64::from(t)).collect();
         let pos: Vec<i64> = (0..s).map(|i| (start_pos + i) as i64).collect();
-        let mut scratch=Vec::new();
-let ctx_k=super::kv_rows::prefix(&self.kv_k,start_pos,active_ctx,&mut scratch)?;
-let ctx_v=super::kv_rows::prefix(&self.kv_v,start_pos,active_ctx,&mut scratch)?;
-let ids_t = Tensor::from_i64(&[1, s], &ids)?;
+        let mut scratch = Vec::new();
+        let ctx_k = super::kv_rows::prefix(&self.kv_k, start_pos, active_ctx, &mut scratch)?;
+        let ctx_v = super::kv_rows::prefix(&self.kv_v, start_pos, active_ctx, &mut scratch)?;
+        let ids_t = Tensor::from_i64(&[1, s], &ids)?;
         let g_t = Tensor::from_f32(&[1, s, h], g_rows)?;
         let pos_t = Tensor::from_i64(&[1, s], &pos)?;
         let mask_t = Tensor::from_f32(&[1, 1, s, kv_len], &mask)?;
@@ -409,9 +438,9 @@ let ids_t = Tensor::from_i64(&[1, s], &ids)?;
         let prenorm = outputs[0]
             .try_as_slice_f32()
             .context("EAGLE-3 prenorm must be F32")?;
-        super::kv_rows::write(&mut self.kv_k,&outputs[1],start_pos,s)?;
-super::kv_rows::write(&mut self.kv_v,&outputs[2],start_pos,s)?;
-self.kv_len = start_pos + s;
+        super::kv_rows::write(&mut self.kv_k, &outputs[1], start_pos, s)?;
+        super::kv_rows::write(&mut self.kv_v, &outputs[2], start_pos, s)?;
+        self.kv_len = start_pos + s;
 
         let raw_id = i64::from_le_bytes(
             outputs[3].as_bytes()[..8]

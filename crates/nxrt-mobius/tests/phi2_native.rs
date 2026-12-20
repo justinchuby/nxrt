@@ -361,7 +361,7 @@ fn assert_fixture_with_ffn(layout: Layout, dtype: DataType, export: bool, feed_f
         || Ok(()),
     )
     .unwrap();
-    let model = runtime_cache::apply(gguf::build(&admitted_group, options()).unwrap(),dtype);
+    let model = runtime_cache::apply(gguf::build(&admitted_group, options()).unwrap(), dtype);
     let original_rotary = index
         .metadata
         .insert(
@@ -371,14 +371,18 @@ fn assert_fixture_with_ffn(layout: Layout, dtype: DataType, export: bool, feed_f
         .unwrap();
     // Counterfactual interpretation of the same original weights: rotate every
     // head channel instead of the actual declared four-channel prefix.
-    let wrong_full_graph = gguf::inspect_headers(&index, options(), None)
-        .unwrap()
-        .graph()
-        .clone();
+    let inspected = gguf::inspect_headers(&index, options(), None).unwrap();
+    let mut wrong_full_graph = inspected.graph().clone();
+    runtime_cache::graph(
+        &mut wrong_full_graph,
+        &mut inspected.decoder_abi().clone(),
+        dtype,
+    );
     index
         .metadata
         .insert("phi2.rope.dimension_count", original_rotary);
-    let full_graph = runtime_cache::apply(gguf::build(&admitted_group, options()).unwrap(),dtype).graph;
+    let full_graph =
+        runtime_cache::apply(gguf::build(&admitted_group, options()).unwrap(), dtype).graph;
     let make_session = |graph| {
         InferenceSession::builder()
             .model_graph_with_keyed_weights(
@@ -574,4 +578,5 @@ fn phi2_declared_nonfourfold_ffn_executes_original_geometry() {
     assert_fixture_with_ffn(Layout::Fused, DataType::Float32, false, 40);
 }
 
-#[path="support/runtime_cache.rs"] mod runtime_cache;
+#[path = "support/runtime_cache.rs"]
+mod runtime_cache;

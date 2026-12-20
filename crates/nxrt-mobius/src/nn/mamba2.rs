@@ -336,14 +336,13 @@ impl Module for Mamba2Mixer {
             y_ssm
         };
 
-        let z_act = op.unary("Swish", &z)?;
         if cfg.norm_before_gate {
             if let Some(norm) = &self.norm {
                 y = self.apply_group_rms_norm(op, y, norm)?;
             }
-            y = op.mul(&y, &z_act)?;
+            y = super::Activation::Silu.gated(op, z, y)?;
         } else {
-            y = op.mul(&y, &z_act)?;
+            y = super::Activation::Silu.gated(op, z, y)?;
             if let Some(norm) = &self.norm {
                 y = self.apply_group_rms_norm(op, y, norm)?;
             }

@@ -13,14 +13,16 @@ pub struct FixedCapacityHostDecoder {
 }
 
 impl FixedCapacityHostDecoder {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         sources: &[nxrt_loader::AdmittedWeightSource],
         options: nxrt_mobius::gguf::BuildOptions,
-        (initial, larger, types): (usize, usize, (DataType,DataType)),
+        (initial, larger, types): (usize, usize, (DataType, DataType)),
         resources: nxrt_ep_cpu::CpuMemoryResources,
         scope: crate::ProcessorAllocationScope,
         mapping: Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>,
         load_limits: nxrt_loader::OnnxLoadLimits,
+        arithmetic: nxrt_ir::packed_arithmetic::ArithmeticPreference,
     ) -> anyhow::Result<Self> {
         let pair = CapacityPair::build_sources(sources, options, types, initial, larger)
             .and_then(CapacityPair::with_logical_prefix)
@@ -41,8 +43,10 @@ impl FixedCapacityHostDecoder {
             nxrt_session::HostExecutorFunding::new(scope.host_resource_funding()?)?,
         );
         let (plan, active, target) = PairedImport::prepare(&pair, |model, weights| {
+            let mut graph = model.graph.clone();
+            arithmetic.stamp_model_metadata(&mut graph);
             let builder = InferenceSession::builder()
-                .model_graph_with_keyed_weights(model.graph.clone(), weights.to_vec())
+                .model_graph_with_keyed_weights(graph, weights.to_vec())
                 .load_limits(load_limits)
                 .runtime_policy(crate::native_decode_device::session_runtime_policy())
                 .option("optimization", "none")
@@ -581,7 +585,7 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
             max_nodes: config.onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: config.gguf_import.graph_bytes.get(),
         },
-        (DataType::Float16,DataType::Float16),
+        (DataType::Float16, DataType::Float16),
         8,
         16,
     )

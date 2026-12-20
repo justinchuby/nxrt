@@ -1239,3 +1239,119 @@ fn fourier_features_preserve_phase_and_distinct_bindings() {
         }
     }
 }
+
+#[test]
+fn channels_last_filter_packs_once_without_mil_transpose() {
+    let order: Vec<_> = lower::filter_indices([2, 2, 1, 3]).collect();
+    assert_eq!(order, [0, 2, 4, 1, 3, 5, 6, 8, 10, 7, 9, 11]);
+    for dtype in [DataType::Float16, DataType::Float32] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(dtype, static_shape([1, 2, 4, 5]));
+        let data: Vec<_> = (0..12).map(|x| x as f32).collect();
+        let raw = if dtype == DataType::Float16 {
+            let half: Vec<_> = data.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+            weight(&mut g, dtype, &[2, 1, 3, 2], &half)
+        } else {
+            weight(&mut g, dtype, &[2, 1, 3, 2], &data)
+        };
+        let view = g.create_value(dtype, static_shape([2, 2, 1, 3]));
+        let y = g.create_value(dtype, static_shape([1, 2, 4, 3]));
+        g.set_inputs(vec![x]);
+        g.set_outputs(vec![y]);
+        let mut t = Node::new(NodeId(0), "Transpose", vec![Some(raw)], vec![view]);
+        t.attributes
+            .insert("perm".into(), Attribute::Ints(vec![0, 3, 1, 2]));
+        g.insert_node(t);
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Conv",
+            vec![Some(x), Some(view)],
+            vec![y],
+        ));
+        let compile = |g: &Graph| {
+            if dtype == DataType::Float16 {
+                lower::plan(g, true)
+            } else {
+                plan(g)
+            }
+        };
+        if dtype == DataType::Float16 {
+            lower::plan(&g, false).unwrap();
+        }
+        let p = compile(&g).unwrap();
+        let program = p
+            .graph
+            .program(&p.outputs, &[ane::DataType::Float16])
+            .unwrap();
+        assert_eq!(program.feed_tensors().len(), 1);
+        let mil = program.mil().unwrap();
+        assert!(!mil.text.contains("transpose("), "{}", mil.text);
+        assert!(mil.text.contains("conv("), "{}", mil.text);
+        g.add_input(raw);
+        assert!(compile(&g).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn channels_last_filter_matches_ane_output() {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::{DeviceId, compute_contiguous_strides};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let dtype = DataType::Float32;
+    let src = [1, 4, 8, 10];
+    let dst = [1, 8, 7, 8];
+    let x = g.create_value(dtype, static_shape(src));
+    let data: Vec<_> = (0..320).map(|i| ((i * 3 % 17) as f32 - 8.) / 8.).collect();
+    let weights: Vec<_> = (0..192).map(|i| ((i * 7 % 13) as f32 - 6.) / 8.).collect();
+    let raw = weight(&mut g, dtype, &[8, 2, 3, 4], &weights);
+    let w = op(
+        &mut g,
+        "Transpose",
+        &[raw],
+        &[8, 4, 2, 3],
+        &[("perm", Attribute::Ints(vec![0, 3, 1, 2]))],
+    );
+    let y = op(&mut g, "Conv", &[x, w], &dst, &[]);
+    g.set_inputs(vec![x]);
+    g.set_outputs(vec![y]);
+    let kernel = crate::AneExecutionProvider
+        .compile_fp32_with_fp16_compute(&g)
+        .unwrap();
+    let mut out = vec![0f32; 448];
+    let xs = compute_contiguous_strides(&src).unwrap();
+    let ys = compute_contiguous_strides(&dst).unwrap();
+    let x = TensorView::new(
+        DevicePtr(data.as_ptr().cast()),
+        dtype,
+        &src,
+        &xs,
+        DeviceId::cpu(),
+    );
+    let y = TensorMut::new(
+        DevicePtrMut(out.as_mut_ptr().cast()),
+        dtype,
+        &dst,
+        &ys,
+        DeviceId::cpu(),
+    );
+    kernel.execute(&[x], &mut [y]).unwrap();
+    for o in 0..8 {
+        for row in 0..7 {
+            for col in 0..8 {
+                let mut sum = 0.;
+                for dy in 0..2 {
+                    for dx in 0..3 {
+                        for i in 0..4 {
+                            sum += data[(i * 8 + row + dy) * 10 + col + dx]
+                                * weights[((o * 2 + dy) * 3 + dx) * 4 + i];
+                        }
+                    }
+                }
+                assert_eq!(out[(o * 7 + row) * 8 + col], sum);
+            }
+        }
+    }
+}

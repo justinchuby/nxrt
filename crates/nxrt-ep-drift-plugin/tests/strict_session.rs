@@ -737,13 +737,13 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         )?,
         cpu.clone(),
     )?);
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum Source {
         Runtime,
         Inline,
         Mapped,
     }
-    for (dtype, k, n, source) in [
+    for ((dtype, k, n, source), gemm) in [
         (DataType::Uint8, 352, 5, Source::Runtime),
         (DataType::Uint8, 352, 32, Source::Runtime),
         // Cover the second subgroup iteration with one remaining packed block.
@@ -759,7 +759,11 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         (DataType::Uint8, 512, 133, Source::Inline),
         // The FP32 bank starts eight bytes into a sixteen-byte vector.
         (DataType::Uint8, 384, 133, Source::Inline),
-    ] {
+        (DataType::Uint8, 512, 133, Source::Mapped),
+    ]
+    .into_iter()
+    .flat_map(|case| [(case, false), (case, true)])
+    {
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 29);
         let rows = Dim::Symbolic(graph.intern_symbol("rows"));
@@ -865,7 +869,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         ));
         let swiglu = n == 32;
         let mut down_input = None;
-        let second = if dtype == DataType::Uint8 {
+        let second = if dtype == DataType::Uint8 && source != Source::Mapped {
             let width = if swiglu {
                 n
             } else if k == 384 {
@@ -1057,10 +1061,40 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
             );
         }
         let store = Arc::new(store);
+        // Keep decoded weights observable to prevent the reference provider
+        // from replacing the explicit FP32 dot product with a packed kernel.
+        let mut reference_graph = graph.clone();
+        let output_count = reference_graph.outputs().len();
+        reference_graph.add_output(decoded);
         let mut reference = InferenceSession::builder()
-            .model_graph(graph.clone(), store.clone())
+            .model_graph(reference_graph, store.clone())
             .execution_provider(cpu.clone())
+            .option("optimization", "none")
             .build()?;
+        // Compare both graph encodings to the same explicit CPU reference.
+        if gemm {
+            let projections: Vec<_> = graph
+                .nodes()
+                .values()
+                .filter(|node| node.op_type == "MatMul")
+                .cloned()
+                .collect();
+            for mut projection in projections {
+                let transpose = graph
+                    .value(projection.inputs()[1].unwrap())
+                    .producer()
+                    .unwrap();
+                projection.op_type = "Gemm".into();
+                projection.set_input(1, graph.node(transpose).inputs()[0]);
+                projection
+                    .attributes
+                    .insert("transB".into(), Attribute::Int(1));
+                graph.replace_node(projection.id(), projection);
+                graph.remove_node(transpose);
+            }
+            graph.validate().unwrap();
+        }
+        let source_nodes = graph.num_nodes();
         let mut session = InferenceSession::builder()
             .model_graph(graph, store)
             .execution_provider(provider.clone())
@@ -1080,12 +1114,18 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
                 .context("missing plugin node")?;
             let source = nxrt_session::plugin_interop::plugin_shape_graph(node)
                 .context("missing plugin source graph")?;
-            assert_eq!(source.nodes().len(), if swiglu { 11 } else { 6 });
+            assert_eq!(source.nodes().len(), source_nodes);
         }
         let weights = Tensor::from_raw(dtype, weight_shape, &bytes)?;
-        for rows in [1, 1, 19, 2, 2] {
+        // Alternate decode with verification and repeat a full prefill plus tail.
+        // Finish with a single-row tail and decode using different activation values.
+        for (step, rows) in [1, 1, 19, 2, 2, 1, 8, 1, 8, 1, 19, 19, 17, 1]
+            .into_iter()
+            .enumerate()
+        {
+            let sign = if step % 2 == 0 { 1.0 } else { -1.0 };
             let values = (0..rows * k)
-                .map(|index| (index % 23) as f32 / 16.0 - 0.5)
+                .map(|index| sign * ((index % 23) as f32 / 16.0 - 0.5))
                 .collect::<Vec<_>>();
             let x = Tensor::from_f32(&[rows, k], &values)?;
             let mut inputs = vec![("x", &x)];
@@ -1099,15 +1139,16 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
                 }
             }
             let expected = reference.run(&inputs)?;
+            let expected = &expected[..output_count];
             let before = unsafe { runs() };
             let actual = session.run(&inputs)?;
             assert_eq!(
                 unsafe { runs() },
                 before + expected.len(),
-                "packed rewrite did not execute"
+                "packed rewrite did not execute for {dtype:?} {source:?} K={k} N={n} gemm={gemm}"
             );
             assert_eq!(actual.len(), expected.len());
-            for (actual, expected) in actual.iter().zip(&expected) {
+            for (actual, expected) in actual.iter().zip(expected) {
                 assert_eq!(actual.shape, expected.shape);
                 for (index, (actual, expected)) in actual
                     .to_vec_f32()
@@ -1117,7 +1158,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
                 {
                     anyhow::ensure!(
                         (actual - expected).abs() <= 0.0002 * expected.abs().max(1.0),
-                        "{dtype:?} rows={rows} output[{index}], expected {expected}, got {actual}"
+                        "{dtype:?} {source:?} K={k} N={n} gemm={gemm} rows={rows} output[{index}], expected {expected}, got {actual}"
                     );
                 }
             }
@@ -1887,6 +1928,60 @@ fn check_scatter_nd(
             );
         }
         println!("PASS: strict FP32 ScatterND-{opset} {reduction} with {dtype:?} slice indices");
+    }
+    use nxrt_ir::Dim;
+    for depth in [1, 2] {
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 29);
+        let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+        let n = Dim::Symbolic(graph.intern_symbol("updates"));
+        let mut shape = vec![rows, Dim::Static(3)];
+        if depth == 2 {
+            shape.insert(1, Dim::Static(2));
+        }
+        let x = graph.create_named_value("x", DataType::Float32, shape.clone());
+        let i = graph.create_named_value("i", DataType::Int64, vec![n, Dim::Static(depth)]);
+        let u = graph.create_named_value("u", DataType::Float32, vec![n, Dim::Static(3)]);
+        let y = graph.create_named_value("y", DataType::Float32, shape);
+        for input in [x, i, u] {
+            graph.add_input(input);
+        }
+        graph.add_output(y);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "ScatterND",
+            vec![Some(x), Some(i), Some(u)],
+            vec![y],
+        ));
+        let mut session = build(graph)?;
+        for (rows, n, start) in [(2, 1, 1.), (5, 2, 2.), (5, 2, 7.), (2, 1, -1.)] {
+            let shape = if depth == 1 {
+                vec![rows, 3]
+            } else {
+                vec![rows, 2, 3]
+            };
+            let mut expected = vec![0.; shape.iter().product()];
+            let data = Tensor::from_f32(&shape, &expected)?;
+            let coords = if depth == 1 {
+                vec![-1, 0]
+            } else {
+                vec![-1, -1, 0, 0]
+            };
+            let index = Tensor::from_i64(&[n, depth], &coords[..n * depth])?;
+            let changes = [start, 2., 3., 4., 5., 6.];
+            let updates = Tensor::from_f32(&[n, 3], &changes[..n * 3])?;
+            let last = expected.len() - 3;
+            expected[last..].copy_from_slice(&changes[..3]);
+            if n == 2 {
+                expected[..3].copy_from_slice(&changes[3..]);
+            }
+            let result = session.run(&[("x", &data), ("i", &index), ("u", &updates)])?;
+            anyhow::ensure!(
+                result[0].shape == shape && result[0].to_vec_f32() == expected,
+                "dynamic ScatterND depth {depth}, shape {shape:?}, expected {expected:?}, got {:?}",
+                result[0].to_vec_f32()
+            );
+        }
     }
     Ok(())
 }
@@ -2814,6 +2909,39 @@ fn check_bit_cast(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> 
             output[0].as_bytes()
         );
         println!("PASS: strict BitCast {from:?} to {to:?} preserves raw storage");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_cast_like_dynamic_template() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    check_cast_like(&build)?;
+    for dtype in [DataType::Float32, DataType::BFloat16, DataType::Float16] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let seq = Dim::Symbolic(graph.intern_symbol("seq"));
+        let x = graph.create_named_value("x", dtype, static_shape([3]));
+        let target =
+            graph.create_named_value("template", DataType::Float32, vec![seq, Dim::Static(3)]);
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([3]));
+        graph.set_inputs(vec![x, target]);
+        graph.set_outputs(vec![y]);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "CastLike",
+            vec![Some(x), Some(target)],
+            vec![y],
+        ));
+        let mut session = build(graph)?;
+        let values = [1.0, 0.25, -2.5];
+        let x = elementary_contrib_tensor(dtype, &[3], &values)?;
+        for rows in [1, 5] {
+            let template = Tensor::from_f32(&[rows, 3], &vec![0.; rows * 3])?;
+            let out = session.run(&[("x", &x), ("template", &template)])?;
+            assert_eq!(out[0].to_vec_f32(), values);
+        }
     }
     Ok(())
 }
@@ -4665,6 +4793,28 @@ fn check_packed_rms_normalization(
             assert_eq!(outputs[1].shape, [dims[0], 1, 1]);
             assert_eq!(outputs[1].as_bytes(), encode(x_type, &inverse));
         }
+    }
+    // Weightless RMS uses a single broadcast scalar for every head.
+    let mut unit = build(graph(
+        "RMSNormalization",
+        "",
+        DataType::Float32,
+        DataType::Float32,
+        &[2, 1, 3],
+        &[],
+        1,
+        false,
+    ))?;
+    let x = Tensor::from_f32(&[2, 1, 3], &data)?;
+    let scale = Tensor::from_f32(&[], &[1.])?;
+    let actual = unit.run(&[("x", &x), ("scale", &scale)])?;
+    assert_eq!(actual[0].shape, [2, 1, 3]);
+    for (row, out) in data
+        .chunks_exact(3)
+        .zip(actual[0].to_vec_f32().chunks_exact(3))
+    {
+        let rms = (row.iter().map(|x| x * x).sum::<f32>() / 3. + EPSILON).sqrt();
+        assert!(row.iter().zip(out).all(|(x, y)| (x / rms - y).abs() < 2e-6));
     }
     let dtype = DataType::Float16;
     let mut empty = build(graph(
@@ -6906,6 +7056,7 @@ fn check_causal_conv_with_state(
         (DataType::Float32, 29, false, 2, false, false),
         (DataType::Float16, 27, false, 1, true, true),
         (DataType::BFloat16, 27, false, 1, false, false),
+        (DataType::BFloat16, 29, false, 2, false, true),
         (DataType::Float32, 18, true, 1, true, true),
     ] {
         let history = (kernel - 1) * dilation;
@@ -6951,6 +7102,12 @@ fn check_causal_conv_with_state(
                 slots.push(state);
             }
             let y = graph.create_named_value("y", dtype, static_shape([batch, channels, chunk]));
+            if opset == 29 && dtype == DataType::BFloat16 {
+                let seq = Dim::Symbolic(graph.intern_symbol("chunk"));
+                let shape = vec![Dim::Static(batch), Dim::Static(channels), seq];
+                graph.value_mut(x).set_shape(shape.clone());
+                graph.value_mut(y).set_shape(shape);
+            }
             graph.add_output(y);
             let mut outputs = vec![y];
             if present {
@@ -6975,6 +7132,20 @@ fn check_causal_conv_with_state(
                     .insert("activation".into(), Attribute::String("silu".into()));
             }
             graph.insert_node(node);
+            if let Some(carry) =
+                state.filter(|_| matches!(dtype, DataType::Float16 | DataType::BFloat16))
+            {
+                let trace = graph.create_named_value(
+                    "trace",
+                    dtype,
+                    static_shape([batch, channels, history + chunk]),
+                );
+                graph.add_output(trace);
+                let mut concat =
+                    Node::new(NodeId(1), "Concat", vec![Some(carry), Some(x)], vec![trace]);
+                concat.attributes.insert("axis".into(), Attribute::Int(-1));
+                graph.insert_node(concat);
+            }
             graph
         };
         let expected_tensor = encode(dtype, vec![batch, channels, length], &expected)?;
@@ -7044,7 +7215,25 @@ fn check_causal_conv_with_state(
             if let Some(past) = past.as_ref() {
                 feeds.push(("past", past));
             }
-            let result = build(graph_for(chunk, past.is_some(), true))?.run(&feeds)?;
+            let mut session = build(graph_for(chunk, past.is_some(), true))?;
+            let result = session.run(&feeds)?;
+            if let Some(previous) = past
+                .as_ref()
+                .filter(|_| matches!(dtype, DataType::Float16 | DataType::BFloat16))
+            {
+                assert_eq!(
+                    session.graph().nodes().len(),
+                    1,
+                    "packed convolution and trace must share one partition"
+                );
+                let expected: Vec<_> = previous
+                    .as_bytes()
+                    .chunks_exact(history * 2)
+                    .zip(x.as_bytes().chunks_exact(chunk * 2))
+                    .flat_map(|(a, b)| a.iter().chain(b.iter()).copied())
+                    .collect();
+                assert_eq!(result[2].as_bytes(), expected);
+            }
             compare(
                 &result[0],
                 &encode(dtype, vec![batch, channels, chunk], &slice_rows(&expected))?,
@@ -11648,6 +11837,63 @@ fn check_top_k_payloads(path: &std::path::Path, device: &str) -> anyhow::Result<
         Arc::new(CpuExecutionProvider::new()?),
     )?);
 
+    // Runtime K prevents folding. Compare both output ports, including
+    // ties across workgroups and the packed index tail after K changes.
+    for (rows, width, largest) in [(1usize, 32768usize, true), (3, 4099, false)] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let count = Dim::Symbolic(graph.intern_symbol("count"));
+        let shape = vec![Dim::Static(rows), count];
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([rows, width]));
+        let k = graph.create_named_value("k", DataType::Int64, static_shape([1]));
+        let values = graph.create_named_value("values", DataType::Float32, shape.clone());
+        let indices = graph.create_named_value("indices", DataType::Int64, shape);
+        graph.add_input(x);
+        graph.add_input(k);
+        graph.add_output(values);
+        graph.add_output(indices);
+        let mut node = Node::new(
+            NodeId(0),
+            "TopK",
+            vec![Some(x), Some(k)],
+            vec![values, indices],
+        );
+        node.attributes
+            .insert("largest".into(), Attribute::Int(i64::from(largest)));
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_bytes(encode_model(&Model::new(&graph))?)
+            .execution_provider(provider.clone())
+            .build()?;
+        let scores: Vec<f32> = (0..rows * width)
+            .map(|i| ((i * 37) % 257) as f32 - 128.)
+            .collect();
+        let data = Tensor::from_f32(&[rows, width], &scores)?;
+        for size in [100usize, 7, 65, 100] {
+            let requested = Tensor::from_i64(&[1], &[size as i64])?;
+            let outs = session.run(&[("x", &data), ("k", &requested)])?;
+            let mut expected = Vec::new();
+            let mut expected_indices = Vec::new();
+            for row in scores.chunks_exact(width) {
+                let mut order: Vec<_> = (0..width).collect();
+                order.sort_by(|&a, &b| {
+                    if largest {
+                        row[b].total_cmp(&row[a])
+                    } else {
+                        row[a].total_cmp(&row[b])
+                    }
+                });
+                for &index in &order[..size] {
+                    expected.push(row[index]);
+                    expected_indices.push(index as i64);
+                }
+            }
+            assert_eq!(outs[0].shape, [rows, size]);
+            assert_eq!(outs[0].to_vec_f32(), expected);
+            assert_eq!(outs[1].to_vec_i64(), expected_indices);
+        }
+    }
+
     let build = |dtype, opset, axis, largest, wrong_attribute| {
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), opset);
@@ -15527,6 +15773,48 @@ fn strict_narrow_add() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_dynamic_half_attention() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let seq = Dim::Symbolic(graph.intern_symbol("keys"));
+        let q = graph.create_named_value("q", dtype, static_shape([1, 4, 2, 8]));
+        let kv_shape = vec![Dim::Static(1), Dim::Static(2), seq, Dim::Static(8)];
+        let k = graph.create_named_value("k", dtype, kv_shape.clone());
+        let v = graph.create_named_value("v", dtype, kv_shape);
+        let y = graph.create_named_value("y", dtype, static_shape([1, 4, 2, 8]));
+        graph.set_inputs(vec![q, k, v]);
+        graph.set_outputs(vec![y]);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q), Some(k), Some(v)],
+            vec![y],
+        ));
+        let mut session = build(graph)?;
+        let tensor = elementary_contrib_tensor;
+        let query = tensor(dtype, &[1, 4, 2, 8], &[0.; 64])?;
+        for keys in [3, 9, 3] {
+            let shape = [1, 2, keys, 8];
+            let key = tensor(dtype, &shape, &vec![1.; 16 * keys])?;
+            let values = (0..16 * keys).map(|i| (i / 8) as f32).collect::<Vec<_>>();
+            let value = tensor(dtype, &shape, &values)?;
+            let actual = session.run(&[("q", &query), ("k", &key), ("v", &value)])?;
+            let expected = (0..64)
+                .map(|i| (i / 32 * keys + keys / 2) as f32)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual[0].as_bytes(),
+                tensor(dtype, &[1, 4, 2, 8], &expected)?.as_bytes()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_narrow_add_refuses_unbounded_caller_output() -> anyhow::Result<()> {
     use nxrt_memory_api::{
         AllocationReleaseOutcome, DeviceAllocator, DeviceKey, HostAllocator, MemoryError,
@@ -19178,10 +19466,6 @@ fn check_signal_windows(
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_signal_windows() -> anyhow::Result<()> {
-    anyhow::ensure!(
-        std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY").is_some(),
-        "Set NXRT_ML_DRIFT_BACKEND_LIBRARY to the native Drift backend library"
-    );
     let path = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").ok_or_else(|| {
             anyhow::anyhow!("Set NXRT_ML_DRIFT_TEST_PLUGIN to the nxrt Drift EP plugin library")
@@ -19718,6 +20002,39 @@ fn check_window_pool(
     Ok(())
 }
 
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_symbolic_split_changes_sequence_length() -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let seq = Dim::Symbolic(graph.intern_symbol("seq"));
+    let mut data = |name, width| {
+        graph.create_named_value(
+            name,
+            DataType::Float32,
+            vec![Dim::Static(1), seq, Dim::Static(width)],
+        )
+    };
+    let x = data("x", 5);
+    let a = data("a", 2);
+    let b = data("b", 3);
+    let sizes = graph.create_named_value("sizes", DataType::Int64, static_shape([2]));
+    graph.set_inputs(vec![x, sizes]);
+    graph.set_outputs(vec![a, b]);
+    let mut node = Node::new(NodeId(0), "Split", vec![Some(x), Some(sizes)], vec![a, b]);
+    node.attributes.insert("axis".into(), Attribute::Int(-1));
+    graph.insert_node(node);
+    let mut session = strict_test_builder()?(graph)?;
+    let sizes = Tensor::from_i64(&[2], &[2, 3])?;
+    for rows in [2, 1, 7] {
+        let data = Tensor::from_f32(&[1, rows, 5], &[1., 2., 3., 4., 5.].repeat(rows))?;
+        let outputs = session.run(&[("x", &data), ("sizes", &sizes)])?;
+        assert_eq!(outputs[0].to_vec_f32(), [1., 2.].repeat(rows));
+        assert_eq!(outputs[1].to_vec_f32(), [3., 4., 5.].repeat(rows));
+    }
+    Ok(())
+}
+
 fn check_split(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let x = Tensor::from_f32(&[2, 5], &[1., 2., 3., 4., 5., 6., 7., 8., 9., 10.])?;
     let sizes = Tensor::from_i64(&[2], &[2, 3])?;
@@ -20017,6 +20334,95 @@ fn check_trilu(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> any
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_arg_reduction_dynamic_rows_and_wide_ties() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    for dtype in [DataType::Int64, DataType::Float32] {
+        for (op, axis, last, keep) in [
+            ("ArgMax", -1, 0, 1),
+            ("ArgMax", -1, 1, 0),
+            ("ArgMin", 0, 1, 0),
+            ("ArgMin", -1, 0, 0),
+        ] {
+            let mut graph = Graph::new();
+            graph.set_opset_import("", 29);
+            let seq = Dim::Symbolic(graph.intern_symbol("seq"));
+            let x = graph.create_named_value("x", dtype, vec![seq, Dim::Static(5)]);
+            let out = if axis == 0 {
+                static_shape([5])
+            } else if keep == 1 {
+                vec![seq, Dim::Static(1)]
+            } else {
+                vec![seq]
+            };
+            let y = graph.create_named_value("y", DataType::Int64, out);
+            graph.set_inputs(vec![x]);
+            graph.set_outputs(vec![y]);
+            let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
+            for (name, val) in [
+                ("axis", axis),
+                ("keepdims", keep),
+                ("select_last_index", last),
+            ] {
+                node.attributes.insert(name.into(), Attribute::Int(val));
+            }
+            graph.insert_node(node);
+            let mut session = build(graph)?;
+            for rows in [3, 1, 4] {
+                let values = if dtype == DataType::Int64 {
+                    Tensor::from_i64(
+                        &[rows, 5],
+                        &[i64::MAX - 1, i64::MAX, i64::MIN, i64::MAX, i64::MIN + 1].repeat(rows),
+                    )?
+                } else {
+                    Tensor::from_f32(&[rows, 5], &[0., 5., -3., 5., 2.].repeat(rows))?
+                };
+                let actual = session.run(&[("x", &values)])?;
+                let expected = if axis == 0 {
+                    vec![(rows - 1) as i64; 5]
+                } else if op == "ArgMin" {
+                    vec![2; rows]
+                } else {
+                    vec![if last == 1 { 3 } else { 1 }; rows]
+                };
+                assert_eq!(
+                    actual[0].to_vec_i64(),
+                    expected,
+                    "{dtype:?} {op} {axis} {last}"
+                );
+            }
+        }
+    }
+    // Preserve odd, padded rows and the high word of graph-local indices.
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2, 3, 5]));
+    let indices = graph.create_named_value("indices", DataType::Int64, static_shape([2, 2, 1, 5]));
+    let y = graph.create_named_value("y", DataType::Int64, static_shape([2, 2, 1]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    for (id, name, source, destination, axis, keep) in [
+        (0, "ArgMax", x, indices, 2, 1),
+        (1, "ArgMin", indices, y, -1, 0),
+    ] {
+        let mut node = Node::new(NodeId(id), name, vec![Some(source)], vec![destination]);
+        for (key, n) in [("axis", axis), ("keepdims", keep), ("select_last_index", 1)] {
+            node.attributes.insert(key.into(), Attribute::Int(n));
+        }
+        graph.insert_node(node);
+    }
+    let mut session = build(graph)?;
+    assert_eq!(session.graph().nodes().len(), 1);
+    let data: Vec<f32> = (0..60)
+        .map(|i| f32::from((i / 5) % 3 == (i / 15 + i % 5) % 3))
+        .collect();
+    let input = Tensor::from_f32(&[2, 2, 3, 5], &data)?;
+    let result = session.run(&[("x", &input)])?;
+    assert_eq!(result[0].to_vec_i64(), [3, 2, 4, 3]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_numeric_cast() -> anyhow::Result<()> {
     let path = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").ok_or_else(|| {
@@ -20078,6 +20484,7 @@ fn strict_numeric_cast() -> anyhow::Result<()> {
     for (from, to) in [
         (DataType::Bool, DataType::Int64),
         (DataType::Int32, DataType::Int64),
+        (DataType::Float32, DataType::Bool),
         (DataType::Float32, DataType::Float32),
         (DataType::Float32, DataType::Float16),
         (DataType::Float32, DataType::BFloat16),
@@ -22662,6 +23069,107 @@ fn strict_rotary_position_lowering() -> anyhow::Result<()> {
     check_rotary(strict_test_builder()?)
 }
 
+#[test]
+#[ignore = "requires built Drift plugin and native Metal backend libraries"]
+fn strict_mapped_half_projection() -> anyhow::Result<()> {
+    use nxrt_ep_api::{
+        ExecutionProvider as _, resources::ExecutionResources, sources::ResourceMappingAdmission,
+    };
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    let plugin = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the Drift Metal plugin")?,
+    );
+    let manager = ProcessMemoryManager::new()?;
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        64 << 20,
+        0,
+    )));
+    let memory = CpuBufferMemory::governed(&manager, books)?;
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        CpuMemoryResources::default().with_buffer_memory(memory)?,
+    )?);
+    let domain = cpu.resource_domain().context("governed Host domain")?;
+    let mapping = Arc::new(ResourceMappingAdmission::new(
+        domain.funding(DeviceKey::HOST)?,
+    )?);
+    let provider = strict_provider_with_cpu(&plugin, "metal", cpu.clone())?;
+    let (n, k) = (128, 256);
+    for (dtype, offset) in [DataType::Float16, DataType::BFloat16]
+        .into_iter()
+        .flat_map(|dtype| [(dtype, 36), (dtype, 38)])
+    {
+        let encode = |x: f32| {
+            if dtype == DataType::Float16 {
+                half::f16::from_f32(x).to_bits().to_le_bytes()
+            } else {
+                half::bf16::from_f32(x).to_bits().to_le_bytes()
+            }
+        };
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+        let x = graph.create_named_value("x", dtype, vec![rows, Dim::Static(k)]);
+        let w = graph.create_named_value("w", dtype, static_shape([n, k]));
+        let y = graph.create_named_value("y", dtype, vec![rows, Dim::Static(n)]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("weights.bin");
+        // Both word and half-word offsets have unrelated bytes on both sides.
+        let bytes = (0..n * k)
+            .flat_map(|i| encode(if i % k == i / k { 2. } else { 0. }))
+            .collect::<Vec<_>>();
+        let mut backing = vec![0x55; bytes.len() + (64 << 10)];
+        backing[offset..offset + bytes.len()].copy_from_slice(&bytes);
+        std::fs::write(&path, backing)?;
+        let mut store = nxrt_loader::WeightStore::with_mapping_admission(mapping.clone());
+        store.map_external(&path)?;
+        graph.set_initializer(
+            w,
+            WeightRef::External {
+                path,
+                offset,
+                length: bytes.len(),
+                dtype,
+                dims: vec![n, k],
+            },
+        );
+        let mut gemm = Node::new(NodeId(0), "Gemm", vec![Some(x), Some(w)], vec![y]);
+        gemm.attributes.insert("transB".into(), Attribute::Int(1));
+        graph.insert_node(gemm);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(store))
+            .execution_provider(provider.clone())
+            .execution_resources(Arc::new(ExecutionResources::new(domain.clone(), vec![])?))
+            .build()?;
+        assert!(session.execution_provider_fallback_report().is_none());
+        assert_eq!(session.graph().nodes().len(), 1);
+        assert_eq!(
+            session.graph().nodes().values().next().unwrap().op_type,
+            "NativePluginFused"
+        );
+        for (step, rows) in [1, 37, 1].into_iter().enumerate() {
+            let sample = |i: usize| ((i + step) % 29) as f32 - 14.;
+            let input = (0..rows * k)
+                .flat_map(|i| encode(sample(i)))
+                .collect::<Vec<_>>();
+            let expected = (0..rows * n)
+                .flat_map(|i| encode(2. * sample(i / n * k + i % n)))
+                .collect::<Vec<_>>();
+            let feed = Tensor::from_raw(dtype, vec![rows, k], &input)?;
+            let outputs = session.run(&[("x", &feed)])?;
+            assert_eq!(outputs[0].dtype, dtype);
+            assert_eq!(outputs[0].shape, [rows, n]);
+            assert_eq!(outputs[0].as_bytes(), expected);
+        }
+    }
+    Ok(())
+}
+
 fn resident_projection_graph() -> Graph {
     let mut graph = Graph::new();
     graph.set_opset_import("", 14);
@@ -22827,10 +23335,6 @@ fn strict_recurrent_admission() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_session() -> anyhow::Result<()> {
-    anyhow::ensure!(
-        std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY").is_some(),
-        "Set NXRT_ML_DRIFT_BACKEND_LIBRARY to the native Drift backend library"
-    );
     let path = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").ok_or_else(|| {
             anyhow::anyhow!("Set NXRT_ML_DRIFT_TEST_PLUGIN to the nxrt Drift EP plugin library")
@@ -22874,7 +23378,9 @@ fn strict_session() -> anyhow::Result<()> {
     if is_metal {
         let backend = std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY")
             .map(PathBuf::from)
-            .expect("backend path validated above");
+            .unwrap_or_else(|| {
+                path.with_file_name(libloading::library_filename("nxrt_drift_metal"))
+            });
         check_metal_shared_tensor_handoff(build, &backend)?;
         check_metal_shared_tensor_batch(build, &backend)?;
     }
@@ -24573,6 +25079,57 @@ fn strict_session() -> anyhow::Result<()> {
     check_conv_transpose(build)?;
     check_trilu(build)?;
 
+    let mut dynamic = Graph::new();
+    dynamic.set_opset_import(String::new(), 29);
+    let n = Dim::Symbolic(dynamic.intern_symbol("bound_count"));
+    let data = dynamic.create_named_value("tokens", DataType::Int64, static_shape([2, 4]));
+    let starts = dynamic.create_named_value("starts", DataType::Int64, vec![n]);
+    let ends = dynamic.create_named_value("ends", DataType::Int64, vec![n]);
+    let result = dynamic.create_named_value("out", DataType::Int64, static_shape([1, 4]));
+    for input in [data, starts, ends] {
+        dynamic.add_input(input);
+    }
+    dynamic.add_output(result);
+    dynamic.insert_node(Node::new(
+        NodeId(0),
+        "Slice",
+        vec![Some(data), Some(starts), Some(ends)],
+        vec![result],
+    ));
+    let template = dynamic.create_named_value("template", DataType::Int64, static_shape([1, 2]));
+    let mut literal = Node::new(NodeId(1), "Constant", vec![], vec![template]);
+    literal.attributes.insert(
+        "value".into(),
+        Attribute::Tensor(TensorData::from_raw(
+            DataType::Int64,
+            vec![1, 2],
+            [3_i64, -4].map(i64::to_le_bytes).concat(),
+        )),
+    );
+    dynamic.insert_node(literal);
+    dynamic.add_output(template);
+    let mut dynamic = build(dynamic)?;
+    let tokens = Tensor::from_i64(&[2, 4], &[1, 2, 3, 4, 5, 6, 7, 8])?;
+    for (starts, ends, expected) in [
+        (vec![0], vec![1], [1, 2, 3, 4]),
+        (vec![-1, 0], vec![2, 4], [5, 6, 7, 8]),
+        (vec![1], vec![2], [5, 6, 7, 8]),
+    ] {
+        let starts = Tensor::from_i64(&[starts.len()], &starts)?;
+        let ends = Tensor::from_i64(&[ends.len()], &ends)?;
+        let out = dynamic.run(&[("tokens", &tokens), ("starts", &starts), ("ends", &ends)])?;
+        anyhow::ensure!(
+            out[1].to_vec_i64() == [3, -4],
+            "strict Constant template changed: {:?}",
+            out[1].to_vec_i64()
+        );
+        anyhow::ensure!(
+            out[0].to_vec_i64() == expected,
+            "dynamic Slice expected {expected:?}, got {:?}",
+            out[0].to_vec_i64()
+        );
+    }
+
     let mut slice = Graph::new();
     slice.set_opset_import(String::new(), 14);
     let rows = nxrt_ir::Dim::Symbolic(nxrt_ir::SymbolId(0));
@@ -25477,48 +26034,290 @@ fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_int64_mask_cast() -> anyhow::Result<()> {
-    let mut graph = Graph::new();
-    graph.set_opset_import("", 18);
     let words = [0i64, 1, -1, 1i64 << 32, i64::MIN, i64::MAX, 0];
-    let dims = static_shape([1, words.len()]);
-    let input = graph.create_named_value("input", DataType::Int64, dims.clone());
-    let mask = graph.create_named_value("mask", DataType::Bool, dims.clone());
-    // Include a compute consumer so default whole-partition placement admits the graph.
-    let casted = graph.create_named_value("casted", DataType::Float32, dims.clone());
-    let matrix = graph.create_named_value(
-        "matrix",
-        DataType::Float32,
-        static_shape([words.len(), words.len()]),
-    );
-    graph.add_input(matrix);
-    let output = graph.create_named_value("output", DataType::Float32, dims);
-    graph.add_input(input);
-    graph.add_output(output);
-    for (src, dst, to) in [
-        (input, mask, DataType::Bool),
-        (mask, casted, DataType::Float32),
+    let floats = [
+        0.0,
+        f32::from_bits(1),
+        -1.,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        -0.0,
+    ];
+    for (dtype, data) in [
+        (
+            DataType::Int64,
+            Tensor::from_i64(&[1, words.len()], &words)?,
+        ),
+        (
+            DataType::Float32,
+            Tensor::from_f32(&[1, floats.len()], &floats)?,
+        ),
     ] {
-        let mut cast = Node::new(NodeId(0), "Cast", vec![Some(src)], vec![dst]);
-        cast.attributes
-            .insert("to".into(), Attribute::Int(to as i64));
-        graph.insert_node(cast);
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 18);
+
+        let dims = static_shape([1, words.len()]);
+        let input = graph.create_named_value("input", dtype, dims.clone());
+        let mask = graph.create_named_value("mask", DataType::Bool, dims.clone());
+        // Include a compute consumer so default whole-partition placement admits the graph.
+        let casted = graph.create_named_value("casted", DataType::Float32, dims.clone());
+        let matrix = graph.create_named_value(
+            "matrix",
+            DataType::Float32,
+            static_shape([words.len(), words.len()]),
+        );
+        graph.add_input(matrix);
+        let output = graph.create_named_value("output", DataType::Float32, dims);
+        graph.add_input(input);
+        graph.add_output(output);
+        for (src, dst, to) in [
+            (input, mask, DataType::Bool),
+            (mask, casted, DataType::Float32),
+        ] {
+            let mut cast = Node::new(NodeId(0), "Cast", vec![Some(src)], vec![dst]);
+            cast.attributes
+                .insert("to".into(), Attribute::Int(to as i64));
+            graph.insert_node(cast);
+        }
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(casted), Some(matrix)],
+            vec![output],
+        ));
+        let mut eye = vec![0f32; words.len() * words.len()];
+        for i in 0..words.len() {
+            eye[i * (words.len() + 1)] = 1.;
+        }
+        let identity = Tensor::from_f32(&[words.len(), words.len()], &eye)?;
+        let mut session = strict_test_builder()?(graph)?;
+
+        assert_eq!(
+            session.run(&[("input", &data), ("matrix", &identity)])?[0].to_vec_f32(),
+            [0., 1., 1., 1., 1., 1., 0.]
+        );
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_int64_clip_projection() -> anyhow::Result<()> {
+    let values = [
+        i64::MIN,
+        -(1i64 << 32),
+        -1,
+        0,
+        1,
+        i64::from(u32::MAX),
+        i64::MAX,
+    ];
+    let n = values.len();
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let dims = static_shape([1, n]);
+    let x = graph.create_named_value("x", DataType::Int64, dims.clone());
+    let lo = graph.create_named_value("lo", DataType::Int64, vec![]);
+    let hi = graph.create_named_value("hi", DataType::Int64, vec![]);
+    let clipped = graph.create_named_value("clipped", DataType::Int64, dims.clone());
+    let casted = graph.create_named_value("casted", DataType::Float32, dims);
+    let w = graph.create_named_value("w", DataType::Float32, static_shape([n, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 1]));
+    for v in [x, lo, hi, w] {
+        graph.add_input(v);
+    }
+    graph.add_output(clipped);
+    graph.add_output(y);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Clip",
+        vec![Some(x), Some(lo), Some(hi)],
+        vec![clipped],
+    ));
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(clipped)], vec![casted]);
+    cast.attributes
+        .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+    graph.insert_node(cast);
     graph.insert_node(Node::new(
         NodeId(0),
         "MatMul",
-        vec![Some(casted), Some(matrix)],
-        vec![output],
+        vec![Some(casted), Some(w)],
+        vec![y],
     ));
-    let mut eye = vec![0f32; words.len() * words.len()];
-    for i in 0..words.len() {
-        eye[i * (words.len() + 1)] = 1.;
-    }
-    let identity = Tensor::from_f32(&[words.len(), words.len()], &eye)?;
     let mut session = strict_test_builder()?(graph)?;
-    let data = Tensor::from_i64(&[1, words.len()], &words)?;
-    assert_eq!(
-        session.run(&[("input", &data), ("matrix", &identity)])?[0].to_vec_f32(),
-        [0., 1., 1., 1., 1., 1., 0.]
+    let x = Tensor::from_i64(&[1, n], &values)?;
+    let w = Tensor::from_f32(&[n, 1], &[1.; 7])?;
+    for (lo, hi) in [(-3, 1i64 << 31), (7, -2), (i64::MIN, i64::MAX)] {
+        let lower = Tensor::from_i64(&[], &[lo])?;
+        let upper = Tensor::from_i64(&[], &[hi])?;
+        let outputs = session.run(&[("x", &x), ("lo", &lower), ("hi", &upper), ("w", &w)])?;
+        assert_eq!(outputs[0].to_vec_i64(), values.map(|v| v.max(lo).min(hi)));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_multi_row_attention_append() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let past = Dim::Symbolic(graph.intern_symbol("past"));
+    let total = Dim::Symbolic(graph.intern_symbol("total"));
+    let dtype = DataType::Float32;
+    let state = |s| vec![Dim::Static(1), Dim::Static(2), s, Dim::Static(1)];
+    let q = graph.create_named_value("q", dtype, static_shape([1, 2, 4]));
+    let k = graph.create_named_value("k", dtype, static_shape([1, 2, 2]));
+    let v = graph.create_named_value("v", dtype, static_shape([1, 2, 2]));
+    let pk = graph.create_named_value("pk", dtype, state(past));
+    let pv = graph.create_named_value("pv", dtype, state(past));
+    let y = graph.create_named_value("y", dtype, static_shape([1, 2, 4]));
+    let key = graph.create_named_value("key", dtype, state(total));
+    let value = graph.create_named_value("value", dtype, state(total));
+    graph.set_inputs(vec![q, k, v, pk, pv]);
+    graph.set_outputs(vec![y, key, value]);
+    let mut node = Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(v), None, Some(pk), Some(pv)],
+        vec![y, key, value],
     );
+    for (name, n) in [("q_num_heads", 4), ("kv_num_heads", 2), ("is_causal", 1)] {
+        node.attributes.insert(name.into(), Attribute::Int(n));
+    }
+    graph.insert_node(node);
+    let mut session = build(graph)?;
+    let q = Tensor::from_f32(&[1, 2, 4], &[0.; 8])?;
+    let k = Tensor::from_f32(&[1, 2, 2], &[1., 2., 3., 4.])?;
+    let v = Tensor::from_f32(&[1, 2, 2], &[2., 4., 8., 16.])?;
+    for n in [3, 4, 2, 128, 129, 3] {
+        let shape = [1, 2, n, 1];
+        let pk = Tensor::from_f32(&shape, &vec![5.; 2 * n])?;
+        let pv = Tensor::from_f32(&shape, &vec![1.; 2 * n])?;
+        let out = session.run(&[("q", &q), ("k", &k), ("v", &v), ("pk", &pk), ("pv", &pv)])?;
+        for (i, x) in out[0].to_vec_f32().into_iter().enumerate() {
+            let expected = (n as f32 + [2., 4., 10., 20.][i / 2]) / (n + 1 + i / 4) as f32;
+            assert!(
+                (x - expected).abs() < 1e-5,
+                "past={n}, index={i}, {x} vs {expected}"
+            );
+        }
+        for (y, fill, tail) in [
+            (&out[1], 5., [1., 3., 2., 4.]),
+            (&out[2], 1., [2., 8., 4., 16.]),
+        ] {
+            assert_eq!(y.shape, [1, 2, n + 2, 1]);
+            assert_eq!(
+                y.to_vec_f32(),
+                [&vec![fill; n][..], &tail[..2], &vec![fill; n], &tail[2..]].concat()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_packed_slice_reverse_odd_rows() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_named_value("x", dtype, static_shape([3, 5]));
+        let y = g.create_named_value("y", dtype, static_shape([3, 3]));
+        g.set_inputs(vec![x]);
+        g.set_outputs(vec![y]);
+        let mut inputs = vec![Some(x)];
+        for v in [4i64, -6, 1, -2] {
+            let id = g.create_value(DataType::Int64, static_shape([1]));
+            g.set_initializer(
+                id,
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Int64, vec![1], v.to_le_bytes().to_vec()).into(),
+                ),
+            );
+            inputs.push(Some(id));
+        }
+        g.insert_node(Node::new(NodeId(0), "Slice", inputs, vec![y]));
+        let mut session = build(g)?;
+        let x = elementary_contrib_tensor(
+            dtype,
+            &[3, 5],
+            &std::array::from_fn::<_, 15, _>(|i| i as f32),
+        )?;
+        let result = session.run(&[("x", &x)])?;
+        let expected =
+            elementary_contrib_tensor(dtype, &[3, 3], &[4., 2., 0., 9., 7., 5., 14., 12., 10.])?;
+        assert_eq!(result[0].as_bytes(), expected.as_bytes());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_selection_scans_keep_indices_and_visible_prefixes() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_named_value("x", DataType::Float32, static_shape([2, 5]));
+    let start = g.create_named_value("start", DataType::Int64, static_shape([1]));
+    let values = g.create_named_value("values", DataType::Float32, static_shape([2, 3]));
+    let indices = g.create_named_value("indices", DataType::Int64, static_shape([2, 3]));
+    let sum = g.create_named_value("sum", DataType::Float32, static_shape([2, 3]));
+    let product = g.create_named_value("product", DataType::Float32, static_shape([2, 3]));
+    let tail = g.create_named_value("tail", DataType::Float32, static_shape([1, 3]));
+    let mut constant = |v: i64, shape: Vec<usize>| {
+        let id = g.create_value(DataType::Int64, static_shape(shape.clone()));
+        g.set_initializer(
+            id,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, shape, v.to_le_bytes().to_vec()).into(),
+            ),
+        );
+        id
+    };
+    let k = constant(3, vec![1]);
+    let last = constant(-1, vec![]);
+    let first = constant(0, vec![]);
+    let end = constant(2, vec![1]);
+    g.set_inputs(vec![x, start]);
+    g.set_outputs(vec![indices, sum, product, tail]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "TopK",
+        vec![Some(x), Some(k)],
+        vec![values, indices],
+    ));
+    g.insert_node(Node::new(
+        NodeId(1),
+        "CumSum",
+        vec![Some(values), Some(last)],
+        vec![sum],
+    ));
+    let mut n = Node::new(
+        NodeId(2),
+        "CumProd",
+        vec![Some(values), Some(first)],
+        vec![product],
+    );
+    for attr in ["exclusive", "reverse"] {
+        n.attributes.insert(attr.into(), Attribute::Int(1));
+    }
+    g.insert_node(n);
+    g.insert_node(Node::new(
+        NodeId(3),
+        "Slice",
+        vec![Some(sum), Some(start), Some(end)],
+        vec![tail],
+    ));
+    let mut s = build(g)?;
+    let x = Tensor::from_f32(&[2, 5], &[1., 5., 3., 2., 4., 9., 8., 7., 10., 6.])?;
+    let start = Tensor::from_i64(&[1], &[1])?;
+    let out = s.run(&[("x", &x), ("start", &start)])?;
+    assert_eq!(out[0].to_vec_i64(), [1, 4, 2, 3, 0, 1]);
+    assert_eq!(out[1].to_vec_f32(), [5., 9., 12., 10., 19., 27.]);
+    assert_eq!(out[2].to_vec_f32(), [10., 9., 8., 1., 1., 1.]);
+    assert_eq!(out[3].to_vec_f32(), [10., 19., 27.]);
     Ok(())
 }

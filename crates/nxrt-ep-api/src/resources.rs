@@ -402,10 +402,19 @@ impl ExecutionResources {
     }
 }
 
+/// Only slots without resident or externally supplied destination storage
+/// may obtain a new allocation during synchronous Compute.
+#[derive(Clone, Copy)]
+pub(crate) struct HostOutputProvider<'a> {
+    pub(crate) provider: &'a Arc<dyn crate::ExecutionProvider>,
+    pub(crate) slots: &'a [bool],
+}
+
 /// Borrowed execution state. An expert can refine its Host scratch region while
 /// retaining the same outer resource envelope; this context has no issuer.
 #[derive(Clone, Copy)]
 pub struct KernelExecutionContext<'a> {
+    pub(crate) output_provider: Option<HostOutputProvider<'a>>,
     workspace: Option<WorkspaceView>,
     resources: Option<&'a ExecutionResources>,
 }
@@ -417,7 +426,23 @@ impl<'a> KernelExecutionContext<'a> {
         Self {
             workspace,
             resources,
+            output_provider: None,
         }
+    }
+    /// Allow a synchronous Host kernel to allocate its dynamic outputs
+    /// directly from the executor's provider.
+    pub fn with_output_provider(
+        mut self,
+        ep: &'a Arc<dyn crate::ExecutionProvider>,
+        slots: &'a [bool],
+    ) -> Self {
+        if ep.device_id().is_host_accessible() {
+            self.output_provider = Some(HostOutputProvider {
+                provider: ep,
+                slots,
+            });
+        }
+        self
     }
     pub fn workspace(&self) -> Option<WorkspaceView> {
         self.workspace

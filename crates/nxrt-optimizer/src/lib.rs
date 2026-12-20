@@ -49,7 +49,7 @@ pub mod routed_moe;
 pub mod standard_fusion;
 pub mod transpose_matmul;
 
-pub use constant_folding::ConstantFolding;
+pub use constant_folding::{ConstantFolding, ConvFilterFolding};
 pub use dead_node::DeadNodeElimination;
 pub use fusion::{CONTRIB_DOMAIN, FusionPattern, OpFusion, PatternMatch, default_fusion_patterns};
 pub use grouped_matmul::GroupedMatMulTransposeFusion;

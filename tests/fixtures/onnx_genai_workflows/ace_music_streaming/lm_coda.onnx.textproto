@@ -214,7 +214,7 @@ graph {
     input: "kvw"
     output: "tmp"
     name: "n16"
-    op_type: "MatMul"
+    op_type: "Gemm"
   }
   node {
     input: "b_dim"
@@ -255,7 +255,7 @@ graph {
     input: "vw"
     output: "tmp_2"
     name: "n20"
-    op_type: "MatMul"
+    op_type: "Gemm"
   }
   node {
     input: "b_dim"
@@ -611,7 +611,7 @@ graph {
     input: "hw"
     output: "logits"
     name: "n56"
-    op_type: "MatMul"
+    op_type: "Gemm"
   }
   name: "lm_coda"
   input {

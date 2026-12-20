@@ -45,6 +45,7 @@ fn recognize(
     root: &Node,
     weighted: ValueId,
     activated: ValueId,
+    native: bool,
 ) -> Option<ClosedReplacement> {
     let producer = |value| graph.value(value).producer().map(|id| graph.node(id));
     let rms = producer(weighted)?;
@@ -70,20 +71,25 @@ fn recognize(
         None => 1e-5,
         Some(value) => value.as_float().filter(|e| e.is_finite() && *e >= 0.0)?,
     };
-    let act = producer(activated)?;
-    let [Some(gate)] = act.inputs() else {
-        return None;
+    let (gate, sigmoid, activation_id) = if native {
+        (&activated, false, None)
+    } else {
+        let act = producer(activated)?;
+        let [Some(gate)] = act.inputs() else {
+            return None;
+        };
+        let sigmoid = standard(graph, act, "Sigmoid", 13) && act.attributes.is_empty();
+        if act.outputs() != [Some(activated)]
+            || !(sigmoid
+                || standard(graph, act, "Swish", 24)
+                    && act.attributes.iter().all(|(k, v)| {
+                        k == "alpha" && matches!(v, Attribute::Float(alpha) if *alpha == 1.0)
+                    }))
+        {
+            return None;
+        }
+        (gate, sigmoid, Some(act.id()))
     };
-    let sigmoid = standard(graph, act, "Sigmoid", 13) && act.attributes.is_empty();
-    if act.outputs() != [Some(activated)]
-        || !(sigmoid
-            || standard(graph, act, "Swish", 24)
-                && act.attributes.iter().all(|(k, v)| {
-                    k == "alpha" && matches!(v, Attribute::Float(alpha) if *alpha == 1.0)
-                }))
-    {
-        return None;
-    }
     let split = producer(*readout)?;
     let (original, target) = reshape(graph, split)?;
     let [0, 0, heads, width] = target.as_slice() else {
@@ -140,15 +146,11 @@ fn recognize(
     replacement
         .attributes
         .insert("readout_gate".into(), Attribute::Int(i64::from(sigmoid)));
+    let mut source_nodes = vec![attention.id(), split.id(), rms.id()];
+    source_nodes.extend(activation_id);
+    source_nodes.extend([multiply.id(), root.id()]);
     Some(ClosedReplacement {
-        source_nodes: vec![
-            attention.id(),
-            split.id(),
-            rms.id(),
-            act.id(),
-            multiply.id(),
-            root.id(),
-        ],
+        source_nodes,
         replacement,
     })
 }
@@ -841,15 +843,18 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
             let [Some(left), Some(right)] = mul.inputs() else {
                 continue;
             };
-            if !standard(graph, mul, "Mul", 13)
-                || !mul.attributes.is_empty()
-                || mul.outputs() != [Some(product)]
+            let proposal = if nxrt_ir::standard_math::is_unit_swiglu(graph, mul) {
+                recognize(graph, root, *right, *left, true)
+            } else if standard(graph, mul, "Mul", 13)
+                && mul.attributes.is_empty()
+                && mul.outputs() == [Some(product)]
             {
-                continue;
-            }
-            let Some(proposal) = recognize(graph, root, *left, *right)
-                .or_else(|| recognize(graph, root, *right, *left))
-            else {
+                recognize(graph, root, *left, *right, false)
+                    .or_else(|| recognize(graph, root, *right, *left, false))
+            } else {
+                None
+            };
+            let Some(proposal) = proposal else {
                 continue;
             };
             let closed = |candidate: &ClosedReplacement| {
@@ -1271,6 +1276,30 @@ mod tests {
         assert_eq!(
             matched[0].replacement.inputs()[6..],
             [Some(scale), Some(gate)]
+        );
+        let mut native = graph.clone();
+        let id = native.value(product).producer().unwrap();
+        native.node_mut(id).set_op_type("SwiGLU");
+        native.set_node_inputs(id, vec![Some(gate), Some(rms)]);
+        native.remove_node(native.value(activated).producer().unwrap());
+        native.validate().unwrap();
+        let fused = LinearAttentionReadoutFusion
+            .closed_replacements(&native)
+            .unwrap();
+        assert_eq!(fused[0].source_nodes.len(), 5);
+        assert_eq!(
+            fused[0].replacement.inputs(),
+            matched[0].replacement.inputs()
+        );
+        native
+            .node_mut(id)
+            .attributes_mut()
+            .insert("alpha".into(), Attribute::Float(0.5));
+        assert!(
+            LinearAttentionReadoutFusion
+                .closed_replacements(&native)
+                .unwrap()
+                .is_empty()
         );
         let factored = graph.create_value(DataType::Float32, static_shape([1, 2, 2, 2, 8]));
         let factored_shape = shape(&mut graph, &[0, 0, 2, 2, 8]);

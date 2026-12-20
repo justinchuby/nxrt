@@ -210,18 +210,37 @@ NxrtDriftStatus CreateBuilder(NxrtDriftDevice *device, NxrtDriftBuilder **out,
 
 void ReleaseBuilder(NxrtDriftBuilder *builder) { delete builder; }
 
-NxrtDriftStatus Input(NxrtDriftBuilder *builder, const NxrtDriftTensorDesc *desc,
-                      NxrtDriftValue *out, NxrtDriftError error) {
+static NxrtDriftStatus DeclareInput(NxrtDriftBuilder *builder, const NxrtDriftTensorDesc *desc,
+                                    NxrtDriftValue *out, NxrtDriftError error,
+                                    bool matrix) {
   return Emit(builder, out, error, [&](auto &context, auto &graph) {
     Require(desc != nullptr, "Drift input requires a BHWC tensor descriptor");
     const auto shape = Shape(desc->bhwc);
     const auto dtype = Scalar(desc->scalar);
-    const auto value = graph.AddTensor(shape, dtype);
+    const auto value = [&] {
+      // For an aligned matrix, consecutive channel slices match the host
+      // row order. The Metal external port can then bind the shared buffer.
+      if (matrix && context.backend->Info().IsApiMetal() && dtype == DataType::kFloat32 &&
+          shape.b == 1 && shape.h == 1 && shape.w > 1 && shape.c % 4 == 0) {
+        using Desc = ml_drift::TensorDescriptor;
+        Desc dense(dtype, ml_drift::TensorStorageType::kBuffer, ml_drift::Layout::kHWC,
+                   Desc::PhysicalLayout1D::kDHWBCC4);
+        dense.SetBHWCShape(shape);
+        if (dense.CanCreateTensorWithShape(context.backend->Info(), dense.GetBHWDCShape()).ok())
+          return graph.AddTensor(dense);
+      }
+      return graph.AddTensor(shape, dtype);
+    }();
     context.inputs.push_back(value.id);
     context.input_ports.push_back({shape, dtype});
     context.imports.insert(value.id);
     return value;
   });
+}
+
+NxrtDriftStatus Input(NxrtDriftBuilder *builder, const NxrtDriftTensorDesc *desc,
+                      NxrtDriftValue *out, NxrtDriftError error) {
+  return DeclareInput(builder, desc, out, error, false);
 }
 
 NxrtDriftStatus Constant(NxrtDriftBuilder *builder, const NxrtDriftTensorDesc *desc,
@@ -667,3 +686,9 @@ NxrtDriftStatus Compile(NxrtDriftBuilder *builder, const NxrtDriftValue *outputs
 }
 
 }  // namespace nxrt_drift_ffi
+
+extern "C" NxrtDriftStatus nxrt_drift_matrix_input_v1(
+    NxrtDriftBuilder *builder, const NxrtDriftTensorDesc *desc,
+    NxrtDriftValue *out, NxrtDriftError error) {
+  return nxrt_drift_ffi::DeclareInput(builder, desc, out, error, true);
+}

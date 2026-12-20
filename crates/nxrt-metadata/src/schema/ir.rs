@@ -823,13 +823,96 @@ pub enum AdapterSourceParameterStorage {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowManifest {
+    /// Deterministic graph components eligible for exact input reuse when
+    /// an input tensor is empty (for example, an initial attention history).
+    /// Every observable dependency must be an input or immutable weight.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub prefill_cache_components: std::collections::BTreeSet<String>,
+    /// Deterministic graph components eligible for exact reuse on every call,
+    /// including nonempty inputs. All dependencies must be explicit inputs
+    /// or immutable weights. Prefer prefill_cache_components for decoders.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub exact_cache_components: std::collections::BTreeSet<String>,
+    /// Semantic session carries that must equal their original request inputs
+    /// on every turn. Each carry stores its unchanged initializer.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub session_input_cells: std::collections::BTreeSet<String>,
+    /// Invocation-local programs borrowing the root worker's component
+    /// sessions. They cannot execute concurrently with the root.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub resident_programs: std::collections::BTreeSet<String>,
+    /// Additional workflow for incremental delivery of the same request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming_program: Option<String>,
+    /// Consecutive counted loops at the end of the program may exchange
+    /// stable prefixes. Each edge describes one downstream loop.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub window_edges: Vec<WorkflowWindowEdge>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub adapter_abis: BTreeMap<String, String>,
+}
+
+/// A finite number of initial advances before the steady stride takes over.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowWindowStartup {
+    pub advances: std::num::NonZeroUsize,
+    pub stride: std::num::NonZeroUsize,
+}
+
+/// Consumers start at first, advance by the optional startup stride, then
+/// by the regular stride. All prefixes are capped at the total row count.
+/// The source produces one row per iteration. Subsequent producers withhold
+/// a revisable suffix until their final iteration.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowWindowEdge {
+    pub cell: String,
+    pub first: std::num::NonZeroUsize,
+    pub stride: std::num::NonZeroUsize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup: Option<WorkflowWindowStartup>,
+    pub hold_back: usize,
+    /// Immutable bindings imported from the preceding setup sequence.
+    pub inputs: Vec<String>,
+}
+
+impl WorkflowWindowEdge {
+    /// Exclusive end of the prefix required by a zero-based consumer iteration.
+    pub fn required_rows(&self, index: usize, total: usize) -> usize {
+        let (early, stride) = self
+            .startup
+            .as_ref()
+            .map_or((0, 0), |s| (index.min(s.advances.get()), s.stride.get()));
+        self.first
+            .get()
+            .saturating_add(early.saturating_mul(stride))
+            .saturating_add((index - early).saturating_mul(self.stride.get()))
+            .min(total)
+    }
+
+    /// Number of nonempty advances, including the first prefix and a partial tail.
+    pub fn iterations(&self, total: usize) -> usize {
+        if total == 0 {
+            return 0;
+        }
+        let remaining = total.saturating_sub(self.first.get());
+        let early = self.startup.as_ref().map_or(0, |s| {
+            remaining.div_ceil(s.stride.get()).min(s.advances.get())
+        });
+        1 + early + (total - self.required_rows(early, total)).div_ceil(self.stride.get())
+    }
 }
 
 impl WorkflowManifest {
     pub fn is_empty(&self) -> bool {
         self.adapter_abis.is_empty()
+            && self.prefill_cache_components.is_empty()
+            && self.exact_cache_components.is_empty()
+            && self.session_input_cells.is_empty()
+            && self.window_edges.is_empty()
+            && self.streaming_program.is_none()
+            && self.resident_programs.is_empty()
     }
 }
 
@@ -1037,8 +1120,8 @@ pub struct MediaOutputContract {
     /// `sample_rate_hz`, the API boundary resamples before encoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_sample_rate_hz: Option<u32>,
-    /// Attenuate overloaded buffered samples with one shared gain before PCM16 conversion.
-    /// Float PCM remains unscaled.
+    /// Protect PCM16 conversion using one gain per buffered waveform or a soft limiter
+    /// linked across channels per streaming frame. Float PCM remains unscaled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prevent_clipping: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1429,6 +1512,11 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowLoopIteration {
+    /// Best-effort scheduling hint for flat graph loops. Native workers
+    /// sharing this model prefer to finish a loop body sequence before
+    /// another worker starts a loop in the same named group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locality_group: Option<String>,
     /// SSA value containing the current zero-based iteration.
     pub value: String,
     /// `int64` scalar or rank-one broadcast contract.

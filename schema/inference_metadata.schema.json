@@ -3357,7 +3357,7 @@
           "$ref": "#/$defs/MediaEncoding"
         },
         "prevent_clipping": {
-          "description": "Attenuate overloaded buffered samples with one shared gain before PCM16 conversion.\nFloat PCM remains unscaled.",
+          "description": "Protect PCM16 conversion using one gain per buffered waveform or a soft limiter\nlinked across channels per streaming frame. Float PCM remains unscaled.",
           "type": "boolean"
         },
         "sample_rate_hz": {
@@ -7553,6 +7553,13 @@
           "$ref": "#/$defs/TensorContract",
           "description": "`int64` scalar or rank-one broadcast contract."
         },
+        "locality_group": {
+          "description": "Best-effort scheduling hint for flat graph loops. Native workers\nsharing this model prefer to finish a loop body sequence before\nanother worker starts a loop in the same named group.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "value": {
           "description": "SSA value containing the current zero-based iteration.",
           "type": "string"
@@ -7579,6 +7586,52 @@
             "type": "string"
           },
           "type": "object"
+        },
+        "exact_cache_components": {
+          "description": "Deterministic graph components eligible for exact reuse on every call,\nincluding nonempty inputs. All dependencies must be explicit inputs\nor immutable weights. Prefer prefill_cache_components for decoders.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "prefill_cache_components": {
+          "description": "Deterministic graph components eligible for exact input reuse when\nan input tensor is empty (for example, an initial attention history).\nEvery observable dependency must be an input or immutable weight.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "resident_programs": {
+          "description": "Invocation-local programs borrowing the root worker's component\nsessions. They cannot execute concurrently with the root.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "session_input_cells": {
+          "description": "Semantic session carries that must equal their original request inputs\non every turn. Each carry stores its unchanged initializer.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "streaming_program": {
+          "description": "Additional workflow for incremental delivery of the same request.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "window_edges": {
+          "description": "Consecutive counted loops at the end of the program may exchange\nstable prefixes. Each edge describes one downstream loop.",
+          "items": {
+            "$ref": "#/$defs/WorkflowWindowEdge"
+          },
+          "type": "array"
         }
       },
       "type": "object"
@@ -8102,6 +8155,76 @@
           "type": "string"
         }
       ]
+    },
+    "WorkflowWindowEdge": {
+      "additionalProperties": false,
+      "description": "Consumers start at first, advance by the optional startup stride, then\nby the regular stride. All prefixes are capped at the total row count.\nThe source produces one row per iteration. Subsequent producers withhold\na revisable suffix until their final iteration.",
+      "properties": {
+        "cell": {
+          "type": "string"
+        },
+        "first": {
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "hold_back": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "inputs": {
+          "description": "Immutable bindings imported from the preceding setup sequence.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "startup": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkflowWindowStartup"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stride": {
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cell",
+        "first",
+        "stride",
+        "hold_back",
+        "inputs"
+      ],
+      "type": "object"
+    },
+    "WorkflowWindowStartup": {
+      "additionalProperties": false,
+      "description": "A finite number of initial advances before the steady stride takes over.",
+      "properties": {
+        "advances": {
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "stride": {
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "advances",
+        "stride"
+      ],
+      "type": "object"
     }
   },
   "$id": "https://github.com/onnx/onnx/issues/8184",

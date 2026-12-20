@@ -186,7 +186,7 @@ fn qwen4_mixed_gguf_prefill_and_decode_on_htp_with_cpu_fallback() {
 }
 
 #[test]
-fn qwen4_mixed_task_refuses_changed_state_precision_then_healthy_build() {
+fn qwen4_mixed_task_refuses_unbound_media_then_healthy_build() {
     let bytes = MixedQwen4Fixture::new().single_file();
     let index = gguf_index(&bytes, bytes.len() as u64).unwrap();
     let mut options = options();

@@ -156,6 +156,63 @@ fn aggregate_recording_refuses_mixed_or_ordinary_compute_entries() {
 }
 
 #[test]
+fn retained_shape_preservation_needs_certified_prior_scratch_and_owned_scale() {
+    use nxrt_ep_api::device_recording::ReplayScratchSpec;
+    let entry = CompiledKernelEntry {
+        kernel: Box::new(DeviceKernelSizedMock {
+            prepares: Arc::new(AtomicUsize::new(0)),
+            materializes: Arc::new(AtomicUsize::new(0)),
+        }),
+        num_inputs: 2,
+        num_outputs: 1,
+        output_dtypes: vec![DataType::Float32],
+        absent_output_slots: Default::default(),
+        shape_inference: ShapeInference::StaticOutputs(vec![vec![1, 2, 64]]),
+        input_slots: Vec::new(),
+    };
+    let mut compiled = ExportedComputeInfo::new(vec![entry], None);
+    let route = |source, scale| SubgraphRouting {
+        input_sources: vec![vec![source, scale]],
+        output_sinks: vec![vec![NodeOutputSink::Buffer(1)]],
+        num_intermediate_buffers: 2,
+    };
+    let prior = ReplayScratchSpec {
+        slot: 0,
+        source_input: 10,
+        onnx_dtype: DataType::Float32.to_onnx(),
+        trailing_width: 64,
+    };
+    compiled.set_routing(route(
+        NodeInputSource::Buffer(0),
+        NodeInputSource::Weight(0),
+    ));
+    assert_eq!(
+        compiled.replay_shape_preserving_scratch(0, &[prior]),
+        Some(ReplayScratchSpec { slot: 1, ..prior }),
+    );
+    assert_eq!(compiled.replay_shape_preserving_scratch(0, &[]), None);
+    for invalid in [
+        ReplayScratchSpec { slot: 1, ..prior },
+        ReplayScratchSpec {
+            onnx_dtype: DataType::Bool.to_onnx(),
+            ..prior
+        },
+    ] {
+        assert_eq!(
+            compiled.replay_shape_preserving_scratch(0, &[invalid]),
+            None
+        );
+    }
+    compiled.set_routing(route(NodeInputSource::Buffer(0), NodeInputSource::Ort(1)));
+    assert_eq!(compiled.replay_shape_preserving_scratch(0, &[prior]), None);
+    compiled.set_routing(route(
+        NodeInputSource::OrtOutput(0),
+        NodeInputSource::Weight(0),
+    ));
+    assert_eq!(compiled.replay_shape_preserving_scratch(0, &[prior]), None);
+}
+
+#[test]
 fn kernel_sized_dispatch_invokes_algorithm_once() {
     let calls = Arc::new(AtomicUsize::new(0));
     let kernel = KernelSizedMock {
@@ -998,6 +1055,36 @@ fn dsa_index_select_runtime_shape_rule_rechecks_dtype_and_dimensions() {
 }
 
 // ── Shapes carried in input values ───────────────────────────────────────
+
+#[test]
+fn numeric_constant_shapes_do_not_require_inputs() {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, TensorData, ValueId};
+    for (key, value, expected) in [
+        (
+            "value",
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Int64,
+                vec![1, 2],
+                vec![0; 16],
+            )),
+            vec![1, 2],
+        ),
+        ("value_int", Attribute::Int(3), vec![]),
+        ("value_floats", Attribute::Floats(vec![1., 2., 3.]), vec![3]),
+    ] {
+        let mut node = Node::new(NodeId(0), "Constant", vec![], vec![ValueId(0)]);
+        node.version = Some(29);
+        node.attributes.insert(key.into(), value);
+        let strategy = ShapeInference::for_node(&node, &[], 1);
+        assert_eq!(infer(&strategy, &[]).unwrap(), vec![expected]);
+        node.attributes
+            .insert("value_ints".into(), Attribute::Ints(vec![3]));
+        assert!(matches!(
+            ShapeInference::for_node(&node, &[], 1),
+            ShapeInference::Declined { .. }
+        ));
+    }
+}
 
 #[test]
 fn constant_of_shape_takes_its_rank_from_the_value_length() {

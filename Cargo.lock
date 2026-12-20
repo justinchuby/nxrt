@@ -2947,6 +2947,7 @@ name = "nxrt-ep-drift-plugin"
 version = "0.1.0-dev.9"
 dependencies = [
  "anyhow",
+ "dispatch2",
  "half",
  "hayro-jpeg2000",
  "image",
@@ -6707,12 +6708,14 @@ version = "0.1.0-dev.9"
 dependencies = [
  "anyhow",
  "clap",
+ "nxrt-cuda-version-guard",
  "nxrt-operator-selection",
  "proc-macro2",
  "quote",
  "serde",
  "serde_json",
  "syn 2.0.119",
+ "tempfile",
  "toml 0.8.23",
 ]
 

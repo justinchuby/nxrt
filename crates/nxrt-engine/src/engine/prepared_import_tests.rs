@@ -93,10 +93,12 @@ mod oracle {
 }
 
 fn config() -> EngineConfig {
-    // The legacy independent fixture oracles compute unrounded F32 history.
+    // The legacy independent fixture oracles compute unrounded F32 history
+    // and F32 projection activations.
     EngineConfig {
         gguf_import: crate::GgufImportPolicy {
             kv_storage: ImportedKvStorage::Float32,
+            packed_activation_arithmetic: crate::ArithmeticPreference::FLOAT32,
             ..Default::default()
         },
         decode_backend: EngineDecodeBackend::Native,
@@ -647,7 +649,10 @@ fn bare_gguf_packed_q4_engine_frontdoor_matches_authored_scalar_levels_and_kv() 
         std::fs::write(&path, fixture.bare_container()).unwrap();
         let mut policy = config();
         if storage == ImportedKvStorage::Float16 {
-            policy.gguf_import = Default::default();
+            policy.gguf_import = crate::GgufImportPolicy {
+                packed_activation_arithmetic: crate::ArithmeticPreference::FLOAT32,
+                ..Default::default()
+            };
             assert_eq!(policy.gguf_import.kv_storage, storage);
         } else {
             policy.gguf_import.kv_storage = storage;
@@ -4439,17 +4444,38 @@ fn bare_gguf_mixed_kv_replays_native_and_connector_snapshots() {
         oracle::Fixture::new(12, vec![4, 4, 4]).bare_container(),
     )
     .unwrap();
-    let prepared=Engine::prepare_model_source(&path,&config(),None,ModelLoadControl::uncancelled()).unwrap();
+    let prepared =
+        Engine::prepare_model_source(&path, &config(), None, ModelLoadControl::uncancelled())
+            .unwrap();
     std::fs::remove_file(&path).unwrap();
-    let mut identities=std::collections::HashSet::new();
-    assert!(prepared.inference_metadata().unwrap().decoder_io().unwrap().state_groups.iter().flat_map(|g|&g.ports).all(|p|p.contract.dtype=="float32"));
+    let mut identities = std::collections::HashSet::new();
+    assert!(
+        prepared
+            .inference_metadata()
+            .unwrap()
+            .decoder_io()
+            .unwrap()
+            .state_groups
+            .iter()
+            .flat_map(|g| &g.ports)
+            .all(|p| p.contract.dtype == "float32")
+    );
     let types = [Float16, Bfloat16, F8, Float32];
     for (key, value) in types.into_iter().flat_map(|k| types.map(|v| (k, v))) {
         let mut policy = config();
         policy.gguf_import.cache_type_k = Some(key);
         policy.gguf_import.cache_type_v = Some(value);
-        let mut engine=Engine::from_prepared(prepared.clone(),policy).unwrap();
-        assert!(identities.insert(engine._prepared_model.as_ref().unwrap().execution_identity().unwrap()));
+        let mut engine = Engine::from_prepared(prepared.clone(), policy).unwrap();
+        assert!(
+            identities.insert(
+                engine
+                    ._prepared_model
+                    .as_ref()
+                    .unwrap()
+                    .execution_identity()
+                    .unwrap()
+            )
+        );
         let model = engine.kv_model.clone().unwrap();
         let session = engine.native_decode_session_mut().unwrap();
         assert!(session.admits_connector(&model), "{model:?}");

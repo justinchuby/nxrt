@@ -141,11 +141,10 @@ fn check_kernel(moe: bool, merged: bool, fused_experts: bool, kernel: usize) {
             .source_context(),
         19
     );
-    let half = runtime_cache::apply(gguf::build(
-        &admitted_group,
-        options(false),
-    )
-    .unwrap(),DataType::Float16);
+    let half = runtime_cache::apply(
+        gguf::build(&admitted_group, options(false)).unwrap(),
+        DataType::Float16,
+    );
     for state in &half.decoder.state_groups {
         for port in &state.ports {
             if matches!(
@@ -415,4 +414,5 @@ fn qwen35_kernel_one_preserves_real_empty_convolution_history() {
     check_kernel(false, true, false, 1);
 }
 
-#[path="support/runtime_cache.rs"] mod runtime_cache;
+#[path = "support/runtime_cache.rs"]
+mod runtime_cache;

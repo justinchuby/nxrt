@@ -22,6 +22,7 @@ type Handle = *mut ffi::NxrtDriftBuilder;
 pub(crate) struct Api {
     primitive: drift::Api,
     subgroup: bool,
+    max_workgroup_bytes: u32,
     tensor_ops: bool,
     needs_gles_log: bool,
 }
@@ -29,12 +30,14 @@ pub(crate) struct Api {
 impl Api {
     pub(crate) fn new(primitive: drift::Api, backend_name: &str) -> Result<Self> {
         let device = drift::Device::open_device(primitive.clone(), 0)?;
-        let caps = device.info()?.capabilities;
+        let info = device.info()?;
+        let caps = info.capabilities;
         let subgroup = caps & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0;
         let tensor_ops = caps & u64::from(ffi::NXRT_DRIFT_FFI_TENSOR_OPS) != 0;
         Ok(Self {
             primitive,
             subgroup,
+            max_workgroup_bytes: info.max_workgroup_bytes,
             tensor_ops,
             needs_gles_log: backend_name == "opengl_es",
         })
@@ -661,6 +664,10 @@ impl<'a> Builder<'a> {
         )
     }
 
+    pub(crate) fn max_workgroup_bytes(&self) -> u32 {
+        self.api.max_workgroup_bytes
+    }
+
     pub(crate) fn supports_subgroup(&self) -> bool {
         self.api.supports_subgroup()
     }
@@ -1065,6 +1072,27 @@ pub(crate) fn transposed_half_matrix(
         shader,
     )?;
     let result = builder.batched_matmul(x, rhs, output)?;
+    builder.finish(&[result])
+}
+
+pub(crate) fn tiled_subgroup_projection(
+    api: &Api,
+    activation: Shape,
+    weights: Shape,
+    output: Shape,
+    row_groups: i32,
+    shader: &str,
+) -> Result<crate::drift::HostExecutable> {
+    let mut builder = Builder::new(api)?;
+    // SAFETY: this binds a runtime input without reading data.
+    let activation = unsafe { builder.input(activation, None)? };
+    let weights = builder.word_input(weights)?;
+    let result = builder.subgroup_shader(
+        [(c"x", activation), (c"weights", weights)],
+        output,
+        [32, row_groups, (output[3] - 1) / 4 + 1],
+        shader,
+    )?;
     builder.finish(&[result])
 }
 
@@ -2566,6 +2594,7 @@ MAIN_FUNCTION($0) {
             primitive: drift::Api::from_test_table(table),
             needs_gles_log: false,
             subgroup: false,
+            max_workgroup_bytes: 0,
             tensor_ops: false,
         }
     }

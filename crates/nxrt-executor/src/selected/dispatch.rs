@@ -1087,9 +1087,27 @@ impl Executor {
                 )));
             }
         }
-        // An admitted graph kernel may discover its boundary output extents
-        // while executing. Keep this opt-in path out of ordinary kernel dispatch.
-        if graph_kernel && kernel.has_kernel_sized_outputs() {
+        // Keep statically sized leaves on the preallocated path. Only
+        // kernels explicitly advertising dynamic output ownership may
+        // execute without a complete set of resolved shapes.
+        let unresolved_leaf = !graph_kernel && output_shapes.len() != outputs.len();
+        if unresolved_leaf && !kernel.has_kernel_sized_outputs() {
+            let vid = outputs
+                .iter()
+                .find(|v| !resolved.contains_key(v))
+                .copied()
+                .unwrap_or(outputs[0]);
+            return Err(RuntimeError::UnresolvedShape {
+                value: self
+                    .graph
+                    .value(vid)
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("value#{}", vid.0)),
+                op: node.op_type.clone(),
+            });
+        }
+        if unresolved_leaf || (graph_kernel && kernel.has_kernel_sized_outputs()) {
             use nxrt_ep_api::{KernelSizedOutputPolicy, kernel::validate_kernel_sized_outputs};
             if kernel.kernel_sized_output_policy() != KernelSizedOutputPolicy::HostOwned {
                 return Err(EpError::KernelFailed(format!(
@@ -1141,10 +1159,25 @@ impl Executor {
                 node,
                 workspace_planning,
             )?;
+            // Only offer storage that we can move into the live buffer table.
+            // Existing backing (including aliases and external bindings) must
+            // retain its own allocation and publication contract.
+            let fresh: SmallVec<[bool; 16]> = node
+                .outputs()
+                .iter()
+                .map(|slot| {
+                    slot.is_some_and(|v| {
+                        !external.outputs.contains_key(&v)
+                            && !ctx.buffers.contains_key(&v)
+                            && !ctx.shared_buffers.contains_key(&v)
+                    })
+                })
+                .collect();
             let execution = nxrt_ep_api::resources::KernelExecutionContext::new(
                 workspace.view(),
                 ctx.execution_resources.map(Arc::as_ref),
-            );
+            )
+            .with_output_provider(ep, &fresh);
             let mut owned = requested.clone();
             let bound_outputs: Vec<_> =
                 node.outputs()
@@ -1235,8 +1268,31 @@ impl Executor {
                     resolved.insert(*value, binding.shape.clone());
                 }
             }
-            for (&value, output) in output_ids.iter().zip(result) {
-                if let (Some(value), Some(output)) = (value, output) {
+            for ((&value, output), fresh) in output_ids.iter().zip(result).zip(fresh) {
+                if let (Some(value), Some(mut output)) = (value, output) {
+                    if fresh
+                        && !self.buffers.contains_key(&value)
+                        && let Some(buffer) = output.bytes.take_allocation(&self.ep)
+                    {
+                        phase_profile::record(
+                            "kernel_sized.moved_host_bytes",
+                            buffer.len() as u128,
+                        );
+                        // Reuse the ordinary output bookkeeping. The validated
+                        // buffer already fits exactly, so no resize or upload.
+                        let bytes = buffer.len();
+                        self.buffer_logical_lens.remove(&value);
+                        self.buffers.insert(value, buffer);
+                        self.prepare_tensor_output(
+                            value,
+                            output.dtype,
+                            output.shape,
+                            bytes,
+                            resolved,
+                            external,
+                        )?;
+                        continue;
+                    }
                     self.store_output_bytes(
                         value,
                         output.dtype,
@@ -1572,10 +1628,13 @@ impl Executor {
                 && outputs
                     .get(1)
                     .is_some_and(|vid| external.outputs.contains_key(vid));
+            // Do not stage data as shape controls. In particular, Unique
+            // determines its cardinality while grouping the input once.
             let skip_all_i64 = node.is_default_domain()
                 && matches!(
                     node.op_type.as_str(),
                     "Concat"
+                        | "Unique"
                         | "Transpose"
                         | "Gather"
                         | "Shape"
@@ -1672,29 +1731,19 @@ impl Executor {
                     })
                 })
                 .collect();
-            let out_shapes = dynamic_output_shapes(
+            let Some(out_shapes) = dynamic_output_shapes(
                 node,
                 input_shapes,
                 input_dtypes,
                 &input_values,
                 &input_float_values,
                 opset,
-            )
-            .ok_or_else(|| {
-                let vid = outputs
-                    .iter()
-                    .find(|v| !resolved.contains_key(v))
-                    .copied()
-                    .unwrap_or(outputs[0]);
-                let value = self.graph.value(vid);
-                RuntimeError::UnresolvedShape {
-                    value: value
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| format!("value#{}", vid.0)),
-                    op: node.op_type.clone(),
-                }
-            })?;
+            ) else {
+                // As with graph kernels, leave unresolved outputs for the
+                // specialized kernel to size before allocating any buffers.
+                output_shapes.clear();
+                return Ok(output_shapes);
+            };
             if out_shapes.len() != outputs.len() {
                 return Err(RuntimeError::OutputShapeCountMismatch {
                     op: self.graph.node(node_id).op_type.clone(),

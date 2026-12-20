@@ -647,31 +647,34 @@ pub(crate) fn emit_graph_with_gate(
         }
         let (block, _) = format.block();
         let blocks = depth / block;
-        // Original Q4_0 blocks also support multiple independent input rows.
         if subgroup
-            && ((format == Format::Q4_0 && rows <= 65535)
-                || (rows == 1 && matches!(format, Format::Q4K | Format::Q6K)))
+            && matches!(
+                format,
+                Format::Q4_0 | Format::Q4K | Format::Q5K | Format::Q6K
+            )
+            && rows <= 65535
             && builder.supports_x_workgroup(32)?
         {
             let slices = columns.div_ceil(4);
             let sg_per_wg = projection_subgroups(builder, format, rows, slices)?;
             let wg_threads = (sg_per_wg * 32) as u32;
             let groups_z = slices.div_ceil(sg_per_wg) as u32;
-            let source = if format == Format::Q4_0 {
-                metal_q4_0_projection(columns, blocks, sg_per_wg, false)
-            } else if format == Format::Q4K {
-                metal_q4k_gemv_4col(columns, blocks, matrix.row_bytes, sg_per_wg)
+            let (source, groups_y) = if format == Format::Q4_0 {
+                (
+                    metal_q4_0_projection(columns, blocks, sg_per_wg, false),
+                    rows,
+                )
             } else {
-                metal_q6k_gemv_4col(columns, blocks, matrix.row_bytes, sg_per_wg)
+                metal_k_projection(format, rows, columns, blocks, sg_per_wg)
             };
             // SAFETY: reads validated `[1, 1, rows, depth]` FP32 activations and exact
-            // block-aligned packed Q4_0/Q4_K/Q6_K weights (`columns * row_bytes`).
+            // block-aligned packed Q4_0/Q4_K/Q5_K/Q6_K weights (`columns * row_bytes`).
             let result = unsafe {
                 builder.shader(
                     &source,
                     &[(c"x", &activation), (c"weights", weights)],
                     &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
-                    Some([wg_threads, rows as u32, groups_z]),
+                    Some([wg_threads, groups_y as u32, groups_z]),
                     Some([wg_threads, 1, 1]),
                 )
             }?;
@@ -1014,6 +1017,71 @@ struct CompiledTile {
     resident_weights: Option<usize>,
 }
 
+/// The same column width can be used for decode, verification and a prefill
+/// tail. Keep both recent geometries in the existing two slots. A dedicated
+/// resident bank uses a one-slot slice so it never shares a filled weight port.
+fn cached_tile<T>(
+    slots: &mut [Option<T>],
+    matches: impl Fn(&T) -> bool,
+    compile: impl FnOnce() -> Result<T>,
+) -> Result<&mut T> {
+    if let Some(index) = slots
+        .iter()
+        .position(|slot| slot.as_ref().is_some_and(&matches))
+    {
+        slots.swap(0, index);
+    } else {
+        let tile = compile()?;
+        slots.rotate_right(1);
+        slots[0] = Some(tile);
+    }
+    Ok(slots[0]
+        .as_mut()
+        .expect("selected or compiled a projection tile"))
+}
+
+#[test]
+fn cached_tiles_keep_alternating_shapes_and_retry_failed_builds() {
+    let mut slots = [None, None];
+    let mut builds = 0;
+    for key in [[1, 64], [8, 64], [1, 64], [8, 64], [1, 64], [1, 3], [1, 64]] {
+        let tile = cached_tile(
+            &mut slots,
+            |v| *v == key,
+            || {
+                builds += 1;
+                Ok(key)
+            },
+        )
+        .unwrap();
+        assert_eq!(*tile, key);
+    }
+    assert_eq!(builds, 3);
+    let before = slots;
+    assert!(
+        cached_tile(
+            &mut slots,
+            |_| false,
+            || Err(invalid("test compile failure"))
+        )
+        .is_err()
+    );
+    assert_eq!(slots, before);
+    for rows in [16, 3, 16, 3] {
+        let key = [rows, 64];
+        cached_tile(
+            &mut slots,
+            |v| *v == key,
+            || {
+                builds += 1;
+                Ok(key)
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(builds, 5);
+}
+
 pub(super) struct FillWeights<'a> {
     pub banks: &'a [&'a [u8]],
     pub resident: &'a mut Option<usize>,
@@ -1162,17 +1230,31 @@ impl Kernel for PackedMatMul {
                 let columns = column_tile.min(n - start_col);
                 let weights = &bank[start_col * row_bytes..(start_col + columns) * row_bytes];
                 let key = [row_count, columns];
-                let slot = if keep_decode_tiles {
-                    &mut compiled.decode[column_index]
+                let slots = if keep_decode_tiles {
+                    std::slice::from_mut(&mut compiled.decode[column_index])
                 } else {
-                    &mut compiled.transient[usize::from(columns != column_tile)]
+                    &mut compiled.transient[..]
                 };
-                if slot.as_ref().is_none_or(|tile| tile.dimensions != key) {
+                let compile = || {
                     let activation = [1, 1, row_count as i32, k as i32];
                     let words = [1, 1, 1, weights.len().div_ceil(4) as i32];
                     let output = [1, 1, row_count as i32, columns as i32];
-                    let handle = if let Some(format) = format {
-                        let api = &self.backend.builder_api;
+                    let api = &self.backend.builder_api;
+                    let handle = if let Some(codec @ (Format::Q4K | Format::Q5K | Format::Q6K)) =
+                        format
+                        && api.supports_subgroup()
+                    {
+                        let (source, groups) =
+                            metal_k_projection(codec, row_count, columns, k / block, 1);
+                        builder::tiled_subgroup_projection(
+                            api,
+                            activation,
+                            words,
+                            output,
+                            groups as i32,
+                            &source,
+                        )?
+                    } else if let Some(format) = format {
                         let subgroup = row_count == 1 && partials > 1 && api.supports_subgroup();
                         let source = if format == Format::Q8_0 {
                             shader(columns, k / block, bytes, row_bytes, partials, subgroup)
@@ -1214,16 +1296,16 @@ impl Kernel for PackedMatMul {
                             &half_transpose(self.matrix.weights, k),
                         )?
                     };
-                    *slot = Some(CompiledTile {
+                    Ok(CompiledTile {
                         dimensions: key,
                         graph: DeviceGraph {
                             handle,
                             backend: Arc::clone(&self.backend),
                         },
                         resident_weights: None,
-                    });
-                }
-                let tile = slot.as_mut().expect("tile was compiled");
+                    })
+                };
+                let tile = cached_tile(slots, |tile| tile.dimensions == key, compile)?;
                 let graph = &tile.graph;
                 let mut run = |destination: *mut u32| {
                     let mut error = [0; 1024];
@@ -1400,153 +1482,124 @@ MAIN_FUNCTION($0) {{
     )
 }
 
-fn metal_q4k_gemv_4col(
+// Each SIMD group computes four columns and up to four activation rows.
+// A lane owns two sets of four codes in each 256-value superblock. Decode
+// the same bytes once for all rows and keep every partial sum in registers.
+fn metal_k_projection(
+    format: Format,
+    rows: usize,
     columns: usize,
     blocks: usize,
-    row_bytes: usize,
     sg_per_wg: usize,
-) -> String {
-    format!(
+) -> (String, usize) {
+    let tile = rows.min(4);
+    let bytes = format.block().1;
+    let scales = r#"
+      float d = float(*reinterpret_cast<device const half*>(p));
+      float dm = float(*reinterpret_cast<device const half*>(p+2));
+      int i = (g & 1)*2;
+      uint2 s = uint2(p[4+i], p[5+i]);
+      uint2 m = uint2(p[8+i], p[9+i]);
+      uint2 extra = uint2(p[12+i], p[13+i]);
+      uint2 scale = g < 2 ? s & 63u : (extra & 15u) | ((s >> 6u) << 4u);
+      uint2 bias = g < 2 ? m & 63u : (extra >> 4u) | ((m >> 6u) << 4u);
+"#;
+    let (header, decode) = match format {
+        Format::Q4K => (
+            scales,
+            r#"
+      uchar4 codes = *reinterpret_cast<device const uchar4*>(p + 16 + g*32 + j);
+      float4 lo = float4(codes & uchar4(15));
+      float4 hi = float4(codes >> 4);
+"#,
+        ),
+        Format::Q5K => (
+            scales,
+            r#"
+      uchar4 codes = *reinterpret_cast<device const uchar4*>(p + 48 + g*32 + j);
+      uchar4 top = *reinterpret_cast<device const uchar4*>(p + 16 + j) >> uint(g*2);
+      float4 lo = float4((codes & uchar4(15)) | ((top & uchar4(1)) << 4));
+      float4 hi = float4((codes >> 4) | ((top & uchar4(2)) << 3));
+"#,
+        ),
+        Format::Q6K => (
+            "",
+            r#"
+      float d = float(*reinterpret_cast<device const half*>(p+208));
+      int sc = 192 + g*4 + (j >> 4);
+      float2 scale = float2(as_type<char>(p[sc]), as_type<char>(p[sc+2]));
+      // 210-byte blocks only guarantee two-byte alignment.
+      device const uchar* l = p + (g >> 1)*64 + j;
+      device const uchar* h = p + 128 + (g >> 1)*32 + j;
+      uint shift = uint((g & 1)*4);
+      uchar4 a = as_type<uchar4>(ushort2(*reinterpret_cast<device const packed_ushort2*>(l)));
+      uchar4 b = as_type<uchar4>(ushort2(*reinterpret_cast<device const packed_ushort2*>(l+32)));
+      uchar4 top = as_type<uchar4>(ushort2(*reinterpret_cast<device const packed_ushort2*>(h))) >> shift;
+      float4 lo = float4(((a >> shift) & uchar4(15)) | ((top & uchar4(3)) << 4)) - 32.0f;
+      float4 hi = float4(((b >> shift) & uchar4(15)) | ((top & uchar4(12)) << 2)) - 32.0f;
+"#,
+        ),
+        _ => unreachable!("K projection requires a Q4_K, Q5_K or Q6_K bank"),
+    };
+    let dot = if matches!(format, Format::Q4K | Format::Q5K) {
+        r#"float4 a = xl[r], b = xh[r];
+        float dl = lo.x*a.x + lo.y*a.y + lo.z*a.z + lo.w*a.w;
+        float dh = hi.x*b.x + hi.y*b.y + hi.z*b.z + hi.w*b.w;
+        float sl = a.x+a.y+a.z+a.w, sh = b.x+b.y+b.z+b.w;
+        acc[r][c] += d * (float(scale.x)*dl + float(scale.y)*dh)
+                   - dm * (float(bias.x)*sl + float(bias.y)*sh);"#
+    } else {
+        "acc[r][c] += d * (scale.x*dot(lo, xl[r]) + scale.y*dot(hi, xh[r]));"
+    };
+    let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
   int tid = ucl::GetLocalId<0>();
-  int sg = tid >> 5;
   int lane = tid & 31;
-  int slice = ucl::GetGroupId<2>() * {sg_per_wg} + sg;
-  int col0 = slice * 4;
-  if (col0 >= {columns}) return;
-  device const uchar* w_base = reinterpret_cast<device const uchar*>(args.weights.GetHandle());
+  int slice = ucl::GetGroupId<2>() * {sg_per_wg} + (tid >> 5);
+  int col = slice * 4;
+  if (col >= {columns}) return;
+  int row = ucl::GetGroupId<1>() * {tile};
   int g = lane >> 3;
-  int j_idx = lane & 7;
-  int j4 = j_idx * 4;
-  int sub_lo = g * 2;
-  int sub_hi = sub_lo + 1;
-  int q_off = 16 + g * 32 + j4;
-  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-  int c0 = col0;
-  int c1 = min(col0 + 1, {columns} - 1);
-  int c2 = min(col0 + 2, {columns} - 1);
-  int c3 = min(col0 + 3, {columns} - 1);
-  device const uchar* r0 = w_base + (size_t)c0 * {row_bytes}u;
-  device const uchar* r1 = w_base + (size_t)c1 * {row_bytes}u;
-  device const uchar* r2 = w_base + (size_t)c2 * {row_bytes}u;
-  device const uchar* r3 = w_base + (size_t)c3 * {row_bytes}u;
-  for (int blk = 0; blk < {blocks}; ++blk) {{
-    int x_base = blk * 64 + g * 16 + j_idx;
-    float4 xl = args.x.Read(0, 0, x_base, 0);
-    float4 xh = args.x.Read(0, 0, x_base + 8, 0);
-    float sxl = xl.x + xl.y + xl.z + xl.w;
-    float sxh = xh.x + xh.y + xh.z + xh.w;
-    size_t boff = (size_t)blk * 144u;
-    #define Q4K_COL(ROW_PTR, ACC) {{ \
-      device const uchar* p = (ROW_PTR) + boff; \
-      float d = float(*reinterpret_cast<device const half*>(p)); \
-      float dm = float(*reinterpret_cast<device const half*>(p + 2)); \
-      uint sl, ml, sh, mh; \
-      if (g < 2) {{ \
-        sl = p[4 + sub_lo] & 63u; ml = p[8 + sub_lo] & 63u; \
-        sh = p[4 + sub_hi] & 63u; mh = p[8 + sub_hi] & 63u; \
-      }} else {{ \
-        int s0 = sub_lo - 4; int s1 = sub_hi - 4; \
-        sl = (p[12 + s0] & 15u) | ((p[4 + s0] >> 6u) << 4u); \
-        ml = (p[12 + s0] >> 4u) | ((p[8 + s0] >> 6u) << 4u); \
-        sh = (p[12 + s1] & 15u) | ((p[4 + s1] >> 6u) << 4u); \
-        mh = (p[12 + s1] >> 4u) | ((p[8 + s1] >> 6u) << 4u); \
-      }} \
-      uint q4 = *reinterpret_cast<device const uint*>(p + q_off); \
-      float dl = float(q4 & 15u) * xl.x + float((q4 >> 8u) & 15u) * xl.y \
-               + float((q4 >> 16u) & 15u) * xl.z + float((q4 >> 24u) & 15u) * xl.w; \
-      float dh = float((q4 >> 4u) & 15u) * xh.x + float((q4 >> 12u) & 15u) * xh.y \
-               + float((q4 >> 20u) & 15u) * xh.z + float((q4 >> 28u) & 15u) * xh.w; \
-      (ACC) += d * (float(sl) * dl + float(sh) * dh) - dm * (float(ml) * sxl + float(mh) * sxh); \
+  int j = (lane & 7) * 4;
+  device const uchar* bank = reinterpret_cast<device const uchar*>(args.weights.GetHandle());
+  float4 acc[{tile}];
+  #pragma unroll
+  for (int r=0; r<{tile}; ++r) acc[r] = float4(0.0f);
+  for (int blk=0; blk<{blocks}; ++blk) {{
+    int x = blk * 64 + g * 16 + (lane & 7);
+    float4 xl[{tile}], xh[{tile}];
+    #pragma unroll
+    for (int r=0; r<{tile}; ++r) {{
+      int src = min(row+r, {rows}-1);
+      xl[r] = args.x.Read(src, 0, x);
+      xh[r] = args.x.Read(src, 0, x+8);
     }}
-    Q4K_COL(r0, acc0);
-    Q4K_COL(r1, acc1);
-    Q4K_COL(r2, acc2);
-    Q4K_COL(r3, acc3);
-    #undef Q4K_COL
+    #pragma unroll
+    for (int c=0; c<4; ++c) {{
+      device const uchar* p = bank + (min(col+c, {columns}-1)*{blocks} + blk)*{bytes};
+      {header}
+      {decode}
+      #pragma unroll
+      for (int r=0; r<{tile}; ++r) {{
+        {dot}
+      }}
+    }}
   }}
-  float4 res = float4(simd_sum(acc0), simd_sum(acc1), simd_sum(acc2), simd_sum(acc3));
-  if (lane == 0) {{
-    args.output.Write(res, 0, 0, slice, 0);
+  #pragma unroll
+  for (int r=0; r<{tile}; ++r) {{
+    float4 v = float4(simd_sum(acc[r].x), simd_sum(acc[r].y), simd_sum(acc[r].z), simd_sum(acc[r].w));
+    if (lane == 0 && row+r < {rows}) {{
+      if (col+1 >= {columns}) v.y = 0.0f;
+      if (col+2 >= {columns}) v.z = 0.0f;
+      if (col+3 >= {columns}) v.w = 0.0f;
+      args.output.Write(v, row+r, 0, slice);
+    }}
   }}
 }}
 "#
-    )
-}
-
-fn metal_q6k_gemv_4col(
-    columns: usize,
-    blocks: usize,
-    row_bytes: usize,
-    sg_per_wg: usize,
-) -> String {
-    format!(
-        r#"
-MAIN_FUNCTION($0) {{
-  int tid = ucl::GetLocalId<0>();
-  int sg = tid >> 5;
-  int lane = tid & 31;
-  int slice = ucl::GetGroupId<2>() * {sg_per_wg} + sg;
-  int col0 = slice * 4;
-  if (col0 >= {columns}) return;
-  device const uchar* w_base = reinterpret_cast<device const uchar*>(args.weights.GetHandle());
-  int g = lane >> 3;
-  int j_idx = lane & 7;
-  int j4 = j_idx * 4;
-  int half_idx = g >> 1;
-  uint nib_sh = uint((g & 1) * 4);
-  uint qh_sh_a = uint((g & 1) * 4);
-  uint qh_sh_b = qh_sh_a + 2u;
-  int ql_off = half_idx * 64 + j4;
-  int qh_off = 128 + half_idx * 32 + j4;
-  int sc_a_off = 192 + g * 4 + (j4 >> 4);
-  int sc_b_off = sc_a_off + 2;
-  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-  int c0 = col0;
-  int c1 = min(col0 + 1, {columns} - 1);
-  int c2 = min(col0 + 2, {columns} - 1);
-  int c3 = min(col0 + 3, {columns} - 1);
-  device const uchar* r0 = w_base + (size_t)c0 * {row_bytes}u;
-  device const uchar* r1 = w_base + (size_t)c1 * {row_bytes}u;
-  device const uchar* r2 = w_base + (size_t)c2 * {row_bytes}u;
-  device const uchar* r3 = w_base + (size_t)c3 * {row_bytes}u;
-  for (int blk = 0; blk < {blocks}; ++blk) {{
-    int x_base = blk * 64 + g * 16 + j_idx;
-    float4 xa = args.x.Read(0, 0, x_base, 0);
-    float4 xb = args.x.Read(0, 0, x_base + 8, 0);
-    size_t boff = (size_t)blk * 210u;
-    #define Q6K_COL(ROW_PTR, ACC) {{ \
-      device const uchar* p = (ROW_PTR) + boff; \
-      float d = float(*reinterpret_cast<device const half*>(p + 208)); \
-      float sca = float(as_type<char>(p[sc_a_off])); \
-      float scb = float(as_type<char>(p[sc_b_off])); \
-      device const uchar* qla = p + ql_off; \
-      device const uchar* qlb = qla + 32; \
-      device const uchar* qhp = p + qh_off; \
-      float da = float(int(((qla[0] >> nib_sh) & 15u) | (((qhp[0] >> qh_sh_a) & 3u) << 4u)) - 32) * xa.x \
-               + float(int(((qla[1] >> nib_sh) & 15u) | (((qhp[1] >> qh_sh_a) & 3u) << 4u)) - 32) * xa.y \
-               + float(int(((qla[2] >> nib_sh) & 15u) | (((qhp[2] >> qh_sh_a) & 3u) << 4u)) - 32) * xa.z \
-               + float(int(((qla[3] >> nib_sh) & 15u) | (((qhp[3] >> qh_sh_a) & 3u) << 4u)) - 32) * xa.w; \
-      float db = float(int(((qlb[0] >> nib_sh) & 15u) | (((qhp[0] >> qh_sh_b) & 3u) << 4u)) - 32) * xb.x \
-               + float(int(((qlb[1] >> nib_sh) & 15u) | (((qhp[1] >> qh_sh_b) & 3u) << 4u)) - 32) * xb.y \
-               + float(int(((qlb[2] >> nib_sh) & 15u) | (((qhp[2] >> qh_sh_b) & 3u) << 4u)) - 32) * xb.z \
-               + float(int(((qlb[3] >> nib_sh) & 15u) | (((qhp[3] >> qh_sh_b) & 3u) << 4u)) - 32) * xb.w; \
-      (ACC) += d * (sca * da + scb * db); \
-    }}
-    Q6K_COL(r0, acc0);
-    Q6K_COL(r1, acc1);
-    Q6K_COL(r2, acc2);
-    Q6K_COL(r3, acc3);
-    #undef Q6K_COL
-  }}
-  float4 res = float4(simd_sum(acc0), simd_sum(acc1), simd_sum(acc2), simd_sum(acc3));
-  if (lane == 0) {{
-    args.output.Write(res, 0, 0, slice, 0);
-  }}
-}}
-"#
-    )
+    );
+    (source, rows.div_ceil(tile))
 }
 
 fn codec_dot(format: Format, row_bytes: usize) -> String {
@@ -5284,17 +5337,18 @@ MAIN_FUNCTION($0) {{
                         count * depth * 4,
                     )
                 });
-                // A prefill tail can have one row too, but only decode retains its dedicated slot.
-                let slot =
-                    if rows == 1 && self.immutable_weights && self.backend.supports_filled_run() {
-                        &mut compiled[2]
+                // The final prefill row can reuse the immutable decode bank.
+                let slots =
+                    if count == 1 && self.immutable_weights && self.backend.supports_filled_run() {
+                        std::slice::from_mut(&mut compiled[2])
                     } else {
-                        &mut compiled[usize::from(count != ROW_TILE)]
+                        &mut compiled[..2]
                     };
-                if slot.as_ref().is_none_or(|tile| tile.dimensions[0] != count) {
-                    *slot = Some(geometry.compile(&self.backend, count)?);
-                }
-                let tile = slot.as_mut().expect("tile was compiled");
+                let tile = cached_tile(
+                    slots,
+                    |tile| tile.dimensions[0] == count,
+                    || geometry.compile(&self.backend, count),
+                )?;
                 let mut run = |destinations: &[*mut c_void]| -> Result<()> {
                     let graph = &tile.graph;
                     let mut error = [0; 1024];

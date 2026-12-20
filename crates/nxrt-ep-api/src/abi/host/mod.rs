@@ -209,6 +209,7 @@ unsafe impl Sync for HostInitializer {}
 
 pub(super) enum HostOrtValueStorage {
     Owned(Vec<u8>),
+    Output(crate::host_output::HostAllocation),
     Strings(Vec<Vec<u8>>),
     Borrowed {
         ptr: *mut c_void,
@@ -245,6 +246,7 @@ impl HostOrtValue {
     fn data_ptr(&self) -> *const c_void {
         match &self.storage {
             HostOrtValueStorage::Owned(data) => data.as_ptr().cast(),
+            HostOrtValueStorage::Output(data) => data.buffer().as_ptr(),
             HostOrtValueStorage::Strings(_) => ptr::null(),
             HostOrtValueStorage::Borrowed { ptr, .. } => (*ptr).cast_const(),
             HostOrtValueStorage::Retained(bytes) => bytes.as_ptr().cast(),
@@ -259,6 +261,7 @@ impl HostOrtValue {
     fn data_mut_ptr(&mut self) -> *mut c_void {
         match &mut self.storage {
             HostOrtValueStorage::Owned(data) => data.as_mut_ptr().cast(),
+            HostOrtValueStorage::Output(data) => data.as_mut_ptr(),
             HostOrtValueStorage::Strings(_) => ptr::null_mut(),
             HostOrtValueStorage::Borrowed { ptr, .. } => *ptr,
             // No mutable pointer exists for a shared, read-only mapping, and
@@ -282,6 +285,7 @@ impl HostOrtValue {
     pub(super) fn byte_len(&self) -> usize {
         match &self.storage {
             HostOrtValueStorage::Owned(data) => data.len(),
+            HostOrtValueStorage::Output(data) => data.buffer().len(),
             HostOrtValueStorage::Strings(data) => data.iter().map(Vec::len).sum(),
             HostOrtValueStorage::Borrowed { len, .. } => *len,
             HostOrtValueStorage::Retained(bytes) => bytes.len(),
@@ -745,6 +749,7 @@ impl<'a> InputViews<'a> {
 #[repr(C)]
 pub(super) struct HostKernelContext<'a> {
     pub(super) native_code: Option<&'a Arc<super::code::NativeCodeImage>>,
+    pub(super) output_provider: Option<crate::resources::HostOutputProvider<'a>>,
     pub(super) resources: Option<&'a crate::resources::ExecutionResources>,
     // Both paths borrow original descriptors and cold bindings. Resolve one
     // thin view on demand without storing or copying a woven descriptor array.
@@ -760,6 +765,7 @@ pub(super) struct HostKernelContext<'a> {
     pub(super) stream: Option<super::device::InvocationStream>,
     pub(super) device_submission_active: bool,
     pub(super) device_replay: Option<crate::device_recording::ReplaySubmission>,
+    pub(super) device_index_seal: Option<crate::device_recording::ReplayIndexSeal>,
 }
 
 pub(super) unsafe extern "C" fn bound_output_extent(
@@ -831,9 +837,11 @@ impl<'a> HostKernelContext<'a> {
             requested_outputs: None,
             caller_sized_tail_slots: None,
             scratch: None,
+            output_provider: None,
             device_scratch: None,
             device_submission_active: false,
             device_replay: None,
+            device_index_seal: None,
             resources: None,
             native_code: None,
             stream: None,
@@ -842,6 +850,13 @@ impl<'a> HostKernelContext<'a> {
 
     pub(super) fn device_inputs_mut(&mut self) -> &mut [Option<HostOrtValue>] {
         &mut self.inputs
+    }
+
+    pub(super) fn matches_sealed_index(&self, slot: usize, address: usize) -> bool {
+        self.inputs.get(slot).and_then(Option::as_ref).is_some_and(|value| {
+            matches!(&value.storage, HostOrtValueStorage::Replay { buffer, len, writable: false }
+                if buffer.token.addr() == address && *len != 0)
+        })
     }
 
     pub(super) fn acquired_device_outputs(&self) -> Result<&[HostOrtValue]> {
@@ -1029,9 +1044,11 @@ impl<'a> HostKernelContext<'a> {
             acquired_bound_outputs,
             caller_sized_tail_slots,
             scratch: None,
+            output_provider: None,
             device_scratch: None,
             device_submission_active: false,
             device_replay: None,
+            device_index_seal: None,
             stream: None,
             resources: None,
             native_code: None,
@@ -1170,13 +1187,13 @@ impl<'a> HostKernelContext<'a> {
             let dims = value.tensor.dims.ok_or_else(|| EpError::KernelFailed(format!("plugin did not allocate requested dynamic output {index}; call KernelContext_GetOutput during Compute")))?;
             let shape = dims.iter().map(|&dim| usize::try_from(dim).map_err(|_| EpError::KernelFailed(format!("plugin output {index} has invalid extent {dim}")))).collect::<Result<Vec<_>>>()?;
             let dtype = DataType::from_onnx(value.tensor.dtype as _).ok_or_else(|| EpError::KernelFailed(format!("plugin output {index} has unknown dtype {}", value.tensor.dtype)))?;
-            let HostOrtValueStorage::Owned(bytes) = value.storage else {
-                if acquired.as_ref().is_some_and(|mask| mask[index]) {
-                    return Ok(None);
-                }
-                return Err(EpError::KernelFailed(format!("plugin did not acquire requested bound output {index}")));
+            let bytes = match value.storage {
+                HostOrtValueStorage::Owned(bytes) => bytes.into(),
+                HostOrtValueStorage::Output(owner) => crate::HostOutputBytes::from_allocation(owner),
+                _ if acquired.as_ref().is_some_and(|mask| mask[index]) => return Ok(None),
+                _ => return Err(EpError::KernelFailed(format!("plugin did not acquire requested bound output {index}"))),
             };
-            Ok(Some(crate::KernelSizedOutput { shape, dtype, bytes: bytes.into() }))
+            Ok(Some(crate::KernelSizedOutput { shape, dtype, bytes }))
         }).collect()
     }
 

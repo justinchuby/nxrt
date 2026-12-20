@@ -149,7 +149,7 @@ fn run_with_qsa_profiles(
             fixed_sparse_qsa,
         )
         .unwrap();
-    let built=runtime_cache::apply(built,cache_dtype);
+    let built = runtime_cache::apply(built, cache_dtype);
     // This fixture's third group first completes at token six.
     let fixed_qsa = prefer_fixed_qsa && context_limit.is_some_and(|limit| limit <= 5);
     if let Some(limit) = context_limit {
@@ -582,7 +582,7 @@ fn qwen4exp_f16_kv_keeps_prefill_and_decode_consistent() {
         };
         for &name in caches {
             let whole = &whole_steps[0]["outputs"][name];
-            assert_eq!(whole["dtype"], if name=="pooled" {"F32"} else {"F16"});
+            assert_eq!(whole["dtype"], if name == "pooled" { "F32" } else { "F16" });
             assert_eq!(
                 whole["shape"],
                 steps.last().unwrap()["outputs"][name]["shape"]
@@ -619,7 +619,7 @@ fn qwen4exp_logits_indices_select_before_projection_without_trimming_hidden() {
 }
 
 #[test]
-fn qwen4exp_task_refuses_unbound_media_and_changed_state_precision_then_healthy_build() {
+fn qwen4exp_task_refuses_unbound_media_then_healthy_build() {
     let bytes = SyntheticQwen4Fixture::new().single_file();
     let index = gguf_index(&bytes, bytes.len() as u64).unwrap();
     let mut options = options();
@@ -698,4 +698,5 @@ mod admitted_source {
     ));
 }
 
-#[path="support/runtime_cache.rs"] mod runtime_cache;
+#[path = "support/runtime_cache.rs"]
+mod runtime_cache;

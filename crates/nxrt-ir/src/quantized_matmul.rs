@@ -38,12 +38,18 @@ impl AffineMatMul {
         let [Some(output)] = matmul.outputs.as_slice() else {
             return Err("MatMul requires one output");
         };
-        if !matmul.is_default_domain()
-            || matmul.op_type != "MatMul"
-            || !matmul.attributes.is_empty()
-        {
-            return Err("expected standard MatMul without attributes");
-        }
+        let trans_b = match crate::gemm::projection_trans_b(graph, matmul) {
+            Some(flag) => flag,
+            None if matmul.is_default_domain()
+                && matmul.op_type == "MatMul"
+                && matmul.attributes.is_empty()
+                && matmul.overload.is_empty()
+                && !matmul.has_runtime_artifact() =>
+            {
+                false
+            }
+            None => return Err("expected standard MatMul or unscaled bias-free Gemm-29"),
+        };
         let private_producer = |value: ValueId, consumer: NodeId| {
             let metadata = graph.value(value);
             if metadata.is_graph_output
@@ -70,9 +76,9 @@ impl AffineMatMul {
                 return Err("Transpose requires one input");
             };
             removed.push(post.id);
-            (private_producer(*input, post.id)?, true)
+            (private_producer(*input, post.id)?, !trans_b)
         } else {
-            (post, false)
+            (post, trans_b)
         };
         if !dq.is_default_domain()
             || dq.op_type != "DequantizeLinear"

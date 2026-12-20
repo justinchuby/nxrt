@@ -35,13 +35,21 @@ impl Activation {
                 let gate = b.addition(&gate, &b.constant(&[1.], [1])?)?;
                 b.multiplication(&b.multiplication(x, &b.constant(&[0.5], [1])?)?, &gate)
             }
-            Self::Silu => {
-                let half = b.constant(&[0.5], [1])?;
-                let gate = b.addition(&b.scaled_tanh(x, 0.5, 0.5)?, &half)?;
-                b.multiplication(x, &gate)
-            }
+            Self::Silu => swish(b, x, 1.0),
         }
     }
+}
+
+// Folding alpha into scaled_tanh avoids a separate scale and the ANE
+// sigmoid approximation. Only the gate argument is scaled.
+pub(super) fn swish(
+    b: &Builder,
+    x: &Tensor,
+    alpha: f32,
+) -> std::result::Result<Tensor, ane::GraphError> {
+    let half = b.constant(&[0.5], [1])?;
+    let gate = b.addition(&b.scaled_tanh(x, 0.5, alpha * 0.5)?, &half)?;
+    b.multiplication(x, &gate)
 }
 
 pub(crate) enum Mask<'a> {
@@ -226,6 +234,28 @@ mod tests {
         assert_eq!(query_tile(1, 8, 4096, 4096), Some(512));
         assert_eq!(query_tile(1, 8, 4096, 77), None);
         assert_eq!(query_tile(usize::MAX, 8, 4096, 4096), None);
+    }
+
+    #[test]
+    fn packed_attention_checks_head_geometry_and_restores_value_width() {
+        let b = Builder::new();
+        let q = b.placeholder([2, 16, 128], Float16).unwrap();
+        let k = b.placeholder([2, 32, 64], Float16).unwrap();
+        let v = b.placeholder([2, 32, 32], Float16).unwrap();
+        let mut a = Node::new(NodeId(0), "Attention", vec![], vec![]);
+        a.attributes.insert("q_num_heads".into(), Attribute::Int(4));
+        assert!(op(&b, &a, 29, &[q, k, v], false).is_err());
+        for heads in [0, 3, 4] {
+            a.attributes
+                .insert("kv_num_heads".into(), Attribute::Int(heads));
+            assert!(op(&b, &a, 29, &[q, k, v], false).is_err());
+        }
+        a.attributes
+            .insert("kv_num_heads".into(), Attribute::Int(2));
+        assert_eq!(
+            op(&b, &a, 29, &[q, k, v], false).unwrap().shape(),
+            &[2, 16, 64]
+        );
     }
 
     #[test]

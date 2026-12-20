@@ -75,7 +75,37 @@ pub(crate) fn elements_axis(node: &Node, rank: usize) -> Option<usize> {
     Some(nxrt_ir::squeeze::normalize_axes(&[raw_axis], rank).ok()?[0])
 }
 
-pub(super) fn supports_elements(
+pub(super) fn is_indexed_scatter(node: &Node, opset: u64) -> bool {
+    is_scatter_elements(node, opset)
+        || (node.is_default_domain() && node.op_type == "ScatterND" && opset >= 11)
+}
+
+// updates.shape = indices.shape[:-1] + data.shape[depth..]. Ranks
+// determine depth even when the final index extent is symbolic.
+fn tuple_depth<T>(
+    data: &[T],
+    indices: &[T],
+    updates: &[T],
+    extent: impl Fn(&T) -> Option<usize>,
+) -> Option<usize> {
+    let (last, prefix) = indices.split_last()?;
+    let depth = data
+        .len()
+        .checked_sub(updates.len().checked_sub(prefix.len())?)?;
+    (!data.is_empty()
+        && extent(last).is_none_or(|d| d == depth)
+        && data[..depth]
+            .iter()
+            .filter_map(&extent)
+            .all(|n| n <= i64::MAX as usize)
+        && updates
+            .iter()
+            .zip(prefix.iter().chain(&data[depth..]))
+            .all(|(u, d)| extent(u).zip(extent(d)).is_none_or(|(a, b)| a == b)))
+    .then_some(depth)
+}
+
+pub(super) fn supports_indexed(
     node: &Node,
     opset: u64,
     shapes: &[Shape],
@@ -89,18 +119,9 @@ pub(super) fn supports_elements(
     if data != update
         || !matches!(node.inputs(), [Some(_), Some(_), Some(_)])
         || !matches!(node.outputs(), [Some(_)])
-        || node
-            .attributes
-            .keys()
-            .any(|attr| !matches!(attr.as_str(), "axis" | "reduction"))
-        || source.len() != indices.len()
-        || indices.len() != updates.len()
     {
         return false;
     }
-    let Some(axis) = elements_axis(node, source.len()) else {
-        return false;
-    };
     let width = ScatterReduction::parse(node, opset)
         .ok()
         .and_then(|reduction| scatter_word_width(reduction, *data));
@@ -118,6 +139,26 @@ pub(super) fn supports_elements(
             })
             .is_some()
     };
+    if !fits(source) || !fits(updates) {
+        return false;
+    }
+    if node.op_type == "ScatterND" {
+        return node.attributes.keys().all(|k| k == "reduction")
+            && validate_nd_index_type("ScatterND", opset, dtypes[1]).is_ok()
+            && tuple_depth(source, indices, updates, |d| d.as_static()).is_some();
+    }
+    if node
+        .attributes
+        .keys()
+        .any(|attr| !matches!(attr.as_str(), "axis" | "reduction"))
+        || source.len() != indices.len()
+        || indices.len() != updates.len()
+    {
+        return false;
+    }
+    let Some(axis) = elements_axis(node, source.len()) else {
+        return false;
+    };
     indices
         .iter()
         .zip(updates)
@@ -125,8 +166,6 @@ pub(super) fn supports_elements(
         && source.iter().zip(indices).enumerate().all(|(dim, (s, i))| {
             dim == axis || s.as_static().zip(i.as_static()).is_none_or(|(s, i)| i <= s)
         })
-        && fits(source)
-        && fits(updates)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2036,8 +2075,8 @@ MAIN_FUNCTION($0) {{
     Ok((res_a, res_b, status))
 }
 
-pub(super) fn prepare_elements(node: &Node, opset: u64, backend: Arc<Backend>) -> Box<dyn Kernel> {
-    Box::new(DynamicElements {
+pub(super) fn prepare_indexed(node: &Node, opset: u64, backend: Arc<Backend>) -> Box<dyn Kernel> {
+    Box::new(DynamicScatter {
         node: node.clone(),
         opset,
         backend,
@@ -2045,17 +2084,20 @@ pub(super) fn prepare_elements(node: &Node, opset: u64, backend: Arc<Backend>) -
     })
 }
 
-struct DynamicElements {
+struct DynamicScatter {
     node: Node,
     opset: u64,
     backend: Arc<Backend>,
     compiled: Mutex<Option<ScatterKernel>>,
 }
 
-impl Kernel for DynamicElements {
+impl Kernel for DynamicScatter {
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
         let mut compiled = self.compiled.lock().map_err(|_| {
-            EpError::KernelFailed("ML Drift ScatterElements specialization lock is poisoned".into())
+            EpError::KernelFailed(format!(
+                "ML Drift {} specialization lock is poisoned, rebuild the session",
+                self.node.op_type
+            ))
         })?;
         if let Some(kernel) = compiled.as_ref().filter(|kernel| {
             kernel
@@ -2070,7 +2112,7 @@ impl Kernel for DynamicElements {
         let shapes: Vec<_> = inputs.iter().map(|input| input.shape.to_vec()).collect();
         let spec = Scatter::parse(&self.node, self.opset, &shapes).ok_or_else(|| {
             EpError::KernelFailed(format!(
-                "ML Drift ScatterElements cannot bind actual input shapes {shapes:?}; check axis, index and update dimensions"
+                "ML Drift {} cannot bind actual input shapes {shapes:?}; check axis, index depth and update dimensions",self.node.op_type
             ))
         })?;
         compiled
@@ -2135,19 +2177,8 @@ impl Scatter {
                 update_steps: compute_contiguous_strides(updates).ok()?,
             }
         } else {
-            let (&depth, prefix) = indices.split_last()?;
-            if data.is_empty()
-                || depth > data.len()
-                || data[..depth]
-                    .iter()
-                    .any(|&extent| extent > i64::MAX as usize)
-                || !updates
-                    .iter()
-                    .copied()
-                    .eq(prefix.iter().chain(&data[depth..]).copied())
-            {
-                return None;
-            }
+            let depth = tuple_depth(data, indices, updates, |&v| Some(v))?;
+            let (_, prefix) = indices.split_last()?;
             Indexing::Tuples {
                 depth,
                 count: checked_numel(prefix)?,
@@ -2676,3 +2707,33 @@ const ADD_INT64_UPDATE: &str = r#"
         result[lane] = ucl::Reinterpret<uint, int>(sum);
         result[lane + 1] = ucl::Reinterpret<uint, int>(high);
 "#;
+
+#[test]
+fn symbolic_scatter_nd_checks_tuple_geometry_and_revision() {
+    use nxrt_ir::{Attribute, Dim, Graph, NodeId, ValueId};
+    let mut graph = Graph::new();
+    let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+    let mut node = Node::new(
+        NodeId(0),
+        "ScatterND",
+        vec![Some(ValueId(0)), Some(ValueId(1)), Some(ValueId(2))],
+        vec![ValueId(3)],
+    );
+    let mut shapes = [
+        vec![rows, Dim::Static(4)],
+        vec![Dim::Static(2), Dim::Static(1)],
+        vec![Dim::Static(2), Dim::Static(4)],
+    ];
+    let types = [DataType::Float32, DataType::Int32, DataType::Float32];
+    assert!(supports_indexed(&node, 29, &shapes, &types));
+    assert!(!supports_indexed(&node, 28, &shapes, &types));
+    shapes[1][1] = Dim::Static(2);
+    assert!(!supports_indexed(&node, 29, &shapes, &types));
+    shapes[1][1] = Dim::Symbolic(graph.intern_symbol("depth"));
+    assert!(supports_indexed(&node, 29, &shapes, &types));
+    shapes[2][1] = Dim::Static(3);
+    assert!(!supports_indexed(&node, 29, &shapes, &types));
+    shapes[2][1] = Dim::Static(4);
+    node.attributes.insert("axis".into(), Attribute::Int(0));
+    assert!(!supports_indexed(&node, 29, &shapes, &types));
+}

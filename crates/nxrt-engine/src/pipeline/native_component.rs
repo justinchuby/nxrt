@@ -41,6 +41,7 @@ mod identity;
 #[cfg(test)]
 mod in_memory_source_tests;
 pub(super) mod portable;
+mod shared_outputs;
 mod state;
 pub(crate) use execution_state::{NativeGraphExecutionState, NativeGraphPortableLayout};
 pub(crate) use fork::NativeComponentSnapshot;
@@ -327,8 +328,9 @@ struct NativeComponent {
     // Preserves the exact compiled plugin provider instance when cloning a
     // runtime graph into an additional workflow program (`prepare_program_sources`).
     compiled_provider: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>>,
-    // Optional plugin shared-tensor allocator enabling zero-copy in-place KV aliasing.
-    shared_kv_allocator: Option<Arc<nxrt_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>,
+    // Optional Host plugin allocator for isolated outputs and admitted in-place KV.
+    shared_output_allocator:
+        Option<Arc<nxrt_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>,
     // Admitted fixed-capacity in-place KV `(past, present)` pairs on compiled
     // plugin partitions.
     in_place_kv_pairs: Vec<InPlaceKvPair>,
@@ -357,6 +359,8 @@ pub(super) enum NativeHostInvocationStorage {
 /// for the life of the [`WorkflowRuntime`], so a component invoked once per loop
 /// iteration reuses one session.
 pub(crate) struct NativeComponentSet {
+    pub(super) loop_locality: Arc<nxrt_scheduler::locality::LoopLocality>,
+    pub(super) component_cache: Option<Arc<super::component_cache::ComponentCache>>,
     reload: crate::native_model_source::NativeExecutorContext,
     execution_state_origin: Arc<()>,
     pub(super) portable_identity: Option<[u8; 32]>,
@@ -388,7 +392,8 @@ pub(crate) struct NativeBoundComponentGraph {
     graph: nxrt_ir::Graph,
     weights: Arc<nxrt_loader::WeightStore>,
     compiled_provider: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>>,
-    shared_kv_allocator: Option<Arc<nxrt_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>,
+    shared_output_allocator:
+        Option<Arc<nxrt_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>,
 }
 pub(crate) struct NativeComponentGraph {
     pub(crate) graph: nxrt_ir::Graph,
@@ -418,9 +423,37 @@ pub(crate) enum NativeComponentSources<'a> {
 }
 
 impl NativeComponentSet {
-    /// Move independent mutable executors under the same workflow owner. The
-    /// caller built these from the physical decoder's actual CPU load context,
-    /// sharing immutable initializer backing rather than reopening its source.
+    /// Lend disjoint sessions for a scoped stage. The source retains
+    /// ownership of the turn snapshot and rollback authority.
+    pub(super) fn take_stage(&mut self, names: &std::collections::BTreeSet<String>) -> Self {
+        Self {
+            reload: self.reload.clone(),
+            execution_state_origin: self.execution_state_origin.clone(),
+            portable_identity: self.portable_identity,
+            loop_locality: self.loop_locality.clone(),
+            component_cache: self.component_cache.clone(),
+            semantic_owners: state::ComponentSemanticOwners::new(false),
+            semantic_payload_scope: self.semantic_payload_scope.clone(),
+            components: names
+                .iter()
+                .filter_map(|n| self.components.remove_entry(n))
+                .collect(),
+            device_label: self.device_label.clone(),
+            cuda_ordinal: self.cuda_ordinal,
+            run_count: 0,
+            device_input_bindings: 0,
+            device_outputs: 0,
+        }
+    }
+
+    pub(super) fn return_stage(&mut self, stage: Self) {
+        self.components.extend(stage.components);
+        self.run_count += stage.run_count;
+        self.device_input_bindings += stage.device_input_bindings;
+        self.device_outputs += stage.device_outputs;
+    }
+
+    /// Move independently built executors under the same workflow owner.
     pub(crate) fn include_owned(&mut self, other: Self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.device_label == other.device_label && self.cuda_ordinal == other.cuda_ordinal,
@@ -509,7 +542,7 @@ impl NativeComponentSet {
              source: crate::native_model_source::NativeModelSource,
              weights: &[nxrt_session::KeyedWeightFile],
              compiled_provider: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>>,
-             shared_kv_allocator: Option<
+             shared_output_allocator: Option<
                 Arc<nxrt_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>,
             >,
              shared_external_mappings: Option<Arc<std::sync::Mutex<nxrt_loader::WeightStore>>>|
@@ -519,7 +552,7 @@ impl NativeComponentSet {
                     source,
                     weights,
                     compiled_provider,
-                    shared_kv_allocator,
+                    shared_output_allocator,
                     shared_external_mappings,
                     device,
                     cpu_resources.clone(),
@@ -586,7 +619,7 @@ impl NativeComponentSet {
                         },
                         &[],
                         model.compiled_provider.clone(),
-                        model.shared_kv_allocator.clone(),
+                        model.shared_output_allocator.clone(),
                         None,
                     )?;
                 }
@@ -616,6 +649,8 @@ impl NativeComponentSet {
             },
             execution_state_origin: Arc::new(()),
             portable_identity: None,
+            loop_locality: Arc::default(),
+            component_cache: None,
             semantic_owners: state::ComponentSemanticOwners::new(matches!(
                 device,
                 NativeDecodeDevice::Cpu
@@ -744,6 +779,18 @@ impl NativeComponentSet {
         Ok(())
     }
 
+    pub(super) fn cache_for(
+        &self,
+        component: &str,
+    ) -> Option<Arc<super::component_cache::ComponentCache>> {
+        let cache = self.component_cache.as_ref()?;
+        self.components
+            .get(component)?
+            .in_place_kv_pairs
+            .is_empty()
+            .then(|| Arc::clone(cache))
+    }
+
     /// Run one declared ONNX component over resolved input values, returning
     /// every declared graph output as a workflow value — the same
     /// `(name, Value)` contract the ORT plain-run path returns, so the caller's
@@ -865,7 +912,12 @@ fn run_native_component_host(
     {
         return Ok(produced);
     }
-    let trace = native.trace.as_ref().filter(|trace| trace.is_enabled());
+    let trace = native
+        .trace
+        .as_ref()
+        .filter(|trace| trace.is_enabled())
+        .cloned();
+    let trace = trace.as_ref();
     let input_span = trace
         .as_ref()
         .map(|trace| trace.span("native.input_bridge", "workflow"));
@@ -917,10 +969,8 @@ fn run_native_component_host(
         .map(|trace| trace.span("native.session", "workflow"));
     let active = observation.map(super::execution_observation::ProviderObservation::start);
     let outputs = match private_host_funding {
+        None if borrow_inputs => shared_outputs::run_borrowed_outputs(component, native, &borrowed, semantic_payload_scope),
         None => (match &native.host_input_lifetime {
-        NativeHostInputBinding::Ordinary if borrow_inputs => {
-            native.session.run_scoped_host_inputs(&borrowed)
-        }
         NativeHostInputBinding::Ordinary => {
             let input_refs: Vec<(&str,&Tensor)> = inputs.iter().map(|(port,tensor)|(port.as_str(),tensor.tensor())).collect();
             native.session.run(&input_refs)
@@ -1622,7 +1672,7 @@ fn try_run_native_component_host_in_place_kv(
 ) -> anyhow::Result<Option<Vec<(String, Value)>>> {
     use nxrt_ep_api::ExternalDeviceAllocation;
 
-    let shared_allocator = native.shared_kv_allocator.as_ref().cloned();
+    let shared_allocator = native.shared_output_allocator.as_ref().cloned();
     let trace = native
         .trace
         .as_ref()
@@ -1992,7 +2042,7 @@ fn load_native_component(
     source: crate::native_model_source::NativeModelSource,
     keyed_weight_files: &[nxrt_session::KeyedWeightFile],
     compiled_provider: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>>,
-    mut shared_kv_allocator: Option<
+    mut shared_output_allocator: Option<
         Arc<nxrt_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>,
     >,
     shared_external_mappings: Option<Arc<std::sync::Mutex<nxrt_loader::WeightStore>>>,
@@ -2077,6 +2127,18 @@ fn load_native_component(
                         .with_context(|| {
                             format!("attach Host placement for workflow component '{component}'")
                         })?;
+                // A sibling placement can choose a different provider. Only the
+                // allocator of this attachment can supply its output bindings.
+                shared_output_allocator = provider
+                    .as_any()
+                    .and_then(|p| p.downcast_ref::<nxrt_session::PluginExecutionProvider>())
+                    .map(nxrt_session::PluginExecutionProvider::shared_tensor_allocator)
+                    .transpose()
+                    .with_context(|| {
+                        format!("discover shared Host outputs for workflow component '{component}'")
+                    })?
+                    .flatten()
+                    .filter(|allocator| allocator.is_host_accessible());
                 placement_run = Some(run);
                 provider
             } else {
@@ -2134,8 +2196,8 @@ fn load_native_component(
                     .with_context(|| {
                         format!("initialize the trusted Device plugin for component '{component}'")
                     })?;
-                    if shared_kv_allocator.is_none() {
-                        shared_kv_allocator = ep
+                    if shared_output_allocator.is_none() {
+                        shared_output_allocator = ep
                             .shared_tensor_allocator()?
                             .filter(|allocator| allocator.is_host_accessible());
                     }
@@ -2179,8 +2241,8 @@ fn load_native_component(
                             "initialize the selected native plugin provider for component '{component}'"
                         )
                     })?;
-                    if shared_kv_allocator.is_none() {
-                        shared_kv_allocator = ep
+                    if shared_output_allocator.is_none() {
+                        shared_output_allocator = ep
                             .shared_tensor_allocator()?
                             .filter(|allocator| allocator.is_host_accessible());
                     }
@@ -2212,7 +2274,9 @@ fn load_native_component(
     let in_place_kv_pairs = discover_in_place_kv_pairs(
         session.graph(),
         &output_names,
-        shared_kv_allocator.is_some(),
+        // Preserve the original alias policy. Placement-owned scratch does
+        // not by itself authorize mutation of a committed Host input.
+        placement_run.is_none() && shared_output_allocator.is_some(),
     );
     Ok(NativeComponent {
         placement_run,
@@ -2222,7 +2286,7 @@ fn load_native_component(
         session,
         host_allocator,
         compiled_provider: active_plugin_provider,
-        shared_kv_allocator,
+        shared_output_allocator,
         in_place_kv_pairs,
         shared_kv_buffers: HashMap::new(),
         private_host_funding,
@@ -2655,6 +2719,19 @@ impl NativeProposerGraph {
 }
 
 impl NativeComponentSet {
+    pub(super) fn invocation_sources(&mut self) -> anyhow::Result<NativeProgramSources> {
+        anyhow::ensure!(
+            matches!(self.reload.device, NativeDecodeDevice::Cpu)
+                && !self.has_semantic_execution_state()?,
+            "parallel invocation workers require Native Host components without persistent kernel state. Use --parallel 1"
+        );
+        anyhow::ensure!(
+            self.portable_identity.is_none(),
+            "portable session profiles require the Native CPU worker factory to preserve file identity"
+        );
+        self.prepare_program_sources(&self.components.keys().cloned().collect())
+    }
+
     pub(crate) fn prepare_program_sources(
         &self,
         names: &std::collections::BTreeSet<String>,
@@ -2672,7 +2749,7 @@ impl NativeComponentSet {
                         graph: component.session.graph().clone(),
                         weights: Arc::clone(component.session.initializer_store()),
                         compiled_provider: component.compiled_provider.clone(),
-                        shared_kv_allocator: component.shared_kv_allocator.clone(),
+                        shared_output_allocator: component.shared_output_allocator.clone(),
                     },
                 );
             }
@@ -2726,15 +2803,15 @@ impl NativeProgramSources {
         Ok(())
     }
 
-    pub(crate) fn build(self) -> anyhow::Result<NativeComponentSet> {
+    pub(crate) fn build(&self) -> anyhow::Result<NativeComponentSet> {
         let mut sibling = NativeComponentSet::load(
             NativeComponentSources::BoundGraphs(&self.graphs, self.scope.as_ref()),
             &self.reload.device,
-            self.reload.cpu_resources,
+            self.reload.cpu_resources.clone(),
             None,
             &self.reload.limits,
         )?;
-        if let Some(scope) = self.scope {
+        if let Some(scope) = self.scope.clone() {
             sibling.bind_semantic_payload_scope(scope)?;
         }
         Ok(sibling)
@@ -2756,7 +2833,7 @@ impl NativeProgramSources {
                     graph: session.graph().clone(),
                     weights: Arc::clone(session.initializer_store()),
                     compiled_provider: None,
-                    shared_kv_allocator: None,
+                    shared_output_allocator: None,
                 },
             )]),
             reload,
@@ -2777,7 +2854,7 @@ impl NativeProgramSources {
                             graph: model.graph.clone(),
                             weights: Arc::clone(&model.weights),
                             compiled_provider: model.compiled_provider.clone(),
-                            shared_kv_allocator: model.shared_kv_allocator.clone(),
+                            shared_output_allocator: model.shared_output_allocator.clone(),
                         },
                     )
                 })
@@ -3429,6 +3506,8 @@ mod kv_policy_tests {
             },
             execution_state_origin: Arc::new(()),
             portable_identity: None,
+            loop_locality: Arc::default(),
+            component_cache: None,
             semantic_owners: state::ComponentSemanticOwners::new(false),
             components: HashMap::new(),
             semantic_payload_scope: None,

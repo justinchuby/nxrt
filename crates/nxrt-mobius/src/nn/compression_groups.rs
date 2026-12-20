@@ -228,8 +228,7 @@ impl CompressionGroups {
             &[],
         )?;
         let padding_shape = concat(op, &[&batch, &padding, &width])?;
-        let zero = op.onnx("ConstantOfShape", &[(&padding_shape).into()], &[])?;
-        let zero = op.cast(&zero, self.dtype)?;
+        let zero = crate::nn::zeros(op, (&padding_shape).into(), self.dtype)?;
         let window = op.onnx(
             "Concat",
             &[(&input.past_tail).into(), (&zero).into()],

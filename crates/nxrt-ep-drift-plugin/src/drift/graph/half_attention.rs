@@ -1,0 +1,346 @@
+//! Mask-free rank-four attention over flat pairs of FP16 or BF16 elements.
+//! Each group owns a tile of one query row and streams the KV head with online softmax.
+use super::*;
+use crate::attention::AttentionSpec;
+
+pub(super) fn is_half(g: &Graph, node: &Node) -> bool {
+    node.op_type == "Attention"
+        && node
+            .input_values()
+            .next()
+            .is_some_and(|q| matches!(g.value(q).dtype(), DataType::Float16 | DataType::BFloat16))
+}
+
+pub(super) fn admits(g: &Graph, node: &Node) -> bool {
+    let ([Some(q), Some(_), Some(_)], [Some(_)]) = (node.inputs(), node.outputs()) else {
+        return false;
+    };
+    if !is_half(g, node)
+        || node.has_runtime_artifact()
+        || !node.overload.is_empty()
+        || node.attr("q_num_heads").is_some()
+        || node.attr("kv_num_heads").is_some()
+        || AttentionSpec::parse(node, g.effective_opset(node).unwrap_or(0)).is_none()
+    {
+        return false;
+    }
+    let dtype = g.value(*q).dtype();
+    node.input_values().chain(node.output_values()).all(|id| {
+        g.value(id).dtype() == dtype && g.value(id).tensor_shape().is_some_and(|s| s.len() == 4)
+    })
+}
+
+pub(super) fn emit(
+    g: &Graph,
+    node: &Node,
+    spec: &AttentionSpec,
+    shapes: &[Vec<usize>],
+    inputs: &[Value],
+    builder: &mut Builder,
+    subgroup: bool,
+) -> Result<Value> {
+    let fail = || {
+        unsupported(
+            node,
+            "expected matching dense [B,H,S,D] half-precision Q/K/V, grouped heads and [B,Hq,Sq,Dv] output",
+        )
+    };
+    let ([query, key, value], [Some(output)]) = (inputs, node.outputs()) else {
+        return Err(fail());
+    };
+    if !admits(g, node) {
+        return Err(fail());
+    }
+    let (geometry, expected) = spec.packed_geometry(shapes).ok_or_else(fail)?;
+    let [
+        batch,
+        heads,
+        kv_heads,
+        queries,
+        keys,
+        _,
+        width,
+        vd,
+        flags,
+        scale,
+        cap,
+        _,
+        _,
+        window,
+        _,
+        _,
+    ] = geometry;
+    if logical_shape(g, *output)? != expected
+        || inputs
+            .iter()
+            .zip(shapes)
+            .any(|(v, s)| v.shape() != [1, 1, 1, s.iter().product::<usize>().div_ceil(2) as i32])
+    {
+        return Err(fail());
+    }
+    let rows = batch * heads * queries;
+    let elem = if g.value(*output).dtype() == DataType::Float16 {
+        "half"
+    } else {
+        "bfloat"
+    };
+    let parallel = subgroup && builder.supports_x_workgroup(32)?;
+    let lanes = if parallel { 32 } else { 1 };
+    let sum = if parallel {
+        "score = simd_sum(score);"
+    } else {
+        ""
+    };
+    // Keep at most eight FP32 accumulators per lane, even for very wide
+    // values and devices without subgroup reductions.
+    let chunks = ((vd - 1) / lanes + 1).min(8);
+    let tile = chunks * lanes;
+    let tiles = (vd - 1) / tile + 1;
+    let scale = node
+        .attr("scale")
+        .and_then(|a| a.as_float())
+        .unwrap_or(f32::from_bits(scale as u32));
+    let cap = f32::from_bits(cap as u32);
+    let clip = if cap > 0. {
+        format!("score = {cap:e}f * tanh(score / {cap:e}f);")
+    } else {
+        String::new()
+    };
+    let begin = if window > 0 {
+        format!("max(0, pos + 1 - {window})")
+    } else {
+        "0".into()
+    };
+    let end = if flags & 1 != 0 {
+        format!("min({keys}, pos + 1)")
+    } else {
+        keys.to_string()
+    };
+    let padding = if rows * vd % 2 == 1 {
+        format!(
+            "if (row == {} && lane == 0 && first == 0) out[{}] = {elem}(0);",
+            rows - 1,
+            rows * vd
+        )
+    } else {
+        String::new()
+    };
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  device const {elem}* q = reinterpret_cast<device const {elem}*>(args.query.GetHandle());
+  device const {elem}* k = reinterpret_cast<device const {elem}*>(args.key.GetHandle());
+  device const {elem}* v = reinterpret_cast<device const {elem}*>(args.value.GetHandle());
+  device {elem}* out = reinterpret_cast<device {elem}*>(args.output.GetHandle());
+  int row = ucl::GetGroupId<1>();
+  int lane = ucl::GetLocalId<0>();
+  int first = ucl::GetGroupId<2>() * {tile};
+  int pos = row % {queries};
+  int base = (row / {queries} / {share}) * {keys};
+  float acc[{chunks}] = {{0}};
+  float peak = -INFINITY, norm = 0.0f;
+  for (int i = {begin}; i < {end}; ++i) {{
+    float score = 0.0f;
+    for (int d = lane; d < {width}; d += {lanes})
+      score = fma(float(q[row * {width} + d]), float(k[(base + i) * {width} + d]), score);
+    {sum}
+    score *= {scale:e}f;
+    {clip}
+    float next = max(peak, score);
+    float decay = exp(peak - next);
+    float weight = exp(score - next);
+    norm = fma(norm, decay, weight);
+    peak = next;
+    for (int j = 0; j < {chunks}; ++j) {{
+      int d = first + lane + j * {lanes};
+      if (d < {vd}) acc[j] = fma(weight, float(v[(base + i) * {vd} + d]), acc[j] * decay);
+    }}
+  }}
+  for (int j = 0; j < {chunks}; ++j) {{
+    int d = first + lane + j * {lanes};
+    if (d < {vd}) out[row * {vd} + d] = {elem}(acc[j] / norm);
+  }}
+  {padding}
+}}
+"#,
+        share = heads / kv_heads
+    );
+    // SAFETY: Checked geometry bounds every flattened index. One group
+    // writes each output tile, including the last half of an odd output word.
+    let results = unsafe {
+        builder.shader(
+            &source,
+            &[(c"query", query), (c"key", key), (c"value", value)],
+            &[(c"output", tensor(g, *output)?)],
+            Some([lanes as u32, rows as u32, tiles as u32]),
+            Some([lanes as u32, 1, 1]),
+        )
+    }?;
+    Ok(results[0].clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::{Attribute, DeviceId, compute_contiguous_strides, static_shape};
+
+    fn graph(dtype: DataType, dims: [usize; 7], causal: bool) -> Graph {
+        let [b, h, kv, s, t, d, v] = dims;
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let inputs = [[b, h, s, d], [b, kv, t, d], [b, kv, t, v]]
+            .map(|shape| g.create_value(dtype, static_shape(shape)));
+        let out = g.create_value(dtype, static_shape([b, h, s, v]));
+        let mut node = Node::new(NodeId(0), "Attention", inputs.map(Some).to_vec(), vec![out]);
+        if causal {
+            node.attributes
+                .insert("is_causal".into(), Attribute::Int(1));
+            node.attributes
+                .insert("left_window_size".into(), Attribute::Int(1));
+            node.attributes
+                .insert("softcap".into(), Attribute::Float(2.0));
+        }
+        g.set_inputs(inputs.to_vec());
+        g.set_outputs(vec![out]);
+        g.insert_node(node);
+        g
+    }
+
+    #[test]
+    fn packed_attention_checks_types_and_geometry() {
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let g = graph(dtype, [1, 8, 2, 8, 33, 256, 256], false);
+            assert!(admits_source(&g));
+            let node = g.node(NodeId(0));
+            assert!(standalone_graph_op(&g, node));
+            let spec = AttentionSpec::parse(node, 29).unwrap();
+            let mut shapes = vec![vec![1, 8, 8, 256], vec![1, 2, 33, 256], vec![1, 2, 33, 128]];
+            assert_eq!(spec.packed_geometry(&shapes).unwrap().1, [1, 8, 8, 128]);
+            shapes[0][1] = 7;
+            assert!(spec.packed_geometry(&shapes).is_none());
+            let mut bad = g.clone();
+            bad.value_mut(g.inputs()[1]).set_dtype(DataType::Float32);
+            assert!(!standalone_graph_op(&bad, bad.node(NodeId(0))));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the Metal backend"]
+    fn metal_direct_half_attention() -> anyhow::Result<()> {
+        let path = std::env::var_os(crate::BACKEND_PATH)
+            .ok_or_else(|| anyhow::anyhow!("select a Metal backend"))?;
+        let backend = crate::Backend::load(std::path::Path::new(&path))?;
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let fp16 = dtype == DataType::Float16;
+            let encode = |x| {
+                if fp16 {
+                    half::f16::from_f32(x).to_bits()
+                } else {
+                    half::bf16::from_f32(x).to_bits()
+                }
+            };
+            let decode = |x| {
+                if fp16 {
+                    half::f16::from_bits(x).to_f32()
+                } else {
+                    half::bf16::from_bits(x).to_f32()
+                }
+            };
+            for (dims, causal) in [
+                ([1, 8, 2, 8, 33, 256, 256], false),
+                ([2, 4, 2, 5, 5, 7, 9], true),
+                ([1, 3, 1, 3, 7, 5, 3], false),
+                ([1, 1, 1, 1, 3, 8, 259], false),
+            ] {
+                let [b, h, kv, s, t, d, v] = dims;
+                let g = graph(dtype, dims, causal);
+                let kernel =
+                    prepare_graph_op(backend.primitive_api.clone(), &g, g.node(NodeId(0)))?;
+                let layouts = g
+                    .inputs()
+                    .iter()
+                    .chain(g.outputs())
+                    .map(|&id| {
+                        let shape = logical_shape(&g, id).unwrap();
+                        let strides = compute_contiguous_strides(&shape).unwrap();
+                        (shape, strides)
+                    })
+                    .collect::<Vec<_>>();
+                let data = layouts[..3]
+                    .iter()
+                    .enumerate()
+                    .map(|(port, (shape, _))| {
+                        (0..shape.iter().product::<usize>())
+                            .map(|i| encode((((i * 17 + port * 3) % 43) as f32 - 21.) / 16.))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>();
+                let feeds = layouts
+                    .iter()
+                    .zip(&data)
+                    .map(|((shape, strides), buf)| {
+                        TensorView::new(
+                            DevicePtr(buf.as_ptr().cast()),
+                            dtype,
+                            shape,
+                            strides,
+                            DeviceId::cpu(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let mut out = vec![0xdead_u16; b * h * s * v + 1];
+                kernel.execute(
+                    &feeds,
+                    &mut [TensorMut::new(
+                        DevicePtrMut(out.as_mut_ptr().cast()),
+                        dtype,
+                        &layouts[3].0,
+                        &layouts[3].1,
+                        DeviceId::cpu(),
+                    )],
+                )?;
+                assert_eq!(out.pop(), Some(0xdead));
+                for row in 0..b * h * s {
+                    let base = (row / s) / (h / kv) * t;
+                    let pos = row % s;
+                    let range = if causal {
+                        pos.saturating_sub(1)..pos + 1
+                    } else {
+                        0..t
+                    };
+                    let scores = range
+                        .clone()
+                        .map(|i| {
+                            let x = (0..d)
+                                .map(|j| {
+                                    decode(data[0][row * d + j])
+                                        * decode(data[1][(base + i) * d + j])
+                                })
+                                .sum::<f32>()
+                                / (d as f32).sqrt();
+                            if causal { 2. * (x / 2.).tanh() } else { x }
+                        })
+                        .collect::<Vec<_>>();
+                    let peak = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let probs = scores.iter().map(|s| (s - peak).exp()).collect::<Vec<_>>();
+                    let denom = probs.iter().sum::<f32>();
+                    for col in 0..v {
+                        let want = range
+                            .clone()
+                            .zip(&probs)
+                            .map(|(i, p)| p * decode(data[2][(base + i) * v + col]))
+                            .sum::<f32>()
+                            / denom;
+                        let actual = decode(out[row * v + col]);
+                        assert!(
+                            (want - actual).abs() < if fp16 { 0.001 } else { 0.006 },
+                            "{dtype:?} {dims:?} at {row},{col} expected {want}, got {actual}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

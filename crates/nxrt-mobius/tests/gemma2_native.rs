@@ -232,15 +232,18 @@ fn execute_fixture_layout(
         || Ok(()),
     )
     .unwrap();
-    let graph = runtime_cache::apply(gguf::build(&admitted_group, options()).unwrap(),dtype).graph;
+    let graph = runtime_cache::apply(gguf::build(&admitted_group, options()).unwrap(), dtype).graph;
     index.metadata.insert(
         "gemma2.attention.sliding_window_pattern",
         nxrt_loader::GgufMetadataValue::Uint32(1),
     );
-    let full_attention_graph = gguf::inspect_headers(&index, options(), None)
-        .unwrap()
-        .graph()
-        .clone();
+    let inspected = gguf::inspect_headers(&index, options(), None).unwrap();
+    let mut full_attention_graph = inspected.graph().clone();
+    runtime_cache::graph(
+        &mut full_attention_graph,
+        &mut inspected.decoder_abi().clone(),
+        dtype,
+    );
     let make_session = |graph| {
         InferenceSession::builder()
             .model_graph_with_keyed_weights(
@@ -302,7 +305,9 @@ fn execute_fixture_layout(
             .filter(|(name, _)| name.starts_with("present."))
             .collect();
     }
-    let mut whole = make_session(runtime_cache::apply(gguf::build(&admitted_group, options()).unwrap(),dtype).graph);
+    let mut whole = make_session(
+        runtime_cache::apply(gguf::build(&admitted_group, options()).unwrap(), dtype).graph,
+    );
     let whole_outputs = execute(&mut whole, &ids, 0, &BTreeMap::new(), &fixture, dtype);
     assert_outputs(
         &whole_outputs,
@@ -563,9 +568,7 @@ fn gemma2_architecture_default_and_explicit_scalar_window_patterns_execute_actua
             || Ok(()),
         )
         .unwrap();
-        let graph = gguf::build(&admitted_group, options())
-            .unwrap()
-            .graph;
+        let graph = gguf::build(&admitted_group, options()).unwrap().graph;
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(
                 graph,
@@ -818,4 +821,5 @@ fn gemma2_explicit_companion_closes_missing_scale_with_native_complete_states_an
     source.verify_unchanged().unwrap();
 }
 
-#[path="support/runtime_cache.rs"] mod runtime_cache;
+#[path = "support/runtime_cache.rs"]
+mod runtime_cache;

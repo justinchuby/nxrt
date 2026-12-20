@@ -3,7 +3,7 @@
 use crate::{MobiusError, Result, component::TensorBinding};
 use nxrt_ir::{
     AI_ONNX_DOMAIN, Attribute, DataType, Dim, Graph, Node, NodeId, Shape, SymbolConstraints,
-    TensorData, ValueId, WeightRef,
+    TARGET_ONNX_OPSET as ONNX_OPSET, TensorData, ValueId, WeightRef,
 };
 use nxrt_shape_inference::{
     DimExpr, InferenceRegistry, MergePolicy, NodeIo, ShapeData, SymbolInterner, TypeInfo,
@@ -17,7 +17,6 @@ use std::{
 fn invalid(detail: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("model graph construction: {detail}"))
 }
-const ONNX_OPSET: u64 = 29;
 const INFERENCE_FLOOR: u32 = 0x8000_0000;
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -1241,8 +1240,48 @@ impl OpBuilder<'_> {
     pub fn div(&mut self, x: &Value, y: &Value) -> Result<Value> {
         self.op(Operator::onnx("Div"), &[x.into(), y.into()], &[])
     }
+    pub(crate) fn attention_scale(
+        &mut self,
+        query: Value,
+        scale: Option<f32>,
+    ) -> Result<(Value, Option<f32>)> {
+        // Attention distributes sqrt(scale) over Q and K. Retain a signed
+        // source coefficient by moving only its exact sign onto Q; an explicit
+        // zero must not be confused with an operator's default-scale sentinel.
+        // Positive and absent scales keep their original graph unchanged.
+        Ok(match scale {
+            Some(0.) => (
+                self.onnx("Mul", &[Input::Value(&query), Input::F32(0.)], &[])?,
+                Some(1.),
+            ),
+            Some(scale) if scale < 0. => (self.unary("Neg", &query)?, Some(-scale)),
+            scale => (query, scale),
+        })
+    }
+    /// Keep projected [batch, sequence, heads * width] activations packed.
+    pub(crate) fn packed_attention(
+        &mut self,
+        q: &Value,
+        k: &Value,
+        v: &Value,
+        heads: i64,
+        scale: Option<f32>,
+    ) -> Result<Value> {
+        let mut attrs = vec![
+            ("q_num_heads", Attribute::Int(heads)),
+            ("kv_num_heads", Attribute::Int(heads)),
+        ];
+        if let Some(scale) = scale {
+            attrs.push(("scale", Attribute::Float(scale)));
+        }
+        self.onnx("Attention", &[q.into(), k.into(), v.into()], &attrs)
+    }
     pub fn matmul(&mut self, x: &Value, y: &Value) -> Result<Value> {
         self.op(Operator::onnx("MatMul"), &[x.into(), y.into()], &[])
+    }
+    /// Project through a matrix stored as [input, output].
+    pub fn gemm(&mut self, x: &Value, weight: &Value) -> Result<Value> {
+        self.op(Operator::onnx("Gemm"), &[x.into(), weight.into()], &[])
     }
     /// Project through a matrix stored as [output, input].
     pub fn matmul_transposed_rhs(&mut self, x: &Value, weight: &Value) -> Result<Value> {
@@ -1310,6 +1349,25 @@ mod tests {
     }
 
     #[test]
+    fn empty_cache_uses_a_single_typed_fill() -> Result<()> {
+        for dtype in [DataType::Float16, DataType::BFloat16, DataType::Float32] {
+            let mut g = builder();
+            let mut op = g.ops();
+            let y = crate::nn::zeros(&mut op, Input::Ints(&[1, 2, 0, 8]), dtype)?;
+            assert_eq!(op.type_info(&y)?.unwrap().dtype, dtype);
+            assert_eq!(g.graph.num_nodes(), 1);
+            let n = g.graph.nodes().values().next().unwrap();
+            assert_eq!(n.op_type, "ConstantOfShape");
+            if dtype != DataType::Float32 {
+                assert!(
+                    matches!(n.attr("value"), Some(Attribute::Tensor(t)) if t.dtype==dtype && t.data==[0,0] && t.dims==[1])
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn known_f32_cast_reuses_edge_and_preserves_narrowing_round_trip() -> Result<()> {
         let mut graph = builder();
         let x = graph.input("x", DataType::Float32, vec![3.into()])?;
@@ -1333,8 +1391,7 @@ mod tests {
         type Outputs = Value;
         fn forward(&self, op: &mut OpBuilder<'_>, x: Value) -> Result<Value> {
             let weight = op.parameter(&self.weight)?;
-            let wt = op.transpose(&weight, &[1, 0])?;
-            op.matmul(&x, &wt)
+            op.matmul_transposed_rhs(&x, &weight)
         }
     }
     fn linear() -> Linear {

@@ -41,9 +41,17 @@
           }
           int product_exp = lhs_exp + rhs_exp;
           if (product_exp >= -151 && product_exp <= 127) {
-            uint lhs[4] = {lhs_lo & 0xffffu, lhs_lo >> 16u, lhs_hi & 0xffffu, lhs_hi >> 16u};
-            uint rhs[2] = {rhs_sig & 0xffffu, rhs_sig >> 16u};
-            uint product[6] = {0u, 0u, 0u, 0u, 0u, 0u};
+            // GLSL ES does not support C-style array initializers.
+            uint lhs[4];
+            lhs[0] = lhs_lo & 0xffffu;
+            lhs[1] = lhs_lo >> 16u;
+            lhs[2] = lhs_hi & 0xffffu;
+            lhs[3] = lhs_hi >> 16u;
+            uint rhs[2];
+            rhs[0] = rhs_sig & 0xffffu;
+            rhs[1] = rhs_sig >> 16u;
+            uint product[6];
+            for (int k = 0; k < 6; ++k) product[k] = 0u;
             for (int i = 0; i < 4; ++i) {
               uint carry = 0u;
               for (int j = 0; j < 2; ++j) {

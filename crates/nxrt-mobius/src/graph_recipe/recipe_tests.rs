@@ -54,13 +54,14 @@ fn compile(facts: &Value) -> Result<Vec<u8>> {
 #[test]
 fn companion_product_builds_canonical_workflow_from_actual_mixed_geometry_ports() {
     use nxrt_metadata::TensorDimension;
-    {let dtype="float32";
+    {
+        let dtype = "float32";
         let mut facts = fixture();
         facts["metadata"]["llama.context_length"] = 128.into();
         facts["metadata"]["tokenizer.ggml.eos_token_id"] = 15.into();
         facts["metadata"]["tokenizer.ggml.bos_token_id"] = 1.into();
         facts["policy"] = json!({
-            
+
             "graph_artifact":"decoder.onnx",
             "source_artifact":"source.gguf",
             "tokenizer_format":"gguf_vocabulary",
@@ -212,10 +213,11 @@ fn companion_product_refuses_missing_semantics_extra_graph_ports_and_output_over
 }
 
 #[test]
-fn dense_recipe_resolves_three_head_sizes_and_explicit_cache_storage_types() {
-    {let dtype="float32";
+fn dense_recipe_resolves_three_head_sizes_and_logical_float_cache_ports() {
+    {
+        let dtype = "float32";
         let facts = fixture();
-        
+
         let binary = compile(&facts).unwrap();
         let io =
             model_graph_info_from_bytes(&binary, &nxrt_loader::OnnxLoadLimits::default()).unwrap();
@@ -309,9 +311,15 @@ fn dense_recipe_uses_existing_packed_decode_bias_and_tied_embedding_contracts() 
         graph.node.iter().any(|node| node.op_type == "Add"
             && node.input.iter().any(|name| name == "blk.0.ffn_up.bias"))
     );
-    assert!(graph.node.iter().any(|node| node.op_type == "Transpose"
-        && node.output == ["transpose.token_embd"]
-        && node.input == ["token_embd.weight"]));
+    assert!(graph.node.iter().all(|node| node.op_type != "MatMul"));
+    let projections: Vec<_> = graph.node.iter().filter(|n| n.op_type == "Gemm").collect();
+    assert!(projections.iter().all(|node| {
+        node.attribute
+            .iter()
+            .any(|a| a.name == "transB" && a.i == Some(1))
+    }));
+    assert!(projections.iter().any(|node| node.output == ["logits"]
+        && node.input == ["last_hidden_state", "token_embd.weight"]));
 }
 
 #[test]

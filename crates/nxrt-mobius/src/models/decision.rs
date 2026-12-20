@@ -87,12 +87,7 @@ pub(crate) fn build_prefill_positions(
 /// Emit a zero-filled tensor of static `shape` and `dtype` using `ConstantOfShape`
 /// so initial prefill-only KV/recurrent carries occupy negligible graph bytes.
 pub(crate) fn zero_tensor(op: &mut OpBuilder<'_>, shape: &[i64], dtype: DataType) -> Result<Value> {
-    let zeros_f32 = op.onnx("ConstantOfShape", &[Input::Ints(shape)], &[])?;
-    if dtype == DataType::Float32 {
-        Ok(zeros_f32)
-    } else {
-        op.cast(&zeros_f32, dtype)
-    }
+    crate::nn::zeros(op, Input::Ints(shape), dtype)
 }
 
 /// Apply the configured decision scoring head and return calibrated

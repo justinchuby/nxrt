@@ -307,11 +307,7 @@ fn check_with_missing_qk(
             .collect();
     }
     let ids = [1i64, 3, 2, 5];
-    let mut full = make(
-        gguf::build(&admitted_group, options())
-            .unwrap()
-            .graph,
-    );
+    let mut full = make(gguf::build(&admitted_group, options()).unwrap().graph);
     let output = execute(
         &mut full,
         &ids,

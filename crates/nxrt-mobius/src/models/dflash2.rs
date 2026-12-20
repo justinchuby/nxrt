@@ -200,10 +200,7 @@ fn build_dflash2_conv(
     result.ok_or_else(|| invalid("DFlash2 conv requires at least 1 tap"))
 }
 
-fn build_inject_graph(
-    facts: &DFlash2Facts,
-    limits: Limits,
-) -> Result<Graph> {
+fn build_inject_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
     let m = &facts.metadata;
     let enc_in = m.target_layers.len() * m.hidden_size;
     let mut graph = GraphBuilder::new(limits);
@@ -260,8 +257,6 @@ fn build_inject_graph(
             &[(&v).into()],
             &[("perm", Attribute::Ints(vec![0, 2, 1, 3]))],
         )?;
-        let k = k;
-        let v = v;
         outs.push((format!("inject_k.{i}"), k));
         outs.push((format!("inject_v.{i}"), v));
     }
@@ -403,16 +398,14 @@ fn build_draft_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
         )?;
 
         let (ck, cv) = &ctx_kv[i];
-        let ck_f32 = ck.clone();
-        let cv_f32 = cv.clone();
         let k_all = op.onnx(
             "Concat",
-            &[(&ck_f32).into(), (&k).into()],
+            &[ck.into(), (&k).into()],
             &[("axis", Attribute::Int(2))],
         )?;
         let v_all = op.onnx(
             "Concat",
-            &[(&cv_f32).into(), (&v).into()],
+            &[cv.into(), (&v).into()],
             &[("axis", Attribute::Int(2))],
         )?;
 
@@ -490,9 +483,8 @@ fn build_draft_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
             DataType::Float32,
         )?;
         let gate_act = w_gate.forward(&mut op, h.clone())?;
-        let gate_act = Activation::Silu.forward(&mut op, gate_act)?;
         let up_act = w_up.forward(&mut op, h)?;
-        let gated = op.onnx("Mul", &[(&gate_act).into(), (&up_act).into()], &[])?;
+        let gated = Activation::Silu.gated(&mut op, gate_act, up_act)?;
         let mut ffn_out = w_down.forward(&mut op, gated)?;
         if let Some((dyn_val, base_p)) = ffn_dyn {
             ffn_out = build_dflash2_conv(
@@ -551,11 +543,7 @@ fn build_draft_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
     graph.finish()
 }
 
-pub fn build_dflash2_models(
-    facts: &DFlash2Facts,
-    limits: Limits,
-) -> Result<BuiltDFlash2Models> {
-    
+pub fn build_dflash2_models(facts: &DFlash2Facts, limits: Limits) -> Result<BuiltDFlash2Models> {
     let inject_graph = build_inject_graph(facts, limits)?;
     let draft_graph = build_draft_graph(facts, limits)?;
     Ok(BuiltDFlash2Models {

@@ -116,7 +116,10 @@ fn check(parallel: bool, kv: usize, rotary: Option<usize>, dtype: DataType) {
         19
     );
     let make = |embeds| {
-        let model = runtime_cache::apply(gguf::build(&admitted_group, options(embeds)).unwrap(),dtype);
+        let model = runtime_cache::apply(
+            gguf::build(&admitted_group, options(embeds)).unwrap(),
+            dtype,
+        );
         assert_eq!(model.max_sequence_length, 4);
         assert_eq!(model.graph.opset_imports().get(""), Some(&29));
         let expected_inputs: Vec<String> = (0..2)
@@ -360,4 +363,5 @@ fn gptneox_dual_norm_and_original_qkv_layout_have_strong_wrong_controls() {
     }
 }
 
-#[path="support/runtime_cache.rs"] mod runtime_cache;
+#[path = "support/runtime_cache.rs"]
+mod runtime_cache;

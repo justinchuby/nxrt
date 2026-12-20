@@ -2,6 +2,42 @@
 
 pub const ND_GEMM_OPSET: u64 = 29;
 
+/// Stored orientation of B in an unscaled, bias-free Gemm-29 projection.
+/// A missing transpose flag is equivalent to zero.
+pub fn projection_trans_b(graph: &crate::Graph, node: &crate::Node) -> Option<bool> {
+    if !matches!(node.inputs(), [Some(_), Some(_)]) {
+        return None;
+    }
+    linear_trans_b(graph, node)
+}
+
+/// Stored orientation of an unscaled Gemm-29, optionally with bias.
+/// Callers must check the bias shape and type against their kernel contract.
+pub fn linear_trans_b(graph: &crate::Graph, node: &crate::Node) -> Option<bool> {
+    if node.op_type != "Gemm"
+        || !node.is_default_domain()
+        || !node.overload.is_empty()
+        || node.has_runtime_artifact()
+        || !matches!(node.inputs(), [Some(_), Some(_)] | [Some(_), Some(_), _])
+        || !matches!(node.outputs(), [Some(_)])
+        || graph.effective_opset(node)? < ND_GEMM_OPSET
+    {
+        return None;
+    }
+    let mut trans_b = false;
+    for (key, value) in &node.attributes {
+        match key.as_str() {
+            "transA" if value.as_int() == Some(0) => (),
+            "transB" if matches!(value.as_int(), Some(0 | 1)) => {
+                trans_b = value.as_int() == Some(1)
+            }
+            "alpha" | "beta" if value.as_float() == Some(1.0) => (),
+            _ => return None,
+        }
+    }
+    Some(trans_b)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct GemmAxes {
     /// A's contraction axis. The other trailing axis, if present, is M.

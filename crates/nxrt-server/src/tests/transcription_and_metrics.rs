@@ -1062,22 +1062,43 @@ async fn automatic_parallel_policy_preserves_audio_and_admits_four_native_cpu_ow
     assert!(wav.len() > 44);
     assert_eq!(&wav[..4], b"RIFF");
     assert_eq!(&wav[8..12], b"WAVE");
-    let rejected = AppState::load_with_config(
+    let fixed = AppState::load_with_config(
         &fixtures.join("onnx_genai_workflows/speech_wav"),
         Some("speech-fixed".into()),
         ServerConfig {
             parallel: ParallelWorkerCount::new(2).unwrap(),
             ..Default::default()
         },
-    );
-    let error = match rejected {
-        Ok(_) => panic!("explicit Fixed2 must refuse an unproven composite owner plan"),
-        Err(error) => format!("{error:#}"),
-    };
+    )
+    .unwrap();
+    let handle = fixed
+        .registry
+        .lookup_loaded("speech-fixed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(handle.engine.parallel_policy.resolved, 2);
     assert!(
-        error.contains("--parallel 1") && error.contains("capability"),
-        "{error}"
+        handle
+            .engine
+            .parallel_policy
+            .reason
+            .contains("immutable Host weights")
     );
+    let router = app(fixed);
+    let synthesize = || {
+        router.clone().oneshot(Request::post("/v1/audio/speech")
+        .header(header::CONTENT_TYPE,"application/json")
+        .body(Body::from(json!({"model":"speech-fixed","input":"hello world","instructions":"the quick brown fox","response_format":"wav","stream":false}).to_string())).unwrap())
+    };
+    let (left, right) = tokio::join!(synthesize(), synthesize());
+    for response in [left, right] {
+        let response = response.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(response.into_body(), 1024 * 1024).await.unwrap(),
+            wav
+        );
+    }
     {
         let native = AppState::load_with_config(
             &fixtures.join("tiny-native-scalar-gqa"),

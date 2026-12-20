@@ -302,11 +302,7 @@ fn verify_dsa_mhc_prefill_decode(
         max_nodes: 16384,
         max_inline_bytes: 4 * 1024 * 1024,
     };
-    let half = runtime_cache::apply(gguf::build(
-        &group,
-        opts,
-    )
-    .unwrap(),DataType::Float16);
+    let half = runtime_cache::apply(gguf::build(&group, opts).unwrap(), DataType::Float16);
     for state in &half.decoder.state_groups {
         for port in &state.ports {
             if matches!(
@@ -549,4 +545,5 @@ fn all_17_dsa_mhc_and_kda_architectures_execute_prefill_and_decode() {
     }
 }
 
-#[path="support/runtime_cache.rs"] mod runtime_cache;
+#[path = "support/runtime_cache.rs"]
+mod runtime_cache;

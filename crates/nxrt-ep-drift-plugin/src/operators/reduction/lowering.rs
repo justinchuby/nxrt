@@ -248,6 +248,17 @@ pub(super) fn scan(
 ) -> Result<crate::drift::HostExecutable> {
     let mut builder = Builder::new(api)?;
     let input = builder.float_input(shape)?;
+    let (grid, source) = scan_source(shape, axis, scan, product);
+    let output = builder.named_shader_grid([(c"src", input)], shape, Some(grid), &source)?;
+    builder.finish(&[output])
+}
+
+pub(super) fn scan_source(
+    shape: [i32; 4],
+    axis: usize,
+    scan: super::Scan,
+    product: bool,
+) -> ([i32; 3], String) {
     let coordinates = ["b", "y", "x", "s"];
     let mut extents = shape;
     extents[3] = 1 + (shape[3] - 1) / 4;
@@ -311,8 +322,7 @@ MAIN_FUNCTION($0) {{
         }
     }
     source.push_str("  }\n}\n");
-    let output = builder.named_shader_grid([(c"src", input)], shape, Some(grid), &source)?;
-    builder.finish(&[output])
+    (grid, source)
 }
 
 /// Parallel doubling scan over flat INT64 words. Each stage reads a separate

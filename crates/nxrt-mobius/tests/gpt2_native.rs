@@ -310,7 +310,7 @@ fn check(tied: bool, head_bias: bool, dtype: DataType) {
         if embeds {
             opt.sequence_source = nxrt_metadata::SequenceInputKind::InputsEmbeds;
         }
-        let built = runtime_cache::apply(gguf::build(&admitted_group, opt).unwrap(),dtype);
+        let built = runtime_cache::apply(gguf::build(&admitted_group, opt).unwrap(), dtype);
         InferenceSession::builder()
             .model_graph_with_keyed_weights(
                 built.graph,
@@ -519,4 +519,5 @@ fn gpt2_learned_positions_half_kv_boundaries() {
     }
 }
 
-#[path="support/runtime_cache.rs"] mod runtime_cache;
+#[path = "support/runtime_cache.rs"]
+mod runtime_cache;

@@ -347,8 +347,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let bias = ctx.opt_tensor_arg("bias", 2)?;
             let dt = ctx.builder.dtype(input);
             let w = ctx.builder.cast(weight, dt);
-            let w_t = ctx.builder.transpose(w, vec![1, 0]);
-            let mm = ctx.builder.matmul(input, w_t);
+            let mm = ctx.builder.gemm(input, w, None, 1.0, 1.0, false, true);
             let out = match bias {
                 Some(b) => {
                     let b = ctx.builder.cast(b, dt);
@@ -583,15 +582,13 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let dt = ctx.builder.dtype(x);
             let y = ctx.builder.cast(y, dt);
             let zero = ctx.builder.const_scalar(0.0, dt)?;
-            let one = ctx.builder.const_scalar(1.0, dt)?;
-            // Stable BCE: max(x, 0) - x*y + log(1 + exp(-|x|))
-            let max_x = ctx.builder.max2(x, zero);
+            // Both branches have the same stable softplus correction.
             let abs_x = ctx.builder.abs(x);
             let neg_abs = ctx.builder.neg(abs_x);
             let exp_neg = ctx.builder.exp(neg_abs);
-            let one_plus_exp = ctx.builder.add(one, exp_neg);
-            let log_term = ctx.builder.log(one_plus_exp);
+            let log_term = ctx.builder.log1p(exp_neg);
             let mut loss = if let Some(pw) = pos_weight {
+                let one = ctx.builder.const_scalar(1.0, dt)?;
                 let pw = ctx.builder.cast(pw, dt);
                 let pw_minus_1 = ctx.builder.sub(pw, one);
                 let pw_y = ctx.builder.mul(pw_minus_1, y);
@@ -600,16 +597,11 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
                 let part1 = ctx.builder.mul(one_minus_y, x);
                 let neg_x = ctx.builder.neg(x);
                 let max_neg_x = ctx.builder.max2(neg_x, zero);
-                let neg_m = ctx.builder.neg(max_neg_x);
-                let exp1 = ctx.builder.exp(neg_m);
-                let diff_m = ctx.builder.sub(neg_x, max_neg_x);
-                let exp2 = ctx.builder.exp(diff_m);
-                let sum_exp = ctx.builder.add(exp1, exp2);
-                let log_sum = ctx.builder.log(sum_exp);
-                let term = ctx.builder.add(log_sum, max_neg_x);
+                let term = ctx.builder.add(log_term, max_neg_x);
                 let weighted = ctx.builder.mul(log_w, term);
                 ctx.builder.add(part1, weighted)
             } else {
+                let max_x = ctx.builder.max2(x, zero);
                 let xy = ctx.builder.mul(x, y);
                 let diff = ctx.builder.sub(max_x, xy);
                 ctx.builder.add(diff, log_term)
@@ -708,7 +700,7 @@ fn expand_n(vals: &[i64], n: usize, default: i64) -> Vec<i64> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn can_use_native_attention_4d(
+fn can_use_native_attention(
     ctx: &LoweringCtx<'_, '_>,
     q: ValueId,
     k: ValueId,
@@ -716,6 +708,7 @@ fn can_use_native_attention_4d(
     attn_mask: Option<ValueId>,
     dropout_p: f64,
     scale: Option<f64>,
+    is_causal: bool,
     enable_gqa: bool,
     need_logsumexp: bool,
 ) -> bool {
@@ -731,18 +724,26 @@ fn can_use_native_attention_4d(
     ) else {
         return false;
     };
-    if qs.len() != 4 || ks.len() != 4 || vs.len() != 4 {
+    let rank = qs.len();
+    if !matches!(rank, 3 | 4) || ks.len() != rank || vs.len() != rank {
         return false;
     }
-    // ONNX Attention requires matching batch sizes (no batch broadcasting) and matching K/V sequence lengths.
-    if qs[0] != ks[0] || ks[0] != vs[0] {
+    let seq = rank - 2;
+    // Torch SDPA uses an upper-left causal triangle. ONNX Attention
+    // right-aligns unequal sequence lengths, so retain explicit Trilu there.
+    if qs[0] != ks[0]
+        || ks[0] != vs[0]
+        || ks[seq] != vs[seq]
+        || qs[seq + 1] != ks[seq + 1]
+        || (is_causal && qs[seq] != ks[seq])
+    {
         return false;
     }
-    if ks[2] != vs[2] {
-        return false;
-    }
-    if qs[3] != ks[3] {
-        return false;
+    if rank == 3 {
+        // Each leading slice is an independent single-head attention.
+        // A per-slice mask would align with the ONNX head axis instead.
+        return !enable_gqa
+            && attn_mask.is_none_or(|m| ctx.builder.rank(m).is_some_and(|r| r <= 2));
     }
     // Head geometry: K and V must have identical head counts; Q heads must match (MHA) or be a
     // positive multiple of KV heads (GQA/MQA when enable_gqa=true).
@@ -843,9 +844,9 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
     let need_logsumexp = is_flash_family && ctx.output_slot_is_live(1);
     let dt = ctx.builder.dtype(q);
 
-    // Emit ONNX opset 23+ native `Attention` directly for eligible 4D zero-dropout MHA/GQA/MQA
+    // Emit native Attention for independent 3D slices and 4D MHA/GQA/MQA
     // (without repeating K/V for GQA).
-    if can_use_native_attention_4d(
+    if can_use_native_attention(
         ctx,
         q,
         k,
@@ -853,10 +854,17 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
         attn_mask,
         dropout_p,
         scale,
+        is_causal,
         enable_gqa,
         need_logsumexp,
     ) {
         let mut attrs = vec![("is_causal", Attribute::Int(i64::from(is_causal)))];
+        if ctx.builder.rank(q) == Some(3) {
+            attrs.extend([
+                ("q_num_heads", Attribute::Int(1)),
+                ("kv_num_heads", Attribute::Int(1)),
+            ]);
+        }
         if let Some(sc) = scale {
             attrs.push(("scale", Attribute::Float(sc as f32)));
         }

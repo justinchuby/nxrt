@@ -455,6 +455,9 @@ fn lower_unique(
 
     let mut attrs = vec![("sorted", Attribute::Int(i64::from(sorted)))];
     if let Some(d) = dim_opt {
+        if let Some(rank) = ctx.builder.rank(x) {
+            ctx.normalize_axis(d, rank)?;
+        }
         attrs.push(("axis", Attribute::Int(d)));
     }
     // Emit only the ONNX optional outputs that are requested so unused data-dependent slots
@@ -478,14 +481,10 @@ fn lower_unique(
 
     let inverse = if return_inverse {
         let raw_inv = outs[2].expect("Unique output 2 present when return_inverse=true");
-        if let Some(d) = dim_opt {
-            let norm_d = if let Some(r) = ctx.builder.rank(x) {
-                ctx.normalize_axis(d, r)?
-            } else {
-                d
-            };
-            let dim_len = ctx.builder.shape(x, Some(norm_d), Some(norm_d + 1));
-            ctx.builder.reshape(raw_inv, dim_len, true)
+        // Unique-28 returns a vector, already the Torch shape for an axis
+        // or a vector input. Only flattened non-vectors need shape recovery.
+        if dim_opt.is_some() || ctx.builder.rank(x) == Some(1) {
+            raw_inv
         } else {
             let in_sh = ctx.builder.shape(x, None, None);
             ctx.builder.reshape(raw_inv, in_sh, true)

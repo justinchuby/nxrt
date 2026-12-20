@@ -22,18 +22,6 @@ use nxrt_ir::{Attribute, DataType};
 use nxrt_metadata::{SequenceInputKind, StatePortRole};
 use std::collections::BTreeSet;
 
-fn weightless_rms_norm(op: &mut OpBuilder<'_>, input: Value, epsilon: f32) -> Result<Value> {
-    let sq = op.mul(&input, &input)?;
-    let mean = op.onnx(
-        "ReduceMean",
-        &[Input::Value(&sq), Input::Ints(&[-1])],
-        &[("keepdims", Attribute::Int(1))],
-    )?;
-    let var_eps = op.onnx("Add", &[Input::Value(&mean), Input::F32(epsilon)], &[])?;
-    let denom = op.unary("Sqrt", &var_eps)?;
-    op.div(&input, &denom)
-}
-
 /// Build an additive 2D attention mask `[T_q, T_kv]` for a KV-shared Gemma 4
 /// layer attending to an earlier layer's already-updated `[B, H_kv, T_kv, D]`
 /// `present_k` / `present_v` cache. Query row `i` sits at key position
@@ -125,10 +113,13 @@ fn output_row_block(
     let last_start = op.onnx("Max", &[(&last_start).into(), Input::I64(0)], &[])?;
     let start = op.onnx("Max", &[(&first).into(), Input::I64(0)], &[])?;
     let start = op.onnx("Min", &[(&start).into(), (&last_start).into()], &[])?;
-    let zeros = op.onnx("Mul", &[indices.into(), Input::I64(0)], &[])?;
-    let ones = op.onnx("Add", &[(&zeros).into(), Input::I64(1)], &[])?;
-    let counts = op.onnx("CumSum", &[(&ones).into(), Input::I64(0)], &[])?;
-    let offsets = op.onnx("Sub", &[(&counts).into(), Input::I64(1)], &[])?;
+    // Keep the declared row dimension even when the request length is symbolic.
+    let ones = op.onnx("Expand", &[Input::I64(1), (&index_shape).into()], &[])?;
+    let offsets = op.onnx(
+        "CumSum",
+        &[(&ones).into(), Input::I64(0)],
+        &[("exclusive", Attribute::Int(1))],
+    )?;
     let rows = op.add(&offsets, &start)?;
     let relative = op.sub(&absolute, &start)?;
     let before = op.onnx("Less", &[(&relative).into(), Input::I64(0)], &[])?;
@@ -236,8 +227,7 @@ impl Gemma4 {
     /// `Attention`: own layers via `Attention(..., attn_mask, past_k, past_v)`
     /// with `is_causal = 1` + optional `left_window_size`, and KV-shared layers
     /// via `Attention(q, k, v, None, None, None, nonpad_kv_seqlen)` driven by
-    /// `ReduceSum(attention_mask, axes=[1], keepdims=0)`. Narrow K/V storage
-    /// widens at the Attention boundary, as in the dense decoders.
+    /// `ReduceSum(attention_mask, axes=[1], keepdims=0)`.
     pub(crate) fn supports_attention_mask(&self) -> bool {
         true
     }
@@ -464,7 +454,7 @@ impl Gemma4 {
                                     &v_raw,
                                     &[0, 0, a.kv_heads as i64, a.head_width as i64],
                                 )?;
-                                let v_norm = weightless_rms_norm(op, v_4d, a.epsilon)?;
+                                let v_norm = crate::nn::unit_rms_norm(op, &v_4d, a.epsilon)?;
                                 let v = op.reshape_to(&v_norm, &[0, 0, -1])?;
                                 let (cos, sin) = a.rotary.phases(op, &layer_positions)?;
                                 let q = a.rotary.rotate(op, &q, &cos, &sin, a.heads)?;
@@ -481,14 +471,9 @@ impl Gemma4 {
                                         scale: Some(1.0),
                                         softcap: None,
                                         sinks: None,
-                                        mask: match attn_mask_4d.as_ref() {
-                                            Some(mask) => CausalAttentionMask::AppendOrderMasked {
-                                                mask,
-                                                window: a.window.as_ref(),
-                                            },
-                                            None => CausalAttentionMask::AppendOrder {
-                                                window: a.window.as_ref(),
-                                            },
+                                        mask: CausalAttentionMask::AppendOrder {
+                                            mask: attn_mask_4d.as_ref(),
+                                            window: a.window.as_ref(),
                                         },
                                     },
                                 )?;
@@ -540,7 +525,7 @@ impl Gemma4 {
                                     if let Some(window) = &a.window {
                                         attrs.push((
                                             "left_window_size",
-                                            Attribute::Int((window.width() - 1) as i64),
+                                            Attribute::Int(window.left_extent()),
                                         ));
                                     }
                                     op.onnx(
@@ -614,7 +599,7 @@ impl Gemma4 {
                             let m_in = moe_pre_norm.forward(op, attn_out.clone())?;
                             // Gemma 4 custom router input (`gemma4.cpp:393-396`):
                             //   tmp = weightless_rms(attn_out) * (1 / sqrt(hidden)) * ffn_gate_inp.scale
-                            let r_rms = weightless_rms_norm(op, attn_out.clone(), self.epsilon)?;
+                            let r_rms = crate::nn::unit_rms_norm(op, &attn_out, self.epsilon)?;
                             let r_scaled = op.onnx(
                                 "Mul",
                                 &[(&r_rms).into(), Input::F32(1.0 / (self.hidden as f32).sqrt())],
@@ -637,13 +622,12 @@ impl Gemma4 {
                         cur = op.with_scope("ple", |op| {
                             let pe_in = cur.clone();
                             let gate = ple_layer.inp_gate.forward(op, cur)?;
-                            let gate = Activation::GeluTanh.forward(op, gate)?;
                             let slice = op.onnx(
                                 "Gather",
                                 &[ple_tensor.into(), Input::I64(il as i64)],
                                 &[("axis", Attribute::Int(2))],
                             )?;
-                            let gated = op.mul(&gate, &slice)?;
+                            let gated = Activation::GeluTanh.gated(op, gate, slice)?;
                             let proj = ple_layer.proj.forward(op, gated)?;
                             let normed = ple_layer.post_norm.forward(op, proj)?;
                             op.add(&pe_in, &normed)

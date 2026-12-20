@@ -17,3 +17,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Graph preparation
 - Follow the [EP graph preparation plan](../../docs/architecture/EP_GRAPH_PREPARATION.md). Keep provider-specific normalization, opset targets and fusion choices out of session policy. Preserve source identities for competing providers. Give each ordered probe a fresh candidate. Keep plugin claims independent of the fallback provider’s native optimizations.
+
+## KV storage boundary
+
+Apply KV storage conversions only on explicit execution copies with declared bindings. Keep standard ONNX boundaries visible to EPs. Leave ordinary ONNX model loading and unrelated state untouched. E4M3FN storage uses saturating conversion with unit scale.

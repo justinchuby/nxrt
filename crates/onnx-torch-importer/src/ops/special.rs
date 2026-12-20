@@ -1463,7 +1463,6 @@ fn emit_igamma_temme(
     use_temme: ValueId,
     complement: bool,
 ) -> Result<ValueId> {
-    let dt = DataType::Float64;
     let zero = builder.const_f64(0.0);
     let half = builder.const_f64(0.5);
     let neg_half = builder.const_f64(-0.5);
@@ -1481,7 +1480,7 @@ fn emit_igamma_temme(
     let mu_safe = builder.where_op(mu_small, one, mu);
 
     // Exact phi = mu - log1p(mu), eta = sign(mu) * sqrt(2 * phi)
-    let log1p_mu = builder.emit1("Log1p", vec![Some(mu)], dt, Vec::new());
+    let log1p_mu = builder.log1p(mu);
     let phi_raw = builder.sub(mu, log1p_mu);
     let phi_pos = builder.max2(phi_raw, zero);
     let two_phi = builder.mul(two, phi_pos);
@@ -1805,8 +1804,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         }
         "aten.special_log1p.default" => {
             let (x, out_dt) = float_input(ctx, "self", 0)?;
-            let v_120 = ctx.builder.dtype(x);
-            let y = ctx.builder.emit1("Log1p", vec![Some(x)], v_120, Vec::new());
+            let y = ctx.builder.log1p(x);
             Ok(vec![ctx.builder.cast(y, out_dt)])
         }
         "aten.special_expit.default" => {
@@ -2104,7 +2102,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
                 .builder
                 .emit1("IsNaN", vec![Some(bv)], DataType::Bool, Vec::new());
             let a_zero = ctx.builder.equal(av, zero);
-            let log1p_b = ctx.builder.emit1("Log1p", vec![Some(bv)], dt, Vec::new());
+            let log1p_b = ctx.builder.log1p(bv);
             let prod = ctx.builder.mul(av, log1p_b);
             let with_zero = ctx.builder.where_op(a_zero, zero, prod);
             Ok(vec![ctx.builder.where_op(b_nan, bv, with_zero)])

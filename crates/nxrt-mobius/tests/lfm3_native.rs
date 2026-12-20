@@ -392,11 +392,7 @@ fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weigh
             || Ok(()),
         )
         .unwrap();
-        let built = runtime_cache::apply(gguf::build(
-            &group,
-            options(),
-        )
-        .unwrap(),cache_dtype);
+        let built = runtime_cache::apply(gguf::build(&group, options()).unwrap(), cache_dtype);
         assert_eq!(built.max_sequence_length, 8);
         assert_eq!(built.decoder.state_groups.len(), 3);
         for (i, group) in built.decoder.state_groups.iter().enumerate() {
@@ -433,8 +429,10 @@ fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weigh
         assert_eq!(local.update, Some(nxrt_metadata::StateUpdate::Replace));
         assert!(!local.reuse.prefix_reusable);
         assert!(local.ports.iter().all(|p| {
-            p.role.is_none()
-                && p.maximum_extent == Some(window)
+            matches!(
+                p.role,
+                Some(nxrt_metadata::StatePortRole::Key | nxrt_metadata::StatePortRole::Value)
+            ) && p.maximum_extent == Some(window)
                 && matches!(
                     p.recurrence,
                     nxrt_metadata::ShapeRecurrence::Bounded { axis: 2, .. }
@@ -587,8 +585,6 @@ fn rejects_inconsistent_lfm3_roles_and_noncausal_profiles() {
         .unwrap();
     field.2[12] = 1;
     assert!(inspect(&bad_window).contains("layer 0 is short convolution"));
-
-
 }
 
 #[test]
@@ -1103,4 +1099,5 @@ fn vendor_lfm3(
     }
 }
 
-#[path="support/runtime_cache.rs"] mod runtime_cache;
+#[path = "support/runtime_cache.rs"]
+mod runtime_cache;
