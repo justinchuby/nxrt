@@ -3,6 +3,28 @@
 use super::*;
 
 impl Engine {
+    pub(super) fn publish_connector(&mut self, id: SessionId) {
+        if !self.connector.is_active()
+            || !self.prefix_reuse_permitted()
+            || self.native_active_session != Some(id)
+        {
+            return;
+        }
+        if let (Some(state), Some(native), Some(model)) = (
+            self.native_sessions.get(&id),
+            self.native_session.as_mut(),
+            self.kv_model.as_ref(),
+        ) && native.connector_available()
+        {
+            self.connector.store_prefix_with(
+                id,
+                &state.tokens,
+                native.current_len(),
+                |start, n| native.connector_chunk(model, start, n),
+            );
+        }
+    }
+
     /// Override the native turn's staged-output bound for a dependent-crate
     /// regression test. The `test-output-staging` feature is never enabled by
     /// production feature sets.
@@ -380,6 +402,26 @@ impl Engine {
             || (native.has_recurrent_state() && resume_from < native.current_len())
         {
             resume_from = 0;
+        }
+
+        self.connector.reset_stats();
+        if resume_from == 0
+            && prefix_reuse_permitted
+            && !options.cold_start
+            && self.connector.is_active()
+            && let (Some(native), Some(model)) =
+                (self.native_session.as_mut(), self.kv_model.as_ref())
+            && native.connector_available()
+        {
+            // The last prompt row must run to compute the first logits.
+            let fetch = self.connector.fetch_extension(
+                session_id,
+                prompt_tokens,
+                0,
+                prompt_tokens.len() - 1,
+                nxrt_kv::Device::Cpu,
+            );
+            resume_from = native.restore_connector(model, fetch)?;
         }
 
         // Two-tier RAM+SSD SHA-256 block-chained full-state prefix & recurrent-sidecar
@@ -760,6 +802,7 @@ impl Engine {
 
         let mut pending_semantic_snapshot = None;
         let result = (|| -> anyhow::Result<NativeBufferedExecution> {
+            self.connector.reset_stats();
             let mut prepared = if force_fresh_prefill {
                 self.prepare_native_semantic_owner(target, identity)?;
                 let native = self
@@ -992,6 +1035,7 @@ impl Engine {
                 Ok((result, ()))
             },
             |engine, result| {
+                engine.publish_connector(session_id);
                 engine.evict_native_sessions(session_id);
                 result.retained_cache_tokens = engine
                     .native_session

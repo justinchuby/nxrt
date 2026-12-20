@@ -645,6 +645,7 @@ impl Engine {
                             self.prefix_cache.insert_snapshot(&key, snapshot);
                             self.native_recurrent_prefix_stats.stores += 1;
                         }
+                        self.publish_connector(id);
                         self.evict_native_sessions(id);
                         return Ok(Some(result));
                     }
