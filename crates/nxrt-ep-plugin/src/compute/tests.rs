@@ -156,6 +156,128 @@ fn aggregate_recording_refuses_mixed_or_ordinary_compute_entries() {
 }
 
 #[test]
+fn retained_context_preserves_query_geometry_without_reusing_carry_sinks() {
+    use nxrt_ep_api::device_recording::ReplayScratchSpec;
+    let entry = |num_inputs, output_dtypes: Vec<DataType>| CompiledKernelEntry {
+        kernel: Box::new(DeviceKernelSizedMock {
+            prepares: Arc::new(AtomicUsize::new(0)),
+            materializes: Arc::new(AtomicUsize::new(0)),
+        }),
+        num_inputs,
+        num_outputs: output_dtypes.len(),
+        output_dtypes,
+        absent_output_slots: Default::default(),
+        shape_inference: ShapeInference::StaticOutputs(Vec::new()),
+        input_slots: Vec::new(),
+    };
+    let mut compiled = ExportedComputeInfo::new(
+        vec![
+            entry(
+                6,
+                vec![DataType::Float32, DataType::Float16, DataType::Float16],
+            ),
+            entry(2, vec![DataType::Float32]),
+        ],
+        None,
+    );
+    let mut routing = SubgraphRouting {
+        input_sources: vec![
+            vec![
+                NodeInputSource::Buffer(1),
+                NodeInputSource::Ort(1),
+                NodeInputSource::Ort(2),
+                NodeInputSource::Buffer(0),
+                NodeInputSource::Ort(3),
+                NodeInputSource::Ort(4),
+            ],
+            vec![NodeInputSource::Buffer(2), NodeInputSource::Weight(0)],
+        ],
+        output_sinks: vec![
+            vec![
+                NodeOutputSink::Buffer(2),
+                NodeOutputSink::Ort(1),
+                NodeOutputSink::Ort(2),
+            ],
+            vec![NodeOutputSink::Ort(0)],
+        ],
+        num_intermediate_buffers: 3,
+    };
+    compiled.set_routing(routing.clone());
+    let mask = ReplayScratchSpec {
+        slot: 0,
+        source_input: 6,
+        onnx_dtype: DataType::Bool.to_onnx(),
+        trailing_width: 0,
+    };
+    let query = ReplayScratchSpec {
+        slot: 1,
+        source_input: 5,
+        onnx_dtype: DataType::Float32.to_onnx(),
+        trailing_width: 128,
+    };
+    let context = compiled
+        .replay_scratch_before_carries(0, &[mask, query])
+        .unwrap();
+    assert_eq!(context, ReplayScratchSpec { slot: 2, ..query });
+    assert_eq!(compiled.replay_boundary_pair(0, 4, 1), Some((3, 1)));
+    assert_eq!(compiled.replay_boundary_pair(0, 5, 2), Some((4, 2)));
+    assert_eq!(
+        compiled.replay_boundary_source_for_weighted_result(1, &[mask, query, context]),
+        Some(context)
+    );
+    assert!(
+        compiled
+            .replay_boundary_source_for_weighted_result(1, &[mask, query])
+            .is_none()
+    );
+    routing.output_sinks[1] = vec![NodeOutputSink::Buffer(3)];
+    routing.num_intermediate_buffers = 4;
+    compiled.set_routing(routing.clone());
+    assert_eq!(
+        compiled.replay_scratch_from_prior(1, &[mask, query, context], Some((128, 64))),
+        Some(ReplayScratchSpec {
+            slot: 3,
+            trailing_width: 64,
+            ..context
+        })
+    );
+    routing.output_sinks[1] = vec![NodeOutputSink::Ort(0)];
+    routing.num_intermediate_buffers = 3;
+    for bad in [
+        vec![
+            NodeOutputSink::Buffer(1),
+            NodeOutputSink::Ort(1),
+            NodeOutputSink::Ort(2),
+        ],
+        vec![
+            NodeOutputSink::Buffer(2),
+            NodeOutputSink::Ort(2),
+            NodeOutputSink::Ort(2),
+        ],
+        vec![
+            NodeOutputSink::Ort(0),
+            NodeOutputSink::Ort(1),
+            NodeOutputSink::Ort(2),
+        ],
+    ] {
+        routing.output_sinks[0] = bad;
+        compiled.set_routing(routing.clone());
+        assert!(
+            compiled
+                .replay_scratch_before_carries(0, &[mask, query])
+                .is_none()
+        );
+    }
+    routing.input_sources[1][1] = NodeInputSource::Ort(0);
+    compiled.set_routing(routing);
+    assert!(
+        compiled
+            .replay_boundary_source_for_weighted_result(1, &[mask, query, context])
+            .is_none()
+    );
+}
+
+#[test]
 fn retained_pair_and_consumer_require_exact_routed_scratch() {
     use nxrt_ep_api::device_recording::ReplayScratchSpec;
     let entry = |num_inputs, num_outputs| CompiledKernelEntry {

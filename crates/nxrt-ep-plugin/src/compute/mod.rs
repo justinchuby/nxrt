@@ -733,6 +733,71 @@ impl ExportedComputeInfo {
         })
     }
 
+    fn replay_primary_scratch(
+        &self,
+        entry: usize,
+        prior: &[nxrt_ep_api::device_recording::ReplayScratchSpec],
+    ) -> Option<nxrt_ep_api::device_recording::ReplayScratchSpec> {
+        let NodeInputSource::Buffer(source) =
+            self.routing.as_ref()?.input_sources.get(entry)?.first()?
+        else {
+            return None;
+        };
+        let spec = prior.get(*source)?;
+        let dtype = self.entries.get(entry)?.output_dtypes.first()?;
+        (spec.slot == *source && spec.onnx_dtype == dtype.to_onnx()).then_some(*spec)
+    }
+
+    /// Certify first-result scratch from the exact first operand's geometry.
+    /// The remaining two outputs must be distinct compiled boundary carries.
+    #[doc(hidden)]
+    pub fn replay_scratch_before_carries(
+        &self,
+        entry: usize,
+        prior: &[nxrt_ep_api::device_recording::ReplayScratchSpec],
+    ) -> Option<nxrt_ep_api::device_recording::ReplayScratchSpec> {
+        let [
+            NodeOutputSink::Buffer(slot),
+            NodeOutputSink::Ort(key),
+            NodeOutputSink::Ort(value),
+        ] = self.routing.as_ref()?.output_sinks.get(entry)?.as_slice()
+        else {
+            return None;
+        };
+        if *slot != prior.len() || key == value {
+            return None;
+        }
+        let source = self.replay_primary_scratch(entry, prior)?;
+        Some(nxrt_ep_api::device_recording::ReplayScratchSpec {
+            slot: *slot,
+            ..source
+        })
+    }
+
+    /// Certify the scratch source of a terminal weighted operation. Native
+    /// separately requires Host disposition for all unpaired boundary results.
+    #[doc(hidden)]
+    pub fn replay_boundary_source_for_weighted_result(
+        &self,
+        entry: usize,
+        prior: &[nxrt_ep_api::device_recording::ReplayScratchSpec],
+    ) -> Option<nxrt_ep_api::device_recording::ReplayScratchSpec> {
+        let routing = self.routing.as_ref()?;
+        if !matches!(
+            (
+                routing.input_sources.get(entry)?.as_slice(),
+                routing.output_sinks.get(entry)?.as_slice()
+            ),
+            (
+                [NodeInputSource::Buffer(_), NodeInputSource::Weight(_)],
+                [NodeOutputSink::Ort(_)]
+            )
+        ) {
+            return None;
+        }
+        self.replay_primary_scratch(entry, prior)
+    }
+
     /// Resolve this kernel's required sealed index to the original boundary.
     /// Packed rows also require the exact Compile-owned immutable weight slot.
     #[doc(hidden)]

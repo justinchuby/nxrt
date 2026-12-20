@@ -9,7 +9,7 @@ use nxrt_ep_api::{
     device_recording::{DeviceRecording, DeviceRecordingKernel},
 };
 use nxrt_ir::{
-    DataType, Graph, Node, TensorLayout, ValueId,
+    DataType, Dim, Graph, Node, TensorLayout, ValueId,
     graph_rewrite::{self, ClosedReplacement, OptimizationPass, PassContext},
     pattern::{BoundaryPolicy, MatchBudgetScope, MatchOptions, MatchSession, Pattern},
 };
@@ -719,6 +719,40 @@ pub(crate) fn check_node(graph: &Graph, node: &Node, opset: u64) -> Result<atten
         )?;
     }
     Ok(proof.spec.clone())
+}
+
+/// Called only after `check_node` proves the ordered MaskedFlash region.
+/// The retained scratch descriptor inherits the full shape of the live Q route.
+pub(crate) fn retained_context_width(graph: &Graph, node: &Node) -> Result<Option<usize>> {
+    let ([Some(q), ..], [Some(y), Some(_), Some(_)]) = (node.inputs(), node.outputs()) else {
+        return Err(unsupported(
+            "bind the verified masked Flash query and outputs",
+        ));
+    };
+    if graph.outputs().contains(y) {
+        return Ok(None);
+    }
+    let query = graph.value(*q);
+    let context = graph.value(*y);
+    let [_, _, Dim::Static(width)] = query.shape() else {
+        return Err(unsupported(
+            "bind retained context from rank-3 query with a known hidden width",
+        ));
+    };
+    let uses = graph.uses(*y);
+    if graph.inputs().contains(q)
+        || graph.outputs().contains(q)
+        || query.producer().is_none()
+        || *width == 0
+        || context.tensor_shape() != query.tensor_shape()
+        || !matches!(uses.as_slice(), [(consumer, 0)]
+            if crate::packed_projection::replay_q5_family(graph.node(*consumer)))
+    {
+        return Err(unsupported(
+            "retained internal context must preserve the exact certified query shape and feed one verified Q5_0 projection activation",
+        ));
+    }
+    Ok(Some(*width))
 }
 
 #[cfg(test)]

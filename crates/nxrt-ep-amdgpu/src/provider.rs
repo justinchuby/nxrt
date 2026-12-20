@@ -443,6 +443,9 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 claims.push(node.id());
             } else if cache_attention::matches(node) {
                 cache_attention::check_node(graph, node, opset)?;
+                if self.masked_flash_aggregate {
+                    cache_attention::retained_context_width(graph, node)?;
+                }
                 claims.push(node.id());
             }
         }
@@ -481,12 +484,13 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             )?));
         }
         if self.masked_flash_aggregate && crate::packed_projection::replay_family(request.node) {
-            let geometry =
+            let (geometry, terminal_flash_host) =
                 crate::packed_projection::replay_geometry(request.graph, request.node, opset)?;
             return Ok(Box::new(Projection::retained(
                 geometry,
                 self.packed_projection_kernel(geometry.encoding)?,
                 self.device,
+                terminal_flash_host,
             )?));
         }
         if self.masked_flash_aggregate && rms_norm::matches(request.node) {
@@ -591,6 +595,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                         "AMD aggregate Flash requires closed Flash regions with a shared converted mask; use amdgpu.masked_flash_graph=1 for exclusive mask regions".into(),
                     ));
                 }
+                let context_width = if self.masked_flash_aggregate {
+                    cache_attention::retained_context_width(request.graph, request.node)?
+                } else {
+                    None
+                };
                 let kernel = self.hip_kernel(
                     &self.masked_flash_module,
                     concat!(include_str!("masked_flash.hip"), "\0"),
@@ -607,6 +616,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                         api: graph_api,
                         binding,
                         aggregate: self.masked_flash_aggregate,
+                        context_width,
                     }),
                 }));
             }

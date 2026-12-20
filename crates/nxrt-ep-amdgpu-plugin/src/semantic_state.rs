@@ -53,6 +53,7 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
         }
         let mut scratch_specs = Vec::with_capacity(count);
         let mut phases = std::collections::HashMap::new();
+        let mut flash_contexts = std::collections::HashSet::new();
         let mut sealed = None;
         for (index, entry) in compiled.entries.iter().enumerate() {
             if let Some(dtype) = nxrt_ep_amdgpu::retained_mask_dtype(entry.kernel.as_ref()) {
@@ -83,6 +84,19 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                     nxrt_ep_amdgpu::retained_bias_add_width(entry.kernel.as_ref())
                         .map(|width| (width, width))
                 });
+            if let Some(depth) =
+                nxrt_ep_amdgpu::retained_flash_host_projection_depth(entry.kernel.as_ref())
+            {
+                let Some(source) =
+                    compiled.replay_boundary_source_for_weighted_result(index, &scratch_specs)
+                else {
+                    return 0;
+                };
+                if source.trailing_width != depth || !flash_contexts.contains(&source.slot) {
+                    return 0;
+                }
+                continue;
+            }
             if widths.is_some() || nxrt_ep_amdgpu::is_retained_rms_norm(entry.kernel.as_ref()) {
                 let Some(spec) = compiled.replay_scratch_from_prior(index, &scratch_specs, widths)
                 else {
@@ -127,11 +141,10 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                 scratch_specs.push(spec);
                 continue;
             }
-            let Some(ports) = nxrt_ep_amdgpu::retained_flash_state_pairs(entry.kernel.as_ref())
-            else {
+            let Some(ports) = nxrt_ep_amdgpu::retained_flash_ports(entry.kernel.as_ref()) else {
                 return 0;
             };
-            for (input, output) in ports {
+            for (input, output) in ports.carry_pairs {
                 let Some((past, present)) = compiled.replay_boundary_pair(index, input, output)
                 else {
                     return 0;
@@ -139,6 +152,16 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                 if !requested.remove(&ReplayStatePair { past, present }) {
                     return 0;
                 }
+            }
+            if let Some(width) = ports.context_width {
+                let Some(spec) = compiled.replay_scratch_before_carries(index, &scratch_specs)
+                else {
+                    return 0;
+                };
+                if spec.trailing_width != width || !flash_contexts.insert(spec.slot) {
+                    return 0;
+                }
+                scratch_specs.push(spec);
             }
         }
         if scratch_specs.len() != count
