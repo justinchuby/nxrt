@@ -523,10 +523,8 @@ impl Engine {
             "shared KV package load requires a workflow with a hosted native decoder step"
         );
         anyhow::ensure!(
-            config.host_placement.is_none()
-                && config.host_prefill.is_none()
-                && config.fixed_pipeline.is_none(),
-            "Host placement requires a Native decoder. Disable the placement for interpreted workflows"
+            config.host_prefill.is_none() && config.fixed_pipeline.is_none(),
+            "Host prefill and fixed pipelines require a Native decoder. Use per-component Host placement for interpreted workflows"
         );
         let mut session_options = session_options;
         session_options.onnx_load_limits = config.onnx_load_limits;

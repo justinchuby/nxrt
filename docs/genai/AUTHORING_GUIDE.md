@@ -294,6 +294,69 @@ They illustrate declarations; execution evidence is tracked
 
 ---
 
+### Sharing graphs and weights between execution modes
+
+A package can expose several entry points over a single set of ONNX files.
+Select a variant at load time with `EngineConfig::package_variant`. A manifest
+can point each variant at the same directory and give it a different
+`executor_info.nxrt.inference_metadata`. The first matching variant is the
+default. Keep the default first when serializing the manifest.
+
+The [ACE-Music exporter](../../scripts/ace_music_generation.py) writes these
+variants into one directory with one tokenizer and one copy of each graph and
+external weight file.
+
+| Variant | Input | Output | Graphs loaded |
+| --- | --- | --- | --- |
+| `generate` (default) | Caption and frame count | Token IDs and stereo PCM for WAV encoding | LM, sampler and renderer |
+| `codes` | Caption and frame count | Token IDs and a zero-based int64 `music_codes` row of shape `[1, frames]` | LM, sampler and row packing |
+| `render` | Caption and `music_codes` | Stereo PCM for WAV encoding | Row unpacking and renderer |
+| `stream` | Caption and frame count | Token IDs and raw float PCM chunks | Same graphs and schedule as `generate` |
+
+Music codes are generated inside the workflow. The condition graph supplies
+the seeded random draws and initial noise for the requested length. The
+sampling graph consumes LM logits and recent codes at each step. Its output
+feeds the next LM invocation. The seed and the solver schedule are export
+settings. Durations vary per request within the exported position budget.
+
+For a single render, keep all stages in one workflow. For repeated renders,
+move the `music_codes` tensor from `PipelineOutputs::into_tensors()` into
+`PipelineGenerateRequest::with_input` on the `render` variant. The row
+shape determines the duration. Use the original caption and matching package
+to reproduce the original conditioning. Releasing the code generator first
+can reduce peak memory. A named additional workflow is useful when the same
+live engine should own both entry points.
+
+Disk sharing does not guarantee that independent engines share compiled
+programs, packed weights or device buffers. Within one engine, reuse a single
+component declaration across steps and named workflows. When graph topology
+must change, reference the same external tensor byte ranges from both ONNX
+files using `external_data` location, offset and length. Share only identical
+dtype, layout and contents. Keep references inside the package. Separate
+per-request KV, recurrent state, noise, cursor and output buffers.
+
+#### Streaming and batching
+
+The current `stream` schedule publishes trimmed decoder chunks after the LM
+and denoising loops. A consumer must drain publications as they arrive. An
+aggregate call still waits for completion. Streaming PCM cannot use the
+offline WAV encoder's whole-song peak measurement.
+
+For lower first-audio latency, a future workflow can trigger denoising when
+a music-code window fills, retain the revisable tail, and decode only stable
+samples. The existing window graphs can be reused. Scheduling needs a window
+readiness check, absolute offsets and a final partial-window flush. A causal
+decoder with a different state interface would require a different graph.
+
+For throughput, queue independent requests by stage and compatible shape.
+The current export is single-row. Concurrent workers can reuse stored codes,
+but true tensor batching requires batch-aware graphs and explicit per-row
+lengths, masks, state ownership and output trimming. A manifest label alone
+cannot make a single-row graph accept a batch. If the tensor layouts stay
+identical, a batch-capable graph can reference the same weight shards.
+
+---
+
 ## 5. Speculative Decoding
 
 Top-level `speculative:` declares the exact proposer/verifier ABI without

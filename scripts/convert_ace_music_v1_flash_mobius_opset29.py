@@ -1068,7 +1068,7 @@ def _build_lm_stage(
 
             # Match upstream seed-42 initial_state table: randn(24576, 2048, seed=42) / sqrt(2048)
             gen = torch.Generator(device="cpu").manual_seed(42)
-            full_init = torch.randn(24576, hidden_dim, generator=gen) / math.sqrt(hidden_dim)
+            full_init = torch.randn(ace_music_generation.INITIAL_STATE_ROWS, hidden_dim, generator=gen) / math.sqrt(hidden_dim)
             init_tbl = init_f32("loop.initial_state", full_init[:max_pos].contiguous())
             init_state = op.Gather(init_tbl, pos_ids, axis=0)
             init_state.name = "init_state"
@@ -1107,7 +1107,7 @@ def _build_lm_stage(
     return out_path
 
 
-def export_lm(snapshot: Path, out_dir: Path, *, max_pos: int = 2048) -> None:
+def export_lm(snapshot: Path, out_dir: Path, *, max_pos: int = ace_music_generation.LM_POSITIONS) -> None:
     print("[4/5] Exporting Looped Qwen3.5-2B LM (prelude + shared recurrent_block + coda via mobius, opset 29)...")
     from tokenizers import Tokenizer
 
@@ -1162,7 +1162,6 @@ pipeline:
         role: { kind: opaque }
         source: { kind: literal }
         required: false
-        default: 2048
       package.kv_empty_seed:
         contract: { dtype: float32, shape: [batch, 2, 0, 256], batch_layout: { kind: request_aligned, axis: 0 } }
         role: { kind: opaque }
@@ -1388,7 +1387,7 @@ pipeline:
     return p
 
 
-def convert_all(snapshot: Path, out_dir: Path, *, only: set[str] | None = None, **plan) -> None:
+def convert_all(snapshot: Path, out_dir: Path, *, only: set[str] | None = None, lm_positions: int = ace_music_generation.LM_POSITIONS, **plan) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     want = lambda k: (only is None) or (k in only)
 
@@ -1408,7 +1407,7 @@ def convert_all(snapshot: Path, out_dir: Path, *, only: set[str] | None = None, 
         del dit_tensors
         gc.collect()
     if want("lm"):
-        export_lm(snapshot, out_dir)
+        export_lm(snapshot, out_dir, max_pos=lm_positions)
     if want("metadata"):
         write_real_metadata(out_dir, snapshot, **plan)
 
@@ -1427,8 +1426,14 @@ def main() -> None:
     parser.add_argument("--key", default="C major")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--steps", type=int, default=16)
+    parser.add_argument("--lm-positions", type=int, default=ace_music_generation.LM_POSITIONS,
+                        help="Total prompt and music-code positions for the LM export (default 8192)")
     args = parser.parse_args()
-    convert_all(args.snapshot, args.output_dir, only=set(args.only) if args.only else None, bpm=args.bpm, key=args.key, seed=args.seed, steps=args.steps)
+    if not 1 <= args.lm_positions <= ace_music_generation.INITIAL_STATE_ROWS:
+        parser.error(f"--lm-positions must fit the initial-state table (1..{ace_music_generation.INITIAL_STATE_ROWS})")
+    if args.only and "lm" not in args.only and args.lm_positions != ace_music_generation.LM_POSITIONS:
+        parser.error("--lm-positions requires exporting the LM. Use --only lm metadata")
+    convert_all(args.snapshot, args.output_dir, only=set(args.only) if args.only else None, lm_positions=args.lm_positions, bpm=args.bpm, key=args.key, seed=args.seed, steps=args.steps)
     print(f"Done converting ACE-Music-V1-Flash to opset {OPSET} in {args.output_dir}")
 
 

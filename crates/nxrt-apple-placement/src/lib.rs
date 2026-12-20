@@ -163,8 +163,9 @@ struct PlacementRun {
 impl HostPlacement for ApplePlacement {
     fn for_component(
         &self,
+        _name: &str,
         scope: &nxrt_engine::ProcessorAllocationScope,
-    ) -> Result<Arc<dyn HostPlacement>> {
+    ) -> Result<Option<Arc<dyn HostPlacement>>> {
         ensure!(
             self.assigned.is_none() && self.prefix_owner.is_none() && self.siblings.is_none(),
             "fixed region assignments and shared decoder pools are scoped to one graph. Select independent Host placement for a multi-graph workflow"
@@ -174,7 +175,7 @@ impl HostPlacement for ApplePlacement {
         let mut model = Model::new(&policy);
         policy.fund(model.runtime.get_or_insert_with(Arc::default), scope);
         policy.siblings = Some(Arc::new(model));
-        Ok(Arc::new(policy))
+        Ok(Some(Arc::new(policy)))
     }
     fn attach(
         &self,

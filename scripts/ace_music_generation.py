@@ -16,7 +16,9 @@ else:
     import ace_music_audio_workflow as audio
     from prepare_ace_music_v1_flash import conditions
 
-MAX_SECONDS = 82  # ceil(2048 LM positions / 25 Hz), including the prompt budget
+LM_POSITIONS = 8192
+INITIAL_STATE_ROWS = 24576
+MAX_PLAN_SECONDS = 600
 FPS = 25
 CODE_COUNT = 32768
 
@@ -31,11 +33,14 @@ def _draws(seed, count):
         yield (x >> 40) / (1 << 24)
 
 
-def _conditioning(tokenizer, bpm, key, seed):
+def _conditioning(tokenizer, bpm, key, seed, capacity):
+    capacity = min(capacity, MAX_PLAN_SECONDS * FPS)
+    max_seconds = (capacity + FPS - 1) // FPS
+
     def encode(text):
         return tokenizer.encode(text, add_special_tokens=False).ids
 
-    lm, prompt, lyric = conditions("CAPTION_SLOT", bpm, key, MAX_SECONDS)
+    lm, prompt, lyric = conditions("CAPTION_SLOT", bpm, key, max_seconds)
     before, middle, after = lm.split("CAPTION_SLOT")
     # Leading spaces in the YAML caption may form one BPE token with the first word.
     vocab = tokenizer.get_vocab()
@@ -43,10 +48,9 @@ def _conditioning(tokenizer, bpm, key, seed):
         vocab.get("Ġ" + tokenizer.id_to_token(i), -1)
         for i in range(tokenizer.get_vocab_size())
     ]
-    sizes = [encode(str(i)) for i in range(MAX_SECONDS + 1)]
+    sizes = [encode(str(i)) for i in range(max_seconds + 1)]
     offsets = np.cumsum([0] + [len(row) for row in sizes])
     digits = [token for row in sizes for token in row]
-    capacity = MAX_SECONDS * FPS
     noise = (
         np.random.default_rng(seed)
         .standard_normal((capacity, audio.LATENT_WIDTH))
@@ -70,9 +74,9 @@ def _conditioning(tokenizer, bpm, key, seed):
         def row(*items):
             return op.Unsqueeze(op.Concat(*items, axis=0), [0])
 
-        plan, end = after.split(f"duration: {MAX_SECONDS}")
+        plan, end = after.split(f"duration: {max_seconds}")
         prefix, suffix = prompt.split("CAPTION_SLOT")
-        metadata, tail = suffix.split(f"duration: {MAX_SECONDS}")
+        metadata, tail = suffix.split(f"duration: {max_seconds}")
         return (
             row(
                 encode(before),
@@ -171,6 +175,27 @@ def _write_policy(out_dir, first, width):
     return component
 
 
+def _lm_capacity(out_dir):
+    lengths = set()
+    for stage in ("lm_prelude", "lm_recurrent_block", "lm_coda"):
+        model = onnx.load(out_dir / f"{stage}.onnx", load_external_data=False)
+        tables = {v.name: v for v in model.graph.initializer}
+        required = ["rope_cos_cache", "rope_sin_cache"]
+        if stage == "lm_prelude":
+            required.append("loop.initial_state")
+        for name in required:
+            if name not in tables:
+                raise ValueError(
+                    f"{stage} lacks {name}. Re-export all LM stages together."
+                )
+            lengths.add(tables[name].dims[0])
+    if len(lengths) != 1 or min(lengths) < 1:
+        raise ValueError(
+            f"LM position tables have incompatible lengths {sorted(lengths)}. Re-export all LM stages together."
+        )
+    return lengths.pop()
+
+
 def write_package(
     snapshot, out_dir, source, *, bpm=104, key="C major", seed=42, steps=16
 ):
@@ -216,6 +241,8 @@ def write_package(
         )
     )
     inputs = root["inputs"]
+    capacity = _lm_capacity(out_dir)
+    inputs["package.sequence_capacity"]["default"] = capacity
     program = audio.audio_workflow(steps)
     package["pipeline"]["additional_workflows"] = {"render_audio": program}
     for name in ("package.run", "package.solver_evaluations"):
@@ -232,7 +259,7 @@ def write_package(
     audio._save_helper(
         out_dir,
         "condition",
-        _conditioning(tokenizer, bpm, key, seed),
+        _conditioning(tokenizer, bpm, key, seed, capacity),
         first_inputs,
         first_outputs,
     )
@@ -276,6 +303,135 @@ def write_package(
         loop,
         *program["steps"],
     ]
-    (out_dir / "inference_metadata.yaml").write_text(
-        json.dumps(package, indent=2), encoding="utf-8"
+    _publish_variants(out_dir, package, program)
+
+
+def _publish_variants(out_dir, package, program):
+    """Keep one copy of every model graph and vary only the orchestration."""
+    root = package["pipeline"]["workflow"]
+    condition, loop, *_ = root["steps"]
+    inputs, components = root["inputs"], root["components"]
+    render_graphs = set(audio.audio_models()) | set(audio.audio_helpers())
+    row = (audio.I, [1, "frames"])
+    audio._save_helper(
+        out_dir,
+        "code_row",
+        lambda op, codes: (op.Unsqueeze(codes, [0]),),
+        {"codes": audio.IDS},
+        {"row": row},
+    )
+    pack = audio._component("code_row", {"codes": audio.IDS}, {"row": row})
+    row_contract = {
+        **audio._contract(row),
+        "batch_layout": {"kind": "request_aligned", "axis": 0},
+    }
+    pack["ports"]["outputs"]["row"] = row_contract
+    codes = {
+        **root,
+        "components": {k: v for k, v in components.items() if k not in render_graphs}
+        | {"code_row": pack},
+        "inputs": {k: v for k, v in inputs.items() if k not in program["inputs"]},
+        "state": {k: v for k, v in root["state"].items() if k not in program["state"]},
+        "outputs": {
+            "tokens": root["outputs"]["tokens"],
+            "music_codes": {
+                "contract": row_contract,
+                "role": "tensor",
+                "stage": "pre_adapter",
+            },
+        },
+        "steps": [
+            condition,
+            loop,
+            audio._invoke("code_row", {"codes": "music_codes"}, {"row": "final.codes"}),
+            {
+                "kind": "emit",
+                "value": "final.codes",
+                "output": "music_codes",
+                "mode": "replace",
+            },
+        ],
+    }
+    # Recover the requested duration from the actual code row. This prevents
+    # a caller's token budget from truncating a cached score or its noise.
+    unpack_inputs = {"row": row}
+    unpack_outputs = {"codes": audio.IDS, "frames": audio.COUNT}
+
+    def unpack(op, row):
+        return op.Squeeze(row, [0]), op.Shape(row, start=1)
+
+    audio._save_helper(out_dir, "unpack_codes", unpack, unpack_inputs, unpack_outputs)
+    split = audio._component("unpack_codes", unpack_inputs, unpack_outputs)
+    split["ports"]["inputs"]["row"] = row_contract
+    render = {
+        **program,
+        "components": {
+            k: v
+            for k, v in components.items()
+            if k in render_graphs or k == "condition"
+        }
+        | {"unpack_codes": split},
+        "inputs": {
+            "request.input_ids": inputs["request.input_ids"],
+            "request.codes": {
+                "contract": row_contract,
+                "role": {"kind": "opaque"},
+                "source": {"kind": "application", "name": "music_codes"},
+            },
+            "package.run": inputs["package.run"],
+            "package.solver_evaluations": inputs["package.solver_evaluations"],
+        },
+        "outputs": {"audio": root["outputs"]["audio"]},
+        "steps": [
+            audio._invoke(
+                "unpack_codes",
+                {"row": "request.codes"},
+                {"codes": "music_codes", "frames": "render.frames"},
+            ),
+            {**condition, "inputs": {**condition["inputs"], "frames": "render.frames"}},
+            *program["steps"],
+        ],
+    }
+    # Reuse the exact denoiser and decoder schedule. Publish each trimmed
+    # codec chunk as raw float PCM without the offline whole-song peak pass.
+    pcm = program["outputs"]["audio"]
+    stream = {
+        **root,
+        "outputs": {
+            **root["outputs"],
+            "audio": {**pcm, "media": {**pcm["media"], "delivery": "streaming"}},
+        },
+    }
+    variants = {}
+    for name, workflow, entry in (
+        ("generate", root, "lm_prelude"),
+        ("codes", codes, "lm_prelude"),
+        ("render", render, "dit_step"),
+        ("stream", stream, "lm_prelude"),
+    ):
+        filename = "inference_metadata.yaml" if name == "generate" else f"{name}.yaml"
+        doc = (
+            package
+            if name == "generate"
+            else {**package, "pipeline": {"workflow": workflow}}
+        )
+        (out_dir / filename).write_text(json.dumps(doc, indent=2), encoding="utf-8")
+        variants[name] = {
+            # The default Host session selects by provider before loading the
+            # workflow. Per-graph placement remains a choice of its caller.
+            "ep": "CPUExecutionProvider",
+            "variant_directory": ".",
+            "executor_info": {
+                "nxrt": {
+                    "model_file": components[entry]["implementation"]["artifact"],
+                    "inference_metadata": filename,
+                }
+            },
+        }
+    manifest = {
+        "schema_version": "1.0",
+        "components": {"model": {"component_name": "model", "variants": variants}},
+    }
+    (out_dir / "manifest.json").write_text(
+        json.dumps(manifest, indent=2), encoding="utf-8"
     )

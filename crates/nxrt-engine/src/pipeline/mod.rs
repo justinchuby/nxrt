@@ -1323,6 +1323,11 @@ impl WorkflowRuntime {
         let resources = governor.managed_cpu_memory_resources(
             nxrt_ep_cpu::CpuCacheRetention::new(memory_plan.f32_weight_cache_admitted),
         )?;
+        let placement = config
+            .host_placement
+            .as_deref()
+            .filter(|_| hosted_decoder.is_none())
+            .map(|p| (p, &scope));
         let mut components = match prepared {
             HostedWorkflowSource::Keyed(product) => {
                 let auxiliary = product
@@ -1339,11 +1344,6 @@ impl WorkflowRuntime {
                         )
                     })
                     .collect::<BTreeMap<_, _>>();
-                let placement = config
-                    .host_placement
-                    .as_deref()
-                    .filter(|_| hosted_decoder.is_none())
-                    .map(|p| (p, &scope));
                 native_component::NativeComponentSet::load(
                     native_component::NativeComponentSources::KeyedGraphs(&auxiliary, placement),
                     &device,
@@ -1361,6 +1361,7 @@ impl WorkflowRuntime {
                     .collect();
                 native_component::NativeComponentSet::load(
                     native_component::NativeComponentSources::Files {
+                        placement,
                         models: &auxiliary,
                         weights: &product.weights,
                     },
@@ -1476,6 +1477,16 @@ impl WorkflowRuntime {
         authority_provider: Option<SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
         let config = config.into_inner();
+        anyhow::ensure!(
+            config.host_placement.is_none()
+                || (config.decode_backend == EngineDecodeBackend::Native
+                    && config.native_state_files == crate::NativeStateFilePolicy::Disabled
+                    && matches!(
+                        config.native_device,
+                        None | Some(crate::NativeDecodeDevice::Cpu)
+                    )),
+            "Workflow Host placement requires Native CPU resources with state files disabled. Select Native CPU or omit Host placement"
+        );
         session_options.onnx_load_limits = config.onnx_load_limits;
         let mut decode_backend = config.decode_backend;
         let mut capability_error = None;
@@ -1652,6 +1663,10 @@ impl WorkflowRuntime {
                 .expect("native device is resolved when the decode backend is Native");
             let mut components = native_component::NativeComponentSet::load(
                 native_component::NativeComponentSources::Files {
+                    placement: config
+                        .host_placement
+                        .as_deref()
+                        .map(|p| (p, &session_allocation_scope)),
                     models: &directory.model_paths,
                     weights: &graph_weights,
                 },
@@ -1660,12 +1675,19 @@ impl WorkflowRuntime {
                     let retention = nxrt_ep_cpu::CpuCacheRetention::new(
                         memory_strategy_plan.f32_weight_cache_admitted,
                     );
-                    match if workflow.storage_policy == nxrt_metadata::WorkflowStoragePolicy::PrivateHost
-                        || directory.spec.additional_workflows.values().any(|program| program.storage_policy == nxrt_metadata::WorkflowStoragePolicy::PrivateHost)
-                    { nxrt_metadata::WorkflowStoragePolicy::PrivateHost } else { workflow.storage_policy } {
-                        nxrt_metadata::WorkflowStoragePolicy::PrivateHost => resource_governor.managed_cpu_memory_resources(retention)
-                            .context("bind declared private Host workflow payloads to the Engine Host/process authority")?,
-                        nxrt_metadata::WorkflowStoragePolicy::Reusable => resource_governor.cpu_memory_resources(retention),
+                    let private = nxrt_metadata::WorkflowStoragePolicy::PrivateHost;
+                    if config.host_placement.is_some()
+                        || workflow.storage_policy == private
+                        || directory
+                            .spec
+                            .additional_workflows
+                            .values()
+                            .any(|p| p.storage_policy == private)
+                    {
+                        resource_governor.managed_cpu_memory_resources(retention)
+                            .context("bind workflow placement and private payloads to the Engine Host/process authority")?
+                    } else {
+                        resource_governor.cpu_memory_resources(retention)
                     }
                 },
                 // Admit mapped external weight sources when the selected plugin

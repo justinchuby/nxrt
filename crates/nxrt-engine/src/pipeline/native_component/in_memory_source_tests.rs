@@ -157,7 +157,7 @@ impl NativeComponentSet {
 }
 
 #[test]
-fn keyed_host_placement_is_per_graph_and_reused_only_by_its_sibling() -> anyhow::Result<()> {
+fn host_placement_is_per_graph_and_reused_only_by_its_sibling() -> anyhow::Result<()> {
     use crate::native_decode::{HostPlacement, HostPlacementRun};
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     #[derive(Debug, Default, Clone)]
@@ -169,14 +169,18 @@ fn keyed_host_placement_is_per_graph_and_reused_only_by_its_sibling() -> anyhow:
     impl HostPlacement for Policy {
         fn for_component(
             &self,
+            name: &str,
             _: &crate::ProcessorAllocationScope,
-        ) -> anyhow::Result<Arc<dyn HostPlacement>> {
+        ) -> anyhow::Result<Option<Arc<dyn HostPlacement>>> {
             assert!(!self.prepared);
+            if name == "cpu_only" {
+                return Ok(None);
+            }
             self.owners.fetch_add(1, SeqCst);
-            Ok(Arc::new(Self {
+            Ok(Some(Arc::new(Self {
                 prepared: true,
                 ..self.clone()
-            }))
+            })))
         }
         fn attach(
             &self,
@@ -230,6 +234,37 @@ fn keyed_host_placement_is_per_graph_and_reused_only_by_its_sibling() -> anyhow:
         Arc::new(governor.memory().clone()),
         &governor.process_memory_manager(),
     )?;
+    let policy = Policy::default();
+    let file = root.path().join("file.onnx.textproto");
+    std::fs::write(
+        &file,
+        r#"
+ir_version: 9
+opset_import { domain: "" version: 19 }
+graph {
+ name: "placement"
+ node { op_type: "Relu" input: "x" output: "y" }
+ input { name: "x" type { tensor_type { elem_type: 1 shape { dim { dim_value: 3 } } } } }
+ output { name: "y" type { tensor_type { elem_type: 1 shape { dim { dim_value: 3 } } } } }
+}
+"#,
+    )?;
+    let files = NativeComponentSet::load(
+        NativeComponentSources::Files {
+            models: &BTreeMap::from([("offload".into(), file.clone()), ("cpu_only".into(), file)]),
+            placement: Some((&policy, &scope)),
+            weights: &Default::default(),
+        },
+        &NativeDecodeDevice::Cpu,
+        governor.managed_cpu_memory_resources(Default::default())?,
+        Some(governor.mapping_admission()),
+        &Default::default(),
+    )?;
+    assert!(files.components["offload"].placement_run.is_some());
+    assert!(files.components["cpu_only"].placement_run.is_none());
+    assert_eq!(policy.owners.load(SeqCst), 1);
+    assert_eq!(policy.commits.load(SeqCst), 1);
+    drop(files);
     let policy = Policy::default();
     let load = |scope: &crate::ProcessorAllocationScope| {
         NativeComponentSet::load(

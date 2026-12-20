@@ -1286,6 +1286,7 @@ graph {
             )?;
             let mut components = NativeComponentSet::load(
                 NativeComponentSources::Files {
+                    placement: None,
                     models: &BTreeMap::from([
                         ("encoder".into(), encoder),
                         ("decoder".into(), decoder),

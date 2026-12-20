@@ -44,6 +44,7 @@ fn trusted_device_plugin_runs_static_engine_component_without_host_fallback() ->
     let load = |device| {
         NativeComponentSet::load(
             NativeComponentSources::Files {
+                placement: None,
                 models: &BTreeMap::from([("projection".into(), path.clone())]),
                 weights: &crate::keyed_weights::GraphWeightFiles::default(),
             },
@@ -257,6 +258,7 @@ fn component_loader_keeps_plugin_arenas_across_real_warm_invocations() -> anyhow
     };
     let mut components = NativeComponentSet::load(
         crate::pipeline::native_component::NativeComponentSources::Files {
+            placement: None,
             models: &BTreeMap::from([("projection".into(), path)]),
             weights: &crate::keyed_weights::GraphWeightFiles::default(),
         },

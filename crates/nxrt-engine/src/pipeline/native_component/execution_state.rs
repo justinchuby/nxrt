@@ -539,6 +539,7 @@ graph {
     fn load(path: &Path, scope: ProcessorAllocationScope) -> anyhow::Result<NativeComponentSet> {
         let mut set = NativeComponentSet::load(
             crate::pipeline::native_component::NativeComponentSources::Files {
+                placement: None,
                 models: &BTreeMap::from([
                     ("first".into(), path.to_owned()),
                     ("second".into(), path.to_owned()),
@@ -594,6 +595,7 @@ graph {
         let scope = ProcessorAllocationScope::external_host(books.clone(), &manager)?;
         let mut set = NativeComponentSet::load(
             crate::pipeline::native_component::NativeComponentSources::Files {
+                placement: None,
                 models: &BTreeMap::from([("first".into(), path)]),
                 weights: &crate::keyed_weights::GraphWeightFiles::default(),
             },

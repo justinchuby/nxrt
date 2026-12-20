@@ -403,6 +403,7 @@ pub(crate) type HostBinding<'a> = (
 /// File packages and prepared graphs use the same configured Native executor.
 pub(crate) enum NativeComponentSources<'a> {
     Files {
+        placement: Option<HostBinding<'a>>,
         models: &'a BTreeMap<String, PathBuf>,
         weights: &'a crate::keyed_weights::GraphWeightFiles,
     },
@@ -529,8 +530,24 @@ impl NativeComponentSet {
                 components.insert(component.to_owned(), native);
                 Ok(())
             };
+        let placement = match &sources {
+            NativeComponentSources::Files { placement, .. }
+            | NativeComponentSources::KeyedGraphs(_, placement) => *placement,
+            NativeComponentSources::BoundGraphs(..) => None,
+        };
+        let prepare = |component: &str| -> anyhow::Result<_> {
+            let Some((policy, scope)) = placement else {
+                return Ok(None);
+            };
+            let owner = policy.for_component(component, scope).with_context(|| {
+                format!("prepare independent placement for workflow component '{component}'")
+            })?;
+            Ok(owner.map(|p| (p, scope)))
+        };
         match sources {
-            NativeComponentSources::Files { models, weights } => {
+            NativeComponentSources::Files {
+                models, weights, ..
+            } => {
                 let shared_external_mappings = mapping_admission
                     .as_ref()
                     .filter(|_| models.len() > 1)
@@ -541,9 +558,10 @@ impl NativeComponentSet {
                     });
                 for (component, path) in models {
                     let files = weights.for_graph(path)?;
+                    let policy = prepare(component)?;
                     admit(
                         component,
-                        None,
+                        policy.as_ref().map(|(p, scope)| (p.as_ref(), *scope)),
                         crate::native_model_source::NativeModelSource::File(path.clone()),
                         files.map_or(&[][..], |files| files.containers.as_slice()),
                         None,
@@ -573,16 +591,9 @@ impl NativeComponentSet {
                     )?;
                 }
             }
-            NativeComponentSources::KeyedGraphs(graphs, placement) => {
+            NativeComponentSources::KeyedGraphs(graphs, _) => {
                 for (component, model) in graphs {
-                    let policy = placement
-                        .map(|(policy, scope)| policy.for_component(scope).map(|p| (p, scope)))
-                        .transpose()
-                        .with_context(|| {
-                            format!(
-                                "prepare independent placement for workflow component '{component}'"
-                            )
-                        })?;
+                    let policy = prepare(component)?;
                     admit(
                         component,
                         policy.as_ref().map(|(p, scope)| (p.as_ref(), *scope)),
@@ -2306,6 +2317,7 @@ impl NativeProposerGraph {
         } = load;
         let mut components = NativeComponentSet::load(
             crate::pipeline::native_component::NativeComponentSources::Files {
+                placement: None,
                 models: &BTreeMap::from([(component_name.into(), path.to_owned())]),
                 weights: graph_weights,
             },
