@@ -26,3 +26,10 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Dependency boundary
 - GenAI orchestration layer; coordinates GenAI policy crates (`metadata`, `model-io`, `kv`, `scheduler`, `preprocess`, `ort`) and `nxrt-session`. Keep `PreparedWorkflow` and execution pipelines format-free as legacy ingress is retired.
+
+### Native KV exchange
+
+Keep connector key policy in `connector_bridge` and physical row layout in
+`native_decode::connector`. Admit only complete representable state. Publish
+after turn commit and test restored rows as well as generated tokens across
+separate sessions. Prompt-only evaluation uses Native turn admission.

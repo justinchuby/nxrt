@@ -818,6 +818,29 @@ impl DecodeCpuKvState {
         self.set_logical_len(snapshot.logical_len)
     }
 
+    /// Connector rows are head-major, but a binding has capacity padding
+    /// between heads. Only transfer the requested active range.
+    pub(super) fn connector_binding(
+        &mut self,
+        name: &str,
+        heads: usize,
+        width: usize,
+        end: usize,
+    ) -> anyhow::Result<(&mut DeviceIoBinding, usize)> {
+        let index = self
+            .pairs
+            .iter()
+            .position(|(_, past)| past == name)
+            .context("missing connector binding")?;
+        let binding = &mut self.bindings[index];
+        let (blocks, capacity, row_bytes) = live_kv_geometry(binding, end)?;
+        anyhow::ensure!(
+            blocks == heads && binding.dtype == DataType::Float32 && row_bytes == width * 4,
+            "unexpected CPU cache geometry"
+        );
+        Ok((binding, capacity))
+    }
+
     pub(super) fn contains_past(&self, past: &str) -> bool {
         self.pairs.iter().any(|(_, p)| p == past)
     }

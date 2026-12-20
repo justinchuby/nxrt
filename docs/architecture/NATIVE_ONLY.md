@@ -217,3 +217,18 @@ A retired batch row reports zero retained cache tokens because the slot is
 free to accept another request. An isolated request may retain its processed
 prefix. Differential tests check both cache contracts and compare generation
 results independently of timing.
+
+### Prompt evaluation and local KV exchange
+
+Prompt-only requests use the same Native owner and turn transaction as
+generation. A full prefill hit can skip all computation. Generation keeps
+at least the final input token for logits. Cold starts skip connector reads.
+Only committed, reusable prefixes are published.
+
+The optional local connector stores uniform dynamic FP32 attention rows.
+The loader checks every state port, rejects recurrent or conditional state
+and keeps the default null connector independent of this restriction.
+Persistent CPU bindings retain their physical head stride when moving
+individual chunks. Connector isolation still partitions keys by session
+or explicit shared domain. This exchange is separate from the tiered
+full-state checkpoint codec.

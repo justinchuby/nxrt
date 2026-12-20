@@ -1305,9 +1305,6 @@ impl Engine {
                 ),
             "Native configuration selects both an independent draft_model and MTP; choose one actual proposer model for this Engine"
         );
-        if !matches!(&config.kv_connector.backend, KvConnectorBackend::Null) {
-            anyhow::bail!("native decoder backend does not yet support external KV connectors");
-        }
         // Auto-derive the decoder `io` port contract from the ONNX graph when the
         // package's `inference_metadata.yaml` declares none. This engages ONLY
         // for hybrid linear-attention decoders — graphs that expose recurrent
@@ -1932,6 +1929,15 @@ impl Engine {
             })
             .transpose()?;
         let mut native_session = native_session;
+        if connector.is_active() {
+            anyhow::ensure!(
+                native_adapters.is_none()
+                    && kv_model
+                        .as_ref()
+                        .is_some_and(|model| native_session.admits_connector(model)),
+                "Native KV connectors require unconditioned dynamic FP32 attention state with uniform head geometry"
+            );
+        }
         if config.gguf_import.fixed_attention && native_adapters.is_none() {
             native_session.fixed_prefix_identity = prepared.import().map(|import| import.identity);
         }

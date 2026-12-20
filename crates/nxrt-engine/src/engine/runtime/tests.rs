@@ -2329,11 +2329,10 @@ fn prompt_only_progress_reports_actual_work_without_observer_time_or_generated_t
 -> anyhow::Result<()> {
     use std::sync::{Arc, Mutex};
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
-    for backend in [EngineDecodeBackend::Native, EngineDecodeBackend::Ort] {
+    {
         let mut engine = Engine::from_dir(
             &fixture,
             EngineConfig {
-                decode_backend: backend,
                 native_device: Some(crate::NativeDecodeDevice::Cpu),
                 ..Default::default()
             },
@@ -2353,13 +2352,7 @@ fn prompt_only_progress_reports_actual_work_without_observer_time_or_generated_t
             let result = engine.prefill_with_callbacks(request, Some(control), None)?;
             let updates = updates.lock().unwrap();
             assert_eq!(updates.len(), 2);
-            let cache = if cold {
-                0
-            } else if backend == EngineDecodeBackend::Native {
-                3
-            } else {
-                2
-            };
+            let cache = if cold { 0 } else { 3 };
             assert_eq!(result.prefix_cache_hit_len, cache);
             assert_eq!(result.timings.cached_prompt_tokens, cache);
             assert_eq!(result.timings.prompt_tokens, 3 - cache);
@@ -2387,13 +2380,12 @@ fn prompt_only_progress_reports_actual_work_without_observer_time_or_generated_t
 fn prompt_only_progress_observer_error_or_cancel_never_publishes_provisional_cache()
 -> anyhow::Result<()> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
-    for backend in [EngineDecodeBackend::Native, EngineDecodeBackend::Ort] {
+    {
         for at in [0, 3] {
             for cancel in [false, true] {
                 let mut engine = Engine::from_dir(
                     &fixture,
                     EngineConfig {
-                        decode_backend: backend,
                         native_device: Some(crate::NativeDecodeDevice::Cpu),
                         ..Default::default()
                     },
@@ -2425,7 +2417,7 @@ fn prompt_only_progress_observer_error_or_cancel_never_publishes_provisional_cac
                 let result = engine.prefill(prefill_request(&[2, 4, 3]))?;
                 assert_eq!(
                     result.prefix_cache_hit_len, 0,
-                    "failed work must be recomputed: {backend:?}, {at}, {cancel}"
+                    "failed work must be recomputed at {at}, {cancel}"
                 );
                 assert_eq!(result.retained_cache_tokens, 3);
             }
@@ -2435,12 +2427,12 @@ fn prompt_only_progress_observer_error_or_cancel_never_publishes_provisional_cac
 }
 
 #[test]
-fn prompt_only_prefill_publishes_real_ort_cache_without_output() -> anyhow::Result<()> {
+fn prompt_only_prefill_continuation_matches_fresh_generation() -> anyhow::Result<()> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
     let mut engine = Engine::from_dir(
         &fixture,
         EngineConfig {
-            decode_backend: crate::EngineDecodeBackend::Ort,
+            native_device: Some(crate::NativeDecodeDevice::Cpu),
             ..EngineConfig::default()
         },
     )?;
@@ -2455,72 +2447,7 @@ fn prompt_only_prefill_publishes_real_ort_cache_without_output() -> anyhow::Resu
             retained_cache_tokens: 3,
         }
     );
-    assert!(
-        engine.sessions.is_empty(),
-        "ephemeral prefill session must be closed"
-    );
     assert_eq!(engine.scheduler.running_count(), 0);
-    assert_eq!(
-        engine
-            .prefix_cache
-            .lookup_snapshot::<OrtPrefixSnapshot>(&prompt)
-            .unwrap()
-            .0,
-        3,
-        "the real evaluated KV must outlive its ephemeral session"
-    );
-    let snapshot = engine
-        .prefix_cache
-        .lookup_snapshot::<OrtPrefixSnapshot>(&prompt)
-        .unwrap()
-        .1;
-    assert!(
-        snapshot
-            .tensors
-            .iter()
-            .any(|tensor| tensor.bytes.iter().any(|&byte| byte != 0)),
-        "this fixture must expose nonzero computed KV bytes"
-    );
-    // A cache hit must install actual physical state, not just publish a
-    // token-match count. No forward is executed by this preparation call.
-    let inspection = engine.create_session()?;
-    let mut state = engine.sessions.remove(&inspection).unwrap();
-    assert_eq!(
-        engine.prepare_session_prefix(inspection, &mut state, &prompt)?,
-        2
-    );
-    assert_eq!(state.decode_state.runner_len(), 2);
-    let restored = state.decode_state.export_runner_kv()?;
-    assert!(!restored.is_empty());
-    for (name, tensor) in restored {
-        let source = snapshot
-            .tensors
-            .iter()
-            .find(|tensor| tensor.name == name)
-            .unwrap();
-        assert_eq!(tensor.dtype(), source.dtype);
-        let mut strides = vec![1usize; source.shape.len()];
-        for axis in (0..strides.len() - 1).rev() {
-            strides[axis] = strides[axis + 1] * source.shape[axis + 1] as usize;
-        }
-        let size = source.dtype.byte_size();
-        let mut expected = Vec::new();
-        for mut linear in 0..tensor.numel() {
-            let mut offset = 0;
-            for (axis, &extent) in tensor.shape().iter().enumerate().rev() {
-                offset += (linear % extent as usize) * strides[axis];
-                linear /= extent as usize;
-            }
-            expected.extend_from_slice(&source.bytes[offset * size..(offset + 1) * size]);
-        }
-        assert_eq!(
-            tensor.to_raw_bytes()?,
-            expected,
-            "restored physical KV for {name}"
-        );
-    }
-    engine.sessions.insert(inspection, state);
-    engine.close_session(inspection)?;
     let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(prompt.to_vec()));
     request.options.max_new_tokens = 2;
     request.options.temperature = 0.0;
@@ -2538,7 +2465,7 @@ fn prompt_only_prefill_publishes_real_ort_cache_without_output() -> anyhow::Resu
     let oracle = Engine::from_dir(
         &fixture,
         EngineConfig {
-            decode_backend: crate::EngineDecodeBackend::Ort,
+            native_device: Some(crate::NativeDecodeDevice::Cpu),
             ..EngineConfig::default()
         },
     )?
@@ -2560,19 +2487,11 @@ fn prompt_only_prefill_honors_declared_no_prefix_reuse() -> anyhow::Result<()> {
     std::fs::write(directory.path().join("inference_metadata.yaml"), metadata)?;
     let mut engine = Engine::from_dir(
         directory.path(),
-        EngineConfig {
-            decode_backend: EngineDecodeBackend::Ort,
-            ..EngineConfig::default()
-        },
+        super::super::tests::local_tiered_engine_config(2),
     )?;
     let prompt = [2, 4, 3];
     engine.prefill(prefill_request(&prompt))?;
-    assert!(
-        engine
-            .prefix_cache
-            .lookup_snapshot::<OrtPrefixSnapshot>(&prompt)
-            .is_none()
-    );
+    assert_eq!(engine.last_connector_stats().stores, 0);
     assert_eq!(
         engine
             .prefill(prefill_request(&prompt))?
@@ -2583,12 +2502,12 @@ fn prompt_only_prefill_honors_declared_no_prefix_reuse() -> anyhow::Result<()> {
 }
 
 #[test]
-fn prompt_only_prefill_cache_restore_budget_shortfall_recomputes_honestly() -> anyhow::Result<()> {
+fn prompt_only_prefill_resident_hit_requires_no_snapshot_budget() -> anyhow::Result<()> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
     let mut engine = Engine::from_dir(
         &source,
         EngineConfig {
-            decode_backend: EngineDecodeBackend::Ort,
+            native_device: Some(crate::NativeDecodeDevice::Cpu),
             ..EngineConfig::default()
         },
     )?;
@@ -2601,12 +2520,12 @@ fn prompt_only_prefill_cache_restore_budget_shortfall_recomputes_honestly() -> a
         memory,
         nxrt_memory_api::Tier::Host,
         available,
-        Holder::OrtPrefixSnapshot.role(),
-        Holder::OrtPrefixSnapshot.id(),
+        Holder::DecoderTurnSnapshot.role(),
+        Holder::DecoderTurnSnapshot.id(),
     )?;
     let result = engine.prefill(prefill_request(&prompt))?;
-    assert_eq!(result.prefix_cache_hit_len, 0);
-    assert_eq!(result.prompt_tokens, prompt.len());
+    assert_eq!(result.prefix_cache_hit_len, prompt.len());
+    assert_eq!(result.timings.prompt_tokens, 0);
     assert_eq!(engine.scheduler.running_count(), 0);
     Ok(())
 }
@@ -2617,7 +2536,7 @@ fn prompt_only_prefill_cold_start_resets_connector_request_counters() -> anyhow:
     let mut engine = Engine::from_dir(
         &fixture,
         EngineConfig {
-            decode_backend: EngineDecodeBackend::Ort,
+            native_device: Some(crate::NativeDecodeDevice::Cpu),
             kv_connector: KvConnectorConfig {
                 backend: KvConnectorBackend::LocalTiered(nxrt_kv::LocalTieredConfig {
                     chunk_size: 2,
@@ -2643,15 +2562,10 @@ fn prompt_only_prefill_cold_start_resets_connector_request_counters() -> anyhow:
 }
 
 #[test]
-fn cancelled_prompt_only_prefill_restores_ort_and_does_not_publish_prefix() -> anyhow::Result<()> {
+fn cancelled_prompt_only_prefill_does_not_publish_connector_prefix() -> anyhow::Result<()> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
-    let mut engine = Engine::from_dir(
-        &fixture,
-        EngineConfig {
-            decode_backend: EngineDecodeBackend::Ort,
-            ..EngineConfig::default()
-        },
-    )?;
+    let mut engine =
+        Engine::from_dir(&fixture, super::super::tests::local_tiered_engine_config(2))?;
     let prompt = [2, 4, 3];
     let authority = crate::GenerationControl::new();
     let cancel = authority.clone();
@@ -2668,13 +2582,8 @@ fn cancelled_prompt_only_prefill_restores_ort_and_does_not_publish_prefix() -> a
         error.downcast_ref::<crate::GenerationCancelled>().is_some(),
         "{error:#}"
     );
-    assert!(
-        engine
-            .prefix_cache
-            .lookup_snapshot::<OrtPrefixSnapshot>(&prompt)
-            .is_none()
-    );
-    assert!(engine.sessions.is_empty());
+    assert_eq!(engine.last_connector_stats().stores, 0);
+
     assert_eq!(engine.scheduler.running_count(), 0);
     assert_eq!(
         engine
