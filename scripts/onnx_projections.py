@@ -1,8 +1,48 @@
 """Standard ONNX projections over checkpoint storage in its original layout."""
 
+import onnx
 import onnx_ir as ir
 
 OPSET = 29
+
+
+def remove_identity_casts(graph: ir.Graph) -> None:
+    """Follow ONNX type variables after inserting checkpoint precision boundaries."""
+    if graph.opset_imports.get("") != OPSET:
+        return
+    # Builder annotations on intermediate values may predate operand matching.
+    # Only trust ports and initializers, then propagate schema equalities.
+    types = {v: v.dtype for v in (*graph.inputs, *graph.initializers.values()) if v.dtype}
+    schemas = {}
+    for node in list(graph):
+        if node.domain or node.overload:
+            continue
+        if node.op_type not in schemas:
+            if not onnx.defs.has(node.op_type, OPSET, ""):
+                continue
+            schemas[node.op_type] = onnx.defs.get_schema(node.op_type, OPSET)
+        schema = schemas[node.op_type]
+        bindings = {
+            port.type_str: types[value]
+            for port, value in zip(schema.inputs, node.inputs)
+            if value in types and port.is_homogeneous
+        }
+        for port, value in zip(schema.outputs, node.outputs):
+            if port.is_homogeneous and port.type_str in bindings:
+                types[value] = bindings[port.type_str]
+        if node.op_type not in ("Cast", "CastLike"):
+            continue
+        source, result = node.inputs[0], node.outputs[0]
+        if node.op_type == "Cast":
+            target = node.attributes["to"]
+            if target.is_ref():
+                continue
+            types[result] = ir.DataType(target.as_int())
+        if (not result.is_graph_output() and source in types
+                and types[source] in (ir.DataType.FLOAT, ir.DataType.FLOAT16, ir.DataType.BFLOAT16)
+                and types[source] == types.get(result)):
+            result.replace_all_uses_with(source)
+            graph.remove(node, safe=True)
 
 
 def use_linear_gemm(graph: ir.Graph) -> None:
