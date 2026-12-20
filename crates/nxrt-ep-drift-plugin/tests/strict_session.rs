@@ -20280,6 +20280,69 @@ fn check_trilu(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> any
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_arg_reduction_dynamic_rows_and_wide_ties() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    for dtype in [DataType::Int64, DataType::Float32] {
+        for (op, axis, last, keep) in [
+            ("ArgMax", -1, 0, 1),
+            ("ArgMax", -1, 1, 0),
+            ("ArgMin", 0, 1, 0),
+            ("ArgMin", -1, 0, 0),
+        ] {
+            let mut graph = Graph::new();
+            graph.set_opset_import("", 29);
+            let seq = Dim::Symbolic(graph.intern_symbol("seq"));
+            let x = graph.create_named_value("x", dtype, vec![seq, Dim::Static(5)]);
+            let out = if axis == 0 {
+                static_shape([5])
+            } else if keep == 1 {
+                vec![seq, Dim::Static(1)]
+            } else {
+                vec![seq]
+            };
+            let y = graph.create_named_value("y", DataType::Int64, out);
+            graph.set_inputs(vec![x]);
+            graph.set_outputs(vec![y]);
+            let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
+            for (name, val) in [
+                ("axis", axis),
+                ("keepdims", keep),
+                ("select_last_index", last),
+            ] {
+                node.attributes.insert(name.into(), Attribute::Int(val));
+            }
+            graph.insert_node(node);
+            let mut session = build(graph)?;
+            for rows in [3, 1, 4] {
+                let values = if dtype == DataType::Int64 {
+                    Tensor::from_i64(
+                        &[rows, 5],
+                        &[i64::MAX - 1, i64::MAX, i64::MIN, i64::MAX, i64::MIN + 1].repeat(rows),
+                    )?
+                } else {
+                    Tensor::from_f32(&[rows, 5], &[0., 5., -3., 5., 2.].repeat(rows))?
+                };
+                let actual = session.run(&[("x", &values)])?;
+                let expected = if axis == 0 {
+                    vec![(rows - 1) as i64; 5]
+                } else if op == "ArgMin" {
+                    vec![2; rows]
+                } else {
+                    vec![if last == 1 { 3 } else { 1 }; rows]
+                };
+                assert_eq!(
+                    actual[0].to_vec_i64(),
+                    expected,
+                    "{dtype:?} {op} {axis} {last}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_numeric_cast() -> anyhow::Result<()> {
     let path = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").ok_or_else(|| {
