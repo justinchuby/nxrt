@@ -56,7 +56,6 @@ pub(crate) struct FixedLoopStateSnapshot {
 pub(crate) struct DecodeTurnBaseline {
     fixed_loop_state: FixedLoopStateSnapshot,
     next_positions: Option<Vec<i64>>,
-    #[cfg(feature = "native-backend")]
     recurrent: Option<crate::native_decode::RecurrentStateSnapshot>,
 }
 
@@ -175,7 +174,6 @@ impl DecodeState {
                      independent buffer clone/import operation"
                 );
             }
-            #[cfg(feature = "native-backend")]
             (Some(DecodeRunner::Native(_)), Some(DecodeRunner::Native(_))) => {
                 anyhow::bail!(
                     "cannot fork participant '{participant}' state type 'native decoder KV and \
@@ -446,7 +444,6 @@ impl DecodeState {
         match &self.runner {
             Some(DecodeRunner::StaticCache(session)) => session.current_len(),
             Some(DecodeRunner::PastPresent(session)) => session.past_len(),
-            #[cfg(feature = "native-backend")]
             Some(DecodeRunner::Native(session)) => session.current_len(),
             None => 0,
         }
@@ -589,7 +586,6 @@ impl DecodeState {
     /// conv1d) state, so the speculative loop can snapshot/commit that state
     /// around a verify window. `None` for every non-native or pure-dense target,
     /// keeping the commit path inert elsewhere.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn native_recurrent_runner_mut(
         &mut self,
     ) -> Option<&mut crate::native_decode::NativeDecodeSession> {
@@ -643,9 +639,6 @@ impl DecodeState {
         kv_token_count: usize,
     ) -> anyhow::Result<DecodeTurnBaseline> {
         let fixed_loop_state = self.snapshot_fixed_loop_state()?;
-        #[cfg(not(feature = "native-backend"))]
-        let _ = kv_token_count;
-        #[cfg(feature = "native-backend")]
         let recurrent = self
             .native_recurrent_runner_mut()
             .filter(|_| kv_token_count > 0)
@@ -659,7 +652,6 @@ impl DecodeState {
         Ok(DecodeTurnBaseline {
             fixed_loop_state,
             next_positions: self.next_positions.clone(),
-            #[cfg(feature = "native-backend")]
             recurrent,
         })
     }
@@ -671,7 +663,6 @@ impl DecodeState {
         target_len: usize,
         baseline: &DecodeTurnBaseline,
     ) -> anyhow::Result<()> {
-        #[cfg(feature = "native-backend")]
         if let Some(snapshot) = &baseline.recurrent {
             let current = std::mem::take(&mut self.loop_state);
             let restored = self
@@ -745,7 +736,6 @@ impl DecodeState {
         match &mut self.runner {
             Some(DecodeRunner::StaticCache(session)) => session.rewind(target_len)?,
             Some(DecodeRunner::PastPresent(session)) => session.rewind(target_len)?,
-            #[cfg(feature = "native-backend")]
             Some(DecodeRunner::Native(session)) => session.rewind(target_len)?,
             None => {
                 self.past.clear();

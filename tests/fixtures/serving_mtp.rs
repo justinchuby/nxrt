@@ -59,7 +59,6 @@ pub(crate) fn external_weight_mtp_worker_fixture() -> tempfile::TempDir {
     root
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) fn explicit_native_mtp_worker_config(path: &std::path::Path) -> EngineConfig {
     // Opt into the existing canonical MTP loader without altering the fixture's
     // false distribution-preserving declaration or the production defaults.

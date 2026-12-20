@@ -9,7 +9,7 @@
 //!
 //! ```bash
 //! CUDA_VISIBLE_DEVICES=7 cargo test -p nxrt-engine \
-//!   --features cuda,native-backend --test marlin_m_gt_1_e2e \
+//!   --features native-cuda --test marlin_m_gt_1_e2e \
 //!   -- --ignored --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

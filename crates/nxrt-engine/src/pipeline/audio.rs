@@ -104,7 +104,6 @@ pub struct CommittedPcmBatch {
     chunks: Vec<EncodedAudio>,
 }
 impl CommittedPcmBatch {
-    #[cfg(feature = "native-backend")]
     pub(crate) fn new(chunks: Vec<EncodedAudio>) -> Self {
         Self { chunks }
     }
@@ -222,7 +221,6 @@ impl StreamingPcmOutput {
         })
     }
 
-    #[cfg(feature = "native-backend")]
     pub(crate) fn format_info(&self) -> AudioStreamFormat {
         AudioStreamFormat {
             content_type: self.format.content_type(self.sample_rate, self.channels),

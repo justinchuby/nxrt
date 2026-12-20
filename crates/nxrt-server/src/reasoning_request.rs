@@ -68,7 +68,6 @@ mod tests {
     async fn reasoning_operator_defaults_real_ort_http_and_transport_precedence() {
         operator_defaults_http_case(nxrt_engine::EngineDecodeBackend::Ort).await;
     }
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn reasoning_operator_defaults_real_native_cpu_http_and_transport_precedence() {
         operator_defaults_http_case(nxrt_engine::EngineDecodeBackend::Native).await;
@@ -822,7 +821,6 @@ mod tests {
         })
         .await;
     }
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn projected_tool_grammar_native_backend_ignores_reasoning_examples() {
         projected_tool_grammar_case(crate::ServerConfig {
@@ -1193,7 +1191,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn reasoning_budget_wire_native_backend_observes_the_mandatory_budget() {
         let (_scratch, state) = model_state_with_config(crate::ServerConfig {

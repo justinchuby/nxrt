@@ -1,6 +1,5 @@
 //! Opt-in Native MRoPE decoder and windowed image request tests. No serving
 //! route or waveform preprocessing is invoked.
-#![cfg(feature = "native-backend")]
 
 use nxrt_engine::multimodal::positions::{MropeCursor, MropePositions, MropeSpan};
 use nxrt_ir::DataType;

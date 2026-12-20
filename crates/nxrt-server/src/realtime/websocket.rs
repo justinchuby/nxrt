@@ -645,7 +645,6 @@ mod tests {
         let _ = task.await;
     }
 
-    #[cfg(feature = "native-backend")]
     async fn native_xml_string_number_mask(ignore_mask: bool, duplex: bool) {
         let good = r#"<atem:invoke name="lookup"><atem:parameter name="city">&quot;1&quot;</atem:parameter></atem:invoke>"#;
         let bad = r#"<atem:invoke name="lookup"><atem:parameter name="city">1</atem:parameter></atem:invoke>"#;
@@ -764,14 +763,12 @@ mod tests {
         task.abort();
         let _ = task.await;
     }
-    #[cfg(feature = "native-backend")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn websocket_native_xml_masks_numeric_raw_value_before_selection_for_string_schema() {
         for duplex in [false, true] {
             native_xml_string_number_mask(false, duplex).await;
         }
     }
-    #[cfg(feature = "native-backend")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn websocket_native_xml_rejects_graph_which_ignores_string_schema_mask() {
         for duplex in [false, true] {
@@ -1360,7 +1357,6 @@ node { input: "starting" input: "operation""#);
         let _ = task.await;
         drop(state);
     }
-    #[cfg(feature = "native-backend")]
     fn duplex_constraint_package() -> tempfile::TempDir {
         let good =
             "<tool_call>\n{\"name\":\"lookup\",\"arguments\":{\"city\":\"Paris\"}}\n</tool_call>";
@@ -1420,7 +1416,6 @@ node { input: "starting" input: "operation""#);
         package
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn websocket_duplex_masks_higher_ranked_invalid_tool_before_first_audio_selection() {
         use base64::Engine as _;
@@ -1470,7 +1465,6 @@ node { input: "starting" input: "operation""#);
         let _ = task.await;
     }
 
-    #[cfg(feature = "native-backend")]
     fn fragmented_duplex_constraint_package() -> tempfile::TempDir {
         let package = duplex_constraint_package();
         let prefix = "<tool_call>\n{\"name\":\"lookup\",\"arguments\":{\"city\":\"";
@@ -1546,7 +1540,6 @@ node { input: "starting" input: "operation""#);
         package
     }
 
-    #[cfg(feature = "native-backend")]
     fn native_constraint_config() -> crate::ServerConfig {
         crate::ServerConfig {
             engine_config: nxrt_engine::EngineConfig {
@@ -1557,23 +1550,19 @@ node { input: "starting" input: "operation""#);
             ..Default::default()
         }
     }
-    #[cfg(feature = "native-backend")]
     async fn duplex_audio(client: &mut Client) {
         duplex_audio_sample(client, 100).await;
     }
-    #[cfg(feature = "native-backend")]
     async fn duplex_audio_sample(client: &mut Client, sample: i16) {
         use base64::Engine as _;
         let pcm: Vec<u8> = (0..320).flat_map(|_| sample.to_le_bytes()).collect();
         send(client,json!({"type":"input_audio_buffer.append","audio":base64::engine::general_purpose::STANDARD.encode(pcm)})).await;
     }
-    #[cfg(feature = "native-backend")]
     async fn duplex_tools(client: &mut Client, city: &str) {
         send(client,json!({"type":"session.update","session":{"output_modalities":["text"],"max_output_tokens":1,"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"city":{"const":city}},"required":["city"],"additionalProperties":false}}],"tool_choice":"required"}})).await;
         let updated = event(client).await;
         assert_eq!(updated["type"], "session.updated", "{updated}");
     }
-    #[cfg(feature = "native-backend")]
     async fn duplex_prefix(client: &mut Client) {
         duplex_audio(client).await;
         let mut response_id = None;
@@ -1599,7 +1588,6 @@ node { input: "starting" input: "operation""#);
             }
         }
     }
-    #[cfg(feature = "native-backend")]
     async fn duplex_done(client: &mut Client, status: &str) -> Value {
         loop {
             let output = event(client).await;
@@ -1617,7 +1605,6 @@ node { input: "starting" input: "operation""#);
         }
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn websocket_duplex_freezes_tool_plan_across_updates_and_rearms_after_cancel() {
         let package = fragmented_duplex_constraint_package();
@@ -1706,7 +1693,6 @@ node { input: "starting" input: "operation""#);
         let _ = task.await;
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn websocket_duplex_constraint_progress_survives_poll_without_rearming() {
         let package = fragmented_duplex_constraint_package();
@@ -1756,7 +1742,6 @@ node { input: "starting" input: "operation""#);
         let _ = task.await;
     }
 
-    #[cfg(feature = "native-backend")]
     fn eos_duplex_constraint_package(ignore_mask: bool) -> tempfile::TempDir {
         let package = fragmented_duplex_constraint_package();
         let path = package.path().join("model.onnx.textproto");
@@ -1819,7 +1804,6 @@ node { input: "starting" input: "operation""#);
         package
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn websocket_duplex_masks_early_eos_and_admits_declared_eos_after_tool_completion() {
         let package = eos_duplex_constraint_package(false);
@@ -1858,7 +1842,6 @@ node { input: "starting" input: "operation""#);
         let _ = task.await;
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn websocket_duplex_rejects_native_eos_when_graph_ignores_required_mask() {
         let package = eos_duplex_constraint_package(true);
@@ -1900,7 +1883,6 @@ node { input: "starting" input: "operation""#);
         let _ = task.await;
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn websocket_native_turn_limit_truncates_tool_prefix_then_override_reaches_eos() {
         let package = eos_duplex_constraint_package(false);
@@ -1964,7 +1946,6 @@ node { input: "starting" input: "operation""#);
         let _ = task.await;
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn websocket_duplex_rejects_missing_mask_and_unsupported_forcing_before_audio() {
         use base64::Engine as _;
@@ -2100,7 +2081,6 @@ node { input: "starting" input: "operation""#);
         }
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_owner_arms_generic_constraint_without_consuming_a_quantum() {
         let package = duplex_constraint_package();
@@ -2273,7 +2253,6 @@ node { input: "starting" input: "operation""#);
             .await
             .unwrap();
     }
-    #[cfg(feature = "native-backend")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn websocket_operator_text_program_policy_refuses_before_response_and_larger_config_retries()
      {
@@ -2351,7 +2330,6 @@ node { input: "starting" input: "operation""#);
         }
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn websocket_empty_transcription_commit_precedes_denied_literal_decoder_grant() {
         use base64::Engine as _;
@@ -2409,7 +2387,6 @@ node { input: "starting" input: "operation""#);
         task.abort();
         let _ = task.await;
     }
-    #[cfg(feature = "native-backend")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn websocket_native_literal_prepared_transfer_flushes_eof_and_releases_custom_budget() {
         let package = tool_package("a");
@@ -2533,7 +2510,6 @@ node { input: "starting" input: "operation""#);
         task.abort();
         let _ = task.await;
     }
-    #[cfg(feature = "native-backend")]
     fn channel_quantum_package(document: bool, closed_call: bool) -> tempfile::TempDir {
         use nxrt_metadata::tool_protocol::channel_xml as wire;
         let package = if document {
@@ -2701,7 +2677,6 @@ node { input: "starting" input: "operation""#);
         package
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_channel_xml_realtime_uses_declared_prefill_or_document_and_masks_real_argument_chunks()
      {
@@ -2796,7 +2771,6 @@ node { input: "starting" input: "operation""#);
             let _ = task.await;
         }
     }
-    #[cfg(feature = "native-backend")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_channel_xml_token_limit_after_inner_call_does_not_admit_call_and_retries() {
         let package = channel_quantum_package(false, true);

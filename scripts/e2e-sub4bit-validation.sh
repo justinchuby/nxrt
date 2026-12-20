@@ -190,7 +190,6 @@ ONNX_GENAI_BLOCK_QUANT_PROBE=1 \
   cargo test --release \
     --manifest-path "$ROOT/Cargo.toml" \
     -p nxrt-engine \
-    --features native-backend \
     --test e2e_sub4bit_generated \
     -- --nocapture \
   2>&1 | tee "$ARTIFACT_ROOT/runtime.log"

@@ -1,5 +1,4 @@
 //! Real F32 GGUF LoRA through a non-square Native ONNX projection.
-#![cfg(feature = "native-backend")]
 use nxrt_engine::{
     AdapterActivation, AdapterSelection, Engine, EngineConfig, EngineDecodeBackend,
     GenerateOptions, GeneratePrompt, GenerateRequest, NativeDecodeDevice, PipelineGenerateRequest,

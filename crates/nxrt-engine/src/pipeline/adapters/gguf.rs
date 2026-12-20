@@ -1,5 +1,4 @@
 //! Bind normalized GGUF LoRA factors to model geometry and cache ownership.
-#[cfg(feature = "native-backend")]
 pub(super) mod inventory;
 
 use super::{Holder, JsonTarget, MemoryGovernor};
@@ -16,7 +15,6 @@ pub(super) struct ContainerIdentity {
     pub bytes: u64,
 }
 
-#[cfg(feature = "native-backend")]
 pub(super) fn inspect_header<T>(
     file: std::fs::File,
     authority: &dyn MemoryGovernor,
@@ -38,7 +36,6 @@ pub(super) fn inspect_header<T>(
 
 pub(super) struct NormalizedGguf {
     pub(super) targets: HashMap<String, JsonTarget>,
-    #[cfg(feature = "native-backend")]
     pub(super) header_digest: [u8; 32],
 }
 
@@ -90,12 +87,10 @@ pub(super) fn load(
             })?;
         targets.insert(binding.weight_key.to_owned(), JsonTarget { a, b });
     }
-    #[cfg(feature = "native-backend")]
     let header_digest = super::content_digest(source.header_prefix());
     source.finish()?;
     Ok(NormalizedGguf {
         targets,
-        #[cfg(feature = "native-backend")]
         header_digest,
     })
 }

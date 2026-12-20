@@ -1,5 +1,4 @@
 //! Native template rendering of deferred definitions and harness-owned references.
-#![cfg(feature = "native-backend")]
 #[path = "support/tool_fixture.rs"]
 mod tool_fixture;
 use axum::{

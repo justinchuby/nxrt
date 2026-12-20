@@ -2892,7 +2892,6 @@ mod tests {
         assert_eq!(handle.active_request_count(), 0);
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_workers_and_models_share_preload_host_disk_books_but_servers_are_isolated() {
         use nxrt_engine::MemoryAuthorityProvider;
@@ -3900,7 +3899,7 @@ mod tests {
         );
     }
 }
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod detached_exit_tests {
     use super::*;
     struct Release(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
@@ -4163,7 +4162,6 @@ mod phase_d_multi_model_tests {
         assert_eq!(registry.ids().unwrap(), vec!["default"]);
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn live_reload_keeps_unchanged_hot_and_drains_removed_or_updated() {
         let model_dir =

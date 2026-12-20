@@ -492,7 +492,6 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
     // over `ONNX_GENAI_NATIVE_DECODE_BATCH`; leaving `--max-batch` unset keeps
     // `None` so env/default resolution runs at the engine config boundary.
     // The ORT backend ignores this field and keeps its own batching.
-    #[cfg(feature = "native-backend")]
     if let Some(max_batch) = args.max_batch {
         engine_config.native_decode_batch = Some(max_batch);
     }
@@ -970,7 +969,6 @@ mod tests {
             ("grammar", serde_json::json!(r#"root ::= "world""#))
         );
     }
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn preset_cli_empty_schema_keeps_raw_scalar_and_chat_object_semantics() {
         use clap::{CommandFactory, FromArgMatches};
@@ -1222,7 +1220,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn preset_cli_schema_then_bad_grammar_differs_from_direct_startup() {
         use clap::{CommandFactory, FromArgMatches};
@@ -1466,7 +1463,6 @@ mod tests {
             );
         }
     }
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn preset_unselected_catalog_callbacks_allow_named_overrides_and_reject_real_inheritors()
     {
@@ -1569,7 +1565,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn preset_cli_shadowed_bad_grammar_uses_child_schema_but_final_bad_winner_refuses() {
         use clap::{CommandFactory, FromArgMatches};
@@ -2121,7 +2116,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn local_ini_uses_server_cwd_and_explicit_cli_overrides_before_native_load() {
         use clap::{CommandFactory, FromArgMatches};
@@ -2597,7 +2591,6 @@ mod tests {
 
     /// `--device` is the spelling every other subcommand uses, and naming a
     /// device has always implied the native decoder on this command.
-    #[cfg(feature = "native-backend")]
     #[test]
     fn the_shared_device_flag_selects_the_native_backend() {
         let cli = TestCli::parse_from(["test", "model-dir", "--device", "cpu"]);
@@ -2617,7 +2610,6 @@ mod tests {
     /// sequence. Before this, batch-N could only be enabled by
     /// `ONNX_GENAI_NATIVE_DECODE_BATCH`, so `--max-batch 4` was refused at
     /// startup with "this backend decodes at most 1 sequence(s) concurrently".
-    #[cfg(feature = "native-backend")]
     #[test]
     fn serve_max_batch_requests_the_native_decode_batch_extent() {
         let cli = TestCli::parse_from(["test", "model-dir", "--max-batch", "4"]);
@@ -2634,7 +2626,6 @@ mod tests {
     /// Omitting `--max-batch` defers to engine config/env resolution (`None`),
     /// while an explicit `--max-batch 1` pins `Some(1)` so CLI overrides any
     /// ambient `ONNX_GENAI_NATIVE_DECODE_BATCH`.
-    #[cfg(feature = "native-backend")]
     #[test]
     fn serve_leaves_single_sequence_decode_untouched() {
         let omitted = TestCli::parse_from(["test", "model-dir"]);

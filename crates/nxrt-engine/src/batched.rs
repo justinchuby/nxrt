@@ -1909,7 +1909,6 @@ impl Engine {
         // session, not the model's KV I/O shape, and it stays consistent with what
         // `continuous_batch_manager` will actually build.
         if self.decode_backend == EngineDecodeBackend::Native {
-            #[cfg(feature = "native-backend")]
             if let Some(batch) = self
                 .native_session
                 .as_ref()
@@ -1925,7 +1924,6 @@ impl Engine {
                     ),
                 };
             }
-            #[cfg(feature = "native-backend")]
             if let Some(batch) = self
                 .native_session
                 .as_ref()
@@ -2036,7 +2034,6 @@ impl Engine {
         // adds no logits copy on top of its single D2H read — while the ORT
         // `Value` variant keeps the exact previous demux. `NativeBatchedDecodeSession`
         // adapts the `&mut NativeDecodeSession` seams to the trait.
-        #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
             let metadata_max_context = self
                 .metadata
@@ -2093,13 +2090,6 @@ impl Engine {
                 max_batch,
                 runtime,
                 allocation_scope.clone(),
-            );
-        }
-        #[cfg(not(feature = "native-backend"))]
-        if self.decode_backend == EngineDecodeBackend::Native {
-            anyhow::bail!(
-                "continuous batching on the native decode backend requires building \
-                 nxrt-engine with the 'native-backend' feature"
             );
         }
         let session = self
@@ -2540,7 +2530,6 @@ fn device_sample_row(
 /// device→host read, no extra copy. The cumulative cost of that read is exposed
 /// through [`nxrt_ort::decode::BatchedDecodeSession::logits_d2h_stats`] so
 /// a caller can report the manager's honest D2H cost.
-#[cfg(feature = "native-backend")]
 struct NativeBatchedDecodeSession<'a> {
     session: &'a mut crate::native_decode::NativeDecodeSession,
     batch: usize,
@@ -2548,7 +2537,6 @@ struct NativeBatchedDecodeSession<'a> {
     d2h: nxrt_ort::decode::LogitsD2hStats,
 }
 
-#[cfg(feature = "native-backend")]
 impl<'a> NativeBatchedDecodeSession<'a> {
     fn new(
         session: &'a mut crate::native_decode::NativeDecodeSession,
@@ -2587,7 +2575,6 @@ impl<'a> NativeBatchedDecodeSession<'a> {
     }
 }
 
-#[cfg(feature = "native-backend")]
 fn native_token_ids(next_token_ids: &[i64]) -> nxrt_ort::Result<Vec<crate::logits::TokenId>> {
     next_token_ids
         .iter()
@@ -2601,7 +2588,6 @@ fn native_token_ids(next_token_ids: &[i64]) -> nxrt_ort::Result<Vec<crate::logit
         .collect()
 }
 
-#[cfg(feature = "native-backend")]
 fn native_past_lens(position_ids: &[i64]) -> nxrt_ort::Result<Vec<usize>> {
     position_ids
         .iter()
@@ -2615,12 +2601,10 @@ fn native_past_lens(position_ids: &[i64]) -> nxrt_ort::Result<Vec<usize>> {
         .collect()
 }
 
-#[cfg(feature = "native-backend")]
 fn native_err(context: &str, err: anyhow::Error) -> nxrt_ort::OrtError {
     nxrt_ort::OrtError::InvalidArgument(format!("{context}: {err:#}"))
 }
 
-#[cfg(feature = "native-backend")]
 impl<'a> BatchedDecodeSession<'a> for NativeBatchedDecodeSession<'a> {
     fn batch_size(&self) -> usize {
         self.batch
@@ -2762,7 +2746,6 @@ impl<'a> BatchedDecodeSession<'a> for NativeBatchedDecodeSession<'a> {
 /// pointer swap with zero tensor copies or Metal UMA buffer re-imports, and
 /// prompts are prefetched via Phase B [`nxrt_kv::TieredPrefixStore`]
 /// before advancing in paced multi-token chunks via `prefill_row_chunk`.
-#[cfg(feature = "native-backend")]
 struct NativeSlotBatchedDecodeSession<'a> {
     session: &'a mut crate::native_decode::NativeDecodeSession,
     slots: Vec<crate::native_decode::NativeSlotState>,
@@ -2771,7 +2754,6 @@ struct NativeSlotBatchedDecodeSession<'a> {
     tiered_prefix_model_hint: Vec<u8>,
 }
 
-#[cfg(feature = "native-backend")]
 impl<'a> NativeSlotBatchedDecodeSession<'a> {
     fn new(
         session: &'a mut crate::native_decode::NativeDecodeSession,
@@ -2864,7 +2846,6 @@ impl<'a> NativeSlotBatchedDecodeSession<'a> {
     }
 }
 
-#[cfg(feature = "native-backend")]
 impl Drop for NativeSlotBatchedDecodeSession<'_> {
     fn drop(&mut self) {
         self.slots.clear();
@@ -2872,7 +2853,6 @@ impl Drop for NativeSlotBatchedDecodeSession<'_> {
     }
 }
 
-#[cfg(feature = "native-backend")]
 impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
     fn batch_size(&self) -> usize {
         self.slots.len()
@@ -4987,7 +4967,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_slot_continuous_batch_matches_single_request_greedy_on_tiny_llm() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");

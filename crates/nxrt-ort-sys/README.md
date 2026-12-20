@@ -65,7 +65,7 @@ CARGO_TARGET_DIR="$scratch/target" \
 ORT_ROOT="$scratch/absent-install" ORT_LIB_DIR="$scratch/absent-libraries" \
 ONNX_GENAI_ORT_LIB="$scratch/absent-reference-library" \
 cargo test --locked --offline -p nxrt-server \
-  --no-default-features --features metrics,native-backend,cuda-13000 \
+  --no-default-features --features metrics \
   --test http native_http_generation_does_not_load_ort -- --exact --nocapture
 # Require exactly one passed test; zero selected tests are not evidence.
 # No runtime download directory may appear in this fresh build tree.

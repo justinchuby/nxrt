@@ -66,7 +66,6 @@ fn operation_error(error: anyhow::Error) -> ApiError {
             }
         }
     }
-    #[cfg(feature = "native-backend")]
     if error.is::<nxrt_engine::NativeStateFileReadError>() {
         return ApiError::invalid_request(message);
     }

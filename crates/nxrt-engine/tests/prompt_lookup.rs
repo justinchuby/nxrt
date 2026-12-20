@@ -15,12 +15,8 @@ fn deterministic_engine(
     Engine::from_dir_with_session_options(
         fixture,
         EngineConfig {
-            #[cfg(feature = "native-backend")]
             decode_backend: nxrt_engine::EngineDecodeBackend::Native,
-            #[cfg(feature = "native-backend")]
             native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
-            #[cfg(not(feature = "native-backend"))]
-            decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
             speculative_mode,
             ..Default::default()
         },

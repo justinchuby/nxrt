@@ -1,5 +1,3 @@
-#![cfg(feature = "native-backend")]
-
 use anyhow::Context;
 use nxrt_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GenerateOptions, GenerateRequest, NativeDecodeDevice,

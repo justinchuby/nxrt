@@ -6,7 +6,6 @@ use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
 use std::path::PathBuf;
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_preemphasis_waveform_and_validity_reach_the_authored_head() {
     fn package(mode: &str) -> tempfile::TempDir {
@@ -368,7 +367,6 @@ fn native_opus_presentation_survives_authored_decode_resample_and_head() {
     );
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_ogg_long_packets_and_cropped_origin_reach_the_authored_waveform_head() {
     use nxrt_engine::{EngineDecodeBackend, NativeDecodeDevice};
@@ -452,7 +450,6 @@ fn native_ogg_long_packets_and_cropped_origin_reach_the_authored_waveform_head()
 #[path = "../../nxrt-symphonia-isomp4/tests/support.rs"]
 mod mp4_support;
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_head() {
     use nxrt_engine::{

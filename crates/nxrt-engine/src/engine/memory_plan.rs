@@ -411,13 +411,11 @@ impl ModelMemoryPlan {
         Ok(granted)
     }
 
-    #[cfg(feature = "native-backend")]
     /// Put a provider's standing pool on this plan's governor.
     ///
     /// A provider built before the governor existed sized its pool for itself.
     /// This is where that becomes a claim the rest of the plan can see. The
     /// provider keeps the lease, because it is the thing that must outlive it.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn adopt_provider_pool(
         &self,
         session: &crate::native_decode::NativeDecodeSession,
@@ -426,7 +424,6 @@ impl ModelMemoryPlan {
         Self::adopt_native_provider_pool(&self.governor, session, holder)
     }
 
-    #[cfg(feature = "native-backend")]
     fn adopt_native_provider_pool(
         governor: &crate::memory_authority::EngineMemoryGovernor,
         session: &crate::native_decode::NativeDecodeSession,
@@ -485,16 +482,7 @@ impl ModelMemoryPlan {
     /// live while adoption calls `reserve`, the ledger sees two independent
     /// weight claims for one residency cache and refuses a model that actually
     /// fits (#704).
-    #[cfg(feature = "native-backend")]
-    #[cfg_attr(
-        all(not(feature = "native-cuda"), not(test)),
-        expect(
-            dead_code,
-            reason = "the production caller is the CUDA weight-offload adoption path; the \
-                      native-backend-only CI build keeps the regression test but cannot call the \
-                      CUDA branch"
-        )
-    )]
+    #[cfg(any(test, feature = "native-cuda"))]
     pub(crate) fn release_fixed_device_reservation_for_provider_pool(&mut self, bytes: u64) -> u64 {
         self.release(Holder::FixedDeviceReservation, bytes)
     }
@@ -508,7 +496,6 @@ impl ModelMemoryPlan {
     /// a call site pick -- a tier that can be passed is a tier that can be
     /// passed wrong, which is how the pipeline came to charge a host-allocated
     /// KV pool to the device.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn reserve_on(
         &mut self,
         holder: Holder,
@@ -605,7 +592,6 @@ impl ModelMemoryPlan {
     /// Gated with its only caller: the native decode path is what needs to
     /// compare a worst case against real headroom, and an ungated helper is
     /// dead code in every other build.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn available_on(&self, tier: Tier) -> u64 {
         self.governor.available(tier)
     }
@@ -737,7 +723,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "native-backend")]
     fn native_device_kv_reservation_is_available_to_admission() {
         let mut plan = ModelMemoryPlan::new(governor(1024));
         plan.reserve_on(Holder::NativeKvCache, Tier::Device, 768)
@@ -991,7 +976,6 @@ mod tests {
     /// EP later adopts that same budget, the true device total is still one
     /// residency budget, not the fixed reservation plus another copy.
     #[test]
-    #[cfg(feature = "native-backend")]
     fn provider_pool_adoption_replaces_the_fixed_weight_reservation() {
         // The ceiling is deliberately tight: 1_000 leaves room for one 600-byte
         // claim but not for two at once. That is what pins the *ordering* rather

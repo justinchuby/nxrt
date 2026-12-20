@@ -28,7 +28,7 @@
 //! PHI35_MINI_E2E_DIR=\
 //!   ~/.foundry/cache/models/Microsoft/Phi-3.5-mini-instruct-generic-cpu-2/v2 \
 //! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine \
-//!   --features cuda,native-backend --test phi35_mini_fp16_decode_lock \
+//!   --features native-cuda --test phi35_mini_fp16_decode_lock \
 //!   -- --ignored --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

@@ -48,7 +48,7 @@
 //! ONNX_GENAI_QWEN3_0_6B_FOUNDRY_DIR=\
 //!   ~/.foundry/cache/models/Microsoft/qwen3-0.6b-generic-cpu-4/v4 \
 //! CUDA_VISIBLE_DEVICES=3 cargo test -p nxrt-engine \
-//!   --features cuda,native-backend --test qwen3_0_6b_foundry_native_cuda_lock \
+//!   --features native-cuda --test qwen3_0_6b_foundry_native_cuda_lock \
 //!   -- --ignored --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

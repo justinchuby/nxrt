@@ -22,7 +22,7 @@
 //! ```powershell
 //! $env:STABLE_VA_E2E_DIR = "C:\Users\justinchu\dev\models\qwen2.5-0.5b-q4_0-mobius"
 //! $env:STABLE_VA_E2E_VRAM_BYTES = "335544320"  # 320 MiB, below the ~372 MB weights
-//! cargo test -p nxrt-engine --features cuda,native-backend \
+//! cargo test -p nxrt-engine --features native-cuda \
 //!   --test stable_va_capture_offload_e2e -- --ignored --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

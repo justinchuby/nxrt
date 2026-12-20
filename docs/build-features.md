@@ -1,7 +1,7 @@
 # Build features
 
-The CLI and server use the native backend by default. The default build
-includes native CPU execution. For GPU execution, build or install the
+The CLI and server use the native backend by default. Every build includes native CPU execution, including builds with
+`--no-default-features`. For GPU execution, build or install the
 provider the selected backend will use.
 
 ## Choose a CUDA path
@@ -62,7 +62,7 @@ cargo build --locked --release -p nxrt-cli --features native-cuda --bin nxrt
 
 # Native CPU and optional ORT CUDA, without the built-in nxrt CUDA EP.
 cargo build --locked --release -p nxrt-cli --no-default-features \
-  --features native-backend,cuda-13000,ort-cuda,nxrt-server/metrics --bin nxrt
+  --features cuda-13000,ort-cuda,nxrt-server/metrics --bin nxrt
 ```
 
 See [Native CUDA decode](execution/NATIVE_CUDA_DECODE.md) for an example of

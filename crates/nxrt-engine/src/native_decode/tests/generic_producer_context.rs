@@ -1,4 +1,3 @@
-#![cfg(feature = "native-backend")]
 use crate::{
     EngineConfig, EngineDecodeBackend, GenerateOptions, GeneratePrompt, GenerateRequest,
     GenerationBoundary, GenerationControl, NativeDecodeDevice, PipelineGenerateRequest,

@@ -8,7 +8,6 @@ use std::{path::Path, sync::Arc};
 /// Source digests bind GGUF weights by key. Also bind the executable graph and
 /// resolved tokenizer. Bump the shared tag when execution or tokenization
 /// semantics change without changing either representation.
-#[cfg(feature = "native-backend")]
 pub(super) fn hash_gguf_program(
     hash: &mut sha2::Sha256,
     graph: &nxrt_ir::Graph,
@@ -26,7 +25,6 @@ pub(super) fn hash_gguf_program(
     hash_tokenizer_program(hash, tokenizer, &program)
 }
 
-#[cfg(feature = "native-backend")]
 pub(super) fn hash_gguf_components(
     hash: &mut sha2::Sha256,
     graphs: &std::collections::BTreeMap<String, crate::pipeline::NativeComponentGraph>,
@@ -53,7 +51,6 @@ pub(super) fn hash_gguf_components(
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PreparedAudioGeometry {
     pub(super) max_context: usize,
@@ -72,14 +69,11 @@ pub struct ImageInputContract {
 
 #[derive(Debug, Clone, Copy)]
 enum ImageFeatureGeometry {
-    #[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
     Fixed(usize),
-    #[cfg(feature = "native-backend")]
     Unpadded(nxrt_mobius::gguf::clip::UnpaddedImageContract),
 }
 
 impl ImageInputContract {
-    #[cfg(feature = "native-backend")]
     pub(super) fn paired(
         feature_positions: usize,
         context_limit: usize,
@@ -98,7 +92,6 @@ impl ImageInputContract {
 
     /// Place the projector's lexical end marker after its last feature row.
     pub fn suffix_with_end_marker<'a>(&self, suffix: &'a str) -> std::borrow::Cow<'a, str> {
-        #[cfg(feature = "native-backend")]
         if let ImageFeatureGeometry::Unpadded(profile) = self.geometry
             && let Some(marker) = profile.end_marker
             && !suffix.starts_with(marker)
@@ -112,7 +105,6 @@ impl ImageInputContract {
     pub fn fixed_feature_positions(&self) -> Option<usize> {
         match self.geometry {
             ImageFeatureGeometry::Fixed(positions) => Some(positions),
-            #[cfg(feature = "native-backend")]
             ImageFeatureGeometry::Unpadded(_) => None,
         }
     }
@@ -122,7 +114,6 @@ impl ImageInputContract {
         let _ = encoded;
         match self.geometry {
             ImageFeatureGeometry::Fixed(positions) => Ok(positions),
-            #[cfg(feature = "native-backend")]
             ImageFeatureGeometry::Unpadded(profile) => {
                 use nxrt_preprocess::image::{ImageGridPlan, encoded_image_dimensions};
                 let plan = ImageGridPlan::for_longest_edge_resize(
@@ -149,9 +140,7 @@ pub struct PreparedModel {
     original_source: std::path::PathBuf,
     control: ModelLoadControl,
     provider: Option<crate::memory_authority::SharedMemoryAuthorityProvider>,
-    #[cfg(feature = "native-backend")]
     imported: Option<Arc<PreparedImport>>,
-    #[cfg(feature = "native-backend")]
     file_workflow: Option<Arc<crate::pipeline::PreparedFileWorkflow>>,
     gguf_metadata_cache: std::sync::OnceLock<std::collections::BTreeMap<String, String>>,
 }
@@ -165,7 +154,6 @@ impl PreparedModel {
             .get_or_init(|| {
                 const PREFIX: &str = "ai.ggml.gguf.";
                 let mut out = std::collections::BTreeMap::new();
-                #[cfg(feature = "native-backend")]
                 if let Some(imported) = &self.imported {
                     for entry in imported.graph.model_metadata_props.iter() {
                         if let Some(stripped) = entry.key.strip_prefix(PREFIX) {
@@ -197,7 +185,7 @@ impl PreparedModel {
             .clone()
     }
 
-    #[cfg(all(test, feature = "native-backend"))]
+    #[cfg(test)]
     pub(crate) fn admitted_gguf_sources_for_test(
         &self,
     ) -> anyhow::Result<&[nxrt_loader::AdmittedWeightSource]> {
@@ -211,7 +199,6 @@ impl PreparedModel {
     /// admitted growth transition. This owner is independent of every Engine
     /// conversation. The default prepared graph is not changed. The larger
     /// capacity must fit within this model's prepared context ceiling.
-    #[cfg(feature = "native-backend")]
     pub fn open_fixed_capacity_host_decoder(
         &self,
         initial: std::num::NonZeroUsize,
@@ -257,7 +244,6 @@ impl PreparedModel {
     /// The caller selects a Host-staged provider, using the supplied CPU
     /// provider for staging and fallback. The original source ownership and
     /// native decoder state stay under this prepared model's Host authority.
-    #[cfg(feature = "native-backend")]
     pub fn open_host_staged_decoder(
         &self,
         dimensions: &[(String, usize, usize)],
@@ -339,7 +325,6 @@ impl PreparedModel {
         Ok(decoder)
     }
 
-    #[cfg(feature = "native-backend")]
     pub(super) fn hosted_workflow(&self) -> Option<crate::pipeline::HostedWorkflowSource<'_>> {
         self.file_workflow
             .as_deref()
@@ -352,7 +337,6 @@ impl PreparedModel {
                     .map(crate::pipeline::HostedWorkflowSource::Keyed)
             })
     }
-    #[cfg(feature = "native-backend")]
     pub(super) fn from_file_workflow(
         original_source: &Path,
         product: crate::pipeline::PreparedFileWorkflow,
@@ -389,7 +373,6 @@ impl PreparedModel {
             gguf_metadata_cache: std::sync::OnceLock::new(),
         }))
     }
-    #[cfg(feature = "native-backend")]
     pub(super) fn native_source(&self) -> crate::native_model_source::NativeModelSource {
         match &self.imported {
             Some(imported) => crate::native_model_source::NativeModelSource::KeyedGraph(Box::new(
@@ -404,7 +387,6 @@ impl PreparedModel {
         &self,
         limits: &nxrt_loader::OnnxLoadLimits,
     ) -> anyhow::Result<MetadataHints> {
-        #[cfg(feature = "native-backend")]
         if let Some(imported) = &self.imported {
             return Ok(MetadataHints::scan(
                 imported
@@ -421,7 +403,6 @@ impl PreparedModel {
         }
         load_model_metadata_hints(&self.directory.model_path, limits)
     }
-    #[cfg(feature = "native-backend")]
     pub(super) fn native_graph_io(
         &self,
         kv_inputs: &[String],
@@ -440,11 +421,9 @@ impl PreparedModel {
     }
     /// Borrow actual prepared workflow contracts without reading source siblings.
     pub fn pipeline_directory(&self) -> Option<&nxrt_model_io::PipelineModelDirectory> {
-        #[cfg(feature = "native-backend")]
         if let Some(workflow) = &self.file_workflow {
             return Some(&workflow.directory);
         }
-        #[cfg(feature = "native-backend")]
         if let Some(workflow) = self
             .imported
             .as_ref()
@@ -455,27 +434,20 @@ impl PreparedModel {
         None
     }
     pub(crate) fn has_prepared_audio_span(&self) -> bool {
-        #[cfg(feature = "native-backend")]
         {
             self.import()
                 .and_then(|imported| imported.audio_geometry)
                 .is_some()
         }
-        #[cfg(not(feature = "native-backend"))]
-        {
-            false
-        }
     }
 
     pub fn image_input_contract(&self) -> Option<ImageInputContract> {
-        #[cfg(feature = "native-backend")]
         if let Some(imported) = &self.imported {
             return imported.image_geometry;
         }
         None
     }
 
-    #[cfg(feature = "native-backend")]
     pub(crate) fn windowed_image_worker(
         &self,
     ) -> Option<&crate::multimodal::windowed_image::WindowedImageWorker> {
@@ -484,7 +456,6 @@ impl PreparedModel {
     }
 
     /// Whether this model was explicitly prepared for the Native CPU still-image worker.
-    #[cfg(feature = "native-backend")]
     pub fn has_windowed_image_worker(&self) -> bool {
         self.windowed_image_worker()
             .is_some_and(|worker| worker.kv_tier() == nxrt_memory_api::Tier::Host)
@@ -495,7 +466,6 @@ impl PreparedModel {
     /// The caller renders the typed image and empty-part control with the
     /// same template and settings. This checks their token boundaries; it
     /// does not attest who rendered the supplied strings.
-    #[cfg(feature = "native-backend")]
     pub fn prepare_windowed_chat_prompt(
         self: &Arc<Self>,
         rendered: &str,
@@ -534,7 +504,6 @@ impl PreparedModel {
     }
     pub fn checkpoint(&self, phase: ModelLoadPhase) -> anyhow::Result<()> {
         self.control.check(phase)?;
-        #[cfg(feature = "native-backend")]
         if let Some(imported) = &self.imported {
             imported.verify_sources_unchanged()?;
         }
@@ -542,23 +511,14 @@ impl PreparedModel {
     }
     /// Identity of the prepared program, tokenizer, metadata and original
     /// sources. Reuse the digest computed during import for placement checks.
-    #[cfg(feature = "native-backend")]
     pub fn import_identity(&self) -> Option<[u8; 32]> {
         self.import().map(|source| source.identity)
     }
 
     pub fn is_imported(&self) -> bool {
-        #[cfg(feature = "native-backend")]
-        {
-            self.imported.is_some()
-        }
-        #[cfg(not(feature = "native-backend"))]
-        {
-            false
-        }
+        self.imported.is_some()
     }
     pub fn chat_template(&self) -> Option<&nxrt_model_io::ChatTemplate> {
-        #[cfg(feature = "native-backend")]
         if let Some(imported) = &self.imported {
             return imported.chat_template.as_ref();
         }
@@ -605,7 +565,6 @@ impl PreparedModel {
             self.is_imported() || !config.gguf_import.has_source_configs(),
             "prepared package has no GGUF JSON source configuration consumer; remove --hf-config/--gguf-source-config or prepare the original GGUF source with those explicit configurations"
         );
-        #[cfg(feature = "native-backend")]
         if self.file_workflow.is_some() {
             ensure!(
                 config.decode_backend == EngineDecodeBackend::Native
@@ -617,7 +576,6 @@ impl PreparedModel {
             );
         }
         if self.is_imported() {
-            #[cfg(feature = "native-backend")]
             {
                 let imported = self.imported.as_ref().unwrap();
                 if !config.startup_lora.is_empty() {
@@ -704,8 +662,6 @@ impl PreparedModel {
                     "prepared GGUF KV storage, attention layout or windowed image policy differs from the load policy; prepare a fresh capability for the new graph or limit"
                 );
             }
-            #[cfg(not(feature = "native-backend"))]
-            let _ = config;
             ensure!(
                 match (&self.provider, provider) {
                     (None, None) => true,
@@ -720,11 +676,9 @@ impl PreparedModel {
     /// Borrow the sealed imported model's typed inference facts without reading
     /// any files. Ordinary package/file models and non-Native builds return None.
     pub fn inference_metadata(&self) -> Option<&InferenceMetadata> {
-        #[cfg(feature = "native-backend")]
         if let Some(workflow) = &self.file_workflow {
             return workflow.directory.metadata.as_ref();
         }
-        #[cfg(feature = "native-backend")]
         if let Some(imported) = &self.imported {
             return Some(&imported.metadata);
         }
@@ -732,13 +686,11 @@ impl PreparedModel {
     }
 
     pub fn tokenizer(&self) -> anyhow::Result<Tokenizer> {
-        #[cfg(feature = "native-backend")]
         if let Some(workflow) = &self.file_workflow {
             return Ok(crate::pipeline::HostedWorkflowSource::Files(workflow)
                 .tokenizer()
                 .clone());
         }
-        #[cfg(feature = "native-backend")]
         if let Some(imported) = &self.imported {
             return Ok(imported.tokenizer.clone());
         }
@@ -755,8 +707,6 @@ impl PreparedModel {
         provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
         control: ModelLoadControl,
     ) -> anyhow::Result<Arc<Self>> {
-        #[cfg(not(feature = "native-backend"))]
-        let _ = (config, session_options);
         control.check(ModelLoadPhase::OpenSource)?;
         ensure!(
             config.mmproj.is_none() || path.is_file(),
@@ -767,7 +717,6 @@ impl PreparedModel {
             "explicit --hf-config/--gguf-source-config requires an original GGUF decoder file; authored packages declare their own semantic metadata, so remove these options for package loads"
         );
         if path.is_file() {
-            #[cfg(feature = "native-backend")]
             {
                 return Self::resolve_gguf(
                     &GgufSourceSelection::Discover(path.to_path_buf()),
@@ -777,13 +726,7 @@ impl PreparedModel {
                     control,
                 );
             }
-            #[cfg(not(feature = "native-backend"))]
-            anyhow::bail!(
-                "regular-file GGUF import '{}' requires the native-backend build and explicit Native CPU execution; export an ONNX package for the ORT reference",
-                path.display()
-            );
         }
-        #[cfg(feature = "native-backend")]
         if let Some(product) = crate::pipeline::PreparedFileWorkflow::resolve(
             path,
             config,
@@ -801,9 +744,7 @@ impl PreparedModel {
             original_source: path.to_path_buf(),
             control,
             provider: provider.cloned(),
-            #[cfg(feature = "native-backend")]
             imported: None,
-            #[cfg(feature = "native-backend")]
             file_workflow: None,
             gguf_metadata_cache: std::sync::OnceLock::new(),
         }))
@@ -816,7 +757,6 @@ impl PreparedModel {
         control: ModelLoadControl,
     ) -> anyhow::Result<Arc<Self>> {
         control.check(ModelLoadPhase::OpenSource)?;
-        #[cfg(feature = "native-backend")]
         {
             let imported = Arc::new(PreparedImport::prepare(
                 selection,
@@ -835,16 +775,7 @@ impl PreparedModel {
                 gguf_metadata_cache: std::sync::OnceLock::new(),
             }))
         }
-        #[cfg(not(feature = "native-backend"))]
-        {
-            let _ = (config, session_options, provider);
-            anyhow::bail!(
-                "GGUF source '{}' requires a native-backend build; select Native CPU instead of the ORT reference",
-                selection.anchor().display()
-            )
-        }
     }
-    #[cfg(feature = "native-backend")]
     pub(super) fn startup_adapter_product(
         &self,
         count: usize,
@@ -861,7 +792,6 @@ impl PreparedModel {
             }
         }
     }
-    #[cfg(feature = "native-backend")]
     pub(super) fn import(&self) -> Option<&Arc<PreparedImport>> {
         self.imported.as_ref()
     }
@@ -869,16 +799,13 @@ impl PreparedModel {
 
 /// Standard DFlash2 / EAGLE-3 target tap layers exported on 40-layer Qwen4Exp
 /// hybrid trunks under the Union Tap Plan.
-#[cfg(feature = "native-backend")]
 pub(crate) const QWEN4_DFLASH2_DEFAULT_TAPS: &[usize] = &[20, 24, 28, 32, 36];
 
-#[cfg(feature = "native-backend")]
 struct AdmittedConfig {
     selection: std::path::PathBuf,
     source: nxrt_loader::AdmittedWeightSource,
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) struct PreparedImport {
     pub(super) directory: ModelDirectory,
     pub(super) metadata: InferenceMetadata,
@@ -916,7 +843,6 @@ pub(crate) struct PreparedImport {
     /// admitted GGUF capability supplies external initializers at session load.
     pub(super) graph: nxrt_ir::Graph,
 }
-#[cfg(feature = "native-backend")]
 impl PreparedImport {
     pub(crate) fn metadata(&self) -> &InferenceMetadata {
         &self.metadata
@@ -1797,14 +1723,12 @@ impl PreparedImport {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 #[path = "prepared_import_tests.rs"]
 mod tests;
 
-#[cfg(feature = "native-backend")]
 pub(super) const HF_CONFIG: &str = "hf_config";
 
-#[cfg(feature = "native-backend")]
 fn config_selections(
     policy: &super::GgufImportPolicy,
 ) -> anyhow::Result<std::collections::BTreeMap<String, std::path::PathBuf>> {

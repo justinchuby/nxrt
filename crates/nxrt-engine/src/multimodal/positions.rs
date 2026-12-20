@@ -170,7 +170,6 @@ impl MropePositions {
     /// Admit a complete cold prefill against the actual splice inventory and
     /// the maximum text continuation that may execute after it. This accepts
     /// only a planner-owned tape and continuation, not a caller's seed tensor.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn admit_prefill(
         &self,
         lexical_rows: usize,

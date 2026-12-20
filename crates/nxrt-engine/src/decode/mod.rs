@@ -43,7 +43,6 @@ mod tests;
 pub(crate) use logits::extract_logits_sequence_with_io;
 #[cfg(test)]
 pub(crate) use logits::extract_next_token_logits_from_outputs;
-#[cfg(feature = "native-backend")]
 pub(crate) use metadata::{KeySequenceLengthsPolicy, key_sequence_lengths_policy};
 pub(crate) use metadata::{
     SharedKvOffer, detect_model_decode_path, graph_accepts_padded_past,
@@ -171,8 +170,7 @@ enum DecodeRunner {
     StaticCache(Box<StaticCacheDecodeSession<'static>>),
     PastPresent(Box<DecodeSession<'static>>),
     // Kept for the planned native DecodeState runner construction path.
-    #[cfg_attr(feature = "native-backend", allow(dead_code))]
-    #[cfg(feature = "native-backend")]
+    #[allow(dead_code)]
     Native(Box<crate::native_decode::NativeDecodeSession>),
 }
 
@@ -181,7 +179,6 @@ impl DecodeRunner {
         match self {
             DecodeRunner::StaticCache(runner) => runner.as_mut(),
             DecodeRunner::PastPresent(runner) => runner.as_mut(),
-            #[cfg(feature = "native-backend")]
             DecodeRunner::Native(runner) => runner.as_mut(),
         }
     }
@@ -190,7 +187,6 @@ impl DecodeRunner {
         match self {
             DecodeRunner::StaticCache(runner) => runner.supports_argmax(),
             DecodeRunner::PastPresent(runner) => runner.supports_argmax(),
-            #[cfg(feature = "native-backend")]
             DecodeRunner::Native(runner) => runner.supports_argmax(),
         }
     }
@@ -199,7 +195,6 @@ impl DecodeRunner {
     /// state, for the speculative recurrent-state commit. Every other runner —
     /// and a pure-dense native runner — answers `None`, so the commit machinery
     /// stays inert outside hybrid recurrent targets.
-    #[cfg(feature = "native-backend")]
     fn native_recurrent_mut(&mut self) -> Option<&mut crate::native_decode::NativeDecodeSession> {
         match self {
             DecodeRunner::Native(runner) if runner.has_recurrent_state() => Some(runner.as_mut()),

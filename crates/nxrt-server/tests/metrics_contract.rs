@@ -1,6 +1,6 @@
 //! Actual Native CPU / explicit ORT requests. Each server owns an isolated
 //! observation authority; no process-static counter resets or mocked outputs.
-#![cfg(all(feature = "metrics", feature = "native-backend"))]
+#![cfg(feature = "metrics")]
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},

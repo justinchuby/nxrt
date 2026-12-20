@@ -183,7 +183,7 @@ impl RealtimeGrammar {
             }
         }
     }
-    #[cfg(all(test, feature = "native-backend"))]
+    #[cfg(test)]
     fn can_finish(&self) -> anyhow::Result<bool> {
         let mut prepared = self.prepare_finish()?;
         self.finish_prepared(&mut prepared)
@@ -885,7 +885,6 @@ impl Drop for RealtimeSession<'_> {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_realtime_unlimited_contextual_empty_tokens_use_funded_history_and_resource_retry()
     -> anyhow::Result<()> {
@@ -1076,7 +1075,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_realtime_text_resources_refuse_frontier_without_replacing_old_grammar_and_larger_session_retries()
     -> anyhow::Result<()> {
@@ -1218,7 +1216,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_realtime_publication_uses_explicit_immutable_program_and_output_resource_policy()
     -> anyhow::Result<()> {
@@ -1392,7 +1389,6 @@ mod tests {
                 usize::try_from(memory.available(Tier::Host))?,
                 crate::ProcessorAllocationRole::Scratch,
             )?;
-            #[cfg(feature = "native-backend")]
             let runs_before_refusal = session.engine.native_component_run_count().unwrap();
             let failure = session
                 .step(
@@ -1414,7 +1410,6 @@ mod tests {
                     .any(|cause| cause.is::<nxrt_memory_api::MemoryError>()),
                 "history refusal must retain its typed memory cause: {failure:#}"
             );
-            #[cfg(feature = "native-backend")]
             assert_eq!(
                 session.engine.native_component_run_count().unwrap(),
                 runs_before_refusal,
@@ -1444,7 +1439,6 @@ mod tests {
                 crate::ProcessorAllocationRole::Scratch,
             )?;
             let pressured = memory.used(Tier::Host);
-            #[cfg(feature = "native-backend")]
             let runs_before_refusal = session.engine.native_component_run_count().unwrap();
             let failure = session
                 .step(
@@ -1463,7 +1457,6 @@ mod tests {
                     .any(|cause| cause.is::<nxrt_memory_api::MemoryError>()),
                 "later-stage refusal must retain its typed memory cause: {failure:#}"
             );
-            #[cfg(feature = "native-backend")]
             assert_eq!(
                 session.engine.native_component_run_count().unwrap(),
                 runs_before_refusal,
@@ -1485,7 +1478,6 @@ mod tests {
                 RealtimeTokenBudget::Unlimited,
                 crate::GenerationControl::new(),
             )?;
-            #[cfg(feature = "native-backend")]
             assert!(
                 session.engine.native_component_run_count().unwrap() > runs_before_refusal,
                 "the valid retry must execute actual Native components after both preflight refusals"
@@ -2322,7 +2314,6 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         );
         Ok(())
     }
-    #[cfg(feature = "native-backend")]
     fn logical_cancel_native_package(
         piece: &str,
         cancel_token: Option<u32>,
@@ -2388,7 +2379,6 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         Ok(package)
     }
 
-    #[cfg(feature = "native-backend")]
     fn native_cancel_config() -> crate::EngineConfig {
         crate::EngineConfig {
             decode_backend: crate::EngineDecodeBackend::Native,
@@ -2397,7 +2387,6 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         }
     }
 
-    #[cfg(feature = "native-backend")]
     fn logical_hello_constraint() -> crate::GenerateConstraint {
         crate::GenerateConstraint::JsonSchema {
             schema: serde_json::json!({"const":"hello"}).to_string(),
@@ -2405,7 +2394,6 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         }
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_realtime_cancels_logical_prefix_without_any_continuation_and_rearms()
     -> anyhow::Result<()> {
@@ -2456,7 +2444,6 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         Ok(())
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_realtime_rejects_cancel_text_and_eos_even_when_grammar_would_allow_them()
     -> anyhow::Result<()> {
@@ -2519,7 +2506,6 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         }
         Ok(())
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_realtime_shared_catalog_keeps_plain_wire_beside_empty_args_and_refuses_forced_empty_before_replacing_owner()
     -> anyhow::Result<()> {

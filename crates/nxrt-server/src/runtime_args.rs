@@ -29,10 +29,7 @@ use nxrt_engine::{
 #[cfg(test)]
 use nxrt_model_io::gguf_source::GgufSourceSelection;
 
-#[cfg(all(
-    feature = "native-backend",
-    any(test, all(target_os = "macos", target_arch = "aarch64"))
-))]
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 use nxrt_engine::NativeDecodeDevice;
 
 /// Implemented speculative strategies.
@@ -64,19 +61,13 @@ pub enum AnePhase {
 /// Backend, device and memory-ceiling flags.
 #[derive(Debug, Args, Default, Clone)]
 pub struct EngineArgs {
-    #[cfg(feature = "native-backend")]
     /// Opt in to stateless Native CPU still-image chat with this Host KV peak limit in bytes.
     #[arg(long, value_name = "BYTES", requires = "mmproj")]
     pub gguf_windowed_image_max_peak_kv_bytes: Option<std::num::NonZeroUsize>,
-    #[cfg(feature = "native-backend")]
     /// Build a single-sequence unpadded fixed KV graph for dense GGUF attention.
     #[arg(long)]
     pub fixed_attention: bool,
-    #[cfg(all(
-        feature = "native-backend",
-        target_os = "macos",
-        target_arch = "aarch64"
-    ))]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     /// Run the complete decoder through a trusted Drift Metal plugin with mapped weights.
     #[arg(long, value_name = "DYLIB", conflicts_with = "device")]
     pub drift_metal: Option<std::path::PathBuf>,
@@ -360,7 +351,6 @@ impl EngineArgs {
             self.mmproj.clone(),
             self.hf_config.clone(),
         )?;
-        #[cfg(feature = "native-backend")]
         {
             // The windowed worker currently accepts only F32 append state.
             // Keep explicit requests below so incompatible choices fail visibly.
@@ -396,15 +386,10 @@ impl EngineArgs {
             config.limits.disk_spill_limit = Some(limit);
         }
 
-        #[cfg(feature = "native-backend")]
         {
             config.gguf_import.fixed_attention = self.fixed_attention;
         }
-        #[cfg(all(
-            feature = "native-backend",
-            target_os = "macos",
-            target_arch = "aarch64"
-        ))]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(path) = &self.drift_metal {
             anyhow::ensure!(
                 self.device.is_none() && self.backend != EngineDecodeBackend::Ort,
@@ -611,15 +596,10 @@ pub struct CpuArgs {
 impl CpuArgs {
     /// Install the requested CPU budget process-wide.
     pub fn apply(&self) -> Result<(), String> {
-        #[cfg(feature = "native-backend")]
         {
             nxrt_engine::interop::set_cpu_decode_thread_budget(
                 self.cpu_cores.map(NonZeroUsize::get),
             )?;
-        }
-        #[cfg(not(feature = "native-backend"))]
-        {
-            let _ = self.cpu_cores;
         }
         Ok(())
     }
@@ -629,11 +609,7 @@ impl CpuArgs {
 mod tests {
     use super::*;
 
-    #[cfg(all(
-        feature = "native-backend",
-        target_os = "macos",
-        target_arch = "aarch64"
-    ))]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn drift_metal_selects_a_strict_mapped_decoder() -> anyhow::Result<()> {
         use clap::Parser;
@@ -1084,7 +1060,6 @@ mod tests {
 
     /// The flag has to reach `EngineConfig`, not merely parse. Absent and `auto`
     /// both leave the engine's own resolution untouched.
-    #[cfg(feature = "native-backend")]
     #[test]
     fn the_device_flag_reaches_the_engine_config() {
         assert!(
@@ -1246,7 +1221,6 @@ mod model_config_cli_tests {
                 .try_get_matches_from(arguments)?;
             <EngineArgs as clap::FromArgMatches>::from_arg_matches(&matches)
         };
-        #[cfg(feature = "native-backend")]
         {
             let mut args = EngineArgs {
                 gguf_windowed_image_max_peak_kv_bytes: std::num::NonZeroUsize::new(1024),

@@ -150,7 +150,6 @@ fn actual_mtp_head_seed_metrics_reconcile_reference_batch_stats() -> anyhow::Res
 /// Native MTP owns an independent mutable head. Even an otherwise batch-capable
 /// target cannot prefix-project that head, so its verifier stays sequential.
 /// Construct one bounded round rather than assuming all proposed rows ran.
-#[cfg(feature = "native-backend")]
 #[test]
 fn actual_mtp_head_seed_metrics_count_only_native_sequential_inputs() -> anyhow::Result<()> {
     use nxrt_engine::execution_metrics::{ExecutionMetrics, ExecutionObservation};

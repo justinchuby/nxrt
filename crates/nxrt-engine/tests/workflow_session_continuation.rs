@@ -265,7 +265,6 @@ fn third_turn_matches_the_single_shot_conversation() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn hosted_session_position_tracks_committed_history_without_promising_rewind() -> anyhow::Result<()>
 {
@@ -1100,7 +1099,6 @@ fn a_graph_carried_lease_does_not_prepend_a_conversation() -> anyhow::Result<()>
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 fn native_random_component_package() -> anyhow::Result<tempfile::TempDir> {
     let package = tempfile::tempdir()?;
     copy_package(package.path())?;
@@ -1148,7 +1146,6 @@ fn native_random_component_package() -> anyhow::Result<tempfile::TempDir> {
     Ok(package)
 }
 
-#[cfg(feature = "native-backend")]
 fn native_random_component_engine(package: &Path) -> anyhow::Result<Engine> {
     Engine::from_dir(
         package,
@@ -1160,7 +1157,6 @@ fn native_random_component_engine(package: &Path) -> anyhow::Result<Engine> {
     )
 }
 
-#[cfg(feature = "native-backend")]
 fn native_component_stream_reference(package: &Path) -> anyhow::Result<Vec<u32>> {
     let mut engine = native_random_component_engine(package)?;
     let owner = engine.create_session()?;
@@ -1184,7 +1180,6 @@ fn native_component_stream_reference(package: &Path) -> anyhow::Result<Vec<u32>>
 /// Component-local semantic state is part of the conversation even when it is
 /// not an authored workflow cell. This sampler deliberately ignores its input
 /// RNG counter and uses an actual seeded ONNX kernel stream instead.
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_workflow_component_random_stream_is_owned_by_each_conversation() -> anyhow::Result<()> {
     let package = native_random_component_package()?;
@@ -1232,7 +1227,6 @@ fn native_workflow_component_random_stream_is_owned_by_each_conversation() -> an
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_component_postforward_failure_and_cancel_restore_both_logical_owners()
 -> anyhow::Result<()> {
@@ -1346,7 +1340,6 @@ fn native_component_postforward_failure_and_cancel_restore_both_logical_owners()
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_component_active_and_inactive_reset_and_close_preserve_other_owners() -> anyhow::Result<()>
 {
@@ -1412,7 +1405,6 @@ fn native_component_active_and_inactive_reset_and_close_preserve_other_owners() 
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_component_close_allocation_failure_keeps_the_session_handle_and_continuation()
 -> anyhow::Result<()> {
@@ -1526,7 +1518,6 @@ fn native_component_close_allocation_failure_keeps_the_session_handle_and_contin
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_component_postcommit_delivery_failure_keeps_the_advanced_stream() -> anyhow::Result<()> {
     let package = native_random_component_package()?;
@@ -1565,7 +1556,6 @@ fn native_component_postcommit_delivery_failure_keeps_the_advanced_stream() -> a
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_component_fork_continues_the_parents_actual_kernel_stream() -> anyhow::Result<()> {
     let package = native_random_component_package()?;
@@ -1603,7 +1593,6 @@ fn native_component_fork_continues_the_parents_actual_kernel_stream() -> anyhow:
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_component_only_workflow_fork_rejects_a_stale_turn_at_the_same_token_position()
 -> anyhow::Result<()> {
@@ -1664,7 +1653,6 @@ fn native_component_only_workflow_fork_rejects_a_stale_turn_at_the_same_token_po
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_component_fork_rejects_a_plan_from_before_reset_at_the_same_position()
 -> anyhow::Result<()> {
@@ -1701,7 +1689,6 @@ fn native_component_fork_rejects_a_plan_from_before_reset_at_the_same_position()
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 fn portable_component_engine(package: &Path) -> anyhow::Result<Engine> {
     Engine::from_dir(
         package,
@@ -1714,7 +1701,6 @@ fn portable_component_engine(package: &Path) -> anyhow::Result<Engine> {
     )
 }
 
-#[cfg(feature = "native-backend")]
 fn workflow_file(engine: &Engine, owner: nxrt_engine::SessionId) -> anyhow::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let summary = engine.write_workflow_session_state(owner, &mut bytes, Default::default())?;
@@ -1727,7 +1713,6 @@ fn workflow_file(engine: &Engine, owner: nxrt_engine::SessionId) -> anyhow::Resu
     Ok(bytes)
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn workflow_file_restores_real_component_stream_cells_effects_and_outputs_across_engines()
 -> anyhow::Result<()> {
@@ -1790,7 +1775,6 @@ fn workflow_file_restores_real_component_stream_cells_effects_and_outputs_across
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn workflow_file_migration_refusal_preserves_source_and_success_resumes_at_destination()
 -> anyhow::Result<()> {
@@ -1855,7 +1839,6 @@ fn workflow_file_migration_refusal_preserves_source_and_success_resumes_at_desti
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 fn rewrite_workflow_manifest(
     bytes: &[u8],
     edit: impl FnOnce(&mut serde_json::Value),
@@ -1874,7 +1857,6 @@ fn rewrite_workflow_manifest(
     Ok(result)
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn workflow_file_corrupt_inventory_checksum_eof_and_quota_refuse_without_mutation()
 -> anyhow::Result<()> {
@@ -1955,7 +1937,6 @@ fn workflow_file_corrupt_inventory_checksum_eof_and_quota_refuse_without_mutatio
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn workflow_file_fixed_loaded_identity_and_local_restore_version_are_not_imported_authority()
 -> anyhow::Result<()> {
@@ -2008,7 +1989,6 @@ fn workflow_file_fixed_loaded_identity_and_local_restore_version_are_not_importe
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn workflow_file_preserves_nested_lexical_kernel_capsules_including_unexecuted_branches()
 -> anyhow::Result<()> {
@@ -2076,7 +2056,6 @@ fn workflow_file_preserves_nested_lexical_kernel_capsules_including_unexecuted_b
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn workflow_file_identity_is_fixed_for_actual_artifacts_and_semantic_metadata() -> anyhow::Result<()>
 {
@@ -2126,7 +2105,6 @@ fn workflow_file_identity_is_fixed_for_actual_artifacts_and_semantic_metadata() 
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn workflow_file_explicit_limits_and_io_errors_refund_without_publication() -> anyhow::Result<()> {
     use nxrt_engine::WorkflowStateFileLimits;
@@ -2238,7 +2216,6 @@ fn workflow_file_explicit_limits_and_io_errors_refund_without_publication() -> a
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn workflow_file_policy_refuses_disabled_and_ort_without_reading_or_changing_streams()
 -> anyhow::Result<()> {
@@ -2299,7 +2276,6 @@ fn workflow_file_policy_refuses_disabled_and_ort_without_reading_or_changing_str
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn workflow_file_schema_refuses_absent_unsupported_carriers_and_ort_when_supported_infers()
 -> anyhow::Result<()> {
@@ -2378,7 +2354,6 @@ fn workflow_file_schema_refuses_absent_unsupported_carriers_and_ort_when_support
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn workflow_import_fork_metadata_is_funded_and_survives_source_close_and_worker_drop()
 -> anyhow::Result<()> {
@@ -2441,7 +2416,6 @@ fn workflow_import_fork_metadata_is_funded_and_survives_source_close_and_worker_
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn workflow_portable_declared_tokenizer_asset_uses_loaded_embedded_json_across_restart()
 -> anyhow::Result<()> {

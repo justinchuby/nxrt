@@ -764,7 +764,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod native_tests {
     use super::*;
     use axum::body::{Body, to_bytes};

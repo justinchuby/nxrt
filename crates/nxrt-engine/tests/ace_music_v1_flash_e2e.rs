@@ -1,5 +1,3 @@
-#![cfg(feature = "native-backend")]
-
 //! Native CPU end-to-end coverage with checked-in ONNX IR 14 / opset 29 fixtures
 //! modeled on `ACE-Music/ACE-Music-V1-Flash`:
 //! - Looped Qwen3.5 transformer (`lm_prelude` -> shared `lm_recurrent_block` x 2 passes

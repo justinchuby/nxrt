@@ -1,5 +1,3 @@
-#![cfg(feature = "native-backend")]
-
 use nxrt_engine::{
     DeviceCompatibilityDomain, DeviceMemoryAuthority, Engine, EngineConfig, EngineDecodeBackend,
     GeneratePrompt, GenerateRequest, MemoryAuthorityProvider, NativeDecodeDevice, ResourceLimit,

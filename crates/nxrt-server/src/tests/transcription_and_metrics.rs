@@ -1084,7 +1084,6 @@ async fn automatic_parallel_policy_preserves_audio_and_admits_four_native_cpu_ow
         error.contains("--parallel 1") && error.contains("capability"),
         "{error}"
     );
-    #[cfg(feature = "native-backend")]
     {
         let native = AppState::load_with_config(
             &fixtures.join("tiny-native-scalar-gqa"),
@@ -1128,7 +1127,6 @@ async fn automatic_parallel_policy_preserves_audio_and_admits_four_native_cpu_ow
     handle.engine.shutdown();
 }
 
-#[cfg(feature = "native-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_parallel_session_slot_conflict_and_failed_selection_roll_back_only_the_owner() {
     #[allow(dead_code)]
@@ -1328,7 +1326,6 @@ async fn native_parallel_session_slot_conflict_and_failed_selection_roll_back_on
     );
 }
 
-#[cfg(feature = "native-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_parallel_slot_actions_mutate_only_the_selected_owner_and_report_its_id() {
     let directory = tempfile::tempdir().unwrap();
@@ -1475,7 +1472,6 @@ async fn native_parallel_slot_actions_mutate_only_the_selected_owner_and_report_
     );
 }
 
-#[cfg(feature = "native-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_same_name_reload_local_id_collisions_cannot_resolve_close_or_evict_new_sessions() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1695,7 +1691,6 @@ async fn native_same_name_reload_local_id_collisions_cannot_resolve_close_or_evi
     current.engine.shutdown();
 }
 
-#[cfg(feature = "native-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_shutdown_withdraws_the_entire_pool_before_draining_and_joining_real_turns() {
     #[allow(dead_code)]
@@ -1911,7 +1906,6 @@ async fn native_shutdown_withdraws_the_entire_pool_before_draining_and_joining_r
     );
 }
 
-#[cfg(feature = "native-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_parallel_mtp_owners_execute_real_heads_and_match_an_independent_plain_oracle() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-mtp-full");
@@ -1972,7 +1966,6 @@ async fn native_parallel_mtp_owners_execute_real_heads_and_match_an_independent_
     handle.engine.shutdown();
 }
 
-#[cfg(feature = "native-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_props_total_slots_reports_real_owner_pool_and_native_slot_capability() {
     async fn check(state: AppState, expected: usize, native: bool) {

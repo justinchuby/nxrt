@@ -27,7 +27,7 @@
 //!
 //! ```bash
 //! CUDA_VISIBLE_DEVICES=3 GLM_TINY_Q4_E2E_DIR=/home/justinchu/glm-e2e-artifacts/glm-5.2-tiny-q4 \
-//!   cargo test -p nxrt-engine --features cuda,native-backend \
+//!   cargo test -p nxrt-engine --features native-cuda \
 //!   --test glm_tiny_quant_native_cuda_e2e -- --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

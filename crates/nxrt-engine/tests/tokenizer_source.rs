@@ -1,4 +1,3 @@
-#![cfg(feature = "native-backend")]
 //! Native generation must consume the declared tokenizer container directly.
 use nxrt_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GenerateOptions, GeneratePrompt, GenerateRequest,

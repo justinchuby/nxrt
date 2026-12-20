@@ -759,7 +759,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn preset_hub_artifact_kind_selects_direct_argv_or_router_callbacks() {
         use clap::{CommandFactory, FromArgMatches};
@@ -854,7 +853,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn remote_startup_preset_applies_real_native_context_sampling_and_retains_owner() {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1121,7 +1119,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn explicit_file_does_not_rewrite_an_authored_native_variant() {
         let (client, trace, task) = crate::model_hub::fixtures::variant_hub(
@@ -1211,7 +1208,6 @@ mod tests {
         task.abort();
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn lazy_same_id_remote_preset_has_zero_startup_requests_and_coalesces_real_inference() {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

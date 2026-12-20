@@ -1,5 +1,4 @@
 //! Real Native CPU generations on a one-owner service, not duplicated responses.
-#![cfg(feature = "native-backend")]
 use axum::{
     Router,
     body::{Body, to_bytes},

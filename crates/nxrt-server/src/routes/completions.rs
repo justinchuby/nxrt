@@ -1848,7 +1848,6 @@ mod prompt_rendering_tests {
         assert!(means[0] < -9.0 && means[1] >= -9.0, "{means:?}");
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn audio_reasoning_single_decoder_handle_keeps_public_media_contract() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1881,7 +1880,6 @@ mod prompt_rendering_tests {
         assert_eq!(audio.feature_shape(), Some([1, 7, 4]));
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn audio_prompt_reasoning_defaults_use_declared_protocol_after_render() {
         use base64::Engine as _;

@@ -1,16 +1,5 @@
 //! Which device a native decode session should run on.
 //!
-//! Deliberately **not** inside `native_decode`, which is gated on the
-//! `native-backend` feature. This enum is configuration — a plain choice made
-//! by a caller, with no dependency on the backend that honours it — and
-//! ungated code needs to name it: `EngineConfig` stores it, and the pipeline
-//! passes it to functions whose bodies are gated even though their signatures
-//! are not.
-//!
-//! Keeping it behind the feature made those signatures fail to compile whenever
-//! `native-backend` was off, which is how a CUDA-only CI job started failing on
-//! a type it never uses.
-
 pub use nxrt_ep_api::abi::StrictDevicePluginSpec;
 
 /// Explicit retained Host capacities for one native plugin session.
@@ -84,7 +73,6 @@ pub enum NativeDecodeDevice {
 }
 
 impl NativeDecodeDevice {
-    #[cfg(feature = "native-backend")]
     pub(crate) fn require_retained_state_support(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !matches!(self, Self::TrustedDevicePlugin(_)),
@@ -112,7 +100,6 @@ impl NativeDecodeDevice {
 
     /// Whether bare GGUF graph import can admit original keyed mappings and
     /// run directly on this decode device in the current build.
-    #[cfg(feature = "native-backend")]
     #[must_use]
     pub(crate) fn supports_bare_gguf_import(&self) -> bool {
         match self {
@@ -126,7 +113,6 @@ impl NativeDecodeDevice {
 
     /// Whether this decode session route supplies the host-bound `valid_tokens`
     /// step input used by padded recurrent/QSA prefill buckets.
-    #[cfg(feature = "native-backend")]
     #[must_use]
     pub(crate) fn admits_host_valid_tokens(&self) -> bool {
         match self {
@@ -142,7 +128,6 @@ impl NativeDecodeDevice {
 /// graph. Exported complete expert programs use a strict target. When requested,
 /// an enclosing plugin also claims supported graph partitions and delegates the
 /// remainder to that CPU provider. Expert target refusal never retries on CPU.
-#[cfg(feature = "native-backend")]
 pub(crate) fn hybrid_expert_execution_provider(
     device: &NativeDecodeDevice,
     cpu: std::sync::Arc<nxrt_ep_cpu::CpuExecutionProvider>,
@@ -216,7 +201,6 @@ pub(crate) fn hybrid_expert_execution_provider(
     Ok((provider, std::sync::Arc::new(resources)))
 }
 
-#[cfg(any(feature = "native-backend", test))]
 pub(crate) fn validate_hybrid_expert_configuration(
     device: &NativeDecodeDevice,
 ) -> anyhow::Result<()> {
@@ -242,7 +226,6 @@ pub(crate) fn validate_hybrid_expert_configuration(
 }
 
 /// Build the explicit `nxrt-session` runtime policy from `RuntimeConfig`.
-#[cfg(feature = "native-backend")]
 pub(crate) fn session_runtime_policy() -> nxrt_session::SessionRuntimePolicy {
     let config = nxrt_runtime_config::runtime_config();
     nxrt_session::SessionRuntimePolicy::default()
@@ -252,7 +235,6 @@ pub(crate) fn session_runtime_policy() -> nxrt_session::SessionRuntimePolicy {
 
 /// Construct the Session bridge with the same placement policy for decoder
 /// and workflow components.
-#[cfg(feature = "native-backend")]
 pub(crate) fn plugin_execution_provider(
     library: std::path::PathBuf,
     registration_name: Option<String>,
@@ -281,7 +263,6 @@ pub(crate) fn plugin_execution_provider(
     .map(|ep| ep.with_fusion_min_net_score(min_net_score))
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) fn plugin_host_funding(
     cpu: &dyn nxrt_ep_api::ExecutionProvider,
 ) -> anyhow::Result<(
@@ -304,7 +285,6 @@ pub(crate) fn plugin_host_funding(
 /// Prepare a plugin's explicit retained capacity before model compilation.
 /// The unscoped path must not install an empty envelope: resource-enabled
 /// plugins interpret envelope presence as requiring their native scopes.
-#[cfg(feature = "native-backend")]
 pub(crate) fn prepare_plugin_host_resources(
     cpu: &dyn nxrt_ep_api::ExecutionProvider,
     library: &std::path::Path,
@@ -332,7 +312,6 @@ pub(crate) fn prepare_plugin_host_resources(
 }
 
 /// Parse a native decoder device as `cpu`, `cuda`, or `cuda:<index>`.
-#[cfg(feature = "native-backend")]
 pub fn parse_native_device(s: &str) -> Result<NativeDecodeDevice, String> {
     let value = s.trim().to_ascii_lowercase();
     if value == "cpu" {
@@ -357,17 +336,17 @@ fn parse_native_cuda_device(index: Option<u32>) -> Result<NativeDecodeDevice, St
     Ok(NativeDecodeDevice::Cuda { index })
 }
 
-#[cfg(all(feature = "native-backend", not(feature = "native-cuda")))]
+#[cfg(not(feature = "native-cuda"))]
 fn parse_native_cuda_device(_index: Option<u32>) -> Result<NativeDecodeDevice, String> {
     Err(
         "native CUDA requires the 'native-cuda' feature, which this engine build \
-         does not have (it already implies 'native-backend'); rebuild with \
+         does not have; rebuild with \
          `--features native-cuda`, or use `--device cpu`"
             .to_string(),
     )
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use nxrt_ep_cpu::{CpuExecutionProvider, CpuMemoryResources, backend::CpuBackend};

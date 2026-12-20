@@ -2027,7 +2027,7 @@ The gates, stated so they are both meetable and meaningful:
   is the gate that makes the phased rollout in §13 reversible.
 
 Both backends are selected as CI already selects them:
-`cargo test --locked -p nxrt-engine --features native-backend --
+`cargo test --locked -p nxrt-engine --
 --test-threads=1` for native, and the ORT-backed package set likewise with
 `--test-threads=1` (`.github/workflows/ci.yml:960-968` and `:949-953`
 respectively). Note the irony and handle it explicitly: the harness pins

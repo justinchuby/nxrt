@@ -1,5 +1,4 @@
 //! Complete portable execution state, including semantic kernel progression.
-#![cfg(feature = "native-backend")]
 
 use nxrt_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest, NativeDecodeDevice,

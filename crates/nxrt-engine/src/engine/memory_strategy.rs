@@ -35,7 +35,6 @@ pub(crate) struct MemoryStrategyOverrides {
     pub(crate) async_pagein: Option<bool>,
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) fn cpu_weight_cache_predicted_bytes(graph: &nxrt_ir::Graph) -> u64 {
     nxrt_ep_cpu::planned_nbits_retained_bytes(graph)
         .saturating_add(nxrt_ep_cpu::weight_transpose_cache_predicted_bytes(graph))
@@ -148,7 +147,6 @@ pub(crate) fn analyze_model_memory(
     }
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) fn analyze_model_memory_with_keyed_weights(
     model_path: &Path,
     files: &[nxrt_loader::KeyedWeightFile],

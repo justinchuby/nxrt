@@ -27,7 +27,7 @@
 //! ```bash
 //! QWEN35_2B_TEXT_DIR=/home/justinchu/.foundry/cache/models/Microsoft/qwen3.5-2b-text-generic-cpu-1/v1 \
 //! CUDA_VISIBLE_DEVICES=2 cargo test -p nxrt-engine \
-//!   --features native-backend,cuda --test qwen35_2b_text_decode_lock \
+//!   --features native-cuda --test qwen35_2b_text_decode_lock \
 //!   -- --ignored --test-threads=1 --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

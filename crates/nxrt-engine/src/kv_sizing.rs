@@ -1,11 +1,3 @@
-#![cfg_attr(
-    all(not(feature = "native-backend"), not(test)),
-    expect(
-        dead_code,
-        reason = "exact native KV sizing is consumed only by the native backend"
-    )
-)]
-
 use anyhow::{Context, bail};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum KvDimension {

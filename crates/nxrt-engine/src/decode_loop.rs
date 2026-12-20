@@ -18,7 +18,6 @@ use nxrt_model_io::Tokenizer;
 #[derive(Clone, Copy)]
 // Only Native constructs prepared prefixes; the shared clock also builds in
 // reference-only ORT configurations.
-#[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
 pub(crate) enum PreparedPrompt {
     Reused {
         tokens: usize,
@@ -39,7 +38,6 @@ impl PreparedPrompt {
             }
         }
     }
-    #[cfg(any(feature = "native-backend", test))]
     pub(crate) fn cached_tokens(self) -> usize {
         match self {
             Self::Reused { tokens } | Self::Exact { tokens } => tokens,
@@ -65,7 +63,6 @@ pub(crate) struct GenerationClock {
     prompt_finished: bool,
 }
 impl GenerationClock {
-    #[cfg(any(feature = "native-backend", test))]
     pub(crate) fn prepare_prompt(&mut self, prefix: PreparedPrompt) {
         self.prepared = Some(prefix);
     }
@@ -300,7 +297,6 @@ pub(crate) trait DecodeLoopBackend {
 /// Active prompt-prefill progress observer threaded into chunked prefill loops
 /// so clients with `return_progress: true` receive live per-chunk SSE updates
 /// and mid-prefill cancellation checks.
-#[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
 pub(crate) struct PrefillProgressScope {
     pub(crate) total: usize,
     pub(crate) cache: usize,
@@ -578,7 +574,6 @@ pub(crate) type SelectedTokenFinalizer<'a> =
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SelectionObservation {
     Immediate,
-    #[cfg(feature = "native-backend")]
     Deferred,
 }
 
@@ -1021,7 +1016,6 @@ pub(crate) fn exceeded_context_limit(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "native-backend")]
     #[test]
     fn managed_probability_partial_admission_retires_candidates_and_preserves_old_owners()
     -> anyhow::Result<()> {
@@ -1429,7 +1423,6 @@ mod tests {
     use crate::processors::build_processor_chain;
     use std::path::Path;
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn model_snapshot_cow_refusal_preserves_working_rng_before_processor_or_sampler_mutation()
     -> anyhow::Result<()> {

@@ -62,7 +62,7 @@ each other with no offset to negotiate.
 ### Regenerate
 
 ```bash
-cargo build --release -p nxrt-cli --features native-backend
+cargo build --release -p nxrt-cli
 P='Write a short Rust function that reverses a string.'
 MLX=<path to libonnxruntime_mlx_ep.dylib>
 

@@ -76,7 +76,10 @@ of the merged result, including the reference and ABI jobs.
 
 ## Progress
 
-- Plan recorded against 519c98f99. Production migration is in progress.
+- Plan recorded against 519c98f99. Shared package, profiling and proposal contracts landed in #4069.
+- Native CPU now builds unconditionally. Drop `native-backend` from Cargo
+  invocations. This removes the alternate compile-time path before migrating
+  execution. Accelerator selection remains explicit.
 
 ## Shared contracts and migration
 

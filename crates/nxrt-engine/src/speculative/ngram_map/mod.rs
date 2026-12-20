@@ -8,7 +8,6 @@
 //! admitted history, so no unaccounted query or proposal vector is allocated.
 //! This owner must be staged behind the Native transaction before publication.
 pub(crate) mod checkpoint;
-#[cfg(feature = "native-backend")]
 pub(crate) mod proposer;
 mod storage;
 

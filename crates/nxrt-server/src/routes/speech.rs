@@ -4,7 +4,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-#[cfg(feature = "native-backend")]
 use super::map_generate_submit_error;
 use super::{ApiError, resolve_model};
 use crate::{state::AppState, types::AudioSpeechRequest};
@@ -39,7 +38,6 @@ pub(super) async fn synthesize(
     let handle = resolve_model(&state.registry, &request.model).await?;
     let audio = match crate::speech::synthesize(&handle, &request, format, sampling).await? {
         crate::speech::Speech::Buffered(audio) => audio,
-        #[cfg(feature = "native-backend")]
         crate::speech::Speech::Stream(mut stream) => {
             let admitted = stream.admitted().await.map_err(map_generate_submit_error)?;
             // Admission alone does not send headers: observe the first committed

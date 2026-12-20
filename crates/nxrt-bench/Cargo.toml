@@ -13,7 +13,7 @@ required-features = ["checkpoint"]
 
 [features]
 checkpoint = [
-    "nxrt-engine/native-backend", "dep:nxrt-session", "dep:nxrt-ir",
+    "dep:nxrt-session", "dep:nxrt-ir",
     "dep:nxrt-ep-api", "dep:nxrt-ep-qnn", "dep:nxrt-ep-ane",
     "dep:nxrt-apple-placement", "dep:nxrt-scheduler", "dep:nxrt-memory-governor",
     "dep:libc", "dep:serde", "dep:thiserror",
@@ -23,7 +23,6 @@ staged-kv-tail-test-probe = ["checkpoint", "nxrt-engine/staged-kv-tail-test-prob
 default = ["cuda-13000"]
 bench-ort = ["dep:nxrt-ort", "dep:nxrt-decode"]
 bench-native = [
-    "nxrt-engine/native-backend",
     "dep:nxrt-ort",
     "dep:nxrt-ep-api",
     "dep:nxrt-ep-cpu",

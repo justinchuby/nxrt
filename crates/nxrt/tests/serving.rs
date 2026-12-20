@@ -1,5 +1,4 @@
 //! This consumer uses only the nxrt facade, never the server or engine crate.
-#![cfg(feature = "native-backend")]
 
 use nxrt::serving::*;
 use nxrt::{

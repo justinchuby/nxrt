@@ -1,5 +1,4 @@
 //! Real Native acceptance of the alternate protocol event lifecycles.
-#![cfg(feature = "native-backend")]
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},

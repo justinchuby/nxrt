@@ -861,12 +861,8 @@ fn pipeline_request() -> PipelineGenerateRequest {
 // A reference-only build explicitly exercises ORT; it is not Native evidence.
 fn fixture_config() -> EngineConfig {
     EngineConfig {
-        #[cfg(feature = "native-backend")]
         decode_backend: EngineDecodeBackend::Native,
-        #[cfg(feature = "native-backend")]
         native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
-        #[cfg(not(feature = "native-backend"))]
-        decode_backend: EngineDecodeBackend::Ort,
         ..EngineConfig::default()
     }
 }

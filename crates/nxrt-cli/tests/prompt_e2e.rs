@@ -34,7 +34,6 @@ fn combined_output(output: &Output) -> String {
     )
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn long_prompt_flag_loads_the_tiny_model_and_generates() {
     let model = tiny_model();

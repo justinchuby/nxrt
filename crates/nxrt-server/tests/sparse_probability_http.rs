@@ -1,5 +1,4 @@
 //! Actual native probability wire output preserves sparse original IDs.
-#![cfg(feature = "native-backend")]
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},

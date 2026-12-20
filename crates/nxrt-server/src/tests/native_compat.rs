@@ -325,7 +325,6 @@ async fn native_final_metadata_reports_prepared_settings_prompt_and_visible_stop
             assert_eq!(value["has_new_line"], visible_newline);
             assert_eq!(value["tokens_predicted"], if budget == 0 { 0 } else { 1 });
             assert_eq!(value["stopping_word"], if budget == 0 { "" } else { stop });
-            #[cfg(feature = "native-backend")]
             assert_eq!(value["id_slot"], 0);
             let settings = &value["generation_settings"];
             assert_eq!(settings["top_k"], 7);

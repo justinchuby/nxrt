@@ -7,7 +7,7 @@
 //! ```bash
 //! ONNX_GENAI_GLM4_9B_CUDA_DIR=/path/to/glm-4-9b-int4-cuda \
 //! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine \
-//!   --features native-backend,cuda --test glm4_9b_decode_lock \
+//!   --features native-cuda --test glm4_9b_decode_lock \
 //!   -- --ignored --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

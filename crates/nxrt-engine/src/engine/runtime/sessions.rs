@@ -35,7 +35,6 @@ impl Engine {
             self.workflow_sessions.insert(id, 0);
             return Ok(id);
         }
-        #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
             let id = self.create_native_session_state()?;
             self.evict_native_sessions(id);
@@ -92,7 +91,6 @@ impl Engine {
         if !self.holds_decode_core() {
             return session_state::rewind_by(&mut HostedSessions(self), session_id, tokens);
         }
-        #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
             return session_state::rewind_by(&mut NativeSessions(self), session_id, tokens);
         }
@@ -115,7 +113,6 @@ impl Engine {
         if !self.holds_decode_core() {
             return session_state::rewind_to(&mut HostedSessions(self), session_id, position);
         }
-        #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
             return session_state::rewind_to(&mut NativeSessions(self), session_id, position);
         }
@@ -132,7 +129,6 @@ impl Engine {
         if !self.holds_decode_core() {
             return session_state::reset(&mut HostedSessions(self), session_id);
         }
-        #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
             return session_state::reset(&mut NativeSessions(self), session_id);
         }
@@ -174,7 +170,6 @@ impl Engine {
         if !self.holds_decode_core() {
             return session_state::close(&mut HostedSessions(self), session_id);
         }
-        #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
             return session_state::close(&mut NativeSessions(self), session_id);
         }
@@ -223,7 +218,6 @@ impl Engine {
     ) -> anyhow::Result<SessionPrefillCarry> {
         if self.holds_decode_core() {
             let retained = self.session_token_count(session_id)?;
-            #[cfg(feature = "native-backend")]
             if self.decode_backend == EngineDecodeBackend::Native {
                 return Ok(SessionPrefillCarry::default());
             }
@@ -279,7 +273,6 @@ impl Engine {
 
     /// Initial explicit file registrations and their configured signed scales.
     pub fn startup_adapter_selection(&self) -> Option<&crate::pipeline::AdapterSelection> {
-        #[cfg(feature = "native-backend")]
         if let Some(adapters) = &self.native_adapters {
             return adapters.startup_selection();
         }
@@ -288,7 +281,6 @@ impl Engine {
 
     /// Adapter service actually admitted by the workflow executor.
     pub fn adapter_service(&self) -> Option<&nxrt_metadata::AdapterServiceContract> {
-        #[cfg(feature = "native-backend")]
         if let Some(adapters) = &self.native_adapters {
             return Some(adapters.service());
         }
@@ -311,7 +303,6 @@ impl Engine {
 
     /// Whether named adapter requests can reconstruct every dependent tensor.
     pub fn supports_adapter_sessions(&self) -> bool {
-        #[cfg(feature = "native-backend")]
         if self.native_adapters.is_some() {
             return true;
         }
@@ -367,15 +358,10 @@ impl Engine {
     /// `NXRT_EXEC_PHASE_PROFILE=1`) first. Being native and having executed is
     /// necessary but not sufficient.
     pub fn activation_memory_plan_stats(&self) -> Option<crate::ActivationMemoryPlanSummary> {
-        #[cfg(feature = "native-backend")]
         {
             self.native_session
                 .as_ref()
                 .and_then(crate::native_decode::NativeDecodeSession::activation_memory_plan_stats)
-        }
-        #[cfg(not(feature = "native-backend"))]
-        {
-            None
         }
     }
 
@@ -510,7 +496,6 @@ impl Engine {
         })
     }
 
-    #[cfg(feature = "native-backend")]
     pub(in super::super) fn require_nonresident_decoder(
         &self,
         operation: &str,
@@ -1508,7 +1493,6 @@ impl DecodeLoopBackend for SessionDecodeLoopBackend<'_> {
     }
 }
 
-#[cfg(any(feature = "native-backend", test))]
 pub(super) fn normalize_session_prompt(
     previous: &[TokenId],
     supplied: Vec<TokenId>,

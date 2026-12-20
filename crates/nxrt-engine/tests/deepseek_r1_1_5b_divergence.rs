@@ -25,7 +25,7 @@
 //!
 //! ```bash
 //! DEEPSEEK_R1_1_5B_E2E_DIR=/path/to/model \
-//! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine --features native-backend,cuda \
+//! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine --features native-cuda \
 //!   --test deepseek_r1_1_5b_divergence -- --ignored --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

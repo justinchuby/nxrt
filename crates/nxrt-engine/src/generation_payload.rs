@@ -11,11 +11,9 @@ trait PayloadBacking<T: ProcessorElement>: Send + Sync {
     fn capacity(&self) -> usize;
     fn is_array(&self) -> bool;
     fn array_mut(&mut self) -> Option<&mut ProcessorArray<T>>;
-    #[cfg(feature = "native-backend")]
     fn require_backing_release(&self);
 }
 impl<T: ProcessorElement> PayloadBacking<T> for ProcessorArray<T> {
-    #[cfg(feature = "native-backend")]
     fn require_backing_release(&self) {
         ProcessorArray::require_backing_release(self);
     }
@@ -33,7 +31,6 @@ impl<T: ProcessorElement> PayloadBacking<T> for ProcessorArray<T> {
         Some(self)
     }
 }
-#[cfg(feature = "native-backend")]
 impl<T: ProcessorElement> PayloadBacking<T>
     for crate::native_file_publication::NativeFilePayload<ProcessorArray<T>>
 {
@@ -61,7 +58,6 @@ struct AdmittedString {
     admission: Arc<crate::ProcessorExternalAdmission>,
 }
 impl PayloadBacking<u8> for AdmittedString {
-    #[cfg(feature = "native-backend")]
     fn require_backing_release(&self) {
         // Actual String backing and its admission already retire at last drop.
     }
@@ -283,9 +279,7 @@ impl<T: ProcessorElement> PayloadBuilder<T> {
 
 /// Private newly allocated token candidate, never an old shared capture.
 #[must_use = "keep new token candidates pending through aggregate validation"]
-#[cfg(feature = "native-backend")]
 pub(crate) struct PendingTokenIds(Option<TokenIds>);
-#[cfg(feature = "native-backend")]
 impl PendingTokenIds {
     pub(crate) fn new(tokens: TokenIds) -> Self {
         Self(Some(tokens))
@@ -294,7 +288,6 @@ impl PendingTokenIds {
         self.0.take().expect("token candidate publishes once")
     }
 }
-#[cfg(feature = "native-backend")]
 impl std::ops::Deref for PendingTokenIds {
     type Target = TokenIds;
     fn deref(&self) -> &TokenIds {
@@ -303,7 +296,6 @@ impl std::ops::Deref for PendingTokenIds {
             .expect("pending token candidate remains owned")
     }
 }
-#[cfg(feature = "native-backend")]
 impl Drop for PendingTokenIds {
     fn drop(&mut self) {
         if let Some(tokens) = &self.0 {
@@ -316,13 +308,11 @@ impl Drop for PendingTokenIds {
 #[derive(Clone)]
 pub struct TokenIds(SharedPayload<TokenId>);
 impl TokenIds {
-    #[cfg(feature = "native-backend")]
     pub(crate) fn require_backing_release(&self) {
         if let Some(data) = &self.0.data {
             data.require_backing_release();
         }
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn shares_backing(&self, other: &Self) -> bool {
         match (&self.0.data, &other.0.data) {
             (None, None) => true,
@@ -331,7 +321,6 @@ impl TokenIds {
         }
     }
 
-    #[cfg(any(feature = "native-backend", test))]
     pub(crate) fn retained_capacity_bytes(&self) -> usize {
         self.0
             .data
@@ -340,7 +329,6 @@ impl TokenIds {
     }
     /// Transfer an already admitted complete token buffer without copying or
     /// releasing its original allocation authority.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn from_owned_array(data: ProcessorArray<TokenId>) -> Self {
         let length = data.len();
         Self(SharedPayload {
@@ -349,7 +337,6 @@ impl TokenIds {
             length,
         })
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn from_read_array(
         data: ProcessorArray<TokenId>,
         publication: crate::native_file_publication::NativeFileReadLease,

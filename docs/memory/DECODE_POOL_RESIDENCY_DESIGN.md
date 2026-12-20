@@ -78,11 +78,8 @@ Seam: **`nxrt-engine` `native_decode.rs`**, wrapping
 `token_ids.len() == 1`** (the M=1 single-token decode case).
 
 Why this seam:
-* The engine already depends on `nxrt-ep-cpu` through the
-  `native-backend` feature, and `native_decode.rs` is compiled only under that
-  feature — so calling `nxrt_ep_cpu::with_decode_pool_scope` needs no
-  new dependency and stays feature-gated consistently. Default builds are
-  unaffected.
+* The engine depends on `nxrt-ep-cpu` in every build. Calling
+  `nxrt_ep_cpu::with_decode_pool_scope` needs no additional dependency.
 * `token_ids.len()` is the exact M (query seq dim) at this layer, so gating on
   `== 1` cleanly separates single-token **decode** (wrapped) from multi-token
   **prefill** (left on the global pool). The CUDA path returns earlier in

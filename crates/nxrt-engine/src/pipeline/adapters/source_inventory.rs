@@ -20,7 +20,6 @@ pub(crate) struct SourceFactors {
 
 /// Distinguish each saved format's real identity boundary. JSON has no separate
 /// header/configuration, so its bounded streamed container digest is the proof.
-#[cfg(feature = "native-backend")]
 enum Snapshot {
     Peft {
         configuration: [u8; 32],
@@ -33,12 +32,10 @@ enum Snapshot {
         container: [u8; 32],
     },
 }
-#[cfg(feature = "native-backend")]
 pub(super) struct SourceInventory {
     pub(super) factors: SourceFactors,
     snapshot: Snapshot,
 }
-#[cfg(feature = "native-backend")]
 impl SourceInventory {
     pub(super) fn inspect(
         root: &std::path::Path,

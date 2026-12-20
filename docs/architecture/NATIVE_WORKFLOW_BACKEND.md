@@ -216,7 +216,7 @@ workflow outputs. Durable state capture still copies mutable payloads.
   * Add `WorkflowComponentBackend` seam + `invoke_onnx_component`; route the
     interpreter's ONNX-component case through it (ORT path unchanged — proven by
     existing conformance).
-  * Add the native executor (feature `native-backend`), the `Value ⇄ Tensor`
+  * Add the native executor, the `Value ⇄ Tensor`
     bridge, and the run counter.
   * Accept `EngineDecodeBackend::Native` for workflow packages; fail closed for
     unsupported constructs.

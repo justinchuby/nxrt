@@ -10,8 +10,7 @@ categories = ["science", "text-processing"]
 
 [features]
 serving = ["dep:nxrt-serving"]
-native-backend = ["nxrt-serving?/native-backend", "nxrt-engine/native-backend"]
-default = ["cuda-13000", "native-backend"]
+default = ["cuda-13000"]
 # Enable the ORT CUDA path. The CUDA API version is selected by exactly one
 # `cuda-*` feature; this crate defaults to CUDA 13.0.
 cuda = ["nxrt-ort/cuda", "nxrt-engine/ort-cuda"]

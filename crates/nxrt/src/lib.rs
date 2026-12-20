@@ -18,7 +18,6 @@ pub mod serving {
     };
 
     pub use nxrt_engine::multimodal::MultimodalInput;
-    #[cfg(feature = "native-backend")]
     pub use nxrt_engine::multimodal::windowed_image::PreparedWindowedChatImage;
     pub use nxrt_engine::{
         BatchOccupancy, BatchReceiver, BatchingCapability, CommittedTokenBatch,

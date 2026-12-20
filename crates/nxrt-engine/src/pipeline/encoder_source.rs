@@ -279,7 +279,6 @@ impl WorkflowRuntime {
         Ok(())
     }
 
-    #[cfg(feature = "native-backend")]
     pub(crate) fn rewind_encoder_session_decoder(
         &self,
         session: &str,

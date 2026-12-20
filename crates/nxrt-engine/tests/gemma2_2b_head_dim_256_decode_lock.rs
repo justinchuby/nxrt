@@ -28,7 +28,7 @@
 //! ```bash
 //! GEMMA2_2B_CUDA_DIR=/home/justinchu/gemma2-2b-it-mobius-cpu-f32 \
 //! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine \
-//!   --features native-backend,cuda --test gemma2_2b_head_dim_256_decode_lock \
+//!   --features native-cuda --test gemma2_2b_head_dim_256_decode_lock \
 //!   -- --ignored --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

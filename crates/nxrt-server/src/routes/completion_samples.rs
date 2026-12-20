@@ -176,7 +176,6 @@ pub(super) async fn serve(
     // finish before resolving a possibly unloaded model into an actual owner.
     let handle = super::completions::resolve_body_model(&state, &body).await?;
     let _model_lease = handle.acquire_lease();
-    #[cfg(feature = "native-backend")]
     if matches!(endpoint, Endpoint::Chat)
         && handle
             .prepared_model

@@ -15,11 +15,11 @@
 //! (proves the fallback graph is executable and numerically consistent on the
 //! path that has no native-only op dependency at all).
 //!
-//! This native-CUDA build requires both `cuda` and `native-backend`:
+//! This native-CUDA build requires `native-cuda`:
 //!
 //! ```bash
 //! CUDA_VISIBLE_DEVICES=1 cargo test -p nxrt-engine \
-//!   --features cuda,native-backend glm_tiny_full_attention
+//!   --features native-cuda glm_tiny_full_attention
 //! ```
 //!
 //! The committed fixture is reproducible with:

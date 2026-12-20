@@ -1,6 +1,5 @@
 //! Real saved floating-point SafeTensors PEFT factors through Native ONNX and the existing
 //! parameter-overlay target manifest. No Python/PEFT dependency or mock executor.
-#![cfg(feature = "native-backend")]
 use nxrt_engine::{
     AdapterActivation, AdapterSelection, Engine, EngineConfig, EngineDecodeBackend,
     GenerateOptions, GeneratePrompt, GenerateRequest, NativeDecodeDevice, PipelineGenerateRequest,
