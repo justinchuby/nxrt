@@ -36,6 +36,10 @@ pub struct GgufImportPolicy {
     pub fixed_attention: bool,
     /// Shared default. Component overrides also select the physical page format.
     pub kv_storage: ImportedKvStorage,
+    /// Activation arithmetic of packed projections, recorded in the imported
+    /// graph's `pkg.nxrt.packed_activation_arithmetic` metadata. The default
+    /// uses Q8_K/Q8_0 integer activation dots like llama.cpp.
+    pub packed_activation_arithmetic: nxrt_ir::packed_arithmetic::ArithmeticPreference,
     pub cache_type_k: Option<ImportedKvStorage>,
     pub cache_type_v: Option<ImportedKvStorage>,
     /// Opt in to a Native CPU windowed-image worker with this combined Host KV
@@ -58,6 +62,7 @@ impl Default for GgufImportPolicy {
             auxiliary_configs: Default::default(),
             fixed_attention: false,
             kv_storage: ImportedKvStorage::Float16,
+            packed_activation_arithmetic: nxrt_ir::packed_arithmetic::ArithmeticPreference::Q8,
             cache_type_k: None,
             cache_type_v: None,
             windowed_image_max_peak_kv_bytes: None,

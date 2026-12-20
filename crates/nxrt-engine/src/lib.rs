@@ -26,6 +26,7 @@ pub use decoded_text_control::{TextResources, decoded_text_resource_limit};
 pub mod embedding;
 pub mod engine;
 pub use engine::{GgufImportPolicy, ImageInputContract, ImportedKvStorage, PreparedModel};
+pub use nxrt_ir::packed_arithmetic::ArithmeticPreference;
 mod model_load_control;
 pub use model_load_control::{ModelLoadCancelled, ModelLoadControl, ModelLoadPhase};
 pub mod fim;

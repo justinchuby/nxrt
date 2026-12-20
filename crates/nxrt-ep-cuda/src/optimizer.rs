@@ -461,7 +461,6 @@ impl StandaloneCudaRewrite {
 
 pub(crate) fn cuda_optimization_passes(
     device: Option<CudaDeviceCapabilities>,
-    packed_arithmetic: Option<nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy>,
     target: CudaRewriteTarget,
 ) -> Vec<Box<dyn OptimizationPass>> {
     let mut passes: Vec<Box<dyn OptimizationPass>> = vec![
@@ -525,11 +524,10 @@ pub(crate) fn cuda_optimization_passes(
         Box::new(CudaFusedGemmFusion(target)),
         Box::new(CudaBiasGeluFusion(target)),
     ];
-    if let Some(policy) = packed_arithmetic.clone() {
-        passes.push(Box::new(
-            nxrt_optimizer::quantized_matmul::PackedGroupedArithmeticStamp { policy },
-        ));
-    }
+    let implements = crate::kernels::implements_packed_arithmetic;
+    passes.push(Box::new(
+        nxrt_optimizer::quantized_matmul::PackedGroupedArithmeticStamp { implements },
+    ));
     passes.push(Box::new(
         nxrt_optimizer::quantized_matmul::AffineMatMulFusion {
             single_row_only: true,
@@ -539,14 +537,77 @@ pub(crate) fn cuda_optimization_passes(
                 })
                 .map_or(0, |caps| caps.max_grid_dim_x() as usize),
             gguf_layout: crate::kernels::block_quantized_matmul::packed_matmul_layout,
-            packed_arithmetic,
+            arithmetic_implements: Some(implements),
         },
     ));
+    passes.push(Box::new(CudaGgufPackedArithmetic));
     if matches!(target, CudaRewriteTarget::Standalone) {
         passes.push(Box::new(CudaFp32ResidualRmsFusion));
         passes.push(Box::new(CudaStorageAttentionFusion));
     }
     passes
+}
+
+/// Lower verified packed `pkg.gguf` projections to the CUDA private nodes with
+/// the activation arithmetic the model's metadata selects. Projections the
+/// model leaves at float32 keep their verified call, which the provider
+/// specializes when it selects a kernel.
+struct CudaGgufPackedArithmetic;
+
+impl OptimizationPass for CudaGgufPackedArithmetic {
+    fn name(&self) -> &str {
+        "CudaGgufPackedArithmetic"
+    }
+
+    fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
+        let Some(policy) = nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy::from_graph(
+            graph,
+            crate::kernels::implements_packed_arithmetic,
+        )?
+        else {
+            return Ok(());
+        };
+        let lowered: Vec<_> = graph
+            .nodes()
+            .iter()
+            .filter_map(|(id, node)| {
+                let spec = nxrt_ir::gguf_functions::parse_verified(node)?;
+                let lowered = crate::provider::specialize_cuda_gguf_op(node, spec, Some(&policy));
+                if nxrt_ir::packed_arithmetic::ActivationArithmetic::from_node(&lowered).ok()?
+                    == nxrt_ir::packed_arithmetic::ActivationArithmetic::Float32
+                {
+                    return None;
+                }
+                // Keep a call CUDA would decline, so legalization can still
+                // expand its portable body.
+                let activation = node
+                    .inputs()
+                    .first()
+                    .copied()
+                    .flatten()
+                    .map(|value| graph.value(value));
+                let supported = if lowered.op_type == "BlockQuantizedMatMul" {
+                    crate::kernels::block_quantized_matmul::unsupported_reason(&lowered).is_none()
+                } else {
+                    lowered.op_type == nxrt_ir::quantized_grouped::PACKED_OP
+                        && crate::provider::packed_grouped_unsupported_reason(
+                            &lowered,
+                            activation
+                                .and_then(|value| value.tensor_shape())
+                                .map(|shape| shape.len()),
+                            activation.map(|value| value.dtype()),
+                        )
+                        .is_none()
+                };
+                supported.then_some((id, lowered))
+            })
+            .collect();
+        for (id, node) in lowered {
+            graph.ensure_opset_import(node.domain(), 1);
+            graph.replace_node(id, node);
+        }
+        Ok(())
+    }
 }
 
 /// Lower dense `pkg.gguf::MulMat(X, W)`, `MatMul(X, Transpose(Cast(W)))` and
@@ -5071,7 +5132,7 @@ mod tests {
 
     #[test]
     fn reversed_masked_affine_moe_is_not_admitted_by_cuda_optimizer() {
-        let passes = cuda_optimization_passes(None, None, CudaRewriteTarget::Standalone);
+        let passes = cuda_optimization_passes(None, CudaRewriteTarget::Standalone);
         assert!(
             passes
                 .iter()
@@ -7209,7 +7270,7 @@ mod tests {
         ));
         graph.add_output(out);
 
-        for pass in cuda_optimization_passes(None, None, CudaRewriteTarget::Standalone) {
+        for pass in cuda_optimization_passes(None, CudaRewriteTarget::Standalone) {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
 
@@ -7457,7 +7518,7 @@ mod tests {
             "fixture must be eligible to fold before SiLU is sealed"
         );
 
-        for pass in cuda_optimization_passes(None, None, CudaRewriteTarget::Standalone) {
+        for pass in cuda_optimization_passes(None, CudaRewriteTarget::Standalone) {
             pass.run(&mut graph, &ctx).unwrap();
         }
         let silu = node_producing(&graph, y);
@@ -7671,7 +7732,7 @@ mod tests {
         // End-to-end through the registered CUDA passes: the fusion is the last
         // pass and must fire on the eligible chain.
         let mut graph = skip_rms_graph(RMSNORM_FUSION_MIN_HIDDEN, RMSNORM_FUSION_MIN_HIDDEN + 256);
-        for pass in cuda_optimization_passes(None, None, CudaRewriteTarget::Standalone) {
+        for pass in cuda_optimization_passes(None, CudaRewriteTarget::Standalone) {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
         assert!(
@@ -7877,7 +7938,7 @@ mod tests {
         let intermediate = hidden * 2;
         let mut graph = post_attention_swiglu_graph(hidden, intermediate);
 
-        for pass in cuda_optimization_passes(None, None, CudaRewriteTarget::Standalone) {
+        for pass in cuda_optimization_passes(None, CudaRewriteTarget::Standalone) {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
 
@@ -7932,7 +7993,7 @@ mod tests {
         let intermediate = hidden * 2;
         let mut graph = post_attention_swiglu_graph(hidden, intermediate);
 
-        for pass in cuda_optimization_passes(None, None, CudaRewriteTarget::Standalone) {
+        for pass in cuda_optimization_passes(None, CudaRewriteTarget::Standalone) {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
 
@@ -8235,7 +8296,7 @@ mod tests {
         // End-to-end through the registered CUDA passes: the cast-drop pass runs
         // and removes every wrapper, leaving the norm in fp16-native form.
         let (mut graph, ..) = cast_wrapped_skip_norm_graph(128);
-        for pass in cuda_optimization_passes(None, None, CudaRewriteTarget::Standalone) {
+        for pass in cuda_optimization_passes(None, CudaRewriteTarget::Standalone) {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
         assert_eq!(
@@ -10084,7 +10145,7 @@ mod tests {
             (CudaRewriteTarget::OrtPlugin, MICROSOFT_DOMAIN, CUDA_DOMAIN),
         ] {
             let mut graph = graph.clone();
-            for pass in cuda_optimization_passes(None, None, target)
+            for pass in cuda_optimization_passes(None, target)
                 .into_iter()
                 .filter(|pass| matches!(pass.name(), "CudaFusedGemmFusion" | "CudaBiasGeluFusion"))
             {
@@ -10401,6 +10462,150 @@ mod tests {
                     .values()
                     .any(|n| n.op_type == "RMSNormalization"),
                 "MatMulNBits consuming norm in bias slot 5 (not slot 0) must block fusion"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod gguf_packed_arithmetic_tests {
+    use super::*;
+    use nxrt_ir::dequantize_packed::Format;
+    use nxrt_ir::packed_arithmetic::{ActivationArithmetic, ArithmeticPreference};
+
+    /// `x[1, 256]` times a verified packed `pkg.gguf::MulMat` over `format`.
+    fn packed_mul_mat(format: Format) -> (Graph, NodeId) {
+        let (width, bytes) = format.block();
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 29);
+        let x = graph.create_named_value(
+            "x",
+            DataType::Float32,
+            vec![Dim::Static(1), Dim::Static(width)],
+        );
+        graph.add_input(x);
+        let weight = graph.create_named_value("w", DataType::Uint8, vec![Dim::Static(2 * bytes)]);
+        graph.set_initializer(
+            weight,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Uint8, vec![2 * bytes], vec![0; 2 * bytes]).into(),
+            ),
+        );
+        let y =
+            graph.create_named_value("y", DataType::Float32, vec![Dim::Static(1), Dim::Static(2)]);
+        graph.add_output(y);
+        let function = nxrt_ir::gguf_functions::packed_mul_mat(format, 2, width as i64).unwrap();
+        let mut node = Node::new(
+            NodeId(0),
+            nxrt_ir::gguf_functions::PACKED_MUL_MAT,
+            vec![Some(x), Some(weight)],
+            vec![y],
+        );
+        node.set_domain(nxrt_ir::gguf_functions::DOMAIN);
+        node.overload = function.overload.clone();
+        let tag = nxrt_ir::gguf_functions::verify_tag(&function).unwrap();
+        node.set_verified_function_specialization(std::num::NonZeroU8::new(tag));
+        let id = graph.insert_node(node);
+        (graph, id)
+    }
+
+    #[test]
+    fn model_metadata_lowers_verified_packed_projections_with_its_arithmetic() {
+        for (format, expected) in [
+            (Format::Q4K, ActivationArithmetic::Q8K),
+            (Format::Q8_0, ActivationArithmetic::Q8_0),
+        ] {
+            let (mut graph, id) = packed_mul_mat(format);
+            ArithmeticPreference::Q8.stamp_model_metadata(&mut graph);
+            CudaGgufPackedArithmetic
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            let node = graph.node(id);
+            assert_eq!(node.op_type, "BlockQuantizedMatMul", "{format:?}");
+            assert_eq!(node.domain(), nxrt_ir::RUNTIME_DOMAIN);
+            assert_eq!(ActivationArithmetic::from_node(node).unwrap(), expected);
+            assert!(crate::kernels::block_quantized_matmul::unsupported_reason(node).is_none());
+        }
+    }
+
+    /// A verified Q4_K `pkg.gguf::MulMatId` over a rank-2 activation.
+    fn packed_routed(skip_minus_one: bool) -> (Graph, NodeId) {
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 29);
+        let x = graph.create_named_value(
+            "x",
+            DataType::Float32,
+            vec![Dim::Static(1), Dim::Static(256)],
+        );
+        let ids =
+            graph.create_named_value("ids", DataType::Int64, vec![Dim::Static(1), Dim::Static(1)]);
+        graph.add_input(x);
+        graph.add_input(ids);
+        let bytes = 2 * 2 * 144;
+        let weight = graph.create_named_value("w", DataType::Uint8, vec![Dim::Static(bytes)]);
+        graph.set_initializer(
+            weight,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Uint8, vec![bytes], vec![0; bytes]).into(),
+            ),
+        );
+        let y = graph.create_named_value(
+            "y",
+            DataType::Float32,
+            vec![Dim::Static(1), Dim::Static(1), Dim::Static(2)],
+        );
+        graph.add_output(y);
+        let function = nxrt_ir::gguf_functions::PackedRouted {
+            gate: Format::Q4K,
+            up: None,
+            shape: [2, 2, 256],
+            skip_minus_one,
+        }
+        .function()
+        .unwrap();
+        let mut node = Node::new(
+            NodeId(0),
+            &function.name,
+            vec![Some(x), Some(weight), Some(ids)],
+            vec![y],
+        );
+        node.set_domain(&function.domain);
+        node.overload = function.overload.clone();
+        let tag = nxrt_ir::gguf_functions::verify_tag(&function).unwrap();
+        node.set_verified_function_specialization(std::num::NonZeroU8::new(tag));
+        let id = graph.insert_node(node);
+        (graph, id)
+    }
+
+    #[test]
+    fn declined_grouped_calls_stay_legalizable() {
+        for (skip_minus_one, expected) in [
+            (false, nxrt_ir::quantized_grouped::PACKED_OP),
+            // CUDA declines skipped routes; keep the call for legalization.
+            (true, "MulMatId"),
+        ] {
+            let (mut graph, id) = packed_routed(skip_minus_one);
+            ArithmeticPreference::Q8.stamp_model_metadata(&mut graph);
+            CudaGgufPackedArithmetic
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            assert_eq!(graph.node(id).op_type, expected, "skip={skip_minus_one}");
+        }
+    }
+
+    #[test]
+    fn float32_models_keep_the_verified_call() {
+        for preference in [None, Some(ArithmeticPreference::FLOAT32)] {
+            let (mut graph, id) = packed_mul_mat(Format::Q4K);
+            if let Some(preference) = preference {
+                preference.stamp_model_metadata(&mut graph);
+            }
+            CudaGgufPackedArithmetic
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            assert_eq!(
+                graph.node(id).op_type,
+                nxrt_ir::gguf_functions::PACKED_MUL_MAT
             );
         }
     }

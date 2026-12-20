@@ -16,18 +16,21 @@ if they ignore unknown attributes. Version 2 with `float32`, version 1 with
 `q8_0`, unknown modes and non-string modes are errors. Shared IR validation is
 used by CPU, CUDA and shape inference. For MoE, every effective FC1/FC2/FC3
 format must implement the selected arithmetic; projections may mix Q4_0 and
-Q8_0. No exporter enables the new arithmetic automatically.
+Q8_0.
 
-Providers opt lowered GGUF projections into integer arithmetic with the
-provider-agnostic `NXRT_PACKED_ACTIVATION_ARITHMETIC` policy (for example
-`q8_k` or the ordered composite `q8_k,q8_0`), read when each provider's pass
-list is built. Every lowered BlockQuantizedMatMul node receives the first
-listed arithmetic its claiming provider implements for its weight format (with
-the matching `block_layout_version`); other formats keep `float32`. Unset or
-`float32` keeps the default; invalid or duplicate choices fail graph
-optimization. The policy parser and fail-closed pass live in
-`nxrt_optimizer::quantized_matmul`; each provider supplies only its
-`implements(arithmetic, format)` predicate.
+A model selects the arithmetic of its lowered packed projections with the
+`pkg.nxrt.packed_activation_arithmetic` model metadata: `float32`, one integer
+arithmetic, or an ordered composite such as `q8_k,q8_0`. Providers read it from
+the graph when their passes run. Every lowered BlockQuantizedMatMul and
+PackedGroupedMatMul node receives the first listed arithmetic its claiming
+provider implements for its weight format (with the matching
+`block_layout_version`); other formats keep `float32`. A graph without the key
+keeps `float32`; invalid or duplicate choices fail graph optimization. The bare
+GGUF importer writes `q8_k,q8_0` by default, the integer activation dots
+llama.cpp uses for the same weight formats
+(`GgufImportPolicy::packed_activation_arithmetic`, `--gguf-activation-arithmetic`).
+The policy lives in `nxrt_optimizer::quantized_matmul`; each provider supplies
+only its `implements(arithmetic, format)` predicate.
 
 For `float32` Q2_K packed expert projections, the Arm CPU kernel decodes
 coefficients in NEON registers and keeps the scalar kernel's sequential,

@@ -704,6 +704,9 @@ fn extract_subgraph(parent: &Graph, partition: &Partition) -> SubgraphExtraction
     let mut sub = Graph::new();
     sub.ir_version = parent.ir_version;
     sub.set_opset_imports(parent.opset_imports().clone());
+    // Model-level choices such as packed activation arithmetic apply to every
+    // partition.
+    sub.model_metadata_props = parent.model_metadata_props.clone();
 
     let mut remap: HashMap<ValueId, ValueId> = HashMap::new();
     let get_or_create =

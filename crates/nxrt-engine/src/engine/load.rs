@@ -2168,7 +2168,7 @@ impl Engine {
             &governor,
         )?;
         let tiered_prefix_store = config.open_tiered_prefix_store()?;
-        let tiered_prefix_model_hint = compute_model_artifact_fingerprint(
+        let mut tiered_prefix_model_hint = compute_model_artifact_fingerprint(
             &model_directory.model_path,
             metadata
                 .model
@@ -2176,6 +2176,11 @@ impl Engine {
                 .and_then(|m| m.vocab_size)
                 .unwrap_or(0) as u64,
         );
+        // A GGUF import's program identity covers import choices that change
+        // cached state, such as packed activation arithmetic.
+        if let Some(imported) = prepared.import() {
+            tiered_prefix_model_hint.extend_from_slice(&imported.identity);
+        }
         if let Some(ref store) = tiered_prefix_store {
             let s = store.stats();
             tracing::info!(

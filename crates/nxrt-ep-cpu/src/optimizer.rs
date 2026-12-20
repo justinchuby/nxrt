@@ -54,21 +54,6 @@ static SIBLING_PROJECTION: LazyLock<RecognitionRule> = LazyLock::new(|| {
 const PROJECTION_FUSION_ENV: &str = "NXRT_PROJECTION_FUSION";
 const MICROSOFT_DOMAIN: &str = "com.microsoft";
 
-/// The CPU's packed arithmetic policy for an explicit
-/// [`nxrt_optimizer::quantized_matmul::PACKED_ACTIVATION_ARITHMETIC_ENV`]
-/// value: q8_k lowers Q4_K/Q5_K/Q6_K to ggml Q8_K integer activation dots and
-/// q8_0 lowers Q4_0/Q5_0/Q8_0 to per-32 f16-scale Q8_0 activation dots.
-/// Sessions read the variable once through `PackedArithmeticPolicy::from_env`.
-#[cfg(test)]
-fn packed_arithmetic_policy(
-    value: Option<std::ffi::OsString>,
-) -> Result<Option<nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy>, String> {
-    nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy::parse(
-        value.as_deref(),
-        crate::kernels::block_quantized_matmul::implements_packed_arithmetic,
-    )
-}
-
 /// CPU-only gate/up `MatMulNBits` fusion.
 ///
 /// The environment gate is captured once when the pass is constructed, so a
@@ -134,28 +119,19 @@ pub(crate) fn cpu_compute_optimization_passes() -> Vec<Box<dyn OptimizationPass>
     // Preserve immutable quantized RHS topology before generic MatMul+Add
     // becomes FusedMatMulBias. Packed bases keep two inputs and the original
     // Add, including its broadcasting and overlay/base-output identity.
-    let packed_arithmetic = match nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy::from_env(
-        crate::kernels::block_quantized_matmul::implements_packed_arithmetic,
-    ) {
-        Ok(policy) => policy,
-        Err(message) => {
-            passes.push(Box::new(
-                nxrt_optimizer::quantized_matmul::InvalidPackedArithmeticPolicy(message),
-            ));
-            None
-        }
-    };
-    if let Some(policy) = packed_arithmetic.clone() {
-        passes.push(Box::new(
-            nxrt_optimizer::quantized_matmul::PackedGroupedArithmeticStamp { policy },
-        ));
-    }
+    // q8_k lowers Q2_K/Q4_K/Q5_K/Q6_K to ggml Q8_K integer activation dots and
+    // q8_0 lowers Q4_0/Q5_0/Q8_0 to per-32 f16-scale Q8_0 activation dots,
+    // as the model's packed activation arithmetic metadata selects.
+    let implements = crate::kernels::block_quantized_matmul::implements_packed_arithmetic;
+    passes.push(Box::new(
+        nxrt_optimizer::quantized_matmul::PackedGroupedArithmeticStamp { implements },
+    ));
     passes.push(Box::new(
         nxrt_optimizer::quantized_matmul::AffineMatMulFusion {
             single_row_only: false,
             max_columns: usize::MAX,
             gguf_layout: crate::kernels::block_quantized_matmul::packed_matmul_layout,
-            packed_arithmetic,
+            arithmetic_implements: Some(implements),
         },
     ));
     // Fuse Cast(F16/BF16 [N,K] weight -> F32) -> Gemm(transB=1)/Transpose+MatMul
@@ -1467,13 +1443,30 @@ mod tests {
     use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
 
     #[test]
-    fn packed_arithmetic_policy_is_explicit_and_format_scoped() {
-        use nxrt_ir::packed_arithmetic::ActivationArithmetic;
-        let policy = |value: &str| super::packed_arithmetic_policy(Some(value.into()));
-        assert!(super::packed_arithmetic_policy(None).unwrap().is_none());
-        assert!(policy("float32").unwrap().is_none());
-        let q8_k = policy("q8_k").unwrap().unwrap();
-        assert_eq!(q8_k.arithmetics, [ActivationArithmetic::Q8K]);
+    fn model_arithmetic_preference_is_format_scoped_on_cpu() {
+        use nxrt_ir::packed_arithmetic::{ActivationArithmetic, ArithmeticPreference};
+        use nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy;
+        let policy = |value: &str| {
+            let mut graph = Graph::new();
+            ArithmeticPreference::parse(value)
+                .unwrap()
+                .stamp_model_metadata(&mut graph);
+            PackedArithmeticPolicy::from_graph(
+                &graph,
+                crate::kernels::block_quantized_matmul::implements_packed_arithmetic,
+            )
+            .unwrap()
+        };
+        assert!(
+            PackedArithmeticPolicy::from_graph(
+                &Graph::new(),
+                crate::kernels::block_quantized_matmul::implements_packed_arithmetic,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(policy("float32").is_none());
+        let q8_k = policy("q8_k").unwrap();
         for (format, implemented) in [
             ("gguf:q4_k", true),
             ("gguf:q5_k", true),
@@ -1483,7 +1476,7 @@ mod tests {
         ] {
             assert_eq!(q8_k.select(format).is_some(), implemented, "{format}");
         }
-        let composite = policy("q8_k,q8_0").unwrap().unwrap();
+        let composite = policy("q8_k,q8_0").unwrap();
         for (format, expected) in [
             ("gguf:q4_k", Some(ActivationArithmetic::Q8K)),
             ("gguf:q5_k", Some(ActivationArithmetic::Q8K)),
@@ -1495,18 +1488,10 @@ mod tests {
             assert_eq!(composite.select(format), expected, "{format}");
         }
         assert_eq!(
-            policy("q8_0").unwrap().unwrap().select("gguf:q4_k"),
+            policy("q8_0").unwrap().select("gguf:q4_k"),
             None,
             "q8_0 alone must not claim K-quant weights"
         );
-        for invalid in ["Q8_K", "fast", "q8_k,float32", "q8_k,q8_k", "q8_k,", ""] {
-            let error = policy(invalid).unwrap_err();
-            assert!(
-                error.contains(nxrt_optimizer::quantized_matmul::PACKED_ACTIVATION_ARITHMETIC_ENV)
-                    && error.contains("q8_k,q8_0"),
-                "{error}"
-            );
-        }
     }
     #[test]
     fn fused_initializer_capacity_rejects_overflow_and_isize_excess() {
