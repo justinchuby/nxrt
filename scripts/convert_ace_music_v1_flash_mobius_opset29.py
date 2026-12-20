@@ -48,9 +48,11 @@ from mobius.models.qwen35 import Qwen35DecoderLayer
 
 if __package__:
     from . import ace_music_generation, export_precision, safetensor_export
+    from .onnx_projections import use_transposed_gemm
     from .safetensor_export import map_safetensors
 else:
     import ace_music_generation, export_precision, safetensor_export
+    from onnx_projections import use_transposed_gemm
     from safetensor_export import map_safetensors
 
 OPSET = 29
@@ -69,7 +71,7 @@ def _normalize_to_standard_opset29(model: ir.Model) -> ir.Model:
     - Rewrites `com.microsoft::CausalConvWithState` -> standard `""` opset 29.
     - Strips `v_num_heads` from standard `LinearAttention` when q==kv==v (matching ONNX 1.24.0 schema).
     - Sets IR version 14 and opset_imports = {"": 29}.
-    - Keep checkpoint transposes in the graph so all consumers can share the original bytes.
+    - Use Gemm-29 transB for projections over the original rank-two weight.
     """
     graph = model.graph
     for node in list(graph):
@@ -88,6 +90,7 @@ def _normalize_to_standard_opset29(model: ir.Model) -> ir.Model:
 
     graph.opset_imports.clear()
     graph.opset_imports[""] = OPSET
+    use_transposed_gemm(graph)
     model.ir_version = IR_VERSION
     return model
 
@@ -139,7 +142,7 @@ def _match_weight_operands(graph: ir.Graph) -> None:
             ports = ()
         elif node.op_type == "Attention":
             ports = (0, 1, 2)
-        elif node.op_type in ("Add", "Mul", "MatMul", "Conv", "ConvTranspose", "CausalConvWithState", "Concat"):
+        elif node.op_type in ("Add", "Mul", "MatMul", "Gemm", "Conv", "ConvTranspose", "CausalConvWithState", "Concat"):
             ports = range(len(node.inputs))
         else:
             raise ValueError(

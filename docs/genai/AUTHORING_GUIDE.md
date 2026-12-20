@@ -624,7 +624,9 @@ The package remains usable after the source cache is removed.
 ONNX external data entries store the relative filename, absolute byte offset
 inside the file and byte length. The offset includes the eight-byte size field
 and the JSON header. Contiguous slices such as a tied output projection can
-reference a subrange. Express layout changes with ONNX operators. Keep
+reference a subrange. Use [Gemm-29 with `transB=1`](../../scripts/onnx_projections.py)
+for a projection from `[..., K]` through stored weights `[N, K]` to `[..., N]`.
+Keep explicit permutations for other layouts such as convolution kernels. Keep
 generated constants that have no checkpoint backing inside the graph.
 Use a fresh output directory when replacing an older export to avoid keeping
 unreferenced `.onnx.data` files.

@@ -184,9 +184,11 @@ class CheckpointPrecisionTest(unittest.TestCase):
                     types = {t.name: t.data_type for t in graph.initializer}
                     matrices = []
                     for node in graph.node:
-                        if node.op_type == "Transpose" and node.input[0] in types:
-                            types[node.output[0]] = types[node.input[0]]
-                        if node.op_type == "MatMul" and node.input[1] in types:
+                        if node.op_type == "Transpose" and node.input[0] in external:
+                            self.fail(f"unexpected weight transpose: {node.input[0]}")
+                        if node.op_type == "Gemm":
+                            self.assertEqual({a.name: a.i for a in node.attribute}["transB"], 1)
+                            self.assertIn(node.input[1], external)
                             matrices.append(types[node.input[1]])
                     self.assertTrue(matrices)
                     self.assertEqual(set(matrices), {ace.tensor_adapters.from_torch_dtype(dtype)})
