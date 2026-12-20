@@ -15,6 +15,58 @@ fn asset(bytes: &[u8]) -> (tempfile::TempDir, TokenizerAsset) {
     )
 }
 
+#[test]
+fn incomplete_byte_alphabet_requires_an_explicit_unknown_id() {
+    let mut bytes = FIXTURE.to_vec();
+    // Replace an unmerged byte spelling while retaining every vocabulary ID.
+    let at = bytes
+        .windows(2)
+        .position(|w| w == "\u{104}".as_bytes())
+        .unwrap();
+    bytes[at..at + 2].copy_from_slice(b"zz");
+    let (_root, source) = asset(&bytes);
+    let err = source
+        .load()
+        .err()
+        .expect("missing byte must not disappear");
+    assert!(err.to_string().contains("byte 4"), "{err}");
+
+    // Reuse the control row from the fixture as a declared unknown token.
+    let old = b"tokenizer.ggml.bos_token_id";
+    let new = b"tokenizer.ggml.unknown_token_id";
+    let at = bytes.windows(old.len()).position(|w| w == old).unwrap();
+    bytes.splice(
+        at - 8..at + old.len(),
+        (new.len() as u64)
+            .to_le_bytes()
+            .into_iter()
+            .chain(new.iter().copied()),
+    );
+    let (_root, source) = asset(&bytes);
+    let tokenizer = source.load().unwrap();
+    let restored = nxrt_model_io::Tokenizer::from_json_bytes(
+        &serde_json::to_vec(tokenizer.inner()).unwrap(),
+        "incomplete byte vocabulary",
+    )
+    .unwrap();
+    for encoder in [&tokenizer, &restored] {
+        let ids = encoder
+            .encode_with_options(
+                "hello\x04\x04!",
+                TokenizationOptions {
+                    add_special: false,
+                    parse_special: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(ids, [259, 260, 260, 33]);
+    }
+    let value = at + new.len() + 4;
+    bytes[value..value + 4].copy_from_slice(&999u32.to_le_bytes());
+    let (_root, source) = asset(&bytes);
+    assert!(source.load().is_err());
+}
+
 /// IDs were produced by the official b12887 llama-tokenize binary, with
 /// --no-bos --no-escape --ids on the exact checked-in synthetic GGUF bytes.
 #[test]

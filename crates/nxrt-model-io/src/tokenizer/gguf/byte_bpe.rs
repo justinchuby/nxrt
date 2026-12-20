@@ -43,6 +43,9 @@ impl GgufByteBpe {
         {
             return Err("GGUF byte-BPE lexical spelling differs from its actual encoder; restore matching vocabulary IDs".into());
         }
+        let has_unknown = encoder["unk_token"]
+            .as_str()
+            .is_some_and(|name| vocab.contains_key(name));
         let encoder = crate::tokenizer::model_encoder(encoder).map_err(|e| e.to_string())?;
         if count == 0 || u32::try_from(count).is_err() || encoder.get_vocab_size(false) != count {
             return Err(format!(
@@ -50,12 +53,14 @@ impl GgufByteBpe {
             ));
         }
         policy.validate_inventory(count)?;
-        for byte in 0..=u8::MAX {
-            let symbol = alphabet_symbol(byte).to_string();
-            if encoder.token_to_id(&symbol).is_none() {
-                return Err(format!(
-                    "declared GGUF byte-BPE inventory lacks the alphabet symbol for byte {byte}; restore its complete byte alphabet"
-                ));
+        if !has_unknown {
+            for byte in 0..=u8::MAX {
+                let symbol = alphabet_symbol(byte).to_string();
+                if encoder.token_to_id(&symbol).is_none() {
+                    return Err(format!(
+                        "declared GGUF byte-BPE inventory lacks the alphabet symbol for byte {byte}; restore its complete byte alphabet"
+                    ));
+                }
             }
         }
         let (mut maximum, mut rendered_total, mut spelling_total) = (0usize, 0usize, 0usize);
