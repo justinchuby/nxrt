@@ -160,6 +160,17 @@ fn half_cache_graph(key: usize, value: usize) -> (Graph, [SymbolId; 3], ValueId)
 #[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
 fn symbolic_rocm_masked_flash_graph_matches_cpu_with_growing_cache()
 -> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(false)
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_shared_mask_flash_graph_matches_cpu_with_growing_cache()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true)
+}
+
+fn run_masked_flash_with_growing_cache(shared: bool) -> Result<(), Box<dyn std::error::Error>> {
     // SAFETY: Use the trusted local plugin in Native strict Device mode,
     // which owns each invocation's buffers until completion or quarantine.
     let spec = unsafe {
@@ -190,6 +201,65 @@ fn symbolic_rocm_masked_flash_graph_matches_cpu_with_growing_cache()
         let id = attn.id();
         let q = graph.inputs()[0];
         let add = graph.value(attn.inputs()[0].unwrap()).producer().unwrap();
+        graph.replace_input(id, 0, Some(q));
+        graph.remove_nodes(&[add]);
+        let mut attention = vec![id];
+        if shared {
+            let inputs = graph.inputs().to_vec();
+            let mut mapping = HashMap::new();
+            for &input in &inputs {
+                let value = graph.value(input);
+                let name = format!("second_{}", value.name.as_deref().unwrap());
+                let copy = graph.create_named_value(name, value.dtype(), value.shape().to_vec());
+                mapping.insert(input, copy);
+            }
+            for node in graph.topological_order()? {
+                let source = graph.node(node).clone();
+                let inputs = source
+                    .inputs()
+                    .iter()
+                    .map(|slot| slot.map(|value| mapping[&value]))
+                    .collect();
+                let outputs = source
+                    .output_values()
+                    .map(|id| {
+                        let value = graph.value(id);
+                        let (dtype, shape) = (value.dtype(), value.shape().to_vec());
+                        let copy = if let Some(port) = graph.outputs().iter().position(|&v| v == id)
+                        {
+                            let name =
+                                ["second_y", "second_half_present_k", "second_half_present_v"];
+                            graph.create_named_value(name[port], dtype, shape)
+                        } else {
+                            graph.create_value(dtype, shape)
+                        };
+                        mapping.insert(id, copy);
+                        copy
+                    })
+                    .collect::<Vec<_>>();
+                let mut copy = Node::new(NodeId(0), &source.op_type, inputs, outputs);
+                copy.attributes = source.attributes.clone();
+                let copy = graph.insert_node(copy);
+                if node == id {
+                    attention.push(copy);
+                }
+            }
+            graph.set_inputs(
+                inputs
+                    .iter()
+                    .copied()
+                    .chain(inputs.iter().map(|id| mapping[id]))
+                    .collect(),
+            );
+            let outputs = graph.outputs();
+            graph.set_outputs(
+                outputs
+                    .iter()
+                    .copied()
+                    .chain(outputs.iter().map(|id| mapping[id]))
+                    .collect(),
+            );
+        }
         let raw_mask = graph.create_named_value(
             "mask",
             DataType::Int64,
@@ -216,9 +286,9 @@ fn symbolic_rocm_masked_flash_graph_matches_cpu_with_growing_cache()
             vec![Some(bool_mask), Some(axes)],
             vec![mask],
         ));
-        graph.replace_input(id, 0, Some(q));
-        graph.replace_input(id, 3, Some(mask));
-        graph.remove_nodes(&[add]);
+        for id in attention {
+            graph.replace_input(id, 3, Some(mask));
+        }
         let mut inputs = graph.inputs().to_vec();
         inputs.push(raw_mask);
         let boundary = [inputs.as_slice(), &[axes]].concat();
@@ -247,12 +317,19 @@ fn symbolic_rocm_masked_flash_graph_matches_cpu_with_growing_cache()
             .execution_provider(provider.clone())
             .build()?;
         assert!(gpu.execution_provider_fallback_report().is_none());
-        assert_eq!(gpu.graph().num_nodes(), 1);
-        let invoke =
-            provider.prepare_resident_invocation(&gpu, &[PluginOutputDisposition::Host; 3])?;
+        assert_eq!(
+            gpu.graph().num_nodes(),
+            1,
+            "the entire source is one strict Device partition"
+        );
+        let branches = if shared { 2 } else { 1 };
+        let invoke = provider.prepare_resident_invocation(
+            &gpu,
+            &vec![PluginOutputDisposition::Host; branches * 3],
+        )?;
         let mut cpu = build(graph).device(DevicePreference::Cpu).build()?;
-        let mut pk = Tensor::zeros(DataType::Float16, vec![1, 1, 0, 64])?;
-        let mut pv = pk.clone();
+        let empty = Tensor::zeros(DataType::Float16, vec![1, 1, 0, 64])?;
+        let mut state = vec![[empty.clone(), empty]; branches];
         for p in [0, s, 2 * s] {
             let q = data([1, s, 128], 7);
             let input = |salt| {
@@ -264,19 +341,31 @@ fn symbolic_rocm_masked_flash_graph_matches_cpu_with_growing_cache()
             };
             let k = input(2 + p)?;
             let v = input(9 + p)?;
+            let q_second = data([1, s, 128], 11);
+            let k_second = input(12 + p)?;
+            let v_second = input(16 + p)?;
             let all_false = p == 2 * s;
             let bits: Vec<i64> = (0..p + s)
                 .map(|i| if all_false || i % 3 == 1 { 0 } else { -3 })
                 .collect();
             let mask = Tensor::from_i64(&[1, p + s], &bits)?;
-            let binding = [
+            let mut binding = vec![
                 ("q", &q),
                 ("k", &k),
                 ("v", &v),
-                ("half_past_k", &pk),
-                ("half_past_v", &pv),
-                ("mask", &mask),
+                ("half_past_k", &state[0][0]),
+                ("half_past_v", &state[0][1]),
             ];
+            if shared {
+                binding.extend([
+                    ("second_q", &q_second),
+                    ("second_k", &k_second),
+                    ("second_v", &v_second),
+                    ("second_half_past_k", &state[1][0]),
+                    ("second_half_past_v", &state[1][1]),
+                ]);
+            }
+            binding.push(("mask", &mask));
             let expected = cpu.run(&binding)?;
             let actual = invoke.run(
                 binding
@@ -285,28 +374,38 @@ fn symbolic_rocm_masked_flash_graph_matches_cpu_with_growing_cache()
                     .collect(),
                 Some(&HashMap::from([(seq, s), (past, p), (present, p + s)])),
             )?;
-            let [
-                PluginDeviceOutput::Host(y),
-                PluginDeviceOutput::Host(key),
-                PluginDeviceOutput::Host(value),
-            ] = actual.as_slice()
-            else {
-                panic!("expected Y, present K, and present V readbacks")
-            };
-            assert_eq!(y.len(), expected[0].as_bytes().len());
-            for (a, b) in as_f32(y).zip(expected[0].to_vec_f32()) {
-                assert!(
-                    (a - b).abs() <= 2e-6,
-                    "masked Flash diverges at S={s}, P={p}: {a} versus {b}"
-                );
-                if all_false {
-                    assert_eq!(a.to_bits(), 0);
+            assert_eq!(actual.len(), 3 * branches);
+            for (branch, ((actual, expected), state)) in actual
+                .chunks_exact(3)
+                .zip(expected.chunks_exact(3))
+                .zip(&mut state)
+                .enumerate()
+            {
+                let [
+                    PluginDeviceOutput::Host(y),
+                    PluginDeviceOutput::Host(key),
+                    PluginDeviceOutput::Host(value),
+                ] = actual
+                else {
+                    panic!("expected Y, present K, and present V readbacks")
+                };
+                assert_eq!(y.len(), expected[0].as_bytes().len());
+                for (a, b) in as_f32(y).zip(expected[0].to_vec_f32()) {
+                    assert!(
+                        (a - b).abs() <= 2e-6,
+                        "masked Flash branch {branch} diverges at S={s}, P={p}: {a} versus {b}"
+                    );
+                    if all_false {
+                        assert_eq!(a.to_bits(), 0);
+                    }
                 }
+                assert_eq!(key, expected[1].as_bytes());
+                assert_eq!(value, expected[2].as_bytes());
+                *state = [
+                    Tensor::from_raw(DataType::Float16, vec![1, 1, p + s, 64], key)?,
+                    Tensor::from_raw(DataType::Float16, vec![1, 1, p + s, 64], value)?,
+                ];
             }
-            assert_eq!(key, expected[1].as_bytes());
-            assert_eq!(value, expected[2].as_bytes());
-            pk = Tensor::from_raw(DataType::Float16, vec![1, 1, p + s, 64], key)?;
-            pv = Tensor::from_raw(DataType::Float16, vec![1, 1, p + s, 64], value)?;
         }
     }
     Ok(())

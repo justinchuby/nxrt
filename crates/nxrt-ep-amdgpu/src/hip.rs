@@ -44,7 +44,91 @@ struct InvocationGraph<'a> {
     kernel: Arc<HipKernel>,
     graph: Handle,
     exec: Handle,
-    mask: NonNull<c_void>,
+    mask: Option<NonNull<c_void>>,
+}
+
+impl<'a> InvocationGraph<'a> {
+    // The caller has selected this kernel's owning device.
+    fn new(
+        kernel: &Arc<HipKernel>,
+        graph_api: &'a GraphApi,
+        mask: Option<NonNull<c_void>>,
+    ) -> Result<Self> {
+        let mut graph = Self {
+            graph_api,
+            kernel: kernel.clone(),
+            graph: ptr::null_mut(),
+            exec: ptr::null_mut(),
+            mask,
+        };
+        let device = &kernel.device;
+        // SAFETY: The output is writable and the owning device is selected.
+        device.api.check(
+            unsafe { (graph_api.create)(&mut graph.graph, 0) },
+            "hipGraphCreate",
+            device.ordinal,
+        )?;
+        Ok(graph)
+    }
+
+    // SAFETY: params address the live module and contain its ABI parameters;
+    // a dependency, when supplied, must be a live node in this graph.
+    unsafe fn add(
+        &self,
+        params: &GraphKernelParams,
+        dependency: Option<Handle>,
+        stage: &str,
+    ) -> Result<Handle> {
+        let dependencies = dependency.as_slice();
+        let deps = dependency.as_ref().map_or(ptr::null(), ptr::from_ref);
+        let mut node = ptr::null_mut();
+        self.check(
+            unsafe {
+                (self.graph_api.add_kernel)(&mut node, self.graph, deps, dependencies.len(), params)
+            },
+            "hipGraphAddKernelNode",
+            stage,
+        )?;
+        Ok(node)
+    }
+
+    fn check(&self, status: c_int, operation: &str, stage: &str) -> Result<()> {
+        if status == 0 {
+            return Ok(());
+        }
+        let device = &self.kernel.device;
+        device
+            .api
+            .check(status, &format!("{operation} ({stage})"), device.ordinal)
+    }
+
+    fn submit(mut self, stage: &str) -> Result<()> {
+        let device = &self.kernel.device;
+        // SAFETY: Every node and any private mask scratch are owned by this
+        // invocation; the strict Device caller pins the boundary bindings.
+        let status = unsafe {
+            (self.graph_api.instantiate)(
+                &mut self.exec,
+                self.graph,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+            )
+        };
+        self.check(status, "hipGraphInstantiate", stage)?;
+        let launch = self.check(
+            unsafe { (self.graph_api.launch)(self.exec, device.stream()) },
+            "hipGraphLaunch",
+            stage,
+        );
+        if let Err(fence) = device.synchronize_selected() {
+            let _retained = std::mem::ManuallyDrop::new(self);
+            return Err(EpError::KernelFailed(format!(
+                "AMD HIP graph completion for {stage} is unknown ({fence}); its bindings must be quarantined and the process restarted"
+            )));
+        }
+        launch
+    }
 }
 
 impl Drop for InvocationGraph<'_> {
@@ -71,10 +155,21 @@ impl Drop for InvocationGraph<'_> {
         }
         // SAFETY: The scratch owner is private to the completed or
         // unsubmitted graph and is released exactly once.
-        if let Err(error) = unsafe { device.free(self.mask.as_ptr()) } {
+        if let Some(mask) = self.mask
+            && let Err(error) = unsafe { device.free(mask.as_ptr()) }
+        {
             tracing::error!(%error, "AMD invocation HIP mask release failed");
         }
     }
+}
+
+pub(crate) fn mask_conversion_grid(elements: usize) -> Result<u32> {
+    u32::try_from(elements.div_ceil(256))
+        .ok()
+        .filter(|n| *n != 0 && n.checked_mul(256).is_some())
+        .ok_or_else(|| EpError::KernelFailed(
+            "AMD masked Flash mask conversion exceeds HIP launch limits; reduce batch or sequence".into()
+        ))
 }
 
 #[derive(Clone, Copy)]
@@ -438,6 +533,33 @@ unsafe impl Send for HipKernel {}
 unsafe impl Sync for HipKernel {}
 
 impl HipKernel {
+    /// Submit one kernel graph without retaining borrowed tensor addresses.
+    ///
+    /// # Safety
+    /// The arguments must match this module function's ABI. A strict Device
+    /// invocation must own the buffers through completion or quarantine.
+    pub(crate) unsafe fn launch_graph_node(
+        self: &Arc<Self>,
+        api: &GraphApi,
+        stage: &str,
+        blocks: u32,
+        threads: u32,
+        args: &mut [Handle],
+    ) -> Result<()> {
+        let _guard = self.device.select()?;
+        let invocation = InvocationGraph::new(self, api, None)?;
+        let params = GraphKernelParams {
+            block_dim: [threads, 1, 1],
+            extra: ptr::null_mut(),
+            function: self.function.as_ptr(),
+            grid_dim: [blocks, 1, 1],
+            args: args.as_mut_ptr(),
+            shared_bytes: 0,
+        };
+        unsafe { invocation.add(&params, None, stage) }?;
+        invocation.submit(stage)
+    }
+
     pub(crate) fn graph_api(&self) -> Result<GraphApi> {
         let library = &self.device.api.library;
         // SAFETY: All entries come from the same retained HIP image and
@@ -469,11 +591,7 @@ impl HipKernel {
         let device = &self.device;
         let _guard = device.select()?;
         let check = |status, name| device.api.check(status, name, device.ordinal);
-        let convert_grid = u32::try_from(elements.div_ceil(256))
-            .ok().filter(|n| *n != 0 && n.checked_mul(256).is_some())
-            .ok_or_else(|| EpError::KernelFailed(
-                "AMD masked Flash mask conversion exceeds HIP launch limits; reduce batch or sequence".into()
-            ))?;
+        let convert_grid = mask_conversion_grid(elements)?;
         let mut converter = ptr::null_mut();
         // SAFETY: The converter symbol is in the same retained module.
         check(
@@ -487,13 +605,7 @@ impl HipKernel {
             "hipModuleGetFunction(mask converter)",
         )?;
         let mask = device.allocate(elements)?;
-        let mut invocation = InvocationGraph {
-            graph_api,
-            kernel: self.clone(),
-            graph: ptr::null_mut(),
-            exec: ptr::null_mut(),
-            mask,
-        };
+        let invocation = InvocationGraph::new(self, graph_api, Some(mask))?;
         let mut bool_mask = mask.as_ptr();
         let mut elements = elements as u64;
         let mut converter_args = [
@@ -509,8 +621,6 @@ impl HipKernel {
             args: converter_args.as_mut_ptr(),
             shared_bytes: 0,
         };
-        let mut mask_node = ptr::null_mut();
-        let mut node = ptr::null_mut();
         let mut args = [ptr::null_mut(); 19];
         args[..18].copy_from_slice(&flash_args);
         args[18] = ptr_arg(&mut bool_mask);
@@ -525,51 +635,9 @@ impl HipKernel {
         // SAFETY: No executable reaches the stream until the graph and its
         // two dependent kernel nodes are completely instantiated. BOOL
         // Unsqueeze is a shape-only view over the conversion destination.
-        unsafe {
-            check(
-                (graph_api.create)(&mut invocation.graph, 0),
-                "hipGraphCreate",
-            )?;
-            check(
-                (graph_api.add_kernel)(
-                    &mut mask_node,
-                    invocation.graph,
-                    ptr::null(),
-                    0,
-                    &converter_params,
-                ),
-                "hipGraphAddKernelNode(mask converter)",
-            )?;
-            check(
-                (graph_api.add_kernel)(&mut node, invocation.graph, &mask_node, 1, &params),
-                "hipGraphAddKernelNode(masked Flash)",
-            )?;
-            check(
-                (graph_api.instantiate)(
-                    &mut invocation.exec,
-                    invocation.graph,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    0,
-                ),
-                "hipGraphInstantiate",
-            )?;
-        }
-        // SAFETY: The invocation pins the module, graph and stream. The
-        // strict Device caller pins the ordered tensor bindings.
-        let launch = check(
-            unsafe { (graph_api.launch)(invocation.exec, device.stream()) },
-            "hipGraphLaunch",
-        );
-        if let Err(fence) = device.synchronize_selected() {
-            // A failed launch can still have submitted work. Do not unload
-            // any graph or code object that unconfirmed work could reference.
-            let _retained = std::mem::ManuallyDrop::new(invocation);
-            return Err(EpError::KernelFailed(format!(
-                "AMD HIP graph completion is unknown ({fence}); its bindings must be quarantined and the process restarted"
-            )));
-        }
-        launch
+        let mask_node = unsafe { invocation.add(&converter_params, None, "mask conversion") }?;
+        unsafe { invocation.add(&params, Some(mask_node), "Flash Attention") }?;
+        invocation.submit("mask conversion and Flash Attention")
     }
 
     pub(crate) fn load(device: Arc<HipDevice>, code: &[u8], name: &CStr) -> Result<Self> {
