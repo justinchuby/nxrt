@@ -531,6 +531,27 @@ reads and excludes sound device latency. `max_frame_gap_s` is the longest
 gap between client reads delivering complete frames, which can reflect
 transport buffering as well as generation time.
 
+To measure contention, send a second request over an independent connection
+to the same endpoint. For example, save the following as `peer.json`.
+
+```json
+{"model":"ace","input":"Warm piano trio","max_output_units":250,"response_format":"wav","stream":false}
+```
+
+```sh
+python3 scripts/bench_streaming_pcm.py http://127.0.0.1:8080/v1/audio/speech --expected-frames 480000 --wav-request peer.json --pcm-offset-ms 60 <<'JSON'
+{"model":"ace","input":"Warm piano trio","max_output_units":250,"response_format":"pcm","stream":true}
+JSON
+```
+
+Use `60` to start PCM about 60 ms after WAV, `-60` to start PCM first, or
+omit the offset for simultaneous submission. Warm up each format separately
+before comparing orders. Check the measured client start difference
+`pcm_offset_s` and both `pcm` and `wav` reports. `pair_completion_s` runs from
+the earlier request start to the later body completion. For deterministic
+tests pass `--reference` and `--wav-reference` with separate serial outputs,
+including the WAV header for the latter.
+
 The workflow manifest's `window_edges` describes the final sequence of
 counted loops. The source loop commits one row per iteration into a tensor
 with the requested total extent along axis zero. Each edge names a carried
