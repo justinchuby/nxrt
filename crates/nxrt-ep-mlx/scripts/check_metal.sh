@@ -30,7 +30,14 @@ import sys
 with open(sys.argv[1]) as f:
     events = json.load(f)
 plans = [e["args"] for e in events if e["name"] == "mlx.compute[general]"]
-if len(plans) != 5 or any(plan["ops"] != "MatMul,Relu" for plan in plans):
+converted = [plan for plan in plans if plan["ops"] == "Add,Swish,Unsqueeze"]
+if len(converted) != 2:
+    sys.exit(f"Expected two MLX runs with fused Swish, got {plans}")
+expanded = [e["args"] for e in events if e["name"] == "Unsqueeze" and "inputs" in e["args"]]
+if len(expanded) != 1 or expanded[0]["opset"] != 29 or expanded[0]["inputs"] != 2:
+    sys.exit(f"Expected opset 11 axes attribute converted to an input, got {expanded}")
+plans = [plan for plan in plans if plan["ops"] == "MatMul,Relu"]
+if len(plans) != 5:
     sys.exit(f"Expected one compiled MatMul + Relu partition on each invocation, got {plans}")
 if any(plans[i]["cache"] != "HIT" for i in (2, 4)):
     sys.exit(f"Repeated shapes did not reuse their MLX plans, got {plans}")

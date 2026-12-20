@@ -86,6 +86,21 @@ pub fn host_ort_api_base() -> *const ort::OrtApiBase {
     host::ort_api_base()
 }
 
+/// Project a provider's private IR through the same read-only graph callbacks
+/// used at capability discovery. No library is loaded or provider invoked.
+///
+/// The graph pointer and objects obtained from it are valid only during
+/// the callback. Use the supplied API for these objects, even when the
+/// source partition was handed to the provider by a different host.
+pub fn with_ort_graph<T>(
+    graph: &Graph,
+    visit: impl FnOnce(&ort::OrtApi, *const ort::OrtGraph) -> T,
+) -> std::result::Result<T, String> {
+    let host = HostGraph::new(graph, None, None)?;
+    // SAFETY: the Native API table is initialized once and lives for the process.
+    Ok(visit(unsafe { &*host::ort_api() }, host.as_ort_graph()))
+}
+
 /// Consume a status from a plugin called with the Native host ABI.
 ///
 /// # Safety

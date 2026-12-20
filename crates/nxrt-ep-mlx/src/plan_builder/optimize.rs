@@ -1,0 +1,280 @@
+//! Private ONNX pipeline for an already claimed MLX partition. The host
+//! retains its original placement, slot order and shape-replay graph.
+
+use super::{GraphSidecars, collect_attributes};
+use crate::engine::NodeDesc;
+use crate::ort_graph::{OrtGraphSnapshot, ValueTypeKind};
+use crate::registry::{CompileShapeSafety, NodeView, claim_decision, node_uses_float64};
+use crate::sys::ort;
+use nxrt_ep_api::abi::with_ort_graph;
+use nxrt_ir::{Attribute, DataType, Graph, TensorData, ValueId, graph_rewrite::PassContext};
+use std::collections::{HashMap, HashSet};
+
+pub(super) fn partition(
+    api: &ort::OrtApi,
+    source: &OrtGraphSnapshot,
+    bindings: &GraphSidecars,
+    lower: impl FnOnce(&ort::OrtApi, &OrtGraphSnapshot, &GraphSidecars) -> Result<Vec<NodeDesc>, String>,
+) -> Option<Vec<NodeDesc>> {
+    let _phase = crate::trace::tracer().phase("optimize");
+    let graph = candidate(api, source, bindings)?;
+    let inputs = graph.inputs().to_vec();
+    nxrt_ep_ops::optimize::standard_for_partition(graph, &PassContext::new(), |graph| {
+        graph.validate().ok()?;
+        if graph
+            .outputs()
+            .iter()
+            .any(|&id| graph.value(id).producer().is_none())
+        {
+            // The final output copy must still have an MLX producer.
+            return None;
+        }
+        with_ort_graph(graph, |local, raw| {
+            // Never mix this projection with the host's callback table.
+            // SAFETY: with_ort_graph owns the live graph and matching API here.
+            let rewritten = unsafe { OrtGraphSnapshot::from_ort(local, raw) }?;
+            if !same_boundary(source, &inputs, &rewritten) {
+                return Err("rewrite changed partition input or output metadata".to_owned());
+            }
+            // SAFETY: the only initializers in this projection are compiler
+            // literals. The normal owned-initializer path copies them on lowering.
+            let mut sidecars =
+                unsafe { GraphSidecars::capture(local, raw, &rewritten, &HashMap::new()) }?;
+            for &raw_node in sidecars.nodes.values() {
+                let view = NodeView::new(local, raw_node);
+                claim_decision(&view).map_err(|reason| format!("{}: {reason}", view.op_type()))?;
+                if node_uses_float64(&view) {
+                    return Err(format!(
+                        "{} requires a different execution stream",
+                        view.op_type()
+                    ));
+                }
+            }
+            for (&id, data) in &bindings.initializers {
+                let name = &source.values[&id].name;
+                // same_boundary checked the lifted weight inputs as well.
+                let slot = rewritten.value_by_name[name];
+                if sidecars.initializers.insert(slot, data.clone()).is_some() {
+                    return Err(format!("rewrite shadowed weight {name}"));
+                }
+            }
+            lower(local, &rewritten, &sidecars)
+        })
+        .flatten()
+        .inspect_err(|reason| log::debug!("MLX retained the source partition: {reason}"))
+        .ok()
+    })
+    .inspect_err(|reason| log::debug!("MLX skipped ONNX rewrites: {reason}"))
+    .ok()?
+}
+
+fn candidate(
+    api: &ort::OrtApi,
+    source: &OrtGraphSnapshot,
+    bindings: &GraphSidecars,
+) -> Option<Graph> {
+    // Preserve lexical scopes, custom state/weight contracts and random
+    // effects on the existing specialized MLX lowering path.
+    if !source.subgraphs.is_empty()
+        || source
+            .values
+            .values()
+            .any(|v| v.type_kind != ValueTypeKind::Tensor)
+        || source.nodes.values().any(|node| {
+            !node.domain.is_empty()
+                || node.since_version <= 0
+                || matches!(
+                    node.op_type.as_str(),
+                    "RandomNormal"
+                        | "RandomUniform"
+                        | "RandomNormalLike"
+                        | "RandomUniformLike"
+                        | "Multinomial"
+                        | "Bernoulli"
+                        | "Dropout"
+                )
+        })
+    {
+        return None;
+    }
+    let mut graph = source.ir.clone();
+    // Treat source weights as opaque parameters. Folding cannot freeze an
+    // override, read a mapped expert bank or copy a model-sized initializer.
+    let inputs = graph.inputs().iter().copied().collect::<HashSet<_>>();
+    let mut weights = source
+        .initializers
+        .keys()
+        .copied()
+        .filter(|id| !inputs.contains(id))
+        .collect::<Vec<_>>();
+    weights.sort_unstable();
+    for id in weights {
+        bindings.initializers.get(&id)?;
+        graph.add_input(id);
+    }
+    for (&id, metadata) in &source.nodes {
+        let raw = *bindings.nodes.get(&id)?;
+        let view = NodeView::new(api, raw);
+        if node_uses_float64(&view) {
+            return None;
+        }
+        let imported = graph.opset_import(&metadata.domain)?;
+        let mut node = graph.node_mut(id);
+        if imported != metadata.since_version as u64 {
+            node.set_version(Some(metadata.since_version.into()));
+        }
+        let count = view.num_attributes()?;
+        if count != 0 {
+            let mut desc = NodeDesc::new(
+                metadata.op_type.clone(),
+                metadata.domain.clone(),
+                metadata.since_version,
+                CompileShapeSafety::Shapeless,
+            );
+            // SAFETY: Compile keeps the source nodes alive with this API.
+            unsafe { collect_attributes(api, raw, &mut desc) };
+            let attrs = node.attributes_mut();
+            copy_attributes(desc, attrs)?;
+            if attrs.len() != count {
+                return None;
+            }
+        }
+    }
+    Some(graph)
+}
+
+fn copy_attributes(desc: NodeDesc, attrs: &mut HashMap<String, Attribute>) -> Option<()> {
+    attrs.extend(desc.ints.into_iter().map(|(k, v)| (k, Attribute::Int(v))));
+    attrs.extend(
+        desc.floats
+            .into_iter()
+            .map(|(k, v)| (k, Attribute::Float(v))),
+    );
+    attrs.extend(
+        desc.int_arrays
+            .into_iter()
+            .map(|(k, v)| (k, Attribute::Ints(v))),
+    );
+    attrs.extend(
+        desc.float_arrays
+            .into_iter()
+            .map(|(k, v)| (k, Attribute::Floats(v))),
+    );
+    attrs.extend(
+        desc.strings
+            .into_iter()
+            .map(|(k, v)| (k, Attribute::String(v.into_bytes()))),
+    );
+    attrs.extend(desc.string_arrays.into_iter().map(|(k, v)| {
+        (
+            k,
+            Attribute::Strings(v.into_iter().map(String::into_bytes).collect()),
+        )
+    }));
+    for (name, tensor) in desc.tensors {
+        let dtype = DataType::from_onnx(tensor.dtype as i32)?;
+        let dims = tensor
+            .shape
+            .into_iter()
+            .map(usize::try_from)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        attrs.insert(
+            name,
+            Attribute::Tensor(TensorData::from_raw(dtype, dims, tensor.data)),
+        );
+    }
+    Some(())
+}
+
+// IDs are local to each projection. Resolve by the original slot names and
+// check symbolic dimensions as well as dtype before rebinding any data.
+fn same_boundary(
+    source: &OrtGraphSnapshot,
+    inputs: &[ValueId],
+    rewritten: &OrtGraphSnapshot,
+) -> bool {
+    let same = |before: &[ValueId], after: &[ValueId]| {
+        before.len() == after.len()
+            && before
+                .iter()
+                .zip(after)
+                .all(|(a, b)| source.values[a] == rewritten.values[b])
+    };
+    same(inputs, rewritten.ir.inputs()) && same(source.ir.outputs(), rewritten.ir.outputs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ir::{Node, NodeId, static_shape};
+
+    fn fixture() -> Graph {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 11);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2]));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut expand = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![y]);
+        expand
+            .attributes
+            .insert("axes".into(), Attribute::Ints(vec![0]));
+        graph.insert_node(expand);
+        graph
+    }
+
+    #[test]
+    fn declined_plan_retains_source_revision_attributes_and_slots() {
+        with_ort_graph(&fixture(), |api, raw| {
+            // SAFETY: both reads are scoped to the local projection.
+            let source = unsafe { OrtGraphSnapshot::from_ort(api, raw) }.unwrap();
+            let bindings =
+                unsafe { GraphSidecars::capture(api, raw, &source, &HashMap::new()) }.unwrap();
+            let mut attempted = false;
+            let result = partition(api, &source, &bindings, |_, rewritten, bindings| {
+                attempted = true;
+                let expand = rewritten.nodes.values().next().unwrap();
+                assert_eq!(expand.since_version, 29);
+                assert!(
+                    bindings
+                        .initializers
+                        .contains_key(&expand.input_slots[1].unwrap())
+                );
+                Err("declined at lowering".into())
+            });
+            assert!(attempted && result.is_none());
+            let original = candidate(api, &source, &bindings).unwrap();
+            let expand = original.nodes().values().next().unwrap();
+            assert_eq!(original.effective_opset(expand), Some(11));
+            assert_eq!(expand.attr("axes").unwrap().as_ints().unwrap(), &[0]);
+            assert_eq!(source.nodes.values().next().unwrap().input_slots.len(), 1);
+            assert!(bindings.initializers.is_empty());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn boundary_refuses_changed_tensor_metadata_or_names() {
+        with_ort_graph(&fixture(), |api, raw| {
+            // SAFETY: the API and graph share the callback lifetime.
+            let source = unsafe { OrtGraphSnapshot::from_ort(api, raw) }.unwrap();
+            let inputs = source.ir.inputs();
+            let mut rewritten = source.clone();
+            let output = source.ir.outputs()[0];
+            rewritten
+                .values
+                .get_mut(&output)
+                .unwrap()
+                .tensor
+                .as_mut()
+                .unwrap()
+                .dtype = Some(DataType::Float16);
+            assert!(!same_boundary(&source, inputs, &rewritten));
+            let mut rewritten = source.clone();
+            rewritten.values.get_mut(&inputs[0]).unwrap().name = "renamed".into();
+            assert!(!same_boundary(&source, inputs, &rewritten));
+        })
+        .unwrap();
+    }
+}

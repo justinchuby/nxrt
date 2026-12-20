@@ -38,6 +38,13 @@ An `mlx.eval` span measures host wall time including GPU completion.
 
 ## Execution and scope
 
+* MLX claims source nodes and runs the shared ONNX version converter, constant
+  folding and fusion passes on a private copy of eligible tensor partitions
+  during Compile. It checks the rewritten nodes against the MLX registry and
+  verifies the original input and output slots before lowering. A rejected
+  rewrite uses the original MLX graph. Control flow, random operations and
+  custom domains keep their specialized lowering. Source weights stay bound
+  to their original storage.
 * MLX owns array evaluation and Metal scheduling. Eligible decode regions use
   shapeless compilation. Prefill and general plans can specialize on shape.
   Regional compilation and eager MLX execution handle other supported cases.

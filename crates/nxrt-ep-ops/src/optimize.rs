@@ -18,6 +18,32 @@ pub fn standard(graph: &mut Graph, ctx: &PassContext, ep: &dyn ExecutionProvider
     if nxrt_loader::validate_native_operators(graph).is_err() {
         return Ok(());
     }
+    fold_and_fuse(graph, ctx)
+}
+
+/// Lower a private partition only after conversion, folding and fusion.
+/// Adapters can introduce temporary Constant nodes that the plugin cannot
+/// execute but folding can eliminate. The plugin must admit the complete
+/// final plan, including its boundary. A decline discards every rewrite.
+pub fn standard_for_partition<T>(
+    mut graph: Graph,
+    ctx: &PassContext,
+    lower: impl FnOnce(&Graph) -> Option<T>,
+) -> Result<Option<T>> {
+    if graph.validate().is_err() {
+        return Ok(None);
+    }
+    if !ctx.preserves_opsets() {
+        upgrade_with(&mut graph, "partition", |_, _| true);
+    }
+    if nxrt_loader::validate_native_operators(&graph).is_err() {
+        return Ok(None);
+    }
+    fold_and_fuse(&mut graph, ctx)?;
+    Ok(lower(&graph))
+}
+
+fn fold_and_fuse(graph: &mut Graph, ctx: &PassContext) -> Result<()> {
     let passes = if ctx.folding_only() {
         nxrt_optimizer::default_passes()
     } else {
@@ -40,29 +66,10 @@ pub fn upgrade(graph: &mut Graph, ctx: &PassContext, ep: &dyn ExecutionProvider)
     if ctx.preserves_opsets() {
         return;
     }
-    let mut converter = None;
-    for domain in [OpsetDomain::Standard, OpsetDomain::Ml] {
-        if !has_opset_domain_nodes(graph, domain) {
-            continue;
-        }
-        let (candidate, report) = match converter
-            .get_or_insert_with(VersionConverter::for_runtime)
-            .convert_domain_graph_candidate(graph, domain, domain.latest())
-        {
-            Ok(pair) => pair,
-            Err(error) => {
-                tracing::warn!(%error, "retaining source ONNX opset");
-                continue;
-            }
-        };
-        if !report.is_success() {
-            tracing::warn!(diagnostics = %report.diagnostics(), "retaining source ONNX opset");
-            continue;
-        }
-        let Some(candidate) = candidate else { continue };
+    upgrade_with(graph, ep.name(), |candidate, report| {
         let mut claims = std::collections::HashMap::new();
-        let supported = report.changed_nodes.iter().all(|change| {
-            let Some(scope) = change.resolve_scope(&candidate) else {
+        report.changed_nodes.iter().all(|change| {
+            let Some(scope) = change.resolve_scope(candidate) else {
                 return false;
             };
             let Some(node) = scope.try_node(change.node_id) else {
@@ -92,15 +99,43 @@ pub fn upgrade(graph: &mut Graph, ctx: &PassContext, ep: &dyn ExecutionProvider)
                 })
                 .as_ref()
                 .is_ok_and(|ids| ids.contains(&node.id()))
-        });
-        if supported {
+        })
+    });
+}
+
+fn upgrade_with(
+    graph: &mut Graph,
+    provider: &str,
+    accepts: impl Fn(&Graph, &onnx_std::ConvertReport) -> bool,
+) {
+    let mut converter = None;
+    for domain in [OpsetDomain::Standard, OpsetDomain::Ml] {
+        if !has_opset_domain_nodes(graph, domain) {
+            continue;
+        }
+        let (candidate, report) = match converter
+            .get_or_insert_with(VersionConverter::for_runtime)
+            .convert_domain_graph_candidate(graph, domain, domain.latest())
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                tracing::warn!(%error, "retaining source ONNX opset");
+                continue;
+            }
+        };
+        if !report.is_success() {
+            tracing::warn!(diagnostics = %report.diagnostics(), "retaining source ONNX opset");
+            continue;
+        }
+        let Some(candidate) = candidate else { continue };
+        if accepts(&candidate, &report) {
             if !report.messages.is_empty() {
                 tracing::warn!(domain = domain.name(), diagnostics = %report.diagnostics(), "ONNX opset conversion succeeded with diagnostics");
             }
             *graph = candidate;
         } else {
             tracing::warn!(
-                provider = ep.name(),
+                provider,
                 domain = domain.name(),
                 "provider declined converted ONNX graph, keeping source opset"
             );

@@ -294,7 +294,8 @@ fn standard_op_args(node: &NodeDesc) -> Args {
         .with(ARG_DEVICE, DEVICE_METAL)
         // Keep the old key as a compatibility alias; the span name is now the
         // canonical bare op type for aggregation.
-        .with("op_type", node.op_type.clone());
+        .with("op_type", node.op_type.clone())
+        .with("opset", node.since_version as i64);
     if !is_default_domain(&node.domain) {
         args = args.with(ARG_DOMAIN, node.domain.clone());
     }
