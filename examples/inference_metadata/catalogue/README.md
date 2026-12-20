@@ -75,6 +75,10 @@ cargo run --release -p nxrt-engine --no-default-features --example ace_music_v1_
 NXRT_ACE_PACKAGE="$MODEL" cargo test --release -p nxrt-engine --no-default-features --test ace_music_v1_flash_e2e instrumental_caption -- --ignored
 ```
 
+The ONNX graphs reference the package-local `lm.safetensors`, `loop.safetensors`,
+`dit.safetensors` and `decoder.safetensors` directly. Keep these files beside
+the graphs when moving the package. All variants share them.
+
 Open the directory with `Engine::from_dir`, pass a plain single-line
 caption as `GeneratePrompt::Text` and set `max_new_tokens` to the number
 of music frames (25 per second). Use 4,500 frames for three minutes.

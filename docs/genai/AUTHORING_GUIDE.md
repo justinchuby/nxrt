@@ -612,6 +612,23 @@ and decoder calls on long songs. Check playback stalls over several
 windows under the expected concurrency. A change in window size can
 change the audio. Use a separate serial PCM reference for each schedule.
 
+#### Referencing SafeTensors weights
+
+Use [safetensor_export.py](../../scripts/safetensor_export.py) for checkpoint
+exports. The ACE converter stages one unchanged file per source under the
+package root. On supported macOS volumes, `clonefile` shares the file blocks
+until either copy changes. Across volumes or on unsupported filesystems the
+exporter copies the original file once. Move the whole package together.
+The package remains usable after the source cache is removed.
+
+ONNX external data entries store the relative filename, absolute byte offset
+inside the file and byte length. The offset includes the eight-byte size field
+and the JSON header. Contiguous slices such as a tied output projection can
+reference a subrange. Express layout changes with ONNX operators. Keep
+generated constants that have no checkpoint backing inside the graph.
+Use a fresh output directory when replacing an older export to avoid keeping
+unreferenced `.onnx.data` files.
+
 #### Export precision
 
 Keep each checkpoint weight in its original dtype across slicing, packing and

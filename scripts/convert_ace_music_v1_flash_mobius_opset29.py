@@ -23,7 +23,6 @@ import argparse
 import gc
 import json
 import math
-import warnings
 from pathlib import Path
 
 import numpy as np
@@ -48,48 +47,15 @@ from mobius.components._rotary_embedding import (  # noqa: E402
 from mobius.models.qwen35 import Qwen35DecoderLayer
 
 if __package__:
-    from . import ace_music_generation, export_precision
+    from . import ace_music_generation, export_precision, safetensor_export
+    from .safetensor_export import map_safetensors
 else:
-    import ace_music_generation, export_precision
+    import ace_music_generation, export_precision, safetensor_export
+    from safetensor_export import map_safetensors
 
 OPSET = 29
 IR_VERSION = 14
 STANDARD_OPSET29_CAPS = EpCapabilities(name="standard_opset29", supports_fused_moe=False)
-
-
-# ---------------------------------------------------------------------------
-# Safetensors loading (Windows >4 GiB safe memmap)
-# ---------------------------------------------------------------------------
-
-
-def map_safetensors(path: Path) -> dict[str, torch.Tensor]:
-    """Read-only memmap loader safe for >4 GiB safetensors on Windows."""
-    with open(path, "rb") as file:
-        length = int.from_bytes(file.read(8), "little")
-        header = json.loads(file.read(length))
-    header.pop("__metadata__", None)
-    dtypes = {
-        "BF16": torch.bfloat16,
-        "F16": torch.float16,
-        "F32": torch.float32,
-        "I64": torch.int64,
-    }
-    tensors: dict[str, torch.Tensor] = {}
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        for name, entry in header.items():
-            begin, end = (8 + length + offset for offset in entry["data_offsets"])
-            if entry["dtype"] not in dtypes:
-                raise ValueError(f"{path} weight {name}: unsupported {entry['dtype']}. Add native support before export.")
-            dtype = dtypes[entry["dtype"]]
-            if dtype == torch.float32:
-                export_precision.require_fp32(f"{path} weight {name!r}")
-            if end == begin:
-                tensors[name] = torch.empty(entry["shape"], dtype=dtype)
-                continue
-            data = np.memmap(path, dtype=np.uint8, mode="r", offset=begin, shape=(end - begin,))
-            tensors[name] = torch.from_numpy(data).view(dtype).reshape(entry["shape"])
-    return tensors
 
 
 # ---------------------------------------------------------------------------
@@ -103,8 +69,7 @@ def _normalize_to_standard_opset29(model: ir.Model) -> ir.Model:
     - Rewrites `com.microsoft::CausalConvWithState` -> standard `""` opset 29.
     - Strips `v_num_heads` from standard `LinearAttention` when q==kv==v (matching ONNX 1.24.0 schema).
     - Sets IR version 14 and opset_imports = {"": 29}.
-    - Folds static `Transpose(weight_initializer, perm=[1, 0])` emitted by `mobius.Linear`
-      so runtime avoids transposing multi-MB weights on every step!
+    - Keep checkpoint transposes in the graph so all consumers can share the original bytes.
     """
     graph = model.graph
     for node in list(graph):
@@ -121,35 +86,6 @@ def _normalize_to_standard_opset29(model: ir.Model) -> ir.Model:
                 if q_h == kv_h == v_h:
                     del node.attributes["v_num_heads"]
 
-    # Fold `Transpose(const_2d_init, perm=[1, 0])` directly on initializers (massive speedup).
-    to_remove = []
-    for node in list(graph):
-        if node.op_type == "Transpose" and len(node.inputs) == 1:
-            perm_attr = node.attributes.get("perm")
-            if perm_attr is not None and list(perm_attr.as_ints()) == [1, 0]:
-                inp = node.inputs[0]
-                if inp is not None and inp.is_initializer() and inp.const_value is not None:
-                    out = node.outputs[0]
-                    # Only fold if this initializer is used exclusively by this Transpose node.
-                    if len(inp.uses()) == 1:
-                        arr = inp.const_value.numpy()
-                        if arr.ndim == 2:
-                            t_arr = np.ascontiguousarray(arr.T)
-                            t_val = ir.val(
-                                name=f"{inp.name}_T",
-                                type=ir.TensorType(inp.dtype),
-                                shape=ir.Shape(t_arr.shape),
-                                const_value=ir.tensor(t_arr, name=f"{inp.name}_T"),
-                            )
-                            graph.initializers.pop(inp.name, None)
-                            if "checkpoint_dtype" in inp.meta:
-                                export_precision.record_source(t_val, inp.meta["checkpoint_dtype"])
-                            graph.register_initializer(t_val)
-                            ir.convenience.replace_all_uses_with(out, t_val)
-                            to_remove.append(node)
-    for node in to_remove:
-        graph.remove(node)
-
     graph.opset_imports.clear()
     graph.opset_imports[""] = OPSET
     model.ir_version = IR_VERSION
@@ -157,16 +93,18 @@ def _normalize_to_standard_opset29(model: ir.Model) -> ir.Model:
 
 
 def _source_tensor(name: str, source: torch.Tensor):
-    tensor = tensor_adapters.TorchTensor(source.detach().cpu().contiguous(), name=name)
-    return tensor
+    if source.is_meta:
+        return safetensor_export.external_tensor(name, source)
+    return tensor_adapters.TorchTensor(source.detach().cpu().contiguous(), name=name)
 
 
 def _initializer(gb: GraphBuilder, name: str, source: torch.Tensor) -> ir.Value:
+    source, perm = safetensor_export.contiguous_view(source)
     tensor = _source_tensor(name, source)
     value = ir.val(name, const_value=tensor)
     export_precision.record_source(value, tensor_adapters.from_torch_dtype(source.dtype))
     gb.graph.register_initializer(value)
-    return value
+    return gb.op.Transpose(value, perm=perm) if perm else value
 
 
 def _match_weight_operands(graph: ir.Graph) -> None:
@@ -178,9 +116,14 @@ def _match_weight_operands(graph: ir.Graph) -> None:
             if not output.is_graph_output() and output.dtype in (ir.DataType.BFLOAT16, ir.DataType.FLOAT16):
                 output.type = None
                 output.shape = None
+    native = {v for v in graph.initializers.values() if "checkpoint_dtype" in v.meta}
     for node in list(graph):
+        if node.op_type == "Transpose" and node.inputs[0] in native:
+            node.outputs[0].dtype = node.inputs[0].dtype
+            native.add(node.outputs[0])
+            continue
         weights = [
-            value for value in node.inputs if value is not None and value.is_initializer()
+            value for value in node.inputs if value in native
             and value.dtype in (ir.DataType.BFLOAT16, ir.DataType.FLOAT16)
         ]
         if not weights or node.op_type == "Cast":
@@ -205,12 +148,12 @@ def _match_weight_operands(graph: ir.Graph) -> None:
             )
         for index in ports:
             value = node.inputs[index]
-            if value is None or (value.is_initializer() and value.dtype == dtype):
+            if value is None or (value in native and value.dtype == dtype):
                 continue
-            if value.is_initializer() and value.dtype != dtype:
+            if value in native or value.is_initializer():
                 # Scalar literals such as the offset in OffsetRMSNorm are generated
                 # by the builder. Never reconcile two different source weights.
-                if "checkpoint_dtype" in value.meta or value.const_value.size != 1:
+                if value in native or value.const_value.size != 1:
                     raise ValueError(
                         f"{node.op_type} weights {weights[0].name} ({dtype}) and "
                         f"{value.name} ({value.dtype}) need matching types. "
@@ -231,10 +174,10 @@ def _match_weight_operands(graph: ir.Graph) -> None:
 
 
 def _save_model_external(model: ir.Model, path: Path, *, check: bool = True) -> None:
-    """Save an ir.Model to `path` with weights in `<stem>.onnx.data`."""
+    """Keep checkpoint references and inline only the generated constants."""
     _normalize_to_standard_opset29(model)
     _match_weight_operands(model.graph)
-    export_precision.save_model(model, path, external=True, size_threshold_bytes=1024)
+    export_precision.save_model(model, path)
     if check:
         # Validate ONNX graph structure & opset 29 schema via onnx.checker on file path.
         onnx.checker.check_model(str(path), full_check=True)
@@ -387,7 +330,7 @@ def export_audio_decoder(snapshot: Path, out_dir: Path) -> Path:
     hop = int(cfg.get("hop_size", 480))
     spl = int(cfg.get("samples_per_latent", 1920))
 
-    w = map_safetensors(dec_dir / "weights.safetensors")
+    w = map_safetensors(dec_dir / "weights.safetensors", destination=out_dir / "decoder.safetensors")
 
     gb, op = _start_builder("ace_music_audio_decoder")
 
@@ -542,7 +485,7 @@ def export_audio_decoder(snapshot: Path, out_dir: Path) -> Path:
     model = _finish_model(gb, [pcm])
     out_path = out_dir / "audio_decoder.onnx"
     _save_model_external(model, out_path, check=True)
-    print(f"  saved {out_path} ({out_path.with_name(out_path.name + '.data').stat().st_size / 1e6:.1f} MB)")
+    print(f"  saved {out_path}")
     return out_path
 
 
@@ -598,7 +541,7 @@ def export_text_encoder(
 
         model = _finish_model(gb, [h])
     _save_model_external(model, out_path, check=True)
-    print(f"  saved {out_path} ({out_path.with_name(out_path.name + '.data').stat().st_size / 1e6:.1f} MB)")
+    print(f"  saved {out_path}")
     return out_path
 
 
@@ -681,7 +624,7 @@ def export_dit_prepare(dit_tensors: dict[str, torch.Tensor], out_dir: Path, *, m
     model = _finish_model(gb, [prefix_h, static_tail, music_h])
     out_path = out_dir / "dit_prepare.onnx"
     _save_model_external(model, out_path, check=True)
-    print(f"  saved {out_path} ({out_path.with_name(out_path.name + '.data').stat().st_size / 1e6:.1f} MB)")
+    print(f"  saved {out_path}")
     return out_path
 
 
@@ -952,7 +895,7 @@ def export_dit_step(dit_tensors: dict[str, torch.Tensor], dit_cfg: dict, out_dir
         # Note: F.linear computes x @ W.T + b; passing W = proj_out.weight[:, :, 0].T means W.T = proj_out.weight[:, :, 0]!
         depatched = linear_2d(
             audio_out,
-            dit_tensors["model.proj_out.weight"][:, :, 0].T.contiguous(),
+            dit_tensors["model.proj_out.weight"][:, :, 0].T,
             dit_tensors["model.proj_out.bias"],
             "proj_out",
         )
@@ -969,7 +912,7 @@ def export_dit_step(dit_tensors: dict[str, torch.Tensor], dit_cfg: dict, out_dir
         model = _finish_model(gb, [vel])
     out_path = out_dir / "dit_step.onnx"
     _save_model_external(model, out_path, check=True)
-    print(f"  saved {out_path} ({out_path.with_name(out_path.name + '.data').stat().st_size / 1e6:.1f} MB)")
+    print(f"  saved {out_path}")
     return out_path
 
 
@@ -1132,7 +1075,7 @@ def _build_lm_stage(
 
         model = _finish_model(gb, primary_outputs + present_outputs)
     _save_model_external(model, out_path, check=True)
-    print(f"  saved {out_path} ({out_path.with_name(out_path.name + '.data').stat().st_size / 1e6:.1f} MB)")
+    print(f"  saved {out_path}")
     return out_path
 
 
@@ -1150,8 +1093,8 @@ def export_lm(snapshot: Path, out_dir: Path, *, max_pos: int = ace_music_generat
     ortho_eps = float(loop_cfg.get("ortho_eps", 1e-6))
     arch = _qwen35_arch_config(text_cfg, max_pos=max_pos)
 
-    lm_tensors = map_safetensors(lm_dir / "model.safetensors")
-    loop_tensors = map_safetensors(lm_dir / "loop" / "weights.safetensors")
+    lm_tensors = map_safetensors(lm_dir / "model.safetensors", destination=out_dir / "lm.safetensors")
+    loop_tensors = map_safetensors(lm_dir / "loop" / "weights.safetensors", destination=out_dir / "loop.safetensors")
 
     _build_lm_stage("lm_prelude", arch, range(0, 8), lm_tensors, loop_tensors, ortho_eps, out_dir / "lm_prelude.onnx", music_ids=music_ids, stage="prelude", max_pos=max_pos)
     _build_lm_stage("lm_recurrent_block", arch, range(8, 16), lm_tensors, loop_tensors, ortho_eps, out_dir / "lm_recurrent_block.onnx", music_ids=music_ids, stage="recurrent", max_pos=max_pos)
@@ -1431,7 +1374,7 @@ def _convert_all(snapshot: Path, out_dir: Path, *, only: set[str] | None = None,
     if want("dit") or want("text"):
         dit_dir = snapshot / "dit"
         dit_cfg = json.loads((dit_dir / "config.json").read_text())
-        dit_tensors = map_safetensors(dit_dir / "weights.safetensors")
+        dit_tensors = map_safetensors(dit_dir / "weights.safetensors", destination=out_dir / "dit.safetensors")
         if want("text"):
             print("[2/5] Exporting prompt_encoder.onnx & lyrics_encoder.onnx...")
             export_text_encoder(dit_tensors, dit_cfg, "prompt_encoder", out_dir / "prompt_encoder.onnx")

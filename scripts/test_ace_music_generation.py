@@ -56,6 +56,19 @@ class CodePolicyTest(FloatWorkflowTest):
 
 
 class PackageTest(FloatWorkflowTest):
+    def test_shared_table_counted_once_per_variant(self):
+        from ace_music_generation import _unique_weight_bytes
+
+        spans = [
+            ("lm.safetensors", 400, 500),
+            ("lm.safetensors", 100, 450),
+            ("lm.safetensors", 125, 150),
+            ("lm.safetensors", 100, 450),
+            ("lm.safetensors", 600, 610),
+            ("dit.safetensors", 125, 150),
+        ]
+        self.assertEqual(_unique_weight_bytes(spans), 435)
+
     def test_partial_reexport_rejects_inconsistent_position_tables(self):
         import onnx
         from ace_music_generation import _lm_capacity
@@ -170,7 +183,11 @@ class PackageTest(FloatWorkflowTest):
             "lm_recurrent_block",
             "lm_coda",
         }:
-            (root / f"{key}.onnx.data").write_bytes(bytes(1024))
+            import onnx
+
+            weight = onnx.numpy_helper.from_array(np.zeros(256, dtype=np.float32), "weight")
+            graph = onnx.helper.make_graph([], key, [], [], initializer=[weight])
+            onnx.save(onnx.helper.make_model(graph), root / f"{key}.onnx")
         _publish_variants(
             root,
             package,

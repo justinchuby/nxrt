@@ -2,6 +2,7 @@
 
 import copy
 import json
+import math
 import shutil
 
 import numpy as np
@@ -433,6 +434,38 @@ def _continuation(out_dir, codes):
     return program
 
 
+def _weight_ranges(path):
+    """Read tensor descriptors, never the external payloads."""
+    if not path.is_file():
+        return None
+    model = onnx.load(path, load_external_data=False)
+    ranges = []
+    inline = 0
+    for tensor in model.graph.initializer:
+        size = (math.prod(tensor.dims) * ir.DataType(tensor.data_type).bitwidth + 7) // 8
+        if tensor.data_location != onnx.TensorProto.EXTERNAL:
+            inline += size
+            continue
+        fields = {item.key: item.value for item in tensor.external_data}
+        start = int(fields.get("offset", 0))
+        ranges.append((path.parent / fields["location"], start, start + size))
+    ranges.append((path, 0, inline))
+    return ranges
+
+
+def _unique_weight_bytes(ranges):
+    """Tied heads can be proper subranges of a shared embedding table."""
+    total = 0
+    previous = None
+    end = 0
+    for path, start, stop in sorted(ranges):
+        if previous != path:
+            previous, end = path, 0
+        total += max(0, stop - max(start, end))
+        end = max(end, stop)
+    return total
+
+
 def _publish_variants(
     out_dir,
     package,
@@ -543,15 +576,13 @@ def _publish_variants(
     audio.pipeline_windows(
         stream, out_dir, decoder, stream_first_frames, stream_chunk=stream_chunk_frames
     )
-    # The converter stores each learned graph's weights in one adjacent
-    # .onnx.data shard. Use file sizes without loading weights into Python.
     learned = set(audio.audio_models()) | {
         "lm_prelude",
         "lm_recurrent_block",
         "lm_coda",
     }
-    shards = {
-        key: out_dir / (components[key]["implementation"]["artifact"] + ".data")
+    ranges = {
+        key: _weight_ranges(out_dir / components[key]["implementation"]["artifact"])
         for key in learned
     }
     # Text-only HTTP requests have no application tensor for the render entry.
@@ -658,14 +689,14 @@ def _publish_variants(
                 ]
             if manifest:
                 spec["manifest"] = manifest
-        weights = {shards[key] for key in learned.intersection(workflow["components"])}
+        weights = [ranges[key] for key in learned.intersection(workflow["components"])]
         hardware = dict(package["hardware_requirements"])
-        if all(path.is_file() for path in weights):
-            hardware["weight_memory_mb"] = (
-                sum(path.stat().st_size for path in weights) / 2**20
-            )
+        if all(group is not None for group in weights):
+            hardware["weight_memory_mb"] = _unique_weight_bytes(
+                span for group in weights for span in group
+            ) / 2**20
         else:
-            # Metadata-only fixtures need not have the model shards.
+            # Metadata-only fixtures need not have the learned graphs.
             hardware.pop("weight_memory_mb", None)
         doc = {**doc, "hardware_requirements": hardware}
         (out_dir / filename).write_text(json.dumps(doc, indent=2), encoding="utf-8")

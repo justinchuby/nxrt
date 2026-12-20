@@ -33,6 +33,20 @@ class ExportPrecisionTest(unittest.TestCase):
                 self.assertEqual(actual.data_type, weight.dtype)
                 self.assertEqual(actual.raw_data, np.arange(8, dtype=dtype).tobytes())
 
+    def test_no_repacking_existing_checkpoint_references(self):
+        with tempfile.TemporaryDirectory() as root:
+            model = model_with_weight(np.float16)
+            weight = model.graph.initializers["projection"]
+            weight.const_value = ir.ExternalTensor(
+                "weights.safetensors", 96, 16, ir.DataType.FLOAT16, shape=ir.Shape([8]),
+                name=weight.name, base_dir=root,
+            )
+            path = Path(root) / "model.onnx"
+            for options in ({"external": True}, {"external_data": "weights.bin"}):
+                with self.assertRaisesRegex(ValueError, "weights.safetensors.*original byte ranges"):
+                    precision.save_model(model, path, **options)
+            self.assertFalse(list(Path(root).iterdir()))
+
     def test_reject_before_overwriting_external_data(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "model.onnx"
