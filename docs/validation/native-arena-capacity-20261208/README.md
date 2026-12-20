@@ -50,12 +50,12 @@ cargo +1.100.1 check -p nxrt-engine -p nxrt-session --tests --examples --benches
 cargo +1.100.1 clippy -p nxrt-memory-governor -p nxrt-ep-api -p nxrt-session -p nxrt-engine --no-deps --lib --tests --examples --release --locked --offline -- -D warnings
 ```
 
-The receipt used `native_checkpoint_probe` from `nxrt-engine`. To run its arena
-capacity tests from the current checkout, use the probe's new package and enable
-its `checkpoint` feature:
+The receipt used `native_checkpoint_probe` from `onnx-genai-engine`. To run its
+arena capacity tests from the current checkout, use the `nxrt-bench` package
+with its `checkpoint` feature:
 
 ```sh
-cargo +1.100.1 test -p nxrt-bench --features checkpoint --example native_checkpoint_probe arena_capacity_tests --release --locked --offline
+cargo +1.100.1 test -p nxrt-bench --no-default-features --features checkpoint --example native_checkpoint_probe arena_capacity_tests --release --locked --offline
 ```
 
 For the exact
