@@ -2574,3 +2574,49 @@ fn expand_model_function_nodes_inlines_declined_call_and_refreshes_shapes() {
         !expand_model_function_nodes(&mut graph, &[add_id], &OnnxLoadLimits::default()).unwrap()
     );
 }
+
+#[test]
+fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
+    let mut graph = build_chain(&["Relu", "Abs", "Neg"]);
+    graph.ir_version = Some(9);
+    let providers = vec![accel_slot(0, vec!["Relu", "Neg"]), cpu_slot(1)];
+    let limits = OnnxLoadLimits::default();
+    let x = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
+    let feeds = [("x", &x)];
+    let expected = reference(&graph, &feeds);
+    for (conversion, cpu_version) in [
+        (crate::OpsetConversionPolicy::Auto, 29),
+        (crate::OpsetConversionPolicy::None, 17),
+    ] {
+        let plan = plan(&graph, &providers, &limits).unwrap();
+        let mut exec = HeterogeneousExecutor::build_with_logging(
+            plan,
+            &graph,
+            &weights(),
+            &providers,
+            None,
+            false,
+            crate::PreparationOptions {
+                conversion,
+                ..Default::default()
+            },
+            &limits,
+            None,
+        )
+        .unwrap();
+        assert_eq!(exec.graph().opset_import(""), Some(17));
+        assert_eq!(exec.partitions.len(), 3);
+        for partition in &exec.partitions {
+            let candidate = partition.executor.graph();
+            let version = if partition.partition.ep == EpId(1) {
+                cpu_version
+            } else {
+                17
+            };
+            assert_eq!(candidate.opset_import(""), Some(version));
+            assert_eq!(candidate.ir_version, Some(9));
+        }
+        assert_byte_identical(&exec.run(&feeds).unwrap(), &expected);
+        assert_eq!(exec.last_transfer_count, 2);
+    }
+}
