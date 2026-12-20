@@ -6,6 +6,8 @@ on:
       - ".github/workflows/drift-ep.yml"
       - ".github/scripts/drift_cargo_artifacts.py"
       - ".github/scripts/test_drift_cargo_artifacts.py"
+      - "python/nxrt-ep-drift/**"
+      - "xtask/**"
       - "Cargo.lock"
       - "Cargo.toml"
       - "crates/nxrt-engine/**"
@@ -46,15 +48,12 @@ jobs:
           - os: ubuntu-24.04
             backend: opencl
             library: libnxrt_drift_opencl.so
-            plugin: libnxrt_ep_drift_plugin.so
           - os: windows-2025
             backend: opencl
             library: nxrt_drift_opencl.dll
-            plugin: nxrt_ep_drift_plugin.dll
           - os: macos-15
             backend: metal
             library: libnxrt_drift_metal.dylib
-            plugin: libnxrt_ep_drift_plugin.dylib
 
     steps:
       - uses: actions/checkout@v7
@@ -84,20 +83,30 @@ jobs:
         env:
           BACKEND: ${{ matrix.backend }}
           BACKEND_LIBRARY: ${{ matrix.library }}
-          PLUGIN_LIBRARY: ${{ matrix.plugin }}
         run: |
-          mkdir -p drift-artifacts
+          mkdir -p drift-runtime
           "$DRIFT_CRATE/native/build-backend.sh" "$DRIFT_CHECKOUT" "$BACKEND" \
-            "drift-artifacts/$BACKEND_LIBRARY" -- --jobs=4
-          cargo build --locked --release -p nxrt-ep-drift-plugin --lib
+            "drift-runtime/$BACKEND_LIBRARY" -- --jobs=4
           cargo test --locked --release -p nxrt-ep-drift-plugin --lib
-          cp "target/release/$PLUGIN_LIBRARY" drift-artifacts/
       - name: Build Linux OpenGL ES backend
         if: runner.os == 'Linux'
         shell: bash
         run: |
           "$DRIFT_CRATE/native/build-backend.sh" "$DRIFT_CHECKOUT" opengl_es \
-            drift-artifacts/libnxrt_drift_opengl_es.so -- --jobs=4
+            drift-runtime/libnxrt_drift_opengl_es.so -- --jobs=4
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build relocatable Drift plugin and install the platform wheel
+        shell: bash
+        run: |
+          cargo test --locked -p xtask --bin xtask build_ep::
+          cp "$DRIFT_CHECKOUT/LICENSE" drift-runtime/ML-Drift-LICENSE
+          cargo xtask build-ep drift --bundle-runtime drift-runtime --output drift-artifacts
+          python -m pip wheel --no-deps ./python/nxrt-ep-drift -w drift-artifacts
+          python -m pip install --no-deps drift-artifacts/*.whl
+          python -c "import ctypes, nxrt_ep_drift as ep; assert ctypes.CDLL(ep.get_library_path()).CreateEpFactories"
+
       - name: Run strict Session on Linux Mesa software OpenGL ES
         if: runner.os == 'Linux'
         shell: bash
@@ -106,8 +115,7 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "true"
           NXRT_ML_DRIFT_TEST_DEVICE: opengl_es
         run: |
-          export NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/drift-artifacts/libnxrt_drift_opengl_es.so"
-          export NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/drift-artifacts/libnxrt_ep_drift_plugin.so"
+          export NXRT_ML_DRIFT_TEST_PLUGIN="$(python -c 'import nxrt_ep_drift as ep; print(ep.get_library_path())')"
           for test in strict_matrix_admission strict_cdist_and_inverse strict_matrix_cpu_fallback strict_tensor_scatter strict_rms_admission strict_projection_accounting strict_recurrent_admission strict_narrow_swish strict_range strict_session strict_numeric_cast; do
             log="drift-artifacts/${test//_/-}.log"
             cargo test --locked --release -p nxrt-ep-drift-plugin \
@@ -163,6 +171,8 @@ jobs:
             drift::tests::decoder_block::metal_matrix_input_rebinds_shared_rows \
             | tee drift-artifacts/matrix-input-metal.log
           grep -F '4 passed; 0 failed' drift-artifacts/matrix-input-metal.log
+          unset NXRT_ML_DRIFT_BACKEND_LIBRARY
+          export NXRT_ML_DRIFT_TEST_PLUGIN="$(python -c 'import nxrt_ep_drift as ep; print(ep.get_library_path())')"
           NXRT_DRIFT_METAL_TIMING=1 cargo test --locked --release \
             -p nxrt-ep-drift-plugin --test strict_session -- \
             strict_mapped_half_projection --exact --ignored --nocapture \
@@ -173,6 +183,7 @@ jobs:
             test "$(grep -c 'host_weight_upload_bytes=0 .*imported_mappings=1 ' "$log")" = 6
             test "$(grep -c 'mapped_fallback_bytes=0 .*repacked_bytes=0 .*in_copies=0/0 .*mapped_inputs=1 .*graph_nodes=1 ' "$log")" = 6
           fi
+          export NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/drift-artifacts/libnxrt_drift_metal.dylib"
           for mode in 0 1; do
             NXRT_DRIFT_COMPILE_PARTITION="$mode" cargo test --locked --release \
               -p nxrt-ep-drift-plugin --test strict_session -- \

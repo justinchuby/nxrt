@@ -11,22 +11,30 @@ Use the ML Drift revision pinned in the [build workflow](../../.github/workflows
 Build and deploy the backend and plugin from the same nxrt revision.
 
 ```sh
-crates/nxrt-ep-drift-plugin/native/build-backend.sh \
-  /path/to/ml-drift metal "$PWD/libnxrt_drift_metal.dylib"
-cargo build --locked --release -p nxrt-ep-drift-plugin --lib
+mkdir -p drift-runtime
+crates/nxrt-ep-drift-plugin/native/build-backend.sh /path/to/ml-drift metal drift-runtime/libnxrt_drift_metal.dylib
+cp /path/to/ml-drift/LICENSE drift-runtime/ML-Drift-LICENSE
+cargo xtask build-ep drift --bundle-runtime drift-runtime --output drift-artifacts
 ```
-
-The build workflow also covers OpenCL, OpenGL ES, and WebGPU.
 
 ## Load the plugin
 
-Set `NXRT_ML_DRIFT_BACKEND_LIBRARY` to the backend library and register the
-Rust plugin as `ml_drift:metal` through `PluginExecutionProvider`.
-For native GenAI applications using environment configuration, set:
+Move the directory as a unit. Register the absolute path to the plugin as
+`ml_drift:metal` through `PluginExecutionProvider`. The default Cargo feature
+`bundle-runtime` resolves the selected backend beside the loaded plugin.
+A registration without a backend name works if there is exactly one backend.
+Use `NXRT_ML_DRIFT_BACKEND_LIBRARY` only to override discovery or when building
+with `--no-default-features`. The backend must match the registration name.
+
+The [native build command](../../docs/architecture/PLUGIN_DISTRIBUTION.md) also
+supports external runtimes. To build the [Python wheel](../../python/nxrt-ep-drift),
+run `python -m pip wheel --no-deps ./python/nxrt-ep-drift` from the workspace root
+after staging the plugin, backend and ML Drift license.
+
+For native GenAI applications using environment configuration, set
 
 ```sh
-export NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/libnxrt_drift_metal.dylib"
-export NXRT_EP="plugin:$PWD/target/release/libnxrt_ep_drift_plugin.dylib|name=ml_drift:metal|device=GPU"
+export NXRT_EP="plugin:$PWD/drift-artifacts/libnxrt_ep_drift_plugin.dylib|name=ml_drift:metal|device=GPU"
 export NXRT_ORT_SESSION_OPTIONS='session.disable_cpu_ep_fallback=1'
 ```
 

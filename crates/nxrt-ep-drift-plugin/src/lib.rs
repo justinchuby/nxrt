@@ -1,4 +1,4 @@
-//! ORT-style plugin callbacks backed by an explicitly selected ML Drift library.
+//! ORT-style plugin callbacks backed by a bundled or explicitly selected ML Drift library.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
@@ -3330,19 +3330,55 @@ unsafe fn factory_error(api_base: *const ort::OrtApiBase, error: &str) -> *mut o
     unsafe { create_status(ort::ORT_FAIL, message.as_ptr()) }
 }
 
+#[cfg(feature = "bundle-runtime")]
+fn bundled_backend(
+    dir: Option<&Path>,
+    expected: Option<&[u8]>,
+) -> std::result::Result<PathBuf, String> {
+    let dir = dir.ok_or_else(|| {
+        format!("Cannot locate the Drift plugin. Register its absolute path or set {BACKEND_PATH}")
+    })?;
+    // Registration names are supplied by the host. Only fixed filenames may
+    // reach the loader, even for malformed or non-UTF-8 registrations.
+    let candidates = ["metal", "opencl", "opengl_es", "webgpu"];
+    let mut paths = candidates
+        .iter()
+        .filter(|name| expected.is_none_or(|id| id == name.as_bytes()))
+        .map(|name| dir.join(libloading::library_filename(format!("nxrt_drift_{name}"))))
+        .filter(|path| path.is_file());
+    match (paths.next(), paths.next()) {
+        (Some(path), None) => Ok(path),
+        (Some(_), Some(_)) => Err(format!(
+            "Multiple Drift backends in {}. Register ml_drift:<backend> or set {BACKEND_PATH}",
+            dir.display()
+        )),
+        _ => Err(format!(
+            "Missing Drift backend {} beside the plugin in {}. Install the matching runtime or set {BACKEND_PATH}",
+            expected.map(String::from_utf8_lossy).unwrap_or_default(),
+            dir.display()
+        )),
+    }
+}
+
 fn selected_backend(
     registration: Option<&CStr>,
 ) -> std::result::Result<(PathBuf, Backend), String> {
-    let path = std::env::var_os(BACKEND_PATH)
-        .map(PathBuf::from)
-        .ok_or_else(|| format!("Set {BACKEND_PATH} to a built ML Drift backend library"))?;
+    let expected = registration.and_then(|name| name.to_bytes().strip_prefix(b"ml_drift:"));
+    let path = match std::env::var_os(BACKEND_PATH) {
+        Some(path) => PathBuf::from(path),
+        #[cfg(feature = "bundle-runtime")]
+        None => bundled_backend(nxrt_ep_plugin::pin::plugin_directory().as_deref(), expected)?,
+        #[cfg(not(feature = "bundle-runtime"))]
+        None => return Err(format!("Set {BACKEND_PATH} or rebuild with bundle-runtime")),
+    };
     let backend = Backend::load(&path).map_err(|error| error.to_string())?;
-    if let Some(expected) = registration.and_then(|name| name.to_bytes().strip_prefix(b"ml_drift:"))
+    if let Some(expected) = expected
         && expected != backend.name.as_bytes()
     {
         return Err(format!(
-            "Requested ML Drift backend '{}' but {BACKEND_PATH} points to '{}'; select the matching library",
+            "Requested ML Drift backend '{}' but {} provides '{}'; select the matching library",
             String::from_utf8_lossy(expected),
+            path.display(),
             backend.name,
         ));
     }
@@ -3454,6 +3490,32 @@ pub unsafe extern "C" fn ReleaseEpFactory(factory: *mut ort::OrtEpFactory) -> *m
 mod tests {
     use super::*;
     use nxrt_ir::{Attribute, NodeId, ValueId};
+
+    #[cfg(feature = "bundle-runtime")]
+    #[test]
+    fn bundled_backend_selects_only_known_siblings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Some(tmp.path());
+        let metal = tmp
+            .path()
+            .join(libloading::library_filename("nxrt_drift_metal"));
+        let cl = tmp
+            .path()
+            .join(libloading::library_filename("nxrt_drift_opencl"));
+        assert!(
+            bundled_backend(dir, None)
+                .unwrap_err()
+                .contains(BACKEND_PATH)
+        );
+        std::fs::write(&metal, []).unwrap();
+        assert_eq!(bundled_backend(dir, None).unwrap(), metal);
+        assert!(bundled_backend(dir, Some(b"opencl")).is_err());
+        assert!(bundled_backend(dir, Some(b"../metal")).is_err());
+        std::fs::write(&cl, []).unwrap();
+        assert!(bundled_backend(dir, None).unwrap_err().contains("Multiple"));
+        assert_eq!(bundled_backend(dir, Some(b"opencl")).unwrap(), cl);
+        assert_eq!(bundled_backend(dir, Some(b"metal")).unwrap(), metal);
+    }
 
     #[test]
     fn region_defaults_resolve_version_without_padding_ports() {

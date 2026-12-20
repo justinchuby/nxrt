@@ -19178,10 +19178,6 @@ fn check_signal_windows(
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_signal_windows() -> anyhow::Result<()> {
-    anyhow::ensure!(
-        std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY").is_some(),
-        "Set NXRT_ML_DRIFT_BACKEND_LIBRARY to the native Drift backend library"
-    );
     let path = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").ok_or_else(|| {
             anyhow::anyhow!("Set NXRT_ML_DRIFT_TEST_PLUGIN to the nxrt Drift EP plugin library")
@@ -22926,10 +22922,6 @@ fn strict_recurrent_admission() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_session() -> anyhow::Result<()> {
-    anyhow::ensure!(
-        std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY").is_some(),
-        "Set NXRT_ML_DRIFT_BACKEND_LIBRARY to the native Drift backend library"
-    );
     let path = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").ok_or_else(|| {
             anyhow::anyhow!("Set NXRT_ML_DRIFT_TEST_PLUGIN to the nxrt Drift EP plugin library")
@@ -22973,7 +22965,9 @@ fn strict_session() -> anyhow::Result<()> {
     if is_metal {
         let backend = std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY")
             .map(PathBuf::from)
-            .expect("backend path validated above");
+            .unwrap_or_else(|| {
+                path.with_file_name(libloading::library_filename("nxrt_drift_metal"))
+            });
         check_metal_shared_tensor_handoff(build, &backend)?;
         check_metal_shared_tensor_batch(build, &backend)?;
     }

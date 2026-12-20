@@ -769,6 +769,22 @@ impl WheelSearch {
 
     fn begin_probe(&mut self) {
         if matches!(self, Self::Unconfigured) {
+            // An explicit host configuration takes precedence. A native
+            // distribution carries nvidia/ next to the plugin. Wheels install
+            // it alongside the nxrt_ep_cuda package in site-packages.
+            #[cfg(feature = "cuda")]
+            if let Some(dir) = nxrt_ep_plugin::pin::plugin_directory() {
+                let root = if cfg!(feature = "bundle-runtime") {
+                    Some(dir.as_path())
+                } else if dir.ends_with("nxrt_ep_cuda") {
+                    dir.parent()
+                } else {
+                    None
+                };
+                if let Some(root) = root.filter(|path| path.join("nvidia").is_dir()) {
+                    nxrt_ep_cuda::set_wheel_search_paths([root.to_owned()]);
+                }
+            }
             *self = Self::ProbedWithoutRoots;
         }
     }
