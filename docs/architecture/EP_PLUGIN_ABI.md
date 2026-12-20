@@ -10,6 +10,15 @@ Every EP plugin `cdylib` speaks the **standard ONNX Runtime Plugin EP C ABI** as
 - **Third-party compatibility**: Any standard ORT EP plugin loads into `nxrt` with zero nxrt-specific exports.
 - **Upstream compatibility**: First-party plugins (`nxrt-ep-cpu-plugin`, `nxrt-ep-cuda-plugin`, `nxrt-ep-drift-plugin`) remain standard ORT EP plugins usable inside upstream ONNX Runtime.
 
+The Rust wire declarations live in [`nxrt-api`](../../crates/nxrt-api/README.md)
+and are shared by the Native host and plugin exports. They retain the ORT wire
+names and callback layout without requiring the ORT SDK, a reference runtime,
+or build-time binding generation. `nxrt-ep-api::abi` implements the Native
+host side; the ORT reference adapter is a separate consumer of the same
+declarations. For C or C++, the nxrt extension headers forward-declare opaque
+handles. Code that accesses the full `OrtApi` table must include the matching
+ABI header explicitly.
+
 ### Single Extension Discovery Entry Point (`nxrt_ep_query_extensions_v1`)
 
 Plugins that opt into nxrt-native capabilities export **one** additional C symbol alongside `CreateEpFactories`:
