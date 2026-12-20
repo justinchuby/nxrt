@@ -916,6 +916,16 @@ fn packed_bank_admission_respects_transport_and_partition_boundaries() {
     ));
     assert!(admits_source(&g));
     assert!(!admits_default_whole_partition(&g));
+    let product = g.value(y).producer().unwrap();
+    let mut gemm = g.node(product).clone();
+    gemm.op_type = "Gemm".into();
+    gemm.set_input(1, Some(decoded));
+    gemm.attributes.insert("transB".into(), Attribute::Int(1));
+    g.replace_node(product, gemm);
+    g.remove_node(g.value(rhs).producer().unwrap());
+    g.validate().unwrap();
+    assert!(admits_source(&g));
+    assert!(!admits_default_whole_partition(&g));
     let z = g.create_value(DataType::Float32, static_shape([1, 2]));
     g.insert_node(Node::new(NodeId(3), "Neg", vec![Some(y)], vec![z]));
     g.set_outputs(vec![z]);
@@ -931,10 +941,9 @@ pub(crate) fn admits_default_whole_partition(graph: &Graph) -> bool {
     // Prefer a single dedicated packed kernel when it covers the entire
     // partition. Larger graphs retain whole-graph fusion and device residency.
     if graph.outputs().iter().all(|&id| {
-        graph
-            .value(id)
-            .producer()
-            .is_some_and(|p| graph.node(p).op_type == "MatMul")
+        graph.value(id).producer().is_some_and(|p| {
+            nxrt_optimizer::packed_matmul::is_projection_candidate(graph, graph.node(p))
+        })
     }) && graph
         .nodes()
         .values()

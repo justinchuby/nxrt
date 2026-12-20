@@ -743,7 +743,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         Inline,
         Mapped,
     }
-    for (dtype, k, n, source) in [
+    for ((dtype, k, n, source), gemm) in [
         (DataType::Uint8, 352, 5, Source::Runtime),
         (DataType::Uint8, 352, 32, Source::Runtime),
         // Cover the second subgroup iteration with one remaining packed block.
@@ -759,7 +759,11 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         (DataType::Uint8, 512, 133, Source::Inline),
         // The FP32 bank starts eight bytes into a sixteen-byte vector.
         (DataType::Uint8, 384, 133, Source::Inline),
-    ] {
+        (DataType::Uint8, 512, 133, Source::Mapped),
+    ]
+    .into_iter()
+    .flat_map(|case| [(case, false), (case, true)])
+    {
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 29);
         let rows = Dim::Symbolic(graph.intern_symbol("rows"));
@@ -865,7 +869,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         ));
         let swiglu = n == 32;
         let mut down_input = None;
-        let second = if dtype == DataType::Uint8 {
+        let second = if dtype == DataType::Uint8 && source != Source::Mapped {
             let width = if swiglu {
                 n
             } else if k == 384 {
@@ -1067,6 +1071,30 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
             .execution_provider(cpu.clone())
             .option("optimization", "none")
             .build()?;
+        // Compare both graph encodings to the same explicit CPU reference.
+        if gemm {
+            let projections: Vec<_> = graph
+                .nodes()
+                .values()
+                .filter(|node| node.op_type == "MatMul")
+                .cloned()
+                .collect();
+            for mut projection in projections {
+                let transpose = graph
+                    .value(projection.inputs()[1].unwrap())
+                    .producer()
+                    .unwrap();
+                projection.op_type = "Gemm".into();
+                projection.set_input(1, graph.node(transpose).inputs()[0]);
+                projection
+                    .attributes
+                    .insert("transB".into(), Attribute::Int(1));
+                graph.replace_node(projection.id(), projection);
+                graph.remove_node(transpose);
+            }
+            graph.validate().unwrap();
+        }
+        let source_nodes = graph.num_nodes();
         let mut session = InferenceSession::builder()
             .model_graph(graph, store)
             .execution_provider(provider.clone())
@@ -1086,7 +1114,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
                 .context("missing plugin node")?;
             let source = nxrt_session::plugin_interop::plugin_shape_graph(node)
                 .context("missing plugin source graph")?;
-            assert_eq!(source.nodes().len(), if swiglu { 11 } else { 6 });
+            assert_eq!(source.nodes().len(), source_nodes);
         }
         let weights = Tensor::from_raw(dtype, weight_shape, &bytes)?;
         for rows in [1, 1, 19, 2, 2] {
@@ -1111,7 +1139,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
             assert_eq!(
                 unsafe { runs() },
                 before + expected.len(),
-                "packed rewrite did not execute"
+                "packed rewrite did not execute for {dtype:?} {source:?} K={k} N={n} gemm={gemm}"
             );
             assert_eq!(actual.len(), expected.len());
             for (actual, expected) in actual.iter().zip(expected) {
@@ -1124,7 +1152,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
                 {
                     anyhow::ensure!(
                         (actual - expected).abs() <= 0.0002 * expected.abs().max(1.0),
-                        "{dtype:?} {source:?} K={k} N={n} rows={rows} output[{index}], expected {expected}, got {actual}"
+                        "{dtype:?} {source:?} K={k} N={n} gemm={gemm} rows={rows} output[{index}], expected {expected}, got {actual}"
                     );
                 }
             }
