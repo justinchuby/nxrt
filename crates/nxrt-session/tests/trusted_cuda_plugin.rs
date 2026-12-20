@@ -263,6 +263,40 @@ fn configured_cuda_standard_attention_preserves_mask_semantics()
                 reason.contains("mask") && reason.contains("Int64"),
                 "{reason}"
             );
+        } else if let Some(dtype) = dtype {
+            let raw = match dtype {
+                DataType::Float32 => [-1_f32, 1., f32::NEG_INFINITY, f32::NEG_INFINITY]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+                DataType::Float16 | DataType::BFloat16 => {
+                    let (one, inf): (u16, u16) = if dtype == DataType::Float16 {
+                        (0x3c00, 0xfc00)
+                    } else {
+                        (0x3f80, 0xff80)
+                    };
+                    [one | 0x8000, one, inf, inf]
+                        .into_iter()
+                        .flat_map(u16::to_le_bytes)
+                        .collect()
+                }
+                _ => unreachable!(),
+            };
+            let mask = Tensor::from_raw(dtype, SHAPE.to_vec(), &raw)?;
+            let inputs = [("q", &q), ("v", &v), ("mask", &mask)];
+            let actual = device.run(&inputs)?[0].to_vec_f32();
+            let control = host.run(&inputs)?[0].to_vec_f32();
+            let p = 1. / (1. + (-2_f32).exp());
+            let expected = [2. + 8. * p, 4. + 10. * p, 0., 0.];
+            assert_eq!(&actual[2..], &[0., 0.], "fully masked row: {dtype:?}");
+            for (actual, (control, expected)) in
+                actual.into_iter().zip(control.into_iter().zip(expected))
+            {
+                assert!(
+                    (actual - expected).abs() < 1e-5 && (actual - control).abs() < 1e-5,
+                    "additive mask {dtype:?}: CUDA {actual}, CPU {control}, expected {expected}"
+                );
+            }
         }
     }
 
