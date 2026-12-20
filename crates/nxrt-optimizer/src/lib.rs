@@ -23,15 +23,10 @@
 //! schedule it themselves so private fused ops are introduced only when the
 //! selected provider can run them.
 //!
-//! ### Deferred (Phase 2b / Phase 3)
-//!
-//! The full pipeline in `docs/architecture/ORT2.md` §18.1 also lists passes that depend on
-//! crates or analyses not yet built. They are intentionally **not** implemented
-//! here and are listed in [`default_passes`]'s source in their eventual
-//! pipeline position: `ShapeInference` (the loader owns inference for now),
-//! `AttentionFusionPass`, `LayoutPropagation`, `PlacementOptimizer`,
-//! `TransferInsertion`, `InPlaceDetection`, `MemoryPlanning`,
-//! `CudaGraphRegionDetection`, and `OverlapScheduling`.
+//! The shared native EP helper selects [`default_passes`] for basic
+//! optimization and [`standard_fusion_passes_with_config`] for full
+//! optimization. [`run_folding_passes`] accepts a shape refresh callback
+//! so the caller can supply ONNX inference after folding.
 
 #![forbid(unsafe_code)]
 
@@ -64,9 +59,8 @@ pub use pass::{run_folding_passes, run_passes};
 pub use recognition::RecognitionRule;
 pub use standard_fusion::{StandardOpFusion, StandardOpFusionConfig};
 
-/// Device-independent optimization pipeline including pre-EP
-/// `com.microsoft` lowering and portable standard `ai.onnx` opset 17–29
-/// operator fusion:
+/// Portable passes for providers that opt into full optimization.
+/// Session ingress can run [`MicrosoftDomainLowering`] separately.
 ///
 /// ```text
 /// GroupedMatMulTransposeFusion → ConstantFolding → DeadNodeElimination → MicrosoftDomainLowering → StandardOpFusion → ConstantFolding → DeadNodeElimination
@@ -101,22 +95,8 @@ pub fn standard_fusion_passes_with_config(
     ]
 }
 
-/// The device-independent Phase-1 pass pipeline, in run order.
-///
-/// ```text
-/// ConstantFolding  →  DeadNodeElimination
-/// ```
-///
-/// Constant folding runs first so it can materialize shape-computation
-/// constants, then dead-node elimination prunes any node left unreachable, and
-/// then dead-node elimination prunes any node left unreachable. Operator fusion
-/// is provider-scoped because its replacements change the operator set.
-///
-/// **Deferred passes** (each in its eventual pipeline slot; see the crate-level
-/// docs for why): after `ConstantFolding` would come `ShapeInference`; after
-/// provider-scoped fusion would come `AttentionFusionPass`, then `LayoutPropagation`,
-/// `PlacementOptimizer`, `TransferInsertion`, `InPlaceDetection`,
-/// `MemoryPlanning`, `CudaGraphRegionDetection`, and `OverlapScheduling`.
+/// Fold constants, then remove unreachable nodes. Providers can use this
+/// sequence under the folding-only limit. Fusion requires a separate choice.
 pub fn default_passes() -> Vec<Box<dyn OptimizationPass>> {
     vec![
         Box::new(ConstantFolding),

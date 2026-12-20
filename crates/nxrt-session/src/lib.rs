@@ -718,7 +718,7 @@ pub struct WarmupShape {
 /// runtime behaviour is byte-identical to a build with no precision knob at all.
 ///
 /// [`DecodePrecision::Fp16`] requests a whole-decoder fp32→fp16 rewrite (see
-/// [`fp16_decode`]). It only takes effect on a GPU device and only for an
+/// `fp16_decode`). It only takes effect on a GPU device and only for an
 /// fp32-activation int4/block-32 quantized decoder (fp32-scale `MatMulNBits`);
 /// for every other model — including native fp16-activation models — it is a
 /// strict no-op, leaving the graph bit-identical.
@@ -734,23 +734,20 @@ pub enum DecodePrecision {
     Fp16,
 }
 
-/// Graph-optimization level for the session's `optimize` pipeline stage
-/// (`docs/architecture/ORT2.md` §18). Selected via the generic `"optimization"` session
-/// option (see [`SessionBuilder::option`]).
-///
-/// The default lets the selected provider optimize its private candidate.
-/// A source provider keeps its input graph. Explicit strict conversion and required ingress lowering run before provider selection.
-/// Provider-private compilation passes remain separate.
+/// Limit portable graph rewrites with the `"optimization"` option on
+/// [`SessionBuilder::option`]. Each provider chooses passes for its private
+/// candidate. The default provider hook leaves the candidate unchanged.
+/// Required partition handling and provider-specific compilation remain separate.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OptimizationLevel {
-    /// No passes — the `optimize` stage is a strict no-op escape hatch.
+    /// Skip ingress lowering and the provider optimization hook.
     None,
-    /// Structure-preserving passes only: constant folding then dead-node
-    /// elimination. No operator lowering or fusion, so the op set the executor
-    /// sees is a subset of the loaded graph's.
+    /// Skip ingress lowering. Allow only constant folding and dead-node
+    /// elimination in the hook, preserving operator versions.
     Basic,
-    /// Invoke the selected provider’s own graph optimizations.
+    /// Lower eligible Microsoft operators at ingress and allow the provider
+    /// to select portable optimizations, including fusion.
     #[default]
     All,
 }
@@ -1212,13 +1209,14 @@ impl SessionBuilder {
     /// | `"ep.context_file_path"`| any path                     | `<orig>_ctx.onnx` | Output path for the generated context model. |
     /// | `"ep.context_embed_mode"`| `"0"` (external) / `"1"` (embed) | `"1"` | How the compiled blob is stored in each EPContext node. |
     ///
-    /// `"all"` invokes the selected provider's graph optimizations.
-    /// `"basic"` limits the provider to folding and dead-node elimination.
-    /// `"none"` skips both paths. Partition and compilation passes still run.
-    /// Strict conversion requires a complete upgrade before placement.
+    /// `"optimization"` limits the provider hook. The default hook leaves the
+    /// candidate unchanged. See [`OptimizationLevel`] for each level.
+    /// `"opset_conversion" = "strict"` requires `"optimization" = "all"` and
+    /// a complete upgrade before placement.
     /// Automatic conversion upgrades only opted-in candidates and accepts
     /// later operand types when semantics and provider support permit it.
-    /// Export suppresses automatic upgrades. Use `"none"` for authored versions.
+    /// Export suppresses automatic upgrades. Set `"opset_conversion"` to
+    /// `"none"` to preserve authored versions while allowing folding.
     pub fn option(mut self, key: &str, value: &str) -> Self {
         self.options.insert(key.to_string(), value.to_string());
         self
@@ -2582,7 +2580,7 @@ impl InferenceSession {
 
     /// Build a session directly from an in-memory IR [`Graph`](nxrt_ir::Graph).
     ///
-    /// Initializer bytes are read from the graph's inline [`WeightRef`]s, so no
+    /// Initializer bytes are read from the graph's inline [`WeightRef`](nxrt_ir::WeightRef)s, so no
     /// on-disk model or weight store is required. Useful for programmatically
     /// constructed graphs and tests.
     pub fn from_graph(mut graph: nxrt_ir::Graph) -> Result<Self> {
@@ -2616,8 +2614,8 @@ impl InferenceSession {
     /// with a caller-supplied execution provider and weight store.
     ///
     /// Like [`Self::from_graph`] but lets the caller choose the execution
-    /// provider (e.g. a native CUDA EP) and supply the [`WeightStore`] whose
-    /// mmap backs the graph's initializer [`WeightRef`]s. This is how the MTP
+    /// provider (e.g. a native CUDA EP) and supply the [`WeightStore`](nxrt_loader::WeightStore) whose
+    /// mmap backs the graph's initializer [`WeightRef`](nxrt_ir::WeightRef)s. This is how the MTP
     /// draft LM-head projection reuses the target model's already-loaded int4
     /// `MatMulNBits` initializers zero-copy on the native CUDA EP, without
     /// re-exporting a sidecar or dequantising the weight host-side.
@@ -3418,7 +3416,7 @@ impl InferenceSession {
     /// Bind a persistent buffer the **caller** allocated on this session's
     /// execution device.
     ///
-    /// [`Session::allocate_device_binding`] has the execution provider allocate,
+    /// [`Self::allocate_device_binding`] has the execution provider allocate,
     /// which puts the bytes outside any budget kept elsewhere. This entry point
     /// is for the opposite arrangement: a memory manager owns the allocation and
     /// lends it to the session, so device memory can be leased, pooled, or

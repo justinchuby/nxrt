@@ -1,7 +1,7 @@
 //! Planar block-scaled quantized weight formats for DeepSeek-V4 (Mobius #602 B2).
 //!
 //! Two native checkpoint layouts that the interleaved single-tensor
-//! [`BlockFormat`](super::block_quantized_matmul::BlockFormat) family cannot
+//! `BlockFormat` family cannot
 //! represent, because each stores its block scales in a **separate** tensor (an
 //! auxiliary scale bank) rather than inline with the packed weight bytes:
 //!
@@ -19,7 +19,7 @@
 //!    byte layout is *planar* — the nibbles and the scales live in two distinct
 //!    tensors, unlike the interleaved llama.cpp `block_mxfp4` (`QK=32`, 17
 //!    bytes/block = 1 E8M0 byte + 16 nibble bytes) that
-//!    [`BlockFormat::Mxfp4`](super::block_quantized_matmul::BlockFormat::Mxfp4)
+//!    `BlockFormat::Mxfp4`
 //!    decodes. This module deliberately does **not** transcode planar into
 //!    interleaved; it decodes the planar bytes directly.
 //!
@@ -112,7 +112,7 @@ fn bank_identity(
 
 /// A planar block-scaled weight format: a packed weight tensor plus a separate
 /// UE8M0 scale bank. Distinct from the interleaved single-tensor
-/// [`BlockFormat`](super::block_quantized_matmul::BlockFormat) family.
+/// `BlockFormat` family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PlanarBlockFormat {
     /// `F8_E4M3` weight + 2D `F8_E8M0` block scale.

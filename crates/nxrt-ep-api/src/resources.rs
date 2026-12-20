@@ -370,7 +370,7 @@ impl ExecutionResources {
     /// Merge loader-admitted immutable sources into a fresh cold context.
     ///
     /// Checks every mapped source in `store`, including mappings unused by the
-    /// graph. Recognized [`crate::ResourceMappingAdmission`] receipts must belong
+    /// graph. Recognized [`crate::sources::ResourceMappingAdmission`] receipts must belong
     /// to this context's resource domain; a foreign domain fails preparation.
     /// Unknown/custom receipts are not certified and remain eligible for copying.
     /// The original context and its scopes remain unchanged. Existing sources

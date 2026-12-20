@@ -356,7 +356,7 @@ pub fn record_kernel_metrics(
 /// worker's own trace lane and shows the parallel decomposition that the single
 /// op-span flattens away.
 ///
-/// Two things keep this affordable. It is gated at [`TraceVerbosity::Full`], so
+/// Two things keep this affordable. It is gated at [`TraceVerbosity::Full`](nxrt_tracer::TraceVerbosity::Full), so
 /// the default op-level trace is unaffected; and a span costs a few hundred
 /// nanoseconds, which is noise against a slice of a node but *not* against an
 /// inner loop iteration. **Wrap a worker's whole chunk of work, never an inner
@@ -394,7 +394,7 @@ pub fn kernel_variant_tracing_enabled() -> bool {
 ///
 /// The annotation enriches the per-op span the executor opens for a traced run,
 /// so it carries the node identity already. Callers should normally use
-/// [`record_kernel_variant!`] so formatted reasons are built only when a span is
+/// [`record_kernel_variant!`](crate::record_kernel_variant!) so formatted reasons are built only when a span is
 /// active.
 #[inline]
 pub fn record_kernel_variant_selection(selection: &KernelVariantSelection) {
@@ -453,7 +453,7 @@ macro_rules! record_kernel_variant {
 
 /// Record a named *sub-decision* kernel variant on the active executor op-span.
 ///
-/// Like [`record_kernel_variant!`] but namespaces the annotation under `$stage`
+/// Like [`record_kernel_variant!`](crate::record_kernel_variant!) but namespaces the annotation under `$stage`
 /// so multiple kernel-path choices made while executing one node do not clobber
 /// each other. Formatting is skipped entirely unless a span is active.
 #[macro_export]

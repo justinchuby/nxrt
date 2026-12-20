@@ -684,7 +684,7 @@ impl PluginLibrary {
 /// An ORT plugin EP loaded through its stable C ABI.
 ///
 /// Plugin EPs claim and compile *graphs*, rather than individual Rust
-/// [`Node`]s. Consequently, [`ExecutionProvider::supports_op`] intentionally
+/// [`Node`](nxrt_ir::Node)s. Consequently, [`ExecutionProvider::supports_op`] intentionally
 /// declines individual-node dispatch; use [`PluginExecutionPlan::compile`] to
 /// query its graph-level capabilities and obtain runnable kernels.
 pub struct LegacyOrtEp {

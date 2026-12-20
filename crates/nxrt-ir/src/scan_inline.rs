@@ -59,8 +59,7 @@ use crate::value::ValueId;
 /// `Graph -> Graph` pass convention). Non-eligible `Scan` nodes and graphs with
 /// no eligible `Scan` are returned structurally unchanged.
 ///
-/// See the [module docs](self) for the eligibility rules and the honest
-/// (unwired, zero-behavior-change) scope of this pass.
+/// Call this pass explicitly to inline eligible bodies on a private graph.
 #[must_use]
 pub fn inline_single_trip_scan_bodies(graph: &Graph) -> Graph {
     let mut out = graph.clone();

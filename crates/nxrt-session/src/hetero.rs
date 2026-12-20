@@ -1527,7 +1527,7 @@ impl HeterogeneousExecutor {
 }
 
 /// Build and execute one heterogeneous plan. Session integration stores the
-/// persistent [`HeterogeneousExecutor`]; this wrapper remains for focused tests.
+/// persistent `HeterogeneousExecutor`; this wrapper remains for focused tests.
 pub fn execute(
     plan: &HeterogeneousPlan,
     graph: &Graph,

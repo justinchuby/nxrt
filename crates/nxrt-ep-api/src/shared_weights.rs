@@ -1,6 +1,6 @@
 //! General cross-session weight sharing and multi-graph EP context sharing.
 //!
-//! Any set of [`InferenceSession`]s — prefill + decode (`AR-N` + `AR-1`),
+//! Any set of `InferenceSession`s — prefill + decode (`AR-N` + `AR-1`),
 //! multi-context-length buckets (`AR-32` / `AR-64` / `AR-128`), speculative
 //! draft + verify pairs, LoRA/overlay siblings sharing a frozen base model, or
 //! concurrent serving sessions — can join the same [`SharedWeightGroup`].

@@ -8416,6 +8416,7 @@ fn check_paged_attention_options(
 }
 
 fn check_cdist_and_inverse(
+    expected_inverse: &str,
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
     for metric in [None, Some("sqeuclidean"), Some("euclidean")] {
@@ -8623,11 +8624,11 @@ fn check_cdist_and_inverse(
             &[1., 0., 0., 1., bad[0], bad[1], bad[2], bad[3]],
         )?;
         let error = session.run(&[("x", &x)]).unwrap_err();
-        let expected = format!("batch matrix 1: {reason}");
+        let expected = format!("ML Drift {expected_inverse}: batch matrix 1: {reason}");
         let message = error.to_string();
         anyhow::ensure!(
-            message.contains("pkg.torch.aten::linalg_inv") && message.contains(&expected),
-            "Lowered Inverse must report the failing matrix: {error}"
+            message.contains(&expected),
+            "expected {expected} in the Inverse failure, got {error}"
         );
     }
     println!(
@@ -8637,6 +8638,7 @@ fn check_cdist_and_inverse(
 }
 
 fn check_matrix_cpu_fallback(
+    conversion: &str,
     strict: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
     library: &std::path::Path,
     device: &str,
@@ -8666,8 +8668,8 @@ fn check_matrix_cpu_fallback(
         graph.set_opset_import("com.microsoft", 1);
         let mut values = Vec::new();
         let mut feeds = Vec::new();
-        let (domain, lowered_op) = if op == "CDist" {
-            ("com.microsoft", "CDist")
+        let (domain, lowered_op) = if op == "CDist" || conversion == "none" {
+            ("com.microsoft", op)
         } else {
             (nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN, "linalg_inv")
         };
@@ -8749,6 +8751,8 @@ fn check_matrix_cpu_fallback(
         );
         let mut session = InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))
+            // Compare strict rejection and fallback under the same import policy.
+            .option("opset_conversion", conversion)
             .execution_provider(fallback.clone())
             .build()?;
         let graph = session.graph();
@@ -22747,7 +22751,7 @@ fn strict_rms_admission() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_cdist_and_inverse() -> anyhow::Result<()> {
-    check_cdist_and_inverse(strict_test_builder()?)
+    check_cdist_and_inverse("pkg.torch.aten::linalg_inv", strict_test_builder()?)
 }
 
 #[test]
@@ -22757,7 +22761,7 @@ fn strict_matrix_cpu_fallback() -> anyhow::Result<()> {
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
     );
     let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
-    check_matrix_cpu_fallback(strict_test_builder()?, &path, &device)
+    check_matrix_cpu_fallback("auto", strict_test_builder()?, &path, &device)
 }
 
 #[test]
@@ -24392,8 +24396,10 @@ fn strict_session() -> anyhow::Result<()> {
     check_multi_head_attention(build)?;
     check_packed_attention(build)?;
     check_paged_attention_binding(build)?;
-    check_cdist_and_inverse(build)?;
-    check_matrix_cpu_fallback(build, &path, &device)?;
+    // This builder pins imports, so ingress cannot introduce pkg.torch.aten.
+    // The standalone strict_cdist_and_inverse test exercises the lowered op.
+    check_cdist_and_inverse("Inverse", build)?;
+    check_matrix_cpu_fallback("none", build, &path, &device)?;
     check_sum_to_shape(build)?;
     check_attention_vjp(build)?;
     check_sum_to_shape_model_bytes(&path, &device)?;
