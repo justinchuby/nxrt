@@ -243,7 +243,7 @@ class CheckpointPrecisionTest(unittest.TestCase):
                     verify = base / f"verify_{stage}.onnx"
                     ace._build_lm_stage(
                         f"verify_{stage}", arch, range(2), weights, loop, 1e-6, verify,
-                        music_ids=slice(8, 32), stage=stage, max_pos=16, verify_ports={"tap.0"},
+                        music_ids=slice(8, 32), stage=stage, max_pos=16, tap_ports={"tap.0"}, verify=True,
                     )
                     checked = onnx.load(verify, load_external_data=False).graph
                     self.assertEqual(external, {
@@ -255,3 +255,15 @@ class CheckpointPrecisionTest(unittest.TestCase):
                     if stage == "coda":
                         self.assertEqual(outputs["logits"][1].dim_param, "sequence")
                         self.assertEqual(graph.output[0].type.tensor_type.shape.dim[1].dim_value, 1)
+
+                    self.assertFalse(any(v.name.startswith("trace.") for v in graph.output))
+                    self.assertEqual(len(outputs["trace.ssm_out.0"]), 5)
+                    self.assertEqual(outputs["trace.ssm_out.0"][1].dim_param, "sequence")
+                    traces = {v.name: v.type.tensor_type.elem_type for v in checked.output}
+                    self.assertEqual(traces["trace.conv_out.0"], ace.tensor_adapters.from_torch_dtype(dtype))
+                    commit = onnx.load(base / f"commit_{stage}.onnx").graph
+                    self.assertTrue(all(not t.external_data and t.data_type == onnx.TensorProto.INT64
+                                        for t in commit.initializer))
+                    self.assertEqual({v.name for v in commit.output}, {
+                        "conv_in.0", "ssm_in.0", "past_key.1", "past_value.1"
+                    })
