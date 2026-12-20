@@ -59,15 +59,16 @@ impl ExplicitCudaSelection {
     pub(crate) fn spec(
         self,
         authority: DeviceMemoryAuthority,
+        geometry: nxrt_ep_api::abi::PluginDeviceGeometry,
     ) -> anyhow::Result<crate::StrictDevicePluginSpec> {
-        use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginDeviceGeometry};
+        use nxrt_ep_api::abi::GovernedDeviceMemory;
         let memory = GovernedDeviceMemory::new(self.ordinal, Arc::new(authority))?;
         // SAFETY: discovery selects the trusted first-party CUDA plugin image.
         unsafe {
             nxrt_session::plugin_interop::cuda::configured_device_spec(
                 self.library,
                 memory,
-                PluginDeviceGeometry::Static,
+                geometry,
             )
         }
         .with_context(|| format!("configure the strict Native CUDA:{} plugin", self.ordinal))

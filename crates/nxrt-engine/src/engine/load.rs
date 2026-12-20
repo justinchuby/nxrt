@@ -1481,11 +1481,30 @@ impl Engine {
             )
             .context("initialize Native Resource Governor/process admission; release Host owners or increase the configured memory budget")?
         });
-        let explicit_fixed_cuda_turns = explicit_cuda.is_some();
+        use nxrt_ep_api::abi::PluginDeviceGeometry;
+        let explicit_geometry = explicit_cuda.as_ref().map(|_| {
+            if decoder_abi.is_some_and(|io| {
+                io.state_groups
+                    .iter()
+                    .any(|group| group.update == Some(nxrt_metadata::StateUpdate::Append))
+            }) {
+                PluginDeviceGeometry::Symbolic
+            } else {
+                PluginDeviceGeometry::Static
+            }
+        });
+        anyhow::ensure!(
+            explicit_geometry != Some(PluginDeviceGeometry::Symbolic)
+                || (config.host_prefill.is_none()
+                    && config.host_placement.is_none()
+                    && config.fixed_pipeline.is_none()),
+            "symbolic explicit CUDA prefill requires a single strict decoder; remove Host prefill, placement or split execution"
+        );
         let native_device = match explicit_cuda {
-            Some(selection) => crate::NativeDecodeDevice::TrustedDevicePlugin(
-                selection.spec(governor.device_authority())?,
-            ),
+            Some(selection) => crate::NativeDecodeDevice::TrustedDevicePlugin(selection.spec(
+                governor.device_authority(),
+                explicit_geometry.expect("explicit CUDA owns its geometry"),
+            )?),
             None => native_device,
         };
         let startup_sources = if config.startup_lora.is_empty() {
@@ -1657,6 +1676,12 @@ impl Engine {
                     native_device.clone(),
                     options,
                 )
+            } else if explicit_geometry == Some(PluginDeviceGeometry::Symbolic) {
+                crate::native_decode::NativeDecodeSession::load_symbolic_cuda_resident(
+                    decoder_source,
+                    native_device.clone(),
+                    options,
+                )
             } else {
                 crate::native_decode::NativeDecodeSession::load_placed(
                     decoder_source,
@@ -1689,7 +1714,7 @@ impl Engine {
             })
             .transpose()?;
         let mut native_session = native_session;
-        if explicit_fixed_cuda_turns {
+        if explicit_geometry == Some(PluginDeviceGeometry::Static) {
             native_session.admit_explicit_fixed_cuda_turns()?;
         }
         if connector.is_active() {

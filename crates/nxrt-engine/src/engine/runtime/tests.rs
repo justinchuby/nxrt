@@ -382,7 +382,10 @@ fn explicit_native_cuda_resolves_and_runs_a_named_decoder() -> anyhow::Result<()
         crate::DeviceMemoryAuthority::new(crate::DeviceCompatibilityDomain::Cuda(0), 64 << 20);
     let spec = crate::engine::governor::explicit_cuda_selection(&config)?
         .context("explicit Native CUDA did not resolve to a strict Device plugin")?
-        .spec(authority.clone())?;
+        .spec(
+            authority.clone(),
+            nxrt_ep_api::abi::PluginDeviceGeometry::Static,
+        )?;
     let directory = tempfile::tempdir()?;
     let mut engine = tiny_native_cold_engine()?;
     engine.native_session = Some(crate::native_decode::resident::load_resident_fixture(
@@ -677,6 +680,233 @@ fn explicit_cuda_disposable_resident_turns_match_host_control() -> anyhow::Resul
     drop(engine);
     wait_for_bytes(0)
 }
+#[cfg(all(target_os = "linux", feature = "native-cuda"))]
+fn authored_symbolic_resident_package() -> anyhow::Result<tempfile::TempDir> {
+    use nxrt_metadata::decoder_workflow::{DecoderFacts, decoder_workflow};
+    use nxrt_metadata::*;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    let artifact = "model.onnx.textproto";
+    std::fs::write(
+        path.join(artifact),
+        r#"
+        ir_version: 10
+        opset_import { domain: "" version: 11 }
+        graph {
+          name: "resident-query-prefill"
+          initializer { name: "threshold" data_type: 1 dims: 1 dims: 1 float_data: 10 }
+          node { input: "ids" output: "q" op_type: "Cast" attribute { name: "to" type: INT i: 1 } }
+          node { input: "q" output: "rows" op_type: "Unsqueeze" attribute { name: "axes" type: INTS ints: 1 ints: 3 } }
+          node { input: "past_key" input: "rows" output: "next_key" op_type: "Concat" attribute { name: "axis" type: INT i: 2 } }
+          node { input: "past_value" input: "rows" output: "next_value" op_type: "Concat" attribute { name: "axis" type: INT i: 2 } }
+          node { input: "next_key" output: "total" op_type: "ReduceSum" attribute { name: "axes" type: INTS ints: 1 ints: 2 ints: 3 } attribute { name: "keepdims" type: INT i: 0 } }
+          node { input: "total" input: "threshold" output: "yes" op_type: "Sub" }
+          node { input: "yes" output: "no" op_type: "Neg" }
+          node { input: "yes" input: "no" output: "logits" op_type: "Concat" attribute { name: "axis" type: INT i: 1 } }
+          input { name: "ids" type { tensor_type { elem_type: 7 shape { dim { dim_value: 1 } dim { dim_param: "query" } } } } }
+          input { name: "past_key" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_param: "past" } dim { dim_value: 1 } } } } }
+          input { name: "past_value" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_param: "past" } dim { dim_value: 1 } } } } }
+          output { name: "logits" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 2 } } } } }
+          output { name: "next_key" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_param: "present" } dim { dim_value: 1 } } } } }
+          output { name: "next_value" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_param: "present" } dim { dim_value: 1 } } } } }
+        }
+    "#,
+    )?;
+    let contract = |shape| TensorContract {
+        dtype: "float32".into(),
+        shape,
+        optional: false,
+        batch_layout: BatchLayout::RequestAligned { axis: 0 },
+        padding: vec![],
+    };
+    let fixed = TensorDimension::Fixed;
+    let state_contract = contract(vec![fixed(1), fixed(1), TensorDimension::Any, fixed(1)]);
+    let seed = contract(vec![fixed(1), fixed(1), fixed(0), fixed(1)]);
+    let io = DecoderAbi {
+        token_input: Some("ids".into()),
+        logits_output: Some("logits".into()),
+        state_groups: vec![DecoderStateGroup {
+            name: "kv".into(),
+            kind: StateKind::FullAttention,
+            properties: None,
+            sequence_axis: Some(2),
+            layout: "head_major_bnsh".into(),
+            aliasing: StateAliasing::Forbidden,
+            update: Some(StateUpdate::Append),
+            reuse: Default::default(),
+            capabilities: Default::default(),
+            quantization: None,
+            ports: [
+                (StatePortRole::Key, "past_key", "next_key"),
+                (StatePortRole::Value, "past_value", "next_value"),
+            ]
+            .into_iter()
+            .map(|(role, input, output)| DecoderStatePort {
+                input: input.into(),
+                output: output.into(),
+                contract: state_contract.clone(),
+                recurrence: ShapeRecurrence::Bounded {
+                    axis: 2,
+                    max: "package.sequence_capacity".into(),
+                },
+                maximum_extent: Some(16),
+                role: Some(role),
+                layer: Some(0),
+                batch_axis: Some(0),
+                initializer: Some(DecoderStateInitializer {
+                    origin: DecoderStateInitializerOrigin::Literal,
+                    contract: seed.clone(),
+                    value: LiteralValue::Scalar(ScalarValue::Float(0.)),
+                }),
+            })
+            .collect(),
+        }],
+        ..Default::default()
+    };
+    let template =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
+    std::fs::copy(template.join("tokenizer.json"), path.join("tokenizer.json"))?;
+    let mut metadata: InferenceMetadata = serde_yaml::from_reader(std::fs::File::open(
+        template.join("inference_metadata.yaml"),
+    )?)?;
+    metadata.pipeline = Some(PipelineSpec {
+        workflow: decoder_workflow(
+            &io,
+            ComponentImplementation::Onnx {
+                artifact: artifact.into(),
+            },
+            &DecoderFacts {
+                max_sequence_length: Some(16),
+                port_contracts: [("logits".into(), contract(vec![fixed(1), fixed(2)]))].into(),
+            },
+        )?,
+        additional_workflows: Default::default(),
+    });
+    std::fs::write(
+        path.join("inference_metadata.yaml"),
+        serde_yaml::to_string(&metadata)?,
+    )?;
+    Ok(directory)
+}
+
+#[cfg(all(target_os = "linux", feature = "native-cuda"))]
+#[test]
+#[ignore = "requires device 0 and the configured CUDA cdylib discoverable by ordinary Engine selection"]
+fn explicit_cuda_symbolic_prefill_commits_chunks_and_restores_prior_owner() -> anyhow::Result<()> {
+    use crate::native_decode::resident::take_prefill_rows;
+    use crate::pipeline::{GenerationBoundary, GenerationControl};
+    let package = authored_symbolic_resident_package()?;
+    let config = |device| {
+        let mut config = EngineConfig {
+            native_device: Some(device),
+            ..Default::default()
+        };
+        config.limits.vram_limit = nxrt_scheduler::ResourceLimit::Bytes(64 << 20);
+        config
+    };
+    let mut cuda = Engine::from_dir(
+        package.path(),
+        config(crate::NativeDecodeDevice::Cuda { index: Some(0) }),
+    )?;
+    let mut host = Engine::from_dir(package.path(), config(crate::NativeDecodeDevice::Cpu))?;
+    let compiled = cuda.native_session.as_ref().unwrap().inference_session();
+    assert!(compiled.execution_provider_fallback_report().is_none());
+    assert_eq!(
+        compiled.graph().nodes().values().next().unwrap().op_type,
+        "NativePluginFused"
+    );
+    let id = cuda.create_session()?;
+    let host_id = host.create_session()?;
+    cuda.native_session
+        .as_mut()
+        .unwrap()
+        .set_prefill_chunk_size(Some(5));
+    let request = |tokens: Vec<TokenId>| {
+        let mut request = disposable_request(tokens, false);
+        request.options.session_prompt_mode = crate::SessionPromptMode::Append;
+        request.options.max_new_tokens = 1;
+        request.options.top_logprobs = Some(2);
+        request
+    };
+    let first = request(vec![2, 1, 3, 1, 2]);
+    let expected = host.generate_in_session(host_id, first.clone())?;
+    let actual = cuda.generate_in_session(id, first)?;
+    assert_eq!(actual.token_ids, expected.token_ids);
+    assert_eq!(actual.logprobs, expected.logprobs);
+    assert_eq!(actual.retained_cache_tokens, 5);
+    assert_eq!(take_prefill_rows(), [5]);
+    let prior = cuda
+        .resident_decoder_state
+        .retirement_probe()
+        .context("expected committed append state")?;
+    cuda.native_session
+        .as_mut()
+        .unwrap()
+        .set_prefill_chunk_size(Some(2));
+    let append = request(vec![1, 2, 3, 1]);
+    let control = GenerationControl::new();
+    let cancel = control.clone();
+    let error = cuda
+        .generate_in_session_with_control_callbacks(
+            id,
+            append.clone(),
+            control.with_checkpoint(move |boundary| {
+                if boundary == GenerationBoundary::BeforeSemanticCommit {
+                    assert!(cancel.cancel());
+                }
+                Ok(())
+            }),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        error.is::<crate::pipeline::GenerationCancelled>(),
+        "{error:#}"
+    );
+    assert_eq!(take_prefill_rows(), [2, 2, 1]);
+    assert_eq!(cuda.session_token_count(id)?, 6);
+    assert_eq!(cuda.native_session.as_ref().unwrap().current_len(), 5);
+    assert!(!prior());
+    let expected = host.generate_in_session(host_id, append.clone())?;
+    let actual = cuda.generate_in_session(id, append)?;
+    assert_eq!(actual.token_ids, expected.token_ids);
+    assert_eq!(actual.logprobs, expected.logprobs);
+    assert_eq!(actual.retained_cache_tokens, 10);
+    assert_eq!(take_prefill_rows(), [2, 2, 1]);
+    assert!(prior());
+    let continuation = request(vec![]);
+    let expected = host.generate_in_session(host_id, continuation.clone())?;
+    let actual = cuda.generate_in_session(id, continuation)?;
+    assert_eq!(actual.logprobs, expected.logprobs);
+    assert_eq!(actual.retained_cache_tokens, 11);
+    assert_eq!(take_prefill_rows(), [1]);
+    cuda.close_session(id)?;
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "native-cuda"))]
+#[test]
+fn symbolic_cuda_prefill_authored_package_metadata() -> anyhow::Result<()> {
+    let package = authored_symbolic_resident_package()?;
+    let metadata = nxrt_metadata::load_metadata(&package.path().join("inference_metadata.yaml"))?;
+    let io = metadata
+        .decoder_io()
+        .context("authored symbolic package must resolve a decoder ABI")?;
+    assert_eq!(io.state_groups.len(), 1);
+    assert_eq!(
+        io.state_groups[0].update,
+        Some(nxrt_metadata::StateUpdate::Append)
+    );
+    assert!(
+        io.state_groups[0]
+            .ports
+            .iter()
+            .all(|port| port.maximum_extent == Some(16))
+    );
+    Ok(())
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn finish_resident_named_turn(
     engine: &mut Engine,

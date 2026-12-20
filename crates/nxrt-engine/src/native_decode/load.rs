@@ -89,6 +89,7 @@ use crate::native_model_source::NativeModelSource;
 enum DecoderLoadPolicy {
     Configured,
     StrictEagerCuda,
+    SymbolicCudaResident,
 }
 
 #[derive(Clone)]
@@ -430,6 +431,20 @@ impl NativeDecodeSession {
         )
     }
 
+    pub(crate) fn load_symbolic_cuda_resident(
+        source: NativeModelSource,
+        device: NativeDecodeDevice,
+        options: NativeDecodeLoadOptions<'_>,
+    ) -> anyhow::Result<Self> {
+        Self::load_placed_with_policy(
+            source,
+            device,
+            options,
+            None,
+            DecoderLoadPolicy::SymbolicCudaResident,
+        )
+    }
+
     fn load_placed_with_policy(
         source: NativeModelSource,
         device: NativeDecodeDevice,
@@ -728,6 +743,7 @@ impl NativeDecodeSession {
                     .io
                     .context("trusted Device decoder is missing authored decoder I/O metadata")?,
                 explicit_extents,
+                policy == DecoderLoadPolicy::SymbolicCudaResident,
             )?;
         }
         Ok(native)
@@ -891,10 +907,13 @@ impl NativeDecodeSession {
             let bytes = crate::resolve_device_vram_limit_bytes(
                 nxrt_scheduler::ResourceLimit::Auto, Some(ordinal),
             )?.context("cannot resolve the standalone CUDA Device budget; verify the NVIDIA driver and selected ordinal")?;
-            let spec = selection.spec(crate::DeviceMemoryAuthority::new(
-                crate::DeviceCompatibilityDomain::Cuda(ordinal),
-                bytes,
-            ))?;
+            let spec = selection.spec(
+                crate::DeviceMemoryAuthority::new(
+                    crate::DeviceCompatibilityDomain::Cuda(ordinal),
+                    bytes,
+                ),
+                nxrt_ep_api::abi::PluginDeviceGeometry::Static,
+            )?;
             let io = io.context(
                 "explicit Native CUDA plugin decoder requires authored decoder I/O metadata; supply the decoder ABI or select another device",
             )?;
@@ -926,7 +945,7 @@ impl NativeDecodeSession {
                 None,
                 None,
             )?;
-            decoder.configure_resident_plan(&provider, io, false)?;
+            decoder.configure_resident_plan(&provider, io, false, false)?;
             return Ok(decoder);
         }
         Self::load_with_cuda_options_and_io(path, device, options, io, None, None, None)
