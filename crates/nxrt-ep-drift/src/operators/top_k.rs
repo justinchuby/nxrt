@@ -23,6 +23,14 @@ pub(super) struct TopK {
     rank: usize,
 }
 
+// Scratch rows are vector-aligned, independently of logical K. The final
+// merge masks partial value vectors and guards the second INT64 index pair.
+fn split_slot_count(k: usize) -> Option<u32> {
+    (4..=1024)
+        .contains(&k)
+        .then(|| (k as u32).next_power_of_two().max(64))
+}
+
 impl TopK {
     pub(crate) fn last_axis(&self) -> bool {
         self.axis + 1 == self.rank
@@ -192,12 +200,10 @@ impl TopK {
             && h == 1
             && w <= 16
             && eff_channels >= 4096
-            && (4..=1024).contains(&requested)
-            && k % 4 == 0
+            && let Some(slot_k) = split_slot_count(requested)
             && constant_tail_start.is_none_or(|start| start >= 64)
             && builder.supports_x_workgroup(SORT_THREADS)?
         {
-            let slot_k = (k as u32).next_power_of_two().max(64);
             let max_splits = (eff_channels as u32) / (slot_k * 2);
             let target_splits = if w == 1 {
                 if eff_channels >= 65_536 { 128 } else { 64 }
@@ -1849,5 +1855,15 @@ mod runtime_tests {
         assert!(!op.direct_indices(DataType::Float16, &[1, 7], true));
         op.axis = 0;
         assert!(!op.direct_indices(DataType::Float32, &[1, 7], true));
+    }
+
+    #[test]
+    fn split_scratch_covers_each_partial_vector() {
+        assert_eq!(split_slot_count(3), None);
+        for k in 4..=1024 {
+            let slots = split_slot_count(k).unwrap() as usize;
+            assert_eq!(slots, k.next_power_of_two().max(64));
+        }
+        assert_eq!(split_slot_count(1025), None);
     }
 }
