@@ -74,7 +74,7 @@ P0 [#4049](https://github.com/justinchuby/nxrt/pull/4049), P1
 [#4051](https://github.com/justinchuby/nxrt/pull/4051) and P2
 [#4054](https://github.com/justinchuby/nxrt/pull/4054) established the
 ownership rules, generated schema facts and private graph pipeline.
-P3–P5 share one placement change so no intermediate build runs both a
+P3–P6 in [#4056](https://github.com/justinchuby/nxrt/pull/4056) share one placement change so no intermediate build runs both a
 global and a provider-selected optimization pipeline.
 
 | Entry point | Default behavior |
@@ -114,20 +114,36 @@ No graph conversion runs in token execution.
 The ignored `graph_preparation_cost` release test builds a 64-node opset-11
 Relu/Softmax chain and checks its outputs against the legacy flattening
 semantics. The reference was 3b06eb036 with the identical test. The candidate
-used the native CPU migration before the final export and accelerator policy
-guards. The machine reported Apple M5 Ultra (Virtual). ORT was unavailable.
-Both graphs compiled to 72 nodes. After a pilot, five ABBA blocks ran
+was rebuilt from 508dc6d8a after the export and accelerator policy checks. The machine reported Apple M5 Ultra (Virtual). ORT was unavailable.
+Both graphs compiled to 72 nodes. For the final build, five ABBA blocks ran
 serially under the default `tq run` queue. Each of ten processes per arm
 used five warmups and 30 builds with 20 timed executions per build. Values
 are medians of process medians, with ranges. RSS uses macOS `/usr/bin/time -l`.
 
 | Metric | Reference | Provider-selected |
 | --- | --- | --- |
-| Build, ms | 2.553 (2.538–2.717) | 2.590 (2.514–2.670) |
-| Execution, µs | 23.534 (23.143–25.052) | 23.627 (23.364–24.727) |
-| Median process maximum RSS, bytes | 17,563,648 | 17,473,536 |
+| Build, ms | 2.560 (2.537–2.621) | 2.583 (2.511–2.722) |
+| Execution, µs | 23.558 (23.320–23.968) | 23.558 (23.216–24.404) |
+| Median process maximum RSS, bytes | 17,571,840 | 17,375,232 |
 
 The timing ranges overlap. This small CPU test cannot establish a throughput
 gain or predict GPU behavior, large-model memory or multi-provider placement
 cost. Projection, normalization and routed MoE tests cover fusion behavior
 separately. Hardware-specific kernels require their respective device suites.
+
+### Verification scope for #4056
+
+- Native session tests passed 580 cases with 30 ignored. A three-partition
+  test retained opset 17 on both simulated accelerator partitions while the
+  CPU partition selected 29. Disabling conversion kept all three at 17.
+  Both runs preserved IR 9, two transfers and byte-identical output.
+- CPU library tests passed 2,903 cases with 31 ignored in a serial run.
+  The native Bitwise dispatch assertion failed once under concurrent tests
+  and passed on its own and in the serial suite. No kernel change was made.
+  Executor, EP API, loader, ONNX tooling and plugin library tests passed.
+- CUDA library tests passed 914 cases with 62 ignored. The GPU test targets
+  compiled. The coverage inventory and parity profile now include existing
+  ML registrations. Drift passed 103 cases with 118 ignored. The Linux-only
+  AMD GPU provider and tests passed cross-target checking and Clippy for
+  x86_64-unknown-linux-gnu. These are host and compile checks. No CUDA,
+  ROCm, Metal, ANE or QNN hardware result is asserted.
