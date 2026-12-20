@@ -266,6 +266,43 @@ fn specialize_gguf_for_graph(node: &Node) -> Option<Node> {
     }
 }
 
+fn normalize_centered(
+    builder: &mut Builder,
+    x: &Value,
+    mask: u32,
+    eps: f32,
+    recenter: bool,
+) -> Result<Value> {
+    let mean = builder.reduce(crate::drift::builder::Reduction::Mean, x, mask)?;
+    let centered = builder.binary(Binary::Sub, x, &mean)?;
+    // Match the channel kernel's residual-mean correction for large offsets.
+    let centered = if recenter {
+        let residual = builder.reduce(crate::drift::builder::Reduction::Mean, &centered, mask)?;
+        builder.binary(Binary::Sub, &centered, &residual)?
+    } else {
+        centered
+    };
+    let sq = builder.binary(Binary::Mul, &centered, &centered)?;
+    let var = builder.reduce(crate::drift::builder::Reduction::Mean, &sq, mask)?;
+    let eps_c = builder.constant(Tensor::new([1; 4], Scalar::F32)?, &eps.to_le_bytes())?;
+    let var_eps = builder.binary(Binary::Add, &var, &eps_c)?;
+    let std = builder.unary(Unary::Sqrt, &var_eps)?;
+    builder.binary(Binary::Div, &centered, &std)
+}
+
+fn graph_instance_norm(graph: &Graph, node: &Node, version: u64) -> Option<f32> {
+    if node.op_type != "InstanceNormalization" {
+        return None;
+    }
+    let spec = crate::layer_normalization::Spec::channel(node, graph, version)?;
+    let x = graph.value(node.inputs()[0]?);
+    let shape = x.tensor_shape()?;
+    if x.dtype() != DataType::Float32 || !(3..=4).contains(&shape.len()) {
+        return None;
+    }
+    Some(spec.epsilon_value())
+}
+
 fn is_graph_layer_norm(node: &Node, version: u64) -> bool {
     node.is_default_domain()
         && node.op_type == "LayerNormalization"
@@ -445,6 +482,19 @@ fn graph_float_matmul_fits_primitive(graph: &Graph, node: &Node) -> bool {
         return false;
     };
     if a.len() == 4 && b.len() == 2 && a[3].as_static().is_some_and(|k| k > 0) && a[3] == b[0] {
+        return true;
+    }
+    // Matching batch axes can be folded together without broadcasting.
+    if let ([n, h, _, k], [bn, bh, bk, _]) = (a.as_slice(), b.as_slice())
+        && n == bn
+        && h == bh
+        && k == bk
+        && k.as_static().is_some_and(|v| v > 0)
+        && n.as_static().zip(h.as_static()).is_some_and(|(n, h)| {
+            n.checked_mul(h)
+                .is_some_and(|v| v > 0 && v <= i32::MAX as usize)
+        })
+    {
         return true;
     }
     let wire_batch = |shape: &[nxrt_ir::Dim]| match shape {
@@ -679,6 +729,7 @@ fn admits_source_node<'g>(
         || graph_dft(graph, effective).is_some()
         || admits_float_operator(graph, effective, version)
         || is_graph_layer_norm(effective, version)
+        || graph_instance_norm(graph, effective, version).is_some()
         || is_graph_resize(graph, effective)
         || (effective.op_type == "ConstantOfShape"
             && matches!(
@@ -10744,7 +10795,15 @@ fn emit(
         {
             let a_sh = a.shape();
             let b_sh = b.shape();
-            if a_sh[0] != 1 && b_sh[0] == 1 && b_sh[1] == 1 {
+            if a_sh[0] != 1 && a_sh[..2] == b_sh[..2] {
+                let batch = a_sh[0]
+                    .checked_mul(a_sh[1])
+                    .ok_or_else(|| unsupported(node, "matmul batch count overflow"))?;
+                let left = builder.reshape(a, [1, batch, a_sh[2], a_sh[3]])?;
+                let right = builder.reshape(b, [1, batch, b_sh[2], b_sh[3]])?;
+                let product = builder.matmul(&left, &right)?;
+                builder.reshape(&product, tensor(graph, output)?.shape())
+            } else if a_sh[0] != 1 && b_sh[0] == 1 && b_sh[1] == 1 {
                 let rows = a_sh[0]
                     .checked_mul(a_sh[1])
                     .and_then(|n| n.checked_mul(a_sh[2]))
@@ -10932,6 +10991,31 @@ MAIN_FUNCTION($0) {{
             }
             .map(|mut outs| outs.pop().expect("gelu output"))
         }
+        ("InstanceNormalization", [x, scale, bias])
+            if let Some(eps) = graph_instance_norm(graph, node, version) =>
+        {
+            let channels = first[1];
+            if logical_shape(graph, output)? != first
+                || logical_shape(graph, node.inputs()[1].unwrap())? != [channels]
+                || logical_shape(graph, node.inputs()[2].unwrap())? != [channels]
+            {
+                return Err(unsupported(
+                    node,
+                    "InstanceNormalization requires matching output and per-channel scale and bias",
+                ));
+            }
+            // The wire format right-aligns logical axes. Keep N and C,
+            // reducing every axis after C (including the last lane).
+            let channel_axis = 4 - rank + 1;
+            let mut affine = [1; 4];
+            affine[channel_axis] = x.shape()[channel_axis];
+            let mask = (0b1111 << (channel_axis + 1)) & 0b1111;
+            let scale = builder.reshape(scale, affine)?;
+            let bias = builder.reshape(bias, affine)?;
+            let normed = normalize_centered(builder, x, mask, eps, true)?;
+            let scaled = builder.binary(Binary::Mul, &normed, &scale)?;
+            builder.binary(Binary::Add, &scaled, &bias)
+        }
         ("LayerNormalization", [x, scale] | [x, scale, _])
             if version >= 17
                 && node.outputs().len() == 1
@@ -10960,14 +11044,7 @@ MAIN_FUNCTION($0) {{
                     mask |= 1u32 << (4 - kept.len() + slot);
                 }
             }
-            let mean = builder.reduce(crate::drift::builder::Reduction::Mean, x, mask)?;
-            let centered = builder.binary(Binary::Sub, x, &mean)?;
-            let sq = builder.binary(Binary::Mul, &centered, &centered)?;
-            let var = builder.reduce(crate::drift::builder::Reduction::Mean, &sq, mask)?;
-            let eps_c = builder.constant(Tensor::new([1; 4], Scalar::F32)?, &eps.to_le_bytes())?;
-            let var_eps = builder.binary(Binary::Add, &var, &eps_c)?;
-            let std = builder.unary(Unary::Sqrt, &var_eps)?;
-            let normed = builder.binary(Binary::Div, &centered, &std)?;
+            let normed = normalize_centered(builder, x, mask, eps, false)?;
             let scale_shape = logical_shape(graph, node.inputs()[1].unwrap())?;
             let scale_wire = aligned_wire(&scale_shape, &first)
                 .ok_or_else(|| unsupported(node, "LayerNormalization scale exceeds BHWC limits"))?;
@@ -15109,6 +15186,208 @@ fn metal_rms_accepts_intermediate_rank_resolved_by_shape_specialization() -> any
                 .all(|(actual, x)| (actual - x / d).abs() < 1e-6),
             "{out:?}"
         );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn channel_product(rhs: [usize; 4]) -> Graph {
+    use nxrt_ir::static_shape;
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, n] = [(); 2].map(|_| g.create_value(DataType::Float32, static_shape([2, 3, 2, 4])));
+    let [s, b] = [(); 2].map(|_| g.create_value(DataType::Float32, static_shape([3])));
+    let w = g.create_value(DataType::Float32, static_shape(rhs));
+    let y = g.create_value(DataType::Float32, static_shape([2, 3, 2, 1]));
+    g.set_inputs(vec![x, s, b, w]);
+    g.set_outputs(vec![y]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "InstanceNormalization",
+        vec![Some(x), Some(s), Some(b)],
+        vec![n],
+    ));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(n), Some(w)],
+        vec![y],
+    ));
+    g
+}
+
+#[test]
+fn whole_graph_instance_statistics_reject_invalid_attributes() {
+    for (name, value) in [
+        ("epsilon", nxrt_ir::Attribute::Float(-1.)),
+        ("axis", nxrt_ir::Attribute::Int(0)),
+    ] {
+        let mut g = channel_product([2, 3, 4, 1]);
+        let norm = g
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "InstanceNormalization")
+            .unwrap()
+            .id();
+        g.node_mut(norm).attributes_mut().insert(name.into(), value);
+        assert!(!admits_source(&g));
+    }
+}
+
+#[test]
+fn whole_graph_requires_matching_outer_product_axes() {
+    assert!(admits_source(&channel_product([2, 3, 4, 1])));
+    for rhs in [[3, 2, 4, 1], [2, 1, 4, 1], [2, 3, 5, 1]] {
+        assert!(!admits_source(&channel_product(rhs)));
+    }
+}
+
+#[cfg(test)]
+fn run_static_metal(g: &Graph, data: &[&[f32]]) -> anyhow::Result<Vec<f32>> {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::{DeviceId, compute_contiguous_strides};
+    assert!(admits_source(g));
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .ok_or_else(|| anyhow::anyhow!("select the native Drift Metal backend"))?;
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let kernel = prepare(backend.primitive_api.clone(), g)?;
+    let layout = |&id: &ValueId| {
+        let dims = logical_shape(g, id).unwrap();
+        let strides = compute_contiguous_strides(&dims).unwrap();
+        (dims, strides)
+    };
+    assert_eq!(data.len(), g.inputs().len());
+    let inputs = g.inputs().iter().map(layout).collect::<Vec<_>>();
+    let feeds = inputs
+        .iter()
+        .zip(data)
+        .map(|((dims, strides), values)| {
+            assert_eq!(values.len(), dims.iter().product::<usize>());
+            TensorView::new(
+                DevicePtr(values.as_ptr().cast()),
+                DataType::Float32,
+                dims,
+                strides,
+                DeviceId::cpu(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let (dims, strides) = layout(&g.outputs()[0]);
+    let mut result = vec![f32::NAN; dims.iter().product()];
+    kernel.execute(
+        &feeds,
+        &mut [TensorMut::new(
+            DevicePtrMut(result.as_mut_ptr().cast()),
+            DataType::Float32,
+            &dims,
+            &strides,
+            DeviceId::cpu(),
+        )],
+    )?;
+    Ok(result)
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_channel_statistics_and_independent_products() -> anyhow::Result<()> {
+    let graph = channel_product([2, 3, 4, 1]);
+    let data = [
+        (0..48).map(|i| i as f32).collect::<Vec<_>>(),
+        vec![1., 2., -1.],
+        vec![3., -1., 2.],
+        (0..24).map(|i| (i / 4 + 1) as f32).collect(),
+    ];
+    let result = run_static_metal(&graph, &data.each_ref().map(Vec::as_slice))?;
+    for (i, y) in result.iter().enumerate() {
+        let c = i / 2 % 3;
+        let z = if i % 2 == 0 { -2. } else { 2. };
+        let expected =
+            4. * (i / 2 + 1) as f32 * (z / (5.25f32 + 1e-5).sqrt() * data[1][c] + data[2][c]);
+        assert!(
+            (y - expected).abs() < 1e-3,
+            "{i}: got {y}, expected {expected}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_channel_statistics_reduce_only_the_spatial_suffix() -> anyhow::Result<()> {
+    use nxrt_ir::static_shape;
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, y] = [(); 2].map(|_| g.create_value(DataType::Float32, static_shape([2, 2, 3])));
+    let [s, b] = [(); 2].map(|_| g.create_value(DataType::Float32, static_shape([2])));
+    g.set_inputs(vec![x, s, b]);
+    g.set_outputs(vec![y]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "InstanceNormalization",
+        vec![Some(x), Some(s), Some(b)],
+        vec![y],
+    ));
+    let data = [1f32, 2., 3., 0., 0., 0., 10., 9., 8., -3., -2., -1.];
+    let gain = [1f32, 2.];
+    let bias = [0f32, 1.];
+    let out = run_static_metal(&g, &[&data, &gain, &bias])?;
+    let d = 1. / (2f32 / 3. + 1e-5).sqrt();
+    for (actual, expected) in out.into_iter().zip([
+        -d,
+        0.,
+        d,
+        1.,
+        1.,
+        1.,
+        d,
+        0.,
+        -d,
+        1. - 2. * d,
+        1.,
+        1. + 2. * d,
+    ]) {
+        assert!(
+            (actual - expected).abs() < 1e-5,
+            "got {actual}, expected {expected}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_batched_convolution_preserves_tiles_and_tails() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, static_shape};
+    for batch in [1, 2] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let shapes = [[batch, 3, 2, 35], [35, 3, 1, 3], [batch, 35, 2, 35]];
+        let [x, w, y] = shapes.map(|shape| g.create_value(DataType::Float32, static_shape(shape)));
+        g.set_inputs(vec![x, w]);
+        g.set_outputs(vec![y]);
+        let mut conv = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w)], vec![y]);
+        conv.attributes
+            .insert("pads".into(), Attribute::Ints(vec![0, 1, 0, 1]));
+        g.insert_node(conv);
+        let data = [
+            (0..batch * 210).map(|i| i as f32).collect::<Vec<_>>(),
+            (0..315).map(|i| (i % 11) as f32 - 5.).collect(),
+        ];
+        let result = run_static_metal(&g, &data.each_ref().map(Vec::as_slice))?;
+        for (i, &actual) in result.iter().enumerate() {
+            let b = i / (35 * 70);
+            let c = i / 70 % 35;
+            let mut expected = 0.;
+            for ic in 0..3 {
+                for tap in 0..3 {
+                    if (1..=35).contains(&(i % 35 + tap)) {
+                        expected += data[0][(b * 3 + ic) * 70 + i % 70 + tap - 1]
+                            * data[1][(c * 3 + ic) * 3 + tap];
+                    }
+                }
+            }
+            assert_eq!(actual, expected, "batch {batch}, index {i}");
+        }
     }
     Ok(())
 }

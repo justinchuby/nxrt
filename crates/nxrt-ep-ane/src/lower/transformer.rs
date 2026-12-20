@@ -52,9 +52,9 @@ pub(crate) enum Mask<'a> {
     Visible(&'a Tensor),
 }
 
-// Keep each FP16 score matrix under a working-set target. Partition only
-// queries so softmax always sees the full key axis. Balance the tail and
-// bound graph expansion even for very large symbolic specializations.
+// Keep the key axis intact for softmax. Size the initial split from the
+// FP16 score footprint and bound graph expansion for large specializations.
+const MAX_SCORE_TILES: usize = 64;
 pub(crate) fn query_tile(batch: usize, heads: usize, rows: usize, keys: usize) -> Option<usize> {
     const SCORE_BYTES: usize = 32 << 20;
     let row_bytes = batch
@@ -62,11 +62,48 @@ pub(crate) fn query_tile(batch: usize, heads: usize, rows: usize, keys: usize) -
         .checked_mul(keys)?
         .checked_mul(2)?;
     let capacity = SCORE_BYTES.checked_div(row_bytes)?.max(1);
-    let blocks = rows.div_ceil(capacity).min(64);
+    let blocks = rows.div_ceil(capacity).min(MAX_SCORE_TILES);
     (blocks > 1).then(|| rows.div_ceil(blocks))
 }
 
 pub(crate) fn tiled_attention(
+    b: &Builder,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    transpose_k: bool,
+    tile: usize,
+) -> std::result::Result<Tensor, ane::GraphError> {
+    let rows = q.shape()[2];
+    let blocks = rows.div_ceil(tile);
+    let heads = q.shape()[1];
+    // Where the split divides heads evenly, shrink the K/V working set
+    // alongside Q. Halve the query range within each head group so that
+    // scores and probabilities together fit the original score target.
+    if heads.is_multiple_of(blocks) && blocks <= MAX_SCORE_TILES / 2 && rows.is_multiple_of(2) {
+        let sizes = vec![heads / blocks; blocks];
+        let mut parts = Vec::with_capacity(blocks);
+        for ((query, key), value) in b
+            .split(q, &sizes, 1)?
+            .into_iter()
+            .zip(b.split(k, &sizes, 1)?)
+            .zip(b.split(v, &sizes, 1)?)
+        {
+            parts.push(query_chunks(
+                b,
+                &query,
+                &key,
+                &value,
+                transpose_k,
+                rows / 2,
+            )?);
+        }
+        return b.concat(&parts.iter().collect::<Vec<_>>(), 1, false);
+    }
+    query_chunks(b, q, k, v, transpose_k, tile)
+}
+
+fn query_chunks(
     b: &Builder,
     q: &Tensor,
     k: &Tensor,

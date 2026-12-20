@@ -173,7 +173,9 @@ For long graphs, measure `execute_staggered(&mut jobs, interval)` against
 simultaneous submission. A 250 µs interval improved overlap on the M5 Ultra
 with this U-Net. Short graphs can spend more time waiting than they save.
 Large unmasked attention splits query rows inside MIL, targeting 32 MiB
-of FP16 scores per tile and at most 64 tiles. Every row retains all keys.
+of FP16 scores per tile and at most 64 tiles. When the split divides
+heads evenly and the tile budget allows, each head group uses two query
+chunks to reduce the live key and value footprint. Every row retains all keys.
 
 The end-to-end numerical check used a CPU text encoder and host Euler
 updates. It did not test an all-ANE pipeline or
