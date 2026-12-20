@@ -83,3 +83,45 @@ def prefix_commit(graph, states):
         selected.shape = ir.Shape(shape)
         gb.add_output(selected, past.name)
     return ir.Model(commit, ir_version=14)
+
+
+def sampled_prefix(op, draft, proposal_ids, proposal_probs, target_ids, target_probs, accept, redraw):
+    """Sample a speculative prefix from normalized categorical distributions.
+
+    Rows include one bonus row with zero proposal mass. Draft IDs are local to
+    the vocabulary. Target rows can be sparse, with distinct IDs for each
+    support entry. Uniform draws are independent of the proposal and each other.
+    """
+    def column(values):
+        return op.Unsqueeze(values, [1])
+
+    proposed = column(op.Concat(draft, [0], axis=0))
+
+    def mass_at(ids, probs):
+        return op.ReduceSum(op.Where(op.Equal(ids, proposed), probs, 0.0), [1], keepdims=1)
+
+    q = mass_at(proposal_ids, proposal_probs)
+    p = mass_at(target_ids, target_probs)
+    # Compare masses directly. The zero-mass bonus always takes the redraw.
+    accepted = op.And(op.Greater(q, 0.0), op.Less(op.Mul(column(accept), q), p))
+    rejected = op.Cast(op.Not(op.Squeeze(accepted, [1])), to=ir.DataType.INT64)
+    boundary = op.ArgMax(rejected, axis=0, keepdims=1)
+
+    # Only the first rejection needs a correction. For the bonus q is zero,
+    # so this also implements an ordinary draw from p.
+    ids = op.Gather(target_ids, boundary)
+    # Align just these two short supports without expanding the vocabulary.
+    matches = op.Equal(
+        op.Transpose(ids, perm=[1, 0]), op.Gather(proposal_ids, boundary)
+    )
+    aligned = op.ReduceSum(
+        op.Where(matches, op.Gather(proposal_probs, boundary), 0.0), [1], keepdims=0
+    )
+    residual = op.Relu(op.Sub(op.Gather(target_probs, boundary), aligned))
+    cdf = op.CumSum(residual, 1)
+    mass = op.Gather(cdf, [-1], axis=1)
+    # Strict comparison skips zero mass even at draw zero.
+    threshold = op.Mul(op.Gather(redraw, boundary), mass)
+    rank = op.ArgMax(op.Cast(op.Greater(cdf, threshold), to=ir.DataType.FLOAT), axis=1, keepdims=1)
+    correction = op.Squeeze(op.GatherElements(ids, rank, axis=1), [1])
+    return op.Concat(op.Slice(draft, [0], boundary, [0]), correction, axis=0)

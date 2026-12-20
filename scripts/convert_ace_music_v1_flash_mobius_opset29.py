@@ -1100,7 +1100,14 @@ def _build_lm_stage(
     return out_path
 
 
-def export_lm(snapshot: Path, out_dir: Path, *, drafter: Path | None = None, max_pos: int = ace_music_generation.LM_POSITIONS) -> None:
+def export_lm(
+    snapshot: Path,
+    out_dir: Path,
+    *,
+    drafter: Path | None = None,
+    max_pos: int = ace_music_generation.LM_POSITIONS,
+    seed: int = 42,
+) -> None:
     print("[4/5] Exporting Looped Qwen3.5-2B LM (prelude + shared recurrent_block + coda via mobius, opset 29)...")
     from tokenizers import Tokenizer
 
@@ -1138,7 +1145,7 @@ def export_lm(snapshot: Path, out_dir: Path, *, drafter: Path | None = None, max
             out_dir, config, taps, music_ids, max_pos, tensor,
             sample=ace_music_generation.proposal_sampler(music_ids.start, music_ids.stop - music_ids.start),
         )
-        ace_music_generation.write_verify_policy(out_dir, music_ids.start)
+        ace_music_generation.write_verify_policy(out_dir, music_ids.start, seed=seed)
 
     start = 0
     for stage, suffix, size in zip(("prelude", "recurrent", "coda"),
@@ -1438,7 +1445,7 @@ def _convert_all(snapshot: Path, out_dir: Path, *, only: set[str] | None = None,
         del dit_tensors
         gc.collect()
     if want("lm"):
-        export_lm(snapshot, out_dir, max_pos=lm_positions, drafter=drafter)
+        export_lm(snapshot, out_dir, max_pos=lm_positions, drafter=drafter, seed=plan.get("seed", 42))
     if want("metadata"):
         depth = None
         if drafter is not None:

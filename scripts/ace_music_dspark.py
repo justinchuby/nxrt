@@ -190,8 +190,7 @@ def export_graphs(out, config, taps, music_ids, max_pos, tensor, *, sample=None)
             if not append:
                 logits = linear(norm(hidden, "norm"), "lm_head", scores, width, music_ids)
                 if propose:
-                    # Keep the Markov dependency inside one invocation. The
-                    # target and drafter consume the same absolute draw stream.
+                    # Keep the Markov chain and its proposal distributions together.
                     index = gb.input("index", dtype=ir.DataType.INT64, shape=[1])
                     codes = gb.input("codes", dtype=ir.DataType.INT64, shape=["frames"])
                     draws = gb.input("draws", dtype=ir.DataType.FLOAT, shape=["frames"])
@@ -200,12 +199,22 @@ def export_graphs(out, config, taps, music_ids, max_pos, tensor, *, sample=None)
                     draws = op.Concat(draws, [0.0] * block, axis=0)
                     previous = anchor
                     proposals = []
+                    masses = []
+                    supports = []
                     for i in range(block):
                         row = condition(previous, op.Gather(logits, [i], axis=1))
                         if dtype != ir.DataType.FLOAT:
                             row = op.Cast(row, to=ir.DataType.FLOAT)
-                        previous, codes = sample(op, row, codes, op.Add(index, [i]), draws)
+                        previous, codes, support, q = sample(op, row, codes, op.Add(index, [i]), draws)
                         proposals.append(previous)
+                        masses.append(op.Unsqueeze(q, [0]))
+                        supports.append(op.Unsqueeze(support, [0]))
+                    # Include one zero-mass bonus row, even for a shortened last block.
+                    def rows(values, zero):
+                        active = op.Slice(op.Concat(*values, axis=0), [0], limit, [0])
+                        bonus = op.Expand([zero], op.Shape(values[0]))
+                        return op.Concat(active, bonus, axis=0)
+
                     seq = op.Slice(op.Concat(*proposals, axis=1), [0], limit, [1])
                     for value, port, shape in (
                         (op.Squeeze(seq, [0]), "proposals", ["draft"]),
@@ -213,6 +222,14 @@ def export_graphs(out, config, taps, music_ids, max_pos, tensor, *, sample=None)
                     ):
                         value.type = ir.TensorType(ir.DataType.INT64)
                         value.shape = ir.Shape(shape)
+                        gb.add_output(value, port)
+                    for values, port, zero, kind in (
+                        (supports, "proposal_ids", 0, ir.DataType.INT64),
+                        (masses, "proposal_probs", 0.0, ir.DataType.FLOAT),
+                    ):
+                        value = rows(values, zero)
+                        value.type = ir.TensorType(kind)
+                        value.shape = ir.Shape(["sequence", "support"])
                         gb.add_output(value, port)
                 else:
                     output(logits, "base_logits", ["batch", block, scores])
