@@ -2593,8 +2593,7 @@ impl CausalBlock {
                         &[],
                     )?;
                     let bucket = op.unary("Floor", &bucket)?;
-                    let bucket_p1 = op.onnx("Add", &[Input::Value(&bucket), Input::F32(1.)], &[])?;
-                    let log_term = op.unary("Log", &bucket_p1)?;
+                    let log_term = op.unary("Log1p", &bucket)?;
                     let scaled = op.onnx(
                         "Mul",
                         &[Input::Value(&log_term), Input::F32(tuning.scale)],

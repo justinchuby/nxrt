@@ -625,6 +625,7 @@ pub(super) fn op(
         ("Erf", [x]) if only(&[]) => b.erf(x),
         ("Abs", [x]) if only(&[]) => b.absolute(x),
         ("Log", [x]) if only(&[]) => b.logarithm(x, 0.),
+        ("Log1p", [x]) if version >= 29 && only(&[]) => b.logarithm(x, 1.),
         ("Sqrt", [x]) if only(&[]) => b.square_root(x),
 
         ("MatMul", [x, y]) if only(&[]) => b.matrix_multiplication(x, y, false, false),
@@ -1012,10 +1013,53 @@ mod tests {
     }
 
     #[test]
-    fn fp16_sigmoid_and_scaled_swish_lower_at_opset_29() {
+    #[ignore = "requires Apple Neural Engine"]
+    fn log1p_on_ane_shifts_before_log() {
+        use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+        use nxrt_ir::{DeviceId, compute_contiguous_strides};
+        let shape = [1, 128, 64];
+        let strides = compute_contiguous_strides(&shape).unwrap();
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let [x, y] =
+            std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape(shape)));
+        g.set_inputs(vec![x]);
+        g.set_outputs(vec![y]);
+        g.insert_node(Node::new(NodeId(0), "Log1p", vec![Some(x)], vec![y]));
+        let kernel = crate::AneExecutionProvider
+            .compile_fp32_with_fp16_compute(&g)
+            .unwrap();
+        let data = (-3..5)
+            .map(|i| i as f32 / 4.)
+            .cycle()
+            .take(shape.iter().product())
+            .collect::<Vec<_>>();
+        let mut out = vec![0f32; data.len()];
+        let input = TensorView::new(
+            DevicePtr(data.as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let output = TensorMut::new(
+            DevicePtrMut(out.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        kernel.execute(&[input], &mut [output]).unwrap();
+        for (v, actual) in data.into_iter().zip(out) {
+            assert!((v.ln_1p() - actual).abs() < 0.002, "Log1p({v}) = {actual}");
+        }
+    }
+
+    #[test]
+    fn fp16_sigmoid_scaled_swish_and_log1p_lower_at_opset_29() {
         let b = Builder::new();
         let x = b.placeholder([1, 16], Float16).unwrap();
-        for kind in ["Sigmoid", "Swish"] {
+        for kind in ["Sigmoid", "Swish", "Log1p"] {
             let mut n = Node::new(NodeId(0), kind, vec![None], vec![]);
             let result = op(&b, &n, 29, &[x], true).unwrap();
             assert_eq!(result.shape(), x.shape());
@@ -1026,6 +1070,11 @@ mod tests {
                     .len(),
                 1
             );
+            if kind == "Log1p" {
+                assert!(op(&b, &n, 28, &[x], true).is_err());
+                n.attributes.insert("epsilon".into(), Attribute::Float(0.));
+                assert!(op(&b, &n, 29, &[x], true).is_err());
+            }
             if kind == "Swish" {
                 assert!(op(&b, &n, 23, &[x], true).is_err());
                 n.attributes.insert("alpha".into(), Attribute::Float(2.0));
