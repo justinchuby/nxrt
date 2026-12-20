@@ -49,7 +49,7 @@ genai = ["dep:nxrt-engine"]
 cuda = [
     "dep:nxrt-tracer",
     "nxrt-tracer/cupti",
-    "nxrt-engine?/ort-cuda",
+    "nxrt-engine?/cuda-workflow",
 ]
 
 [lints]

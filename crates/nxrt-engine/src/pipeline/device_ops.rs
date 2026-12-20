@@ -67,8 +67,8 @@ pub(crate) fn workflow_value_dtype(dtype: nxrt_ir::DataType) -> Option<DataType>
 pub(crate) enum Residency {
     Host,
     /// Constructed only by the CUDA implementation, which a build without the
-    /// `ort-cuda` feature does not compile.
-    #[cfg_attr(not(feature = "ort-cuda"), allow(dead_code))]
+    /// `cuda-workflow` feature does not compile.
+    #[cfg_attr(not(feature = "cuda-workflow"), allow(dead_code))]
     Cuda(i32),
 }
 
@@ -489,12 +489,12 @@ impl ResidentTensorOps for HostTensorOps {
 /// Holds only the device ordinal: every operation either produces a pointer
 /// view over the caller's own value, copies device-to-device, or launches a
 /// kernel that reads the ORT device pointer directly.
-#[cfg(feature = "ort-cuda")]
+#[cfg(feature = "cuda-workflow")]
 pub(crate) struct CudaTensorOps {
     device: i32,
 }
 
-#[cfg(feature = "ort-cuda")]
+#[cfg(feature = "cuda-workflow")]
 impl CudaTensorOps {
     pub(crate) fn new(device: i32) -> Self {
         Self { device }
@@ -593,7 +593,7 @@ impl CudaTensorOps {
     }
 }
 
-#[cfg(feature = "ort-cuda")]
+#[cfg(feature = "cuda-workflow")]
 impl ResidentTensorOps for CudaTensorOps {
     fn residency(&self) -> Residency {
         Residency::Cuda(self.device)
@@ -738,18 +738,18 @@ impl ResidentTensorOps for CudaTensorOps {
         let vocab = usize::try_from(*shape.last().context("logits have no trailing axis")?)
             .context("negative vocabulary extent")?;
         anyhow::ensure!(
-            vocab > 0 && logits.numel() == rows * vocab,
+            vocab > 0 && rows.checked_mul(vocab) == Some(logits.numel()),
             "device argmax expects {rows} contiguous rows of {vocab}, but the value has shape \
              {shape:?}"
         );
-        nxrt_ort::device_sampler::device_argmax_rows(
+        let sampler = nxrt_cuda_sampling::CudaSampler::new(
             usize::try_from(self.device).context("negative CUDA device ordinal")?,
-            logits.dtype(),
-            logits.data_ptr_addr()?,
-            rows,
-            vocab,
-        )
-        .map_err(Into::into)
+        )?;
+        // SAFETY: ensure_device checked the ordinal, the shape check above
+        // covers every row, and the borrowed value retains the allocation
+        // through this synchronous read.
+        unsafe { sampler.argmax_rows(logits.dtype(), logits.data_ptr_addr()?, rows, vocab) }
+            .map_err(Into::into)
     }
 }
 
@@ -765,13 +765,13 @@ pub(crate) fn tensor_ops_for_residency(
 ) -> anyhow::Result<Box<dyn ResidentTensorOps>> {
     match residency {
         Residency::Host => Ok(Box::new(HostTensorOps)),
-        #[cfg(feature = "ort-cuda")]
+        #[cfg(feature = "cuda-workflow")]
         Residency::Cuda(device) => Ok(Box::new(CudaTensorOps::new(device))),
-        #[cfg(not(feature = "ort-cuda"))]
+        #[cfg(not(feature = "cuda-workflow"))]
         Residency::Cuda(device) => anyhow::bail!(
             "this value is resident on CUDA device {device}, and this build has no device tensor \
              operations to narrow, gather or score it without copying it to the host. Rebuild \
-             with the `ort-cuda` (or `native-cuda`) feature, or run this package on the host \
+             with the `cuda-workflow` (or `native-cuda`) feature, or run this package on the host \
              backend."
         ),
     }
@@ -952,7 +952,7 @@ mod tests {
 /// one for the other safe, and it is what a token-level parity test cannot see —
 /// a device path that produced *nearly* the right bytes would still decode the
 /// same short sequence on a tiny fixture.
-#[cfg(feature = "ort-cuda")]
+#[cfg(feature = "cuda-workflow")]
 #[cfg(test)]
 mod cuda_tests {
     use super::*;

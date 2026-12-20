@@ -120,7 +120,7 @@ pub struct DecodeSession<'a> {
     /// [`CaptureState::logits_on_device`]); it keeps the full vocabulary on the
     /// device and reduces it there, so no per-token full-vocab host copy occurs.
     #[cfg(feature = "cuda")]
-    device_sampler: Option<Box<dyn DeviceSampler>>,
+    device_sampler: Option<Box<CudaSampler>>,
 }
 
 /// Outcome of a single decode step: either the logits Value (default path) or,
@@ -579,7 +579,7 @@ impl<'a> DecodeSession<'a> {
     /// This is the sampling analogue of [`Self::step_argmax`]: when `params` is
     /// greedy it is exactly the argmax fast path. Non-greedy device sampling
     /// (temperature/top-k/top-p/min-p + categorical draw) runs entirely on the
-    /// device logits pointer via the [`DeviceSampler`]. If the logits are not on
+    /// device logits pointer via the [`CudaSampler`]. If the logits are not on
     /// the device (CPU path), the non-greedy request returns an error so the
     /// engine can fall back to its host sampler — this method never copies the
     /// full vocabulary to the host to sample.
@@ -938,21 +938,23 @@ impl<'a> DecodeSession<'a> {
         let _extract_span = nxrt_decode::prof_span!("ort.extract_outputs");
         #[cfg(feature = "cuda")]
         if cap.logits_on_device {
-            let dtype = cap.logits.dtype();
-            let ptr = cap
-                .logits
-                .data_ptr_addr()
-                .map_err(|error| CapturedStepError::RunInvoked(error.into()))?;
             let device_sampler = self
                 .device_sampler
                 .as_ref()
                 .expect("device sampler initialized for device logits");
             let result = if let Some(params) = params {
-                device_sampler
-                    .sample_one(dtype, ptr, cap.vocab, params)
+                let dtype = cap.logits.dtype();
+                let ptr = cap
+                    .logits
+                    .data_ptr_addr()
+                    .map_err(|error| CapturedStepError::RunInvoked(error.into()))?;
+                // SAFETY: cap owns this bound CUDA output until the completed
+                // one-row read returns. No other step can mutate this capture.
+                unsafe { device_sampler.sample_one(dtype, ptr, cap.vocab, params) }
                     .map(StepLogits::Token)
+                    .map_err(OrtError::from)
             } else {
-                device_logits_to_host_value(device_sampler.as_ref(), dtype, ptr, cap.vocab)
+                device_logits_to_host_value(device_sampler.as_ref(), &cap.logits, cap.vocab)
                     .map(StepLogits::Value)
             };
             self.capture = Some(cap);
@@ -1069,9 +1071,9 @@ impl<'a> DecodeSession<'a> {
             }
             if logits_on_device && self.device_sampler.is_none() {
                 let device = self.session.cuda_device_id().unwrap_or(0).max(0) as usize;
-                let sampler = Box::new(CudaSampler::new(device)?) as Box<dyn DeviceSampler>;
+                let sampler = Box::new(CudaSampler::new(device)?);
                 tracing::debug!(
-                    sampler = sampler.name(),
+                    sampler = "cuda_sampler",
                     device,
                     "initialized device sampler"
                 );

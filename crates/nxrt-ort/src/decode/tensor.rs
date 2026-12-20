@@ -65,11 +65,15 @@ pub(super) fn empty_past_value(info: &TensorInfo) -> Result<Value> {
 /// the on-device path otherwise skips.
 #[cfg(feature = "cuda")]
 pub(super) fn device_logits_to_host_value(
-    device_sampler: &dyn DeviceSampler,
-    dtype: DataType,
-    dev_ptr: usize,
+    device_sampler: &CudaSampler,
+    logits: &Value,
     vocab: usize,
 ) -> Result<Value> {
+    if logits.numel() != vocab || logits.is_host_resident()? {
+        return Err(OrtError::InvalidArgument("captured logits must be one device row matching the vocabulary; check the bound decoder output".into()));
+    }
+    let dtype = logits.dtype();
+    let dev_ptr = logits.data_ptr_addr()?;
     let host = Value::empty(&[1, 1, vocab as i64], dtype)?;
     let nbytes = vocab
         .checked_mul(dtype.byte_size())
@@ -78,7 +82,9 @@ pub(super) fn device_logits_to_host_value(
     // SAFETY: `host` is a freshly-allocated CPU tensor holding exactly `nbytes`
     // bytes; the slice aliases only that storage for the duration of the copy.
     let dst = unsafe { std::slice::from_raw_parts_mut(base, nbytes) };
-    device_sampler.copy_row_to_host(dtype, dev_ptr, vocab, dst)?;
+    // SAFETY: The captured step retains the device logits and exclusively
+    // owns the capture through this synchronous copy of its one output row.
+    unsafe { device_sampler.copy_row_to_host(dtype, dev_ptr, vocab, dst)? };
     Ok(host)
 }
 

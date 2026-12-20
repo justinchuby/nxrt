@@ -13,12 +13,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-#[cfg(feature = "cuda")]
-#[cfg(feature = "cuda")]
-use crate::device_sampler::{CudaSampler, DeviceSampler};
 use crate::{
     DataType, IoBinding, MemoryInfo, OrtError, Result, RunPhaseError, Session, TensorInfo, Value,
 };
+#[cfg(feature = "cuda")]
+use nxrt_cuda_sampling::CudaSampler;
 
 use nxrt_ir::sample_logits::DeviceSampleParams;
 

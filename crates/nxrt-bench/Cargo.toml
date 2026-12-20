@@ -54,13 +54,13 @@ gemv-probe = [
     "dep:nxrt-ir",
 ]
 # Device-sampler-only CUDA: enables the ORT built-in CUDA EP path plus the
-# on-device argmax/sampler in `nxrt-ort` WITHOUT the pure-Rust
+# on-device argmax/sampler in `nxrt-cuda-sampling` WITHOUT the pure-Rust
 # `nxrt-ep-cuda`. Use this to benchmark the captured decode / device
 # sampling path. The default CUDA API version is 13.0.
 #
 # Pairs with `native-cuda` below: both pull their own backend, so either one
 # alone is a complete, runnable arm of an A/B.
-ort-cuda = ["bench-ort", "nxrt-ort/cuda"]
+ort-cuda = ["bench-ort", "nxrt-ort/cuda", "nxrt-engine/ort-cuda"]
 cuda-12060 = [
     "nxrt-engine/cuda-12060",
     "nxrt-ort?/cuda-12060",

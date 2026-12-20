@@ -3,12 +3,12 @@
 
 use nxrt_model_io::{ModelIoError, Result, Value};
 
-#[cfg(feature = "ort-cuda")]
+#[cfg(feature = "cuda-workflow")]
 use nxrt_cuda_memory::cudart;
-#[cfg(feature = "ort-cuda")]
+#[cfg(feature = "cuda-workflow")]
 use nxrt_model_io::{DataType, MemoryPlacement};
 
-#[cfg(feature = "ort-cuda")]
+#[cfg(feature = "cuda-workflow")]
 fn cuda_error(error: cudart::CudartError) -> ModelIoError {
     ModelIoError::InvalidArgument(error.to_string())
 }
@@ -37,14 +37,14 @@ fn check_cuda_value(value: &Value, device_id: i32) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "ort-cuda")]
+#[cfg(feature = "cuda-workflow")]
 fn copy_bytes(value: &Value) -> Result<usize> {
     Value::checked_element_count(value.shape())?
         .checked_mul(value.dtype().byte_size())
         .ok_or_else(|| ModelIoError::InvalidArgument("CUDA tensor copy byte size overflows".into()))
 }
 
-#[cfg(feature = "ort-cuda")]
+#[cfg(feature = "cuda-workflow")]
 fn has_distinct_cuda_ranges(dst: usize, src: usize, bytes: usize) -> Result<bool> {
     let distance = dst.abs_diff(src);
     if bytes == 0 || distance == 0 {
@@ -77,7 +77,7 @@ pub unsafe fn copy_cuda(destination: &Value, source: &Value, device_id: i32) -> 
     if !source_host {
         check_cuda_value(source, device_id)?;
     }
-    #[cfg(feature = "ort-cuda")]
+    #[cfg(feature = "cuda-workflow")]
     {
         let bytes = copy_bytes(destination)?;
         if bytes == 0 {
@@ -113,7 +113,7 @@ pub unsafe fn copy_cuda(destination: &Value, source: &Value, device_id: i32) -> 
         }
         .map_err(cuda_error)
     }
-    #[cfg(not(feature = "ort-cuda"))]
+    #[cfg(not(feature = "cuda-workflow"))]
     {
         let _ = device_id;
         Err(ModelIoError::InvalidArgument(
@@ -134,7 +134,7 @@ unsafe fn enqueue_cuda_copy(destination: &Value, source: &Value, device_id: i32)
     }
     check_cuda_value(destination, device_id)?;
     check_cuda_value(source, device_id)?;
-    #[cfg(feature = "ort-cuda")]
+    #[cfg(feature = "cuda-workflow")]
     {
         let bytes = copy_bytes(destination)?;
         if bytes == 0 {
@@ -149,11 +149,11 @@ unsafe fn enqueue_cuda_copy(destination: &Value, source: &Value, device_id: i32)
         // SAFETY: caller lifetime and stream ordering, with validated extents.
         unsafe { cudart::memcpy_device_to_device_async(dst, src, bytes) }.map_err(cuda_error)
     }
-    #[cfg(not(feature = "ort-cuda"))]
+    #[cfg(not(feature = "cuda-workflow"))]
     {
         let _ = device_id;
         Err(ModelIoError::InvalidArgument(
-            "asynchronous CUDA copy requires the ort-cuda feature".into(),
+            "asynchronous CUDA copy requires the cuda-workflow feature".into(),
         ))
     }
 }
@@ -173,7 +173,7 @@ pub(super) unsafe fn copy_cuda_batch<'a>(
     if pairs.peek().is_none() {
         return Ok(());
     }
-    #[cfg(feature = "ort-cuda")]
+    #[cfg(feature = "cuda-workflow")]
     let _guard = cudart::DeviceGuard::set(device_id)?;
     let result = pairs.try_for_each(|(destination, source)| {
         // SAFETY: the pair list borrows both bindings through completion.
@@ -185,9 +185,9 @@ pub(super) unsafe fn copy_cuda_batch<'a>(
             }
         }
     });
-    #[cfg(feature = "ort-cuda")]
+    #[cfg(feature = "cuda-workflow")]
     let completion = || cudart::synchronize_default_stream().map_err(anyhow::Error::from);
-    #[cfg(not(feature = "ort-cuda"))]
+    #[cfg(not(feature = "cuda-workflow"))]
     let completion = || Ok(());
     complete_cuda_copy_batch(result, completion)
 }
@@ -220,7 +220,7 @@ pub unsafe fn materialize_cuda_on_host(value: &Value, device_id: i32) -> Result<
 
 /// Publish an allocation without initializing it. Callers must fully overwrite
 /// its bytes or zero it before passing it on.
-#[cfg(feature = "ort-cuda")]
+#[cfg(feature = "cuda-workflow")]
 pub(super) fn allocate_cuda(shape: &[i64], dtype: DataType, device_id: i32) -> Result<Value> {
     let bytes = Value::checked_element_count(shape)?
         .checked_mul(dtype.byte_size())
@@ -252,7 +252,7 @@ pub(super) fn allocate_cuda(shape: &[i64], dtype: DataType, device_id: i32) -> R
 /// # Safety
 /// The value must own a writable allocation on `device_id`, with no competing
 /// use before the zeroing completes on the default stream.
-#[cfg(feature = "ort-cuda")]
+#[cfg(feature = "cuda-workflow")]
 pub(super) unsafe fn zero_cuda(value: &Value, device_id: i32) -> Result<()> {
     check_cuda_value(value, device_id)?;
     let bytes = Value::checked_element_count(value.shape())?
@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(destination.to_vec_i64().unwrap(), [4, 8]);
     }
 
-    #[cfg(feature = "ort-cuda")]
+    #[cfg(feature = "cuda-workflow")]
     #[test]
     fn workflow_cuda_copy_range_rejects_partial_overlap_but_allows_disjoint_views() {
         assert!(!has_distinct_cuda_ranges(64, 64, 16).unwrap());

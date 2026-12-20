@@ -169,3 +169,13 @@ no longer offer `ort` or `ort-cuda` extras. Remove the matching Cargo feature
 from CLI, Python and GenAI C builds. C signatures and Python call signatures
 stay unchanged. The Python CUDA plugin path still shares CUDA transfer
 and reduction code with the engine during migration.
+
+### CUDA workflow tensors
+
+The `cuda-workflow` feature enables transfers through `nxrt-cuda-memory`
+and reductions through `nxrt-cuda-sampling`. Native CUDA and the Python CUDA
+plugin build use this feature without enabling the ORT CUDA allocator.
+The sampler accepts contiguous device logits and returns token IDs. The
+producer retains the buffer until the synchronous read completes. Native
+plugin decode can continue to dispatch SampleLogits to its selected EP.
+The reference benchmark enables the captured ORT CUDA path separately.
