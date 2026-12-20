@@ -8,7 +8,8 @@ use crate::error::Result;
 pub fn supports(target: &str) -> bool {
     matches!(
         target,
-        "aten.arange.default"
+        "aten.one_hot.default"
+            | "aten.arange.default"
             | "aten.arange.start"
             | "aten.arange.start_step"
             | "aten.linspace.default"
@@ -105,6 +106,27 @@ fn emit_arange(
 
 fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<ValueId> {
     match target {
+        "aten.one_hot.default" => {
+            let indices = ctx.tensor_arg("self", 0)?;
+            let dtype = ctx.builder.dtype(indices);
+            if dtype != DataType::Int64 {
+                return Err(ctx.err(format!(
+                    "one_hot received {dtype:?} indices, export Int64 class indices"
+                )));
+            }
+            let depth = match ctx.int_arg("num_classes", 1, Some(-1))? {
+                -1 => {
+                    let max = ctx.builder.reduce("ReduceMax", indices, None, false, false);
+                    let one = ctx.builder.const_i64(1);
+                    ctx.builder.add(max, one)
+                }
+                n if n > 0 => ctx.builder.const_i64(n),
+                n => return Err(ctx.err(format!(
+                    "invalid one_hot num_classes {n}, use a positive class count or -1 to infer it"
+                ))),
+            };
+            ctx.builder.one_hot(indices, depth, -1, DataType::Int64)
+        }
         "aten.arange.default" => {
             let end = ctx.scalar_or_tensor_arg("end", 0)?;
             let dtype = ctx.opt_dtype_arg("dtype", 1)?;

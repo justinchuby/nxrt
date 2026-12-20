@@ -853,6 +853,29 @@ impl<'g> IrBuilder<'g> {
         self.emit1("Tile", vec![Some(x), Some(repeats)], dt, Vec::new())
     }
 
+    /// OneHot-28 accepts the output dtype directly, including BF16.
+    pub fn one_hot(
+        &mut self,
+        indices: ValueId,
+        depth: ValueId,
+        axis: i64,
+        dtype: DataType,
+    ) -> Result<ValueId> {
+        let off = scalar_tensor_data(0.0, dtype, vec![])?;
+        let on = scalar_tensor_data(1.0, dtype, vec![])?;
+        let values = self.constant_tensor(TensorData::from_raw(
+            dtype,
+            vec![2],
+            [off.data.as_ref(), on.data.as_ref()].concat(),
+        ));
+        Ok(self.emit1(
+            "OneHot",
+            vec![Some(indices), Some(depth), Some(values)],
+            dtype,
+            vec![("axis", Attribute::Int(axis))],
+        ))
+    }
+
     pub fn range(&mut self, start: ValueId, limit: ValueId, delta: ValueId) -> ValueId {
         let dt = self.dtype(start);
         self.emit1(

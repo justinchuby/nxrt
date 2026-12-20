@@ -111,7 +111,7 @@ Lowering rules are ported directly from `torch-onnx` (`_ir_builder.py`, `_promot
 - **Core, Prims, SymOps, Factories, Embedding, Normalization, and Neural Network Ops:**
   - `symops` (`src/ops/symops.rs`): `torch.sym_*`, `aten.sym_size`, Python `operator.*`, `math.*`.
   - `prims` (`src/ops/prims.rs`): `prims.*` elementwise, reductions, casts, `broadcast_in_dim`, `reshape`, `transpose`, `var`, `iota`.
-  - `factories` (`src/ops/factories.rs`): `arange`, `linspace`, `zeros`/`ones`/`empty`/`full` + `*_like` + `new_*`, `eye`, `scalar_tensor`.
+  - `factories` (`src/ops/factories.rs`): `arange`, `linspace`, `zeros`/`ones`/`empty`/`full` + `*_like` + `new_*`, `eye`, `scalar_tensor`, `one_hot` (native `OneHot` for valid Int64 class indices, with `ReduceMax` and `Add` only for inferred depth).
   - `embedding` (`src/ops/embedding.rs`) preserves the index prefix in `embedding_renorm`. Norms reduce over the last dimension and `ScatterND` writes entire rows.
   - Indexing in `core` and `embedding` keeps INT32 and INT64 indices. Mixed coordinate tuples widen to INT64. Leading integer indices for `index` and `index_put` share the same broadcast and stacking rules. Equal shapes need no index expansion. Mask indices follow separate `Compress` or `NonZero` rules.
   - `normalization` (`src/ops/normalization.rs`): `conv1d/2d/3d`, `conv_transpose1d/2d/3d`, `convolution`, `layer_norm`, `native_layer_norm`, `rms_norm`, `group_norm`, `native_group_norm`, `instance_norm`, `batch_norm`, `native_batch_norm`, `_native_batch_norm_legit*`.
