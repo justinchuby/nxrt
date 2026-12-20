@@ -154,7 +154,7 @@ pub(crate) struct Counter {
 pub(crate) struct RunProfile {
     pub(crate) model: String,
     pub(crate) execution_provider: String,
-    /// Decode backend actually in use (`ort`, `native`, or `auto`'s choice).
+    /// Decode backend actually in use (`native` or `ort`).
     pub(crate) decode_backend: Option<String>,
     pub(crate) phases: Vec<Phase>,
     pub(crate) counters: Vec<Counter>,

@@ -201,7 +201,7 @@ fn keyed_containers_execute_native_and_bind_portable_state_to_their_content() ->
     let expected = reference.generate(request(vec![0], 3))?.token_ids;
     for format in ["gguf", "safetensors"] {
         let package = package(format)?;
-        let mut original = load(package.root.path(), EngineDecodeBackend::Auto)?;
+        let mut original = load(package.root.path(), EngineDecodeBackend::Native)?;
         let session = original.create_session()?;
         let generated = original.generate_in_session(session, request(vec![0], 3))?;
         assert_eq!(generated.token_ids, expected, "{format}");

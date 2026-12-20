@@ -1568,7 +1568,7 @@ impl WorkflowRuntime {
                     },
                 )
             }
-            EngineDecodeBackend::Ort | EngineDecodeBackend::Auto => {
+            EngineDecodeBackend::Ort => {
                 let _ = output_shapes;
                 let session = self.backend.models.sessions.get(selected_component).with_context(|| {
                     format!(

@@ -936,7 +936,7 @@ mod tests {
             .expect_err("cuda is an execution provider, not a decode backend")
             .to_string();
 
-        assert!(error.contains("auto, ort, or native"), "{error}");
+        assert!(error.contains("native or ort"), "{error}");
     }
 
     #[test]
@@ -981,7 +981,7 @@ mod tests {
             error.contains("What: \"cuda\" is not a decode backend"),
             "{error}"
         );
-        assert!(error.contains("How: use auto, ort, or native."), "{error}");
+        assert!(error.contains("How: use native or ort."), "{error}");
     }
 
     #[test]

@@ -14,26 +14,19 @@ pub(crate) fn admit_native_only_device_backend(
         _ => return Ok(config),
     };
     anyhow::ensure!(
-        requested_decode_backend(config.decode_backend)? != EngineDecodeBackend::Ort,
-        "{profile} requires the Native backend; select decode_backend=Native and remove an ONNX_GENAI_BACKEND=ort override instead of silently running CPU/ORT"
+        config.decode_backend != EngineDecodeBackend::Ort,
+        "{profile} requires the Native backend; select Native execution for the requested device"
     );
-    {
-        let mut config = config;
-        config.decode_backend = EngineDecodeBackend::Native;
-        Ok(config)
-    }
+    Ok(config)
 }
 
 /// Startup factor files explicitly require the proven Native low-rank capability.
-/// Resolve Auto/environment precedence once before workflow preflight; an explicit
-/// ORT choice and an unavailable build capability both fail without a fallback.
 pub(crate) fn admit_startup_lora_backend(config: EngineConfig) -> anyhow::Result<EngineConfig> {
     if config.startup_lora.is_empty() {
         return Ok(config);
     }
-    let requested = requested_decode_backend(config.decode_backend)?;
     anyhow::ensure!(
-        requested != EngineDecodeBackend::Ort,
+        config.decode_backend != EngineDecodeBackend::Ort,
         "--lora/--lora-scaled startup registration requires Native CPU low-rank target execution; select --backend native and --device cpu instead of the unsupported ORT reference path"
     );
     if let Some(device) = &config.native_device {
@@ -42,11 +35,7 @@ pub(crate) fn admit_startup_lora_backend(config: EngineConfig) -> anyhow::Result
             "--lora/--lora-scaled startup registration requires Native CPU, received device {device:?}; explicitly select --device cpu instead of an implicit device fallback"
         );
     }
-    {
-        let mut config = config;
-        config.decode_backend = EngineDecodeBackend::Native;
-        Ok(config)
-    }
+    Ok(config)
 }
 
 /// A declared keyed container is a Native execution requirement, not a hint.
@@ -64,68 +53,9 @@ pub(crate) fn admit_keyed_weight_backend(
     Ok(EngineDecodeBackend::Native)
 }
 
-pub(crate) fn resolve_decode_backend(
-    model_path: &Path,
-    requested: EngineDecodeBackend,
-    keyed_weights: bool,
-    limits: &nxrt_loader::OnnxLoadLimits,
-) -> anyhow::Result<EngineDecodeBackend> {
-    let requested =
-        admit_keyed_weight_backend(requested_decode_backend(requested)?, keyed_weights)?;
-    match requested {
-        EngineDecodeBackend::Ort => Ok(EngineDecodeBackend::Ort),
-        EngineDecodeBackend::Native => Ok(EngineDecodeBackend::Native),
-        EngineDecodeBackend::Auto => {
-            if model_requires_native_backend(model_path, limits)? {
-                {
-                    return Ok(EngineDecodeBackend::Native);
-                }
-            }
-            Ok(EngineDecodeBackend::Ort)
-        }
-    }
-}
-
-pub(crate) fn parse_backend_env(value: &str) -> anyhow::Result<EngineDecodeBackend> {
-    value.parse::<EngineDecodeBackend>().map_err(|_| {
-        anyhow::anyhow!("invalid ONNX_GENAI_BACKEND={value:?}; expected one of: auto, ort, native")
-    })
-}
-
-pub(crate) fn requested_decode_backend_with_env(
-    requested: EngineDecodeBackend,
-    env_lookup: impl FnOnce() -> anyhow::Result<Option<String>>,
-) -> anyhow::Result<EngineDecodeBackend> {
-    if requested != EngineDecodeBackend::Auto {
-        return Ok(requested);
-    }
-    env_lookup()?.map_or(Ok(EngineDecodeBackend::Auto), |value| {
-        parse_backend_env(&value)
-    })
-}
-
-pub(crate) fn requested_decode_backend(
-    requested: EngineDecodeBackend,
-) -> anyhow::Result<EngineDecodeBackend> {
-    requested_decode_backend_with_env(requested, || match std::env::var("ONNX_GENAI_BACKEND") {
-        Ok(value) => Ok(Some(value)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(error) => Err(anyhow::anyhow!(
-            "failed to read ONNX_GENAI_BACKEND: {error}"
-        )),
-    })
-}
-
 pub(crate) fn ort_to_native_hint() -> &'static str {
     "ONNX Runtime could not load this model; if it requires native execution, \
      set decode_backend = EngineDecodeBackend::Native (or ONNX_GENAI_BACKEND=native)"
-}
-
-pub(crate) fn native_to_ort_hint() -> &'static str {
-    "if this model uses operators unsupported by the native backend, \
-     set decode_backend = EngineDecodeBackend::Ort (or ONNX_GENAI_BACKEND=ort) \
-     to run this model on ONNX Runtime; packages declaring graph_weights first \
-     require an export with ordinary ONNX external data and no graph_weights bindings"
 }
 
 pub(crate) fn augment_backend_error<T>(
@@ -134,45 +64,11 @@ pub(crate) fn augment_backend_error<T>(
 ) -> anyhow::Result<T> {
     let hint = match backend {
         EngineDecodeBackend::Ort => ort_to_native_hint(),
-        EngineDecodeBackend::Native => native_to_ort_hint(),
-        EngineDecodeBackend::Auto => unreachable!("the selected backend cannot be Auto"),
+        EngineDecodeBackend::Native => {
+            "load Native decoder. Check the reported graph, device and resource requirements"
+        }
     };
     result.with_context(|| hint)
-}
-
-pub(crate) fn model_requires_native_backend(
-    model_path: &Path,
-    limits: &nxrt_loader::OnnxLoadLimits,
-) -> anyhow::Result<bool> {
-    {
-        let bytes = nxrt_loader::read_model_binary(model_path, limits).with_context(|| {
-            format!(
-                "Failed to inspect model '{}' for native operators",
-                model_path.display()
-            )
-        })?;
-        let model = nxrt_loader::proto::decode_model(bytes.as_slice(), limits)
-            .context("Failed to parse ONNX model while selecting decoder backend")?;
-        Ok(model_proto_requires_native_backend(&model))
-    }
-}
-
-pub(crate) fn model_proto_requires_native_backend(model: &nxrt_loader::proto::ModelProto) -> bool {
-    const DOMAIN: &str = "pkg.nxrt._private";
-    const OP_TYPE: &str = "BlockQuantizedMatMul";
-    const OPSET_VERSION: i64 = 1;
-
-    let supports_native_opset = model
-        .opset_import
-        .iter()
-        .any(|opset| opset.domain == DOMAIN && opset.version == OPSET_VERSION);
-    supports_native_opset
-        && model.graph.as_ref().is_some_and(|graph| {
-            graph
-                .node
-                .iter()
-                .any(|node| node.domain == DOMAIN && node.op_type == OP_TYPE)
-        })
 }
 
 /// A map checkpoint is meaningful only for the Native decoder participant that
@@ -588,11 +484,7 @@ mod keyed_backend_tests {
 
     #[test]
     fn keyed_declarations_require_native_capability_and_preserve_explicit_selection() {
-        for requested in [
-            EngineDecodeBackend::Auto,
-            EngineDecodeBackend::Native,
-            EngineDecodeBackend::Ort,
-        ] {
+        for requested in [EngineDecodeBackend::Native, EngineDecodeBackend::Ort] {
             assert_eq!(
                 admit_keyed_weight_backend(requested, false).unwrap(),
                 requested
@@ -604,10 +496,10 @@ mod keyed_backend_tests {
                 .to_string()
                 .contains("graph_weights requires the Native backend")
         );
-        for requested in [EngineDecodeBackend::Auto, EngineDecodeBackend::Native] {
-            let result = admit_keyed_weight_backend(requested, true);
-            assert_eq!(result.unwrap(), EngineDecodeBackend::Native);
-        }
+        assert_eq!(
+            admit_keyed_weight_backend(EngineDecodeBackend::Native, true).unwrap(),
+            EngineDecodeBackend::Native
+        );
     }
 }
 

@@ -1159,11 +1159,9 @@ impl Engine {
             if prepared.is_imported() {
                 EngineDecodeBackend::Native
             } else {
-                resolve_decode_backend(
-                    &model_directory.model_path,
+                admit_keyed_weight_backend(
                     config.decode_backend,
                     !metadata.graph_weights.is_empty(),
-                    &config.onnx_load_limits,
                 )?
             }
         };

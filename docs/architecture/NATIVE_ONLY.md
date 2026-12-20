@@ -129,3 +129,12 @@ bindings. Existing package discriminators `mtp` and `dflash_flat_block`
 and extension identities remain stable. Consumers that index generated
 schema definitions by name should use `MaskedBlock*` in place of `DFlash*`
 and `MaskedBlockLayout` in place of `DFlashBlockLayout`.
+
+### Explicit execution during migration
+
+The Engine no longer scans ONNX nodes to select a backend. Omit
+`--backend auto` and use the default Native runner. The Rust configuration
+types have no Auto variant. Engine construction uses the supplied options
+and ignores `ONNX_GENAI_BACKEND`. During migration the CLI parser and
+explicit reference comparisons can still request ORT. Device discovery
+remains independent of this change.
