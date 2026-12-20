@@ -110,8 +110,7 @@ fn claim(node: &NodeView) -> ClaimResult {
         require!(info.is_some(), "AttentionVJP requires tensor inputs");
         let info = info.unwrap();
         require!(
-            info.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-                && info.shape.len() == c.rank,
+            info.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT && info.shape.len() == c.rank,
             "AttentionVJP requires rank-matched FP32 tensors"
         );
         let heads = if i == 1 || i == 2 { c.hk } else { c.hq };
@@ -140,9 +139,9 @@ fn claim(node: &NodeView) -> ClaimResult {
     );
     require!(
         if c.mask == 2 {
-            mask.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+            mask.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
         } else {
-            mask.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
+            mask.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
         },
         "AttentionVJP mask type mismatch"
     );

@@ -640,10 +640,11 @@ fn recurrent_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxErr
             let host = ctx.raw_host(&n.inputs[4])?;
             if host.count != b_sz as usize
                 || (host.count > 0 && host.data.is_null())
-                || host.dtype
-                    != crate::sys::ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+                || host.dtype != crate::sys::ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
             {
-                return Err("MLX recurrent: sequence_lens must contain batch_size int32 values".into());
+                return Err(
+                    "MLX recurrent: sequence_lens must contain batch_size int32 values".into(),
+                );
             }
             if host.count == 0 {
                 Vec::new()
@@ -889,7 +890,7 @@ fn recurrent_claim(node: &NodeView, op: &str) -> ClaimResult {
             );
             if index == 4 {
                 require!(
-                    info.dtype == crate::sys::ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+                    info.dtype == crate::sys::ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
                     "sequence_lens must be int32"
                 );
             }

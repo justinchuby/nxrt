@@ -46,8 +46,8 @@ pub struct InitData {
 
 pub(crate) fn packed4_signed(dtype: ort::ONNXTensorElementDataType) -> Option<bool> {
     match dtype {
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4 => Some(true),
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4 => Some(false),
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4 => Some(true),
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4 => Some(false),
         _ => None,
     }
 }
@@ -878,7 +878,6 @@ pub(crate) fn attention_cross_kv(node: &NodeDesc) -> Option<(&TensorRef, &Tensor
 impl Plan {
     /// Cold declaration for this compiled plan. Reconstructible layout/weight
     /// caches do not change semantics; unaudited value-sensitive cross-Run modes do.
-    #[cfg(any(nxrt_resources, test))]
     pub(crate) fn semantic_state(&self) -> (crate::registry::SemanticState, String) {
         use crate::registry::SemanticState;
         if self.native_attention_decode
@@ -1128,41 +1127,19 @@ pub fn mlx_dtype_from_onnx(t: ort::ONNXTensorElementDataType) -> mlxsys::mlx_dty
     use ort::*;
     #[allow(non_upper_case_globals)]
     match t {
-        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
-            mlxsys::mlx_dtype__MLX_FLOAT32
-        }
-        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
-            mlxsys::mlx_dtype__MLX_FLOAT16
-        }
-        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
-            mlxsys::mlx_dtype__MLX_BFLOAT16
-        }
-        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE => {
-            mlxsys::mlx_dtype__MLX_FLOAT64
-        }
-        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 => mlxsys::mlx_dtype__MLX_INT8,
-        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16 => {
-            mlxsys::mlx_dtype__MLX_INT16
-        }
-        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => {
-            mlxsys::mlx_dtype__MLX_INT32
-        }
-        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => {
-            mlxsys::mlx_dtype__MLX_INT64
-        }
-        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 => {
-            mlxsys::mlx_dtype__MLX_UINT8
-        }
-        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16 => {
-            mlxsys::mlx_dtype__MLX_UINT16
-        }
-        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32 => {
-            mlxsys::mlx_dtype__MLX_UINT32
-        }
-        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64 => {
-            mlxsys::mlx_dtype__MLX_UINT64
-        }
-        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL => mlxsys::mlx_dtype__MLX_BOOL,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => mlxsys::mlx_dtype__MLX_FLOAT32,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => mlxsys::mlx_dtype__MLX_FLOAT16,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => mlxsys::mlx_dtype__MLX_BFLOAT16,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE => mlxsys::mlx_dtype__MLX_FLOAT64,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 => mlxsys::mlx_dtype__MLX_INT8,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16 => mlxsys::mlx_dtype__MLX_INT16,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => mlxsys::mlx_dtype__MLX_INT32,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => mlxsys::mlx_dtype__MLX_INT64,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 => mlxsys::mlx_dtype__MLX_UINT8,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16 => mlxsys::mlx_dtype__MLX_UINT16,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32 => mlxsys::mlx_dtype__MLX_UINT32,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64 => mlxsys::mlx_dtype__MLX_UINT64,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL => mlxsys::mlx_dtype__MLX_BOOL,
         _ => mlxsys::mlx_dtype__MLX_FLOAT32,
     }
 }
@@ -1562,9 +1539,9 @@ impl<'a> TranslationContext<'a> {
             && node.outputs.iter().all(|o| {
                 matches!(
                     o.otype,
-                    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
-                        | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
-                        | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
+                    ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+                        | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+                        | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
                 )
             });
         if candidate {
@@ -2388,7 +2365,7 @@ impl<'a> TranslationContext<'a> {
             || shape[1] != 256
             || shape[2] != 4
             || shape[3] != 256
-            || dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
+            || dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
             || self.dtype_of(array) != mlxsys::mlx_dtype__MLX_INT8
         {
             return Ok(false);
@@ -2624,7 +2601,7 @@ impl<'a> TranslationContext<'a> {
                                     .and_then(|dim| count.checked_mul(dim))
                             })
                             .ok_or("MLX: invalid immutable initializer shape")?;
-                        let bytes = onnx_runtime_ir::DataType::from_onnx(dtype as i32)
+                        let bytes = nxrt_ir::DataType::from_onnx(dtype as i32)
                             .and_then(|dtype| dtype.checked_storage_bytes(count))
                             .ok_or("MLX: immutable initializer storage size overflows")?;
                         if bytes != 0 && data.is_null() {
@@ -2824,7 +2801,7 @@ impl<'a> TranslationContext<'a> {
                 "MLX: packed tensor logical count is inconsistent or exceeds int32 limits".into(),
             );
         }
-        let bytes = onnx_runtime_ir::DataType::from_onnx(host.dtype as i32)
+        let bytes = nxrt_ir::DataType::from_onnx(host.dtype as i32)
             .and_then(|dtype| dtype.checked_storage_bytes(count))
             .ok_or("MLX: packed tensor byte count overflows")?;
         if r.source == Src::CtxInput {
@@ -2869,7 +2846,7 @@ impl<'a> TranslationContext<'a> {
             self.keep_runtime_input(
                 host.data,
                 &storage_shape,
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
             )
         };
         Ok(Some(Packed4 {
@@ -2931,7 +2908,7 @@ impl<'a> TranslationContext<'a> {
                 r.name
             ));
         }
-        let uint8 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+        let uint8 = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
         // Fused FP8 kernels use vector loads; copy rare unaligned payloads into MLX storage.
         let misaligned = !(host.data as usize).is_multiple_of(16);
         let cache_key = format!("{}\0float8", r.cache_key());
@@ -3101,7 +3078,7 @@ impl<'a> TranslationContext<'a> {
                 (api.GetValueType.unwrap())(value, &mut kind),
                 "GetValueType(sequence)",
             )?;
-            if kind != ort::ONNXType_ONNX_TYPE_SEQUENCE {
+            if kind != ort::ONNX_TYPE_SEQUENCE {
                 return Err("MLX: expected an ORT sequence input".into());
             }
             Ok(value)
@@ -3175,8 +3152,7 @@ impl<'a> TranslationContext<'a> {
         let h = self.raw_host(r)?;
         if !matches!(
             h.dtype,
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
-                | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
         ) {
             return Err(format!(
                 "MLX: integer parameter {} must be int32/int64",
@@ -3189,7 +3165,7 @@ impl<'a> TranslationContext<'a> {
         if h.data.is_null() {
             return Err(format!("MLX: integer parameter {} has null data", r.name));
         }
-        if h.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 {
+        if h.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 {
             return Ok(
                 unsafe { std::slice::from_raw_parts(h.data as *const i32, h.count) }
                     .iter()
@@ -4622,14 +4598,14 @@ fn checked_tensor_storage_bytes(
     let count = shape.iter().try_fold(1usize, |acc, &d| {
         usize::try_from(d).ok().and_then(|dim| acc.checked_mul(dim))
     })?;
-    onnx_runtime_ir::DataType::from_onnx(dtype as i32)?.checked_storage_bytes(count)
+    nxrt_ir::DataType::from_onnx(dtype as i32)?.checked_storage_bytes(count)
 }
 
 pub(crate) fn checked_i32_tensor_storage_bytes(shape: &[i32], dtype: u32) -> Option<usize> {
     let count = shape.iter().try_fold(1usize, |acc, &d| {
         usize::try_from(d).ok().and_then(|dim| acc.checked_mul(dim))
     })?;
-    onnx_runtime_ir::DataType::from_onnx(dtype as i32)?.checked_storage_bytes(count)
+    nxrt_ir::DataType::from_onnx(dtype as i32)?.checked_storage_bytes(count)
 }
 
 /// Read a ctx input's `(data ptr, shape, dtype)` directly from the kernel context (no
@@ -5361,7 +5337,7 @@ mod tests {
         first.init = Some(InitData {
             data: data.as_ptr().cast(),
             shape: vec![1],
-            dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
             count: 1,
             owned: Some(data),
         });
@@ -5401,7 +5377,7 @@ mod tests {
             name: name.to_string(),
             external: false,
             ctx_index: 0,
-            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
         }
     }
 
@@ -5557,7 +5533,7 @@ mod tests {
         let raw = ctx.keep_runtime_input(
             large.as_ptr().cast(),
             &[4096],
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
         );
         assert_eq!(ctx.input_arena.len(), 1);
         assert!(ctx.unowned_input_arena.is_empty());
@@ -5574,7 +5550,7 @@ mod tests {
         let raw2 = unshadowed_ctx.keep_runtime_input(
             large.as_ptr().cast(),
             &[4096],
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
         );
         let aliased = std::ptr::eq(
             unsafe { mlxsys::mlx_array_data_uint8(raw2).cast() },
@@ -5639,7 +5615,7 @@ mod tests {
         let raw = ctx.keep_runtime_input(
             large.as_ptr().cast(),
             &[4096],
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
         );
         let aliased = std::ptr::eq(
             unsafe { mlxsys::mlx_array_data_uint8(raw).cast() },
@@ -5667,7 +5643,7 @@ mod tests {
         let raw = ctx.keep_runtime_input(
             large.as_ptr().cast(),
             &[4096],
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
         );
         let aliased = std::ptr::eq(
             unsafe { mlxsys::mlx_array_data_uint8(raw).cast() },
@@ -5721,7 +5697,7 @@ mod tests {
         let raw = ctx.retain_registered_input_wrap(
             backing.as_ptr().cast(),
             &[4096],
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
             aliased.retained().expect("retain aliased"),
         );
         assert_eq!(ctx.unowned_input_arena.len(), 1);
@@ -5754,7 +5730,7 @@ mod tests {
         ctx.retain_registered_input_wrap(
             backing.as_ptr().cast(),
             &[-1],
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
             aliased.retained().expect("retain aliased unknown len"),
         );
         assert!(
@@ -5805,7 +5781,7 @@ mod frozen_view_tests {
             name: "rounded".into(),
             external: false,
             ctx_index: 0,
-            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
         });
         let body = SubgraphDesc {
             local_initializer_names: Vec::new(),
@@ -5864,13 +5840,13 @@ mod frozen_view_tests {
             name: "present_k".into(),
             external: true,
             ctx_index: 1,
-            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
+            otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
         });
         attn.outputs.push(OutRef {
             name: "present_v".into(),
             external: true,
             ctx_index: 2,
-            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
+            otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
         });
         // A nested subgraph reading `v_cache` must increment its count to 2.
         let mut sub_node = NodeDesc::new(
@@ -5906,29 +5882,20 @@ mod frozen_view_tests {
         assert_eq!(
             checked_tensor_storage_bytes(
                 &[4, 256, 4, 256],
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
             ),
             Some(4 * 256 * 4 * 256)
         );
         assert_eq!(
-            checked_tensor_storage_bytes(
-                &[-1, 256],
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
-            ),
+            checked_tensor_storage_bytes(&[-1, 256], ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8),
             None
         );
         assert_eq!(
-            checked_tensor_storage_bytes(
-                &[i64::MAX, 3],
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
-            ),
+            checked_tensor_storage_bytes(&[i64::MAX, 3], ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8),
             None
         );
         assert_eq!(
-            checked_tensor_storage_bytes(
-                &[4, 4],
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED
-            ),
+            checked_tensor_storage_bytes(&[4, 4], ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED),
             None
         );
     }
@@ -6107,7 +6074,7 @@ mod frozen_view_tests {
         api.ReleaseTensorTypeAndShapeInfo = Some(release_type_and_shape);
         api.GetTensorData = Some(get_tensor_data);
 
-        let dtype = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
+        let dtype = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
         let shape = [1i64, 4, 2, 4];
         let mut backing = vec![0i8; 32];
         let mut mock_kctx = MockKctx {
@@ -6344,7 +6311,7 @@ mod frozen_view_tests {
 
     #[test]
     fn can_gpu_scatter_kv_inplace_validates_alias_overlap_consumers_and_output() {
-        let dtype = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
+        let dtype = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
         let shape = vec![1i64, 256, 4, 256];
         let shape_i32 = [1i32, 256, 4, 256];
         let bytes = 256 * 4 * 256;
@@ -6564,7 +6531,7 @@ mod frozen_view_tests {
 
     #[test]
     fn finish_boundary_evaluates_retained_gpu_scatter_root_when_attention_output_is_unused() {
-        let dtype = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
+        let dtype = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
         let shape = vec![1i64, 256, 4, 256];
         let shape_i32 = [1i32, 256, 4, 256];
         let bytes = 256 * 4 * 256;
@@ -6582,7 +6549,7 @@ mod frozen_view_tests {
             name: "unused_attn_out".into(),
             external: false,
             ctx_index: 0,
-            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
         };
         let k_out = OutRef {
             name: "present_k".into(),
@@ -6899,7 +6866,7 @@ mod frozen_view_tests {
             out: *mut ort::OrtMemoryInfoDeviceType,
         ) {
             unsafe {
-                *out = ort::OrtMemoryInfoDeviceType_OrtMemoryInfoDeviceType_CPU;
+                *out = ort::OrtMemoryInfoDeviceType_CPU;
             }
         }
 
@@ -6969,13 +6936,13 @@ mod frozen_view_tests {
                 name: "y".into(),
                 external: true,
                 ctx_index: 0,
-                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
             },
             OutRef {
                 name: "final_state".into(),
                 external: true,
                 ctx_index: 1,
-                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
             },
         ];
         let mut nodes = vec![conv];
@@ -6998,7 +6965,7 @@ mod frozen_view_tests {
                 name: "final_state_copy".into(),
                 external: true,
                 ctx_index: 2,
-                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
             }];
             nodes.push(id);
         }
@@ -7103,25 +7070,25 @@ mod frozen_view_tests {
                     TestOrtTensor {
                         data: x_buf.as_mut_ptr().cast(),
                         shape: vec![1, CHANNELS as i64],
-                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
                         byte_len: x_buf.len() * 2,
                     },
                     TestOrtTensor {
                         data: w_buf.as_mut_ptr().cast(),
                         shape: vec![CHANNELS as i64, 1, 3],
-                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
                         byte_len: w_buf.len() * 2,
                     },
                     TestOrtTensor {
                         data: offsets_buf.as_mut_ptr().cast(),
                         shape: vec![2],
-                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+                        dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
                         byte_len: offsets_buf.len() * 4,
                     },
                     TestOrtTensor {
                         data: state_buf.as_mut_ptr().cast(),
                         shape: vec![1, CHANNELS as i64, 2],
-                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
                         byte_len: state_buf.len() * 2,
                     },
                 ],
@@ -7129,13 +7096,13 @@ mod frozen_view_tests {
                     TestOrtTensor {
                         data: y_buf.as_mut_ptr().cast(),
                         shape: Vec::new(),
-                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
                         byte_len: y_buf.len() * 2,
                     },
                     TestOrtTensor {
                         data: aligned_ptr.cast(),
                         shape: Vec::new(),
-                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
                         byte_len: STATE_ELEMS * 2,
                     },
                 ],
@@ -7308,25 +7275,25 @@ mod frozen_view_tests {
                 TestOrtTensor {
                     data: x_buf.as_mut_ptr().cast(),
                     shape: vec![1, CHANNELS as i64],
-                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                    dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
                     byte_len: x_buf.len() * 2,
                 },
                 TestOrtTensor {
                     data: w_buf.as_mut_ptr().cast(),
                     shape: vec![CHANNELS as i64, 1, 3],
-                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                    dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
                     byte_len: w_buf.len() * 2,
                 },
                 TestOrtTensor {
                     data: offsets_buf.as_mut_ptr().cast(),
                     shape: vec![2],
-                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+                    dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
                     byte_len: offsets_buf.len() * 4,
                 },
                 TestOrtTensor {
                     data: state_buf.as_mut_ptr().cast(),
                     shape: vec![1, CHANNELS as i64, 2],
-                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                    dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
                     byte_len: state_buf.len() * 2,
                 },
             ],
@@ -7334,19 +7301,19 @@ mod frozen_view_tests {
                 TestOrtTensor {
                     data: y_buf.as_mut_ptr().cast(),
                     shape: Vec::new(),
-                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                    dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
                     byte_len: y_buf.len() * 2,
                 },
                 TestOrtTensor {
                     data: aligned_ptr.cast(),
                     shape: Vec::new(),
-                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                    dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
                     byte_len: STATE_ELEMS * 2,
                 },
                 TestOrtTensor {
                     data: nz_buf.as_mut_ptr().cast(),
                     shape: Vec::new(),
-                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                    dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
                     byte_len: nz_buf.len() * 8,
                 },
             ],
@@ -7376,7 +7343,7 @@ mod frozen_view_tests {
             name: "nz".into(),
             external: true,
             ctx_index: 2,
-            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+            otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
         }];
         nodes.push(nz);
 
@@ -7454,7 +7421,7 @@ mod frozen_view_tests {
             name: "final_state".into(),
             external: false,
             ctx_index: 1,
-            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+            otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
         };
         assert!(!clean_stats.can_direct_write_output(&non_ext));
 
@@ -7514,25 +7481,25 @@ mod frozen_view_tests {
                     TestOrtTensor {
                         data: x_buf.as_mut_ptr().cast(),
                         shape: vec![1, CHANNELS as i64],
-                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
                         byte_len: x_buf.len() * 2,
                     },
                     TestOrtTensor {
                         data: w_buf.as_mut_ptr().cast(),
                         shape: vec![CHANNELS as i64, 1, 3],
-                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
                         byte_len: w_buf.len() * 2,
                     },
                     TestOrtTensor {
                         data: offsets_buf.as_mut_ptr().cast(),
                         shape: vec![2],
-                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+                        dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
                         byte_len: offsets_buf.len() * 4,
                     },
                     TestOrtTensor {
                         data: state_buf.as_mut_ptr().cast(),
                         shape: vec![1, CHANNELS as i64, 2],
-                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
                         byte_len: state_buf.len() * 2,
                     },
                 ],
@@ -7540,19 +7507,19 @@ mod frozen_view_tests {
                     TestOrtTensor {
                         data: y_buf.as_mut_ptr().cast(),
                         shape: Vec::new(),
-                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
                         byte_len: y_buf.len() * 2,
                     },
                     TestOrtTensor {
                         data: aligned_ptr.cast(),
                         shape: Vec::new(),
-                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
                         byte_len: STATE_ELEMS * 2,
                     },
                     TestOrtTensor {
                         data: copy_buf.as_mut_ptr().cast(),
                         shape: Vec::new(),
-                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
                         byte_len: copy_buf.len() * 2,
                     },
                 ],
@@ -7627,7 +7594,7 @@ mod frozen_view_tests {
             name: "s".into(),
             external: false,
             ctx_index: 0,
-            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+            otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
         }];
 
         let mut gather_node = NodeDesc::new(
@@ -7658,7 +7625,7 @@ mod frozen_view_tests {
             name: "y".into(),
             external: true,
             ctx_index: 0,
-            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+            otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
         }];
 
         let mut plan = Plan::new(vec![shape_node, gather_node]);
@@ -7680,20 +7647,20 @@ mod frozen_view_tests {
                     TestOrtTensor {
                         data: x_buf.as_mut_ptr().cast(),
                         shape: vec![2, 5, 7],
-                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                        dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
                         byte_len: x_buf.len() * 4,
                     },
                     TestOrtTensor {
                         data: idx_buf.as_mut_ptr().cast(),
                         shape: vec![1],
-                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                        dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
                         byte_len: 8,
                     },
                 ],
                 outputs: vec![TestOrtTensor {
                     data: y_buf.as_mut_ptr().cast(),
                     shape: Vec::new(),
-                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                    dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
                     byte_len: 8,
                 }],
             };
@@ -7757,19 +7724,19 @@ mod frozen_view_tests {
             name: "shared".into(),
             external: false,
             ctx_index: 0,
-            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+            otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
         };
         let outer_only_out = OutRef {
             name: "outer_only".into(),
             external: false,
             ctx_index: 0,
-            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+            otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
         };
         let other_out = OutRef {
             name: "other".into(),
             external: false,
             ctx_index: 0,
-            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
         };
         let outer_shared_vals = [10i64, 20i64];
         let outer_shared_arr = ctx.keep(Array::from_data(
@@ -7814,7 +7781,7 @@ mod frozen_view_tests {
             name: "inner_shape".into(),
             external: false,
             ctx_index: 0,
-            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+            otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
         }];
 
         let mut gather_node = NodeDesc::new(
@@ -7845,7 +7812,7 @@ mod frozen_view_tests {
             name: "picked".into(),
             external: false,
             ctx_index: 0,
-            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+            otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
         }];
 
         // Success path: formal input "shared" = [1] shadows outer host_i64("shared") = [10, 20].

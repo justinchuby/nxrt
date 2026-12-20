@@ -10,12 +10,7 @@ use std::ptr;
 use crate::ep::MlxEp;
 use crate::sys::ort;
 
-pub const ORT_API_VERSION: u32 = 31;
-
-const _: () = assert!(
-    ORT_API_VERSION == ort::ORT_API_VERSION,
-    "Build onnxruntime-ep-mlx with ONNX Runtime 1.31 headers"
-);
+pub use nxrt_api::ORT_API_VERSION;
 
 #[repr(C)]
 pub struct MlxEpFactory {
@@ -67,9 +62,6 @@ impl MlxEpFactory {
             ep_api,
             name,
             vendor: c"onnxruntime-mlx".to_owned(),
-            // Single-sourced from [package].version so the EP reports its real version to ORT
-            // (GetVersion). Our version scheme encodes ORT compat: 0.<ORT_API_VERSION>.<patch>,
-            // so 0.31.x requires ORT 1.31 or newer (ORT_API_VERSION 31).
             version: CString::new(env!("CARGO_PKG_VERSION"))
                 .expect("CARGO_PKG_VERSION contains an interior nul"),
             allocator_infos: std::sync::Mutex::new(Vec::new()),
@@ -178,9 +170,9 @@ unsafe fn get_supported_devices_impl(
         for i in 0..num_devices {
             let dev = *devices.add(i);
             let t = hw_type(dev);
-            if t == ort::OrtHardwareDeviceType_OrtHardwareDeviceType_GPU && gpu.is_null() {
+            if t == ort::OrtHardwareDeviceType_GPU && gpu.is_null() {
                 gpu = dev;
-            } else if t == ort::OrtHardwareDeviceType_OrtHardwareDeviceType_CPU && cpu.is_null() {
+            } else if t == ort::OrtHardwareDeviceType_CPU && cpu.is_null() {
                 cpu = dev;
             }
         }
@@ -268,7 +260,7 @@ unsafe fn create_ep_impl(
         *ep = ptr::null_mut();
         if num_devices != 1 {
             return ((*f.ort_api).CreateStatus.unwrap())(
-                ort::OrtErrorCode_ORT_INVALID_ARGUMENT,
+                ort::ORT_INVALID_ARGUMENT,
                 c"MLXExecutionProvider expects exactly one device".as_ptr(),
             );
         }
@@ -290,7 +282,7 @@ unsafe fn create_ep_impl(
             )
             .unwrap();
             return ((*f.ort_api).CreateStatus.unwrap())(
-                ort::OrtErrorCode_ORT_INVALID_ARGUMENT,
+                ort::ORT_INVALID_ARGUMENT,
                 message.as_ptr(),
             );
         }

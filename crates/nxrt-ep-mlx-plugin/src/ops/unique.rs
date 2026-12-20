@@ -238,7 +238,7 @@ fn unique_claim(node: &NodeView) -> ClaimResult {
         "Unique: complex/string/encoded payload transport is not implemented"
     );
     require!(
-        input.dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
+        input.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
         "Unique: bfloat16 requires schema 28, beyond the supported ORT schema set"
     );
     require!(
@@ -252,7 +252,7 @@ fn unique_claim(node: &NodeView) -> ClaimResult {
                     == if slot == 0 {
                         input.dtype
                     } else {
-                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+                        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
                     },
                 "Unique: Y must match input dtype and metadata outputs must be int64"
             );

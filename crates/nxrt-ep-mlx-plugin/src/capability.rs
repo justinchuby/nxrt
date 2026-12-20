@@ -401,7 +401,7 @@ pub(crate) unsafe fn get_capability(
                     Ok(outputs) => outputs
                         .into_iter()
                         .filter_map(|name| snapshot.value_by_name.get(&name).copied())
-                        .filter(|&value| snapshot.ir.value(value).producer.is_some())
+                        .filter(|&value| snapshot.ir.value(value).producer().is_some())
                         .collect(),
                     Err(error) => {
                         log::warn!(
@@ -504,7 +504,7 @@ pub(crate) unsafe fn get_capability(
         if in_cf_body {
             shadow.mark_ineligible();
         } else {
-            let mut producer_cluster: HashMap<onnx_runtime_ir::ValueId, usize> = HashMap::new();
+            let mut producer_cluster: HashMap<nxrt_ir::ValueId, usize> = HashMap::new();
             for (cid, cluster) in clusters.iter().enumerate() {
                 for &nid in cluster {
                     for &val_id in snapshot.nodes[&nid].output_slots.iter().flatten() {
@@ -512,8 +512,7 @@ pub(crate) unsafe fn get_capability(
                     }
                 }
             }
-            let mut consumer_clusters: HashMap<onnx_runtime_ir::ValueId, HashSet<usize>> =
-                HashMap::new();
+            let mut consumer_clusters: HashMap<nxrt_ir::ValueId, HashSet<usize>> = HashMap::new();
             for (cid, cluster) in clusters.iter().enumerate() {
                 for &nid in cluster {
                     for &val_id in snapshot.nodes[&nid].input_slots.iter().flatten() {
@@ -561,11 +560,11 @@ pub(crate) unsafe fn get_capability(
 
 fn qdq_eager_nodes(
     snapshot: &OrtGraphSnapshot,
-    order: &[onnx_runtime_ir::NodeId],
+    order: &[nxrt_ir::NodeId],
     supported: &[bool],
     api: *const ort::OrtApi,
-    raw_nodes: &HashMap<onnx_runtime_ir::NodeId, *const ort::OrtNode>,
-) -> HashSet<onnx_runtime_ir::NodeId> {
+    raw_nodes: &HashMap<nxrt_ir::NodeId, *const ort::OrtNode>,
+) -> HashSet<nxrt_ir::NodeId> {
     let fusion_disabled = std::env::var_os("ONNXRUNTIME_EP_MLX_NO_QDQ_FUSION")
         .is_some_and(|v| v != "0" && !v.is_empty());
     let supported: HashSet<_> = order
@@ -728,7 +727,7 @@ fn is_decoder_attention_anchor(node: &NodeMetadata) -> bool {
 unsafe fn ep_fail_status(api: &ort::OrtApi, message: impl AsRef<str>) -> *mut ort::OrtStatus {
     let message = CString::new(message.as_ref())
         .unwrap_or_else(|_| CString::new("MLX capability inspection failed").unwrap());
-    unsafe { (api.CreateStatus.unwrap())(ort::OrtErrorCode_ORT_EP_FAIL, message.as_ptr()) }
+    unsafe { (api.CreateStatus.unwrap())(ort::ORT_EP_FAIL, message.as_ptr()) }
 }
 
 unsafe fn release_status(api: &ort::OrtApi, status: *mut ort::OrtStatus) {
@@ -831,19 +830,19 @@ mod tests {
     #[test]
     fn native_tile_override_preserves_all_movable_payloads() {
         for dtype in [
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL,
         ] {
             // Shapes are deliberately not an admission input: [] also represents
             // unknown-rank tensor metadata in SlotInfo, not absent metadata.
@@ -859,8 +858,8 @@ mod tests {
 
     #[test]
     fn native_tile_override_rejects_unsupported_or_missing_payload_metadata() {
-        let f32 = ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-        let string = ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING;
+        let f32 = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+        let string = ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING;
         for (input, output) in [
             (None, slot(f32, &[])),
             (slot(f32, &[]), None),
@@ -874,9 +873,9 @@ mod tests {
             );
         }
         for dtype in [
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128,
         ] {
             for output in [dtype, f32] {
                 assert_eq!(
@@ -892,27 +891,15 @@ mod tests {
 
     #[test]
     fn native_tile_override_preserves_mismatch_and_bfloat16_diagnostic_order() {
-        let bf16 = ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
-        let f32 = ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+        let bf16 = ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
+        let f32 = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
         for (input, output, version) in [
             (bf16, f32, 6),
             (bf16, f32, 13),
             (f32, bf16, 13),
-            (
-                f32,
-                ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING,
-                13,
-            ),
-            (
-                f32,
-                ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64,
-                13,
-            ),
-            (
-                f32,
-                ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128,
-                13,
-            ),
+            (f32, ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING, 13),
+            (f32, ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64, 13),
+            (f32, ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128, 13),
         ] {
             assert_eq!(
                 candidate_tile_claim(slot(input, &[]), slot(output, &[]), version).unwrap_err(),
@@ -953,7 +940,7 @@ mod tests {
             normal_called.set(true);
             Err("ordinary claim rejects geometry".into())
         };
-        let dtype = ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        let dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
         assert_eq!(
             native_candidate_claim(true, "Tile", || {
                 validate_tile_payload(Some((dtype, dtype)), 13).map(|_| ())

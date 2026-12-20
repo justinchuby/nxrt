@@ -531,7 +531,7 @@ INGRESS_LAYER_PACKAGES = frozenset(
 
 # ABI wrappers around one provider are not separate concrete providers.
 CONCRETE_EP_PACKAGES = frozenset(
-    {"nxrt-ep-amdgpu", "nxrt-ep-cpu", "nxrt-ep-cuda", "nxrt-ep-drift-plugin", "nxrt-ep-qnn"}
+    {"nxrt-ep-amdgpu", "nxrt-ep-cpu", "nxrt-ep-cuda", "nxrt-ep-drift-plugin", "nxrt-ep-mlx-plugin", "nxrt-ep-qnn"}
 )
 BACKEND_NEUTRAL_RUNTIME_PACKAGES = frozenset({"nxrt-tensor", "nxrt-executor"})
 

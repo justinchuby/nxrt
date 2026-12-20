@@ -104,9 +104,9 @@ fn configured_depth() -> usize {
 pub(crate) fn is_shadow_float_dtype(onnx_dtype: ort::ONNXTensorElementDataType) -> bool {
     matches!(
         onnx_dtype,
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
-            | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
-            | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+            | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
+            | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
     )
 }
 
@@ -130,7 +130,7 @@ pub(crate) fn tensor_byte_len(shape: &[i64], dtype: ort::ONNXTensorElementDataTy
     if count == 0 {
         return 0;
     }
-    onnx_runtime_ir::DataType::from_onnx(dtype as i32)
+    nxrt_ir::DataType::from_onnx(dtype as i32)
         .and_then(|dt| dt.checked_storage_bytes(count))
         .unwrap_or(1)
 }
@@ -145,7 +145,7 @@ pub(crate) fn tensor_byte_len_i32(shape: &[i32], dtype: ort::ONNXTensorElementDa
     if count == 0 {
         return 0;
     }
-    onnx_runtime_ir::DataType::from_onnx(dtype as i32)
+    nxrt_ir::DataType::from_onnx(dtype as i32)
         .and_then(|dt| dt.checked_storage_bytes(count))
         .unwrap_or(1)
 }
@@ -2392,41 +2392,35 @@ mod tests {
     #[test]
     fn dtype_and_size_eligibility_filters_small_and_integer_tensors() {
         assert!(shadow_eligible_bytes(
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
             256
         ));
         assert!(shadow_eligible_bytes(
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
             512
         ));
         assert!(shadow_eligible_bytes(
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
             1024
         ));
         assert!(!shadow_eligible_bytes(
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
             254
         ));
         assert!(!shadow_eligible_bytes(
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
             4096
         ));
         assert!(!shadow_eligible_bytes(
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
             4096
         ));
         assert_eq!(
-            tensor_byte_len(
-                &[2, 64],
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-            ),
+            tensor_byte_len(&[2, 64], ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT),
             512
         );
         assert_eq!(
-            tensor_byte_len(
-                &[0, 64],
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-            ),
+            tensor_byte_len(&[0, 64], ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT),
             0
         );
     }

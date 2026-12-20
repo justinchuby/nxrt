@@ -87,8 +87,7 @@ fn inverse_claim(node: &NodeView) -> ClaimResult {
     require!(
         matches!(
             x.dtype,
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-                | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE
         ) && x.dtype == y.dtype,
         "Inverse input and output must share float32 or float64 dtype"
     );
@@ -193,16 +192,14 @@ fn cdist_claim(node: &NodeView) -> ClaimResult {
     require!(
         matches!(
             a.dtype,
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-                | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE
         ) && a.dtype == b.dtype
             && a.dtype == y.dtype,
         "CDist A, B and C must share float32 or float64 dtype"
     );
     cdist_geometry(&a.shape, &b.shape, Some(&y.shape))?;
     require!(
-        !node.has_attr("metric")
-            || node.attr_type("metric") == ort::OrtOpAttrType_ORT_OP_ATTR_STRING,
+        !node.has_attr("metric") || node.attr_type("metric") == ort::ORT_OP_ATTR_STRING,
         "CDist metric must be STRING"
     );
     let metric = if node.has_attr("metric") {
@@ -1007,7 +1004,7 @@ mod tests {
             name: name.into(),
             external: false,
             ctx_index: 0,
-            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
         };
         for cpu in [false, true] {
             for dtype in [
@@ -1145,7 +1142,7 @@ mod tests {
             name: name.into(),
             external: false,
             ctx_index: 0,
-            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE,
+            otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE,
         };
         for (name, shape, values) in [
             ("x", vec![1, 1], vec![1.0f64]),
@@ -1279,19 +1276,19 @@ mod schema_contract_tests {
         for (dtype, otype) in [
             (
                 mlx::mlx_dtype__MLX_INT32,
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
             ),
             (
                 mlx::mlx_dtype__MLX_UINT32,
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32,
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32,
             ),
             (
                 mlx::mlx_dtype__MLX_INT64,
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
             ),
             (
                 mlx::mlx_dtype__MLX_UINT64,
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64,
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64,
             ),
         ] {
             let stream = Stream::new_default_gpu();

@@ -2,10 +2,8 @@
 use crate::sys::ort;
 // Stock ORT has no immutable source API; retain the same Plan type without
 // manufacturing source imports or hot-path work in that build.
-#[cfg_attr(not(any(nxrt_resources, test)), allow(dead_code))]
 mod immutable_cache;
 pub(crate) use immutable_cache::ImmutableInputCache;
-#[cfg(nxrt_resources)]
 use immutable_cache::ImmutableInputKey;
 
 #[derive(Clone, Copy, Debug)]
@@ -20,12 +18,9 @@ pub(crate) enum Class {
 /// Borrowed only during the originating Compute, including synchronous retraces.
 /// Escaped MLX data retains a separate owned scope through its allocator Loan.
 pub(crate) struct OperationResources {
-    #[cfg(nxrt_resources)]
     native: Option<Native>,
-    #[cfg(nxrt_resources)]
     inputs: Option<InputContext>,
 }
-#[cfg(nxrt_resources)]
 struct Native {
     ort: *const ort::OrtApi,
     api: *const ort::NxrtResourceApi,
@@ -36,10 +31,8 @@ struct Native {
 /// global OnceLock or per-Compute lookup can select a different host's API.
 #[derive(Clone, Copy)]
 pub(crate) struct HostApis {
-    #[cfg(nxrt_resources)]
     native: Option<NativeTables>,
 }
-#[cfg(nxrt_resources)]
 #[derive(Clone, Copy)]
 struct NativeTables {
     ort: *const ort::OrtApi,
@@ -47,7 +40,6 @@ struct NativeTables {
     inputs: *const ort::NxrtInputBackingApi,
     factory: *const ort::NxrtNativeArenaFactory,
 }
-#[cfg(nxrt_resources)]
 struct InputContext {
     ort: *const ort::OrtApi,
     api: *const ort::NxrtInputBackingApi,
@@ -56,72 +48,38 @@ struct InputContext {
 impl HostApis {
     #[cfg(test)]
     pub(crate) fn unscoped_for_test() -> Self {
-        Self {
-            #[cfg(nxrt_resources)]
-            native: None,
-        }
+        Self { native: None }
     }
 
     pub(crate) fn has_immutable_source_api(&self) -> bool {
-        #[cfg(nxrt_resources)]
-        {
-            self.native.is_some()
-        }
-        #[cfg(not(nxrt_resources))]
-        {
-            false
-        }
+        self.native.is_some()
     }
 
     /// # Safety
     /// The selected OrtApi remains live for the entire compiled callback owner.
     pub(crate) unsafe fn negotiate(api: *const ort::OrtApi) -> Result<Self, String> {
-        #[cfg(not(nxrt_resources))]
         unsafe {
-            let api = api.as_ref().ok_or_else(|| {
-                "MLX: host OrtApi is null during Compile; supply a live standard ORT plugin API"
-                    .to_string()
-            })?;
-            let get_api = api.GetExecutionProviderApi.ok_or_else(|| {
-                "MLX: host OrtApi omits GetExecutionProviderApi; use an ORT host with the standard plugin namespace discovery callback"
-                    .to_string()
-            })?;
-            let release_status = api.ReleaseStatus.ok_or_else(|| {
-                "MLX: host OrtApi omits ReleaseStatus; supply the standard status release callback before discovering provider namespaces"
-                    .to_string()
-            })?;
-            // Cold detection only. A stock build cannot consume the nxrt
-            // contract, even when this invocation has no resource envelope.
-            // Version 1 detects older nxrt hosts; it is never consumed here.
-            for version in [0, 1] {
-                let mut table = std::ptr::null();
-                let status = get_api(c"nxrt".as_ptr(), version, &mut table);
-                if status.is_null() {
-                    // Success identifies the namespace even if its opaque table
-                    // is null or unknown. Do not inspect any nxrt table fields.
-                    return Err(format!(
-                        "MLX: this EP was built without the nxrt resource SDK but the host exposes the nxrt namespace (version request {version}); rebuild the EP with NXRT_RESOURCE_INCLUDE_DIR pointing to the matching nxrt SDK include directory and its required MLX SDK before compiling this graph"
-                    ));
-                }
-                release_status(status);
-            }
-            Ok(Self {}) // Truly stock ORT exposes neither namespace request.
-        }
-        #[cfg(nxrt_resources)]
-        unsafe {
+            let host = api
+                .as_ref()
+                .ok_or("MLX requires a live NXRT plugin API table")?;
+            let lookup = host.GetExecutionProviderApi.ok_or(
+                "MLX requires NXRT resource discovery. Rebuild the host and plugin together",
+            )?;
+            let release = host
+                .ReleaseStatus
+                .ok_or("MLX needs a host ReleaseStatus callback")?;
             let mut table = std::ptr::null();
-            let status = ((*api).GetExecutionProviderApi.unwrap())(c"nxrt".as_ptr(), 0, &mut table);
+            let status = lookup(c"nxrt".as_ptr(), 0, &mut table);
             if !status.is_null() {
-                ((*api).ReleaseStatus.unwrap())(status);
+                release(status);
                 // Detection only: accepting this older contract would make an
                 // unsupported nxrt host indistinguishable from stock ORT.
                 let mut legacy = std::ptr::null();
-                let status =
-                    ((*api).GetExecutionProviderApi.unwrap())(c"nxrt".as_ptr(), 1, &mut legacy);
+                let status = lookup(c"nxrt".as_ptr(), 1, &mut legacy);
                 if status.is_null() {
                     return Err("MLX: nxrt host lacks namespace discovery; rebuild host and EP together with the current nxrt SDK rather than running without its resource envelope".into());
                 }
-                ((*api).ReleaseStatus.unwrap())(status);
+                release(status);
                 return Ok(Self { native: None }); // Stock ORT has neither namespace.
             }
             let resources = table.cast::<ort::NxrtResourceApi>();
@@ -146,11 +104,7 @@ impl HostApis {
             table = std::ptr::null();
             check(
                 api,
-                ((*api).GetExecutionProviderApi.unwrap())(
-                    c"nxrt.input_backing".as_ptr(),
-                    0,
-                    &mut table,
-                ),
+                lookup(c"nxrt.input_backing".as_ptr(), 0, &mut table),
                 "discover original input backing API",
             )?;
             let inputs = table.cast::<ort::NxrtInputBackingApi>();
@@ -207,18 +161,11 @@ pub(crate) struct WeightsIdentity {
 impl OperationResources {
     #[cfg(test)]
     pub(crate) const UNMANAGED: Self = Self {
-        #[cfg(nxrt_resources)]
         native: None,
-        #[cfg(nxrt_resources)]
         inputs: None,
     };
 
     pub(crate) fn weights_identity(&self) -> Result<Option<WeightsIdentity>, String> {
-        #[cfg(not(nxrt_resources))]
-        {
-            Ok(None)
-        }
-        #[cfg(nxrt_resources)]
         unsafe {
             let Some(native) = &self.native else {
                 return Ok(None);
@@ -242,12 +189,6 @@ impl OperationResources {
         host: &HostApis,
         context: *mut ort::OrtKernelContext,
     ) -> Result<Self, String> {
-        #[cfg(not(nxrt_resources))]
-        {
-            let _ = (host, context);
-            Ok(Self {})
-        }
-        #[cfg(nxrt_resources)]
         unsafe {
             let Some(tables) = host.native else {
                 return Ok(Self {
@@ -277,33 +218,14 @@ impl OperationResources {
         }
     }
     pub(crate) fn has_native_scopes(&self) -> bool {
-        #[cfg(nxrt_resources)]
-        {
-            self.native.is_some()
-        }
-        #[cfg(not(nxrt_resources))]
-        {
-            false
-        }
+        self.native.is_some()
     }
     pub(crate) fn has_input_backing_api(&self) -> bool {
-        #[cfg(nxrt_resources)]
-        {
-            self.inputs.is_some()
-        }
-        #[cfg(not(nxrt_resources))]
-        {
-            false
-        }
+        self.inputs.is_some()
     }
     /// Failure-only revocation. Visit every positional input even if one
     /// callback fails; malformed view geometry must not hide another owner.
     pub(crate) fn invalidate_input_completion(&self) -> Result<(), String> {
-        #[cfg(not(nxrt_resources))]
-        {
-            Ok(())
-        }
-        #[cfg(nxrt_resources)]
         unsafe {
             let Some(input) = &self.inputs else {
                 return Ok(());
@@ -334,7 +256,6 @@ impl OperationResources {
             }
         }
     }
-    #[cfg(nxrt_resources)]
     pub(crate) fn same_input_backing(
         &self,
         index: usize,
@@ -361,7 +282,6 @@ impl OperationResources {
         }
         Ok(same != 0)
     }
-    #[cfg(nxrt_resources)]
     pub(crate) fn retain_input_backing(
         &self,
         index: usize,
@@ -410,13 +330,6 @@ impl OperationResources {
         dtype: crate::sys::mlx::mlx_dtype,
         cache: &mut ImmutableInputCache,
     ) -> Result<Option<crate::sys::mlx::mlx_array>, String> {
-        #[cfg(not(nxrt_resources))]
-        {
-            let _ = (shape, dtype);
-            cache.forget(index);
-            Ok(None)
-        }
-        #[cfg(nxrt_resources)]
         unsafe {
             let Some(native) = &self.native else {
                 cache.forget(index);
@@ -517,12 +430,6 @@ impl OperationResources {
         class: Class,
         call: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        #[cfg(not(nxrt_resources))]
-        {
-            let _ = class;
-            call()
-        }
-        #[cfg(nxrt_resources)]
         {
             match &self.native {
                 None => call(),
@@ -531,7 +438,6 @@ impl OperationResources {
         }
     }
 }
-#[cfg(nxrt_resources)]
 unsafe fn check(
     api: *const ort::OrtApi,
     status: *mut ort::OrtStatus,
@@ -561,7 +467,6 @@ unsafe fn check(
         Err(format!("MLX resource {operation}: {reason}"))
     }
 }
-#[cfg(nxrt_resources)]
 fn native_error(operation: &str, status: i32, error: &[std::ffi::c_char]) -> String {
     let bytes: Vec<u8> = error
         .iter()
@@ -573,13 +478,11 @@ fn native_error(operation: &str, status: i32, error: &[std::ffi::c_char]) -> Str
         String::from_utf8_lossy(&bytes)
     )
 }
-#[cfg(nxrt_resources)]
 struct Owner {
     scope: *mut ort::NxrtOwnedScope,
     ort: *const ort::OrtApi,
     api: *const ort::NxrtResourceApi,
 }
-#[cfg(nxrt_resources)]
 unsafe extern "C" fn release_owner(raw: *mut std::ffi::c_void) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         let owner = Box::from_raw(raw.cast::<Owner>());
@@ -592,12 +495,10 @@ unsafe extern "C" fn release_owner(raw: *mut std::ffi::c_void) {
         }
     }));
 }
-#[cfg(nxrt_resources)]
 struct Invocation<F, T> {
     call: Option<F>,
     result: Option<Result<T, String>>,
 }
-#[cfg(nxrt_resources)]
 unsafe extern "C" fn invoke<F: FnOnce() -> Result<T, String>, T>(raw: *mut std::ffi::c_void) {
     let state = unsafe { &mut *raw.cast::<Invocation<F, T>>() };
     state.result = Some(
@@ -615,7 +516,6 @@ unsafe extern "C" fn invoke<F: FnOnce() -> Result<T, String>, T>(raw: *mut std::
         },
     );
 }
-#[cfg(nxrt_resources)]
 impl Native {
     unsafe fn scope(
         &self,
@@ -695,13 +595,11 @@ impl Native {
     }
 }
 
-#[cfg(nxrt_resources)]
 struct SourceOwner {
     source: *mut ort::NxrtOwnedSource,
     ort: *const ort::OrtApi,
     api: *const ort::NxrtResourceApi,
 }
-#[cfg(nxrt_resources)]
 unsafe extern "C" fn release_source_owner(raw: *mut std::ffi::c_void) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         let owner = Box::from_raw(raw.cast::<SourceOwner>());
@@ -717,7 +615,6 @@ unsafe extern "C" fn release_source_owner(raw: *mut std::ffi::c_void) {
 
 /// An original host owner shared by the cache entry, escaped Data and MTLBuffer.
 /// It does not retain a Plan, Runtime, Step scope or replacement quota grant.
-#[cfg(nxrt_resources)]
 pub(crate) struct InputOwner {
     raw: *mut ort::NxrtOwnedInputBacking,
     info: ort::NxrtInputBackingInfo,
@@ -726,11 +623,8 @@ pub(crate) struct InputOwner {
 }
 // SAFETY: the negotiated host ABI guarantees immutable owner metadata and
 // thread-safe final release. This grants no cross-thread MLX execution/access.
-#[cfg(nxrt_resources)]
 unsafe impl Send for InputOwner {}
-#[cfg(nxrt_resources)]
 unsafe impl Sync for InputOwner {}
-#[cfg(nxrt_resources)]
 impl Drop for InputOwner {
     fn drop(&mut self) {
         unsafe {
@@ -744,13 +638,11 @@ impl Drop for InputOwner {
         }
     }
 }
-#[cfg(nxrt_resources)]
 unsafe extern "C" fn release_input_owner(raw: *mut std::ffi::c_void) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         drop(Box::from_raw(raw.cast::<std::sync::Arc<InputOwner>>()));
     }));
 }
-#[cfg(nxrt_resources)]
 impl InputOwner {
     pub(crate) fn import(
         self: &std::sync::Arc<Self>,
@@ -801,10 +693,6 @@ impl InputOwner {
     }
 }
 
-#[cfg(all(test, nxrt_resources))]
+#[cfg(test)]
 #[path = "resource_protocol_tests.rs"]
 mod protocol_tests;
-
-#[cfg(all(test, not(nxrt_resources)))]
-#[path = "stock_namespace_tests.rs"]
-mod stock_namespace_tests;

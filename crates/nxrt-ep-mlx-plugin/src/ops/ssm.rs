@@ -23,8 +23,7 @@ use crate::sys::ort;
 use crate::{deny, require};
 use std::ffi::CString;
 
-const T_INT64: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+const T_INT64: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
 
 // ---- shared helpers -----------------------------------------------------------------------------
 
@@ -1830,7 +1829,7 @@ fn linear_attention_gate_claim(node: &NodeView) -> ClaimResult {
             None => deny!("parameter input {idx} lacks tensor type/shape info"),
         };
         require!(
-            param.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+            param.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
                 && compatible_shape(&param.shape, &[a.shape[2]]),
             "dt_bias and decay_scale must be float32 [H]"
         );
@@ -2163,8 +2162,8 @@ mod tests {
                 })
                 .collect()
         };
-        let float = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-        let bf16 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
+        let float = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+        let bf16 = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
         let state_type = if state_bf16 { bf16 } else { float };
         let activation_type = if activation_bf16 { bf16 } else { float };
         for (name, shape, data) in [
@@ -2463,9 +2462,8 @@ mod tests {
                     } else {
                         vec![1, 1, dk, 1]
                     };
-                    let float = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-                    let bf16 =
-                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
+                    let float = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+                    let bf16 = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
                     for (name, shape, data) in [
                         ("query", vec![1, time, dk], query.clone()),
                         ("key", vec![1, time, dk], query),

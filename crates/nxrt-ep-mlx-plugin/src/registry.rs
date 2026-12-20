@@ -130,15 +130,7 @@ macro_rules! require {
 /// Sentinel for an unbounded opset endpoint.
 pub const K_ANY_OPSET: i32 = -1;
 
-/// Semantic execution contract, independent of compilation/shape capability.
-/// Unknown is required until the actual registered lowering has been audited.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u32)]
-pub enum SemanticState {
-    #[default]
-    Unknown = 0,
-    Stateless = 1,
-}
+pub use nxrt_ep_api::abi::semantic_state::SemanticState;
 
 /// One registry entry: match (domain, op_type) with since_version in [min_opset, max_opset].
 pub struct OpRegistration {
@@ -148,7 +140,6 @@ pub struct OpRegistration {
     pub max_opset: i32,
     pub handler: OpHandler,
     /// Explicit audit of hidden semantic state, not a compile-shape promise.
-    #[cfg_attr(not(any(nxrt_resources, test)), allow(dead_code))]
     pub semantic_state: SemanticState,
     pub claim: ClaimPredicate,
 }
@@ -337,9 +328,9 @@ pub fn requires_live_tile_eager_boundary(node: &NodeView) -> bool {
 pub fn requires_live_range_eager_boundary(node: &NodeView) -> bool {
     (matches!(node.domain().as_str(), "" | "ai.onnx")
         && node.op_type() == "Range"
-        && node.input_info(0).is_some_and(|info| {
-            info.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
-        })
+        && node
+            .input_info(0)
+            .is_some_and(|info| info.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
         && (0..3).any(|i| !node.is_const_int64(i)))
         || node
             .subgraphs()
@@ -505,16 +496,16 @@ pub fn claimable(node: &NodeView) -> bool {
 pub fn ort_dtype_name(t: ort::ONNXTensorElementDataType) -> &'static str {
     #[allow(non_upper_case_globals)]
     match t {
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => "fp32",
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => "fp16",
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => "bf16",
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE => "fp64",
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 => "int8",
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16 => "int16",
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => "int32",
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => "int64",
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 => "uint8",
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL => "bool",
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => "fp32",
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => "fp16",
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => "bf16",
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE => "fp64",
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 => "int8",
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16 => "int16",
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => "int32",
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => "int64",
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 => "uint8",
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL => "bool",
         _ => "other",
     }
 }
@@ -670,7 +661,7 @@ impl NodeView {
                 return ValueKind::Other;
             }
             match onnx_type {
-                t if t == ort::ONNXType_ONNX_TYPE_TENSOR => {
+                t if t == ort::ONNX_TYPE_TENSOR => {
                     let mut tsi: *const ort::OrtTensorTypeAndShapeInfo = std::ptr::null();
                     let st = (api.CastTypeInfoToTensorInfo.unwrap())(ti, &mut tsi);
                     if !st.is_null() || tsi.is_null() {
@@ -699,7 +690,7 @@ impl NodeView {
                     }
                     ValueKind::Tensor(SlotInfo { dtype, shape })
                 }
-                t if t == ort::ONNXType_ONNX_TYPE_SEQUENCE => {
+                t if t == ort::ONNX_TYPE_SEQUENCE => {
                     let mut sequence: *const ort::OrtSequenceTypeInfo = std::ptr::null();
                     let st = (api.CastTypeInfoToSequenceTypeInfo.unwrap())(ti, &mut sequence);
                     if !st.is_null() || sequence.is_null() {
@@ -716,7 +707,7 @@ impl NodeView {
                     (api.ReleaseTypeInfo.unwrap())(element);
                     ValueKind::Sequence(Box::new(kind))
                 }
-                t if t == ort::ONNXType_ONNX_TYPE_OPTIONAL => {
+                t if t == ort::ONNX_TYPE_OPTIONAL => {
                     let mut optional: *const ort::OrtOptionalTypeInfo = std::ptr::null();
                     let st = (api.CastTypeInfoToOptionalTypeInfo.unwrap())(ti, &mut optional);
                     if !st.is_null() || optional.is_null() {
@@ -843,14 +834,14 @@ impl NodeView {
             }
             let mut atype: ort::OrtOpAttrType = 0;
             (api.OpAttr_GetType.unwrap())(attr, &mut atype);
-            if atype != ort::OrtOpAttrType_ORT_OP_ATTR_INT {
+            if atype != ort::ORT_OP_ATTR_INT {
                 return default;
             }
             let mut value: i64 = default;
             let mut out_len: usize = 0;
             let st = (api.ReadOpAttr.unwrap())(
                 attr,
-                ort::OrtOpAttrType_ORT_OP_ATTR_INT,
+                ort::ORT_OP_ATTR_INT,
                 &mut value as *mut i64 as *mut std::os::raw::c_void,
                 std::mem::size_of::<i64>(),
                 &mut out_len,
@@ -883,14 +874,14 @@ impl NodeView {
             }
             let mut atype: ort::OrtOpAttrType = 0;
             (api.OpAttr_GetType.unwrap())(attr, &mut atype);
-            if atype != ort::OrtOpAttrType_ORT_OP_ATTR_FLOAT {
+            if atype != ort::ORT_OP_ATTR_FLOAT {
                 return default;
             }
             let mut value: f32 = default;
             let mut out_len: usize = 0;
             let st = (api.ReadOpAttr.unwrap())(
                 attr,
-                ort::OrtOpAttrType_ORT_OP_ATTR_FLOAT,
+                ort::ORT_OP_ATTR_FLOAT,
                 &mut value as *mut f32 as *mut std::os::raw::c_void,
                 std::mem::size_of::<f32>(),
                 &mut out_len,
@@ -966,7 +957,7 @@ impl NodeView {
             }
             let mut atype: ort::OrtOpAttrType = 0;
             (api.OpAttr_GetType.unwrap())(attr, &mut atype);
-            if atype != ort::OrtOpAttrType_ORT_OP_ATTR_INTS {
+            if atype != ort::ORT_OP_ATTR_INTS {
                 return (false, Vec::new());
             }
             let read = api.ReadOpAttr.unwrap();
@@ -1014,7 +1005,7 @@ impl NodeView {
             }
             let mut atype: ort::OrtOpAttrType = 0;
             (api.OpAttr_GetType.unwrap())(attr, &mut atype);
-            if atype != ort::OrtOpAttrType_ORT_OP_ATTR_STRING {
+            if atype != ort::ORT_OP_ATTR_STRING {
                 return default.to_string();
             }
             let read = api.ReadOpAttr.unwrap();
@@ -1059,14 +1050,14 @@ impl NodeView {
             }
             let mut atype: ort::OrtOpAttrType = 0;
             (api.OpAttr_GetType.unwrap())(attr, &mut atype);
-            if atype != ort::OrtOpAttrType_ORT_OP_ATTR_FLOAT {
+            if atype != ort::ORT_OP_ATTR_FLOAT {
                 return None;
             }
             let mut value: f32 = 0.0;
             let mut out_len: usize = 0;
             let st = (api.ReadOpAttr.unwrap())(
                 attr,
-                ort::OrtOpAttrType_ORT_OP_ATTR_FLOAT,
+                ort::ORT_OP_ATTR_FLOAT,
                 &mut value as *mut f32 as *mut std::os::raw::c_void,
                 std::mem::size_of::<f32>(),
                 &mut out_len,
@@ -1097,7 +1088,7 @@ impl NodeView {
             }
             let mut atype: ort::OrtOpAttrType = 0;
             (api.OpAttr_GetType.unwrap())(attr, &mut atype);
-            if atype != ort::OrtOpAttrType_ORT_OP_ATTR_STRINGS {
+            if atype != ort::ORT_OP_ATTR_STRINGS {
                 return None;
             }
             let read = api.ReadOpAttr.unwrap();
@@ -1164,7 +1155,7 @@ impl NodeView {
             }
             let mut atype: ort::OrtOpAttrType = 0;
             (api.OpAttr_GetType.unwrap())(attr, &mut atype);
-            atype != ort::OrtOpAttrType_ORT_OP_ATTR_UNDEFINED
+            atype != ort::ORT_OP_ATTR_UNDEFINED
         }
     }
 
@@ -1187,7 +1178,7 @@ impl NodeView {
             }
             let mut atype: ort::OrtOpAttrType = 0;
             (api.OpAttr_GetType.unwrap())(attr, &mut atype);
-            if atype != ort::OrtOpAttrType_ORT_OP_ATTR_TENSOR {
+            if atype != ort::ORT_OP_ATTR_TENSOR {
                 return None;
             }
             let mut value: *mut ort::OrtValue = std::ptr::null_mut();
@@ -1229,16 +1220,16 @@ impl NodeView {
             let api = self.api();
             let cname = match std::ffi::CString::new(name) {
                 Ok(c) => c,
-                Err(_) => return ort::OrtOpAttrType_ORT_OP_ATTR_UNDEFINED,
+                Err(_) => return ort::ORT_OP_ATTR_UNDEFINED,
             };
             let mut attr: *const ort::OrtOpAttr = std::ptr::null();
             let st = (api.Node_GetAttributeByName.unwrap())(self.node, cname.as_ptr(), &mut attr);
             if !st.is_null() {
                 self.release_status(st);
-                return ort::OrtOpAttrType_ORT_OP_ATTR_UNDEFINED;
+                return ort::ORT_OP_ATTR_UNDEFINED;
             }
             if attr.is_null() {
-                return ort::OrtOpAttrType_ORT_OP_ATTR_UNDEFINED;
+                return ort::ORT_OP_ATTR_UNDEFINED;
             }
             let mut atype: ort::OrtOpAttrType = 0;
             (api.OpAttr_GetType.unwrap())(attr, &mut atype);
@@ -1250,7 +1241,7 @@ impl NodeView {
     /// Mirrors the C++ `IsConstScalarI64` used by OneHot/Trilu claim predicates.
     pub fn const_scalar_i64(&self, i: usize) -> Option<i64> {
         let info = self.input_info(i)?;
-        if info.dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 {
+        if info.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 {
             return None;
         }
         if !(info.shape.is_empty() || info.shape == [1]) {
@@ -1320,7 +1311,7 @@ impl NodeView {
     /// True iff input `i` is a tensor(int64) constant initializer.
     pub fn is_const_int64(&self, i: usize) -> bool {
         matches!(self.input_info(i), Some(info)
-            if info.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
+            if info.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
             && self.is_constant_initializer(i)
     }
 
@@ -1384,7 +1375,7 @@ impl NodeView {
 
     pub fn read_const_f32(&self, i: usize) -> Option<Vec<f32>> {
         if !matches!(self.input_info(i), Some(info)
-            if info.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+            if info.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
             || !self.is_constant_initializer(i)
         {
             return None;
@@ -1516,7 +1507,7 @@ impl NodeView {
             if data.is_null() {
                 return if count == 0 { Some(Vec::new()) } else { None };
             }
-            if dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 {
+            if dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 {
                 Some(std::slice::from_raw_parts(data as *const i64, count).to_vec())
             } else {
                 Some(
@@ -1562,25 +1553,23 @@ impl NodeView {
                 return None;
             }
             match dtype {
-                t if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16 => {
+                t if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16 => {
                     Some(*(data as *const i16) as f64)
                 }
-                t if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => {
+                t if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => {
                     Some(*(data as *const i32) as f64)
                 }
-                t if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => {
+                t if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => {
                     Some(*(data as *const i64) as f64)
                 }
-                t if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
+                t if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
                     Some(*(data as *const f32) as f64)
                 }
-                t if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE => {
-                    Some(*(data as *const f64))
-                }
-                t if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
+                t if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE => Some(*(data as *const f64)),
+                t if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
                     Some(f16::from_bits(*(data as *const u16)).to_f64())
                 }
-                t if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
+                t if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
                     Some(bf16::from_bits(*(data as *const u16)).to_f64())
                 }
                 _ => None,
@@ -1719,9 +1708,9 @@ fn is_float64_metadata_read(node: &NodeView) -> bool {
         && node.num_inputs() == 1
         && node.num_outputs() == 1
         && node.input_info(0).is_some_and(|s| is_float64(s.dtype))
-        && node.output_info(0).is_some_and(|s| {
-            s.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
-        })
+        && node
+            .output_info(0)
+            .is_some_and(|s| s.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
 }
 
 pub(crate) fn requires_float64_metadata_eager_boundary(node: &NodeView) -> bool {
@@ -1762,14 +1751,14 @@ use ort::*;
 
 /// Float dtypes the dtype-generic MLX paths handle: fp32, fp16, bf16.
 pub fn is_mlx_float(t: ort::ONNXTensorElementDataType) -> bool {
-    t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
+    t == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
 }
 
 /// float64 (ONNX DOUBLE).
 pub fn is_float64(t: ort::ONNXTensorElementDataType) -> bool {
-    t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE
+    t == ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE
 }
 
 /// Float dtypes an op may carry when it opts IN to the fp64 CPU-stream path: fp32/fp16/bf16 plus
@@ -1826,17 +1815,17 @@ pub(crate) fn uses_float64_statistics(domain: &str, op_type: &str, stash_type: i
 }
 
 pub fn is_signed_integer(t: ort::ONNXTensorElementDataType) -> bool {
-    t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+    t == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
 }
 
 pub fn is_unsigned_integer(t: ort::ONNXTensorElementDataType) -> bool {
-    t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64
+    t == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64
 }
 
 /// The most relaxed dtype set the MLX Metal backend can carry: bool, all int/uint widths (8-64),
@@ -1845,7 +1834,7 @@ pub fn is_mlx_supported(t: ort::ONNXTensorElementDataType) -> bool {
     is_mlx_float(t)
         || is_signed_integer(t)
         || is_unsigned_integer(t)
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
 }
 
 /// Numeric (non-bool) MLX types: the reductions/argmin-max/cumsum dtype set.
@@ -1863,31 +1852,30 @@ pub fn is_mlx_numeric(t: ort::ONNXTensorElementDataType) -> bool {
 pub fn is_movable(t: ort::ONNXTensorElementDataType) -> bool {
     is_mlx_float(t)
         || is_float64(t)
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
 }
 
 /// int32/int64 — the gather/scatter index dtype.
 pub fn is_int_index(t: ort::ONNXTensorElementDataType) -> bool {
-    t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+    t == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
 }
 
 /// MLX-compatible Range element dtypes.
 pub fn is_range_type(t: ort::ONNXTensorElementDataType) -> bool {
-    t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
-        || t == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
+    t == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+        || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
 }
 
 /// Strict elementwise-or-trailing-suffix broadcast (rejects mismatched non-suffix shapes). A scalar
@@ -1974,10 +1962,8 @@ mod tests {
     #[test]
     fn float64_is_a_separate_opt_in_from_the_gpu_float_set() {
         use ort::*;
-        const F64: ort::ONNXTensorElementDataType =
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE;
-        const F32: ort::ONNXTensorElementDataType =
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+        const F64: ort::ONNXTensorElementDataType = ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE;
+        const F32: ort::ONNXTensorElementDataType = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
 
         // `is_mlx_float` gates the GPU-stream paths and must NEVER admit float64: MLX rejects fp64
         // on Metal outright, so widening it would turn a claim into a run-time hard error.

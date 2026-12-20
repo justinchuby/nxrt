@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
-use onnx_runtime_ir::{Graph, NodeId, ValueId};
+use nxrt_ir::{Graph, NodeId, ValueId};
 
 use crate::registry::CompilePartitionClass;
 
@@ -42,7 +42,7 @@ pub(crate) fn broken_atomic_region_nodes(
             && region.nodes.iter().all(|node| owners.get(node) == owner);
         let internal = complete
             && region.internal_values.iter().all(|value| {
-                !graph.outputs.contains(value)
+                !graph.outputs().contains(value)
                     && graph
                         .consumers(*value)
                         .iter()
@@ -338,7 +338,14 @@ pub(crate) fn infer_layer_boundary_values(
     infer_boundary_indices(&op_types, &successors, &predecessors, &anchors)
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|index| graph.node(order[index]).outputs.first().copied().flatten())
+        .filter_map(|index| {
+            graph
+                .node(order[index])
+                .outputs()
+                .first()
+                .copied()
+                .flatten()
+        })
         .collect()
 }
 
@@ -356,7 +363,7 @@ pub(crate) fn split_annotated_layer_clusters(
             part.push(node);
             let layer_end = graph
                 .node(node)
-                .outputs
+                .outputs()
                 .iter()
                 .flatten()
                 .any(|output| layer_boundary_outputs.contains(output));
@@ -726,9 +733,9 @@ mod tests {
         infer_boundary_indices, topological_colour_runs,
     };
     use crate::registry::CompilePartitionClass::{Eager, ShapeKeyed, Shapeless};
-    use onnx_runtime_ir::{DataType, Graph, Node};
+    use nxrt_ir::{DataType, Graph, Node};
 
-    fn region_graph(parents: &[&[usize]]) -> (Graph, Vec<onnx_runtime_ir::NodeId>) {
+    fn region_graph(parents: &[&[usize]]) -> (Graph, Vec<nxrt_ir::NodeId>) {
         let mut graph = Graph::new();
         let input = graph.create_named_value("input", DataType::Float32, Vec::new());
         let values: Vec<_> = (0..parents.len())
@@ -742,7 +749,7 @@ mod tests {
                 parents.iter().map(|&p| Some(values[p])).collect()
             };
             nodes.push(graph.insert_node(Node::new(
-                onnx_runtime_ir::NodeId(0),
+                nxrt_ir::NodeId(0),
                 "Compute",
                 inputs,
                 vec![values[i]],
@@ -783,7 +790,7 @@ mod tests {
             "Transpose",
             "MatMul",
         ]) {
-            graph.node_mut(id).op_type = op.into();
+            graph.node_mut(id).set_op_type(op);
         }
         let classes = [
             Eager, Eager, Eager, Shapeless, Shapeless, Shapeless, Shapeless, Shapeless, Shapeless,
@@ -1026,19 +1033,19 @@ mod tests {
             vec![vec![0, 1], vec![2, 3, 4, 5], vec![6, 7]]
         );
         let order = (0..n)
-            .map(|index| onnx_runtime_ir::NodeId(index as u32))
+            .map(|index| nxrt_ir::NodeId(index as u32))
             .collect::<Vec<_>>();
         assert_eq!(
             build_contiguous_clusters(&order, &supported, &float64, &vec![Shapeless; n]),
             vec![
-                vec![onnx_runtime_ir::NodeId(0), onnx_runtime_ir::NodeId(1)],
+                vec![nxrt_ir::NodeId(0), nxrt_ir::NodeId(1)],
                 vec![
-                    onnx_runtime_ir::NodeId(2),
-                    onnx_runtime_ir::NodeId(3),
-                    onnx_runtime_ir::NodeId(4),
-                    onnx_runtime_ir::NodeId(5)
+                    nxrt_ir::NodeId(2),
+                    nxrt_ir::NodeId(3),
+                    nxrt_ir::NodeId(4),
+                    nxrt_ir::NodeId(5)
                 ],
-                vec![onnx_runtime_ir::NodeId(6), onnx_runtime_ir::NodeId(7)]
+                vec![nxrt_ir::NodeId(6), nxrt_ir::NodeId(7)]
             ]
         );
     }
@@ -1055,7 +1062,7 @@ mod tests {
         let mut previous = input;
         for output in &values {
             graph.insert_node(Node::new(
-                onnx_runtime_ir::NodeId(0),
+                nxrt_ir::NodeId(0),
                 "Identity",
                 vec![Some(previous)],
                 vec![*output],
@@ -1279,7 +1286,7 @@ mod tests {
             vec![vec![0, 1, 2, 3, 4]]
         );
         let order = (0..5)
-            .map(|index| onnx_runtime_ir::NodeId(index as u32))
+            .map(|index| nxrt_ir::NodeId(index as u32))
             .collect::<Vec<_>>();
         assert_eq!(
             build_contiguous_clusters(
@@ -1338,7 +1345,7 @@ mod tests {
 #[cfg(test)]
 mod atomic_region_tests {
     use super::*;
-    use onnx_runtime_ir::{DataType, Node, static_shape};
+    use nxrt_ir::{DataType, Node, static_shape};
 
     fn graph(parents: &[&[usize]]) -> (Graph, Vec<NodeId>, Vec<ValueId>) {
         let mut graph = Graph::new();

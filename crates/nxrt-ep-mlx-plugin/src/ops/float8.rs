@@ -110,16 +110,10 @@ pub(crate) enum Format {
 impl Format {
     pub(crate) fn from_onnx(dtype: ort::ONNXTensorElementDataType) -> Option<Self> {
         Some(match dtype {
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN => {
-                Self::E4M3Fn
-            }
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FNUZ => {
-                Self::E4M3FnUz
-            }
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2 => Self::E5M2,
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2FNUZ => {
-                Self::E5M2FnUz
-            }
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN => Self::E4M3Fn,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FNUZ => Self::E4M3FnUz,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2 => Self::E5M2,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2FNUZ => Self::E5M2FnUz,
             _ => return None,
         })
     }

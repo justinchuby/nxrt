@@ -2729,7 +2729,7 @@ fn dtype_of(node: &NodeView, i: usize) -> Option<ort::ONNXTensorElementDataType>
 }
 
 fn is_int32(t: ort::ONNXTensorElementDataType) -> bool {
-    t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+    t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
 }
 
 fn gqa_seqlens_shape_compatible(shape: &[i64], batch: i64) -> bool {
@@ -3032,11 +3032,11 @@ fn group_query_attention_claim(node: &NodeView) -> ClaimResult {
     }
     if node.input_present(9) && do_rotary {
         require!(
-            node.input_info(9).is_some_and(|v| v.dtype
-                == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
-                && v.shape.len() == 2
-                && (v.shape[0] < 0 || q.shape[0] < 0 || v.shape[0] == q.shape[0])
-                && (v.shape[1] < 0 || q.shape[1] < 0 || v.shape[1] >= q.shape[1])),
+            node.input_info(9)
+                .is_some_and(|v| v.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+                    && v.shape.len() == 2
+                    && (v.shape[0] < 0 || q.shape[0] < 0 || v.shape[0] == q.shape[0])
+                    && (v.shape[1] < 0 || q.shape[1] < 0 || v.shape[1] >= q.shape[1])),
             "position_ids must be int64 [batch,>=sequence_length]"
         );
     }
@@ -3302,10 +3302,7 @@ fn check_mask(node: &NodeView, mask_idx: usize) -> bool {
         return true;
     }
     match dtype_of(node, mask_idx) {
-        Some(md) => {
-            md == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
-                || is_mlx_float(md)
-        }
+        Some(md) => md == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL || is_mlx_float(md),
         None => false,
     }
 }
@@ -3504,7 +3501,7 @@ fn attention_claim(node: &NodeView) -> ClaimResult {
             None => deny!("nonpad_kv_seqlen lacks tensor type/shape info"),
         };
         require!(
-            nonpad.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+            nonpad.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
                 && nonpad.shape.len() == 1
                 && (b < 0 || nonpad.shape[0] < 0 || nonpad.shape[0] == b),
             "nonpad_kv_seqlen must be int64 [batch]"
@@ -3770,13 +3767,12 @@ fn packed_multihead_attention_claim(node: &NodeView) -> ClaimResult {
         "Q/K/V hidden dimensions must divide num_heads"
     );
     require!(
-        token_offset.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+        token_offset.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
             && token_offset.shape.len() == 2,
         "token_offset must be rank-2 int32"
     );
     require!(
-        cumulative.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
-            && cumulative.shape.len() == 1,
+        cumulative.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 && cumulative.shape.len() == 1,
         "cumulative_sequence_length must be rank-1 int32"
     );
     require!(
@@ -3897,8 +3893,8 @@ fn rotary_embedding_claim(node: &NodeView) -> ClaimResult {
             None => deny!("position_ids lacks tensor type/shape info"),
         };
         require!(
-            pd == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
-                || (ms && pd == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32),
+            pd == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+                || (ms && pd == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32),
             "position_ids must have int32 or int64 dtype, got {}",
             crate::registry::ort_dtype_name(pd)
         );
@@ -3983,7 +3979,7 @@ fn mrotary_embedding_claim(node: &NodeView) -> ClaimResult {
         (x.shape[0], x.shape[1], x.shape[2] / nh)
     };
     require!(
-        pos.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+        pos.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
             && pos.shape.len() == 3
             && pos
                 .shape
@@ -5006,8 +5002,8 @@ fn paged_attention_claim(node: &NodeView) -> ClaimResult {
         None => deny!("output lacks tensor type/shape info"),
     };
     require!(
-        out_dt == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
-            || out_dt == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
+        out_dt == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+            || out_dt == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
         "PagedAttention is only supported for fp16/bf16 (T)"
     );
     let ninputs = node.num_inputs();
@@ -5089,9 +5085,7 @@ fn paged_attention_claim(node: &NodeView) -> ClaimResult {
     );
     let head = query.shape[1] / query_heads;
     kv_cache::claim(node, true, out_dt, kv_heads, head)?;
-    let cache_head = if dtype_of(node, 3)
-        == Some(ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8)
-    {
+    let cache_head = if dtype_of(node, 3) == Some(ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8) {
         (head + 1) / 2
     } else {
         head
@@ -5522,7 +5516,7 @@ mod tests {
             name: name.to_string(),
             external: false,
             ctx_index: 0,
-            otype: crate::sys::ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            otype: crate::sys::ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
         };
         let iref = |name: &str| TensorRef {
             name: name.to_string(),
@@ -5735,7 +5729,7 @@ mod tests {
             name: name.to_string(),
             external: false,
             ctx_index: 0,
-            otype: crate::sys::ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+            otype: crate::sys::ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
         };
         let pos_boundary = TensorRef {
             name: "pos_in".to_string(),

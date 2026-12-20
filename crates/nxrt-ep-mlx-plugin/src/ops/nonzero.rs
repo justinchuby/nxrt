@@ -87,12 +87,11 @@ fn nonzero_claim(node: &NodeView) -> ClaimResult {
         "NonZero: complex/string forms remain unimplemented; expected real numeric or bool input"
     );
     require!(
-        node.since_version() >= 13
-            || input.dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
+        node.since_version() >= 13 || input.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
         "NonZero: bfloat16 requires schema 13"
     );
     require!(
-        output.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+        output.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
         "NonZero requires int64 output"
     );
     Ok(())

@@ -203,8 +203,7 @@ fn optional_seed_supported(node: &NodeView) -> bool {
 }
 
 fn is_random_float(t: ort::ONNXTensorElementDataType) -> bool {
-    t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-        || t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+    t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
 }
 
 fn valid_shape(shape: &[i64]) -> bool {
@@ -239,15 +238,11 @@ fn random_shape_claim(node: &NodeView, normal: bool) -> ClaimResult {
         is_random_float(out.dtype)
             || (normal
                 && node.since_version() >= 22
-                && out.dtype
-                    == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16),
+                && out.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16),
         "output dtype must be float32 or float16 (also bfloat16 for Normal since schema 22), got {}",
         crate::registry::ort_dtype_name(out.dtype)
     );
-    let dtype_attr = node.int_attr(
-        "dtype",
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT as i64,
-    );
+    let dtype_attr = node.int_attr("dtype", ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT as i64);
     require!(
         dtype_attr == out.dtype as i64,
         "dtype attribute {} must match output dtype {}",
@@ -295,16 +290,14 @@ fn random_uniform_claim(node: &NodeView) -> ClaimResult {
 
 fn random_like_input_supported(node: &NodeView, dtype: ort::ONNXTensorElementDataType) -> bool {
     use ort::*;
-    if dtype == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
-        && node.since_version() < 22
-    {
+    if dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 && node.since_version() < 22 {
         return false;
     }
     is_mlx_supported(dtype)
-        || dtype == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE
-        || dtype == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING
-        || dtype == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64
-        || dtype == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128
+        || dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE
+        || dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING
+        || dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64
+        || dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128
 }
 
 fn random_like_claim(node: &NodeView, normal: bool) -> ClaimResult {
@@ -331,8 +324,7 @@ fn random_like_claim(node: &NodeView, normal: bool) -> ClaimResult {
         is_random_float(out.dtype)
             || (normal
                 && node.since_version() >= 22
-                && out.dtype
-                    == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16),
+                && out.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16),
         "output dtype must be float32 or float16 (also bfloat16 for Normal since schema 22), got {}",
         crate::registry::ort_dtype_name(out.dtype)
     );
@@ -399,16 +391,14 @@ fn bernoulli_claim(node: &NodeView) -> ClaimResult {
     };
     require!(
         is_random_float(inp.dtype)
-            || inp.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE
+            || inp.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE
             || (node.since_version() >= 22
-                && inp.dtype
-                    == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16),
+                && inp.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16),
         "probability input dtype must be float32, float16, float64, or bfloat16 since opset 22, got {}",
         crate::registry::ort_dtype_name(inp.dtype)
     );
     require!(
-        is_mlx_supported(out.dtype)
-            || out.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE,
+        is_mlx_supported(out.dtype) || out.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE,
         "output dtype {} is unsupported",
         crate::registry::ort_dtype_name(out.dtype)
     );
@@ -450,15 +440,12 @@ fn multinomial_claim(node: &NodeView) -> ClaimResult {
         crate::registry::ort_dtype_name(inp.dtype)
     );
     require!(
-        out.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
-            || out.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+        out.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+            || out.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
         "output dtype must be int32 or int64, got {}",
         crate::registry::ort_dtype_name(out.dtype)
     );
-    let dtype_attr = node.int_attr(
-        "dtype",
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 as i64,
-    );
+    let dtype_attr = node.int_attr("dtype", ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 as i64);
     require!(
         dtype_attr == out.dtype as i64,
         "dtype attribute {} must match output dtype {}",
@@ -772,9 +759,9 @@ fn shapeless(
 
 fn random_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
     if matches!(node.op_type().as_str(), "RandomNormal" | "RandomNormalLike")
-        && node.output_info(0).is_some_and(|info| {
-            info.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
-        })
+        && node
+            .output_info(0)
+            .is_some_and(|info| info.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16)
     {
         CompileShapeSafety::EagerOnly {
             reason: "BF16 Normal completes its F32 affine transform on the MLX CPU stream",

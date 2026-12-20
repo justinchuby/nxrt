@@ -186,14 +186,14 @@ fn gpu_lazy_decode(node: &NodeDesc) -> bool {
 
 /// Cold metadata adapter. Matching and live range arithmetic belong to shared IR.
 struct RoutingGraph {
-    graph: onnx_runtime_ir::Graph,
-    values: HashMap<String, onnx_runtime_ir::ValueId>,
-    references: HashMap<onnx_runtime_ir::ValueId, TensorRef>,
-    region: std::collections::HashSet<onnx_runtime_ir::NodeId>,
+    graph: nxrt_ir::Graph,
+    values: HashMap<String, nxrt_ir::ValueId>,
+    references: HashMap<nxrt_ir::ValueId, TensorRef>,
+    region: std::collections::HashSet<nxrt_ir::NodeId>,
 }
 impl RoutingGraph {
     fn new(producers: &HashMap<&str, &NodeDesc>) -> Self {
-        use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, TensorData, WeightRef};
+        use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, TensorData, WeightRef};
         let mut seen = std::collections::HashSet::new();
         let mut nodes: Vec<_> = producers
             .values()
@@ -260,7 +260,7 @@ impl RoutingGraph {
                         let value = unsafe { std::ptr::read_unaligned(init.data.cast::<i64>()) };
                         result.graph.value_mut(id).set_tensor_facts(
                             DataType::Int64,
-                            onnx_runtime_ir::static_shape(init.shape.iter().map(|&d| d as usize)),
+                            nxrt_ir::static_shape(init.shape.iter().map(|&d| d as usize)),
                         );
                         result.graph.set_initializer(
                             id,
@@ -292,7 +292,7 @@ impl RoutingGraph {
                     .map(|v| result.values.get(&v.name).copied())
                     .collect(),
             );
-            node.domain = source.domain.clone();
+            node.set_domain(&source.domain);
             node.version = Some(i64::from(source.since_version));
             for (name, &value) in &source.ints {
                 node.attributes.insert(name.clone(), Attribute::Int(value));
@@ -323,7 +323,7 @@ impl RoutingGraph {
 #[derive(Clone)]
 struct DeviceRouteProof {
     scores: TensorRef,
-    proof: onnx_runtime_ir::index_provenance::TopKIndexProof,
+    proof: nxrt_ir::index_provenance::TopKIndexProof,
 }
 impl DeviceRouteProof {
     fn decode_rows(&self, shape: &[i32], experts: i32) -> Option<i32> {
@@ -342,7 +342,7 @@ fn device_route_proof(input: &TensorRef, routing: &RoutingGraph) -> Option<Devic
     if input.source != Src::Intermediate {
         return None;
     }
-    let proof = onnx_runtime_ir::index_provenance::TopKIndexProof::recognize(
+    let proof = nxrt_ir::index_provenance::TopKIndexProof::recognize(
         &routing.graph,
         *routing.values.get(&input.name)?,
         &routing.region,
@@ -1413,12 +1413,9 @@ fn grouped_empty_output(
     };
     let dtype = node.outputs[0].otype;
     if !xdtype.matches_onnx(dtype)
-        || ![
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
-            INT64,
-        ]
-        .into_iter()
-        .any(|dtype| idtype.matches_onnx(dtype))
+        || ![ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, INT64]
+            .into_iter()
+            .any(|dtype| idtype.matches_onnx(dtype))
         || bias.as_ref().is_some_and(|(_, ty)| !ty.matches_onnx(dtype))
     {
         return Err("Packed GroupedMatMul: input/bias dtype must match output and route metadata must be INT32 or INT64; retain the declared tensor types".into());
@@ -1607,13 +1604,13 @@ mod certification_tests {
             .collect();
         let routing = RoutingGraph::new(&producers);
         assert!(!routing.values.contains_key(""));
-        assert_eq!(routing.graph.nodes.len(), 2);
+        assert_eq!(routing.graph.nodes().len(), 2);
         for name in ["first_indices", "second_indices"] {
             assert!(device_route_proof(&reference(name), &routing).is_some());
             let value = routing.values[name];
-            let producer = routing.graph.value(value).producer.unwrap();
+            let producer = routing.graph.value(value).producer().unwrap();
             assert_eq!(
-                routing.graph.node(producer).outputs,
+                routing.graph.node(producer).outputs(),
                 vec![None, Some(value)]
             );
         }
@@ -1867,11 +1864,7 @@ mod certification_tests {
                 FLOAT,
             ),
             ("x", x, FLOAT),
-            (
-                "packed",
-                packed,
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
-            ),
+            ("packed", packed, ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8),
         ] {
             ctx.bind(
                 &OutRef {
@@ -1997,7 +1990,6 @@ mod certification_tests {
         let mut arrays = VectorArray::new();
         arrays.append(y);
         crate::mlx::eval(&arrays).unwrap();
-        #[cfg(nxrt_resources)]
         if regional {
             let decoded = ctx.env_get("decoded").unwrap();
             let mut available = true;

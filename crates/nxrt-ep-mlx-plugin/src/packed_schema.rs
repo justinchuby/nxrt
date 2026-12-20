@@ -14,8 +14,8 @@ use crate::sys::ort::{self, *};
 
 pub const DOMAIN: &str = "com.ort.mlx";
 pub const OP: &str = "PackedInt4MatMul";
-pub const FP16: u32 = ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
-pub const UINT32: u32 = ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32;
+pub const FP16: u32 = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+pub const UINT32: u32 = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32;
 
 #[repr(C)]
 pub struct Schema {
@@ -99,11 +99,11 @@ unsafe extern "C" fn required(
     _: *const OrtCustomOp,
     _: usize,
 ) -> OrtCustomOpInputOutputCharacteristic {
-    ort::OrtCustomOpInputOutputCharacteristic_INPUT_OUTPUT_REQUIRED
+    ort::INPUT_OUTPUT_REQUIRED
 }
 
 unsafe extern "C" fn memory(_: *const OrtCustomOp, _: usize) -> OrtMemType {
-    ort::OrtMemType_OrtMemTypeDefault
+    ort::OrtMemTypeDefault
 }
 
 unsafe extern "C" fn destroy(_: *mut c_void) {}
@@ -116,7 +116,7 @@ unsafe extern "C" fn refuse(
 ) -> *mut OrtStatus {
     unsafe {
         ((*api).CreateStatus.unwrap())(
-            OrtErrorCode_ORT_NOT_IMPLEMENTED,
+            ORT_NOT_IMPLEMENTED,
             c"PackedInt4MatMul requires execution in an MLXExecutionProvider partition".as_ptr(),
         )
     }

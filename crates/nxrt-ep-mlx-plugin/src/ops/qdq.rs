@@ -11,8 +11,7 @@ use crate::registry::{CompileShapeSafety, NodeView};
 use crate::sys::{mlx, ort};
 
 const F32: mlx::mlx_dtype = mlx::mlx_dtype__MLX_FLOAT32;
-const FLOAT: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+const FLOAT: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
 const EAGER_REASON: &str =
     "QDQ products validate live geometry and specialize Metal kernel layouts";
 
@@ -163,8 +162,8 @@ pub(crate) fn partition_dq_candidate(node: &NodeView, weight: bool) -> Option<bo
     let packed = crate::engine::packed4_signed(data.dtype).is_some()
         || Format::from_onnx(data.dtype).is_some();
     (packed
-        || data.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
-        || data.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8)
+        || data.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
+        || data.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8)
         .then_some(packed)
 }
 
@@ -223,9 +222,11 @@ pub(crate) fn recognize(
             match node.op_type.as_str() {
                 "Cast"
                     if pattern.weight_cast.is_none()
-                        && matches!(node.outputs[0].otype,
-                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 |
-                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16) =>
+                        && matches!(
+                            node.outputs[0].otype,
+                            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+                                | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
+                        ) =>
                 {
                     pattern.weight_cast = super::quant::mlx_float_dtype(node.outputs[0].otype);
                 }
@@ -1380,8 +1381,8 @@ mod tests {
         );
         let values: Vec<i32> = (-8..7).collect();
         for dtype in [
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4,
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4,
         ] {
             let input = quantized_reference("packed", &values, &[3, 5], dtype);
             let packed = ctx.resolve_packed4(&input).unwrap().unwrap();
@@ -1405,10 +1406,10 @@ mod tests {
     fn qdq_packed_direct_gpu_products() {
         use ort::*;
         let types = [
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
         ];
         for (grouped, transposed) in [(false, false), (false, true), (true, false), (true, true)] {
             for &at in &types {
@@ -1570,7 +1571,7 @@ mod tests {
             "w",
             &[1; 6],
             &[3, 2, 1],
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4,
         );
         scalar_scale(&mut w, 1.0);
         w.inputs[2] = TensorRef::absent();
@@ -1675,15 +1676,15 @@ mod tests {
     fn qdq_recognition_requires_fp8_for_low_precision_weight_casts() {
         use ort::*;
         for weight_type in [
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN,
         ] {
             for dtype in [
                 FLOAT,
-                ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
-                ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
             ] {
                 for op in ["MatMul", "Gemm"] {
                     let mut nodes = vec![dq("w")];
@@ -1720,9 +1721,8 @@ mod tests {
                     nodes.push(product);
                     recognize(&mut nodes, &HashMap::from([("w".into(), weight_type)]));
                     let product = nodes.last().unwrap();
-                    let supported = dtype == FLOAT
-                        || weight_type
-                            == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN;
+                    let supported =
+                        dtype == FLOAT || weight_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN;
                     assert_eq!(product.qdq.is_some(), supported);
                     assert_eq!(
                         matches!(
@@ -1796,7 +1796,7 @@ mod tests {
         assert!(!binary_scale_payload(&[0; 3], FLOAT, 1));
         assert!(!binary_scale_payload(
             &1f32.to_ne_bytes(),
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
             1
         ));
     }
@@ -2050,8 +2050,8 @@ mod tests {
     fn qdq_grouped_blocked_gpu_product() {
         for packed_type in [
             None,
-            Some(ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4),
-            Some(ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4),
+            Some(ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4),
+            Some(ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4),
         ] {
             let stream = Stream::new_default_gpu();
             let mut plan = Plan::new(vec![]);

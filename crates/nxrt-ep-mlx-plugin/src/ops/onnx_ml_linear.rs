@@ -7,12 +7,9 @@ use crate::registry::{ClaimResult, K_ANY_OPSET, NodeView, OpRegistration, OpRegi
 use crate::sys::{mlx, ort};
 use crate::{deny, require};
 
-const FLOAT: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-const INT32: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
-const INT64: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+const FLOAT: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+const INT32: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
+const INT64: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
 
 fn floats<'a>(n: &'a NodeDesc, name: &str) -> Result<&'a [f32], MlxError> {
     n.float_arrays
@@ -665,7 +662,7 @@ fn static_numeric_input(node: &NodeView) -> Result<(i64, i64), Cow<'static, str>
 fn valid_post(node: &NodeView) -> ClaimResult {
     if node.has_attr("post_transform") {
         require!(
-            node.attr_type("post_transform") == ort::OrtOpAttrType_ORT_OP_ATTR_STRING,
+            node.attr_type("post_transform") == ort::ORT_OP_ATTR_STRING,
             "post_transform must be STRING"
         );
     }
@@ -683,7 +680,7 @@ fn valid_post(node: &NodeView) -> ClaimResult {
 fn require_floats(node: &NodeView, names: &[&str]) -> ClaimResult {
     for name in names {
         require!(
-            node.attr_type(name) == ort::OrtOpAttrType_ORT_OP_ATTR_FLOATS,
+            node.attr_type(name) == ort::ORT_OP_ATTR_FLOATS,
             "{name} must be a required FLOATS attribute"
         );
     }
@@ -743,7 +740,7 @@ fn linear_regressor_claim(node: &NodeView) -> ClaimResult {
     require_floats(node, &["coefficients"])?;
     if node.has_attr("intercepts") {
         require!(
-            node.attr_type("intercepts") == ort::OrtOpAttrType_ORT_OP_ATTR_FLOATS,
+            node.attr_type("intercepts") == ort::ORT_OP_ATTR_FLOATS,
             "intercepts must be FLOATS"
         );
     }
@@ -758,7 +755,7 @@ fn svm_kernel_claim(node: &NodeView) -> ClaimResult {
     );
     if kernel != "LINEAR" {
         require!(
-            node.attr_type("kernel_params") == ort::OrtOpAttrType_ORT_OP_ATTR_FLOATS,
+            node.attr_type("kernel_params") == ort::ORT_OP_ATTR_FLOATS,
             "non-linear kernels require FLOATS kernel_params"
         );
     }

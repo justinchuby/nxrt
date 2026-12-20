@@ -26,20 +26,13 @@ pub(crate) use fusion::{
     partition_regions, protected_grouped_regions, recognize,
 };
 
-const UINT8: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
-const UINT32: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32;
-const INT64: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
-const FLOAT: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-const FLOAT16: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
-const BFLOAT16: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
-const DOUBLE: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE;
+const UINT8: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+const UINT32: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32;
+const INT64: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+const FLOAT: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+const FLOAT16: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+const BFLOAT16: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
+const DOUBLE: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PackSpec {

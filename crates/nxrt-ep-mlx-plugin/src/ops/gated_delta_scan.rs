@@ -26,14 +26,11 @@ fn literal(r: &TensorRef, producers: &HashMap<&str, &NodeDesc>) -> Option<Litera
         return None;
     }
     let read = |bytes: &[u8], count: usize, dt| {
-        if dt == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-            && count == 1
-            && bytes.len() >= 4
-        {
+        if dt == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT && count == 1 && bytes.len() >= 4 {
             let v = f32::from_le_bytes(bytes[..4].try_into().ok()?);
             return v.is_finite().then_some(Literal::Float(v));
         }
-        if dt == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+        if dt == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
             && (1..=4).contains(&count)
             && bytes.len() >= count * 8
         {
@@ -51,12 +48,9 @@ fn literal(r: &TensorRef, producers: &HashMap<&str, &NodeDesc>) -> Option<Litera
     if let Some(init) = &r.init
         && (r.source == Src::Initializer || r.constant)
     {
-        let width = if init.dtype
-            == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-            && init.count == 1
-        {
+        let width = if init.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT && init.count == 1 {
             4
-        } else if init.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+        } else if init.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
             && (1..=4).contains(&init.count)
         {
             8

@@ -18,7 +18,7 @@ fn parse_limit(value: &str) -> Result<usize, &'static str> {
 
 unsafe fn invalid(api: &ort::OrtApi, label: &str, detail: &str) -> *mut ort::OrtStatus {
     let message = CString::new(format!("MLX {label} budget: {detail}")).unwrap();
-    unsafe { (api.CreateStatus.unwrap())(ort::OrtErrorCode_ORT_INVALID_ARGUMENT, message.as_ptr()) }
+    unsafe { (api.CreateStatus.unwrap())(ort::ORT_INVALID_ARGUMENT, message.as_ptr()) }
 }
 
 /// Apply only explicitly requested settings. Session config takes precedence over the environment.
@@ -88,9 +88,7 @@ pub(crate) unsafe fn configure(
                  system wired limit), then recreate the session"
             ))
             .unwrap();
-            return unsafe {
-                (api.CreateStatus.unwrap())(ort::OrtErrorCode_ORT_EP_FAIL, message.as_ptr())
-            };
+            return unsafe { (api.CreateStatus.unwrap())(ort::ORT_EP_FAIL, message.as_ptr()) };
         }
         log::debug!("MLX {label} budget: {limit} bytes (previous {previous})");
     }

@@ -342,10 +342,10 @@ fn read_scalar_int(
         return Err("MLX expected a scalar integer input".to_string());
     }
     match h.dtype {
-        t if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => {
+        t if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => {
             Ok(unsafe { *(h.data as *const i32) } as i64)
         }
-        t if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => {
+        t if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => {
             Ok(unsafe { *(h.data as *const i64) })
         }
         _ => Err("MLX expected an int32 or int64 scalar input".to_string()),
@@ -1091,7 +1091,7 @@ fn reduction_claim(node: &NodeView, float_only: bool) -> ClaimResult {
     };
     let bool_extrema = matches!(node.op_type().as_str(), "ReduceMax" | "ReduceMin")
         && node.since_version() >= 20
-        && x.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
+        && x.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
     require!(
         x.dtype == out.dtype,
         "input/output dtypes must match, got {} -> {}",
@@ -1125,7 +1125,7 @@ fn reduction_claim(node: &NodeView, float_only: bool) -> ClaimResult {
             None => deny!("missing tensor type/shape info on axes input"),
         };
         require!(
-            axes.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+            axes.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
             "axes input must be int64, got {}",
             crate::registry::ort_dtype_name(axes.dtype)
         );
@@ -1189,13 +1189,12 @@ fn argminmax_claim(node: &NodeView) -> ClaimResult {
         "input must have rank >= 1 (got a scalar)"
     );
     require!(
-        is_mlx_numeric(i.dtype)
-            && i.dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64,
+        is_mlx_numeric(i.dtype) && i.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64,
         "input dtype {} is unsupported (must be MLX numeric, excluding uint64)",
         crate::registry::ort_dtype_name(i.dtype)
     );
     require!(
-        o.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+        o.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
         "output dtype must be int64, got {}",
         crate::registry::ort_dtype_name(o.dtype)
     );
@@ -1251,8 +1250,8 @@ fn cumsum_claim(node: &NodeView) -> ClaimResult {
         out.shape
     );
     require!(
-        axis.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
-            || axis.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+        axis.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+            || axis.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
         "axis input must be int32 or int64, got {}",
         crate::registry::ort_dtype_name(axis.dtype)
     );
@@ -1313,10 +1312,10 @@ fn cumprod_claim(node: &NodeView) -> ClaimResult {
         "input must have rank >= 1 (got a scalar)"
     );
     let dtype_supported = is_mlx_cpu_float(x.dtype)
-        || x.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
-        || x.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
-        || x.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32
-        || x.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64;
+        || x.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+        || x.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+        || x.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32
+        || x.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64;
     require!(
         x.dtype == out.dtype && dtype_supported,
         "input/output must share a CumProd dtype supported by MLX, got {} -> {}",
@@ -1331,8 +1330,8 @@ fn cumprod_claim(node: &NodeView) -> ClaimResult {
         out.shape
     );
     require!(
-        axis.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
-            || axis.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+        axis.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+            || axis.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
         "axis input must be int32 or int64, got {}",
         crate::registry::ort_dtype_name(axis.dtype)
     );
@@ -1458,7 +1457,7 @@ fn topk_claim(node: &NodeView) -> ClaimResult {
         crate::registry::ort_dtype_name(values.dtype)
     );
     require!(
-        indices.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+        indices.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
         "indices output must be int64, got {}",
         crate::registry::ort_dtype_name(indices.dtype)
     );
@@ -1468,7 +1467,7 @@ fn topk_claim(node: &NodeView) -> ClaimResult {
             None => deny!("missing K tensor"),
         };
         require!(
-            k.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+            k.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
                 && k.shape.len() == 1
                 && (k.shape[0] == 1 || k.shape[0] < 0),
             "K must be an int64 tensor of shape [1]"
@@ -2228,7 +2227,7 @@ mod fast_topk_tests {
                 name: "idxs".into(),
                 external: false,
                 ctx_index: 0,
-                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
             },
         ];
         topk_op(&mut ctx, &n).unwrap();
@@ -2430,8 +2429,8 @@ mod fast_topk_tests {
             let ctx = unsafe { &mut *(context as *mut MockKernelContext) };
             let shape = unsafe { std::slice::from_raw_parts(dim_values, dim_count) };
             let elem_bytes = match ctx.outputs[index].dtype {
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => 4usize,
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => 8usize,
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => 4usize,
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => 8usize,
                 _ => 4usize,
             };
             let count: usize = shape.iter().map(|&d| d as usize).product();
@@ -2479,7 +2478,7 @@ mod fast_topk_tests {
             _: *const ort::OrtValue,
             out: *mut ort::ONNXType,
         ) -> ort::OrtStatusPtr {
-            unsafe { *out = ort::ONNXType_ONNX_TYPE_TENSOR };
+            unsafe { *out = ort::ONNX_TYPE_TENSOR };
             std::ptr::null_mut()
         }
         unsafe extern "C" fn get_tensor_data(
@@ -2537,7 +2536,7 @@ mod fast_topk_tests {
             init: Some(crate::engine::InitData {
                 data: k_owned.as_ptr().cast(),
                 shape: vec![1],
-                dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
                 count: 1,
                 owned: Some(k_owned),
             }),
@@ -2554,13 +2553,13 @@ mod fast_topk_tests {
                 name: "vals".into(),
                 external: true,
                 ctx_index: 0,
-                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
             },
             crate::engine::OutRef {
                 name: "idxs".into(),
                 external: true,
                 ctx_index: 1,
-                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
             },
         ];
         Plan::new(vec![n])
@@ -2602,18 +2601,18 @@ mod fast_topk_tests {
             let mut mock = MockKernelContext {
                 inputs: vec![MockTensor {
                     shape: vec![rows as i64, dim as i64],
-                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                    dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
                     bytes: input_bytes.clone(),
                 }],
                 outputs: vec![
                     MockTensor {
                         shape: vec![],
-                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                        dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
                         bytes: vec![],
                     },
                     MockTensor {
                         shape: vec![],
-                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                        dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
                         bytes: vec![],
                     },
                 ],
@@ -2671,18 +2670,18 @@ mod fast_topk_tests {
         let mut mock = MockKernelContext {
             inputs: vec![MockTensor {
                 shape: vec![rows as i64, dim as i64],
-                dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
                 bytes: input_bytes,
             }],
             outputs: vec![
                 MockTensor {
                     shape: vec![],
-                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                    dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
                     bytes: vec![],
                 },
                 MockTensor {
                     shape: vec![],
-                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                    dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
                     bytes: vec![],
                 },
             ],

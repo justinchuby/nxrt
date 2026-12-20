@@ -53,12 +53,9 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-const FLOAT: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-const FLOAT16: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
-const INT32: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
+const FLOAT: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+const FLOAT16: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+const INT32: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
 
 fn compatible(actual: &[i64], expected: &[i64]) -> bool {
     actual.len() == expected.len()
@@ -1230,13 +1227,13 @@ mod gdn_direct_tests {
                 name: "out".to_string(),
                 external: true,
                 ctx_index: 0,
-                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
             },
             OutRef {
                 name: "present_state".to_string(),
                 external: true,
                 ctx_index: 1,
-                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
             },
         ];
         if capacity > 0 {
@@ -1244,7 +1241,7 @@ mod gdn_direct_tests {
                 name: "updates".to_string(),
                 external: true,
                 ctx_index: 2,
-                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
             });
         }
         let mut n = NodeDesc::new(
@@ -1597,13 +1594,13 @@ mod gdn_direct_tests {
                 name: "out".to_string(),
                 external: true,
                 ctx_index: 0,
-                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
             },
             OutRef {
                 name: "present_conv".to_string(),
                 external: true,
                 ctx_index: 1,
-                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
             },
         ];
         if capacity > 0 {
@@ -1612,7 +1609,7 @@ mod gdn_direct_tests {
                 name: "conv_updates".to_string(),
                 external: true,
                 ctx_index: 2,
-                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
             });
         }
         let mut node = NodeDesc::new(

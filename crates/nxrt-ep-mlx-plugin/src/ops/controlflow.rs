@@ -81,12 +81,7 @@ fn read_host_control<const N: usize>(
 }
 
 fn read_host_bool(ctx: &mut TranslationContext, r: &TensorRef, op: &str) -> Result<bool, MlxError> {
-    let [value] = read_host_control(
-        ctx,
-        r,
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL,
-        op,
-    )?;
+    let [value] = read_host_control(ctx, r, ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, op)?;
     Ok(value != 0)
 }
 
@@ -124,12 +119,12 @@ fn body_rejection(body: &GraphView) -> String {
 
 fn is_bool(node: &NodeView, i: usize) -> bool {
     matches!(node.input_info(i), Some(info)
-        if info.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL)
+        if info.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL)
 }
 
 fn is_int64(node: &NodeView, i: usize) -> bool {
     matches!(node.input_info(i), Some(info)
-        if info.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
+        if info.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
 }
 
 pub(super) fn normalized_axis(axis: i64, rank: usize) -> Option<usize> {
@@ -687,7 +682,7 @@ fn loop_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let trip_count = i64::from_ne_bytes(read_host_control(
         ctx,
         &n.inputs[0],
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
         "Loop trip count",
     )?);
     let cond0 = read_host_bool(ctx, &n.inputs[1], "Loop condition")?;

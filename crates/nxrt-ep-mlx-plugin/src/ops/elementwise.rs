@@ -550,24 +550,24 @@ fn cast_like_claim(node: &NodeView) -> ClaimResult {
 }
 
 fn dtype_bit_width(t: ort::ONNXTensorElementDataType) -> Option<u8> {
-    if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
-        || t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
-        || t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
+    if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
+        || t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
+        || t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
     {
         Some(8)
-    } else if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
-        || t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
-        || t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16
-        || t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16
+    } else if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+        || t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
+        || t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16
+        || t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16
     {
         Some(16)
-    } else if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-        || t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
-        || t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32
+    } else if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+        || t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+        || t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32
     {
         Some(32)
-    } else if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
-        || t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64
+    } else if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+        || t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64
     {
         Some(64)
     } else {
@@ -613,7 +613,7 @@ fn bit_cast_claim(node: &NodeView) -> ClaimResult {
 }
 
 fn is_bool(t: ort::ONNXTensorElementDataType) -> bool {
-    t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
+    t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
 }
 
 /// Variadic `Max`/`Min`/`Sum`/`Mean`: 1..N inputs of one dtype, each numpy-broadcasting to the output
@@ -779,7 +779,7 @@ fn bitwise_binary_claim(node: &NodeView) -> ClaimResult {
         (Some(a), Some(b), Some(o)) => (a, b, o),
         _ => deny!("missing tensor type/shape info on an input or the output"),
     };
-    let u64_t = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64;
+    let u64_t = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64;
     require!(
         a.dtype == b.dtype
             && b.dtype == out.dtype
@@ -807,7 +807,7 @@ fn bitwise_not_claim(node: &NodeView) -> ClaimResult {
         (Some(i), Some(o)) => (i, o),
         _ => deny!("missing tensor type/shape info on input or output"),
     };
-    let u64_t = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64;
+    let u64_t = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64;
     require!(
         i.dtype == o.dtype
             && (is_signed_integer(i.dtype) || is_unsigned_integer(i.dtype))
@@ -872,8 +872,7 @@ fn log_softmax_claim(node: &NodeView) -> ClaimResult {
 fn mod_type_claimable(version: i32, fmod: i64, dtype: ort::ONNXTensorElementDataType) -> bool {
     let integer = is_signed_integer(dtype) || is_unsigned_integer(dtype);
     let float = is_mlx_cpu_float(dtype)
-        && (version >= 13
-            || dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
+        && (version >= 13 || dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
     (10..28).contains(&version)
         && match fmod {
             0 => integer,
@@ -1181,38 +1180,36 @@ mod tests {
         use ort::*;
         for version in [10, 11, 12, 13, 26, 27] {
             for dtype in [
-                ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
-                ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16,
-                ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
-                ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
-                ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
-                ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16,
-                ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32,
-                ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64,
             ] {
                 assert!(mod_type_claimable(version, 0, dtype));
                 assert_eq!(mod_type_claimable(version, 1, dtype), version < 13);
                 assert!(!mod_type_claimable(version, 2, dtype));
             }
             for dtype in [
-                ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
-                ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
-                ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE,
-                ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
             ] {
                 assert!(!mod_type_claimable(version, 0, dtype));
                 assert_eq!(
                     mod_type_claimable(version, 1, dtype),
-                    version >= 13
-                        || dtype
-                            != ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
+                    version >= 13 || dtype != ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
                 );
             }
         }
         assert!(!mod_type_claimable(
             28,
             1,
-            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
         ));
     }
 

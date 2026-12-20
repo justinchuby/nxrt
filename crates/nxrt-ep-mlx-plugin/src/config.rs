@@ -11,7 +11,7 @@ unsafe fn invalid(api: &ort::OrtApi, key: &CStr, detail: &str) -> *mut ort::OrtS
         key.to_string_lossy()
     ))
     .unwrap();
-    unsafe { (api.CreateStatus.unwrap())(ort::OrtErrorCode_ORT_INVALID_ARGUMENT, message.as_ptr()) }
+    unsafe { (api.CreateStatus.unwrap())(ort::ORT_INVALID_ARGUMENT, message.as_ptr()) }
 }
 
 /// Copy a session setting; no borrowed ORT storage escapes the call.
@@ -107,12 +107,12 @@ pub(crate) unsafe fn session_execution_mode(
     let Some(get_mode) = api.GetSessionExecutionMode else {
         return Ok(SessionExecutionMode::Unknown);
     };
-    let mut mode: ort::ExecutionMode = ort::ExecutionMode_ORT_PARALLEL;
+    let mut mode: ort::ExecutionMode = ort::ORT_PARALLEL;
     let status = unsafe { get_mode(options, &mut mode) };
     if !status.is_null() {
         return Err(status);
     }
-    if mode != ort::ExecutionMode_ORT_SEQUENTIAL {
+    if mode != ort::ORT_SEQUENTIAL {
         return Ok(SessionExecutionMode::Parallel);
     }
     match unsafe { value(api, options, c"session.execution_mode")? } {

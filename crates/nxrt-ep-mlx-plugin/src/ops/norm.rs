@@ -1059,8 +1059,8 @@ fn skip_norm_claim(node: &NodeView, centered: bool) -> ClaimResult {
         );
         if node.output_present(i) {
             require!(
-                node.output_info(i).is_some_and(|o| o.dtype
-                    == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT),
+                node.output_info(i)
+                    .is_some_and(|o| o.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT),
                 "saved statistic output {i} must be float32"
             );
         }
@@ -1508,8 +1508,7 @@ fn mean_variance_normalization_claim(node: &NodeView) -> ClaimResult {
         crate::registry::ort_dtype_name(y.dtype)
     );
     require!(
-        node.since_version() >= 13
-            || x.dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
+        node.since_version() >= 13 || x.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
         "bfloat16 requires MeanVarianceNormalization opset 13"
     );
     require!(

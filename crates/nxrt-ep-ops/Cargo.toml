@@ -9,9 +9,12 @@ keywords = ["onnx", "execution-provider", "gguf", "quantization", "runtime"]
 categories = ["science", "hardware-support"]
 
 [features]
+image-decoder = ["dep:hayro-jpeg2000", "dep:image"]
 onnx-passes = ["dep:onnx-std", "dep:nxrt-optimizer", "dep:nxrt-loader", "dep:tracing"]
 
 [dependencies]
+hayro-jpeg2000 = { optional = true, version = "0.4.1", default-features = false, features = ["image"] }
+image = { optional = true, workspace = true, features = ["bmp", "jpeg", "png", "pnm", "tiff", "webp"] }
 onnx-std = { workspace = true, optional = true }
 nxrt-optimizer = { workspace = true, optional = true }
 nxrt-loader = { workspace = true, optional = true }

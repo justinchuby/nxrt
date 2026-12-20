@@ -232,10 +232,10 @@ fn boundary_shape_specialization_key(
             return Ok(None);
         }
         let values: Vec<i64> = match dtype {
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => unsafe {
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => unsafe {
                 std::slice::from_raw_parts(data as *const i64, count).to_vec()
             },
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => unsafe {
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => unsafe {
                 std::slice::from_raw_parts(data as *const i32, count)
                     .iter()
                     .map(|&v| i64::from(v))
@@ -365,7 +365,7 @@ fn host_scalar_i64(
         r,
         api,
         kctx,
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
     )?))
 }
 
@@ -374,12 +374,7 @@ fn host_scalar_bool(
     api: *const ort::OrtApi,
     kctx: *mut ort::OrtKernelContext,
 ) -> Result<bool, MlxError> {
-    let [value] = host_control_bytes(
-        r,
-        api,
-        kctx,
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL,
-    )?;
+    let [value] = host_control_bytes(r, api, kctx, ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL)?;
     Ok(value != 0)
 }
 
@@ -694,8 +689,8 @@ fn host_integer_layout(
         ));
     }
     let width = match dtype {
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => 4,
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => 8,
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => 4,
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => 8,
         _ => return Ok(None),
     };
     if count > MAX_HOST_INTS {
@@ -864,11 +859,10 @@ fn host_int_tensor(
     Ok(match node.op_type.as_str() {
         "Identity" => input(0)?,
         "Cast" => match node.ints.get("to").map(|&to| to as u32) {
-            Some(ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64) => input(0)?,
-            Some(ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32) => input(0)?
-                .map(|(values, shape)| {
-                    (values.iter().map(|&v| i64::from(v as i32)).collect(), shape)
-                }),
+            Some(ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64) => input(0)?,
+            Some(ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32) => input(0)?.map(|(values, shape)| {
+                (values.iter().map(|&v| i64::from(v as i32)).collect(), shape)
+            }),
             _ => None,
         },
         "Add" | "Sub" => match (input(0)?, input(1)?) {
@@ -1877,7 +1871,7 @@ pub fn try_compiled(
                     usize::try_from(d).ok().and_then(|dim| acc.checked_mul(dim))
                 })
                 .and_then(|count| {
-                    onnx_runtime_ir::DataType::from_onnx(dtype as i32)
+                    nxrt_ir::DataType::from_onnx(dtype as i32)
                         .and_then(|dt| dt.checked_storage_bytes(count))
                 });
             // While a non-zero-copy shadowed run is active, ALWAYS copy unregistered host inputs
@@ -1918,8 +1912,7 @@ pub fn try_compiled(
                                 .ok()
                                 .filter(|(p, sh, dt)| {
                                     !p.is_null()
-                                        && *dt
-                                            == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+                                        && *dt == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
                                         && sh.len() == 1
                                         && sh[0] >= 2
                                 })
@@ -1947,58 +1940,50 @@ pub fn try_compiled(
                         ort::ONNXTensorElementDataType,
                         mlxsys::mlx_dtype,
                     )> = match dg.kind {
-                        crate::engine::DirectOutputKind::GdnState => {
-                            (st_dtype
-                                == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-                                && st_shape.len() == 4
-                                && st_shape[3] == 128)
-                                .then(|| {
-                                    (
-                                        st_shape.clone(),
-                                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
-                                        mlxsys::mlx_dtype__MLX_FLOAT32,
-                                    )
-                                })
-                        }
-                        crate::engine::DirectOutputKind::GdnUpdates { cols } => {
-                            (st_dtype
-                                == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-                                && st_shape.len() == 4
-                                && st_shape[3] == 128
-                                && cols > 0)
-                                .then(|| {
-                                    (
-                                        vec![st_shape[0], cols],
-                                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
-                                        mlxsys::mlx_dtype__MLX_FLOAT32,
-                                    )
-                                })
-                        }
-                        crate::engine::DirectOutputKind::ConvState => {
-                            (st_dtype
-                                == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
-                                && st_shape.len() == 3)
-                                .then(|| {
-                                    (
-                                        st_shape.clone(),
-                                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
-                                        mlxsys::mlx_dtype__MLX_FLOAT16,
-                                    )
-                                })
-                        }
-                        crate::engine::DirectOutputKind::ConvUpdates { cap } => {
-                            (st_dtype
-                                == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
-                                && st_shape.len() == 3
-                                && cap > 0)
-                                .then(|| {
-                                    (
-                                        vec![st_shape[0], i64::from(cap), st_shape[1]],
-                                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
-                                        mlxsys::mlx_dtype__MLX_FLOAT16,
-                                    )
-                                })
-                        }
+                        crate::engine::DirectOutputKind::GdnState => (st_dtype
+                            == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+                            && st_shape.len() == 4
+                            && st_shape[3] == 128)
+                            .then(|| {
+                                (
+                                    st_shape.clone(),
+                                    ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                                    mlxsys::mlx_dtype__MLX_FLOAT32,
+                                )
+                            }),
+                        crate::engine::DirectOutputKind::GdnUpdates { cols } => (st_dtype
+                            == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+                            && st_shape.len() == 4
+                            && st_shape[3] == 128
+                            && cols > 0)
+                            .then(|| {
+                                (
+                                    vec![st_shape[0], cols],
+                                    ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                                    mlxsys::mlx_dtype__MLX_FLOAT32,
+                                )
+                            }),
+                        crate::engine::DirectOutputKind::ConvState => (st_dtype
+                            == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+                            && st_shape.len() == 3)
+                            .then(|| {
+                                (
+                                    st_shape.clone(),
+                                    ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                                    mlxsys::mlx_dtype__MLX_FLOAT16,
+                                )
+                            }),
+                        crate::engine::DirectOutputKind::ConvUpdates { cap } => (st_dtype
+                            == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+                            && st_shape.len() == 3
+                            && cap > 0)
+                            .then(|| {
+                                (
+                                    vec![st_shape[0], i64::from(cap), st_shape[1]],
+                                    ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                                    mlxsys::mlx_dtype__MLX_FLOAT16,
+                                )
+                            }),
                     };
                     if let Some((out_shape, out_otype, out_mlx_dt)) = target_spec
                         && let Ok(out_ishape) = out_shape
@@ -2713,7 +2698,7 @@ fn build_closure(
                         .then_some(node.inputs[3].ctx_index);
                     try_push_direct(
                         &node.outputs[1],
-                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
                         crate::engine::DirectOutputKind::GdnState,
                         state_idx,
                         off_idx,
@@ -2725,7 +2710,7 @@ fn build_closure(
                     {
                         try_push_direct(
                             &node.outputs[2],
-                            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
                             crate::engine::DirectOutputKind::GdnUpdates { cols },
                             state_idx,
                             off_idx,
@@ -2739,7 +2724,7 @@ fn build_closure(
                     let state_idx = node.inputs[4].ctx_index;
                     try_push_direct(
                         &node.outputs[1],
-                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
                         crate::engine::DirectOutputKind::ConvState,
                         state_idx,
                         None,
@@ -2748,7 +2733,7 @@ fn build_closure(
                     if cap > 0 && node.outputs.len() > 2 {
                         try_push_direct(
                             &node.outputs[2],
-                            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
                             crate::engine::DirectOutputKind::ConvUpdates { cap: cap as i32 },
                             state_idx,
                             None,
@@ -3067,7 +3052,7 @@ mod shape_inference_tests {
 
     #[test]
     fn host_integer_inputs_reject_bad_geometry_and_short_spans_before_reading() {
-        let int64 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        let int64 = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
         let unreadable = std::ptr::dangling::<u8>().cast();
         for shape in [&[-1][..], &[-1, 0][..], &[i64::MAX, 4][..]] {
             let error =
@@ -3091,8 +3076,8 @@ mod shape_inference_tests {
 
     #[test]
     fn host_integer_inputs_preserve_empty_and_unaligned_values_and_validate_certification() {
-        let int64 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
-        let int32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
+        let int64 = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        let int32 = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
         assert_eq!(
             unsafe {
                 checked_host_integer_values(
@@ -3167,7 +3152,7 @@ mod shape_inference_tests {
         assert_eq!(
             host_integer_layout(
                 &[2],
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
                 None,
                 "float"
             )
@@ -3178,7 +3163,7 @@ mod shape_inference_tests {
 
     #[test]
     fn host_integer_owned_initializer_rejects_short_or_unowned_payloads() {
-        let int64 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        let int64 = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
         let owned = std::sync::Arc::new(crate::host_bytes::HostBytes::from(vec![0u8; 8]));
         let mut tensor = input("owned", Src::Initializer);
         tensor.init = Some(crate::engine::InitData {
@@ -3202,8 +3187,8 @@ mod shape_inference_tests {
 
     #[test]
     fn semantic_control_specialization_rejects_bad_metadata_before_reading_bytes() {
-        let int64 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
-        let boolean = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
+        let int64 = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        let boolean = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
         // An unreadable non-null sentinel proves invalid metadata is checked
         // before any attempted payload access; it must never be dereferenced.
         let unreadable = std::ptr::dangling::<u8>().cast();
@@ -3239,8 +3224,8 @@ mod shape_inference_tests {
 
     #[test]
     fn semantic_control_specialization_preserves_unaligned_exact_i64_and_bool_bytes() {
-        let int64 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
-        let boolean = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
+        let int64 = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        let boolean = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
         let mut storage = [0u8; 16];
         let offset = usize::from(storage.as_ptr().align_offset(std::mem::align_of::<i64>()) == 0);
         assert_ne!(
@@ -3327,13 +3312,13 @@ mod shape_inference_tests {
                 name: "output".to_string(),
                 external: true,
                 ctx_index: 0,
-                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
             },
             OutRef {
                 name: "present_key".to_string(),
                 external: true,
                 ctx_index: 1,
-                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
             },
         ];
         assert!(is_general_compile_unsafe(&node));

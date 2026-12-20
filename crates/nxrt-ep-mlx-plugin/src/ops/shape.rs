@@ -129,7 +129,7 @@ fn gather_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError>
         }
         Src::CtxInput => n.inputs[1].constant || n.inputs[1].shape_const || !ctx.is_capturing(),
     };
-    if n.outputs[0].otype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+    if n.outputs[0].otype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
         && int_attr(n, "axis", 0) == 0
         && let Some(host_data) = ctx.host_i64(&n.inputs[0]).map(<[i64]>::to_vec)
         && ctx.tensor_shape(&n.inputs[0])?.len() == 1
@@ -313,8 +313,8 @@ fn gathernd_claim(node: &NodeView) -> ClaimResult {
         None => deny!("missing indices tensor type/shape info"),
     };
     require!(
-        idt == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
-            || idt == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+        idt == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+            || idt == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
         "GatherND indices must be int32/int64, got {}",
         crate::registry::ort_dtype_name(idt)
     );
@@ -1699,8 +1699,7 @@ fn tile_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         let repeats = ctx.resolve(&n.inputs[1])?;
         ctx.dtype_of(repeats) == mlx::mlx_dtype__MLX_INT64
     } else {
-        ctx.raw_host(&n.inputs[1])?.dtype
-            == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+        ctx.raw_host(&n.inputs[1])?.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
     };
     if !repeats_int64 {
         return Err("MLX Tile: repeats must be int64".to_string());
@@ -2123,7 +2122,7 @@ fn range_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> 
         ctx.bind(&n.outputs[0], start);
         return Ok(());
     }
-    if n.outputs[0].otype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 {
+    if n.outputs[0].otype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 {
         let mut bounds = [0i64; 3];
         for (i, value) in bounds.iter_mut().enumerate() {
             if !ctx.tensor_shape(&n.inputs[i])?.is_empty() {
@@ -2210,22 +2209,22 @@ fn read_range_scalar(
         return Err("Range expected a scalar initializer".to_string());
     }
     match h.dtype {
-        t if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16 => {
+        t if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16 => {
             Ok(unsafe { *(h.data as *const i16) } as f64)
         }
-        t if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => {
+        t if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => {
             Ok(unsafe { *(h.data as *const i32) } as f64)
         }
-        t if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => {
+        t if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => {
             Ok(unsafe { *(h.data as *const i64) } as f64)
         }
-        t if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
+        t if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
             Ok(unsafe { *(h.data as *const f32) } as f64)
         }
-        t if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
+        t if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
             Ok(f16::from_bits(unsafe { *(h.data as *const u16) }).to_f64())
         }
-        t if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
+        t if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
             Ok(bf16::from_bits(unsafe { *(h.data as *const u16) }).to_f64())
         }
         _ => Err("Range initializer dtype is not supported".to_string()),
@@ -2549,8 +2548,7 @@ fn scatter_elements_claim(node: &NodeView) -> ClaimResult {
     };
     require!(
         is_mlx_float(data.dtype)
-            || reduction == "add"
-                && data.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+            || reduction == "add" && data.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
             || reduction == "mean"
                 && (is_mlx_numeric(data.dtype) || crate::registry::is_float64(data.dtype)),
         "ScatterElements data dtype {} unsupported: replacement supports fp32/fp16/bf16; add also supports exact INT64 within its update-axis limit; mean supports real numeric types",
@@ -2598,7 +2596,7 @@ fn scatter_elements_claim(node: &NodeView) -> ClaimResult {
     );
     let ax = norm_axis(axis, rank as i32) as usize;
     if reduction == "add"
-        && data.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+        && data.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
         && let Err(reason) = check_i64_scatter_axis_updates(indices.shape[ax])
     {
         deny!("{reason}");
@@ -2697,8 +2695,7 @@ fn compress_claim(node: &NodeView) -> ClaimResult {
         "Compress: input/output must share a movable dtype"
     );
     require!(
-        condition.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
-            && condition.shape.len() == 1,
+        condition.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL && condition.shape.len() == 1,
         "Compress: condition must be a rank-1 bool tensor"
     );
     require!(
@@ -2837,8 +2834,7 @@ fn reverse_sequence_claim(node: &NodeView) -> ClaimResult {
         "ReverseSequence: input must have rank >= 2 and a fully-static shape"
     );
     require!(
-        lengths.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
-            && lengths.shape.len() == 1,
+        lengths.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 && lengths.shape.len() == 1,
         "ReverseSequence: sequence_lens must be rank-1 int64"
     );
     let rank = data.shape.len() as i64;
@@ -3036,8 +3032,7 @@ fn reshape_claim(node: &NodeView) -> ClaimResult {
         crate::registry::ort_dtype_name(data)
     );
     require!(
-        node.input_info(1).map(|i| i.dtype)
-            == Some(ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64),
+        node.input_info(1).map(|i| i.dtype) == Some(ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64),
         "Reshape `shape` input must be int64 (runtime shape-derived values resolve at trace time; data-dependent geometry uses eager translation and cyclic fusions are split)"
     );
     Ok(())
@@ -3135,7 +3130,7 @@ fn rank_change_claim(node: &NodeView) -> ClaimResult {
                 None => deny!("Squeeze/Unsqueeze axes must be an int64 tensor"),
             };
             require!(
-                info.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+                info.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
                     && (node.input_rank_known(1) != Some(true) || info.shape.len() == 1),
                 "Squeeze/Unsqueeze axes must be a one-dimensional int64 tensor"
             );
@@ -3280,8 +3275,7 @@ fn expand_claim(node: &NodeView) -> ClaimResult {
         crate::registry::ort_dtype_name(data)
     );
     require!(
-        node.input_info(1).map(|i| i.dtype)
-            == Some(ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64),
+        node.input_info(1).map(|i| i.dtype) == Some(ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64),
         "Expand `shape` input must be int64 (runtime shape-derived values resolve at trace time; a data-dependent shape falls back to eager)"
     );
     Ok(())
@@ -3447,7 +3441,7 @@ fn split_claim(node: &NodeView) -> ClaimResult {
         );
         let info = node.input_info(1).ok_or("Split: missing split metadata")?;
         require!(
-            info.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+            info.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
             "Split: split sizes must be int64"
         );
         require!(
@@ -3540,8 +3534,7 @@ pub(crate) fn validate_tile_payload(
         crate::registry::ort_dtype_name(data)
     );
     require!(
-        data != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
-            || since_version >= 13,
+        data != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 || since_version >= 13,
         "Tile: bfloat16 requires opset 13"
     );
     Ok(data)
@@ -3562,7 +3555,7 @@ fn tile_claim(node: &NodeView) -> ClaimResult {
     let data = tile_payload_dtype(node)?;
     let repeats_info = node.input_info(1).ok_or("Tile: missing repeats metadata")?;
     require!(
-        repeats_info.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+        repeats_info.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
         "Tile: repeats must be int64"
     );
     require!(
@@ -3738,7 +3731,7 @@ fn pad_claim(node: &NodeView) -> ClaimResult {
     } else {
         let info = node.input_info(1).ok_or("Pad: missing pads metadata")?;
         require!(
-            info.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+            info.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
                 && (node.input_rank_known(1) != Some(true) || info.shape.len() == 1),
             "Pad: pads must be a rank-one int64 tensor"
         );
@@ -3854,7 +3847,7 @@ fn range_claim(node: &NodeView) -> ClaimResult {
             "Range: inputs must be scalars with the same dtype"
         );
     }
-    if ty == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 {
+    if ty == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 {
         let mut bounds = [0i64; 3];
         for (i, value) in bounds.iter_mut().enumerate() {
             let values = match node.read_const_int64(i) {
@@ -3887,14 +3880,13 @@ fn range_claim(node: &NodeView) -> ClaimResult {
     };
     require!(delta != 0.0, "Range: `delta` must be non-zero");
     if node.since_version() >= 27
-        && (ty == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
-            || ty == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16)
+        && (ty == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+            || ty == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16)
     {
         let stash = node.int_attr("stash_type", 1);
         require!(
-            stash == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT as i64
-                || stash
-                    == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE as i64,
+            stash == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT as i64
+                || stash == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE as i64,
             "Range-27 fp16/bf16 stash_type must be FLOAT or DOUBLE"
         );
     }
@@ -3925,12 +3917,7 @@ fn shape_claim(node: &NodeView) -> ClaimResult {
         None => deny!("missing data tensor type/shape info"),
     };
     let out = match node.output_info(0) {
-        Some(o)
-            if o.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
-                && o.shape.len() == 1 =>
-        {
-            o
-        }
+        Some(o) if o.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 && o.shape.len() == 1 => o,
         Some(o) => deny!(
             "Shape: output must be a 1-D int64 tensor (got {} shape {:?})",
             crate::registry::ort_dtype_name(o.dtype),
@@ -3962,7 +3949,7 @@ fn size_claim(node: &NodeView) -> ClaimResult {
     );
     require!(
         matches!(node.output_info(0), Some(o)
-            if o.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+            if o.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
                 && o.shape.is_empty()),
         "Size: output must be a scalar int64 tensor"
     );
@@ -4021,8 +4008,7 @@ fn constant_of_shape_claim(node: &NodeView) -> ClaimResult {
             shape
         ),
         None => require!(
-            node.input_info(0).map(|i| i.dtype)
-                == Some(ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64),
+            node.input_info(0).map(|i| i.dtype) == Some(ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64),
             "ConstantOfShape: `input` must be int64 (a runtime shape-derived value resolves at trace time)"
         ),
     }
@@ -4249,7 +4235,7 @@ fn upsample_claim(node: &NodeView) -> ClaimResult {
         "Upsample: nearest supports movable numeric/bool dtypes; linear requires fp32/fp16/bf16"
     );
     require!(
-        scales_info.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+        scales_info.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
             && scales_info.shape == vec![rank as i64],
         "Upsample: scales must be a rank-sized float32 vector"
     );
@@ -4292,7 +4278,7 @@ fn where_claim(node: &NodeView) -> ClaimResult {
         (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
         _ => deny!("missing tensor type/shape info on an input or the output"),
     };
-    let is_bool = |t| t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
+    let is_bool = |t| t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
     require!(
         is_bool(cond.dtype),
         "Where: `condition` must be bool (got {})",

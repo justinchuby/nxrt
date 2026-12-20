@@ -81,7 +81,7 @@ fn static_ints(body_consts: &HashMap<&str, &NodeDesc>, r: &TensorRef) -> Option<
     }
     let read =
         |data: &[u8], count: usize, dtype: ort::ONNXTensorElementDataType| -> Option<Vec<i64>> {
-            if dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 {
+            if dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 {
                 return None;
             }
             let byte_count = count.checked_mul(std::mem::size_of::<i64>())?;
@@ -95,9 +95,7 @@ fn static_ints(body_consts: &HashMap<&str, &NodeDesc>, r: &TensorRef) -> Option<
             )
         };
     if let Some(init) = &r.init {
-        if init.dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
-            || init.data.is_null()
-        {
+        if init.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 || init.data.is_null() {
             return None;
         }
         let byte_count = init.count.checked_mul(std::mem::size_of::<i64>())?;

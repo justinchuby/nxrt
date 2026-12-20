@@ -8,8 +8,7 @@ use crate::{deny, require};
 pub(super) fn integer_cache(dtype: ort::ONNXTensorElementDataType) -> bool {
     matches!(
         dtype,
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
-            | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
     )
 }
 
@@ -42,7 +41,7 @@ pub(super) fn claim(
                 deny!("quantized {side} cache requires a scale tensor");
             };
             require!(
-                info.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                info.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
                 "{side}_scale must be float32"
             );
             let count = info
@@ -73,10 +72,10 @@ pub(super) fn claim(
         if paged {
             let logical = node.string_attr(&format!("{side}_cache_dtype"), "");
             let expected = match dtype {
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 => "int8",
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 => "int4",
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => "float16",
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => "bfloat16",
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 => "int8",
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 => "int4",
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => "float16",
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => "bfloat16",
                 _ => "",
             };
             require!(
@@ -95,8 +94,8 @@ pub(super) fn claim(
     if !paged {
         let bits = node.int_attr("kv_cache_bit_width", 0);
         let expected = match cache_type {
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 => 8,
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 => 4,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 => 8,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 => 4,
             _ => 0,
         };
         require!(

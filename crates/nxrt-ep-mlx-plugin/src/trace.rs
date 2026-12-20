@@ -12,7 +12,7 @@
 //! simply **not reachable** through `mlx-c` on the default fast path. What *is*
 //! reachable, and what this module delivers:
 //!
-//!   * **Perfetto spans** (via `onnx-runtime-tracer`): one span per fused subgraph
+//!   * **Perfetto spans** (via `nxrt-tracer`): one span per fused subgraph
 //!     (`mlx.subgraph`, cat `ep`), a nested span around the **synchronous**
 //!     `mlx_eval` (`mlx.eval`, cat `gpu`) whose CPU wall time is the *GPU-inclusive*
 //!     time of the whole fused subgraph (that is the granularity MLX gives us on the
@@ -54,7 +54,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::engine::NodeDesc;
-use onnx_runtime_tracer::{Args, MemoryCollector, SpanGuard, TraceContext};
+use nxrt_tracer::{Args, MemoryCollector, SpanGuard, TraceContext};
 use std::sync::Arc;
 
 /// Which execution path a node's handler took, declared via
@@ -353,7 +353,7 @@ impl MlxTracer {
 
         let (ctx, mem) = if trace_on {
             let (ctx, mem) = TraceContext::in_memory();
-            ctx.set_process_name("onnxruntime-mlx-ep");
+            ctx.set_process_name("nxrt-ep-mlx-plugin");
             (ctx, Some(mem))
         } else {
             (TraceContext::noop(), None)
@@ -667,7 +667,6 @@ impl MlxTracer {
     }
 
     /// Record a successful first import of certified immutable bytes, never a cache hit.
-    #[cfg(nxrt_resources)]
     pub(crate) fn record_immutable_import(
         &self,
         source_identity: u64,
@@ -1344,7 +1343,7 @@ impl MlxTracer {
     }
 }
 
-/// RAII cover for a traced region: an `onnx-runtime-tracer` span plus an optional
+/// RAII cover for a traced region: an `nxrt-tracer` span plus an optional
 /// os_signpost interval. Both close (record / emit END) when the `Region` drops.
 #[must_use = "a Region records its span/interval only while alive; drop it at the end of the region"]
 pub struct Region {
@@ -1941,7 +1940,6 @@ mod ioreport {
 
 /// Only successful cold imports reach this event. Decimal text preserves source
 /// identities beyond the exact integer range of JavaScript trace viewers.
-#[cfg(any(nxrt_resources, test))]
 fn immutable_import_event(
     ctx: &TraceContext,
     source_identity: u64,
@@ -2006,7 +2004,7 @@ mod tests {
 
     #[test]
     fn regional_success_trace_reports_packed_members_without_notrace_work() {
-        let (ctx, events) = onnx_runtime_tracer::TraceContext::in_memory();
+        let (ctx, events) = nxrt_tracer::TraceContext::in_memory();
         super::region_event(&ctx, 7, 2, 9, "HIT", None, || Some(3));
         super::region_event(&ctx, 7, 3, 4, "MISS", None, || Some(0));
         let snapshot = events.events();
@@ -2021,7 +2019,7 @@ mod tests {
             snapshot[1].args.as_ref().unwrap()["packed_nodes"].as_u64(),
             Some(0)
         );
-        let disabled = onnx_runtime_tracer::TraceContext::noop();
+        let disabled = nxrt_tracer::TraceContext::noop();
         super::region_event(&disabled, 7, 2, 9, "HIT", None, || {
             panic!("NoTrace must not evaluate schema statistics")
         });
@@ -2029,7 +2027,7 @@ mod tests {
 
     #[test]
     fn immutable_import_event_preserves_exact_source_key_and_layout() {
-        let (ctx, events) = onnx_runtime_tracer::TraceContext::in_memory();
+        let (ctx, events) = nxrt_tracer::TraceContext::in_memory();
         let dtype = crate::sys::mlx::mlx_dtype__MLX_UINT8;
         super::immutable_import_event(&ctx, u64::MAX, 16384, 8192, dtype, &[2, 4096]);
         let events = events.events();
@@ -2048,14 +2046,14 @@ mod tests {
 
     #[test]
     fn immutable_import_events_distinguish_views_and_do_not_enable_a_disabled_trace() {
-        let (ctx, events) = onnx_runtime_tracer::TraceContext::in_memory();
+        let (ctx, events) = nxrt_tracer::TraceContext::in_memory();
         let dtype = crate::sys::mlx::mlx_dtype__MLX_UINT8;
         super::immutable_import_event(&ctx, 17, 0, 4096, dtype, &[4096]);
         super::immutable_import_event(&ctx, 17, 4096, 4096, dtype, &[2, 2048]);
         let snapshot = events.events();
         assert_eq!(snapshot.len(), 2);
         assert_ne!(snapshot[0].args, snapshot[1].args);
-        let disabled = onnx_runtime_tracer::TraceContext::noop();
+        let disabled = nxrt_tracer::TraceContext::noop();
         super::immutable_import_event(&disabled, u64::MAX, 0, 4096, dtype, &[4096]);
         assert!(!disabled.is_enabled());
     }

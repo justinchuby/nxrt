@@ -26,7 +26,7 @@ fn dropout_training(ctx: &mut TranslationContext, input: &TensorRef) -> Result<b
     dropout_scalar_shape(ctx, input)?;
     if matches!(input.source, Src::Initializer | Src::CtxInput) {
         let host = ctx.raw_host(input)?;
-        if host.dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
+        if host.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
             || host.count != 1
             || host.data.is_null()
         {
@@ -55,16 +55,16 @@ fn dropout_ratio(ctx: &mut TranslationContext, input: &TensorRef) -> Result<f64,
         }
         return unsafe {
             match host.dtype {
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
                     Ok(host.data.cast::<f32>().read_unaligned() as f64)
                 }
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE => {
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE => {
                     Ok(host.data.cast::<f64>().read_unaligned())
                 }
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
                     Ok(f16::from_bits(host.data.cast::<u16>().read_unaligned()).to_f64())
                 }
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
                     Ok(bf16::from_bits(host.data.cast::<u16>().read_unaligned()).to_f64())
                 }
                 _ => Err("MLX: Dropout ratio must be a floating scalar".to_string()),
@@ -222,8 +222,7 @@ fn dropout_claim(node: &NodeView) -> ClaimResult {
         crate::registry::ort_dtype_name(y.dtype)
     );
     require!(
-        node.since_version() >= 13
-            || x.dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
+        node.since_version() >= 13 || x.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
         "bfloat16 data requires Dropout opset 13"
     );
     require!(
@@ -248,8 +247,7 @@ fn dropout_claim(node: &NodeView) -> ClaimResult {
         require!(
             is_mlx_cpu_float(ratio.dtype)
                 && (node.since_version() >= 22
-                    || ratio.dtype
-                        != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16),
+                    || ratio.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16),
             "ratio must have a version-supported floating dtype"
         );
         require!(
@@ -263,7 +261,7 @@ fn dropout_claim(node: &NodeView) -> ClaimResult {
             None => deny!("missing training_mode tensor metadata"),
         };
         require!(
-            training.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
+            training.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
                 && (node.input_rank_known(2) != Some(true) || training.shape.is_empty()),
             "training_mode must be a bool scalar"
         );
@@ -272,7 +270,7 @@ fn dropout_claim(node: &NodeView) -> ClaimResult {
         let dtype = if node.since_version() < 10 {
             x.dtype
         } else {
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
         };
         match node.output_info(1) {
             Some(mask)

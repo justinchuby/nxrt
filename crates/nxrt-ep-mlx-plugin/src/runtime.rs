@@ -191,10 +191,7 @@ pub(crate) unsafe fn compile(
                     options.shadow.mark_ineligible();
                     let message = CString::new(message)
                         .unwrap_or_else(|_| CString::new("MLX compile error").unwrap());
-                    return (api.CreateStatus.unwrap())(
-                        ort::OrtErrorCode_ORT_EP_FAIL,
-                        message.as_ptr(),
-                    );
+                    return (api.CreateStatus.unwrap())(ort::ORT_EP_FAIL, message.as_ptr());
                 }
             }
         }
@@ -297,7 +294,6 @@ impl SubgraphComputeInfo {
 
 /// Inspect this library's actual callback owner after Compile and before Run.
 /// Never acquires the run gate or establishes evaluator thread ownership.
-#[cfg(any(nxrt_resources, test))]
 pub(crate) unsafe fn semantic_state(
     info: *const ort::OrtNodeComputeInfo,
 ) -> Result<(crate::registry::SemanticState, String), String> {
@@ -557,7 +553,7 @@ unsafe fn compute_impl(
 /// Failure-only barrier for the streams this EP can submit to. Never hold the
 /// plan lock while waiting, and attempt every stream even after a failed join.
 fn complete_failed_compute(info: &SubgraphComputeInfo) -> Result<(), String> {
-    #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
+    #[cfg(feature = "completion-test-probe")]
     if crate::completion_probe::fail_join() {
         return Err("injected completion join failure after async encode".into());
     }
@@ -640,7 +636,7 @@ unsafe fn compute_body(
                 .as_raw()
         };
 
-        #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
+        #[cfg(feature = "completion-test-probe")]
         {
             let probe_stream = Stream::retained(stream);
             let outcome = probe_stream.and_then(|stream| {
@@ -760,7 +756,7 @@ unsafe fn compute_body(
             Err(message) => {
                 let message = CString::new(format!("MLX subgraph failed: {message}"))
                     .unwrap_or_else(|_| CString::new("MLX subgraph failed").unwrap());
-                (api.CreateStatus.unwrap())(ort::OrtErrorCode_ORT_EP_FAIL, message.as_ptr())
+                (api.CreateStatus.unwrap())(ort::ORT_EP_FAIL, message.as_ptr())
             }
         }
     }
@@ -789,14 +785,14 @@ fn cache_state(pre_valid: bool) -> crate::trace::CacheState {
 unsafe fn compiled_failure(api: &ort::OrtApi, path: &str, message: String) -> *mut ort::OrtStatus {
     let message = CString::new(format!("MLX compiled {path} failed: {message}"))
         .unwrap_or_else(|_| CString::new("MLX compiled path failed").unwrap());
-    unsafe { (api.CreateStatus.unwrap())(ort::OrtErrorCode_ORT_EP_FAIL, message.as_ptr()) }
+    unsafe { (api.CreateStatus.unwrap())(ort::ORT_EP_FAIL, message.as_ptr()) }
 }
 
 unsafe fn ep_fail_status(api: &ort::OrtApi, message: String) -> *mut ort::OrtStatus {
     let message = CString::new(message).unwrap_or_else(|_| {
         CString::new("onnxruntime-mlx: cross-thread Run() is not supported").unwrap()
     });
-    unsafe { (api.CreateStatus.unwrap())(ort::OrtErrorCode_ORT_EP_FAIL, message.as_ptr()) }
+    unsafe { (api.CreateStatus.unwrap())(ort::ORT_EP_FAIL, message.as_ptr()) }
 }
 
 unsafe fn compute_shape_key(
@@ -1088,9 +1084,7 @@ mod tests {
             ("", "SimplifiedLayerNormalization"),
             ("com.microsoft", "SimplifiedLayerNormalization"),
         ] {
-            let mut node = node_with_output(
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
-            );
+            let mut node = node_with_output(ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
             node.op_type = op.to_string();
             node.domain = domain.to_string();
             node.ints.insert("stash_type".to_string(), 11);
@@ -1103,13 +1097,13 @@ mod tests {
     #[test]
     fn stream_selection_preserves_float64_plan_lifetime_policy() {
         let cpu_plan = Plan::new(vec![node_with_output(
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE,
         )]);
         assert!(cpu_plan.requires_cpu_stream);
         assert!(!cpu_plan.dedicated_decode_stream);
 
         let gpu_plan = Plan::new(vec![node_with_output(
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
         )]);
         assert!(!gpu_plan.requires_cpu_stream);
     }

@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, c_char};
 
-use onnx_runtime_ir::{DataType, Dim, Graph, Node, NodeId, Shape, ValueId, normalize_domain};
+use nxrt_ir::{DataType, Dim, Graph, Node, NodeId, Shape, ValueId, normalize_domain};
 
 use crate::sys::ort;
 
@@ -241,9 +241,9 @@ impl<'a> Capture<'a> {
         );
         let node_id = self.snapshot.ir.insert_node(ir_node);
         {
-            let ir_node = self.snapshot.ir.node_mut(node_id);
-            ir_node.name = name.clone();
-            ir_node.domain = domain.clone();
+            let mut ir_node = self.snapshot.ir.node_mut(node_id);
+            ir_node.set_name(name.clone());
+            ir_node.set_domain(&domain);
         }
         self.snapshot.node_by_ort_id.insert(ort_node_id, node_id);
         self.snapshot.nodes.insert(
@@ -293,8 +293,7 @@ impl<'a> Capture<'a> {
                 let child = unsafe { OrtGraphSnapshot::from_ort(self.api, raw_graph)? };
                 self.snapshot
                     .ir
-                    .subgraphs
-                    .insert((node_id, attr_name.clone().into()), child.ir.clone());
+                    .set_subgraph(node_id, attr_name.clone(), child.ir.clone());
                 self.snapshot
                     .subgraphs
                     .insert((node_id, attr_name), Box::new(child));
@@ -342,11 +341,7 @@ impl<'a> Capture<'a> {
                 .ok_or_else(|| {
                     format!("ORT reported invalid opset version {version} for {domain:?}")
                 })?;
-            if let Some(previous) = self
-                .snapshot
-                .ir
-                .opset_imports
-                .insert(domain.clone(), version)
+            if let Some(previous) = self.snapshot.ir.set_opset_import(&domain, version)
                 && previous != version
             {
                 return Err(format!(
@@ -508,12 +503,12 @@ impl<'a> Capture<'a> {
                 tensor: None,
             });
         }
-        if onnx_type != ort::ONNXType_ONNX_TYPE_TENSOR {
+        if onnx_type != ort::ONNX_TYPE_TENSOR {
             return Ok(ValueMetadata {
                 name: value_name.to_string(),
                 type_kind: match onnx_type {
-                    value if value == ort::ONNXType_ONNX_TYPE_SEQUENCE => ValueTypeKind::Sequence,
-                    value if value == ort::ONNXType_ONNX_TYPE_OPTIONAL => ValueTypeKind::Optional,
+                    value if value == ort::ONNX_TYPE_SEQUENCE => ValueTypeKind::Sequence,
+                    value if value == ort::ONNX_TYPE_OPTIONAL => ValueTypeKind::Optional,
                     _ => ValueTypeKind::Other,
                 },
                 tensor: None,
@@ -661,7 +656,7 @@ impl<'a> Capture<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_ir::{SymbolConstraints, SymbolId};
+    use nxrt_ir::{SymbolConstraints, SymbolId};
 
     fn tensor(dtype: DataType, shape: &[DimensionMetadata]) -> ValueMetadata {
         ValueMetadata {
@@ -676,7 +671,7 @@ mod tests {
 
     fn synthetic_snapshot() -> OrtGraphSnapshot {
         let mut ir = Graph::new();
-        ir.opset_imports.insert(String::new(), 13);
+        ir.set_opset_import(String::new(), 13);
         let batch = ir.intern_symbol("batch");
         let input = ir.create_named_value(
             "input",
@@ -776,7 +771,7 @@ mod tests {
         assert_eq!(snapshot.ir.topological_order().unwrap(), vec![node]);
         assert_eq!(snapshot.nodes[&node].input_slots[1], None);
         assert_eq!(
-            snapshot.ir.inputs,
+            snapshot.ir.inputs(),
             snapshot
                 .graph_input_slots
                 .iter()
@@ -785,7 +780,7 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(
-            snapshot.ir.outputs,
+            snapshot.ir.outputs(),
             snapshot
                 .graph_output_slots
                 .iter()
@@ -797,7 +792,7 @@ mod tests {
             snapshot.ir.uses(snapshot.value_by_name["input"]),
             vec![(node, 0)]
         );
-        assert!(snapshot.ir.initializers.is_empty());
+        assert!(snapshot.ir.initializers().is_empty());
         snapshot.ir.validate().unwrap();
     }
 
@@ -821,7 +816,7 @@ mod tests {
         );
         assert_eq!(snapshot.node_schema_versions[""], BTreeSet::from([13]));
         assert_eq!(snapshot.onnx_ir_version, 9);
-        assert_eq!(snapshot.ir.opset_imports[""], 13);
+        assert_eq!(snapshot.ir.opset_imports()[""], 13);
         let weight = snapshot.value_by_name["weight"];
         assert_eq!(
             snapshot.initializers[&weight].shape,
@@ -836,12 +831,11 @@ mod tests {
         let child = synthetic_snapshot();
         snapshot
             .ir
-            .subgraphs
-            .insert((parent, "then_branch".into()), child.ir.clone());
+            .set_subgraph(parent, "then_branch", child.ir.clone());
         snapshot
             .subgraphs
             .insert((parent, "then_branch".to_string()), Box::new(child));
-        assert_eq!(snapshot.ir.subgraphs.len(), 1);
+        assert_eq!(snapshot.ir.subgraphs().len(), 1);
         assert_eq!(
             snapshot.subgraphs[&(parent, "then_branch".to_string())]
                 .ir
@@ -856,10 +850,10 @@ mod tests {
         let node = snapshot.node_by_ort_id[&42];
         let output = snapshot.value_by_name["output"];
         snapshot.nodes.get_mut(&node).unwrap().output_slots = vec![None, Some(output)];
-        snapshot.ir.node_mut(node).outputs = vec![None, Some(output)];
+        snapshot.ir.set_node_outputs(node, vec![None, Some(output)]);
 
         assert_eq!(snapshot.nodes[&node].output_slots, vec![None, Some(output)]);
-        assert_eq!(snapshot.ir.node(node).outputs, vec![None, Some(output)]);
+        assert_eq!(snapshot.ir.node(node).outputs(), vec![None, Some(output)]);
         snapshot.ir.validate().unwrap();
     }
 }

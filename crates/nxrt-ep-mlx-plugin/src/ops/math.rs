@@ -788,8 +788,7 @@ fn prelu_claim(node: &NodeView) -> ClaimResult {
             && slope.dtype == out.dtype
             && (is_mlx_cpu_float(x.dtype)
                 || is_signed_integer(x.dtype)
-                || x.dtype
-                    == crate::sys::ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32),
+                || x.dtype == crate::sys::ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32),
         "inputs/output must share one MLX float, signed-integer, or uint32 dtype"
     );
     require!(
@@ -848,10 +847,8 @@ fn div_claim(node: &NodeView) -> ClaimResult {
     );
     require!(
         is_mlx_cpu_float(a.dtype)
-            || a.dtype
-                == crate::sys::ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
-            || a.dtype
-                == crate::sys::ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+            || a.dtype == crate::sys::ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+            || a.dtype == crate::sys::ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
         "dtype {} not supported (float fp32/fp16/bf16/fp64 or int32/int64 only)",
         crate::registry::ort_dtype_name(a.dtype)
     );
@@ -903,7 +900,7 @@ fn pow_claim(node: &NodeView) -> ClaimResult {
         "exponent must be a real floating-point or integer tensor"
     );
     use crate::sys::ort as o;
-    let bf16 = o::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
+    let bf16 = o::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
     let version = node.since_version();
     require!(
         (version >= 12 || a.dtype == b.dtype)

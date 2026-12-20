@@ -6,10 +6,10 @@ use crate::sys::{mlx, ort};
 pub(super) fn integer_gemm_dtype(dtype: ort::ONNXTensorElementDataType) -> bool {
     matches!(
         dtype,
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
-            | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32
-            | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
-            | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+            | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32
+            | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+            | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64
     )
 }
 

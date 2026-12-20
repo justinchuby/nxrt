@@ -21,12 +21,9 @@ use crate::{deny, require};
 const F32: mlx::mlx_dtype = mlx::mlx_dtype__MLX_FLOAT32;
 const I32: mlx::mlx_dtype = mlx::mlx_dtype__MLX_INT32;
 
-const T_FLOAT: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-const T_INT32: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
-const T_INT64: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+const T_FLOAT: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+const T_INT32: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
+const T_INT64: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
 
 // ---- shared helpers -----------------------------------------------------------------------------
 
@@ -292,7 +289,7 @@ fn tfidf_claim(node: &NodeView) -> ClaimResult {
     }
 
     require!(
-        node.attr_type("mode") == ort::OrtOpAttrType_ORT_OP_ATTR_STRING,
+        node.attr_type("mode") == ort::ORT_OP_ATTR_STRING,
         "mode must be a required STRING attribute"
     );
     let mode = node.string_attr("mode", "");
@@ -301,7 +298,7 @@ fn tfidf_claim(node: &NodeView) -> ClaimResult {
         "mode must be TF, IDF, or TFIDF (got {mode})"
     );
     for name in ["min_gram_length", "max_gram_length", "max_skip_count"] {
-        if node.attr_type(name) != ort::OrtOpAttrType_ORT_OP_ATTR_INT {
+        if node.attr_type(name) != ort::ORT_OP_ATTR_INT {
             deny!("{name} must be a required INT attribute");
         }
     }
@@ -338,9 +335,7 @@ fn tfidf_claim(node: &NodeView) -> ClaimResult {
         !node.has_attr("pool_strings"),
         "pool_strings/string-token form is not supported"
     );
-    if node.has_attr("weights")
-        && node.attr_type("weights") != ort::OrtOpAttrType_ORT_OP_ATTR_FLOATS
-    {
+    if node.has_attr("weights") && node.attr_type("weights") != ort::ORT_OP_ATTR_FLOATS {
         deny!("weights must be a FLOATS attribute");
     }
     require!(
@@ -454,25 +449,25 @@ fn constant_claim(node: &NodeView) -> ClaimResult {
     let forms = [
         Form {
             name: "value_int",
-            attr_type: ort::OrtOpAttrType_ORT_OP_ATTR_INT,
+            attr_type: ort::ORT_OP_ATTR_INT,
             out_type: T_INT64,
             scalar: true,
         },
         Form {
             name: "value_float",
-            attr_type: ort::OrtOpAttrType_ORT_OP_ATTR_FLOAT,
+            attr_type: ort::ORT_OP_ATTR_FLOAT,
             out_type: T_FLOAT,
             scalar: true,
         },
         Form {
             name: "value_ints",
-            attr_type: ort::OrtOpAttrType_ORT_OP_ATTR_INTS,
+            attr_type: ort::ORT_OP_ATTR_INTS,
             out_type: T_INT64,
             scalar: false,
         },
         Form {
             name: "value_floats",
-            attr_type: ort::OrtOpAttrType_ORT_OP_ATTR_FLOATS,
+            attr_type: ort::ORT_OP_ATTR_FLOATS,
             out_type: T_FLOAT,
             scalar: false,
         },
@@ -480,7 +475,7 @@ fn constant_claim(node: &NodeView) -> ClaimResult {
     let mut matched = 0;
     for f in &forms {
         let at = node.attr_type(f.name);
-        if at == ort::OrtOpAttrType_ORT_OP_ATTR_UNDEFINED {
+        if at == ort::ORT_OP_ATTR_UNDEFINED {
             continue;
         }
         if at != f.attr_type || out.dtype != f.out_type {
@@ -549,8 +544,8 @@ fn is_boundary_value_type(t: ort::ONNXTensorElementDataType) -> bool {
     is_mlx_float(t)
         || is_signed_integer(t)
         || (crate::registry::is_unsigned_integer(t)
-            && t != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64)
-        || t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
+            && t != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64)
+        || t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
 }
 
 fn one_hot_claim(node: &NodeView) -> ClaimResult {
@@ -830,8 +825,7 @@ fn optional_has_element_claim(node: &NodeView) -> ClaimResult {
     }
     match node.output_info(0) {
         Some(info)
-            if info.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
-                && info.shape.is_empty() => {}
+            if info.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL && info.shape.is_empty() => {}
         Some(info) => deny!(
             "OptionalHasElement: output must be a scalar bool tensor, got {} shape {:?}",
             crate::registry::ort_dtype_name(info.dtype),

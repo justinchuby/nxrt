@@ -91,6 +91,7 @@ members = [
     "crates/nxrt-ep-shared-mock-plugin",
     "crates/nxrt-ep-amdgpu-plugin",
     "crates/nxrt-ep-drift-plugin",
+    "crates/nxrt-ep-mlx-plugin",
     "crates/nxrt-ep-ane",
     "crates/nxrt-apple-placement",
     "crates/nxrt-mldrift-sys",

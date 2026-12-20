@@ -7,6 +7,66 @@ pub const STATE_UNKNOWN: u32 = 0;
 pub const STATELESS: u32 = 1;
 const VERSION: u32 = 1;
 
+/// Semantic execution contract, independent of compilation/shape capability.
+/// Unknown is required until the actual registered lowering has been audited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SemanticState {
+    #[default]
+    Unknown = STATE_UNKNOWN,
+    Stateless = STATELESS,
+}
+
+/// Inspect a compiled partition without executing it. A failed inspection or
+/// panic must never leave a previous stateless declaration in the output slot.
+///
+/// # Safety
+/// Non-null outputs must be writable for their advertised extents. The
+/// provider must validate the live compute-info before inspecting its owner.
+pub unsafe fn respond_query(
+    kind: *mut u32,
+    error: *mut c_char,
+    capacity: usize,
+    inspect: impl FnOnce() -> Result<(SemanticState, String), String>,
+) -> i32 {
+    use super::extensions::write_c_error;
+    if kind.is_null() {
+        unsafe {
+            write_c_error(
+                error,
+                capacity,
+                "semantic query requires writable uint32_t output storage",
+            )
+        };
+        return -1;
+    }
+    unsafe { kind.write(STATE_UNKNOWN) };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(inspect));
+    match result {
+        Ok(Ok((value, reason))) => {
+            unsafe {
+                kind.write(value as u32);
+                write_c_error(error, capacity, &reason);
+            }
+            0
+        }
+        Ok(Err(reason)) => {
+            unsafe { write_c_error(error, capacity, &reason) };
+            -1
+        }
+        Err(_) => {
+            unsafe {
+                write_c_error(
+                    error,
+                    capacity,
+                    "semantic query panicked. Discard the compiled partition and reload the provider",
+                )
+            };
+            -1
+        }
+    }
+}
+
 pub type SemanticStateQueryV1 =
     unsafe extern "C" fn(*const OrtNodeComputeInfo, *mut u32, *mut c_char, usize) -> i32;
 type Query = SemanticStateQueryV1;
@@ -170,6 +230,23 @@ pub(super) unsafe fn query(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_failure_cannot_reuse_a_stateless_declaration() {
+        let mut kind = STATELESS;
+        let mut error = [1 as c_char; 8];
+        let rc =
+            unsafe { respond_query(&mut kind, error.as_mut_ptr(), 7, || panic!("inspection")) };
+        assert_ne!(rc, 0);
+        assert_eq!(kind, STATE_UNKNOWN);
+        assert_eq!((error[6], error[7]), (0, 1));
+        let rc = unsafe {
+            respond_query(&mut kind, error.as_mut_ptr(), 7, || {
+                Ok((SemanticState::Stateless, String::new()))
+            })
+        };
+        assert_eq!((rc, kind, error[0]), (0, STATELESS, 0));
+    }
+
     static QUERY_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static QUERIED_INFO: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     unsafe extern "C" fn stateless(

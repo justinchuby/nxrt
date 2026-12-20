@@ -24,10 +24,10 @@ fn read_scalar_int(ctx: &TranslationContext, r: &TensorRef) -> Result<i64, MlxEr
         return Err("MLX signal: expected a scalar int".to_string());
     }
     match h.dtype {
-        t if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => {
+        t if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => {
             Ok(unsafe { *(h.data as *const i64) })
         }
-        t if t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => {
+        t if t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => {
             Ok(unsafe { *(h.data as *const i32) } as i64)
         }
         _ => Err("MLX signal: scalar int input has an unsupported dtype".to_string()),
@@ -41,18 +41,14 @@ fn read_scalar_float(ctx: &TranslationContext, r: &TensorRef) -> Result<f64, Mlx
         return Err("MLX signal: expected a scalar float".to_string());
     }
     let value = match h.dtype {
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
-            (unsafe { *(h.data as *const f32) }) as f64
-        }
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => (unsafe { *(h.data as *const f32) }) as f64,
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
             half::f16::from_bits(unsafe { *(h.data as *const u16) }).to_f64()
         }
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
             half::bf16::from_bits(unsafe { *(h.data as *const u16) }).to_f64()
         }
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE => unsafe {
-            *(h.data as *const f64)
-        },
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE => unsafe { *(h.data as *const f64) },
         _ => return Err("MLX signal: scalar float input has an unsupported dtype".to_string()),
     };
     if !value.is_finite() {
@@ -201,8 +197,7 @@ fn dft_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
 }
 
 fn is_int_type(t: ort::ONNXTensorElementDataType) -> bool {
-    t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
-        || t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+    t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 || t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
 }
 
 fn is_scalar_shape(shape: &[i64]) -> bool {
@@ -225,10 +220,10 @@ fn scalar_float(node: &NodeView, i: usize) -> bool {
         Some(info) => {
             matches!(
                 info.dtype,
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-                    | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
-                    | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
-                    | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+                    | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+                    | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
+                    | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE
             ) && is_scalar_shape(&info.shape)
                 && node.input_is_host_readable(i)
         }
@@ -305,8 +300,9 @@ fn dft_claim(node: &NodeView) -> ClaimResult {
         if node.input_present(2) {
             require!(
                 scalar_int(node, 2)
-                    && node.input_info(2).is_some_and(|i| i.dtype
-                        == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64),
+                    && node
+                        .input_info(2)
+                        .is_some_and(|i| i.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64),
                 "axis must be a host-readable scalar int64"
             );
             if !node.is_constant_initializer(2) {

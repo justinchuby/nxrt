@@ -198,15 +198,9 @@ pub(super) fn mlx_float_dtype(t: ort::ONNXTensorElementDataType) -> Option<mlx::
     use ort::*;
     #[allow(non_upper_case_globals)]
     match t {
-        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
-            Some(mlx::mlx_dtype__MLX_FLOAT32)
-        }
-        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
-            Some(mlx::mlx_dtype__MLX_FLOAT16)
-        }
-        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
-            Some(mlx::mlx_dtype__MLX_BFLOAT16)
-        }
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => Some(mlx::mlx_dtype__MLX_FLOAT32),
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => Some(mlx::mlx_dtype__MLX_FLOAT16),
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => Some(mlx::mlx_dtype__MLX_BFLOAT16),
         _ => None,
     }
 }
@@ -240,18 +234,10 @@ fn range_for(t: ort::ONNXTensorElementDataType) -> Option<(f32, f32, mlx::mlx_dt
     use ort::*;
     #[allow(non_upper_case_globals)]
     match t {
-        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 => {
-            Some((-128.0, 127.0, mlx::mlx_dtype__MLX_INT8))
-        }
-        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 => {
-            Some((0.0, 255.0, mlx::mlx_dtype__MLX_UINT8))
-        }
-        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16 => {
-            Some((-32768.0, 32767.0, mlx::mlx_dtype__MLX_INT16))
-        }
-        ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16 => {
-            Some((0.0, 65535.0, mlx::mlx_dtype__MLX_UINT16))
-        }
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 => Some((-128.0, 127.0, mlx::mlx_dtype__MLX_INT8)),
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 => Some((0.0, 255.0, mlx::mlx_dtype__MLX_UINT8)),
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16 => Some((-32768.0, 32767.0, mlx::mlx_dtype__MLX_INT16)),
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16 => Some((0.0, 65535.0, mlx::mlx_dtype__MLX_UINT16)),
         _ => None,
     }
 }
@@ -563,8 +549,8 @@ fn block_quant_matmul_claim(node: &NodeView, fp4: bool) -> ClaimResult {
         (Some(a), Some(b), Some(scale), Some(out)) => (a, b, scale, out),
         _ => deny!("block-quantized MatMul requires typed tensors"),
     };
-    let f16 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
-    let bf16 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
+    let f16 = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+    let bf16 = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
     require!(
         matches!(a.dtype, t if t == f16 || t == bf16) && out.dtype == a.dtype,
         "activation/output must share fp16 or bf16 dtype"
@@ -590,8 +576,8 @@ fn block_quant_matmul_claim(node: &NodeView, fp4: bool) -> ClaimResult {
         node.is_constant_initializer(1),
         "quantized weight must be a constant initializer"
     );
-    let uint8 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
-    let float = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+    let uint8 = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+    let float = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
     if fp4 {
         require!(
             b.dtype == uint8 && scale.dtype == uint8 && node.is_constant_initializer(2),
@@ -617,7 +603,7 @@ fn block_quant_matmul_claim(node: &NodeView, fp4: bool) -> ClaimResult {
             );
         }
     } else {
-        let fp8 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN;
+        let fp8 = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN;
         require!(
             b.dtype == fp8 && scale.dtype == float,
             "FP8 weight must be float8e4m3fn and b_scale fp32"
@@ -980,7 +966,7 @@ fn matmulnbits_symmetric_biases(
             let multiplier = -((1i64 << (bits - 1)) as f32);
             let shape = [big_n, nblocks];
             let biases = match host.dtype {
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
                     let values = unsafe { matmulnbits_host_values::<u16>(host.data, count) };
                     let biases: Vec<u16> = values
                         .map(|value| {
@@ -996,7 +982,7 @@ fn matmulnbits_symmetric_biases(
                     };
                     ctx.derived_initializer_array(scales_ref, bytes, &shape, host.dtype)?
                 }
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
                     let values = unsafe { matmulnbits_host_values::<u16>(host.data, count) };
                     let biases: Vec<u16> = values
                         .map(|value| {
@@ -1012,7 +998,7 @@ fn matmulnbits_symmetric_biases(
                     };
                     ctx.derived_initializer_array(scales_ref, bytes, &shape, host.dtype)?
                 }
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
                     let values = unsafe { matmulnbits_host_values::<f32>(host.data, count) };
                     let biases: Vec<f32> = values.map(|value| value * multiplier).collect();
                     let bytes = unsafe {
@@ -1096,7 +1082,7 @@ fn matmulnbits_asymmetric_biases(
             };
             let shape = [big_n, nblocks];
             let biases = match scales.dtype {
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
                     let values = unsafe { matmulnbits_host_values::<u16>(scales.data, count) };
                     let biases: Vec<u16> = values
                         .enumerate()
@@ -1111,7 +1097,7 @@ fn matmulnbits_asymmetric_biases(
                         mlx::mlx_dtype__MLX_FLOAT16,
                     )
                 }
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
                     let values = unsafe { matmulnbits_host_values::<u16>(scales.data, count) };
                     let biases: Vec<u16> = values
                         .enumerate()
@@ -1126,7 +1112,7 @@ fn matmulnbits_asymmetric_biases(
                         mlx::mlx_dtype__MLX_BFLOAT16,
                     )
                 }
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
                     let values = unsafe { matmulnbits_host_values::<f32>(scales.data, count) };
                     let biases: Vec<f32> = values
                         .enumerate()
@@ -1238,11 +1224,11 @@ fn matmulnbits_large_dequant_supported(
             && f64::from(value.abs()) * ((1u64 << bits) - 1) as f64 <= f64::from(limit)
     };
     let valid = match scales.dtype {
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
             let mut values = unsafe { matmulnbits_host_values::<u16>(scales.data, count) };
             values.all(|v| safe(half::f16::from_bits(v).to_f32(), 65504.0))
         }
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
             let mut values = unsafe { matmulnbits_host_values::<u16>(scales.data, count) };
             values.all(|v| {
                 safe(
@@ -1251,7 +1237,7 @@ fn matmulnbits_large_dequant_supported(
                 )
             })
         }
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
             let values = unsafe { matmulnbits_host_values::<f32>(scales.data, count) };
             values.enumerate().all(|(index, value)| {
                 if !safe(value, f32::MAX) {
@@ -2621,26 +2607,25 @@ const MAX_EXACT_ACCUM: i64 = 256;
 const MAX_INT32_ACCUM: i64 = i32::MAX as i64 / (255 * 255);
 
 fn is_uint8(t: ort::ONNXTensorElementDataType) -> bool {
-    t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
+    t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
 }
 fn is_float(t: ort::ONNXTensorElementDataType) -> bool {
     mlx_float_dtype(t).is_some()
 }
 fn is_int8or(t: ort::ONNXTensorElementDataType) -> bool {
-    t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
-        || t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
+    t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 || t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
 }
 fn is_quant_output(t: ort::ONNXTensorElementDataType) -> bool {
-    t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
-        || t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
-        || t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16
-        || t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16
+    t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
+        || t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
+        || t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16
+        || t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16
 }
 fn is_dequant_input(t: ort::ONNXTensorElementDataType) -> bool {
     is_quant_output(t)
         || packed4_signed(t).is_some()
         || super::float8::Format::from_onnx(t).is_some()
-        || t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+        || t == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
 }
 
 fn block_shape_ok(data: &[i64], param: &[i64], axis: usize, block_size: i64) -> bool {
@@ -3061,28 +3046,24 @@ fn quantize_linear_claim(node: &NodeView) -> ClaimResult {
         (Some(x), Some(s), Some(o)) => (x, s, o),
         _ => deny!("missing tensor type/shape info on an input or the output"),
     };
-    if !is_float(x.dtype)
-        && x.dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
-    {
+    if !is_float(x.dtype) && x.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 {
         deny!(
             "input dtype must be float32, float16, bfloat16, or int32; got {}",
             crate::registry::ort_dtype_name(x.dtype),
         );
     }
-    if !is_float(s.dtype)
-        && s.dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
-    {
+    if !is_float(s.dtype) && s.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 {
         deny!(
             "scale dtype must be float32, float16, bfloat16, or int32; got {}",
             crate::registry::ort_dtype_name(s.dtype)
         );
     }
-    let fp8 = o.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN;
+    let fp8 = o.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN;
     if fp8 {
         require!(
             node.since_version() >= 19
                 && is_float(x.dtype)
-                && s.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+                && s.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
                 && s.shape.iter().product::<i64>() == 1
                 && node.int_attr("block_size", 0) == 0
                 && node.int_attr("saturate", 1) == 1
@@ -3137,7 +3118,7 @@ fn quantize_linear_claim(node: &NodeView) -> ClaimResult {
             ),
         }
     } else if node.int_attr("output_dtype", 0) == 0
-        && o.dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
+        && o.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
     {
         deny!("without zero_point, output_dtype must be set unless output is uint8");
     }
@@ -3274,7 +3255,7 @@ fn matmul_integer_claim(node: &NodeView) -> ClaimResult {
     };
     if !is_int8or(a.dtype)
         || !is_int8or(b.dtype)
-        || o.dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+        || o.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
     {
         deny!(
             "input dtypes {} and {} must be int8 or uint8, and output dtype {} must be int32",
@@ -3444,7 +3425,7 @@ fn conv_integer_claim(node: &NodeView) -> ClaimResult {
     };
     if !is_int8or(x.dtype)
         || !is_int8or(w.dtype)
-        || o.dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+        || o.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
     {
         deny!(
             "input dtypes {} and {} must be int8 or uint8, and output dtype {} must be int32",
@@ -3505,7 +3486,7 @@ fn qlinear_matmul_claim(node: &NodeView) -> ClaimResult {
             "matrix dimensions must be positive, inner dimensions match, and K must be 1..={MAX_EXACT_ACCUM}"
         );
     }
-    let f = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+    let f = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
     require!(
         param_ok(node, 1, f, m),
         "a_scale must be float32 and scalar or length M"
@@ -3563,7 +3544,7 @@ fn qlinear_conv_claim(node: &NodeView) -> ClaimResult {
         conv_accum_exact(&w.shape),
         "convolution accumulation size must be 1..={MAX_EXACT_ACCUM}"
     );
-    let f = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+    let f = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
     require!(param_ok(node, 1, f, -1), "x_scale must be a scalar float32");
     require!(
         param_ok(node, 2, x.dtype, -1),
@@ -3585,8 +3566,7 @@ fn qlinear_conv_claim(node: &NodeView) -> ClaimResult {
     if node.input_present(8) {
         match node.input_info(8) {
             Some(bi)
-                if bi.dtype
-                    == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+                if bi.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
                     && bi.shape.len() == 1
                     && bi.shape[0] == big_m => {}
             _ => deny!("bias must be int32 with one element per output channel"),
@@ -4449,7 +4429,7 @@ mod compile_shape_safety_tests {
             _: *const ort::OrtTypeInfo,
             out: *mut ort::ONNXType,
         ) -> *mut ort::OrtStatus {
-            unsafe { *out = ort::ONNXType_ONNX_TYPE_TENSOR };
+            unsafe { *out = ort::ONNX_TYPE_TENSOR };
             std::ptr::null_mut()
         }
 
@@ -4465,7 +4445,7 @@ mod compile_shape_safety_tests {
             _: *const ort::OrtTensorTypeAndShapeInfo,
             out: *mut ort::ONNXTensorElementDataType,
         ) -> *mut ort::OrtStatus {
-            unsafe { *out = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 };
+            unsafe { *out = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 };
             std::ptr::null_mut()
         }
 

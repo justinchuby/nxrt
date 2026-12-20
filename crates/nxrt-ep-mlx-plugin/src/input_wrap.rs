@@ -261,7 +261,6 @@ enum WrapBacking {
         identity: Vec<Segment>,
         _pins: Pins,
     },
-    #[cfg(nxrt_resources)]
     Owned {
         // Release Data before this cache's owner. Escaped Data and the native
         // buffer independently hold the same real owner through completion.
@@ -275,7 +274,6 @@ impl Entry {
     fn array(&self) -> Option<&Array> {
         match &self.backing {
             WrapBacking::Vm { array, .. } => Some(array),
-            #[cfg(nxrt_resources)]
             WrapBacking::Owned { array, .. } => array.as_ref(),
         }
     }
@@ -337,7 +335,6 @@ impl InputWraps {
             WrapBacking::Vm {
                 identity: original, ..
             } => identity(e.descriptor.ptr, e.descriptor.bytes).as_ref() == Some(original),
-            #[cfg(nxrt_resources)]
             WrapBacking::Owned { .. } => true, // Certified physical stability, not Mach polling.
         });
         self.multi_entries.retain(|_, slots| {
@@ -362,12 +359,6 @@ impl InputWraps {
         if !resources.has_input_backing_api() {
             return Ok(None);
         }
-        #[cfg(not(nxrt_resources))]
-        {
-            let _ = (index, data, shape, dtype);
-            Ok(None)
-        }
-        #[cfg(nxrt_resources)]
         {
             let ptr = data as usize;
             let Some(bytes) = shape

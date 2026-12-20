@@ -945,9 +945,8 @@ fn grid_sample_claim(node: &NodeView) -> ClaimResult {
     );
     require!(
         node.since_version() >= 22
-            || (x.dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
-                && g.dtype
-                    != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16),
+            || (x.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
+                && g.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16),
         "bfloat16 GridSample requires opset 22"
     );
     let padding = node.string_attr("padding_mode", "zeros");
@@ -1117,7 +1116,7 @@ fn affine_grid_claim(node: &NodeView) -> ClaimResult {
         crate::registry::ort_dtype_name(out.dtype)
     );
     require!(
-        size_info.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+        size_info.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
             && size_info.shape.len() == 1
             && matches!(size_info.shape[0], 4 | 5),
         "size must be an int64 vector of length 4 or 5"
@@ -2545,7 +2544,7 @@ fn max_unpool_claim(node: &NodeView) -> ClaimResult {
     require!(
         is_mlx_float(x.dtype)
             && out.dtype == x.dtype
-            && i.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+            && i.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
         "input/output must share one float dtype and indices must be int64, got {} / {} -> {}",
         crate::registry::ort_dtype_name(x.dtype),
         crate::registry::ort_dtype_name(i.dtype),
@@ -2598,7 +2597,7 @@ fn max_unpool_claim(node: &NodeView) -> ClaimResult {
             None => deny!("missing output_shape tensor info"),
         };
         require!(
-            shape.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+            shape.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
                 && shape.shape == [x.shape.len() as i64],
             "output_shape must be an int64 vector with one entry per input axis"
         );
@@ -2742,8 +2741,7 @@ fn non_max_suppression_claim(node: &NodeView) -> ClaimResult {
             _ => deny!("missing tensor type/shape info"),
         };
     require!(
-        boxes.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-            && scores.dtype == boxes.dtype,
+        boxes.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT && scores.dtype == boxes.dtype,
         "boxes and scores must be float32"
     );
     require!(
@@ -2758,7 +2756,7 @@ fn non_max_suppression_claim(node: &NodeView) -> ClaimResult {
         "scores must have static shape [batch, classes, boxes]"
     );
     require!(
-        output.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+        output.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
         "selected_indices output must be int64"
     );
     if node.input_present(2) {
@@ -2767,7 +2765,7 @@ fn non_max_suppression_claim(node: &NodeView) -> ClaimResult {
             None => deny!("max_output_boxes_per_class lacks tensor type info"),
         };
         require!(
-            max_output.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+            max_output.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
                 && max_output.shape.is_empty(),
             "max_output_boxes_per_class must be an int64 scalar"
         );

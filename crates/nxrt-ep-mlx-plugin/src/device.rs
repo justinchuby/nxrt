@@ -89,12 +89,12 @@ pub(crate) unsafe fn memory_info(api: &ort::OrtApi) -> Result<*mut ort::OrtMemor
         unsafe {
             (api.CreateMemoryInfo_V2.unwrap())(
                 c"MLX".as_ptr(),
-                ort::OrtMemoryInfoDeviceType_OrtMemoryInfoDeviceType_GPU,
+                ort::OrtMemoryInfoDeviceType_GPU,
                 0x106B,
                 0,
-                ort::OrtDeviceMemoryType_OrtDeviceMemoryType_DEFAULT,
+                ort::OrtDeviceMemoryType_DEFAULT,
                 64,
-                ort::OrtAllocatorType_OrtDeviceAllocator,
+                ort::OrtDeviceAllocator,
                 &mut info,
             )
         },
@@ -120,7 +120,7 @@ pub(crate) fn check(
 
 pub(crate) fn status(api: &ort::OrtApi, error: MlxError) -> *mut ort::OrtStatus {
     let error = CString::new(error.replace('\0', "\\0")).unwrap();
-    unsafe { (api.CreateStatus.unwrap())(ort::OrtErrorCode_ORT_EP_FAIL, error.as_ptr()) }
+    unsafe { (api.CreateStatus.unwrap())(ort::ORT_EP_FAIL, error.as_ptr()) }
 }
 
 fn is_device_tensor(api: &ort::OrtApi, value: *const ort::OrtValue) -> Result<bool, MlxError> {
@@ -130,9 +130,9 @@ fn is_device_tensor(api: &ort::OrtApi, value: *const ort::OrtValue) -> Result<bo
         unsafe { (api.GetTensorMemoryInfo.unwrap())(value, &mut info) },
         "GetTensorMemoryInfo",
     )?;
-    let mut kind = ort::OrtMemoryInfoDeviceType_OrtMemoryInfoDeviceType_CPU;
+    let mut kind = ort::OrtMemoryInfoDeviceType_CPU;
     unsafe { (api.MemoryInfoGetDeviceType.unwrap())(info, &mut kind) };
-    if kind != ort::OrtMemoryInfoDeviceType_OrtMemoryInfoDeviceType_GPU
+    if kind != ort::OrtMemoryInfoDeviceType_GPU
         || unsafe { (api.MemoryInfoGetVendorId.unwrap())(info) } != 0x106B
     {
         return Ok(false);
@@ -145,7 +145,7 @@ fn is_device_tensor(api: &ort::OrtApi, value: *const ort::OrtValue) -> Result<bo
     )?;
     Ok(device == 0
         && unsafe { (api.MemoryInfoGetDeviceMemType.unwrap())(info) }
-            == ort::OrtDeviceMemoryType_OrtDeviceMemoryType_DEFAULT)
+            == ort::OrtDeviceMemoryType_DEFAULT)
 }
 
 fn metadata(
@@ -515,8 +515,7 @@ unsafe extern "C" fn can_copy(
     let transfer = unsafe { &*(transfer.cast::<Transfer>()) };
     let ep = unsafe { &*transfer.ep_api };
     let is_cpu = |device| unsafe {
-        (ep.MemoryDevice_GetDeviceType.unwrap())(device)
-            == ort::OrtMemoryInfoDeviceType_OrtMemoryInfoDeviceType_CPU
+        (ep.MemoryDevice_GetDeviceType.unwrap())(device) == ort::OrtMemoryInfoDeviceType_CPU
     };
     let is_mlx =
         |device| unsafe { (ep.MemoryDevice_AreEqual.unwrap())(device, transfer.memory_device) };
@@ -615,7 +614,7 @@ fn create_transfer_with_enabled(
     if memory_device.is_null() {
         unsafe { ((*api).ReleaseMemoryInfo.unwrap())(memory_info) };
         return Err(
-            "MLX device transfer could not obtain its registered memory-device identity; use ONNX Runtime 1.31 or newer"
+            "MLX device transfer could not obtain the registered memory device. Rebuild NXRT and its plugin together"
                 .into(),
         );
     }
@@ -674,9 +673,9 @@ mod tests {
         device: *const ort::OrtMemoryDevice,
     ) -> ort::OrtMemoryInfoDeviceType {
         if device == cpu() {
-            ort::OrtMemoryInfoDeviceType_OrtMemoryInfoDeviceType_CPU
+            ort::OrtMemoryInfoDeviceType_CPU
         } else {
-            ort::OrtMemoryInfoDeviceType_OrtMemoryInfoDeviceType_GPU
+            ort::OrtMemoryInfoDeviceType_GPU
         }
     }
 
@@ -726,7 +725,7 @@ mod tests {
         let result = load(
             std::ptr::dangling::<u8>().cast(),
             std::mem::size_of::<f32>(),
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
             &[1],
         );
         let Err(error) = result else {
@@ -740,21 +739,21 @@ mod tests {
     fn float64_device_materialization_uses_cpu_streams() {
         assert_eq!(
             default_stream_kind(
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE,
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE,
                 mlx::mlx_dtype__MLX_FLOAT64,
             ),
             DefaultStreamKind::Cpu
         );
         assert_eq!(
             default_stream_kind(
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
                 mlx::mlx_dtype__MLX_FLOAT64,
             ),
             DefaultStreamKind::Cpu
         );
         assert_eq!(
             default_stream_kind(
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
                 mlx::mlx_dtype__MLX_FLOAT32,
             ),
             DefaultStreamKind::Gpu

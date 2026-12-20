@@ -9,16 +9,13 @@ use crate::registry::{ClaimResult, K_ANY_OPSET, NodeView, OpRegistration, OpRegi
 use crate::sys::{mlx, ort};
 use crate::{deny, require};
 
-const T_FLOAT: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-const T_INT32: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
-const T_INT64: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
-const ATTR_FLOAT: ort::OrtOpAttrType = ort::OrtOpAttrType_ORT_OP_ATTR_FLOAT;
-const ATTR_FLOATS: ort::OrtOpAttrType = ort::OrtOpAttrType_ORT_OP_ATTR_FLOATS;
-const ATTR_INT: ort::OrtOpAttrType = ort::OrtOpAttrType_ORT_OP_ATTR_INT;
-const ATTR_INTS: ort::OrtOpAttrType = ort::OrtOpAttrType_ORT_OP_ATTR_INTS;
+const T_FLOAT: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+const T_INT32: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
+const T_INT64: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+const ATTR_FLOAT: ort::OrtOpAttrType = ort::ORT_OP_ATTR_FLOAT;
+const ATTR_FLOATS: ort::OrtOpAttrType = ort::ORT_OP_ATTR_FLOATS;
+const ATTR_INT: ort::OrtOpAttrType = ort::ORT_OP_ATTR_INT;
+const ATTR_INTS: ort::OrtOpAttrType = ort::ORT_OP_ATTR_INTS;
 
 fn static_tensor(info: &SlotInfo) -> bool {
     info.shape

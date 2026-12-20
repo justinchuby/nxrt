@@ -17,7 +17,7 @@ pub(super) fn output(name: &str) -> OutRef {
         name: name.into(),
         external: false,
         ctx_index: 0,
-        otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+        otype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
     }
 }
 

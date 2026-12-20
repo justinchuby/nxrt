@@ -20,15 +20,14 @@ fn claim(node: &NodeView) -> ClaimResult {
     require!(
         matches!(
             gradient.dtype,
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-                | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
-                | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+                | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+                | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
         ),
         "SumToShape supports FP32, FP16 and BF16 gradients"
     );
     require!(
-        reference.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
-            && reference.shape.len() == 1,
+        reference.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 && reference.shape.len() == 1,
         "SumToShape requires an INT64 target shape vector"
     );
     require!(

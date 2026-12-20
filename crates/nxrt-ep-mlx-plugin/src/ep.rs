@@ -146,7 +146,7 @@ unsafe extern "C" fn on_run_start(
                             .unwrap_or_else(|_| {
                                 CString::new("MLX shadow pipeline OnRunStart failed").unwrap()
                             });
-                    (api.CreateStatus.unwrap())(ort::OrtErrorCode_ORT_EP_FAIL, msg.as_ptr())
+                    (api.CreateStatus.unwrap())(ort::ORT_EP_FAIL, msg.as_ptr())
                 }
             }
         })
@@ -169,7 +169,7 @@ unsafe extern "C" fn on_run_end(
                     .unwrap_or_else(|_| {
                         CString::new("MLX shadow pipeline OnRunEnd failed").unwrap()
                     });
-                (api.CreateStatus.unwrap())(ort::OrtErrorCode_ORT_EP_FAIL, msg.as_ptr())
+                (api.CreateStatus.unwrap())(ort::ORT_EP_FAIL, msg.as_ptr())
             }
         })
     }

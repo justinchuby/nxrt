@@ -103,7 +103,7 @@ pub(crate) fn get_derived(
         count.checked_mul(usize::try_from(dim).ok()?)
     });
     let bytes = count.and_then(|count| {
-        onnx_runtime_ir::DataType::from_onnx(dtype as i32)
+        nxrt_ir::DataType::from_onnx(dtype as i32)
             .and_then(|dtype| dtype.checked_storage_bytes(count))
     });
     if bytes != Some(data.len()) {
@@ -203,7 +203,7 @@ mod tests {
     #[test]
     fn copied_array_keeps_its_host_identity_until_the_entry_drops() {
         let data = vec![37; 8192];
-        let dtype = crate::sys::ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+        let dtype = crate::sys::ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
         let storage = own(&data, dtype, &[8192]).unwrap();
         let weak = Arc::downgrade(&storage);
         // A copied MLX leaf deliberately has no managed-payload reference to the source.
@@ -243,7 +243,7 @@ mod tests {
 
     #[test]
     fn typed_views_share_only_matching_dtype_and_shape() {
-        let dtype = crate::sys::ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+        let dtype = crate::sys::ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
         let storage = own(&vec![19; 8192], dtype, &[8192]).unwrap();
         let init = InitData {
             data: storage.as_ptr().cast(),

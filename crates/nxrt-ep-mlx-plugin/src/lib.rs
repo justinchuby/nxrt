@@ -1,25 +1,10 @@
-//! **onnxruntime-mlx** — an MLX-native ONNX Runtime plugin execution provider for Apple Silicon.
-//!
-//! Loaded as a standalone `libonnxruntime_mlx_ep.dylib` by a stock ORT ≥ 1.31 via
-//! `RegisterExecutionProviderLibrary` (no ONNX Runtime fork). It translates fused ONNX subgraphs
-//! into MLX graphs and lets MLX compile/schedule the Metal work — one implementation covers prefill
-//! and decode with no hand-written `.metal` kernels.
-//!
-//! Boundaries, both implemented from Rust:
-//!   1. the ORT plugin-EP C ABI (`extern "C"` factory/EP vtables — see [`factory`], [`ep`]), and
-//!   2. mlx-c, bound directly via `bindgen` (no mlx-rs) and driven through a RAII layer ([`mlx`]).
-//!
-//! Architecture: a modular opset-aware op registry ([`registry`], `ops/*`) translates each claimed
-//! node ([`engine`]); a unified `CompiledSubgraph` core ([`compiled`]) traces the fused subgraph
-//! into an `mlx_closure` and `mlx_compile`s it (shapeless decode / shape-keyed general + prefill),
-//! falling back to the eager translator on any doubt. Observability is env-gated ([`trace`]).
-//!
-//! Ops the EP does not claim are left to ORT's CPU EP. Correctness is validated MLX-vs-ORT-CPU by
-//! the `tests/ops` suite and against ONNX's own backend node tests.
+//! MLX EP for NXRT Native on Apple Silicon.
+//! The registry translates each partition to MLX arrays for eager or compiled execution.
+#![cfg(all(target_arch = "aarch64", target_os = "macos"))]
 
 mod capability;
 mod compiled;
-#[cfg(all(feature = "completion-test-probe", nxrt_resources))]
+#[cfg(feature = "completion-test-probe")]
 mod completion_probe;
 mod config;
 mod device;
@@ -40,7 +25,6 @@ mod regional;
 mod registry;
 mod resources;
 mod runtime;
-#[cfg(any(nxrt_resources, test))]
 mod semantic_state;
 mod shadow;
 mod shared_initializers;
@@ -84,7 +68,7 @@ pub(crate) unsafe fn guard_ffi_status(
             .unwrap_or_else(|_| {
                 std::ffi::CString::new("onnxruntime-mlx: recovered from a panic").unwrap()
             });
-            unsafe { ((*api).CreateStatus.unwrap())(ort::OrtErrorCode_ORT_EP_FAIL, msg.as_ptr()) }
+            unsafe { ((*api).CreateStatus.unwrap())(ort::ORT_EP_FAIL, msg.as_ptr()) }
         }
     }
 }
@@ -153,8 +137,8 @@ unsafe fn CreateEpFactories_impl(
         if ort_api.is_null() {
             let legacy = get_api(1);
             return ((*legacy).CreateStatus.unwrap())(
-                ort::OrtErrorCode_ORT_INVALID_ARGUMENT,
-                c"MLXExecutionProvider requires ONNX Runtime 1.31 or newer (ORT_API_VERSION >= 31)"
+                ort::ORT_INVALID_ARGUMENT,
+                c"MLXExecutionProvider requires NXRT plugin ABI 32. Rebuild the plugin and host from the same checkout."
                     .as_ptr(),
             );
         }
@@ -162,7 +146,7 @@ unsafe fn CreateEpFactories_impl(
 
         if max_factories < 1 {
             return ((*ort_api).CreateStatus.unwrap())(
-                ort::OrtErrorCode_ORT_INVALID_ARGUMENT,
+                ort::ORT_INVALID_ARGUMENT,
                 c"MLXExecutionProvider needs room for one OrtEpFactory".as_ptr(),
             );
         }
@@ -194,7 +178,6 @@ pub unsafe extern "C" fn ReleaseEpFactory(factory: *mut ort::OrtEpFactory) -> *m
 ///
 /// # Safety
 /// Outputs/error buffers must be writable for their declared sizes.
-#[cfg(nxrt_resources)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nxrt_get_native_arena_factory(
     version: u32,
@@ -231,14 +214,6 @@ mod ffi_tests {
             })
         };
         assert!(!status.is_null());
-    }
-
-    #[test]
-    fn package_minor_version_matches_target_abi() {
-        assert_eq!(
-            env!("CARGO_PKG_VERSION_MINOR").parse::<u32>().unwrap(),
-            ORT_API_VERSION
-        );
     }
 
     unsafe extern "C" fn legacy_only_api(version: u32) -> *const ort::OrtApi {

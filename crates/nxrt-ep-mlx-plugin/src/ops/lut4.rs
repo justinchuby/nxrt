@@ -11,16 +11,11 @@ use crate::registry::{CompileShapeSafety, NodeView};
 use crate::sys::{mlx, ort};
 
 const F32: mlx::mlx_dtype = mlx::mlx_dtype__MLX_FLOAT32;
-const HALF: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
-const BF16: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
-const FLOAT: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-const INT64: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
-const UINT8: ort::ONNXTensorElementDataType =
-    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+const HALF: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+const BF16: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
+const FLOAT: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+const INT64: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+const UINT8: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
 
 #[derive(Clone)]
 pub(crate) struct LookupMatMul {
@@ -441,10 +436,9 @@ pub(crate) fn partition_regions(views: &[NodeView], supported: &[bool]) -> Vec<V
                 name,
                 external: false,
                 ctx_index: 0,
-                otype: view.output_info(index).map_or(
-                    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED,
-                    |v| v.dtype,
-                ),
+                otype: view
+                    .output_info(index)
+                    .map_or(ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED, |v| v.dtype),
             });
         }
         nodes.push(node);
@@ -535,12 +529,8 @@ for (uint i=tid; i<256; i+=128) {
 
 fn compute_dtype(pattern: &LookupMatMul) -> mlx::mlx_dtype {
     match pattern.output_type {
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
-            mlx::mlx_dtype__MLX_FLOAT16
-        }
-        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
-            mlx::mlx_dtype__MLX_BFLOAT16
-        }
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => mlx::mlx_dtype__MLX_FLOAT16,
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => mlx::mlx_dtype__MLX_BFLOAT16,
         _ => F32,
     }
 }

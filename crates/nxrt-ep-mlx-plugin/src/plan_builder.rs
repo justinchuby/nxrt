@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 
-use onnx_runtime_ir::{NodeId, ValueId};
+use nxrt_ir::{NodeId, ValueId};
 
 use crate::engine::{ConstTensor, InitData, NodeDesc, OutRef, Plan, Src, SubgraphDesc, TensorRef};
 use crate::host_bytes::HostBytes;
@@ -130,8 +130,7 @@ fn fence_live_shape_values(plan: &mut Plan) {
             && node.op_type == "Range"
             && node.inputs.len() == 3
             && node.outputs.len() == 1
-            && node.outputs[0].otype
-                == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+            && node.outputs[0].otype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
             && node
                 .inputs
                 .iter()
@@ -321,8 +320,7 @@ fn compile_literal(metadata: &InitData) -> bool {
     metadata.count <= 16
         && matches!(
             metadata.dtype,
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-                | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
         )
 }
 
@@ -478,7 +476,7 @@ fn build_graph(
                         ));
                     }
                     let name = snapshot.values[value].name.clone();
-                    if snapshot.ir.value(*value).producer.is_some()
+                    if snapshot.ir.value(*value).producer().is_some()
                         || (!root && formals.contains(&name))
                     {
                         tensor_ref(name, Src::Intermediate, 0, None)
@@ -766,8 +764,7 @@ unsafe fn collect_initializer_bytes(
             .and_then(|id| snapshot.initializers.get(id))
             .and_then(|metadata| metadata.dtype)
             .is_some_and(|dtype| {
-                dtype.to_onnx() as u32
-                    == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING
+                dtype.to_onnx() as u32 == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING
             });
         if string_metadata {
             // String payloads have no raw tensor buffer; type-only consumers need only metadata.
@@ -917,7 +914,7 @@ unsafe fn initializer_data(
             "reading initializer count",
         )?;
         let mut data = ptr::null();
-        if dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING {
+        if dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING {
             check(
                 api,
                 (api.GetTensorData.unwrap())(value, &mut data),
@@ -940,7 +937,7 @@ unsafe fn own_init_data(source: &InitData) -> Result<InitData, String> {
     if source.owned.is_some() || source.data.is_null() {
         return Ok(source.clone());
     }
-    let dtype = onnx_runtime_ir::DataType::from_onnx(source.dtype as i32)
+    let dtype = nxrt_ir::DataType::from_onnx(source.dtype as i32)
         .ok_or_else(|| format!("initializer has unsupported dtype {}", source.dtype))?;
     let bytes = dtype
         .checked_storage_bytes(source.count)
@@ -960,7 +957,7 @@ unsafe fn own_init_data(source: &InitData) -> Result<InitData, String> {
 }
 
 fn element_byte_size(dtype: ort::ONNXTensorElementDataType) -> usize {
-    onnx_runtime_ir::DataType::from_onnx(dtype as i32).map_or(0, |dtype| dtype.byte_size())
+    nxrt_ir::DataType::from_onnx(dtype as i32).map_or(0, |dtype| dtype.byte_size())
 }
 
 unsafe fn collect_attributes(api: &ort::OrtApi, node: *const ort::OrtNode, desc: &mut NodeDesc) {
@@ -979,34 +976,34 @@ unsafe fn collect_attributes(api: &ort::OrtApi, node: *const ort::OrtNode, desc:
         let name = cstr(name);
         let mut ty = 0;
         unsafe { (api.OpAttr_GetType.unwrap())(attr, &mut ty) };
-        if ty == ort::OrtOpAttrType_ORT_OP_ATTR_INT {
+        if ty == ort::ORT_OP_ATTR_INT {
             if let Some(value) = unsafe { read_scalar::<i64>(api, attr, ty) } {
                 desc.ints.insert(name, value);
             }
-        } else if ty == ort::OrtOpAttrType_ORT_OP_ATTR_FLOAT {
+        } else if ty == ort::ORT_OP_ATTR_FLOAT {
             if let Some(value) = unsafe { read_scalar::<f32>(api, attr, ty) } {
                 desc.floats.insert(name, value);
             }
-        } else if ty == ort::OrtOpAttrType_ORT_OP_ATTR_INTS {
+        } else if ty == ort::ORT_OP_ATTR_INTS {
             if let Some(value) = unsafe { read_array::<i64>(api, attr, ty) } {
                 desc.int_arrays.insert(name, value);
             }
-        } else if ty == ort::OrtOpAttrType_ORT_OP_ATTR_FLOATS {
+        } else if ty == ort::ORT_OP_ATTR_FLOATS {
             if let Some(value) = unsafe { read_array::<f32>(api, attr, ty) } {
                 desc.float_arrays.insert(name, value);
             }
-        } else if ty == ort::OrtOpAttrType_ORT_OP_ATTR_STRING {
+        } else if ty == ort::ORT_OP_ATTR_STRING {
             if let Some(value) = unsafe { read_string(api, attr, ty) } {
                 desc.strings.insert(name, value);
             }
-        } else if ty == ort::OrtOpAttrType_ORT_OP_ATTR_STRINGS {
+        } else if ty == ort::ORT_OP_ATTR_STRINGS {
             if let Some(value) = unsafe { read_string(api, attr, ty) } {
                 desc.string_arrays.insert(
                     name,
                     value.split_terminator('\0').map(str::to_owned).collect(),
                 );
             }
-        } else if ty == ort::OrtOpAttrType_ORT_OP_ATTR_TENSOR
+        } else if ty == ort::ORT_OP_ATTR_TENSOR
             && let Some(value) = unsafe { read_tensor_attr(api, attr) }
         {
             desc.tensors.insert(name, value);
@@ -1151,7 +1148,7 @@ unsafe fn release_status(api: &ort::OrtApi, status: *mut ort::OrtStatus) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_ir::{DataType, Graph, Node};
+    use nxrt_ir::{DataType, Graph, Node};
 
     fn output(name: &str) -> OutRef {
         OutRef {
@@ -1194,8 +1191,7 @@ mod tests {
     #[test]
     fn initializer_integer_ranges_keep_their_compiled_route() {
         let mut range = test_node("Range", &["start", "limit", "delta"], "range");
-        range.outputs[0].otype =
-            crate::sys::ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        range.outputs[0].otype = crate::sys::ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
         for input in &mut range.inputs {
             input.source = Src::Initializer;
             input.constant = false; // Initializer provenance is sufficient.
@@ -1281,8 +1277,7 @@ mod tests {
         };
         nodes.push(test_node("Tile", &[positions, "repeats"], "tiled"));
         for node in &mut nodes {
-            node.outputs[0].otype =
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+            node.outputs[0].otype = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
         }
         nodes.push(test_node(
             "MultiHeadAttention",
@@ -1336,7 +1331,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 tile.outputs[0].otype,
-                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
             );
             tile.compile_shape_safety = crate::registry::CompileShapeSafety::EagerOnly {
                 reason: "live Tile before native context",
@@ -1532,7 +1527,7 @@ mod tests {
         let source = InitData {
             data: std::ptr::dangling::<u8>().cast(),
             shape: vec![4096],
-            dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
             count: 4096,
             owned: None,
         };
@@ -1553,7 +1548,7 @@ mod tests {
         let source = InitData {
             data: bytes.as_ptr().cast(),
             shape: vec![2],
-            dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+            dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
             count: 2,
             owned: None,
         };
@@ -1592,7 +1587,7 @@ mod tests {
     fn context_initializer_lexical_binding_survives_scope_and_local_shadow() {
         let local = ValueId(0);
         let snapshot = OrtGraphSnapshot {
-            ir: onnx_runtime_ir::Graph::new(),
+            ir: nxrt_ir::Graph::new(),
             onnx_ir_version: 9,
             nodes: HashMap::new(),
             values: HashMap::from([(
@@ -1614,7 +1609,7 @@ mod tests {
         let source = InitData {
             data: ptr::null(),
             shape: vec![4096],
-            dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
             count: 4096,
             owned: None,
         };
@@ -1639,7 +1634,7 @@ mod tests {
             InitData {
                 data: local_bytes.as_ptr().cast(),
                 shape: vec![1],
-                dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
                 count: 1,
                 owned: None,
             },
@@ -1657,7 +1652,7 @@ mod tests {
         let source = InitData {
             data: bytes.as_ptr().cast(),
             shape: vec![4],
-            dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
+            dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
             count: bytes.len(),
             owned: None,
         };

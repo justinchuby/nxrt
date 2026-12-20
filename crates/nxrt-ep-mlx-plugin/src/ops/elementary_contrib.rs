@@ -35,12 +35,10 @@ impl Float {
 
     fn from_onnx(dtype: ort::ONNXTensorElementDataType) -> Option<Self> {
         match dtype {
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => Some(Self::F16),
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
-                Some(Self::BF16)
-            }
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => Some(Self::F32),
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE => Some(Self::F64),
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => Some(Self::F16),
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => Some(Self::BF16),
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => Some(Self::F32),
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE => Some(Self::F64),
             _ => None,
         }
     }
@@ -199,13 +197,12 @@ fn claim(node: &NodeView) -> ClaimResult {
     };
     if op == "IsAllFinite" {
         require!(
-            output.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
-                && output.shape.is_empty(),
+            output.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL && output.shape.is_empty(),
             "IsAllFinite: output must be a scalar bool"
         );
         for name in ["isnan_only", "isinf_only"] {
             require!(
-                !node.has_attr(name) || node.attr_type(name) == ort::OrtOpAttrType_ORT_OP_ATTR_INT,
+                !node.has_attr(name) || node.attr_type(name) == ort::ORT_OP_ATTR_INT,
                 "IsAllFinite: {name} must be INT"
             );
         }
@@ -220,8 +217,7 @@ fn claim(node: &NodeView) -> ClaimResult {
         );
         if matches!(op.as_str(), "QuickGelu" | "ScaledSiLU") {
             require!(
-                !node.has_attr("alpha")
-                    || node.attr_type("alpha") == ort::OrtOpAttrType_ORT_OP_ATTR_FLOAT,
+                !node.has_attr("alpha") || node.attr_type("alpha") == ort::ORT_OP_ATTR_FLOAT,
                 "{op}: alpha must be FLOAT"
             );
         }
