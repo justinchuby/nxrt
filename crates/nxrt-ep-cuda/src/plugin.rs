@@ -42,6 +42,7 @@ mod cuda_impl {
     use nxrt_ep_plugin::device::DeviceSupport;
     use nxrt_ep_plugin::ep::KernelRegistryEntry;
     use nxrt_ep_plugin::nxrt_api as ort;
+    use nxrt_ir::DataType;
 
     /// NVIDIA vendor ID (PCI).
     const NVIDIA_VENDOR_ID: u32 = 0x10DE;
