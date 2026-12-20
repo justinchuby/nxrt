@@ -4,7 +4,14 @@ use crate::{
     Result,
     builder::{Input, Module, OpBuilder, Value},
 };
-use nxrt_ir::Attribute;
+
+// Reshape copies each leading extent with a zero, including symbolic and
+// empty dimensions. All replacement widths are positive by construction.
+fn projection_shape(prefix_rank: usize, widths: &[i64]) -> Vec<i64> {
+    let mut shape = vec![0; prefix_rank];
+    shape.extend_from_slice(widths);
+    shape
+}
 
 /// Original affine rows are [group,field0,field1,...], with potentially
 /// unequal positive field widths. Each output is [prefix,group*field_width],
@@ -60,25 +67,11 @@ impl Module for GroupedProjection {
                 "grouped projection input final width differs from its original matrix; supply matching hidden geometry before realizing parameters",
             ));
         }
+        let prefix_rank = info.rank() - 1;
         let combined = self.affine.forward(op, input)?;
-        let shape = op.shape(&combined)?;
-        let prefix = op.onnx(
-            "Slice",
-            &[(&shape).into(), Input::Ints(&[0]), Input::Ints(&[-1])],
-            &[],
-        )?;
-        let grouped_shape = op.onnx(
-            "Concat",
-            &[
-                (&prefix).into(),
-                Input::Ints(&[self.groups as i64, self.per_group as i64]),
-            ],
-            &[("axis", Attribute::Int(0))],
-        )?;
-        let grouped = op.onnx(
-            "Reshape",
-            &[(&combined).into(), (&grouped_shape).into()],
-            &[("allowzero", Attribute::Int(1))],
+        let grouped = op.reshape_to(
+            &combined,
+            &projection_shape(prefix_rank, &[self.groups as i64, self.per_group as i64]),
         )?;
         let parts = slice_last_known(op, &grouped, &self.widths)?;
         parts
@@ -90,16 +83,7 @@ impl Module for GroupedProjection {
                     .checked_mul(width)
                     .and_then(|n| i64::try_from(n).ok())
                     .ok_or_else(|| invalid("validated grouped field extent exceeds INT64"))?;
-                let flat_shape = op.onnx(
-                    "Concat",
-                    &[(&prefix).into(), Input::Ints(&[extent])],
-                    &[("axis", Attribute::Int(0))],
-                )?;
-                op.onnx(
-                    "Reshape",
-                    &[(&part).into(), (&flat_shape).into()],
-                    &[("allowzero", Attribute::Int(1))],
-                )
+                op.reshape_to(&part, &projection_shape(prefix_rank, &[extent]))
             })
             .collect()
     }
@@ -197,25 +181,14 @@ impl Module for HeadwiseGateProjection {
                 "headwise gate projection input final width differs from original matrix input width",
             ));
         }
+        let prefix_rank = info.rank() - 1;
         let output = self.combined.forward(op, input)?;
-        let shape = op.shape(&output)?;
-        let prefix = op.onnx(
-            "Slice",
-            &[(&shape).into(), Input::Ints(&[0]), Input::Ints(&[-1])],
-            &[],
-        )?;
-        let shape = op.onnx(
-            "Concat",
-            &[
-                (&prefix).into(),
-                Input::Ints(&[self.heads as i64, (2 * self.head_width) as i64]),
-            ],
-            &[("axis", Attribute::Int(0))],
-        )?;
-        let reshaped = op.onnx(
-            "Reshape",
-            &[(&output).into(), (&shape).into()],
-            &[("allowzero", Attribute::Int(1))],
+        let reshaped = op.reshape_to(
+            &output,
+            &projection_shape(
+                prefix_rank,
+                &[self.heads as i64, (2 * self.head_width) as i64],
+            ),
         )?;
         let mut halves =
             slice_last_known(op, &reshaped, &[self.head_width, self.head_width])?.into_iter();

@@ -79,7 +79,20 @@ fn session(graph: Graph) -> InferenceSession {
 }
 #[test]
 fn physical_rank_lookup_matches_upper_bound_for_padding_jumps_and_negative_prefix() {
-    let mut plain = session(graph(2, 2, 5, 8, false));
+    let lookup = graph(2, 2, 5, 8, false);
+    assert!(
+        lookup
+            .nodes()
+            .values()
+            .any(|node| node.op_type == "Flatten")
+    );
+    assert!(
+        !lookup
+            .nodes()
+            .values()
+            .any(|node| matches!(node.op_type.as_str(), "Gather" | "Mul"))
+    );
+    let mut plain = session(lookup);
     check(
         &mut plain,
         2,
