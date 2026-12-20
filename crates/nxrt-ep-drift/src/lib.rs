@@ -145,6 +145,7 @@ mod recurrent;
 #[path = "operators/reduction/mod.rs"]
 mod reduction;
 mod region;
+mod registry;
 #[path = "operators/resize.rs"]
 mod resize;
 #[path = "operators/reverse_sequence.rs"]
@@ -1160,48 +1161,13 @@ impl ExecutionProvider for DriftProvider {
             .nodes()
             .values()
             .filter(|node| {
-                drift::graph::prefix::body(graph, node).is_some()
-                    || region::is_region(node)
-                    || region::is_cast_view(node)
-                    || elementwise::claims_sigmoid_mul(node, graph)
-                    || elementwise::claims_narrow_add(
-                        node,
-                        graph,
-                        graph.effective_opset(node).unwrap_or(0),
-                    )
-                    || reduction::collapsible(graph, node).is_some()
-                    || causal_conv::claims_dilated(node, graph)
-                    || (drift::graph::standalone_graph_op(graph, node)
-                        && self.backend.supports_whole_graph())
-                    || fused_matmul::claims_private(graph, node)
-                    || fused_matmul::claims_onnx_matrix_product(graph, node)
-                    || nonzero::claims(node, graph, graph.effective_opset(node).unwrap_or(0))
-                    || elementary_contrib::Spec::claim(
-                        node,
-                        graph,
-                        graph.effective_opset(node).unwrap_or(0),
-                    )
-                    .is_some()
-                    || layer_normalization::Spec::claim_rms(
-                        node,
-                        graph,
-                        graph.effective_opset(node).unwrap_or(0),
-                    )
-                    .is_some()
-                    || layer_normalization::Spec::claim_channel(
-                        node,
-                        graph,
-                        graph.effective_opset(node).unwrap_or(0),
-                    )
-                    .is_some()
-                    || axis_math::packed_normalization(
-                        node,
-                        graph,
-                        graph.effective_opset(node).unwrap_or(0),
-                    )
-                    .is_some()
-                    || image_decoder::claim(node, graph, graph.effective_opset(node).unwrap_or(0))
-                        .is_some()
+                registry::GraphOp::resolve(
+                    graph,
+                    node,
+                    graph.effective_opset(node).unwrap_or(0),
+                    || self.backend.supports_whole_graph(),
+                )
+                .is_some()
             })
             .map(|node| node.id())
             .collect();
@@ -1289,9 +1255,6 @@ impl ExecutionProvider for DriftProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
-        if let Some(body) = drift::graph::prefix::body(request.graph, request.node) {
-            return self.prepare_graph(body, request.execution_resources, request.scope);
-        }
         if is_control_flow(request.node) {
             let compiler = self.graph_compiler.as_ref().ok_or_else(|| {
                 EpError::KernelFailed(format!(
@@ -1301,90 +1264,13 @@ impl ExecutionProvider for DriftProvider {
             })?;
             return compiler.compile(request, Arc::new(self.control_flow_leaf()), shapes, opset);
         }
-        if drift::graph::standalone_graph_op(request.graph, request.node)
-            && self.backend.supports_whole_graph()
-        {
-            return drift::graph::prepare_graph_op(
-                self.backend.primitive_api.clone(),
-                request.graph,
-                request.node,
-            );
-        }
-        if fused_matmul::is_private(request.node, opset) {
-            return fused_matmul::prepare(request.node, Arc::clone(&self.backend));
-        }
-        if fused_matmul::claims_onnx_matrix_product(request.graph, request.node) {
-            return Ok(fused_matmul::prepare_onnx(Arc::clone(&self.backend)));
-        }
-        if let Some(spec) = reduction::collapsible(request.graph, request.node) {
-            return spec.compile(Arc::clone(&self.backend), shapes);
-        }
-        if causal_conv::claims_dilated(request.node, request.graph) {
-            return Ok(
-                causal_conv::Spec::parse(request.node, opset)?.prepare(Arc::clone(&self.backend))
-            );
-        }
-        if nonzero::claims(request.node, request.graph, opset) {
-            return Ok(nonzero::prepare(Arc::clone(&self.backend), opset));
-        }
-        if let Some(spec) = elementary_contrib::Spec::claim(request.node, request.graph, opset) {
-            return Ok(spec.prepare(Arc::clone(&self.backend)));
-        }
-        if let Some(spec) = layer_normalization::Spec::claim_rms(request.node, request.graph, opset)
-        {
-            return Ok(spec.prepare(Arc::clone(&self.backend)));
-        }
-        if let Some(spec) =
-            layer_normalization::Spec::claim_channel(request.node, request.graph, opset)
-        {
-            return Ok(spec.prepare(Arc::clone(&self.backend)));
-        }
-        if let Some(op) = axis_math::packed_normalization(request.node, request.graph, opset) {
-            return Ok(op.prepare(Arc::clone(&self.backend)));
-        }
-        if let Some(format) = image_decoder::claim(request.node, request.graph, opset) {
-            return Ok(Box::new(format));
-        }
-        if let Some(slot) = elementwise::sigmoid_mul_slot(request.node, opset) {
-            return Ok(elementwise::prepare_sigmoid_mul(
-                Arc::clone(&self.backend),
-                slot,
-            ));
-        }
-        // Graph-backed dispatch invokes the kernel's checked metadata sizing
-        // instead of the generic ONNX broadcast shape rule.
-        if elementwise::claims_narrow_add(request.node, request.graph, opset) {
-            return Ok(elementwise::prepare(
-                Arc::clone(&self.backend),
-                request.node.op_type.clone(),
-                ADD_CODE,
-                2,
-            ));
-        }
-        if region::is_cast_view(request.node) {
-            let [Some(input)] = request.node.inputs() else {
-                return Err(EpError::KernelFailed(
-                    "ML Drift cast view requires one INT64 input".into(),
-                ));
-            };
-            let [Some(output)] = request.node.outputs() else {
-                return Err(EpError::KernelFailed(
-                    "ML Drift cast view requires one FP32 output".into(),
-                ));
-            };
-            let source = request.graph.value(*input);
-            let result = request.graph.value(*output);
-            let output_shape = as_static_shape(result.shape()).ok_or_else(|| {
-                EpError::KernelFailed("ML Drift cast view requires a static output shape".into())
-            })?;
-            if source.dtype() != DataType::Int64 || result.dtype() != DataType::Float32 {
-                return Err(EpError::KernelFailed(
-                    "ML Drift cast view requires INT64 to FP32".into(),
-                ));
-            }
-            return CastF32Kernel::compile(&self.backend, shapes, output_shape);
-        }
-        region::compile(&self.backend, request.graph, request.node, shapes)
+        let op = registry::GraphOp::resolve(request.graph, request.node, opset,
+            || self.backend.supports_whole_graph(),
+        ).ok_or_else(|| EpError::KernelFailed(format!(
+            "ML Drift has no graph kernel for {}::{} at opset {opset}. Check the node schema and input metadata before compiling the partition",
+            request.node.domain(), request.node.op_type
+        )))?;
+        op.prepare(self, request, shapes, opset)
     }
 
     fn supports_op(
@@ -1407,210 +1293,8 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
-        if multi_head_attention::matches(node, opset) {
-            if !multi_head_attention::admits(node, opset, shapes, dtypes) {
-                return KernelMatch::unsupported(
-                    "ML Drift MultiHeadAttention requires FP32 activations and compatible Q/K/V, mask, and cache ranks",
-                );
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
-                output_layouts: vec![TensorLayout::contiguous(); node.outputs().len()],
-            };
-        }
-        if block_fp4_matmul::matches(node, opset) {
-            if let Err(error) = block_fp4_matmul::admit(node, shapes, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
-        }
-        if paged_attention::matches(node, opset) {
-            if let Err(error) = paged_attention::admit(node, shapes, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
-                output_layouts: vec![TensorLayout::contiguous(); 3],
-            };
-        }
-        if packed_attention::matches(node, opset) {
-            if let Err(error) = packed_attention::admit(node, shapes, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
-        }
-        if rotary::dynamic(node, opset) {
-            if let Err(error) = rotary::admit_dynamic(node, opset, shapes, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); 4]),
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
-        }
-        if linear_attention::matches(node, opset) {
-            if let Err(error) = linear_attention::Spec::parse(node, opset)
-                .and_then(|spec| spec.validate(shapes, dtypes))
-            {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
-                output_layouts: vec![TensorLayout::contiguous(); node.outputs().len()],
-            };
-        }
-        if packed_ssm::matches(node, opset) {
-            if let Err(error) = packed_ssm::admit(node, shapes, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
-                output_layouts: vec![TensorLayout::contiguous(); node.outputs().len()],
-            };
-        }
-        if causal_conv::matches(node, opset) {
-            if let Err(error) =
-                causal_conv::Spec::parse(node, opset).and_then(|spec| spec.validate(shapes, dtypes))
-            {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
-                output_layouts: vec![TensorLayout::contiguous(); node.outputs().len()],
-            };
-        }
-        if deform_conv::matches(node) {
-            if let Err(error) = deform_conv::validate(node, opset, shapes, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
-        }
-        if nxrt_ep_api::rnn::CellKind::from_node(node).is_some() {
-            if let Err(error) = recurrent::admit(node, shapes, dtypes, opset) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
-                output_layouts: vec![TensorLayout::contiguous(); node.outputs().len()],
-            };
-        }
-        if random::matches(node) {
-            if let Err(error) = random::validate(node, opset, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: None,
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
-        }
-        if sampler::matches(node) {
-            if dtypes != [DataType::Float32] {
-                return KernelMatch::unsupported("ML Drift samplers require a single FP32 input");
-            }
-            if let Err(error) =
-                sampler::Sampler::parse(node, opset, shapes.first().map_or(0, Vec::len))
-                    .and_then(|_| nxrt_ep_api::random::CounterStream::from_node(node))
-            {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous()]),
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
-        }
-        if node.is_default_domain() && node.op_type == "STFT" {
-            if !stft::supports(node, dtypes)
-                || stft::parse(node, opset, shapes.first().map_or(0, Vec::len)).is_none()
-            {
-                return KernelMatch::unsupported(
-                    "ML Drift STFT needs a rank-3 FP32 signal, a positive integer frame step and valid frame controls",
-                );
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
-        }
-        if node.is_default_domain() && node.op_type == "Einsum" {
-            if let Err(error) = einsum::admit(node, shapes, dtypes, opset) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
-        }
-        if nxrt_ep_api::negative_log_likelihood_loss::is_loss(node) {
-            if let Err(error) = loss::admit(node, opset, shapes, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
-                output_layouts: vec![TensorLayout::contiguous(); node.outputs().len()],
-            };
-        }
-        if grouped_matmul::matches(node) {
-            if let Err(error) = grouped_matmul::admit(node, opset, shapes, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
-        }
-        if packed_codecs::is_packing(node, opset) {
-            if !packed_codecs::packing_admit(node, shapes, dtypes) {
-                return KernelMatch::unsupported(
-                    "ML Drift Pack/Unpack requires valid radix and word geometry",
-                );
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
+        if let Some(entry) = registry::MetadataOp::resolve(node, opset) {
+            return entry.supports(shapes, dtypes);
         }
         if sample_logits::matches(node) {
             if self.backend.name != "metal" {
@@ -1743,17 +1427,6 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
-        if layer_normalization::matches(node) && opset >= 17 {
-            if let Err(error) = layer_normalization::admit(node, opset, shapes, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
-                output_layouts: vec![TensorLayout::contiguous(); node.outputs().len()],
-            };
-        }
         if axis_math::matches_scan(node) {
             if !self.backend.builder_api.supports_shader() {
                 return KernelMatch::unsupported(
@@ -1769,17 +1442,6 @@ impl ExecutionProvider for DriftProvider {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: nxrt_ep_api::Cost::ZERO,
                 required_input_layouts: Some(vec![TensorLayout::contiguous()]),
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
-        }
-        if fused_matmul::matches(node, opset) {
-            if let Err(error) = fused_matmul::admit(node, shapes, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); 2]),
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
@@ -1800,107 +1462,6 @@ impl ExecutionProvider for DriftProvider {
                 }
             } else {
                 KernelMatch::unsupported("ML Drift Expm1/Log1p requires FP32, FP16 or BF16 input")
-            };
-        }
-        if qmoe::matches(node, opset) {
-            if !qmoe::admit(node, shapes, dtypes) {
-                return KernelMatch::unsupported(
-                    "ML Drift QMoE requires matching symmetric INT4/INT8 expert geometry and float inputs",
-                );
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
-        }
-        if ml_linear::matches(node, opset) {
-            if let Err(error) = ml_linear::admit(node, shapes, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
-        }
-        if feature_vectorizer::matches(node, opset) {
-            if let Err(error) = feature_vectorizer::admit(node, shapes, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
-        }
-        if array_feature_extractor::matches(node, opset) {
-            if let Err(error) = array_feature_extractor::admit(node, shapes, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); 2]),
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
-        }
-        if ml_preprocess::matches(node, opset) {
-            if let Err(error) = ml_preprocess::admit(node, shapes, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous()]),
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
-        }
-        if one_hot_encoder::matches(node, opset) {
-            if let Err(error) = one_hot_encoder::admit(node, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous()]),
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
-        }
-        if label_encoder::matches(node, opset) {
-            if let Err(error) = label_encoder::admit(node, opset, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous()]),
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
-        }
-        if tree_ensemble::matches(node) {
-            if let Err(error) = tree_ensemble::admit(node, opset, shapes, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous()]),
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
-        }
-        if node.is_default_domain() && node.op_type == tfidf::OP {
-            if let Err(error) = tfidf::admit(node, opset, shapes, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous()]),
-                output_layouts: vec![TensorLayout::contiguous()],
             };
         }
         match matrix_ops::Spec::resolve(node, opset) {
@@ -1930,17 +1491,6 @@ impl ExecutionProvider for DriftProvider {
                 cost: nxrt_ep_api::Cost::ZERO,
                 required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
                 output_layouts: vec![TensorLayout::contiguous(); node.outputs().len()],
-            };
-        }
-        if sum_to_shape::matches(node, opset) {
-            if let Err(error) = sum_to_shape::admit(node, shapes, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); 2]),
-                output_layouts: vec![TensorLayout::contiguous()],
             };
         }
         if node.is_default_domain() && node.op_type == "Det" {
@@ -2563,26 +2113,8 @@ impl ExecutionProvider for DriftProvider {
         if let Some(query) = TensorMetadataQuery::for_node(node, opset) {
             return Ok(Box::new(query));
         }
-        if linear_attention::matches(node, opset) {
-            return Ok(
-                linear_attention::Spec::parse(node, opset)?.prepare(Arc::clone(&self.backend))
-            );
-        }
-        if packed_ssm::matches(node, opset) {
-            return packed_ssm::prepare(node, Arc::clone(&self.backend));
-        }
-        if causal_conv::matches(node, opset) {
-            return Ok(causal_conv::Spec::parse(node, opset)?.prepare(Arc::clone(&self.backend)));
-        }
-        if deform_conv::matches(node) {
-            return deform_conv::prepare(node, opset, Arc::clone(&self.backend));
-        }
-        if random::matches(node) {
-            return random::prepare(node, opset, Arc::clone(&self.backend));
-        }
-        if sampler::matches(node) {
-            return sampler::Sampler::parse(node, opset, shapes.first().map_or(0, Vec::len))?
-                .prepare(node, Arc::clone(&self.backend));
+        if let Some(entry) = registry::MetadataOp::resolve(node, opset) {
+            return entry.prepare(shapes, &self.backend);
         }
         if let Some(value) = constant_fill(node, opset) {
             return Ok(Box::new(FillKernel {
@@ -2641,30 +2173,6 @@ impl ExecutionProvider for DriftProvider {
         if range::matches(node, opset, shapes) {
             return Ok(range::prepare(Arc::clone(&self.backend)));
         }
-        if nxrt_ep_api::rnn::CellKind::from_node(node).is_some() {
-            return recurrent::prepare(node, Arc::clone(&self.backend));
-        }
-        if node.is_default_domain() && node.op_type == "STFT" {
-            let mode =
-                stft::parse(node, opset, shapes.first().map_or(0, Vec::len)).ok_or_else(|| {
-                    EpError::KernelFailed(
-                        "ML Drift STFT needs valid attributes and rank-3 signal".into(),
-                    )
-                })?;
-            return Ok(stft::prepare(mode, Arc::clone(&self.backend)));
-        }
-        if node.is_default_domain() && node.op_type == "Einsum" {
-            return Ok(einsum::prepare(node, opset, Arc::clone(&self.backend)));
-        }
-        if nxrt_ep_api::negative_log_likelihood_loss::is_loss(node) && opset >= 12 {
-            return loss::prepare(node, opset, Arc::clone(&self.backend));
-        }
-        if grouped_matmul::matches(node) {
-            return grouped_matmul::prepare(node, opset, Arc::clone(&self.backend));
-        }
-        if packed_codecs::is_packing(node, opset) {
-            return packed_codecs::prepare_packing(node, Arc::clone(&self.backend));
-        }
         if sample_logits::matches(node) {
             return sample_logits::prepare(node, Arc::clone(&self.backend));
         }
@@ -2714,14 +2222,6 @@ impl ExecutionProvider for DriftProvider {
         if packed_codecs::is_dequantize(dequant_node, dequant_opset) {
             return packed_codecs::prepare_dequantize(dequant_node, Arc::clone(&self.backend));
         }
-        if layer_normalization::matches(node) && opset >= 17 {
-            return layer_normalization::prepare(
-                node,
-                opset,
-                shapes.first().map_or(0, Vec::len),
-                Arc::clone(&self.backend),
-            );
-        }
         if axis_math::matches_scan(node) {
             return axis_math::prepare_scan(
                 node,
@@ -2730,38 +2230,8 @@ impl ExecutionProvider for DriftProvider {
                 Arc::clone(&self.backend),
             );
         }
-        if fused_matmul::matches(node, opset) {
-            return fused_matmul::prepare(node, Arc::clone(&self.backend));
-        }
         if let Some(op) = stable_unary::operation(node, opset) {
             return Ok(stable_unary::prepare(op, Arc::clone(&self.backend)));
-        }
-        if qmoe::matches(node, opset) {
-            return Ok(qmoe::prepare(node, Arc::clone(&self.backend)));
-        }
-        if ml_linear::matches(node, opset) {
-            return ml_linear::prepare(node, Arc::clone(&self.backend));
-        }
-        if feature_vectorizer::matches(node, opset) {
-            return feature_vectorizer::prepare(node, Arc::clone(&self.backend));
-        }
-        if array_feature_extractor::matches(node, opset) {
-            return Ok(array_feature_extractor::prepare(Arc::clone(&self.backend)));
-        }
-        if ml_preprocess::matches(node, opset) {
-            return ml_preprocess::prepare(node, Arc::clone(&self.backend));
-        }
-        if one_hot_encoder::matches(node, opset) {
-            return one_hot_encoder::prepare(node, Arc::clone(&self.backend));
-        }
-        if label_encoder::matches(node, opset) {
-            return label_encoder::prepare(node, opset, Arc::clone(&self.backend));
-        }
-        if tree_ensemble::matches(node) {
-            return tree_ensemble::prepare(node, opset, Arc::clone(&self.backend));
-        }
-        if node.is_default_domain() && node.op_type == tfidf::OP && opset >= 9 {
-            return tfidf::prepare(node, Arc::clone(&self.backend));
         }
         if let Some(spec) = matrix_ops::Spec::resolve(node, opset)? {
             return Ok(spec.prepare(Arc::clone(&self.backend)));
@@ -2772,9 +2242,6 @@ impl ExecutionProvider for DriftProvider {
                 node,
                 Arc::clone(&self.backend),
             ));
-        }
-        if sum_to_shape::matches(node, opset) {
-            return Ok(sum_to_shape::prepare(Arc::clone(&self.backend)));
         }
         if node.is_default_domain() && node.op_type == "Det" && opset >= 11 {
             return Ok(det::prepare(
@@ -2967,33 +2434,11 @@ impl ExecutionProvider for DriftProvider {
         if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
             return reduction.compile(Arc::clone(&self.backend), shapes);
         }
-        if multi_head_attention::matches(node, opset) {
-            return Ok(multi_head_attention::prepare(
-                node,
-                Arc::clone(&self.backend),
-            ));
-        }
         if let Some(spec) = group_query_attention::GroupQueryAttention::parse(node, opset, shapes) {
             return Ok(spec.prepare(Arc::clone(&self.backend)));
         }
         if let Some(spec) = attention::AttentionSpec::parse(node, opset) {
             return Ok(spec.prepare(Arc::clone(&self.backend)));
-        }
-        if block_fp4_matmul::matches(node, opset) {
-            return block_fp4_matmul::prepare(node, Arc::clone(&self.backend));
-        }
-        if paged_attention::matches(node, opset) {
-            return paged_attention::prepare(node, Arc::clone(&self.backend));
-        }
-        if packed_attention::matches(node, opset) {
-            return packed_attention::prepare(node, Arc::clone(&self.backend));
-        }
-        if rotary::dynamic(node, opset) {
-            return Ok(rotary::prepare_dynamic(
-                node,
-                opset,
-                Arc::clone(&self.backend),
-            ));
         }
         if let Some(spec) = rotary::Rotary::parse(node, opset, shapes) {
             return spec.compile(Arc::clone(&self.backend));

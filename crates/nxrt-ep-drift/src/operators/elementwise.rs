@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView};
 use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
 use nxrt_ir::pattern::MatchSession;
-use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, Shape};
+use nxrt_ir::{Attribute, DataType, Dim, Graph, Node};
 use nxrt_optimizer::RecognitionRule;
 use nxrt_optimizer::recognition::{capture_node, capture_value};
 
@@ -17,12 +17,12 @@ use super::{
     unary_shader,
 };
 
-pub(super) fn supports(arity: usize, shapes: &[Shape], dtypes: &[DataType]) -> bool {
+pub(super) fn supports(arity: usize, shapes: &[impl AsRef<[Dim]>], dtypes: &[DataType]) -> bool {
     shapes.len() == arity
         && dtypes.len() == arity
         && dtypes.iter().all(|&dtype| dtype == DataType::Float32)
         && match shapes {
-            [left, right] => compatible_broadcast(left, right),
+            [left, right] => compatible_broadcast(left.as_ref(), right.as_ref()),
             _ => true,
         }
 }
@@ -242,39 +242,27 @@ use crate::drift::DRIFT_DOMAIN as DOMAIN;
 
 pub(super) const SIGMOID_MUL: &str = "SigmoidMul";
 
-pub(super) fn sigmoid_mul_slot(node: &Node, opset: u64) -> Option<usize> {
-    if node.domain() != DOMAIN
-        || node.op_type != SIGMOID_MUL
-        || opset != 1
-        || !matches!(node.inputs(), [Some(_), Some(_)])
+pub(super) fn claim_sigmoid_mul(node: &Node, graph: &Graph, opset: u64) -> Option<usize> {
+    if opset != 1
+        || !crate::drift::rewrite::is_drift_op(node, SIGMOID_MUL)
         || !matches!(node.outputs(), [Some(_)])
         || node.attributes.len() != 1
     {
         return None;
     }
-    match node.attr("sigmoid_slot")?.as_int()? {
-        slot @ 0..=1 => Some(slot as usize),
-        _ => None,
-    }
-}
-
-pub(super) fn claims_sigmoid_mul(node: &Node, graph: &Graph) -> bool {
-    let opset = graph.effective_opset(node).unwrap_or(0);
-    if sigmoid_mul_slot(node, opset).is_none() {
-        return false;
-    }
+    let slot @ 0..=1 = node.attr("sigmoid_slot")?.as_int()? else {
+        return None;
+    };
     let [Some(left_id), Some(right_id)] = node.inputs() else {
-        return false;
+        return None;
     };
     let (left, right) = (graph.value(*left_id), graph.value(*right_id));
-    let (Some(left_shape), Some(right_shape)) = (left.tensor_shape(), right.tensor_shape()) else {
-        return false;
-    };
     supports(
         2,
-        &[left_shape.clone(), right_shape.clone()],
+        &[left.tensor_shape()?, right.tensor_shape()?],
         &[left.dtype(), right.dtype()],
     )
+    .then_some(slot as usize)
 }
 
 pub(super) fn prepare_sigmoid_mul(backend: Arc<Backend>, slot: usize) -> Box<dyn Kernel> {
@@ -355,7 +343,7 @@ impl OptimizationPass for FuseSigmoidMul {
             };
             if !supports(
                 2,
-                &[left_shape.clone(), right_shape.clone()],
+                &[left_shape, right_shape],
                 &[left.dtype(), right.dtype()],
             ) {
                 continue;
@@ -874,8 +862,7 @@ mod tests {
                         graph.opset_imports().get(crate::drift::DRIFT_DOMAIN),
                         Some(&1)
                     );
-                    assert!(claims_sigmoid_mul(fused, &graph));
-                    assert_eq!(sigmoid_mul_slot(fused, 1), Some(sigmoid_slot));
+                    assert_eq!(claim_sigmoid_mul(fused, &graph, 1), Some(sigmoid_slot));
                     assert_eq!(fused.inputs()[sigmoid_slot], Some(x));
                     assert_eq!(fused.inputs()[1 - sigmoid_slot], Some(y));
                 }

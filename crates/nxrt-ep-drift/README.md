@@ -2,6 +2,8 @@
 
 ML Drift runs ONNX graphs on a GPU through the nxrt Session plugin. Rust owns
 [operator implementations](src/operators), graph rewrites, and shader generation.
+The [registry](src/registry.rs) pairs metadata validation with kernel construction.
+Graph kernels use the same typed lookup during partitioning and compilation.
 The [native bridge](native) exposes ML Drift primitives through
 [`mldrift.h`](../nxrt-mldrift-sys/include/mldrift.h).
 

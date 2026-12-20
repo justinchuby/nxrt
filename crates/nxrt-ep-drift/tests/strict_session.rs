@@ -22843,8 +22843,6 @@ fn strict_ml_label_encoder_tensor_lookup() -> anyhow::Result<()> {
         );
     }
     graph.insert_node(node);
-    let mut session = strict_test_builder()?(graph)?;
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
     let input = Tensor::from_raw(
         DataType::Float64,
         vec![5],
@@ -22853,12 +22851,21 @@ fn strict_ml_label_encoder_tensor_lookup() -> anyhow::Result<()> {
             .flat_map(f64::to_le_bytes)
             .collect::<Vec<_>>(),
     )?;
-    let result = session.run(&[("x", &input)])?;
     let expected = [4, 4, 2, i32::MIN, -20]
         .into_iter()
         .flat_map(i32::to_le_bytes)
         .collect::<Vec<_>>();
-    assert_eq!(result[0].as_bytes(), expected);
+    for (convert, version) in [(false, 4), (true, 5)] {
+        let mut session = strict_test_builder_with_ml_conversion(convert)?(graph.clone())?;
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(version));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let result = session.run(&[("x", &input)])?;
+        assert_eq!(
+            result[0].as_bytes(),
+            expected,
+            "LabelEncoder opset {version}"
+        );
+    }
     Ok(())
 }
 
