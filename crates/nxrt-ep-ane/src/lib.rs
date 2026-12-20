@@ -140,7 +140,7 @@ fn bind_partition(
 ) -> Result<Partition> {
     let mut feeds = Vec::new();
     for &tensor in program.feed_tensors() {
-        let &index = plan
+        let &(index, ref fourier) = plan
             .inputs
             .get(&tensor)
             .ok_or_else(|| error("unbound ANE input; check partition input order"))?;
@@ -149,6 +149,8 @@ fn bind_partition(
             .and_then(|s| Ok(s.allocate()?))
             .map_err(|e| error(format!("input {index} IOSurface {:?}: {e}", tensor.shape())))?;
         feeds.push(Feed {
+            fourier: fourier.clone(),
+            tensor,
             dtype: g.value(g.inputs()[index]).dtype(),
             index,
             shape: if dtype == DataType::Float32 {
@@ -180,6 +182,8 @@ fn bind_partition(
 }
 
 struct Feed {
+    tensor: ane::Tensor,
+    fourier: Option<specialize::Fourier>,
     dtype: DataType,
     shape: Vec<usize>,
     index: usize,
@@ -281,7 +285,7 @@ impl Partition {
                 && v.is_contiguous()
                 && let Some(src) = first
                     .iter()
-                    .find(|f| f.index == i && f.buffer.spec() == buf.spec())
+                    .find(|f| f.tensor == feed.tensor && f.buffer.spec() == buf.spec())
             {
                 v.validate()?;
                 feeds.push(&src.buffer);
@@ -313,8 +317,19 @@ impl Partition {
             } else {
                 bytes
             };
-            buf.write_bytes(bytes)
-                .map_err(|e| error(format!("writing input {i} to IOSurface: {e}")))?;
+            if let Some(fourier) = &feed.fourier {
+                let x =
+                    f32::from_ne_bytes(bytes.try_into().map_err(|_| {
+                        error(format!("input {i} requires one Fourier coordinate"))
+                    })?);
+                let mut dst = buf
+                    .as_f32_slice_mut()
+                    .map_err(|e| error(format!("mapping Fourier input {i}: {e}")))?;
+                fourier.write(x, &mut dst);
+            } else {
+                buf.write_bytes(bytes)
+                    .map_err(|e| error(format!("writing input {i} to IOSurface: {e}")))?;
+            }
             if let Some(loaded) = &feed.resident {
                 loaded.set(true);
             }
