@@ -4900,7 +4900,9 @@ fn metal_v5_paired_projection_preserves_small_accumulated_terms() -> anyhow::Res
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()> {
+    use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
     use nxrt_ir::{Attribute, DataType, Node, NodeId, static_shape};
+    use nxrt_optimizer::packed_matmul::PackedMatMulFusion;
 
     let device = metal_device()?;
     for (rows, depth) in [(1, 64), (3, 64), (3, 512), (17, 64)] {
@@ -4917,7 +4919,6 @@ fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()>
         let x = graph.create_value(DataType::Float32, static_shape([rows, depth]));
         let p = graph.create_value(DataType::Uint8, static_shape([packed.len()]));
         let w = graph.create_value(DataType::Float32, static_shape([columns, depth]));
-        let rhs = graph.create_value(DataType::Float32, static_shape([depth, columns]));
         let y = graph.create_value(DataType::Float32, static_shape([rows, columns]));
         for id in [x, p] {
             graph.add_input(id);
@@ -4933,37 +4934,58 @@ fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()>
             Attribute::Ints(vec![columns as i64, depth as i64]),
         );
         graph.insert_node(decode);
-        graph.insert_node(Node::new(NodeId(1), "Transpose", vec![Some(w)], vec![rhs]));
-        graph.insert_node(Node::new(
-            NodeId(2),
-            "MatMul",
-            vec![Some(x), Some(rhs)],
-            vec![y],
-        ));
-        let executable = crate::drift::graph::compile(&device, &graph)?;
-        let input: Vec<_> = (0..rows * depth)
-            .map(|i| ((i * 13 % 23) as f32 - 11.) / 64.)
-            .collect();
-        let activation = shared(&device, &input)?;
-        let mut weights = device.allocate(packed.len(), true)?;
-        weights.host_bytes()?.copy_from_slice(&packed);
-        let mut result = device.allocate(rows * columns * 4, true)?;
-        device.execute(&[Dispatch {
-            executable: &executable,
-            inputs: &[
-                activation.span(0..input.len() * 4)?,
-                weights.span(0..packed.len())?,
-            ],
-            outputs: &[result.span(0..rows * columns * 4)?],
-        }])?;
-        let expected: Vec<_> = input
-            .chunks_exact(depth)
-            .flat_map(|row| q8_reference(&packed, row))
-            .collect();
-        assert!(
-            max_abs_difference(result.host_bytes()?, &expected) < 1e-5,
-            "rows={rows}, depth={depth}"
-        );
+        for gemm in [false, true] {
+            let mut graph = graph.clone();
+            if gemm {
+                let mut projection = Node::new(NodeId(1), "Gemm", vec![Some(x), Some(w)], vec![y]);
+                projection
+                    .attributes
+                    .insert("transB".into(), Attribute::Int(1));
+                graph.insert_node(projection);
+            } else {
+                let rhs = graph.create_value(DataType::Float32, static_shape([depth, columns]));
+                graph.insert_node(Node::new(NodeId(1), "Transpose", vec![Some(w)], vec![rhs]));
+                graph.insert_node(Node::new(
+                    NodeId(2),
+                    "MatMul",
+                    vec![Some(x), Some(rhs)],
+                    vec![y],
+                ));
+            }
+            let mut plan = graph.clone();
+            PackedMatMulFusion::selecting(crate::packed_matmul::accepts_graph)
+                .run(&mut plan, &PassContext::new())?;
+            assert_eq!(plan.num_nodes(), 1, "gemm={gemm}, rows={rows}");
+            assert!(
+                plan.nodes()
+                    .values()
+                    .all(crate::packed_matmul::accepts_graph)
+            );
+            let executable = crate::drift::graph::compile(&device, &graph)?;
+            let input: Vec<_> = (0..rows * depth)
+                .map(|i| ((i * 13 % 23) as f32 - 11.) / 64.)
+                .collect();
+            let activation = shared(&device, &input)?;
+            let mut weights = device.allocate(packed.len(), true)?;
+            weights.host_bytes()?.copy_from_slice(&packed);
+            let mut result = device.allocate(rows * columns * 4, true)?;
+            device.execute(&[Dispatch {
+                executable: &executable,
+                inputs: &[
+                    activation.span(0..input.len() * 4)?,
+                    weights.span(0..packed.len())?,
+                ],
+                outputs: &[result.span(0..rows * columns * 4)?],
+            }])?;
+            let expected: Vec<_> = input
+                .chunks_exact(depth)
+                .flat_map(|row| q8_reference(&packed, row))
+                .collect();
+            assert!(
+                max_abs_difference(result.host_bytes()?, &expected) < 1e-5,
+                "gemm={gemm}, rows={rows}, depth={depth}"
+            );
+        }
     }
     Ok(())
 }

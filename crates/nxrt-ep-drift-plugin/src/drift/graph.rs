@@ -485,15 +485,39 @@ fn private_matrix_rhs(graph: &Graph, id: ValueId) -> bool {
         && graph_float_matmul_fits_primitive(graph, node)
 }
 
+// A Gemm-29 projection stored as [K,N] already has the primitive's RHS layout.
+fn direct_gemm(graph: &Graph, node: &Node) -> bool {
+    node.op_type == "Gemm"
+        && node.is_default_domain()
+        && node.overload.is_empty()
+        && !node.has_runtime_artifact()
+        && graph
+            .effective_opset(node)
+            .is_some_and(|v| v >= nxrt_ir::gemm::ND_GEMM_OPSET)
+        && node
+            .attributes
+            .iter()
+            .all(|(key, value)| match key.as_str() {
+                "transA" | "transB" => value.as_int() == Some(0),
+                "alpha" | "beta" => value.as_float() == Some(1.0),
+                _ => false,
+            })
+        && matches!(node.inputs(), [Some(_), Some(b)] if graph.value(*b).tensor_shape().is_some_and(|s| s.len() == 2))
+        && float_product_fits(graph, node)
+}
+
 fn graph_float_matmul_fits_primitive(graph: &Graph, node: &Node) -> bool {
+    node.attributes.is_empty() && float_product_fits(graph, node)
+}
+
+fn float_product_fits(graph: &Graph, node: &Node) -> bool {
     let ([Some(a), Some(b)], [Some(y)]) = (node.inputs(), node.outputs()) else {
         return false;
     };
     let [a, b, y] = [a, b, y].map(|&id| graph.value(id));
-    if !node.attributes.is_empty()
-        || [a, b, y]
-            .iter()
-            .any(|value| value.dtype() != DataType::Float32)
+    if [a, b, y]
+        .iter()
+        .any(|value| value.dtype() != DataType::Float32)
     {
         return false;
     }
@@ -747,6 +771,7 @@ fn admits_source_node<'g>(
         || crate::gather_elements::is_gather_elements(effective, version)
         || crate::scatter::is_scatter_elements(effective, version)
         || crate::scatter::is_tensor_scatter(effective, version)
+        || direct_gemm(graph, effective)
         || nxrt_ir::packed_matmul::is_transposed_gemm(graph, effective)
         || is_graph_conv_or_transpose(graph, effective)
         || graph_dft(graph, effective).is_some()
@@ -878,6 +903,7 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
             || crate::scatter::is_tensor_scatter(effective, version)
             || crate::causal_conv::matches(effective, version)
             || crate::linear_attention::matches(effective, version)
+            || direct_gemm(graph, effective)
             || nxrt_ir::packed_matmul::is_transposed_gemm(graph, effective)
             || is_graph_conv_or_transpose(graph, effective)
             || (effective.is_default_domain()
@@ -2690,10 +2716,12 @@ fn compile_graph(
         .nodes()
         .values()
         .any(|node| node.is_default_domain() && node.op_type == "Reshape");
-    let transposed_gemms: Vec<_> = graph
+    let projection_gemms: Vec<_> = graph
         .nodes()
         .values()
-        .filter(|node| nxrt_ir::packed_matmul::is_transposed_gemm(graph, node))
+        .filter(|node| {
+            direct_gemm(graph, node) || nxrt_ir::packed_matmul::is_transposed_gemm(graph, node)
+        })
         .map(|node| node.id())
         .collect();
     let rewritten;
@@ -2704,7 +2732,7 @@ fn compile_graph(
         || fuse_packed
         || fuse_writeback
         || fuse_stream_slices
-        || !transposed_gemms.is_empty()
+        || !projection_gemms.is_empty()
     {
         let mut candidate = graph.clone();
         let context = PassContext::new();
@@ -2763,8 +2791,15 @@ fn compile_graph(
         // Express unclaimed Gemm projections in the shared internal MatMul
         // representation so the existing ordered projection and pairing passes
         // can bind the original RHS storage.
-        for id in transposed_gemms {
+        for id in projection_gemms {
             let mut node = candidate.node(id).clone();
+            if direct_gemm(&candidate, &node) {
+                node.op_type = "MatMul".into();
+                node.version = None;
+                node.attributes.clear();
+                candidate.replace_node(id, node);
+                continue;
+            }
             if !nxrt_ir::packed_matmul::is_transposed_gemm(&candidate, &node) {
                 continue;
             }
@@ -16739,6 +16774,40 @@ fn metal_channels_last_filter_matches_reference() -> anyhow::Result<()> {
                 a, e,
                 "transposed={transposed} batch={batch} oc={oc} index={i}"
             );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_direct_gemm_preserves_batch_axes() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, static_shape};
+    for explicit in [false, true] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(DataType::Float32, static_shape([2, 3, 4]));
+        let w = g.create_value(DataType::Float32, static_shape([4, 5]));
+        let y = g.create_value(DataType::Float32, static_shape([2, 3, 5]));
+        g.set_inputs(vec![x, w]);
+        g.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "Gemm", vec![Some(x), Some(w)], vec![y]);
+        node.attributes
+            .insert("alpha".into(), Attribute::Float(2.0));
+        assert!(!direct_gemm(&g, &node));
+        node.attributes.clear();
+        if explicit {
+            node.attributes.insert("transB".into(), Attribute::Int(0));
+        }
+        g.insert_node(node);
+        let input: Vec<_> = (0..24).map(|i| i as f32).collect();
+        let weights: Vec<_> = (0..20).map(|i| i as f32).collect();
+        let actual = run_static_metal(&g, &[&input, &weights])?;
+        for (i, value) in actual.iter().enumerate() {
+            let reference: f32 = (0..4)
+                .map(|k| input[i / 5 * 4 + k] * weights[k * 5 + i % 5])
+                .sum();
+            assert_eq!(*value, reference);
         }
     }
     Ok(())

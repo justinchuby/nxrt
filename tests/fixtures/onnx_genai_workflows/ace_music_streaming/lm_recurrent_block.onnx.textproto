@@ -318,7 +318,7 @@ graph {
     input: "gw"
     output: "gate"
     name: "n28"
-    op_type: "MatMul"
+    op_type: "Gemm"
   }
   node {
     input: "gate"
@@ -338,7 +338,7 @@ graph {
     input: "uw"
     output: "tmp_5"
     name: "n31"
-    op_type: "MatMul"
+    op_type: "Gemm"
   }
   node {
     input: "silu_gate"
@@ -352,7 +352,7 @@ graph {
     input: "dw"
     output: "mlp_out"
     name: "n33"
-    op_type: "MatMul"
+    op_type: "Gemm"
   }
   node {
     input: "injected"
@@ -398,7 +398,7 @@ graph {
     input: "kvw"
     output: "tmp_7"
     name: "n37"
-    op_type: "MatMul"
+    op_type: "Gemm"
   }
   node {
     input: "b_dim"
@@ -439,7 +439,7 @@ graph {
     input: "vw"
     output: "tmp_10"
     name: "n41"
-    op_type: "MatMul"
+    op_type: "Gemm"
   }
   node {
     input: "b_dim"

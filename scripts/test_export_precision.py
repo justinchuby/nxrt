@@ -11,7 +11,7 @@ import onnx
 import onnx_ir as ir
 
 import export_precision as precision
-from onnx_projections import use_transposed_gemm
+from onnx_projections import use_linear_gemm
 
 
 def model_with_weight(dtype):
@@ -35,7 +35,7 @@ class ProjectionTest(unittest.TestCase):
                 projection = ir.node("MatMul", [x, transpose.outputs[0]], outputs=[y])
                 graph = ir.Graph([x], [y], nodes=[transpose, projection],
                                  initializers=[w], opset_imports={"": 29}, name="projection")
-                use_transposed_gemm(graph)
+                use_linear_gemm(graph)
                 model = ir.to_proto(ir.Model(graph, ir_version=14))
                 onnx.checker.check_model(model, full_check=True)
                 self.assertEqual([n.op_type for n in model.graph.node], ["Gemm"])
@@ -43,6 +43,27 @@ class ProjectionTest(unittest.TestCase):
                 values = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
                 actual, = ReferenceEvaluator(model).run(None, {"x": values})
                 np.testing.assert_array_equal(actual, values @ matrix.T)
+
+    def test_direct_weight_keeps_storage_and_dynamic_products_stay_matmul(self):
+        from onnx.reference import ReferenceEvaluator
+
+        matrix = np.arange(15, dtype=np.float32).reshape(3, 5)
+        x = ir.val("x", ir.DataType.FLOAT, shape=[2, 4, 3])
+        w = ir.val("w", const_value=ir.tensor(matrix))
+        y = ir.val("y", ir.DataType.FLOAT, shape=[2, 4, 5])
+        other = ir.val("other", ir.DataType.FLOAT, shape=[2, 5, 4])
+        z = ir.val("z", ir.DataType.FLOAT, shape=[2, 4, 4])
+        nodes = [ir.node("MatMul", [x, w], outputs=[y]), ir.node("MatMul", [y, other], outputs=[z])]
+        graph = ir.Graph([x, other], [z], nodes=nodes, initializers=[w], opset_imports={"": 29}, name="mixed")
+        use_linear_gemm(graph)
+        model = ir.to_proto(ir.Model(graph, ir_version=14))
+        onnx.checker.check_model(model, full_check=True)
+        self.assertEqual([n.op_type for n in model.graph.node], ["Gemm", "MatMul"])
+        self.assertEqual(model.graph.initializer[0].raw_data, matrix.tobytes())
+        values = np.arange(24, dtype=np.float32).reshape(2, 4, 3)
+        right = np.arange(40, dtype=np.float32).reshape(2, 5, 4)
+        actual, = ReferenceEvaluator(model).run(None, {"x": values, "other": right})
+        np.testing.assert_array_equal(actual, values @ matrix @ right)
 
     def test_shared_transpose_and_unsupported_layouts(self):
         for opset, shape, perm in (
@@ -58,10 +79,11 @@ class ProjectionTest(unittest.TestCase):
                 mm = ir.node("MatMul", [x, t.outputs[0]])
                 graph = ir.Graph([x], [mm.outputs[0], t.outputs[0]], nodes=[t, mm],
                                  initializers=[w], opset_imports={"": opset})
-                use_transposed_gemm(graph)
+                use_linear_gemm(graph)
                 self.assertEqual(list(graph), [t, mm])
-                self.assertEqual(mm.op_type, "Gemm" if perm is None else "MatMul")
-                self.assertIs(mm.inputs[1], w if perm is None else t.outputs[0])
+                linear = opset >= 29 and len(shape) == 2
+                self.assertEqual(mm.op_type, "Gemm" if linear else "MatMul")
+                self.assertIs(mm.inputs[1], w if linear else t.outputs[0])
 
 
 class ExportPrecisionTest(unittest.TestCase):

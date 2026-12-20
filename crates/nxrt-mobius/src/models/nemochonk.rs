@@ -231,7 +231,7 @@ impl NemoChonk {
         let raw = nn::read_parameter(op, &self.param(weight)?, DataType::Float32)?;
         let w = op.reshape_to(&raw, &[self.def.lanes as i64, 1])?;
         let flat = op.reshape_to(streams, &[-1, self.def.lanes as i64])?;
-        let dot = op.matmul(&flat, &w)?;
+        let dot = op.gemm(&flat, &w)?;
         op.reshape_to(&dot, &[1, -1, self.def.hidden as i64])
     }
 
@@ -244,13 +244,12 @@ impl NemoChonk {
     ) -> Result<Value> {
         let mix = nn::read_parameter(op, &self.param(&spec.mix)?, DataType::Float32)?;
         let mix = op.reshape_to(&mix, &[self.def.lanes as i64, self.def.lanes as i64])?;
-        let mt = op.transpose(&mix, &[1, 0])?;
         let flat = op.reshape_to(streams, &[-1, self.def.lanes as i64])?;
-        let mixed = op.matmul(&flat, &mt)?;
+        let mixed = op.matmul_transposed_rhs(&flat, &mix)?;
         let w = nn::read_parameter(op, &self.param(&spec.write)?, DataType::Float32)?;
         let w = op.reshape_to(&w, &[1, self.def.lanes as i64])?;
         let flat_x = op.reshape_to(x, &[-1, 1])?;
-        let update = op.matmul(&flat_x, &w)?;
+        let update = op.gemm(&flat_x, &w)?;
         let sum = op.add(&mixed, &update)?;
         op.reshape_to(&sum, &[-1, self.def.hidden as i64, self.def.lanes as i64])
     }
