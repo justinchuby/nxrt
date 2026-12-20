@@ -27,8 +27,6 @@
       "NXRT_OS_MEMORY_RESERVE",
       "NXRT_PREFILL_CHUNK_SIZE",
       "NXRT_PREFILL_LADDER",
-      "NXRT_PROFILE_CUDA_DECODE_STEPS",
-      "NXRT_PROFILE_SPEC_PHASES",
       "NXRT_SKIP_WARMUP",
       "NXRT_SPEC_DYNAMIC_K",
       "NXRT_TRACE_VERBOSITY",
@@ -60,7 +58,6 @@
       "NXRT_CPU_DECODE_PLACEMENT",
       "NXRT_CPU_DECODE_SCHEDULE",
       "NXRT_CPU_DECODE_THREADS",
-      "NXRT_CPU_DECODE_WORKER_PROFILE",
       "NXRT_CPU_DENSE_WEIGHT_CACHE_BYTES",
       "NXRT_CPU_DISPATCH_LEDGER",
       "NXRT_CPU_EINSUM_MODE",
@@ -68,8 +65,6 @@
       "NXRT_CPU_TASK_THREADS",
       "NXRT_CPU_WORKER_QOS",
       "NXRT_GQA_GROUP_FUSED",
-      "NXRT_PROFILE_GQA",
-      "NXRT_PROFILE_MM",
       "NXRT_PROJECTION_FUSION",
       "NXRT_QMOE_ROUTE_DUMP",
       "NXRT_WEIGHT_OFFLOAD",
@@ -77,26 +72,13 @@
       "NXRT_WEIGHT_OFFLOAD_PREFETCH"
     ],
     "nxrt-ep-cuda": [
-      "NXRT_ACC4_WARPS",
-      "NXRT_ATTN_ROW_THREADS",
-      "NXRT_ATTN_SPLITKV",
-      "NXRT_ATTN_SPLIT_CHUNK",
       "NXRT_CSA_FORCE_HOST",
       "NXRT_CSA_GOLDEN_CAPTURE",
-      "NXRT_CUDA_GQA_DIRECT_SINGLE_SPLIT",
-      "NXRT_CUDA_GQA_SPLITS",
-      "NXRT_CUDA_GQA_WARPS",
       "NXRT_CUDA_RAW_POOL_BYTES",
       "NXRT_CUDA_WHEEL_ROOTS",
-      "NXRT_DECODE_GEMV_LOOP_MAX_M",
       "NXRT_DEFER_EAGER_SYNC",
       "NXRT_DEQUANT_F16_GEMM",
       "NXRT_DEQUANT_F16_GEMM_MAX_SCRATCH",
-      "NXRT_DEQUANT_F16_GEMM_MIN_M",
-      "NXRT_DOWN_COLS",
-      "NXRT_GATEUP_OCC",
-      "NXRT_GATEUP_VEC",
-      "NXRT_GENERAL_SPLITK",
       "NXRT_INTERLEAVE_DEQUANT",
       "NXRT_KERNEL_CACHE",
       "NXRT_KERNEL_CACHE_DIR",
@@ -105,11 +87,8 @@
       "NXRT_MARLIN_M_GT_1",
       "NXRT_MARLIN_SPLITK",
       "NXRT_PREFILL_DOUBLE_BUFFER",
-      "NXRT_PROFILE_CUDA_RAW_ALLOCATIONS",
-      "NXRT_QMOE_OCC",
       "NXRT_QMOE_ROUTE_DUMP",
       "NXRT_RMSNORM_MIN_HIDDEN",
-      "NXRT_SCALES_F16_ZP_SPLITK",
       "NXRT_WEIGHT_OFFLOAD_COARSE_RESIDENCY_ENABLE",
       "NXRT_WEIGHT_OFFLOAD_PIN_BUDGET_BYTES",
       "NXRT_WEIGHT_OFFLOAD_PIN_KEYS",
@@ -125,8 +104,7 @@
       "NXRT_ZERO_COPY_HYBRID_DEBUG",
       "NXRT_ZERO_COPY_HYBRID_MAX_BINDS",
       "NXRT_ZERO_COPY_HYBRID_NO_READONLY",
-      "NXRT_ZERO_COPY_HYBRID_PREFAULT",
-      "NXRT_ZP_SPLITK_PREFETCH"
+      "NXRT_ZERO_COPY_HYBRID_PREFAULT"
     ],
     "nxrt-ep-drift-plugin": [
       "NXRT_DRIFT_ALLOW_DYNAMIC_KV",
@@ -147,8 +125,7 @@
     "nxrt-ep-plugin": [
       "NXRT_EP_WORKSPACE_TRACE",
       "NXRT_PLUGIN_TRANSFER_TRACE",
-      "NXRT_PLUGIN_TRANSFER_TRACE_FILE",
-      "NXRT_PROFILE_DISPATCH"
+      "NXRT_PLUGIN_TRANSFER_TRACE_FILE"
     ],
     "nxrt-kv": [
       "NXRT_KV_MIN_BUCKET"
@@ -228,7 +205,6 @@
       "NXRT_HETERO"
     ],
     "nxrt-tracer": [
-      "NXRT_PROFILE",
       "NXRT_PYTHON_SITE_PACKAGES",
       "NXRT_TRACE"
     ]
@@ -239,14 +215,7 @@
       "owner": "nxrt-executor",
       "scope": "runtime",
       "purpose": "Enable selected-executor activation memory planning.",
-      "default": "Off unless enabled explicitly or through NXRT_EXEC_PHASE_PROFILE."
-    },
-    {
-      "name": "NXRT_EXEC_PHASE_PROFILE",
-      "owner": "nxrt-executor",
-      "scope": "runtime",
-      "purpose": "Collect selected execution phase timings and enable activation memory planning.",
-      "default": "Off when unset."
+      "default": "Off unless explicitly requested, independently of phase profiling."
     },
     {
       "name": "NXRT_CAPTURE_CLASSIFIER",
@@ -281,13 +250,6 @@
       "owner": "nxrt-executor",
       "scope": "runtime",
       "purpose": "Print workspace geometry bounds and planning diagnostics.",
-      "default": "Off when unset."
-    },
-    {
-      "name": "NXRT_PROFILE_OPS",
-      "owner": "nxrt-executor",
-      "scope": "runtime",
-      "purpose": "Collect per-op timings, optionally synchronizing the device and grouping by output shape.",
       "default": "Off when unset."
     },
     {
@@ -492,6 +454,77 @@
       "scope": "runtime",
       "purpose": "Allow interspersed CPU/GPU partitions during GPU EP capability discovery.",
       "default": "off to avoid mixed-partition hangs (#982)"
+    },
+    {
+      "name": "NXRT_PROFILE",
+      "owner": "nxrt-tracer",
+      "scope": "runtime",
+      "purpose": "Collect stage totals and independently selected profiling probes. See docs/architecture/ENVIRONMENT_VARIABLES.md.",
+      "default": "Off. Use 1 for stage totals or a comma-separated list of probes."
+    },
+    {
+      "name": "NXRT_GATEUP_VEC",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Compare vectorized and scalar symmetric gate/up projections.",
+      "default": "Enabled on eligible kernels. Set 0 in a bench-tuning build for the baseline.",
+      "retirement": "Remove after the paired CUDA parity test can select both kernel variants directly and multi-device measurements confirm the default."
+    },
+    {
+      "name": "NXRT_GATEUP_OCC",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Compare register limits for the norm-fused gate/up projection.",
+      "default": "Enabled on eligible kernels. Set 0 in a bench-tuning build for the baseline.",
+      "retirement": "Remove after the paired CUDA parity test can select both kernel variants directly and multi-device measurements confirm the default."
+    },
+    {
+      "name": "NXRT_QMOE_OCC",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Compare occupancy limits for quantized expert projections.",
+      "default": "Enabled on eligible kernels. Set 0 in a bench-tuning build for the baseline.",
+      "retirement": "Remove after the paired CUDA parity test can select both kernel variants directly and multi-device measurements confirm the default."
+    },
+    {
+      "name": "NXRT_GENERAL_SPLITK",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Compare general block-size split-K with single-warp decode.",
+      "default": "Automatic grid fill from shape and SM count.",
+      "retirement": "Remove after paired kernel tests select both entries directly and device sweeps validate the default."
+    },
+    {
+      "name": "NXRT_SCALES_F16_ZP_SPLITK",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Compare asymmetric zero-point split-K against single-warp decode.",
+      "default": "Automatic selection by shape and SM count.",
+      "retirement": "Remove after paired kernel tests select both entries directly and device sweeps validate the default."
+    },
+    {
+      "name": "NXRT_ZP_SPLITK_PREFETCH",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Compare prefetched and plain zero-point split-K loads.",
+      "default": "Prefetch on for eligible kernels.",
+      "retirement": "Remove after paired kernel tests select both entries directly and device sweeps validate the default."
+    },
+    {
+      "name": "NXRT_DECODE_GEMV_LOOP_MAX_M",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Sweep the largest row count for looped decode GEMV.",
+      "default": "8 rows.",
+      "retirement": "Remove after crossover sweeps on multiple device classes validate the automatic threshold."
+    },
+    {
+      "name": "NXRT_DEQUANT_F16_GEMM_MIN_M",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Sweep the minimum row count to amortize fp16 dequantization.",
+      "default": "8 rows.",
+      "retirement": "Remove after crossover sweeps on multiple device classes validate the automatic threshold."
     }
   ]
 }

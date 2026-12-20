@@ -18,4 +18,4 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Session orchestration, file/container parsing, or GenAI policies.
 
 ## Dependency boundary
-- Concrete EP; depends downward on `ep-api`, `ep-ops`, `ir`, `optimizer`, `quantization`, and `cuda-memory`/`memory*`. Must not depend in production on `nxrt-session`, another EP, or `onnx-genai-*`. CPU EP comparisons are test-only.
+- Concrete EP; depends downward on `ep-api`, `ep-ops`, `ir`, `optimizer`, `quantization`, `cuda-memory`/`memory*`, and `nxrt-tracer` for profiling settings. Must not depend in production on `nxrt-session`, another EP, or `onnx-genai-*`. CPU EP comparisons are test-only.

@@ -1869,6 +1869,43 @@ fn a_late_lazy_gate_initialisation_cannot_revert_a_forced_gate() {
 }
 
 #[test]
+fn phase_probe_does_not_run_the_activation_planner() {
+    // Both gates are process-wide. Start a fresh test process for each pair.
+    const CHILD: &str = "NXRT_TEST_PHASE_PROBE_CHILD";
+    if let Ok(expected) = std::env::var(CHILD) {
+        assert_eq!(phase_profile::enabled(), expected.starts_with('1'));
+        assert_eq!(
+            phase_profile::activation_plan_enabled(),
+            expected.ends_with('1')
+        );
+        return;
+    }
+    for (profile, plan, expected) in [
+        ("1", "0", "00"),
+        ("phases", "0", "10"),
+        ("ops", "1", "01"),
+        ("1,phases", "1", "11"),
+    ] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "selected::tests::phase_probe_does_not_run_the_activation_planner",
+            ])
+            .env(CHILD, expected)
+            .env("NXRT_PROFILE", profile)
+            .env("NXRT_ACTIVATION_MEMORY_PLAN", plan)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{profile}/{plan}: {stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn phase_profile_gating_and_accumulation() {
     // The process-global gates have no per-test isolation, so every test that
     // writes them takes this lock.
@@ -1927,9 +1964,8 @@ fn phase_profile_gating_and_accumulation() {
     // the process-global enable flag stays owned by this one test, per the
     // note at the top. Skipped when the environment already asks for planning,
     // because then the separation is not observable.
-    let env_requests_planning = ["NXRT_ACTIVATION_MEMORY_PLAN", "NXRT_EXEC_PHASE_PROFILE"]
-        .iter()
-        .any(|key| std::env::var(key).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")));
+    let env_requests_planning = std::env::var("NXRT_ACTIVATION_MEMORY_PLAN")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     if !env_requests_planning {
         phase_profile::force_activation_plan_enabled(false);
         phase_profile::enable_for_process();

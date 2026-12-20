@@ -30,14 +30,14 @@ ops-cnn = []
 ops-quantized = []
 ops-sequence = []
 # Temporary: within-GroupQueryAttention phase timing (widen/present/attn/out),
-# gated further at runtime by NXRT_PROFILE_GQA=1. Off by default; adds no
+# gated further at runtime by NXRT_PROFILE=gqa. Off by default; adds no
 # code to production builds.
 gqa_phase_profile = []
 # Test-only rendezvous and accounting used to prove same-session Einsum overlap.
 # Shipped builds do not enable this, so the production kernel has no probe load
 # and cannot be armed through the plugin ABI.
 einsum_concurrency_probe = []
-tracing = ["dep:nxrt-tracer", "dep:tracing-crate"]
+tracing = ["dep:tracing-crate"]
 
 [dependencies]
 nxrt-memory-api = { workspace = true }
@@ -47,7 +47,7 @@ nxrt-ep-ops = { workspace = true, features = ["onnx-passes"] }
 nxrt-memory-governor = { workspace = true }
 nxrt-optimizer = { workspace = true }
 nxrt-quantization = { workspace = true }
-nxrt-tracer = { workspace = true, optional = true }
+nxrt-tracer = { workspace = true }
 tracing-crate = { package = "tracing", version = "0.1", optional = true }
 thiserror = { workspace = true }
 half = { workspace = true }

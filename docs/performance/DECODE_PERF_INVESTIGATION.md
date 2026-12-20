@@ -49,7 +49,7 @@ excessive synchronization cost for the default many-thread path.
 
 ## Measured operator attribution
 
-With `NXRT_PROFILE_OPS=1`, 32 forward calls (one warmup generation plus
+With `NXRT_PROFILE=ops`, 32 forward calls (one warmup generation plus
 one measured generation, 16 tokens each) attributed executor node time as:
 
 | Operator | Executor node time | Share |

@@ -30,7 +30,7 @@ concentrate, so this is a genuine discriminator rather than a confirmation test.
 
 PROFILED RUNS ARE DIAGNOSTICS, NOT TIMINGS
 ------------------------------------------
-`NXRT_CPU_DECODE_WORKER_PROFILE=1` is required to read `last_arrivals` at
+`NXRT_PROFILE=workers` is required to read `last_arrivals` at
 all, and it is separately known to dissolve the width-16 *bimodality*. No
 throughput number from this harness may be quoted against an unprofiled arm.
 This probe deliberately reports no ms/token comparison: the question is which
@@ -209,7 +209,7 @@ def run_arm(args, k):
         "PROBE_SESSIONS": W.SESSIONS, "PROBE_TOKENS": args.tokens,
         "PROBE_REPS": args.reps,
         "NXRT_CPU_DECODE_THREADS": WIDTH,
-        "NXRT_CPU_DECODE_WORKER_PROFILE": "1",
+        "NXRT_PROFILE": "workers",
         "NXRT_CPU_DECODE_BLOCKTIME_US": args.blocktime,
         "NXRT_CPU_DECODE_CHUNK_PERMUTATION": arm_label(k),
     }

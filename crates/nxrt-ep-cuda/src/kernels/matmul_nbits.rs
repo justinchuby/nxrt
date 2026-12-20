@@ -729,15 +729,14 @@ fn marlin_weight_inputs_are_constant(constant_inputs: &[bool], gate_up_swiglu: b
     }
 }
 
-/// Resolve the looped-decode-GEMV batch bound, honoring the
+/// Resolve the looped-decode-GEMV batch bound. Bench builds support the
 /// `NXRT_DECODE_GEMV_LOOP_MAX_M` override (read once per process). Setting
 /// it to `1` disables the loop (all `M>1` go to the tiled GEMM), which is the
 /// byte-identical A/B baseline for measuring the change.
 fn decode_gemv_loop_max_m() -> usize {
     static CACHE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CACHE.get_or_init(|| {
-        std::env::var("NXRT_DECODE_GEMV_LOOP_MAX_M")
-            .ok()
+        crate::bench_tuning::var("NXRT_DECODE_GEMV_LOOP_MAX_M")
             .and_then(|value| value.trim().parse::<usize>().ok())
             .filter(|&value| value >= 1)
             .unwrap_or(DECODE_GEMV_LOOP_MAX_M_DEFAULT)
@@ -6428,11 +6427,11 @@ fn use_general_bs_splitk(k: usize, n: usize, bits: usize, multiprocessor_count: 
                 .saturating_mul(GENERAL_BS_SPLITK_TARGET_CTAS_PER_SM)
 }
 
-/// Developer override for the general_bs split-K decode GEMV: `1`/`true`/`on`
+/// Benchmark-only override for the general_bs split-K decode GEMV: `1`/`true`/`on`
 /// forces the split-K entry, `0`/`false`/`off` forces the single-warp entry,
 /// and any other/unset value defers to the device-derived heuristic.
 fn general_bs_splitk_override() -> Option<bool> {
-    match std::env::var("NXRT_GENERAL_SPLITK").ok().as_deref() {
+    match crate::bench_tuning::var("NXRT_GENERAL_SPLITK").as_deref() {
         Some("1") | Some("true") | Some("on") => Some(true),
         Some("0") | Some("false") | Some("off") => Some(false),
         _ => None,
@@ -6574,15 +6573,14 @@ fn dequant_f16_gemm_enabled() -> bool {
 }
 
 /// Smallest M that takes the dequantize + fp16 cuBLASLt GEMM
-/// (`NXRT_DEQUANT_F16_GEMM_MIN_M`, default 8).
+/// (8 rows, tunable via `NXRT_DEQUANT_F16_GEMM_MIN_M` in bench builds).
 ///
 /// The dequantize pass costs a fixed K*N of bandwidth regardless of M, so it
 /// only pays for itself once the GEMM has enough rows to amortize it. Below the
 /// threshold the existing kernels, which read the weights in their packed form,
 /// stay ahead.
 fn dequant_f16_gemm_min_m() -> usize {
-    std::env::var("NXRT_DEQUANT_F16_GEMM_MIN_M")
-        .ok()
+    crate::bench_tuning::var("NXRT_DEQUANT_F16_GEMM_MIN_M")
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|min_m| *min_m > 1)
         .unwrap_or(8)
@@ -6687,7 +6685,7 @@ fn interleave_dequant_enabled() -> bool {
 /// `NXRT_ZP_SPLITK_PREFETCH=0` forces the plain entry for A/B measurement.
 fn use_scales_f16_zp_splitk_pf() -> bool {
     !matches!(
-        std::env::var("NXRT_ZP_SPLITK_PREFETCH").ok().as_deref(),
+        crate::bench_tuning::var("NXRT_ZP_SPLITK_PREFETCH").as_deref(),
         Some("0") | Some("false") | Some("off")
     )
 }
@@ -6824,7 +6822,7 @@ fn use_f16_symmetric_splitk(
 /// Keys only on K, N and the live SM count -- no model constants.
 /// `NXRT_SCALES_F16_ZP_SPLITK=0|1` forces off/on for A/B measurement.
 fn use_scales_f16_zp_splitk_gate(k: usize, n: usize, multiprocessor_count: u32) -> bool {
-    match std::env::var("NXRT_SCALES_F16_ZP_SPLITK").ok().as_deref() {
+    match crate::bench_tuning::var("NXRT_SCALES_F16_ZP_SPLITK").as_deref() {
         Some("1") | Some("true") | Some("on") => return true,
         Some("0") | Some("false") | Some("off") => return false,
         _ => {}
@@ -6877,13 +6875,6 @@ const ZP_SPLITK_BANDWIDTH_MIN_K: usize = 6656;
 /// Keying only on `N` and the SM count keeps the choice a launch-time constant
 /// that is stable across CUDA-graph replays and never hard-codes a GPU.
 fn select_accuracy4_gemv_warps(n: usize, multiprocessor_count: u32) -> u32 {
-    if let Some(forced) = std::env::var("NXRT_ACC4_WARPS")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .filter(|warps| matches!(warps, 1 | 2 | 4 | 8))
-    {
-        return forced;
-    }
     let target =
         (multiprocessor_count.max(1) as usize).saturating_mul(ACCURACY4_GEMV_FILL_CTAS_PER_SM);
     for warps in [8usize, 4, 2] {
@@ -6916,18 +6907,6 @@ fn use_accuracy4_stage64(
     let resident_ctas = resident_warps / (GEMV_ACCURACY4_THREADS as usize / 32);
     let one_wave = (multiprocessor_count.max(1) as usize).saturating_mul(resident_ctas);
     n.div_ceil(GEMV_ACCURACY4_COLUMNS_PER_BLOCK) < one_wave
-}
-
-/// Optional developer override for the down-projection columns-per-CTA, used to
-/// A/B the grid-fill variants. `NXRT_DOWN_COLS=8|4|2` forces that width;
-/// any other/unset value keeps the device-driven [`select_down_columns`] choice.
-fn down_columns_override() -> Option<(usize, &'static str)> {
-    match std::env::var("NXRT_DOWN_COLS").ok()?.as_str() {
-        "8" => Some((GEMV_F16_DOWN_COLUMNS_PER_BLOCK, GEMV_F16_DOWN_ENTRY)),
-        "4" => Some((4, GEMV_F16_DOWN_C4_ENTRY)),
-        "2" => Some((2, GEMV_F16_DOWN_C2_ENTRY)),
-        _ => None,
-    }
 }
 
 /// Whether the single-warp block-32 scales-fp16 int4 decode GEMV takes the
@@ -7004,7 +6983,7 @@ fn scales_f16_pipe_well_occupied(
 /// measurement.
 fn gate_up_vec_enabled() -> bool {
     !matches!(
-        std::env::var("NXRT_GATEUP_VEC").ok().as_deref(),
+        crate::bench_tuning::var("NXRT_GATEUP_VEC").as_deref(),
         Some("0") | Some("false") | Some("off")
     )
 }
@@ -7020,7 +6999,7 @@ fn gate_up_vec_enabled() -> bool {
 /// (or `false`/`off`) forces the non-occ path for A/B.
 fn gate_up_occ_enabled() -> bool {
     !matches!(
-        std::env::var("NXRT_GATEUP_OCC").ok().as_deref(),
+        crate::bench_tuning::var("NXRT_GATEUP_OCC").as_deref(),
         Some("0") | Some("false") | Some("off")
     )
 }
@@ -10580,11 +10559,9 @@ impl MatMulNBitsKernel {
             );
         // Down projection grid-fill: choose columns-per-CTA (8/4/2) from the
         // device SM count so a small-N (grid-starved) down launch splits enough
-        // to fill the multiprocessors, bit-identically. A developer env override
-        // is honored for A/B measurement.
-        let down_choice = down_columns_override().unwrap_or_else(|| {
-            select_down_columns(self.n, self.runtime.capabilities().multiprocessor_count())
-        });
+        // to fill the multiprocessors, bit-identically.
+        let down_choice =
+            select_down_columns(self.n, self.runtime.capabilities().multiprocessor_count());
         // Grid-fill split-K for the block!=32 int4 decode GEMV: the single-warp
         // general_bs launch under-fills the SMs on the medium/KV projections
         // (~0.5 waves), starving the latency-bound global loads. K_SPLIT warps
@@ -17122,6 +17099,19 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
         unsafe {
             std::env::remove_var("NXRT_GEMV_SPLITK_SMALLN_SINGLECOL");
         }
+    }
+
+    #[test]
+    fn accuracy4_warps_follow_grid_fill_boundaries() {
+        for sms in [1, 16, 132] {
+            let target = sms as usize * ACCURACY4_GEMV_FILL_CTAS_PER_SM;
+            for warps in [2, 4, 8] {
+                let n = (target - 1) * warps as usize;
+                assert_eq!(select_accuracy4_gemv_warps(n, sms), warps / 2);
+                assert_eq!(select_accuracy4_gemv_warps(n + 1, sms), warps);
+            }
+        }
+        assert_eq!(select_accuracy4_gemv_warps(1, 0), 1);
     }
 
     #[test]

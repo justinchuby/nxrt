@@ -198,7 +198,7 @@ impl Config {
         }
         if [
             "ONNXRUNTIME_EP_MLX_TRACE",
-            "NXRT_PROFILE_OPS",
+            "NXRT_PROFILE",
             "ONNXRUNTIME_EP_MLX_EXPERIMENTAL_BLOCK16_GEMV",
             "ONNXRUNTIME_EP_MLX_NO_COMPILE",
             "ONNXRUNTIME_EP_MLX_NO_GENERAL_COMPILE",

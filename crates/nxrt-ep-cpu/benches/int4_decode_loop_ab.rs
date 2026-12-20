@@ -121,7 +121,7 @@ struct Rep {
 /// in `wake_ns`. `last_arrivals` summed over a node equals that node's dispatch
 /// count, so with `w` workers chance alone gives each `1/w`.
 ///
-/// Only populated when `NXRT_CPU_DECODE_WORKER_PROFILE` was set before
+/// Only populated when `NXRT_PROFILE=workers` was set before
 /// the pool was built; `wake_ns`/`work_ns` cost two clock reads per worker per
 /// op (~4% at width 12), so a profiled run is a **diagnostic**, not a
 /// throughput measurement, and its `tps` must not be compared against an

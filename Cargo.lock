@@ -2917,6 +2917,7 @@ dependencies = [
  "nxrt-paged-attention-conformance",
  "nxrt-quantization",
  "nxrt-shape-inference",
+ "nxrt-tracer",
  "nxrt-virtual-memory",
  "thiserror 2.0.21",
  "tracing",

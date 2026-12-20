@@ -218,11 +218,6 @@ const DEFAULT_BLOCKTIME: Duration = Duration::from_micros(500);
 /// Environment variable naming the worker active-spin window, in microseconds.
 const DECODE_BLOCKTIME_ENV: &str = "NXRT_CPU_DECODE_BLOCKTIME_US";
 
-/// Environment variable enabling the per-worker wake/work timing reported by
-/// [`SpmdDecodePools::worker_profiles`]. Off by default; see
-/// [`parse_worker_profile`].
-pub const WORKER_PROFILE_ENV: &str = "NXRT_CPU_DECODE_WORKER_PROFILE";
-
 /// Pure `spin_loop` iterations at the start of the active window before the
 /// worker begins yielding the core to co-tenants between clock checks. A
 /// crossbeam-`Backoff`-style ramp: hammer the sense line first to catch the
@@ -392,7 +387,7 @@ thread_local! {
     /// second site. [`YIELD_COUNT`] counts the yields injected here.
     static SLOW_YIELD_US: Cell<u64> = const { Cell::new(0) };
 
-    /// Test override for [`WORKER_PROFILE_ENV`]: `Some(v)` forces the per-worker
+    /// Test override for `NXRT_PROFILE=workers`: `Some(v)` forces the per-worker
     /// timing gate to `v` for pools built on this thread. Thread-scoped for the
     /// same reason as the knobs above, and additionally because the alternative
     /// -- `set_var` around a build -- is a data race against every other test
@@ -495,28 +490,14 @@ fn parse_decode_blocktime(raw: Option<&str>) -> Duration {
         .map_or(DEFAULT_BLOCKTIME, Duration::from_micros)
 }
 
-/// Env gate for the per-worker wake/work timing in [`SpmdWorkerProfile`].
-///
-/// Read **once per pool build**, into [`SharedState::profile_workers`] --
-/// deliberately not into a `OnceLock`. A latched gate would make the obvious
-/// A/B (build a profiled pool, build an unprofiled one, compare) compare one
-/// configuration against itself and pass without measuring anything: that is
-/// #1736 exactly, and it is not a defect worth reintroducing in the very
-/// mechanism built to catch unmeasured claims. Production builds the pool once,
-/// so a per-build read costs one `getenv` for the process.
-fn parse_worker_profile(raw: Option<&str>) -> bool {
-    matches!(
-        raw.map(str::trim),
-        Some("1") | Some("on") | Some("true") | Some("TRUE") | Some("On") | Some("True")
-    )
-}
-
+/// Snapshot timing when building the pool. Tests can override a single
+/// pool on the building thread without mutating the process configuration.
 fn worker_profile_enabled() -> bool {
     #[cfg(test)]
     if let Some(forced) = FORCE_WORKER_PROFILE.with(Cell::get) {
         return forced;
     }
-    parse_worker_profile(std::env::var(WORKER_PROFILE_ENV).ok().as_deref())
+    nxrt_tracer::profile::probes().workers
 }
 
 /// Process-wide monotonic origin for [`SpmdWorkerProfile`] timestamps. Only ever
@@ -735,7 +716,7 @@ struct WorkerCounters {
 /// this exists.
 ///
 /// `last_arrivals` is always populated. `wake_ns`/`work_ns`/`timed_ops` are zero
-/// unless the pool was built with [`WORKER_PROFILE_ENV`] set, because they cost
+/// unless the pool was built with `NXRT_PROFILE=workers` set, because they cost
 /// two clock reads per worker per op (~4% at width 12 on a 400-barrier token)
 /// and must not be paid by production.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -867,7 +848,7 @@ struct SharedState {
     /// nobody can prove was not taken.
     workers_abandoned: AtomicUsize,
     /// Whether the per-worker ns timings are collected. Latched per *pool*, not
-    /// per process (see [`parse_worker_profile`]), and immutable after build so
+    /// per process (see [`worker_profile_enabled`]), and immutable after build so
     /// every read is a plain load of a shared read-only word.
     profile_workers: bool,
     /// One padded counter block per *spawned* worker, indexed by global worker
@@ -4020,7 +4001,7 @@ pub fn counters() -> Option<SpmdCounters> {
 ///
 /// Peeks, never forces, for the same reason [`counters`] does. See
 /// [`SpmdWorkerProfile`] for what is always collected and what needs
-/// [`WORKER_PROFILE_ENV`].
+/// `NXRT_PROFILE=workers`.
 pub fn worker_profiles() -> Option<Vec<SpmdWorkerProfile>> {
     match POOLS.get() {
         Some(Some(pools)) => Some(pools.worker_profiles()),
@@ -9913,26 +9894,6 @@ mod tests {
              arrivals, not merely the plurality, got {counts:?}"
         );
         pool.shutdown();
-    }
-
-    #[test]
-    fn worker_profile_gate_accepts_only_affirmative_values() {
-        for raw in ["1", "on", "true", "TRUE", " on ", "True"] {
-            assert!(
-                parse_worker_profile(Some(raw)),
-                "{raw:?} must enable per-worker timing"
-            );
-        }
-        for raw in ["", "0", "off", "false", "yes", "2"] {
-            assert!(
-                !parse_worker_profile(Some(raw)),
-                "{raw:?} must not enable per-worker timing"
-            );
-        }
-        assert!(
-            !parse_worker_profile(None),
-            "unset must leave per-worker timing off"
-        );
     }
 
     /// A re-entrant dispatch degrades to inline rather than racing the barrier,

@@ -48,9 +48,8 @@ use crate::strided::numel;
 use crate::{CpuMemoryResources, DerivedWeightMemory};
 use floating_workspace::FloatingWorkspace;
 
-/// Opt-in native weight-preparation timing, gated by `NXRT_PROFILE_MM=1`.
+/// Opt-in native weight-preparation timing, gated by `NXRT_PROFILE=mm`.
 mod mm_profile {
-    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
 
@@ -59,13 +58,7 @@ mod mm_profile {
     static PREPACK_BYTES: AtomicU64 = AtomicU64::new(0);
 
     pub fn enabled() -> bool {
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            std::env::var("NXRT_PROFILE_MM").is_ok_and(|v| {
-                let v = v.trim();
-                !v.is_empty() && v != "0"
-            })
-        })
+        nxrt_tracer::profile::probes().mm
     }
 
     pub fn time_prepack<T>(phase: &'static str, weight_bytes: usize, f: impl FnOnce() -> T) -> T {
@@ -2369,7 +2362,7 @@ impl MatMulNBitsKernel {
     /// Standard-layout `B` size in bytes for this node
     /// (`[N, ceil(K / block_size), block_size * bits / 8]`), i.e. the number of
     /// packed weight bytes a prepack/dequant reads. Used only to size the
-    /// one-time prepack/dequant cost under `NXRT_PROFILE_MM=1`.
+    /// one-time prepack/dequant cost under `NXRT_PROFILE=mm`.
     fn nbits_weight_bytes(&self) -> usize {
         let k_blocks = self.k.div_ceil(self.block_size);
         let blob_size = self.block_size * self.bits / 8;

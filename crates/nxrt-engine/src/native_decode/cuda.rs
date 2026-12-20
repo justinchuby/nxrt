@@ -44,16 +44,6 @@ pub(crate) use scratch::{
     fail_cuda_fixed_restore_at, fail_cuda_scratch_allocation_at,
 };
 
-fn cuda_step_profile_enabled() -> bool {
-    std::env::var_os("NXRT_PROFILE_CUDA_DECODE_STEPS").is_some_and(|value| {
-        let value = value.to_string_lossy();
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
 /// Upper bound on the device-token-loop chain depth `k`, matching the scratch
 /// token-log capacity. A small `k` keeps the host stop/EOS checks cheap (at most
 /// `k - 1` speculatively-run replays are discarded when generation stops
@@ -173,7 +163,7 @@ struct CudaStepProfile {
 
 impl CudaStepProfile {
     fn begin(past_len: usize, total_len: usize) -> Option<Self> {
-        if !cuda_step_profile_enabled() {
+        if !nxrt_tracer::profile::probes().cuda_steps {
             return None;
         }
         // Phase accounting only. This deliberately does not switch on the

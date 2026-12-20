@@ -478,7 +478,7 @@ struct WorkerDelta {
 /// 2. **If one worker is late, is it late because it woke late or because it
 ///    had more work?** That needs the ns timings, which cost two clock reads
 ///    per worker per op and are only collected under
-///    `NXRT_CPU_DECODE_WORKER_PROFILE=1`. Without them the per-worker
+///    `NXRT_PROFILE=workers`. Without them the per-worker
 ///    table is omitted rather than printed as zeros, because a column of zeros
 ///    reads as "no wake latency" instead of "not measured".
 fn report_stragglers(rows: &[Pass]) {

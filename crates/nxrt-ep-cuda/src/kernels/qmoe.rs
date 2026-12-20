@@ -1016,7 +1016,7 @@ struct QuantLayout {
 /// unbounded entry for A/B or regression bisection.
 fn qmoe_gate_up_occ_enabled() -> bool {
     !matches!(
-        std::env::var("NXRT_QMOE_OCC").ok().as_deref(),
+        crate::bench_tuning::var("NXRT_QMOE_OCC").as_deref(),
         Some("0") | Some("false") | Some("off")
     )
 }

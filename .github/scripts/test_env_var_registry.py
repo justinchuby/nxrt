@@ -116,6 +116,11 @@ class RegistryTests(unittest.TestCase):
         current = Path("benchmarks/README.md")
         readers = {"NXRT_TRACE": {"crates/nxrt-tracer/src/lib.rs"}}
         self.assertTrue(historical_setting("ONNX_GENAI_TRACE", report, readers))
+        self.assertFalse(historical_setting("NXRT_EXEC_PHASE_PROFILE", report, readers))
+        readers["NXRT_PROFILE"] = {"crates/nxrt-tracer/src/profile.rs"}
+        self.assertTrue(historical_setting("NXRT_EXEC_PHASE_PROFILE", report, readers))
+        self.assertFalse(historical_setting("NXRT_EXEC_PHASE_PROFILE", current, readers))
+        self.assertFalse(historical_setting("NXRT_PROFILE_OPS", current, readers))
         self.assertFalse(historical_setting("ONNX_GENAI_TRACE", current, readers))
         self.assertFalse(historical_setting("ONNX_GENAI_UNKNOWN", report, readers))
         self.assertTrue(historical_setting("ONNX_GENAI_CPU_MM_INT4_GEBP", report, readers))

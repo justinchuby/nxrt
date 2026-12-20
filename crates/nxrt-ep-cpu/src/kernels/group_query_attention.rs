@@ -1200,7 +1200,7 @@ fn write_decode_output(out: &mut TensorMut, data: &[f32]) -> Result<()> {
     write_dense_f32_narrow("GroupQueryAttention", out, data)
 }
 
-// ── temporary within-GQA phase profiling (gated by NXRT_PROFILE_GQA) ────
+// ── temporary within-GQA phase profiling (gated by NXRT_PROFILE=gqa) ────
 #[cfg(feature = "gqa_phase_profile")]
 mod phase_prof {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1214,8 +1214,7 @@ mod phase_prof {
     pub static CALLS: AtomicU64 = AtomicU64::new(0);
 
     pub fn enabled() -> bool {
-        static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *E.get_or_init(|| std::env::var("NXRT_PROFILE_GQA").is_ok_and(|v| v == "1"))
+        nxrt_tracer::profile::probes().gqa
     }
 
     pub struct Phase(Option<(Instant, &'static AtomicU64)>);
