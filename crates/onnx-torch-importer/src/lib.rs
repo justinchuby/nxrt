@@ -89,7 +89,7 @@ pub struct ImportOptions {
     /// enabled) after shape inference (default: `true`).
     pub optimize: bool,
     /// When [`Self::optimize`] is `true`, also run `StandardOpFusion` (`RotaryEmbedding`,
-    /// `LinearAttention`, `RMSNormalization`, `LayerNormalization`, `Attention`, `Gelu`, `Swish`)
+    /// `LinearAttention`, `RMSNormalization`, `LayerNormalization`, `Attention`, `Gelu`, `Swish`, `SwiGLU`, `GeGLU`)
     /// so imported graphs and converted `.onnx` files emit fused opset-29 standard operators
     /// directly (default: `true`).
     pub fuse_standard_ops: bool,

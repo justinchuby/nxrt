@@ -501,6 +501,20 @@ impl<'g> IrBuilder<'g> {
         self.emit1("Mul", vec![Some(a), Some(b)], dt, Vec::new())
     }
 
+    /// Mod-28 computes floor remainder directly. ATen retains the dividend
+    /// sign for exact zeros, while ONNX floor Mod uses the divisor sign.
+    pub fn remainder(&mut self, a: ValueId, b: ValueId) -> Result<ValueId> {
+        let dt = self.dtype(a);
+        let rem = self.emit1("Mod", vec![Some(a), Some(b)], dt, Vec::new());
+        if !dt.is_float() {
+            return Ok(rem);
+        }
+        let zero = self.const_scalar(0.0, dt)?;
+        let exact = self.equal(rem, zero);
+        let signed_zero = self.mul(a, zero);
+        Ok(self.where_op(exact, signed_zero, rem))
+    }
+
     pub fn div(&mut self, a: ValueId, b: ValueId) -> ValueId {
         let dt = self.dtype(a);
         self.emit1("Div", vec![Some(a), Some(b)], dt, Vec::new())
