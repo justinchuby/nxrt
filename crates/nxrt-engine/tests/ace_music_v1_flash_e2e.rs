@@ -343,9 +343,9 @@ fn music_variants_preserve_code_rows_and_pcm() -> anyhow::Result<()> {
         request.options.max_new_tokens = frames;
         PipelineGenerateRequest::new(request)
     };
-    // Six stable frames first, then two codec hops per DiT pass. Cross
-    // both denoising boundaries (22 and 34) and flush a partial codec tail.
-    let frames = 37;
+    // Six stable frames first, two single advances, then double strides. Cross
+    // the startup boundaries (22, 28, 34) and flush a partial codec tail.
+    let frames = 43;
     let (expected, expected_codes) = {
         let mut default = open(None)?;
         let outputs = default.run_generation_outputs(request(frames))?;
@@ -390,8 +390,8 @@ fn music_variants_preserve_code_rows_and_pcm() -> anyhow::Result<()> {
     }
     let mut stream = open(Some("stream"))?;
     let outputs = stream.run_generation_outputs(request(frames))?;
-    assert_eq!(stream.component_invocations()["audio_decoder"], 7);
-    assert_eq!(stream.component_invocations()["dit_prepare"], 3);
+    assert_eq!(stream.component_invocations()["audio_decoder"], 8);
+    assert_eq!(stream.component_invocations()["dit_prepare"], 4);
     assert_eq!(expected.len(), 2 * frames * 1920);
     assert!(outputs["audio"].to_vec_f32()? == expected);
     Ok(())

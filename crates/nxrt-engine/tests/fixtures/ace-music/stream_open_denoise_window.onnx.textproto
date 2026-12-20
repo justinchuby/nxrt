@@ -3,101 +3,144 @@ graph {
   node {
     input: "index"
     input: "const_1d_0"
-    output: "v_Mul_0"
-    name: "Mul_node_0"
+    output: "v_Min_0"
+    name: "Min_node_0"
+    op_type: "Min"
+  }
+  node {
+    input: "v_Min_0"
+    input: "const_1d_1"
+    output: "v_Mul_1"
+    name: "Mul_node_1"
     op_type: "Mul"
   }
   node {
-    input: "v_Mul_0"
-    input: "const_1d_1"
-    output: "v_Add_1"
-    name: "Add_node_1"
-    op_type: "Add"
-  }
-  node {
-    input: "v_Add_1"
-    input: "const_1d_2"
+    input: "index"
+    input: "v_Min_0"
     output: "v_Sub_2"
     name: "Sub_node_2"
     op_type: "Sub"
   }
   node {
-    input: "const_1d_3"
     input: "v_Sub_2"
-    output: "v_Max_3"
-    name: "Max_node_3"
+    input: "const_1d_2"
+    output: "v_Mul_3"
+    name: "Mul_node_3"
+    op_type: "Mul"
+  }
+  node {
+    input: "v_Mul_1"
+    input: "v_Mul_3"
+    output: "v_Add_4"
+    name: "Add_node_4"
+    op_type: "Add"
+  }
+  node {
+    input: "v_Add_4"
+    input: "const_1d_3"
+    output: "v_Add_5"
+    name: "Add_node_5"
+    op_type: "Add"
+  }
+  node {
+    input: "index"
+    input: "const_1d_0"
+    output: "v_Greater_6"
+    name: "Greater_node_6"
+    op_type: "Greater"
+  }
+  node {
+    input: "v_Greater_6"
+    input: "const_1d_4"
+    input: "const_1d_5"
+    output: "v_Where_7"
+    name: "Where_node_7"
+    op_type: "Where"
+  }
+  node {
+    input: "v_Add_5"
+    input: "v_Where_7"
+    output: "v_Sub_8"
+    name: "Sub_node_8"
+    op_type: "Sub"
+  }
+  node {
+    input: "const_1d_6"
+    input: "v_Sub_8"
+    output: "v_Max_9"
+    name: "Max_node_9"
     op_type: "Max"
   }
   node {
     input: "codes"
-    output: "v_Shape_4"
-    name: "Shape_node_4"
+    output: "v_Shape_10"
+    name: "Shape_node_10"
     op_type: "Shape"
   }
   node {
-    input: "v_Shape_4"
-    input: "v_Add_1"
-    output: "v_Min_5"
-    name: "Min_node_5"
+    input: "v_Shape_10"
+    input: "v_Add_5"
+    output: "v_Min_11"
+    name: "Min_node_11"
     op_type: "Min"
   }
   node {
     input: "noise"
-    input: "v_Max_3"
-    input: "v_Min_5"
-    input: "const_1d_3"
+    input: "v_Max_9"
+    input: "v_Min_11"
+    input: "const_1d_6"
     output: "noise_window"
-    name: "Slice_node_6"
+    name: "Slice_node_12"
     op_type: "Slice"
   }
   node {
     input: "song"
-    input: "v_Max_3"
-    input: "v_Min_5"
-    input: "const_1d_3"
+    input: "v_Max_9"
+    input: "v_Min_11"
+    input: "const_1d_6"
     output: "reference"
-    name: "Slice_node_7"
+    name: "Slice_node_13"
     op_type: "Slice"
   }
   node {
     input: "noise_window"
-    output: "v_Shape_8"
-    name: "Shape_node_8"
+    output: "v_Shape_14"
+    name: "Shape_node_14"
     op_type: "Shape"
   }
   node {
-    input: "v_Shape_8"
-    output: "v_ConstantOfShape_9"
-    name: "ConstantOfShape_node_9"
+    input: "v_Shape_14"
+    output: "v_ConstantOfShape_15"
+    name: "ConstantOfShape_node_15"
     op_type: "ConstantOfShape"
   }
   node {
     input: "noise_window"
-    input: "const_1d_3"
-    output: "v_Unsqueeze_10"
-    name: "Unsqueeze_node_10"
+    input: "const_1d_6"
+    output: "v_Unsqueeze_16"
+    name: "Unsqueeze_node_16"
     op_type: "Unsqueeze"
   }
   node {
-    input: "v_ConstantOfShape_9"
-    input: "const_1d_3"
-    output: "v_Unsqueeze_11"
-    name: "Unsqueeze_node_11"
+    input: "v_ConstantOfShape_15"
+    input: "const_1d_6"
+    output: "v_Unsqueeze_17"
+    name: "Unsqueeze_node_17"
     op_type: "Unsqueeze"
   }
   node {
-    input: "v_ConstantOfShape_9"
-    input: "const_1d_3"
-    output: "v_Unsqueeze_12"
-    name: "Unsqueeze_node_12"
+    input: "v_ConstantOfShape_15"
+    input: "const_1d_6"
+    output: "v_Unsqueeze_18"
+    name: "Unsqueeze_node_18"
     op_type: "Unsqueeze"
   }
   node {
-    input: "v_Unsqueeze_10"
-    input: "v_Unsqueeze_11"
-    input: "v_Unsqueeze_12"
+    input: "v_Unsqueeze_16"
+    input: "v_Unsqueeze_17"
+    input: "v_Unsqueeze_18"
     output: "seed"
-    name: "Concat_node_13"
+    name: "Concat_node_19"
     op_type: "Concat"
     attribute {
       name: "axis"
@@ -106,70 +149,70 @@ graph {
     }
   }
   node {
-    input: "v_Max_3"
-    input: "const_1d_3"
-    output: "v_Squeeze_14"
-    name: "Squeeze_node_14"
+    input: "v_Max_9"
+    input: "const_1d_6"
+    output: "v_Squeeze_20"
+    name: "Squeeze_node_20"
     op_type: "Squeeze"
   }
   node {
-    input: "v_Min_5"
-    input: "const_1d_3"
-    output: "v_Squeeze_15"
-    name: "Squeeze_node_15"
+    input: "v_Min_11"
+    input: "const_1d_6"
+    output: "v_Squeeze_21"
+    name: "Squeeze_node_21"
     op_type: "Squeeze"
   }
   node {
-    input: "v_Squeeze_14"
-    input: "v_Squeeze_15"
+    input: "v_Squeeze_20"
+    input: "v_Squeeze_21"
     input: "const_1_i64"
     output: "rows"
-    name: "Range_node_16"
+    name: "Range_node_22"
     op_type: "Range"
   }
   node {
     input: "index"
-    input: "const_1d_3"
-    output: "v_Equal_17"
-    name: "Equal_node_17"
+    input: "const_1d_6"
+    output: "v_Equal_23"
+    name: "Equal_node_23"
     op_type: "Equal"
   }
   node {
-    input: "v_Equal_17"
-    input: "const_1d_3"
-    input: "const_1d_5"
-    output: "v_Where_18"
-    name: "Where_node_18"
+    input: "v_Equal_23"
+    input: "const_1d_6"
+    input: "const_1d_0"
+    output: "v_Where_24"
+    name: "Where_node_24"
     op_type: "Where"
   }
   node {
     input: "rows"
-    input: "v_Max_3"
-    output: "v_Sub_19"
-    name: "Sub_node_19"
+    input: "v_Max_9"
+    output: "v_Sub_25"
+    name: "Sub_node_25"
     op_type: "Sub"
   }
   node {
-    input: "v_Sub_19"
-    input: "v_Where_18"
-    output: "v_Less_20"
-    name: "Less_node_20"
+    input: "v_Sub_25"
+    input: "v_Where_24"
+    output: "v_Less_26"
+    name: "Less_node_26"
     op_type: "Less"
   }
   node {
-    input: "v_Less_20"
-    input: "const_1d_6"
+    input: "v_Less_26"
+    input: "const_1d_8"
     output: "mask"
-    name: "Unsqueeze_node_21"
+    name: "Unsqueeze_node_27"
     op_type: "Unsqueeze"
   }
   node {
     input: "codes"
-    input: "v_Max_3"
-    input: "v_Min_5"
-    input: "const_1d_3"
+    input: "v_Max_9"
+    input: "v_Min_11"
+    input: "const_1d_6"
     output: "codes_window"
-    name: "Slice_node_22"
+    name: "Slice_node_28"
     op_type: "Slice"
   }
   name: "stream_open_denoise_window"
@@ -177,24 +220,42 @@ graph {
     dims: 1
     data_type: 7
     name: "const_1d_0"
-    raw_data: "\014\000\000\000\000\000\000\000"
+    raw_data: "\002\000\000\000\000\000\000\000"
   }
   initializer {
     dims: 1
     data_type: 7
     name: "const_1d_1"
-    raw_data: "\026\000\000\000\000\000\000\000"
+    raw_data: "\006\000\000\000\000\000\000\000"
   }
   initializer {
     dims: 1
     data_type: 7
     name: "const_1d_2"
-    raw_data: "\036\000\000\000\000\000\000\000"
+    raw_data: "\014\000\000\000\000\000\000\000"
   }
   initializer {
     dims: 1
     data_type: 7
     name: "const_1d_3"
+    raw_data: "\026\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_4"
+    raw_data: "\036\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_5"
+    raw_data: "\030\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_6"
     raw_data: "\000\000\000\000\000\000\000\000"
   }
   initializer {
@@ -205,13 +266,7 @@ graph {
   initializer {
     dims: 1
     data_type: 7
-    name: "const_1d_5"
-    raw_data: "\002\000\000\000\000\000\000\000"
-  }
-  initializer {
-    dims: 1
-    data_type: 7
-    name: "const_1d_6"
+    name: "const_1d_8"
     raw_data: "\001\000\000\000\000\000\000\000"
   }
   input {
@@ -418,11 +473,14 @@ graph {
     }
   }
   value_info {
-    name: "const_1_i64"
+    name: "const_1d_4"
     type {
       tensor_type {
         elem_type: 7
         shape {
+          dim {
+            dim_value: 1
+          }
         }
       }
     }
@@ -454,7 +512,17 @@ graph {
     }
   }
   value_info {
-    name: "v_Mul_0"
+    name: "const_1_i64"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_8"
     type {
       tensor_type {
         elem_type: 7
@@ -467,7 +535,20 @@ graph {
     }
   }
   value_info {
-    name: "v_Add_1"
+    name: "v_Min_0"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Mul_1"
     type {
       tensor_type {
         elem_type: 7
@@ -493,7 +574,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Max_3"
+    name: "v_Mul_3"
     type {
       tensor_type {
         elem_type: 7
@@ -506,7 +587,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Shape_4"
+    name: "v_Add_4"
     type {
       tensor_type {
         elem_type: 7
@@ -519,7 +600,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Min_5"
+    name: "v_Add_5"
     type {
       tensor_type {
         elem_type: 7
@@ -532,105 +613,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Shape_8"
-    type {
-      tensor_type {
-        elem_type: 7
-        shape {
-          dim {
-            dim_value: 2
-          }
-        }
-      }
-    }
-  }
-  value_info {
-    name: "v_ConstantOfShape_9"
-    type {
-      tensor_type {
-        elem_type: 1
-        shape {
-          dim {
-          }
-          dim {
-          }
-        }
-      }
-    }
-  }
-  value_info {
-    name: "v_Unsqueeze_10"
-    type {
-      tensor_type {
-        elem_type: 1
-        shape {
-          dim {
-            dim_value: 1
-          }
-          dim {
-          }
-          dim {
-          }
-        }
-      }
-    }
-  }
-  value_info {
-    name: "v_Unsqueeze_11"
-    type {
-      tensor_type {
-        elem_type: 1
-        shape {
-          dim {
-            dim_value: 1
-          }
-          dim {
-          }
-          dim {
-          }
-        }
-      }
-    }
-  }
-  value_info {
-    name: "v_Unsqueeze_12"
-    type {
-      tensor_type {
-        elem_type: 1
-        shape {
-          dim {
-            dim_value: 1
-          }
-          dim {
-          }
-          dim {
-          }
-        }
-      }
-    }
-  }
-  value_info {
-    name: "v_Squeeze_14"
-    type {
-      tensor_type {
-        elem_type: 7
-        shape {
-        }
-      }
-    }
-  }
-  value_info {
-    name: "v_Squeeze_15"
-    type {
-      tensor_type {
-        elem_type: 7
-        shape {
-        }
-      }
-    }
-  }
-  value_info {
-    name: "v_Equal_17"
+    name: "v_Greater_6"
     type {
       tensor_type {
         elem_type: 9
@@ -643,7 +626,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Where_18"
+    name: "v_Where_7"
     type {
       tensor_type {
         elem_type: 7
@@ -656,7 +639,183 @@ graph {
     }
   }
   value_info {
-    name: "v_Sub_19"
+    name: "v_Sub_8"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Max_9"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Shape_10"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Min_11"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Shape_14"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 2
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_ConstantOfShape_15"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+          }
+          dim {
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Unsqueeze_16"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+          }
+          dim {
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Unsqueeze_17"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+          }
+          dim {
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Unsqueeze_18"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+          }
+          dim {
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Squeeze_20"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Squeeze_21"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Equal_23"
+    type {
+      tensor_type {
+        elem_type: 9
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Where_24"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Sub_25"
     type {
       tensor_type {
         elem_type: 7
@@ -668,7 +827,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Less_20"
+    name: "v_Less_26"
     type {
       tensor_type {
         elem_type: 9
