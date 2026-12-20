@@ -492,18 +492,15 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let ab_diff = ctx.builder.sub(a_v, b_v);
             let abs_diff = ctx.builder.abs(ab_diff);
             let diff = ctx.builder.neg(abs_diff);
-            let one = ctx.builder.const_scalar(1.0, dt)?;
             if target == "aten.logaddexp.default" {
                 let e = ctx.builder.exp(diff);
-                let one_e = ctx.builder.add(one, e);
-                let l = ctx.builder.log(one_e);
+                let l = ctx.builder.log1p(e);
                 Ok(vec![ctx.builder.add(m, l)])
             } else {
                 let two = ctx.builder.const_scalar(2.0, dt)?;
                 let ln2 = ctx.builder.const_scalar(std::f64::consts::LN_2, dt)?;
                 let p = ctx.builder.pow(two, diff);
-                let one_p = ctx.builder.add(one, p);
-                let log_p = ctx.builder.log(one_p);
+                let log_p = ctx.builder.log1p(p);
                 let l = ctx.builder.div(log_p, ln2);
                 Ok(vec![ctx.builder.add(m, l)])
             }
