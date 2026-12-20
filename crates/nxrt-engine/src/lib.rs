@@ -274,7 +274,7 @@ pub use pipeline::{
     PipelineGenerateRequest, PipelineTensors, RowPlan, RowScopedState, RowTable,
     StagedOutputCheckpoint, StagedOutputObservation, StagedOutputObservationError,
     ToolCallStagedOutputObserver, WorkflowSessionCheckpoint, WorkflowStateValue,
-    is_missing_required_input, select_portable_adapter_source, validate_pipeline_backend_request,
+    is_missing_required_input, select_portable_adapter_source,
 };
 pub use sampling::{CategoricalSampler, GreedySampler, Sampler};
 pub use speculative::{

@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Engine configuration is explicit. Never reopen a graph or read an environment variable to infer a decoder backend.
 - Every build provides Native CPU execution. Keep accelerator features independent of basic session availability.
 - Core GenAI orchestration: unified turn transactions, decode/prefill loops, sampling, speculative decoding, pipeline execution, and backend selection.
 - Text-level reasoning control resolution against the authored template and tokenizer; surfaces own wire aliases and request defaults.

@@ -310,9 +310,6 @@ impl Default for KvConnectorConfig {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EngineDecodeBackend {
-    /// Use the native runtime for models containing native-only operators;
-    /// otherwise use ONNX Runtime.
-    Auto,
     /// Explicit ONNX Runtime reference backend for tests and comparisons.
     Ort,
     /// Always use the native runtime.
@@ -325,7 +322,6 @@ impl EngineDecodeBackend {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Auto => "auto",
             Self::Ort => "ort",
             Self::Native => "native",
         }
@@ -337,11 +333,10 @@ impl std::str::FromStr for EngineDecodeBackend {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "auto" => Ok(Self::Auto),
             "ort" => Ok(Self::Ort),
             "native" => Ok(Self::Native),
             _ => Err(format!(
-                "invalid decode backend {value:?}; expected one of: auto, ort, native"
+                "invalid decode backend {value:?}; expected one of: native, ort"
             )),
         }
     }
@@ -825,14 +820,8 @@ pub struct EngineConfig {
     #[doc(hidden)]
     pub __test_hooks: EngineTestHooks,
 
-    /// Native is the production default; ORT and Auto are explicit reference
-    /// modes for tests and comparisons.
-    /// Decoder execution backend. [`EngineDecodeBackend::Auto`] preserves ORT
-    /// for existing models and selects native execution only when required.
-    ///
-    /// When this remains `Auto`, `ONNX_GENAI_BACKEND` may select `auto`, `ort`,
-    /// or `native` instead. An explicit `Ort` or `Native` value always takes
-    /// precedence over the environment variable.
+    /// Native by default. Reference callers must explicitly select ORT.
+    /// Library configuration never consults the caller's environment for a backend.
     pub decode_backend: EngineDecodeBackend,
     /// Explicit authored model-package variant. Flat directories reject a selector.
     pub package_variant: Option<String>,
@@ -953,8 +942,6 @@ pub struct EngineConfig {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendConfig {
-    /// Automatic backend selection (`ONNX_GENAI_BACKEND` may override).
-    Auto,
     /// Explicit ONNX Runtime reference backend.
     Ort,
     /// Native execution backend with its applicable device, batch, and precision settings.
@@ -971,12 +958,8 @@ impl EngineConfig {
     #[must_use]
     pub fn with_backend_config(mut self, backend: BackendConfig) -> Self {
         match backend {
-            BackendConfig::Auto | BackendConfig::Ort => {
-                self.decode_backend = match backend {
-                    BackendConfig::Auto => EngineDecodeBackend::Auto,
-                    BackendConfig::Ort => EngineDecodeBackend::Ort,
-                    BackendConfig::Native { .. } => unreachable!(),
-                };
+            BackendConfig::Ort => {
+                self.decode_backend = EngineDecodeBackend::Ort;
                 self.native_device = None;
                 self.native_decode_batch = None;
                 {

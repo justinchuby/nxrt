@@ -55,7 +55,6 @@ enum ExecutionProvider {
 enum DecodeBackend {
     Native,
     Ort,
-    Auto,
 }
 
 impl DecodeBackend {
@@ -63,7 +62,6 @@ impl DecodeBackend {
         match self {
             Self::Native => "native",
             Self::Ort => "ort",
-            Self::Auto => "auto",
         }
     }
 }
@@ -73,7 +71,6 @@ impl From<DecodeBackend> for EngineDecodeBackend {
         match backend {
             DecodeBackend::Native => Self::Native,
             DecodeBackend::Ort => Self::Ort,
-            DecodeBackend::Auto => Self::Auto,
         }
     }
 }
@@ -137,7 +134,7 @@ struct Args {
     decode_skip: usize,
     #[arg(long, value_enum, default_value_t = ExecutionProvider::Cpu)]
     ep: ExecutionProvider,
-    /// Decoder backend used by the engine timing path. ORT and auto require
+    /// Decoder backend used by the engine timing path. ORT requires
     /// --features bench-native,bench-ort (plus cuda for --ep cuda).
     #[arg(long, value_enum, default_value_t = DecodeBackend::Native)]
     backend: DecodeBackend,
@@ -746,7 +743,7 @@ fn median(values: &mut [f64]) -> f64 {
 
 fn validate_backend(args: &Args) -> Result<()> {
     #[cfg(not(feature = "bench-ort"))]
-    if matches!(args.backend, DecodeBackend::Ort | DecodeBackend::Auto) {
+    if matches!(args.backend, DecodeBackend::Ort) {
         bail!(
             "ORT backend requires building profile_native with \
              `--features bench-native,bench-ort,cuda` for CUDA \
@@ -3087,7 +3084,7 @@ fn run_steady(args: &Args, model_dir: &Path, device: NativeDecodeDevice) -> Resu
     print_backend_label(args.backend);
     println!("profile_native: {}", describe_sampling(args));
     println!("profile_native: {}", describe_speculative(args));
-    if matches!(args.backend, DecodeBackend::Ort | DecodeBackend::Auto) {
+    if matches!(args.backend, DecodeBackend::Ort) {
         configure_ort_provider(args)?;
     }
 
@@ -3128,7 +3125,6 @@ fn run_steady(args: &Args, model_dir: &Path, device: NativeDecodeDevice) -> Resu
             match engine.decode_backend() {
                 EngineDecodeBackend::Native => "native",
                 EngineDecodeBackend::Ort => "ort",
-                EngineDecodeBackend::Auto => "auto",
                 _ => "other",
             }
         );
@@ -3393,7 +3389,7 @@ fn run_pipeline(args: &Args, model_dir: &Path) -> Result<()> {
         args.runs
     );
     print_backend_label(args.backend);
-    if matches!(args.backend, DecodeBackend::Ort | DecodeBackend::Auto) {
+    if matches!(args.backend, DecodeBackend::Ort) {
         configure_ort_provider(args)?;
     }
 
@@ -4013,7 +4009,6 @@ mod tests {
         for (value, expected) in [
             ("native", DecodeBackend::Native),
             ("ort", DecodeBackend::Ort),
-            ("auto", DecodeBackend::Auto),
         ] {
             let args = Args::try_parse_from(["profile_native", "--synthetic", "--backend", value])
                 .unwrap();

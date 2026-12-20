@@ -1120,7 +1120,6 @@ fn build_selected_handle(
         }
     };
     if let Some(directory) = composite {
-        nxrt_engine::validate_pipeline_backend_request(config.engine_config.decode_backend)?;
         // The directory already parsed this package's metadata; re-reading it
         // here could disagree with the pipeline built from it.
         let model_max_context = directory

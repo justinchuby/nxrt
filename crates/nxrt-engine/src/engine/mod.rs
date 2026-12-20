@@ -1226,14 +1226,10 @@ mod tests {
     }
 
     #[test]
-    fn backend_and_control_flow_scans_parse_textproto_fixture() -> anyhow::Result<()> {
+    fn control_flow_scan_parses_textproto_fixture() -> anyhow::Result<()> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm/model.onnx.textproto");
 
-        assert!(!model_requires_native_backend(
-            &path,
-            &nxrt_loader::OnnxLoadLimits::default()
-        )?);
         assert!(
             !model_has_control_flow_nodes(&path, &nxrt_loader::OnnxLoadLimits::default()).unwrap()
         );
@@ -1241,89 +1237,20 @@ mod tests {
     }
 
     #[test]
-    fn auto_backend_detection_reads_onnx_node_types_not_incidental_strings() {
-        use nxrt_loader::proto::{
-            ModelProto,
-            onnx::{GraphProto, NodeProto, OperatorSetIdProto},
-        };
-
-        let mut model = ModelProto {
-            producer_name: "BlockQuantizedMatMul appears only in metadata".to_string(),
-            graph: Some(GraphProto::default()),
-            ..ModelProto::default()
-        };
-        assert!(!model_proto_requires_native_backend(&model));
-
-        model.graph.as_mut().unwrap().node.push(NodeProto {
-            domain: "pkg.nxrt._private".to_string(),
-            op_type: "BlockQuantizedMatMul".to_string(),
-            ..NodeProto::default()
-        });
-        model.opset_import.push(OperatorSetIdProto {
-            domain: "pkg.nxrt._private".to_string(),
-            version: 1,
-        });
-        assert!(model_proto_requires_native_backend(&model));
-
-        model.graph.as_mut().unwrap().node[0].domain = "example.wrong.domain".to_string();
-        assert!(!model_proto_requires_native_backend(&model));
-
-        model.graph.as_mut().unwrap().node[0].domain = "pkg.nxrt._private".to_string();
-        model.opset_import[0].version = 2;
-        assert!(!model_proto_requires_native_backend(&model));
-    }
-
-    #[test]
-    fn backend_env_values_are_case_insensitive_and_reject_unknown_values() {
+    fn backend_choice_is_explicit_and_defaults_to_native() {
         assert_eq!(
-            parse_backend_env("AuTo").unwrap(),
-            EngineDecodeBackend::Auto
-        );
-        assert_eq!(parse_backend_env("ORT").unwrap(), EngineDecodeBackend::Ort);
-        assert_eq!(
-            parse_backend_env("native").unwrap(),
+            EngineConfig::default().decode_backend,
             EngineDecodeBackend::Native
         );
-        assert_eq!(
-            requested_decode_backend_with_env(EngineDecodeBackend::Auto, || {
-                Ok(Some("nAtIvE".to_owned()))
-            })
-            .unwrap(),
-            EngineDecodeBackend::Native
-        );
-
-        let error = parse_backend_env("cuda").unwrap_err().to_string();
-        assert!(error.contains("ONNX_GENAI_BACKEND"), "{error}");
-        assert!(error.contains("auto, ort, native"), "{error}");
-    }
-
-    #[test]
-    fn explicit_backend_ignores_env_and_auto_honors_it() {
-        assert_eq!(
-            requested_decode_backend_with_env(EngineDecodeBackend::Ort, || {
-                Err(anyhow::anyhow!("unreadable environment value"))
-            })
-            .unwrap(),
-            EngineDecodeBackend::Ort
-        );
-        assert_eq!(
-            requested_decode_backend_with_env(EngineDecodeBackend::Native, || {
-                panic!("explicit backend must not read ONNX_GENAI_BACKEND")
-            })
-            .unwrap(),
-            EngineDecodeBackend::Native
-        );
-        assert_eq!(
-            requested_decode_backend_with_env(EngineDecodeBackend::Auto, || {
-                Ok(Some("ort".to_owned()))
-            })
-            .unwrap(),
-            EngineDecodeBackend::Ort
-        );
-        assert_eq!(
-            requested_decode_backend_with_env(EngineDecodeBackend::Auto, || Ok(None)).unwrap(),
-            EngineDecodeBackend::Auto
-        );
+        assert_eq!("ORT".parse(), Ok(EngineDecodeBackend::Ort));
+        assert_eq!("nAtIvE".parse(), Ok(EngineDecodeBackend::Native));
+        for value in ["auto", "cuda"] {
+            let error = value.parse::<EngineDecodeBackend>().unwrap_err();
+            assert!(
+                error.contains(value) && error.contains("native, ort"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -1339,15 +1266,21 @@ mod tests {
     }
 
     #[test]
-    fn forced_native_load_or_run_failure_includes_ort_switch_hint() {
+    fn native_failure_preserves_cause_without_recommending_ort() {
         let error = augment_backend_error::<()>(
-            Err(anyhow::anyhow!("simulated native decoder load/run failure")),
+            Err(anyhow::anyhow!("missing kernel")),
             EngineDecodeBackend::Native,
         )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("EngineDecodeBackend::Ort"), "{error}");
-        assert!(error.contains("ONNX_GENAI_BACKEND=ort"), "{error}");
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("missing kernel") && message.contains("Native"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("ORT") && !message.contains("=ort"),
+            "{message}"
+        );
     }
 
     #[test]

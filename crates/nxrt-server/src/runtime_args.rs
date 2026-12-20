@@ -197,10 +197,10 @@ pub struct EngineArgs {
     #[arg(long = "speculative-aliases", env = "ONNX_GENAI_SPECULATIVE_ALIASES")]
     pub speculative_aliases: bool,
 
-    /// Decoder backend: native by default; ort/auto are reference test modes.
+    /// Decoder backend: native by default. Use ort only for reference testing.
     #[arg(
         long,
-        value_name = "auto|ort|native",
+        value_name = "native|ort",
         env = "ONNX_GENAI_BACKEND",
         value_parser = parse_decode_backend,
         default_value = "native"
@@ -564,17 +564,6 @@ impl EngineArgs {
         }
         config.kv_cache_block_tokens = self.kv_cache_block_tokens.map(NonZeroUsize::get);
         Ok(config)
-    }
-
-    /// Naming a device implies the native backend.
-    ///
-    /// `--device cuda:0` is only meaningful to the native decoder, so asking for
-    /// one and leaving `--backend` at `auto` used to run on ORT and ignore the
-    /// device silently. `serve` already worked this way — naming a device
-    /// selected the backend as a side effect — and that behaviour is the one
-    /// users expect, so it now applies everywhere.
-    pub fn resolved_backend(&self) -> EngineDecodeBackend {
-        nxrt_serving::runtime_args::resolved_backend(self.backend, self.device)
     }
 }
 
@@ -1047,14 +1036,14 @@ mod tests {
 
     #[test]
     fn decode_backends_are_named_by_the_engine_not_guessed() {
-        assert_eq!(parse_decode_backend("auto"), Ok(EngineDecodeBackend::Auto));
+        assert!(parse_decode_backend("auto").is_err());
         assert_eq!(parse_decode_backend("ort"), Ok(EngineDecodeBackend::Ort));
         assert_eq!(
             parse_decode_backend("native"),
             Ok(EngineDecodeBackend::Native)
         );
         let error = parse_decode_backend("cuda").expect_err("not a backend");
-        assert!(error.contains("auto, ort, or native"), "{error}");
+        assert!(error.contains("native or ort"), "{error}");
         assert_eq!(decode_backend_name(EngineDecodeBackend::Native), "native");
     }
 
@@ -1102,7 +1091,10 @@ mod tests {
             device: Some(DeviceChoice::Cuda(Some(6))),
             ..EngineArgs::default()
         };
-        assert_eq!(args.resolved_backend(), EngineDecodeBackend::Native);
+        assert_eq!(
+            args.to_config().unwrap().decode_backend,
+            EngineDecodeBackend::Native
+        );
     }
 
     #[test]
@@ -1112,13 +1104,16 @@ mod tests {
             device: Some(DeviceChoice::Cuda(None)),
             ..EngineArgs::default()
         };
-        assert_eq!(args.resolved_backend(), EngineDecodeBackend::Ort);
+        assert_eq!(
+            args.to_config().unwrap().decode_backend,
+            EngineDecodeBackend::Ort
+        );
     }
 
     #[test]
     fn no_device_leaves_the_backend_alone() {
         assert_eq!(
-            EngineArgs::default().resolved_backend(),
+            EngineArgs::default().to_config().unwrap().decode_backend,
             EngineDecodeBackend::Native
         );
     }

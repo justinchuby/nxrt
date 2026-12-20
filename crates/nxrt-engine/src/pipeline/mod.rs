@@ -4,8 +4,8 @@ use crate::decode::clone_value;
 use crate::engine::{
     EngineConfig, EngineResourceGovernor, Holder, MemoryStrategyPlanInput, WorkflowPackageConfig,
     admit_keyed_weight_backend, build_memory_strategy_plan, combine_graph_memory,
-    component_governor, log_memory_strategy_plan, requested_decode_backend,
-    resolve_memory_strategy_hot_tier_bytes, resolve_vram_limit_bytes,
+    component_governor, log_memory_strategy_plan, resolve_memory_strategy_hot_tier_bytes,
+    resolve_vram_limit_bytes,
 };
 use crate::memory_authority::{MemoryAuthorityProvider, SharedMemoryAuthorityProvider};
 use crate::{EngineDecodeBackend, GeneratePrompt, GenerateRequest, MemoryStrategyPlan, TokenId};
@@ -869,19 +869,6 @@ impl Drop for WorkflowRuntime {
     }
 }
 
-/// Validate an explicit pipeline backend request without touching model files.
-///
-/// The universal workflow interpreter is backend-neutral: it drives every
-/// declared component through a seam that either an ORT `Session` or a native
-/// `InferenceSession` fulfills (see `docs/architecture/NATIVE_WORKFLOW_BACKEND.md`).
-/// Native sessions are available in every build.
-pub fn validate_pipeline_backend_request(
-    requested: EngineDecodeBackend,
-) -> anyhow::Result<EngineDecodeBackend> {
-    let backend = requested_decode_backend(requested)?;
-    Ok(backend)
-}
-
 fn workflow_initializer_reservation_bytes(
     source_session_bytes: u64,
     linked_session_initializer_bytes: u64,
@@ -1620,7 +1607,7 @@ impl WorkflowRuntime {
     ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
         let config = config.into_inner();
         session_options.onnx_load_limits = config.onnx_load_limits;
-        let mut decode_backend = validate_pipeline_backend_request(config.decode_backend)?;
+        let mut decode_backend = config.decode_backend;
         let mut capability_error = None;
         let mut admitted_execution = None;
         let directory = match PipelineModelDirectory::load_with_metadata_preflight_and_selection(
