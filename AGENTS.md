@@ -8,3 +8,9 @@ Read [`RULES.md`](RULES.md). It binds every human contributor and every AI agent
 When working inside a crate under `crates/<name>/`, also read that crate's `AGENTS.md` for its ownership, non-goals, and dependency boundary (Rule 7).
 
 Follow Conventional Commits when creating a PR.
+
+Use [Bazel](bazel/README.md) by default for local development builds and the
+available Bazel tests. Use Cargo for the full test matrix, feature-specific
+builds, packaging and releases. After changing manifests, run
+`python bazel/generate.py`, then `bazelisk test //...` and review both the
+inventory and lockfile changes.

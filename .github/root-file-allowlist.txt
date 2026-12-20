@@ -50,6 +50,7 @@
 .cargo
 .github
 .squad
+bazel
 conformance
 crates
 docs

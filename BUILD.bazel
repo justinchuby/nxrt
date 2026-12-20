@@ -1,8 +1,7 @@
 load("@crates//:crates.bzl", "all_crate_deps", "crate_edition")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load("@rules_rust//rust:defs.bzl", "rust_test")
-load("@rules_shell//shell:sh_test.bzl", "sh_test")
-load("//scripts/bazel:workspace.bzl", "workspace_crates")
+load("//bazel:workspace.bzl", "workspace_crates")
 
 # Generate the same prost bindings and serialized descriptor as Cargo.
 cargo_build_script(
@@ -42,7 +41,7 @@ cargo_build_script(
     build_script_env = {"CARGO_MANIFEST_DIR": "crates/nxrt-cpuinfo"},
     build_script_env_files = ["@cmake_tool//:cmake.env"],
     crate_root = "crates/nxrt-cpuinfo/build.rs",
-    data = ["@cmake_tool//:cmake"] + glob(
+    data = ["@cmake_tool//:tool"] + glob(
         ["crates/nxrt-cpuinfo/vendor/cpuinfo/**"],
         allow_empty = True,  # build.rs diagnoses an uninitialized submodule.
         exclude = [
@@ -111,10 +110,16 @@ rust_test(
     size = "small",
     srcs = ["crates/nxrt-cli/tests/prompt_e2e.rs"],
     edition = "2024",
-    rustc_env = {
-        "CARGO_BIN_EXE_nxrt": "./nxrt",
-        "CARGO_MANIFEST_DIR": "crates/nxrt-cli",
-    },
+    rustc_env = select({
+        "@platforms//os:windows": {
+            "CARGO_BIN_EXE_nxrt": "./nxrt.exe",
+            "CARGO_MANIFEST_DIR": "crates/nxrt-cli",
+        },
+        "//conditions:default": {
+            "CARGO_BIN_EXE_nxrt": "./nxrt",
+            "CARGO_MANIFEST_DIR": "crates/nxrt-cli",
+        },
+    }),
     tags = ["manual"],
 )
 
@@ -143,28 +148,34 @@ rust_test(
     crate = ":nxrt-cpuinfo",
 )
 
-sh_test(
+rust_test(
     name = "nxrt-cli-prompt",
     size = "small",
-    srcs = ["//scripts/bazel:model_test.sh"],
+    srcs = ["//bazel:model_test.rs"],
     args = [
         "$(rootpath :nxrt-cli-prompt-harness)",
         "tiny-llm",
         "$(rootpath :nxrt)",
     ],
+    crate_root = "//bazel:model_test.rs",
     data = [
         ":nxrt",
         ":nxrt-cli-prompt-harness",
     ] + glob(["tests/fixtures/tiny-llm/*"]),
+    edition = "2024",
+    use_libtest_harness = False,
 )
 
-sh_test(
+rust_test(
     name = "nxrt-engine-speculative",
     size = "small",
-    srcs = ["//scripts/bazel:model_test.sh"],
+    srcs = ["//bazel:model_test.rs"],
     args = [
         "$(rootpath :nxrt-engine-speculative-harness)",
         "tiny-native-engine",
     ],
+    crate_root = "//bazel:model_test.rs",
     data = [":nxrt-engine-speculative-harness"] + glob(["tests/fixtures/tiny-native-engine/*"]),
+    edition = "2024",
+    use_libtest_harness = False,
 )

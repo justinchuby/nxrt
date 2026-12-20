@@ -8,11 +8,16 @@ on:
       - ".bazel*"
       - "BUILD.bazel"
       - "MODULE.bazel*"
-      - "scripts/bazel/**"
+      - "bazel/**"
       - "rust-toolchain.toml"
       - "**/Cargo.toml"
       - "Cargo.lock"
-      - "**/build.rs"
+      - "**/build*.rs"
+      - "**/src/**"
+      - "**/tests/**"
+      - "tests/fixtures/**"
+      - "crates/nxrt-server/vendor/llama-chat/assets/**"
+      - "crates/nxrt-ir/proto/**"
       - "crates/nxrt-cpuinfo/vendor/cpuinfo"
 
 permissions:
@@ -20,20 +25,41 @@ permissions:
 
 jobs:
   rust:
-    name: Bazel Rust targets
-    runs-on: ubuntu-24.04
+    name: Bazel Rust targets (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
+      - name: Install Linux bindgen dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
+      - name: Locate Windows libclang
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvm = Join-Path $env:ProgramFiles 'LLVM/bin'
+          if (!(Test-Path (Join-Path $llvm 'libclang.dll'))) {
+            throw 'Install LLVM with libclang.dll for CPUInfo bindings.'
+          }
+          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
       - name: Check the Cargo workspace inventory
+        run: python bazel/generate.py --check
+      - name: Build and test with the pinned Bazel version
+        shell: pwsh
         run: |
-          python3 scripts/bazel/generate.py
-          git diff --exit-code -- scripts/bazel/packages.bzl
-      - name: Build and run the Rust targets with the pinned Bazel version
-        run: |
-          bazelisk test --jobs=4 --lockfile_mode=error //...
-          bazel-bin/nxrt --version
-          bazel-bin/nxrt-server-bin --help
-          bazel-bin/nxrt-router --help
+          $PSNativeCommandUseErrorActionPreference = $true
+          $startup = @()
+          if ($IsWindows) { $startup += '--output_user_root=D:/bz' }
+          $launcher = if (Get-Command bazelisk -ErrorAction SilentlyContinue) { 'bazelisk' } else { 'bazel' }
+          $version = & $launcher --version
+          if ($version -ne "bazel $(Get-Content .bazelversion)") { throw "Unexpected Bazel version $version. Install Bazelisk." }
+          & $launcher @startup test --jobs=4 --lockfile_mode=error //...
+          ./bazel-bin/nxrt --version
+          ./bazel-bin/nxrt-server-bin --help
+          ./bazel-bin/nxrt-router --help
           git diff --exit-code -- Cargo.lock MODULE.bazel.lock

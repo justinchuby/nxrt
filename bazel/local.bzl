@@ -18,8 +18,9 @@ def _cmake_impl(ctx):
     cmake = ctx.which("cmake")
     if not cmake:
         fail("nxrt-cpuinfo requires CMake. Install cmake and add it to PATH.")
-    ctx.symlink(cmake, "cmake")
+    executable = "cmake.exe" if ctx.os.name.startswith("windows") else "cmake"
+    ctx.symlink(cmake, executable)
     ctx.file("cmake.env", "CMAKE=" + str(cmake) + "\n")
-    ctx.file("BUILD.bazel", 'exports_files(["cmake", "cmake.env"])')
+    ctx.file("BUILD.bazel", 'exports_files(["%s", "cmake.env"])' % executable + '\nfilegroup(name="tool", srcs=["%s"], visibility=["//visibility:public"])' % executable)
 
 cmake_tool = repository_rule(implementation = _cmake_impl, local = True, configure = True)

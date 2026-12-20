@@ -63,7 +63,7 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
         "audit",
     ),
     "bazel.yml": (
-        "Bazel Rust targets",
+        "Bazel Rust targets (${{ matrix.os }})",
     ),
     "benchmark.yml": (
         "Kernel micro-benchmarks",

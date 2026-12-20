@@ -2,7 +2,6 @@ module(name = "nxrt")
 
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_rust", version = "0.76.1")
-bazel_dep(name = "rules_shell", version = "0.6.1")
 
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 rust.toolchain(
@@ -37,10 +36,10 @@ crate.from_cargo(
 )
 use_repo(crate, "crates")
 
-mlx_sdk = use_repo_rule("//scripts/bazel:local.bzl", "mlx_sdk")
+mlx_sdk = use_repo_rule("//bazel:local.bzl", "mlx_sdk")
 
 mlx_sdk(name = "mlx_sdk")
 
-cmake_tool = use_repo_rule("//scripts/bazel:local.bzl", "cmake_tool")
+cmake_tool = use_repo_rule("//bazel:local.bzl", "cmake_tool")
 
 cmake_tool(name = "cmake_tool")
