@@ -77,7 +77,8 @@ def audio_quality(path):
 
 def run(args):
     cases = load_cases(json.loads(args.suite.read_text()), json.loads(args.examples.read_text()))
-    pipeline = json.loads((args.package / "planned.yaml").read_text())["pipeline"]
+    variant = "planned_dspark" if args.dspark else "planned"
+    pipeline = json.loads((args.package / f"{variant}.yaml").read_text())["pipeline"]
     settings = pipeline["workflow"]["inputs"]
     steps = settings["package.solver_evaluations"]["default"]
     if steps != 15:
@@ -88,7 +89,7 @@ def run(args):
         "suite_sha256": SUITE_SHA256,
         "package": str(args.package.resolve()),
         "provider": args.mapped_plugin[0] if args.mapped_plugin else "cpu",
-        "mode": "whole", "concurrency": 1, "solver_evaluations": steps,
+        "variant": variant, "mode": "whole", "concurrency": 1, "solver_evaluations": steps,
         "sequence_capacity": settings["package.sequence_capacity"]["default"],
         "external_weight_types": weight_types(args.package, pipeline["workflow"]["components"]),
         "samples": [], "status": "running",
@@ -127,6 +128,7 @@ if __name__ == "__main__":
     parser.add_argument("examples", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--mapped-plugin", nargs=2, metavar=("PROVIDER", "LIBRARY"))
+    parser.add_argument("--dspark", action="store_true", help="Verify draft blocks during music-code generation")
     parser.add_argument("--runner", default="target/release/examples/run_workflow_package")
     try:
         run(parser.parse_args())

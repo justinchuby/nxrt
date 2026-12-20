@@ -128,6 +128,11 @@ The last program also takes standard normal `noise` of shape
 `[frames, latent_width]`. The runner reads the width from metadata and uses
 seed + 1 for the music stage. Both paths share policy and model sessions.
 
+Export with both `--planning` and `--drafter DIR` to include
+`planned_dspark`. Pass `--dspark` to the runner or benchmark to use it.
+Planning and score generation stay autoregressive. The music stage
+verifies draft blocks and commits the accepted prefix of each state.
+
 For the ten-song reference workload, export with `--planning --steps 15
 --lm-positions 24576`. Use the published `suite-v2.json` and `examples.json`
 from ACE-Music-V1-Flash. The runner checks the original digest before loading

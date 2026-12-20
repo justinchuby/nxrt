@@ -27,7 +27,7 @@ def _component(directory, name):
     return audio._component(name, ports(model.graph.input), ports(model.graph.output))
 
 
-def workflow(directory, root, depth):
+def workflow(directory, root, depth, *, policy="verify_policy"):
     """Prefill once, then commit each recurrent visit independently at the policy boundary."""
     if type(depth) is not int or depth < 1:
         raise ValueError(f"Expected a positive target loop depth, got {depth}")
@@ -115,18 +115,20 @@ def workflow(directory, root, depth):
     audio._save_helper(directory, "prefix_positions", positions,
                        {"prefix": (audio.I, [1, "sequence"])}, {"positions": (audio.I, [1, "sequence"])})
     zero = literal("package.zero", audio._contract(audio.COUNT), 0)
-    logits, taps = target(setup, "prefill", "prefix")
+    prefix = root["state"]["sequence"]["initializer"]
+    logits, taps = target(setup, "prefill", prefix)
     first = invoke(setup, "token_policy", "first", {
         "logits": logits, "codes": "empty_codes", "draws": "draws", "index": zero,
     })
-    pos = invoke(setup, "prefix_positions", "prompt", {"prefix": "prefix"})
+    pos = invoke(setup, "prefix_positions", "prompt", {"prefix": prefix})
     seed = invoke(setup, "draft_append", "seed", taps | pos)
     history = {"past." + key: "draft." + key for key in seed}
     policy_inputs = {"codes": "music_codes", "draws": "draws", "index": "cursor"}
     proposals = invoke(body, "draft_propose", "proposal", history | policy_inputs | {"anchor": "anchor"})
     commits = []
     logits, taps = target(body, "verify", proposals["input_ids"], commits)
-    decision = invoke(body, "verify_policy", "decision", policy_inputs | proposals | {"logits": logits})
+    uniforms = {name: name for name in ("accept_draws", "redraws") if name in ports(policy)["inputs"]}
+    decision = invoke(body, policy, "decision", policy_inputs | proposals | uniforms | {"logits": logits})
     body.extend(commits)
     updated = invoke(body, "draft_extend", "extended", history | taps | decision)
     for key, value in seed.items():
@@ -136,7 +138,7 @@ def workflow(directory, root, depth):
         ("music_codes", "updated", "updated"), ("cursor", "accepted_len", "cursor"),
         ("anchor", "token", "token"), ("active", "active", "active"),
     ):
-        carry(cell, ports("verify_policy")["outputs"][port], first[initial], decision[port])
+        carry(cell, ports(policy)["outputs"][port], first[initial], decision[port])
     loop = {"kind": "loop", "steps": body, "carried": carried, "continue_when": "active",
             "max_iterations": "request.max_iterations", "termination": "predicate"}
     return {"inputs": inputs, "outputs": {"audio": root["outputs"]["audio"]},

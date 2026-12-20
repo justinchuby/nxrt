@@ -16,7 +16,7 @@ import numpy as np
 from tokenizers import Tokenizer
 import yaml
 
-from ace_music_sampling import draws_for, noise_for
+from ace_music_sampling import draws_for, noise_for, verification_draws
 from prepare_ace_music_v1_flash import RESERVED, dit_conditions, lm_chat
 
 
@@ -121,6 +121,8 @@ def request_variates(programs, name, seed, count):
     if name == "planned":
         width = programs[program]["inputs"]["noise"]["contract"]["shape"][1]
         values["noise"] = noise_for(stage_seed, count, width)
+        if "accept_draws" in programs[program]["inputs"]:
+            values["accept_draws"], values["redraws"] = verification_draws(stage_seed, count)
     return program, values
 
 
@@ -132,13 +134,17 @@ def session(args):
         raise ValueError(f"Missing lm_tokenizer.json in {package}. Re-export with --planning --only lm metadata")
     lm = Tokenizer.from_file(str(package / "lm_tokenizer.json"))
     dit = Tokenizer.from_file(str(package / "tokenizer.json"))
-    pipeline = json.loads((package / "planned.yaml").read_text())["pipeline"]
+    variant = "planned_dspark" if args.dspark else "planned"
+    path = package / f"{variant}.yaml"
+    if not path.is_file():
+        raise ValueError(f"Missing {path}. Export with --planning and include --drafter for DSpark")
+    pipeline = json.loads(path.read_text())["pipeline"]
     programs = pipeline.get("additional_workflows", {})
     if not {"plan", "abc"}.issubset(programs):
         raise ValueError("Re-export --planning --only metadata to include resident plan and abc programs")
 
     plugin = ["--mapped-plugin", *args.mapped_plugin] if args.mapped_plugin else []
-    command = [args.runner, "--variant", "planned", *plugin, package, "-"]
+    command = [args.runner, "--variant", variant, *plugin, package, "-"]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as worker:
         yield partial(generate, worker, lm, dit, pipeline)
     if worker.returncode:
@@ -225,6 +231,7 @@ if __name__ == "__main__":
     parser.add_argument("--lyrics", type=Path)
     parser.add_argument("--lyrics-language")
     parser.add_argument("--mapped-plugin", nargs=2, metavar=("PROVIDER", "LIBRARY"))
+    parser.add_argument("--dspark", action="store_true", help="Verify draft blocks during music-code generation")
     parser.add_argument("--runner", default="target/release/examples/run_workflow_package")
     try:
         run(parser.parse_args())
