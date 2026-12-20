@@ -2131,6 +2131,11 @@ impl ExecutionProvider for DriftProvider {
                 elementwise::supports(2, shapes, dtypes),
                 "ML Drift FP32 pointwise arithmetic needs compatible broadcast shapes",
             ))
+        } else if matches!(node.op_type.as_str(), "ArgMax" | "ArgMin") {
+            Some((
+                arg_reduce::supports(node, opset, shapes, dtypes),
+                "ML Drift ArgMax and ArgMin need dense FP32 or INT64 inputs with a nonempty axis",
+            ))
         } else if node.is_default_domain() && node.op_type == "Split" {
             let admitted = nxrt_ir::split::Split::parse(node, opset).is_ok_and(|spec| {
                 let Some(data) = shapes.first() else {
@@ -2447,10 +2452,6 @@ impl ExecutionProvider for DriftProvider {
             if matches!(node.op_type.as_str(), "DequantizeLinear" | "QuantizeLinear") {
                 return affine_quantization::AffineQuantization::parse(node, opset, shapes)
                     .is_some_and(|spec| spec.supports(dtypes));
-            }
-            if matches!(node.op_type.as_str(), "ArgMax" | "ArgMin") {
-                return float_inputs
-                    && arg_reduce::ArgReduction::parse(node, opset, shapes).is_some();
             }
             if node.op_type == "BiasGelu" {
                 return float_inputs && region::BiasGelu::new(node, opset, shapes).is_some();
@@ -2926,6 +2927,9 @@ impl ExecutionProvider for DriftProvider {
                 }))
             }));
         }
+        if matches!(node.op_type.as_str(), "ArgMax" | "ArgMin") {
+            return Ok(arg_reduce::prepare(node, opset, Arc::clone(&self.backend)));
+        }
         if node.is_default_domain() && node.op_type == "Split" {
             let spec = nxrt_ir::split::Split::parse(node, opset)
                 .map_err(|reason| EpError::KernelFailed(reason.into()))?;
@@ -3013,9 +3017,6 @@ impl ExecutionProvider for DriftProvider {
             .and_then(|shape| top_k::TopK::parse(node, opset, shape.len()))
         {
             return Ok(top_k.prepare(Arc::clone(&self.backend)));
-        }
-        if let Some(arg) = arg_reduce::ArgReduction::parse(node, opset, shapes) {
-            return arg.compile(Arc::clone(&self.backend), shapes[0].clone());
         }
         if let Some(bias_gelu) = region::BiasGelu::new(node, opset, shapes) {
             return bias_gelu.compile(&self.backend, shapes);
