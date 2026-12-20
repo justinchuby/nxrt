@@ -1531,6 +1531,55 @@ fn emits_and_executes_native_opset29_ops_and_4d_gqa_attention() {
 }
 
 #[test]
+fn unflatten_copies_the_prefix_only_for_positive_last_axis_splits() {
+    for (shape, dim, sizes, output, copy) in [
+        ([2, 3, 12], -1, [3, 4], vec![2, 3, 3, 4], true),
+        ([0, 3, 12], 2, [3, 4], vec![0, 3, 3, 4], true),
+        ([2, 3, 0], 2, [0, 4], vec![2, 3, 0, 4], false),
+        ([2, 6, 4], 1, [2, 3], vec![2, 2, 3, 4], false),
+    ] {
+        let tensor = |name: &str| json!({"as_tensor":{"name":name}});
+        let ep = wrap_ep(
+            json!({
+                "inputs":[tensor("x")], "outputs":[tensor("y")],
+                "nodes":[{"target":"torch.ops.aten.unflatten.int","inputs":[
+                    {"name":"self","arg":tensor("x"),"kind":1},
+                    {"name":"dim","arg":{"as_int":dim},"kind":1},
+                    {"name":"sizes","arg":{"as_ints":sizes},"kind":1}],
+                    "outputs":[tensor("y")],"metadata":{},"name":"unflatten"}],
+                "tensor_values":{"x":dense_meta(7,&shape),"y":dense_meta(7,&output)},
+                "sym_int_values":{}, "sym_bool_values":{}
+            }),
+            json!({
+                "input_specs":[{"user_input":{"arg":tensor("x")}}],
+                "output_specs":[{"user_output":{"arg":tensor("y")}}]
+            }),
+            Some(vec!["x"]),
+        );
+        let mut b = Pt2FixtureBuilder::new("package/");
+        b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
+        let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
+        let nodes = imported.graph.nodes();
+        let reshape = nodes.values().find(|n| n.op_type == "Reshape").unwrap();
+        if copy {
+            assert_eq!(nodes.len(), 1);
+        }
+        assert_eq!(reshape.attr("allowzero").is_none(), copy);
+        let shape = shape.map(|d| d as usize);
+        let data: Vec<_> = (0..shape.iter().product::<usize>())
+            .map(|v| v as f32)
+            .collect();
+        let x = Tensor::from_f32(&shape, &data).unwrap();
+        let outs = native_cpu_session(imported).run(&[("x", &x)]).unwrap();
+        assert_eq!(
+            outs[0].shape,
+            output.iter().map(|&v| v as usize).collect::<Vec<_>>()
+        );
+        assert_eq!(outs[0].to_vec_f32(), data);
+    }
+}
+
+#[test]
 fn flatten_uses_one_node_for_matrix_and_vector_results() {
     for (shape, start, end, output, axis) in [
         ([2, 3, 4], 0, -2, vec![6, 4], Some(2)),
@@ -3119,6 +3168,21 @@ fn sdpa_zero_scale_split_scale_causal_plus_mask_and_efficient_lse_rejection() {
         &json!({"config": {}}),
     );
     let imported = import_pt2_bytes(&fixture.build(), &ImportOptions::default()).unwrap();
+    let nodes = imported.graph.nodes();
+    assert!(
+        !nodes
+            .values()
+            .any(|n| matches!(n.op_type.as_str(), "MatMul" | "Softmax" | "Transpose"))
+    );
+    let attention = nodes.values().find(|n| n.op_type == "Attention").unwrap();
+    assert_eq!(
+        attention.attr("is_causal").and_then(|v| v.as_int()),
+        Some(0)
+    );
+    assert_eq!(
+        imported.graph.value(attention.inputs()[3].unwrap()).dtype(),
+        nxrt_ir::DataType::Bool
+    );
     let mut session = native_cpu_session(imported);
     let query = Tensor::from_f32(&[1, 1, 1, 2], &[0.0, 0.0]).unwrap();
     let outputs = session

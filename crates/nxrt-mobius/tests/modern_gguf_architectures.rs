@@ -4105,8 +4105,7 @@ fn gemma4_kv_shared_layers_run_only_the_output_row_suffix() {
         max_nodes: opts.max_nodes,
         max_inline_bytes: opts.max_inline_bytes,
     };
-    // Without a mask, shared layers attend through an explicit causal mask;
-    // with `attention_mask`, through `nonpad_kv_seqlen` on fixed-capacity KV.
+    // Shared layers use external-cache lengths for both retained and padded KV.
     for mask in [None, Some("attention_mask")] {
         let session = |indices: Option<&str>| {
             let built = module
@@ -4122,6 +4121,17 @@ fn gemma4_kv_shared_layers_run_only_the_output_row_suffix() {
                 )
                 .unwrap();
             let nodes = built.graph.nodes();
+            let shared = nodes
+                .values()
+                .filter(|n| {
+                    n.op_type == "Attention" && n.inputs().get(6).is_some_and(Option::is_some)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(shared.len(), 2);
+            for n in shared {
+                assert_eq!(n.attr("is_causal").and_then(|v| v.as_int()), Some(1));
+                assert!(n.inputs()[3..6].iter().all(Option::is_none));
+            }
             assert!(!nodes.values().any(|n| n.op_type == "ReduceMean"));
             assert!(nodes.values().any(|n| n.op_type == "RMSNormalization"
                 && matches!(n.inputs()[1].and_then(|id| built.graph.initializer(id)),
