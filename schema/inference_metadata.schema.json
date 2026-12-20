@@ -8158,7 +8158,7 @@
     },
     "WorkflowWindowEdge": {
       "additionalProperties": false,
-      "description": "Prefix required by consumer iteration i is min(total, first + i * stride).\nThe source produces one row per iteration. Subsequent producers withhold\na revisable suffix until their final iteration.",
+      "description": "Consumers start at first, advance by the optional startup stride, then\nby the regular stride. All prefixes are capped at the total row count.\nThe source produces one row per iteration. Subsequent producers withhold\na revisable suffix until their final iteration.",
       "properties": {
         "cell": {
           "type": "string"
@@ -8180,6 +8180,16 @@
           },
           "type": "array"
         },
+        "startup": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkflowWindowStartup"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "stride": {
           "format": "uint",
           "minimum": 1,
@@ -8192,6 +8202,27 @@
         "stride",
         "hold_back",
         "inputs"
+      ],
+      "type": "object"
+    },
+    "WorkflowWindowStartup": {
+      "additionalProperties": false,
+      "description": "A finite number of initial advances before the steady stride takes over.",
+      "properties": {
+        "advances": {
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "stride": {
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "advances",
+        "stride"
       ],
       "type": "object"
     }

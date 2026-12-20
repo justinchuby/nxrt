@@ -571,8 +571,11 @@ The workflow manifest's `window_edges` describes the final sequence of
 counted loops. The source loop commits one row per iteration into a tensor
 with the requested total extent along axis zero. Each edge names a carried
 `cell` of its producer, plus immutable setup `inputs` for its consumer.
-Consumer iteration i may read through the exclusive end
-`min(total, first + i * stride)`. The consumer promises to leave all but
+Consumer iteration zero reads through the exclusive end `min(total, first)`.
+Each later iteration advances by `stride` rows up to the total. An optional
+`startup: {advances: 3, stride: 96}` uses 96 rows for the first three
+advances after iteration zero. Both startup fields must be positive.
+The graph producing loop counts and slices must use the same schedule. The consumer promises to leave all but
 `hold_back` rows of that prefix unchanged in its output, releasing the
 entire tail at the last iteration. Consumers must respect their declared
 read ranges. Use disjoint graph components and a single unconditional
@@ -602,6 +605,14 @@ advances by 96 frames. For 4,500 codes this gives 24 DiT windows and 47
 codec windows. The exporter limits each DiT window to 768 frames. Larger
 hops reduce repeated overlap work but can increase playback stalls while
 waiting for the LM to produce the next group of codes.
+
+To build playback buffer before grouping, combine `--stream-first-frames 80`,
+`--stream-denoise-hops 2` and `--stream-startup-hops 3`. For a 128-frame
+decoder with 32 frames of overlap, DiT reads through codes 96, 192, 288,
+384, 576, 768 and so on, capped at the song length. The codec publishes
+64 frames first and advances by 96 frames throughout. Startup defaults to
+zero and requires grouped denoising when enabled. This schedule is fixed
+by the package and does not measure client playback.
 
 Buffered generation keeps its own schedule. To reuse the learned graphs, pass `--only metadata` to the
 [converter](../../scripts/convert_ace_music_v1_flash_mobius_opset29.py)

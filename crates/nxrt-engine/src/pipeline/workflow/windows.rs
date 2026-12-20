@@ -132,13 +132,6 @@ impl Packet {
     }
 }
 
-fn required(edge: &Edge, index: usize, total: usize) -> usize {
-    edge.first
-        .get()
-        .saturating_add(index.saturating_mul(edge.stride.get()))
-        .min(total)
-}
-
 fn terminal(node: &WorkflowNode) -> anyhow::Result<(&WorkflowNode, &str, WorkflowNode)> {
     let WorkflowNode::Sequence { nodes } = loop_plan(node)?.body else {
         anyhow::bail!("pipeline requires a terminal sequence")
@@ -299,6 +292,8 @@ impl WorkflowRuntime {
             }
             let result = (|| {
                 let mut index = 0;
+                let mut from = 0;
+                let mut next = edges[0].required_rows(index, total);
                 let key = &source
                     .carried
                     .iter()
@@ -326,12 +321,7 @@ impl WorkflowRuntime {
                     while let Ok(packet) = rx.try_recv() {
                         deliver(packet, values, host)?;
                     }
-                    if step + 1 == required(&edges[0], index, total) {
-                        let from = if index == 0 {
-                            0
-                        } else {
-                            required(&edges[0], index - 1, total)
-                        };
+                    if step + 1 == next {
                         let mut packet = Packet::delta(
                             &self.worker.session_allocation_scope,
                             values,
@@ -359,7 +349,9 @@ impl WorkflowRuntime {
                                 }
                             }
                         }
+                        from = next;
                         index += 1;
+                        next = edges[0].required_rows(index, total);
                     }
                 }
                 end_workflow_loop(&source, values);
@@ -459,13 +451,7 @@ impl WorkflowRuntime {
             &mut Some(stage),
         )?;
         let edge = &edges[0];
-        let expected = if total == 0 {
-            0
-        } else {
-            1 + total
-                .saturating_sub(edge.first.get())
-                .div_ceil(edge.stride.get())
-        };
+        let expected = edge.iterations(total);
         anyhow::ensure!(
             limit == expected,
             "window input '{key}' requires {expected} iterations, got {limit}"
@@ -475,7 +461,7 @@ impl WorkflowRuntime {
         let mut sent = 0;
         'windows: for i in 0..limit {
             stage.first = i == 0;
-            let need = required(edge, i, total);
+            let need = edge.required_rows(i, total);
             while need > stable {
                 let Ok(packet) = rx.recv() else {
                     // The upstream owner reports the original cancellation or

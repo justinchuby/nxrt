@@ -1224,6 +1224,7 @@ pipeline:
           hold_back: 16
           inputs: [plan.windows, package.run, package.solver_evaluations, plan.initial, text.prompt, text.lyrics,
             noise]
+          startup: {advances: 2, stride: 6}
         - cell: song
           first: 6
           stride: 6

@@ -852,7 +852,16 @@ pub struct WorkflowManifest {
     pub adapter_abis: BTreeMap<String, String>,
 }
 
-/// Prefix required by consumer iteration i is min(total, first + i * stride).
+/// A finite number of initial advances before the steady stride takes over.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowWindowStartup {
+    pub advances: std::num::NonZeroUsize,
+    pub stride: std::num::NonZeroUsize,
+}
+
+/// Consumers start at first, advance by the optional startup stride, then
+/// by the regular stride. All prefixes are capped at the total row count.
 /// The source produces one row per iteration. Subsequent producers withhold
 /// a revisable suffix until their final iteration.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -861,9 +870,38 @@ pub struct WorkflowWindowEdge {
     pub cell: String,
     pub first: std::num::NonZeroUsize,
     pub stride: std::num::NonZeroUsize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup: Option<WorkflowWindowStartup>,
     pub hold_back: usize,
     /// Immutable bindings imported from the preceding setup sequence.
     pub inputs: Vec<String>,
+}
+
+impl WorkflowWindowEdge {
+    /// Exclusive end of the prefix required by a zero-based consumer iteration.
+    pub fn required_rows(&self, index: usize, total: usize) -> usize {
+        let (early, stride) = self
+            .startup
+            .as_ref()
+            .map_or((0, 0), |s| (index.min(s.advances.get()), s.stride.get()));
+        self.first
+            .get()
+            .saturating_add(early.saturating_mul(stride))
+            .saturating_add((index - early).saturating_mul(self.stride.get()))
+            .min(total)
+    }
+
+    /// Number of nonempty advances, including the first prefix and a partial tail.
+    pub fn iterations(&self, total: usize) -> usize {
+        if total == 0 {
+            return 0;
+        }
+        let remaining = total.saturating_sub(self.first.get());
+        let early = self.startup.as_ref().map_or(0, |s| {
+            remaining.div_ceil(s.stride.get()).min(s.advances.get())
+        });
+        1 + early + (total - self.required_rows(early, total)).div_ceil(self.stride.get())
+    }
 }
 
 impl WorkflowManifest {

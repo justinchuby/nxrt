@@ -130,6 +130,7 @@ def _build(out, dest):
         pipeline["additional_workflows"]["render_audio"],
         {"chunk_frames": 8, "chunk_overlap": 2},
         stream_denoise_hops=2,
+        stream_startup_hops=2,
     )
     dest.mkdir(parents=True, exist_ok=True)
     for path in out.iterdir():
