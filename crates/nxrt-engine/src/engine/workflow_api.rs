@@ -335,7 +335,9 @@ impl Engine {
 
     /// Resolve a graph-owned delivery slot before queuing a streaming request.
     pub fn graph_pcm_output(&self) -> Option<String> {
-        let spec = self.package_workflow()?;
+        let shared = self.workflow_runtime().streaming_program();
+        let runtime = shared.as_deref().unwrap_or_else(|| self.workflow_runtime());
+        let spec = runtime.workflow_spec();
         let names = crate::pipeline::streaming_pcm_output_names(spec).ok()?;
         let [name] = names.as_slice() else {
             return None;
@@ -346,7 +348,7 @@ impl Engine {
             crate::pipeline::AudioOutputFormat::PcmF32Le,
         )
         .ok()?;
-        crate::pipeline::validate_graph_pcm(self.workflow_runtime(), &output).ok()?;
+        crate::pipeline::validate_graph_pcm(runtime, &output).ok()?;
         Some(output.name)
     }
 
@@ -375,7 +377,8 @@ impl Engine {
                 )
                 .map(drop);
         }
-        let runtime = self.workflow_runtime();
+        let shared = self.workflow_runtime().streaming_program();
+        let runtime = shared.as_deref().unwrap_or_else(|| self.workflow_runtime());
         let output = StreamingPcmOutput::resolve(runtime.workflow_spec(), output_name, format)
             .map_err(crate::ProcessorConfigurationError::classify)?;
         validate_graph_pcm(runtime, &output)
@@ -391,10 +394,8 @@ impl Engine {
             authority: &authority,
             sink,
         };
-        self.run_generation_with_host(
-            PipelineGenerateRequest::new(request).with_generation_control(control),
-            Some(&mut host),
-        )?;
+        let request = PipelineGenerateRequest::new(request).with_generation_control(control);
+        self.run_generation_with_host(request, Some(&mut host))?;
         authority.finish_response()?;
         Ok(())
     }
@@ -409,8 +410,11 @@ impl Engine {
         let request = self.apply_pipeline_request_defaults(request)?;
         let request = self.apply_interpreted_context_limit(request)?;
         let scope = self.processor_allocation_scope()?;
+        let shared = host
+            .as_ref()
+            .and_then(|_| self.workflow_runtime().streaming_program());
         crate::pipeline::token_policy::run_structured_generation(
-            self.workflow_runtime(),
+            shared.as_deref().unwrap_or_else(|| self.workflow_runtime()),
             host,
             request,
             scope,

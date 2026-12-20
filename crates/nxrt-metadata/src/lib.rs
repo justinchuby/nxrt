@@ -101,7 +101,7 @@ pub use schema::{
     WorkflowLoopIteration, WorkflowLoopTermination, WorkflowManifest, WorkflowNode, WorkflowOutput,
     WorkflowOutputFamily, WorkflowOutputRole, WorkflowPublicationMode, WorkflowSpec,
     WorkflowStateCell, WorkflowStateClass, WorkflowStateScope, WorkflowStep, WorkflowStoragePolicy,
-    WorkflowView,
+    WorkflowView, WorkflowWindowEdge,
 };
 pub use session_state::{
     SessionStateCarrier, SessionStateFacts, classify_session_state, session_group_aliases,

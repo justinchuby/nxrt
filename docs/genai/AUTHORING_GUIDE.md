@@ -311,7 +311,7 @@ external weight file.
 | `generate` (default) | Caption and frame count | Token IDs and stereo PCM for WAV encoding | LM, sampler and renderer |
 | `codes` | Caption and frame count | Token IDs and a zero-based int64 `music_codes` row of shape `[1, frames]` | LM, sampler and row packing |
 | `render` | Caption and `music_codes` | Stereo PCM for WAV encoding | Row unpacking and renderer |
-| `stream` | Caption and frame count | Token IDs and raw float PCM chunks | Same graphs and schedule as `generate` |
+| `stream` | Caption and frame count | Token IDs and raw float PCM chunks | Same learned graphs with shorter overlapping windows |
 
 Music codes are generated inside the workflow. The condition graph supplies
 the seeded random draws and initial noise for the requested length. The
@@ -335,41 +335,36 @@ files using `external_data` location, offset and length. Share only identical
 dtype, layout and contents. Keep references inside the package. Separate
 per-request KV, recurrent state, noise, cursor and output buffers.
 
-For serving several variants, resolve the workflow first and then bind each
-component to a compatible implementation. A shared weight cache should key
-immutable storage by package revision, shard identity, byte range, dtype and
-layout. Include provider, device, precision and packing format when caching
-derived buffers. Keep compiled programs keyed by graph identity, shape
-profile and compilation options. Pin resources until outstanding work
-finishes and account for shared storage only once. This is a serving design,
-not a cross-engine cache provided by the exporter.
+The root manifest can list `resident_programs` by name. Each such program
+borrows the worker's original Native component sessions during its turn.
+The named `streaming_program` also borrows those sessions and must accept the
+same inputs as the root. Use this only with invocation-local state and no
+external effects. The worker serializes these entry points. Applications
+opening separate engines or worker processes still get independent sessions.
+
+The exporter includes `codes`, `render` and `render_audio` as resident
+programs. Select them with `Engine::run_named_pipeline_outputs` on the
+default package. The standalone variants still support loading just the
+components needed for one task.
 
 #### Streaming and batching
 
-The `stream` metadata declares raw PCM and appends trimmed decoder chunks
-after the LM and denoising loops. `run_generation_outputs` returns the complete
-waveform. Use `Engine::stream_pcm` for incremental delivery. This accepts the
-Native decoder's committed PCM path or a graph-owned workflow with
-invocation-local state, no external effects and a single terminal sample-axis
-append in the final loop. The selected output cannot feed another computation.
-Each graph chunk reserves transport capacity before its independent commit.
-A later failure can end the body early. Streaming PCM cannot use the offline
-WAV encoder's whole-song peak measurement.
+Use `Engine::stream_pcm` to receive incremental output. The default package
+selects `stream_audio` for PCM streaming and keeps buffered WAV generation on
+the root. Each graph chunk reserves transport capacity before commit. A later
+failure can end the body early. Streaming PCM cannot use the offline WAV
+encoder's whole-song peak measurement. Shortening the denoiser context can
+change the music even with identical codes, seed and solver schedule.
 
-To serve both ACE entry points, export the metadata including the text assembly
-adapter and use this `--models-config` file with `nxrt-server`. Adjust both paths
-to the same local package. Each ID loads its own worker resources.
+Use one model ID with `nxrt-server --models-config` for both delivery modes.
 
 ```json
-{"models":[
-  {"id":"ace","path":"/models/ACE-Music.nxpackage","package_variant":"generate"},
-  {"id":"ace-stream","path":"/models/ACE-Music.nxpackage","package_variant":"stream"}
-]}
+{"models":[{"id":"ace","path":"/models/ACE-Music.nxpackage","package_variant":"generate"}]}
 ```
 
 ```sh
 curl --fail http://127.0.0.1:8080/v1/audio/speech --json '{"model":"ace","input":"Warm piano trio","max_output_units":225,"response_format":"wav"}' -o song.wav
-curl --fail --no-buffer http://127.0.0.1:8080/v1/audio/speech --json '{"model":"ace-stream","input":"Warm piano trio","max_output_units":225,"response_format":"pcm","stream":true}' -o song.pcm
+curl --fail --no-buffer http://127.0.0.1:8080/v1/audio/speech --json '{"model":"ace","input":"Warm piano trio","max_output_units":225,"response_format":"pcm","stream":true}' -o song.pcm
 ```
 
 Here 225 units produce nine seconds. The OpenAI speech endpoint sends
@@ -377,11 +372,23 @@ interleaved signed little-endian PCM16 at 48 kHz in stereo for this export.
 Read sample counts from the byte stream. HTTP chunk boundaries may change in
 transit.
 
-For lower first-audio latency, a future workflow can trigger denoising when
-a music-code window fills, retain the revisable tail, and decode only stable
-samples. The existing window graphs can be reused. Scheduling needs a window
-readiness check, absolute offsets and a final partial-window flush. A causal
-decoder with a different state interface would require a different graph.
+The workflow manifest's `window_edges` describes the final sequence of
+counted loops. The source loop commits one row per iteration into a tensor
+with the requested total extent along axis zero. Each edge names a carried
+`cell` of its producer, plus immutable setup `inputs` for its consumer.
+Consumer iteration i may read through the exclusive end
+`min(total, first + i * stride)`. The consumer promises to leave all but
+`hold_back` rows of that prefix unchanged in its output, releasing the
+entire tail at the last iteration. Consumers must respect their declared
+read ranges. Use disjoint graph components and a single unconditional
+terminal append. One bounded channel per edge transfers stable deltas.
+The Native worker publishes in order and returns every session to its owner.
+
+With the default decoder the first denoising window needs 144 codes. It
+retains the last 16 rows and releases 128 rows for decoding. Later windows
+advance by 96 rows. The first trimmed chunk contains 112 frames (4.48 s).
+The decoder aligns its last window to the end of the song, including when
+the source is shorter than a full window.
 
 For throughput, queue independent requests by stage and compatible shape.
 The current export is single-row. Concurrent workers can reuse stored codes,
