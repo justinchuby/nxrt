@@ -348,11 +348,34 @@ not a cross-engine cache provided by the exporter.
 
 The `stream` metadata declares raw PCM and appends trimmed decoder chunks
 after the LM and denoising loops. `run_generation_outputs` returns the complete
-waveform. The Native committed PCM sink requires a Native decoder session.
-Selecting the variant alone does not provide a live transport for an
-interpreted workflow. An incremental sink must preserve the commit boundary,
-honor backpressure and stop on cancellation. Streaming PCM cannot use the
-offline WAV encoder's whole-song peak measurement.
+waveform. Use `Engine::stream_pcm` for incremental delivery. This accepts the
+Native decoder's committed PCM path or a graph-owned workflow with
+invocation-local state, no external effects and a single terminal sample-axis
+append in the final loop. The selected output cannot feed another computation.
+Each graph chunk reserves transport capacity before its independent commit.
+A later failure can end the body early. Streaming PCM cannot use the offline
+WAV encoder's whole-song peak measurement.
+
+To serve both ACE entry points, export the metadata including the text assembly
+adapter and use this `--models-config` file with `nxrt-server`. Adjust both paths
+to the same local package. Each ID loads its own worker resources.
+
+```json
+{"models":[
+  {"id":"ace","path":"/models/ACE-Music.nxpackage","package_variant":"generate"},
+  {"id":"ace-stream","path":"/models/ACE-Music.nxpackage","package_variant":"stream"}
+]}
+```
+
+```sh
+curl --fail http://127.0.0.1:8080/v1/audio/speech --json '{"model":"ace","input":"Warm piano trio","max_output_units":225,"response_format":"wav"}' -o song.wav
+curl --fail --no-buffer http://127.0.0.1:8080/v1/audio/speech --json '{"model":"ace-stream","input":"Warm piano trio","max_output_units":225,"response_format":"pcm","stream":true}' -o song.pcm
+```
+
+Here 225 units produce nine seconds. The OpenAI speech endpoint sends
+interleaved signed little-endian PCM16 at 48 kHz in stereo for this export.
+Read sample counts from the byte stream. HTTP chunk boundaries may change in
+transit.
 
 For lower first-audio latency, a future workflow can trigger denoising when
 a music-code window fills, retain the revisable tail, and decode only stable

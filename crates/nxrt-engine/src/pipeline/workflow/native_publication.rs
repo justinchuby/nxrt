@@ -735,36 +735,7 @@ impl WorkflowGenerationCursor {
         output: &super::audio::StreamingPcmOutput,
     ) -> anyhow::Result<()> {
         Self::validate_native_publications(runtime)?;
-        // A delivery-only append may discard its aggregate only when no authored
-        // computation reads that output slot. Reuse the existing SSA-use walk,
-        // including loop carries, guards and branch merges, across the whole graph.
-        let mut uses = HashMap::new();
-        collect_workflow_value_uses(runtime.plan.compiled_workflow.graph(), &mut uses);
-        // The VM's ragged append path writes canonical output.row.N slots.
-        // Treat exactly those generated slots as aliases, not arbitrary prefixes.
-        let row_prefix = format!("{}.row.", output.name);
-        let is_output_slot = |name: &str| {
-            name == output.name
-                || name.strip_prefix(&row_prefix).is_some_and(|row| {
-                    row.parse::<usize>()
-                        .is_ok_and(|index| row == index.to_string())
-                })
-        };
-        let state_reads = runtime.plan.workflow.state.values().any(|state| {
-            is_output_slot(&state.initializer)
-                || match &state.recurrence {
-                    nxrt_metadata::ShapeRecurrence::Invariant => false,
-                    nxrt_metadata::ShapeRecurrence::Growing { increment, max, .. } => {
-                        is_output_slot(increment) || is_output_slot(max)
-                    }
-                    nxrt_metadata::ShapeRecurrence::Bounded { max, .. } => is_output_slot(max),
-                }
-        });
-        anyhow::ensure!(
-            !uses.keys().any(|name| is_output_slot(name)) && !state_reads,
-            "selected streaming PCM output '{}' is read by the workflow; delivery-only streaming cannot discard its aggregate. Read the producer SSA chunk instead or use buffered execution",
-            output.name
-        );
+        Self::validate_pcm_slot(runtime, output)?;
         super::token_policy::validate_streaming_media_edges(&runtime.plan.workflow, &output.name)?;
         let WorkflowNode::Loop { setup, body, .. } =
             sole_generation_loop(runtime.plan.compiled_workflow.graph())?
@@ -804,6 +775,43 @@ impl WorkflowGenerationCursor {
         anyhow::ensure!(
             emits > 0,
             "selected streaming PCM output '{}' has no actual append inside the suspendable generation loop; an output declaration or completed waveform cannot provide incremental PCM",
+            output.name
+        );
+        Ok(())
+    }
+
+    pub(super) fn validate_pcm_slot(
+        runtime: &WorkflowRuntime,
+        output: &super::audio::StreamingPcmOutput,
+    ) -> anyhow::Result<()> {
+        // A delivery-only append may discard its aggregate only when no authored
+        // computation reads that output slot. Reuse the existing SSA-use walk,
+        // including loop carries, guards and branch merges, across the whole graph.
+        let mut uses = HashMap::new();
+        collect_workflow_value_uses(runtime.plan.compiled_workflow.graph(), &mut uses);
+        // The VM's ragged append path writes canonical output.row.N slots.
+        // Treat exactly those generated slots as aliases, not arbitrary prefixes.
+        let row_prefix = format!("{}.row.", output.name);
+        let is_output_slot = |name: &str| {
+            name == output.name
+                || name.strip_prefix(&row_prefix).is_some_and(|row| {
+                    row.parse::<usize>()
+                        .is_ok_and(|index| row == index.to_string())
+                })
+        };
+        let state_reads = runtime.plan.workflow.state.values().any(|state| {
+            is_output_slot(&state.initializer)
+                || match &state.recurrence {
+                    nxrt_metadata::ShapeRecurrence::Invariant => false,
+                    nxrt_metadata::ShapeRecurrence::Growing { increment, max, .. } => {
+                        is_output_slot(increment) || is_output_slot(max)
+                    }
+                    nxrt_metadata::ShapeRecurrence::Bounded { max, .. } => is_output_slot(max),
+                }
+        });
+        anyhow::ensure!(
+            !uses.keys().any(|name| is_output_slot(name)) && !state_reads,
+            "selected streaming PCM output '{}' is read by the workflow; delivery-only streaming cannot discard its aggregate. Read the producer SSA chunk instead or use buffered execution",
             output.name
         );
         Ok(())

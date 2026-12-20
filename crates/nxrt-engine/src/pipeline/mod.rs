@@ -111,12 +111,13 @@ pub use turn_transaction::{
     TurnTransactionCommitError, TurnTransactionId, TurnTransactionOutcome,
     TurnTransactionResolution, TurnTransactionResolutionError,
 };
+pub(crate) use workflow::{
+    GraphPcmHost, PerTokenCursorIneligible, WorkflowGenerationCursor, WorkflowNodeHost,
+    WorkflowNodeRequest, validate_graph_pcm,
+};
 pub use workflow::{
     MISSING_REQUIRED_INPUT, WorkflowExecutionPlan, WorkflowPerformanceDiagnostic,
     is_missing_required_input, workflow_carries_session_state,
-};
-pub(crate) use workflow::{
-    PerTokenCursorIneligible, WorkflowGenerationCursor, WorkflowNodeHost, WorkflowNodeRequest,
 };
 
 pub fn has_buffered_pcm16_wav_output(workflow: &WorkflowSpec) -> bool {

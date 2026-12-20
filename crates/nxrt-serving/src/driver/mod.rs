@@ -84,6 +84,7 @@ pub struct EngineDriver {
     pub runtime_sampling: bool,
     /// Actual loaded owner fact, not the requested backend or workflow shape.
     pub has_native_decode_session: bool,
+    pub graph_pcm_output: Option<String>,
     /// Exact mode resolved by the loaded owner, not inferred from CLI defaults.
     pub speculation: crate::speculation::ResolvedSpeculation,
     pub reranking: Option<Arc<nxrt_metadata::task_profiles::RerankingContract>>,
@@ -126,6 +127,7 @@ struct EngineWorkerReady {
     workflow_facts: WorkflowFacts,
     runtime_sampling: bool,
     has_native_decode_session: bool,
+    graph_pcm_output: Option<String>,
     speculation: crate::speculation::ResolvedSpeculation,
     reranking: Option<Arc<nxrt_metadata::task_profiles::RerankingContract>>,
     decision: Option<Arc<nxrt_metadata::decision::DecisionContract>>,
@@ -287,6 +289,7 @@ fn prepare_engine_worker<DropProbe>(
         workflow_facts,
         runtime_sampling,
         has_native_decode_session,
+        graph_pcm_output: engine.graph_pcm_output(),
         speculation,
         reranking,
         decision,
@@ -350,6 +353,7 @@ impl EngineDriver {
             realtime: None,
             runtime_sampling: false,
             has_native_decode_session: false,
+            graph_pcm_output: None,
             speculation: crate::speculation::ResolvedSpeculation::None,
             workflow_facts: crate::driver::WorkflowFacts {
                 components: 0,
@@ -595,6 +599,7 @@ impl EngineDriver {
             let native_owner_differs =
                 ready.has_native_decode_session != first_ready.has_native_decode_session;
             if native_owner_differs
+                || ready.graph_pcm_output != first_ready.graph_pcm_output
                 || ready.batching.supported != first_ready.batching.supported
                 || ready.batching.effective_max_batch != first_ready.batching.effective_max_batch
                 || ready.decision != first_ready.decision
@@ -652,6 +657,7 @@ impl EngineDriver {
                 workflow_facts: first_ready.workflow_facts,
                 runtime_sampling: first_ready.runtime_sampling,
                 has_native_decode_session: first_ready.has_native_decode_session,
+                graph_pcm_output: first_ready.graph_pcm_output.clone(),
                 speculation: first_ready.speculation,
                 reranking: first_ready.reranking,
                 decision: first_ready.decision,
@@ -1380,10 +1386,12 @@ impl EngineDriver {
         audio_output: String,
         format: nxrt_engine::AudioOutputFormat,
     ) -> Result<DriverSpeechStream, GenerateSubmitError> {
-        if !self.has_native_decode_session {
+        if !self.has_native_decode_session
+            && self.graph_pcm_output.as_deref() != Some(audio_output.as_str())
+        {
             return Err(GenerateSubmitError::Failed(DriverFailure {
                 message: format!(
-                    "speech output '{audio_output}' cannot use stream=true because this loaded owner has no actual Native decoder owner; use stream=false or load a package with a supported Native decoder"
+                    "speech output '{audio_output}' cannot use stream=true because this loaded owner has no actual Native decoder owner or independent graph PCM append loop; use stream=false or load a package with a supported Native decoder"
                 ),
                 kind: DriverFailureKind::InvalidRequest,
             }));
