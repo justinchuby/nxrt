@@ -3,15 +3,15 @@
 import http.client
 import io
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from bench_streaming_pcm import measure, pcm_format
+from bench_streaming_pcm import measure, measure_wav, paired, pcm_format
 
 PCM = "audio/pcm;rate=4;channels=2;encoding=signed-int;bits=16"
 
 
-def response(*chunks, length=None, status=200):
-    wire = f"HTTP/1.1 {status} Response\r\nContent-Type: {PCM}\r\n".encode()
+def response(*chunks, length=None, status=200, mime=PCM):
+    wire = f"HTTP/1.1 {status} Response\r\nContent-Type: {mime}\r\n".encode()
     if length is None:
         wire += b"Transfer-Encoding: chunked\r\n\r\n"
         for chunk in chunks:
@@ -77,3 +77,52 @@ class StreamingMeasurement(unittest.TestCase):
         ]:
             with self.subTest(header=invalid), self.assertRaises(ValueError):
                 pcm_format(invalid)
+
+
+class PairedMeasurement(unittest.TestCase):
+    def test_both_submission_orders_and_actual_elapsed_time(self):
+        for offset, pcm_start, wav_start, total in [
+            (60, 4.125, 4, 2.125),
+            (-60, 4, 4.375, 2.125),
+            (0, 4, 4, 2),
+        ]:
+            with self.subTest(offset=offset):
+                self.check_pair(offset, pcm_start, wav_start, total)
+
+    def check_pair(self, offset, pcm_start, wav_start, total):
+        def post(url, body, reader, barrier, delay):
+            barrier.wait(timeout=2)
+            if body == b"pcm":
+                self.assertEqual(delay, max(offset, 0) / 1000)
+                return pcm_start, {"completion_s": 2}
+            self.assertEqual(delay, max(-offset, 0) / 1000)
+            return wav_start, {"completion_s": 1.75}
+
+        with patch("bench_streaming_pcm.post", post):
+            stats = paired("url", b"pcm", None, b"wav", None, offset)
+            self.assertEqual(stats["pair_completion_s"], total)
+            self.assertEqual(stats["pcm_offset_s"], pcm_start - wav_start)
+            self.assertEqual(stats["wav"]["completion_s"], 1.75)
+
+    def test_wav_reference_across_read_boundaries(self):
+        body = bytes(65537)
+        with response(body, mime="audio/wav", length=len(body)) as stream:
+            stats = measure_wav(stream, 0, io.BytesIO(body))
+        self.assertEqual(stats["bytes"], len(body))
+        self.assertTrue(stats["reference_checked"])
+
+    def test_wav_failures_invalidate_pair(self):
+        for stream, message in [
+            (response(status=503), "HTTP 503"),
+            (response(bytes(4)), "expected audio/wav"),
+            (response(mime="audio/wav"), "empty"),
+            (response(bytes(4), length=5, mime="audio/wav"), "truncated"),
+            (response(b"oops", mime="audio/wav"), "differs"),
+            (response(bytes(2), mime="audio/wav"), "more data"),
+        ]:
+            with (
+                self.subTest(message=message),
+                stream,
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                measure_wav(stream, 0, io.BytesIO(bytes(4)))
