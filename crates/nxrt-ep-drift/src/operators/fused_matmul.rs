@@ -30,7 +30,7 @@ pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.domain() == "com.microsoft" && node.op_type == OP && opset == 1
 }
 
-pub(super) fn is_private(node: &Node, opset: u64) -> bool {
+fn is_private(node: &Node, opset: u64) -> bool {
     opset == 1
         && crate::drift::rewrite::is_drift_op(node, OP)
         && node.attributes.len() == 1
