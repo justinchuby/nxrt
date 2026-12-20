@@ -1,13 +1,21 @@
 ---
 name: drift-metal-profiling
-description: Compare nxrt Drift and llama.cpp on Metal for the same GGUF, attribute prefill and decode gaps to graph lowering, fusion, kernels, copies, or scheduling, and validate a candidate on the complete model.
+description: Diagnose nxrt Drift Metal transfers and GPU packing for ONNX workloads, compare Drift and llama.cpp on the same GGUF, attribute prefill and decode gaps to graph lowering, fusion, kernels, copies, or scheduling, and validate a candidate on the complete model.
 ---
 
 # Drift Metal profiling
 
-Use this for Drift on macOS, including Apple Silicon virtual machines. Follow the repository [measurement discipline](../../../.github/skills/measurement-discipline/SKILL.md) and start with the [GGUF conformance probes](../../../scripts/gguf_llama_conformance/README.md).
+Use this for Drift on macOS, including Apple Silicon virtual machines. Follow the repository [measurement discipline](../../../.github/skills/measurement-discipline/SKILL.md) and, for language models, start with the [GGUF conformance probes](../../../scripts/gguf_llama_conformance/README.md).
 
-## Establish a matched baseline
+## Diagnose repeated ONNX input conversion
+
+For an ANE comparison, use the [matched graph workflow](../ane-profiling/SKILL.md). For Metal, pin the component, batch, input values, dtype, plugin and native backend builds. Compare first and subsequent calls with one executable.
+
+- Collect a short diagnostic run with both `NXRT_DRIFT_METAL_TIMING=1` and `NXRT_DRIFT_METAL_TRANSFER_TIMING=1`. Compare `drift-graph-run` host weight uploads with `drift-metal` input copy counts, reused import bytes and `drift-metal-transfer phase=input` GPU time. Unset both variables for final timings. Split timing changes command-buffer boundaries.
+- If host uploads disappear but GPU input time persists, follow the slot from [graph binding](../../../crates/nxrt-ep-drift-plugin/src/drift/graph.rs) through [Metal shared copies](../../../crates/nxrt-ep-drift-plugin/native/metal_backend.mm). Check channel padding, whether a flat view binds directly, and whether the destination overlaps later graph writes. Reusing an imported allocation can leave a per-call layout conversion. Only reuse packed contents while source identity, immutability, layout and destination lifetime remain valid.
+- Check whole-step latency after changing weight layout. In one SD 1.5 trial direct reads reduced input conversion from roughly 28 to 9 ms while the step grew from 296 to 363 ms. Reject such a change for that workload. Check tiled kernel selection, access patterns, padding, batches and tails before trying another layout. Use `metal_batched_convolution_preserves_tiles_and_tails` for the relevant convolution path.
+
+## Establish a matched GGUF baseline
 
 - Pin both builds, GGUF shards, GPU placement, context, input tokens, KV dtype, and requested logits rows. Record whether each run requests the full prefill logits or only the last row. On a VM, verify device capabilities and GPU offload from the runtime log. If a local llama.cpp build supports forced BF16 or SIMD-group detection, verify that the actual benchmark subprocess receives the settings. Treat local overrides as build-specific. Check the actual Flash Attention mode and cache dtype in the llama.cpp log. Keep a numerically matched reference for logits validation and record the fastest supported configuration separately.
 - Keep model shards outside temporary directories. Serialize GPU benchmarks using the shared Darwin lock already used by [the host benchmark scripts](../../../scripts/bench_cpu_clocks.py). Keep trace collection, compilation, and other GPU runs out of throughput trials.
