@@ -123,10 +123,19 @@ def _drop_unused(graph, value):
 
 
 def use_optional_state_inputs(graph: ir.Graph) -> None:
-    """Omit generated zero defaults, retaining state port types and external weights."""
+    """Omit generated zero defaults and unobserved Attention cache pairs."""
     if graph.opset_imports.get("") != OPSET:
         raise ValueError(f"State export requires ONNX opset {OPSET}")
     for node in list(graph):
+        if not node.domain and not node.overload and node.op_type == "Attention":
+            # Keep paired caches together if either is observable.
+            if len(node.outputs) == 3 and all(
+                not value.uses() and not value.is_graph_output() for value in node.outputs[1:]
+            ):
+                node.resize_outputs(1)
+            while len(node.inputs) > 3 and node.inputs[-1] is None:
+                node.resize_inputs(len(node.inputs) - 1)
+            continue
         if node.domain or node.overload or node.op_type not in ("CausalConvWithState", "LinearAttention"):
             continue
         linear = node.op_type == "LinearAttention"

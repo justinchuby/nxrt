@@ -753,8 +753,25 @@ fn admits_source_node<'g>(
                 .rev()
                 .zip(padded(left).zip(padded(right)))
                 .all(|(&y, (a, b))| {
-                    (a == y && (b == y || b.as_static() == Some(1)))
-                        || (b == y && a.as_static() == Some(1))
+                    let extent = if a == b || b.as_static() == Some(1) {
+                        a
+                    } else if a.as_static() == Some(1) {
+                        b
+                    } else {
+                        return false;
+                    };
+                    // Shape inference may give an intermediate a fresh symbol.
+                    // Only defer an unbound result axis. Specialization infers
+                    // it again and lowering checks the concrete output geometry.
+                    extent == y
+                        || (!extent.is_static()
+                            && !y.is_static()
+                            && graph.inputs().iter().chain(graph.outputs()).all(|&id| {
+                                graph
+                                    .value(id)
+                                    .tensor_shape()
+                                    .is_none_or(|s| !s.contains(&y))
+                            }))
                 });
         }
         let [Some(a), Some(b), Some(y)] = ports.map(|value| {
@@ -881,11 +898,18 @@ pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
     for node in graph.nodes().values() {
         if !admits_source_node(graph, node, &grouped_matcher, &|| true) {
             bad.push(format!(
-                "node({}::{} v{} name={})",
+                "node({}::{} v{} name={} ports={:?})",
                 node.domain(),
                 node.op_type,
                 graph.effective_opset(node).unwrap_or(0),
-                node.name
+                node.name,
+                node.input_values()
+                    .chain(node.output_values())
+                    .map(|id| {
+                        let value = graph.value(id);
+                        (value.dtype(), value.tensor_shape())
+                    })
+                    .collect::<Vec<_>>()
             ));
             if bad.len() >= 10 {
                 break;
@@ -16306,6 +16330,42 @@ fn packed_add_accepts_proven_symbolic_extents() {
                 vec![m, Static(5)]
             ]
         )));
+    }
+}
+
+#[test]
+fn packed_add_accepts_only_unbound_intermediate_result_symbols() {
+    use nxrt_ir::Dim::{Static, Symbolic};
+    for dt in [DataType::Float16, DataType::BFloat16] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let rows = Symbolic(graph.intern_symbol("rows"));
+        let inferred = Symbolic(graph.intern_symbol("inferred_rows"));
+        let data = graph.create_value(dt, vec![Static(1), rows, Static(16)]);
+        let bias = graph.create_value(dt, vec![Static(16)]);
+        let sum = graph.create_value(dt, vec![Static(1), inferred, Static(16)]);
+        graph.set_inputs(vec![data, bias]);
+        graph.set_outputs(vec![sum]);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(data), Some(bias)],
+            vec![sum],
+        ));
+        assert!(!admits_source(&graph));
+
+        let output = graph.create_value(dt, vec![Static(1), rows, Static(16)]);
+        graph.set_outputs(vec![output]);
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Identity",
+            vec![Some(sum)],
+            vec![output],
+        ));
+        assert!(admits_source(&graph));
+        let extra = graph.create_value(dt, vec![inferred]);
+        graph.set_inputs(vec![data, bias, extra]);
+        assert!(!admits_source(&graph));
     }
 }
 

@@ -119,11 +119,14 @@ def _linear(gb: GraphBuilder, x: ir.Value, name: str, weight: torch.Tensor, bias
     if stored.ndim != 2:
         raise ValueError(f"{name}.weight has shape {tuple(weight.shape)}, expected a rank-two Linear weight [N,K]")
     w = _initializer(gb, f"{name}.weight", stored)
-    y = gb.op.Gemm(x, w, transB=int(perm is None))
-    # A separately typed bias may require a different precision boundary.
-    if bias is not None:
-        y = gb.op.Add(y, _initializer(gb, f"{name}.bias", bias))
-    return y
+    trans_b = int(perm is None)
+    if bias is None:
+        return gb.op.Gemm(x, w, transB=trans_b)
+    b = _initializer(gb, f"{name}.bias", bias)
+    if bias.dtype == weight.dtype:
+        return gb.op.Gemm(x, w, b, transB=trans_b)
+    # A mixed-precision bias needs its own activation precision boundary.
+    return gb.op.Add(gb.op.Gemm(x, w, transB=trans_b), b)
 
 
 def _match_weight_operands(graph: ir.Graph) -> None:

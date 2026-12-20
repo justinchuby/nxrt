@@ -1,4 +1,4 @@
-//! Mask-free rank-four attention over flat pairs of FP16 or BF16 elements.
+//! Mask-free sequence-first and head-first attention over flat pairs of FP16 or BF16 elements.
 //! Each group owns a tile of one query row and streams the KV head with online softmax.
 use super::*;
 use crate::attention::AttentionSpec;
@@ -15,18 +15,17 @@ pub(super) fn admits(g: &Graph, node: &Node) -> bool {
     let ([Some(q), Some(_), Some(_)], [Some(_)]) = (node.inputs(), node.outputs()) else {
         return false;
     };
-    if !is_half(g, node)
-        || node.has_runtime_artifact()
-        || !node.overload.is_empty()
-        || node.attr("q_num_heads").is_some()
-        || node.attr("kv_num_heads").is_some()
-        || AttentionSpec::parse(node, g.effective_opset(node).unwrap_or(0)).is_none()
-    {
+    if !is_half(g, node) || node.has_runtime_artifact() || !node.overload.is_empty() {
         return false;
     }
+    let Some(rank) = AttentionSpec::parse(node, g.effective_opset(node).unwrap_or(0))
+        .and_then(|spec| spec.data_rank())
+    else {
+        return false;
+    };
     let dtype = g.value(*q).dtype();
     node.input_values().chain(node.output_values()).all(|id| {
-        g.value(id).dtype() == dtype && g.value(id).tensor_shape().is_some_and(|s| s.len() == 4)
+        g.value(id).dtype() == dtype && g.value(id).tensor_shape().is_some_and(|s| s.len() == rank)
     })
 }
 
@@ -42,7 +41,7 @@ pub(super) fn emit(
     let fail = || {
         unsupported(
             node,
-            "expected matching dense [B,H,S,D] half-precision Q/K/V, grouped heads and [B,Hq,Sq,Dv] output",
+            "expected matching dense [B,H,S,D] or [B,S,H*D] half-precision Q/K/V with grouped heads and compatible output",
         )
     };
     let ([query, key, value], [Some(output)]) = (inputs, node.outputs()) else {
@@ -125,6 +124,24 @@ pub(super) fn emit(
     } else {
         String::new()
     };
+    // Keep Q and output in their native row order. Sequence-first KV
+    // advances by a full group of heads per key, without transposes.
+    let (position, base, stride) = if flags & 4 != 0 {
+        (
+            format!("(row / {heads}) % {queries}"),
+            format!(
+                "(row / {heads} / {queries}) * {keys} * {kv_heads} + (row % {heads}) / {}",
+                heads / kv_heads
+            ),
+            kv_heads,
+        )
+    } else {
+        (
+            format!("row % {queries}"),
+            format!("(row / {queries} / {}) * {keys}", heads / kv_heads),
+            1,
+        )
+    };
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -135,14 +152,14 @@ MAIN_FUNCTION($0) {{
   int row = ucl::GetGroupId<1>();
   int lane = ucl::GetLocalId<0>();
   int first = ucl::GetGroupId<2>() * {tile};
-  int pos = row % {queries};
-  int base = (row / {queries} / {share}) * {keys};
+  int pos = {position};
+  int base = {base};
   float acc[{chunks}] = {{0}};
   float peak = -INFINITY, norm = 0.0f;
   for (int i = {begin}; i < {end}; ++i) {{
     float score = 0.0f;
     for (int d = lane; d < {width}; d += {lanes})
-      score = fma(float(q[row * {width} + d]), float(k[(base + i) * {width} + d]), score);
+      score = fma(float(q[row * {width} + d]), float(k[(base + i * {stride}) * {width} + d]), score);
     {sum}
     score *= {scale:e}f;
     {clip}
@@ -153,7 +170,7 @@ MAIN_FUNCTION($0) {{
     peak = next;
     for (int j = 0; j < {chunks}; ++j) {{
       int d = first + lane + j * {lanes};
-      if (d < {vd}) acc[j] = fma(weight, float(v[(base + i) * {vd} + d]), acc[j] * decay);
+      if (d < {vd}) acc[j] = fma(weight, float(v[(base + i * {stride}) * {vd} + d]), acc[j] * decay);
     }}
   }}
   for (int j = 0; j < {chunks}; ++j) {{
@@ -162,8 +179,7 @@ MAIN_FUNCTION($0) {{
   }}
   {padding}
 }}
-"#,
-        share = heads / kv_heads
+"#
     );
     // SAFETY: Checked geometry bounds every flattened index. One group
     // writes each output tile, including the last half of an odd output word.
@@ -185,14 +201,27 @@ mod tests {
     use nxrt_ep_api::{DevicePtr, DevicePtrMut};
     use nxrt_ir::{Attribute, DeviceId, compute_contiguous_strides, static_shape};
 
-    fn graph(dtype: DataType, dims: [usize; 7], causal: bool) -> Graph {
+    fn graph(dtype: DataType, dims: [usize; 7], causal: bool, sequence_first: bool) -> Graph {
         let [b, h, kv, s, t, d, v] = dims;
         let mut g = Graph::new();
         g.set_opset_import("", 29);
+        let layout = |[batch, heads, seq, width]: [usize; 4]| {
+            if sequence_first {
+                static_shape([batch, seq, heads * width])
+            } else {
+                static_shape([batch, heads, seq, width])
+            }
+        };
         let inputs = [[b, h, s, d], [b, kv, t, d], [b, kv, t, v]]
-            .map(|shape| g.create_value(dtype, static_shape(shape)));
-        let out = g.create_value(dtype, static_shape([b, h, s, v]));
+            .map(|shape| g.create_value(dtype, layout(shape)));
+        let out = g.create_value(dtype, layout([b, h, s, v]));
         let mut node = Node::new(NodeId(0), "Attention", inputs.map(Some).to_vec(), vec![out]);
+        if sequence_first {
+            node.attributes
+                .insert("q_num_heads".into(), Attribute::Int(h as i64));
+            node.attributes
+                .insert("kv_num_heads".into(), Attribute::Int(kv as i64));
+        }
         if causal {
             node.attributes
                 .insert("is_causal".into(), Attribute::Int(1));
@@ -210,7 +239,7 @@ mod tests {
     #[test]
     fn packed_attention_checks_types_and_geometry() {
         for dtype in [DataType::Float16, DataType::BFloat16] {
-            let g = graph(dtype, [1, 8, 2, 8, 33, 256, 256], false);
+            let g = graph(dtype, [1, 8, 2, 8, 33, 256, 256], false, false);
             assert!(admits_source(&g));
             let node = g.node(NodeId(0));
             assert!(standalone_graph_op(&g, node));
@@ -222,6 +251,29 @@ mod tests {
             let mut bad = g.clone();
             bad.value_mut(g.inputs()[1]).set_dtype(DataType::Float32);
             assert!(!standalone_graph_op(&bad, bad.node(NodeId(0))));
+        }
+    }
+
+    #[test]
+    fn packed_attention_sequence_first_requires_grouped_heads_and_consistent_widths() {
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let g = graph(dtype, [2, 4, 2, 5, 7, 3, 9], false, true);
+            let node = g.node(NodeId(0));
+            assert!(admits_source(&g));
+            assert!(standalone_graph_op(&g, node));
+            let spec = AttentionSpec::parse(node, 29).unwrap();
+            let mut shapes = vec![vec![2, 5, 12], vec![2, 7, 6], vec![2, 7, 18]];
+            assert_eq!(spec.packed_geometry(&shapes).unwrap().1, [2, 5, 36]);
+            shapes[1][2] = 7;
+            assert!(spec.packed_geometry(&shapes).is_none());
+            let mut bad = node.clone();
+            bad.attributes.remove("kv_num_heads");
+            assert!(!admits(&g, &bad));
+            for kv in [0, 3] {
+                bad.attributes
+                    .insert("kv_num_heads".into(), Attribute::Int(kv));
+                assert!(!admits(&g, &bad));
+            }
         }
     }
 
@@ -247,14 +299,17 @@ mod tests {
                     half::bf16::from_bits(x).to_f32()
                 }
             };
-            for (dims, causal) in [
+            for (dims, causal, sequence_first) in [
                 ([1, 8, 2, 8, 33, 256, 256], false),
                 ([2, 4, 2, 5, 5, 7, 9], true),
                 ([1, 3, 1, 3, 7, 5, 3], false),
                 ([1, 1, 1, 1, 3, 8, 259], false),
-            ] {
+            ]
+            .into_iter()
+            .flat_map(|(dims, causal)| [false, true].map(|seq| (dims, causal, seq)))
+            {
                 let [b, h, kv, s, t, d, v] = dims;
-                let g = graph(dtype, dims, causal);
+                let g = graph(dtype, dims, causal, sequence_first);
                 let kernel =
                     prepare_graph_op(backend.primitive_api.clone(), &g, g.node(NodeId(0)))?;
                 let layouts = g
@@ -302,8 +357,20 @@ mod tests {
                 )?;
                 assert_eq!(out.pop(), Some(0xdead));
                 for row in 0..b * h * s {
-                    let base = (row / s) / (h / kv) * t;
-                    let pos = row % s;
+                    let batch = row / (h * s);
+                    let (head, pos) = if sequence_first {
+                        (row % h, row / h % s)
+                    } else {
+                        (row / s % h, row % s)
+                    };
+                    let kv_row = |i| {
+                        let group = head / (h / kv);
+                        if sequence_first {
+                            (batch * t + i) * kv + group
+                        } else {
+                            (batch * kv + group) * t + i
+                        }
+                    };
                     let range = if causal {
                         pos.saturating_sub(1)..pos + 1
                     } else {
@@ -315,7 +382,7 @@ mod tests {
                             let x = (0..d)
                                 .map(|j| {
                                     decode(data[0][row * d + j])
-                                        * decode(data[1][(base + i) * d + j])
+                                        * decode(data[1][kv_row(i) * d + j])
                                 })
                                 .sum::<f32>()
                                 / (d as f32).sqrt();
@@ -329,7 +396,7 @@ mod tests {
                         let want = range
                             .clone()
                             .zip(&probs)
-                            .map(|(i, p)| p * decode(data[2][(base + i) * v + col]))
+                            .map(|(i, p)| p * decode(data[2][kv_row(i) * v + col]))
                             .sum::<f32>()
                             / denom;
                         let actual = decode(out[row * v + col]);

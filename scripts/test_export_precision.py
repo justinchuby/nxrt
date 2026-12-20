@@ -72,6 +72,20 @@ class ProjectionTest(unittest.TestCase):
                 self.assertEqual([n.op_type for n in graph], ["Sigmoid", "Mul", "Mul"])
             onnx.checker.check_model(ir.to_proto(ir.Model(graph, ir_version=14)), full_check=True)
 
+    def test_attention_omits_only_unobserved_present_pairs(self):
+        for observed in (None, 1, 2):
+            q = ir.val("q", ir.DataType.BFLOAT16, shape=(1, 2, 4))
+            y = ir.val("y", ir.DataType.BFLOAT16, shape=(1, 2, 4))
+            kv = [ir.val(name, ir.DataType.BFLOAT16, shape=(1, 1, 2, 4)) for name in ("k", "v")]
+            node = ir.node("Attention", [q, q, q, None, None, None],
+                           {"q_num_heads": 1, "kv_num_heads": 1}, outputs=[y, *kv])
+            outputs = [y] if observed is None else [y, node.outputs[observed]]
+            graph = ir.Graph([q], outputs, nodes=[node], opset_imports={"": 29}, name="cache")
+            use_optional_state_inputs(graph)
+            self.assertEqual(list(node.inputs), [q, q, q])
+            self.assertEqual(len(node.outputs), 1 if observed is None else 3)
+            onnx.checker.check_model(ir.to_proto(ir.Model(graph, ir_version=14)), full_check=True)
+
     def test_zero_state_does_not_change_recurrence_precision(self):
         for dtype in (ir.DataType.FLOAT, ir.DataType.FLOAT16):
             q = ir.val("q", dtype, shape=(1, 2, 4))

@@ -107,6 +107,28 @@ class CheckpointPrecisionTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "bad.weight.*rank-two"):
                 ace._linear(gb, x, "bad", stored.unsqueeze(0))
 
+    def test_linear_uses_gemm_bias_only_for_matching_checkpoint_types(self):
+        import torch
+        import convert_ace_music_v1_flash_mobius_opset29 as ace
+
+        with export_precision.export_scope("Explicit FP32 bias"):
+            for dtype in (torch.float16, torch.bfloat16, torch.float32):
+                for bias_type in (dtype, torch.float32):
+                    gb, _ = ace._start_builder("projection")
+                    x = gb.input("x", dtype=ace.ir.DataType.FLOAT, shape=[1, "rows", 3])
+                    y = ace._linear(gb, x, "proj", torch.ones(5, 3, dtype=dtype),
+                                    torch.ones(5, dtype=bias_type))
+                    nodes = list(gb.graph)
+                    self.assertEqual(nodes[0].op_type, "Gemm")
+                    self.assertEqual(nodes[0].attributes["transB"].as_int(), 1)
+                    if dtype == bias_type:
+                        self.assertEqual(len(nodes), 1)
+                        self.assertEqual(y.producer().inputs[2].name, "proj.bias")
+                    else:
+                        self.assertEqual(len(nodes[0].inputs), 2)
+                        self.assertEqual(y.producer().op_type, "Add")
+                        self.assertEqual(y.producer().inputs[1].name, "proj.bias")
+
     def test_mixed_checkpoint_survives_layout_changes(self):
         import torch
         from safetensors.torch import save_file

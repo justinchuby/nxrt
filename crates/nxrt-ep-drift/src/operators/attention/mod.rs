@@ -138,15 +138,15 @@ impl AttentionSpec {
         {
             return false;
         }
-        match q.len() {
-            3 => {
-                k.len() == 3
-                    && v.len() == 3
-                    && self.q_heads.is_some_and(|heads| heads != 0)
-                    && self.kv_heads.is_some_and(|heads| heads != 0)
-            }
-            4 => k.len() == 4 && v.len() == 4 && self.q_heads.is_none() && self.kv_heads.is_none(),
-            _ => false,
+        self.data_rank()
+            .is_some_and(|rank| q.len() == rank && k.len() == rank && v.len() == rank)
+    }
+
+    pub(crate) fn data_rank(&self) -> Option<usize> {
+        match (self.q_heads, self.kv_heads) {
+            (None, None) => Some(4),
+            (Some(q), Some(kv)) if q != 0 && kv != 0 && q.is_multiple_of(kv) => Some(3),
+            _ => None,
         }
     }
 
