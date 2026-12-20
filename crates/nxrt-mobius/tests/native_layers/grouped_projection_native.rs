@@ -50,6 +50,12 @@ fn grouped_original_affine_unequal_fields_multiple_prefixes_and_bias() {
         }
     }
     let graph = graph.finish().unwrap();
+    assert!(
+        !graph
+            .nodes()
+            .values()
+            .any(|node| matches!(node.op_type.as_str(), "Shape" | "Concat"))
+    );
     for name in ["original.weight", "original.bias"] {
         assert_eq!(
             graph
