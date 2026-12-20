@@ -695,21 +695,29 @@ fn authored_symbolic_resident_package() -> anyhow::Result<tempfile::TempDir> {
         graph {
           name: "resident-query-prefill"
           initializer { name: "threshold" data_type: 1 dims: 1 dims: 1 float_data: 10 }
-          node { input: "ids" output: "q" op_type: "Cast" attribute { name: "to" type: INT i: 1 } }
+          node { input: "ids" output: "token_float" op_type: "Cast" attribute { name: "to" type: INT i: 1 } }
+          node { input: "position_ids" output: "position_float" op_type: "Cast" attribute { name: "to" type: INT i: 1 } }
+          node { input: "token_float" input: "position_float" output: "q" op_type: "Add" }
           node { input: "q" output: "rows" op_type: "Unsqueeze" attribute { name: "axes" type: INTS ints: 1 ints: 3 } }
           node { input: "past_key" input: "rows" output: "next_key" op_type: "Concat" attribute { name: "axis" type: INT i: 2 } }
           node { input: "past_value" input: "rows" output: "next_value" op_type: "Concat" attribute { name: "axis" type: INT i: 2 } }
           node { input: "next_key" output: "total" op_type: "ReduceSum" attribute { name: "axes" type: INTS ints: 1 ints: 2 ints: 3 } attribute { name: "keepdims" type: INT i: 0 } }
-          node { input: "total" input: "threshold" output: "yes" op_type: "Sub" }
+          node { input: "total" output: "total_column" op_type: "Unsqueeze" attribute { name: "axes" type: INTS ints: 1 } }
+          node { input: "total_column" input: "threshold" output: "yes" op_type: "Sub" }
           node { input: "yes" output: "no" op_type: "Neg" }
-          node { input: "yes" input: "no" output: "logits" op_type: "Concat" attribute { name: "axis" type: INT i: 1 } }
-          input { name: "ids" type { tensor_type { elem_type: 7 shape { dim { dim_value: 1 } dim { dim_param: "query" } } } } }
-          input { name: "past_key" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_param: "past" } dim { dim_value: 1 } } } } }
-          input { name: "past_value" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_param: "past" } dim { dim_value: 1 } } } } }
-          output { name: "logits" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 2 } } } } }
-          output { name: "next_key" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_param: "present" } dim { dim_value: 1 } } } } }
-          output { name: "next_value" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_param: "present" } dim { dim_value: 1 } } } } }
+          node { input: "yes" input: "no" output: "scores" op_type: "Concat" attribute { name: "axis" type: INT i: 1 } }
+          node { input: "scores" output: "expanded" op_type: "Unsqueeze" attribute { name: "axes" type: INTS ints: 1 } }
+          node { input: "expanded" input: "logits_indices" output: "logits" op_type: "Gather" attribute { name: "axis" type: INT i: 1 } }
+          input { name: "ids" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } dim { dim_param: "query" } } } } }
+          input { name: "position_ids" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } dim { dim_param: "query" } } } } }
+          input { name: "logits_indices" type { tensor_type { elem_type: 7 shape { dim { dim_param: "logit_rows" } } } } }
+          input { name: "past_key" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: 1 } dim { dim_param: "past" } dim { dim_value: 1 } } } } }
+          input { name: "past_value" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: 1 } dim { dim_param: "past" } dim { dim_value: 1 } } } } }
+          output { name: "logits" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_param: "logit_rows" } dim { dim_value: 2 } } } } }
+          output { name: "next_key" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: 1 } dim { dim_param: "present" } dim { dim_value: 1 } } } } }
+          output { name: "next_value" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: 1 } dim { dim_param: "present" } dim { dim_value: 1 } } } } }
         }
+
     "#,
     )?;
     let contract = |shape| TensorContract {
@@ -724,6 +732,8 @@ fn authored_symbolic_resident_package() -> anyhow::Result<tempfile::TempDir> {
     let seed = contract(vec![fixed(1), fixed(1), fixed(0), fixed(1)]);
     let io = DecoderAbi {
         token_input: Some("ids".into()),
+        position_ids_input: Some("position_ids".into()),
+        logits_indices_input: Some("logits_indices".into()),
         logits_output: Some("logits".into()),
         state_groups: vec![DecoderStateGroup {
             name: "kv".into(),
@@ -777,7 +787,11 @@ fn authored_symbolic_resident_package() -> anyhow::Result<tempfile::TempDir> {
             },
             &DecoderFacts {
                 max_sequence_length: Some(16),
-                port_contracts: [("logits".into(), contract(vec![fixed(1), fixed(2)]))].into(),
+                port_contracts: [(
+                    "logits".into(),
+                    contract(vec![fixed(1), TensorDimension::Any, fixed(2)]),
+                )]
+                .into(),
             },
         )?,
         additional_workflows: Default::default(),
@@ -894,6 +908,8 @@ fn symbolic_cuda_prefill_authored_package_metadata() -> anyhow::Result<()> {
         .decoder_io()
         .context("authored symbolic package must resolve a decoder ABI")?;
     assert_eq!(io.state_groups.len(), 1);
+    assert_eq!(io.position_ids_input.as_deref(), Some("position_ids"));
+    assert_eq!(io.logits_indices_input.as_deref(), Some("logits_indices"));
     assert_eq!(
         io.state_groups[0].update,
         Some(nxrt_metadata::StateUpdate::Append)
@@ -904,6 +920,118 @@ fn symbolic_cuda_prefill_authored_package_metadata() -> anyhow::Result<()> {
             .iter()
             .all(|port| port.maximum_extent == Some(16))
     );
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "native-cuda"))]
+#[test]
+#[ignore = "diagnostic on a pinned original trained GGUF and configured CUDA cdylib"]
+fn probe_original_qwen_indexed_cuda_boundary() -> anyhow::Result<()> {
+    use crate::native_decode::{NativeDecodeLoadOptions, NativeDecodeSession};
+    use nxrt_ep_api::abi::PluginDeviceGeometry;
+    let path = PathBuf::from(
+        std::env::var_os("QWEN25_CUDA_GGUF_TEST_FILE").context("set the pinned GGUF source")?,
+    );
+    let source = nxrt_model_io::gguf_source::GgufSourceSelection::exact(vec![path])?;
+    let mut config = EngineConfig {
+        native_device: Some(crate::NativeDecodeDevice::Cuda { index: Some(0) }),
+        context_limit: std::num::NonZeroUsize::new(128),
+        ..Default::default()
+    };
+    let Err(ingress) = Engine::prepare_gguf_source(
+        &source,
+        &config,
+        None,
+        crate::ModelLoadControl::uncancelled(),
+    ) else {
+        anyhow::bail!("explicit original-GGUF ingress unexpectedly widened");
+    };
+    eprintln!("GGUF_INGRESS_REFUSAL {ingress:#}");
+    let cuda = crate::engine::governor::explicit_cuda_selection(&config)?
+        .context("resolve CUDA selector")?;
+    config.native_device = Some(crate::NativeDecodeDevice::Cpu);
+    let prepared = Engine::prepare_gguf_source(
+        &source,
+        &config,
+        None,
+        crate::ModelLoadControl::uncancelled(),
+    )?
+    .for_execution(&config.gguf_import)?;
+    let original = prepared
+        .import()
+        .context("expected original imported source")?;
+    let metadata = prepared
+        .inference_metadata()
+        .context("expected imported metadata")?;
+    let io = metadata
+        .decoder_io()
+        .context("expected indexed decoder ABI")?;
+    let graph = prepared.execution_graph(original);
+    eprintln!(
+        "GGUF_ROLES ids={:?} pos={:?} indices={:?} mask={:?}",
+        io.token_input, io.position_ids_input, io.logits_indices_input, io.attention_mask_input
+    );
+    for &id in graph
+        .inputs()
+        .iter()
+        .take(7)
+        .chain(graph.outputs().iter().take(3))
+    {
+        let port = graph.value(id);
+        eprintln!(
+            "GGUF_PORT {:?} {:?} {:?}",
+            port.name,
+            port.dtype(),
+            port.shape()
+        );
+    }
+    let counts =
+        graph
+            .nodes()
+            .values()
+            .fold(std::collections::BTreeMap::new(), |mut counts, node| {
+                *counts
+                    .entry((node.domain(), node.op_type.as_str()))
+                    .or_insert(0usize) += 1;
+                counts
+            });
+    eprintln!(
+        "GGUF_OPERATOR_COUNTS {counts:?}; initializers={} keyed_files={}",
+        graph.initializers().len(),
+        original.keyed_files.len()
+    );
+    let engine = tiny_native_cold_engine()?;
+    let governor = engine.governor();
+    let authority =
+        crate::DeviceMemoryAuthority::new(crate::DeviceCompatibilityDomain::Cuda(0), 2u64 << 30);
+    let spec = cuda.spec(authority.clone(), PluginDeviceGeometry::Symbolic)?;
+    let result = NativeDecodeSession::load_symbolic_cuda_resident(
+        prepared.native_source(),
+        crate::NativeDecodeDevice::TrustedDevicePlugin(spec),
+        NativeDecodeLoadOptions {
+            onnx_load_limits: &config.onnx_load_limits,
+            state_scope: crate::ProcessorAllocationScope::external_host(
+                Arc::new(governor.memory().clone()),
+                &governor.process_memory_manager(),
+            )?,
+            parameter_overlay_sources: &[],
+            external_mapping_admission: Some(original.mapping.clone()),
+            keyed_weight_files: &original.keyed_files,
+            cpu_resources: governor.cpu_memory_resources(Default::default()),
+            cuda_offload_policy: None,
+            cuda_memory_governor: Arc::new(authority),
+            process_memory_manager: governor.process_memory_manager(),
+            io: Some(io),
+            metadata_max_len: Some(128),
+            key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,
+            decode_precision: nxrt_session::DecodePrecision::Model,
+            decode_batch: Some(1),
+        },
+    );
+    match result {
+        Ok(_) => eprintln!("GGUF_STRICT_LOAD_ADMITTED"),
+        Err(error) => eprintln!("GGUF_STRICT_LOAD_REFUSAL {error:#}"),
+    }
     Ok(())
 }
 

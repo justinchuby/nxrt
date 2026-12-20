@@ -77,6 +77,8 @@ token-only graphs with bounded append KV, separate query/past/present extents,
 and a single FP32 last-token logits row. Prefill uses Native chunking and
 keeps fenced KV successors on Device. Symbolic plans are not admitted to
 stateless generation or committed-batch streaming.
+Authored decoders may declare INT64 position IDs and a last-logit index input;
+the Engine binds one sequence and requests only the final row of each chunk.
 Bare GGUF, interpreted workflows, graph replay, weight offload, speculative
 streaming, and legacy per-token streaming callbacks remain unsupported.
 Explicit Native `--device cuda[:N]`, `EngineConfig.native_device =
