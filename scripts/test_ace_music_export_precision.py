@@ -36,6 +36,33 @@ class CheckpointPrecisionTest(unittest.TestCase):
                 target.write_bytes(b"independent")
                 self.assertEqual(source.read_bytes(), original)
 
+    def test_only_bit_identical_checkpoint_views_share_ranges(self):
+        import torch
+        from safetensors.torch import save_file
+
+        import safetensor_export as storage
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            table = torch.zeros(4, 8, dtype=torch.bfloat16)
+            table[1, 0] = float("nan")
+            draft = table.clone()
+            draft[-1, -1] = -0.0
+            save_file({"w": table}, root / "target.safetensors")
+            save_file({"w": draft, "f16": draft.half()}, root / "draft.safetensors")
+            target = storage.map_safetensors(root / "target.safetensors")["w"]
+            tensors = storage.map_safetensors(root / "draft.safetensors")
+            source = tensors["w"]
+            self.assertIs(storage.share_identical_view(source, target), source)
+            self.assertIs(storage.share_identical_view(source, tensors["f16"]), source)
+            self.assertIs(storage.share_identical_view(source, target.reshape(8, 4)), source)
+            candidate = target[1:3]
+            shared = storage.share_identical_view(source[1:3], candidate)
+            self.assertIs(shared, candidate)
+            view = storage.external_tensor("w", shared)
+            self.assertEqual(view.location, "target.safetensors")
+            self.assertEqual(view.offset, storage.external_tensor("w", target).offset + 16)
+
     def test_permutations_and_unsupported_strides(self):
         import torch
         from safetensors.torch import save_file
