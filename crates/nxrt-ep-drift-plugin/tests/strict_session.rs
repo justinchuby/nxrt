@@ -23018,7 +23018,10 @@ fn strict_mapped_half_projection() -> anyhow::Result<()> {
     )?);
     let provider = strict_provider_with_cpu(&plugin, "metal", cpu.clone())?;
     let (n, k) = (128, 256);
-    for dtype in [DataType::Float16, DataType::BFloat16] {
+    for (dtype, offset) in [DataType::Float16, DataType::BFloat16]
+        .into_iter()
+        .flat_map(|dtype| [(dtype, 36), (dtype, 38)])
+    {
         let encode = |x: f32| {
             if dtype == DataType::Float16 {
                 half::f16::from_f32(x).to_bits().to_le_bytes()
@@ -23036,8 +23039,7 @@ fn strict_mapped_half_projection() -> anyhow::Result<()> {
         graph.set_outputs(vec![y]);
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("weights.bin");
-        // Only four-byte alignment, with unrelated bytes on both sides.
-        let offset = 36;
+        // Both word and half-word offsets have unrelated bytes on both sides.
         let bytes = (0..n * k)
             .flat_map(|i| encode(if i % k == i / k { 2. } else { 0. }))
             .collect::<Vec<_>>();

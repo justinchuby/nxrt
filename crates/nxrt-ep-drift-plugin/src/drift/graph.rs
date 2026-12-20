@@ -15151,6 +15151,16 @@ impl Kernel for GraphKernel {
                 slot.0 = remap[slot.0];
             }
         }
+        // A safetensors half tensor can start between two packed words.
+        // Keep the exact bytes in resident staging if any port for this slot
+        // cannot bind its subrange directly. Never shift a weight boundary.
+        for ((slot, part), port) in self.bindings.iter().zip(&executable.inputs) {
+            if let Some((_, whole)) = &imported[*slot]
+                && !(whole.start + part.start).is_multiple_of(port.element_bytes())
+            {
+                imported[*slot] = None;
+            }
+        }
         let can_borrow_host = device.can_borrow_host();
         let has_reusable_states = !reusable_states.is_empty();
         let borrowed = inputs
