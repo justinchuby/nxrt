@@ -29,6 +29,8 @@ pub mod dsa_index_select;
 pub mod gather;
 pub mod group_normalization;
 pub mod host_predicates;
+#[cfg(feature = "image-decoder")]
+pub mod image_decoder;
 pub mod index_share;
 pub mod label_encoder;
 pub mod ml_features;

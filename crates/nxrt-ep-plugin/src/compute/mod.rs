@@ -540,6 +540,27 @@ fn attach_mapped_inputs<'a>(
 }
 
 impl ExportedComputeInfo {
+    /// Reject an unrelated callback before downcasting the base C record.
+    /// Callback equality is a cross-check, not proof of allocation provenance.
+    ///
+    /// # Safety
+    /// A non-null pointer must identify a live compute-info. When its callback
+    /// is this image's compute_execute, the full exported record must be live,
+    /// shared and immutable for the returned lifetime.
+    pub unsafe fn from_callback<'a>(info: *const ort::OrtNodeComputeInfo) -> Option<&'a Self> {
+        let base = unsafe { info.as_ref()? };
+        type Compute = unsafe extern "C" fn(
+            *mut ort::OrtNodeComputeInfo,
+            *mut c_void,
+            *mut ort::OrtKernelContext,
+        ) -> *mut ort::OrtStatus;
+        if !std::ptr::fn_addr_eq(base.Compute?, compute_execute as Compute) {
+            return None;
+        }
+        // SAFETY: the repr(C) base is the first field of this image's record.
+        Some(unsafe { &*info.cast::<Self>() })
+    }
+
     /// Count the entire routed scratch boundary of the aggregate plan.
     #[doc(hidden)]
     pub fn replay_scratch_count(&self) -> Option<usize> {

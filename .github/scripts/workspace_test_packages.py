@@ -208,6 +208,7 @@ DENYLIST: dict[str, str] = {
     # CUDA EP tests require a CUDA device. Compile coverage is handled by the
     # CUDA compile job; runtime GPU honesty is checked separately.
     "nxrt-ep-cuda": "runtime tests require a CUDA GPU",
+    "nxrt-ep-mlx-plugin": "requires Apple Silicon, the patched MLX SDK and a Metal GPU",
     # PyO3 extension crates need wheel/extension-module packaging so the test
     # binary can find the generated module and runtime DLLs. Plain cargo test on
     # CI is not the right harness.
@@ -531,7 +532,14 @@ INGRESS_LAYER_PACKAGES = frozenset(
 
 # ABI wrappers around one provider are not separate concrete providers.
 CONCRETE_EP_PACKAGES = frozenset(
-    {"nxrt-ep-amdgpu", "nxrt-ep-cpu", "nxrt-ep-cuda", "nxrt-ep-drift-plugin", "nxrt-ep-qnn"}
+    {
+        "nxrt-ep-amdgpu",
+        "nxrt-ep-cpu",
+        "nxrt-ep-cuda",
+        "nxrt-ep-drift-plugin",
+        "nxrt-ep-mlx-plugin",
+        "nxrt-ep-qnn",
+    }
 )
 BACKEND_NEUTRAL_RUNTIME_PACKAGES = frozenset({"nxrt-tensor", "nxrt-executor"})
 

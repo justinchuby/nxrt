@@ -1106,7 +1106,8 @@ mod ffi_coverage {
     /// never happen is a member appearing here with no instrumentation to
     /// account for it.
     const EXPECTED: &[(&str, &str, usize, usize)] = &[
-        ("compute/mod.rs", include_str!("compute/mod.rs"), 11, 13),
+        // from_callback reads Compute for identity only. It never calls it.
+        ("compute/mod.rs", include_str!("compute/mod.rs"), 12, 13),
         (
             "compute/shape_inference.rs",
             include_str!("compute/shape_inference.rs"),

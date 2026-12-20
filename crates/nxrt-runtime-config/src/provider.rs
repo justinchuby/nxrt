@@ -303,8 +303,8 @@ pub fn resolve_execution_provider(
             graph_capture_env: false,
             transitional_webgpu: false,
         },
-        // TRANSITIONAL: Metal is loaded from the external onnxruntime-mlx
-        // plugin library and appended via the V2 plugin path.
+        // NXRT_METAL_EP_LIB selects the MLX plugin. The registration name is
+        // independent of the platform-specific shared library filename.
         // The MLX plugin implements the fixed-capacity
         // in-place-write GQA contract, so Metal carries
         // FIXED_CAPACITY_PRESENT_BINDING (preserving today's SharedBuffer

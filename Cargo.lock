@@ -2949,7 +2949,6 @@ dependencies = [
  "anyhow",
  "dispatch2",
  "half",
- "hayro-jpeg2000",
  "image",
  "libloading 0.8.9",
  "nxrt-ep-api",
@@ -2975,10 +2974,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "nxrt-ep-mlx-plugin"
+version = "0.1.0-dev.9"
+dependencies = [
+ "anyhow",
+ "bindgen",
+ "cc",
+ "half",
+ "libc",
+ "log",
+ "nxrt-api",
+ "nxrt-ep-api",
+ "nxrt-ep-cpu",
+ "nxrt-ep-ops",
+ "nxrt-ir",
+ "nxrt-session",
+ "nxrt-tracer",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "nxrt-ep-ops"
 version = "0.1.0-dev.9"
 dependencies = [
  "half",
+ "hayro-jpeg2000",
+ "image",
  "nxrt-ep-api",
  "nxrt-ir",
  "nxrt-loader",
