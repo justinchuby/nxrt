@@ -2,10 +2,10 @@
 use crate::pipeline::WorkflowStateValue;
 use crate::{ProcessorAllocationRole, ProcessorAllocationScope};
 use anyhow::Context;
+use nxrt_decode::recurrent_head::MtpDecodeSession;
 use nxrt_metadata::{ShapeRecurrence, TensorDimension};
 use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
-use nxrt_ort::MtpDecodeSession;
 use std::rc::Rc;
 
 #[derive(Clone, Copy)]
@@ -571,7 +571,7 @@ impl PendingCells {
     pub(super) fn capture_output(
         &mut self,
         name: &str,
-        value: nxrt_ort::MtpTensorView<'_>,
+        value: nxrt_decode::recurrent_head::MtpTensorView<'_>,
     ) -> anyhow::Result<()> {
         let Some(index) = self.schema.specs.iter().position(|s| s.output == name) else {
             return Ok(());

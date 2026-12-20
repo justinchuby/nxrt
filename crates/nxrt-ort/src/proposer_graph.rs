@@ -3,13 +3,31 @@ use crate::session_owner::OrtSessionOwner;
 use crate::{GraphIo, IoBinding, MemoryInfo, OrtError, Result, TensorInfo, Value};
 use nxrt_model_io::interop::ProposerGraphExecution;
 
-pub(crate) struct OrtProposerGraphExecution<'a> {
+impl crate::Session {
+    /// Bind a reference executor for the lifetime of the caller's session.
+    pub fn proposal_executor(&self) -> Result<Box<dyn ProposerGraphExecution + '_>> {
+        Ok(Box::new(OrtProposerGraphExecution::new(
+            OrtSessionOwner::borrowed(self),
+        )?))
+    }
+
+    /// Keep the session alive until the last binding has been released.
+    pub fn owned_proposal_executor(
+        self: std::sync::Arc<Self>,
+    ) -> Result<Box<dyn ProposerGraphExecution>> {
+        Ok(Box::new(OrtProposerGraphExecution::new(
+            OrtSessionOwner::shared(self),
+        )?))
+    }
+}
+
+struct OrtProposerGraphExecution<'a> {
     // The binding releases before its session owner.
     binding: IoBinding<'a>,
     session: OrtSessionOwner<'a>,
 }
 impl<'a> OrtProposerGraphExecution<'a> {
-    pub(crate) fn new(session: OrtSessionOwner<'a>) -> Result<Self> {
+    fn new(session: OrtSessionOwner<'a>) -> Result<Self> {
         Ok(Self {
             binding: session.binding()?,
             session,

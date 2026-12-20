@@ -1845,7 +1845,8 @@ fn eagle_cache_axis_missing_or_ambiguous_metadata_refuses_without_rank_fallback(
             key.shape[2] = 1;
         }
         let metadata = nxrt_model_io::GraphIoMetadata::new(inputs, outputs);
-        let error = Eagle3DecodeSession::detect(&metadata).unwrap_err();
+        let error =
+            nxrt_mobius::proposal::eagle3::Eagle3HeadSignature::detect(&metadata).unwrap_err();
         let message = error.to_string();
         assert!(message.contains("past_key_values.0.key"));
         assert!(message.contains(if ambiguous {

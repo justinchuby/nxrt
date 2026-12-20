@@ -142,16 +142,19 @@ fn peek_head(engine: &Engine) -> anyhow::Result<Vec<u32>> {
         .context("test requires its actual Native MTP variant")?;
     let saved = NativeProposerState::capture(Some(owner))?;
     let result = (|| -> anyhow::Result<_> {
-        let mut decoder = model.session.decode(nxrt_ort::MtpDecodeOptions {
-            kv_mode: model.kv_mode,
-            batch_size: 1,
-            hc_mult: model.runtime_config.hc_mult,
-            hidden_state_rank4: model.runtime_config.target_hidden_layout == MtpHiddenLayout::Bshc,
-            embedding_input: model.runtime_config.mtp_embedding_input.clone(),
-            hidden_input: model.runtime_config.mtp_hidden_input.clone(),
-            hidden_output: model.runtime_config.mtp_hidden_output.clone(),
-            state_output: model.runtime_config.mtp_state_output.clone(),
-        })?;
+        let mut decoder = model
+            .session
+            .decode(nxrt_mobius::proposal::mtp::MtpDecodeOptions {
+                kv_mode: model.kv_mode,
+                batch_size: 1,
+                hc_mult: model.runtime_config.hc_mult,
+                hidden_state_rank4: model.runtime_config.target_hidden_layout
+                    == MtpHiddenLayout::Bshc,
+                embedding_input: model.runtime_config.mtp_embedding_input.clone(),
+                hidden_input: model.runtime_config.mtp_hidden_input.clone(),
+                hidden_output: model.runtime_config.mtp_hidden_output.clone(),
+                state_output: model.runtime_config.mtp_state_output.clone(),
+            })?;
         let embeddings = vec![1.0; model.config.hidden_size];
         let hidden = vec![1.0; model.hidden_width()?];
         Ok(decoder

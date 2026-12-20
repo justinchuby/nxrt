@@ -38,7 +38,6 @@ pub mod decode;
 
 #[cfg(feature = "cuda")]
 pub mod device_sampler;
-pub mod eagle3;
 pub mod env;
 pub mod error;
 pub mod governed_allocator;
@@ -46,7 +45,6 @@ pub mod governed_allocator;
 pub mod loader;
 #[cfg(feature = "cuda")]
 mod managed_cuda_allocator;
-pub mod mtp;
 
 pub mod runtime_capability;
 pub mod session;
@@ -57,21 +55,15 @@ pub mod value;
 pub use allocator::{Allocator, MemoryInfo};
 pub use binding::IoBinding;
 pub use decode::{
-    BatchStepLogits, BatchedDecodeSession, BatchedSharedBufferDecodeSession,
-    BatchedStaticCacheDecodeSession, DecodeKvMode, DecodeSession, DecodeSessionOptions,
-    LogitsD2hStats, SharedBufferBatchOptions, StaticCacheBindingMode, StaticCacheBufferInfo,
+    BatchedSharedBufferDecodeSession, BatchedStaticCacheDecodeSession, DecodeKvMode, DecodeSession,
+    DecodeSessionOptions, SharedBufferBatchOptions, StaticCacheBindingMode, StaticCacheBufferInfo,
     StaticCacheDecodeOptions, StaticCacheDecodeSession, StaticCacheSignature,
-};
-pub use eagle3::{
-    Eagle3DecodeOptions, Eagle3DecodeSession, Eagle3PastSnapshot, Eagle3PastTensor,
-    Eagle3StepOutput,
 };
 pub use env::Environment;
 pub use error::{OrtError, Result};
 pub use loader::PipelineModels;
 #[cfg(feature = "cuda")]
 pub use managed_cuda_allocator::{ManagedCudaAllocatorConfig, ManagedCudaAllocatorStats};
-pub use mtp::{MtpDecodeOptions, MtpDecodeSession, MtpPastSnapshot, MtpStepOutput, MtpTensorView};
 use nxrt_model_io::Value;
 pub use nxrt_runtime_config::EpSelection;
 pub use session::{
@@ -115,5 +107,3 @@ mod proposer_graph;
 use nxrt_model_io::{Tokenizer, TokenizerAsset};
 
 use nxrt_model_io::{DataType, GraphIo, GraphIoMetadata, TensorInfo};
-
-use nxrt_model_io::interop::ProposerGraphExecution;

@@ -11,6 +11,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Decode hot-path buffer discipline: release `StepTransient` pooled outputs before acquiring the next step's buffers (checked by `.github/scripts/verify_hotpath_invariants.py`), mutate pooled UMA state in place, and preserve fixed-KV `Arc` exclusivity.
 
 ## Does not own
+- Proposal head port defaults or batch storage contracts. Bind the chosen graph executor to nxrt-decode using the Mobius signature.
 - Shared stage timing storage. Instrument generation directly through `nxrt-decode` independently of the execution backend.
 - Provider-specific fleet files, program sharing rules or backend composition. Client adapters supply placements through the execution interfaces.
 - Source-container parsing or GGUF role identity and header-scan defaults. Consume `nxrt-model-io` source roles; keep mapping admission and model construction in Engine ingress, not execution pipelines.

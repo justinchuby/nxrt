@@ -46,7 +46,6 @@ cuda-13000 = [
 ]
 
 [dependencies]
-nxrt-mobius = { workspace = true }
 nxrt-ir = { workspace = true }
 nxrt-model-io = { workspace = true }
 nxrt-memory-api = { workspace = true }
@@ -75,6 +74,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+nxrt-mobius.workspace = true
 prost = { workspace = true }
 tempfile = "3"
 serde_yaml = { workspace = true }

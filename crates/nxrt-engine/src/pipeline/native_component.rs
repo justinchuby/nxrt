@@ -2732,7 +2732,11 @@ impl NativeProgramSources {
 #[cfg(test)]
 mod mtp_execution_tests {
     use super::*;
-    use nxrt_ort::{Environment, MtpDecodeOptions, MtpDecodeSession, Session, SessionOptions};
+    use nxrt_decode::recurrent_head::MtpDecodeSession;
+    use nxrt_mobius::proposal::mtp::MtpDecodeOptions;
+    use nxrt_ort::Environment;
+    use nxrt_ort::Session;
+    use nxrt_ort::SessionOptions;
 
     #[test]
     fn native_managed_private_graph_uses_actual_host_funding_without_snapshot_service()
@@ -3136,7 +3140,10 @@ onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),component_name:"mtp_he
                     &path,
                     SessionOptions::default().with_intra_op_threads(1),
                 )?);
-                reference = Some(MtpDecodeSession::new_owned(session, options.clone())?);
+                reference = Some(MtpDecodeSession::from_executor(
+                    session.owned_proposal_executor()?,
+                    options.clone(),
+                )?);
             }
             for position in 0..3 {
                 let actual = native.step_with_state(&embeds, &state, position)?;

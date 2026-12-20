@@ -31,7 +31,9 @@ pub(crate) use nxrt_metadata::InferenceMetadata;
 use nxrt_model_io::DataType;
 use nxrt_model_io::ModelDirectory;
 use nxrt_model_io::Tokenizer;
-pub(crate) use nxrt_ort::{Eagle3DecodeSession, Environment, Session, SessionOptions};
+pub(crate) use nxrt_ort::Environment;
+pub(crate) use nxrt_ort::Session;
+pub(crate) use nxrt_ort::SessionOptions;
 pub(crate) use nxrt_scheduler::{
     CapacityProvider, CapacityProviders, FixedCapacity, GovernorReconfigureOutcome,
     GovernorSnapshot, ModelKvConfig, Priority, ResourceError, ResourceGovernor, ResourceLimit,

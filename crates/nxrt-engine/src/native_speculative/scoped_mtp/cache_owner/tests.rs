@@ -3,11 +3,13 @@ use crate::native_decode::NativeDecodeDevice;
 use crate::pipeline::{NativeProposerGraph, NativeProposerGraphLoad};
 use crate::{ProcessorAllocationRole, ProcessorExternalAdmission};
 use anyhow::Context;
+use nxrt_decode::recurrent_head::MtpDecodeSession;
+use nxrt_decode::recurrent_head::MtpStepOutput;
 use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
 use nxrt_memory_api::{DeviceKey, Tier};
 use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
 use nxrt_metadata::ProposalCacheMode;
-use nxrt_ort::{MtpDecodeOptions, MtpDecodeSession, MtpStepOutput};
+use nxrt_mobius::proposal::mtp::MtpDecodeOptions;
 use std::{collections::BTreeMap, sync::Arc};
 const LIMIT: u64 = 8 * 1024 * 1024;
 fn allocation_rows(

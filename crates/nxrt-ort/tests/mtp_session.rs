@@ -1,8 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use nxrt_decode::recurrent_head::MtpDecodeSession;
 use nxrt_metadata::ProposalCacheMode;
-use nxrt_ort::{Environment, MtpDecodeOptions, MtpDecodeSession, Session, SessionOptions};
+use nxrt_mobius::proposal::mtp::MtpDecodeOptions;
+use nxrt_ort::Environment;
+use nxrt_ort::Session;
+use nxrt_ort::SessionOptions;
 
 const HIDDEN: usize = 16;
 
@@ -51,7 +55,7 @@ fn target_hidden() -> Vec<f32> {
 #[test]
 fn detects_mtp_head_signature() {
     let session = load_head();
-    let signature = MtpDecodeSession::detect(&session)
+    let signature = nxrt_mobius::proposal::mtp::MtpHeadSignature::detect(&session)
         .expect("detect")
         .expect("fixture is an MTP head");
     assert_eq!(signature.hidden_size, HIDDEN);
@@ -63,8 +67,11 @@ fn detects_mtp_head_signature() {
 #[test]
 fn single_step_produces_hidden_state() {
     let session = load_head();
-    let mut mtp =
-        MtpDecodeSession::new(&session, MtpDecodeOptions::default()).expect("mtp session");
+    let mut mtp = MtpDecodeSession::from_executor(
+        session.proposal_executor().expect("reference executor"),
+        MtpDecodeOptions::default(),
+    )
+    .expect("mtp session");
     assert_eq!(mtp.mode(), ProposalCacheMode::HiddenThreaded);
 
     let embeds = lcg_weights(0xDEAD_BEEF, HIDDEN);

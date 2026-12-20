@@ -2685,6 +2685,10 @@ version = "0.1.0-dev.8"
 name = "nxrt-decode"
 version = "0.1.0-dev.8"
 dependencies = [
+ "nxrt-ir",
+ "nxrt-metadata",
+ "nxrt-mobius",
+ "nxrt-model-io",
  "nxrt-runtime-config",
  "nxrt-tracer",
  "serde_json",

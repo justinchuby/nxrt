@@ -3,6 +3,7 @@
 Follow the repository [rules](../../RULES.md).
 
 ## Owns
+- Row snapshots, logits ownership and backend-independent proposal execution over injected graph executors. Resolve graph bindings through Mobius. Keep cache commit and rewind here.
 - Shared incremental decode contracts and process-wide stage profiling for Native and reference executors.
 
 ## Does not own
