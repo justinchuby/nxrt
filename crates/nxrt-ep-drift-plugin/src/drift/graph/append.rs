@@ -21,23 +21,31 @@ pub(super) struct Bucket {
     pub(super) kernel: GraphKernel,
 }
 
+// Reserve the final position for the new token. Resolve the same physical
+// geometry for a logical prefix on growth, rewind and independent requests.
+// Otherwise a single long decode forces all subsequent shorter decodes to
+// attend over its masked high-water mark.
+fn history_capacity(past: usize) -> Option<usize> {
+    if past == 0 {
+        return None;
+    }
+    past.checked_add(1)?
+        .checked_next_multiple_of(1024)
+        .map(|n| n - 1)
+        .filter(|&n| n < i32::MAX as usize)
+}
+
 impl Bucket {
     pub(super) fn build(
         parent: &SymbolicGraph,
         graph: &Graph,
         past: usize,
-        previous: Option<&mut GraphKernel>,
+        cache: &Specializations,
     ) -> Result<Option<Self>> {
-        if past == 0 || !parent.host_alias_pairs.is_empty() {
+        if !parent.host_alias_pairs.is_empty() {
             return Ok(None);
         }
-        // Bound the additional capacity in tokens without restricting the logical context.
-        let Some(cap) = past
-            .checked_add(1)
-            .and_then(|n| n.checked_next_multiple_of(1024))
-            .map(|n| n - 1)
-            .filter(|&n| n < i32::MAX as usize)
-        else {
+        let Some(cap) = history_capacity(past) else {
             return Ok(None);
         };
         let mut g = graph.clone();
@@ -217,16 +225,7 @@ impl Bucket {
         DeadNodeElimination
             .run(&mut g, &PassContext::new())
             .map_err(|e| invalid(e.to_string()))?;
-        let device = if let Some(prior) = previous.as_ref() {
-            prior
-                .execution
-                .lock()
-                .map_err(|_| invalid("Drift KV execution lock poisoned"))?
-                .device
-                .clone()
-        } else {
-            Device::open_device(parent.api.clone(), 0)?
-        };
+        let device = cache.device(&parent.api)?;
         let mut kernel = prepare_graph_kernel(
             device,
             &g,
@@ -235,36 +234,11 @@ impl Bucket {
             parent.row_compiler.as_ref(),
         )?;
         kernel.set_constant_inputs(&parent.constants);
-        if let Some(prior) = previous {
-            let old = prior
-                .execution
-                .get_mut()
-                .map_err(|_| invalid("Drift KV execution lock poisoned"))?;
-            let next = kernel
-                .execution
-                .get_mut()
-                .map_err(|_| invalid("Drift KV execution lock poisoned"))?;
-            for (j, (slot, range)) in kernel.bindings.iter().enumerate() {
-                if !kernel.constants[*slot]
-                    || prior.constants.get(*slot) != Some(&true)
-                    || prior.input_shapes.get(*slot) != Some(&kernel.input_shapes[*slot])
-                {
-                    continue;
-                }
-                if let Some(i) = prior
-                    .bindings
-                    .iter()
-                    .position(|(s, r)| s == slot && r == range)
-                    && old.resident[i]
-                    && old.inputs[i]
-                        .as_ref()
-                        .is_some_and(|v| v.bytes == next.executable.inputs[j].bytes)
-                {
-                    next.inputs[j] = old.inputs[i].take();
-                    next.resident[j] = true;
-                    old.resident[i] = false;
-                }
-            }
+        if graph_timer().is_some() {
+            eprintln!(
+                "drift-graph-append past={past} capacity={cap} ports={}",
+                ports.len()
+            );
         }
         Ok(Some(Self {
             ports,
@@ -277,7 +251,8 @@ impl Bucket {
     }
     pub(super) fn matches(&self, inputs: &[TensorMetadata<'_>]) -> Option<usize> {
         let past = *inputs.get(self.ports[0].input)?.shape.get(2)?;
-        if past == 0 || past > self.cap || inputs.len() + 2 != self.kernel.input_shapes.len() {
+        if history_capacity(past)? != self.cap || inputs.len() + 2 != self.kernel.input_shapes.len()
+        {
             return None;
         }
         for (i, (x, (dt, s))) in inputs.iter().zip(&self.kernel.input_shapes).enumerate() {
@@ -452,6 +427,17 @@ impl Bucket {
 }
 
 #[test]
+fn history_capacity_accounts_for_append_and_rejects_overflow() {
+    assert_eq!(history_capacity(0), None);
+    assert_eq!(history_capacity(1), Some(1023));
+    assert_eq!(history_capacity(1023), Some(1023));
+    assert_eq!(history_capacity(1024), Some(2047));
+    assert_eq!(history_capacity(2047), Some(2047));
+    assert_eq!(history_capacity(i32::MAX as usize), None);
+    assert_eq!(history_capacity(usize::MAX), None);
+}
+
+#[test]
 #[ignore = "requires the native Drift Metal backend"]
 fn metal_append_padding_keeps_logical_cache_and_resets() -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, Dim};
@@ -481,19 +467,45 @@ fn metal_append_padding_keeps_logical_cache_and_resets() -> anyhow::Result<()> {
     g.insert_node(node);
     let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
-    let kernel = prepare(backend.primitive_api.clone(), &g)?;
-    for t in [2, 3, 1024, 1025, 1] {
+    let mut kernel = prepare(backend.primitive_api.clone(), &g)?;
+    kernel.set_constant_inputs(&[false, true, false, false]);
+    let mut constant_handle = None;
+    let symbolic = kernel
+        .as_ref()
+        .as_any()
+        .downcast_ref::<SymbolicGraph>()
+        .unwrap();
+    for (step, (t, expected_cap)) in [
+        (0, 0),
+        (2, 1023),
+        (1023, 1023),
+        (1024, 2047),
+        (1025, 2047),
+        (4096, 5119),
+        (0, 0),
+        (3, 1023),
+        (3, 1023),
+        (1, 1023),
+        (0, 0),
+        (1024, 2047),
+        (3, 1023),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let one = [1, 1, 8];
         let prev = [1, 2, t, 4];
         let next = [1, 2, t + 1, 4];
         let stride = compute_contiguous_strides(&prev)?;
         let dst_stride = compute_contiguous_strides(&next)?;
         let row = [8, 8, 1];
+        // A rewind may also switch to a different prefix of the same length.
+        let history = if step % 2 == 0 { 1.0 } else { -1.0 };
         let data = [
             vec![0f32; 8],
             (1..=8).map(|i| i as f32).collect(),
             vec![7.; t * 8],
-            vec![1.; t * 8],
+            vec![history; t * 8],
         ];
         let feeds: Vec<_> = data
             .iter()
@@ -526,19 +538,49 @@ fn metal_append_padding_keeps_logical_cache_and_resets() -> anyhow::Result<()> {
                 )
             })
             .collect();
+        let metadata: Vec<_> = feeds
+            .iter()
+            .map(|x| TensorMetadata::new(x.dtype, x.shape, true))
+            .collect();
+        assert_eq!(
+            kernel.resolve_output_shapes(&metadata)?.unwrap(),
+            [one.to_vec(), next.to_vec(), next.to_vec()]
+        );
         kernel.execute(&feeds, &mut outs)?;
+        {
+            let cache = symbolic.specializations.lock().unwrap();
+            let active = if t == 0 {
+                &cache.current.as_ref().unwrap().kernel
+            } else {
+                let bucket = cache.bucket.as_ref().unwrap();
+                assert_eq!(bucket.cap, expected_cap, "past={t}");
+                &bucket.kernel
+            };
+            let port = active
+                .bindings
+                .iter()
+                .position(|(slot, _)| *slot == 1)
+                .unwrap();
+            let execution = active.execution.lock().unwrap();
+            assert!(execution.resident[port]);
+            let handle = execution.inputs[port].as_ref().unwrap().handle.ptr();
+            assert_eq!(*constant_handle.get_or_insert(handle), handle, "past={t}");
+        }
+        for (source, output) in data[2..].iter().zip(&dst[1..]) {
+            for (row, after) in output.chunks_exact((t + 1) * 4).enumerate() {
+                assert_eq!(&after[..t * 4], &source[row * t * 4..(row + 1) * t * 4]);
+            }
+        }
         for i in 0..8 {
             let a = (i + 1) as f32;
             assert!(
-                (dst[0][i] - (t as f32 + 2. * a) / (t + 1) as f32).abs() < 1e-4,
+                (dst[0][i] - (history * t as f32 + 2. * a) / (t + 1) as f32).abs() < 1e-4,
                 "{t} {i} {:?}",
                 dst[0]
             );
             let idx = (i / 4 * (t + 1) + t) * 4 + i % 4;
             assert_eq!(dst[1][idx], a);
             assert_eq!(dst[2][idx], 2. * a);
-            assert_eq!(dst[1][idx - 4], 7.);
-            assert_eq!(dst[2][idx - 4], 1.);
         }
     }
     Ok(())
