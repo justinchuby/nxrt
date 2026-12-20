@@ -5,6 +5,14 @@
 //! `inference_metadata.yaml`. Use the package's named `render_audio` workflow
 //! with the generic workflow engine for metadata-driven execution.
 //!
+//! Prepare a fixed-plan instrumental job with NumPy and tokenizers:
+//! ```text
+//! python scripts/prepare_ace_music_v1_flash.py SNAPSHOT job.json --caption "Jazz piano trio" --bpm 104 --key "C major"
+//! cargo run --release -p nxrt-session --example ace_music_v1_flash_render -- render MODEL_DIR job.json out.wav
+//! ```
+//! SNAPSHOT contains the original LM and DiT tokenizers. MODEL_DIR contains
+//! the opset-29 graphs. Keep cached codes and latents specific to each job.
+//!
 //! Subcommands:
 //!   verify-decoder <model_dir> <latent_f32.bin> <frames> <out_pcm_f32.bin>
 //!   verify-prompt  <model_dir> <ids_csv> <out_f32.bin>
@@ -46,8 +54,18 @@ fn write_f32_bin(path: &Path, data: &[f32]) {
     w.flush().expect("flush f32");
 }
 
+// Preserve stereo balance and leave quiet material at its original level.
+fn pcm_gain(samples: &[f32]) -> f32 {
+    let peak = samples.iter().fold(1.0f32, |peak, &sample| {
+        assert!(sample.is_finite(), "non-finite decoder sample");
+        peak.max(sample.abs())
+    });
+    peak.recip()
+}
+
 fn write_wav_stereo_48k_pcm16(path: &Path, pcm_lr: &[f32], num_samples: usize) {
     assert_eq!(pcm_lr.len(), 2 * num_samples);
+    let gain = pcm_gain(pcm_lr);
     let sample_rate: u32 = 48_000;
     let channels: u16 = 2;
     let bits_per_sample: u16 = 16;
@@ -74,8 +92,8 @@ fn write_wav_stereo_48k_pcm16(path: &Path, pcm_lr: &[f32], num_samples: usize) {
     w.write_all(&data_bytes.to_le_bytes()).unwrap();
 
     for i in 0..num_samples {
-        let l = (pcm_lr[i].clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        let r = (pcm_lr[num_samples + i].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        let l = (pcm_lr[i] * gain * 32767.0).round() as i16;
+        let r = (pcm_lr[num_samples + i] * gain * 32767.0).round() as i16;
         w.write_all(&l.to_le_bytes()).unwrap();
         w.write_all(&r.to_le_bytes()).unwrap();
     }
@@ -263,6 +281,17 @@ impl XorShift64 {
     }
 }
 
+fn retain_top_k(cands: &mut Vec<(usize, f32)>, top_k: usize) {
+    // Apply the same tie-break at the cutoff and during probability accumulation.
+    let order =
+        |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    if top_k > 0 && cands.len() > top_k {
+        cands.select_nth_unstable_by(top_k, order);
+        cands.truncate(top_k);
+    }
+    cands.sort_unstable_by(order);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sample_music_token(
     logits: &[f32],
@@ -319,11 +348,7 @@ fn sample_music_token(
         }
     }
 
-    // Sort descending by logit, breaking ties by id.
-    cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    if top_k > 0 && cands.len() > top_k {
-        cands.truncate(top_k);
-    }
+    retain_top_k(&mut cands, top_k);
 
     let inv_t = 1.0 / temperature.max(1e-5);
     let max_l = cands[0].1;
@@ -1046,5 +1071,41 @@ fn main() {
             );
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_k_matches_full_sort_at_ties_and_limits() {
+        let input: Vec<_> = (0..32768).rev().map(|i| (i, (i % 103) as f32)).collect();
+        let mut sorted = input.clone();
+        sorted.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for k in [0, 1, 100, 32767, 32768, 32769] {
+            let mut actual = input.clone();
+            retain_top_k(&mut actual, k);
+            assert_eq!(
+                actual,
+                sorted[..if k == 0 {
+                    sorted.len()
+                } else {
+                    k.min(sorted.len())
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn stereo_gain_only_attenuates_overload() {
+        assert_eq!(pcm_gain(&[0., 0.3, -0.7, 1.]), 1.);
+        assert_eq!(pcm_gain(&[0., 0.3, -2., 1.]), 0.5);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite decoder sample")]
+    fn invalid_decoder_output_is_rejected() {
+        pcm_gain(&[0., f32::NAN]);
     }
 }
