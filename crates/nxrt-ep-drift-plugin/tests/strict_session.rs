@@ -1117,9 +1117,15 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
             assert_eq!(source.nodes().len(), source_nodes);
         }
         let weights = Tensor::from_raw(dtype, weight_shape, &bytes)?;
-        for rows in [1, 1, 19, 2, 2] {
+        // Alternate decode with verification and repeat a full prefill plus tail.
+        // Finish with a single-row tail and decode using different activation values.
+        for (step, rows) in [1, 1, 19, 2, 2, 1, 8, 1, 8, 1, 19, 19, 17, 1]
+            .into_iter()
+            .enumerate()
+        {
+            let sign = if step % 2 == 0 { 1.0 } else { -1.0 };
             let values = (0..rows * k)
-                .map(|index| (index % 23) as f32 / 16.0 - 0.5)
+                .map(|index| sign * ((index % 23) as f32 / 16.0 - 0.5))
                 .collect::<Vec<_>>();
             let x = Tensor::from_f32(&[rows, k], &values)?;
             let mut inputs = vec![("x", &x)];
