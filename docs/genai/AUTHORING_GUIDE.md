@@ -579,33 +579,25 @@ read ranges. Use disjoint graph components and a single unconditional
 terminal append. One bounded channel per edge transfers stable deltas.
 The Native worker publishes in order and returns every session to its owner.
 
-With the default decoder the first denoising window needs 144 codes. It
-retains the last 16 rows and releases 128 rows for decoding. Later windows
-advance by 96 rows. The first trimmed chunk contains 112 frames (4.48 s).
-The decoder aligns its last window to the end of the song, including when
-the source is shorter than a full window.
+Streaming starts with a shorter window by default. Subtract the smaller
+of the decoder overlap and half the regular hop (rounded down) from the
+streaming chunk size. This leaves at least half a hop of fresh context.
+The default 128-frame decoder with 32 frames of overlap starts with 96
+frames. Denoising waits for 112 codes, holds back 16 rows and releases
+96 rows. The decoder publishes 80 frames (3.2 s) after trimming. Later
+windows advance by 96 frames and the final window releases the entire tail.
 
-To tune first audio separately from sustained throughput, pass
-`--stream-first-frames 96` to
-[`convert_ace_music_v1_flash_mobius_opset29.py`](../../scripts/convert_ace_music_v1_flash_mobius_opset29.py).
-Use `--only metadata` with an existing export and repeat its generation
-settings to reuse all learned graphs. The first decoder window must exceed
-the configured overlap and fit in a full chunk. With the default decoder,
-96 waits for 112 codes, publishes 80 frames (3.2 s) and then resumes the
-usual 96-frame stride. This changes the denoising context and can change
-the music even at the same seed. Smaller initial buffers can stall on
-slower devices. Compare first audio and playback stalls both cold and warm
-before choosing a setting. Buffered generation retains its own schedule.
-
-If the second chunk arrives too late, tune the regular streaming window
-with `--stream-chunk-frames`. The hop is the window length minus the
-decoder's configured overlap. For example, with a 32-frame overlap,
-`--stream-chunk-frames 112` requests 128 codes for the first denoising
-pass, emits 96 frames (3.84 s) and advances by 80 frames (3.2 s) per pass.
-By comparison, `--stream-first-frames 112` alone emits the same number of
-initial frames but advances by 96 frames (3.84 s). Both options can be
-combined. Each length must exceed the overlap, and the first window must
-fit the regular streaming window, which cannot exceed decoder capacity.
+Use `--stream-first-frames 128` with the default decoder to wait for a
+full first window (144 codes and 4.48 s of initial audio). Set
+`--stream-chunk-frames` to change the sustained schedule. For example,
+a 112-frame chunk starts at 80 frames and advances by 80 frames. An
+explicit first window must exceed the overlap and fit the chunk, which
+cannot exceed the decoder capacity. Buffered generation keeps its own
+schedule. To reuse the learned graphs, pass `--only metadata` to the
+[converter](../../scripts/convert_ace_music_v1_flash_mobius_opset29.py)
+with your original generation settings. Changing the denoising context
+can change the music at a fixed seed. Compare cold and warm playback
+stalls as well as first audio when tuning the window.
 
 Shorter hops can bring the next chunk forward but require more solver
 and decoder calls on long songs. Check playback stalls over several

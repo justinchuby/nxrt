@@ -584,7 +584,11 @@ def stream_geometry(decoder, first_chunk, stream_chunk=None):
             f"--stream-chunk-frames must exceed decoder overlap {overlap} "
             f"and be at most {capacity}, got {chunk}"
         )
-    first = chunk if first_chunk is None else first_chunk
+    # Start up to one overlap earlier while retaining at least half a hop
+    # of fresh context. Explicit schedules keep their requested geometry.
+    first = first_chunk
+    if first is None:
+        first = chunk - min(overlap, (chunk - overlap) // 2)
     if not overlap < first <= chunk:
         raise ValueError(
             f"--stream-first-frames must exceed decoder overlap {overlap} "

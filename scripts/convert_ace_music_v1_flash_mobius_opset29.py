@@ -1410,7 +1410,7 @@ def main() -> None:
     parser.add_argument("--stream-chunk-frames", type=int,
                         help="Streaming decoder window in latent frames (default decoder capacity)")
     parser.add_argument("--stream-first-frames", type=int,
-                        help="First streaming decoder window in latent frames (default regular streaming window)")
+                        help="First streaming decoder window in latent frames (default shortens the window by up to one overlap)")
     parser.add_argument("--stream-prevent-clipping", action="store_true",
                         help="Soft-limit streaming PCM16 peaks with one gain across channels per sample frame")
     parser.add_argument("--cache-encoders", action="store_true",
