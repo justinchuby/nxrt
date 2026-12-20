@@ -31,9 +31,12 @@ import onnx_ir as ir
 from onnxscript import BOOL, FLOAT, INT64, script
 from onnxscript.values import Opset
 
-op = Opset("", 29)
+if __package__:
+    from .onnx_projections import OPSET
+else:
+    from onnx_projections import OPSET
 
-OPSET = 29
+op = Opset("", OPSET)
 IR_VERSION = 14
 
 # Compact dimensions preserving every rank, dtype, and architectural invariant.

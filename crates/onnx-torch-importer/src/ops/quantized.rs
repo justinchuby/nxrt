@@ -1319,7 +1319,7 @@ fn lower_torchao_dequantize_fp8(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<Val
     Ok(vec![ctx.builder.cast(deq, out_dt)])
 }
 
-/// Lower `aten._weight_int8pack_mm(A, B_int8, scales)` -> `DequantizeLinear(B_int8, scales, axis=0) -> Transpose -> MatMul`.
+/// Lower `aten._weight_int8pack_mm(A, B_int8, scales)` -> `DequantizeLinear(B_int8, scales, axis=0) -> Gemm(transB=1)`.
 fn lower_int8pack_mm(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let a = ctx.tensor_arg("self", 0)?;
     let b = ctx.tensor_arg("mat2", 1)?;
@@ -1333,9 +1333,10 @@ fn lower_int8pack_mm(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let b_deq = ctx
         .builder
         .dequantize_linear(b, sc, None, sc_dt, Some(0), None, Some(sc_dt));
-    let b_t = ctx.builder.transpose(b_deq, vec![1, 0]);
-    let b_ready = ctx.builder.cast(b_t, dt);
-    Ok(vec![ctx.builder.matmul(a, b_ready)])
+    let b_ready = ctx.builder.cast(b_deq, dt);
+    Ok(vec![
+        ctx.builder.gemm(a, b_ready, None, 1.0, 1.0, false, true),
+    ])
 }
 
 /// Unpack a `Uint8` tensor of packed low/high 4-bit nibbles into `[..., 2]` `Uint8` values.
@@ -1362,7 +1363,7 @@ fn unpack_u8_nibbles(ctx: &mut LoweringCtx<'_, '_>, packed: ValueId) -> Result<V
 
 /// Lower `torchao.int4_weight_only`.
 ///
-/// Always emits portable standard opset-29 blockwise `DequantizeLinear` + `MatMul` (zero
+/// Always emits portable standard opset-29 blockwise `DequantizeLinear` + `Gemm` (zero
 /// `com.microsoft` ops): directly for unpacked `[N, K]` weights, or after nibble-unpacking
 /// row-major packed `[N, K / group_size, group_size / 2]` `Uint8` weights.
 fn lower_int4_weight_only(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
@@ -1377,7 +1378,7 @@ fn lower_int4_weight_only(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>>
     };
 
     // Case 1: Unpacked integer weights `[N, K]` with separate scale `[N, K/group_size]`
-    // (and optional zero_point) -> portable opset 29 blockwise DequantizeLinear + Transpose + MatMul.
+    // (and optional zero_point) -> portable opset 29 blockwise DequantizeLinear + Gemm(transB=1).
     if let (Some(a_sh), Some(b_sh)) = (ctx.builder.known_shape(a), ctx.builder.known_shape(b))
         && b_sh.len() == 2
         && let (Some(k_a), Some(k_b)) =
@@ -1395,13 +1396,14 @@ fn lower_int4_weight_only(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>>
             Some(group_size),
             Some(sc_dt),
         );
-        let b_t = ctx.builder.transpose(b_deq, vec![1, 0]);
-        let b_ready = ctx.builder.cast(b_t, a_dt);
-        return Ok(vec![ctx.builder.matmul(a, b_ready)]);
+        let b_ready = ctx.builder.cast(b_deq, a_dt);
+        return Ok(vec![
+            ctx.builder.gemm(a, b_ready, None, 1.0, 1.0, false, true),
+        ]);
     }
 
     // Case 2: Packed 4-bit `Uint8` weights (`[N, G, group_size/2]`) -> unpack low/high nibbles
-    // to `Uint8` `[N, K]` and run portable opset-29 blockwise `DequantizeLinear` + `MatMul`.
+    // to `Uint8` `[N, K]` and run portable opset-29 blockwise `DequantizeLinear` + `Gemm`.
     let a_sh = ctx
         .builder
         .known_shape(a)
@@ -1540,7 +1542,8 @@ fn lower_int4_weight_only(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>>
         let ax = ctx.builder.const_i64_vec(&[1]);
         ctx.builder.slice(b_deq_padded, s, e, Some(ax), None)
     };
-    let b_t = ctx.builder.transpose(b_deq, vec![1, 0]);
-    let b_ready = ctx.builder.cast(b_t, a_dt);
-    Ok(vec![ctx.builder.matmul(a, b_ready)])
+    let b_ready = ctx.builder.cast(b_deq, a_dt);
+    Ok(vec![
+        ctx.builder.gemm(a, b_ready, None, 1.0, 1.0, false, true),
+    ])
 }

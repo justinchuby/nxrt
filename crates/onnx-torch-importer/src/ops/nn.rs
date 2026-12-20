@@ -347,8 +347,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let bias = ctx.opt_tensor_arg("bias", 2)?;
             let dt = ctx.builder.dtype(input);
             let w = ctx.builder.cast(weight, dt);
-            let w_t = ctx.builder.transpose(w, vec![1, 0]);
-            let mm = ctx.builder.matmul(input, w_t);
+            let mm = ctx.builder.gemm(input, w, None, 1.0, 1.0, false, true);
             let out = match bias {
                 Some(b) => {
                     let b = ctx.builder.cast(b, dt);

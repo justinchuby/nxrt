@@ -831,7 +831,7 @@ fn synthesized_identity_gets_default_opset_import() {
     assert!(
         out.opset_import
             .iter()
-            .any(|o| (o.domain.is_empty() || o.domain == "ai.onnx") && o.version >= 1),
+            .any(|o| (o.domain.is_empty() || o.domain == "ai.onnx") && o.version == 29),
         "synthesized default-domain Identity must gain a default-domain opset import"
     );
     // The existing custom-domain import is preserved.

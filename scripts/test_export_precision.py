@@ -79,9 +79,14 @@ class ProjectionTest(unittest.TestCase):
                 mm = ir.node("MatMul", [x, t.outputs[0]])
                 graph = ir.Graph([x], [mm.outputs[0], t.outputs[0]], nodes=[t, mm],
                                  initializers=[w], opset_imports={"": opset})
+                if opset != 29:
+                    with self.assertRaisesRegex(ValueError, "requires ONNX opset 29, got 28"):
+                        use_linear_gemm(graph)
+                    self.assertEqual(mm.op_type, "MatMul")
+                    continue
                 use_linear_gemm(graph)
                 self.assertEqual(list(graph), [t, mm])
-                linear = opset >= 29 and len(shape) == 2
+                linear = len(shape) == 2
                 self.assertEqual(mm.op_type, "Gemm" if linear else "MatMul")
                 self.assertIs(mm.inputs[1], w if linear else t.outputs[0])
 

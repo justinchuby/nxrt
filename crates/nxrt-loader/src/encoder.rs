@@ -79,7 +79,7 @@ pub const DEFAULT_IR_VERSION: i64 = onnx::Version::IrVersion as i64;
 
 /// Default `ai.onnx` opset stamped for a graph that declares no default-domain
 /// opset import (IR >= 3 requires one). Independent of [`DEFAULT_IR_VERSION`].
-pub const DEFAULT_OPSET_VERSION: i64 = 24;
+pub const DEFAULT_OPSET_VERSION: i64 = nxrt_ir::TARGET_ONNX_OPSET as i64;
 
 /// Model-level metadata that the IR [`Graph`] does not itself carry.
 ///

@@ -149,7 +149,7 @@ impl OptimizationPass for AffineMatMulFusion {
             .iter()
             .filter_map(|(id, node)| {
                 (node.is_default_domain() && node.op_type == "MatMul"
-                    || nxrt_ir::packed_matmul::is_transposed_gemm(graph, node)
+                    || nxrt_ir::gemm::projection_trans_b(graph, node).is_some()
                     || (node.domain() == nxrt_ir::gguf_functions::DOMAIN
                         && node.op_type == nxrt_ir::gguf_functions::PACKED_MUL_MAT))
                     .then_some(id)
@@ -860,8 +860,6 @@ mod ownership_tests {
         body.add_input(x_in);
         body.add_input(w_in);
         let decoded = body.create_named_value("decoded", DataType::Float32, static_shape([n, k]));
-        let transposed =
-            body.create_named_value("transposed", DataType::Float32, static_shape([k, n]));
         let y_out = body.create_named_value("Y", DataType::Float32, vec![]);
         body.add_output(y_out);
 
@@ -879,22 +877,16 @@ mod ownership_tests {
             .insert("shape".into(), Attribute::Ints(vec![n as i64, k as i64]));
         body.insert_node(dq);
 
-        let mut tr = Node::new(
+        let mut projection = Node::new(
             NodeId(0),
-            "Transpose",
-            vec![Some(decoded)],
-            vec![transposed],
-        );
-        tr.attributes
-            .insert("perm".into(), Attribute::Ints(vec![1, 0]));
-        body.insert_node(tr);
-
-        body.insert_node(Node::new(
-            NodeId(0),
-            "MatMul",
-            vec![Some(x_in), Some(transposed)],
+            "Gemm",
+            vec![Some(x_in), Some(decoded)],
             vec![y_out],
-        ));
+        );
+        projection
+            .attributes
+            .insert("transB".into(), Attribute::Int(1));
+        body.insert_node(projection);
         body
     }
 

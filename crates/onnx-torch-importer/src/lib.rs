@@ -56,7 +56,7 @@ use nxrt_shape_inference::{InferenceRegistry, MergePolicy};
 pub const DEFAULT_IMPORT_IR_VERSION: i64 = nxrt_loader::DEFAULT_IR_VERSION;
 
 /// Single target ONNX `ai.onnx` opset version emitted by `onnx-torch-importer` (opset 29).
-pub const DEFAULT_IMPORT_OPSET_VERSION: u64 = 29;
+pub const DEFAULT_IMPORT_OPSET_VERSION: u64 = nxrt_ir::TARGET_ONNX_OPSET;
 
 pub use archive::{ArchiveInfo, ByteOrder, Pt2Archive};
 pub use error::{ImportError, Result, UnsupportedOp};

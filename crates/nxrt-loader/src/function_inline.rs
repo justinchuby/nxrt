@@ -1012,12 +1012,6 @@ fn validate_proto_constant_opsets(
     walk(nodes, opset, limits, depth)
 }
 
-/// Conservative default `ai.onnx` opset version used only when inlining
-/// synthesizes a default-domain node but the model (and its functions) declared
-/// no default-domain opset import at all — a valid ONNX model that, e.g., only
-/// called custom-domain functions. Any version ≥ 1 satisfies loader validation.
-const DEFAULT_ONNX_OPSET_VERSION: i64 = 17;
-
 /// Canonical map key for an opset-import domain: every spelling of the default
 /// domain collapses to a single key so duplicates cannot survive merging.
 const DEFAULT_DOMAIN_KEY: &str = "";
@@ -1039,7 +1033,7 @@ fn ensure_default_opset_import(imports: &mut Vec<OperatorSetIdProto>) {
     if !has_default {
         imports.push(OperatorSetIdProto {
             domain: String::new(),
-            version: DEFAULT_ONNX_OPSET_VERSION,
+            version: crate::DEFAULT_OPSET_VERSION,
         });
     }
 }

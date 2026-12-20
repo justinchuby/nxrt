@@ -566,6 +566,20 @@ fn stateless_mlp_conv_and_transformer_sdpa_execute_with_ir14_opset29_roundtrip()
     let imported = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
     assert_eq!(imported.graph.ir_version, None);
     assert_eq!(imported.graph.opset_imports().get(""), Some(&29));
+    assert!(
+        imported
+            .graph
+            .nodes()
+            .values()
+            .any(|node| nxrt_ir::packed_matmul::is_transposed_gemm(&imported.graph, node))
+    );
+    assert!(
+        imported
+            .graph
+            .nodes()
+            .values()
+            .all(|node| !matches!(node.op_type.as_str(), "Transpose" | "MatMul"))
+    );
     assert!(imported.stateful_io.is_empty());
     assert!(imported.inference_metadata.is_none());
 

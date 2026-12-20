@@ -669,7 +669,7 @@ fn empty_graph_round_trips() {
     let graph = Graph::new();
     let bytes = encode_model(&Model::new(&graph)).expect("encode empty");
     // Model::new with no metadata and no opset import must stamp the loader
-    // defaults: IR 14 and a single default (ai.onnx) opset 24 (the fallback).
+    // defaults: IR 14 and a single default (ai.onnx) opset 29 (the fallback).
     let proto = onnx::ModelProto::decode(&bytes[..]).expect("decode proto");
     assert_eq!(proto.ir_version, 14, "Model::new stamps DEFAULT_IR_VERSION");
     let defaults: Vec<i64> = proto
@@ -680,8 +680,8 @@ fn empty_graph_round_trips() {
         .collect();
     assert_eq!(
         defaults,
-        vec![24],
-        "empty-opset graph gets a single default opset 24"
+        vec![29],
+        "empty-opset graph gets a single default opset 29"
     );
     let (graph2, _store2) =
         load_model_bytes_with_weights(&bytes, ".", &Default::default()).expect("decode empty");
