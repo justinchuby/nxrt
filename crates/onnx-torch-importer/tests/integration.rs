@@ -3488,3 +3488,44 @@ fn log_corrections_survive_below_float32_unit_roundoff() {
         );
     }
 }
+
+#[test]
+fn one_hot_uses_native_depth_and_typed_values() {
+    for classes in [Some(3), None, Some(-1), Some(0)] {
+        let tensor = |name: &str| json!({"as_tensor":{"name":name}});
+        let mut args = vec![json!({"name":"self","arg":tensor("x"),"kind":1})];
+        if let Some(n) = classes {
+            args.push(json!({"name":"num_classes","arg":{"as_int":n},"kind":1}));
+        }
+        let ep = wrap_ep(
+            json!({
+                "inputs":[tensor("x")], "outputs":[tensor("y")],
+                "nodes":[{"target":"torch.ops.aten.one_hot.default","inputs":args,"outputs":[tensor("y")],
+                    "metadata":{},"name":"one_hot"}],
+                "tensor_values":{"x":dense_meta(5,&[2,2]),"y":dense_meta(5,&[2,2,3])},
+                "sym_int_values":{}, "sym_bool_values":{}
+            }),
+            json!({
+                "input_specs":[{"user_input":{"arg":tensor("x")}}],
+                "output_specs":[{"user_output":{"arg":tensor("y")}}]
+            }),
+            Some(vec!["x"]),
+        );
+        let mut b = Pt2FixtureBuilder::new("package/");
+        b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
+        let imported = import_pt2_bytes(&b.build(), &ImportOptions::default());
+        if classes == Some(0) {
+            assert!(imported.is_err());
+            continue;
+        }
+        let imported = imported.unwrap();
+        let nodes = imported.graph.nodes();
+        assert!(nodes.values().any(|n| n.op_type == "OneHot"));
+        assert_eq!(nodes.len(), if classes == Some(3) { 1 } else { 3 });
+        let mut session = native_cpu_session(imported);
+        let x = Tensor::from_i64(&[2, 2], &[2, 0, 1, 2]).unwrap();
+        let outs = session.run(&[("x", &x)]).unwrap();
+        assert_eq!(outs[0].shape, [2, 2, 3]);
+        assert_eq!(outs[0].to_vec_i64(), [0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    }
+}
