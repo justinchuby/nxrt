@@ -471,6 +471,20 @@ fn widened_f16(graph: &Graph, mut id: ValueId) -> bool {
     false
 }
 
+// Only a private matrix RHS may opt into an alternate physical layout.
+// A second consumer could use raw storage with a different slice stride.
+fn private_matrix_rhs(graph: &Graph, id: ValueId) -> bool {
+    let [(consumer, 1)] = graph.uses(id)[..] else {
+        return false;
+    };
+    let node = graph.node(consumer);
+    node.is_default_domain()
+        && node.op_type == "MatMul"
+        && graph.value(id).tensor_shape().is_some_and(|s| s.len() == 2)
+        && !graph.outputs().contains(&id)
+        && graph_float_matmul_fits_primitive(graph, node)
+}
+
 fn graph_float_matmul_fits_primitive(graph: &Graph, node: &Node) -> bool {
     let ([Some(a), Some(b)], [Some(y)]) = (node.inputs(), node.outputs()) else {
         return false;
@@ -3385,7 +3399,12 @@ fn compile_graph(
                 None => tensor(graph, id)?,
             };
             bindings.push((slot, 0..descriptor.bytes));
-            values.insert(id, builder.input(descriptor)?);
+            let input = if private_matrix_rhs(graph, id) {
+                builder.matrix_input(descriptor)?
+            } else {
+                builder.input(descriptor)?
+            };
+            values.insert(id, input);
         }
     }
     let mut failed = Vec::new();
@@ -15063,6 +15082,57 @@ fn direct_weight_layout_rejects_channel_reordering_and_padding() {
     assert!(!direct_weight_layout([1, 1, 2048, 4096]));
     assert!(!direct_weight_layout([1, 1, 1, 7]));
     assert!(!direct_weight_layout([2, 1, 1, 1024]));
+}
+
+#[cfg(test)]
+fn matrix_product_graph(columns: usize) -> Graph {
+    use nxrt_ir::static_shape;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [a, b, y] = [[3, 17], [17, columns], [3, columns]]
+        .map(|s| graph.create_value(DataType::Float32, static_shape(s)));
+    graph.set_inputs(vec![a, b]);
+    graph.set_outputs(vec![y]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(a), Some(b)],
+        vec![y],
+    ));
+    graph
+}
+
+#[test]
+fn matrix_layout_requires_a_private_right_operand() {
+    let mut g = matrix_product_graph(12);
+    let a = g.inputs()[0];
+    let b = g.inputs()[1];
+    assert!(private_matrix_rhs(&g, b));
+    assert!(!private_matrix_rhs(&g, a));
+    let y = g.outputs()[0];
+    g.add_output(b);
+    assert!(!private_matrix_rhs(&g, b));
+    g.set_outputs(vec![y]);
+    let copy = g.create_value(DataType::Float32, nxrt_ir::static_shape([17, 12]));
+    g.insert_node(Node::new(NodeId(1), "Identity", vec![Some(b)], vec![copy]));
+    assert!(!private_matrix_rhs(&g, b));
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_matrix_right_operand_preserves_dense_rows_and_tails() -> anyhow::Result<()> {
+    let left: Vec<_> = (0..51).map(|i| (i % 7) as f32 - 2.).collect();
+    for columns in [12, 13, 1024] {
+        let right: Vec<_> = (0..17 * columns).map(|i| (i % 29) as f32 - 14.).collect();
+        let actual = run_static_metal(&matrix_product_graph(columns), &[&left, &right])?;
+        for (i, &value) in actual.iter().enumerate() {
+            let expected: f32 = (0..17)
+                .map(|k| left[i / columns * 17 + k] * right[k * columns + i % columns])
+                .sum();
+            assert_eq!(value, expected, "columns={columns} index={i}");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

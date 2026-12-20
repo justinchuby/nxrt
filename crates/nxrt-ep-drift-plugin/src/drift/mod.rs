@@ -100,6 +100,13 @@ impl<T> Drop for Owned<T> {
     }
 }
 
+type DeclareInput = unsafe extern "C" fn(
+    *mut ffi::NxrtDriftBuilder,
+    *const ffi::NxrtDriftTensorDesc,
+    *mut ffi::NxrtDriftValue,
+    ffi::NxrtDriftError,
+) -> ffi::NxrtDriftStatus;
+
 type BorrowHostBuffer = unsafe extern "C" fn(
     *mut ffi::NxrtDriftDevice,
     *mut std::ffi::c_void,
@@ -113,6 +120,7 @@ type BorrowHostBuffer = unsafe extern "C" fn(
 pub(crate) struct Api {
     table: ffi::NxrtDriftApiV5,
     borrow_host_buffer: Option<BorrowHostBuffer>,
+    matrix_input: Option<DeclareInput>,
     _library: Option<Arc<libloading::Library>>,
 }
 
@@ -126,6 +134,7 @@ impl Api {
         Self {
             table,
             borrow_host_buffer: None,
+            matrix_input: None,
             _library: None,
         }
     }
@@ -154,9 +163,14 @@ impl Api {
             unsafe { library.get::<BorrowHostBuffer>(b"nxrt_drift_borrow_host_buffer_v1") }
                 .ok()
                 .map(|entry| *entry);
+        // SAFETY: this symbol has the same signature and ownership as input.
+        let matrix_input = unsafe { library.get::<DeclareInput>(b"nxrt_drift_matrix_input_v1") }
+            .ok()
+            .map(|entry| *entry);
         Ok(Some(Self {
             table,
             borrow_host_buffer,
+            matrix_input,
             _library: Some(library),
         }))
     }
