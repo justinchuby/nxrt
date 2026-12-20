@@ -73,10 +73,13 @@ start from the authored seed, retire their Device state after completion, and
 leave named state untouched. Named batches commit one token at a time; callers
 can append to the last committed turn or close the session to retire its state.
 Buffered named turns also support eager multi-row prefill on authored
-token-only graphs with bounded append KV, separate query/past/present extents,
-and a single FP32 last-token logits row. Prefill uses Native chunking and
-keeps fenced KV successors on Device. Symbolic plans are not admitted to
+text graphs with bounded append KV, separate query/past/present extents,
+and a single FP32 last-token logits row with fixed vocabulary width. Prefill uses
+Native chunking and keeps fenced KV successors on Device. Symbolic plans are not admitted to
 stateless generation or committed-batch streaming.
+Authored decoders may declare INT64 position IDs `[1, query]` and a
+one-element INT64 logits index. The Engine binds one sequence, passes absolute
+positions, and requests the final logits row of each chunk.
 Bare GGUF, interpreted workflows, graph replay, weight offload, speculative
 streaming, and legacy per-token streaming callbacks remain unsupported.
 Explicit Native `--device cuda[:N]`, `EngineConfig.native_device =

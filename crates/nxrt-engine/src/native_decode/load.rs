@@ -552,6 +552,21 @@ impl NativeDecodeSession {
         if matches!(&device, NativeDecodeDevice::Cuda { .. }) {
             builder = with_declared_state_extents(builder, options.io);
         }
+        if policy == DecoderLoadPolicy::SymbolicCudaResident {
+            let io = options
+                .io
+                .context("symbolic CUDA prefill requires authored decoder I/O")?;
+            let tokens = io
+                .token_input
+                .as_deref()
+                .context("symbolic CUDA prefill requires a token input")?;
+            // This route admits one sequence, even when the model uses a shared
+            // batch symbol for the token, position, KV and logits ports.
+            builder = builder.dimension_override(tokens, 0, 1);
+            if let Some(indices) = &io.logits_indices_input {
+                builder = builder.dimension_override(indices, 0, 1);
+            }
+        }
         let header_funding = options
             .state_scope
             .host_resource_funding()

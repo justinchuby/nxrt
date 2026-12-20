@@ -112,10 +112,6 @@ impl NativeDecodeSession {
             let token_port = self
                 .step_input_name(NativeStepInputSource::TokenIds)
                 .context("symbolic CUDA prefill needs a declared token input")?;
-            ensure!(
-                self.step_inputs.len() == 1,
-                "symbolic CUDA prefill currently supports only token IDs and bounded append state; use an authored graph without auxiliary step inputs"
-            );
             let token = self
                 .session
                 .inputs()
@@ -128,6 +124,34 @@ impl NativeDecodeSession {
                 anyhow::bail!("symbolic CUDA token port '{token_port}' must be INT64 [1, query]");
             };
             growth.bind(*query, CursorExtent::Query, token_port)?;
+            for binding in &self.step_inputs {
+                let input = self
+                    .session
+                    .inputs()
+                    .iter()
+                    .find(|input| input.name == binding.name)
+                    .with_context(|| {
+                        format!("missing declared symbolic CUDA input '{}'", binding.name)
+                    })?;
+                match (binding.source, input.dtype, input.shape.as_slice()) {
+                    (NativeStepInputSource::TokenIds, _, _) if input.name == token_port => {}
+                    (
+                        NativeStepInputSource::PositionIds,
+                        DataType::Int64,
+                        [Dim::Static(1), Dim::Symbolic(rows)],
+                    ) => {
+                        growth.bind(*rows, CursorExtent::Query, &binding.name)?;
+                    }
+                    (NativeStepInputSource::LogitsIndices, DataType::Int64, [Dim::Static(1)]) => {}
+                    _ => anyhow::bail!(
+                        "symbolic CUDA prefill cannot bind '{}' ({:?}, {:?} {:?}); use INT64 token/position ports [1, query] and optionally a one-element INT64 last-logit index",
+                        binding.name,
+                        binding.source,
+                        input.dtype,
+                        input.shape
+                    ),
+                }
+            }
         }
         let logits_shape = nxrt_ir::as_static_shape(&logits.shape)
             .context("trusted Device decoder needs fixed single-token logits; export last-token logits for symbolic CUDA prefill")?;
