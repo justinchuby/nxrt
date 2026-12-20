@@ -15,3 +15,5 @@ Follow the repository [rules](../../RULES.md), especially the layer boundaries i
 ## Dependency boundary
 
 Use public serving and engine APIs. Keep the loader test-only. Optional deployment adapters bind provider choices to engine interfaces. Apply device limit policy through the engine's memory authority.
+
+Keep command and preset configuration Native. Expose device selection without a decoder switch. Run ORT comparisons in dedicated reference tests.

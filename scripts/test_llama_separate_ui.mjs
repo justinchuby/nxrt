@@ -114,7 +114,7 @@ async function runScenario() {
   proof.origins = { ui: ui.origin, api: backend };
   const env = { ...process.env };
   for (const name of Object.keys(env)) if (name.startsWith('LLAMA_ARG_CORS_') || ['LLAMA_ARG_NO_CORS_CREDENTIALS', 'LLAMA_API_KEY', 'LLAMA_ARG_API_KEY_FILE'].includes(name)) delete env[name];
-  child = spawn(binary, ['serve', fixture.directory, '--metrics', '--backend', 'native', '--addr', new URL(backend).host, '--api-key', key, '--cors-origins', ui.origin, '--max-output-tokens', String(fixture.outputTokens)], { env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
+  child = spawn(binary, ['serve', fixture.directory, '--metrics', '--addr', new URL(backend).host, '--api-key', key, '--cors-origins', ui.origin, '--max-output-tokens', String(fixture.outputTokens)], { env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
   child.on('error', error => { diagnostics += `\nspawn: ${error.message}`; });
   assert(child.pid, 'Could not start the supplied server binary; build an executable Native server and check its permissions');
   for (const stream of [child.stdout, child.stderr]) stream.on('data', data => { diagnostics = (diagnostics + data).slice(-24000); });

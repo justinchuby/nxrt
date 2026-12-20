@@ -53,7 +53,7 @@ let browser;
 let startupError;
 const env = { ...process.env };
 for (const name of Object.keys(env)) if (name.startsWith('LLAMA_ARG_CORS_') || ['LLAMA_API_KEY', 'LLAMA_ARG_API_KEY_FILE', 'LLAMA_ARG_NO_CORS_CREDENTIALS'].includes(name)) delete env[name];
-const child = spawn(binary, ['serve', fixture, '--backend', 'native', '--device', 'cpu', '--parallel', '1', '--addr', `127.0.0.1:${port}`, '--model-id', 'official-audio-ui', '--max-output-tokens', '4', '--reasoning-budget', '0', '--metrics'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+const child = spawn(binary, ['serve', fixture, '--device', 'cpu', '--parallel', '1', '--addr', `127.0.0.1:${port}`, '--model-id', 'official-audio-ui', '--max-output-tokens', '4', '--reasoning-budget', '0', '--metrics'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 child.on('error', error => { startupError = error; });
 for (const stream of [child.stdout, child.stderr]) stream.on('data', bytes => { diagnostics = (diagnostics + bytes).slice(-32000); });
 await save();

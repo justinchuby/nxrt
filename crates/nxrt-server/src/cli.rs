@@ -28,7 +28,6 @@ impl ServeInvocation {
         use crate::model_preset::{OptionOrigin, PresetValue};
         let mut options = crate::model_preset::PresetOptions::new();
         for (id, key) in [
-            ("backend", "backend"),
             ("device", "device"),
             ("ctx_size", "ctx-size"),
             ("temperature", "temperature"),
@@ -491,7 +490,6 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
     // extent. Forward any explicit `--max-batch` (including `1`) so CLI wins
     // over `ONNX_GENAI_NATIVE_DECODE_BATCH`; leaving `--max-batch` unset keeps
     // `None` so env/default resolution runs at the engine config boundary.
-    // The ORT backend ignores this field and keeps its own batching.
     if let Some(max_batch) = args.max_batch {
         engine_config.native_decode_batch = Some(max_batch);
     }
@@ -976,7 +974,14 @@ mod tests {
         let fixture = crate::preset_native_decoder::build();
         let scratch = tempfile::tempdir().unwrap();
         let preset = scratch.path().join("empty-schema.ini");
-        std::fs::write(&preset, format!("[*]\nbackend=native\ndevice=cpu\njson-schema={{}}\n[served]\nmodel={}\nload-on-startup=true\n",fixture.path().display())).unwrap();
+        std::fs::write(
+            &preset,
+            format!(
+                "[*]\ndevice=cpu\njson-schema={{}}\n[served]\nmodel={}\nload-on-startup=true\n",
+                fixture.path().display()
+            ),
+        )
+        .unwrap();
         for (router_preset, strategy) in [false, true].into_iter().flat_map(|preset| {
             ["none", "ngram-map-k", "ngram-map-k4v"].map(|strategy| (preset, strategy))
         }) {
@@ -988,8 +993,6 @@ mod tests {
                     fixture.path().as_os_str().to_owned(),
                     "--model-id".into(),
                     "served".into(),
-                    "--backend".into(),
-                    "native".into(),
                     "--device".into(),
                     "cpu".into(),
                     "--json-schema".into(),
@@ -1230,7 +1233,7 @@ mod tests {
         std::fs::write(
             &ini,
             format!(
-                "[*]\nbackend=native\ndevice=cpu\n[served]\nload-on-startup=true\nmodel={}\n",
+                "[*]\ndevice=cpu\n[served]\nload-on-startup=true\nmodel={}\n",
                 model.display()
             ),
         )
@@ -1283,8 +1286,6 @@ mod tests {
                 model.as_os_str().to_owned(),
                 "--model-id".into(),
                 "direct".into(),
-                "--backend".into(),
-                "native".into(),
                 "--device".into(),
                 "cpu".into(),
                 "--parallel".into(),
@@ -1339,8 +1340,6 @@ mod tests {
                 model.as_os_str().to_owned(),
                 "--model-id".into(),
                 "direct".into(),
-                "--backend".into(),
-                "native".into(),
                 "--device".into(),
                 "cpu".into(),
                 "--parallel".into(),
@@ -1388,8 +1387,6 @@ mod tests {
             .try_get_matches_from([
                 std::ffi::OsString::from("test"),
                 model.as_os_str().to_owned(),
-                "--backend".into(),
-                "native".into(),
                 "--device".into(),
                 "cpu".into(),
                 "--parallel".into(),
@@ -1482,7 +1479,7 @@ mod tests {
                 schema.display().to_string(),
             ),
         ] {
-            std::fs::write(&ini,format!("[*]\nbackend=native\ndevice=cpu\n{key}={bad}\n[served]\nload-on-startup=true\nmodel={}\n{key}={good}\n",model.display())).unwrap();
+            std::fs::write(&ini,format!("[*]\ndevice=cpu\n{key}={bad}\n[served]\nload-on-startup=true\nmodel={}\n{key}={good}\n",model.display())).unwrap();
             let matches = TestCli::command()
                 .try_get_matches_from([
                     std::ffi::OsString::from("test"),
@@ -1576,7 +1573,7 @@ mod tests {
             std::fs::write(
                 &ini,
                 format!(
-                    "[*]\nbackend=native\ndevice=cpu\n{}[served]\nload-on-startup=true\nmodel={}\n",
+                    "[*]\ndevice=cpu\n{}[served]\nload-on-startup=true\nmodel={}\n",
                     if schema { "json-schema={}\n" } else { "" },
                     model.display()
                 ),
@@ -2000,8 +1997,8 @@ mod tests {
                 "owner/repo:Q4_K_M",
                 "-hff",
                 "nested/model-Q8_0.gguf",
-                "--backend",
-                "native",
+                "--device",
+                "cpu",
                 "--jinja=false",
                 "--ctx-size",
                 "0",
@@ -2023,7 +2020,7 @@ mod tests {
             invocation.args.hf_file.as_deref(),
             Some("nested/model-Q8_0.gguf")
         );
-        for (key, value) in [("backend", "native"), ("jinja", "false"), ("ctx-size", "0")] {
+        for (key, value) in [("device", "cpu"), ("jinja", "false"), ("ctx-size", "0")] {
             assert_eq!(invocation.options[key].value, value);
             assert_eq!(
                 invocation.options[key].origin,
@@ -2053,19 +2050,19 @@ mod tests {
         );
         assert_eq!(invocation.args.hf_file.as_deref(), Some("dir/Env.gguf"));
         if mode == "env" {
-            assert_eq!(invocation.options["backend"].value, "ort");
+            assert_eq!(invocation.options["device"].value, "auto");
             assert_eq!(
-                invocation.options["backend"].origin,
+                invocation.options["device"].origin,
                 crate::model_preset::OptionOrigin::Environment
             );
         } else {
             assert!(
-                !invocation.options.contains_key("backend"),
+                !invocation.options.contains_key("device"),
                 "clap default must not become an explicit override"
             );
         }
         let matches = TestCli::command()
-            .try_get_matches_from(["test", "--backend", "native", "--jinja=false"])
+            .try_get_matches_from(["test", "--device", "cpu", "--jinja=false"])
             .unwrap();
         let invocation = ServeInvocation::from_matches(
             TestCli::from_arg_matches(&matches).unwrap().serve,
@@ -2073,7 +2070,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            invocation.options["backend"].origin,
+            invocation.options["device"].origin,
             crate::model_preset::OptionOrigin::CommandLine
         );
         assert_eq!(invocation.options["jinja"].value, "false");
@@ -2097,9 +2094,9 @@ mod tests {
                 .env_remove("ONNX_GENAI_MODELS_DIR")
                 .env_remove("ONNX_GENAI_MODELS_CONFIG")
                 .env_remove("LLAMA_ARG_MODELS_PRESET")
-                .env_remove("ONNX_GENAI_BACKEND");
+                .env_remove("ONNX_GENAI_DEVICE");
             if mode == "env" {
-                command.env("ONNX_GENAI_BACKEND", "ort");
+                command.env("ONNX_GENAI_DEVICE", "auto");
             }
             let output = command.output().unwrap();
             assert!(
@@ -2135,7 +2132,14 @@ mod tests {
         }
         let catalog = tempfile::tempdir().unwrap();
         let ini = catalog.path().join("models.ini");
-        std::fs::write(&ini, format!("[*]\nbackend=native\ndevice=cpu\nctx-size=12\ntemp=0.9\n[local]\nmodel={}\nload-on-startup=true\n", model.path().file_name().unwrap().to_str().unwrap())).unwrap();
+        std::fs::write(
+            &ini,
+            format!(
+                "[*]\ndevice=cpu\nctx-size=12\ntemp=0.9\n[local]\nmodel={}\nload-on-startup=true\n",
+                model.path().file_name().unwrap().to_str().unwrap()
+            ),
+        )
+        .unwrap();
         let command = TestCli::command();
         let matches = command
             .try_get_matches_from([
@@ -2661,8 +2665,6 @@ mod tests {
         let parsed = TestCli::parse_from([
             "test",
             "model.gguf",
-            "--backend",
-            "native",
             "--device",
             "cpu",
             "--disk-spill-limit",

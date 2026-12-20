@@ -78,8 +78,6 @@ try {
         [
           "serve",
           fixture.directory,
-          "--backend",
-          "native",
           "--parallel",
           "1",
           "--metrics",

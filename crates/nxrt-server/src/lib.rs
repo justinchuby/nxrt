@@ -107,7 +107,7 @@ pub mod api {
 pub mod cli_support {
     pub use crate::cli::{ServeArgs, ServeInvocation, run_serve};
     pub use crate::runtime_args::{
-        CpuArgs, DeviceChoice, EngineArgs, decode_backend_name, parse_decode_backend, parse_device,
+        CpuArgs, DeviceChoice, EngineArgs, decode_backend_name, parse_device,
     };
     pub use crate::startup_source::normalize_server_args;
     pub use nxrt_engine::native_decode_device::parse_native_device;

@@ -34,7 +34,7 @@ fn scratch() -> tempfile::TempDir {
 fn run_cli(arguments: &[&str], environment: &[(&str, &str)]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_nxrt"))
         .args(arguments)
-        .env_remove("ONNX_GENAI_BACKEND")
+        .env("ONNX_GENAI_BACKEND", "ort")
         .env_remove("ONNX_GENAI_PROFILE")
         .env_remove("ONNX_GENAI_TRACE")
         .env("ONNX_GENAI_EP", "cpu")
@@ -61,7 +61,7 @@ fn profile_execution_provider(path: &Path) -> String {
 }
 
 #[test]
-fn generate_profile_provider_comes_from_explicit_ort_reference_run() {
+fn generate_profile_provider_with_explicit_cpu_device() {
     let directory = scratch();
     let profile = directory.path().join("profile.json");
 
@@ -72,8 +72,8 @@ fn generate_profile_provider_comes_from_explicit_ort_reference_run() {
             "generate",
             &fixture("tiny-llm").display().to_string(),
             "hi",
-            "--backend",
-            "ort",
+            "--device",
+            "cpu",
             "--max-new-tokens",
             "1",
             "--no-stats",
@@ -83,7 +83,7 @@ fn generate_profile_provider_comes_from_explicit_ort_reference_run() {
         &[],
     );
 
-    assert_eq!(profile_execution_provider(&profile), "cpu");
+    assert_eq!(profile_execution_provider(&profile), "native");
 }
 
 /// Exercise the process entry point as well as Native generation: Windows'

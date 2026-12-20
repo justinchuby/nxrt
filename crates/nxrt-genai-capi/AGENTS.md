@@ -6,6 +6,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - C ABI surface for GenAI generation (`nxrt_*`), panic-fencing Rust errors into machine-parseable status codes and retrievable messages.
 
 ## Does not own
+- Reference execution. Keep ORT selection and distribution outside the Native binding.
 - Generation algorithms, model loading logic, or business rules beyond C ABI marshaling and foreign sampler callbacks.
 
 ## Dependency boundary

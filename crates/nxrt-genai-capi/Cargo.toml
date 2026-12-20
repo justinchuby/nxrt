@@ -13,12 +13,6 @@ categories = ["science", "api-bindings"]
 # downstream crates link the same surface (e.g. to exercise `ForeignSampler`).
 crate-type = ["lib", "cdylib", "staticlib"]
 
-[features]
-default = []
-# ONNX Runtime CUDA support for explicit reference execution. The engine's
-# default features compile the Native CPU backend, which is selected by default.
-ort-cuda = ["nxrt-engine/ort-cuda"]
-
 [dependencies]
 nxrt-engine = { workspace = true }
 anyhow = { workspace = true }

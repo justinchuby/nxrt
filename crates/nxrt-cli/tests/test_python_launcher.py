@@ -30,7 +30,6 @@ class LauncherTests(unittest.TestCase):
         self.path = patch.object(sys, "path", [str(self.root), *standard_paths])
         self.path.start()
         self.addCleanup(self.path.stop)
-        self.addCleanup(launcher._DLL_DIRECTORY_HANDLES.clear)
         for name in ("onnxruntime", "onnxruntime_ep_mlx"):
             self.assertNotIn(name, sys.modules)
 
@@ -55,11 +54,11 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(calls, [["nxrt", "version"]])
         self.assertNotIn("ONNX_GENAI_ORT_LIB_DIR", os.environ)
 
-    def test_discovers_reference_without_importing_or_loading_it(self):
+    def test_installed_reference_is_ignored(self):
         capi = self.package("onnxruntime") / "capi"
         capi.mkdir()
         launcher._configure_optional_libraries()
-        self.assertEqual(os.environ["ONNX_GENAI_ORT_LIB_DIR"], str(capi))
+        self.assertNotIn("ONNX_GENAI_ORT_LIB_DIR", os.environ)
         self.assertNotIn("onnxruntime", sys.modules)
 
     def test_incomplete_reference_package_does_not_block_native(self):
@@ -96,37 +95,16 @@ class LauncherTests(unittest.TestCase):
                 )
         self.assertNotIn("onnxruntime_ep_mlx", sys.modules)
 
-    def test_windows_explicit_reference_file_keeps_its_dependency_directory(self):
-        library = self.root / "reference" / "onnxruntime.dll"
-        library.parent.mkdir()
-        library.touch()
-        handle = object()
-        with (
-            patch.dict(os.environ, {"ONNX_GENAI_ORT_LIB": str(library)}),
-            patch.object(sys, "platform", "win32"),
-            patch.object(
-                os, "add_dll_directory", create=True, return_value=handle
-            ) as add,
-        ):
-            launcher._configure_optional_libraries()
-        add.assert_called_once_with(str(library.parent))
-        self.assertEqual(launcher._DLL_DIRECTORY_HANDLES, {str(library.parent): handle})
-        self.assertNotIn("ONNX_GENAI_ORT_LIB_DIR", os.environ)
-
-    def test_windows_retains_dependency_directory_handle(self):
+    def test_windows_ignores_reference_dll_directories(self):
         capi = self.package("onnxruntime") / "capi"
         capi.mkdir()
-        handle = object()
         with (
             patch.object(sys, "platform", "win32"),
-            patch.object(
-                os, "add_dll_directory", create=True, return_value=handle
-            ) as add,
+            patch.object(os, "add_dll_directory", create=True) as add,
+            patch.dict(os.environ, {"ONNX_GENAI_ORT_LIB_DIR": str(capi)}),
         ):
             launcher._configure_optional_libraries()
-            launcher._configure_optional_libraries()
-        add.assert_called_once_with(str(capi))
-        self.assertEqual(launcher._DLL_DIRECTORY_HANDLES, {str(capi): handle})
+        add.assert_not_called()
 
 
 if __name__ == "__main__":

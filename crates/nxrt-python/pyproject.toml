@@ -29,9 +29,6 @@ dynamic = ["version"]
 [project.optional-dependencies]
 # bfloat16 numpy interop (nxrt only needs this to *return* bf16 outputs).
 bfloat16 = ["ml_dtypes"]
-# Explicit reference execution only; Native generation needs neither package.
-ort = ["onnxruntime>=1.32,<2"]
-ort-cuda = ["onnxruntime-gpu[cuda,cudnn]>=1.32,<2 ; platform_system == 'Windows' or platform_system == 'Linux'"]
 mlx = ["onnxruntime-ep-mlx>=0.27 ; platform_system == 'Darwin'"]
 # Runtime NVIDIA libraries for CUDA wheels, so `nxrt[cuda]` needs no CUDA
 # toolkit. `requirements-cuda-dev.txt` is the authoritative lock;

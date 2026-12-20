@@ -25,15 +25,12 @@ TARGET_DIR="${TARGET_DIR:-$HOME/gemma4-e2b-onnx-target}"
 PROMPT="${PROMPT:-<bos>The capital of France is}"
 MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-64}"
 
-# --- Build env (engine/CLI need the full ORT CUDA env) ---
+# --- Build env (engine/CLI need the Native CUDA build environment) ---
 export LIBCLANG_PATH="${LIBCLANG_PATH:-$HOME/.local/lib/python3.12/site-packages/clang/native}"
 export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"  # .cudaenv.sh appends to this under set -u
 # shellcheck disable=SC1091
 source "$ROOT/.cudaenv.sh"
 export BINDGEN_EXTRA_CLANG_ARGS="${BINDGEN_EXTRA_CLANG_ARGS:--I/usr/lib/gcc/x86_64-pc-linux-gnu/13.2.0/include -I/usr/include}"
-
-# --- Force the CUDA execution provider (else ORT may fall back to CPU) ---
-export ONNX_GENAI_EP=cuda
 
 # --- Build the target-only view directory (symlinks + stripped metadata) ---
 if [[ ! -f "$TARGET_DIR/model.onnx" ]]; then
@@ -55,14 +52,11 @@ model:
 YAML
 
 # --- Build ---
-# `ort-cuda` is ONNX Runtime's CUDA EP, which is what this script exercises; see
-# docs/build-features.md. The `nxrt` binary lives in `nxrt-cli`, not
-# in the `nxrt` package -- that package only ships the diffusion bins.
-cargo build --release -p nxrt-cli --bin nxrt --features ort-cuda
+cargo build --release -p nxrt-cli --bin nxrt --features native-cuda
 
 # --- Generate ---
 # The model directory is positional; `generate` has no `--model` flag.
 exec "$ROOT/target/release/nxrt" generate \
-  --max-new-tokens "$MAX_NEW_TOKENS" \
+  --device cuda --max-new-tokens "$MAX_NEW_TOKENS" \
   "$TARGET_DIR" \
   "$PROMPT"

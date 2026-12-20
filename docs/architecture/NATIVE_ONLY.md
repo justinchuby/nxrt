@@ -132,12 +132,11 @@ and `MaskedBlockLayout` in place of `DFlashBlockLayout`.
 
 ### Explicit execution during migration
 
-The Engine no longer scans ONNX nodes to select a backend. Omit
-`--backend auto` and use the default Native runner. The Rust configuration
-types have no Auto variant. Engine construction uses the supplied options
-and ignores `ONNX_GENAI_BACKEND`. During migration the CLI parser and
-explicit reference comparisons can still request ORT. Device discovery
-remains independent of this change.
+The Engine no longer scans ONNX nodes to select a backend. Remove `--backend` from CLI commands and `backend` from server presets.
+The CLI ignores `ONNX_GENAI_BACKEND`. Select hardware with `--device`.
+The server wheel no longer ships ORT extras or discovers reference libraries.
+Use `cargo test -p nxrt-engine --test native_workflow_parity` with an ORT
+installation for explicit differential testing during migration.
 
 ### Parallel service workers
 
@@ -162,3 +161,11 @@ Multimodal setup uses the same limits and directory throughout inspection.
 Reference sessions can supply their own ports without re-parsing a graph.
 During migration the workflow executor still holds its session resources
 alongside these assets.
+
+### Distribution boundary
+
+The CLI, Python and C entry points delegate to Native. The Python packages
+no longer offer `ort` or `ort-cuda` extras. Remove the matching Cargo feature
+from CLI, Python and GenAI C builds. C signatures and Python call signatures
+stay unchanged. The Python CUDA plugin path still shares CUDA transfer
+and reduction code with the engine during migration.

@@ -45,8 +45,7 @@ version = "0.29"
 default = ["eager", "genai"]
 eager = ["dep:nxrt-eager"]
 genai = ["dep:nxrt-engine"]
-# Retain explicit ORT CUDA reference execution without changing Native defaults.
-ort-cuda = ["genai", "nxrt-engine/ort-cuda"]
+
 cuda = [
     "dep:nxrt-tracer",
     "nxrt-tracer/cupti",

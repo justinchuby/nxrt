@@ -1,16 +1,6 @@
 //! Runtime-selection flags shared by every command-line entry point.
 //!
-//! # Why these live here rather than next to each command
-//!
-//! `generate`, `run`, `transcribe` and `serve` all have to answer the same four
-//! questions before a model can load: which decode backend, which device, how
-//! much VRAM, how much host RAM. They used to answer them in two different
-//! places with two different spellings — the generation commands took
-//! `--backend`/`--device`, while `serve` took neither and instead inferred the
-//! backend from a `--native-device` flag that existed nowhere else (now
-//! `--device`, shared by every subcommand). The result
-//! was that a command line learned from `run` was rejected by `serve`, and the
-//! flag that did work was undiscoverable from the other subcommands' help.
+//! Native commands share device selection and resource limits.
 //!
 //! Defining the flags once removes the possibility of that drift: a flag added
 //! here appears on every command, with the same name, the same value grammar
@@ -197,16 +187,6 @@ pub struct EngineArgs {
     #[arg(long = "speculative-aliases", env = "ONNX_GENAI_SPECULATIVE_ALIASES")]
     pub speculative_aliases: bool,
 
-    /// Decoder backend: native by default. Use ort only for reference testing.
-    #[arg(
-        long,
-        value_name = "native|ort",
-        env = "ONNX_GENAI_BACKEND",
-        value_parser = parse_decode_backend,
-        default_value = "native"
-    )]
-    pub backend: EngineDecodeBackend,
-
     /// Memory ceiling the engine may use for weights and KV cache: a byte count
     /// (`8GiB`), a fraction of detected capacity (`0.9`), or `auto`.
     ///
@@ -260,8 +240,7 @@ pub struct EngineArgs {
     /// providers, and — because most exported models declare none — falls back to
     /// probing for a usable accelerator rather than assuming the CPU (#1551). Pass
     /// `--device cpu` to decode on the CPU on a machine that has a GPU. The
-    /// resolved device is logged on every run. Ignored by the ORT backend, which
-    /// selects providers from the model's own session options.
+    /// resolved device is logged on every run.
     #[arg(
         long,
         value_name = "auto|cpu|cuda[:N]",
@@ -271,8 +250,8 @@ pub struct EngineArgs {
     pub device: Option<DeviceChoice>,
 }
 
-pub use nxrt_serving::runtime_args::{DeviceChoice, parse_decode_backend, parse_device};
-/// The name `--backend` would have been given for `backend`.
+pub use nxrt_serving::runtime_args::{DeviceChoice, parse_device};
+/// Report the effective decoder in profiles.
 pub fn decode_backend_name(backend: EngineDecodeBackend) -> &'static str {
     backend.as_str()
 }
@@ -346,7 +325,6 @@ impl EngineArgs {
     /// Fold these flags into an [`EngineConfig`].
     pub fn to_config(&self) -> anyhow::Result<EngineConfig> {
         let mut config = nxrt_serving::runtime_args::preset_config(
-            self.backend,
             self.device,
             self.mmproj.clone(),
             self.hf_config.clone(),
@@ -392,8 +370,8 @@ impl EngineArgs {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(path) = &self.drift_metal {
             anyhow::ensure!(
-                self.device.is_none() && self.backend != EngineDecodeBackend::Ort,
-                "--drift-metal selects Native execution. Omit --device and --backend ort"
+                self.device.is_none(),
+                "--drift-metal selects Native execution. Omit --device"
             );
             config.decode_backend = EngineDecodeBackend::Native;
             config.native_device = Some(NativeDecodeDevice::Plugin {
@@ -1007,10 +985,7 @@ mod tests {
         Ok(())
     }
 
-    /// `--device` exists because `--backend native` alone silently ran on the CPU
-    /// on a GPU machine: device selection came only from the model's declared
-    /// execution providers, and typical exports declare none (#1064). Measured
-    /// 0 MiB of GPU memory across a whole native run before this flag existed.
+    /// An explicit device must work even when an export declares no providers.
     #[test]
     fn a_device_can_be_asked_for_explicitly_and_nonsense_is_refused() {
         assert_eq!(parse_device("auto"), Ok(DeviceChoice::Auto));
@@ -1035,15 +1010,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_backends_are_named_by_the_engine_not_guessed() {
-        assert!(parse_decode_backend("auto").is_err());
-        assert_eq!(parse_decode_backend("ort"), Ok(EngineDecodeBackend::Ort));
-        assert_eq!(
-            parse_decode_backend("native"),
-            Ok(EngineDecodeBackend::Native)
-        );
-        let error = parse_decode_backend("cuda").expect_err("not a backend");
-        assert!(error.contains("native or ort"), "{error}");
+    fn profiles_report_native_execution() {
         assert_eq!(decode_backend_name(EngineDecodeBackend::Native), "native");
     }
 
@@ -1094,19 +1061,6 @@ mod tests {
         assert_eq!(
             args.to_config().unwrap().decode_backend,
             EngineDecodeBackend::Native
-        );
-    }
-
-    #[test]
-    fn an_explicit_backend_is_not_overridden_by_a_device() {
-        let args = EngineArgs {
-            backend: EngineDecodeBackend::Ort,
-            device: Some(DeviceChoice::Cuda(None)),
-            ..EngineArgs::default()
-        };
-        assert_eq!(
-            args.to_config().unwrap().decode_backend,
-            EngineDecodeBackend::Ort
         );
     }
 

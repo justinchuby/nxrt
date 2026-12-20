@@ -1,8 +1,4 @@
-"""Native-default CLI entry point with inert optional reference-library discovery.
-
-The extension selects the backend. Python locates installed optional libraries
-without importing their packages or loading any shared library itself.
-"""
+"""Native CLI entry point with optional MLX plugin discovery."""
 
 from __future__ import annotations
 
@@ -10,10 +6,6 @@ import importlib.util
 import os
 import sys
 from pathlib import Path
-
-# Windows loader search handles must outlive the compiled CLI invocation.
-_DLL_DIRECTORY_HANDLES: dict[str, object] = {}
-
 
 def _package_directory(name: str) -> Path | None:
     """Locate a top-level package without executing its initialization code."""
@@ -24,28 +16,7 @@ def _package_directory(name: str) -> Path | None:
 
 
 def _configure_optional_libraries() -> None:
-    """Publish discovery hints; the selected Rust backend loads its libraries."""
-    if not any(
-        name in os.environ for name in ("ONNX_GENAI_ORT_LIB", "ONNX_GENAI_ORT_LIB_DIR")
-    ):
-        package = _package_directory("onnxruntime")
-        if package is not None:
-            capi = package / "capi"
-            if capi.is_dir():
-                os.environ["ONNX_GENAI_ORT_LIB_DIR"] = str(capi)
-    if sys.platform.startswith("win"):
-        library = os.environ.get("ONNX_GENAI_ORT_LIB")
-        directory = (
-            str(Path(library).resolve().parent)
-            if library
-            else os.environ.get("ONNX_GENAI_ORT_LIB_DIR")
-        )
-        if (
-            directory
-            and Path(directory).is_dir()
-            and directory not in _DLL_DIRECTORY_HANDLES
-        ):
-            _DLL_DIRECTORY_HANDLES[directory] = os.add_dll_directory(directory)
+    """Locate the optional plugin without importing it."""
     if sys.platform == "darwin" and not os.environ.get("ONNX_GENAI_METAL_EP_LIB"):
         package = _package_directory("onnxruntime_ep_mlx")
         if package is not None:

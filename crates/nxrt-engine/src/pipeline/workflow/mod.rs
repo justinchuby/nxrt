@@ -236,7 +236,7 @@ impl WorkflowRuntime {
     pub(crate) fn validate_private_workflow_capability(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.plan.decode_backend == EngineDecodeBackend::Native,
-            "pipeline.workflow.storage_policy private_host requires the Native synchronous Host backend in this build; select --backend native --device cpu or use a reusable workflow on an explicitly supported backend (ORT private storage is not implemented)"
+            "pipeline.workflow.storage_policy private_host requires the Native synchronous Host backend in this build; select --device cpu or use a reusable workflow on an explicitly supported backend (ORT private storage is not implemented)"
         );
         anyhow::ensure!(
             self.plan.workflow.storage_policy == nxrt_metadata::WorkflowStoragePolicy::PrivateHost,
