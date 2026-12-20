@@ -13751,8 +13751,41 @@ fn admits_source_allows_verified_gguf_model_functions_and_rejects_shadowed_primi
 }
 
 #[test]
+fn k_quant_gemm_uses_one_packed_dispatch_for_multiple_rows() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, dequantize_packed::Format, static_shape};
+
+    for format in [Format::Q4K, Format::Q5K, Format::Q6K] {
+        for rows in [2, 9, 64] {
+            let mut g = ir();
+            g.set_opset_import("", 29);
+            let (n, k) = (16, 2048);
+            let (block, bytes) = format.block();
+            let x = g.create_value(DataType::Float32, static_shape([rows, k]));
+            let w = g.create_value(DataType::Uint8, static_shape([n * (k / block) * bytes]));
+            let decoded = g.create_value(DataType::Float32, static_shape([n, k]));
+            let y = g.create_value(DataType::Float32, static_shape([rows, n]));
+            g.set_inputs(vec![x, w]);
+            g.add_output(y);
+            let mut unpack = Node::new(NodeId(0), "DequantizePacked", vec![Some(w)], vec![decoded]);
+            unpack
+                .attributes
+                .insert("format".into(), Attribute::String(format.name().into()));
+            unpack
+                .attributes
+                .insert("shape".into(), Attribute::Ints(vec![n as i64, k as i64]));
+            g.insert_node(unpack);
+            let mut gemm = Node::new(NodeId(1), "Gemm", vec![Some(x), Some(decoded)], vec![y]);
+            gemm.attributes.insert("transB".into(), Attribute::Int(1));
+            g.insert_node(gemm);
+            super::assert_single_shader(&g)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires the primitive Drift Metal backend"]
-fn metal_q4k_and_q6k_simdgroup_gemv_match_cpu_reference() -> anyhow::Result<()> {
+fn metal_k_quant_simdgroup_projections_match_cpu_reference() -> anyhow::Result<()> {
     use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
     use nxrt_ir::{
         Attribute, DataType, DeviceId, Graph, Node, NodeId, TensorData, WeightRef,
@@ -13760,118 +13793,170 @@ fn metal_q4k_and_q6k_simdgroup_gemv_match_cpu_reference() -> anyhow::Result<()> 
     };
 
     let (_, backend) = crate::selected_backend(None).map_err(anyhow::Error::msg)?;
+    let backend = std::sync::Arc::new(backend);
     let cpu = DeviceId::cpu();
 
     // Non-multiple-of-4 N (13) and multi-superblock K (512 = 2 * 256) exercise
     // both the 4-column SIMD-group fast path and the tail-column guard.
     let n = 13usize;
     let k = 512usize;
-    let x_f32: Vec<f32> = (0..k).map(|i| ((i as f32 * 0.037).sin()) * 0.5).collect();
+    for rows in [1, 2, 3, 4, 5, 9, 16, 33] {
+        let x_f32: Vec<f32> = (0..rows * k)
+            .map(|i| ((i as f32 * 0.037).sin()) * 0.5)
+            .collect();
 
-    for (fmt_name, fmt, blk_bytes) in [
-        ("Q4_K", Format::Q4K, 144usize),
-        ("Q6_K", Format::Q6K, 210usize),
-    ] {
-        let blocks_per_row = k / 256;
-        let row_bytes = blocks_per_row * blk_bytes;
-        let mut w_bytes = vec![0u8; n * row_bytes];
-        for row in 0..n {
-            for b in 0..blocks_per_row {
-                let off = row * row_bytes + b * blk_bytes;
-                if fmt_name == "Q4_K" {
-                    // Valid positive FP16 d and dmin + varied scales & qs.
-                    let d = half::f16::from_f32(0.05 + 0.01 * ((row + b) % 5) as f32).to_le_bytes();
-                    let dmin = half::f16::from_f32(0.01 * ((row + 1) % 3) as f32).to_le_bytes();
-                    w_bytes[off..off + 2].copy_from_slice(&d);
-                    w_bytes[off + 2..off + 4].copy_from_slice(&dmin);
-                    for i in 4..blk_bytes {
-                        w_bytes[off + i] = ((row * 31 + b * 17 + i * 13) & 0xff) as u8;
+        for (fmt_name, fmt, blk_bytes) in [
+            ("Q4_K", Format::Q4K, 144usize),
+            ("Q5_K", Format::Q5K, 176usize),
+            ("Q6_K", Format::Q6K, 210usize),
+        ] {
+            let blocks_per_row = k / 256;
+            let row_bytes = blocks_per_row * blk_bytes;
+            let mut w_bytes = vec![0u8; n * row_bytes];
+            for row in 0..n {
+                for b in 0..blocks_per_row {
+                    let off = row * row_bytes + b * blk_bytes;
+                    if matches!(fmt, Format::Q4K | Format::Q5K) {
+                        // Valid positive FP16 d and dmin + varied scales & qs.
+                        let d =
+                            half::f16::from_f32(0.05 + 0.01 * ((row + b) % 5) as f32).to_le_bytes();
+                        let dmin = half::f16::from_f32(0.01 * ((row + 1) % 3) as f32).to_le_bytes();
+                        w_bytes[off..off + 2].copy_from_slice(&d);
+                        w_bytes[off + 2..off + 4].copy_from_slice(&dmin);
+                        for i in 4..blk_bytes {
+                            w_bytes[off + i] = ((row * 31 + b * 17 + i * 13) & 0xff) as u8;
+                        }
+                    } else {
+                        // Q6_K: ql[128], qh[64], scales[16], d[2] at offset 208.
+                        for i in 0..208 {
+                            w_bytes[off + i] = ((row * 29 + b * 19 + i * 7) & 0xff) as u8;
+                        }
+                        let d = half::f16::from_f32(0.02 + 0.005 * ((row + b) % 4) as f32)
+                            .to_le_bytes();
+                        w_bytes[off + 208..off + 210].copy_from_slice(&d);
                     }
-                } else {
-                    // Q6_K: ql[128], qh[64], scales[16], d[2] at offset 208.
-                    for i in 0..208 {
-                        w_bytes[off + i] = ((row * 29 + b * 19 + i * 7) & 0xff) as u8;
-                    }
-                    let d =
-                        half::f16::from_f32(0.02 + 0.005 * ((row + b) % 4) as f32).to_le_bytes();
-                    w_bytes[off + 208..off + 210].copy_from_slice(&d);
+                }
+            }
+
+            let mut graph = Graph::new();
+            graph.ensure_opset_import("", 29);
+            graph.ensure_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+            let x_id = graph.create_named_value("x", DataType::Float32, static_shape([1, rows, k]));
+            let w_id =
+                graph.create_named_value("w", DataType::Uint8, static_shape([n * row_bytes]));
+            let y_id = graph.create_named_value("y", DataType::Float32, static_shape([1, rows, n]));
+            graph.add_input(x_id);
+            graph.set_initializer(
+                w_id,
+                WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+                    DataType::Uint8,
+                    vec![n * row_bytes],
+                    w_bytes.clone(),
+                ))),
+            );
+            graph.add_output(y_id);
+            let mut node = Node::new(
+                NodeId(0),
+                nxrt_ir::packed_matmul::OP,
+                vec![Some(x_id), Some(w_id)],
+                vec![y_id],
+            );
+            node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
+            node.version = Some(1);
+            node.attributes.insert(
+                "format".into(),
+                Attribute::String(fmt.name().as_bytes().to_vec()),
+            );
+            node.attributes
+                .insert("shape".into(), Attribute::Ints(vec![n as i64, k as i64]));
+            let standalone = crate::packed_matmul::prepare(&node, backend.clone())?;
+            graph.insert_node(node);
+
+            assert!(
+                crate::drift::graph::admits_source(&graph),
+                "{fmt_name} whole-graph projection must be admitted"
+            );
+            let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
+            let mut actual = vec![f32::NAN; n * rows];
+            kernel.execute(
+                &[TensorView::new(
+                    DevicePtr(x_f32.as_ptr().cast()),
+                    DataType::Float32,
+                    &[1, rows, k],
+                    &[(rows * k) as i64, k as i64, 1],
+                    cpu,
+                )],
+                &mut [TensorMut::new(
+                    DevicePtrMut(actual.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &[1, rows, n],
+                    &[(rows * n) as i64, n as i64, 1],
+                    cpu,
+                )],
+            )?;
+
+            let mut separate = vec![f32::NAN; n * rows];
+            standalone.execute(
+                &[
+                    TensorView::new(
+                        DevicePtr(x_f32.as_ptr().cast()),
+                        DataType::Float32,
+                        &[1, rows, k],
+                        &[(rows * k) as i64, k as i64, 1],
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(w_bytes.as_ptr().cast()),
+                        DataType::Uint8,
+                        &[w_bytes.len()],
+                        &[1],
+                        cpu,
+                    ),
+                ],
+                &mut [TensorMut::new(
+                    DevicePtrMut(separate.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &[1, rows, n],
+                    &[(rows * n) as i64, n as i64, 1],
+                    cpu,
+                )],
+            )?;
+            let mut weights = vec![0.0; n * k];
+            nxrt_quantization::dequantize_gguf_rows(fmt, &w_bytes, n, k, &mut weights)?;
+            // Keep the existing Q4_K and Q6_K decode comparisons. All
+            // formats and row counts also check FP64 accumulation below.
+            if rows == 1 && matches!(fmt, Format::Q4K | Format::Q6K) {
+                let mut cpu_session = nxrt_session::InferenceSession::builder()
+                    .model_graph_with_keyed_weights(graph, Vec::new())
+                    .device(nxrt_session::DevicePreference::Cpu)
+                    .build()?;
+                let x_tensor = nxrt_session::Tensor::from_f32(&[1, 1, k], &x_f32)?;
+                let cpu_out = cpu_session.run(&[("x", &x_tensor)])?;
+                let expected = cpu_out[0].to_vec_f32();
+                assert_eq!(expected.len(), actual.len());
+                for (&device, host) in actual.iter().zip(expected) {
+                    assert!(
+                        (device - host).abs() < 1e-3,
+                        "{fmt_name} decode: {device} vs {host}"
+                    );
+                }
+            }
+            for (idx, &device) in actual.iter().enumerate() {
+                let r = idx / n;
+                let col = idx % n;
+                let dot = x_f32[r * k..][..k]
+                    .iter()
+                    .zip(&weights[col * k..][..k])
+                    .map(|(&x, &w)| f64::from(x) * f64::from(w))
+                    .sum::<f64>();
+                for value in [device, separate[idx]] {
+                    assert!(
+                        (f64::from(value) - dot).abs() < 1e-3,
+                        "{fmt_name} {rows} rows at {idx}: {value} vs {dot}"
+                    );
                 }
             }
         }
-
-        let mut graph = Graph::new();
-        graph.ensure_opset_import("", 24);
-        graph.ensure_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
-        let x_id = graph.create_named_value("x", DataType::Float32, static_shape([1, 1, k]));
-        let w_id = graph.create_named_value("w", DataType::Uint8, static_shape([n * row_bytes]));
-        let y_id = graph.create_named_value("y", DataType::Float32, static_shape([1, 1, n]));
-        graph.add_input(x_id);
-        graph.set_initializer(
-            w_id,
-            WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
-                DataType::Uint8,
-                vec![n * row_bytes],
-                w_bytes.clone(),
-            ))),
-        );
-        graph.add_output(y_id);
-        let mut node = Node::new(
-            NodeId(0),
-            nxrt_ir::packed_matmul::OP,
-            vec![Some(x_id), Some(w_id)],
-            vec![y_id],
-        );
-        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
-        node.version = Some(1);
-        node.attributes.insert(
-            "format".into(),
-            Attribute::String(fmt.name().as_bytes().to_vec()),
-        );
-        node.attributes
-            .insert("shape".into(), Attribute::Ints(vec![n as i64, k as i64]));
-        graph.insert_node(node);
-
-        // Compute CPU reference directly via Native CPU EP on the exact same graph.
-        let mut cpu_session = nxrt_session::InferenceSession::builder()
-            .model_graph_with_keyed_weights(graph.clone(), Vec::new())
-            .device(nxrt_session::DevicePreference::Cpu)
-            .build()?;
-        let x_tensor = nxrt_session::Tensor::from_f32(&[1, 1, k], &x_f32)?;
-        let cpu_out = cpu_session.run(&[("x", &x_tensor)])?;
-        let expected = cpu_out[0].to_vec_f32();
-
-        assert!(
-            crate::drift::graph::admits_source(&graph),
-            "{fmt_name} whole-graph GEMV must be admitted"
-        );
-        let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
-        let mut actual = vec![f32::NAN; n];
-        kernel.execute(
-            &[TensorView::new(
-                DevicePtr(x_f32.as_ptr().cast()),
-                DataType::Float32,
-                &[1, 1, k],
-                &[k as i64, k as i64, 1],
-                cpu,
-            )],
-            &mut [TensorMut::new(
-                DevicePtrMut(actual.as_mut_ptr().cast()),
-                DataType::Float32,
-                &[1, 1, n],
-                &[n as i64, n as i64, 1],
-                cpu,
-            )],
-        )?;
-
-        let max_err = actual
-            .iter()
-            .zip(&expected)
-            .map(|(a, e)| (a - e).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            actual.iter().all(|v| v.is_finite()) && max_err < 1e-3,
-            "{fmt_name} Metal SIMD-group GEMV mismatch: max_err={max_err} actual={actual:?} expected={expected:?}"
-        );
     }
     Ok(())
 }

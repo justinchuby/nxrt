@@ -1075,6 +1075,27 @@ pub(crate) fn transposed_half_matrix(
     builder.finish(&[result])
 }
 
+pub(crate) fn tiled_subgroup_projection(
+    api: &Api,
+    activation: Shape,
+    weights: Shape,
+    output: Shape,
+    row_groups: i32,
+    shader: &str,
+) -> Result<crate::drift::HostExecutable> {
+    let mut builder = Builder::new(api)?;
+    // SAFETY: this binds a runtime input without reading data.
+    let activation = unsafe { builder.input(activation, None)? };
+    let weights = builder.word_input(weights)?;
+    let result = builder.subgroup_shader(
+        [(c"x", activation), (c"weights", weights)],
+        output,
+        [32, row_groups, (output[3] - 1) / 4 + 1],
+        shader,
+    )?;
+    builder.finish(&[result])
+}
+
 pub(crate) fn packed_matrix(
     api: &Api,
     activation: Shape,
