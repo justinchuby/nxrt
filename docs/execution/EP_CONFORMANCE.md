@@ -96,20 +96,20 @@ these two fixtures; it does not skip failed checks or establish broader opset co
 
 ## Results
 
-Current CI baseline against `cbourjau/onnx-tests` commit `856e89b`.
+Current CI baseline against `cbourjau/onnx-tests` commit `e1a55a4`.
 
 | Result | Cases |
 |---|---:|
-| PASS | 28 |
+| PASS | 29 |
 | UNSUPPORTED | 1 |
 | MISMATCH | 0 |
 | ERROR | 0 |
-| **Total** | **29** |
+| **Total** | **30** |
 
 | Status | Operators |
 |---|---|
-| PASS | MatMul, Add, Relu, Reshape, Transpose, Gather, LayerNormalization, Sub, Mul, Div, Pow, Min, Max, Sqrt, Erf, Tanh, Cast, ReduceMean, Softmax, Shape, Unsqueeze, Expand, Slice, Constant, Gemm, Abs, Conv, Sigmoid |
-| UNSUPPORTED | SyntheticUnsupportedMeanVarianceNormalization (`MeanVarianceNormalization`) |
+| PASS | MatMul, Add, Relu, Reshape, Transpose, Gather, LayerNormalization, Sub, Mul, Div, Pow, Min, Max, Sqrt, Erf, Tanh, Cast, ReduceMean, Softmax, Shape, Unsqueeze, Expand, Slice, Constant, Gemm, Abs, Conv, Sigmoid, MeanVarianceNormalization |
+| UNSUPPORTED | SyntheticUnsupportedLRN (`LRN`) |
 | MISMATCH | None |
 | ERROR | None |
 

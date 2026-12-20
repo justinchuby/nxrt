@@ -4352,12 +4352,14 @@ mod tests {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_nanos());
                 let dir = base.join(format!("onnx-genai-qmoe-{pid}-{id}-{nanos}"));
-                let mut builder = std::fs::DirBuilder::new();
+                let builder = std::fs::DirBuilder::new();
                 #[cfg(unix)]
-                {
+                let builder = {
                     use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
-                }
+                    let mut private = builder;
+                    private.mode(0o700);
+                    private
+                };
                 match builder.create(&dir) {
                     Ok(()) => {
                         let path = dir.join("weights.bin");
