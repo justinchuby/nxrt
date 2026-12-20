@@ -50,6 +50,36 @@ class CodePolicyTest(unittest.TestCase):
 
 
 class PackageTest(unittest.TestCase):
+    def test_partial_reexport_rejects_inconsistent_position_tables(self):
+        import onnx
+        from ace_music_generation import _lm_capacity
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+
+            def stage(name, size):
+                model = onnx.ModelProto()
+                for table in ("rope_cos_cache", "rope_sin_cache"):
+                    model.graph.initializer.add(name=table, dims=[size, 64])
+                if name == "lm_prelude":
+                    model.graph.initializer.add(
+                        name="loop.initial_state", dims=[8192, 64]
+                    )
+                onnx.save(model, path / f"{name}.onnx")
+
+            stage("lm_prelude", 8192)
+            stage("lm_recurrent_block", 8192)
+            stage("lm_coda", 2048)
+            with self.assertRaisesRegex(ValueError, "incompatible lengths"):
+                _lm_capacity(path)
+            stage("lm_coda", 8192)
+            self.assertEqual(_lm_capacity(path), 8192)
+            stage("lm_prelude", 4096)
+            stage("lm_recurrent_block", 4096)
+            stage("lm_coda", 4096)
+            with self.assertRaisesRegex(ValueError, "incompatible lengths"):
+                _lm_capacity(path)
+
     def test_long_conditions_are_request_sized_and_preserve_short_prefix(self):
         import ace_music_audio_workflow as audio
         from ace_music_generation import _conditioning
