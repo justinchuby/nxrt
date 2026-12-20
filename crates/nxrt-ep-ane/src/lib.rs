@@ -129,6 +129,15 @@ fn compile(g: &Graph, plan: &lower::Plan, dtype: DataType) -> Result<Partition> 
                 g.num_nodes(), plan.outputs.len()
             ))
         })?;
+    bind_partition(g, plan, dtype, program)
+}
+
+fn bind_partition(
+    g: &Graph,
+    plan: &lower::Plan,
+    dtype: DataType,
+    program: ane::Executable,
+) -> Result<Partition> {
     let mut feeds = Vec::new();
     for &tensor in program.feed_tensors() {
         let &index = plan
@@ -208,6 +217,12 @@ struct Dispatch<'a> {
     outputs: &'a [ane::TensorData],
 }
 impl Dispatch<'_> {
+    fn submit(&self) -> Result<ane::Submission> {
+        let bindings: Vec<_> = self.outputs.iter().collect();
+        self.program
+            .run_async(&self.feeds, Some(&bindings), None)
+            .map_err(|e| error(format!("submitting ANE partition: {e}")))
+    }
     fn run(&self) -> Result<()> {
         let bindings: Vec<_> = self.outputs.iter().collect();
         self.program
