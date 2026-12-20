@@ -972,6 +972,24 @@ impl HostedWorkflowSource<'_> {
         }
     }
 }
+
+// The whole file set shares one Host authority, including components
+// that a placement leaves on CPU. Each provider decides which spans to import.
+fn file_mapping_admission(
+    device: &crate::NativeDecodeDevice,
+    placement: Option<native_component::HostBinding<'_>>,
+    governor: &EngineResourceGovernor,
+) -> Option<Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>> {
+    match device {
+        crate::NativeDecodeDevice::Cpu if placement.is_some() => Some(governor.mapping_admission()),
+        crate::NativeDecodeDevice::Plugin {
+            plugin_host_resources: Some(_),
+            ..
+        } => Some(governor.mapping_admission()),
+        _ => None,
+    }
+}
+
 fn file_workflow_memory_profile(
     directory: &PipelineModelDirectory,
     weights: &crate::keyed_weights::GraphWeightFiles,
@@ -1662,12 +1680,13 @@ impl WorkflowRuntime {
             let device = native_device
                 .as_ref()
                 .expect("native device is resolved when the decode backend is Native");
+            let placement = config
+                .host_placement
+                .as_deref()
+                .map(|p| (p, &session_allocation_scope));
             let mut components = native_component::NativeComponentSet::load(
                 native_component::NativeComponentSources::Files {
-                    placement: config
-                        .host_placement
-                        .as_deref()
-                        .map(|p| (p, &session_allocation_scope)),
+                    placement,
                     models: &directory.model_paths,
                     weights: &graph_weights,
                 },
@@ -1691,18 +1710,7 @@ impl WorkflowRuntime {
                         resource_governor.cpu_memory_resources(retention)
                     }
                 },
-                // Admit mapped external weight sources when the selected plugin
-                // declares Host mapped-weight resources so multi-component
-                // packages share one certified mmap per shard and import weights
-                // persistently onto the accelerator.
-                matches!(
-                    device,
-                    crate::native_decode::NativeDecodeDevice::Plugin {
-                        plugin_host_resources: Some(_),
-                        ..
-                    }
-                )
-                .then(|| resource_governor.mapping_admission()),
+                file_mapping_admission(device, placement, &resource_governor),
                 &config.onnx_load_limits,
             )?;
             components.bind_semantic_payload_scope(session_allocation_scope.clone())?;

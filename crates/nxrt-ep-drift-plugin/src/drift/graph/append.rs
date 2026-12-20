@@ -233,7 +233,7 @@ impl Bucket {
             &vec![false; g.outputs().len()],
             parent.row_compiler.as_ref(),
         )?;
-        kernel.set_constant_inputs(&parent.constants);
+        kernel.set_profile_constants(&parent.constants)?;
         if graph_timer().is_some() {
             eprintln!(
                 "drift-graph-append past={past} capacity={cap} ports={}",
@@ -450,6 +450,17 @@ fn metal_append_padding_keeps_logical_cache_and_resets() -> anyhow::Result<()> {
     let [pk, pv, nk, nv] = [past, past, total, total]
         .map(|d| g.create_value(f, vec![Dim::Static(1), Dim::Static(2), d, Dim::Static(4)]));
     g.set_inputs(vec![q, x, pk, pv]);
+    g.set_initializer(
+        x,
+        WeightRef::Inline(
+            nxrt_ir::TensorData::from_raw(
+                f,
+                vec![1, 1, 8],
+                (1..=8).flat_map(|i| (i as f32).to_le_bytes()).collect(),
+            )
+            .into(),
+        ),
+    );
     g.set_outputs(vec![out, nk, nv]);
     g.insert_node(Node::new(NodeId(0), "Add", vec![Some(q), Some(x)], vec![k]));
     g.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![v]));
@@ -563,6 +574,13 @@ fn metal_append_padding_keeps_logical_cache_and_resets() -> anyhow::Result<()> {
                 .unwrap();
             let execution = active.execution.lock().unwrap();
             assert!(execution.resident[port]);
+            assert!(active.mapped_slots.contains(&1));
+            if step > 0 {
+                assert!(
+                    !active.is_mapped_slot[1],
+                    "resident input must win over a fresh import"
+                );
+            }
             let handle = execution.inputs[port].as_ref().unwrap().handle.ptr();
             assert_eq!(*constant_handle.get_or_insert(handle), handle, "past={t}");
         }
