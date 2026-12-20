@@ -65,11 +65,20 @@ pub const ONNX_OPSET: u64 = 29;
 
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
-pub fn retained_q5_projection_widths(kernel: &dyn nxrt_ep_api::Kernel) -> Option<(usize, usize)> {
+pub fn retained_projection_widths(kernel: &dyn nxrt_ep_api::Kernel) -> Option<(usize, usize)> {
     kernel
         .as_any()
         .downcast_ref::<packed_projection::Projection>()?
         .retained_widths()
+}
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn retained_bias_add_width(kernel: &dyn nxrt_ep_api::Kernel) -> Option<usize> {
+    kernel
+        .as_any()
+        .downcast_ref::<pointwise::Pointwise>()?
+        .retained_bias_width()
 }
 
 #[cfg(target_os = "linux")]

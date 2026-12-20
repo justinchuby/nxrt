@@ -1,0 +1,59 @@
+# MLX EP for NXRT Native
+
+This Apple Silicon plugin builds MLX graphs for supported regions of an NXRT session.
+It uses the workspace's `nxrt-api` v32 plugin types, `nxrt-ir` graph,
+`nxrt-ep-api` resource contracts and `nxrt-tracer`. No separate ONNX Runtime SDK
+or Python wheel is required.
+
+## Build and verify
+
+Use an arm64 Mac with a Metal device, Xcode with the Metal toolchain, CMake,
+Python 3 and the workspace Rust toolchain. From the repository root run
+
+```sh
+export MACOSX_DEPLOYMENT_TARGET=14.0
+export MLX_PREFIX="$PWD/target/mlx-scoped"
+bash crates/nxrt-ep-mlx/scripts/setup_mlx.sh "$MLX_PREFIX"
+cargo build --locked -p nxrt-ep-mlx
+bash crates/nxrt-ep-mlx/scripts/check_metal.sh
+```
+
+The installer pins MLX 0.32.4 and mlx-c and applies the [scoped allocator patch](patches/README.md).
+Use an empty prefix on the first run. Keep `libmlx.dylib`, `libmlxc.dylib` and
+`mlx.metallib` together under `$MLX_PREFIX/lib`. The plugin embeds that library
+search path. Rebuild the plugin when changing SDKs. Mixing a system MLX with
+the patched allocator can invalidate storage ownership.
+
+For NXRT's Metal provider configuration, set `NXRT_EP=metal` and
+`NXRT_METAL_EP_LIB` to the absolute path of `libnxrt_ep_mlx.dylib`
+(under `target/debug` with the build above). For direct Native registration see
+[the exclusive placement fixture](tests/strict_session.rs).
+
+The check script locates the built dylib through Cargo. It runs the plugin
+unit suite and actual Native sessions, printing the trace directory. It checks
+changing shapes and weights, compiled cache hits, dynamic image output and
+malformed input, control flow, semantic state and registered input mutation.
+Use `ONNXRUNTIME_EP_MLX_TRACE` with a fresh JSON path to inspect a separate run.
+An `mlx.eval` span measures host wall time including GPU completion.
+
+## Execution and scope
+
+* MLX owns array evaluation and Metal scheduling. Eligible decode regions use
+  shapeless compilation. Prefill and general plans can specialize on shape.
+  Regional compilation and eager MLX execution handle other supported cases.
+* The provider shares the bounded host ImageDecoder with Drift. Claiming that
+  node in a plugin partition still uses host image decoding.
+* Both providers use the same semantic-state ABI and reject queries they cannot
+  validate. NXRT's arena and original-input backing protocols govern MLX storage.
+  This import does not advertise the optional `nxrt_query_host_alias_v1` sparse
+  Host KV update contract. Device KV aliasing inside MLX is a separate mechanism.
+* The tests cover provider behavior on Apple Silicon. They do not establish
+  full-model coverage or throughput.
+
+## Source
+
+Imported from [onnxruntime/onnxruntime-ep-mlx at f9845fb](https://github.com/onnxruntime/onnxruntime-ep-mlx/tree/f9845fbc88c2189d2242dd2eef7cc45000322b67/rust).
+This crate retains the Rust implementation and its unit tests, native MLX
+primitives, Metal kernels and SDK setup. NXRT supplies the host bindings,
+resource headers and session tests. Upstream packaging stays upstream.
+See [LICENSE](LICENSE), [NOTICE](NOTICE) and [MLX license](patches/LICENSE.MLX).

@@ -299,6 +299,7 @@ pub(crate) enum NativeTurnPreparation {
 }
 
 impl NativeDecoderTurnParticipant {
+    #[cfg(test)]
     pub(crate) fn output_authority(&self) -> &NativeTurnOutputAuthority {
         &self.output_authority
     }
@@ -396,7 +397,7 @@ impl NativeDecoderTurnParticipant {
                 NativeSessionTarget::DisposableResident(_)
             ) {
                 anyhow::ensure!(
-                    native.supports_disposable_resident_turn(),
+                    native.supports_explicit_fixed_resident_turns(),
                     "buffered stateless generation requires fixed resident state geometry; use a buffered named session for growing Device state"
                 );
                 (

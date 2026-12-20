@@ -2408,7 +2408,7 @@ impl Engine {
             anyhow::ensure!(
                 self.native_session
                     .as_ref()
-                    .is_some_and(|native| native.supports_disposable_resident_turn()),
+                    .is_some_and(|native| native.supports_explicit_fixed_resident_turns()),
                 "trusted Device decoder does not support stateless generation; use explicitly selected Native CUDA with fixed resident state or a buffered named session"
             );
             let id = self.next_native_session_id();

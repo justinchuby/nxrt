@@ -161,7 +161,7 @@ quantization format, dynamic shape, or control-flow pattern.
 
 See the [CLI guide](crates/nxrt-cli/README.md).
 
-On Apple Silicon, build the [MLX execution provider for NXRT Native](crates/nxrt-ep-mlx-plugin/README.md)
+On Apple Silicon, build the [MLX execution provider for NXRT Native](crates/nxrt-ep-mlx/README.md)
 from this workspace. It uses the patched MLX SDK and the Metal GPU.
 
 Images, audio, speech synthesis, and diffusion require packages that declare

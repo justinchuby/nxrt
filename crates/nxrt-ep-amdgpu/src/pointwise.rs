@@ -3,11 +3,14 @@
 use std::ffi::{CStr, c_void};
 use std::sync::{Arc, LazyLock};
 
-use nxrt_ep_api::{EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView};
+use nxrt_ep_api::{
+    EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView,
+    device_recording::{DeviceRecording, DeviceRecordingKernel},
+};
 use nxrt_ep_ops::arithmetic::broadcast_effective_strides;
-use nxrt_ir::{Attribute, DataType, DeviceId, Node, Shape, TensorLayout, broadcast_shapes};
+use nxrt_ir::{Attribute, DataType, DeviceId, Graph, Node, Shape, TensorLayout, broadcast_shapes};
 
-use crate::hip::{HipKernel, overlaps, ptr_arg};
+use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
 
 const MAX_RANK: usize = 8;
 const MAX_INPUTS: usize = 3;
@@ -155,6 +158,72 @@ impl Module {
 
 pub(crate) fn matches(node: &Node) -> bool {
     (node.is_default_domain() && node.op_type == "Cast") || named_op(node).is_some()
+}
+
+pub(crate) fn is_bias_add_family(node: &Node) -> bool {
+    matches!(named_op(node), Some(Op::Add))
+}
+
+fn check_bias_shapes<T: PartialEq + std::fmt::Debug>(
+    x: &[T],
+    bias: &[T],
+    y: &[T],
+    width: T,
+) -> Result<()> {
+    if matches!(fast_add(&Kind::AddF32, x, bias), Some((Kind::AddF32RightVector, shape))
+        if shape == y && shape.last() == Some(&width))
+    {
+        return Ok(());
+    }
+    Err(invalid(format_args!(
+        "retained Add needs a trailing FP32 bias [{width:?}] and Y.shape == X.shape; got X {x:?}, bias {bias:?}, Y {y:?}"
+    )))
+}
+
+pub(crate) fn replay_bias_width(graph: &Graph, node: &Node, opset: u64) -> Result<usize> {
+    let op = Op::parse(node, opset)?;
+    let (Op::Add, [Some(x), Some(bias)], [Some(y)]) = (op, node.inputs(), node.outputs()) else {
+        return Err(invalid("retained pointwise requires standard Add(X, bias)"));
+    };
+    if node.has_runtime_artifact()
+        || graph.value(*x).producer().is_none()
+        || graph.inputs().contains(x)
+        || graph.outputs().contains(x)
+        || graph.outputs().contains(y)
+        || graph.inputs().contains(bias)
+        || graph.value(*bias).producer().is_some()
+        || graph.initializer(*bias).is_none()
+    {
+        return Err(invalid(
+            "retained Add requires internal input and output scratch and an immutable Compile-owned bias initializer",
+        ));
+    }
+    let [x, bias, y] = [x, bias, y].map(|id| graph.value(*id));
+    let [dim] = bias.shape() else {
+        return Err(invalid(
+            "retained Add requires a rank-1 FP32 bias initializer",
+        ));
+    };
+    let width = dim
+        .as_static()
+        .filter(|&w| w > 0)
+        .ok_or_else(|| invalid("retained Add requires a positive static bias width"))?;
+    check_bias_shapes(x.shape(), bias.shape(), y.shape(), *dim)?;
+    op.admit(
+        &[x.shape().to_vec(), bias.shape().to_vec()],
+        &[x.dtype(), bias.dtype()],
+        &[x.layout.clone(), bias.layout.clone()],
+    )?;
+    if x.dtype() != DataType::Float32
+        || y.dtype() != DataType::Float32
+        || !(y.layout.strides.is_none()
+            || nxrt_ir::as_static_shape(y.shape()).is_some_and(|s| y.layout.is_contiguous(&s)))
+    {
+        return Err(invalid(
+            "retained Add needs dense FP32 activation, bias and output",
+        ));
+    }
+    Ok(width)
 }
 
 fn named_op(node: &Node) -> Option<Op> {
@@ -385,9 +454,40 @@ impl Broadcast {
 }
 
 pub(crate) struct Pointwise {
-    pub(crate) op: Op,
-    pub(crate) kernel: Arc<HipKernel>,
-    pub(crate) device: DeviceId,
+    op: Op,
+    kernel: Arc<HipKernel>,
+    device: DeviceId,
+    retained: Option<(usize, GraphApi)>,
+}
+
+impl Pointwise {
+    pub(crate) fn new(op: Op, kernel: Arc<HipKernel>, device: DeviceId) -> Self {
+        Self {
+            op,
+            kernel,
+            device,
+            retained: None,
+        }
+    }
+
+    pub(crate) fn retained_bias(
+        width: usize,
+        kernel: Arc<HipKernel>,
+        device: DeviceId,
+    ) -> Result<Self> {
+        Ok(Self {
+            op: Op::Add,
+            retained: Some((width, kernel.graph_api()?)),
+            kernel,
+            device,
+        })
+    }
+
+    pub(crate) fn retained_bias_width(&self) -> Option<usize> {
+        self.retained
+            .filter(|_| self.kernel.replay_supported())
+            .map(|(width, _)| width)
+    }
 }
 
 impl Kernel for Pointwise {
@@ -401,6 +501,15 @@ impl Kernel for Pointwise {
     ) -> Result<Option<Vec<Vec<usize>>>> {
         if inputs.len() != self.op.arity() || inputs.iter().any(|input| !input.present) {
             return Err(invalid("bind all pointwise input operands"));
+        }
+        if let Some((width, _)) = self.retained {
+            let [x, bias] = inputs else {
+                return Err(invalid("bind X and bias metadata for retained Add"));
+            };
+            if x.dtype != DataType::Float32 || bias.dtype != DataType::Float32 {
+                return Err(invalid("retain only Float32 X and bias operands"));
+            }
+            check_bias_shapes(x.shape, bias.shape, x.shape, width)?;
         }
         let dtypes = inputs.iter().map(|input| input.dtype).collect::<Vec<_>>();
         let (kind, dtype) = self.op.kind(&dtypes)?;
@@ -430,7 +539,57 @@ impl Kernel for Pointwise {
         false
     }
 
+    fn device_recording(&self) -> Option<&dyn DeviceRecordingKernel> {
+        self.retained.map(|_| self as &dyn DeviceRecordingKernel)
+    }
+
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        if self.retained.is_some() {
+            return Err(invalid(
+                "use the retained Native replay path for bias Add; direct execution is disabled",
+            ));
+        }
+        self.execute_bound(inputs, outputs, None)
+    }
+}
+
+impl DeviceRecordingKernel for Pointwise {
+    fn begin_recording(&self, stream: std::num::NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
+        let (_, api) = self
+            .retained
+            .ok_or_else(|| invalid("ordinary pointwise cannot begin retained bias recording"))?;
+        InvocationGraph::for_partition(&self.kernel, api, stream)
+    }
+
+    unsafe fn record(
+        &self,
+        recording: &mut dyn DeviceRecording,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+    ) -> Result<()> {
+        let recording = InvocationGraph::from_recording(recording)?;
+        let (Some((width, _)), [x, bias], [y]) = (self.retained, inputs, &*outputs) else {
+            return Err(invalid(
+                "bind the certified retained Add input, bias and output",
+            ));
+        };
+        if !recording.is_retained() || [x.dtype, bias.dtype, y.dtype] != [DataType::Float32; 3] {
+            return Err(invalid(
+                "retained bias Add needs a certified Native recording with Float32 operands",
+            ));
+        }
+        check_bias_shapes(x.shape, bias.shape, y.shape, width)?;
+        self.execute_bound(inputs, outputs, Some(recording))
+    }
+}
+
+impl Pointwise {
+    fn execute_bound(
+        &self,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+        recording: Option<&mut InvocationGraph>,
+    ) -> Result<()> {
         let ([y], [left, ..]) = (outputs, inputs) else {
             return Err(invalid("bind input operands and one output"));
         };
@@ -500,6 +659,9 @@ impl Kernel for Pointwise {
             }
         }
         if count == 0 {
+            if recording.is_some() {
+                return Err(invalid("retained bias Add requires nonempty logical rows"));
+            }
             return Ok(());
         }
         let [mut a, mut b, mut c] = pointers;
@@ -515,6 +677,19 @@ impl Kernel for Pointwise {
             ptr_arg(&mut kind),
             ptr_arg(&mut layout),
         ];
+        if let Some(recording) = recording {
+            // SAFETY: The ordinary pointwise ABI is unchanged. The retained
+            // host owns the validated operands and output through its fence.
+            return unsafe {
+                self.kernel.record_graph_node(
+                    recording,
+                    "retained bias Add",
+                    blocks,
+                    THREADS,
+                    &mut args,
+                )
+            };
+        }
         // SAFETY: element sizes, dense extents, broadcast strides and disjoint
         // device buffers were validated; launch borrows all storage until completion.
         unsafe { self.kernel.launch(blocks, THREADS, &mut args) }
@@ -524,6 +699,68 @@ impl Kernel for Pointwise {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_bias_admits_only_dense_fp32_internal_shape_and_constant_vector() {
+        use nxrt_ir::{Dim, NodeId, WeightRef};
+
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let seq = Dim::Symbolic(graph.intern_symbol("seq"));
+        let shape = vec![seq, 96.into()];
+        let host = graph.create_value(DataType::Float32, shape.clone());
+        let x = graph.create_value(DataType::Float32, shape.clone());
+        let y = graph.create_value(DataType::Float32, shape);
+        let bias = graph.create_value(DataType::Float32, vec![96.into()]);
+        graph.set_initializer(
+            bias,
+            WeightRef::Unresolved {
+                dtype: DataType::Float32,
+                dims: vec![96],
+            },
+        );
+        graph.set_inputs(vec![host]);
+        graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(host)], vec![x]));
+        let add = graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(x), Some(bias)],
+            vec![y],
+        ));
+        assert_eq!(replay_bias_width(&graph, graph.node(add), 29).unwrap(), 96);
+
+        graph.value_mut(bias).set_dim(0, 1.into());
+        assert!(replay_bias_width(&graph, graph.node(add), 29).is_err());
+        graph.value_mut(bias).set_dim(0, 96.into());
+        graph.value_mut(y).set_dim(0, 2.into());
+        assert!(replay_bias_width(&graph, graph.node(add), 29).is_err());
+        graph.value_mut(y).set_dim(0, seq);
+
+        let mut external = graph.clone();
+        external.add_input(bias);
+        assert!(replay_bias_width(&external, external.node(add), 29).is_err());
+        let mut produced = graph.clone();
+        let foreign = produced.create_value(DataType::Float32, vec![96.into()]);
+        produced.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(bias)],
+            vec![foreign],
+        ));
+        produced.replace_input(add, 1, Some(foreign));
+        let error = replay_bias_width(&produced, produced.node(add), 29).unwrap_err();
+        assert!(
+            error.to_string().contains("immutable Compile-owned bias"),
+            "{error}"
+        );
+        graph.remove_initializer(bias).unwrap();
+        assert!(replay_bias_width(&graph, graph.node(add), 29).is_err());
+
+        assert!(check_bias_shapes(&[2, 96], &[96], &[2, 96], 96).is_ok());
+        assert!(check_bias_shapes(&[2, 64], &[64], &[2, 64], 96).is_err());
+        assert!(check_bias_shapes(&[2, 96], &[1, 96], &[2, 96], 96).is_err());
+        assert!(check_bias_shapes(&[2, 96], &[96], &[1, 96], 96).is_err());
+    }
 
     #[test]
     fn cast_to_binary16_does_not_admit_other_inputs_or_options() {

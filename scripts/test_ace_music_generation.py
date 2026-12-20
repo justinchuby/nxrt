@@ -16,6 +16,76 @@ class FloatWorkflowTest(unittest.TestCase):
 
 
 class CodePolicyTest(FloatWorkflowTest):
+    def test_text_sampling_stops_on_complete_marker_eos_or_budget(self):
+        from ace_music_generation import _policy_graph, _text_sampler
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for score, marker in [(False, [17]), (True, [3, 5, 7])]:
+                policy = _text_sampler(32, marker, [30, 31], score=score)
+                _policy_graph(root, "text", 32, policy)
+                model = ReferenceEvaluator(str(root / "text.onnx"))
+                for sequence in ([7, 3, 4, 7, *marker], [3, 31], [30], [4, 4, 4]):
+                    size = len(sequence) + int(sequence[-1] != 4)
+                    history = np.zeros(size, np.int64)
+                    for i, target in enumerate(sequence):
+                        scores = np.full((1, 1, 32), -100, np.float32)
+                        scores[0, 0, target] = 100
+                        token, history, active, done, accepted = model.run(None, {
+                            "logits": scores, "codes": history, "index": np.array([i], np.int64),
+                            "draws": np.full(size, 0.5, np.float32),
+                        })
+                        self.assertEqual(token.tolist(), [[target]])
+                        self.assertEqual(history[:i + 1].tolist(), list(sequence[:i + 1]))
+                        self.assertEqual(done.tolist(), [i + 1 == len(sequence)])
+                        self.assertEqual(active.tolist(), [i + 1 < len(sequence)])
+                        self.assertEqual(accepted.tolist(), [1])
+            with self.assertRaisesRegex(ValueError, "LM tokenizer"):
+                _text_sampler(32, [32], [31], score=False)
+
+    def test_planned_audio_has_stereo_layout_and_shared_gain(self):
+        from run_ace_music_planned import write_audio
+        import wave
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "song.wav"
+            samples = np.zeros((1, 2, 1920), dtype="<f4")
+            manifest = {"audio": {"shape": samples.shape, "dtype": "float32"}}
+            for bad in (0.0, np.nan, np.inf):
+                samples[0, 0, 0] = bad
+                samples.tofile(root / "audio.bin")
+                with self.assertRaisesRegex(ValueError, "finite non-silent stereo"):
+                    write_audio(root, manifest, 1, path)
+            samples[0, :, 0] = [2, -1]
+            samples.tofile(root / "audio.bin")
+            metrics = write_audio(root, manifest, 1, path)
+            self.assertEqual(metrics["samples_over_full_scale"], 1)
+            with wave.open(str(path)) as wav:
+                self.assertEqual((wav.getnchannels(), wav.getframerate(), wav.getnframes()), (2, 48000, 1920))
+                self.assertEqual(np.frombuffer(wav.readframes(1), dtype="<i2").tolist(), [32767, -16384])
+
+    def test_score_header_controls_both_text_towers(self):
+        from run_ace_music_planned import chat_prompt, song_inputs
+
+        chat = chat_prompt("Solo piano", "[Intro]\n[Outro]")
+        self.assertIn("# Lyric\n[Instrumental]", chat)
+        plan = "<think>\nbpm: 120\ncaption: Gentle trio\nduration: 12\nkeyscale: C major\ntimesignature: 4\n</think>"
+        score = "M:3/4\nQ:1/8=180\nK:Bbm\nC D E|\n</abc>"
+        prefix, prompt, lyric, frames = song_inputs(chat, plan, score, "Solo piano", "[Intro]")
+        for line in ["bpm: 90", "timesignature: 3", "keyscale: B♭ minor", "duration: 30"]:
+            self.assertIn(line, prefix)
+            self.assertIn(line, prompt)
+        self.assertTrue(prefix.endswith("\n<abc>\n" + score + "\n\n"))
+        self.assertIn("zxx", lyric)
+        self.assertIn("[Intro]", lyric)
+        self.assertEqual(frames, 750)
+        for bad, error in [("", "Incomplete ABC"), ("Q:1/0=120\n</abc>", "denominator")]:
+            with self.assertRaisesRegex(ValueError, error):
+                song_inputs(chat, plan, bad, "Solo piano", "[Intro]")
+        with self.assertRaisesRegex(ValueError, "duration"):
+            song_inputs(chat, "<think>duration: true</think>", score, "Piano", "[Intro]")
+
     def test_sampled_prefix_recovers_target_mass_with_reordered_sparse_support(self):
         import ace_music_audio_workflow as audio
         from onnx_verify import sampled_prefix
@@ -205,6 +275,13 @@ class PackageTest(FloatWorkflowTest):
                 _lm_capacity(path)
             stage("lm_coda", 8192)
             self.assertEqual(_lm_capacity(path), 8192)
+            with self.assertRaisesRegex(ValueError, "Missing text_coda"):
+                _lm_capacity(path, planning=True)
+            stage("text_coda", 2048)
+            with self.assertRaisesRegex(ValueError, "incompatible lengths"):
+                _lm_capacity(path, planning=True)
+            stage("text_coda", 8192)
+            self.assertEqual(_lm_capacity(path, planning=True), 8192)
             stage("lm_prelude", 4096)
             stage("lm_recurrent_block", 4096)
             stage("lm_coda", 4096)
@@ -303,7 +380,7 @@ class PackageTest(FloatWorkflowTest):
                 _speech_processor(64, ByteTokenizer(), 104, "C major", "en", score)
 
     def publish(
-        self, root, first=None, *, chunk=None, hops=1, startup=0, cache_encoders=False, protect=False
+        self, root, first=None, *, chunk=None, hops=1, startup=0, cache_encoders=False, protect=False, text_variants=None
     ):
         import yaml
         from ace_music_generation import _publish_variants
@@ -338,6 +415,7 @@ class PackageTest(FloatWorkflowTest):
             stream_denoise_hops=hops,
             stream_startup_hops=startup,
             stream_prevent_clipping=protect,
+            text_variants=text_variants,
             cache_encoders=cache_encoders,
         )
 
@@ -564,6 +642,44 @@ class PackageTest(FloatWorkflowTest):
                             manifest["exact_cache_components"],
                             ["prompt_encoder", "lyrics_encoder"],
                         )
+
+    def test_planning_variants_share_text_coda_without_identity_copies(self):
+        import json
+        from types import SimpleNamespace
+        import onnx
+
+        class Vocabulary:
+            def get_vocab_size(self):
+                return 32 + CODE_COUNT
+
+            def token_to_id(self, text):
+                if text in ("<|im_end|>", "<|endoftext|>"):
+                    return 31 if text == "<|im_end|>" else 30
+                return 32 + int(text[2:-2])
+
+            def encode(self, text, *, add_special_tokens):
+                return SimpleNamespace(ids=[17] if text == "</think>" else [3, 5, 7])
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = (Vocabulary(), 42)
+            with self.assertRaisesRegex(ValueError, "text_coda.onnx missing"):
+                self.publish(root, text_variants=settings)
+            logits = onnx.helper.make_tensor_value_info("logits", onnx.TensorProto.FLOAT, [1, 1, 32])
+            graph = onnx.helper.make_graph([], "text", [], [logits])
+            onnx.save(onnx.helper.make_model(graph), root / "text_coda.onnx")
+            self.publish(root, text_variants=settings)
+            manifest = json.loads((root / "manifest.json").read_text())
+            for name in ("plan", "abc", "planned"):
+                self.assertIn(name, manifest["components"]["model"]["variants"])
+                doc = json.loads((root / f"{name}.yaml").read_text())
+                workflow = doc["pipeline"]["workflow"]
+                expected = "lm_coda.onnx" if name == "planned" else "text_coda.onnx"
+                self.assertEqual(workflow["components"]["lm_coda"]["implementation"]["artifact"], expected)
+                self.assertEqual(workflow["state"]["sequence"]["initializer"], "request.input_ids")
+                self.assertEqual(workflow["steps"][0]["inputs"], {"frames": "request.max_iterations"})
+                self.assertEqual("lyric_ids" in workflow["inputs"], name == "planned")
+                self.assertEqual(doc["package"]["tokenizer"]["artifacts"][0]["location"], "lm_tokenizer.json")
 
     def test_variants_use_the_same_graphs_and_transfer_code_rows(self):
         import json

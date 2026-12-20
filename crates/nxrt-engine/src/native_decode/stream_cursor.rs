@@ -217,13 +217,33 @@ impl NativeGenerationCursor {
     /// Consume the response while advancing exactly one authored iteration.
     /// A pending result exposes only the token IDs needed for Engine history
     /// admission. Events cannot be removed before a matching commit receipt.
+    #[cfg(test)]
     pub(crate) fn advance(
+        self,
+        native: &mut NativeDecodeSession,
+        runtime: &WorkflowRuntime,
+        tokenizer: &Tokenizer,
+        quantum: &StreamingQuantum,
+        physical_authority: &crate::engine::NativeTurnOutputAuthority,
+    ) -> anyhow::Result<PendingNativeQuantum> {
+        self.advance_with_resident(
+            native,
+            runtime,
+            tokenizer,
+            quantum,
+            physical_authority,
+            None,
+        )
+    }
+
+    pub(crate) fn advance_with_resident(
         mut self,
         native: &mut NativeDecodeSession,
         runtime: &WorkflowRuntime,
         tokenizer: &Tokenizer,
         quantum: &StreamingQuantum,
         physical_authority: &crate::engine::NativeTurnOutputAuthority,
+        resident: Option<&mut super::resident::ResidentCandidate>,
     ) -> anyhow::Result<PendingNativeQuantum> {
         anyhow::ensure!(
             quantum.belongs_to(&self.authority),
@@ -315,7 +335,7 @@ impl NativeGenerationCursor {
                 let mut backend = NativeLoopAdapter {
                     session: native,
                     state: &mut self.backend,
-                    resident: None,
+                    resident,
                 };
                 if reached_context_limit(backend.context_len(), self.options.max_context) {
                     reason = Some(FinishReason::Length);

@@ -9,6 +9,11 @@ use std::{
 
 static NEXT_SLOT: AtomicU64 = AtomicU64::new(1);
 
+// The lowered ComputeInfo is opaque to Native. Bound its descriptor exchange
+// to 16 KiB on 64-bit hosts, independently of KV carries. Only the certified
+// prefix is used to size Device backing from the plan's checked shape ceilings.
+const MAX_SCRATCH_DESCRIPTORS: usize = 16 * 1024 / size_of::<ReplayScratchSpec>();
+
 type QueryRetained = unsafe extern "C" fn(
     *const ort::OrtNodeComputeInfo,
     *const ReplayStatePair,
@@ -17,6 +22,25 @@ type QueryRetained = unsafe extern "C" fn(
     *mut usize,
     *mut ReplayIndexSeal,
 ) -> u8;
+
+fn query_scratch_route(
+    pairs: &[ReplayStatePair],
+    query: impl FnOnce(&[ReplayStatePair], &mut [ReplayScratchSpec], &mut usize) -> u8,
+) -> Result<Option<Vec<ReplayScratchSpec>>> {
+    let mut scratch = vec![ReplayScratchSpec::default(); MAX_SCRATCH_DESCRIPTORS];
+    let mut count = scratch.len();
+    if query(pairs, &mut scratch, &mut count) != 1 {
+        return Ok(None);
+    }
+    if count == 0 || count > scratch.len() {
+        return Err(kernel_error(format!(
+            "retained Device query returned {count} scratch descriptors outside 1..={}; use a plugin that reports its complete compiled route within the Native scratch limit",
+            scratch.len()
+        )));
+    }
+    scratch.truncate(count);
+    Ok(Some(scratch))
+}
 
 struct TypedScratch {
     source: usize,
@@ -279,13 +303,8 @@ pub(crate) fn prepare_replay(
             "this compiled Device plan does not authorize retained replay with these state pairs; select a supported aggregate partition and supply its exact compiled past/present ports",
         )
     };
-    // SAFETY: This optional v2 symbol comes from the image retained by the
-    // exact compiled info it will inspect, and receives writable output slots.
-    // The bounded replay tier has at most one scratch port per certified
-    // carry pair. Several ports may use the same boundary shape source.
-    let mut count = pairs.len();
-    let mut scratch = vec![ReplayScratchSpec::default(); count];
-    let mut seal = ReplayIndexSeal::default();
+    // SAFETY: This optional v3 symbol comes from the image pinned by the
+    // exact compiled info it will inspect.
     let query = unsafe {
         runtime
             .lib
@@ -297,29 +316,28 @@ pub(crate) fn prepare_replay(
         .iter()
         .map(|&(past, present)| ReplayStatePair { past, present })
         .collect::<Vec<_>>();
-    if unsafe {
-        query(
-            shared.info,
-            requested.as_ptr(),
-            requested.len(),
-            scratch.as_mut_ptr(),
-            &mut count,
-            &mut seal,
-        )
-    } != 1
-    {
-        return Err(unsupported());
-    }
-    let scratch = scratch
-        .get(..count)
-        .filter(|specs| !specs.is_empty())
-        .ok_or_else(unsupported)?;
+    let mut seal = ReplayIndexSeal::default();
+    let scratch = query_scratch_route(&requested, |pairs, scratch, count| {
+        // SAFETY: The pair slice and complete writable descriptor array live
+        // across the call; the incoming count is exactly the array capacity.
+        unsafe {
+            query(
+                shared.info,
+                pairs.as_ptr(),
+                pairs.len(),
+                scratch.as_mut_ptr(),
+                count,
+                &mut seal,
+            )
+        }
+    })?
+    .ok_or_else(unsupported)?;
     prepare_authorized(
         shared,
         host_slots,
         maximum_extents,
         pairs,
-        scratch,
+        &scratch,
         (seal != ReplayIndexSeal::default()).then_some(seal),
     )
 }
@@ -668,5 +686,58 @@ impl PreparedDeviceReplay {
         owner.last = Some((slot, partition));
         shared.calls.fetch_add(1, Ordering::Relaxed);
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_scratch_route_accepts_more_descriptors_than_carry_pairs() {
+        let pairs = [ReplayStatePair {
+            past: 1,
+            present: 2,
+        }];
+        let route = query_scratch_route(&pairs, |requested, scratch, count| {
+            assert_eq!(requested, pairs);
+            assert_eq!(*count, scratch.len());
+            assert!(scratch.len() > requested.len());
+            for (slot, descriptor) in scratch[..2].iter_mut().enumerate() {
+                *descriptor = ReplayScratchSpec {
+                    slot,
+                    source_input: 0,
+                    onnx_dtype: DataType::Float32.to_onnx(),
+                    trailing_width: 48,
+                };
+            }
+            *count = 2;
+            1
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(route.len(), 2);
+        assert_eq!(route[1].slot, 1);
+        assert_eq!(route[1].trailing_width, 48);
+    }
+
+    #[test]
+    fn query_scratch_route_rejects_malformed_success_counts() {
+        let pairs = [ReplayStatePair {
+            past: 1,
+            present: 2,
+        }];
+        for invalid in [0, MAX_SCRATCH_DESCRIPTORS + 1, usize::MAX] {
+            let error = query_scratch_route(&pairs, |_, _, count| {
+                *count = invalid;
+                1
+            })
+            .unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("returned {invalid} scratch descriptors")),
+                "{message}"
+            );
+        }
     }
 }

@@ -13,6 +13,7 @@ enum Provider {
     Cpu,
     Ane,
     Drift,
+    Mlx,
     Cuda,
     Amdgpu,
 }
@@ -42,14 +43,19 @@ fn library(name: &str) -> String {
 pub(super) fn run(args: Arguments) -> Result<()> {
     let package = match args.provider {
         Provider::Cpu => "nxrt-ep-cpu-plugin",
-        Provider::Ane => {
+        Provider::Ane | Provider::Mlx => {
+            let package = if matches!(args.provider, Provider::Mlx) {
+                "nxrt-ep-mlx"
+            } else {
+                "nxrt-ep-ane"
+            };
             ensure!(
                 cfg!(all(target_os = "macos", target_arch = "aarch64")),
-                "build the ANE plugin on Apple Silicon macOS"
+                "build {package} on Apple Silicon macOS"
             );
-            "nxrt-ep-ane"
+            package
         }
-        Provider::Drift => "nxrt-ep-drift-plugin",
+        Provider::Drift => "nxrt-ep-drift",
         Provider::Cuda => {
             ensure!(
                 cfg!(any(target_os = "linux", windows)),
@@ -140,6 +146,11 @@ fn runtime_files(provider: Provider, root: &Path) -> Result<Vec<(PathBuf, PathBu
     match provider {
         Provider::Cpu | Provider::Ane => {
             anyhow::bail!("this plugin needs no redistributable runtime. Omit --bundle-runtime")
+        }
+        Provider::Mlx => {
+            anyhow::bail!(
+                "MLX requires the scoped SDK at MLX_PREFIX. Omit --bundle-runtime and keep the SDK installed at that path"
+            )
         }
         Provider::Drift => {
             for backend in ["metal", "opencl", "opengl_es", "webgpu"] {
@@ -247,6 +258,12 @@ fn check_cuda(files: &[(PathBuf, PathBuf)]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mlx_keeps_its_scoped_sdk_external() {
+        let err = runtime_files(Provider::Mlx, Path::new(".")).unwrap_err();
+        assert!(err.to_string().contains("MLX_PREFIX"));
+    }
 
     #[test]
     fn drift_packages_only_known_native_backends() -> Result<()> {

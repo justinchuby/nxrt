@@ -6,7 +6,7 @@ The inventory uses llama.cpp commit
 It tracks the upstream operator enum, the unary and GLU subtypes, and
 packed data formats. The `COUNT` values are sentinels. The
 [ai.ggml wire contract](../../architecture/AI_GGML_OPSET.md) describes
-the admitted signatures. The [projection tests](../../../crates/nxrt-ep-drift-plugin/tests/ggml_projection.rs)
+the admitted signatures. The [projection tests](../../../crates/nxrt-ep-drift/tests/ggml_projection.rs)
 and [validation notes](README.md) identify exercised paths and providers.
 
 A registered operator proves that its documented wire form has a

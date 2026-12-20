@@ -101,22 +101,6 @@
       "NXRT_ZERO_COPY_HYBRID_NO_READONLY",
       "NXRT_ZERO_COPY_HYBRID_PREFAULT"
     ],
-    "nxrt-ep-drift-plugin": [
-      "NXRT_DRIFT_ALLOW_DYNAMIC_KV",
-      "NXRT_DRIFT_COMPILE_PARTITION",
-      "NXRT_DRIFT_FP16_ATTENTION",
-      "NXRT_DRIFT_FUSE_STREAM_MIX",
-      "NXRT_DRIFT_METAL_CONCURRENT_GRAPH",
-      "NXRT_DRIFT_METAL_DISABLE_TENSOR",
-      "NXRT_DRIFT_METAL_INTER_RUN_YIELD_MS",
-      "NXRT_DRIFT_METAL_MAX_INFLIGHT",
-      "NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR",
-      "NXRT_DRIFT_METAL_SERIAL_SHARED_COPY",
-      "NXRT_DRIFT_METAL_TARGET_CB_MS",
-      "NXRT_DRIFT_METAL_TIMING",
-      "NXRT_DRIFT_METAL_TRANSFER_TIMING",
-      "NXRT_ML_DRIFT_BACKEND_LIBRARY"
-    ],
     "nxrt-ep-plugin": [
       "NXRT_EP_WORKSPACE_TRACE",
       "NXRT_PLUGIN_TRANSFER_TRACE",
@@ -269,8 +253,106 @@
       "default": "1 node."
     },
     {
+      "name": "NXRT_DRIFT_ALLOW_DYNAMIC_KV",
+      "owner": "nxrt-ep-drift",
+      "scope": "runtime",
+      "purpose": "Allow dynamic KV shapes on eligible attention routes when set to 1.",
+      "default": "Off."
+    },
+    {
+      "name": "NXRT_DRIFT_COMPILE_PARTITION",
+      "owner": "nxrt-ep-drift",
+      "scope": "runtime",
+      "purpose": "Select whole-partition compilation. Set 0 to disable it or 1 to require it.",
+      "default": "Try whole-partition compilation and allow fallback."
+    },
+    {
+      "name": "NXRT_DRIFT_FP16_ATTENTION",
+      "owner": "nxrt-ep-drift",
+      "scope": "runtime",
+      "purpose": "Allow the Metal 4 attention path to use FP16 for dense FP32 inputs when set to 1.",
+      "default": "Off."
+    },
+    {
+      "name": "NXRT_DRIFT_FUSE_STREAM_MIX",
+      "owner": "nxrt-ep-drift",
+      "scope": "runtime",
+      "purpose": "Enable the stream mix fusion pass.",
+      "default": "Off."
+    },
+    {
+      "name": "NXRT_DRIFT_METAL_CONCURRENT_GRAPH",
+      "owner": "nxrt-ep-drift",
+      "scope": "runtime",
+      "purpose": "Request concurrent Metal graph encoding for eligible work.",
+      "default": "Off."
+    },
+    {
+      "name": "NXRT_DRIFT_METAL_DISABLE_TENSOR",
+      "owner": "nxrt-ep-drift",
+      "scope": "runtime",
+      "purpose": "Skip the Metal tensor support probe.",
+      "default": "Probe when needed."
+    },
+    {
+      "name": "NXRT_DRIFT_METAL_INTER_RUN_YIELD_MS",
+      "owner": "nxrt-ep-drift",
+      "scope": "runtime",
+      "purpose": "Set the interval for yielding between Metal runs in milliseconds.",
+      "default": "1.5 ms."
+    },
+    {
+      "name": "NXRT_DRIFT_METAL_MAX_INFLIGHT",
+      "owner": "nxrt-ep-drift",
+      "scope": "runtime",
+      "purpose": "Limit the number of in-flight Metal command buffers to 1 through 64 or set 0 for unlimited.",
+      "default": "0, unlimited."
+    },
+    {
+      "name": "NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR",
+      "owner": "nxrt-ep-drift",
+      "scope": "runtime",
+      "purpose": "Override the Metal pipeline cache directory with an absolute path or set 0 to disable it.",
+      "default": "Use the platform cache directory when available."
+    },
+    {
+      "name": "NXRT_DRIFT_METAL_SERIAL_SHARED_COPY",
+      "owner": "nxrt-ep-drift",
+      "scope": "runtime",
+      "purpose": "Force serial shared-buffer copies instead of the Metal batch copy pipeline.",
+      "default": "Allow batch copies."
+    },
+    {
+      "name": "NXRT_DRIFT_METAL_TARGET_CB_MS",
+      "owner": "nxrt-ep-drift",
+      "scope": "runtime",
+      "purpose": "Set the target Metal command buffer time in milliseconds or set 0 to disable it.",
+      "default": "4 ms."
+    },
+    {
+      "name": "NXRT_DRIFT_METAL_TIMING",
+      "owner": "nxrt-ep-drift",
+      "scope": "runtime",
+      "purpose": "Emit Drift compilation and Metal execution timing diagnostics.",
+      "default": "Off."
+    },
+    {
+      "name": "NXRT_DRIFT_METAL_TRANSFER_TIMING",
+      "owner": "nxrt-ep-drift",
+      "scope": "runtime",
+      "purpose": "Include transfer measurements when Metal timing is enabled.",
+      "default": "Off."
+    },
+    {
+      "name": "NXRT_ML_DRIFT_BACKEND_LIBRARY",
+      "owner": "nxrt-ep-drift",
+      "scope": "runtime",
+      "purpose": "Select the ML Drift backend shared library by path.",
+      "default": "Look beside the bundled plugin. Unbundled builds require an explicit path."
+    },
+    {
       "name": "NXRT_DRIFT_METAL_DISPATCHES_PER_RANGE",
-      "owner": "nxrt-ep-drift-plugin",
+      "owner": "nxrt-ep-drift",
       "scope": "runtime",
       "purpose": "Request 1 to 65536 dispatches per Metal command-buffer range independently of timing; the queue-capacity floor still applies.",
       "default": "Unset; use the automatic range-sizing policy."

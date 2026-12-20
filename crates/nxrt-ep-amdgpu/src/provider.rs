@@ -213,6 +213,27 @@ impl AmdGpuExecutionProvider {
         }).clone()
     }
 
+    fn packed_projection_kernel(&self, encoding: Encoding) -> Result<Arc<HipKernel>> {
+        macro_rules! source {
+            ($define:literal) => {
+                concat!(
+                    $define,
+                    include_str!("packed_block32.hip"),
+                    include_str!("packed_k_block.hip"),
+                    include_str!("packed_projection.hip"),
+                    "\0"
+                )
+            };
+        }
+        let (module, source) = match encoding {
+            Encoding::Q8 => (&self.q8_module, source!("")),
+            Encoding::Q5 => (&self.q5_module, crate::packed_projection::Q5_SOURCE),
+            Encoding::Q4K => (&self.q4_k_module, source!("#define NXRT_PACKED_Q4_K\n")),
+            Encoding::Q6K => (&self.q6_k_module, source!("#define NXRT_PACKED_Q6_K\n")),
+        };
+        self.hip_kernel(module, source, c"packed_projection")
+    }
+
     fn packed_four_rows_kernel(&self, encoding: Encoding) -> Option<Arc<HipKernel>> {
         let (module, source, entry) = match encoding {
             Encoding::Q5 => (
@@ -378,6 +399,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 claims.push(node.id());
                 continue;
             }
+            if self.masked_flash_aggregate && pointwise::is_bias_add_family(node) {
+                pointwise::replay_bias_width(graph, node, opset)?;
+                claims.push(node.id());
+                continue;
+            }
             if self.masked_flash_aggregate
                 && crate::packed_get_rows::replay_geometry(graph, node, opset).is_ok()
             {
@@ -444,11 +470,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 crate::packed_projection::replay_geometry(request.graph, request.node, opset)?;
             return Ok(Box::new(Projection::retained(
                 geometry,
-                self.hip_kernel(
-                    &self.q5_module,
-                    crate::packed_projection::Q5_SOURCE,
-                    c"packed_projection",
-                )?,
+                self.packed_projection_kernel(geometry.encoding)?,
                 self.device,
             )?));
         }
@@ -461,6 +483,15 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 kernel,
                 device: self.device,
             }));
+        }
+        if self.masked_flash_aggregate && pointwise::is_bias_add_family(request.node) {
+            let width = pointwise::replay_bias_width(request.graph, request.node, opset)?;
+            let module = pointwise::Module::Arithmetic;
+            return Ok(Box::new(pointwise::Pointwise::retained_bias(
+                width,
+                self.hip_kernel(&self.pointwise_module, module.source(), module.entrypoint())?,
+                self.device,
+            )?));
         }
         if self.masked_flash_graph != cache_attention::is_masked(request.node) {
             return Err(EpError::KernelFailed(
@@ -996,11 +1027,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 pointwise::Module::Arithmetic => &self.pointwise_module,
                 pointwise::Module::DeviceMath => &self.pointwise_math_module,
             };
-            return Ok(Box::new(pointwise::Pointwise {
+            return Ok(Box::new(pointwise::Pointwise::new(
                 op,
-                kernel: self.hip_kernel(cache, module.source(), module.entrypoint())?,
-                device: self.device,
-            }));
+                self.hip_kernel(cache, module.source(), module.entrypoint())?,
+                self.device,
+            )));
         }
         if softmax::matches(node) {
             return Ok(Box::new(softmax::Softmax {
@@ -1093,32 +1124,13 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         }
         if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             return match PackedGeometry::from_node(node, opset)? {
-                PackedGeometry::Projection(geometry) => {
-                    macro_rules! source {
-                        ($define:literal) => {
-                            concat!(
-                                $define,
-                                include_str!("packed_block32.hip"),
-                                include_str!("packed_k_block.hip"),
-                                include_str!("packed_projection.hip"),
-                                "\0"
-                            )
-                        };
-                    }
-                    let (module, source) = match geometry.encoding {
-                        Encoding::Q8 => (&self.q8_module, source!("")),
-                        Encoding::Q5 => (&self.q5_module, crate::packed_projection::Q5_SOURCE),
-                        Encoding::Q4K => (&self.q4_k_module, source!("#define NXRT_PACKED_Q4_K\n")),
-                        Encoding::Q6K => (&self.q6_k_module, source!("#define NXRT_PACKED_Q6_K\n")),
-                    };
-                    Ok(Box::new(Projection::new(
-                        geometry,
-                        self.hip_kernel(module, source, c"packed_projection")?,
-                        self.device,
-                        shapes,
-                        || self.packed_four_rows_kernel(geometry.encoding),
-                    )?))
-                }
+                PackedGeometry::Projection(geometry) => Ok(Box::new(Projection::new(
+                    geometry,
+                    self.packed_projection_kernel(geometry.encoding)?,
+                    self.device,
+                    shapes,
+                    || self.packed_four_rows_kernel(geometry.encoding),
+                )?)),
                 PackedGeometry::GetRows(geometry) => Ok(Box::new(GetRows::new(
                     geometry,
                     self.hip_kernel(
