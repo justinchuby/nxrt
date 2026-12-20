@@ -483,6 +483,7 @@ fn named_graph_missing_loaded_source_refuses_cold_then_original_owner_retries() 
         .workflow_runtime_mut()
         .backend
         .models
+        .assets
         .directory
         .spec
         .workflow
@@ -494,6 +495,7 @@ fn named_graph_missing_loaded_source_refuses_cold_then_original_owner_retries() 
         .workflow_runtime_mut()
         .backend
         .models
+        .assets
         .directory
         .model_paths
         .clear();
@@ -564,7 +566,7 @@ fn named_graph_missing_loaded_source_refuses_cold_then_original_owner_retries() 
             .shares_loaded_weights(&child_set, "decoder")
     );
     assert!(
-        child.backend.models.directory.model_paths.is_empty(),
+        child.backend.models.assets.directory.model_paths.is_empty(),
         "Graph child must not create a file execution fallback"
     );
     assert!(

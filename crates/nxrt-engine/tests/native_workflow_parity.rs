@@ -408,7 +408,7 @@ pipeline:
                           source: { kind: application, name: initial_continue }, required: true }
     outputs:
       state: { contract: { dtype: int64, shape: [] }, role: tensor, stage: pre_adapter }
-      events: { contract: { dtype: int64, shape: [] }, role: event, stage: pre_adapter }
+      events: { family: { kind: events }, contract: { dtype: int64, shape: [] }, role: event, stage: pre_adapter }
     components:
       binding:
         implementation: { kind: binding }
@@ -917,7 +917,7 @@ fn native_backend_builds_no_ort_sessions() -> anyhow::Result<()> {
         engine.models()?.sessions.len()
     );
     assert!(
-        !engine.models()?.graph_io_metadata.is_empty(),
+        !engine.models()?.assets.graph_io_metadata.is_empty(),
         "Native must still expose backend-neutral graph I/O metadata for the components"
     );
     let output = engine.run_pipeline(static_cache_request(2)?)?;
@@ -1016,67 +1016,79 @@ fn native_cuda_device_resident_multicomponent() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Fail closed: a native-unsupported op/dtype combination must produce an
-/// actionable error naming the component and the offending dtype — never a
-/// silent fall back to ORT. `TopK` over Int64 remains outside native CPU
-/// coverage even though ORT executes it, so the error boundary is real.
+fn topk_request() -> anyhow::Result<PipelineGenerateRequest> {
+    Ok(
+        PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+            .with_input(
+                "input",
+                Value::from_raw_bytes(
+                    [4_i64, 1_i64, 3_i64, 2_i64]
+                        .into_iter()
+                        .flat_map(|value| value.to_le_bytes())
+                        .collect(),
+                    &[4],
+                    DataType::Int64,
+                )?,
+            )
+            .with_input(
+                "k",
+                Value::from_raw_bytes(
+                    [2_i64]
+                        .into_iter()
+                        .flat_map(|value| value.to_le_bytes())
+                        .collect(),
+                    &[1],
+                    DataType::Int64,
+                )?,
+            ),
+    )
+}
+
 #[test]
-fn native_unsupported_op_fails_closed() -> anyhow::Result<()> {
+fn topk_int64_workflow_parity() -> anyhow::Result<()> {
     let root = authored_package(
-        "unsupported-topk-int64",
+        "topk-int64",
         TOPK_INT64_META,
         &[("topk.onnx.textproto", TOPK_INT64)],
     )?;
-    let request = || -> anyhow::Result<PipelineGenerateRequest> {
-        Ok(
-            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
-                .with_input(
-                    "input",
-                    Value::from_raw_bytes(
-                        [4_i64, 1_i64, 3_i64, 2_i64]
-                            .into_iter()
-                            .flat_map(|value| value.to_le_bytes())
-                            .collect(),
-                        &[4],
-                        DataType::Int64,
-                    )?,
-                )
-                .with_input(
-                    "k",
-                    Value::from_raw_bytes(
-                        [2_i64]
-                            .into_iter()
-                            .flat_map(|value| value.to_le_bytes())
-                            .collect(),
-                        &[1],
-                        DataType::Int64,
-                    )?,
-                ),
-        )
-    };
-    // ORT runs it fine.
-    let mut ort = ort_engine(&root)?;
-    assert_eq!(
-        ort.run_pipeline(request()?)?["indices"].to_raw_bytes()?,
-        [0_i64, 2_i64]
-            .into_iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect::<Vec<_>>()
-    );
-    // Native fails closed with an actionable message; it does not fall back.
-    let mut native = native_engine(&root)?;
-    let error = native
-        .run_pipeline(request()?)
+    let expected = [0_i64, 2_i64]
+        .into_iter()
+        .flat_map(i64::to_le_bytes)
+        .collect::<Vec<_>>();
+    for mut engine in [ort_engine(&root)?, native_engine(&root)?] {
+        assert_eq!(
+            engine.run_pipeline(topk_request()?)?["indices"].to_raw_bytes()?,
+            expected
+        );
+    }
+    Ok(())
+}
+
+/// An unregistered domain keeps the failure case stable as CPU coverage grows.
+#[test]
+fn native_unsupported_op_fails_closed() -> anyhow::Result<()> {
+    let graph = TOPK_INT64.replace(
+        r#"op_type: "TopK""#,
+        r#"domain: "test.unregistered" op_type: "MissingSelection""#,
+    ) + r#"opset_import { domain: "test.unregistered" version: 1 }"#;
+    let root = authored_package(
+        "missing-selection",
+        TOPK_INT64_META,
+        &[("topk.onnx.textproto", &graph)],
+    )?;
+    let request = topk_request()?;
+    let error = native_engine(&root)
+        .and_then(|mut native| native.run_pipeline(request))
         .err()
-        .expect("native must fail closed on an unsupported op, not fall back to ORT");
+        .expect("unsupported component must fail closed");
     let message = format!("{error:#}");
     assert!(
         message.contains("topk"),
-        "error must name the failing component: {message}"
+        "missing component name: {message}"
     );
     assert!(
-        message.contains("Int64") || message.contains("int64"),
-        "error must name the unsupported dtype: {message}"
+        message.contains("MissingSelection"),
+        "missing operator name: {message}"
     );
     Ok(())
 }

@@ -122,7 +122,8 @@ pub use governor::{EngineGovernorError, EngineResourceGovernor, resolve_device_v
 pub(crate) use ids::{SessionForkOrigin, SharedSessionIds};
 pub use load::NativeCpuEngineWorkerFactory;
 pub(crate) use load::{
-    force_managed_weight_streaming_enabled, session_device_domain, validate_shared_authority_limit,
+    force_managed_weight_streaming_enabled, session_device_domain,
+    session_options_with_load_limits, validate_shared_authority_limit,
 };
 pub(crate) use memory_plan::Holder;
 pub(crate) use memory_strategy::*;

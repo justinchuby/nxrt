@@ -11,7 +11,9 @@ use crate::model_f32_weights::F32WeightAllocator;
     clippy::field_reassign_with_default,
     reason = "CUDA SessionOptions has private fields; initialize its defaults across feature sets"
 )]
-fn session_options_with_load_limits(limits: nxrt_loader::OnnxLoadLimits) -> SessionOptions {
+pub(crate) fn session_options_with_load_limits(
+    limits: nxrt_loader::OnnxLoadLimits,
+) -> SessionOptions {
     let mut options = SessionOptions::default();
     options.onnx_load_limits = limits;
     options

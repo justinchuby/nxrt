@@ -104,6 +104,6 @@ pub fn onnxruntime_library_report() -> String {
 mod proposer_graph;
 
 // Private shared contracts used by the ORT adapters.
-use nxrt_model_io::{Tokenizer, TokenizerAsset};
+use nxrt_model_io::Tokenizer;
 
 use nxrt_model_io::{DataType, GraphIo, GraphIoMetadata, TensorInfo};
