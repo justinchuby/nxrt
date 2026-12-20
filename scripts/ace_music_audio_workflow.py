@@ -576,7 +576,7 @@ def audio_models(*, textproto=False):
     }
 
 
-def stream_geometry(decoder, first_chunk, stream_chunk=None):
+def stream_geometry(decoder, first_chunk, stream_chunk=None, denoise_hops=1):
     capacity = decoder.get("chunk_frames", 128)
     overlap = decoder.get("chunk_overlap", 32)
     chunk = capacity if stream_chunk is None else stream_chunk
@@ -595,16 +595,28 @@ def stream_geometry(decoder, first_chunk, stream_chunk=None):
             f"--stream-first-frames must exceed decoder overlap {overlap} "
             f"and be at most {chunk}, got {first}"
         )
-    return chunk, overlap, first
+    # Keep the same left context and redo tail as the one-hop schedule.
+    # A later DiT pass can release several whole decoder hops together.
+    max_hops = (WINDOW - REDO - overlap) // (chunk - overlap)
+    if not 1 <= denoise_hops <= max_hops:
+        raise ValueError(
+            f"--stream-denoise-hops must be in 1..{max_hops} for chunk {chunk}, "
+            f"overlap {overlap} and DiT capacity {WINDOW}, got {denoise_hops}"
+        )
+    return chunk, overlap, first, denoise_hops * (chunk - overlap)
 
 
-def pipeline_windows(stream, out_dir, decoder, first_chunk=None, *, stream_chunk=None):
-    """Publish only stable rows. Each denoising pass unlocks one codec chunk."""
+def pipeline_windows(
+    stream, out_dir, decoder, first_chunk=None, *, stream_chunk=None, denoise_hops=1
+):
+    """Keep a short first release, then publish whole codec hops from each pass."""
     import copy
 
-    chunk, overlap, first = stream_geometry(decoder, first_chunk, stream_chunk)
+    chunk, overlap, first, denoise_hop = stream_geometry(
+        decoder, first_chunk, stream_chunk, denoise_hops
+    )
     hop = chunk - overlap
-    window = chunk + REDO
+    window = denoise_hop + overlap + REDO
     condition, source, prompt, lyrics, plan, denoise, codec = copy.deepcopy(
         stream["steps"]
     )
@@ -613,10 +625,10 @@ def pipeline_windows(stream, out_dir, decoder, first_chunk=None, *, stream_chunk
     samples = decoder.get("samples_per_latent", 1920)
     specs = _helper_specs(chunk, overlap, samples, SOLVER_EVALUATIONS)
     helpers = [
-        (plan, lambda op, noise: _plan(op, noise, first, hop, first + REDO, hop)),
+        (plan, lambda op, noise: _plan(op, noise, first, hop, first + REDO, denoise_hop)),
         (
             denoise["steps"][0],
-            lambda op, *args: _open_window(op, *args, window, hop, first + REDO),
+            lambda op, *args: _open_window(op, *args, window, denoise_hop, first + REDO),
         ),
     ]
     # Buffered rendering still uses the original decoder geometry.
@@ -643,7 +655,7 @@ def pipeline_windows(stream, out_dir, decoder, first_chunk=None, *, stream_chunk
             {
                 "cell": "music_codes",
                 "first": first + REDO,
-                "stride": hop,
+                "stride": denoise_hop,
                 "hold_back": REDO,
                 "inputs": [
                     "plan.windows",

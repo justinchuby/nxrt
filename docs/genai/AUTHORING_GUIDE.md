@@ -592,8 +592,18 @@ full first window (144 codes and 4.48 s of initial audio). Set
 `--stream-chunk-frames` to change the sustained schedule. For example,
 a 112-frame chunk starts at 80 frames and advances by 80 frames. An
 explicit first window must exceed the overlap and fit the chunk, which
-cannot exceed the decoder capacity. Buffered generation keeps its own
-schedule. To reuse the learned graphs, pass `--only metadata` to the
+cannot exceed the decoder capacity.
+
+Use `--stream-denoise-hops 2` to let each subsequent DiT pass feed two
+codec hops. The default is one. With the 128-frame decoder above, the first
+pass still takes 112 codes. Later passes advance by 192 codes and keep 32
+frames of left context and 16 frames for revision. The decoder still
+advances by 96 frames. For 4,500 codes this gives 24 DiT windows and 47
+codec windows. The exporter limits each DiT window to 768 frames. Larger
+hops reduce repeated overlap work but can increase playback stalls while
+waiting for the LM to produce the next group of codes.
+
+Buffered generation keeps its own schedule. To reuse the learned graphs, pass `--only metadata` to the
 [converter](../../scripts/convert_ace_music_v1_flash_mobius_opset29.py)
 with your original generation settings. Changing the denoising context
 can change the music at a fixed seed. Compare cold and warm playback
