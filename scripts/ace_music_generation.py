@@ -207,6 +207,7 @@ def write_package(
     seed=42,
     steps=16,
     stream_first_frames=None,
+    stream_chunk_frames=None,
     cache_encoders=False,
     group_denoising=False,
 ):
@@ -320,6 +321,7 @@ def write_package(
         program,
         decoder,
         stream_first_frames,
+        stream_chunk_frames=stream_chunk_frames,
         cache_encoders=cache_encoders,
     )
 
@@ -436,6 +438,7 @@ def _publish_variants(
     decoder,
     stream_first_frames=None,
     *,
+    stream_chunk_frames=None,
     cache_encoders=False,
 ):
     """Keep one copy of every model graph and vary only the orchestration."""
@@ -532,7 +535,9 @@ def _publish_variants(
             "audio": {**pcm, "media": {**pcm["media"], "delivery": "streaming"}},
         },
     }
-    audio.pipeline_windows(stream, out_dir, decoder, stream_first_frames)
+    audio.pipeline_windows(
+        stream, out_dir, decoder, stream_first_frames, stream_chunk=stream_chunk_frames
+    )
     # The converter stores each learned graph's weights in one adjacent
     # .onnx.data shard. Use file sizes without loading weights into Python.
     learned = set(audio.audio_models()) | {

@@ -144,7 +144,7 @@ class PackageTest(unittest.TestCase):
             for a, b in zip(short, long, strict=True):
                 np.testing.assert_array_equal(a, b[:64])
 
-    def publish(self, root, first=None, *, cache_encoders=False):
+    def publish(self, root, first=None, *, chunk=None, cache_encoders=False):
         import yaml
         from ace_music_generation import _publish_variants
 
@@ -169,15 +169,24 @@ class PackageTest(unittest.TestCase):
             package["pipeline"]["additional_workflows"]["render_audio"],
             {},
             first,
+            stream_chunk_frames=chunk,
             cache_encoders=cache_encoders,
         )
 
     def test_stream_prefix_and_tail_are_contiguous(self):
+        for first, chunk in [(96, None), (None, 112), (96, 112), (33, 64)]:
+            with self.subTest(first=first, chunk=chunk):
+                self.check_stream_windows(first, chunk)
+
+    def check_stream_windows(self, first, chunk):
         import json
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            self.publish(root, 96)
+            self.publish(root, first, chunk=chunk)
+            chunk = chunk or 128
+            first = first or chunk
+            stride = chunk - 32
             stream = json.loads((root / "stream.yaml").read_text())["pipeline"][
                 "workflow"
             ]
@@ -199,7 +208,8 @@ class PackageTest(unittest.TestCase):
                 self.assertEqual(full["components"][key], component)
             edges = stream["manifest"]["window_edges"]
             self.assertEqual(
-                [(e["first"], e["stride"]) for e in edges], [(112, 96), (96, 96)]
+                [(e["first"], e["stride"]) for e in edges],
+                [(first + 16, stride), (first, stride)],
             )
 
             def graph(step):
@@ -213,6 +223,13 @@ class PackageTest(unittest.TestCase):
             open_window = graph(denoise["steps"][0])
             open_codec = graph(codec["steps"][0])
             for size in (
+                first - 1,
+                first,
+                first + 1,
+                first + stride,
+                first + stride + 1,
+                first + stride + 16,
+                first + stride + 17,
                 1,
                 95,
                 96,
@@ -244,7 +261,9 @@ class PackageTest(unittest.TestCase):
                             },
                         )
                         np.testing.assert_array_equal(codes, rows)
-                        self.assertEqual(rows[-1] + 1, min(size, 112 + i * 96))
+                        self.assertEqual(
+                            rows[-1] + 1, min(size, first + 16 + i * stride)
+                        )
                         self.assertEqual(rows[~mask[:, 0]][0], stable)
                         stable = size if rows[-1] + 1 == size else rows[-1] + 1 - 16
                     self.assertEqual(stable, size)
@@ -253,7 +272,9 @@ class PackageTest(unittest.TestCase):
                         latent, start, end = open_codec.run(
                             None, {"song": song, "index": np.array([i], np.int64)}
                         )
-                        self.assertEqual(latent[0, -1, 0] + 1, min(size, 96 + i * 96))
+                        self.assertEqual(
+                            latent[0, -1, 0] + 1, min(size, first + i * stride)
+                        )
                         self.assertEqual(start.item() % 1920, 0)
                         self.assertEqual(end.item() % 1920, 0)
                         self.assertTrue(
@@ -267,6 +288,13 @@ class PackageTest(unittest.TestCase):
     def test_first_window_must_leave_room_for_overlap(self):
         import ace_music_audio_workflow as audio
 
+        for chunk in (0, 32, 129):
+            with self.assertRaisesRegex(
+                ValueError, f"stream-chunk-frames.*got {chunk}"
+            ):
+                audio.pipeline_windows({}, None, {}, stream_chunk=chunk)
+        with self.assertRaisesRegex(ValueError, "stream-first-frames.*at most 96"):
+            audio.pipeline_windows({}, None, {}, 97, stream_chunk=96)
         for first in (0, 32, 129):
             with self.assertRaisesRegex(
                 ValueError, f"stream-first-frames.*got {first}"

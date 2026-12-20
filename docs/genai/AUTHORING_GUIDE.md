@@ -582,6 +582,21 @@ the music even at the same seed. Smaller initial buffers can stall on
 slower devices. Compare first audio and playback stalls both cold and warm
 before choosing a setting. Buffered generation retains its own schedule.
 
+If the second chunk arrives too late, tune the regular streaming window
+with `--stream-chunk-frames`. The hop is the window length minus the
+decoder's configured overlap. For example, with a 32-frame overlap,
+`--stream-chunk-frames 112` requests 128 codes for the first denoising
+pass, emits 96 frames (3.84 s) and advances by 80 frames (3.2 s) per pass.
+By comparison, `--stream-first-frames 112` alone emits the same number of
+initial frames but advances by 96 frames (3.84 s). Both options can be
+combined. Each length must exceed the overlap, and the first window must
+fit the regular streaming window, which cannot exceed decoder capacity.
+
+Shorter hops can bring the next chunk forward but require more solver
+and decoder calls on long songs. Check playback stalls over several
+windows under the expected concurrency. A change in window size can
+change the audio. Use a separate serial PCM reference for each schedule.
+
 #### Keeping repeated graph calls together
 
 A Native workflow can ask workers sharing one loaded model to finish a
