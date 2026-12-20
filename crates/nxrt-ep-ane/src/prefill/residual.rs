@@ -393,6 +393,12 @@ impl Host {
     }
 }
 impl Kernel for Host {
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[ep::TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        self.layouts.resolve(inputs)
+    }
     fn shareable_constant_state(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
         self.projection.shareable_constant_state()
     }

@@ -7,6 +7,7 @@ use nxrt_ir::{Dim, NodeId, TensorData, ValueId, WeightRef, static_shape};
 pub(super) const ATTR: &str = "output_heads";
 #[derive(Default)]
 pub(super) struct Layouts {
+    projection_widths: Box<[(usize, Option<std::num::NonZeroUsize>)]>,
     pub banks: Box<[Option<Bank>]>,
     cache_shape: Option<[usize; 3]>,
 }
@@ -18,6 +19,38 @@ pub(super) struct Bank {
 }
 
 impl Layouts {
+    pub(super) fn resolve(
+        &self,
+        inputs: &[ep::TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if self.projection_widths.is_empty() {
+            return Ok(None);
+        }
+        let (_, prefix) = inputs
+            .first()
+            .filter(|x| x.present)
+            .and_then(|x| x.shape.split_last())
+            .ok_or_else(|| {
+                error("projection needs a present activation with a final feature axis")
+            })?;
+        self.projection_widths
+            .iter()
+            .map(|&(width, heads)| {
+                let Some(heads) = heads else {
+                    let mut dims = prefix.to_vec();
+                    dims.push(width);
+                    return Ok(dims);
+                };
+                if let [b, s] = prefix {
+                    Ok(vec![*b, heads.get(), *s, width / heads])
+                } else {
+                    Err(error("head-major output needs a rank-three activation"))
+                }
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
+    }
+
     pub fn cache_inputs(&self) -> usize {
         if self.cache_shape.is_some() { 2 } else { 0 }
     }
@@ -236,7 +269,17 @@ pub(super) fn fold(g: &mut Graph, id: NodeId) {
 
 pub(super) fn compile(n: &Node, shapes: &[Vec<usize>]) -> Result<Layouts> {
     let Some(attr) = n.attr(ATTR) else {
-        return Ok(Default::default());
+        let mut layouts = Layouts::default();
+        // Only row-preserving projections can infer every leading axis
+        // from the activation. Attention and head views change that layout.
+        if n.attr(heads::HEADS).is_none()
+            && n.attr(context::OPSET).is_none()
+            && !n.has_runtime_artifact()
+            && let Some(region) = Region::parse(n, shapes)
+        {
+            layouts.projection_widths = region.output_widths().iter().map(|&w| (w, None)).collect();
+        }
+        return Ok(layouts);
     };
     let invalid =
         || error("invalid head-major outputs. Check bank widths, head counts and activation rank");
@@ -261,6 +304,7 @@ pub(super) fn compile(n: &Node, shapes: &[Vec<usize>]) -> Result<Layouts> {
     };
     let mut cache_shape = None;
     let mut banks = Vec::with_capacity(heads.len());
+    let mut projection_widths = Vec::with_capacity(heads.len());
     for (i, (&w, &h)) in widths.iter().zip(heads).enumerate() {
         let mode = match modes.map_or(0, |m| m[i]) {
             0 => None,
@@ -268,15 +312,20 @@ pub(super) fn compile(n: &Node, shapes: &[Vec<usize>]) -> Result<Layouts> {
             2 => Some(rotary::Mode::Interleaved),
             _ => return Err(invalid()),
         };
+        let width = usize::try_from(w)
+            .ok()
+            .filter(|w| *w != 0)
+            .ok_or_else(invalid)?;
         if h == 1 && mode.is_none() {
+            projection_widths.push((width, None));
             banks.push(None);
             continue;
         }
-        let width = usize::try_from(w).map_err(|_| invalid())?;
         if width > *k || h < 2 {
             return Err(invalid());
         }
         let heads = Heads::checked(*b, *s, width, h)?;
+        projection_widths.push((width, std::num::NonZeroUsize::new(width / heads.dim)));
         if mode.is_some() {
             let shape = [*b, *s, heads.dim / 2];
             if !heads.dim.is_multiple_of(8) || cache_shape.is_some_and(|prev| prev != shape) {
@@ -290,6 +339,7 @@ pub(super) fn compile(n: &Node, shapes: &[Vec<usize>]) -> Result<Layouts> {
         return Err(invalid());
     }
     Ok(Layouts {
+        projection_widths: projection_widths.into_boxed_slice(),
         banks: banks.into_boxed_slice(),
         cache_shape,
     })

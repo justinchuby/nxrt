@@ -825,7 +825,7 @@ pub struct EngineConfig {
     pub decode_backend: EngineDecodeBackend,
     /// Explicit authored model-package variant. Flat directories reject a selector.
     pub package_variant: Option<String>,
-    /// Optional mixed execution policy for an immutable Native host decoder.
+    /// Optional Host policy for a Native decoder or each graph of a prepared workflow.
     pub host_placement: Option<std::sync::Arc<dyn crate::native_decode::HostPlacement>>,
     /// Optional Host prefill sibling for an immutable, fixed-state plugin decoder.
     pub host_prefill: Option<crate::native_decode::HostPrefill>,

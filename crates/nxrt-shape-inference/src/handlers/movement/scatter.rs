@@ -11,6 +11,7 @@ use crate::handlers::checked_axis;
 /// `ScatterElements` and deprecated `Scatter`: output type and shape are those
 /// of the data input.
 pub fn scatter_elements(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     let Some(data) = ctx.input_type(0).cloned() else {
         return Ok(());
     };
@@ -70,6 +71,7 @@ pub fn scatter_elements(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
 
 /// `ScatterND`: output type and shape are those of the data input.
 pub fn scatter_nd(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     let Some(data) = ctx.input_type(0).cloned() else {
         return Ok(());
     };

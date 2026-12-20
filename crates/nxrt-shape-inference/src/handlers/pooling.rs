@@ -157,6 +157,7 @@ fn require_convolution_inputs(
 }
 
 pub fn conv(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     forward_conv(ctx, 1, ctx.input_dtype(0).unwrap_or(DataType::Float32))
 }
 
@@ -375,6 +376,7 @@ fn pool_spatial_dim(
 
 /// `MaxPool`/`AveragePool`: preserve N/C and infer each spatial extent.
 pub fn pool(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     let Some(input) = ctx.input_type(0).cloned() else {
         return Ok(());
     };
@@ -430,6 +432,7 @@ pub fn pool(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 
 /// `Pad`: each selected dim grows by its begin+end pad.
 pub fn pad(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     let Some(x) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
         return Ok(());
     };
@@ -834,6 +837,7 @@ fn conv_transpose_dim(ctx: &mut InferenceContext, input: &DimExpr, p: &SpatialPa
 /// Output channels are `W.shape[1] * group`; each spatial extent follows the
 /// deconvolution formula, or the explicit `output_shape` attribute when given.
 pub fn conv_transpose(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     require_convolution_inputs(ctx, 1)?;
     let Some(x) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
         return Ok(());

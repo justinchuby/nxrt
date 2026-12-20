@@ -1430,8 +1430,13 @@ impl WorkflowRuntime {
                         )
                     })
                     .collect::<BTreeMap<_, _>>();
+                let placement = config
+                    .host_placement
+                    .as_deref()
+                    .filter(|_| hosted_decoder.is_none())
+                    .map(|p| (p, &scope));
                 native_component::NativeComponentSet::load(
-                    native_component::NativeComponentSources::KeyedGraphs(&auxiliary),
+                    native_component::NativeComponentSources::KeyedGraphs(&auxiliary, placement),
                     &device,
                     resources,
                     Some(Arc::clone(&product.mapping)),

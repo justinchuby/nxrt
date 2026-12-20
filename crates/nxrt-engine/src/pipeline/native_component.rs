@@ -340,6 +340,8 @@ struct NativeComponent {
     private_host_funding: Option<nxrt_ep_api::resources::ResourceFunding>,
     output_names: Vec<String>,
     host_input_lifetime: NativeHostInputBinding,
+    // Retain program reservations until the session and its kernels are dropped.
+    placement_run: Option<Box<dyn crate::native_decode::HostPlacementRun>>,
 }
 
 /// CPU bridge ownership is selected by the actual invocation protocol.
@@ -382,6 +384,7 @@ pub(crate) struct NativeComponentSet {
 /// Immutable graph and the same original loaded initializer backing. Mutable
 /// executors are always freshly constructed for a different program.
 pub(crate) struct NativeBoundComponentGraph {
+    placement: Option<Arc<dyn crate::native_decode::HostPlacement>>,
     graph: nxrt_ir::Graph,
     weights: Arc<nxrt_loader::WeightStore>,
     compiled_provider: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>>,
@@ -392,14 +395,25 @@ pub(crate) struct NativeComponentGraph {
     pub(crate) weights: Vec<nxrt_session::KeyedWeightFile>,
 }
 
+pub(crate) type HostBinding<'a> = (
+    &'a dyn crate::native_decode::HostPlacement,
+    &'a crate::ProcessorAllocationScope,
+);
+
 /// File packages and prepared graphs use the same configured Native executor.
 pub(crate) enum NativeComponentSources<'a> {
     Files {
         models: &'a BTreeMap<String, PathBuf>,
         weights: &'a crate::keyed_weights::GraphWeightFiles,
     },
-    KeyedGraphs(&'a BTreeMap<String, NativeComponentGraph>),
-    BoundGraphs(&'a BTreeMap<String, NativeBoundComponentGraph>),
+    KeyedGraphs(
+        &'a BTreeMap<String, NativeComponentGraph>,
+        Option<HostBinding<'a>>,
+    ),
+    BoundGraphs(
+        &'a BTreeMap<String, NativeBoundComponentGraph>,
+        Option<&'a crate::ProcessorAllocationScope>,
+    ),
 }
 
 impl NativeComponentSet {
@@ -490,6 +504,7 @@ impl NativeComponentSet {
         let mut components = HashMap::new();
         let mut admit =
             |component: &str,
+             policy: Option<HostBinding<'_>>,
              source: crate::native_model_source::NativeModelSource,
              weights: &[nxrt_session::KeyedWeightFile],
              compiled_provider: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>>,
@@ -509,6 +524,7 @@ impl NativeComponentSet {
                     cpu_resources.clone(),
                     mapping_admission.clone(),
                     limits,
+                    policy,
                 )?;
                 components.insert(component.to_owned(), native);
                 Ok(())
@@ -527,6 +543,7 @@ impl NativeComponentSet {
                     let files = weights.for_graph(path)?;
                     admit(
                         component,
+                        None,
                         crate::native_model_source::NativeModelSource::File(path.clone()),
                         files.map_or(&[][..], |files| files.containers.as_slice()),
                         None,
@@ -535,10 +552,16 @@ impl NativeComponentSet {
                     )?;
                 }
             }
-            NativeComponentSources::BoundGraphs(graphs) => {
+            NativeComponentSources::BoundGraphs(graphs, scope) => {
                 for (component, model) in graphs {
                     admit(
                         component,
+                        match model.placement.as_deref() {
+                            Some(policy) => Some((policy, scope.context(
+                                "bound Host placement requires its original allocation scope. Rebuild the component owner"
+                            )?)),
+                            None => None,
+                        },
                         crate::native_model_source::NativeModelSource::BoundGraph {
                             graph: Box::new(model.graph.clone()),
                             weights: Arc::clone(&model.weights),
@@ -550,10 +573,19 @@ impl NativeComponentSet {
                     )?;
                 }
             }
-            NativeComponentSources::KeyedGraphs(graphs) => {
+            NativeComponentSources::KeyedGraphs(graphs, placement) => {
                 for (component, model) in graphs {
+                    let policy = placement
+                        .map(|(policy, scope)| policy.for_component(scope).map(|p| (p, scope)))
+                        .transpose()
+                        .with_context(|| {
+                            format!(
+                                "prepare independent placement for workflow component '{component}'"
+                            )
+                        })?;
                     admit(
                         component,
+                        policy.as_ref().map(|(p, scope)| (p.as_ref(), *scope)),
                         crate::native_model_source::NativeModelSource::KeyedGraph(Box::new(
                             model.graph.clone(),
                         )),
@@ -1959,7 +1991,12 @@ fn load_native_component(
     cpu_resources: nxrt_ep_cpu::CpuMemoryResources,
     mapping_admission: Option<Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>>,
     limits: &nxrt_loader::OnnxLoadLimits,
+    placement: Option<HostBinding<'_>>,
 ) -> anyhow::Result<NativeComponent> {
+    anyhow::ensure!(
+        placement.is_none() || *device == NativeDecodeDevice::Cpu,
+        "Host placement for workflow component '{component}' requires Native CPU resources. Select CPU or omit Host placement"
+    );
     if let NativeDecodeDevice::TrustedDevicePlugin(plugin) = device {
         anyhow::ensure!(
             !plugin.spec().profile().uses_symbolic_geometry(),
@@ -2016,6 +2053,7 @@ fn load_native_component(
     if let Some(shared) = shared_external_mappings {
         builder = builder.shared_external_mappings(shared);
     }
+    let mut placement_run = None;
     let mut active_plugin_provider: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>> = None;
     match device {
         NativeDecodeDevice::Cpu => {
@@ -2024,9 +2062,20 @@ fn load_native_component(
                     nxrt_ep_api::resources::ExecutionResources::new(domain.clone(), vec![])?,
                 ));
             }
+            let provider = if let Some((policy, scope)) = placement {
+                let (provider, run) =
+                    crate::native_decode::attach_host_placement(policy, Arc::clone(&cpu), scope)
+                        .with_context(|| {
+                            format!("attach Host placement for workflow component '{component}'")
+                        })?;
+                placement_run = Some(run);
+                provider
+            } else {
+                Arc::clone(&cpu)
+            };
             builder = builder
                 .device(DevicePreference::Cpu)
-                .execution_provider(Arc::clone(&cpu));
+                .execution_provider(provider);
         }
         NativeDecodeDevice::HybridExperts { .. } => {
             let (provider, resources) =
@@ -2141,6 +2190,11 @@ fn load_native_component(
             "Native workflow component '{component}' failed to build its admitted graph; inspect the causal graph/input/source error and select an execution provider supporting its declared operators"
         )
     })?;
+    if let (Some(run), Some((_, scope))) = (&placement_run, placement) {
+        run.commit(session.graph(), scope).with_context(|| {
+            format!("commit Host placement for workflow component '{component}'")
+        })?;
+    }
     let trace = crate::runtime_trace::context();
     if let Some(trace) = &trace {
         session.set_trace_context(trace.clone());
@@ -2152,6 +2206,7 @@ fn load_native_component(
         shared_kv_allocator.is_some(),
     );
     Ok(NativeComponent {
+        placement_run,
         trace,
         trace_session_id: nxrt_tracer::TraceSessionId::next(),
         host_input_lifetime: NativeHostInputBinding::Ordinary,
@@ -2600,6 +2655,10 @@ impl NativeComponentSet {
                 graphs.insert(
                     name.clone(),
                     NativeBoundComponentGraph {
+                        placement: component
+                            .placement_run
+                            .as_ref()
+                            .map(|run| run.worker_policy()),
                         graph: component.session.graph().clone(),
                         weights: Arc::clone(component.session.initializer_store()),
                         compiled_provider: component.compiled_provider.clone(),
@@ -2659,7 +2718,7 @@ impl NativeProgramSources {
 
     pub(crate) fn build(self) -> anyhow::Result<NativeComponentSet> {
         let mut sibling = NativeComponentSet::load(
-            NativeComponentSources::BoundGraphs(&self.graphs),
+            NativeComponentSources::BoundGraphs(&self.graphs, self.scope.as_ref()),
             &self.reload.device,
             self.reload.cpu_resources,
             None,
@@ -2683,6 +2742,7 @@ impl NativeProgramSources {
             graphs: BTreeMap::from([(
                 name.to_owned(),
                 NativeBoundComponentGraph {
+                    placement: None,
                     graph: session.graph().clone(),
                     weights: Arc::clone(session.initializer_store()),
                     compiled_provider: None,
@@ -2703,6 +2763,7 @@ impl NativeProgramSources {
                     (
                         name.clone(),
                         NativeBoundComponentGraph {
+                            placement: model.placement.clone(),
                             graph: model.graph.clone(),
                             weights: Arc::clone(&model.weights),
                             compiled_provider: model.compiled_provider.clone(),
@@ -3502,6 +3563,7 @@ mod kv_policy_tests {
             nxrt_ep_cpu::CpuMemoryResources::default(),
             None,
             &nxrt_loader::OnnxLoadLimits::default(),
+            None,
         )?;
         assert_eq!(native.in_place_kv_pairs.len(), 1);
         assert!(matches!(

@@ -49,6 +49,7 @@ fn image_decoder(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 /// `Shape`: emit the input's dims as a 1-D int64 tensor, and record those dims
 /// as shape-data so downstream `Gather`/`Slice`/`Concat`/`Reshape` resolve.
 pub fn shape(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.set_output_dtype(0, nxrt_ir::DataType::Int64);
     let Some(input) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
         return Ok(());
     };
@@ -158,6 +159,7 @@ pub fn constant(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 /// the `value` attribute (default float32).
 pub fn constant_of_shape(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let (dtype, fill) = value_attr_scalar(ctx.node);
+    ctx.set_output_dtype(0, dtype);
     // The value tensor determines T2, even when the shape is a runtime input.
     let since = match dtype {
         DataType::Float16
@@ -279,6 +281,7 @@ pub fn cast(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
             detail: format!("unknown target dtype {to}"),
         });
     };
+    ctx.set_output_dtype(0, dtype);
     if let Some(shape) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) {
         ctx.set_output(0, dtype, shape);
     }

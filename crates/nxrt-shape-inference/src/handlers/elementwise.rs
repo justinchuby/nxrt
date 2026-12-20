@@ -12,6 +12,7 @@ use crate::shape_data::ShapeData;
 /// Shape- and dtype-preserving unary op (`Relu`, `Gelu`, `Erf`, `Tanh`,
 /// `Sigmoid`, `Sqrt`, …).
 pub fn unary(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     if let Some(t) = ctx.input_type(0).cloned() {
         ctx.set_output_type(0, t);
     }
@@ -156,7 +157,20 @@ fn standard_math(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 pub fn binary(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let a = ctx.input_shape(0).map(<[DimExpr]>::to_vec);
     let b = ctx.input_shape(1).map(<[DimExpr]>::to_vec);
-    let dtype = ctx.input_dtype(0).or_else(|| ctx.input_dtype(1));
+    // Pow can have an exponent of another type. Only the base determines its output.
+    let dtype = ctx
+        .input_dtype(0)
+        .filter(|d| *d != nxrt_ir::DataType::Undefined)
+        .or_else(|| {
+            if ctx.op() == "Pow" {
+                None
+            } else {
+                ctx.input_dtype(1)
+            }
+        });
+    if let Some(dtype) = dtype {
+        ctx.set_output_dtype(0, dtype);
+    }
     if let (Some(a), Some(b), Some(dtype)) = (a, b, dtype) {
         let shape = ctx.broadcast(&a, &b)?;
         ctx.set_output(0, dtype, shape);
@@ -173,6 +187,7 @@ pub fn binary(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 
 /// Shape-preserving logical negation (`Not`): output is always boolean.
 pub fn logical_not(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.set_output_dtype(0, nxrt_ir::DataType::Bool);
     if let Some(shape) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) {
         ctx.set_output(0, nxrt_ir::DataType::Bool, shape);
     }
@@ -181,6 +196,7 @@ pub fn logical_not(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 
 /// Shape-preserving unary predicate (`IsInf`, `IsNaN`): output is boolean.
 pub fn unary_predicate(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.set_output_dtype(0, nxrt_ir::DataType::Bool);
     if let Some(shape) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) {
         ctx.set_output(0, nxrt_ir::DataType::Bool, shape);
     }
@@ -189,6 +205,7 @@ pub fn unary_predicate(ctx: &mut InferenceContext) -> Result<(), ShapeInferError
 
 /// Broadcasting comparison or binary logical op: output is always boolean.
 pub fn boolean_binary(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.set_output_dtype(0, nxrt_ir::DataType::Bool);
     let a = ctx.input_shape(0).map(<[DimExpr]>::to_vec);
     let b = ctx.input_shape(1).map(<[DimExpr]>::to_vec);
     if let (Some(a), Some(b)) = (a, b) {
@@ -229,6 +246,7 @@ pub fn variadic(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 
 /// `Where(cond, x, y)`: broadcast of all three; dtype from the branches.
 pub fn where_op(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(1, 0);
     let cond = ctx.input_shape(0).map(<[DimExpr]>::to_vec);
     let x = ctx.input_shape(1).map(<[DimExpr]>::to_vec);
     let y = ctx.input_shape(2).map(<[DimExpr]>::to_vec);

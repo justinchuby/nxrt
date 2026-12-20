@@ -26,6 +26,16 @@ use std::sync::Arc;
 /// Build a per-owner provider around the decoder's funded host executor.
 /// The placement may share immutable programs, never mutable decoder state.
 pub trait HostPlacement: std::any::Any + std::fmt::Debug + Send + Sync {
+    /// Prepare an independent graph owner. Static kernels can bind during
+    /// session construction, before the optimized graph reaches commit.
+    fn for_component(
+        &self,
+        _scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<Arc<dyn HostPlacement>> {
+        anyhow::bail!(
+            "this Host placement only supports a decoder. Select a policy with independent component funding or omit Host placement"
+        )
+    }
     fn attach(
         &self,
         cpu: Arc<dyn nxrt_ep_api::ExecutionProvider>,
@@ -33,6 +43,27 @@ pub trait HostPlacement: std::any::Any + std::fmt::Debug + Send + Sync {
         Arc<dyn nxrt_ep_api::ExecutionProvider>,
         Box<dyn HostPlacementRun>,
     )>;
+}
+
+pub(crate) fn attach_host_placement(
+    policy: &dyn HostPlacement,
+    cpu: Arc<dyn nxrt_ep_api::ExecutionProvider>,
+    scope: &crate::ProcessorAllocationScope,
+) -> anyhow::Result<(
+    Arc<dyn nxrt_ep_api::ExecutionProvider>,
+    Box<dyn HostPlacementRun>,
+)> {
+    let (provider, run) = policy.attach(cpu)?;
+    let funding = scope.host_resource_funding()?;
+    anyhow::ensure!(
+        provider.device_id().is_host_accessible()
+            && provider
+                .host_payload_funding()
+                .is_some_and(|proof| funding.matches_host_payload(&proof)),
+        "provider '{}' must retain the supplied CPU owner and its Host allocation authority",
+        provider.name()
+    );
+    Ok((provider, run))
 }
 
 /// A placement whose lifetime includes every execution using its reservations.

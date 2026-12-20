@@ -84,6 +84,24 @@ impl KernelFactory for FusedMatMulBiasFactory {
 }
 
 impl Kernel for FusedMatMulBiasKernel {
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[nxrt_ep_api::TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        let [_, _, bias] = inputs else {
+            return Ok(None);
+        };
+        if !bias.present {
+            return Ok(None);
+        }
+        let output = super::matmul::projection_shapes(&inputs[..2])?;
+        if let Some(shapes) = &output {
+            nxrt_ir::gemm::validate_bias(bias.shape, &shapes[0])
+                .map_err(nxrt_ep_api::EpError::KernelFailed)?;
+        }
+        Ok(output)
+    }
+
     fn workspace_requirement(
         &self,
         _inputs: &[nxrt_ep_api::TensorMetadata<'_>],
@@ -353,6 +371,22 @@ mod tests {
                 "fused_matmul_bias bf16 {g} vs f32 {r}"
             );
         }
+    }
+
+    #[test]
+    fn graph_projection_resolves_batched_bias_and_rejects_a_wrong_width() {
+        use nxrt_ep_api::TensorMetadata;
+
+        let kernel = FusedMatMulBiasKernel::default();
+        let resolve = |bias: &[usize]| {
+            kernel.resolve_output_shapes(&[
+                TensorMetadata::new(nxrt_ir::DataType::Float32, &[2, 3, 4], true),
+                TensorMetadata::new(nxrt_ir::DataType::Float32, &[4, 7], true),
+                TensorMetadata::new(nxrt_ir::DataType::Float32, bias, true),
+            ])
+        };
+        assert_eq!(resolve(&[7]).unwrap(), Some(vec![vec![2, 3, 7]]));
+        assert!(resolve(&[6]).is_err());
     }
 
     #[test]
