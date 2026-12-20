@@ -1,20 +1,9 @@
 # nxrt-server
 
 The `nxrt` command-line tool and OpenAI-compatible server use Native
-execution by default. Select `--backend ort` only for reference runs.
-
-```bash
-pip install nxrt-server            # Native CPU default (all platforms)
-pip install 'nxrt-server[ort]'     # Optional ORT CPU reference/testing runtime
-pip install 'nxrt-server[ort-cuda]' # Optional ORT CUDA reference (Windows/Linux)
-```
-
-The default install supports standard CPython 3.10+ and does not install or
-preload ONNX Runtime. Metadata-declared MTP heads execute on Native too. The
-launcher discovers optional reference libraries without importing their Python
-packages; only an explicitly selected reference backend loads ORT. ORT 1.32
-reference extras require Python 3.11+. Native CUDA execution uses a build with
-`--features native-cuda`; the `ort-cuda` extra supplies a reference runtime.
+execution. Install the CPU wheel with `pip install nxrt-server` on CPython
+3.10+. On Apple Silicon, `pip install 'nxrt-server[mlx]'` also installs the
+MLX plugin. The launcher locates the plugin without importing it.
 
 ## Commands
 
@@ -49,7 +38,7 @@ effective context window: the CLI uses the remaining context after the prompt, s
 generation stops on EOS, a stop sequence, or the full context. Pass
 `--max-new-tokens` to override exactly. If neither metadata nor the decode path
 reveals a context limit, the CLI warns and uses a finite fallback instead of
-risking an ORT out-of-bounds decode; fix that with `--max-context TOKENS` or by
+risking an out-of-bounds decode; fix that with `--max-context TOKENS` or by
 declaring `model.max_sequence_length` in inference metadata.
 
 Sampling flags (`--temperature` above 0, `--top-p`, or `--top-k`) switch from
@@ -74,13 +63,6 @@ peak-throughput automatic default is unchanged. This controls native decode
 workers; use an OS cpuset/taskset as well when the entire process, including
 prefill or ONNX Runtime work, must be hard-confined.
 
-Native is compiled and selected by default. ONNX Runtime is an explicit reference backend for testing; select it with `--backend ort`.
-
-For the ONNX Runtime CPU backend, use `ONNX_GENAI_INTRA_OP_THREADS=N` to
-override ORT intra-op parallelism. On Windows ARM64, the automatic ORT CPU
-default matches onnxruntime-genai: half of logical CPUs, capped at 16. Other
-platforms leave ORT's own default unchanged.
-
 ### Decode-plan memo
 
 On the native CPU decode path, a steady-state decode-plan memo caches the
@@ -89,75 +71,9 @@ by construction (shape-only bookkeeping, an in-flight verify net, and a
 graceful fall back to rebuilding every step on any model where invariance can't
 be proven). It is always enabled.
 
-## Runtime selection
+## Device selection
 
-### Selecting the ONNX Runtime library
-
-There are two separate resolution steps:
-
-- **Build time (`ort-sys/build.rs`)** finds headers and a link/development
-  install in this order: `ORT_LIB_DIR`, `ORT_ROOT`, `pkg-config`, then a
-  SHA-256-pinned ORT 1.29.0 download into Cargo's `OUT_DIR`.
-- **Run time** chooses the shared library the process actually loads in this
-  order: `ONNX_GENAI_ORT_LIB` (exact file), `ONNX_GENAI_ORT_LIB_DIR`
-  (containing directory), active `CONDA_PREFIX`, active `VIRTUAL_ENV`, the
-  pinned `ort-sys` download under `target/.../ort-prebuilt/lib`, then the
-  platform dynamic-loader default search path.
-
-Native `cargo run` / binary builds can honor the runtime variables because
-`ort-sys` resolves `OrtGetApiBase` with `libloading` before the first ORT API
-call instead of link-loading `onnxruntime` into the final binary. If that ever
-changes back to a normal import-library link, runtime variables cannot override
-the OS loader; put the desired directory first in `PATH` (Windows),
-`LD_LIBRARY_PATH` (Linux), or `DYLD_LIBRARY_PATH` (macOS) before process start.
-
-Ask the tool what it actually loaded:
-
-```bash
-nxrt version
-cargo run -p nxrt-cli --bin nxrt -- version
-```
-
-The output includes the ORT path, ORT version, API version, and why that library
-was selected. Any explicit or auto-discovered selection also prints the same
-line on first ORT use. API mismatches name the loaded library path, loaded API
-version, required API version, and concrete fixes.
-
-Examples only — adapt paths to your machine:
-
-```powershell
-# Windows PowerShell, conda or venv with a pip onnxruntime wheel.
-$prefix = if ($env:CONDA_PREFIX) { $env:CONDA_PREFIX } else { $env:VIRTUAL_ENV }
-$env:ONNX_GENAI_ORT_LIB_DIR = "$prefix\Lib\site-packages\onnxruntime\capi"
-$env:PATH = "$env:ONNX_GENAI_ORT_LIB_DIR;$env:PATH"
-nxrt version
-```
-
-```bash
-# Linux/macOS shell, pip onnxruntime inside the active Python environment.
-export ONNX_GENAI_ORT_LIB_DIR="$(python - <<'PY'
-import pathlib, onnxruntime
-print(pathlib.Path(onnxruntime.__file__).resolve().parent / "capi")
-PY
-)"
-export LD_LIBRARY_PATH="$ONNX_GENAI_ORT_LIB_DIR:${LD_LIBRARY_PATH:-}"  # Linux
-export DYLD_LIBRARY_PATH="$ONNX_GENAI_ORT_LIB_DIR:${DYLD_LIBRARY_PATH:-}"  # macOS
-nxrt version
-```
-
-```bash
-# System package or from-source ORT install.
-export ONNX_GENAI_ORT_LIB=/opt/onnxruntime/lib/libonnxruntime.so.1
-nxrt version
-```
-
-```bash
-# From-source build using the pinned ort-sys download: leave ORT vars unset.
-unset ONNX_GENAI_ORT_LIB ONNX_GENAI_ORT_LIB_DIR
-cargo run -p nxrt-cli --bin nxrt -- version
-```
-
-The CLI uses the native backend by default. To run on NVIDIA hardware, build
+To run on NVIDIA hardware, build
 with `native-cuda` and use `--device cuda` or `--device cuda:1` to select the
 device. Add `ONNX_GENAI_REQUIRE_CUDA=1` when a native run must reject CPU
 fallback. For CPU execution, use `--device cpu`.
@@ -169,21 +85,7 @@ cargo run --release -p nxrt-cli --features native-cuda --bin nxrt -- `
   generate .\path\to\model --prompt "Hello" --max-new-tokens 64 --device cuda --profile
 ```
 
-For an ONNX Runtime CUDA reference run, select `--backend ort` and set
-`ONNX_GENAI_EP=cuda` to choose the ORT provider. This path requires GPU-enabled
-ONNX Runtime and a CLI build with `ort-cuda` (also included by `native-cuda`).
-
-```powershell
-$env:ONNX_GENAI_EP = "cuda"
-cargo run --release -p nxrt-cli --features ort-cuda --bin nxrt -- `
-  generate .\path\to\model --prompt "Hello" --max-new-tokens 64 --backend ort --profile
-```
-
-When comparing the two paths, use a model package supported by both backends and
-check the resolved backend and device in the profile. See the [build feature
-guide](../../docs/build-features.md) for plugin and build options.
-
-The optional ONNX Runtime Python packages require Python 3.11 or newer.
+See the [build guide](../../docs/build-features.md) for provider builds and separate reference tests.
 
 ## Running from source
 

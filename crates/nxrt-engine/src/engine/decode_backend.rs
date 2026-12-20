@@ -27,7 +27,7 @@ pub(crate) fn admit_startup_lora_backend(config: EngineConfig) -> anyhow::Result
     }
     anyhow::ensure!(
         config.decode_backend != EngineDecodeBackend::Ort,
-        "--lora/--lora-scaled startup registration requires Native CPU low-rank target execution; select --backend native and --device cpu instead of the unsupported ORT reference path"
+        "--lora/--lora-scaled startup registration requires Native CPU low-rank target execution; select --device cpu instead of the unsupported ORT reference path"
     );
     if let Some(device) = &config.native_device {
         anyhow::ensure!(
@@ -48,14 +48,14 @@ pub(crate) fn admit_keyed_weight_backend(
     }
     anyhow::ensure!(
         requested != EngineDecodeBackend::Ort,
-        "graph_weights requires the Native backend; select --backend native or materialize ordinary ONNX external data for the ORT reference backend"
+        "graph_weights requires the Native backend; select Native execution or materialize ordinary ONNX external data for the ORT reference backend"
     );
     Ok(EngineDecodeBackend::Native)
 }
 
 pub(crate) fn ort_to_native_hint() -> &'static str {
     "ONNX Runtime could not load this model; if it requires native execution, \
-     set decode_backend = EngineDecodeBackend::Native (or ONNX_GENAI_BACKEND=native)"
+     set decode_backend = EngineDecodeBackend::Native"
 }
 
 pub(crate) fn augment_backend_error<T>(
@@ -84,7 +84,7 @@ pub(crate) fn admit_stateful_ngram_backend(
     };
     anyhow::ensure!(
         native_decoder,
-        "{name} requires an ordinary Native decoder with committed proposer/history ownership; select --backend native and a declared decoder workflow, or --spec-type none for the ORT reference/composite workflow path"
+        "{name} requires an ordinary Native decoder with committed proposer/history ownership; select Native execution and a declared decoder workflow, or --spec-type none for the ORT reference/composite workflow path"
     );
     Ok(())
 }

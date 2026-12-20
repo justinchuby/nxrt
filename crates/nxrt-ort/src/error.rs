@@ -37,6 +37,9 @@ pub enum OrtError {
     #[error("CUDA error: {0}")]
     Cuda(String),
     #[cfg(feature = "cuda")]
+    #[error(transparent)]
+    Sampling(#[from] nxrt_cuda_sampling::SamplingError),
+    #[cfg(feature = "cuda")]
     #[error("CUDA runtime: {0}")]
     Cudart(#[from] nxrt_cuda_memory::cudart::CudartError),
     #[error("IO error: {0}")]

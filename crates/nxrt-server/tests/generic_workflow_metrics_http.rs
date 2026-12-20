@@ -5,7 +5,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use nxrt_engine::{EngineConfig, EngineDecodeBackend, NativeDecodeDevice};
+use nxrt_engine::{EngineConfig, NativeDecodeDevice};
 use nxrt_server::{AppState, ParallelWorkerCount, ServerConfig, app};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -74,7 +74,7 @@ fn fixture(variant: FixtureVariant) -> tempfile::TempDir {
     let model_path = root.path().join("model.onnx.textproto");
     let mut model = std::fs::read_to_string(&model_path).unwrap();
     // The mixed fixture already uses its jointly conditioned Equal/Not KV
-    // detector. Preserve it byte-for-byte for Native and explicit ORT.
+    // detector. Preserve it byte-for-byte for Native.
     if matches!(
         variant,
         FixtureVariant::BadOutputWidth | FixtureVariant::ProviderRunFailure
@@ -125,7 +125,6 @@ fn fixture(variant: FixtureVariant) -> tempfile::TempDir {
 }
 fn router(
     root: &std::path::Path,
-    backend: EngineDecodeBackend,
     gate: Option<nxrt_engine::test_support::WorkflowSelectionTestGate>,
 ) -> (
     axum::Router,
@@ -150,7 +149,6 @@ fn router(
             parallel: ParallelWorkerCount::ONE,
             execution_metrics: Arc::clone(&metrics),
             engine_config: EngineConfig {
-                decode_backend: backend,
                 native_device: Some(NativeDecodeDevice::Cpu),
                 ..Default::default()
             }
@@ -292,15 +290,15 @@ fn assert_text(wire: &str, stream: bool, word: &str) {
 }
 
 #[tokio::test]
-async fn declared_native_and_ort_provider_phases_tokens_context_and_rate_match_real_http() {
-    for backend in [EngineDecodeBackend::Native, EngineDecodeBackend::Ort] {
+async fn declared_native_provider_phases_tokens_context_and_rate_match_real_http() {
+    {
         let root = fixture(FixtureVariant::Declared);
-        let (router, metrics, trace) = router(root.path(), backend, None);
+        let (router, metrics, trace) = router(root.path(), None);
         for stream in [false, true] {
             trace.lock().unwrap().clear();
             let before = metrics.snapshot();
             let (status, wire) = request(router.clone(), false, stream).await;
-            assert_eq!(status, StatusCode::OK, "{backend:?}: {wire}");
+            assert_eq!(status, StatusCode::OK, "Native: {wire}");
             assert_text(&wire, stream, "world");
             let after = metrics.snapshot();
             assert_eq!(
@@ -331,60 +329,72 @@ async fn declared_native_and_ort_provider_phases_tokens_context_and_rate_match_r
 
 #[tokio::test]
 async fn unknown_actual_helper_keeps_outputs_and_decoder_work_but_refuses_complete_coverage() {
-    for backend in [EngineDecodeBackend::Native, EngineDecodeBackend::Ort] {
-        for variant in [
-            FixtureVariant::UnknownHelper,
-            FixtureVariant::UnprovenHistory,
-        ] {
-            let root = fixture(variant);
-            let (router, metrics, trace) = router(root.path(), backend, None);
-            let (status, wire) = request(router, false, false).await;
-            assert_eq!(status, StatusCode::OK, "{backend:?}, {variant:?}: {wire}");
-            assert_text(&wire, false, "world");
-            let snapshot = metrics.snapshot();
-            assert_eq!(snapshot.predicted_tokens, 3);
-            if variant == FixtureVariant::UnknownHelper {
-                assert_eq!(snapshot.ordinary_forwards, 3);
-                assert_eq!(snapshot.prompt_tokens, prompt_positions());
-                assert_physical_trace(
-                    &trace,
-                    &[prompt_positions(), 1, 1],
-                    &[0, prompt_positions(), prompt_positions() + 1],
-                );
-                assert!(snapshot.unclassified_forwards > 0);
-                assert_eq!(snapshot.incomplete_observations, 0);
-            } else {
-                // The exact same real graphs and materialized KV produce
-                // world3, but a zero cache alone supplies no full-history proof.
-                assert_eq!(snapshot.ordinary_forwards, 0);
-                assert_eq!(snapshot.prompt_tokens, 0);
-                assert_eq!(snapshot.maximum_context, 0);
-                assert_eq!(snapshot.unclassified_forwards, 3);
-                assert!(snapshot.incomplete_observations > 0);
-                assert!(
-                    trace.lock().unwrap().is_empty(),
-                    "no known decoder receipt may be invented"
-                );
-            }
-        }
-    }
+    let root = fixture(FixtureVariant::UnknownHelper);
+    let (router, metrics, trace) = router(root.path(), None);
+    let (status, wire) = request(router, false, false).await;
+    assert_eq!(status, StatusCode::OK, "Native: {wire}");
+    assert_text(&wire, false, "world");
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.predicted_tokens, 3);
+
+    assert_eq!(snapshot.ordinary_forwards, 3);
+    assert_eq!(snapshot.prompt_tokens, prompt_positions());
+    assert_physical_trace(
+        &trace,
+        &[prompt_positions(), 1, 1],
+        &[0, prompt_positions(), prompt_positions() + 1],
+    );
+    assert!(snapshot.unclassified_forwards > 0);
+    assert_eq!(snapshot.incomplete_observations, 0);
+}
+
+#[test]
+fn missing_state_history_is_rejected_before_any_decoder_work() {
+    // The typed Native decoder requires a declared initializer. Removing
+    // that proof must not turn an uninitialized cache into a zero seed.
+    let root = fixture(FixtureVariant::UnprovenHistory);
+    let metrics = Arc::new(nxrt_engine::execution_metrics::ExecutionMetrics::default());
+    let result = AppState::load_with_config(
+        root.path(),
+        Some("generic-metrics".into()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            execution_metrics: metrics.clone(),
+            engine_config: EngineConfig {
+                native_device: Some(NativeDecodeDevice::Cpu),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let error = result
+        .err()
+        .expect("unproven decoder history must be rejected");
+    assert!(
+        format!("{error:#}").contains("no resolved workflow initializer"),
+        "{error:#}"
+    );
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.ordinary_forwards, 0);
+    assert_eq!(snapshot.prompt_tokens, 0);
+    assert_eq!(snapshot.predicted_tokens, 0);
 }
 
 #[tokio::test]
 async fn actual_provider_success_before_bad_output_keeps_work_and_rolls_back_for_same_owner_retry()
 {
-    for backend in [EngineDecodeBackend::Native, EngineDecodeBackend::Ort] {
+    {
         for variant in [
             FixtureVariant::BadOutputWidth,
             FixtureVariant::ProviderRunFailure,
         ] {
             let root = fixture(variant);
-            let (router, metrics, trace) = router(root.path(), backend, None);
+            let (router, metrics, trace) = router(root.path(), None);
             let (status, wire) = request(router.clone(), true, true).await;
             assert_eq!(
                 status,
                 StatusCode::OK,
-                "SSE is admitted before actual provider execution ({backend:?}, {variant:?}): {wire}"
+                "SSE is admitted before actual provider execution (Native, {variant:?}): {wire}"
             );
             assert!(wire.contains("error"), "{wire}");
             if variant == FixtureVariant::BadOutputWidth {
@@ -428,7 +438,7 @@ async fn actual_provider_success_before_bad_output_keeps_work_and_rolls_back_for
             assert_eq!(
                 status,
                 StatusCode::OK,
-                "same router/physical owner healthy retry ({backend:?}, {variant:?}): {wire}"
+                "same router/physical owner healthy retry (Native, {variant:?}): {wire}"
             );
             assert_text(&wire, false, "world");
             let retried = metrics.snapshot();
@@ -509,7 +519,7 @@ async fn live_actual_provider_selection_gap_cancel_flushes_zero_output_rate_and_
         .unwrap()
         .unwrap();
     }
-    for backend in [EngineDecodeBackend::Native, EngineDecodeBackend::Ort] {
+    {
         let root = fixture(FixtureVariant::Declared);
         let shared: Gate = Default::default();
         let held = Arc::clone(&shared);
@@ -539,7 +549,7 @@ async fn live_actual_provider_selection_gap_cancel_flushes_zero_output_rate_and_
             }
         });
         let _release = Release(Arc::clone(&shared));
-        let (router, metrics, trace) = router(root.path(), backend, Some(gate));
+        let (router, metrics, trace) = router(root.path(), Some(gate));
         let response = router
             .clone()
             .oneshot(

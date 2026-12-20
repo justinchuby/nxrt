@@ -1,12 +1,7 @@
 //! Cargo-built subprocess coverage for `--profile-json` and `--profile-trace`.
 //!
-//! Asking for a profile sets `ONNX_GENAI_PROFILE` in the environment, which the
-//! runtime config reads and freezes on first use. That is safe in a real run,
-//! where it happens while the process is still parsing arguments, but a unit
-//! test cannot promise it: another test in the same binary may already have
-//! frozen the config, and the freeze guard then trips on a knob that changed
-//! afterwards. The guard's own advice is to isolate a policy phase in its own
-//! process, so these drive the real binary and read the profile it wrote.
+//! The tracer reads the profiling flags once per process. Exercise the real
+//! CLI in a separate process for each combination of startup settings.
 //!
 //! Generation profiles are covered here. `transcription_e2e` exercises maintained
 //! frame/token speech packages and verifies the real CLI's Native profile too.
@@ -34,7 +29,7 @@ fn scratch() -> tempfile::TempDir {
 fn run_cli(arguments: &[&str], environment: &[(&str, &str)]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_nxrt"))
         .args(arguments)
-        .env_remove("ONNX_GENAI_BACKEND")
+        .env("ONNX_GENAI_BACKEND", "ort")
         .env_remove("ONNX_GENAI_PROFILE")
         .env_remove("ONNX_GENAI_TRACE")
         .env("ONNX_GENAI_EP", "cpu")
@@ -61,7 +56,7 @@ fn profile_execution_provider(path: &Path) -> String {
 }
 
 #[test]
-fn generate_profile_provider_comes_from_explicit_ort_reference_run() {
+fn generate_profile_provider_with_explicit_cpu_device() {
     let directory = scratch();
     let profile = directory.path().join("profile.json");
 
@@ -72,8 +67,8 @@ fn generate_profile_provider_comes_from_explicit_ort_reference_run() {
             "generate",
             &fixture("tiny-llm").display().to_string(),
             "hi",
-            "--backend",
-            "ort",
+            "--device",
+            "cpu",
             "--max-new-tokens",
             "1",
             "--no-stats",
@@ -83,7 +78,7 @@ fn generate_profile_provider_comes_from_explicit_ort_reference_run() {
         &[],
     );
 
-    assert_eq!(profile_execution_provider(&profile), "cpu");
+    assert_eq!(profile_execution_provider(&profile), "native");
 }
 
 /// Exercise the process entry point as well as Native generation: Windows'

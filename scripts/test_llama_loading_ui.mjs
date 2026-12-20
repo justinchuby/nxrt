@@ -152,7 +152,7 @@ async function scenario() {
   } });
   const env = { ...process.env, ONNX_GENAI_EP: 'cpu', ONNX_GENAI_CPU_DECODE_THREADS: '1', ONNX_GENAI_ORT_LIB: '/nxrt-deliberately-missing-ort/libonnxruntime.dylib' };
   for (const name of Object.keys(env)) if (name.startsWith('LLAMA_ARG_CORS_') || ['LLAMA_ARG_NO_CORS_CREDENTIALS', 'LLAMA_API_KEY', 'LLAMA_ARG_API_KEY_FILE'].includes(name)) delete env[name];
-  child = spawn(binary, ['serve', '--models-config', configuration, '--enable-admin-endpoints', '--metrics', '--backend', 'native', '--addr', new URL(backend).host, '--api-key', key, '--cors-origins', ui.origin, '--max-output-tokens', '8'], { env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
+  child = spawn(binary, ['serve', '--models-config', configuration, '--enable-admin-endpoints', '--metrics', '--addr', new URL(backend).host, '--api-key', key, '--cors-origins', ui.origin, '--max-output-tokens', '8'], { env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
   child.on('error', error => { diagnostics += String(error); });
   for (const stream of [child.stdout, child.stderr]) stream.on('data', data => { diagnostics = (diagnostics + data).slice(-24000); });
   await waitForServer(backend, child, () => diagnostics);

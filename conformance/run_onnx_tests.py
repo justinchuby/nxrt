@@ -44,7 +44,7 @@ CPU_OPS = [
     "Constant",
     "Gemm",
 ]
-ADDITIONAL_PASS_OPS = ["Abs", "Conv", "Sigmoid"]
+ADDITIONAL_PASS_OPS = ["Abs", "Conv", "Sigmoid", "MeanVarianceNormalization"]
 # A real ONNX op that this EP declines, used as a live negative control: it
 # proves the harness can still *detect* an unsupported operator, which every
 # other case would pass silently if the decline path broke.
@@ -56,7 +56,7 @@ ADDITIONAL_PASS_OPS = ["Abs", "Conv", "Sigmoid"]
 # When it happens again, do not relax the expectation: move this to another op
 # the EP genuinely declines (the runner must exit 2 with `UNSUPPORTED_OP`, and
 # `onnx.reference` must still be able to evaluate it).
-SYNTHETIC_UNSUPPORTED_OP = "SyntheticUnsupportedMeanVarianceNormalization"
+SYNTHETIC_UNSUPPORTED_OP = "SyntheticUnsupportedLRN"
 EXPECTED_STATUS = {
     **{op: "PASS" for op in CPU_OPS + ADDITIONAL_PASS_OPS},
     SYNTHETIC_UNSUPPORTED_OP: "UNSUPPORTED",
@@ -262,6 +262,7 @@ def manual_model(op: str) -> onnx.ModelProto:
         "ReduceMean": np.array([[1.0, 3.0], [5.0, 7.0]], dtype=np.float32),
         "Unsqueeze": np.array([[1.0, 2.0]], dtype=np.float32),
         "Conv": np.arange(9, dtype=np.float32).reshape(1, 1, 3, 3),
+        "MeanVarianceNormalization": np.arange(8, dtype=np.float32).reshape(1, 2, 2, 2),
         SYNTHETIC_UNSUPPORTED_OP: np.arange(8, dtype=np.float32).reshape(1, 2, 2, 2),
     }
     if op == "Constant":
@@ -348,9 +349,13 @@ def manual_model(op: str) -> onnx.ModelProto:
             [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 1, 2, 2])],
             [x, w],
         )
-    elif op == SYNTHETIC_UNSUPPORTED_OP:
+    elif op in {"MeanVarianceNormalization", SYNTHETIC_UNSUPPORTED_OP}:
         x = numpy_helper.from_array(values[op], "X")
-        node = helper.make_node("MeanVarianceNormalization", ["X"], ["Y"])
+        node = (
+            helper.make_node("LRN", ["X"], ["Y"], size=3)
+            if op == SYNTHETIC_UNSUPPORTED_OP
+            else helper.make_node(op, ["X"], ["Y"], axes=[0, 2, 3])
+        )
         graph = helper.make_graph(
             [node],
             op,
@@ -360,8 +365,14 @@ def manual_model(op: str) -> onnx.ModelProto:
         )
     else:
         raise KeyError(op)
-    opset = 12 if op in {"ReduceMean", "Unsqueeze"} else 17
-    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)], ir_version=9)
+    # Older MVN revisions expand during conversion and never run the CPU kernel.
+    if op == "MeanVarianceNormalization":
+        opset, ir_version = 29, 11
+    else:
+        opset, ir_version = (12 if op in {"ReduceMean", "Unsqueeze"} else 17), 9
+    return helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", opset)], ir_version=ir_version
+    )
 
 
 def smoke_model(case: str) -> onnx.ModelProto:

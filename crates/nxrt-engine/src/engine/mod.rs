@@ -21,8 +21,8 @@ pub(crate) use crate::logits::{StopSequence, TokenId};
 pub(crate) use crate::processors::{
     build_processor_chain, load_fim_config_from_model_dir, push_unique_stop_sequence,
 };
-pub(crate) use crate::sampling::{Sampler, SamplingRng};
-pub(crate) use crate::session::{ActiveGenerate, DraftModel, DraftSession, EngineSession};
+pub(crate) use crate::sampling::Sampler;
+pub(crate) use crate::session::{DraftModel, DraftSession, EngineSession};
 pub(crate) use anyhow::Context;
 pub(crate) use nxrt_kv::{
     Device, KvCacheOps, KvDType, LocalTieredConnector, PagedKvCache, PrefixCache,
@@ -37,11 +37,9 @@ pub(crate) use nxrt_ort::SessionOptions;
 pub(crate) use nxrt_scheduler::{
     CapacityProvider, CapacityProviders, FixedCapacity, GovernorReconfigureOutcome,
     GovernorSnapshot, ModelKvConfig, Priority, ResourceError, ResourceGovernor, ResourceLimit,
-    ResourceLimits, ScheduleDecision, ScheduledBudgetCap, ScheduledRequest, Scheduler,
-    VramBreakdown,
+    ResourceLimits, ScheduledBudgetCap, ScheduledRequest, Scheduler, VramBreakdown,
 };
 pub(crate) use onnx_std::{MetadataHints, MetadataWarning, PlacementStrength};
-pub(crate) use runtime::DecoderTurnParticipant;
 pub(crate) use std::collections::HashMap;
 pub(crate) use std::path::Path;
 pub(crate) use std::sync::Arc;
@@ -1262,7 +1260,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("EngineDecodeBackend::Native"), "{error}");
-        assert!(error.contains("ONNX_GENAI_BACKEND=native"), "{error}");
+        assert!(!error.contains("ONNX_GENAI_BACKEND"), "{error}");
     }
 
     #[test]
@@ -2634,9 +2632,8 @@ mod tests {
         Ok(())
     }
 
-    fn local_tiered_engine_config(chunk_size: usize) -> EngineConfig {
+    pub(super) fn local_tiered_engine_config(chunk_size: usize) -> EngineConfig {
         EngineConfig {
-            decode_backend: EngineDecodeBackend::Ort,
             kv_connector: KvConnectorConfig {
                 backend: KvConnectorBackend::LocalTiered(nxrt_kv::LocalTieredConfig {
                     chunk_size,
@@ -2658,7 +2655,7 @@ mod tests {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm")
             .canonicalize()?;
-        let mut baseline = Engine::from_dir(&fixture, crate::fixture_engine_config())?;
+        let mut baseline = Engine::from_dir(&fixture, EngineConfig::default())?;
         assert!(!baseline.connector.is_active());
 
         let mut request =
@@ -2689,7 +2686,7 @@ mod tests {
         request.options.stop_on_eos = false;
 
         let baseline_ids = {
-            let mut baseline = Engine::from_dir(&fixture, crate::fixture_engine_config())?;
+            let mut baseline = Engine::from_dir(&fixture, EngineConfig::default())?;
             baseline.generate(request.clone())?.token_ids
         };
 
@@ -2720,7 +2717,20 @@ mod tests {
         warm.options.max_new_tokens = 1;
         warm.options.temperature = 0.0;
         warm.options.stop_on_eos = false;
-        engine.generate(warm)?;
+        let id = engine.create_session()?;
+        engine.generate_in_session(id, warm)?;
+        let original = engine.native_session.as_mut().unwrap().connector_chunk(
+            engine.kv_model.as_ref().unwrap(),
+            0,
+            4,
+        )?;
+        assert!(
+            original
+                .layers
+                .iter()
+                .any(|l| l.key.iter().any(|&v| v != 0.0))
+        );
+        engine.close_session(id)?;
         assert!(engine.last_connector_stats().stores > 0);
 
         // Drop the in-process caches so the connector is the ONLY source of
@@ -2743,12 +2753,19 @@ mod tests {
             "expected connector fetch to materialize KV, got {stats:?}"
         );
         // At least one prompt token is always left to feed the decoder.
-        assert!(stats.fetched_tokens < prompt.len());
+        assert_eq!(stats.fetched_tokens, 4);
+        assert_eq!(reuse_result.prefix_cache_hit_len, 4);
+        let restored = engine.native_session.as_mut().unwrap().connector_chunk(
+            engine.kv_model.as_ref().unwrap(),
+            0,
+            4,
+        )?;
+        assert_eq!(restored, original);
 
         // (b) Output is byte-for-byte identical to full recompute with a Null
         // connector — proving the materialized KV is correct, not just present.
         let baseline_ids = {
-            let mut baseline = Engine::from_dir(&fixture, crate::fixture_engine_config())?;
+            let mut baseline = Engine::from_dir(&fixture, EngineConfig::default())?;
             let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(prompt.clone()));
             request.options.max_new_tokens = 4;
             request.options.temperature = 0.0;
@@ -2776,7 +2793,9 @@ mod tests {
         warm.options.max_new_tokens = 1;
         warm.options.temperature = 0.0;
         warm.options.stop_on_eos = false;
-        engine.generate(warm)?;
+        let id = engine.create_session()?;
+        engine.generate_in_session(id, warm)?;
+        engine.close_session(id)?;
         assert!(engine.last_connector_stats().stores > 0);
 
         engine.prefix_cache = PrefixCache::new();

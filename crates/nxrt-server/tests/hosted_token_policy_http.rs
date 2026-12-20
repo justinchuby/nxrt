@@ -5,7 +5,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use nxrt_engine::{EngineConfig, EngineDecodeBackend, NativeDecodeDevice};
+use nxrt_engine::{EngineConfig, NativeDecodeDevice};
 use nxrt_server::{AppState, ReasoningBudgetTokens, ReasoningDefaults, ServerConfig, app};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -373,17 +373,12 @@ fn result(wire: &str, stream: bool) -> (String, String, u64) {
         usage[0]["usage"]["completion_tokens"].as_u64().unwrap(),
     )
 }
-fn router(
-    root: &std::path::Path,
-    backend: EngineDecodeBackend,
-    defaults: ReasoningDefaults,
-) -> axum::Router {
+fn router(root: &std::path::Path, defaults: ReasoningDefaults) -> axum::Router {
     app(AppState::load_with_config(
         root,
         Some("computed-audio".into()),
         ServerConfig {
             engine_config: EngineConfig {
-                decode_backend: backend,
                 native_device: Some(NativeDecodeDevice::Cpu),
                 ..Default::default()
             },
@@ -395,13 +390,12 @@ fn router(
 }
 
 #[tokio::test]
-async fn computed_audio_native_and_ort_real_graphs_apply_grammar_before_buffered_or_sse_selection()
-{
-    for backend in [EngineDecodeBackend::Native, EngineDecodeBackend::Ort] {
+async fn computed_audio_native_real_graphs_apply_grammar_before_buffered_or_sse_selection() {
+    {
         for normal_template in [false, true] {
             let package = computed_audio_package(normal_template);
             set_fixture_decoder(package.path(), true, false);
-            let router = router(package.path(), backend, ReasoningDefaults::default());
+            let router = router(package.path(), ReasoningDefaults::default());
             let props = router
                 .clone()
                 .oneshot(
@@ -451,12 +445,11 @@ async fn computed_audio_native_and_ort_real_graphs_apply_grammar_before_buffered
 #[tokio::test]
 async fn computed_audio_reasoning_defaults_zero_one_and_message_override_use_actual_interpreted_masks()
  {
-    for backend in [EngineDecodeBackend::Native, EngineDecodeBackend::Ort] {
+    {
         for normal_template in [false, true] {
             let package = computed_audio_package(normal_template);
             let router = router(
                 package.path(),
-                backend,
                 ReasoningDefaults {
                     budget: ReasoningBudgetTokens::new(1).unwrap(),
                     message: "tok24".into(),
@@ -500,11 +493,7 @@ async fn computed_audio_reasoning_defaults_zero_one_and_message_override_use_act
 async fn computed_audio_invalid_owned_grammar_is_json_400_before_sse_and_same_router_retries() {
     let package = computed_audio_package(true);
     set_fixture_decoder(package.path(), true, false);
-    let router = router(
-        package.path(),
-        EngineDecodeBackend::Native,
-        ReasoningDefaults::default(),
-    );
+    let router = router(package.path(), ReasoningDefaults::default());
     let mut invalid = body(true, true);
     invalid["grammar"] = json!("root ::= (");
     let (status, content_type, wire) = request(router.clone(), invalid).await;
@@ -623,7 +612,6 @@ mod live_control {
             Some("computed-audio".into()),
             ServerConfig {
                 engine_config: EngineConfig {
-                    decode_backend: EngineDecodeBackend::Native,
                     native_device: Some(NativeDecodeDevice::Cpu),
                     ..Default::default()
                 }
@@ -831,7 +819,7 @@ mod live_control {
 #[tokio::test]
 async fn computed_audio_multitoken_constraints_match_final_http_content_and_raw_abi_refuses_early()
 {
-    for backend in [EngineDecodeBackend::Native, EngineDecodeBackend::Ort] {
+    {
         for byte_local in [false, true] {
             let package = computed_audio_package(true);
             set_fixture_decoder(package.path(), byte_local, true);
@@ -843,7 +831,7 @@ async fn computed_audio_multitoken_constraints_match_final_http_content_and_raw_
                 serde_json::to_vec_pretty(&json!({"chat_template":"hello"})).unwrap(),
             )
             .unwrap();
-            let router = router(package.path(), backend, ReasoningDefaults::default());
+            let router = router(package.path(), ReasoningDefaults::default());
             let mut raw = body(true, false);
             raw["max_tokens"] = json!(2);
             raw["logit_bias"] = json!({"7":1.});
@@ -928,11 +916,7 @@ async fn computed_audio_contextual_regex_tool_lark_masks_actual_hosted_selection
     let mut metadata: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     metadata["package"]["tool_protocol"] = json!({"identity":"tagged-json","version":"v1"});
     std::fs::write(path, serde_json::to_vec(&metadata).unwrap()).unwrap();
-    let router = router(
-        package.path(),
-        EngineDecodeBackend::Native,
-        ReasoningDefaults::default(),
-    );
+    let router = router(package.path(), ReasoningDefaults::default());
     let mut unmasked = body(true, false);
     unmasked["logit_bias"] = json!({"4":1000.,"5":2000.});
     let (status, _, wire) = request(router.clone(), unmasked).await;

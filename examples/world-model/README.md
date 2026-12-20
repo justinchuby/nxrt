@@ -19,7 +19,7 @@ world-model and multimodal API route:
 
    ```bash
    cargo run --release -p nxrt-server -- \
-     /path/to/cosmos3-nano-onnx --backend native --device cpu \
+     /path/to/cosmos3-nano-onnx --device cpu \
      --addr 127.0.0.1:8080 --model-id cosmos3-nano
    ```
 

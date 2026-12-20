@@ -159,8 +159,6 @@ pub struct RuntimeConfig {
     /// subgraph claim. Higher values make plugin fusion more conservative; `0`
     /// accepts any claim estimated to beat the fixed ABI/marshalling overhead.
     pub plugin_fusion_min_net_score: i64,
-    /// `ONNX_GENAI_PROFILE` (`bool`, default: false): enables aggregate per-stage profiling.
-    pub profile: bool,
     /// `ONNX_GENAI_LOG_GROWING_SYMBOLS` (`bool`, default: false): logs capture
     /// disqualifying and fixed-capacity pinned symbol diagnostics to stderr.
     pub log_growing_symbols: bool,
@@ -168,8 +166,6 @@ pub struct RuntimeConfig {
     /// transactional KV/weight mapped-allowance lending on managed CUDA VMM.
     /// Opt out with `0`, `false`, `no`, or `off` (case-insensitive).
     pub dynamic_kv_weight_lending: bool,
-    /// `ONNX_GENAI_TRACE` (`PathBuf`, default: unset): writes a Perfetto timeline to this non-empty path.
-    pub trace: Option<PathBuf>,
 }
 
 impl RuntimeConfig {
@@ -248,10 +244,6 @@ impl RuntimeConfig {
                 "ONNX_GENAI_PLUGIN_FUSION_MIN_NET_SCORE",
                 0,
             ),
-            profile: matches!(
-                env_string(&lookup, "ONNX_GENAI_PROFILE").as_deref(),
-                Some("1" | "true" | "yes")
-            ),
             log_growing_symbols: lookup("ONNX_GENAI_LOG_GROWING_SYMBOLS").is_some(),
             dynamic_kv_weight_lending: !env_string(&lookup, "ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING")
                 .is_some_and(|value| {
@@ -260,8 +252,6 @@ impl RuntimeConfig {
                         "0" | "false" | "no" | "off"
                     )
                 }),
-            trace: env_utf8_path(&lookup, "ONNX_GENAI_TRACE")
-                .filter(|path| !path.as_os_str().is_empty()),
         }
     }
 }
@@ -512,13 +502,6 @@ where
     lookup(name).map(PathBuf::from)
 }
 
-fn env_utf8_path<F>(lookup: &F, name: &str) -> Option<PathBuf>
-where
-    F: Fn(&str) -> Option<OsString>,
-{
-    env_string(lookup, name).map(PathBuf::from)
-}
-
 fn env_string<F>(lookup: &F, name: &str) -> Option<String>
 where
     F: Fn(&str) -> Option<OsString>,
@@ -675,8 +658,6 @@ mod tests {
         assert!(!actual.shared_kv_present_binding);
         assert_eq!(actual.metal_ep_lib, None);
         assert!(actual.session_config_entries.is_empty());
-        assert!(!actual.profile);
-        assert_eq!(actual.trace, None);
     }
 
     #[test]
@@ -735,16 +716,6 @@ mod tests {
         // Explicit "no" preserves explicit opt-out as `Some(false)`.
         assert_eq!(actual.cuda_graph, Some(false));
         assert!(!actual.ep_fallback);
-    }
-
-    #[test]
-    fn profile_preserves_its_narrow_case_sensitive_truthy_semantics() {
-        for truthy in ["1", "true", "yes"] {
-            assert!(config(&[("ONNX_GENAI_PROFILE", truthy)]).profile);
-        }
-        for falsey in ["on", "TRUE", " true ", "0", ""] {
-            assert!(!config(&[("ONNX_GENAI_PROFILE", falsey)]).profile);
-        }
     }
 
     #[test]
@@ -898,19 +869,14 @@ mod tests {
     }
 
     #[test]
-    fn paths_strings_and_presence_flags_preserve_existing_rules() {
-        let actual = config(&[
-            ("ONNX_GENAI_METAL_EP_LIB", "/opt/lib/libmlx.dylib"),
-            ("ONNX_GENAI_TRACE", "trace.json"),
-        ]);
+    fn metal_library_path_preserves_empty_values() {
+        let actual = config(&[("ONNX_GENAI_METAL_EP_LIB", "/opt/lib/libmlx.dylib")]);
         assert_eq!(
             actual.metal_ep_lib,
             Some(PathBuf::from("/opt/lib/libmlx.dylib"))
         );
-        assert_eq!(actual.trace, Some(PathBuf::from("trace.json")));
 
-        let empty = config(&[("ONNX_GENAI_METAL_EP_LIB", ""), ("ONNX_GENAI_TRACE", "")]);
+        let empty = config(&[("ONNX_GENAI_METAL_EP_LIB", "")]);
         assert_eq!(empty.metal_ep_lib, None);
-        assert_eq!(empty.trace, None);
     }
 }

@@ -17,7 +17,6 @@ pub(crate) struct ResolvedIo {
     pub(crate) attention_mask_input: Option<String>,
     pub(crate) position_ids_input: Option<String>,
     pub(crate) logits_output: Option<String>,
-    pub(crate) hidden_output: Option<String>,
     /// `(past_input, present_output)` pairs, positionally paired. Empty for a
     /// non-KV graph.
     pub(crate) kv_pairs: Vec<(String, String)>,
@@ -328,7 +327,6 @@ impl ResolvedIo {
             attention_mask_input: None,
             position_ids_input: None,
             logits_output: Some(logits_output),
-            hidden_output: None,
             kv_pairs: Vec::new(),
             state_pairs: Vec::new(),
         })
@@ -499,7 +497,6 @@ impl ResolvedIo {
             attention_mask_input: io.attention_mask_input.clone(),
             position_ids_input,
             logits_output: Some(logits_output),
-            hidden_output: io.hidden_output.clone(),
             kv_pairs,
             state_pairs,
         })

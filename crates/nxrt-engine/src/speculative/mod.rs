@@ -2266,10 +2266,10 @@ impl Engine {
             SpeculativeMode::PromptLookup { max_tokens, .. } => *max_tokens,
             SpeculativeMode::NgramSimple(config) => config.size_m() + 1,
             SpeculativeMode::NgramMod(_) => anyhow::bail!(
-                "ngram-mod requires the Native committed proposer; select --backend native or disable ngram-mod for the ORT reference path"
+                "ngram-mod requires the Native committed proposer; select Native execution or disable ngram-mod for the ORT reference path"
             ),
             SpeculativeMode::NgramMap(config) => anyhow::bail!(
-                "{} requires the Native committed proposer; select --backend native or disable map speculation for the ORT reference path", config.kind().as_str()
+                "{} requires the Native committed proposer; select Native execution or disable map speculation for the ORT reference path", config.kind().as_str()
             ),
             SpeculativeMode::Mtp(_) => {
                 self.ort_mtp
@@ -2453,17 +2453,17 @@ impl Engine {
                 NgramProposer::new(*ngram, *max_tokens)?.propose(&proposer_context)?
             }
             SpeculativeMode::NgramMod(_) => anyhow::bail!(
-                "ngram-mod requires the Native committed proposer; select --backend native or disable ngram-mod for the ORT reference path"
+                "ngram-mod requires the Native committed proposer; select Native execution or disable ngram-mod for the ORT reference path"
             ),
             SpeculativeMode::NgramMap(config) => anyhow::bail!(
-                "{} cannot use the ORT proposer transaction; select --backend native or disable map speculation",
+                "{} cannot use the ORT proposer transaction; select Native execution or disable map speculation",
                 config.kind().as_str()
             ),
             SpeculativeMode::GgufMtp { .. }
             | SpeculativeMode::DFlash2 { .. }
             | SpeculativeMode::Dmtp { .. }
             | SpeculativeMode::GgufEagle3 { .. } => anyhow::bail!(
-                "GGUF speculative sidecar modes require --backend native; ORT reference path does not host GGUF proposer pools"
+                "GGUF speculative sidecar modes require Native execution; ORT reference path does not host GGUF proposer pools"
             ),
             SpeculativeMode::NgramSimple(config) => {
                 let guaranteed = TokenId::try_from(argmax(&inputs.prediction.base_logits).context("ngram-simple target returned empty logits; export a nonempty target vocabulary")?).context("ngram-simple target ID exceeds u32")?;

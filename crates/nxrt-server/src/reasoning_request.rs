@@ -65,18 +65,13 @@ mod tests {
             .unwrap()
     }
     #[tokio::test]
-    async fn reasoning_operator_defaults_real_ort_http_and_transport_precedence() {
-        operator_defaults_http_case(nxrt_engine::EngineDecodeBackend::Ort).await;
-    }
-    #[tokio::test]
     async fn reasoning_operator_defaults_real_native_cpu_http_and_transport_precedence() {
-        operator_defaults_http_case(nxrt_engine::EngineDecodeBackend::Native).await;
+        operator_defaults_http_case().await;
     }
-    async fn operator_defaults_http_case(backend: nxrt_engine::EngineDecodeBackend) {
+    async fn operator_defaults_http_case() {
         use tower::ServiceExt as _;
         let (_scratch, state) = model_state_with_config(crate::ServerConfig {
             engine_config: nxrt_engine::EngineConfig {
-                decode_backend: backend,
                 native_device: Some(nxrt_engine::native_decode_device::NativeDecodeDevice::Cpu),
                 ..Default::default()
             },
@@ -285,7 +280,6 @@ mod tests {
         for (default_budget, count, expected) in [(0, 3, vec![23, 4, 4]), (-1, 2, vec![4, 4])] {
             let (_scratch, state) = model_state_with_config(crate::ServerConfig {
                 engine_config: nxrt_engine::EngineConfig {
-                    decode_backend: backend,
                     native_device: Some(nxrt_engine::native_decode_device::NativeDecodeDevice::Cpu),
                     ..Default::default()
                 },
@@ -812,20 +806,13 @@ mod tests {
 
     #[tokio::test]
     async fn projected_tool_grammar_ignores_tool_examples_inside_reasoning() {
-        projected_tool_grammar_case(crate::ServerConfig {
-            engine_config: nxrt_engine::EngineConfig {
-                decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .await;
+        projected_tool_grammar_case(crate::ServerConfig::default()).await;
     }
     #[tokio::test]
     async fn projected_tool_grammar_native_backend_ignores_reasoning_examples() {
         projected_tool_grammar_case(crate::ServerConfig {
             engine_config: nxrt_engine::EngineConfig {
-                decode_backend: nxrt_engine::EngineDecodeBackend::Native,
+                native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
                 ..Default::default()
             },
             ..Default::default()

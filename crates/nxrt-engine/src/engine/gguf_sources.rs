@@ -13,45 +13,34 @@ pub(crate) fn build_mtp_sidecar(
     options: nxrt_mobius::gguf::BuildOptions,
     policy: &super::GgufImportPolicy,
     prefer_fixed_kv: bool,
-) -> anyhow::Result<nxrt_mobius::gguf::BuiltModel> {
-    use nxrt_loader::GgufMetadataValue::String as GgufString;
-    use nxrt_mobius::gguf;
-    let draft_index = &group.index().index;
-    let is_nemo = |index: &nxrt_loader::GgufIndex<'_>| {
-        matches!(
-            index.metadata.get("general.architecture"),
-            Some(GgufString("nemochonk"))
-        )
-    };
+) -> anyhow::Result<(nxrt_mobius::gguf::BuiltModel, usize)> {
+    use nxrt_mobius::gguf::speculative;
     let target_index = target_sources
         .first()
         .map(|source| source.gguf_index())
         .transpose()
         .context("read target GGUF metadata to pair the MTP sidecar")?;
-    let model = if is_nemo(draft_index)
-        || target_index.as_ref().is_some_and(|target| is_nemo(target))
-    {
-        drop(target_index);
-        let target = nxrt_loader::AdmittedGgufGroup::from_sources(
-            target_sources,
-            policy.max_shards.get(),
-            policy.header_bytes.get(),
-            || Ok(()),
-        )
-        .context("NemoChonk MTP requires its complete target GGUF group alongside the sidecar")?;
-        gguf::validate_nemochonk_mtp_pair(&target.index().index, draft_index)?;
-        gguf::build_nemochonk_mtp_sidecar(group, options, Some("logits_indices"))?
-    } else {
-        gguf::build_qwen4_mtp_sidecar(
-            group,
-            options,
-            Some("logits_indices"),
-            prefer_fixed_kv,
-            prefer_fixed_kv,
-        )?
-    };
-    Ok(model)
+    let paired = speculative::requires_mtp_pair(&group.index().index, target_index.as_deref());
+    drop(target_index);
+    let target = paired
+        .then(|| {
+            nxrt_loader::AdmittedGgufGroup::from_sources(
+                target_sources,
+                policy.max_shards.get(),
+                policy.header_bytes.get(),
+                || Ok(()),
+            )
+        })
+        .transpose()
+        .context("index the complete target GGUF group for MTP pairing")?;
+    Ok(speculative::build_mtp_sidecar(
+        group,
+        target.as_ref(),
+        options,
+        prefer_fixed_kv,
+    )?)
 }
+
 fn open(
     path: &Path,
     label: &str,

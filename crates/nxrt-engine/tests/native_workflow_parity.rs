@@ -163,11 +163,6 @@ fn assert_parity_with(
         "ORT engine must not hold native sessions"
     );
     assert!(
-        native.models()?.sessions.is_empty(),
-        "native backend must build zero ORT sessions, found {}",
-        native.models()?.sessions.len()
-    );
-    assert!(
         native.native_component_run_count().unwrap_or(0) > 0,
         "native engine must have executed native component sessions"
     );
@@ -200,11 +195,6 @@ fn assert_retained_parity_with(
         "ORT engine must not hold native sessions"
     );
     assert!(
-        native.models()?.sessions.is_empty(),
-        "native backend must build zero ORT sessions, found {}",
-        native.models()?.sessions.len()
-    );
-    assert!(
         native.native_component_run_count().unwrap_or(0) > 0,
         "native engine must have executed native component sessions"
     );
@@ -235,11 +225,6 @@ fn assert_role_parity(
     assert!(
         ort.native_component_run_count().is_none(),
         "ORT engine must not hold native sessions"
-    );
-    assert!(
-        native.models()?.sessions.is_empty(),
-        "native backend must build zero ORT sessions, found {}",
-        native.models()?.sessions.len()
     );
     assert!(
         native.native_component_run_count().unwrap_or(0) > 0,
@@ -912,12 +897,7 @@ fn native_backend_builds_no_ort_sessions() -> anyhow::Result<()> {
     let root = fixture("static_cache");
     let mut engine = native_engine(&root)?;
     assert!(
-        engine.models()?.sessions.is_empty(),
-        "Native must build zero ORT component sessions, found {}",
-        engine.models()?.sessions.len()
-    );
-    assert!(
-        !engine.models()?.assets.graph_io_metadata.is_empty(),
+        !engine.models()?.graph_io_metadata.is_empty(),
         "Native must still expose backend-neutral graph I/O metadata for the components"
     );
     let output = engine.run_pipeline(static_cache_request(2)?)?;
@@ -933,13 +913,9 @@ fn native_backend_builds_no_ort_sessions() -> anyhow::Result<()> {
 /// ORT execution provider), so the "no ORT sessions" invariant above is a real
 /// Native-only property, not an artifact of an empty package.
 #[test]
-fn ort_backend_builds_ort_sessions() -> anyhow::Result<()> {
+fn reference_reports_its_own_provider() -> anyhow::Result<()> {
     let root = fixture("static_cache");
     let engine = ort_engine(&root)?;
-    assert!(
-        !engine.models()?.sessions.is_empty(),
-        "ORT must build component sessions"
-    );
     assert_ne!(
         engine.execution_provider_status(),
         "native-cpu",
@@ -985,11 +961,7 @@ fn native_cuda_device_resident_multicomponent() -> anyhow::Result<()> {
         &["cache_lengths", "write_indices", "key_cache", "value_cache"],
     )?;
 
-    // Device/provider propagation (Blocker 2) + zero ORT sessions (Blocker 1).
-    assert!(
-        native.models()?.sessions.is_empty(),
-        "Native must build zero ORT sessions even on CUDA"
-    );
+    // Device/provider propagation.
     let status = native.execution_provider_status();
     assert!(
         status.starts_with("native-cuda"),

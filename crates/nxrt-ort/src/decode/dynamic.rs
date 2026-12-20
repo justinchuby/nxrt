@@ -120,7 +120,7 @@ pub struct DecodeSession<'a> {
     /// [`CaptureState::logits_on_device`]); it keeps the full vocabulary on the
     /// device and reduces it there, so no per-token full-vocab host copy occurs.
     #[cfg(feature = "cuda")]
-    device_sampler: Option<Box<dyn DeviceSampler>>,
+    device_sampler: Option<Box<CudaSampler>>,
 }
 
 /// Outcome of a single decode step: either the logits Value (default path) or,
@@ -247,7 +247,7 @@ impl CaptureState {
         self.mask_valid_len = valid_len;
         // Order the host->device input copies above before ORT's non-blocking
         // captured-graph replay reads these buffers (see the doc comment).
-        let _sync_span = nxrt_decode::prof_span!("ort.write_step_inputs.device_sync");
+        let _sync_span = nxrt_tracer::prof_span!("ort.write_step_inputs.device_sync");
         let _guard = nxrt_cuda_memory::cudart::DeviceGuard::set(device_id)?;
         nxrt_cuda_memory::cudart::device_synchronize()?;
         Ok(())
@@ -567,7 +567,7 @@ impl<'a> DecodeSession<'a> {
             StepLogits::Token(token) => Ok(token),
             // The standard (non-captured) path returns a Value; reduce it here.
             StepLogits::Value(logits) => {
-                let _sampling_span = nxrt_decode::prof_span!("ort.sampling");
+                let _sampling_span = nxrt_tracer::prof_span!("ort.sampling");
                 logits.argmax_last_row().map_err(Into::into)
             }
         }
@@ -579,7 +579,7 @@ impl<'a> DecodeSession<'a> {
     /// This is the sampling analogue of [`Self::step_argmax`]: when `params` is
     /// greedy it is exactly the argmax fast path. Non-greedy device sampling
     /// (temperature/top-k/top-p/min-p + categorical draw) runs entirely on the
-    /// device logits pointer via the [`DeviceSampler`]. If the logits are not on
+    /// device logits pointer via the [`CudaSampler`]. If the logits are not on
     /// the device (CPU path), the non-greedy request returns an error so the
     /// engine can fall back to its host sampler — this method never copies the
     /// full vocabulary to the host to sample.
@@ -733,7 +733,7 @@ impl<'a> DecodeSession<'a> {
             );
         }
 
-        let bind_span = nxrt_decode::prof_span!("ort.bind_inputs");
+        let bind_span = nxrt_tracer::prof_span!("ort.bind_inputs");
         self.binding.clear()?;
         // This step re-binds fresh per-step Values, so any persistent captured
         // binding is now stale and must be re-established before the next
@@ -762,7 +762,7 @@ impl<'a> DecodeSession<'a> {
         drop(bind_span);
 
         {
-            let _run_span = nxrt_decode::prof_span!("ort.session_run");
+            let _run_span = nxrt_tracer::prof_span!("ort.session_run");
             // When graph capture is enabled, prompt/prefill runs use annotation
             // -1 so ORT executes them normally instead of capturing them as the
             // (differently-shaped) decode graph.
@@ -772,7 +772,7 @@ impl<'a> DecodeSession<'a> {
                 self.session.run_with_binding(&self.binding)?;
             }
         }
-        let _extract_span = nxrt_decode::prof_span!("ort.extract_outputs");
+        let _extract_span = nxrt_tracer::prof_span!("ort.extract_outputs");
         let mut logits = None;
         if self.mode == DecodeKvMode::SharedBuffer {
             let outputs = self.binding.output_values_or_borrowed(&borrowed_outputs)?;
@@ -834,7 +834,7 @@ impl<'a> DecodeSession<'a> {
         // host->device copy (the captured graph reads them directly on replay);
         // host inputs are updated with a plain memcpy and ORT re-copies them on
         // the re-bind below.
-        let write_span = nxrt_decode::prof_span!("ort.write_step_inputs");
+        let write_span = nxrt_tracer::prof_span!("ort.write_step_inputs");
         if cap.inputs_on_device {
             #[cfg(feature = "cuda")]
             {
@@ -867,7 +867,7 @@ impl<'a> DecodeSession<'a> {
         //   input host->device on (re)bind, so the mutated inputs must be cleared
         //   and re-bound each step; clearing inputs also drops the KV input
         //   bindings, so those are re-bound too (cheap: device-resident, no copy).
-        let bind_span = nxrt_decode::prof_span!("ort.bind_inputs");
+        let bind_span = nxrt_tracer::prof_span!("ort.bind_inputs");
         if self.capture_bound {
             if !cap.inputs_on_device {
                 self.binding
@@ -910,7 +910,7 @@ impl<'a> DecodeSession<'a> {
         drop(bind_span);
 
         {
-            let _run_span = nxrt_decode::prof_span!("ort.session_run");
+            let _run_span = nxrt_tracer::prof_span!("ort.session_run");
             let graph_id = self.capture_graph_id.ok_or_else(|| {
                 CapturedStepError::PreRun(OrtError::InvalidArgument(
                     "capture graph id assigned in ensure_capture_state".into(),
@@ -935,24 +935,26 @@ impl<'a> DecodeSession<'a> {
         // never leaves the tensor. Without `params` (plain `step`) snapshot it
         // into an owned Value so the caller can consume it while the captured
         // buffer is reused next step.
-        let _extract_span = nxrt_decode::prof_span!("ort.extract_outputs");
+        let _extract_span = nxrt_tracer::prof_span!("ort.extract_outputs");
         #[cfg(feature = "cuda")]
         if cap.logits_on_device {
-            let dtype = cap.logits.dtype();
-            let ptr = cap
-                .logits
-                .data_ptr_addr()
-                .map_err(|error| CapturedStepError::RunInvoked(error.into()))?;
             let device_sampler = self
                 .device_sampler
                 .as_ref()
                 .expect("device sampler initialized for device logits");
             let result = if let Some(params) = params {
-                device_sampler
-                    .sample_one(dtype, ptr, cap.vocab, params)
+                let dtype = cap.logits.dtype();
+                let ptr = cap
+                    .logits
+                    .data_ptr_addr()
+                    .map_err(|error| CapturedStepError::RunInvoked(error.into()))?;
+                // SAFETY: cap owns this bound CUDA output until the completed
+                // one-row read returns. No other step can mutate this capture.
+                unsafe { device_sampler.sample_one(dtype, ptr, cap.vocab, params) }
                     .map(StepLogits::Token)
+                    .map_err(OrtError::from)
             } else {
-                device_logits_to_host_value(device_sampler.as_ref(), dtype, ptr, cap.vocab)
+                device_logits_to_host_value(device_sampler.as_ref(), &cap.logits, cap.vocab)
                     .map(StepLogits::Value)
             };
             self.capture = Some(cap);
@@ -1069,9 +1071,9 @@ impl<'a> DecodeSession<'a> {
             }
             if logits_on_device && self.device_sampler.is_none() {
                 let device = self.session.cuda_device_id().unwrap_or(0).max(0) as usize;
-                let sampler = Box::new(CudaSampler::new(device)?) as Box<dyn DeviceSampler>;
+                let sampler = Box::new(CudaSampler::new(device)?);
                 tracing::debug!(
-                    sampler = sampler.name(),
+                    sampler = "cuda_sampler",
                     device,
                     "initialized device sampler"
                 );

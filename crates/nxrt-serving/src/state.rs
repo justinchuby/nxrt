@@ -921,8 +921,17 @@ pub fn selected_model_config(
     let mut selected_config = config.clone();
     if let Some(preset) = &spec.preset {
         tracing::debug!(model = %spec.id, origins = ?preset.origins, "apply startup model policy");
-        let selection = crate::runtime_args::preset_config(preset.backend.unwrap_or(config.engine_config.decode_backend), preset.device, preset.mmproj.clone(), preset.hf_config.clone()).with_context(|| format!("resolve preset backend/device for model '{}'; select a backend and device supported by this build", spec.id))?;
-        selected_config.engine_config.decode_backend = selection.decode_backend;
+        let selection = crate::runtime_args::preset_config(
+            preset.device,
+            preset.mmproj.clone(),
+            preset.hf_config.clone(),
+        )
+        .with_context(|| {
+            format!(
+                "resolve preset device for model '{}'; select a device supported by this build",
+                spec.id
+            )
+        })?;
         selected_config.engine_config.gguf_import.hf_config = preset
             .hf_config
             .clone()

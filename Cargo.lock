@@ -2551,7 +2551,6 @@ dependencies = [
  "half",
  "libc",
  "nxrt-apple-placement",
- "nxrt-decode",
  "nxrt-engine",
  "nxrt-ep-ane",
  "nxrt-ep-api",
@@ -2570,6 +2569,7 @@ dependencies = [
  "nxrt-session",
  "nxrt-tracer",
  "prost",
+ "rand 0.9.5",
  "serde",
  "serde_json",
  "sha2",
@@ -2601,7 +2601,6 @@ dependencies = [
  "image",
  "libc",
  "nix 0.31.3",
- "nxrt-decode",
  "nxrt-engine",
  "nxrt-ir",
  "nxrt-kv",
@@ -2610,6 +2609,7 @@ dependencies = [
  "nxrt-preprocess",
  "nxrt-server",
  "nxrt-session",
+ "nxrt-tracer",
  "onnx-torch-importer",
  "pyo3",
  "serde_json",
@@ -2676,6 +2676,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nxrt-cuda-sampling"
+version = "0.1.0-dev.9"
+dependencies = [
+ "cudarc",
+ "nxrt-cuda-version-guard",
+ "nxrt-ir",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "nxrt-cuda-version-guard"
 version = "0.1.0-dev.9"
 
@@ -2687,9 +2698,6 @@ dependencies = [
  "nxrt-metadata",
  "nxrt-mobius",
  "nxrt-model-io",
- "nxrt-runtime-config",
- "nxrt-tracer",
- "serde_json",
 ]
 
 [[package]]
@@ -2732,6 +2740,7 @@ dependencies = [
  "libc",
  "memmap2",
  "nxrt-cuda-memory",
+ "nxrt-cuda-sampling",
  "nxrt-decode",
  "nxrt-ep-api",
  "nxrt-ep-cpu",
@@ -3339,6 +3348,7 @@ dependencies = [
  "half",
  "libloading 0.8.9",
  "nxrt-cuda-memory",
+ "nxrt-cuda-sampling",
  "nxrt-decode",
  "nxrt-ir",
  "nxrt-kv",
@@ -3350,6 +3360,7 @@ dependencies = [
  "nxrt-model-io",
  "nxrt-ort-sys",
  "nxrt-runtime-config",
+ "nxrt-tracer",
  "onnx-std",
  "prost",
  "serde",
@@ -3555,7 +3566,6 @@ dependencies = [
  "half",
  "image",
  "libc",
- "nxrt-decode",
  "nxrt-engine",
  "nxrt-fancy-regex",
  "nxrt-loader",
@@ -3563,8 +3573,10 @@ dependencies = [
  "nxrt-memory-governor",
  "nxrt-metadata",
  "nxrt-model-io",
+ "nxrt-ort",
  "nxrt-preprocess",
  "nxrt-scheduler",
+ "nxrt-tracer",
  "onnx-model-package",
  "prost",
  "regex",

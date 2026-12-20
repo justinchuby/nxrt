@@ -1910,10 +1910,7 @@ mod package_workflow_tests {
             } else {
                 None
             };
-            for backend in [
-                nxrt_engine::EngineDecodeBackend::Native,
-                nxrt_engine::EngineDecodeBackend::Ort,
-            ] {
+            {
                 let paths = std::iter::once(
                     published
                         .executable_spec()
@@ -1932,7 +1929,6 @@ mod package_workflow_tests {
                     spec.path = path;
                     spec.eager = true;
                     let mut config = crate::ServerConfig::default();
-                    config.engine_config.decode_backend = backend;
                     config.engine_config.native_device = Some(nxrt_engine::NativeDecodeDevice::Cpu);
                     let state = crate::AppState::load_from_specs(vec![spec], config).unwrap();
                     let router = crate::app(state);
@@ -1955,11 +1951,11 @@ mod package_workflow_tests {
                             .await
                             .unwrap();
                         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                        assert_eq!(status, axum::http::StatusCode::OK, "{backend:?}: {value}");
+                        assert_eq!(status, axum::http::StatusCode::OK, "Native: {value}");
                         assert_eq!(value["model"], id);
                         assert_eq!(
                             value["answers"]["select"]["choice"], expected,
-                            "{backend:?}: {value}"
+                            "Native: {value}"
                         );
                         assert_eq!(value["usage"]["output_tokens"], 0);
                     }

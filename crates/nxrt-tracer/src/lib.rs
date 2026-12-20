@@ -33,6 +33,9 @@
 //!   a default [`TraceFormat`], and a [`TraceVerbosity`]. Clone-shared (all
 //!   `Arc`-backed) so multiple layers record into one sink;
 //!   [`TraceContext::noop`] is the zero-overhead disabled path.
+//! * [`profile`] — process-wide stage timings and a bounded stage timeline.
+//!   Use [`prof_span!`] for scoped measurements or [`profile::record`] for
+//!   durations measured by the caller.
 //! * [`TraceEvent`] / [`TracePhase`] — the unified event model, serialized to
 //!   Chrome Trace Event Format on the wire.
 //! * [`TraceCollector`] — the output sink trait. Built-ins:
@@ -126,6 +129,7 @@ pub mod error;
 pub mod event;
 pub mod format;
 pub mod jsonl;
+pub mod profile;
 
 #[cfg(feature = "itt")]
 pub mod itt;

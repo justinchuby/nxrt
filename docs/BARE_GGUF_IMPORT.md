@@ -57,7 +57,7 @@ MTP does not guarantee a throughput improvement.
 
 ```sh
 nxrt serve NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
-  --backend native --device cpu --model-id nemo --ctx-size 512 \
+  --device cpu --model-id nemo --ctx-size 512 \
   --host-ram-limit 96GiB --parallel 1 --no-mmproj \
   --mtp-model mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
   --spec-type mtp --spec-draft-max 2 --speculative-aliases
@@ -148,7 +148,7 @@ route.
 To opt into one still image per stateless `/v1/chat/completions` request:
 
 ```sh
-nxrt serve /read-only/models/model.gguf --backend native --device cpu \
+nxrt serve /read-only/models/model.gguf --device cpu \
   --mmproj /read-only/models/mmproj.gguf \
   --gguf-windowed-image-max-peak-kv-bytes 1073741824
 ```
@@ -180,7 +180,7 @@ speculation, audio, mixed media, or named continuation.
 ## Resources
 
 ```sh
-nxrt serve /read-only/models/model.gguf --backend native --device cpu \
+nxrt serve /read-only/models/model.gguf --device cpu \
   --host-ram-limit 1GiB
 ```
 
@@ -250,7 +250,7 @@ For a supported realtime audio GGUF and its matching original `mmproj`, supply
 the semantic JSON files explicitly. For example, with the LFM3-Omni sources:
 
 ```sh
-nxrt serve model.gguf --backend native --device cpu \
+nxrt serve model.gguf --device cpu \
   --mmproj mmproj.gguf --hf-config config.json \
   --gguf-source-config processor=processor_config.json \
   --gguf-source-config audio_codec=audio_tokenizer/config.json \

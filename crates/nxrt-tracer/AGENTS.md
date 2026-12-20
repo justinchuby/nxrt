@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Process-wide stage timings, trace destinations and profiling configuration.
 - Unified pure-Rust runtime tracing (`TraceCollector` fan-out exporting Chrome Trace JSON, JSONL, Perfetto, CUPTI/ITT hooks).
 
 ## Does not own

@@ -924,6 +924,7 @@ impl Engine {
             }
         };
 
+        self.connector.reset_stats();
         if let Some((_, planned)) = windowed {
             // Both the scheduler slot and the original owner's undo are held.
             // The projector uses its own session and cannot mutate the decoder.
@@ -1267,6 +1268,9 @@ impl Engine {
                 Ok((result, ()))
             },
             |engine, _| {
+                if invocation_owner.is_none() && !cache.is_media() {
+                    engine.publish_connector(retained);
+                }
                 if matches!(cache, NativePipelineCache::StatelessMediaHost) {
                     engine.reset_session(retained).context(
                         "stateless image generation committed but its non-reusable Native state could not be retired; reload the worker",
@@ -1428,7 +1432,7 @@ impl Engine {
         &mut self,
         request: PrefillRequest,
         control: Option<crate::pipeline::GenerationControl>,
-        mut admitted: Option<&mut dyn FnMut()>,
+        admitted: Option<&mut dyn FnMut()>,
     ) -> anyhow::Result<PrefillResult> {
         self.require_nonresident_decoder("standalone prefill")?;
         let _phase =
@@ -1526,130 +1530,7 @@ impl Engine {
         if let Some(control) = &control {
             control.check(crate::pipeline::GenerationBoundary::BeforeWorkflowNode)?;
         }
-        if self.decode_backend == EngineDecodeBackend::Native {
-            return self.prefill_native(&tokens, request.cold_start, control.as_ref(), admitted);
-        }
-        let session = self.create_session()?;
-        let result = (|| -> anyhow::Result<PrefillResult> {
-            self.admit_generate_request_with_scheduler(session, tokens.len(), 0, Priority::Normal)?;
-            let result = (|| -> anyhow::Result<PrefillResult> {
-                let mut state = self
-                    .sessions
-                    .remove(&session)
-                    .context("prefill session disappeared before admission")?;
-                (|| -> anyhow::Result<PrefillResult> {
-                    let turn = DecoderTurnParticipant::admit(
-                        self.workflow.next_turn_transaction_id(),
-                        &mut state,
-                        self.last_speculative_stats,
-                        self.connector.stats().clone(),
-                    )?;
-                    let result = (|| -> anyhow::Result<PrefillResult> {
-                        if let Some(callback) = admitted.as_mut() {
-                            callback();
-                        }
-                        let prefix_cache_hit_len = if request.cold_start {
-                            if self.connector.is_active() {
-                                self.connector.reset_stats();
-                            }
-                            state.tokens.extend_from_slice(&tokens);
-                            0
-                        } else {
-                            self.prepare_session_prefix(session, &mut state, &tokens)?
-                        };
-                        if let Some(control) = &control {
-                            control.report_prompt_progress(crate::pipeline::PromptProgress {
-                                total: tokens.len(),
-                                cache: prefix_cache_hit_len,
-                                processed: prefix_cache_hit_len,
-                                elapsed: std::time::Duration::ZERO,
-                            })?;
-                        }
-                        crate::execution_metrics::cached(crate::execution_metrics::ExecutedTokens(
-                            prefix_cache_hit_len,
-                        ));
-                        let started = std::time::Instant::now();
-                        // This also runs a no-KV decoder: ensure_session_kv_current
-                        // alone would skip its entire forward pass.
-                        let _ = next_session_token_logits(
-                            self.session.as_deref().context(MISSING_ORT_SESSION)?,
-                            self.kv_model.as_ref(),
-                            &mut self.kv_cache,
-                            session,
-                            &mut state,
-                        )?;
-                        self.ensure_session_kv_current(session, &mut state)?;
-                        let elapsed = started.elapsed();
-                        if let Some(control) = &control {
-                            control
-                                .check(crate::pipeline::GenerationBoundary::AfterDecoderForward)?;
-                            control.report_prompt_progress(crate::pipeline::PromptProgress {
-                                total: tokens.len(),
-                                cache: prefix_cache_hit_len,
-                                processed: tokens.len(),
-                                elapsed,
-                            })?;
-                            control.require_commit()?;
-                        }
-                        Ok(PrefillResult {
-                            timings: crate::GenerationTimings {
-                                speculative: None,
-                                prompt_tokens: tokens.len() - prefix_cache_hit_len,
-                                cached_prompt_tokens: prefix_cache_hit_len,
-                                generated_tokens: 0,
-                                prompt_elapsed: elapsed,
-                                generation_elapsed: std::time::Duration::ZERO,
-                            },
-                            prompt_tokens: tokens.len(),
-                            prefix_cache_hit_len,
-                            retained_cache_tokens: 0,
-                        })
-                    })();
-                    let mut ctx = (&mut *self, Some(state));
-                    super::turn_lifecycle::resolve_turn_without_publication(
-                        "prompt-only decoder",
-                        &mut ctx,
-                        turn,
-                        control.as_ref(),
-                        result,
-                        |(engine, _), turn, result| {
-                            turn.commit(engine)?;
-                            Ok(result)
-                        },
-                        |(engine, state), result| {
-                            let state = state.as_ref().expect("admitted prefill session state");
-                            if let Err(error) =
-                                engine.insert_cached_prefixes(session, state, tokens.len())
-                            {
-                                tracing::debug!(
-                                    %error,
-                                    "prefill committed but optional prefix publication failed"
-                                );
-                            }
-                            result.retained_cache_tokens =
-                                retained_prefix_cache_tokens(&mut engine.prefix_cache, &tokens);
-                            Ok(())
-                        },
-                        |(engine, state), turn, reason| {
-                            let state = state.as_mut().expect("admitted prefill session state");
-                            turn.abort(engine, session, state, reason).map(|_| ())
-                        },
-                        |(engine, state)| {
-                            if let Some(state) = state.take() {
-                                engine.sessions.insert(session, state);
-                            }
-                        },
-                    )
-                })()
-            })();
-            self.scheduler.complete(session);
-            result
-        })();
-        let closed = self.close_session(session);
-        match (result, closed) {
-            (Ok(result), Ok(())) => Ok(result),
-            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
-        }
+        self.prefill_native(&tokens, request.cold_start, control.as_ref(), admitted)
     }
 
     fn prefill_native(
@@ -1685,6 +1566,7 @@ impl Engine {
                 if let Some(callback) = admitted.as_mut() {
                     callback();
                 }
+                self.connector.reset_stats();
                 let prefix_reusable = self.prefix_reuse_permitted();
                 let prefix = self
                     .native_sessions
@@ -1713,6 +1595,21 @@ impl Engine {
                     native.reset()?;
                     native.bind_logical_state(identity)?;
                     self.native_active_session = Some(session);
+                    if prefix_reusable
+                        && !cold_start
+                        && self.connector.is_active()
+                        && let Some(model) = self.kv_model.as_ref()
+                        && native.connector_available()
+                    {
+                        let fetch = self.connector.fetch_extension(
+                            session,
+                            tokens,
+                            0,
+                            tokens.len(),
+                            nxrt_kv::Device::Cpu,
+                        );
+                        reused = native.restore_connector(model, fetch)?;
+                    }
                 } else if reused < native.current_len() {
                     native.rewind(reused)?;
                 }
@@ -1801,6 +1698,7 @@ impl Engine {
                     Ok(result)
                 },
                 |engine, _| {
+                    engine.publish_connector(session);
                     engine.evict_native_sessions(session);
                     Ok(())
                 },
@@ -2012,16 +1910,13 @@ impl Engine {
     /// The logit-processor chain (temperature, top-k, top-p, min-p, penalties,
     /// constraints, …) still runs; only the terminal greedy/categorical pick is
     /// replaced by `sampler`. This is the public extension seam that the C ABI
-    /// ([`crate::capi`]) exposes to foreign samplers. Not supported on the
-    /// native single-session backend.
+    /// ([`crate::capi`]) exposes to foreign samplers. Runs on host logits and bypasses
+    /// device token selection and speculative verification.
     pub fn generate_with_sampler(
         &mut self,
         request: GenerateRequest,
         sampler: Box<dyn Sampler>,
     ) -> anyhow::Result<GenerateResult> {
-        if self.decode_backend == EngineDecodeBackend::Native {
-            anyhow::bail!("custom samplers are not supported on the native single-session backend");
-        }
         let session_id = self.create_session()?;
         let mut result = self.generate_in_session_with_sampler(session_id, request, sampler);
         if let (Ok(result), Some(state)) = (&mut result, self.sessions.get(&session_id)) {
@@ -2572,7 +2467,9 @@ impl Engine {
             let session_id = self.default_native_session()?;
             return self.generate_native_in_session_with_callbacks(
                 NativeSessionTarget::CachedRequest(session_id),
+                Priority::Normal,
                 request,
+                None,
                 tool_call_policy,
                 control.as_ref(),
                 admission_callback,
@@ -2796,15 +2693,11 @@ impl Engine {
             );
         }
         if self.decode_backend == EngineDecodeBackend::Native {
-            if priority != Priority::Normal {
-                anyhow::bail!("native backend does not support prioritized session generation");
-            }
-            if custom_sampler.is_some() {
-                anyhow::bail!("custom samplers are not supported on the native backend");
-            }
             return self.generate_native_in_session_with_callbacks(
                 NativeSessionTarget::Conversation(session_id),
+                priority,
                 request,
+                custom_sampler,
                 tool_call_policy,
                 control.as_ref(),
                 admission_callback,
@@ -3064,9 +2957,8 @@ impl Engine {
 
     /// Drive a set of already-arrived prioritized requests to completion.
     ///
-    /// This is the Phase 3 engine-facing scheduler drive API. It runs one
-    /// sequence at a time for now, but honors priority ordering and scheduler
-    /// preemption decisions while preserving session decode state and KV in place.
+    /// The scheduler orders requests and owns their KV byte reservations.
+    /// Eligible Native cursors yield after committing each generated token.
     pub fn drive_prioritized_requests(
         &mut self,
         requests: Vec<PrioritizedGenerateRequest>,
@@ -3083,163 +2975,18 @@ impl Engine {
 
     /// Drive prioritized requests that arrive after specific generated-token steps.
     ///
-    /// This lets async server code drain newly-arrived requests between scheduler
-    /// iterations. Preemption is swap-style: active `EngineSession` state, ORT past
-    /// tensors, and mirrored paged KV stay owned by the engine and are resumed
-    /// without recomputation.
+    /// Native retains a suspended response's sampler, processors and physical
+    /// state. Atomic workflows finish before the next arrival is considered.
+    /// On failure, committed token prefixes remain in their conversations.
     pub fn drive_prioritized_arrivals(
         &mut self,
-        mut arrivals: Vec<ScheduledGenerateArrival>,
+        arrivals: Vec<ScheduledGenerateArrival>,
     ) -> anyhow::Result<Vec<PrioritizedGenerateResult>> {
-        self.require_ort_backend("prioritized request scheduling")?;
-        arrivals.sort_by_key(|arrival| arrival.arrival_step);
-        let total_requests = arrivals.len();
-        let mut next_arrival = 0;
-        let mut generated_steps = 0;
-        let mut active: HashMap<SessionId, Box<ActiveGenerate>> = HashMap::new();
-        let mut results = Vec::with_capacity(total_requests);
-
-        while results.len() < total_requests {
-            while next_arrival < arrivals.len()
-                && arrivals[next_arrival].arrival_step <= generated_steps
-            {
-                let arrival = arrivals[next_arrival].clone();
-                next_arrival += 1;
-                let active_request = match self.prepare_active_generate(arrival.request.clone()) {
-                    Ok(active) => active,
-                    Err(error)
-                        if error
-                            .downcast_ref::<crate::pipeline::PerTokenCursorIneligible>()
-                            .is_some() =>
-                    {
-                        let result = self
-                            .generate_in_session_with_priority_and_callback(
-                                arrival.request.session_id,
-                                arrival.request.request,
-                                arrival.request.priority,
-                                None,
-                                ToolCallPolicy::Disabled,
-                                None,
-                                None,
-                                None,
-                            )
-                            .context(
-                                "the prioritized cursor declined a valid topology and generic \
-                                 workflow execution failed",
-                            )?;
-                        generated_steps += result.token_ids.len();
-                        results.push(PrioritizedGenerateResult {
-                            session_id: arrival.request.session_id,
-                            result,
-                        });
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-                if active
-                    .insert(active_request.session_id, active_request)
-                    .is_some()
-                {
-                    anyhow::bail!("session already has an active generation request");
-                }
-            }
-
-            if results.len() == total_requests {
-                break;
-            }
-
-            let decision = self.scheduler.schedule();
-            self.execute_kv_movement(&decision)?;
-            let mut runnable = Vec::new();
-            for seq in decision
-                .prefill
-                .iter()
-                .chain(decision.swap_in.iter())
-                .chain(decision.decode.iter())
-            {
-                if !decision.preempt.contains(seq) && !runnable.contains(seq) {
-                    runnable.push(*seq);
-                }
-            }
-
-            if runnable.is_empty() {
-                if next_arrival < arrivals.len() {
-                    generated_steps = arrivals[next_arrival].arrival_step;
-                    continue;
-                }
-                anyhow::bail!("scheduler made no runnable decision with active requests remaining");
-            }
-
-            for session_id in runnable {
-                let mut active_request = active.remove(&session_id).with_context(|| {
-                    format!("active request for session {session_id} not found")
-                })?;
-                if let Some(max_tokens) = self.scheduler.running_max_tokens(session_id) {
-                    active_request.budget_cap = self
-                        .scheduler
-                        .running_budget_cap(session_id)
-                        .map(generation_budget_cap);
-                    active_request.options.max_new_tokens = max_tokens;
-                }
-                let step_result = match self.step_active_generate(&mut active_request) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        let rollback = active_request.turn.abort(
-                            self,
-                            session_id,
-                            &mut active_request.state,
-                            crate::pipeline::TurnAbortReason::ExecutionFailure,
-                        );
-                        self.sessions.insert(session_id, active_request.state);
-                        self.scheduler.complete(session_id);
-                        return match rollback {
-                            Ok(_) => Err(error),
-                            Err(rollback) => Err(error.context(format!(
-                                "atomic prioritized turn failed and its baseline restoration \
-                                 also failed: {rollback:#}"
-                            ))),
-                        };
-                    }
-                };
-                generated_steps += 1;
-                if let Some(mut result) = step_result {
-                    let session_id = active_request.session_id;
-                    result.retained_cache_tokens = self.finish_active_generate(active_request)?;
-                    results.push(PrioritizedGenerateResult { session_id, result });
-                } else {
-                    active.insert(session_id, active_request);
-                }
-            }
-        }
-
-        Ok(results)
-    }
-
-    /// Execute the KV-cache movement a scheduler decision calls for.
-    ///
-    /// This is the engine-side counterpart to the scheduler's preemption
-    /// bookkeeping: a `ScheduleDecision::preempt` entry evicts that sequence's
-    /// paged KV off the hot tier (freeing residency for higher-priority work),
-    /// and a `ScheduleDecision::swap_in` entry restores it before the sequence
-    /// runs again. Each sequence movement stages destination stores before
-    /// publication and preserves page identity and bytes (see
-    /// [`PagedKvCache::preempt_sequence`]).
-    ///
-    /// When the scheduler emits neither preemption nor swap-in (the common
-    /// single-sequence / no-pressure path) this is a no-op, keeping normal
-    /// decoding behavior-identical.
-    fn execute_kv_movement(&mut self, decision: &ScheduleDecision) -> anyhow::Result<()> {
-        for seq in &decision.preempt {
-            self.kv_cache
-                .preempt_sequence(*seq)
-                .map_err(|e| anyhow::anyhow!("failed to preempt KV for sequence {seq}: {e}"))?;
-        }
-        for seq in &decision.swap_in {
-            self.kv_cache
-                .restore_sequence(*seq)
-                .map_err(|e| anyhow::anyhow!("failed to restore KV for sequence {seq}: {e}"))?;
-        }
-        Ok(())
+        anyhow::ensure!(
+            self.has_native_decode_session(),
+            "priority arrivals require a Native decoder session"
+        );
+        self.drive_native_arrivals(arrivals)
     }
 }
 

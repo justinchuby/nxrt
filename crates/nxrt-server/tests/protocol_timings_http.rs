@@ -1,10 +1,10 @@
-//! b12855 Messages timings from real Native CPU and explicit ORT execution.
+//! b12855 Messages timings from real Native CPU execution.
 
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
 };
-use nxrt_engine::{EngineConfig, EngineDecodeBackend, NativeDecodeDevice};
+use nxrt_engine::{EngineConfig, NativeDecodeDevice};
 use nxrt_server::{AppState, ParallelWorkerCount, ServerConfig, app};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -23,7 +23,7 @@ fn copy_tree(source: &Path, destination: &Path) {
     }
 }
 
-fn fixture(backend: EngineDecodeBackend) -> (tempfile::TempDir, axum::Router) {
+fn fixture() -> (tempfile::TempDir, axum::Router) {
     let root = tempfile::tempdir().unwrap();
     copy_tree(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm"),
@@ -68,7 +68,6 @@ fn fixture(backend: EngineDecodeBackend) -> (tempfile::TempDir, axum::Router) {
             max_batch: Some(1),
             max_output_tokens: 8,
             engine_config: EngineConfig {
-                decode_backend: backend,
                 native_device: Some(NativeDecodeDevice::Cpu),
                 ..Default::default()
             },
@@ -126,16 +125,16 @@ fn assert_actual_timings(timings: &Value, input_tokens: u64, output_tokens: u64)
 }
 
 #[tokio::test]
-async fn anthropic_buffered_copies_actual_native_and_reference_generation_timings() {
-    for backend in [EngineDecodeBackend::Native, EngineDecodeBackend::Ort] {
-        let (_fixture, router) = fixture(backend);
+async fn anthropic_buffered_copies_actual_native_generation_timings() {
+    {
+        let (_fixture, router) = fixture();
         let response = request(&router, false, false).await;
-        assert_eq!(response.status(), StatusCode::OK, "{backend:?}");
+        assert_eq!(response.status(), StatusCode::OK, "Native");
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let result: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             result["content"][0]["text"], "world world world",
-            "{backend:?}: {result}"
+            "Native: {result}"
         );
         assert_eq!(result["stop_reason"], "max_tokens");
         assert_actual_timings(
@@ -148,11 +147,11 @@ async fn anthropic_buffered_copies_actual_native_and_reference_generation_timing
 
 #[tokio::test]
 async fn anthropic_sse_actual_timings_are_on_final_delta_not_message_stop_or_partial_blocks() {
-    for backend in [EngineDecodeBackend::Native, EngineDecodeBackend::Ort] {
-        let (_fixture, router) = fixture(backend);
+    {
+        let (_fixture, router) = fixture();
         for per_token in [false, true] {
             let response = request(&router, true, per_token).await;
-            assert_eq!(response.status(), StatusCode::OK, "{backend:?}");
+            assert_eq!(response.status(), StatusCode::OK, "Native");
             let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
             let wire = std::str::from_utf8(&bytes).unwrap();
             let events = wire
@@ -162,7 +161,7 @@ async fn anthropic_sse_actual_timings_are_on_final_delta_not_message_stop_or_par
                 .collect::<Vec<_>>();
             assert!(
                 events.iter().all(|event| event["type"] != "error"),
-                "{backend:?}: {wire}"
+                "Native: {wire}"
             );
             assert_eq!(events.last(), Some(&json!({"type":"message_stop"})));
             let starts = events
@@ -194,15 +193,15 @@ async fn anthropic_sse_actual_timings_are_on_final_delta_not_message_stop_or_par
                 .iter()
                 .filter_map(|event| event["delta"]["text"].as_str())
                 .collect::<String>();
-            assert_eq!(text, "world world world", "{backend:?}: {wire}");
+            assert_eq!(text, "world world world", "Native: {wire}");
         }
     }
 }
 
 #[tokio::test]
-async fn responses_sse_copies_real_native_and_reference_timings_at_event_data_only() {
-    for backend in [EngineDecodeBackend::Native, EngineDecodeBackend::Ort] {
-        let (_fixture, router) = fixture(backend);
+async fn responses_sse_copies_real_native_timings_at_event_data_only() {
+    {
+        let (_fixture, router) = fixture();
         for stream in [false, true] {
             for per_token in [false, true] {
                 let body = json!({"input":"hello","max_output_tokens":3,"temperature":0,"stream":stream,"timings_per_token":per_token});
@@ -216,7 +215,7 @@ async fn responses_sse_copies_real_native_and_reference_timings_at_event_data_on
                     )
                     .await
                     .unwrap();
-                assert_eq!(response.status(), StatusCode::OK, "{backend:?}");
+                assert_eq!(response.status(), StatusCode::OK, "Native");
                 let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
                 if !stream {
                     let result: Value = serde_json::from_slice(&bytes).unwrap();
@@ -292,7 +291,7 @@ async fn responses_sse_copies_real_native_and_reference_timings_at_event_data_on
                     .filter(|event| event["type"] == "response.output_text.delta")
                     .map(|event| event["delta"].as_str().unwrap())
                     .collect::<String>();
-                assert_eq!(text, "world world world", "{backend:?}: {wire}");
+                assert_eq!(text, "world world world", "Native: {wire}");
             }
         }
     }

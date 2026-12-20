@@ -148,15 +148,10 @@ fn shape_specific_diagnostics_are_uniform() -> anyhow::Result<()> {
     // components intentionally build no ORT sessions, but retain their
     // backend-neutral graph I/O diagnostics.
     let workflow_models = workflow.models()?;
-    assert!(workflow_models.sessions.is_empty());
+
     assert_eq!(
+        workflow_models.graph_io_metadata.keys().collect::<Vec<_>>(),
         workflow_models
-            .assets
-            .graph_io_metadata
-            .keys()
-            .collect::<Vec<_>>(),
-        workflow_models
-            .assets
             .directory
             .model_paths
             .keys()
@@ -164,7 +159,7 @@ fn shape_specific_diagnostics_are_uniform() -> anyhow::Result<()> {
         "Native retains graph diagnostics for every declared workflow component"
     );
     assert!(
-        decoder.models()?.sessions.is_empty(),
+        decoder.models()?.graph_io_metadata.is_empty(),
         "the decode core holds this package's one graph, so the interpreter builds no component \
          session for it"
     );

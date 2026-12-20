@@ -130,8 +130,6 @@ try {
       "serve",
       dir,
       "--metrics",
-      "--backend",
-      "native",
       "--parallel",
       "1",
       "--addr",

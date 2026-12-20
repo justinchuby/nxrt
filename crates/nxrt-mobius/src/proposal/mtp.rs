@@ -263,3 +263,84 @@ impl MtpHeadSignature {
         .map(|(signature, _, _)| signature))
     }
 }
+
+/// The resolved decode ABI with an MTP sidecar's target hidden output filled in.
+///
+/// `None` unless the package resolves an ABI that names no hidden output *and*
+/// the model directory declares an MTP sidecar that names one, so every other
+/// model keeps exactly the ABI it resolved.
+pub fn target_decoder_abi(
+    metadata: &nxrt_metadata::InferenceMetadata,
+) -> Option<nxrt_metadata::DecoderAbi> {
+    let io = metadata.decoder_io()?;
+    let speculative = metadata.speculative.as_ref()?;
+    let nxrt_metadata::SpeculativeProposalExecution::RecurrentHead { target_hidden, .. } =
+        &speculative.proposal_execution
+    else {
+        return None;
+    };
+    decoder_io_seeded_with(io, &target_hidden.output)
+}
+
+/// Name `target_hidden_output` as the ABI's hidden output, or decline.
+///
+/// Declines when the ABI already names one -- a declared port is authoritative
+/// and a sidecar must not redirect the target's own contract -- and when the
+/// sidecar names nothing, which would otherwise install an empty port name that
+/// reads as "declared" everywhere downstream.
+fn decoder_io_seeded_with(
+    io: &nxrt_metadata::DecoderAbi,
+    target_hidden_output: &str,
+) -> Option<nxrt_metadata::DecoderAbi> {
+    if !io.hidden_output.as_deref().unwrap_or_default().is_empty() {
+        return None;
+    }
+    if target_hidden_output.is_empty() {
+        return None;
+    }
+    let mut seeded = io.clone();
+    seeded.hidden_output = Some(target_hidden_output.to_string());
+    Some(seeded)
+}
+
+#[cfg(test)]
+mod mtp_seed_tests {
+    use super::*;
+
+    fn io_with_hidden_output(hidden_output: Option<&str>) -> nxrt_metadata::DecoderAbi {
+        let mut value = serde_json::json!({});
+        if let Some(name) = hidden_output {
+            value["hidden_output"] = serde_json::json!(name);
+        }
+        serde_json::from_value(value).expect("model io spec parses")
+    }
+
+    /// The seed the sidecar names has to reach the ABI, or the native session
+    /// never records the hidden state the draft head is supposed to consume.
+    #[test]
+    fn a_sidecar_seed_names_the_hidden_output_an_abi_left_unset() {
+        let io = io_with_hidden_output(None);
+
+        let seeded = decoder_io_seeded_with(&io, "hidden_states").expect("seed applies");
+
+        assert_eq!(seeded.hidden_output.as_deref(), Some("hidden_states"));
+    }
+
+    /// A declared port is authoritative: a sidecar must not redirect the
+    /// target's own contract at load time.
+    #[test]
+    fn a_declared_hidden_output_outranks_the_sidecar_seed() {
+        let io = io_with_hidden_output(Some("last_hidden_state"));
+
+        assert!(decoder_io_seeded_with(&io, "hidden_states").is_none());
+    }
+
+    /// An empty seed must decline rather than install `""`, which would read as
+    /// a declared port everywhere downstream.
+    #[test]
+    fn an_unnamed_seed_declines_instead_of_declaring_an_empty_port() {
+        let io = io_with_hidden_output(None);
+
+        assert!(decoder_io_seeded_with(&io, "").is_none());
+    }
+}

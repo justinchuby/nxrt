@@ -1,0 +1,24 @@
+[package]
+name = "nxrt-cuda-sampling"
+description = "CUDA logits reduction and sampling kernels for Native workflows and reference tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["cuda-13000"]
+cuda-12060 = ["cudarc/cuda-12060", "nxrt-cuda-version-guard/cuda-12060"]
+cuda-12080 = ["cudarc/cuda-12080", "nxrt-cuda-version-guard/cuda-12080"]
+cuda-12090 = ["cudarc/cuda-12090", "nxrt-cuda-version-guard/cuda-12090"]
+cuda-13000 = ["cudarc/cuda-13000", "nxrt-cuda-version-guard/cuda-13000"]
+
+[dependencies]
+nxrt-ir = { workspace = true }
+nxrt-cuda-version-guard = { path = "../nxrt-cuda-version-guard", version = "=0.1.0-dev.9", features = ["cuda"] }
+cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading"] }
+tracing.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -22,8 +22,7 @@
 //!   module (behind the `python` feature). The wheel ships a Python console
 //!   entry point (`nxrt_server:main`) that calls [`run`] through `_run_cli`.
 //!   Native execution is the default and needs no ONNX Runtime installation.
-//!   The launcher provides optional library-path hints without importing ORT;
-//!   only explicit reference execution selects and loads that support library.
+//!   The launcher locates the optional MLX plugin without importing it.
 //!   The standalone binary uses the same Native-default execution policy.
 
 use anyhow::Context as _;
@@ -237,7 +236,7 @@ impl ProfileArgs {
 
     /// Turn on the engine's stage profiler and timeline tracer.
     ///
-    /// Both are read once from the environment by the runtime config, so this
+    /// The tracer reads both from the environment on first use, so this
     /// must run before any engine call. It is called from `run` before the
     /// command dispatches, while the process is still single-threaded.
     fn install(&self) {
@@ -268,7 +267,7 @@ impl ProfileArgs {
     /// startup. The timeline does not: a session can pick a destination later
     /// with `/profile trace`, and having asked for one *is* the request.
     fn emit_when(&self, show_text: bool, profile: &mut RunProfile) -> anyhow::Result<()> {
-        let trace = nxrt_decode::profile::trace_destination();
+        let trace = nxrt_tracer::profile::trace_destination();
         if !self.requested() && !show_text && trace.is_none() {
             return Ok(());
         }
@@ -936,7 +935,7 @@ mod tests {
             .expect_err("cuda is an execution provider, not a decode backend")
             .to_string();
 
-        assert!(error.contains("native or ort"), "{error}");
+        assert!(error.contains("--backend"), "{error}");
     }
 
     #[test]
@@ -961,7 +960,6 @@ mod tests {
 
         match parsed.command {
             Commands::Generate(args) => {
-                assert_eq!(args.engine.backend, EngineDecodeBackend::Native);
                 assert_eq!(
                     args.engine.to_config().unwrap().decode_backend,
                     EngineDecodeBackend::Native
@@ -972,16 +970,12 @@ mod tests {
     }
 
     #[test]
-    fn backend_rejection_explains_supported_values() {
-        let error = Cli::try_parse_from(["nxrt", "generate", "./m", "hi", "--backend", "cuda"])
-            .expect_err("cuda is an execution provider, not a decode backend")
-            .to_string();
-
-        assert!(
-            error.contains("What: \"cuda\" is not a decode backend"),
-            "{error}"
-        );
-        assert!(error.contains("How: use native or ort."), "{error}");
+    fn generate_rejects_retired_backend_option() {
+        for value in ["native", "auto", "ort"] {
+            let error = Cli::try_parse_from(["nxrt", "generate", "./m", "hi", "--backend", value])
+                .unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+        }
     }
 
     #[test]
@@ -1126,9 +1120,8 @@ mod tests {
 
 /// PyO3 extension module backing the `nxrt-server` wheel.
 ///
-/// The console entry point discovers optional runtime paths without importing
-/// their packages, then calls `_run_cli(sys.argv)`. Rust selects Native by
-/// default; explicit ORT reference runs load the optional library on demand.
+/// The console entry point discovers the optional MLX plugin, then calls
+/// `_run_cli(sys.argv)` to execute the same Native commands as the binary.
 #[cfg(feature = "python")]
 #[pyo3::pymodule]
 fn _nxrt_server(module: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
@@ -1219,8 +1212,6 @@ mod webui_cli_tests {
             "12",
             "--cpu-cores",
             "2",
-            "--backend",
-            "native",
         ])
         .unwrap();
         let Commands::Transcribe(args) = cli.command else {
@@ -1238,7 +1229,7 @@ mod webui_cli_tests {
         assert_eq!(args.channels, 2);
         assert_eq!(args.max_new_tokens, Some(12));
         assert_eq!(args.cpu.cpu_cores.map(NonZeroUsize::get), Some(2));
-        assert_eq!(args.engine.backend, EngineDecodeBackend::Native);
+
         assert_eq!(
             args.engine.to_config().unwrap().decode_backend,
             EngineDecodeBackend::Native

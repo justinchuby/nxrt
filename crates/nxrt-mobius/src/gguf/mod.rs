@@ -23,6 +23,7 @@ mod package_functions;
 pub use package_functions::package_gguf_functions;
 mod scaled_dense;
 mod source_values;
+pub mod speculative;
 pub use companion::CompanionModelConfig;
 mod dense;
 pub mod dflash;

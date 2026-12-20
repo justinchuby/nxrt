@@ -92,7 +92,7 @@ rollback and device lifetimes. Mobius never constructs an execution session.
 
 | Former Rust import | Owner |
 | --- | --- |
-| `nxrt_ort::profile`, `prof_span!` | `nxrt_decode::profile`, `nxrt_decode::prof_span!` |
+| `nxrt_ort::profile`, `prof_span!` | `nxrt_tracer::profile`, `nxrt_tracer::prof_span!` |
 | `nxrt_ort::ModelPackageSelection` | `onnx_model_package::SelectionRequest` |
 | `nxrt_ort::DeviceSampleParams` | `nxrt_ir::sample_logits::DeviceSampleParams` |
 | Both draft KV mode enums | `nxrt_metadata::ProposalCacheMode` |
@@ -132,12 +132,11 @@ and `MaskedBlockLayout` in place of `DFlashBlockLayout`.
 
 ### Explicit execution during migration
 
-The Engine no longer scans ONNX nodes to select a backend. Omit
-`--backend auto` and use the default Native runner. The Rust configuration
-types have no Auto variant. Engine construction uses the supplied options
-and ignores `ONNX_GENAI_BACKEND`. During migration the CLI parser and
-explicit reference comparisons can still request ORT. Device discovery
-remains independent of this change.
+The Engine no longer scans ONNX nodes to select a backend. Remove `--backend` from CLI commands and `backend` from server presets.
+The CLI ignores `ONNX_GENAI_BACKEND`. Select hardware with `--device`.
+The server wheel no longer ships ORT extras or discovers reference libraries.
+Use `cargo test -p nxrt-engine --test native_workflow_parity` with an ORT
+installation for explicit differential testing during migration.
 
 ### Parallel service workers
 
@@ -162,3 +161,104 @@ Multimodal setup uses the same limits and directory throughout inspection.
 Reference sessions can supply their own ports without re-parsing a graph.
 During migration the workflow executor still holds its session resources
 alongside these assets.
+
+### Distribution boundary
+
+The CLI, Python and C entry points delegate to Native. The Python packages
+no longer offer `ort` or `ort-cuda` extras. Remove the matching Cargo feature
+from CLI, Python and GenAI C builds. C signatures and Python call signatures
+stay unchanged. The Python CUDA plugin path still shares CUDA transfer
+and reduction code with the engine during migration.
+
+### CUDA workflow tensors
+
+The `cuda-workflow` feature enables transfers through `nxrt-cuda-memory`
+and reductions through `nxrt-cuda-sampling`. Native CUDA and the Python CUDA
+plugin build use this feature without enabling the ORT CUDA allocator.
+The sampler accepts contiguous device logits and returns token IDs. The
+producer retains the buffer until the synchronous read completes. Native
+plugin decode can continue to dispatch SampleLogits to its selected EP.
+The reference benchmark enables the captured ORT CUDA path separately.
+
+### Priority scheduling
+
+The Native priority driver uses the same committed token boundary as streaming.
+It suspends the workflow cursor with its sampler and processors. Switching
+conversations retains the physical decoder state under the Host memory
+governor. Resumption requires the exact retained boundary. The paged ORT
+reference counts hot-page evictions separately. A Native owner switch does
+not increment those counters.
+
+A speculative block, auxiliary workflow or request with bound adapters runs
+as one admitted request. If a peer fails, scheduler reservations are cancelled
+and already committed Native prefixes remain part of their conversations.
+
+### Inspecting components and embedding outputs
+
+`Engine::models()?` returns a borrowed `nxrt_model_io::PipelineAssets`.
+Access `directory`, `graph_io_metadata` and `tokenizer_for` directly.
+The previous `.assets` indirection and public session map are gone.
+For execution diagnostics use `execution_provider_status` and
+`native_component_run_count`. The engine retains its execution resources.
+
+Use the declared embedding workflow where available. Decoder hidden-state
+extraction uses Native CPU. The differential test constructs the reference
+feeds directly and checks pooling against the full hidden-state output.
+
+### Continuous batches
+
+The loaded Native session reports the number of live sequences it can
+support. Persistent device batches execute a fused forward. Interleaved
+slots hold independent decoder state and share a worker. A single-sequence
+session can still run a list of requests in isolation. No ORT model-shape
+heuristic participates in this choice.
+
+A retired batch row reports zero retained cache tokens because the slot is
+free to accept another request. An isolated request may retain its processed
+prefix. Differential tests check both cache contracts and compare generation
+results independently of timing.
+
+### Prompt evaluation and local KV exchange
+
+Prompt-only requests use the same Native owner and turn transaction as
+generation. A full prefill hit can skip all computation. Generation keeps
+at least the final input token for logits. Cold starts skip connector reads.
+Only committed, reusable prefixes are published.
+
+The optional local connector stores uniform dynamic FP32 attention rows.
+The loader checks every state port, rejects recurrent or conditional state
+and keeps the default null connector independent of this restriction.
+Persistent CPU bindings retain their physical head stride when moving
+individual chunks. Connector isolation still partitions keys by session
+or explicit shared domain. This exchange is separate from the tiered
+full-state checkpoint codec.
+
+### Speculative companions
+
+Mobius resolves GGUF target and draft compatibility, graph inputs, hidden
+width, layer order, vocabulary mapping and weight aliases. Engine admits
+the source files and owns sessions, memory limits, verification, rollback
+and token generation. The metadata crate only describes portable contracts.
+Old wire discriminators remain readable.
+
+### Serving validation
+
+Run HTTP contracts through Native. For package selection, the explicit
+`ort_reference_package_lifecycle` test opens the CPU candidate through a
+test-only ORT session, builds independent input tensors and checks the
+two-token result against Native on both selected and unpruned packages.
+
+The HTTP driver sends the full rendered prompt. A session hit saves prompt
+work without appending the previous turn a second time. In continuous
+batching, report each physical interleaved row forward separately. Busy
+slots count all active requests when a forward runs. Two active CPU slots
+can therefore yield two busy slots per forward with one row advancing.
+
+### Reference benchmarks
+
+Use `profile_native` for product measurements and `profile_decode` for
+the direct ORT reference. The comparison tools open an independent ORT
+session. They share sampling primitives with Native but omit product
+scheduling and output transactions, so timings include different host
+work. Both multi-turn arms render the whole conversation. Compare token
+IDs before reusing a prefix and replay the last unprocessed token once.

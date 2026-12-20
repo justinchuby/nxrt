@@ -1,19 +1,13 @@
 //! Device-side token sampling for captured decode.
 //!
-//! In the captured decode loop the model's `logits [1, 1, vocab]` output is the
-//! only tensor we need to reduce to a single winning token id. When the logits
-//! buffer is CPU-allocated, ORT copies the entire vocabulary (e.g. 151,936 f16 =
-//! ~300 KiB) host-side every token inside `RunWithBinding`, and we then sample on
-//! the host. onnxruntime-genai avoids this by keeping logits on the GPU and
-//! reducing them with custom CUDA kernels; this module does the same.
-//! [`DeviceSampler`] is the extension point for compute backends;
-//! [`CudaSampler`] provides the CUDA implementation.
+//! Native and reference callers share a CUDA primary context and keep
+//! logits on the producing device until reduction completes.
 //!
 //! The sampler applies the device-portable pipeline — temperature, top-k, top-p,
 //! min-p, then greedy (argmax) or categorical selection — entirely on the device
 //! pointer, copying back only the 4-byte token id(s). History-dependent
 //! processors (repetition/frequency/presence penalties, grammar constraints,
-//! stop sequences) and logprobs remain host-side; [`DeviceSampler::copy_row_to_host`]
+//! stop sequences) and logprobs remain host-side; [`CudaSampler::copy_row_to_host`]
 //! serves those by copying the full row on demand.
 //!
 //! ## Context sharing
@@ -38,66 +32,15 @@ use std::sync::Mutex;
 use cudarc::driver::sys::CUdeviceptr;
 use cudarc::driver::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 
-use crate::error::{OrtError, Result};
-use nxrt_model_io::DataType;
+use nxrt_cuda_version_guard as _;
+use nxrt_ir::DataType;
 
+#[derive(Debug, thiserror::Error)]
+#[error("CUDA sampling failed: {0}")]
+pub struct SamplingError(String);
+
+type Result<T> = std::result::Result<T, SamplingError>;
 use nxrt_ir::sample_logits::DeviceSampleParams;
-
-/// Device-side token selection over logits that remain in device memory.
-///
-/// Compute backends implement this interface to reduce `[rows, vocab]` logits to
-/// one token id per row — applying temperature/top-k/top-p/min-p and the final
-/// greedy or categorical pick — without copying the full vocabulary to the host.
-pub(crate) trait DeviceSampler: Send {
-    /// Argmax each contiguous `vocab`-element row in the device logits buffer,
-    /// returning one token id per row in a single launch.
-    fn argmax_rows(
-        &self,
-        dtype: DataType,
-        ptr_addr: usize,
-        rows: usize,
-        vocab: usize,
-    ) -> Result<Vec<u32>>;
-
-    /// Select one token id per row from the device logits buffer at `ptr_addr`,
-    /// applying `params` on-device.
-    fn sample(
-        &self,
-        dtype: DataType,
-        ptr_addr: usize,
-        rows: usize,
-        vocab: usize,
-        params: &DeviceSampleParams,
-    ) -> Result<Vec<u32>>;
-
-    /// Select a single token id from one `vocab`-element row at `ptr_addr`.
-    ///
-    /// This is the captured single-token decode hot path: implementations should
-    /// avoid per-call heap allocation. The default forwards to [`Self::sample`]
-    /// for backends that do not specialise the single-row case.
-    fn sample_one(
-        &self,
-        dtype: DataType,
-        ptr_addr: usize,
-        vocab: usize,
-        params: &DeviceSampleParams,
-    ) -> Result<u32> {
-        let ids = self.sample(dtype, ptr_addr, 1, vocab, params)?;
-        ids.first()
-            .copied()
-            .ok_or_else(|| OrtError::Cuda("device sampler returned no token for single row".into()))
-    }
-
-    fn copy_row_to_host(
-        &self,
-        dtype: DataType,
-        ptr_addr: usize,
-        len: usize,
-        dst: &mut [u8],
-    ) -> Result<()>;
-
-    fn name(&self) -> &str;
-}
 
 /// Threads per block. One block reduces the whole row via a grid-stride loop
 /// then a shared-memory tree reduction, so this is also the shared-array width.
@@ -718,7 +661,7 @@ extern "C" __global__ void sample_f32(const float* x, int rows, int vocab,
 
 /// A compiled, ready-to-launch on-device sampler bound to device 0's primary
 /// context. Cheap to hold; NVRTC compilation happens once at construction.
-pub(crate) struct CudaSampler {
+pub struct CudaSampler {
     ctx: std::sync::Arc<CudaContext>,
     stream: std::sync::Arc<CudaStream>,
     f_f16: CudaFunction,
@@ -800,24 +743,24 @@ unsafe impl Sync for CudaSampler {}
 impl CudaSampler {
     /// Initialise the primary context on device `ordinal`, compile the sampler
     /// module, and allocate the initial result scratch.
-    pub(crate) fn new(ordinal: usize) -> Result<Self> {
+    pub fn new(ordinal: usize) -> Result<Self> {
         // cudarc's dynamic entry points panic when a library is absent. Probe
         // first so CPU-only hosts receive the ordinary capability error.
         // SAFETY: these probes only load/unload the driver/compiler libraries;
         // no device pointers or CUDA entry points are accessed.
         if !unsafe { cudarc::driver::sys::is_culib_present() } {
-            return Err(OrtError::Cuda(format!(
+            return Err(SamplingError(format!(
                 "device sampler on CUDA device {ordinal} requires the CUDA driver library, which could not be loaded; install a compatible NVIDIA driver or select host sampling"
             )));
         }
         // SAFETY: as above, this only probes the compiler shared library.
         if !unsafe { cudarc::nvrtc::sys::is_culib_present() } {
-            return Err(OrtError::Cuda(format!(
+            return Err(SamplingError(format!(
                 "device sampler on CUDA device {ordinal} requires the NVRTC library, which could not be loaded; install a compatible CUDA NVRTC library on the loader path or select host sampling"
             )));
         }
         let ctx = CudaContext::new(ordinal)
-            .map_err(|e| OrtError::Cuda(format!("CudaContext::new({ordinal}): {e:?}")))?;
+            .map_err(|e| SamplingError(format!("CudaContext::new({ordinal}): {e:?}")))?;
         let stream = ctx.default_stream();
 
         // Build and load device code the *driver* can actually accept. See
@@ -828,48 +771,48 @@ impl CudaSampler {
         let module = load_kernels_for_device(&ctx, ARGMAX_SRC, "argmax", capability)?;
         let f_f16 = module
             .load_function("argmax_f16")
-            .map_err(|e| OrtError::Cuda(format!("load argmax_f16: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("load argmax_f16: {e:?}")))?;
         let f_bf16 = module
             .load_function("argmax_bf16")
-            .map_err(|e| OrtError::Cuda(format!("load argmax_bf16: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("load argmax_bf16: {e:?}")))?;
         let f_f32 = module
             .load_function("argmax_f32")
-            .map_err(|e| OrtError::Cuda(format!("load argmax_f32: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("load argmax_f32: {e:?}")))?;
         let f_part_f16 = module
             .load_function("argmax_part_f16")
-            .map_err(|e| OrtError::Cuda(format!("load argmax_part_f16: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("load argmax_part_f16: {e:?}")))?;
         let f_part_bf16 = module
             .load_function("argmax_part_bf16")
-            .map_err(|e| OrtError::Cuda(format!("load argmax_part_bf16: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("load argmax_part_bf16: {e:?}")))?;
         let f_part_f32 = module
             .load_function("argmax_part_f32")
-            .map_err(|e| OrtError::Cuda(format!("load argmax_part_f32: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("load argmax_part_f32: {e:?}")))?;
         let f_join = module
             .load_function("argmax_join")
-            .map_err(|e| OrtError::Cuda(format!("load argmax_join: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("load argmax_join: {e:?}")))?;
 
         // Second module: the non-greedy sampling pipeline.
         let sample_module = load_kernels_for_device(&ctx, SAMPLE_SRC, "sample", capability)?;
         let f_sample_f16 = sample_module
             .load_function("sample_f16")
-            .map_err(|e| OrtError::Cuda(format!("load sample_f16: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("load sample_f16: {e:?}")))?;
         let f_sample_bf16 = sample_module
             .load_function("sample_bf16")
-            .map_err(|e| OrtError::Cuda(format!("load sample_bf16: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("load sample_bf16: {e:?}")))?;
         let f_sample_f32 = sample_module
             .load_function("sample_f32")
-            .map_err(|e| OrtError::Cuda(format!("load sample_f32: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("load sample_f32: {e:?}")))?;
 
         // SAFETY: primary context is current after `CudaContext::new`; we own
         // this allocation and free it in `Drop`.
         let ptr = unsafe { cudarc::driver::result::malloc_sync(4) }
-            .map_err(|e| OrtError::Cuda(format!("alloc argmax scratch: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("alloc argmax scratch: {e:?}")))?;
         // SAFETY: same context; freed in `Drop`. Grown on first non-greedy call.
         let work_ptr = unsafe { cudarc::driver::result::malloc_sync(4) }
-            .map_err(|e| OrtError::Cuda(format!("alloc sample scratch: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("alloc sample scratch: {e:?}")))?;
         // SAFETY: same context; freed in `Drop`. Grown on the first split argmax.
         let part_ptr = unsafe { cudarc::driver::result::malloc_sync(8) }
-            .map_err(|e| OrtError::Cuda(format!("alloc argmax part scratch: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("alloc argmax part scratch: {e:?}")))?;
 
         Ok(Self {
             ctx,
@@ -897,39 +840,14 @@ impl CudaSampler {
     }
 }
 
-/// Argmax rows of a device-resident logits buffer, without staging them on the
-/// host.
-///
-/// A caller holding a device tensor and wanting only the winning token id per
-/// row is asking for four bytes back, not a vocabulary. Copying the buffer down
-/// to argmax it on the host is the single largest per-token transfer in a
-/// speculative proposal (≈300 KiB at vocab 151936 in f16), and it is entirely
-/// avoidable: the same kernel the decode fast path already uses reads an ORT
-/// device pointer directly.
-///
-/// `ptr_addr` must be a device pointer on `device` — [`Value::data_ptr_addr`]
-/// of a value whose [`Value::is_host_resident`] is false. Ties resolve to the
-/// lowest index and NaN is ignored, matching [`Value::argmax_last_row`], so a
-/// caller can substitute one for the other without changing which token comes
-/// out.
-#[cfg(feature = "cuda")]
-pub fn device_argmax_rows(
-    device: usize,
-    dtype: DataType,
-    ptr_addr: usize,
-    rows: usize,
-    vocab: usize,
-) -> Result<Vec<u32>> {
-    CudaSampler::new(device)?.argmax_rows(dtype, ptr_addr, rows, vocab)
-}
-
 impl CudaSampler {
-    /// Argmax each of `rows` contiguous `vocab`-element rows in the device buffer
-    /// at `ptr_addr` (a device pointer, e.g. from
-    /// [`crate::value::Value::data_ptr_addr`]), returning one token id per row.
-    /// Synchronizes the context first so all of ORT's just-issued decode work
-    /// (which wrote these logits) is visible to the kernel.
-    pub(crate) fn argmax_rows(
+    /// Return the winning token per row. Ties go to the first index.
+    ///
+    /// # Safety
+    /// The caller must keep `rows * vocab` contiguous initialized elements of
+    /// `dtype` at `ptr_addr` on this CUDA device alive and free of concurrent
+    /// writes for the duration of the call.
+    pub unsafe fn argmax_rows(
         &self,
         dtype: DataType,
         ptr_addr: usize,
@@ -961,11 +879,10 @@ impl CudaSampler {
         let mut out = self.out.lock().expect("cuda argmax scratch poisoned");
         self.ctx
             .bind_to_thread()
-            .map_err(|e| OrtError::Cuda(format!("bind context: {e:?}")))?;
-        // ORT's CUDA EP synchronizes its compute stream at the end of each
-        // `Run`, so this device-wide wait is a zero-cost correctness guard.
+            .map_err(|e| SamplingError(format!("bind context: {e:?}")))?;
+        // Producers can use a different stream. Join their writes before reading.
         cudarc::driver::result::ctx::synchronize()
-            .map_err(|e| OrtError::Cuda(format!("ctx synchronize: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("ctx synchronize: {e:?}")))?;
         out.ensure(rows)?;
 
         let func = match dtype {
@@ -973,16 +890,16 @@ impl CudaSampler {
             DataType::BFloat16 => &self.f_bf16,
             DataType::Float32 => &self.f_f32,
             other => {
-                return Err(OrtError::Cuda(format!(
+                return Err(SamplingError(format!(
                     "device argmax unsupported logits dtype {other:?}"
                 )));
             }
         };
         let x_ptr = ptr_addr as CUdeviceptr;
         let rows_i = i32::try_from(rows)
-            .map_err(|_| OrtError::Cuda(format!("row count {rows} exceeds i32")))?;
+            .map_err(|_| SamplingError(format!("row count {rows} exceeds i32")))?;
         let vocab_i = i32::try_from(vocab)
-            .map_err(|_| OrtError::Cuda(format!("vocab {vocab} exceeds i32")))?;
+            .map_err(|_| SamplingError(format!("vocab {vocab} exceeds i32")))?;
         let parts = parts_override.unwrap_or_else(|| argmax_parts(vocab));
         if parts > 1 {
             // Split path: `parts` blocks scan each row in parallel, then one
@@ -996,7 +913,7 @@ impl CudaSampler {
             let mut scratch = self.parts.lock().expect("cuda argmax parts poisoned");
             let pairs = rows
                 .checked_mul(parts)
-                .ok_or_else(|| OrtError::Cuda("argmax part count overflow".into()))?;
+                .ok_or_else(|| SamplingError("argmax part count overflow".into()))?;
             scratch.ensure(pairs)?;
             let parts_i = parts as i32;
             let pval = scratch.ptr;
@@ -1019,7 +936,7 @@ impl CudaSampler {
             // `x_ptr` covers `rows * vocab` elements and the scratch holds
             // `rows * parts` pairs.
             unsafe { builder.launch(part_cfg) }
-                .map_err(|e| OrtError::Cuda(format!("launch argmax part: {e:?}")))?;
+                .map_err(|e| SamplingError(format!("launch argmax part: {e:?}")))?;
             let join_cfg = LaunchConfig {
                 grid_dim: (rows_i as u32, 1, 1),
                 block_dim: (BLOCK, 1, 1),
@@ -1036,7 +953,7 @@ impl CudaSampler {
             // both scratch halves hold `rows * parts` live slots and `out.ptr`
             // holds `rows` i32 slots.
             unsafe { builder.launch(join_cfg) }
-                .map_err(|e| OrtError::Cuda(format!("launch argmax join: {e:?}")))?;
+                .map_err(|e| SamplingError(format!("launch argmax join: {e:?}")))?;
         } else {
             let cfg = LaunchConfig {
                 grid_dim: (rows_i as u32, 1, 1),
@@ -1049,17 +966,17 @@ impl CudaSampler {
             // its (const T*, int, int, int*) signature; `x_ptr` is a live device
             // buffer of `rows * vocab` elements and `out.ptr` holds `rows` i32 slots.
             unsafe { builder.launch(cfg) }
-                .map_err(|e| OrtError::Cuda(format!("launch argmax: {e:?}")))?;
+                .map_err(|e| SamplingError(format!("launch argmax: {e:?}")))?;
         }
 
         let bytes =
             unsafe { std::slice::from_raw_parts_mut(out_idx.as_mut_ptr().cast::<u8>(), rows * 4) };
         // SAFETY: `out.ptr` holds `rows` live i32 slots; `bytes` covers them.
         unsafe { cudarc::driver::result::memcpy_dtoh_sync(bytes, out.ptr) }
-            .map_err(|e| OrtError::Cuda(format!("copy argmax result: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("copy argmax result: {e:?}")))?;
         self.stream
             .synchronize()
-            .map_err(|e| OrtError::Cuda(format!("stream synchronize: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("stream synchronize: {e:?}")))?;
         Ok(())
     }
 
@@ -1073,7 +990,8 @@ impl CudaSampler {
     /// (`rows > 1`) each verified position is still sampled from its own
     /// (correctly filtered/renormalized) distribution, just sharing the single
     /// draw value — a deliberate, documented simplification.
-    pub(crate) fn sample_rows(
+    #[cfg(test)]
+    fn sample_rows(
         &self,
         dtype: DataType,
         ptr_addr: usize,
@@ -1087,7 +1005,7 @@ impl CudaSampler {
     }
 
     /// Sample into a caller-owned `out_idx` slice (`len == rows`), avoiding the
-    /// per-call heap allocation of [`Self::sample_rows`]; see [`Self::argmax_into`].
+    /// per-call heap allocation of a result vector. See [`Self::argmax_into`].
     fn sample_into(
         &self,
         dtype: DataType,
@@ -1101,20 +1019,20 @@ impl CudaSampler {
             return Ok(());
         }
         if vocab == 0 {
-            return Err(OrtError::Cuda("device sample requires vocab > 0".into()));
+            return Err(SamplingError("device sample requires vocab > 0".into()));
         }
         debug_assert_eq!(out_idx.len(), rows);
         let mut out = self.out.lock().expect("cuda sample out scratch poisoned");
         let mut work = self.work.lock().expect("cuda sample work scratch poisoned");
         self.ctx
             .bind_to_thread()
-            .map_err(|e| OrtError::Cuda(format!("bind context: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("bind context: {e:?}")))?;
         cudarc::driver::result::ctx::synchronize()
-            .map_err(|e| OrtError::Cuda(format!("ctx synchronize: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("ctx synchronize: {e:?}")))?;
         out.ensure(rows)?;
         let work_slots = rows
             .checked_mul(vocab)
-            .ok_or_else(|| OrtError::Cuda("sample scratch size overflow".into()))?;
+            .ok_or_else(|| SamplingError("sample scratch size overflow".into()))?;
         work.ensure(work_slots)?;
 
         let func = match dtype {
@@ -1122,16 +1040,16 @@ impl CudaSampler {
             DataType::BFloat16 => &self.f_sample_bf16,
             DataType::Float32 => &self.f_sample_f32,
             other => {
-                return Err(OrtError::Cuda(format!(
+                return Err(SamplingError(format!(
                     "device sample unsupported logits dtype {other:?}"
                 )));
             }
         };
         let x_ptr = ptr_addr as CUdeviceptr;
         let rows_i = i32::try_from(rows)
-            .map_err(|_| OrtError::Cuda(format!("row count {rows} exceeds i32")))?;
+            .map_err(|_| SamplingError(format!("row count {rows} exceeds i32")))?;
         let vocab_i = i32::try_from(vocab)
-            .map_err(|_| OrtError::Cuda(format!("vocab {vocab} exceeds i32")))?;
+            .map_err(|_| SamplingError(format!("vocab {vocab} exceeds i32")))?;
         let temperature = params.temperature;
         // Clamp `top_k` into `[0, vocab]` (the kernel treats `>= vocab` as
         // disabled) and into i32 range.
@@ -1170,16 +1088,16 @@ impl CudaSampler {
         // signature; `x_ptr` is a live `rows * vocab` device buffer, `work.ptr`
         // holds `rows * vocab` f32 slots and `out.ptr` holds `rows` i32 slots.
         unsafe { builder.launch(cfg) }
-            .map_err(|e| OrtError::Cuda(format!("launch sample: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("launch sample: {e:?}")))?;
 
         let bytes =
             unsafe { std::slice::from_raw_parts_mut(out_idx.as_mut_ptr().cast::<u8>(), rows * 4) };
         // SAFETY: `out.ptr` holds `rows` live i32 slots; `bytes` covers them.
         unsafe { cudarc::driver::result::memcpy_dtoh_sync(bytes, out.ptr) }
-            .map_err(|e| OrtError::Cuda(format!("copy sample result: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("copy sample result: {e:?}")))?;
         self.stream
             .synchronize()
-            .map_err(|e| OrtError::Cuda(format!("stream synchronize: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("stream synchronize: {e:?}")))?;
         Ok(())
     }
 
@@ -1187,7 +1105,11 @@ impl CudaSampler {
     /// winning id into a stack `[i32; 1]` and returns it as a scalar, so a decode
     /// step performs **no** token-selection heap allocation (neither the `i32`
     /// index vec nor the returned `u32` vec of the multi-row path).
-    pub(crate) fn sample_one(
+    ///
+    /// # Safety
+    /// `ptr_addr` must reference a live contiguous row of `vocab` initialized
+    /// elements of `dtype` on this device, with no concurrent writes.
+    pub unsafe fn sample_one(
         &self,
         dtype: DataType,
         ptr_addr: usize,
@@ -1204,17 +1126,8 @@ impl CudaSampler {
     }
 }
 
-impl DeviceSampler for CudaSampler {
-    fn argmax_rows(
-        &self,
-        dtype: DataType,
-        ptr_addr: usize,
-        rows: usize,
-        vocab: usize,
-    ) -> Result<Vec<u32>> {
-        CudaSampler::argmax_rows(self, dtype, ptr_addr, rows, vocab)
-    }
-
+impl CudaSampler {
+    #[cfg(test)]
     fn sample(
         &self,
         dtype: DataType,
@@ -1226,28 +1139,21 @@ impl DeviceSampler for CudaSampler {
         // Greedy is exact via argmax and ignores every monotonic filter
         // (temperature/top-k/top-p/min-p never move the maximum).
         if params.greedy {
-            return DeviceSampler::argmax_rows(self, dtype, ptr_addr, rows, vocab);
+            // SAFETY: Test callers pass buffers returned by upload for these rows.
+            return unsafe { self.argmax_rows(dtype, ptr_addr, rows, vocab) };
         }
         // Non-greedy: temperature/top-k/top-p/min-p + categorical draw on-device.
         self.sample_rows(dtype, ptr_addr, rows, vocab, params)
     }
 
-    fn sample_one(
-        &self,
-        dtype: DataType,
-        ptr_addr: usize,
-        vocab: usize,
-        params: &DeviceSampleParams,
-    ) -> Result<u32> {
-        // Greedy and non-greedy both dispatch through the allocation-free scalar
-        // path (stack `[i32; 1]`, no returned `Vec`).
-        CudaSampler::sample_one(self, dtype, ptr_addr, vocab, params)
-    }
-
     /// Copy a `len`-element device row of `dtype` at `ptr_addr` into `dst`
     /// (host), for the non-greedy path that still needs the full vocabulary.
-    /// Synchronizes the context first so ORT's writes are visible.
-    fn copy_row_to_host(
+    /// Synchronizes the context first so producer writes are visible.
+    ///
+    /// # Safety
+    /// The caller keeps `len` contiguous elements of `dtype` at `ptr_addr`
+    /// live, initialized and free of concurrent writes on this CUDA device.
+    pub unsafe fn copy_row_to_host(
         &self,
         dtype: DataType,
         ptr_addr: usize,
@@ -1257,28 +1163,24 @@ impl DeviceSampler for CudaSampler {
         let _guard = self.out.lock().expect("cuda argmax scratch poisoned");
         self.ctx
             .bind_to_thread()
-            .map_err(|e| OrtError::Cuda(format!("bind context: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("bind context: {e:?}")))?;
         cudarc::driver::result::ctx::synchronize()
-            .map_err(|e| OrtError::Cuda(format!("ctx synchronize: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("ctx synchronize: {e:?}")))?;
         let want = len
             .checked_mul(dtype_size(dtype)?)
-            .ok_or_else(|| OrtError::Cuda("logits byte size overflow".into()))?;
+            .ok_or_else(|| SamplingError("logits byte size overflow".into()))?;
         if dst.len() != want {
-            return Err(OrtError::Cuda(format!(
+            return Err(SamplingError(format!(
                 "device logits copy expected {want} bytes, got {}",
                 dst.len()
             )));
         }
         // SAFETY: `ptr_addr` is a live device row of `want` bytes; `dst` matches.
         unsafe { cudarc::driver::result::memcpy_dtoh_sync(dst, ptr_addr as CUdeviceptr) }
-            .map_err(|e| OrtError::Cuda(format!("copy logits to host: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("copy logits to host: {e:?}")))?;
         self.stream
             .synchronize()
-            .map_err(|e| OrtError::Cuda(format!("stream synchronize: {e:?}")))
-    }
-
-    fn name(&self) -> &str {
-        "cuda_sampler"
+            .map_err(|e| SamplingError(format!("stream synchronize: {e:?}")))
     }
 }
 
@@ -1301,10 +1203,10 @@ impl PartScratch {
         }
         let bytes = pairs
             .checked_mul(8)
-            .ok_or_else(|| OrtError::Cuda("argmax part scratch size overflow".into()))?;
+            .ok_or_else(|| SamplingError("argmax part scratch size overflow".into()))?;
         // SAFETY: primary context is current (caller bound it); we own the result.
         let new_ptr = unsafe { cudarc::driver::result::malloc_sync(bytes) }
-            .map_err(|e| OrtError::Cuda(format!("grow argmax part scratch: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("grow argmax part scratch: {e:?}")))?;
         let old_ptr = self.ptr;
         self.ptr = new_ptr;
         self.cap = pairs;
@@ -1327,10 +1229,10 @@ impl OutScratch {
         }
         let bytes = rows
             .checked_mul(4)
-            .ok_or_else(|| OrtError::Cuda("argmax scratch size overflow".into()))?;
+            .ok_or_else(|| SamplingError("argmax scratch size overflow".into()))?;
         // SAFETY: primary context is current (caller bound it); we own the result.
         let new_ptr = unsafe { cudarc::driver::result::malloc_sync(bytes) }
-            .map_err(|e| OrtError::Cuda(format!("grow argmax scratch: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("grow argmax scratch: {e:?}")))?;
         // New allocation succeeded: release the old buffer and adopt the new one.
         let old_ptr = self.ptr;
         self.ptr = new_ptr;
@@ -1353,10 +1255,10 @@ impl WorkScratch {
         }
         let bytes = slots
             .checked_mul(4)
-            .ok_or_else(|| OrtError::Cuda("sample scratch size overflow".into()))?;
+            .ok_or_else(|| SamplingError("sample scratch size overflow".into()))?;
         // SAFETY: primary context is current (caller bound it); we own the result.
         let new_ptr = unsafe { cudarc::driver::result::malloc_sync(bytes) }
-            .map_err(|e| OrtError::Cuda(format!("grow sample scratch: {e:?}")))?;
+            .map_err(|e| SamplingError(format!("grow sample scratch: {e:?}")))?;
         // New allocation succeeded: release the old buffer and adopt the new one.
         let old_ptr = self.ptr;
         self.ptr = new_ptr;
@@ -1393,10 +1295,10 @@ pub(crate) fn compute_capability(ctx: &CudaContext) -> Result<(i32, i32)> {
     use cudarc::driver::sys::CUdevice_attribute;
     let major = ctx
         .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
-        .map_err(|e| OrtError::Cuda(format!("query CC major: {e:?}")))?;
+        .map_err(|e| SamplingError(format!("query CC major: {e:?}")))?;
     let minor = ctx
         .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
-        .map_err(|e| OrtError::Cuda(format!("query CC minor: {e:?}")))?;
+        .map_err(|e| SamplingError(format!("query CC minor: {e:?}")))?;
     Ok((major, minor))
 }
 
@@ -1427,7 +1329,7 @@ fn driver_toolkit_version() -> Result<(i32, i32)> {
     // SAFETY: `version` is a valid out-parameter for the documented driver ABI.
     let status = unsafe { cudarc::driver::sys::cuDriverGetVersion(&mut version) };
     if status != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
-        return Err(OrtError::Cuda(format!(
+        return Err(SamplingError(format!(
             "cuDriverGetVersion failed: {status:?}"
         )));
     }
@@ -1446,7 +1348,7 @@ fn nvrtc_version() -> Result<(i32, i32)> {
     // SAFETY: both are valid out-parameters for the documented NVRTC ABI.
     let status = unsafe { cudarc::nvrtc::sys::nvrtcVersion(&mut major, &mut minor) };
     if status != cudarc::nvrtc::sys::nvrtcResult::NVRTC_SUCCESS {
-        return Err(OrtError::Cuda(format!("nvrtcVersion failed: {status:?}")));
+        return Err(SamplingError(format!("nvrtcVersion failed: {status:?}")));
     }
     Ok((major, minor))
 }
@@ -1560,7 +1462,7 @@ fn load_kernels_for_device(
         ));
     }
 
-    Err(OrtError::Cuda(format!(
+    Err(SamplingError(format!(
         "device sampler kernels cannot be built for this machine (kernel {name}, device sm_{major}{minor}, NVRTC {}.{}, driver supports CUDA {}.{}): {}. Point the process at an NVRTC no newer than CUDA {}.{} (for example the nvidia-cuda-nvrtc package matching the driver), install a driver that supports CUDA {}.{} or newer, or use a CUDA toolkit whose NVRTC emits SASS for sm_{major}{minor}.",
         nvrtc.0,
         nvrtc.1,
@@ -1599,8 +1501,7 @@ fn cubin_supported(nvrtc: (i32, i32), driver: (i32, i32)) -> bool {
 
 /// Compile to real-architecture SASS, returning the cubin image.
 ///
-/// Returns a description of why SASS was unavailable rather than an
-/// `OrtError`, because the caller treats that as "try PTX", not as a failure.
+/// The caller uses a compilation diagnostic to decide whether to try PTX.
 fn compile_cubin(source: &str, arch: String) -> std::result::Result<Vec<u8>, String> {
     use cudarc::nvrtc::{result, sys};
 
@@ -1650,7 +1551,7 @@ fn dtype_size(dtype: DataType) -> Result<usize> {
         DataType::Float16 | DataType::BFloat16 => 2,
         DataType::Float32 => 4,
         other => {
-            return Err(OrtError::Cuda(format!(
+            return Err(SamplingError(format!(
                 "device logits unsupported dtype {other:?}"
             )));
         }
@@ -1663,7 +1564,7 @@ fn dtype_size(dtype: DataType) -> Result<usize> {
 /// This is the regression guard for the defect where `compute_90` PTX from a
 /// CUDA 13.3 NVRTC was rejected by a CUDA 13.0 driver with
 /// `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`.
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(test)]
 mod device_smoke {
     use super::*;
 
@@ -1714,8 +1615,8 @@ mod device_smoke {
         // SAFETY: `ptr` holds exactly `bytes.len()` bytes.
         unsafe { cudarc::driver::result::memcpy_htod_sync(ptr, &bytes) }.expect("upload");
 
-        let tokens = sampler
-            .argmax_rows(DataType::Float32, ptr as usize, 1, 202_048)
+        // SAFETY: The upload above initialized the whole input allocation.
+        let tokens = unsafe { sampler.argmax_rows(DataType::Float32, ptr as usize, 1, 202_048) }
             .expect("device argmax");
         // SAFETY: `ptr` came from `malloc_sync` above and is freed once.
         unsafe { cudarc::driver::result::free_sync(ptr) }.ok();
@@ -2378,7 +2279,8 @@ mod tests {
 
         for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
             let ptr = upload(&rows, dtype);
-            let ids = DeviceSampler::argmax_rows(&sampler, dtype, ptr, rows.len(), vocab)
+            // SAFETY: upload initialized all the consecutive rows on this device.
+            let ids = unsafe { sampler.argmax_rows(dtype, ptr, rows.len(), vocab) }
                 .expect("multi-row argmax");
             assert_eq!(ids, expected, "multi-row argmax dtype {dtype:?}");
         }

@@ -180,7 +180,6 @@ pub struct ModelPresetRuntime {
     pub source_primary: Option<GgufSourceSelection>,
     pub origins: BTreeMap<String, OptionOrigin>,
     pub warmup: bool,
-    pub backend: Option<nxrt_engine::EngineDecodeBackend>,
     pub device: Option<crate::runtime_args::DeviceChoice>,
     pub context: Option<usize>,
     pub defaults: Option<nxrt_metadata::GenerationDefaults>,
@@ -328,10 +327,6 @@ impl ModelPresetRuntime {
             ensure!(!value.is_empty(), "preset mmproj path is empty; specify the original companion file or remove mmproj");
             Ok::<_, anyhow::Error>(std::path::PathBuf::from(value))
         }).transpose()?;
-        let backend = get("backend")
-            .map(crate::runtime_args::parse_decode_backend)
-            .transpose()
-            .map_err(anyhow::Error::msg)?;
         let device = get("device")
             .map(crate::runtime_args::parse_device)
             .transpose()
@@ -432,7 +427,6 @@ impl ModelPresetRuntime {
                 .iter()
                 .map(|(key, value)| (key.clone(), value.origin.clone()))
                 .collect(),
-            backend,
             device,
             context,
             defaults: (defaults != Default::default()).then_some(defaults),
@@ -464,7 +458,6 @@ fn option_key(key: &str) -> anyhow::Result<&'static str> {
         "mm" | "mmproj" | "LLAMA_ARG_MMPROJ" => "mmproj",
         "mmproj-auto" | "no-mmproj" | "no-mmproj-auto" | "LLAMA_ARG_MMPROJ_AUTO" => "mmproj-auto",
         "load-on-startup" => "load-on-startup",
-        "backend" | "ONNX_GENAI_BACKEND" => "backend",
         "device" | "ONNX_GENAI_DEVICE" => "device",
         "c" | "ctx-size" | "LLAMA_ARG_CTX_SIZE" => "ctx-size",
         "temp" | "temperature" | "LLAMA_ARG_TEMP" => "temperature",
@@ -479,7 +472,7 @@ fn option_key(key: &str) -> anyhow::Result<&'static str> {
         "jinja" | "no-jinja" | "LLAMA_ARG_JINJA" => "jinja",
         "dedup-cache-models" => "dedup-cache-models",
         _ => anyhow::bail!(
-            "preset option {key:?} is unknown or unsupported by nxrt; remove it or use a supported source, context, sampling, template, backend or device option (GPU-layer placement and subprocess stop-timeout are not implemented)"
+            "preset option {key:?} is unknown or unsupported by nxrt; remove it or use a supported source, context, sampling, template or device option (GPU-layer placement and subprocess stop-timeout are not implemented)"
         ),
     })
 }
@@ -1115,14 +1108,14 @@ json-schema={"const":"model"}
     fn environment_is_below_ini_and_explicit_command_line_is_above_it() {
         let file = ModelPresets::parse(
             Path::new("x"),
-            b"[*]\nbackend=ort\njinja=true\n[a]\nmodel=package\nload-on-startup=false\n",
+            b"[*]\ndevice=auto\njinja=true\n[a]\nmodel=package\nload-on-startup=false\n",
         )
         .unwrap();
         let mut values = PresetOptions::new();
         values.insert(
-            "backend".into(),
+            "device".into(),
             PresetValue {
-                value: "native".into(),
+                value: "cpu".into(),
                 origin: OptionOrigin::Environment,
             },
         );
@@ -1134,12 +1127,12 @@ json-schema={"const":"model"}
             },
         );
         let layered = file.layered("a", &values).unwrap();
-        assert_eq!(layered["backend"].value, "ort");
+        assert_eq!(layered["device"].value, "auto");
         assert_eq!(layered["jinja"].value, "true");
-        values.get_mut("backend").unwrap().origin = OptionOrigin::CommandLine;
+        values.get_mut("device").unwrap().origin = OptionOrigin::CommandLine;
         values.get_mut("jinja").unwrap().origin = OptionOrigin::CommandLine;
         let layered = file.layered("a", &values).unwrap();
-        assert_eq!(layered["backend"].value, "native");
+        assert_eq!(layered["device"].value, "cpu");
         assert_eq!(layered["jinja"].value, "false");
         assert!(
             format!("{:#}", ModelPresetRuntime::resolve(&layered).unwrap_err())
@@ -1147,19 +1140,26 @@ json-schema={"const":"model"}
         );
     }
     #[test]
+    fn obsolete_backend_setting_is_rejected() {
+        for key in ["backend", "ONNX_GENAI_BACKEND"] {
+            let ini = format!("[*]\n{key}=ort\n[local]\nmodel=package\n");
+            assert!(ModelPresets::parse(Path::new("models.ini"), ini.as_bytes()).is_err());
+        }
+    }
+    #[test]
     fn preset_layering_retains_explicit_false_and_default_value_origins() {
-        let file = ModelPresets::parse(Path::new("models.ini"), b"version = 1\n[*]\nload-on-startup=true\ntemp=0.7\nbackend=ort\n[local]\nmodel=relative/package\ntemp=0\nload-on-startup=false\n").unwrap();
+        let file = ModelPresets::parse(Path::new("models.ini"), b"version = 1\n[*]\nload-on-startup=true\ntemp=0.7\ndevice=auto\n[local]\nmodel=relative/package\ntemp=0\nload-on-startup=false\n").unwrap();
         let mut invocation = PresetOptions::new();
         invocation.insert(
-            "backend".into(),
+            "device".into(),
             PresetValue {
-                value: "native".into(),
+                value: "cpu".into(),
                 origin: OptionOrigin::CommandLine,
             },
         );
         let result = file.layered("local", &invocation).unwrap();
-        assert_eq!(result["backend"].value, "native");
-        assert_eq!(result["backend"].origin, OptionOrigin::CommandLine);
+        assert_eq!(result["device"].value, "cpu");
+        assert_eq!(result["device"].origin, OptionOrigin::CommandLine);
         assert!(!parse_bool(&result["load-on-startup"].value, "load-on-startup").unwrap());
         assert_eq!(result["temperature"].value, "0");
         assert_eq!(result["model"].value, "relative/package");
@@ -1167,15 +1167,15 @@ json-schema={"const":"model"}
             matches!(&result["temperature"].origin, OptionOrigin::Section { name, .. } if name.as_ref() == "local")
         );
         invocation.insert(
-            "backend".into(),
+            "device".into(),
             PresetValue {
-                value: "ort".into(),
+                value: "auto".into(),
                 origin: OptionOrigin::Environment,
             },
         );
         assert_eq!(
-            file.layered("local", &invocation).unwrap()["backend"].origin,
-            file.global["backend"].origin,
+            file.layered("local", &invocation).unwrap()["device"].origin,
+            file.global["device"].origin,
             "equal-valued environment input still loses to the explicitly authored global field"
         );
     }

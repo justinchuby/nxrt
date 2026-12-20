@@ -16,6 +16,8 @@ Follow the repository [rules](../../RULES.md), especially the layer boundaries i
 
 ## Dependency boundary
 
-Use `onnx-model-package` directly for package selection and `nxrt-decode` for profiling. Keep the serving layer independent of ORT execution and bindings.
+Use `onnx-model-package` directly for package selection and `nxrt-tracer` for profiling. Keep the serving layer independent of ORT execution and bindings.
 
 Production dependencies flow down to Engine, Model I/O and shared policy crates. Applications consume this library through public Rust APIs. Keep HTTP fixtures behind test-only configuration. Leave deployment-specific provider selection with the caller.
+
+Keep command and preset configuration Native. Expose device selection without a decoder switch. Run ORT comparisons in dedicated reference tests.

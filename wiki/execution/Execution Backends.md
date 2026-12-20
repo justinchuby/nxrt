@@ -32,7 +32,7 @@ updated: 2026-12-19
 
 ## ORT 后端
 
-选择 `--backend ort` 后，`nxrt-ort` 把图执行交给 ONNX Runtime。生成引擎仍负责
+在 ORT 差分测试中，`nxrt-ort` 把图执行交给 ONNX Runtime。生成引擎仍负责
 token 循环和采样。这个后端适合使用已有的 ORT provider，也常用于和原生执行比较结果。
 运行时与相应 provider 需要单独安装，见 [CLI 使用说明](../../crates/nxrt-cli/README.md)。
 

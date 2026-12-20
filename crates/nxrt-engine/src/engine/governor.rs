@@ -27,7 +27,7 @@ pub(crate) fn resolve_native_decode_device(
         None => {
             // The model declares no accelerator, which is the common case: most
             // exports declare none at all. Reading that as "the user wants the
-            // CPU" is what made `--backend native` run on the CPU on a GPU box
+            // CPU" is what made `Native execution` run on the CPU on a GPU box
             // (#1064, #1551). A declaration that isn't there is an absence of
             // information, not a preference, so probe for a usable device
             // instead. `--device cpu` remains the way to ask for the CPU.
@@ -1851,7 +1851,7 @@ mod tests {
     }
 
     /// A model that declares no execution provider used to resolve to the CPU,
-    /// so `--backend native` on a GPU machine silently decoded on the CPU
+    /// so `Native execution` on a GPU machine silently decoded on the CPU
     /// (#1064) -- and, because nothing said so, CLI-driven A/B and correctness
     /// checks silently compared two runs that exercised neither the accelerator
     /// nor the lever under test (#1551).

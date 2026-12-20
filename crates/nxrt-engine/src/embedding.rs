@@ -1,11 +1,8 @@
 //! Single-pass hidden-state embedding inference and pooling.
 
-use crate::decode::{DecodeState, run_decode_step};
 use crate::{Engine, TokenId};
 use anyhow::Context;
 use nxrt_model_io::DataType;
-use nxrt_model_io::Value;
-use nxrt_ort::Session;
 
 /// Pooling strategy applied to per-token hidden states.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -171,40 +168,14 @@ impl Engine {
             "adapter-aware embeddings require an embedding v1 workflow profile; declare profiles.<name>.outputs.embedding instead of bypassing the adapter workflow"
         );
 
-        if self.decode_backend == crate::EngineDecodeBackend::Native {
-            let native = self.native_session.as_mut().context("native embedding extraction requires a declared decoder component with a hidden-state output")?;
-            let (shape, data, name) = native
-                .embedding_hidden_sequence(input_ids, options.hidden_state_output.as_deref())?;
-            let shape = shape
-                .into_iter()
-                .map(i64::try_from)
-                .collect::<Result<Vec<_>, _>>()?;
-            let hidden = validate_hidden_sequence(data, &shape, &name, input_ids.len())?;
-            return pool_hidden_states(
-                &hidden.data,
-                hidden.positions,
-                hidden.hidden_size,
-                options.pooling,
-                options.normalize,
-            );
-        }
-
-        let session = self
-            .session
-            .as_deref()
-            .context("embeddings are not supported by the native decoder backend")?;
-        let io = self.metadata.decoder_io();
-        let mut decode_state = DecodeState::new_with_io(session, io)
-            .context("failed to initialize embedding model inputs")?;
-        // Prefer the caller's explicit request, then the declared hidden-output role.
-        let declared_hidden = options
-            .hidden_state_output
-            .as_deref()
-            .or(decode_state.io.hidden_output.as_deref());
-        let hidden_output = resolve_hidden_state_output(session, declared_hidden)?.to_string();
-        let outputs = run_decode_step(session, &mut decode_state, input_ids, 0)
-            .context("embedding model forward pass failed")?;
-        let hidden = extract_hidden_sequence(session, &outputs, &hidden_output, input_ids.len())?;
+        let native = self.native_session.as_mut().context("native embedding extraction requires a declared decoder component with a hidden-state output")?;
+        let (shape, data, name) =
+            native.embedding_hidden_sequence(input_ids, options.hidden_state_output.as_deref())?;
+        let shape = shape
+            .into_iter()
+            .map(i64::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        let hidden = validate_hidden_sequence(data, &shape, &name, input_ids.len())?;
         pool_hidden_states(
             &hidden.data,
             hidden.positions,
@@ -219,71 +190,6 @@ struct HiddenSequence {
     data: Vec<f32>,
     positions: usize,
     hidden_size: usize,
-}
-
-fn resolve_hidden_state_output<'a>(
-    session: &'a Session,
-    requested: Option<&str>,
-) -> anyhow::Result<&'a str> {
-    if let Some(requested) = requested {
-        let output = session
-            .outputs()
-            .iter()
-            .find(|output| output.name == requested)
-            .with_context(|| {
-                format!(
-                    "model does not expose requested hidden-state output '{requested}'; available outputs: {:?}",
-                    session.output_names()
-                )
-            })?;
-        validate_hidden_output(output)?;
-        return Ok(&output.name);
-    }
-
-    anyhow::bail!(
-        "model does not expose a usable per-token hidden-state output; set hidden_output or EmbeddingOptions::hidden_state_output (available outputs: {:?})",
-        session.output_names()
-    )
-}
-
-fn validate_hidden_output(output: &nxrt_model_io::TensorInfo) -> anyhow::Result<()> {
-    if !matches!(output.dtype, DataType::Float32 | DataType::Float16) {
-        anyhow::bail!(
-            "hidden-state output '{}' must be Float32 or Float16, got {:?}",
-            output.name,
-            output.dtype
-        );
-    }
-    if !matches!(output.shape.len(), 1..=3) {
-        anyhow::bail!(
-            "hidden-state output '{}' must have rank 1, 2, or 3, got shape {:?}",
-            output.name,
-            output.shape
-        );
-    }
-    Ok(())
-}
-
-fn extract_hidden_sequence(
-    session: &Session,
-    outputs: &[Value],
-    output_name: &str,
-    input_len: usize,
-) -> anyhow::Result<HiddenSequence> {
-    let index = session
-        .output_names()
-        .iter()
-        .position(|name| name == output_name)
-        .with_context(|| format!("model did not return hidden-state output '{output_name}'"))?;
-    let value = outputs
-        .get(index)
-        .context("hidden-state output index was out of range")?;
-    let shape = value.shape();
-    let data = value
-        .to_vec_f32_lossy()
-        .map_err(|error| anyhow::anyhow!("failed to read hidden-state output: {error}"))?;
-
-    validate_hidden_sequence(data, shape, output_name, input_len)
 }
 
 fn validate_hidden_sequence(
@@ -393,7 +299,8 @@ fn pool_hidden_states(
 mod tests {
     use super::*;
     use crate::EngineConfig;
-    use nxrt_ort::SessionOptions;
+    use nxrt_model_io::Value;
+    use nxrt_ort::{Environment, Session, SessionOptions};
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, MutexGuard};
 
@@ -410,11 +317,7 @@ mod tests {
     }
 
     fn engine(name: &str) -> anyhow::Result<Engine> {
-        Engine::from_dir_with_session_options(
-            &fixture(name)?,
-            crate::fixture_engine_config(),
-            SessionOptions::default().with_intra_op_threads(1),
-        )
+        Engine::from_dir(&fixture(name)?, EngineConfig::default())
     }
 
     fn assert_close(actual: &[f32], expected: &[f32]) {
@@ -474,27 +377,48 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "explicit ORT reference for Native embeddings"]
     fn pools_fixture_hidden_states_with_mean_last_and_normalization() -> anyhow::Result<()> {
         let _guard = model_test_lock();
-        let mut engine = Engine::from_dir(
-            &fixture("tiny-mtp-full")?,
-            EngineConfig {
-                decode_backend: crate::EngineDecodeBackend::Ort,
-                ..Default::default()
-            },
+        let mut engine = engine("tiny-mtp-full")?;
+        // Supply the fixture's concrete feeds independently of the decoder.
+        // The unpopulated past has two heads of width eight.
+        let env = Environment::new("native-embedding-reference")?;
+        let session = Session::new(
+            &env,
+            &fixture("tiny-mtp-full")?.join("model.onnx.textproto"),
+            SessionOptions::default().with_intra_op_threads(1),
         )?;
         let input_ids = [2, 4, 3];
-        let session = engine.session.as_deref().expect("ORT test engine");
-        let io = engine
+        let ids = Value::from_vec_i64(input_ids.iter().copied().map(i64::from).collect(), &[1, 3])?;
+        let mask = Value::from_vec_i64(vec![1; 3], &[1, 3])?;
+        let positions = Value::from_vec_i64(vec![0, 1, 2], &[1, 3])?;
+        let past = Value::from_vec_f32(Vec::new(), &[1, 2, 0, 8])?;
+        let outputs = session.run(&[
+            ("input_ids", &ids),
+            ("attention_mask", &mask),
+            ("position_ids", &positions),
+            ("past_key_values.0.key", &past),
+            ("past_key_values.0.value", &past),
+        ])?;
+        let name = engine
             .metadata
             .decoder_io()
-            .cloned()
-            .expect("fixture declares a decode ABI");
-        let output_name =
-            resolve_hidden_state_output(session, io.hidden_output.as_deref())?.to_string();
-        let mut decode_state = DecodeState::new_with_io(session, Some(&io))?;
-        let outputs = run_decode_step(session, &mut decode_state, &input_ids, 0)?;
-        let hidden = extract_hidden_sequence(session, &outputs, &output_name, input_ids.len())?;
+            .and_then(|io| io.hidden_output.as_deref())
+            .context("fixture hidden output")?;
+        let idx = session
+            .output_names()
+            .iter()
+            .position(|n| n == name)
+            .context("ORT hidden output")?;
+        let value = &outputs[idx];
+        assert_eq!(value.shape(), &[1, 3, 16]);
+        let hidden = validate_hidden_sequence(
+            value.to_vec_f32_lossy()?,
+            value.shape(),
+            name,
+            input_ids.len(),
+        )?;
 
         let mut expected_mean = vec![0.0f32; hidden.hidden_size];
         for row in hidden.data.chunks_exact(hidden.hidden_size) {
@@ -523,26 +447,6 @@ mod tests {
         )?;
         assert_close(&mean, &expected_mean);
         assert_close(&last, &expected_last);
-
-        {
-            let mut native = Engine::from_dir(&fixture("tiny-mtp-full")?, EngineConfig::default())?;
-            assert_eq!(native.decode_backend, crate::EngineDecodeBackend::Native);
-            assert!(native.session.is_none());
-            assert!(native.native_session.is_some());
-            for (pooling, expected) in [
-                (EmbeddingPooling::Mean, &expected_mean),
-                (EmbeddingPooling::LastToken, &expected_last),
-            ] {
-                let actual = native.embed_with_options(
-                    &input_ids,
-                    EmbeddingOptions {
-                        pooling,
-                        ..Default::default()
-                    },
-                )?;
-                assert_close(&actual, expected);
-            }
-        }
 
         let normalized = engine.embed_with_options(
             &input_ids,

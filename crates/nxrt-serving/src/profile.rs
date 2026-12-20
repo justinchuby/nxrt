@@ -1,31 +1,7 @@
 //! Profile and trace snapshots from the serving runtime and its providers.
-pub use nxrt_decode::profile::{StageSnapshot, enabled, snapshot, tracing_enabled};
 pub use nxrt_scheduler::TierSnapshot;
+pub use nxrt_tracer::profile::{StageSnapshot, enabled, snapshot, tracing_enabled};
 
-pub fn perfetto_trace_document() -> serde_json::Value {
-    let mut document = nxrt_decode::profile::trace_document();
-    let runtime_events = runtime_trace_events();
-    if !runtime_events.is_empty()
-        && let Some(events) = document
-            .get_mut("traceEvents")
-            .and_then(serde_json::Value::as_array_mut)
-    {
-        events.extend(runtime_events);
-    }
-    document
-}
-
-pub fn perfetto_event_count() -> usize {
-    nxrt_decode::profile::trace_event_count() + runtime_trace_events().len()
-}
-
-/// Native runtime and execution-provider spans share the engine timeline when
-/// the native backend is present. The server remains usable without it.
-fn runtime_trace_events() -> Vec<serde_json::Value> {
-    {
-        nxrt_engine::runtime_trace::collected_events()
-            .into_iter()
-            .filter_map(|event| serde_json::to_value(event).ok())
-            .collect()
-    }
-}
+pub use nxrt_engine::runtime_trace::{
+    trace_document as perfetto_trace_document, trace_event_count as perfetto_event_count,
+};

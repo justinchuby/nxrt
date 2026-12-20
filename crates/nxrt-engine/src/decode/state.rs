@@ -195,22 +195,13 @@ impl DecodeState {
         Ok(target)
     }
 
-    /// Construct decode state from metadata or unambiguous tensor shapes.
+    /// Unbounded reference state for small test fixtures.
+    #[cfg(test)]
     pub(crate) fn new_with_io(
         session: &dyn GraphIo,
         io: Option<&nxrt_metadata::DecoderAbi>,
     ) -> anyhow::Result<Self> {
-        Self::new_with_io_and_positions(session, io, None)
-    }
-
-    /// Construct generic decoder state from explicit graph I/O and the pipeline's
-    /// declared position program.
-    pub(crate) fn new_with_io_and_positions(
-        session: &dyn GraphIo,
-        io: Option<&nxrt_metadata::DecoderAbi>,
-        positions: Option<&PositionProgram>,
-    ) -> anyhow::Result<Self> {
-        Self::new_with_io_positions_and_state_budget(session, io, positions, u64::MAX)
+        Self::new_with_io_positions_and_state_budget(session, io, None, u64::MAX)
     }
 
     pub(crate) fn new_with_io_positions_and_state_budget(

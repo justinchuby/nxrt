@@ -1009,6 +1009,13 @@ pub(crate) fn select_next_token_prepared_with_sampler(
 ) -> anyhow::Result<TokenId> {
     chain.process_prepared(logits, context, prepared)?;
     let token = sampler.sample(logits, context, chain.allocation_scope());
+    anyhow::ensure!(
+        (token as usize) < logits.len(),
+        "custom sampler '{}' returned token {token} outside vocabulary of size {} at step {}; return an index into the supplied logits",
+        sampler.name(),
+        logits.len(),
+        context.step
+    );
     chain.on_selected(token, context)?;
     Ok(token)
 }

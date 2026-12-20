@@ -53,19 +53,17 @@ fn greedy(tokens: usize) -> GenerateRequest {
     }
 }
 
-fn batching_engine() -> anyhow::Result<Option<Engine>> {
+fn batching_engine() -> anyhow::Result<Engine> {
     let engine = Engine::from_dir(
         &fixture("tests/fixtures/tiny-llm-batched"),
-        EngineConfig::default(),
+        EngineConfig {
+            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
+            native_decode_batch: Some(2),
+            ..Default::default()
+        },
     )?;
-    if !engine.batching_capability().supports_batching() {
-        eprintln!(
-            "skipping: this decode path reports no batching ({})",
-            engine.batching_capability().reason()
-        );
-        return Ok(None);
-    }
-    Ok(Some(engine))
+    assert!(engine.batching_capability().allows(2));
+    Ok(engine)
 }
 
 /// A single-token body routes each node to the decode core, as before.
@@ -93,9 +91,7 @@ fn a_single_token_body_selects_the_decode_core() -> anyhow::Result<()> {
 /// same one N times behind a Rust loop.
 #[test]
 fn a_row_scoped_batch_body_selects_the_batch_executor() -> anyhow::Result<()> {
-    let Some(mut engine) = batching_engine()? else {
-        return Ok(());
-    };
+    let mut engine = batching_engine()?;
     let results = engine.run_continuous_batch(vec![greedy(3), greedy(3)], 2)?;
     assert_eq!(results.len(), 2);
     for result in &results {
@@ -132,9 +128,7 @@ fn a_row_scoped_batch_body_selects_the_batch_executor() -> anyhow::Result<()> {
 /// that does not exist.
 #[test]
 fn static_batching_selects_the_same_authored_contract() -> anyhow::Result<()> {
-    let Some(mut engine) = batching_engine()? else {
-        return Ok(());
-    };
+    let mut engine = batching_engine()?;
     let results = engine.generate_batched_static(vec![greedy(3), greedy(3)])?;
     assert_eq!(results.len(), 2);
     let executed = engine.contract_executions();
@@ -186,9 +180,7 @@ fn a_speculative_body_selects_the_block_executor() -> anyhow::Result<()> {
 /// sets purely from which contract each authored body named.
 #[test]
 fn three_iteration_bodies_select_three_executors() -> anyhow::Result<()> {
-    let Some(mut batch) = batching_engine()? else {
-        return Ok(());
-    };
+    let mut batch = batching_engine()?;
     batch.run_continuous_batch(vec![greedy(3), greedy(3)], 2)?;
     let batch_contracts = contracts(&batch);
 

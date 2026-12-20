@@ -157,11 +157,9 @@ quantization format, dynamic shape, or control-flow pattern.
 | Native CPU | Default local execution | Portable execution with architecture-specific fast paths where supported. |
 | Native CUDA | nxrt GPU execution | Build with `--features native-cuda`; requires compatible NVIDIA hardware and runtime support. |
 | Plugin EPs | External execution providers | Availability depends on the plugin's ABI, capabilities, and platform. |
-| ONNX Runtime | Reference execution and comparison | Select `--backend ort` and install the appropriate optional reference runtime. |
+| ONNX Runtime | Reference execution and comparison | Use the dedicated ORT differential tests in nxrt-engine. |
 
-For ORT reference execution, the package declares `ort` and `ort-cuda` extras.
-These reference extras require Python 3.11+. They are separate from native
-backend selection. See the [CLI guide](crates/nxrt-cli/README.md).
+See the [CLI guide](crates/nxrt-cli/README.md).
 
 For Apple Silicon, the [MLX execution provider](https://github.com/onnxruntime/onnxruntime-ep-mlx)
 is maintained in a separate repository. Its supported graph regions, capture

@@ -66,7 +66,7 @@ pub enum BatchStepLogits {
 /// only the 4-byte token id) for device-portable rows, while
 /// [`Self::copy_row_to_host`] copies one row's full `[vocab]` logits to the host
 /// for the rows that need host-side processors or logprobs. This mirrors the
-/// single-row [`crate::device_sampler::DeviceSampler`] shape already used by the
+/// single-row CUDA sampling shape already used by the
 /// captured-decode fast path, lifted to the batched seam.
 pub trait DeviceRowLogits: Send {
     /// Number of rows carried by this step's buffer.
@@ -243,6 +243,12 @@ pub trait BatchedDecodeSession<'a> {
     /// with active decode steps under decode-repay pacing instead of feeding
     /// prompts one token per step).
     fn supports_chunked_prefill(&self) -> bool {
+        false
+    }
+    /// Whether advancing N rows issues N independent forwards. Such a
+    /// decoder also supports single-token calls to `prefill_row_chunk`.
+    /// The manager times these separately from a fused device batch.
+    fn interleaves_independent_rows(&self) -> bool {
         false
     }
     /// Attempt to restore a cached prefix checkpoint (e.g., from a tiered

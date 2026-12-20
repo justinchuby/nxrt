@@ -244,9 +244,6 @@ jobs:
 
   # The CLI/server distribution stays independent of the nxrt Python API.
   # Build it here so it uses this workflow's PyPI trusted publisher.
-  # Native is the default; the wheel neither requires nor bundles ORT. Windows/Linux builds include `ort-cuda` for
-  # explicit reference execution; its runtime is an optional `[ort-cuda]` extra.
-  # Native acceptance runs without ORT on every platform.
   build-genai-server-wheels:
     name: Build nxrt-server (${{ matrix.platform.name }})
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !endsWith(github.ref, '-crates-only')) || (github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_server)
@@ -257,33 +254,29 @@ jobs:
           - name: Linux x86_64
             os: ubuntu-latest
             archs: x86_64
-            cuda: true
           - name: Windows AMD64
             os: windows-latest
             archs: AMD64
-            cuda: true
           # Windows on ARM has no CUDA, so build a CPU-only wheel on the native
           # arm64 runner.
           - name: Windows ARM64
             os: windows-11-arm
             archs: ARM64
-            cuda: false
           # ONNX Runtime 1.27 publishes no osx-x86_64 native archive (ort-sys
           # 404s) and MLX is Apple-Silicon only, so we build just arm64.
           - name: macOS arm64
             os: macos-15
             archs: arm64
-            cuda: false
     runs-on: ${{ matrix.platform.os }}
     env:
       CIBW_ARCHS: ${{ matrix.platform.archs }}
       CIBW_BUILD: "cp312-*"
       CIBW_SKIP: "*-musllinux_*"
       CIBW_MANYLINUX_X86_64_IMAGE: quay.io/pypa/manylinux_2_28_x86_64:2026.07.25-1
-      # ORT is loaded only for explicit reference execution; the server wheel does not link it.
+      # The server wheel runs Native on every platform.
       CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: ""
       CIBW_REPAIR_WHEEL_COMMAND_MACOS: ""
-      CIBW_REPAIR_WHEEL_COMMAND_LINUX: "auditwheel repair --exclude libonnxruntime.so.1 -w {dest_dir} {wheel}"
+      CIBW_REPAIR_WHEEL_COMMAND_LINUX: "auditwheel repair -w {dest_dir} {wheel}"
 
     steps:
       - uses: actions/checkout@v7
@@ -299,22 +292,6 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-
-      # maturin's CLI --features REPLACES pyproject [tool.maturin] features, so
-      # when we add `ort-cuda` we must re-add every feature needed to build
-      # the pyo3 module. nxrt-server (CLI) has optional pyo3 behind the
-      # `python` feature; preserve the complete abi3 extension feature list when
-      # adding `ort-cuda`. macOS uses the pyproject feature list directly.
-      - name: Select build features
-        shell: bash
-        run: |
-          # Native startup requires no installed ORT wheel.
-          echo "CIBW_TEST_SKIP=" >> "$GITHUB_ENV"
-          if [ "${{ matrix.platform.cuda }}" != "true" ]; then
-            echo "CIBW_CONFIG_SETTINGS=" >> "$GITHUB_ENV"
-          else
-            echo "CIBW_CONFIG_SETTINGS=build-args=--features build-args=python,ort-cuda,pyo3/abi3-py310,pyo3/extension-module" >> "$GITHUB_ENV"
-          fi
 
       - name: Check Native CLI optional-library discovery
         run: python -m unittest discover -s crates/nxrt-cli/tests -p 'test_python_*.py' -v

@@ -450,7 +450,7 @@ impl<'a> BatchedSharedBufferDecodeSession<'a> {
             None
         };
 
-        let bind_span = nxrt_decode::prof_span!("ort.bind_inputs");
+        let bind_span = nxrt_tracer::prof_span!("ort.bind_inputs");
         self.binding.clear()?;
         for input in self.session.inputs() {
             if input.name == self.token_input {
@@ -517,7 +517,7 @@ impl<'a> BatchedSharedBufferDecodeSession<'a> {
         drop(bind_span);
 
         {
-            let _run_span = nxrt_decode::prof_span!("ort.session_run");
+            let _run_span = nxrt_tracer::prof_span!("ort.session_run");
             // Batched shared-buffer decode feeds a per-step-varying attention-mask
             // width (`total_sequence_length` grows as rows advance), so the graph
             // shape is not stable and cannot be CUDA-graph captured. When the
@@ -538,7 +538,7 @@ impl<'a> BatchedSharedBufferDecodeSession<'a> {
             })?;
         }
 
-        let _extract_span = nxrt_decode::prof_span!("ort.extract_outputs");
+        let _extract_span = nxrt_tracer::prof_span!("ort.extract_outputs");
         let outputs = self
             .binding
             .output_values_or_borrowed(&borrowed_outputs)

@@ -3,6 +3,9 @@ use super::*;
 use crate::native_decode::{NativeGenerationCursor, NativeQuantumContinuation};
 use crate::pipeline::{GenerationBoundary, GenerationCancelled, StreamingGenerationControl};
 
+mod priority;
+use priority::PausedNativeResponse;
+
 enum NativeStreamDelivery<'a, 'callback> {
     Tokens(Option<&'a mut GenerateTokenCallback<'callback>>),
     Batches(&'a mut dyn crate::TokenBatchSink),
@@ -149,17 +152,86 @@ impl Engine {
     ) -> anyhow::Result<GenerateResult> {
         let bindings = self.prepare_native_adapter_bindings(&mut request.options)?;
         self.with_native_parameter_bindings(bindings, |engine| {
-            engine.generate_committed_native_stream_with_bound_adapters(
-                session_id,
-                request,
-                tool_call_policy,
-                authority,
-                admission_callback,
-                delivery,
-            )
+            engine
+                .generate_committed_native_stream_with_bound_adapters(
+                    session_id,
+                    request,
+                    tool_call_policy,
+                    authority,
+                    admission_callback,
+                    delivery,
+                    None,
+                )?
+                .context("an unscheduled Native stream cannot suspend")
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn commit_native_cursor_step(
+        &mut self,
+        id: SessionId,
+        cursor: NativeGenerationCursor,
+        runtime: Option<&crate::pipeline::WorkflowRuntime>,
+        quantum: crate::pipeline::StreamingQuantum,
+        turn: &mut Option<NativeDecoderTurnParticipant>,
+        next_version: super::super::model::NativeSessionCommitVersion,
+        history_scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<(
+        crate::CommittedTokenBatch,
+        Option<crate::pipeline::CommittedPcmBatch>,
+        NativeQuantumContinuation,
+    )> {
+        let pending = cursor.advance(
+            self.native_session
+                .as_mut()
+                .context("Native streaming decoder session is unavailable")?,
+            runtime.unwrap_or(&self.workflow),
+            self.tokenizer
+                .as_deref()
+                .context("Native streaming requires the package tokenizer")?,
+            &quantum,
+            turn.as_ref()
+                .context("Native streaming lost its admitted physical authority before advance")?
+                .output_authority(),
+        )?;
+        // Materialize the complete replacement while physical rollback
+        // remains possible. Previous immutable history stays funded.
+        let history = self.admit_native_token_history(
+            history_scope.clone(),
+            pending.prompt_tokens(),
+            pending.generated_tokens(),
+        )?;
+        let speculative_stats = pending.speculative_stats();
+        let prepared_quantum = pending.prepare_history(history)?;
+        let commit = quantum.begin_commit()?;
+        let physical = turn
+            .take()
+            .context("Native streaming lost its admitted physical quantum")?
+            .commit()
+            .context("commit Native streaming physical state")?;
+        self.native_sessions
+            .get_mut(&id)
+            .expect("exclusive Native quantum retains its owner")
+            .commit_version = next_version;
+        let committed = prepared_quantum.commit(commit.finish(), physical)?;
+        let (history, map, events, pcm, continuation) = committed.into_parts();
+        let stamp = self.touch_native_session();
+        let state = self
+            .native_sessions
+            .get_mut(&id)
+            .expect("the exclusive streaming response retains its admitted session");
+        state.tokens = history;
+        state.retained_execution = None;
+        if let Some(map) = map {
+            state.ngram_checkpoint = Some(map);
+        }
+        state.last_access = stamp;
+        self.native_active_session = Some(id);
+        self.last_speculative_stats = speculative_stats;
+        Ok((events, pcm, continuation))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn generate_committed_native_stream_with_bound_adapters(
         &mut self,
         session_id: Option<SessionId>,
@@ -168,7 +240,8 @@ impl Engine {
         authority: StreamingGenerationControl,
         mut admission_callback: Option<&mut dyn FnMut()>,
         mut delivery: NativeStreamDelivery<'_, '_>,
-    ) -> anyhow::Result<GenerateResult> {
+        suspension: Option<&mut Option<PausedNativeResponse>>,
+    ) -> anyhow::Result<Option<GenerateResult>> {
         self.require_nonresident_decoder("resumable streaming")?;
         let _decoded_text_control =
             crate::decoded_text_control::bind(Some(authority.generation_control()));
@@ -337,14 +410,8 @@ impl Engine {
         }
         let history_scope = chain.allocation_scope().clone();
         let mut next_version = self.next_native_commit_version(id)?;
-        let scheduled = self.admit_generate_request_with_scheduler(
-            id,
-            prompt.len(),
-            options.max_new_tokens,
-            Priority::Normal,
-        )?;
-        let budget_cap = scheduled.budget_cap.map(generation_budget_cap);
-        options.max_new_tokens = scheduled.max_tokens;
+        let budget_cap =
+            self.admit_native_generation(id, prompt.len(), &mut options, Priority::Normal)?;
         let force_fresh_prefill = options.cold_start
             || matches!(
                 plan.as_ref().map(|p| p.kind),
@@ -374,7 +441,7 @@ impl Engine {
         self.last_speculative_stats = SpeculativeStats::default();
         let mut recorded_stream_request = false;
         let mut prev_recorded_stats = SpeculativeStats::default();
-        let result = (|| -> anyhow::Result<GenerateResult> {
+        let result = (|| -> anyhow::Result<Option<GenerateResult>> {
             if force_fresh_prefill {
                 self.prepare_native_semantic_owner(target, identity)?;
             }
@@ -464,55 +531,16 @@ impl Engine {
                         PreparedNativeDelivery::Pcm(sink.reserve()?)
                     }
                 };
-                let pending = cursor.advance(
-                    self.native_session
-                        .as_mut()
-                        .context("Native streaming decoder session is unavailable")?,
-                    runtime.as_deref().unwrap_or(&self.workflow),
-                    self.tokenizer
-                        .as_deref()
-                        .context("Native streaming requires the package tokenizer")?,
-                    &quantum,
-                    turn.as_ref()
-                        .context(
-                            "Native streaming lost its admitted physical authority before advance",
-                        )?
-                        .output_authority(),
+                let (events, pcm, continuation) = self.commit_native_cursor_step(
+                    id,
+                    cursor,
+                    runtime.as_deref(),
+                    quantum,
+                    &mut turn,
+                    next_version,
+                    &history_scope,
                 )?;
-                // Materialize the complete replacement while physical rollback
-                // remains possible. Previous immutable history stays funded.
-                let history = self.admit_native_token_history(
-                    history_scope.clone(),
-                    pending.prompt_tokens(),
-                    pending.generated_tokens(),
-                )?;
-                let speculative_stats = pending.speculative_stats();
-                let prepared_quantum = pending.prepare_history(history)?;
-                let commit = quantum.begin_commit()?;
-                let physical = turn
-                    .take()
-                    .context("Native streaming lost its admitted physical quantum")?
-                    .commit()
-                    .context("commit Native streaming physical state")?;
-                self.native_sessions
-                    .get_mut(&id)
-                    .expect("exclusive Native quantum retains its owner")
-                    .commit_version = next_version;
-                let committed = prepared_quantum.commit(commit.finish(), physical)?;
-                let (history, map, events, pcm, continuation) = committed.into_parts();
-                let stamp = self.touch_native_session();
-                let state = self
-                    .native_sessions
-                    .get_mut(&id)
-                    .expect("the exclusive streaming response retains its admitted session");
-                state.tokens = history;
-                state.retained_execution = None;
-                if let Some(map) = map {
-                    state.ngram_checkpoint = Some(map);
-                }
-                state.last_access = stamp;
-                self.native_active_session = Some(id);
-                self.last_speculative_stats = speculative_stats;
+                let speculative_stats = self.last_speculative_stats;
                 if let Some(p) = &plan
                     && let Ok(mut pool) = self.proposer_pool.lock()
                 {
@@ -617,11 +645,22 @@ impl Engine {
                             self.prefix_cache.insert_snapshot(&key, snapshot);
                             self.native_recurrent_prefix_stats.stores += 1;
                         }
+                        self.publish_connector(id);
                         self.evict_native_sessions(id);
-                        return Ok(result);
+                        return Ok(Some(result));
                     }
                     NativeQuantumContinuation::Continue(next) => {
                         self.last_speculative_stats = next.speculative_stats();
+                        if let Some(slot) = suspension {
+                            *slot = Some(PausedNativeResponse {
+                                cursor: next,
+                                history_scope,
+                                snapshot: prepared.semantic_snapshot,
+                                budget_cap,
+                                authority: authority.clone(),
+                            });
+                            return Ok(None);
+                        }
                         cursor = next;
                     }
                 }
@@ -658,7 +697,9 @@ impl Engine {
                 }
             }
         };
-        self.scheduler.complete(id);
+        if !matches!(result, Ok(None)) {
+            self.scheduler.complete(id);
+        }
         result
     }
 }

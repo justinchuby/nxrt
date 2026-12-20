@@ -3,7 +3,11 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Suspend Native priority work only at committed token boundaries. Keep RNG, processors and the pending token with the cursor. Scheduler decisions belong in nxrt-scheduler.
+- Derive continuous batch admission from the loaded Native session. Keep row ownership, rollback and publication independent of the EP.
+- Enable cuda-workflow for dynamic CUDA transfers and logits reduction. Keep reference allocator selection separate from native-cuda.
 - Pass admitted directories and caller limits to nxrt-model-io for workflow inspection. Keep execution resources separate from package data.
+- Expose only borrowed PipelineAssets through Engine::models. Keep session maps and allocator ownership inside the workflow runtime.
 - Engine configuration is explicit. Never reopen a graph or read an environment variable to infer a decoder backend.
 - Every build provides Native CPU execution. Keep accelerator features independent of basic session availability.
 - Core GenAI orchestration: unified turn transactions, decode/prefill loops, sampling, speculative decoding, pipeline execution, and backend selection.
@@ -14,7 +18,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Does not own
 - Proposal head port defaults or batch storage contracts. Bind the chosen graph executor to nxrt-decode using the Mobius signature.
-- Shared stage timing storage. Instrument generation directly through `nxrt-decode` independently of the execution backend.
+- Shared stage timing storage. Instrument generation directly through `nxrt-tracer` independently of the execution backend.
 - Provider-specific fleet files, program sharing rules or backend composition. Client adapters supply placements through the execution interfaces.
 - Source-container parsing or GGUF role identity and header-scan defaults. Consume `nxrt-model-io` source roles; keep mapping admission and model construction in Engine ingress, not execution pipelines.
 - GGUF and PEFT LoRA source configuration, headers, and factor decoding: consume `nxrt-model-io` source facts and normalized factors. Keep target binding, admission, and cache ownership in the engine.
@@ -22,3 +26,10 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Dependency boundary
 - GenAI orchestration layer; coordinates GenAI policy crates (`metadata`, `model-io`, `kv`, `scheduler`, `preprocess`, `ort`) and `nxrt-session`. Keep `PreparedWorkflow` and execution pipelines format-free as legacy ingress is retired.
+
+### Native KV exchange
+
+Keep connector key policy in `connector_bridge` and physical row layout in
+`native_decode::connector`. Admit only complete representable state. Publish
+after turn commit and test restored rows as well as generated tokens across
+separate sessions. Prompt-only evaluation uses Native turn admission.

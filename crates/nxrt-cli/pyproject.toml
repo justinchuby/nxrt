@@ -1,5 +1,4 @@
-# Native-default CLI/server wheel. ORT libraries are optional reference/test
-# dependencies and are discovered without loading their Python packages.
+# Native CLI/server wheel.
 # Standard wheel: abi3-py310, built on CPython 3.12.
 [build-system]
 requires = ["maturin>=1.14.1,<2"]
@@ -26,9 +25,6 @@ dependencies = []
 dynamic = ["version"]
 
 [project.optional-dependencies]
-# Reference testing only. ORT 1.32 wheels require Python 3.11+.
-ort = ["onnxruntime>=1.32,<2"]
-ort-cuda = ["onnxruntime-gpu[cuda,cudnn]>=1.32,<2 ; platform_system == 'Windows' or platform_system == 'Linux'"]
 # Explicit plugin installation; the launcher discovers its path without import.
 mlx = ["onnxruntime-ep-mlx>=0.27 ; platform_system == 'Darwin'"]
 

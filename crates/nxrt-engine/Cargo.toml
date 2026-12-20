@@ -74,38 +74,40 @@ gpu-tests = [
 ]
 # Native CPU sessions are always available. GPU kernels remain opt-in.
 native-cuda = [
-    "ort-cuda",
+    "cuda-workflow",
     "nxrt-session/cuda",
     "dep:nxrt-ep-cuda",
     "nxrt-cuda-memory/cuda",
 ]
-# ONNX Runtime CUDA only: enable ONNX Runtime's built-in CUDAExecutionProvider
-# selection and the cudarc GPU sampler in `nxrt-ort`, WITHOUT pulling the
-# nxrt-native CUDA kernel crate (`nxrt-ep-cuda`) or the native backend.
-# This is what the ONNX Runtime-backed `nxrt` wheel builds with; GPU comes
-# from the `onnxruntime-gpu` runtime wheel (installed via the `[cuda]` extra).
-ort-cuda = ["nxrt-ort/cuda", "nxrt-cuda-memory/cudart"]
+# Dynamic transfer and logits kernels used by CUDA workflow tensors.
+cuda-workflow = ["nxrt-cuda-memory/cudart", "dep:nxrt-cuda-sampling"]
+# Reference allocator and captured ONNX Runtime sessions only.
+ort-cuda = ["nxrt-ort/cuda", "cuda-workflow"]
 # CUDA API version passthroughs. Use `--no-default-features` and enable exactly
 # one of these when overriding the default CUDA 13.0 binding set.
 cuda-12060 = [
+    "nxrt-cuda-sampling?/cuda-12060",
     "nxrt-ort/cuda-12060",
     "nxrt-session/cuda-12060",
     "nxrt-ep-cuda?/cuda-12060",
     "nxrt-cuda-memory?/cuda-12060",
 ]
 cuda-12080 = [
+    "nxrt-cuda-sampling?/cuda-12080",
     "nxrt-ort/cuda-12080",
     "nxrt-session/cuda-12080",
     "nxrt-ep-cuda?/cuda-12080",
     "nxrt-cuda-memory?/cuda-12080",
 ]
 cuda-12090 = [
+    "nxrt-cuda-sampling?/cuda-12090",
     "nxrt-ort/cuda-12090",
     "nxrt-session/cuda-12090",
     "nxrt-ep-cuda?/cuda-12090",
     "nxrt-cuda-memory?/cuda-12090",
 ]
 cuda-13000 = [
+    "nxrt-cuda-sampling?/cuda-13000",
     "nxrt-ort/cuda-13000",
     "nxrt-session/cuda-13000",
     "nxrt-ep-cuda?/cuda-13000",
@@ -113,6 +115,7 @@ cuda-13000 = [
 ]
 
 [dependencies]
+nxrt-cuda-sampling = { workspace = true, optional = true }
 onnx-model-package = { workspace = true }
 nxrt-model-io = { workspace = true }
 nxrt-memory-api = { workspace = true }

@@ -3,6 +3,28 @@
 use super::*;
 
 impl Engine {
+    pub(super) fn publish_connector(&mut self, id: SessionId) {
+        if !self.connector.is_active()
+            || !self.prefix_reuse_permitted()
+            || self.native_active_session != Some(id)
+        {
+            return;
+        }
+        if let (Some(state), Some(native), Some(model)) = (
+            self.native_sessions.get(&id),
+            self.native_session.as_mut(),
+            self.kv_model.as_ref(),
+        ) && native.connector_available()
+        {
+            self.connector.store_prefix_with(
+                id,
+                &state.tokens,
+                native.current_len(),
+                |start, n| native.connector_chunk(model, start, n),
+            );
+        }
+    }
+
     /// Override the native turn's staged-output bound for a dependent-crate
     /// regression test. The `test-output-staging` feature is never enabled by
     /// production feature sets.
@@ -382,6 +404,26 @@ impl Engine {
             resume_from = 0;
         }
 
+        self.connector.reset_stats();
+        if resume_from == 0
+            && prefix_reuse_permitted
+            && !options.cold_start
+            && self.connector.is_active()
+            && let (Some(native), Some(model)) =
+                (self.native_session.as_mut(), self.kv_model.as_ref())
+            && native.connector_available()
+        {
+            // The last prompt row must run to compute the first logits.
+            let fetch = self.connector.fetch_extension(
+                session_id,
+                prompt_tokens,
+                0,
+                prompt_tokens.len() - 1,
+                nxrt_kv::Device::Cpu,
+            );
+            resume_from = native.restore_connector(model, fetch)?;
+        }
+
         // Two-tier RAM+SSD SHA-256 block-chained full-state prefix & recurrent-sidecar
         // cache. Respect package reuse policy for packages that forbid prefix
         // reuse across non-recurrent attention state (e.g., coordinate position
@@ -517,10 +559,13 @@ impl Engine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn generate_native_in_session_with_callbacks(
         &mut self,
         target: NativeSessionTarget,
+        priority: Priority,
         mut request: GenerateRequest,
+        custom_sampler: Option<Box<dyn Sampler>>,
         tool_call_policy: ToolCallPolicy,
         control: Option<&crate::pipeline::GenerationControl>,
         admission_callback: Option<&mut dyn FnMut()>,
@@ -530,7 +575,9 @@ impl Engine {
         self.with_native_parameter_bindings(bindings, |engine| {
             engine.generate_native_in_session_with_callbacks_with_bound_adapters(
                 target,
+                priority,
                 request,
+                custom_sampler,
                 tool_call_policy,
                 control,
                 admission_callback,
@@ -539,10 +586,13 @@ impl Engine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn generate_native_in_session_with_callbacks_with_bound_adapters(
         &mut self,
         target: NativeSessionTarget,
+        priority: Priority,
         request: GenerateRequest,
+        custom_sampler: Option<Box<dyn Sampler>>,
         tool_call_policy: ToolCallPolicy,
         control: Option<&crate::pipeline::GenerationControl>,
         mut admission_callback: Option<&mut dyn FnMut()>,
@@ -552,6 +602,16 @@ impl Engine {
         let session_id = target.id();
         request.options.validate()?;
         let mut options = request.options;
+        if custom_sampler.is_some() {
+            // Foreign callbacks can have side effects. Proposals and rejected
+            // tokens must never consume a draw or advance caller-owned state.
+            anyhow::ensure!(
+                matches!(options.speculative_mode, None | Some(SpeculativeMode::None))
+                    && options.num_speculative_tokens.is_none(),
+                "a custom sampler selects one token per committed step; remove the explicit speculation mode and width to use it"
+            );
+            options.speculative_mode = Some(SpeculativeMode::None);
+        }
         self.resolve_native_speculation_options(&mut options);
         reject_native_request_speculation(&options)?;
         self.apply_eos_defaults(&mut options)?;
@@ -576,7 +636,7 @@ impl Engine {
         let chain = self
             .build_governed_processor_chain(
                 &mut options,
-                false,
+                custom_sampler.is_some(),
                 crate::text_execution::TextExecutionDemand::IfProjected,
                 &tool_call_policy,
             )?
@@ -684,14 +744,8 @@ impl Engine {
                 .validate_mode(explicit_mode, trunk_supports_mtp, trunk_supports_dflash2)?;
         }
         let next_version = self.next_native_commit_version(session_id)?;
-        let scheduled = self.admit_generate_request_with_scheduler(
-            session_id,
-            prompt_tokens.len(),
-            options.max_new_tokens,
-            Priority::Normal,
-        )?;
-        let budget_cap = scheduled.budget_cap.map(generation_budget_cap);
-        options.max_new_tokens = scheduled.max_tokens;
+        let budget_cap =
+            self.admit_native_generation(session_id, prompt_tokens.len(), &mut options, priority)?;
         let mut staged_output =
             CommitOnlyTokenStager::new(native_output_stage_limit(options.max_new_tokens));
         let force_fresh_prefill = matches!(
@@ -748,6 +802,7 @@ impl Engine {
 
         let mut pending_semantic_snapshot = None;
         let result = (|| -> anyhow::Result<NativeBufferedExecution> {
+            self.connector.reset_stats();
             let mut prepared = if force_fresh_prefill {
                 self.prepare_native_semantic_owner(target, identity)?;
                 let native = self
@@ -913,6 +968,7 @@ impl Engine {
                             prepared.prefix,
                             &options,
                             &chain,
+                            custom_sampler,
                             tokenizer,
                             runtime,
                             control,
@@ -979,6 +1035,7 @@ impl Engine {
                 Ok((result, ()))
             },
             |engine, result| {
+                engine.publish_connector(session_id);
                 engine.evict_native_sessions(session_id);
                 result.retained_cache_tokens = engine
                     .native_session

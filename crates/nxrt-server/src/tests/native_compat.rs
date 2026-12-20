@@ -1343,18 +1343,13 @@ async fn native_generation_reports_retained_cache_in_buffered_and_streamed_resul
 
 #[tokio::test]
 async fn native_prompt_only_progress_and_timings_follow_cold_cached_and_extended_work() {
-    use nxrt_engine::EngineDecodeBackend;
     let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
-    for backend in [EngineDecodeBackend::Native, EngineDecodeBackend::Ort] {
+    {
         let state = AppState::load_with_config(
             &model_dir,
             Some("tiny-llm".into()),
             ServerConfig {
                 parallel: ParallelWorkerCount::ONE,
-                engine_config: EngineConfig {
-                    decode_backend: backend,
-                    ..Default::default()
-                },
                 ..Default::default()
             },
         )
@@ -1386,13 +1381,7 @@ async fn native_prompt_only_progress_and_timings_follow_cold_cached_and_extended
             assert_eq!(terminal["stop"], true, "{values:?}");
             assert_eq!(terminal["content"], "");
             assert_eq!(terminal["tokens"], json!([]));
-            let cache = if cold {
-                0
-            } else if tokens.len() == 4 || backend == EngineDecodeBackend::Native {
-                3
-            } else {
-                2
-            };
+            let cache = if cold { 0 } else { 3 };
             let timing = &terminal["timings"];
             assert_eq!(timing["cache_n"], cache);
             assert_eq!(timing["prompt_n"], tokens.len() - cache);
