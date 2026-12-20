@@ -131,6 +131,15 @@ pub fn retained_residual_rms_width(kernel: &dyn nxrt_ep_api::Kernel) -> Option<u
 
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
+pub fn retained_swiglu_width(kernel: &dyn nxrt_ep_api::Kernel) -> Option<usize> {
+    let pair = kernel.as_any().downcast_ref::<fp32_pair::Fp32Pair>()?;
+    (pair.op == swiglu::OP)
+        .then(|| pair.replay_width())
+        .flatten()
+}
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
 pub fn retained_get_rows_width(kernel: &dyn nxrt_ep_api::Kernel) -> Option<usize> {
     kernel
         .as_any()

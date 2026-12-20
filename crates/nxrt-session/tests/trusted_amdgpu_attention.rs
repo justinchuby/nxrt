@@ -210,6 +210,7 @@ enum FlashKey {
     PackedRmsQ8ProjectionRotary,
     PackedFlashContextProjection,
     PackedResidualRms,
+    PackedResidualSwiGlu,
 }
 
 #[test]
@@ -252,6 +253,13 @@ fn symbolic_rocm_retained_flash_context_feeds_host_packed_projection()
 fn symbolic_rocm_retained_residual_rms_feeds_masked_flash() -> Result<(), Box<dyn std::error::Error>>
 {
     run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedResidualRms)
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_packed_swiglu_feeds_masked_flash()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedResidualSwiGlu)
 }
 
 fn rotary_frequency(pair: usize) -> f32 {
@@ -369,8 +377,14 @@ fn add_fixture_q5_projection(
     code: impl Fn(usize, usize) -> i8,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ir::{dequantize_packed::Format, gguf_functions};
+    let width = g
+        .value(y)
+        .shape()
+        .last()
+        .and_then(|dim| dim.as_static())
+        .ok_or("downstream Q5_0 fixture requires a known result width")?;
     let mut bytes = Vec::new();
-    for col in 0..64 {
+    for col in 0..width {
         for block in 0..depth / 32 {
             append_fixture_q5(&mut bytes, 0x3800, |lane| code(col, block * 32 + lane));
         }
@@ -384,7 +398,7 @@ fn add_fixture_q5_projection(
             bytes,
         ))),
     );
-    let fun = gguf_functions::packed_mul_mat(Format::Q5_0, 64, depth as i64)
+    let fun = gguf_functions::packed_mul_mat(Format::Q5_0, width as i64, depth as i64)
         .ok_or("invalid downstream Q5_0 projection fixture geometry")?;
     let mut call = Node::new(NodeId(0), &fun.name, vec![Some(x), Some(weight)], vec![y]);
     call.set_domain(&fun.domain);
@@ -402,9 +416,65 @@ fn residual_scale(col: usize) -> f32 {
     [0.5, 1.0, -1.25][col % 3]
 }
 
+const SWIGLU_FIXTURE_WIDTH: usize = 96;
+
+fn swiglu_down_lanes(col: usize) -> [usize; 2] {
+    [
+        (col + 13) % SWIGLU_FIXTURE_WIDTH,
+        (col + 32) % SWIGLU_FIXTURE_WIDTH,
+    ]
+}
+
+fn consume_fixture_swiglu(
+    g: &mut Graph,
+    normalized: ValueId,
+    downstream: ValueId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut shape = g.value(normalized).shape().to_vec();
+    *shape.last_mut().unwrap() = SWIGLU_FIXTURE_WIDTH.into();
+    let [gate, up, activated, product] =
+        std::array::from_fn(|_| g.create_value(DataType::Float32, shape.clone()));
+    add_fixture_q5_projection(g, normalized, gate, 64, "gate_weight", |col, index| {
+        if index == col % 64 { 2 } else { 0 }
+    })?;
+    add_fixture_q5_projection(g, normalized, up, 64, "up_weight", |col, index| {
+        if index == (col + 17) % 64 { -1 } else { 0 }
+    })?;
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Swish",
+        vec![Some(gate)],
+        vec![activated],
+    ));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(up), Some(activated)],
+        vec![product],
+    ));
+    add_fixture_q5_projection(
+        g,
+        product,
+        downstream,
+        SWIGLU_FIXTURE_WIDTH,
+        "swiglu_down_weight",
+        |col, index| {
+            let [a, b] = swiglu_down_lanes(col);
+            if index == a {
+                2
+            } else if index == b {
+                1
+            } else {
+                0
+            }
+        },
+    )
+}
+
 fn consume_fixture_residual(
     g: &mut Graph,
     lhs: ValueId,
+    swiglu_path: bool,
 ) -> Result<(NodeId, ValueId, ValueId), Box<dyn std::error::Error>> {
     let rhs = g.outputs()[0];
     let (residual, downstream) = (g.inputs()[6], g.inputs()[7]);
@@ -444,16 +514,18 @@ fn consume_fixture_residual(
     rms.attributes
         .insert("epsilon".into(), Attribute::Float(1e-5));
     g.insert_node(rms);
-    add_fixture_q5_projection(
-        g,
-        normalized,
-        downstream,
-        64,
-        "normalized_weight",
-        |col, index| {
-            if col == index { 2 } else { 0 }
-        },
-    )?;
+    if swiglu_path {
+        consume_fixture_swiglu(g, normalized, downstream)?;
+    } else {
+        add_fixture_q5_projection(
+            g,
+            normalized,
+            downstream,
+            64,
+            "normalized_weight",
+            |col, index| if col == index { 2 } else { 0 },
+        )?;
+    }
     Ok((add, scale, residual))
 }
 
@@ -463,6 +535,8 @@ fn check_residual_fixture_kv(
     key: &[u8],
     value: &[u8],
     all_false: bool,
+    swiglu_path: bool,
+    past_probe: bool,
 ) {
     let values = current_values.to_vec_f32();
     let cached_rows = ids.len() * 128;
@@ -474,9 +548,9 @@ fn check_residual_fixture_kv(
     {
         let residual: [f32; 64] = std::array::from_fn(|col| {
             let lhs = ((id.rem_euclid(7) * 7 + col as i64) % 19 - 9) as f32 * 0.25;
-            let rhs = if row + 1 == ids.len() && !all_false {
+            let rhs = if (past_probe || row + 1 == ids.len()) && !all_false {
                 let [a, b] = context_lanes(col);
-                let read = |lane| values[row * 64 + lane % 64];
+                let read = |lane| values[(ids.len() - 1) * 64 + lane % 64];
                 read(a) + 0.5 * read(b)
             } else {
                 0.0
@@ -484,6 +558,28 @@ fn check_residual_fixture_kv(
             lhs + rhs
         });
         let rms = (residual.iter().map(|x| x * x).sum::<f32>() / 64.0 + 1e-5).sqrt();
+        let norm = |col| (residual[col] / rms) * residual_scale(col);
+        let gated = |col, swap| {
+            let g = norm(col % 64).mul_add(1.0, 0.0);
+            let u = norm((col + 17) % 64).mul_add(-0.5, 0.0);
+            let (gate, up) = if swap { (u, g) } else { (g, u) };
+            let exponent = (-gate.abs()).exp();
+            let sigmoid = (if gate >= 0.0 { 1.0 } else { exponent }) / (1.0 + exponent);
+            (gate * sigmoid) * up
+        };
+        let downstream = |col, swap| {
+            let [a, b] = swiglu_down_lanes(col);
+            gated(a, swap).mul_add(1.0, 0.0) + gated(b, swap).mul_add(0.5, 0.0)
+        };
+        if swiglu_path {
+            assert!(
+                (0..64).any(|col| {
+                    half::f16::from_f32(downstream(col, false))
+                        != half::f16::from_f32(downstream(col, true))
+                }),
+                "asymmetric gate and multiplier must not agree when swapped"
+            );
+        }
         for (col, (r, n)) in key.chunks_exact(2).zip(value.chunks_exact(2)).enumerate() {
             let exact = half::f16::from_f32(residual[col]);
             assert_eq!(
@@ -496,13 +592,15 @@ fn check_residual_fixture_kv(
                 exact.to_bits().to_ne_bytes(),
                 "residual cache row {row} lane {col}"
             );
-            let normalized = half::f16::from_f32(
-                ((residual[col] / rms) * residual_scale(col)).mul_add(1.0, 0.0),
-            );
+            let normalized = half::f16::from_f32(if swiglu_path {
+                downstream(col, false)
+            } else {
+                norm(col).mul_add(1.0, 0.0)
+            });
             assert_eq!(
                 n,
                 normalized.to_bits().to_ne_bytes(),
-                "normalized cache row {row} lane {col}"
+                "downstream cache row {row} lane {col}, SwiGLU {swiglu_path}"
             );
         }
     }
@@ -776,7 +874,8 @@ fn run_masked_flash_with_growing_cache(
     key_source: FlashKey,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let packed = key_source != FlashKey::Host;
-    let residual_path = key_source == FlashKey::PackedResidualRms;
+    let swiglu_path = key_source == FlashKey::PackedResidualSwiGlu;
+    let residual_path = swiglu_path || key_source == FlashKey::PackedResidualRms;
     let flash_context = residual_path || key_source == FlashKey::PackedFlashContextProjection;
     let rotate = flash_context || key_source == FlashKey::PackedRmsQ8ProjectionRotary;
     let q8 = rotate || key_source == FlashKey::PackedRmsQ8ProjectionBias;
@@ -1152,6 +1251,7 @@ fn run_masked_flash_with_growing_cache(
             Some(consume_fixture_residual(
                 &mut graph,
                 gathered_rows.ok_or("missing residual fixture rows")?,
+                swiglu_path,
             )?)
         } else {
             None
@@ -1232,6 +1332,29 @@ fn run_masked_flash_with_growing_cache(
                         .is_err(),
                     "retained ResidualRms must reject {description} before submission"
                 );
+            }
+            if swiglu_path {
+                let swish = graph
+                    .nodes()
+                    .values()
+                    .find(|node| node.op_type == "Swish")
+                    .unwrap();
+                let mut escaping = graph.clone();
+                escaping.add_output(swish.outputs()[0].unwrap());
+                let mut scaled = graph.clone();
+                scaled
+                    .node_mut(swish.id())
+                    .attributes_mut()
+                    .insert("alpha".into(), Attribute::Float(0.5));
+                for bad in [escaping, scaled] {
+                    assert!(
+                        build(bad)
+                            .execution_provider(provider.clone())
+                            .build()
+                            .is_err(),
+                        "retained SwiGLU must reject an escaping Swish or nonunit alpha"
+                    );
+                }
             }
         }
         if let Some((frequency, cosine, sine, apply)) = rotary {
@@ -1522,9 +1645,12 @@ fn run_masked_flash_with_growing_cache(
             let v_second = input(16 + p)?;
             let all_false = p == 2 * s;
             let context_mixed = flash_context && !residual_path && p == 3 * s;
+            let past_probe = swiglu_path && p == 4 * s;
             let bits: Vec<i64> = (0..p + s)
                 .map(|i| {
-                    let enabled = if flash_context {
+                    let enabled = if past_probe {
+                        i == p - 1
+                    } else if flash_context {
                         i == p + s - 1 || context_mixed && i == p
                     } else {
                         i % 3 != 1
@@ -1632,6 +1758,7 @@ fn run_masked_flash_with_growing_cache(
                 assert!(error.contains("current logical KV length"), "{error}");
             }
             let expected = cpu.run(&binding)?;
+            let previous_context = past_probe.then(|| data([1, s, 64], 9 + p - s));
             let actual = if let Some(replay) = &mut replay {
                 let seeds = host_inputs();
                 replay
@@ -1667,6 +1794,24 @@ fn run_masked_flash_with_growing_cache(
                             assert_eq!(a.to_bits(), 0);
                         }
                     }
+                    if past_probe && branch == 1 {
+                        // The only visible token is the last committed V row.
+                        // Compare the attention read separately from KV copying.
+                        let past = state[1].as_bytes();
+                        let row = &past[past.len() - 128..];
+                        for (i, observed) in as_f32(y).enumerate() {
+                            let at = (i % 64) * 2;
+                            let want = half::f16::from_bits(u16::from_ne_bytes(
+                                row[at..at + 2].try_into().unwrap(),
+                            ))
+                            .to_f32();
+                            assert_eq!(
+                                observed.to_bits(),
+                                want.to_bits(),
+                                "committed V attention lane {i}"
+                            );
+                        }
+                    }
                     Some(y)
                 } else {
                     None
@@ -1682,7 +1827,15 @@ fn run_masked_flash_with_growing_cache(
                 assert_eq!(key, expected[cache].as_bytes());
                 assert_eq!(value, expected[cache + 1].as_bytes());
                 if residual_path && branch == 1 {
-                    check_residual_fixture_kv(&ids, &v, key, value, all_false);
+                    check_residual_fixture_kv(
+                        &ids,
+                        previous_context.as_ref().unwrap_or(&v),
+                        key,
+                        value,
+                        all_false,
+                        swiglu_path,
+                        past_probe,
+                    );
                 } else if flash_context && branch == 0 && !residual_path {
                     let y = y.expect("terminal projection has a Host result");
                     let values = v.to_vec_f32();

@@ -8,6 +8,7 @@ use crate::fp32_pair;
 
 const DOMAIN: &str = "pkg.nxrt._private.amdgpu";
 pub(crate) const OP: &str = "SwishMul";
+pub(crate) const SOURCE: &str = concat!(include_str!("swiglu.hip"), "\0");
 
 static PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
     Pattern::parse_ort(
@@ -175,6 +176,33 @@ pub(crate) fn check_node(graph: &Graph, node: &Node, opset: u64) -> Result<(), &
     Ok(())
 }
 
+pub(crate) fn replay_width(graph: &Graph, node: &Node, opset: u64) -> Result<usize, &'static str> {
+    check_node(graph, node, opset)?;
+    let ([Some(gate), Some(up)], [Some(y)]) = (node.inputs(), node.outputs()) else {
+        return Err("bind certified gate, multiplier and result");
+    };
+    if gate == up
+        || [gate, up].iter().any(|id| {
+            graph.inputs().contains(id)
+                || graph.outputs().contains(id)
+                || graph.value(**id).producer().is_none()
+        })
+        || graph.outputs().contains(y)
+        || graph.uses(*y).is_empty()
+    {
+        return Err(
+            "retained SwishMul requires distinct ordered scratch operands and a live private result",
+        );
+    }
+    graph
+        .value(*gate)
+        .shape()
+        .last()
+        .and_then(|dim| dim.as_static())
+        .filter(|&width| width > 0)
+        .ok_or("bind a positive compile-known retained SwishMul width")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,6 +241,44 @@ mod tests {
             vec![y],
         ));
         graph
+    }
+
+    #[test]
+    fn retained_swiglu_rejects_swapping_the_proved_operands() {
+        let mut graph = fixture(true, None, false, false);
+        let [gate, up] = [graph.inputs()[0], graph.inputs()[1]];
+        let product = graph.outputs()[0];
+        let shape = graph.value(gate).shape().to_vec();
+        let [a, b, observed] =
+            std::array::from_fn(|_| graph.create_value(DataType::Float32, shape.clone()));
+        graph.set_inputs(vec![a, b]);
+        graph.set_outputs(vec![observed]);
+        for (src, dst) in [(a, gate), (b, up), (product, observed)] {
+            graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(src)], vec![dst]));
+        }
+        let [proposal] = Fuse
+            .closed_replacements(&graph)
+            .unwrap()
+            .try_into()
+            .ok()
+            .unwrap();
+        let id = proposal.replacement.id();
+        graph.ensure_opset_import(DOMAIN, 1);
+        graph.replace_node(id, proposal.replacement);
+        for source in proposal
+            .source_nodes
+            .into_iter()
+            .filter(|source| *source != id)
+        {
+            graph.remove_node(source);
+        }
+        assert_eq!(replay_width(&graph, graph.node(id), 1), Ok(9));
+        graph.set_node_inputs(id, vec![Some(up), Some(gate)]);
+        assert!(
+            replay_width(&graph, graph.node(id), 1)
+                .unwrap_err()
+                .contains("ordered slots")
+        );
     }
 
     #[test]
