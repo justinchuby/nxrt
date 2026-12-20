@@ -7,19 +7,7 @@
 //! including dispatch and output narrowing. This is a kernel adapter interval,
 //! not Session workspace admission or a complete Session run.
 //!
-//! Requested x86 comparison configurations in one build; the actual route
-//! still depends on the precedence and capability gates below:
-//!
-//! | arm | how | route |
-//! |---|---|---|
-//! | fused GEBP | default | widen `B` straight into the packed L1 panel, one pass over the weight |
-//! | blocked | `ONNX_GENAI_CPU_MM_HALF_GEBP=0` | the previous row-blocked half GEMM |
-//!
-//! These are requested x86 comparison arms, not unconditional route labels.
-//! M=1 decode keeps its earlier GEMV path; native AVX-512 BF16 and eligible
-//! widened SGEMM retain their priority, and GEBP has a size/ISA gate.
-//! Other platforms can select their own backend paths. Establish actual
-//! dispatch before treating the flag values as GEBP-versus-blocked evidence.
+//! Verify dispatch separately when comparing builds across different CPUs.
 //!
 //! The blocked route splits only over rows of C and re-widens/re-packs the
 //! whole weight per row block, so its weight traffic scales with `m`; the
@@ -46,7 +34,6 @@
 //! Run with:
 //! ```text
 //! cargo bench -p nxrt-ep-cpu --bench half_prefill_route_ab
-//! ONNX_GENAI_CPU_MM_HALF_GEBP=0 cargo bench -p nxrt-ep-cpu --bench half_prefill_route_ab
 //! ```
 //! `PROBE_SHAPE=small|big` picks one shape; `PROBE_MS=prefill|cross` picks a
 //! row sweep.

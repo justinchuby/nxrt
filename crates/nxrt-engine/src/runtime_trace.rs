@@ -16,7 +16,7 @@ static CONTEXT: OnceLock<Option<TraceContext>> = OnceLock::new();
 /// Off by default: a per-worker span costs a few hundred nanoseconds, which is
 /// nothing against a whole node but real against a slice of one, and it
 /// multiplies the event count by the pool width.
-const VERBOSITY_ENV: &str = "ONNX_GENAI_TRACE_VERBOSITY";
+const VERBOSITY_ENV: &str = "NXRT_TRACE_VERBOSITY";
 
 fn verbosity() -> TraceVerbosity {
     match std::env::var(VERBOSITY_ENV).ok().as_deref() {

@@ -188,7 +188,7 @@ impl<E: fmt::Display> fmt::Display for PrefillReject<E> {
             Self::Disabled => write!(
                 f,
                 "prefill double buffer is disabled (default-off): set \
-                 ONNX_GENAI_PREFILL_DOUBLE_BUFFER=1 to enable, or use the synchronous \
+                 NXRT_PREFILL_DOUBLE_BUFFER=1 to enable, or use the synchronous \
                  single-buffer prefill path"
             ),
             Self::Transfer(error) => write!(f, "prefill double buffer transfer failed: {error}"),

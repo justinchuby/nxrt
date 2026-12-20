@@ -33,7 +33,7 @@ directly rather than inferred.
 
 Design
 ------
-Three placement arms per width, all with `ONNX_GENAI_CPU_DECODE_THREADS` set
+Three placement arms per width, all with `NXRT_CPU_DECODE_THREADS` set
 explicitly (never the default, which derives from cpuset size):
 
     cores     -- taskset to `w` even CPUs: one per physical core.
@@ -133,7 +133,7 @@ def one_launch(binary, arm, width, tokens, reps):
         "PROBE_MODEL": "llama", "PROBE_BLOCK": "32", "PROBE_ACCURACY": "0",
         "PROBE_SESSIONS": "1", "PROBE_TOKENS": str(tokens),
         "PROBE_REPS": str(reps),
-        "ONNX_GENAI_CPU_DECODE_THREADS": str(width),
+        "NXRT_CPU_DECODE_THREADS": str(width),
     })
     pin = pin_for(arm, width)
     cmd = ([] if pin is None else ["taskset", "-c", pin]) + [os.path.abspath(binary)]

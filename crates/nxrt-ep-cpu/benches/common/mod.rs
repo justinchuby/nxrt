@@ -384,7 +384,7 @@ pub fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32) {
 /// session runs in.
 ///
 /// `CpuExecutionProvider::initialize` is the earliest per-session hook and the
-/// only place an explicit `ONNX_GENAI_CPU_DECODE_THREADS` budget becomes a
+/// only place an explicit `NXRT_CPU_DECODE_THREADS` budget becomes a
 /// process-wide bound on prefill Rayon parallelism and, on Linux, on CPU
 /// affinity. A benchmark that never calls it runs every row on an *unbounded*
 /// process, so a `t=N` row measures N decode workers competing with a
@@ -528,7 +528,7 @@ pub fn report_decode_width() {
     };
     // Reported from the built pool, not from the environment: a harness that
     // sets a permutation and reads its own env back has verified nothing. This
-    // is the observable that makes `ONNX_GENAI_CPU_DECODE_CHUNK_PERMUTATION`
+    // is the observable that makes `NXRT_CPU_DECODE_CHUNK_PERMUTATION`
     // checkable at benchmark time, so an arm that silently ran the default is a
     // visible disagreement rather than a silent one.
     let chunk_perm = nxrt_ep_cpu::decode_spmd::decode_chunk_permutation()
@@ -549,7 +549,7 @@ pub fn report_decode_width() {
 
 /// Report the dispatcher's reserved CPU against the CPU it is actually on.
 ///
-/// The non-vacuity check for `ONNX_GENAI_CPU_DECODE_DISPATCHER_PIN`, and the
+/// The non-vacuity check for `NXRT_CPU_DECODE_DISPATCHER_PIN`, and the
 /// measurement that motivated it. Two independent facts, never inferred from
 /// each other: which CPU the headroom reserve kept clear, and which CPU the
 /// dispatching thread is running on now.

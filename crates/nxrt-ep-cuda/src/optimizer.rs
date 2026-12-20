@@ -882,10 +882,10 @@ impl OptimizationPass for CudaRsqrtFusion {
 }
 
 /// Environment opt-out for [`CudaL2NormalizeFusion`]. Setting
-/// `ONNX_GENAI_CUDA_L2NORM_FUSION=0` keeps the exported unfused
+/// `NXRT_CUDA_L2NORM_FUSION=0` keeps the exported unfused
 /// `ReduceSumSquare → Sqrt → Div` chain — for A/B measurement or rollback.
 fn l2_normalize_fusion_disabled() -> bool {
-    crate::bench_tuning::var_os("ONNX_GENAI_CUDA_L2NORM_FUSION").is_some_and(|v| v == "0")
+    crate::bench_tuning::var_os("NXRT_CUDA_L2NORM_FUSION").is_some_and(|v| v == "0")
 }
 
 /// Collapse the Gated-DeltaNet query/key **L2 normalization** glue
@@ -1236,7 +1236,7 @@ pub(crate) struct CudaLinearAttentionGatingFusion;
 /// Environment opt-out for [`CudaLinearAttentionGatingFusion`], mirroring the
 /// other CUDA-fusion switches. Any value other than unset/empty/`0` restores the
 /// exact exported (unfused) gate chains — for A/B measurement or rollback.
-const LINEAR_ATTENTION_GATING_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_LINATTN_GATING_FUSION";
+const LINEAR_ATTENTION_GATING_DISABLE_ENV: &str = "NXRT_CUDA_DISABLE_LINATTN_GATING_FUSION";
 
 fn linear_attention_gating_disabled() -> bool {
     crate::bench_tuning::var_os(LINEAR_ATTENTION_GATING_DISABLE_ENV)
@@ -1550,7 +1550,7 @@ pub(crate) struct CudaDropNormalizationCasts;
 /// CUDA-fusion switches. Any value other than unset/empty/`0` restores the
 /// exact exported cast-wrapped normalization form (for A/B measurement or
 /// rollback).
-const NORM_CAST_FOLD_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_NORM_CAST_FOLD";
+const NORM_CAST_FOLD_DISABLE_ENV: &str = "NXRT_CUDA_DISABLE_NORM_CAST_FOLD";
 
 pub(crate) fn norm_cast_fold_disabled() -> bool {
     crate::bench_tuning::var_os(NORM_CAST_FOLD_DISABLE_ENV)
@@ -1817,7 +1817,7 @@ impl CudaDropNormalizationCasts {
 /// and kept for future bf16 GEMV-prologue fusion work; the fold is retained,
 /// gated off, purely for A/B measurement. Set to a non-empty, non-`0` value to
 /// enable it (e.g. on a bandwidth-bound device where the trade may flip).
-const SKIP_RMSNORM_FUSION_ENABLE_ENV: &str = "ONNX_GENAI_CUDA_ENABLE_SKIP_RMSNORM_FUSION";
+const SKIP_RMSNORM_FUSION_ENABLE_ENV: &str = "NXRT_CUDA_ENABLE_SKIP_RMSNORM_FUSION";
 
 fn skip_rmsnorm_fusion_enabled() -> bool {
     crate::bench_tuning::var_os(SKIP_RMSNORM_FUSION_ENABLE_ENV)
@@ -1847,7 +1847,7 @@ fn skip_rmsnorm_fusion_enabled() -> bool {
 /// fused Skip kernel gain worth the risk. The pass therefore fires only when the
 /// residual and gamma are bf16/f32 over bf16 activations, and defers to the f32
 /// staging fallback for anything exotic (bias, broadcast skip). Off by default;
-/// enable for A/B with `ONNX_GENAI_CUDA_ENABLE_SKIP_RMSNORM_FUSION` (see that env
+/// enable for A/B with `NXRT_CUDA_ENABLE_SKIP_RMSNORM_FUSION` (see that env
 /// const for the H200 regression rationale).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CudaSkipRmsNormFusion(CudaRewriteTarget);
@@ -2037,7 +2037,7 @@ impl OptimizationPass for CudaFp32ResidualRmsFusion {
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
         if ctx.requires_serializable_graph()
             || norm_cast_fold_disabled()
-            || crate::bench_tuning::var("ONNX_GENAI_CUDA_ENABLE_F32_RESIDUAL_RMS_FUSION").as_deref()
+            || crate::bench_tuning::var("NXRT_CUDA_ENABLE_F32_RESIDUAL_RMS_FUSION").as_deref()
                 != Some("1")
         {
             return Ok(());
@@ -2371,7 +2371,7 @@ pub(crate) struct CudaFoldConstantCast;
 /// Environment opt-out for [`CudaFoldConstantCast`], mirroring the other
 /// CUDA-pass switches. Any value other than unset/empty/`0` restores the
 /// exported per-step constant `Cast` launches (for A/B measurement or rollback).
-const CONST_CAST_FOLD_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_CONST_CAST_FOLD";
+const CONST_CAST_FOLD_DISABLE_ENV: &str = "NXRT_CUDA_DISABLE_CONST_CAST_FOLD";
 
 fn const_cast_fold_disabled() -> bool {
     crate::bench_tuning::var_os(CONST_CAST_FOLD_DISABLE_ENV)
@@ -2561,7 +2561,7 @@ pub(crate) struct CudaDropIdentityCast;
 /// Environment opt-out for [`CudaDropIdentityCast`], mirroring the other
 /// CUDA-pass switches. Any value other than unset/empty/`0` restores the
 /// exported identity `Cast` launches (for A/B measurement or rollback).
-const IDENTITY_CAST_FOLD_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_IDENTITY_CAST_FOLD";
+const IDENTITY_CAST_FOLD_DISABLE_ENV: &str = "NXRT_CUDA_DISABLE_IDENTITY_CAST_FOLD";
 
 fn identity_cast_fold_disabled() -> bool {
     crate::bench_tuning::var_os(IDENTITY_CAST_FOLD_DISABLE_ENV)
@@ -2839,7 +2839,7 @@ const RMSNORM_FUSION_WARP_HALF4_MULTIPLE: usize = 128;
 /// Setting this environment variable to a non-empty, non-`0` value disables the
 /// `SkipSimplifiedLayerNormalization` fusion, leaving the standalone norm launch
 /// in place. It exists purely for A/B benchmarking of the fused decode path.
-const RMSNORM_FUSION_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_RMSNORM_FUSION";
+const RMSNORM_FUSION_DISABLE_ENV: &str = "NXRT_CUDA_DISABLE_RMSNORM_FUSION";
 
 fn rmsnorm_fusion_disabled() -> bool {
     crate::bench_tuning::var_os(RMSNORM_FUSION_DISABLE_ENV)
@@ -2932,7 +2932,7 @@ fn derived_min_hidden(sm_count: u32) -> usize {
 /// hidden size) when serving such a workload. The fold changes the fp16 reduction
 /// order (not bit-identical; see [`CudaSkipRmsNormMatMulFusion`]), so greedy
 /// tokens are unchanged except at rare argmax near-ties.
-const RMSNORM_FUSION_MIN_HIDDEN_ENV: &str = "ONNX_GENAI_RMSNORM_MIN_HIDDEN";
+const RMSNORM_FUSION_MIN_HIDDEN_ENV: &str = "NXRT_RMSNORM_MIN_HIDDEN";
 
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
@@ -2983,13 +2983,13 @@ fn env_usize(name: &str, default: usize) -> usize {
 ///   → EP → [`cuda_optimization_passes`] into this pass, and even then it would
 ///   be a build-time hint, not a per-step value. Until such a hint exists, the
 ///   SM-derived floor covers the common (small-GPU) batch case automatically, and
-///   the `ONNX_GENAI_RMSNORM_MIN_HIDDEN` override covers the residual case of a
+///   the `NXRT_RMSNORM_MIN_HIDDEN` override covers the residual case of a
 ///   small model batched on a large GPU.
 ///
 /// The `fanout`/`following_min_n` signals are accepted for completeness but the
 /// hidden floor is the decisive term. `device == None` (device unknown, e.g. in
 /// unit tests) falls back to [`RMSNORM_FUSION_MIN_HIDDEN`], reproducing the
-/// historical global behavior. The `ONNX_GENAI_RMSNORM_MIN_HIDDEN` override, when
+/// historical global behavior. The `NXRT_RMSNORM_MIN_HIDDEN` override, when
 /// set, wins over both.
 fn fusion_benefit_is_positive(
     norm_size: usize,
@@ -3994,7 +3994,7 @@ struct Projection {
 /// The correct, tested implementation is retained behind this flag for future
 /// architectures where the projections are dispatch-bound (e.g. fp16 activations
 /// or shapes with a higher launch-latency-to-bandwidth ratio).
-const QKV_FUSION_ENABLE_ENV: &str = "ONNX_GENAI_CUDA_ENABLE_QKV_FUSION";
+const QKV_FUSION_ENABLE_ENV: &str = "NXRT_CUDA_ENABLE_QKV_FUSION";
 
 fn qkv_fusion_enabled() -> bool {
     crate::bench_tuning::var_os(QKV_FUSION_ENABLE_ENV)
@@ -4854,7 +4854,7 @@ fn collect_captured_values(graph: &Graph) -> std::collections::HashSet<ValueId> 
     captured
 }
 
-const FUSED_GEMM_FUSION_ENABLE_ENV: &str = "ONNX_GENAI_CUDA_ENABLE_FUSED_GEMM_FUSION";
+const FUSED_GEMM_FUSION_ENABLE_ENV: &str = "NXRT_CUDA_ENABLE_FUSED_GEMM_FUSION";
 
 fn fused_gemm_fusion_enabled() -> bool {
     crate::bench_tuning::var_os(FUSED_GEMM_FUSION_ENABLE_ENV)
@@ -4864,7 +4864,7 @@ fn fused_gemm_fusion_enabled() -> bool {
 /// Opt-in recovery of CUDA cuBLASLt FP32 `FusedGemm` (`MatMul + Add + Relu`)
 /// and `FusedMatMulBias` (`MatMul + Add`) from standard ONNX subgraphs.
 ///
-/// Off by default (`ONNX_GENAI_CUDA_ENABLE_FUSED_GEMM_FUSION=1` to enable) so
+/// Off by default (`NXRT_CUDA_ENABLE_FUSED_GEMM_FUSION=1` to enable) so
 /// capturable dense 2-D `MatMul` chains retain CUDA graph capture (cuBLASLt
 /// `FusedMatMulBias`/`FusedGemm` decline capture). Restricted strictly to
 /// `Float32` so narrow FP16/BF16 graphs keep unfused ONNX intermediate rounding
@@ -7812,7 +7812,7 @@ mod tests {
     #[test]
     fn fusion_benefit_gate_is_device_derived() {
         // Serialise against the parallel harness: this reads the real
-        // `ONNX_GENAI_RMSNORM_MIN_HIDDEN` default through `fusion_benefit_is_positive`.
+        // `NXRT_RMSNORM_MIN_HIDDEN` default through `fusion_benefit_is_positive`.
         let _env = EnvVarGuard::without_var(RMSNORM_FUSION_MIN_HIDDEN_ENV);
         let h200 = CudaDeviceCapabilities::for_test((9, 0), 132, 0);
         let rtx4060 = CudaDeviceCapabilities::for_test((8, 9), 24, 0);
@@ -7835,7 +7835,7 @@ mod tests {
     #[test]
     fn device_aware_gate_folds_small_hidden_on_consumer_gpu() {
         // Serialise against the parallel harness: the pass reads the real
-        // `ONNX_GENAI_RMSNORM_MIN_HIDDEN` default through `fusion_benefit_is_positive`.
+        // `NXRT_RMSNORM_MIN_HIDDEN` default through `fusion_benefit_is_positive`.
         let _env = EnvVarGuard::without_var(RMSNORM_FUSION_MIN_HIDDEN_ENV);
         // A fully fusable hidden-896 chain that the H200 floor (and the None
         // fallback) keep unfused, but a 24-SM consumer GPU folds — capturing the
@@ -7878,7 +7878,7 @@ mod tests {
         // var so this test cannot perturb the real floor other tests read. The
         // EnvVarGuard serialises on the process-global env lock and restores the
         // probe var on drop, so it cannot race the parallel harness.
-        const PROBE: &str = "ONNX_GENAI_TEST_RMSNORM_OVERRIDE_PROBE";
+        const PROBE: &str = "NXRT_TEST_RMSNORM_OVERRIDE_PROBE";
         let mut env = EnvVarGuard::without_var(PROBE);
         let derived = derived_min_hidden(24); // 256, the RTX 4060 default
         assert_eq!(

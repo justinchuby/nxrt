@@ -58,7 +58,7 @@ flowchart TB
 宿主通过 `nxrt_ep_api::abi::cuda_plugin::discover_cuda_plugin_library` 定位插件，
 优先级严格固定：
 
-1. **显式绝对路径覆盖（`ONNX_GENAI_CUDA_EP_LIB`）**：一旦设置，它具有唯一裁决权。
+1. **显式绝对路径覆盖（`NXRT_CUDA_EP_LIB`）**：一旦设置，它具有唯一裁决权。
    在显式加载路径（如 `CudaPluginFactoryHandle::open`、`load_cuda_plugin_provider`）中，
    如果路径不存在或不可加载，会立即 fail closed 并返回明确诊断，绝不静默回退到其他目录，
    防止测到或跑错旧版本 `.so`/`.dll`。（相比之下，进程级缓存的可用性探测

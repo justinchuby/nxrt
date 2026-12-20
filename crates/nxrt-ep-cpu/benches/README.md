@@ -18,7 +18,7 @@ Name the bench target explicitly while iterating. A package-wide
 so it is not a lightweight shortcut.
 
 ```bash
-export ONNX_GENAI_CPU_DECODE_THREADS=16
+export NXRT_CPU_DECODE_THREADS=16
 export CARGO_TARGET_DIR="$PWD/target-cpu-kernel-criterion"
 scripts/hostlock.sh run --owner cpu-bench \
   --reason "CPU EP focused Criterion target" --wait --gate 3 --strict-reap -- \
@@ -35,7 +35,7 @@ Use a fresh, absolute target directory. This one lock covers compilation,
 warmup, and every benchmark target in the package:
 
 ```bash
-export ONNX_GENAI_CPU_DECODE_THREADS=16
+export NXRT_CPU_DECODE_THREADS=16
 export CARGO_TARGET_DIR="$PWD/target-cpu-ep-suite-$(git rev-parse --short=12 HEAD)"
 scripts/hostlock.sh run --owner cpu-bench \
   --reason "CPU EP full benchmark suite" --wait --gate 3 --strict-reap -- \
@@ -50,8 +50,8 @@ and releasing between targets makes its rows incomparable.
 Each command holds the host lock across compilation, warmup and measurement.
 Set the same cache budget and allocator floor for every compared MoE arm, as
 specified in `bounded_expert_bench.rs`. For the warm example below, export
-`ONNX_GENAI_CPU_DENSE_WEIGHT_CACHE_BYTES=1048576`,
-`ONNX_GENAI_HOST_ALLOC_CACHE_FLOOR_BYTES=1048576` and `RAYON_NUM_THREADS=1`
+`NXRT_CPU_DENSE_WEIGHT_CACHE_BYTES=1048576`,
+`NXRT_HOST_ALLOC_CACHE_FLOOR_BYTES=1048576` and `RAYON_NUM_THREADS=1`
 before launching. Its arguments select mode, rows, hidden
 width, intermediate width, iterations and output file:
 
@@ -82,7 +82,7 @@ the repository root. The census helper uses the same values and must report
 12/12 before the evidence run:
 
 ```console
-export ONNX_GENAI_CPU_DECODE_THREADS=16
+export NXRT_CPU_DECODE_THREADS=16
 EINSUM_TARGET="$PWD/target-einsum-evidence-$(git rev-parse --short=12 HEAD)"
 export CARGO_TARGET_DIR="$EINSUM_TARGET"
 crates/nxrt-ep-cpu/benches/run_einsum.sh \

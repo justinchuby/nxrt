@@ -825,7 +825,7 @@ extern "C" __global__ void qmoe_gate_up_activate_bf16(
 }
 #endif
 
-// Occupancy-raised (`ONNX_GENAI_QMOE_OCC`) siblings of the fused gate/up expert
+// Occupancy-raised (`NXRT_QMOE_OCC`) siblings of the fused gate/up expert
 // GEMV. `__launch_bounds__(256, QMOE_OCC_BLOCKS)` caps the register footprint so
 // more resident blocks fit per SM. Re-measured on the DeepSeek-V2-Lite-shaped
 // decode (64 experts, top-6, int4 block-16, f32 activations) on H200: the
@@ -1012,11 +1012,11 @@ struct QuantLayout {
 /// the accumulate order, both `block_sum` reductions, and the SwiGLU are
 /// unchanged. Now DEFAULT-ON after the H200 E2E A/B confirmed a consistent
 /// V2-Lite decode gain (124.6 -> 126.6 tok/s) with the golden decode lock
-/// unchanged; set `ONNX_GENAI_QMOE_OCC=0` (or `false`/`off`) to force the
+/// unchanged; set `NXRT_QMOE_OCC=0` (or `false`/`off`) to force the
 /// unbounded entry for A/B or regression bisection.
 fn qmoe_gate_up_occ_enabled() -> bool {
     !matches!(
-        std::env::var("ONNX_GENAI_QMOE_OCC").ok().as_deref(),
+        std::env::var("NXRT_QMOE_OCC").ok().as_deref(),
         Some("0") | Some("false") | Some("off")
     )
 }
@@ -2372,7 +2372,7 @@ impl QMoEKernel {
         // the router-logit margin per QMoE call so a CPU-vs-CUDA run can be
         // diffed to distinguish a benign borderline-argmax reassociation from a
         // real router top-k divergence. Safe only outside graph capture.
-        if !capturing && std::env::var_os("ONNX_GENAI_QMOE_ROUTE_DUMP").is_some() {
+        if !capturing && std::env::var_os("NXRT_QMOE_ROUTE_DUMP").is_some() {
             self.dump_route_selection(
                 router_probs_ptr,
                 route_indices,

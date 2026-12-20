@@ -18,7 +18,7 @@ then *yields* between clock checks for the remainder of a 500 us window before
 parking on a futex.
 
 That is an attribution from a correlation, and this file is the intervention
-that tests it.  `ONNX_GENAI_CPU_DECODE_BLOCKTIME_US=0` parks as soon as the
+that tests it.  `NXRT_CPU_DECODE_BLOCKTIME_US=0` parks as soon as the
 sense line is not already advanced, removing the yield ramp entirely.  If the
 sys time is the ramp, `0` must collapse it; if throughput also improves, the
 ramp is not merely visible but expensive.
@@ -83,7 +83,7 @@ CONTROL_WIDTH = 8
 # are untouched by that switch -- only which env var is varied changes. Reusing
 # a validated rule on a new intervention is legitimate; editing the rule to
 # suit a new result is not.
-DEFAULT_ENV = "ONNX_GENAI_CPU_DECODE_BLOCKTIME_US"
+DEFAULT_ENV = "NXRT_CPU_DECODE_BLOCKTIME_US"
 CONTROL_BLOCKTIME = "500"
 TEST_BLOCKTIME = "0"
 

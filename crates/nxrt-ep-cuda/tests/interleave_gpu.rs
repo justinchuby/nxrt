@@ -23,11 +23,11 @@ impl Levers {
     fn install() -> Self {
         let mut saved = Vec::new();
         for (key, value) in [
-            ("ONNX_GENAI_INTERLEAVE_DEQUANT", "1"),
-            ("ONNX_GENAI_GENERAL_SPLITK", "off"),
-            ("ONNX_GENAI_GEMV_WIDELOAD", "1"),
-            ("ONNX_GENAI_GEMV_WIDE_MULTICOL", "1"),
-            ("ONNX_GENAI_GEMV_FP16", "0"),
+            ("NXRT_INTERLEAVE_DEQUANT", "1"),
+            ("NXRT_GENERAL_SPLITK", "off"),
+            ("NXRT_GEMV_WIDELOAD", "1"),
+            ("NXRT_GEMV_WIDE_MULTICOL", "1"),
+            ("NXRT_GEMV_FP16", "0"),
         ] {
             saved.push((key, std::env::var_os(key)));
             // SAFETY: this binary has exactly one test, with no concurrent env writers.

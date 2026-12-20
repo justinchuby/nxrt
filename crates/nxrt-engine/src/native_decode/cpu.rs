@@ -283,7 +283,7 @@ impl NativeCpuVerifyTail<'_> {
 }
 
 /// Default persistent CPU KV cache capacity (sequence positions) when the
-/// `ONNX_GENAI_CPU_KV_MAX_LEN` override is unset. Matches the CUDA default.
+/// `NXRT_CPU_KV_MAX_LEN` override is unset. Matches the CUDA default.
 pub(crate) const DEFAULT_CPU_KV_MAX_LEN: usize = 4096;
 
 /// Persistent in-place CPU KV cache — the CPU analogue of [`DecodeCudaState`]'s
@@ -1272,18 +1272,18 @@ fn block_offset(block: usize, capacity: usize, row_bytes: usize) -> usize {
 /// Read the persistent CPU KV cache capacity override, falling back to
 /// [`DEFAULT_CPU_KV_MAX_LEN`].
 pub(crate) fn cpu_inplace_kv_max_len_from_env() -> anyhow::Result<usize> {
-    match std::env::var("ONNX_GENAI_CPU_KV_MAX_LEN") {
+    match std::env::var("NXRT_CPU_KV_MAX_LEN") {
         Ok(value) => {
             let parsed = value.trim().parse::<usize>().with_context(|| {
-                format!("invalid ONNX_GENAI_CPU_KV_MAX_LEN={value:?}: expected a positive integer")
+                format!("invalid NXRT_CPU_KV_MAX_LEN={value:?}: expected a positive integer")
             })?;
             if parsed == 0 {
-                bail!("ONNX_GENAI_CPU_KV_MAX_LEN must be greater than zero");
+                bail!("NXRT_CPU_KV_MAX_LEN must be greater than zero");
             }
             Ok(parsed)
         }
         Err(std::env::VarError::NotPresent) => Ok(DEFAULT_CPU_KV_MAX_LEN),
-        Err(error) => Err(error).context("read ONNX_GENAI_CPU_KV_MAX_LEN"),
+        Err(error) => Err(error).context("read NXRT_CPU_KV_MAX_LEN"),
     }
 }
 

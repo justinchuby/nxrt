@@ -16,7 +16,7 @@ from compare_checkpoint_logits import compare_row, read_bounded, read_f32
 from compare_gguf_llama import execute, identity, sha256, write_json
 
 SHARD = re.compile(r"(.*)-([0-9]{5})-of-([0-9]{5})(\.gguf)", re.IGNORECASE)
-THREAD_KEY = "ONNX_GENAI_CPU_DECODE_THREADS"
+THREAD_KEY = "NXRT_CPU_DECODE_THREADS"
 
 
 def model_shards(model):
@@ -71,8 +71,8 @@ def native_overrides(entries):
     result = {}
     for entry in entries:
         name, sep, value = entry.partition("=")
-        if not sep or not re.fullmatch(r"(NXRT|ONNX_GENAI)_[A-Z0-9_]+", name):
-            raise ValueError("--native-env expects NXRT_* or ONNX_GENAI_* NAME=VALUE")
+        if not sep or not re.fullmatch(r"NXRT_[A-Z0-9_]+", name):
+            raise ValueError("--native-env expects NXRT_* NAME=VALUE")
         if name == THREAD_KEY or name in result:
             raise ValueError(f"--native-env: duplicate or driver-controlled variable {name}")
         result[name] = value
@@ -203,7 +203,7 @@ def run(args):
     # both process orders complete.
     files = {path: identity(path) for path in [*shards, native, llama, *extra]}
     artifacts = {str(path): {"bytes": info[2], "sha256": sha256(path)} for path, info in files.items()}
-    env = {key: value for key, value in os.environ.items() if not key.startswith(("ONNX_GENAI_", "NXRT_"))}
+    env = {key: value for key, value in os.environ.items() if not key.startswith("NXRT_")}
     threads = {THREAD_KEY: str(args.threads), "RAYON_NUM_THREADS": str(args.threads)}
     env.update(threads)
 
@@ -315,7 +315,7 @@ def parser():
     cli.add_argument("--native-arg", action="append", default=[], metavar="ARG",
                      help="one argument to Native placement options, using --native-arg=ARG")
     cli.add_argument("--native-env", action="append", default=[], metavar="NAME=VALUE",
-                     help="record and set one Native NXRT_* or ONNX_GENAI_* override")
+                     help="record and set one Native NXRT_* override")
     cli.add_argument("tokens", nargs="+", type=int, help="explicit token IDs; the last ID is repeated during decode")
     return cli
 

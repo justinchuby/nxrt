@@ -103,14 +103,14 @@ pub(crate) struct MemoryStrategyPlanInput<'a> {
     pub(crate) shared_memory_weight_fallback: bool,
     /// When `true`, force the managed weight-streaming path even where the
     /// shared-memory fallback would otherwise be auto-preferred (#864). Opt-in
-    /// via `ONNX_GENAI_MANAGED_WEIGHT_STREAMING`; unrecognized values keep the
+    /// via `NXRT_MANAGED_WEIGHT_STREAMING`; unrecognized values keep the
     /// faster fallback (see [`force_managed_weight_streaming_from_env_value`]).
     pub(crate) force_managed_weight_streaming: bool,
 }
 
 /// Environment knob forcing the managed weight-streaming path even where the
 /// WDDM shared-memory fallback would otherwise be auto-preferred (#864).
-pub(crate) const MANAGED_WEIGHT_STREAMING_ENV: &str = "ONNX_GENAI_MANAGED_WEIGHT_STREAMING";
+pub(crate) const MANAGED_WEIGHT_STREAMING_ENV: &str = "NXRT_MANAGED_WEIGHT_STREAMING";
 
 /// Parse [`MANAGED_WEIGHT_STREAMING_ENV`]. Forcing managed streaming is an
 /// opt-**in**: unset (`None`) or any unrecognized value keeps the faster WDDM
@@ -119,7 +119,7 @@ pub(crate) const MANAGED_WEIGHT_STREAMING_ENV: &str = "ONNX_GENAI_MANAGED_WEIGHT
 ///
 /// This deliberately follows the "unrecognized falls to the safe default" shape
 /// of [`nxrt_ep_api::offload::scan_resistant_from_env_value`] rather than the
-/// `ONNX_GENAI_WEIGHT_OFFLOAD_ASYNC_PAGEIN` trap, where an unrecognized value
+/// `NXRT_WEIGHT_OFFLOAD_ASYNC_PAGEIN` trap, where an unrecognized value
 /// silently selects the *slow* path. Here the safe default is the fast
 /// fallback, so an unrecognized value must NOT force the slow managed path.
 pub(crate) fn force_managed_weight_streaming_from_env_value(value: Option<&str>) -> bool {
@@ -298,9 +298,9 @@ pub(crate) fn build_memory_strategy_plan(input: MemoryStrategyPlanInput<'_>) -> 
     // (host RAM) in place over PCIe, which for the single-touch decode access
     // pattern is ~30x faster than copying each weight into VRAM only to evict it
     // before any re-read. Only the *inferred* default is affected: an explicit
-    // ONNX_GENAI_WEIGHT_OFFLOAD, --vram-limit, or device-budget override still
+    // NXRT_WEIGHT_OFFLOAD, --vram-limit, or device-budget override still
     // selects managed streaming (they are honored, not overridden), as does the
-    // ONNX_GENAI_MANAGED_WEIGHT_STREAMING force knob.
+    // NXRT_MANAGED_WEIGHT_STREAMING force knob.
     let inferred_over_budget_streaming = matches!(
         inferred_strategy,
         MemoryStrategy::DynamicWeightResidency | MemoryStrategy::MoeRoutingAware
@@ -318,12 +318,12 @@ pub(crate) fn build_memory_strategy_plan(input: MemoryStrategyPlanInput<'_>) -> 
             WeightAccessPattern::SequentialDense => (
                 MemoryStrategy::DynamicWeightResidency,
                 DecisionSource::ExplicitOverride,
-                "ONNX_GENAI_WEIGHT_OFFLOAD explicitly enabled dense weight paging",
+                "NXRT_WEIGHT_OFFLOAD explicitly enabled dense weight paging",
             ),
             WeightAccessPattern::MoeRouted => (
                 MemoryStrategy::MoeRoutingAware,
                 DecisionSource::ExplicitOverride,
-                "ONNX_GENAI_WEIGHT_OFFLOAD explicitly enabled routed expert paging",
+                "NXRT_WEIGHT_OFFLOAD explicitly enabled routed expert paging",
             ),
             WeightAccessPattern::Iterative | WeightAccessPattern::Unknown => (
                 MemoryStrategy::Unknown,
@@ -338,7 +338,7 @@ pub(crate) fn build_memory_strategy_plan(input: MemoryStrategyPlanInput<'_>) -> 
             "weights exceed the device budget, but on WDDM the OS shared-memory fallback pages \
              them from host RAM over PCIe faster than managed streaming for the single-touch \
              decode pattern (#864 measured ~30x on medians), so managed weight streaming stays \
-             off by default; set ONNX_GENAI_MANAGED_WEIGHT_STREAMING=1 to force it",
+             off by default; set NXRT_MANAGED_WEIGHT_STREAMING=1 to force it",
         )
     } else if matches!(
         inferred_strategy,
@@ -588,13 +588,13 @@ pub(crate) fn build_memory_strategy_plan(input: MemoryStrategyPlanInput<'_>) -> 
                  than managed streaming for the single-touch decode pattern, so managed weight \
                  streaming was auto-disabled. Residency is now managed by the OS; on a host with \
                  little free RAM an over-budget model may thrash. Set \
-                 ONNX_GENAI_MANAGED_WEIGHT_STREAMING=1 to force managed streaming.",
+                 NXRT_MANAGED_WEIGHT_STREAMING=1 to force managed streaming.",
             )
         } else {
             (
                 "managed_streaming_forced",
                 DecisionSource::ExplicitOverride,
-                "ONNX_GENAI_MANAGED_WEIGHT_STREAMING forced managed weight streaming despite the \
+                "NXRT_MANAGED_WEIGHT_STREAMING forced managed weight streaming despite the \
                  WDDM shared-memory fallback that #864 measured ~30x faster.",
             )
         };
@@ -627,7 +627,7 @@ pub(crate) fn build_memory_strategy_plan(input: MemoryStrategyPlanInput<'_>) -> 
             "weight_offload",
             enabled.to_string(),
             DecisionSource::ExplicitOverride,
-            "ONNX_GENAI_WEIGHT_OFFLOAD is explicitly configured",
+            "NXRT_WEIGHT_OFFLOAD is explicitly configured",
             format!(
                 "effective_weight_offload={}",
                 application.weight_offload_enabled
@@ -639,7 +639,7 @@ pub(crate) fn build_memory_strategy_plan(input: MemoryStrategyPlanInput<'_>) -> 
             "weight_device_budget_bytes",
             bytes.to_string(),
             DecisionSource::ExplicitOverride,
-            "ONNX_GENAI_WEIGHT_OFFLOAD_DEVICE_BYTES is explicitly configured",
+            "NXRT_WEIGHT_OFFLOAD_DEVICE_BYTES is explicitly configured",
             format!(
                 "effective_device_budget_bytes={:?}",
                 application.device_budget_bytes
@@ -651,7 +651,7 @@ pub(crate) fn build_memory_strategy_plan(input: MemoryStrategyPlanInput<'_>) -> 
             "scan_resistant_dense",
             scan_resistant.to_string(),
             DecisionSource::ExplicitOverride,
-            "ONNX_GENAI_WEIGHT_OFFLOAD_SCAN_RESISTANT is explicitly configured",
+            "NXRT_WEIGHT_OFFLOAD_SCAN_RESISTANT is explicitly configured",
             format!(
                 "effective_scan_resistant_dense={}",
                 application.scan_resistant_dense
@@ -1245,7 +1245,7 @@ mod tests {
         plan_with_managed(config, graph, limit, weights, overrides, true, true, false)
     }
 
-    /// As [`input_managed_wddm`], but with `ONNX_GENAI_MANAGED_WEIGHT_STREAMING`
+    /// As [`input_managed_wddm`], but with `NXRT_MANAGED_WEIGHT_STREAMING`
     /// forcing the managed path despite the fallback.
     fn input_managed_wddm_forced(
         config: &EngineConfig,
@@ -1725,7 +1725,7 @@ mod tests {
 
     #[test]
     fn wddm_explicit_offload_request_is_still_honored() {
-        // Requirement 1: an explicit ONNX_GENAI_WEIGHT_OFFLOAD=1 must still enable
+        // Requirement 1: an explicit NXRT_WEIGHT_OFFLOAD=1 must still enable
         // managed streaming even on WDDM. Only the inferred default changes.
         let config = EngineConfig::default();
         let plan = input_managed_wddm(
@@ -1782,7 +1782,7 @@ mod tests {
 
     #[test]
     fn managed_streaming_force_knob_overrides_wddm_default() {
-        // Requirement 4: ONNX_GENAI_MANAGED_WEIGHT_STREAMING forces the managed
+        // Requirement 4: NXRT_MANAGED_WEIGHT_STREAMING forces the managed
         // path even where the WDDM fallback would otherwise be preferred.
         let config = EngineConfig::default();
         let plan = input_managed_wddm_forced(

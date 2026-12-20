@@ -162,7 +162,7 @@ fn record_readback_call() {
 ///   sub-pools and shard each M=1 projection's output rows across them, so both
 ///   sockets' memory bandwidth is used while each per-op barrier stays
 ///   node-local (see [`crate::decode_numa`]).
-pub const DECODE_AFFINITY_ENV: &str = "ONNX_GENAI_CPU_DECODE_AFFINITY";
+pub const DECODE_AFFINITY_ENV: &str = "NXRT_CPU_DECODE_AFFINITY";
 
 /// The complete set of accepted affinity modes, named in every diagnostic so a
 /// rejected value always sees the full menu of valid options.
@@ -186,7 +186,7 @@ const ACCEPTED_MODES: &str = "`off`, `compact`, `node:<index>`, `numa-split`";
 /// host: compact 4.54 ms/token against spread 5.03-6.26. With eight hogs
 /// covering both halves the ranking inverts (compact 15.92 against spread
 /// 6.08). See [`crate::core_topology`]'s module docs for the full table.
-pub const DECODE_PLACEMENT_ENV: &str = "ONNX_GENAI_CPU_DECODE_PLACEMENT";
+pub const DECODE_PLACEMENT_ENV: &str = "NXRT_CPU_DECODE_PLACEMENT";
 
 /// The complete set of accepted placement modes.
 const ACCEPTED_PLACEMENTS: &str = "`compact` (default), `spread`";

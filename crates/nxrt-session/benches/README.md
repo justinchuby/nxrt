@@ -115,9 +115,9 @@ No allocator/retention/worker/cache policy changes belong in this cohort.
 
 `--qmoe-transient=1` and `--qmoe-transient=4` time a real QMoE Session
 from the checked-in four-token/four-expert fixture. Also explicitly select
-`--qmoe-source=mmap` with `ONNX_GENAI_WEIGHT_OFFLOAD=1`, or
-`--qmoe-source=inline` with `ONNX_GENAI_WEIGHT_OFFLOAD=0`. Both require
-`ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH=0`. Inline mode converts the same fixture
+`--qmoe-source=mmap` with `NXRT_WEIGHT_OFFLOAD=1`, or
+`--qmoe-source=inline` with `NXRT_WEIGHT_OFFLOAD=0`. Both require
+`NXRT_WEIGHT_OFFLOAD_PREFETCH=0`. Inline mode converts the same fixture
 bytes into immutable inline banks before constructing the timed session; it
 exercises the uncached transient path rather than mmap offload bookkeeping.
 The first expert case selects one group (non-window control); the second selects

@@ -1767,7 +1767,7 @@ fn materialize_linked_model(linked: &LinkedModel) -> anyhow::Result<std::path::P
         file.len.hash(&mut hasher);
         hash_file_identity(&file.source_path, &mut hasher)?;
     }
-    let cache_root = std::env::var_os("ONNX_GENAI_LINKED_MODEL_CACHE")
+    let cache_root = std::env::var_os("NXRT_LINKED_MODEL_CACHE")
         .map(std::path::PathBuf::from)
         .unwrap_or(std::env::current_dir()?.join("target/onnx-genai-linked"));
     let directory = cache_root.join(format!("{:016x}", hasher.finish()));

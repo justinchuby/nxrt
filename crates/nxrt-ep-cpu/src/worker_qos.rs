@@ -13,11 +13,11 @@
 //!   `setpriority(PRIO_PROCESS, 0, ...)`.
 //! - **Headless Linux server / container**: no-op (keeps native priority `0`).
 //!
-//! Opt out globally with `ONNX_GENAI_CPU_WORKER_QOS=0`.
+//! Opt out globally with `NXRT_CPU_WORKER_QOS=0`.
 
 /// Returns whether worker QoS adjustment is enabled by environment policy.
 pub(crate) fn worker_qos_enabled() -> bool {
-    std::env::var_os("ONNX_GENAI_CPU_WORKER_QOS").as_deref() != Some(std::ffi::OsStr::new("0"))
+    std::env::var_os("NXRT_CPU_WORKER_QOS").as_deref() != Some(std::ffi::OsStr::new("0"))
 }
 
 /// Apply the platform-appropriate interactive-friendly scheduling class to the

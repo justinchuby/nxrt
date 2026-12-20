@@ -10,29 +10,29 @@
 /// explicit budget or governor ceiling.
 pub const DEFAULT_DEVICE_OFFLOAD_BUDGET_BYTES: u64 = 4 << 30;
 
-/// Environment switch enabling device weight offload (`ONNX_GENAI_WEIGHT_OFFLOAD=1`).
-pub const WEIGHT_OFFLOAD_ENV: &str = "ONNX_GENAI_WEIGHT_OFFLOAD";
+/// Environment switch enabling device weight offload (`NXRT_WEIGHT_OFFLOAD=1`).
+pub const WEIGHT_OFFLOAD_ENV: &str = "NXRT_WEIGHT_OFFLOAD";
 
 /// VRAM budget (bytes) for the device residency cache.
-pub const WEIGHT_OFFLOAD_DEVICE_BYTES_ENV: &str = "ONNX_GENAI_WEIGHT_OFFLOAD_DEVICE_BYTES";
+pub const WEIGHT_OFFLOAD_DEVICE_BYTES_ENV: &str = "NXRT_WEIGHT_OFFLOAD_DEVICE_BYTES";
 
 /// Sub-knob (default ON / opt-OUT) selecting asynchronous, fence-ordered page-in.
-pub const WEIGHT_OFFLOAD_ASYNC_PAGEIN_ENV: &str = "ONNX_GENAI_WEIGHT_OFFLOAD_ASYNC_PAGEIN";
+pub const WEIGHT_OFFLOAD_ASYNC_PAGEIN_ENV: &str = "NXRT_WEIGHT_OFFLOAD_ASYNC_PAGEIN";
 
 /// Sub-knob (default ON / opt-OUT) selecting scan-resistant residency for dense
 /// per-layer weight walks.
-pub const WEIGHT_OFFLOAD_SCAN_RESISTANT_ENV: &str = "ONNX_GENAI_WEIGHT_OFFLOAD_SCAN_RESISTANT";
+pub const WEIGHT_OFFLOAD_SCAN_RESISTANT_ENV: &str = "NXRT_WEIGHT_OFFLOAD_SCAN_RESISTANT";
 
 /// Sub-knob (default OFF / opt-IN) selecting the rejected byte-aware residency
 /// experiment (retained so providers fail closed with policy evidence).
-pub const WEIGHT_OFFLOAD_BYTE_AWARE_ENV: &str = "ONNX_GENAI_WEIGHT_OFFLOAD_BYTE_AWARE";
+pub const WEIGHT_OFFLOAD_BYTE_AWARE_ENV: &str = "NXRT_WEIGHT_OFFLOAD_BYTE_AWARE";
 
 /// Sub-knob selecting eviction victim ordering for the size-blind admission path.
-pub const WEIGHT_OFFLOAD_EVICT_ORDER_ENV: &str = "ONNX_GENAI_WEIGHT_OFFLOAD_EVICT_ORDER";
+pub const WEIGHT_OFFLOAD_EVICT_ORDER_ENV: &str = "NXRT_WEIGHT_OFFLOAD_EVICT_ORDER";
 
 /// Sub-knob (default OFF / opt-IN) selecting host-mapped zero-copy hybrid reads
 /// for cold over-budget weights.
-pub const WEIGHT_OFFLOAD_ZERO_COPY_HYBRID_ENV: &str = "ONNX_GENAI_ZERO_COPY_HYBRID";
+pub const WEIGHT_OFFLOAD_ZERO_COPY_HYBRID_ENV: &str = "NXRT_ZERO_COPY_HYBRID";
 
 /// Eviction victim ordering for the size-blind admission path.
 #[repr(u32)]

@@ -38,7 +38,7 @@ given the native IDs and failed the process on any divergence.
   sample was removed based on throughput.
 - Native and ORT used identical `taskset` CPU sets and thread counts. ORT used
   intra-op N and inter-op 1.
-- `auto` leaves `ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL` unset; `forced` sets it
+- `auto` leaves `NXRT_CPU_DECODE_PERSISTENT_POOL` unset; `forced` sets it
   to `1`.
 
 ## Decode scoreboard
@@ -126,17 +126,17 @@ run_native() {
   local model=$1 threads=$2 cpus=$3 mode=$4 log=$5
   guard_load
   if [[ "$mode" == auto ]]; then
-    env -u ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL \
+    env -u NXRT_CPU_DECODE_PERSISTENT_POOL \
       RAYON_NUM_THREADS="$threads" \
-      ONNX_GENAI_CPU_DECODE_THREADS="$threads" \
+      NXRT_CPU_DECODE_THREADS="$threads" \
       taskset -c "$cpus" ./target/release/profile_native \
         --model "$model" --ep cpu --backend native --steady \
         --warmups 1 --runs 1 --tokens 128 --decode-skip 8 \
         --prompt "$PROMPT" | tee "$log"
   else
-    ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL=1 \
+    NXRT_CPU_DECODE_PERSISTENT_POOL=1 \
     RAYON_NUM_THREADS="$threads" \
-    ONNX_GENAI_CPU_DECODE_THREADS="$threads" \
+    NXRT_CPU_DECODE_THREADS="$threads" \
       taskset -c "$cpus" ./target/release/profile_native \
         --model "$model" --ep cpu --backend native --steady \
         --warmups 1 --runs 1 --tokens 128 --decode-skip 8 \

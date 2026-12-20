@@ -282,31 +282,11 @@ guard (`--tokens 8` fails) and a passing value (`--tokens 32`).
 
 ## 5. ORT-CUDA path (partly verified — read before using)
 
-The steps above run the **native** EP. Running the **ORT** CUDA EP
-(`--backend ort` / `ONNX_GENAI_BACKEND=ort` with `--ep cuda`) is different and
-needs more than a `PATH` reorder:
-
-- **Verified:** the ONNX Runtime that `ort-sys` downloads at build time is
-  **CPU-only**. The only DLLs under
-  `target\…\build\onnx-genai-ort-sys-*\out\ort-prebuilt\lib\` are
-  `onnxruntime.dll` and `onnxruntime_providers_shared.dll` — there is **no**
-  `onnxruntime_providers_cuda.dll` anywhere in `target\`.
-- **Verified:** `ort-sys` loads ONNX Runtime by **explicit path** via
-  `libloading::Library::new(&candidate.path)` (see
-  `crates\nxrt-ort\ort-sys\src\lib.rs`), driven by `ONNX_GENAI_ORT_LIB` /
-  `ONNX_GENAI_ORT_LIB_DIR`. Because the library is chosen by absolute path
-  *before the first ORT API call*, **reordering `PATH` alone cannot change which
-  `onnxruntime.dll` is used** — you must point `ONNX_GENAI_ORT_LIB_DIR` at a
-  CUDA-enabled ORT install.
-- **Verified:** `ONNX_GENAI_EP_FALLBACK` and `ONNX_GENAI_ORT_LIB_DIR` are real,
-  documented runtime-config env vars (`crates\nxrt-runtime-config`), and
-  the EP-selection code tells you to set `ONNX_GENAI_EP_FALLBACK=1` to opt into a
-  visible CPU retry.
-
-So, to run ORT-CUDA you need: a CUDA-enabled `onnxruntime.dll` (with the CUDA
-provider DLLs beside it) reachable via `ONNX_GENAI_ORT_LIB_DIR`, those provider
-DLLs + the CUDA/cuDNN wheels on `PATH`, and `ONNX_GENAI_EP_FALLBACK=1` if you
-want a visible CPU retry instead of a hard failure.
+The Native CLI uses its own EPs. For a comparison through an ORT reference
+session, install a CUDA-enabled `onnxruntime.dll` with the provider DLLs beside
+it. Set `NXRT_ORT_LIB_DIR` to that directory and put the provider DLLs and
+CUDA/cuDNN dependencies on `PATH`. An explicit `NXRT_ORT_LIB` takes precedence
+over the directory. See [reference runtime discovery](../../crates/nxrt-ort-sys/README.md).
 
 ### 4b. The CUDA-enabled ORT on this box: the conda `onnxruntime-gpu` wheel
 
@@ -321,7 +301,7 @@ this repo pins — installed next to the CUDA wheels:
     onnxruntime_providers_tensorrt.dll
 ```
 
-Point `ONNX_GENAI_ORT_LIB_DIR` at that directory (and put it on `PATH` so the
+Point `NXRT_ORT_LIB_DIR` at that directory (and put it on `PATH` so the
 provider DLLs resolve). Measured, end to end:
 
 ```powershell
@@ -329,8 +309,8 @@ $sp = 'C:\Users\justinchu\AppData\Local\anaconda3\Lib\site-packages\nvidia'
 $cu = "$sp\cu13"
 $ortdir = 'C:\Users\justinchu\AppData\Local\anaconda3\Lib\site-packages\onnxruntime\capi'
 $env:CUDA_PATH = $cu; $env:CUDA_HOME = $cu
-$env:ONNX_GENAI_ORT_LIB_DIR = $ortdir
-$env:ONNX_GENAI_EP_FALLBACK = '1'
+$env:NXRT_ORT_LIB_DIR = $ortdir
+$env:NXRT_EP_FALLBACK = '1'
 $env:PATH = "$ortdir;$cu\bin\x86_64;$sp\cudnn\bin;" + $env:PATH
 
 profile_native --model <model-dir> --ep cuda --backend ort --steady `
@@ -346,10 +326,10 @@ generated_text: ", I am a beginner in Python programming and I have a question a
 knowing, because the second failure looks like a model problem rather than a
 configuration one:
 
-1. Without `ONNX_GENAI_ORT_LIB_DIR`, `ort-sys` loads the CPU-only ORT it
+1. Without `NXRT_ORT_LIB_DIR`, `ort-sys` loads the CPU-only ORT it
    downloaded into `target\` and the provider list is
    `["AzureExecutionProvider", "CPUExecutionProvider"]` — no CUDA EP.
-2. With the lib dir set but **without** `ONNX_GENAI_EP_FALLBACK=1`, the CUDA EP
+2. With the lib dir set but **without** `NXRT_EP_FALLBACK=1`, the CUDA EP
    *is* present but session creation fails:
    `This session contains graph nodes that are assigned to the default CPU EP,
    but fallback to CPU EP has been explicitly disabled by the user.` Some nodes
@@ -451,7 +431,7 @@ Two traps inside this trap:
 | Discovery snippet (`import nvidia …`) locates the DLLs/headers | **measured** (passed) |
 | `ort-prebuilt` ORT is CPU-only; `ort-sys` loads by absolute path | **measured** (artifact + code) |
 | conda `onnxruntime-gpu` 1.28.0 provides a working CUDA EP end to end (§4b) | **measured** (passed) |
-| ORT-CUDA needs *both* `ONNX_GENAI_ORT_LIB_DIR` and `ONNX_GENAI_EP_FALLBACK=1` | **measured** (each omission reproduced) |
+| ORT-CUDA needs *both* `NXRT_ORT_LIB_DIR` and `NXRT_EP_FALLBACK=1` | **measured** (each omission reproduced) |
 | `WorkingSet64` counts touched `mmap` weight pages; private working set is the metric for host memory (§6b) | **measured** (paired-instant counters, both backends) |
 | Native private working set is *lower* than ORT's on HY-MT1.5 (1028 vs 1147 MB) | **measured** (§6b) |
 | native-CUDA and ORT-CUDA agree token-for-token on `qwen05b-fresh` (32 greedy tokens) | **measured** (passed) |

@@ -96,7 +96,7 @@ fn warps_per_block() -> u32 {
     use std::sync::OnceLock;
     static VALUE: OnceLock<u32> = OnceLock::new();
     *VALUE.get_or_init(|| {
-        std::env::var("ONNX_GENAI_CUDA_GQA_WARPS")
+        std::env::var("NXRT_CUDA_GQA_WARPS")
             .ok()
             .and_then(|value| value.parse::<u32>().ok())
             .filter(|&value| (1..=8).contains(&value))

@@ -72,7 +72,7 @@ pub type TokenId = u32;
 /// Round a required sequence length up to the shared KV capacity bucket.
 ///
 /// Buckets are powers of two, at least the minimum bucket floor, and clamped to
-/// the caller's hard maximum. `ONNX_GENAI_KV_MIN_BUCKET` can raise or lower the
+/// the caller's hard maximum. `NXRT_KV_MIN_BUCKET` can raise or lower the
 /// floor for deployments that want fewer early reallocations or smaller initial
 /// buffers. This is the single capacity policy shared by ORT shared-buffer KV
 /// and native CUDA KV; scheduler/resource planning can consume the same source
@@ -82,7 +82,7 @@ pub fn kv_capacity_bucket(len: usize, hard_max: usize) -> usize {
     if hard_max == 0 {
         return 0;
     }
-    let min_bucket = std::env::var("ONNX_GENAI_KV_MIN_BUCKET")
+    let min_bucket = std::env::var("NXRT_KV_MIN_BUCKET")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|v| *v > 0)

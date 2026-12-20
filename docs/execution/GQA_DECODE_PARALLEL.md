@@ -54,6 +54,6 @@ For a 225-token prompt, paired prefill profiles reduced GQA from a mean
 1444.3 ms to 168.6 ms (-88.3%) and total node execution from 5014.8 ms to
 3740.6 ms (-25.4%). This confirms that M>1 also benefits.
 
-`ONNX_GENAI_CPU_DECODE_THREADS=0` remains functional: Rayon uses its global
+`NXRT_CPU_DECODE_THREADS=0` remains functional: Rayon uses its global
 pool, and the 225-token prompt completed successfully with generated token
 `576`.

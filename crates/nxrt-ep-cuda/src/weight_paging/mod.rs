@@ -124,7 +124,7 @@ pub struct CudaWeightResidency {
     /// evicting the smallest evictable resident to admit a strictly-larger
     /// incoming tensor, instead of streaming it transiently. Default false so
     /// the shipped path is byte-identical; opt in via
-    /// `ONNX_GENAI_WEIGHT_OFFLOAD_BYTE_AWARE=1`.
+    /// `NXRT_WEIGHT_OFFLOAD_BYTE_AWARE=1`.
     byte_aware: bool,
     /// Eviction victim ordering for the size-blind admission path (#888). Only
     /// changes which unreferenced page is chosen for physical room; the
@@ -3190,7 +3190,7 @@ impl CudaWeightResidency {
     /// to the host and return a per-granule FNV-1a hash vector. Both streams are
     /// drained first so the read-back observes every fill and kernel enqueued for
     /// prior steps, not an in-flight snapshot. Diagnostic-only: reached only when
-    /// a `ONNX_GENAI_WEIGHT_PIN_CHECKSUM` key is set, never on the shipped path.
+    /// a `NXRT_WEIGHT_PIN_CHECKSUM` key is set, never on the shipped path.
     fn hash_page_granules(
         &self,
         ptr: CUdeviceptr,

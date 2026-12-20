@@ -419,7 +419,7 @@ non-resident layers stall a bounded prefetch depth, spread ones each get a
 resident layer's compute time to arrive. That is the difference between a
 badly pipelined implementation and a fully pipelined one, not a reduction in
 the floor. Note also that lookahead prefetch over the known layer order is
-already the default here (`ONNX_GENAI_WEIGHT_OFFLOAD_ASYNC_PAGEIN`), and the
+already the default here (`NXRT_WEIGHT_OFFLOAD_ASYNC_PAGEIN`), and the
 managed path still lost to the OS by 30× — which is itself evidence that
 overlap does not rescue a bandwidth-bound path.
 
@@ -777,7 +777,7 @@ are the first things worth knowing when diagnosing it.
 |---|---|---|
 | Virtual reservation | Request `max(16 × total VRAM, 1 TiB)`, then halve failed requests down to a 64 GiB minimum | Address space only; it does not reserve device memory. The accepted reservation is the arena ceiling. On the audited RTX 4060, the 1 TiB request fell back to a 512 GiB virtual reservation with **0 bytes physically committed** at provider construction. Do not report reserved VA as VRAM use. The standalone/plugin and managed-ORT allocators use the same policy. |
 | Physical granularity | 2 MiB, as reported by the driver | Every commit rounds up to it, so the committed/useful ratio is worst for many small spans. This is not a capability probe: if the driver refuses the query or reports zero, 2 MiB is substituted, so an unsupported device is detected by `cuMemAddressReserve` and not here. |
-| Retained physical-handle pool | On at 256 MiB by default on the standalone/plugin path and on the governed path with dynamic lending; on the governed non-lending path, only when `ONNX_GENAI_CUDA_PHYSICAL_HANDLE_POOL_BYTES` is a positive byte count | The variable *overrides* the default rather than enabling a pool, so on the two default-on paths device memory is retained whether or not it is set. The pool is owned by the governor's authority; adopting a governor whose authority does not match the pool's is an error. Zero or unparseable means "fall back to the path default", never "a pool of zero". |
+| Retained physical-handle pool | On at 256 MiB by default on the standalone/plugin path and on the governed path with dynamic lending; on the governed non-lending path, only when `NXRT_CUDA_PHYSICAL_HANDLE_POOL_BYTES` is a positive byte count | The variable *overrides* the default rather than enabling a pool, so on the two default-on paths device memory is retained whether or not it is set. The pool is owned by the governor's authority; adopting a governor whose authority does not match the pool's is an error. Zero or unparseable means "fall back to the path default", never "a pool of zero". |
 | Teardown synchronization | In-flight stream work is awaited before physical handles are released | Provider drop can block. Releasing under in-flight work is what this ordering exists to prevent. |
 | Device loss | Driver errors propagate | No retry and no silent discard; a lost device surfaces as a failure rather than as memory that appears to have been freed. |
 

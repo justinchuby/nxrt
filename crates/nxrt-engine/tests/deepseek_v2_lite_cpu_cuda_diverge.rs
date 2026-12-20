@@ -42,7 +42,7 @@ fn deepseek_v2_lite_cpu_vs_cuda() -> anyhow::Result<()> {
         return Ok(());
     };
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cuda");
+        std::env::set_var("NXRT_EP", "cuda");
     }
     let cpu = generate(&model_dir, NativeDecodeDevice::Cpu)?;
     let cuda = generate(&model_dir, NativeDecodeDevice::Cuda { index: Some(0) })?;

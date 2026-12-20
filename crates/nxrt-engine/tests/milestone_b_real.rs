@@ -15,9 +15,9 @@
 //!
 //! Run (from the full ORT CUDA env):
 //! ```bash
-//! ONNX_GENAI_EP=cuda \
-//! ONNX_GENAI_MB_FULL=$HOME/gemma4-e2b-onnx \
-//! ONNX_GENAI_MB_TARGET=$HOME/gemma4-e2b-onnx-target \
+//! NXRT_EP=cuda \
+//! NXRT_MB_FULL=$HOME/gemma4-e2b-onnx \
+//! NXRT_MB_TARGET=$HOME/gemma4-e2b-onnx-target \
 //! cargo test -p nxrt-engine --test milestone_b_real -- --ignored --nocapture
 //! ```
 
@@ -39,15 +39,15 @@ fn request(prompt: &str, max_new_tokens: usize) -> GenerateRequest {
 }
 
 #[test]
-#[ignore = "requires real shared-KV speculative package via ONNX_GENAI_MB_* env vars"]
+#[ignore = "requires real shared-KV speculative package via NXRT_MB_* env vars"]
 fn shared_kv_speculative_matches_greedy_and_reports_speedup() -> anyhow::Result<()> {
     let config = MilestoneBenchmarkConfig::from_env();
     let (Some(full_dir), Some(target_dir)) =
         (config.mb_full.as_deref(), config.mb_target.as_deref())
     else {
         eprintln!(
-            "skipping: set ONNX_GENAI_MB_FULL (merged speculative package) and \
-             ONNX_GENAI_MB_TARGET (target-only greedy view) to run this harness"
+            "skipping: set NXRT_MB_FULL (merged speculative package) and \
+             NXRT_MB_TARGET (target-only greedy view) to run this harness"
         );
         return Ok(());
     };

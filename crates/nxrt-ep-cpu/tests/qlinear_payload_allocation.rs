@@ -182,7 +182,7 @@ fn native_avx2_pairs_and_packed_panels_borrow_the_operation_loan() {
             assert_eq!(
                 request.capacity.minimum() as usize,
                 M * N * 4 + M * 8 + N * 8 + PAIRS + PANEL,
-                "probe must exercise the packed AVX2 plan; unset ONNX_GENAI_CPU_QGEMM_FUSED_ROWS"
+                "probe must exercise the packed AVX2 plan"
             );
             let mut prepared =
                 PreparedKernel::new(&provider, kernel, &inputs, &[output(y.as_mut_ptr().cast())]);

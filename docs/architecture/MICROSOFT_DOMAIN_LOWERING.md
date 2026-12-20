@@ -89,7 +89,7 @@ when `allow_opset_bump = false`):
 | `RotaryEmbedding(X, pos, cos, sin)` | `ai.onnx::RotaryEmbedding(X, cos, sin, pos)` | `""` @ 23 | Reorders inputs and widens INT32 positions to INT64. Proves opset-23 geometry (rank-2 `[B, S]` positions with rank-2 caches, or absent positions with rank-3 caches, and `num_heads > 0` for 3-D `X`); declines 1-D scalar-start positions and non-standard `scale` / `is_packed_batching` |
 | `LinearAttention(...)` | `ai.onnx::LinearAttention(...)` | `""` @ 29 | Declines positive `v_num_heads != kv_num_heads` (stripping redundant `v_num_heads`), inverse GQA, contrib-only packed-key layouts, and non-standard attrs/arity/dtypes |
 | `FusedMatMul(A, B)` | `[Transpose]` → `ai.onnx::MatMul` [→ `Mul(·, alpha)`] | `""` @ 13 | Uses `nxrt_ir::matmul::fused_operand_axes`; requires known operand ranks when transposing. For non-unit FP16/BF16 scaling, encode the scale as FP32 after rounding to the original dtype, widen operands, then narrow once after scaling the FP32 product |
-| `FusedMatMulBias(A, B, bias)` | `Add(MatMul(A, B), bias)` | `""` @ 13 | CPU re-fuses via `OpFusion`; CUDA `bench-tuning` builds can recover FP32 single-launch cuBLASLt `FusedMatMulBias` with `ONNX_GENAI_CUDA_ENABLE_FUSED_GEMM_FUSION=1` (off by default so capturable 2-D `MatMul` chains keep CUDA graph capture and FP16/BF16 rounding is preserved) |
+| `FusedMatMulBias(A, B, bias)` | `Add(MatMul(A, B), bias)` | `""` @ 13 | CPU re-fuses via `OpFusion`; CUDA `bench-tuning` builds can recover FP32 single-launch cuBLASLt `FusedMatMulBias` with `NXRT_CUDA_ENABLE_FUSED_GEMM_FUSION=1` (off by default so capturable 2-D `MatMul` chains keep CUDA graph capture and FP16/BF16 rounding is preserved) |
 | `FusedGemm(A, B, bias)` | `Relu(Add(MatMul(A, B), bias))` | `""` @ 13 | CPU re-fuses via `OpFusion`; CUDA has the same `bench-tuning` opt-in for FP32 cuBLASLt `FusedGemm` |
 | `Inverse(X)` | `pkg.torch.aten::linalg_inv(X)` | `pkg.torch.aten` @ 1 | Only when `MatrixOp::from_node` succeeds and `allow_opset_bump = true` (skipped in single-opset `EPContext` export where no portable `FunctionProto` fallback is attached) |
 
@@ -106,7 +106,7 @@ opset-pinned graphs and `optimization=none`.
 ### Legacy CPU gate/up projection fusion
 
 For imported graphs that still use `MatMulNBits`, the CPU EP has an
-opt-in pass (`ONNX_GENAI_PROJECTION_FUSION=1`) for compatible 4-bit gate/up
+opt-in pass (`NXRT_PROJECTION_FUSION=1`) for compatible 4-bit gate/up
 projections that share an activation and feed a SiLU gate followed by a
 multiply. It combines constant packed weights and scales at graph build
 time, runs one wider projection, then splits the result back into the gate

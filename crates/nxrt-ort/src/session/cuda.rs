@@ -98,7 +98,7 @@ pub(super) fn append_cuda_execution_provider(
         Err(err) => Err(OrtError::SessionCreation(format!(
             "failed to initialize requested CUDAExecutionProvider for device {device_id}: {err}. \
              Verify that {} and its CUDA/cuDNN dependencies are loadable from {}; \
-             to intentionally run on CPU, request it explicitly with ONNX_GENAI_EP=cpu",
+             to intentionally run on CPU, request it explicitly with NXRT_EP=cpu",
             cuda_provider_library_name(),
             cuda_library_search_path()
         ))),
@@ -135,7 +135,7 @@ pub(super) fn cuda_provider_unavailable_error(available: &[String]) -> OrtError 
          (available providers: {available:?}). The CUDA provider library '{}' is missing or could \
          not be loaded. Put the directory containing both the ONNX Runtime core library and '{}' \
          first in {}, and ensure its CUDA/cuDNN dependencies are loadable; to intentionally run \
-         on CPU, request it explicitly with ONNX_GENAI_EP=cpu",
+         on CPU, request it explicitly with NXRT_EP=cpu",
         cuda_provider_library_name(),
         cuda_provider_library_name(),
         cuda_library_search_path()

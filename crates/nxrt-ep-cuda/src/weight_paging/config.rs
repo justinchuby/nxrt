@@ -21,7 +21,7 @@ pub(super) fn zero_copy_copy_instead() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         zero_copy_hybrid_from_env_value(
-            std::env::var("ONNX_GENAI_ZERO_COPY_HYBRID_COPY_INSTEAD")
+            std::env::var("NXRT_ZERO_COPY_HYBRID_COPY_INSTEAD")
                 .ok()
                 .as_deref(),
         )
@@ -33,9 +33,7 @@ pub(super) fn zero_copy_debug() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         zero_copy_hybrid_from_env_value(
-            std::env::var("ONNX_GENAI_ZERO_COPY_HYBRID_DEBUG")
-                .ok()
-                .as_deref(),
+            std::env::var("NXRT_ZERO_COPY_HYBRID_DEBUG").ok().as_deref(),
         )
     })
 }
@@ -47,7 +45,7 @@ pub(super) fn zero_copy_prefault() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         zero_copy_hybrid_from_env_value(
-            std::env::var("ONNX_GENAI_ZERO_COPY_HYBRID_PREFAULT")
+            std::env::var("NXRT_ZERO_COPY_HYBRID_PREFAULT")
                 .ok()
                 .as_deref(),
         )
@@ -60,7 +58,7 @@ pub(super) fn zero_copy_no_readonly() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         zero_copy_hybrid_from_env_value(
-            std::env::var("ONNX_GENAI_ZERO_COPY_HYBRID_NO_READONLY")
+            std::env::var("NXRT_ZERO_COPY_HYBRID_NO_READONLY")
                 .ok()
                 .as_deref(),
         )
@@ -135,7 +133,7 @@ pub(super) fn parse_numeric_env(name: &str) -> NumericEnv {
 /// (the rest are copied). `Some(1)` isolates a single zero-copy read. Default
 /// `None` (unbounded).
 pub(super) fn zero_copy_max_binds() -> Option<u64> {
-    const NAME: &str = "ONNX_GENAI_ZERO_COPY_HYBRID_MAX_BINDS";
+    const NAME: &str = "NXRT_ZERO_COPY_HYBRID_MAX_BINDS";
     static V: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *V.get_or_init(|| parse_numeric_env(NAME).into_option(NAME))
 }
@@ -175,7 +173,7 @@ const ZERO_COPY_SAFE_BUDGET_BYTES_WDDM: u64 = 256 * 1024 * 1024;
 /// with headroom — which is what unlocks the win. Keeping it bounded avoids
 /// over-committing pinned host RAM and avoids extrapolating past tested hardware
 /// (portability); operators can raise or lower it per run via
-/// `ONNX_GENAI_ZERO_COPY_HYBRID_BUDGET_BYTES`.
+/// `NXRT_ZERO_COPY_HYBRID_BUDGET_BYTES`.
 const ZERO_COPY_SAFE_BUDGET_BYTES_NON_WINDOWS: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Platform-selected default distinct-zero-copy-byte budget. Windows keeps the
@@ -194,7 +192,7 @@ const ZERO_COPY_SAFE_BUDGET_BYTES: u64 = if cfg!(target_os = "windows") {
 
 /// Per-residency distinct zero-copy byte budget (see
 /// [`ZERO_COPY_SAFE_BUDGET_BYTES`]). Override via
-/// `ONNX_GENAI_ZERO_COPY_HYBRID_BUDGET_BYTES` (e.g. `0` to force copy-only, or a
+/// `NXRT_ZERO_COPY_HYBRID_BUDGET_BYTES` (e.g. `0` to force copy-only, or a
 /// large value to reproduce the corruption on other hardware).
 ///
 /// The default is **platform-selected** (see [`ZERO_COPY_SAFE_BUDGET_BYTES`]):
@@ -204,7 +202,7 @@ const ZERO_COPY_SAFE_BUDGET_BYTES: u64 = if cfg!(target_os = "windows") {
 /// by checking that `zero_copy_bytes_per_token` tracks it, rather than trusting
 /// that the environment was read as intended.
 pub(super) fn zero_copy_budget_bytes() -> u64 {
-    const NAME: &str = "ONNX_GENAI_ZERO_COPY_HYBRID_BUDGET_BYTES";
+    const NAME: &str = "NXRT_ZERO_COPY_HYBRID_BUDGET_BYTES";
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *V.get_or_init(|| parse_numeric_env(NAME).or_default(NAME, ZERO_COPY_SAFE_BUDGET_BYTES))
 }
@@ -217,7 +215,7 @@ pub(super) fn zero_copy_budget_bytes() -> u64 {
 /// Used to classify whether byte-aware residency's corruption is a
 /// write-after-read hazard on the shared physical granule pool (would be fixed
 /// by this drain) or a pure aliasing/logic bug (would not).
-const WEIGHT_OFFLOAD_SYNC_BEFORE_FILL_ENV: &str = "ONNX_GENAI_WEIGHT_OFFLOAD_SYNC_BEFORE_FILL";
+const WEIGHT_OFFLOAD_SYNC_BEFORE_FILL_ENV: &str = "NXRT_WEIGHT_OFFLOAD_SYNC_BEFORE_FILL";
 
 pub(super) fn sync_before_fill_enabled() -> bool {
     static CACHE: OnceLock<bool> = OnceLock::new();
@@ -238,7 +236,7 @@ pub(super) fn sync_before_fill_enabled() -> bool {
 /// reachable only under byte-aware (a once-retained tensor squeezed below the
 /// resident set and re-entering as a bypass), letting an A/B on the same binary
 /// test whether that disagreement is byte-aware's corruption mechanism.
-const WEIGHT_OFFLOAD_RETAIN_SLOTTED_ENV: &str = "ONNX_GENAI_WEIGHT_OFFLOAD_RETAIN_SLOTTED";
+const WEIGHT_OFFLOAD_RETAIN_SLOTTED_ENV: &str = "NXRT_WEIGHT_OFFLOAD_RETAIN_SLOTTED";
 
 pub(super) fn retain_slotted_enabled() -> bool {
     static CACHE: OnceLock<bool> = OnceLock::new();
@@ -262,8 +260,8 @@ pub(super) fn retain_slotted_enabled() -> bool {
 /// admitted. It is served as a hit across steps, saving its bytes every step.
 /// Both variables must be set to positive integers to engage; either unset or
 /// zero leaves the shipped size-blind path byte-identical.
-const WEIGHT_OFFLOAD_PIN_THRESHOLD_ENV: &str = "ONNX_GENAI_WEIGHT_OFFLOAD_PIN_THRESHOLD_BYTES";
-const WEIGHT_OFFLOAD_PIN_BUDGET_ENV: &str = "ONNX_GENAI_WEIGHT_OFFLOAD_PIN_BUDGET_BYTES";
+const WEIGHT_OFFLOAD_PIN_THRESHOLD_ENV: &str = "NXRT_WEIGHT_OFFLOAD_PIN_THRESHOLD_BYTES";
+const WEIGHT_OFFLOAD_PIN_BUDGET_ENV: &str = "NXRT_WEIGHT_OFFLOAD_PIN_BUDGET_BYTES";
 
 /// `(threshold_bytes, budget_bytes)` when static hot-set pinning is engaged, or
 /// `None` on the shipped path. Cached once per process.
@@ -285,7 +283,7 @@ pub(super) fn static_pin_config() -> Option<(u64, u64)> {
 /// measurement pin the specific chronic-bypasser tensors identified by the
 /// per-key trace, rather than whichever large tensors happen to arrive first.
 /// Unset on the shipped path.
-const WEIGHT_OFFLOAD_PIN_KEYS_ENV: &str = "ONNX_GENAI_WEIGHT_OFFLOAD_PIN_KEYS";
+const WEIGHT_OFFLOAD_PIN_KEYS_ENV: &str = "NXRT_WEIGHT_OFFLOAD_PIN_KEYS";
 
 /// Parsed explicit pin allow-list, or `None` when the variable is unset/empty.
 /// Cached once per process.
@@ -316,7 +314,7 @@ pub(super) const PIN_PROBE_GRANULE_BYTES: usize = 2 * 1024 * 1024;
 /// a pure read-back (device→host memcpy + FNV-1a); it needs no CUDA toolkit, which
 /// is what blocked settling #886. Unset on the shipped path, so the size-blind
 /// residency path is byte-identical with it off.
-const WEIGHT_PIN_CHECKSUM_ENV: &str = "ONNX_GENAI_WEIGHT_PIN_CHECKSUM";
+const WEIGHT_PIN_CHECKSUM_ENV: &str = "NXRT_WEIGHT_PIN_CHECKSUM";
 
 /// #945 experiment 1 — force a re-fill of a pinned page every `N` hits. When set to
 /// a positive integer `N`, every `N`-th time a *pinned* key is served as a hit its
@@ -326,7 +324,7 @@ const WEIGHT_PIN_CHECKSUM_ENV: &str = "ONNX_GENAI_WEIGHT_PIN_CHECKSUM";
 /// for the retained-page-staleness hypothesis. A **null (unset) value performs no
 /// re-fill and reproduces the baseline byte-for-byte**, so a positive reading here
 /// cannot be an artifact of the knob's mere presence (measurement discipline #1).
-pub(super) const WEIGHT_PIN_REFILL_EVERY_ENV: &str = "ONNX_GENAI_WEIGHT_PIN_REFILL_EVERY";
+pub(super) const WEIGHT_PIN_REFILL_EVERY_ENV: &str = "NXRT_WEIGHT_PIN_REFILL_EVERY";
 
 /// Parsed checksum-probe key allow-list, cached once per process. `None` when the
 /// variable is unset/empty (the shipped path).
@@ -377,7 +375,7 @@ pub(super) fn pin_refill_every() -> Option<u64> {
 /// to the shared pool and re-mapped under the forced large retention), not the
 /// bookkeeping of the later re-admission. This ELIMINATES the reused-slot-bypass
 /// re-admission as the fix site. Kept as a documented negative control.
-const WEIGHT_SLOT_BYPASS_RETAIN_ENV: &str = "ONNX_GENAI_WEIGHT_SLOT_BYPASS_RETAIN";
+const WEIGHT_SLOT_BYPASS_RETAIN_ENV: &str = "NXRT_WEIGHT_SLOT_BYPASS_RETAIN";
 
 /// Read [`WEIGHT_SLOT_BYPASS_RETAIN_ENV`], cached once per process. `false` on
 /// the shipped path (unset/any non-truthy value).
@@ -472,7 +470,7 @@ mod tests {
         // not yield a value" would have passed against it unchanged and proved
         // nothing. Same shape as rendering "not determined" as "determined to
         // be unsafe" (#931).
-        const NAME: &str = "ONNX_GENAI_TEST_NUMERIC_ENV_PROBE";
+        const NAME: &str = "NXRT_TEST_NUMERIC_ENV_PROBE";
 
         // SAFETY: single-threaded test-local variable with a unique name; it is
         // set and removed within this test and read by nothing else.

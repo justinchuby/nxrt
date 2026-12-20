@@ -712,10 +712,9 @@ impl Engine {
     /// post-warmup state reset errors are returned so callers never publish an
     /// engine with dirty KV/recurrent state.
     ///
-    /// No-op for CPU/ORT/CUDA engines or when `ONNX_GENAI_SKIP_WARMUP=1`.
+    /// No-op for CPU/ORT/CUDA engines or when `NXRT_SKIP_WARMUP=1`.
     pub fn warmup_plugin_pipelines(&mut self) -> anyhow::Result<()> {
-        if std::env::var_os("ONNX_GENAI_SKIP_WARMUP").as_deref() == Some(std::ffi::OsStr::new("1"))
-        {
+        if std::env::var_os("NXRT_SKIP_WARMUP").as_deref() == Some(std::ffi::OsStr::new("1")) {
             return Ok(());
         }
         {
@@ -728,11 +727,11 @@ impl Engine {
             }
             // Bound interactive plugin/Metal prefill chunks to 512 tokens by
             // default (matching llama.cpp's `-ub 512`) unless overridden via
-            // `ONNX_GENAI_PREFILL_CHUNK_SIZE`: keeps each Metal submission
+            // `NXRT_PREFILL_CHUNK_SIZE`: keeps each Metal submission
             // short so macOS WindowServer stays responsive, streams smooth
             // per-chunk `prompt_progress`, and caps Metal prefill scratch at
             // `S=512` (never compiling cold `S=1024`/`S=2048` shapes).
-            let interactive_chunk = std::env::var("ONNX_GENAI_PREFILL_CHUNK_SIZE")
+            let interactive_chunk = std::env::var("NXRT_PREFILL_CHUNK_SIZE")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok());
             match interactive_chunk {

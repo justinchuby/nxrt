@@ -1520,10 +1520,10 @@ fn measure_captured_moe(
 }
 
 #[test]
-#[ignore = "opt-in real-checkpoint test; set ONNX_GENAI_GLM52_UD_IQ1S_CHECKPOINT"]
+#[ignore = "opt-in real-checkpoint test; set NXRT_GLM52_UD_IQ1S_CHECKPOINT"]
 fn glm52_ud_iq1s_real_mixed_projection_blocks_execute_block_quantized_moe() {
-    let root = std::env::var("ONNX_GENAI_GLM52_UD_IQ1S_CHECKPOINT")
-        .expect("set ONNX_GENAI_GLM52_UD_IQ1S_CHECKPOINT to the official checkpoint directory");
+    let root = std::env::var("NXRT_GLM52_UD_IQ1S_CHECKPOINT")
+        .expect("set NXRT_GLM52_UD_IQ1S_CHECKPOINT to the official checkpoint directory");
     let root = std::path::Path::new(&root);
     let ep = require_cuda();
     let config = Config {
@@ -1595,12 +1595,12 @@ fn glm52_ud_iq1s_real_mixed_projection_blocks_execute_block_quantized_moe() {
 }
 
 #[test]
-#[ignore = "dedicated idle A100 perf probe; set ONNX_GENAI_GLM52_UD_IQ1S_CHECKPOINT"]
+#[ignore = "dedicated idle A100 perf probe; set NXRT_GLM52_UD_IQ1S_CHECKPOINT"]
 fn glm52_ud_iq1s_real_selected_expert_captured_perf() {
-    let root = std::env::var("ONNX_GENAI_GLM52_UD_IQ1S_CHECKPOINT")
-        .expect("set ONNX_GENAI_GLM52_UD_IQ1S_CHECKPOINT to the official checkpoint directory");
+    let root = std::env::var("NXRT_GLM52_UD_IQ1S_CHECKPOINT")
+        .expect("set NXRT_GLM52_UD_IQ1S_CHECKPOINT to the official checkpoint directory");
     let root = std::path::Path::new(&root);
-    let ramp_seconds = std::env::var("ONNX_GENAI_CUDA_PERF_RAMP_SECONDS")
+    let ramp_seconds = std::env::var("NXRT_CUDA_PERF_RAMP_SECONDS")
         .map(|value| value.parse::<f64>().expect("valid perf ramp seconds"))
         .unwrap_or(8.0);
     assert!(ramp_seconds.is_finite() && ramp_seconds > 0.0);

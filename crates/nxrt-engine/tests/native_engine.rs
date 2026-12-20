@@ -270,10 +270,10 @@ fn engine_native_cuda_matches_cpu_tokens() -> anyhow::Result<()> {
 #[cfg(feature = "native-cuda")]
 #[test]
 fn qwen15b_native_decode_locks_accurate_near_tie_token() -> anyhow::Result<()> {
-    let Some(model_dir) = std::env::var_os("ONNX_GENAI_QWEN15B_CUDA_DIR").map(PathBuf::from) else {
+    let Some(model_dir) = std::env::var_os("NXRT_QWEN15B_CUDA_DIR").map(PathBuf::from) else {
         eprintln!(
             "skipping Qwen2.5-1.5B native CUDA near-tie regression; \
-             set ONNX_GENAI_QWEN15B_CUDA_DIR"
+             set NXRT_QWEN15B_CUDA_DIR"
         );
         return Ok(());
     };
@@ -758,7 +758,7 @@ fn a_regrown_cpu_kv_cache_is_still_appended_in_place() -> anyhow::Result<()> {
     let generate = |max_len: &str| -> anyhow::Result<(nxrt_engine::TokenIds, usize)> {
         // SAFETY: both arms set the variable explicitly and it is removed at
         // the end, so no unset-vs-set race exists between them.
-        unsafe { std::env::set_var("ONNX_GENAI_CPU_KV_MAX_LEN", max_len) };
+        unsafe { std::env::set_var("NXRT_CPU_KV_MAX_LEN", max_len) };
         let before = nxrt_ep_cpu::present_inplace_count();
         let mut engine = Engine::from_dir(
             &fixture,
@@ -780,7 +780,7 @@ fn a_regrown_cpu_kv_cache_is_still_appended_in_place() -> anyhow::Result<()> {
     // cache must grow mid-decode; 4096 never grows at all.
     let (grown_tokens, grown_appends) = generate("2")?;
     let (roomy_tokens, roomy_appends) = generate("4096")?;
-    unsafe { std::env::remove_var("ONNX_GENAI_CPU_KV_MAX_LEN") };
+    unsafe { std::env::remove_var("NXRT_CPU_KV_MAX_LEN") };
 
     assert!(
         roomy_appends > 0,

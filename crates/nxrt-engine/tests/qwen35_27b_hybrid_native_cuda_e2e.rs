@@ -35,7 +35,7 @@
 //! ```bash
 //! QWEN35_27B_DIR=/home/justinchu/mary-models/qwen3.6-27b-int4-cuda \
 //! QWEN35_27B_FP32_ORACLE_DIR=/home/justinchu/qwen35-27b-fp32-oracle \
-//! ONNX_GENAI_CUDA_GRAPH=1 ONNX_GENAI_CUDA_KV_MAX_LEN=4096 \
+//! NXRT_CUDA_GRAPH=1 NXRT_CUDA_KV_MAX_LEN=4096 \
 //! LD_LIBRARY_PATH=/home/tlwu/cudnn9.19_cuda13/lib CUDA_VISIBLE_DEVICES=2 \
 //! cargo test -q -p nxrt-engine --features "native-cuda" \
 //!   --test qwen35_27b_hybrid_native_cuda_e2e -- --ignored --nocapture

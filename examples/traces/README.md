@@ -4,10 +4,10 @@ Real per-span timelines captured from the nxrt decode loop with the
 env-gated profiler. Each file is a [Chrome Trace Event Format][ctf] document
 that [Perfetto][perfetto] and `chrome://tracing` read directly.
 
-Set `ONNX_GENAI_TRACE=<path>` to turn on timeline capture (zero-cost when
-unset); add `ONNX_GENAI_PROFILE=1` to also print the aggregate per-stage table.
-`ONNX_GENAI_PROFILE` on its own prints a **text table**, not JSON — the JSON
-document here is produced by `ONNX_GENAI_TRACE`. Warmup-run events are discarded,
+Set `NXRT_TRACE=<path>` to turn on timeline capture (zero-cost when
+unset); add `NXRT_PROFILE=1` to also print the aggregate per-stage table.
+`NXRT_PROFILE` on its own prints a **text table**, not JSON — the JSON
+document here is produced by `NXRT_TRACE`. Warmup-run events are discarded,
 so a trace contains only the measured run.
 
 ## Qwen2.5-0.5B on four backend/provider combinations
@@ -66,11 +66,11 @@ cargo build --release -p nxrt-cli
 P='Write a short Rust function that reverses a string.'
 MLX=<path to libonnxruntime_mlx_ep.dylib>
 
-ONNX_GENAI_EP=cpu ./target/release/nxrt \
+NXRT_EP=cpu ./target/release/nxrt \
   --profile-trace examples/traces/qwen2.5-0.5b-ort-cpu.perfetto.json \
   generate models/qwen2.5-0.5b --prompt "$P" --max-new-tokens 24 --temperature 0
 
-ONNX_GENAI_METAL_EP_LIB=$MLX ./target/release/nxrt \
+NXRT_METAL_EP_LIB=$MLX ./target/release/nxrt \
   --profile-trace examples/traces/qwen2.5-0.5b-ort-mlx.perfetto.json \
   generate models/qwen2.5-0.5b --prompt "$P" --max-new-tokens 24 --temperature 0
 
@@ -78,19 +78,18 @@ ONNX_GENAI_METAL_EP_LIB=$MLX ./target/release/nxrt \
   --profile-trace examples/traces/qwen2.5-0.5b-native-cpu.perfetto.json \
   generate models/qwen2.5-0.5b --prompt "$P" --max-new-tokens 4 --temperature 0
 
-ONNX_GENAI_METAL_EP_LIB=$MLX ./target/release/nxrt \
+NXRT_METAL_EP_LIB=$MLX ./target/release/nxrt \
   --profile-trace examples/traces/qwen2.5-0.5b-native-mlx.perfetto.json \
   generate models/qwen2.5-0.5b --prompt "$P" --max-new-tokens 12 --temperature 0
 ```
 
-Add `ONNX_GENAI_TRACE_VERBOSITY=full` for a span per worker thread per
+Add `NXRT_TRACE_VERBOSITY=full` for a span per worker thread per
 operator; it costs about 4%.
 
 ## `onnx-genai-cuda-device-argmax.perfetto.json`
 
 Qwen2.5-0.5B-Instruct on the CUDA EP with CUDA graph capture and the
-**on-device greedy argmax** path (`ONNX_GENAI_DEVICE_ARGMAX=1`, the default when
-the `cuda` feature is built). The logits stay on the GPU and are reduced by a
+**on-device greedy argmax** path (built with the `cuda` feature). The logits stay on the GPU and are reduced by a
 custom kernel, so only the winning token id returns to the host.
 
 ### View it
@@ -130,17 +129,16 @@ $env:ORT_ROOT = "...\onnxruntime-win-x64-gpu_cuda12-1.27.0"
 cargo build --release -p nxrt-bench `
   --features bench-ort,nxrt-ort/cuda --bin profile_decode
 
-$env:ONNX_GENAI_TRACE = "examples\traces\onnx-genai-cuda-device-argmax.perfetto.json"
-$env:ONNX_GENAI_PROFILE = "1"
-$env:ONNX_GENAI_CUDA_GRAPH = "1"
-$env:ONNX_GENAI_DEVICE_ARGMAX = "1"
+$env:NXRT_TRACE = "examples\traces\onnx-genai-cuda-device-argmax.perfetto.json"
+$env:NXRT_PROFILE = "1"
+$env:NXRT_CUDA_GRAPH = "1"
 .\target\release\profile_decode.exe --model "<model dir>" --tokens 24 --warmups 1 --runs 1
 ```
 
 ```bash
 # Linux / macOS
-ONNX_GENAI_TRACE=examples/traces/onnx-genai-cuda-device-argmax.perfetto.json \
-ONNX_GENAI_PROFILE=1 ONNX_GENAI_CUDA_GRAPH=1 ONNX_GENAI_DEVICE_ARGMAX=1 \
+NXRT_TRACE=examples/traces/onnx-genai-cuda-device-argmax.perfetto.json \
+NXRT_PROFILE=1 NXRT_CUDA_GRAPH=1 \
 ./target/release/profile_decode --model "$FDL_MODEL" --tokens 24 --warmups 1 --runs 1
 ```
 

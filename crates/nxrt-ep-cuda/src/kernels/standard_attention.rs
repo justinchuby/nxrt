@@ -100,12 +100,12 @@ const ROW_THREADS: u32 = 128;
 /// a 16-head model), so the kernel is badly under-occupied and memory-latency
 /// bound on the per-key K/V load chains. Giving each block more warps lets it
 /// hide that latency without changing any reduction order, so the result stays
-/// byte-identical. `ONNX_GENAI_ATTN_ROW_THREADS` overrides the count for tuning.
+/// byte-identical. `NXRT_ATTN_ROW_THREADS` overrides the count for tuning.
 fn attention_row_threads(is_decode: bool) -> u32 {
     use std::sync::OnceLock;
     static OVERRIDE: OnceLock<Option<u32>> = OnceLock::new();
     let over = *OVERRIDE.get_or_init(|| {
-        std::env::var("ONNX_GENAI_ATTN_ROW_THREADS")
+        std::env::var("NXRT_ATTN_ROW_THREADS")
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
             .filter(|&n| (32..=1024).contains(&n) && n % 32 == 0)
@@ -162,8 +162,8 @@ const ATTN_SPLIT_MIN_CHUNK: u64 = 128;
 /// measured optimum) at deep context and scales down gracefully at shallow
 /// context, where `cap` alone caps the useful split count.
 ///
-/// `ONNX_GENAI_ATTN_SPLITKV=0` forces the monolithic path (A/B baseline);
-/// `ONNX_GENAI_ATTN_SPLIT_CHUNK` pins a fixed keys-per-split, overriding the
+/// `NXRT_ATTN_SPLITKV=0` forces the monolithic path (A/B baseline);
+/// `NXRT_ATTN_SPLIT_CHUNK` pins a fixed keys-per-split, overriding the
 /// adaptive sizing (for A/B sweeps and backward compatibility).
 fn attention_split_config(
     is_decode: bool,
@@ -177,14 +177,14 @@ fn attention_split_config(
     use std::sync::OnceLock;
     static CFG: OnceLock<(bool, Option<u64>)> = OnceLock::new();
     let (enabled, chunk_override) = *CFG.get_or_init(|| {
-        let enabled = std::env::var("ONNX_GENAI_ATTN_SPLITKV")
+        let enabled = std::env::var("NXRT_ATTN_SPLITKV")
             .ok()
             .map(|s| {
                 let s = s.trim();
                 !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false"))
             })
             .unwrap_or(true);
-        let chunk_override = std::env::var("ONNX_GENAI_ATTN_SPLIT_CHUNK")
+        let chunk_override = std::env::var("NXRT_ATTN_SPLIT_CHUNK")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .filter(|&n| n >= 32);
@@ -3923,7 +3923,7 @@ mod row_threads_tests {
 
     #[test]
     fn decode_uses_wider_blocks_prefill_keeps_base() {
-        // No `ONNX_GENAI_ATTN_ROW_THREADS` override in the test environment, so
+        // No `NXRT_ATTN_ROW_THREADS` override in the test environment, so
         // the built-in defaults apply.
         assert_eq!(attention_row_threads(false), ROW_THREADS);
         assert_eq!(attention_row_threads(true), 256);

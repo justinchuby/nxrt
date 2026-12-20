@@ -3,8 +3,8 @@
 //! Run on an otherwise idle machine so both paths see the same EP and clocks:
 //!
 //! ```bash
-//! ONNX_GENAI_WORKFLOW_PERF_EP=cuda \
-//! ONNX_GENAI_WORKFLOW_PERF_ITERS=200 \
+//! NXRT_WORKFLOW_PERF_EP=cuda \
+//! NXRT_WORKFLOW_PERF_ITERS=200 \
 //! cargo test -p nxrt-engine --features cuda,cuda-13000 \
 //!   --test workflow_performance_conformance -- --ignored --nocapture
 //! ```
@@ -546,11 +546,11 @@ fn benchmark_case(
 }
 
 fn configure_ep() -> (&'static str, bool) {
-    let ep = std::env::var("ONNX_GENAI_WORKFLOW_PERF_EP").unwrap_or_else(|_| "cpu".into());
+    let ep = std::env::var("NXRT_WORKFLOW_PERF_EP").unwrap_or_else(|_| "cpu".into());
     let cuda = ep == "cuda";
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", &ep);
-        std::env::set_var("ONNX_GENAI_CUDA_GRAPH", if cuda { "1" } else { "0" });
+        std::env::set_var("NXRT_EP", &ep);
+        std::env::set_var("NXRT_CUDA_GRAPH", if cuda { "1" } else { "0" });
     }
     (if cuda { "cuda" } else { "cpu" }, cuda)
 }
@@ -558,8 +558,8 @@ fn configure_ep() -> (&'static str, bool) {
 #[test]
 fn prepared_workflow_refreshes_replaced_input_slots() -> anyhow::Result<()> {
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cpu");
-        std::env::set_var("ONNX_GENAI_CUDA_GRAPH", "0");
+        std::env::set_var("NXRT_EP", "cpu");
+        std::env::set_var("NXRT_CUDA_GRAPH", "0");
     }
     let root = package(
         "prepared-input-refresh",
@@ -599,19 +599,19 @@ fn prepared_workflow_refreshes_replaced_input_slots() -> anyhow::Result<()> {
 #[ignore = "performance conformance is hardware-sensitive and must run on an idle benchmark host"]
 fn workflow_islands_are_competitive_with_native_composites() -> anyhow::Result<()> {
     let (ep, _) = configure_ep();
-    let iterations = std::env::var("ONNX_GENAI_WORKFLOW_PERF_ITERS")
+    let iterations = std::env::var("NXRT_WORKFLOW_PERF_ITERS")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(100);
-    let minimum_ratio = std::env::var("ONNX_GENAI_WORKFLOW_PERF_MIN_RATIO")
+    let minimum_ratio = std::env::var("NXRT_WORKFLOW_PERF_MIN_RATIO")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(0.98);
-    let samples = std::env::var("ONNX_GENAI_WORKFLOW_PERF_SAMPLES")
+    let samples = std::env::var("NXRT_WORKFLOW_PERF_SAMPLES")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(5);
-    let maximum_ttft_overhead_ms = std::env::var("ONNX_GENAI_WORKFLOW_PERF_MAX_TTFT_OVERHEAD_MS")
+    let maximum_ttft_overhead_ms = std::env::var("NXRT_WORKFLOW_PERF_MAX_TTFT_OVERHEAD_MS")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(250.0);
@@ -663,21 +663,21 @@ fn workflow_islands_are_competitive_with_native_composites() -> anyhow::Result<(
 #[test]
 #[ignore = "requires the local 30B Muse decoder package and an idle H200"]
 fn real_muse_policy_chain_matches_direct_ort() -> anyhow::Result<()> {
-    let root = std::env::var("ONNX_GENAI_MUSE_WORKFLOW_PACKAGE")
-        .context("ONNX_GENAI_MUSE_WORKFLOW_PACKAGE must point at the generated Muse package")?;
+    let root = std::env::var("NXRT_MUSE_WORKFLOW_PACKAGE")
+        .context("NXRT_MUSE_WORKFLOW_PACKAGE must point at the generated Muse package")?;
     let root = Path::new(&root);
-    let samples = std::env::var("ONNX_GENAI_WORKFLOW_PERF_SAMPLES")
+    let samples = std::env::var("NXRT_WORKFLOW_PERF_SAMPLES")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(5);
-    let prompt_ids_path = std::env::var_os("ONNX_GENAI_MUSE_PROMPT_IDS")
+    let prompt_ids_path = std::env::var_os("NXRT_MUSE_PROMPT_IDS")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             root.parent()
                 .unwrap_or(root)
                 .join("muse-native-harness/benchmarks/muse_prompt_ids.json")
         });
-    let native_record_path = std::env::var_os("ONNX_GENAI_MUSE_NATIVE_BENCHMARK")
+    let native_record_path = std::env::var_os("NXRT_MUSE_NATIVE_BENCHMARK")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             root.parent()

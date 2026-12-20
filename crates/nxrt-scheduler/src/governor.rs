@@ -471,7 +471,7 @@ pub enum ResourceError {
     #[error(
         "OS memory reserve ({reserve_bytes} B) meets or exceeds detected host RAM \
          ({total_bytes} B), leaving no budget for models; lower --os-memory-reserve / \
-         ONNX_GENAI_OS_MEMORY_RESERVE or pass an explicit --host-ram-limit"
+         NXRT_OS_MEMORY_RESERVE or pass an explicit --host-ram-limit"
     )]
     InvalidOsMemoryReserve {
         reserve_bytes: u64,

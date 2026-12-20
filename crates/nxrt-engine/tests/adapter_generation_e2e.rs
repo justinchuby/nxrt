@@ -36,11 +36,10 @@ fn native_adapter_generation_executes_selected_weights_and_keeps_base_immutable(
             ])
             .env(CHILD, "1")
             .env(
-                "ONNX_GENAI_ORT_LIB",
+                "NXRT_ORT_LIB",
                 "/missing/nxrt-native-adapter-test/onnxruntime",
             )
-            .env("ONNX_GENAI_EP", "cpu")
-            .env_remove("ONNX_GENAI_BACKEND")
+            .env("NXRT_EP", "cpu")
             .output()?;
         anyhow::ensure!(
             output.status.success(),
@@ -172,12 +171,8 @@ fn native_embedding_executes_adapter_workflow_without_ort() -> anyhow::Result<()
                 "--nocapture",
             ])
             .env(CHILD, "1")
-            .env(
-                "ONNX_GENAI_ORT_LIB",
-                "/missing/nxrt-native-embedding/onnxruntime",
-            )
-            .env("ONNX_GENAI_EP", "cpu")
-            .env_remove("ONNX_GENAI_BACKEND")
+            .env("NXRT_ORT_LIB", "/missing/nxrt-native-embedding/onnxruntime")
+            .env("NXRT_EP", "cpu")
             .output()?;
         anyhow::ensure!(
             output.status.success(),

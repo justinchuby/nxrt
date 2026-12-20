@@ -3,7 +3,7 @@
 //! the generic `exec_scan` loop, and never inline a prefill-shaped
 //! (`trip_count > 1`) run — the shared-plan tripwire. This lives in its own test
 //! binary so no sibling test races the process-global
-//! `ONNX_GENAI_SCAN_INLINE_SINGLE_TRIP` env flag it toggles at session build.
+//! `NXRT_SCAN_INLINE_SINGLE_TRIP` env flag it toggles at session build.
 #![cfg(feature = "cuda")]
 
 use std::sync::{Mutex, OnceLock};
@@ -105,11 +105,11 @@ fn env_lock() -> &'static Mutex<()> {
 /// output bytes plus the inline-engagement counter.
 fn run_cuda(bytes: &[u8], feeds: &[(&str, &Tensor)], inline: bool) -> (Vec<Vec<u8>>, u64) {
     let _guard = env_lock().lock().expect("env lock");
-    let prev = std::env::var_os("ONNX_GENAI_SCAN_INLINE_SINGLE_TRIP");
+    let prev = std::env::var_os("NXRT_SCAN_INLINE_SINGLE_TRIP");
     // SAFETY: all mutations of this var in this binary are serialized by env_lock.
     unsafe {
         std::env::set_var(
-            "ONNX_GENAI_SCAN_INLINE_SINGLE_TRIP",
+            "NXRT_SCAN_INLINE_SINGLE_TRIP",
             if inline { "1" } else { "0" },
         );
     }
@@ -122,8 +122,8 @@ fn run_cuda(bytes: &[u8], feeds: &[(&str, &Tensor)], inline: bool) -> (Vec<Vec<u
     // has been consumed at build.
     unsafe {
         match prev {
-            Some(v) => std::env::set_var("ONNX_GENAI_SCAN_INLINE_SINGLE_TRIP", v),
-            None => std::env::remove_var("ONNX_GENAI_SCAN_INLINE_SINGLE_TRIP"),
+            Some(v) => std::env::set_var("NXRT_SCAN_INLINE_SINGLE_TRIP", v),
+            None => std::env::remove_var("NXRT_SCAN_INLINE_SINGLE_TRIP"),
         }
     }
     let outputs = session.run(feeds).expect("run CUDA session");

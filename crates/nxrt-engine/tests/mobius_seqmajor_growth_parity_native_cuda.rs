@@ -6,16 +6,16 @@
 //! default 256-token initial KV bucket a 32-token run **never grows**, so it
 //! never exercised seq-major *growth* geometry, which is exactly what the engine
 //! shape/stride build corrects. This harness forces growth with a tiny
-//! `ONNX_GENAI_KV_MIN_BUCKET` and asserts the head-major and seq-major token
+//! `NXRT_KV_MIN_BUCKET` and asserts the head-major and seq-major token
 //! streams are byte-identical across several growth events, capture ON and OFF,
 //! under both KV growth mechanisms. Every individual layout/configuration runs
-//! in its own process because `ONNX_GENAI_CUDA_GRAPH` is a process-wide
+//! in its own process because `NXRT_CUDA_GRAPH` is a process-wide
 //! `RuntimeConfig` value parsed once; mutating the environment after the first
 //! engine load does not change policy.
 //!
 //! ## The two decoupled seq-major levers
 //!
-//! The engine growth geometry (`ONNX_GENAI_CUDA_KV_LAYOUT`) and the CUDA GQA
+//! The engine growth geometry (`NXRT_CUDA_KV_LAYOUT`) and the CUDA GQA
 //! kernel stride arithmetic (the ONNX `kv_layout` node attribute) are two
 //! *separate* levers — a correct seq-major run needs both. So this test uses two
 //! model directories:
@@ -23,7 +23,7 @@
 //! * head-major: the stock export (GQA nodes have no `kv_layout` attribute →
 //!   BNSH), run with the default engine layout;
 //! * seq-major: a copy whose 24 GQA nodes carry `kv_layout=1` (→ BSNH), run with
-//!   `ONNX_GENAI_CUDA_KV_LAYOUT=seq_major`.
+//!   `NXRT_CUDA_KV_LAYOUT=seq_major`.
 //!
 //! Patch the seq-major copy once with:
 //!
@@ -127,7 +127,6 @@ struct Run {
 struct Mode {
     seq_major: bool,
     capture: bool,
-    vmm_arena: bool,
     min_bucket: &'static str,
 }
 
@@ -156,27 +155,18 @@ const CHILD_VMM_ENV: &str = "MOBIUS_SEQMAJOR_CHILD_VMM";
 const CHILD_MIN_BUCKET_ENV: &str = "MOBIUS_SEQMAJOR_CHILD_MIN_BUCKET";
 const MEASUREMENT_PREFIX: &str = "MOBIUS_MEASUREMENT=";
 
-/// Generate greedily on `dir` under `mode`. `ONNX_GENAI_KV_MIN_BUCKET` is set on
+/// Generate greedily on `dir` under `mode`. `NXRT_KV_MIN_BUCKET` is set on
 /// every run so both layouts exercise the same growth schedule.
 fn generate(dir: &Path, mode: Mode) -> anyhow::Result<Run> {
     // SAFETY: single-threaded (`--test-threads=1`); we set process env before
     // constructing the engine, which reads these at load time.
     unsafe {
-        std::env::set_var("ONNX_GENAI_KV_MIN_BUCKET", mode.min_bucket);
-        std::env::set_var(
-            "ONNX_GENAI_CUDA_GRAPH",
-            if mode.capture { "1" } else { "0" },
-        );
-        if mode.vmm_arena {
-            // In-place VMM arena (the default since #798's managed no-spill VMM).
-            std::env::set_var("ONNX_GENAI_CUDA_VMM", "1");
-        } else {
-            std::env::remove_var("ONNX_GENAI_CUDA_VMM");
-        }
+        std::env::set_var("NXRT_KV_MIN_BUCKET", mode.min_bucket);
+        std::env::set_var("NXRT_CUDA_GRAPH", if mode.capture { "1" } else { "0" });
         if mode.seq_major {
-            std::env::set_var("ONNX_GENAI_CUDA_KV_LAYOUT", "seq_major");
+            std::env::set_var("NXRT_CUDA_KV_LAYOUT", "seq_major");
         } else {
-            std::env::remove_var("ONNX_GENAI_CUDA_KV_LAYOUT");
+            std::env::remove_var("NXRT_CUDA_KV_LAYOUT");
         }
     }
 
@@ -268,7 +258,7 @@ fn run_child_config(
         .env(CHILD_CAPTURE_ENV, if capture { "1" } else { "0" })
         .env(CHILD_VMM_ENV, if vmm_arena { "1" } else { "0" })
         .env(
-            "ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING",
+            "NXRT_DYNAMIC_KV_WEIGHT_LENDING",
             if vmm_arena { "1" } else { "0" },
         )
         .env(CHILD_MIN_BUCKET_ENV, min_bucket)
@@ -358,7 +348,6 @@ fn mobius_seq_major_growth_is_bit_identical_to_head_major() -> anyhow::Result<()
         let mode = Mode {
             seq_major,
             capture,
-            vmm_arena,
             min_bucket,
         };
         let label = format!(
@@ -393,10 +382,7 @@ fn mobius_seq_major_growth_is_bit_identical_to_head_major() -> anyhow::Result<()
             .decline_reason
             .as_deref()
             .expect("capture=OFF must report the named declining predicate");
-        assert!(
-            reason.contains("predicate `ONNX_GENAI_CUDA_GRAPH`"),
-            "{reason}"
-        );
+        assert!(reason.contains("predicate `NXRT_CUDA_GRAPH`"), "{reason}");
     }
 
     assert_eq!(seq_on.kv_bytes_moved, 0);

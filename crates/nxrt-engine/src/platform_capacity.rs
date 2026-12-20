@@ -30,10 +30,10 @@ pub(crate) fn host_ram_available_bytes() -> Option<u64> {
     host_ram_bytes().and_then(|(_total, available)| available)
 }
 
-/// Parse `ONNX_GENAI_OS_MEMORY_RESERVE` from the environment, when set and
+/// Parse `NXRT_OS_MEMORY_RESERVE` from the environment, when set and
 /// non-empty, as an explicit byte size (such as `4GiB`, `8GB`, or `0`).
 pub fn env_os_memory_reserve_bytes() -> anyhow::Result<Option<u64>> {
-    let Ok(raw) = std::env::var("ONNX_GENAI_OS_MEMORY_RESERVE") else {
+    let Ok(raw) = std::env::var("NXRT_OS_MEMORY_RESERVE") else {
         return Ok(None);
     };
     let trimmed = raw.trim();
@@ -43,10 +43,10 @@ pub fn env_os_memory_reserve_bytes() -> anyhow::Result<Option<u64>> {
     match crate::parse_resource_limit(trimmed) {
         Ok(crate::ResourceLimit::Bytes(bytes)) => Ok(Some(bytes)),
         Ok(_) => anyhow::bail!(
-            "ONNX_GENAI_OS_MEMORY_RESERVE={raw:?} must be an explicit byte size \
+            "NXRT_OS_MEMORY_RESERVE={raw:?} must be an explicit byte size \
              (for example `2GiB`, `8GB`, or `0`), not a fraction or `auto`"
         ),
-        Err(err) => anyhow::bail!("invalid ONNX_GENAI_OS_MEMORY_RESERVE={raw:?}: {err}"),
+        Err(err) => anyhow::bail!("invalid NXRT_OS_MEMORY_RESERVE={raw:?}: {err}"),
     }
 }
 
@@ -55,7 +55,7 @@ pub fn env_os_memory_reserve_bytes() -> anyhow::Result<Option<u64>> {
 /// or container cgroup limit on Linux).
 ///
 /// Prefers `explicit_reserve` (from `--os-memory-reserve` /
-/// `serving.memory.limits.os_memory_reserve`) over `ONNX_GENAI_OS_MEMORY_RESERVE`,
+/// `serving.memory.limits.os_memory_reserve`) over `NXRT_OS_MEMORY_RESERVE`,
 /// falling back to [`nxrt_scheduler::adaptive_host_ram_budget`] when
 /// neither is configured.
 pub fn adaptive_host_ram_budget_bytes_with_reserve(
@@ -76,7 +76,7 @@ pub fn adaptive_host_ram_budget_bytes_with_reserve(
     Ok(Some(budget.max(1)))
 }
 
-/// Adaptive safe host RAM budget in bytes using `ONNX_GENAI_OS_MEMORY_RESERVE`
+/// Adaptive safe host RAM budget in bytes using `NXRT_OS_MEMORY_RESERVE`
 /// (if set) or the host environment's adaptive default.
 pub fn adaptive_host_ram_budget_bytes() -> anyhow::Result<Option<u64>> {
     adaptive_host_ram_budget_bytes_with_reserve(None)

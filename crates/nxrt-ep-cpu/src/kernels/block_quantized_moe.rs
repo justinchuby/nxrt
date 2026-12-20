@@ -2539,7 +2539,7 @@ mod tests {
             weight_identities: std::array::from_fn(|_| DenseWeightIdentity::default()),
             prepared_projection: std::cell::Cell::new(None),
             // The default ceiling, pinned rather than inherited: `new()` reads
-            // `ONNX_GENAI_CPU_DENSE_WEIGHT_CACHE_BYTES` through a process-wide
+            // `NXRT_CPU_DENSE_WEIGHT_CACHE_BYTES` through a process-wide
             // `OnceLock`, so an ambient `=0` turns every resolve into
             // `MissNotStored` and this cell would be reporting the environment
             // instead of the kernel. It fails loudly there rather than

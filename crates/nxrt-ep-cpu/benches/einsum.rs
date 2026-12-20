@@ -583,15 +583,15 @@ fn physical_core(cpu: usize) -> Option<(u64, u64)> {
 }
 
 fn require_physical_core_affinity() -> AllowedCpus {
-    let requested: usize = std::env::var("ONNX_GENAI_CPU_DECODE_THREADS")
+    let requested: usize = std::env::var("NXRT_CPU_DECODE_THREADS")
         .unwrap_or_else(|_| {
             panic!(
-                "benchmark refused: set ONNX_GENAI_CPU_DECODE_THREADS to an explicit physical-core \
+                "benchmark refused: set NXRT_CPU_DECODE_THREADS to an explicit physical-core \
                  budget before scripts/hostlock.sh run"
             )
         })
         .parse()
-        .expect("ONNX_GENAI_CPU_DECODE_THREADS must be a positive integer");
+        .expect("NXRT_CPU_DECODE_THREADS must be a positive integer");
     assert!(requested > 0, "CPU thread budget must be positive");
     let allowed = AllowedCpus::current()
         .unwrap_or_else(|| panic!("benchmark refused: process CPU affinity is unreadable"));

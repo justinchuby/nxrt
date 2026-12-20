@@ -1696,7 +1696,7 @@ impl DecodeSession<'_> {
 }
 
 /// Whether per-step input-shape diagnostics are enabled
-/// (`ONNX_GENAI_ORT_DEBUG_SHAPES`).
+/// (`NXRT_ORT_DEBUG_SHAPES`).
 ///
 /// Cached on first use: this is consulted once per decode step, and a raw
 /// `env::var_os` there would put an environment lookup in the hot path.
@@ -1707,7 +1707,7 @@ impl DecodeSession<'_> {
 /// deleted with the investigation.
 fn debug_shapes_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("ONNX_GENAI_ORT_DEBUG_SHAPES").is_some())
+    *ENABLED.get_or_init(|| std::env::var_os("NXRT_ORT_DEBUG_SHAPES").is_some())
 }
 
 fn prefix_value(value: &Arc<Value>, shape: &[i64], seq_axis: usize) -> Result<Value> {

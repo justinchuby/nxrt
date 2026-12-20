@@ -2,7 +2,7 @@
 
 CUDA Graph replay reduces CPU launch overhead when a decoder repeats the same
 device work. Native decode tries it by default when the device is CUDA and the
-decoder owns its KV state. `ONNX_GENAI_CUDA_GRAPH=0` disables the attempt;
+decoder owns its KV state. `NXRT_CUDA_GRAPH=0` disables the attempt;
 `NativeDecodeCudaOptions::graph_capture` takes precedence for an individual
 session. Requesting capture still requires compatible bindings and kernels.
 Pointer-unstable weight offload prevents capture even with an explicit request.
@@ -13,7 +13,7 @@ position into its input buffers, then replays the recorded work. Kernel and
 buffer preparation happen before capture. Eligible speculative verification
 can also use a separate graph with a fixed verify width.
 
-Set `ONNX_GENAI_LOG_CAPTURE_SEGMENTS=1` to print each eager seam's structural
+Set `NXRT_LOG_CAPTURE_SEGMENTS=1` to print each eager seam's structural
 path kind (`host-seam` or `eager-device-seam`) alongside its existing detailed
 capture-decline reason.
 
@@ -88,7 +88,7 @@ token-id decode — recovering the graph-capture perf that the eager owned-input
 path forfeits.
 
 This path is **on by default** for capture-eligible decoders. The environment
-variable `ONNX_GENAI_NATIVE_DECODER_CAPTURE_STEP_INPUTS` is an **opt-out escape
+variable `NXRT_NATIVE_DECODER_CAPTURE_STEP_INPUTS` is an **opt-out escape
 hatch**:
 
 - unset (or any truthy/unrecognized value) — capture-on (the default);
@@ -149,7 +149,7 @@ touch capture.
 ### A `captures=0` reading that was a process artifact, not a model gate (#804/#807)
 
 The process-wide `RuntimeConfig` is a snapshot frozen on first read. A
-capture-OFF phase that set `ONNX_GENAI_CUDA_GRAPH=0` *after* that snapshot was
+capture-OFF phase that set `NXRT_CUDA_GRAPH=0` *after* that snapshot was
 already frozen had no effect, and a long-lived process then reported `captures=0`
 — which #801 (and a merged PR body) misattributed to a model capture gate. #804
 found the real cause was the cached, frozen env value; **two PRs drew wrong

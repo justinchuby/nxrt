@@ -117,7 +117,7 @@ pub(super) fn supported(query_seq: usize, head_dim: usize) -> bool {
 /// selects a single split, the sole active CTA already owns the complete flash
 /// state, so it writes the normalized output directly and the merge pass skips
 /// that row — bit-identical to the two-step path, strictly less work. Set
-/// `ONNX_GENAI_CUDA_GQA_DIRECT_SINGLE_SPLIT=0` to force the original two-step
+/// `NXRT_CUDA_GQA_DIRECT_SINGLE_SPLIT=0` to force the original two-step
 /// path (A/B + rollback). The value is read once and cached; it is a scalar
 /// kernel argument fixed at graph-capture time.
 pub(super) fn single_split_direct_flag() -> i32 {
@@ -131,7 +131,7 @@ pub(super) fn single_split_direct_flag() -> i32 {
     use std::sync::OnceLock;
     static FLAG: OnceLock<i32> = OnceLock::new();
     *FLAG.get_or_init(
-        || match std::env::var("ONNX_GENAI_CUDA_GQA_DIRECT_SINGLE_SPLIT") {
+        || match std::env::var("NXRT_CUDA_GQA_DIRECT_SINGLE_SPLIT") {
             Ok(value) if value == "0" => 0,
             _ => 1,
         },
@@ -145,7 +145,7 @@ pub(super) fn split_fill_override(max_splits: usize) -> Option<usize> {
     use std::sync::OnceLock;
     static VALUE: OnceLock<Option<usize>> = OnceLock::new();
     *VALUE.get_or_init(|| {
-        let value = std::env::var("ONNX_GENAI_CUDA_GQA_SPLITS").ok()?;
+        let value = std::env::var("NXRT_CUDA_GQA_SPLITS").ok()?;
         let parsed = value.parse::<usize>().ok()?;
         Some(parsed.clamp(1, max_splits))
     })

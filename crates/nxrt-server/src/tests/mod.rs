@@ -5847,7 +5847,7 @@ async fn debug_profile_reports_stage_totals() {
     assert!(
         body["note"]
             .as_str()
-            .is_some_and(|note| note.contains("ONNX_GENAI_PROFILE")),
+            .is_some_and(|note| note.contains("NXRT_PROFILE")),
         "an empty profile must say how to fill it: {body}"
     );
     let plans = body["memory_strategy_plans"]
@@ -5873,7 +5873,7 @@ async fn debug_profile_reports_stage_totals() {
 
 #[tokio::test]
 async fn an_uncollected_profile_is_empty_rather_than_invented() {
-    // Tests run without ONNX_GENAI_PROFILE, so this is the real state.
+    // Tests run without NXRT_PROFILE, so this is the real state.
     let body = get_body("/v1/debug/profile").await;
     assert_eq!(body["collecting"], false, "nothing enabled it: {body}");
     assert_eq!(

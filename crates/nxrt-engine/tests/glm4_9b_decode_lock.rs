@@ -5,7 +5,7 @@
 //! sequence rather than against ORT CUDA.
 //!
 //! ```bash
-//! ONNX_GENAI_GLM4_9B_CUDA_DIR=/path/to/glm-4-9b-int4-cuda \
+//! NXRT_GLM4_9B_CUDA_DIR=/path/to/glm-4-9b-int4-cuda \
 //! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine \
 //!   --features native-cuda --test glm4_9b_decode_lock \
 //!   -- --ignored --nocapture
@@ -26,9 +26,5 @@ const EXPECTED_TOKENS: &[u32] = &[
 #[test]
 #[ignore = "requires the real GLM-4-9B int4 export and a CUDA device"]
 fn glm4_9b_native_cuda_matches_golden_greedy_sequence() -> anyhow::Result<()> {
-    decode_lock::assert_native_matches_golden(
-        "ONNX_GENAI_GLM4_9B_CUDA_DIR",
-        PROMPT,
-        EXPECTED_TOKENS,
-    )
+    decode_lock::assert_native_matches_golden("NXRT_GLM4_9B_CUDA_DIR", PROMPT, EXPECTED_TOKENS)
 }

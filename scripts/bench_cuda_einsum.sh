@@ -2,7 +2,7 @@
 # Trustworthy PR #2345 evidence entry point. The outer hostlock must cover the
 # complete f16+f32 sweep, not individual arms:
 #
-#   CUDA_VISIBLE_DEVICES=0 ONNX_GENAI_CUDA_DEVICE=0 \
+#   CUDA_VISIBLE_DEVICES=0 NXRT_CUDA_DEVICE=0 \
 #     scripts/hostlock.sh run --owner pris --reason "PR 2345 CUDA Einsum sweep" \
 #       --wait --gate 3 --strict-reap -- scripts/bench_cuda_einsum.sh
 
@@ -17,14 +17,14 @@ case "$CUDA_VISIBLE_DEVICES" in
 esac
 : "${HOSTLOCK_OWNER:?run through scripts/hostlock.sh run --owner <name>}"
 
-export ONNX_GENAI_CUDA_DEVICE="${ONNX_GENAI_CUDA_DEVICE:-0}"
-export ONNX_GENAI_CUDA_PHYSICAL_DEVICE="${ONNX_GENAI_CUDA_PHYSICAL_DEVICE:-$CUDA_VISIBLE_DEVICES}"
-if [[ "$ONNX_GENAI_CUDA_DEVICE" != 0 ]]; then
-    echo "ONNX_GENAI_CUDA_DEVICE must be logical ordinal 0 after CUDA_VISIBLE_DEVICES remapping" >&2
+export NXRT_CUDA_DEVICE="${NXRT_CUDA_DEVICE:-0}"
+export NXRT_CUDA_PHYSICAL_DEVICE="${NXRT_CUDA_PHYSICAL_DEVICE:-$CUDA_VISIBLE_DEVICES}"
+if [[ "$NXRT_CUDA_DEVICE" != 0 ]]; then
+    echo "NXRT_CUDA_DEVICE must be logical ordinal 0 after CUDA_VISIBLE_DEVICES remapping" >&2
     exit 2
 fi
-if [[ "$ONNX_GENAI_CUDA_PHYSICAL_DEVICE" != "$CUDA_VISIBLE_DEVICES" ]]; then
-    echo "ONNX_GENAI_CUDA_PHYSICAL_DEVICE must equal CUDA_VISIBLE_DEVICES" >&2
+if [[ "$NXRT_CUDA_PHYSICAL_DEVICE" != "$CUDA_VISIBLE_DEVICES" ]]; then
+    echo "NXRT_CUDA_PHYSICAL_DEVICE must equal CUDA_VISIBLE_DEVICES" >&2
     exit 2
 fi
 
@@ -60,7 +60,7 @@ printf 'BUILD_BRANCH,%s\n' "$(git symbolic-ref --short -q HEAD || printf detache
 printf 'BUILD_PATH,package=nxrt-ep-cuda,manifest=%s,test=crates/nxrt-ep-cuda/tests/einsum_gpu.rs,features=cuda|gpu-tests\n' \
     "$ROOT/crates/nxrt-ep-cuda/Cargo.toml"
 cargo tree -q -p nxrt-ep-cuda --features cuda,gpu-tests --depth 0
-nvidia-smi -i "$ONNX_GENAI_CUDA_PHYSICAL_DEVICE" \
+nvidia-smi -i "$NXRT_CUDA_PHYSICAL_DEVICE" \
     --query-gpu=index,uuid,name,driver_version,pci.bus_id \
     --format=csv,noheader,nounits |
     sed 's/^/GPU_SCRIPT,logical_ordinal=0,physical=/'

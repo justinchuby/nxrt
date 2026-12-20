@@ -1372,7 +1372,7 @@ impl PreparedImport {
             && (!matches!(config.speculative_mode, crate::SpeculativeMode::None)
                 || config.draft_model.is_some()
                 || config.speculative_pool.needs_verify_traces()
-                || std::env::var_os("ONNX_GENAI_EXPORT_VERIFY_TRACES").is_some());
+                || std::env::var_os("NXRT_EXPORT_VERIFY_TRACES").is_some());
         use nxrt_mobius::gguf::speculative;
         let mut union_taps: Vec<usize> = Vec::new();
         if valid_tokens.is_some()

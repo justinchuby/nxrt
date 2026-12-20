@@ -338,7 +338,7 @@ unsafe impl Sync for Environment {}
 mod tests {
     use super::*;
 
-    const REAL_LIFECYCLE_CHILD: &str = "ONNX_GENAI_REAL_ENV_LIFECYCLE_TEST";
+    const REAL_LIFECYCLE_CHILD: &str = "NXRT_REAL_ENV_LIFECYCLE_TEST";
 
     #[test]
     fn plugin_registration_cache_is_cleared_after_last_environment_drop() {

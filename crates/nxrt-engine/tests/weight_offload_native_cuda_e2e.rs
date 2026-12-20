@@ -1,7 +1,7 @@
 //! Live GPU weight-offload correctness lock (issue #63, GAP A/B/C).
 //!
 //! Proves that paging quantized weights host↔device DURING native CUDA decode is
-//! transparent: with `ONNX_GENAI_WEIGHT_OFFLOAD=1` and a VRAM residency budget
+//! transparent: with `NXRT_WEIGHT_OFFLOAD=1` and a VRAM residency budget
 //! small enough to force page-ins AND evictions, the greedy token stream is
 //! byte-identical to the non-offloaded resident path. The model is Qwen3-0.6B
 //! int4 (MatMulNBits), whose native CUDA output is already locked by
@@ -99,7 +99,7 @@ fn offloaded_native_cuda_decode_is_token_identical_and_pages() -> anyhow::Result
     }
 
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cuda");
+        std::env::set_var("NXRT_EP", "cuda");
     }
 
     // --- Baseline: offload OFF (resident fast path, the trusted output) --------
@@ -133,7 +133,7 @@ fn offloaded_native_cuda_decode_is_token_identical_and_pages() -> anyhow::Result
         "offload was disabled yet the residency cache paged weights in: {baseline_stats:?}"
     );
 
-    // --- Offloaded: ONNX_GENAI_WEIGHT_OFFLOAD=1 with a tiny VRAM budget --------
+    // --- Offloaded: NXRT_WEIGHT_OFFLOAD=1 with a tiny VRAM budget --------
     unsafe {
         std::env::set_var(nxrt_ep_api::offload::WEIGHT_OFFLOAD_ENV, "1");
         std::env::set_var(
@@ -145,7 +145,7 @@ fn offloaded_native_cuda_decode_is_token_identical_and_pages() -> anyhow::Result
     // Lock the new default: with only WEIGHT_OFFLOAD=1 set (async var unset), the
     // resolved policy uses async page-in so dense lookahead can overlap the known
     // next layer. The old synchronous path remains available via
-    // ONNX_GENAI_WEIGHT_OFFLOAD_ASYNC_PAGEIN=0 for A/B.
+    // NXRT_WEIGHT_OFFLOAD_ASYNC_PAGEIN=0 for A/B.
     assert!(
         nxrt_ep_api::offload::DeviceOffloadPolicy::from_env().async_pagein,
         "async page-in must be the default: otherwise dense prefetch cannot engage"
@@ -211,7 +211,7 @@ fn vram_limit_auto_enables_offload_or_fails_at_load() -> anyhow::Result<()> {
     }
 
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cuda");
+        std::env::set_var("NXRT_EP", "cuda");
         std::env::remove_var(nxrt_ep_api::offload::WEIGHT_OFFLOAD_ENV);
         std::env::remove_var(nxrt_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
     }

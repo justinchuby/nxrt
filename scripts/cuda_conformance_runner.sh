@@ -6,7 +6,7 @@
 #   CreateEpFactories → GetSupportedDevices → CreateEp → device_type() == Cuda
 #   allocator alloc/free round-trip → sync-stream creation → full session Run
 #   on a MatMul model with numeric assertions → weight offload with
-#   ONNX_GENAI_WEIGHT_OFFLOAD=1
+#   NXRT_WEIGHT_OFFLOAD=1
 #
 # Exit codes:
 #   0 = VALIDATED (all tests pass on real GPU hardware)
@@ -150,7 +150,7 @@ echo ""
 
 # LpPool needs an independent reference, with native CUDA required.
 echo "── LpPool-22 reference conformance ──"
-if ! ONNX_GENAI_REQUIRE_CUDA=1 cargo test --locked -p nxrt-session --features gpu-tests \
+if ! NXRT_REQUIRE_CUDA=1 cargo test --locked -p nxrt-session --features gpu-tests \
     --test lp_pool_v22 lp_pool_v22_cuda_matches_onnx_reference_without_fallback -- --exact --nocapture 2>&1; then
     echo -e "${RED}FAILED: LpPool-22 CUDA conformance${NC}"
     exit 1
@@ -168,7 +168,7 @@ if ! cargo test --locked -p nxrt-session --features gpu-tests \
 fi
 
 echo "── Packed shape-only transport without CPU fallback ──"
-if ! ONNX_GENAI_REQUIRE_CUDA=1 cargo test --locked -p nxrt-session --features gpu-tests \
+if ! NXRT_REQUIRE_CUDA=1 cargo test --locked -p nxrt-session --features gpu-tests \
     --test hetero_cuda_gpu -- packed_shape_only_cuda_no_fallback --exact --nocapture 2>&1; then
     echo -e "${RED}FAILED: Packed shape-only CUDA transport${NC}"
     exit 1
@@ -203,8 +203,8 @@ fi
 echo ""
 
 # Phase 6: Weight offload
-echo "── Phase 6: Weight offload (ONNX_GENAI_WEIGHT_OFFLOAD=1) ──"
-if ! ONNX_GENAI_WEIGHT_OFFLOAD=1 cargo test -p nxrt-ep-cuda --features cuda \
+echo "── Phase 6: Weight offload (NXRT_WEIGHT_OFFLOAD=1) ──"
+if ! NXRT_WEIGHT_OFFLOAD=1 cargo test -p nxrt-ep-cuda --features cuda \
     --test weight_offload_gpu -- --nocapture 2>&1; then
     echo -e "${RED}FAILED: Weight offload tests${NC}"
     exit 1

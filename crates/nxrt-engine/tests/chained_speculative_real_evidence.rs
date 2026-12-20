@@ -22,7 +22,7 @@
 //! # Anti-vacuity
 //!
 //! A test that skips is a test that proves nothing, so this one is loud about
-//! it. With `ONNX_GENAI_REQUIRE_SPECULATIVE_EVIDENCE=1` a missing package, an
+//! it. With `NXRT_REQUIRE_SPECULATIVE_EVIDENCE=1` a missing package, an
 //! unreadable directory, or a run that covered zero widths is a **failure**,
 //! not a skip. Every assertion below is also written so that the vacuous
 //! outcome fails: zero proposals fails, zero accepted drafts fails, zero
@@ -32,9 +32,9 @@
 //! # Running it
 //!
 //! ```text
-//! ONNX_GENAI_REQUIRE_SPECULATIVE_EVIDENCE=1 \
-//! ONNX_GENAI_CHAINED_WORKFLOW_PACKAGE=<composite package dir> \
-//! ONNX_GENAI_SPECULATIVE_TARGET_PACKAGE=<target-only package dir> \
+//! NXRT_REQUIRE_SPECULATIVE_EVIDENCE=1 \
+//! NXRT_CHAINED_WORKFLOW_PACKAGE=<composite package dir> \
+//! NXRT_SPECULATIVE_TARGET_PACKAGE=<target-only package dir> \
 //! cargo test -p nxrt-engine --features native-cuda \
 //!   --test chained_speculative_real_evidence -- --nocapture
 //! ```
@@ -95,7 +95,7 @@ fn env_package(key: &str) -> Option<PathBuf> {
 
 /// Whether a missing package fails instead of skipping.
 fn evidence_required() -> bool {
-    std::env::var("ONNX_GENAI_REQUIRE_SPECULATIVE_EVIDENCE")
+    std::env::var("NXRT_REQUIRE_SPECULATIVE_EVIDENCE")
         .map(|value| value != "0" && !value.is_empty())
         .unwrap_or(false)
 }
@@ -113,7 +113,7 @@ fn package(key: &str) -> anyhow::Result<Option<PathBuf>> {
             Ok(Some(path))
         }
         None if evidence_required() => anyhow::bail!(
-            "{key} is unset while ONNX_GENAI_REQUIRE_SPECULATIVE_EVIDENCE demands real-package \
+            "{key} is unset while NXRT_REQUIRE_SPECULATIVE_EVIDENCE demands real-package \
              evidence; set it to an extracted package directory"
         ),
         None => {
@@ -182,10 +182,10 @@ fn prompt_tokens(engine: &Engine, root: &std::path::Path) -> anyhow::Result<Vec<
 /// every proposal width, and gets there by proposing, accepting and rejecting.
 #[test]
 fn a_published_chained_package_decodes_what_its_target_decodes() -> anyhow::Result<()> {
-    let Some(composite_root) = package("ONNX_GENAI_CHAINED_WORKFLOW_PACKAGE")? else {
+    let Some(composite_root) = package("NXRT_CHAINED_WORKFLOW_PACKAGE")? else {
         return Ok(());
     };
-    let Some(target_root) = package("ONNX_GENAI_SPECULATIVE_TARGET_PACKAGE")? else {
+    let Some(target_root) = package("NXRT_SPECULATIVE_TARGET_PACKAGE")? else {
         return Ok(());
     };
 
@@ -225,7 +225,7 @@ fn a_published_chained_package_decodes_what_its_target_decodes() -> anyhow::Resu
     } = &contract.proposal_execution
     else {
         anyhow::bail!(
-            "ONNX_GENAI_CHAINED_WORKFLOW_PACKAGE must declare a chained proposal_execution; this \
+            "NXRT_CHAINED_WORKFLOW_PACKAGE must declare a chained proposal_execution; this \
              evidence is about the chained construct"
         );
     };

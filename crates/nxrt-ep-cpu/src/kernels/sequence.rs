@@ -2246,7 +2246,7 @@ mod log_cum_sum_exp_tests {
         if cfg!(miri) {
             assert!(
                 pool_width >= 2,
-                "parallel scan Miri test requires at least 2 task workers (got {pool_width}); run with -Zmiri-num-cpus=4 and ONNX_GENAI_CPU_TASK_THREADS>=2"
+                "parallel scan Miri test requires at least 2 task workers (got {pool_width}); run with -Zmiri-num-cpus=4 and NXRT_CPU_TASK_THREADS>=2"
             );
         }
         let expect_native = pool_width >= 2;

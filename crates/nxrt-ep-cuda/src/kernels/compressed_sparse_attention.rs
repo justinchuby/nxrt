@@ -1023,7 +1023,7 @@ pub struct CompressedSparseAttentionFactory {
 /// Environment flag (D7) that forces the diagnostic host-staged oracle path even
 /// for a config that is otherwise device-default/capturable. Read once at runner
 /// construction so a captured kernel's mode never changes mid-flight.
-const FORCE_HOST_ENV: &str = "ONNX_GENAI_CSA_FORCE_HOST";
+const FORCE_HOST_ENV: &str = "NXRT_CSA_FORCE_HOST";
 
 fn force_host_from_env() -> bool {
     std::env::var_os(FORCE_HOST_ENV).is_some_and(|value| value != "0" && !value.is_empty())
@@ -1104,7 +1104,7 @@ impl KernelFactory for CompressedSparseAttentionFactory {
             device_ratio4_attention,
             capturable,
             // D7 switchover: the device path is the default for the capturable
-            // config; `ONNX_GENAI_CSA_FORCE_HOST` forces the host-staged oracle
+            // config; `NXRT_CSA_FORCE_HOST` forces the host-staged oracle
             // for differential debugging (never an automatic production fallback).
             force_host: force_host_from_env(),
             metrics: self.metrics.clone(),
@@ -1152,7 +1152,7 @@ struct CompressedSparseAttentionKernel {
     capturable: bool,
     /// D7 diagnostic override: when set, `execute` takes the host-staged oracle
     /// path even for the capturable config, and `capture_support()` reports
-    /// `false`. Read once from `ONNX_GENAI_CSA_FORCE_HOST` at construction.
+    /// `false`. Read once from `NXRT_CSA_FORCE_HOST` at construction.
     force_host: bool,
     /// Shared §8 telemetry surface (per-layer mode, bytes avoided, cursor
     /// lengths, sink mass, host/device bytes). Recorded off the captured hot path.
@@ -2419,7 +2419,7 @@ impl CompressedSparseAttentionKernel {
         // the final stream sync while a CUDA graph is capturing. No host staging,
         // no per-call alloc/free, so the decode is capture-clean. This is the
         // **default** path after the B7 switchover (D7). The host oracle below
-        // handles non-resident configurations and `ONNX_GENAI_CSA_FORCE_HOST`.
+        // handles non-resident configurations and `NXRT_CSA_FORCE_HOST`.
         if self.capturable && !self.force_host {
             return self.run_capturable_ratio4(inputs, outputs, &scratch, capturing);
         }
@@ -2695,7 +2695,7 @@ impl Kernel for CompressedSparseAttentionKernel {
         // Ratio-4 fp8 six-output and ratio-128 fp8 three-output configurations
         // run cursor-driven pipelines with prepared, pinned caller scratch
         // and no per-call alloc/free/sync while capture is active.
-        // `ONNX_GENAI_CSA_FORCE_HOST` (D7) forces the host-staged oracle, which
+        // `NXRT_CSA_FORCE_HOST` (D7) forces the host-staged oracle, which
         // host-stages (D2H inputs, H2D outputs, per-copy syncs) — illegal during
         // capture — so it must report non-capturable. Every other config also
         // stays non-capturable.
@@ -2706,7 +2706,7 @@ impl Kernel for CompressedSparseAttentionKernel {
         }
         if self.force_host {
             return nxrt_ep_api::CaptureSupport::unsupported(
-                "ONNX_GENAI_CSA_FORCE_HOST selects a host-staged path with D2H/H2D copies and synchronization",
+                "NXRT_CSA_FORCE_HOST selects a host-staged path with D2H/H2D copies and synchronization",
             );
         }
         nxrt_ep_api::CaptureSupport::Supported

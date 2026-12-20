@@ -28,10 +28,9 @@ fn command(model: &Path, source: &Path, extra: &[&str], profile: Option<&Path>) 
             "1",
         ])
         .args(extra)
-        .env_remove("ONNX_GENAI_BACKEND")
-        .env("ONNX_GENAI_EP", "cpu")
+        .env("NXRT_EP", "cpu")
         .env(
-            "ONNX_GENAI_ORT_LIB",
+            "NXRT_ORT_LIB",
             "/missing/nxrt-native-transcription-reference-test/onnxruntime",
         );
     command
@@ -184,10 +183,9 @@ fn native_generative_stdin_and_feature_attachment_enforce_the_selected_pcm_polic
                 "--cpu-cores",
                 "1",
             ])
-            .env_remove("ONNX_GENAI_BACKEND")
-            .env("ONNX_GENAI_EP", "cpu")
+            .env("NXRT_EP", "cpu")
             .env(
-                "ONNX_GENAI_ORT_LIB",
+                "NXRT_ORT_LIB",
                 "/missing/nxrt-native-audio-policy-reference-test/onnxruntime",
             )
             .output()

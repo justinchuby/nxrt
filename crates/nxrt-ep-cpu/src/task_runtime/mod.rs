@@ -70,7 +70,7 @@ static TASK_THREADS_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
 /// Thread budget for the native pool, when the decode budget is not the right
 /// answer. Rarely needed; the decode budget governs by default so that a single
 /// knob still sizes the whole engine.
-const TASK_THREADS_ENV: &str = "ONNX_GENAI_CPU_TASK_THREADS";
+const TASK_THREADS_ENV: &str = "NXRT_CPU_TASK_THREADS";
 
 /// Which backend a fan-out actually ran on.
 ///
@@ -108,7 +108,7 @@ pub fn set_task_thread_budget(threads: Option<usize>) -> Result<(), &'static str
 /// Resolves how many threads a fan-out may use, including the caller's.
 ///
 /// Precedence: programmatic override, then [`TASK_THREADS_ENV`], then the CPU
-/// decode budget (`ONNX_GENAI_CPU_DECODE_THREADS` /
+/// decode budget (`NXRT_CPU_DECODE_THREADS` /
 /// [`crate::kernels::matmul_nbits::set_decode_thread_budget`]), then the
 /// machine. Honouring the decode budget keeps one knob sizing the whole engine:
 /// `scripts/ort_ab/ab.py --threads N` sets it, and a task runtime that ignored
@@ -1293,7 +1293,7 @@ mod tests {
     // test reads `/proc/self/task`, which only exists there). Left ungated it
     // is dead code off-Linux, and those lanes build with `-D warnings`.
     #[cfg(target_os = "linux")]
-    const COUNTERS_OBSERVER_CHILD_ENV: &str = "ONNX_GENAI_COUNTERS_OBSERVER_CHILD";
+    const COUNTERS_OBSERVER_CHILD_ENV: &str = "NXRT_COUNTERS_OBSERVER_CHILD";
 
     /// Child half of [`observing_the_counters_does_not_build_the_pool`].
     #[test]

@@ -39,7 +39,7 @@
 //! to `layers x 2 x kv_heads` (768 granules, ~1.5 GiB), while seq-major stays at
 //! `layers x 2` throughout — an unambiguous ramp rather than the single marginal
 //! point at full context. Reserved capacity is set with
-//! `ONNX_GENAI_KV_MIN_BUCKET`; a short generation stays inside the bucket so the
+//! `NXRT_KV_MIN_BUCKET`; a short generation stays inside the bucket so the
 //! measured number is the committed **floor** at that capacity, not a
 //! growth artifact.
 //!
@@ -73,7 +73,7 @@
 //! `committed_len == capacity` for **both** layouts.
 //!
 //! **Do not read that as an engine property.** This harness sets
-//! `ONNX_GENAI_KV_MIN_BUCKET = capacity` at every swept point (see
+//! `NXRT_KV_MIN_BUCKET = capacity` at every swept point (see
 //! [`run_child_config`]), and `nxrt_kv::kv_capacity_bucket` is
 //! `len.next_power_of_two().max(min_bucket).min(hard_max)`. Pinning
 //! `min_bucket == capacity` therefore *forces* `initial_bucket_len == capacity`,
@@ -82,7 +82,7 @@
 //! commit that is the only mechanism able to separate the layouts.
 //!
 //! Measured refutation: re-running this same child at the engine's **default**
-//! `ONNX_GENAI_KV_MIN_BUCKET=256` yields, for seq-major, `committed_len=256`
+//! `NXRT_KV_MIN_BUCKET=256` yields, for seq-major, `committed_len=256`
 //! with `max_len=8192` — a live-prefix commit far short of the full bucket. The
 //! engine does *not* commit the whole bucket eagerly.
 //!
@@ -96,7 +96,7 @@
 //!   1. head-major capacity large enough that its per-head stripe reaches a
 //!      granule (capacity ~8192 => stripe = 2 MiB), **and**
 //!   2. the seq-major committed dense prefix left free to stay small — i.e.
-//!      `ONNX_GENAI_KV_MIN_BUCKET` *not* pinned to the capacity.
+//!      `NXRT_KV_MIN_BUCKET` *not* pinned to the capacity.
 //!
 //! At the swept points below, condition 2 is violated by construction. At the
 //! default bucket 256 both layouts commit 192 granules because condition 1 is
@@ -107,7 +107,7 @@
 //!
 //! ## Layout levers (two, both required for a real seq-major run) — as #801/#805
 //!
-//! * engine growth geometry: `ONNX_GENAI_CUDA_KV_LAYOUT=seq_major`;
+//! * engine growth geometry: `NXRT_CUDA_KV_LAYOUT=seq_major`;
 //! * CUDA GQA kernel stride: the ONNX `kv_layout=1` node attribute, patched into
 //!   a **copy** of the export (never the original) with
 //!   `scripts/gen_inference_metadata.py`-adjacent tooling — see the module doc of
@@ -227,19 +227,18 @@ fn generate(dir: &Path, seq_major: bool, min_bucket: usize) -> anyhow::Result<Ru
     // exactly once at load — which is why each configuration runs in its own
     // child process.
     unsafe {
-        std::env::set_var("ONNX_GENAI_KV_MIN_BUCKET", min_bucket.to_string());
+        std::env::set_var("NXRT_KV_MIN_BUCKET", min_bucket.to_string());
         // Capture OFF: this measurement is about committed KV granules, and a
         // 16.6 GB weight-streamed model would decline capture anyway; keeping it
         // off avoids a pointless capture attempt and is faster.
-        std::env::set_var("ONNX_GENAI_CUDA_GRAPH", "0");
+        std::env::set_var("NXRT_CUDA_GRAPH", "0");
         // In-place managed VMM arena (the #798 default) — granule-accurate
         // committed accounting.
-        std::env::set_var("ONNX_GENAI_CUDA_VMM", "1");
-        std::env::set_var("ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING", "1");
+        std::env::set_var("NXRT_DYNAMIC_KV_WEIGHT_LENDING", "1");
         if seq_major {
-            std::env::set_var("ONNX_GENAI_CUDA_KV_LAYOUT", "seq_major");
+            std::env::set_var("NXRT_CUDA_KV_LAYOUT", "seq_major");
         } else {
-            std::env::remove_var("ONNX_GENAI_CUDA_KV_LAYOUT");
+            std::env::remove_var("NXRT_CUDA_KV_LAYOUT");
         }
     }
 
@@ -446,7 +445,7 @@ fn qwen14b_kv_committed_floor_separates_head_from_seq_major() -> anyhow::Result<
             );
         }
         // 2. Both layouts report `committed_len == capacity` — because this
-        //    harness pinned `ONNX_GENAI_KV_MIN_BUCKET = capacity`, which forces
+        //    harness pinned `NXRT_KV_MIN_BUCKET = capacity`, which forces
         //    `initial_bucket_len == capacity` through
         //    `kv_capacity_bucket(len, hard_max) =
         //     len.next_power_of_two().max(min_bucket).min(hard_max)`.
@@ -528,7 +527,7 @@ fn qwen14b_kv_committed_floor_separates_head_from_seq_major() -> anyhow::Result<
          192 -> 288 -> 480 -> 864 granules as the reserved bucket grows, with byte-identical \
          token streams and seq-major's fixed full-context stride confirmed active (max_len == \
          8192 at every capacity vs head-major's max_len == capacity). \
-         CAVEAT ON SCOPE: this sweep pins ONNX_GENAI_KV_MIN_BUCKET = capacity, which FORCES \
+         CAVEAT ON SCOPE: this sweep pins NXRT_KV_MIN_BUCKET = capacity, which FORCES \
          committed_len == capacity via kv_capacity_bucket(len, hard_max) = \
          len.next_power_of_two().max(min_bucket).min(hard_max). So the equal committed lengths \
          are this harness's own configuration, NOT evidence that the engine commits eagerly -- \

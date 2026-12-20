@@ -1385,7 +1385,7 @@ fn pinned_smi_target() -> Option<String> {
 }
 
 fn selected_cuda_ordinal() -> u32 {
-    std::env::var("ONNX_GENAI_CUDA_DEVICE")
+    std::env::var("NXRT_CUDA_DEVICE")
         .ok()
         .and_then(|value| value.trim().parse::<u32>().ok())
         .unwrap_or(0)

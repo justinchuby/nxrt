@@ -257,9 +257,6 @@ const PARALLEL_MIN_WORK: usize = 1 << 16;
 /// row block, and the packed panel -- written once, then re-read from L2 --
 /// wins from `MR + 1` up. Hence the `!parallel` term at the call site: above
 /// `MR` the right answer is a function of the thread count, not of `m` alone.
-///
-/// Override with `ONNX_GENAI_CPU_QGEMM_FUSED_ROWS` to A/B the boundary; `0`
-/// restores the historical `m <= MR`.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn fused_max_rows() -> usize {
     FUSED_MAX_ROWS
@@ -1366,34 +1363,60 @@ mod tests {
                 .build()
                 .unwrap();
             pool.install(|| {
-                let m=12;
-                let plan=Plan::new(m,k,n).unwrap();
-                let avx2=plan.avx2.as_ref().expect("must execute AVX2");
-                assert!(!avx2.fused,"this packed-panel test requires the default fused-row threshold; unset ONNX_GENAI_CPU_QGEMM_FUSED_ROWS");
-                assert_eq!(avx2.indexing,mode);
-                let len=plan.allocation_layout().size();let words=len.div_ceil(16);
-                let mut backing=vec![MaybeUninit::<u128>::uninit();words+2];
+                let m = 12;
+                let plan = Plan::new(m, k, n).unwrap();
+                let avx2 = plan.avx2.as_ref().expect("must execute AVX2");
+                assert!(
+                    !avx2.fused,
+                    "this packed-panel test requires the default fused-row threshold"
+                );
+                assert_eq!(avx2.indexing, mode);
+                let len = plan.allocation_layout().size();
+                let words = len.div_ceil(16);
+                let mut backing = vec![MaybeUninit::<u128>::uninit(); words + 2];
                 backing[words..].fill(MaybeUninit::new(u128::MAX));
-                let view=WorkspaceView::new(nxrt_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),len);
+                let view =
+                    WorkspaceView::new(nxrt_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()), len);
                 // SAFETY: this fixture exclusively owns aligned storage through all batches.
                 {
-                let mut bound=unsafe{plan.bind(view)}.unwrap();
-                let mut a=bytes(m*k,0x1357_2468);let mut b=bytes(k*n,0xabcd_3421);
-                for batch in 0..4 {
-                    a.iter_mut().for_each(|v|*v=v.wrapping_add(17));
-                    b.iter_mut().for_each(|v|*v=v.wrapping_add(29));
-                    for (a_signed,b_signed) in [(false,false),(false,true),(true,false),(true,true)] {
-                        let a=Operand{bytes:&a,signed:a_signed};let b=Operand{bytes:&b,signed:b_signed};
-                        let az=zero_points(m,a_signed,0x5342_1fff);let bz=zero_points(n,b_signed,0x6677_1122);
-                        let expected=oracle(a,b,&az,&bz,m,k,n);
-                        let seed=i32::MAX.wrapping_sub(batch);
-                        let mut products=vec![seed;m*n];
-                        bound.run(a,b,&az,&bz,&mut products).unwrap();
-                        assert_eq!(products,expected.into_iter().map(|v|v.wrapping_add(seed)).collect::<Vec<_>>());
+                    let mut bound = unsafe { plan.bind(view) }.unwrap();
+                    let mut a = bytes(m * k, 0x1357_2468);
+                    let mut b = bytes(k * n, 0xabcd_3421);
+                    for batch in 0..4 {
+                        a.iter_mut().for_each(|v| *v = v.wrapping_add(17));
+                        b.iter_mut().for_each(|v| *v = v.wrapping_add(29));
+                        for (a_signed, b_signed) in
+                            [(false, false), (false, true), (true, false), (true, true)]
+                        {
+                            let a = Operand {
+                                bytes: &a,
+                                signed: a_signed,
+                            };
+                            let b = Operand {
+                                bytes: &b,
+                                signed: b_signed,
+                            };
+                            let az = zero_points(m, a_signed, 0x5342_1fff);
+                            let bz = zero_points(n, b_signed, 0x6677_1122);
+                            let expected = oracle(a, b, &az, &bz, m, k, n);
+                            let seed = i32::MAX.wrapping_sub(batch);
+                            let mut products = vec![seed; m * n];
+                            bound.run(a, b, &az, &bz, &mut products).unwrap();
+                            assert_eq!(
+                                products,
+                                expected
+                                    .into_iter()
+                                    .map(|v| v.wrapping_add(seed))
+                                    .collect::<Vec<_>>()
+                            );
+                        }
                     }
                 }
-                }
-                assert!(backing[words..].iter().all(|v|unsafe{v.assume_init()}==u128::MAX));
+                assert!(
+                    backing[words..]
+                        .iter()
+                        .all(|v| unsafe { v.assume_init() } == u128::MAX)
+                );
             });
         }
     }

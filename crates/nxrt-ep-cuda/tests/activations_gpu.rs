@@ -359,7 +359,7 @@ fn private_decomposed_silu_dispatch_matches_unfused_narrow_kernels() {
 )]
 #[test]
 fn private_cuda_skip_rmsnorm_matches_contrib_dispatch() {
-    const ENABLE: &str = "ONNX_GENAI_CUDA_ENABLE_SKIP_RMSNORM_FUSION";
+    const ENABLE: &str = "NXRT_CUDA_ENABLE_SKIP_RMSNORM_FUSION";
     if std::env::var(ENABLE).as_deref() != Ok("1") {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -614,7 +614,7 @@ fn private_bias_gelu_epilogues_match_unfused_onnx_arithmetic() {
 #[test]
 #[cfg_attr(not(feature = "gpu-tests"), ignore = "requires a CUDA device")]
 fn private_fp32_residual_rms_matches_original_order_and_outputs() {
-    const ENABLE: &str = "ONNX_GENAI_CUDA_ENABLE_F32_RESIDUAL_RMS_FUSION";
+    const ENABLE: &str = "NXRT_CUDA_ENABLE_F32_RESIDUAL_RMS_FUSION";
     if std::env::var(ENABLE).as_deref() != Ok("1") {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([

@@ -494,7 +494,7 @@ whole-kernel scratch lock. Input normalization, mask/output staging and owned
 present-cache construction remain separate from this tiled workspace; this
 does not claim allocation-free execution.
 
-`ONNX_GENAI_ATTENTION_KV_COMPUTE_DTYPE` is captured when the CPU pass is created:
+`NXRT_ATTENTION_KV_COMPUTE_DTYPE` is captured when the CPU pass is created:
 `storage` (default) retains operand precision and leaves all-Float32 attention on
 its existing fast path. Explicit `float32`, `float16` or `bfloat16` selects the
 storage-aware path and its temporary K/V arithmetic representation for eligible

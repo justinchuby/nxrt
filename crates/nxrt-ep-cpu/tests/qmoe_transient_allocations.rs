@@ -41,9 +41,9 @@ fn serial_qmoe_reuses_fc_backing_after_the_first_expert() {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", NAME])
             .env("NXRT_QMOE_ALLOCATION_CHILD", "1")
-            .env("ONNX_GENAI_WEIGHT_OFFLOAD", "1")
-            .env("ONNX_GENAI_WEIGHT_OFFLOAD_HOST_BYTES", "0")
-            .env("ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH", "0")
+            .env("NXRT_WEIGHT_OFFLOAD", "1")
+            .env("NXRT_WEIGHT_OFFLOAD_HOST_BYTES", "0")
+            .env("NXRT_WEIGHT_OFFLOAD_PREFETCH", "0")
             .env("RAYON_NUM_THREADS", "1")
             .output()
             .unwrap();
@@ -57,12 +57,9 @@ fn serial_qmoe_reuses_fc_backing_after_the_first_expert() {
         return;
     }
     nxrt_ep_cpu::kernels::matmul_nbits::set_decode_thread_budget(Some(1)).unwrap();
+    assert_eq!(std::env::var("NXRT_WEIGHT_OFFLOAD").as_deref(), Ok("1"));
     assert_eq!(
-        std::env::var("ONNX_GENAI_WEIGHT_OFFLOAD").as_deref(),
-        Ok("1")
-    );
-    assert_eq!(
-        std::env::var("ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH").as_deref(),
+        std::env::var("NXRT_WEIGHT_OFFLOAD_PREFETCH").as_deref(),
         Ok("0")
     );
     const R: usize = 4;

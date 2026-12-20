@@ -759,13 +759,13 @@ fn dynamic_shared_memory_optin(
 ///
 /// `0` disables pooling, restoring one `cuMemAlloc`/`cuMemFree` pair per
 /// request — which is what to set when bisecting a suspected reuse bug.
-pub const CUDA_RAW_POOL_BYTES_ENV: &str = "ONNX_GENAI_CUDA_RAW_POOL_BYTES";
+pub const CUDA_RAW_POOL_BYTES_ENV: &str = "NXRT_CUDA_RAW_POOL_BYTES";
 
 /// Enable source-attributed profiling for [`CudaRuntime::alloc_raw`].
 ///
 /// The disabled path performs no map lookup or locking. This is intentionally
 /// opt-in because pool hits may occur on kernel dispatch paths.
-pub const CUDA_RAW_ALLOCATION_PROFILE_ENV: &str = "ONNX_GENAI_PROFILE_CUDA_RAW_ALLOCATIONS";
+pub const CUDA_RAW_ALLOCATION_PROFILE_ENV: &str = "NXRT_PROFILE_CUDA_RAW_ALLOCATIONS";
 
 /// Default bound on device bytes held in the `alloc_raw` pool.
 ///
@@ -1117,7 +1117,7 @@ pub struct CudaRuntime {
     /// stream. Host-visible reads (`dtoh`/`dtod`) call the private
     /// [`CudaRuntime::force_synchronize`] and are therefore unaffected. On by
     /// default (eager decode is made consistent with the captured path, which
-    /// already elides these); disable via `ONNX_GENAI_DEFER_EAGER_SYNC=0`.
+    /// already elides these); disable via `NXRT_DEFER_EAGER_SYNC=0`.
     defer_eager_sync: AtomicBool,
     /// Latched after a legacy-default-stream upload fails without a completion
     /// proof. Future final releases also fence that stream; success cannot clear
@@ -1439,7 +1439,7 @@ impl CudaRuntime {
             defer_eager_sync: AtomicBool::new(
                 // On by default; only an explicit falsey value restores the old
                 // always-sync eager path (escape hatch for debugging).
-                std::env::var("ONNX_GENAI_DEFER_EAGER_SYNC")
+                std::env::var("NXRT_DEFER_EAGER_SYNC")
                     .ok()
                     .as_deref()
                     .map(str::trim)
@@ -3178,7 +3178,7 @@ impl CudaRuntime {
     /// Block until all submitted work on the EP's dedicated stream completes.
     ///
     /// Deferred by default (eager decode is made consistent with the captured
-    /// path); this becomes a no-op unless `ONNX_GENAI_DEFER_EAGER_SYNC=0`
+    /// path); this becomes a no-op unless `NXRT_DEFER_EAGER_SYNC=0`
     /// restores the old always-sync behavior. The trailing per-op eager syncs
     /// are redundant because (a) kernel→kernel ordering is guaranteed by the
     /// single in-order EP stream and (b) every host-visible read (`dtoh`/`dtod`)

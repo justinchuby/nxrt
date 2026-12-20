@@ -225,7 +225,7 @@ pub fn device_memory_info(device_id: i32) -> Result<CudaDeviceMemoryInfo> {
 ///
 /// All of the raw `cudart` calls below (`cudaMemcpy`, `cudaMemset`,
 /// `cudaDeviceSynchronize`) act on the thread's *current* device, but the KV
-/// buffers live on the EP's configured device (`ONNX_GENAI_CUDA_DEVICE`, which
+/// buffers live on the EP's configured device (`NXRT_CUDA_DEVICE`, which
 /// may be non-zero). Without pinning, the pre/post-copy barriers could
 /// synchronize the wrong device and fail to order the copy against the EP's
 /// stream — the exact race the barriers exist to prevent. Pinning is cheap and

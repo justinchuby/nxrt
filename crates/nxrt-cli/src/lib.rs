@@ -247,10 +247,10 @@ impl ProfileArgs {
         // path, before any engine, driver, or runtime thread exists.
         unsafe {
             if self.profile || self.profile_json.is_some() {
-                std::env::set_var("ONNX_GENAI_PROFILE", "1");
+                std::env::set_var("NXRT_PROFILE", "1");
             }
             if let Some(path) = &self.profile_trace {
-                std::env::set_var("ONNX_GENAI_TRACE", path);
+                std::env::set_var("NXRT_TRACE", path);
             }
         }
     }
@@ -485,8 +485,8 @@ struct ShowArgs {
 #[derive(Debug, Args)]
 struct ListArgs {
     /// Parent directory whose immediate subdirectories are each treated as one
-    /// model. Falls back to ONNX_GENAI_MODELS_DIR.
-    #[arg(value_name = "MODELS_DIR", env = "ONNX_GENAI_MODELS_DIR")]
+    /// model. Falls back to NXRT_MODELS_DIR.
+    #[arg(value_name = "MODELS_DIR", env = "NXRT_MODELS_DIR")]
     models_dir: PathBuf,
 }
 

@@ -602,7 +602,7 @@ mod clone_owned_tests {
 ///
 /// ```text
 /// $ort = "ort-gpu\onnxruntime-win-x64-gpu_cuda12-1.28.0"
-/// $env:ONNX_GENAI_ORT_LIB_DIR = (Resolve-Path "$ort\lib")
+/// $env:NXRT_ORT_LIB_DIR = (Resolve-Path "$ort\lib")
 /// $env:PATH = "$((Resolve-Path "$ort\lib"));$env:PATH"
 /// cargo test -p nxrt-ort --features cuda --lib -- --ignored --nocapture cuda_device_write
 /// ```
@@ -1396,7 +1396,7 @@ mod neutral_storage_tests {
                 ])
                 .env(CHILD, "1")
                 .env(
-                    "ONNX_GENAI_ORT_LIB",
+                    "NXRT_ORT_LIB",
                     "/missing/nxrt-native-value-test/onnxruntime",
                 )
                 .output()
@@ -1516,8 +1516,8 @@ mod neutral_storage_tests {
             "resolve ORT memory info for Cpu device 0",
             "Failed to load ONNX Runtime from explicit runtime selection",
             "/missing/nxrt-native-value-test/onnxruntime",
-            "ONNX_GENAI_ORT_LIB",
-            "Fix: set ONNX_GENAI_ORT_LIB",
+            "NXRT_ORT_LIB",
+            "Fix: set NXRT_ORT_LIB",
         ] {
             assert!(
                 diagnostic.contains(expected),

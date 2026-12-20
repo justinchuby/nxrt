@@ -49,7 +49,7 @@ def launch(binary, tokens, reps):
         "PROBE_MODEL": MODEL, "PROBE_BLOCK": str(BLOCK),
         "PROBE_ACCURACY": str(ACC), "PROBE_SESSIONS": str(SESSIONS),
         "PROBE_TOKENS": str(tokens), "PROBE_REPS": str(reps),
-        "ONNX_GENAI_CPU_DECODE_THREADS": str(WIDTH),
+        "NXRT_CPU_DECODE_THREADS": str(WIDTH),
     })
     out = subprocess.run(["taskset", "-c", H.PIN, os.path.abspath(binary)],
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

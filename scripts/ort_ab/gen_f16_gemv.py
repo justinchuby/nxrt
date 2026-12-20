@@ -7,18 +7,7 @@ block-quantised and f32 dense GEMM but has no f16 cell, so the one kernel whose
 whole design premise is "at M=1 this is memory-bound" had nothing measuring
 whether it actually reaches memory speed.
 
-`--op` picks which operator carries the cell, and the two are **not**
-interchangeable, because they do not reach the GEMV over the same weight range:
-
-* `matmul` routes to the GEMV only below `HALF_PREFILL_GEBP_MIN_WEIGHT`
-  (1,048,576 elements). At or above it the fused widen-pack GEBP takes decode
-  instead, so every cell here except `l2_512` needs
-  `ONNX_GENAI_CPU_MM_HALF_GEBP=0` to reach the GEMV at all.
-* `gemm` (with `transB=0`) has no weight gate, so it reaches the GEMV at every
-  size in the shipped default configuration.
-
-Use `matmul` with the GEBP switched off to measure the kernel, and `gemm` to
-measure what a default build actually runs.
+Both MatMul and Gemm (transB=0) use the half decode GEMV at M=1 on x86.
 
 The sweep is over the *weight working set*, which is the only thing that
 matters for a kernel that reads each weight exactly once: 0.5 MB sits in one

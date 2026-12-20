@@ -1090,17 +1090,15 @@ fn cuda_shape_value_ops_decline_before_device_scalar_host_reads() {
     impl Drop for RestorePartialClaim {
         fn drop(&mut self) {
             match self.0.take() {
-                Some(value) => unsafe {
-                    std::env::set_var("ONNX_GENAI_PLUGIN_PARTIAL_GPU_CLAIM", value)
-                },
-                None => unsafe { std::env::remove_var("ONNX_GENAI_PLUGIN_PARTIAL_GPU_CLAIM") },
+                Some(value) => unsafe { std::env::set_var("NXRT_PLUGIN_PARTIAL_GPU_CLAIM", value) },
+                None => unsafe { std::env::remove_var("NXRT_PLUGIN_PARTIAL_GPU_CLAIM") },
             }
         }
     }
 
     let _lock = lock_ort();
-    let _restore = RestorePartialClaim(std::env::var_os("ONNX_GENAI_PLUGIN_PARTIAL_GPU_CLAIM"));
-    unsafe { std::env::set_var("ONNX_GENAI_PLUGIN_PARTIAL_GPU_CLAIM", "1") };
+    let _restore = RestorePartialClaim(std::env::var_os("NXRT_PLUGIN_PARTIAL_GPU_CLAIM"));
+    unsafe { std::env::set_var("NXRT_PLUGIN_PARTIAL_GPU_CLAIM", "1") };
     for (fixture, op_type, input_shape, output_shape) in [
         (
             "dft_device_shape",

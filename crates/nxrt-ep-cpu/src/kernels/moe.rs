@@ -551,7 +551,7 @@ where
 /// Whole rows per `rayon` task, or `None` to stay on the calling thread.
 ///
 /// The task count is capped at the width the GEMMs themselves will use, not at
-/// `rayon`'s global pool size. `ONNX_GENAI_CPU_DECODE_THREADS` bounds MLAS but
+/// `rayon`'s global pool size. `NXRT_CPU_DECODE_THREADS` bounds MLAS but
 /// not `rayon`, so fanning these passes out to every logical CPU would run the
 /// operator wider than the caller asked for - and, measured against a real ORT
 /// session configured with the same width, would not be a like-for-like
@@ -736,8 +736,6 @@ fn grouped_linear(
 /// so the floor sits near the geometric mean of that band.
 ///
 /// This is a one-host calibration on an AMD EPYC 9V74 (16C/32T, 32 MiB L3).
-/// `ONNX_GENAI_MOE_GROUPED_MIN_WORK` overrides it; `0` forces the grouped
-/// driver on for every shape with multiple workers. Read at kernel creation.
 const MOE_GROUPED_MIN_WORK: u64 = 300_000_000;
 
 /// Whether the grouped/batched driver is expected to beat the per-expert loop.

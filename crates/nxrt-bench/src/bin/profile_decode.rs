@@ -7,7 +7,7 @@
 //! (tensor binding, KV rotation, logits copy, sampling, detokenization).
 //!
 //! Usage:
-//!   ONNX_GENAI_PROFILE=1 cargo run --release -p nxrt-bench \
+//!   NXRT_PROFILE=1 cargo run --release -p nxrt-bench \
 //!     --features bench-ort --bin profile_decode -- \
 //!     --model models/qwen2.5-0.5b-q4-onnx-fixed --tokens 128 [--threads N] \
 //!     [--prompt "..."] [--warmups 1] [--runs 1] [--raw] [--temperature F]
@@ -337,7 +337,7 @@ fn main() {
     if profile::enabled() {
         println!("{}", profile::report(total_tokens));
     } else {
-        println!("(set ONNX_GENAI_PROFILE=1 for the per-stage breakdown)");
+        println!("(set NXRT_PROFILE=1 for the per-stage breakdown)");
     }
 
     if let Some(path) = profile::trace_destination() {

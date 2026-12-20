@@ -207,9 +207,9 @@ values after projection, before attention; attention accumulation remains
 Float32. Short-convolution history and audio-component state remain Float32.
 
 Bare GGUF attention K/V and the host paged mirror both default to Float16.
-Use `--gguf-kv-storage` or `ONNX_GENAI_GGUF_KV_STORAGE` to select graph
+Use `--gguf-kv-storage` or `NXRT_GGUF_KV_STORAGE` to select graph
 storage for all bare GGUF models in the invocation. The independent
-`--kv-cache-dtype` or `ONNX_GENAI_KV_CACHE_DTYPE` controls mirror storage.
+`--kv-cache-dtype` or `NXRT_KV_CACHE_DTYPE` controls mirror storage.
 Bare GGUF accepts f16 and f32 for the mirror. Use both flags with `f32`
 to reproduce the previous precision. Existing ONNX graph ports keep their
 declared types. The opt-in windowed image worker requires explicit Float32
@@ -235,10 +235,10 @@ included in correctness and performance comparisons.
 
 Native decoders (including hybrid GDN+QSA models such as Qwen4 on Drift Metal)
 support content-addressed two-tier RAM+SSD prefix block caching via
-`--kv-cache-dir` (`ONNX_GENAI_KV_CACHE_DIR`), `--kv-cache-ram-bytes`
-(`ONNX_GENAI_KV_CACHE_RAM_BYTES`, default `2GiB`), `--kv-cache-disk-bytes`
-(`ONNX_GENAI_KV_CACHE_DISK_BYTES`, default `16GiB`), and
-`--kv-cache-block-tokens` (`ONNX_GENAI_KV_CACHE_BLOCK_TOKENS`, default `256`).
+`--kv-cache-dir` (`NXRT_KV_CACHE_DIR`), `--kv-cache-ram-bytes`
+(`NXRT_KV_CACHE_RAM_BYTES`, default `2GiB`), `--kv-cache-disk-bytes`
+(`NXRT_KV_CACHE_DISK_BYTES`, default `16GiB`), and
+`--kv-cache-block-tokens` (`NXRT_KV_CACHE_BLOCK_TOKENS`, default `256`).
 Prompts are chained with SHA-256 across 256-token blocks; fixed-capacity KV
 tensors are active-row trimmed on disk and paired with exact-boundary recurrent
 sidecar files (`_recurrent_sidecars/<sig>/<hash>.nxrec`) written atomically in
@@ -357,12 +357,12 @@ ceilings. A compiled in-memory graph is not a persistent package/cache artifact.
 
 When serving multiple models (`--models-config` or `--models-dir`), you can cap
 combined resident memory across loaded models via `--max-loaded-memory`
-(`ONNX_GENAI_MAX_LOADED_MEMORY`, accepting explicit bytes such as `32GiB`, a
+(`NXRT_MAX_LOADED_MEMORY`, accepting explicit bytes such as `32GiB`, a
 host-RAM fraction such as `0.85`, or `auto`) alongside `--max-loaded-models`
-(`ONNX_GENAI_MAX_LOADED_MODELS`). Both `--host-ram-limit` (which defaults to
+(`NXRT_MAX_LOADED_MODELS`). Both `--host-ram-limit` (which defaults to
 `auto`) and `--max-loaded-memory auto` share one unified OS-headroom formula:
 detected host (or Linux cgroup v2/v1) RAM minus `--os-memory-reserve`
-(`ONNX_GENAI_OS_MEMORY_RESERVE`; programmatic YAML configs may also set
+(`NXRT_OS_MEMORY_RESERVE`; programmatic YAML configs may also set
 `serving.memory.limits.os_memory_reserve` via `EngineConfig::from_yaml`).
 When `--os-memory-reserve` is omitted, OS headroom adapts monotonically to the
 running environment without wasting high-RAM machines:
@@ -375,7 +375,7 @@ to override the default reserve explicitly. CPU compute worker pools also apply
 interactive-friendly scheduling QoS on desktop OSes (macOS
 `QOS_CLASS_USER_INITIATED`, Windows `THREAD_PRIORITY_BELOW_NORMAL`, Linux
 desktop nice `+2`, no-op on headless Linux; opt out with
-`ONNX_GENAI_CPU_WORKER_QOS=0`). Idle unpinned models are evicted in LRU order
+`NXRT_CPU_WORKER_QOS=0`). Idle unpinned models are evicted in LRU order
 before admitting a new model; models marked `pinned = true` in config (or pinned
 via `POST /v1/admin/models/{id}/pin` and unpinned via
 `DELETE /v1/admin/models/{id}/pin`) and models currently serving in-flight

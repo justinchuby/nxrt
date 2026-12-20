@@ -15,21 +15,21 @@ impl SpeculativeBenchmarkConfig {
     }
     fn from_fn(lookup: impl Fn(&str) -> Option<OsString>) -> Self {
         Self {
-            spec_target: lookup("ONNX_GENAI_SPEC_TARGET").map(PathBuf::from),
-            spec_draft: lookup("ONNX_GENAI_SPEC_DRAFT").map(PathBuf::from),
-            spec_prompt: lookup("ONNX_GENAI_SPEC_PROMPT")
+            spec_target: lookup("NXRT_SPEC_TARGET").map(PathBuf::from),
+            spec_draft: lookup("NXRT_SPEC_DRAFT").map(PathBuf::from),
+            spec_prompt: lookup("NXRT_SPEC_PROMPT")
                 .and_then(|v| v.into_string().ok())
                 .unwrap_or_else(|| "Once upon a time, there was a small robot who".to_owned()),
-            spec_max_new_tokens: lookup("ONNX_GENAI_SPEC_MAX_NEW_TOKENS")
+            spec_max_new_tokens: lookup("NXRT_SPEC_MAX_NEW_TOKENS")
                 .and_then(|v| v.into_string().ok())
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(32),
-            spec_k: lookup("ONNX_GENAI_SPEC_K")
+            spec_k: lookup("NXRT_SPEC_K")
                 .and_then(|v| v.into_string().ok())
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(4)
                 .max(1),
-            spec_allow_slow: lookup("ONNX_GENAI_SPEC_ALLOW_SLOW").is_some(),
+            spec_allow_slow: lookup("NXRT_SPEC_ALLOW_SLOW").is_some(),
         }
     }
 }
@@ -51,12 +51,12 @@ mod tests {
         let explicit = SpeculativeBenchmarkConfig::from_fn(|key| {
             Some(
                 match key {
-                    "ONNX_GENAI_SPEC_TARGET" => "",
-                    "ONNX_GENAI_SPEC_DRAFT" => "",
-                    "ONNX_GENAI_SPEC_PROMPT" => "",
-                    "ONNX_GENAI_SPEC_MAX_NEW_TOKENS" => "48",
-                    "ONNX_GENAI_SPEC_K" => "0",
-                    "ONNX_GENAI_SPEC_ALLOW_SLOW" => "",
+                    "NXRT_SPEC_TARGET" => "",
+                    "NXRT_SPEC_DRAFT" => "",
+                    "NXRT_SPEC_PROMPT" => "",
+                    "NXRT_SPEC_MAX_NEW_TOKENS" => "48",
+                    "NXRT_SPEC_K" => "0",
+                    "NXRT_SPEC_ALLOW_SLOW" => "",
                     _ => return None,
                 }
                 .into(),

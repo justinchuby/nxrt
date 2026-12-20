@@ -28,7 +28,7 @@ const vendor = resolve(
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const nativeEnvironment = {
   NXRT_ORT_LIB_DIR: "/nxrt-deliberately-missing-ort",
-  ONNX_GENAI_ORT_LIB: "/nxrt-deliberately-missing-ort/libonnxruntime.dylib",
+  NXRT_ORT_LIB: "/nxrt-deliberately-missing-ort/libonnxruntime.dylib",
 };
 const proof = {
   status: "running",

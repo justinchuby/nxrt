@@ -2380,15 +2380,15 @@ fn original_windowed_image_frame(
 
 #[cfg(feature = "native-cuda")]
 #[test]
-#[ignore = "requires pinned Omni originals, an isolated Native CUDA device, and ONNX_GENAI_KV_MIN_BUCKET=32"]
+#[ignore = "requires pinned Omni originals, an isolated Native CUDA device, and NXRT_KV_MIN_BUCKET=32"]
 fn original_windowed_cuda_uses_governed_eager_device_and_retires_each_turn() -> anyhow::Result<()> {
     use crate::multimodal::windowed_image::WindowedImageKvLimitExceeded;
     use std::num::NonZeroUsize;
 
     assert_eq!(
-        std::env::var("ONNX_GENAI_KV_MIN_BUCKET").ok().as_deref(),
+        std::env::var("NXRT_KV_MIN_BUCKET").ok().as_deref(),
         Some("32"),
-        "set ONNX_GENAI_KV_MIN_BUCKET=32 for this ignored growth test; the normal initial bucket can already hold the image"
+        "set NXRT_KV_MIN_BUCKET=32 for this ignored growth test; the normal initial bucket can already hold the image"
     );
     let (policy, decoder, image) = original_windowed_cuda_fixture()?;
     let options = GenerateOptions {
@@ -2542,7 +2542,7 @@ fn original_windowed_cuda_uses_governed_eager_device_and_retires_each_turn() -> 
 
 #[cfg(feature = "native-cuda")]
 #[test]
-#[ignore = "requires pinned Omni originals, an isolated Native CUDA device, and ONNX_GENAI_CUDA_KV_MAX_LEN=117"]
+#[ignore = "requires pinned Omni originals, an isolated Native CUDA device, and NXRT_CUDA_KV_MAX_LEN=117"]
 fn original_windowed_cuda_checks_loaded_capacity_before_projection() -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -2555,7 +2555,7 @@ fn original_windowed_cuda_checks_loaded_capacity_before_projection() -> anyhow::
         .context("missing loaded CUDA capacity")?;
     assert_eq!(
         before.hard_max_len, 117,
-        "run with ONNX_GENAI_CUDA_KV_MAX_LEN=117"
+        "run with NXRT_CUDA_KV_MAX_LEN=117"
     );
     let reached_projection = Arc::new(AtomicBool::new(false));
     let control = || {
@@ -2652,7 +2652,7 @@ fn original_windowed_cuda_checks_loaded_capacity_before_projection() -> anyhow::
 
 #[test]
 #[cfg(feature = "native-cuda")]
-#[ignore = "requires pinned Omni originals, an isolated Native CUDA device, and ONNX_GENAI_CUDA_KV_MAX_LEN=50"]
+#[ignore = "requires pinned Omni originals, an isolated Native CUDA device, and NXRT_CUDA_KV_MAX_LEN=50"]
 fn original_windowed_cuda_loaded_limit_caps_generation() -> anyhow::Result<()> {
     let (policy, decoder, _) = original_windowed_cuda_fixture()?;
     assert!(policy.context_limit.is_some_and(|limit| limit.get() > 51));
@@ -2678,10 +2678,7 @@ fn original_windowed_cuda_loaded_limit_caps_generation() -> anyhow::Result<()> {
     let before = engine
         .native_cuda_debug_stats()
         .context("missing loaded CUDA capacity")?;
-    assert_eq!(
-        before.hard_max_len, 50,
-        "run with ONNX_GENAI_CUDA_KV_MAX_LEN=50"
-    );
+    assert_eq!(before.hard_max_len, 50, "run with NXRT_CUDA_KV_MAX_LEN=50");
     assert!(!before.graph.enabled);
 
     let image =

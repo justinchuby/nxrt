@@ -1,12 +1,12 @@
 //! Load an arbitrary ONNX model on the native CUDA execution provider and
 //! report whether the whole graph placed on CUDA.
 //!
-//! With `ONNX_GENAI_REQUIRE_CUDA=1` the session build fails when any node would
+//! With `NXRT_REQUIRE_CUDA=1` the session build fails when any node would
 //! fall back to the CPU EP, and the error names the unclaimed nodes. This makes
 //! it a direct op-coverage probe for the pure-Rust CUDA EP on a real device.
 //!
 //! Usage:
-//!   ONNX_GENAI_REQUIRE_CUDA=1 CUDA_VISIBLE_DEVICES=0 \
+//!   NXRT_REQUIRE_CUDA=1 CUDA_VISIBLE_DEVICES=0 \
 //!     cargo run --release -p nxrt-bench --features cuda,bench-native \
 //!     --bin cuda_place -- --model path/to/model.onnx [--device 0]
 

@@ -54,7 +54,7 @@ decomposition that makes each following increment safe to attempt.
 
 `profile_native` on `qwen14b-zp`, RTX 4060 Laptop (8 GB), **solo**
 (`nvidia-smi --query-compute-apps` verified empty before the run; `0 MiB` used),
-`ONNX_GENAI_CUDA_GRAPH=1`, `ONNX_GENAI_MANAGED_WEIGHT_STREAMING=1`, 16 emitted
+`NXRT_CUDA_GRAPH=1`, `NXRT_MANAGED_WEIGHT_STREAMING=1`, 16 emitted
 tokens, current `main` (commit `10da8b47`):
 
 | metric | value | gate |

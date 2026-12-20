@@ -465,11 +465,11 @@ fn dense_metadata_preparation(
 /// plan path (default) instead of the hand fp16 GEMV. Default-ON: cuBLASLt is
 /// ~1.5x faster on the dense logits projection and, with the shape-keyed plan
 /// cache (the cached host plan), is CUDA-graph capturable
-/// across prefill/decode/verify shapes. Set `ONNX_GENAI_LMHEAD_CUBLASLT` to
+/// across prefill/decode/verify shapes. Set `NXRT_LMHEAD_CUBLASLT` to
 /// `0`/`false`/`off` to fall back to the hand GEMV (the OFF escape hatch).
 fn lmhead_cublaslt_enabled() -> bool {
     !matches!(
-        std::env::var("ONNX_GENAI_LMHEAD_CUBLASLT").ok().as_deref(),
+        std::env::var("NXRT_LMHEAD_CUBLASLT").ok().as_deref(),
         Some("0") | Some("false") | Some("off")
     )
 }
