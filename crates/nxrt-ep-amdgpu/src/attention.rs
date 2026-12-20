@@ -3,10 +3,11 @@ use std::{ffi::c_void, sync::Arc};
 use nxrt_ep_api::{
     EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView,
     attention_window::{AttentionWindow, validate_attention_head_attributes},
+    device_recording::{DeviceRecording, DeviceRecordingKernel},
 };
 use nxrt_ir::{DataType, DeviceId, Dim, Node, Shape, TensorLayout};
 
-use crate::hip::{GraphApi, HipKernel, overlaps, ptr_arg};
+use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
 
 const THREADS: u32 = 128;
 pub(crate) const WAVE64_LANES: usize = 64;
@@ -486,7 +487,13 @@ pub(crate) struct Attention {
     pub(crate) device: DeviceId,
     pub(crate) cache: Cache,
     pub(crate) wave64_decode: Option<Arc<HipKernel>>,
-    pub(crate) masked_graph: Option<(GraphApi, MaskBinding)>,
+    pub(crate) masked_graph: Option<MaskedGraph>,
+}
+
+pub(crate) struct MaskedGraph {
+    pub(crate) api: GraphApi,
+    pub(crate) binding: MaskBinding,
+    pub(crate) aggregate: bool,
 }
 
 impl Attention {
@@ -497,7 +504,7 @@ impl Attention {
         shape: &[usize],
         g: &Geometry,
     ) -> Result<()> {
-        if let Some((_, binding)) = &self.masked_graph {
+        if let Some(MaskedGraph { binding, .. }) = &self.masked_graph {
             let (batch, total) = (g.y[0], g.present_key[2]);
             let matches = match binding {
                 MaskBinding::Raw => shape == [batch, total],
@@ -548,7 +555,59 @@ impl Kernel for Attention {
         ]))
     }
 
+    fn device_recording(&self) -> Option<&dyn DeviceRecordingKernel> {
+        self.masked_graph
+            .as_ref()
+            .filter(|graph| graph.aggregate)
+            .map(|_| self as &dyn DeviceRecordingKernel)
+    }
+
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        if self.device_recording().is_some() {
+            return Err(unavailable(
+                "use the compiled strict Device recorder for aggregate masked Flash; direct execution is disabled",
+            ));
+        }
+        self.execute_bound(inputs, outputs, None)
+    }
+}
+
+impl DeviceRecordingKernel for Attention {
+    fn begin_recording(&self, stream: std::num::NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
+        let Some(graph) = self.masked_graph.as_ref().filter(|graph| graph.aggregate) else {
+            return Err(unavailable(
+                "aggregate recording requires the configured masked Flash profile",
+            ));
+        };
+        InvocationGraph::for_partition(&self.kernel, graph.api, stream)
+    }
+
+    unsafe fn record(
+        &self,
+        recording: &mut dyn DeviceRecording,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+    ) -> Result<()> {
+        if self.device_recording().is_none() {
+            return Err(unavailable(
+                "bind shared-mask Flash compiled for aggregate recording",
+            ));
+        }
+        self.execute_bound(
+            inputs,
+            outputs,
+            Some(InvocationGraph::from_recording(recording)?),
+        )
+    }
+}
+
+impl Attention {
+    fn execute_bound(
+        &self,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+        recording: Option<&mut InvocationGraph>,
+    ) -> Result<()> {
         let ([q, k, v, mask, pk, pv], [y, k_out, v_out]) = (inputs, outputs) else {
             return Err(unavailable("bind six positional inputs and three outputs"));
         };
@@ -558,7 +617,7 @@ impl Kernel for Attention {
         let flash = self
             .masked_graph
             .as_ref()
-            .map(|(api, binding)| {
+            .map(|MaskedGraph { api, binding, .. }| {
                 mask.validate()?;
                 if mask.device != self.device
                     || !mask.is_contiguous()
@@ -696,6 +755,11 @@ impl Kernel for Attention {
             ptr_arg(&mut root_scale),
         ];
         if let Some((api, binding, (blocks, threads, _))) = flash {
+            if recording.is_some() && binding != MaskBinding::Converted {
+                return Err(unavailable(
+                    "aggregate masked Flash requires the ordered shared BOOL conversion, not invocation-private mask scratch",
+                ));
+            }
             // SAFETY: In strict Device execution the checked operands stay
             // bound through the fence, or are quarantined on unknown completion.
             return unsafe {
@@ -713,13 +777,23 @@ impl Kernel for Attention {
                         let mut bound = [std::ptr::null_mut(); 19];
                         bound[..18].copy_from_slice(&args);
                         bound[18] = ptr_arg(&mut converted);
-                        self.kernel.launch_graph_node(
-                            api,
-                            "shared-mask Flash",
-                            blocks,
-                            threads,
-                            &mut bound,
-                        )
+                        if let Some(recording) = recording {
+                            self.kernel.record_graph_node(
+                                recording,
+                                "shared-mask Flash",
+                                blocks,
+                                threads,
+                                &mut bound,
+                            )
+                        } else {
+                            self.kernel.launch_graph_node(
+                                api,
+                                "shared-mask Flash",
+                                blocks,
+                                threads,
+                                &mut bound,
+                            )
+                        }
                     }
                 }
             };

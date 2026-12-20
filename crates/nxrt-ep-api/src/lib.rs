@@ -49,6 +49,8 @@ pub mod host_buffer;
 mod host_output;
 pub mod host_parallel;
 pub use host_output::HostOutputBytes;
+#[doc(hidden)]
+pub mod device_recording;
 mod host_tensor_ref;
 pub mod kernel;
 pub mod mean_variance_normalization;

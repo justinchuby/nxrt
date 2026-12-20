@@ -230,6 +230,7 @@ impl<'a> PublishedOrtOutputs<'a> {
 #[repr(C)]
 pub struct ExportedComputeInfo {
     pub vtable: ort::OrtNodeComputeInfo,
+    pub(crate) device_recording: bool,
     /// The compiled kernel entries for this subgraph (in topological order).
     pub entries: Vec<CompiledKernelEntry>,
     pub(crate) semantic_state: crate::semantic_state::Inventory,
@@ -295,6 +296,8 @@ pub struct ExportedComputeInfo {
     /// lifetime rather than allocating and dropping them on every `Compute`.
     uses_state_scratch: bool,
 }
+
+const _: () = assert!(std::mem::offset_of!(ExportedComputeInfo, vtable) == 0);
 
 /// Everything `Compute` needs to stage host-resident boundary inputs onto the
 /// EP's device (#982): a synchronous uploader and a reconstructed device
@@ -424,6 +427,7 @@ struct ComputeStateCache {
 struct ComputeStateInner {
     workspace: crate::workspace::WorkspaceLane,
     cache: ComputeStateCache,
+    device_recording: Option<Box<dyn nxrt_ep_api::device_recording::DeviceRecording>>,
 }
 
 /// Per-session state created by `CreateState`.
@@ -547,6 +551,7 @@ impl ExportedComputeInfo {
                 origin.with(|ep| ep.workspace_preparation_context())
             });
         Self {
+            device_recording: false,
             vtable: ort::OrtNodeComputeInfo {
                 ort_version_supported: ort::ORT_API_VERSION,
                 CreateState: Some(compute_create_state),
@@ -651,6 +656,37 @@ impl ExportedComputeInfo {
         self.routing = Some(routing);
     }
 
+    pub(crate) fn configure_device_recording(
+        &mut self,
+        rewritten_device: bool,
+    ) -> Result<(), String> {
+        if !self
+            .entries
+            .iter()
+            .any(|entry| entry.kernel.device_recording().is_some())
+        {
+            return Ok(());
+        }
+        if !rewritten_device || self.host_accessible || self.device_staging.is_some() {
+            return Err("aggregate recording requires an exclusively routed, rewritten Native Device partition with preplaced inputs; select the strict Device profile".into());
+        }
+        for (index, entry) in self.entries.iter().enumerate() {
+            if entry.kernel.device_recording().is_none()
+                || !entry.absent_output_slots.is_empty()
+                || !matches!(
+                    entry.shape_inference,
+                    ShapeInference::GraphMetadata { .. } | ShapeInference::StaticOutputs(_)
+                )
+            {
+                return Err(format!(
+                    "compiled Device entry {index} cannot participate in aggregate recording; use only graph-recordable entries with declared outputs and metadata-only sizing"
+                ));
+            }
+        }
+        self.device_recording = true;
+        Ok(())
+    }
+
     /// Plan cache for node `idx`. `None` when the index is out of range, which
     /// a caller must treat as a hard error rather than by planning uncached:
     /// a length mismatch means the two vectors have drifted.
@@ -686,6 +722,7 @@ unsafe extern "C" fn compute_create_state(
                     exported.workspace_execution.clone(),
                 ),
                 cache: ComputeStateCache::default(),
+                device_recording: None,
             }),
         });
         unsafe { *out_state = Box::into_raw(state).cast::<c_void>() };
@@ -1776,6 +1813,7 @@ unsafe extern "C" fn compute_execute(
         let ComputeStateInner {
             workspace: workspace_lane,
             cache: state_cache,
+            device_recording,
         } = &mut *state_inner;
 
         if let Err(error) = workspace_lane.begin_compute() {
@@ -1804,6 +1842,29 @@ unsafe extern "C" fn compute_execute(
             return fail_status("Compute: host ORT API not available");
         }
         let api_ref = unsafe { &*api };
+        if exported.device_recording {
+            if device_recording.is_some() || exported.routing.is_none() {
+                return fail_status(
+                    "Compute: aggregate Device recording needs fresh invocation state and a checked routing table; recreate the strict Device plan",
+                );
+            }
+            // SAFETY: api and context belong to the current Compute callback.
+            let stream = match unsafe {
+                nxrt_ep_api::abi::device_submission::certified_stream(api_ref, kernel_context)
+            } {
+                Ok(stream) => stream,
+                Err(error) => return fail_status(&error),
+            };
+            let Some(entry) = exported.entries[0].kernel.device_recording() else {
+                return fail_status(
+                    "Compute: compiled Device recording entry lost its capability; recompile the strict Device plan",
+                );
+            };
+            match entry.begin_recording(stream) {
+                Ok(recording) => *device_recording = Some(recording),
+                Err(error) => return fail_status(&error.to_string()),
+            }
+        }
 
         // Lend ORT's intra-op pool to the kernels for this call. Ours would be
         // a second pool on the same cores, and ORT's workers spin: at
@@ -1959,6 +2020,14 @@ unsafe extern "C" fn compute_execute(
                     || routing.output_sinks.len() != exported.entries.len()
                 {
                     return fail_status("Compute: routing table length mismatch with entries");
+                }
+                if device_recording.is_some()
+                    && routing.num_intermediate_buffers != 0
+                    && intermediate_scratch.is_none()
+                {
+                    return fail_status(
+                        "Compute: aggregate recording requires invocation-owned Device scratch for every intermediate; bind resident inputs through strict Device",
+                    );
                 }
 
                 // Allocate intermediate buffer slots (uninitialized until written).
@@ -2548,6 +2617,12 @@ unsafe extern "C" fn compute_execute(
                     // Infer output shapes.
                     let shape_probe = crate::dispatch_probe::Phase::DispatchLookup.enter();
                     if let Err(e) = infer_entry_shapes(entry, &kernel_inputs, shapes) {
+                        if device_recording.is_some() {
+                            input_rejected = true;
+                            return crate::status::invalid_arg_status(&format!(
+                                "Compute: aggregate Device input geometry for entry {node_idx}: {e}"
+                            ));
+                        }
                         return fail_status(&format!("Compute: shape inference failed: {e}"));
                     }
                     let output_shapes = &*shapes;
@@ -2555,12 +2630,14 @@ unsafe extern "C" fn compute_execute(
 
                     // A metadata-only view can take ownership of a contiguous
                     // intermediate when the input has no remaining readers.
-                    if let ([NodeOutputSink::Buffer(destination)], [output_shape], [dtype]) = (
-                        sinks.as_slice(),
-                        output_shapes.as_slice(),
-                        entry.output_dtypes.as_slice(),
-                    ) && let Some((port, offset)) =
-                        entry.kernel.forwarded_input(&kernel_inputs, output_shape)
+                    if device_recording.is_none()
+                        && let ([NodeOutputSink::Buffer(destination)], [output_shape], [dtype]) = (
+                            sinks.as_slice(),
+                            output_shapes.as_slice(),
+                            entry.output_dtypes.as_slice(),
+                        )
+                        && let Some((port, offset)) =
+                            entry.kernel.forwarded_input(&kernel_inputs, output_shape)
                         && let (Some(NodeInputSource::Buffer(source)), Some(input)) =
                             (sources.get(port), kernel_inputs.get(port))
                         && source != destination
@@ -2903,60 +2980,75 @@ unsafe extern "C" fn compute_execute(
                         }
                     };
 
-                    let plans = match exported.workspace_plan_cache(node_idx) {
-                        Some(plans) => plans,
-                        None => {
-                            return fail_status(&format!(
-                                "Compute: node {node_idx}: no workspace plan cache for this node \
-                             (entries and workspace_plans have drifted)"
-                            ));
-                        }
-                    };
-                    // This node's own ORT-bound operands — not subgraph input 0.
-                    // Resolved lazily inside `prepare_workspace`, so a node that
-                    // needs no workspace never queries ORT for placement.
-                    node_ort_operands.clear();
-                    node_ort_operands.extend(sources.iter().filter_map(|src| match src {
-                        NodeInputSource::Ort(i) => Some(*i),
-                        NodeInputSource::Buffer(_)
-                        | NodeInputSource::OrtOutput(_)
-                        | NodeInputSource::Weight(_)
-                        | NodeInputSource::Absent => None,
-                    }));
-                    let workspace = match unsafe {
-                        prepare_workspace(
-                            api_ref,
-                            kernel_context,
-                            PlacementSources {
-                                ort_inputs: OrtOperands::Resolved(&node_ort_operands),
-                                subgraph_fallback: SubgraphFallback {
-                                    staging: exported.device_staging.as_ref(),
-                                    memo: &subgraph_fallback_memo,
+                    let execution = if let Some(recording) = device_recording.as_deref_mut() {
+                        let Some(kernel) = entry.kernel.device_recording() else {
+                            return fail_status(
+                                "Compute: aggregate recording encountered an uncertified entry; recompile the strict Device plan",
+                            );
+                        };
+                        let _probe = crate::dispatch_probe::Phase::KernelInvoke.enter();
+                        // SAFETY: Native certified this exact context. All routed
+                        // buffers and the recording state survive its fence or quarantine.
+                        unsafe { kernel.record(recording, &kernel_inputs, all_output_views) }
+                    } else {
+                        let plans = match exported.workspace_plan_cache(node_idx) {
+                            Some(plans) => plans,
+                            None => {
+                                return fail_status(&format!(
+                                    "Compute: node {node_idx}: no workspace plan cache for this node \
+                                 (entries and workspace_plans have drifted)"
+                                ));
+                            }
+                        };
+                        // This node's own ORT-bound operands — not subgraph input 0.
+                        // Resolved lazily inside `prepare_workspace`, so a node that
+                        // needs no workspace never queries ORT for placement.
+                        node_ort_operands.clear();
+                        node_ort_operands.extend(sources.iter().filter_map(|src| match src {
+                            NodeInputSource::Ort(i) => Some(*i),
+                            NodeInputSource::Buffer(_)
+                            | NodeInputSource::OrtOutput(_)
+                            | NodeInputSource::Weight(_)
+                            | NodeInputSource::Absent => None,
+                        }));
+                        let workspace = match unsafe {
+                            prepare_workspace(
+                                api_ref,
+                                kernel_context,
+                                PlacementSources {
+                                    ort_inputs: OrtOperands::Resolved(&node_ort_operands),
+                                    subgraph_fallback: SubgraphFallback {
+                                        staging: exported.device_staging.as_ref(),
+                                        memo: &subgraph_fallback_memo,
+                                    },
                                 },
-                            },
-                            &*entry.kernel,
-                            (plans, &mut workspace_lane, workspace_context),
-                            (
-                                &kernel_inputs,
-                                &workspace_outputs(all_output_views),
-                                all_output_views,
-                            ),
-                            format_args!("Compute: node {node_idx}"),
-                        )
-                    } {
-                        Ok(w) => w,
-                        Err(e) => return fail_status(&e),
-                    };
+                                &*entry.kernel,
+                                (plans, &mut workspace_lane, workspace_context),
+                                (
+                                    &kernel_inputs,
+                                    &workspace_outputs(all_output_views),
+                                    all_output_views,
+                                ),
+                                format_args!("Compute: node {node_idx}"),
+                            )
+                        } {
+                            Ok(w) => w,
+                            Err(e) => return fail_status(&e),
+                        };
 
-                    let kernel_probe = crate::dispatch_probe::Phase::KernelInvoke.enter();
-                    if let Err(e) = entry.kernel.execute_in_context(
-                        &kernel_inputs,
-                        all_output_views,
-                        nxrt_ep_api::resources::KernelExecutionContext::new(workspace.view(), None),
-                    ) {
+                        let _probe = crate::dispatch_probe::Phase::KernelInvoke.enter();
+                        entry.kernel.execute_in_context(
+                            &kernel_inputs,
+                            all_output_views,
+                            nxrt_ep_api::resources::KernelExecutionContext::new(
+                                workspace.view(),
+                                None,
+                            ),
+                        )
+                    };
+                    if let Err(e) = execution {
                         return kernel_failure_status(e, &mut input_rejected);
                     }
-                    kernel_probe.end();
                     crate::dispatch_probe::count(crate::dispatch_probe::Event::NodeExecuted);
                     EXECUTED_NODE_COUNT.fetch_add(1, Ordering::Relaxed);
 
@@ -3543,6 +3635,16 @@ unsafe extern "C" fn compute_execute(
         }
         if !status.is_null() && !input_rejected {
             workspace_lane.retire("a previous Compute reported an execution, upload or validation error; inspect the original ORT diagnostic");
+        }
+        if status.is_null()
+            && let Some(recording) = device_recording.as_deref_mut()
+        {
+            // SAFETY: The complete plan recorded without submission. Native
+            // flushes this certified stream before returning outputs or releasing
+            // State and bindings; it quarantines them on unknown completion.
+            if let Err(error) = unsafe { recording.enqueue() } {
+                return fail_status(&format!("Compute: aggregate Device submission: {error}"));
+            }
         }
         status
     }));
