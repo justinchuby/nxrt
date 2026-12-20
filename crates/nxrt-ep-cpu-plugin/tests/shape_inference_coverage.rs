@@ -719,40 +719,33 @@ fn no_activation_or_norm_op_is_left_to_ort() {
 /// not the descriptors — including `PRelu`, `BatchNormalization`,
 /// `InstanceNormalization` and `GroupNormalization`, all of which this EP is
 /// supposed to own. Descriptors are now derived from the registry itself, except
-/// for deliberately standalone-only kernels.
+/// for deliberately standalone-only kernels. Check the exact revisions so a
+/// native-only revision cannot be advertised under an otherwise visible op.
 #[test]
-fn every_registered_op_has_a_kernel_registry_entry() {
+fn plugin_registry_revisions_match_advertised_descriptors() {
     use nxrt_ep_cpu::build_cpu_registry_with_descriptors;
     use nxrt_ir::is_default_domain;
+    use std::collections::BTreeSet;
 
     let (registry, descriptors) = build_cpu_registry_with_descriptors().unwrap();
-    let is_standalone_roi = |domain: &str, op: &str| {
-        is_default_domain(domain) && matches!(op, "RoiAlign" | "MaxRoiPool")
-    };
-    assert!(
-        descriptors
-            .iter()
-            .all(|d| !is_standalone_roi(&d.domain, &d.op_type)),
-        "standalone-only ONNX ROI kernels must not be advertised by the ORT CPU plugin"
-    );
-    let described: std::collections::BTreeSet<(String, String)> = descriptors
+    let advertised: BTreeSet<_> = descriptors
         .iter()
-        .map(|d| (d.domain.clone(), d.op_type.clone()))
+        .map(|d| (d.domain.as_str(), d.op_type.as_str(), d.since_version))
         .collect();
-
-    let missing: Vec<String> = registry
-        .keys()
-        .filter(|k| !is_standalone_roi(&k.domain, &k.op_type))
-        .filter(|k| !described.contains(&(k.domain.clone(), k.op_type.clone())))
-        .map(|k| format!("{}::{}", k.domain, k.op_type))
+    let expected: BTreeSet<_> = registry
+        .plugin_keys()
+        .filter(|k| {
+            !(is_default_domain(&k.domain)
+                && matches!(k.op_type.as_str(), "RoiAlign" | "MaxRoiPool"))
+        })
+        .map(|k| (k.domain.as_str(), k.op_type.as_str(), k.since_version))
         .collect();
-
+    let missing: Vec<_> = expected.difference(&advertised).collect();
+    let unexpected: Vec<_> = advertised.difference(&expected).collect();
     assert!(
-        missing.is_empty(),
-        "{} registered ops have no kernel-registry entry, so the dtype filter \
-         fails closed on them and GetCapability hands them to ORT's CPU EP: \
-         {missing:?}",
-        missing.len()
+        missing.is_empty() && unexpected.is_empty(),
+        "CPU plugin descriptor revisions disagree with the ORT registration contract; \
+         missing: {missing:?}; unexpected: {unexpected:?}"
     );
 }
 
