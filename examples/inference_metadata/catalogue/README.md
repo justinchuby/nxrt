@@ -55,7 +55,9 @@ to dispatch or proof that the runtime implements it.
 command below to reproduce that capacity. The root workflow
 takes a text request. The `token_policy.onnx` graph applies repetition penalties,
 TopK and TopP and feeds the selected token back into the LM. The named
-`render_audio` workflow accepts previously generated codes.
+`render_audio` workflow accepts previously generated codes. The exporter also provides
+[`continue_codes`](../../../docs/genai/AUTHORING_GUIDE.md) to checkpoint
+a partial score and branch on the same engine.
 
 Run the ACE-Music Native CPU tests against the checked-in
 [TextFormat fixtures](../../../tests/fixtures/onnx_genai_workflows/README.md#ace-music-fixtures):

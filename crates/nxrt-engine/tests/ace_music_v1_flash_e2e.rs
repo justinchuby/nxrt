@@ -364,3 +364,121 @@ fn resident_window_pipeline_matches_serial_render_and_resets() -> anyhow::Result
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires NXRT_ACE_PACKAGE with resumable music codes"]
+fn music_code_checkpoint_resumes_and_forks_at_the_committed_token() -> anyhow::Result<()> {
+    let dir = std::env::var_os("NXRT_ACE_PACKAGE").unwrap();
+    let mut engine = Engine::from_dir(
+        Path::new(&dir),
+        EngineConfig {
+            package_variant: Some("continue_codes".into()),
+            ..native_cpu_config()
+        },
+    )?;
+    let caption = "Warm piano trio";
+    let run = |engine: &mut Engine,
+               session: &str,
+               text: &str,
+               total: i64,
+               steps: usize,
+               offset: i64|
+     -> anyhow::Result<Vec<i64>> {
+        let mut request = GenerateRequest::new(GeneratePrompt::Text(text.into()));
+        request.options.max_new_tokens = steps;
+        let input = PipelineGenerateRequest::new(request)
+            .with_session_id(session)
+            .with_input("total_frames", Value::from_slice_i64(&[total], &[1])?)
+            .with_input("draw_offset", Value::from_slice_i64(&[offset], &[1])?);
+        let result = engine.run_generation_outputs(input)?;
+        let generated = engine.component_invocations()["lm_prelude"];
+        assert_eq!(generated, steps.min(total as usize) as u64);
+        Ok(result["music_codes"].to_vec_i64()?)
+    };
+    let total = 32;
+    let reference = run(&mut engine, "full", caption, total, 36, 0)?;
+    let prefix = run(&mut engine, "original", caption, total, 12, 0)?;
+    assert_eq!(prefix, &reference[..12]);
+    let checkpoint = engine.checkpoint_workflow_session("original")?;
+    for (text, frames) in [("Cool piano trio", total), (caption, total + 1)] {
+        let err = run(&mut engine, "original", text, frames, 1, 0).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changed since this session began"),
+            "{err:#}"
+        );
+    }
+    let resumed = run(&mut engine, "original", caption, total, 20, 0)?;
+    assert_eq!(resumed, reference);
+    engine.restore_workflow_session_checkpoint("fork", &checkpoint)?;
+    let branch = run(&mut engine, "fork", caption, total, 20, 7)?;
+    assert_eq!(&branch[..12], prefix);
+    assert_ne!(branch, reference);
+    engine.restore_workflow_session_checkpoint("original", &checkpoint)?;
+    assert_eq!(
+        run(&mut engine, "original", caption, total, 20, 0)?,
+        reference
+    );
+    Ok(())
+}
+
+#[test]
+fn checkpoint_binds_original_workflow_inputs() -> anyhow::Result<()> {
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    for file in std::fs::read_dir(fixture("ace_music_audio"))? {
+        let file = file?;
+        std::fs::copy(file.path(), dir.path().join(file.file_name()))?;
+    }
+    let path = dir.path().join("inference_metadata.json");
+    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let pipeline = &mut doc["pipeline"];
+    let literals = pipeline["additional_workflows"].take()["render_audio"]["inputs"].take();
+    let root = &mut pipeline["workflow"];
+    root["inputs"]["run"] = literals["package.run"].clone();
+    root["inputs"]["limit"] = literals["package.solver_evaluations"].clone();
+    root["inputs"]["limit"]["default"] = json!(1);
+    root["state"] = json!({"key":{
+        "scope":"session","contract":root["inputs"]["prompt_ids"]["contract"],
+        "initializer":"prompt_ids","recurrence":{"kind":"invariant"}
+    }});
+    let steps = root["steps"].take();
+    root["steps"] = json!([{"kind":"loop","continue_when":"run","max_iterations":"limit",
+        "carried":[{"cell":"key","next":"prompt_ids"}],"steps":steps}]);
+    pipeline["additional_workflows"] = json!({});
+    let mut open = |cell: &str| -> anyhow::Result<Engine> {
+        doc["pipeline"]["workflow"]["manifest"] = json!({"session_input_cells":[cell]});
+        std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+        Engine::from_dir(dir.path(), native_cpu_config())
+    };
+
+    let err = open("unknown").err().unwrap();
+    assert!(
+        format!("{err:#}").contains("session_input_cells"),
+        "{err:#}"
+    );
+    let mut engine = open("key")?;
+    let run = |engine: &mut Engine, session: &str, id: i64| -> anyhow::Result<()> {
+        let req =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+                .with_session_id(session)
+                .with_input("prompt_ids", Value::from_slice_i64(&[1, id], &[1, 2])?);
+        engine.run_named_pipeline_outputs(None, req)?;
+        Ok(())
+    };
+    run(&mut engine, "a", 2)?;
+    let checkpoint = engine.checkpoint_workflow_session("a")?;
+    engine.restore_workflow_session_checkpoint("b", &checkpoint)?;
+    for session in ["a", "b"] {
+        let err = run(&mut engine, session, 3).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changed since this session began"),
+            "{err:#}"
+        );
+        run(&mut engine, session, 2)?;
+    }
+    let err = open("key")?
+        .restore_workflow_session_checkpoint("a", &checkpoint)
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("different plan"), "{err:#}");
+    Ok(())
+}

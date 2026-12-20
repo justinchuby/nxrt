@@ -2856,6 +2856,19 @@ impl WorkflowRuntime {
         checkpoint: &WorkflowSessionCheckpoint,
     ) -> anyhow::Result<()> {
         self.require_session_idle(session_id)?;
+        if !self.plan.workflow.manifest.session_input_cells.is_empty()
+            || !checkpoint
+                .plan
+                .workflow
+                .manifest
+                .session_input_cells
+                .is_empty()
+        {
+            anyhow::ensure!(
+                Arc::ptr_eq(&self.plan, &checkpoint.plan),
+                "input-bound workflow checkpoint belongs to a different plan; restore on the original engine"
+            );
+        }
         let mut encoder_version = None;
         if self.plan.decode_backend == crate::EngineDecodeBackend::Native
             && self.has_session_encoder_source()

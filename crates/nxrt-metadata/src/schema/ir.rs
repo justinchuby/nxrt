@@ -823,6 +823,10 @@ pub enum AdapterSourceParameterStorage {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowManifest {
+    /// Semantic session carries that must equal their original request inputs
+    /// on every turn. Each carry stores its unchanged initializer.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub session_input_cells: std::collections::BTreeSet<String>,
     /// Invocation-local programs borrowing the root worker's component
     /// sessions. They cannot execute concurrently with the root.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -855,6 +859,7 @@ pub struct WorkflowWindowEdge {
 impl WorkflowManifest {
     pub fn is_empty(&self) -> bool {
         self.adapter_abis.is_empty()
+            && self.session_input_cells.is_empty()
             && self.window_edges.is_empty()
             && self.streaming_program.is_none()
             && self.resident_programs.is_empty()

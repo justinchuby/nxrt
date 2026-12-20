@@ -1149,6 +1149,18 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 } else {
                     value
                 };
+                if workflow.manifest.session_input_cells.contains(cell) {
+                    let input = &workflow.state[cell].initializer;
+                    let supplied = values
+                        .get(input)
+                        .with_context(|| format!("missing session input '{input}'"))?;
+                    anyhow::ensure!(
+                        supplied.dtype() == value.dtype()
+                            && supplied.shape() == value.shape()
+                            && supplied.as_raw_bytes()? == value.as_raw_bytes()?,
+                        "workflow input '{input}' changed since this session began; restore the original input or start a new session"
+                    );
+                }
                 match carrier {
                     nxrt_metadata::SessionStateCarrier::LoopCarry => {
                         carried_values.insert(session_state_value_name(cell), value);
