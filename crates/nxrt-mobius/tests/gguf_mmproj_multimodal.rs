@@ -1407,6 +1407,18 @@ fn run_audio_case_for(
         .unwrap_or_else(|e| panic!("build audio {name} failed: {e}"));
     assert_eq!(built.model.projected_width, proj_dim, "{name} proj dim");
 
+    if matches!(name, "ultravox" | "meralion") {
+        let nodes = built.model.artifact.graph.nodes();
+        assert_eq!(nodes.values().filter(|n| n.op_type == "Mod").count(), 1);
+        assert!(
+            nodes
+                .values()
+                .any(|n| n.op_type == "Pad" && n.inputs().len() == 4)
+        );
+        assert!(nodes.values().any(|n| n.op_type == "Shape"
+            && matches!(n.attr("start"), Some(nxrt_ir::Attribute::Int(1)))
+            && matches!(n.attr("end"), Some(nxrt_ir::Attribute::Int(2)))));
+    }
     check_attention_graph(name, &built.model.artifact.graph);
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(

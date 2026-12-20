@@ -942,18 +942,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             } else {
                 mask
             };
-            // Omitting axis flattens the data inside Compress. Only the
-            // condition needs to be a vector at the graph boundary.
-            let condition = if ctx.builder.rank(mask) == Some(1) {
-                mask
-            } else {
-                let flat = ctx.builder.const_i64_vec(&[-1]);
-                ctx.builder.reshape(mask, flat, false)
-            };
-            Ok(vec![
-                ctx.builder
-                    .emit1_same("Compress", vec![Some(data), Some(condition)]),
-            ])
+            compress_flat(ctx, data, mask, 0)
         }
 
         // ── Casting / alias / copy ──────────────────────────────────────────
@@ -2565,6 +2554,62 @@ fn index_coordinates(ctx: &mut LoweringCtx<'_, '_>, indices: &[(usize, ValueId)]
     }
 }
 
+fn compress_flat(
+    ctx: &mut LoweringCtx<'_, '_>,
+    data: ValueId,
+    mask: ValueId,
+    trailing: usize,
+) -> Result<Vec<ValueId>> {
+    // Omitting axis flattens the data inside Compress. Only the
+    // condition needs to be a vector at the graph boundary.
+    let condition = if ctx.builder.rank(mask) == Some(1) {
+        mask
+    } else {
+        let flat = ctx.builder.const_i64_vec(&[-1]);
+        ctx.builder.reshape(mask, flat, false)
+    };
+    if trailing > 0 {
+        // Collapse only the indexed prefix. Explicit lengths avoid inferring
+        // -1 from a zero-sized suffix, which is ambiguous in Reshape.
+        let dt = ctx.builder.dtype(data);
+        let rows = if trailing == 1 {
+            ctx.builder.emit1(
+                "Flatten",
+                vec![Some(data)],
+                dt,
+                vec![("axis", Attribute::Int(-1))],
+            )
+        } else if let Some(dims) = ctx.builder.known_shape(data)
+            && let Some(suffix) = dims[dims.len() - trailing..]
+                .iter()
+                .map(|dim| {
+                    dim.as_static()
+                        .filter(|&n| n > 0)
+                        .and_then(|n| i64::try_from(n).ok())
+                })
+                .collect::<Option<Vec<_>>>()
+        {
+            let shape = ctx.builder.const_i64_vec(&[&[-1][..], &suffix].concat());
+            ctx.builder.reshape(data, shape, false)
+        } else {
+            let count = ctx.builder.shape(condition, None, None);
+            let suffix = ctx.builder.shape(data, Some(-(trailing as i64)), None);
+            let shape = ctx.builder.concat(&[count, suffix], 0);
+            ctx.builder.reshape(data, shape, true)
+        };
+        return Ok(vec![ctx.builder.emit1(
+            "Compress",
+            vec![Some(rows), Some(condition)],
+            dt,
+            vec![("axis", Attribute::Int(0))],
+        )]);
+    }
+    Ok(vec![
+        ctx.builder
+            .emit1_same("Compress", vec![Some(data), Some(condition)]),
+    ])
+}
+
 fn emit_index_tensor(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let x = ctx.tensor_arg("self", 0)?;
     let indices = ctx.opt_tensor_list_arg("indices", 1)?;
@@ -2584,7 +2629,7 @@ fn emit_index_tensor(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     }
     // Single Bool or Uint8 mask on any single axis:
     // - 1-D mask uses native ONNX `Compress(x, Cast(mask, Bool), axis=axis)` directly!
-    // - Higher-rank mask on axis 0 uses `NonZero -> Transpose -> GatherND`.
+    // - A leading mask collapses just the axes it covers.
     if non_none.len() == 1 && is_mask_dtype(ctx.builder.dtype(non_none[0].1)) {
         let (axis, mask_raw) = non_none[0];
         let mask = ctx.builder.cast(mask_raw, DataType::Bool);
@@ -2597,6 +2642,16 @@ fn emit_index_tensor(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
                 dt,
                 vec![("axis", Attribute::Int(axis as i64))],
             )]);
+        }
+        // Advanced indexing does not broadcast a mask. Only flatten when
+        // every masked axis matches (no implicit leading ones).
+        if axis == 0
+            && let Some(shape) = ctx.builder.known_shape(mask_raw)
+            && shape.len() > 1
+            && let Some(data) = ctx.builder.known_shape(x)
+            && data.starts_with(shape)
+        {
+            return compress_flat(ctx, x, mask, data.len() - shape.len());
         }
         if axis == 0 {
             let nz = ctx
