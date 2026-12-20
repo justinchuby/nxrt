@@ -87,9 +87,24 @@ pub(super) fn claims_narrow_add(node: &Node, graph: &Graph, opset: u64) -> bool 
     ) else {
         return false;
     };
-    // Native can allocate a caller-sized plugin output from bound symbols
-    // before Compute. Without a static bound those symbols prove no GPU limit.
-    let bounded = output.contains(&Dim::Static(0))
+    // Native can allocate a caller-sized output before Compute. Allow a
+    // dynamic broadcast only if the result cannot exceed the larger input.
+    // This includes channel bias and independently inferred residual lengths
+    // but excludes an unbounded outer product such as [M,1] + [1,N].
+    let fits = |data: &[Dim], bias: &[Dim]| {
+        data.len() >= bias.len()
+            && data
+                .iter()
+                .rev()
+                .zip(bias.iter().rev())
+                .all(|(a, b)| a == b || b.as_static() == Some(1))
+    };
+    let residual =
+        left.len() == right.len() && left.iter().zip(right).filter(|(a, b)| a != b).count() <= 1;
+    let bounded = (output.iter().any(|dim| !dim.is_static())
+        && output.len() == left.len().max(right.len())
+        && (residual || fits(left, right) || fits(right, left)))
+        || output.contains(&Dim::Static(0))
         || nxrt_ir::as_static_shape(output)
             .is_some_and(|shape| super::checked_dims(&shape).is_some());
     bounded && supports_narrow_add(left, right)
@@ -786,6 +801,27 @@ impl NarrowAdd {
 mod tests {
     use super::*;
     use nxrt_ir::{NodeId, static_shape};
+
+    #[test]
+    fn symbolic_half_residuals_do_not_admit_outer_broadcasts() {
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let mut g = Graph::new();
+            let m = Dim::Symbolic(g.intern_symbol("m"));
+            let n = Dim::Symbolic(g.intern_symbol("n"));
+            let width = Dim::Static(16);
+            let a = g.create_value(dtype, vec![m, width]);
+            let b = g.create_value(dtype, vec![n, width]);
+            let y = g.create_value(dtype, vec![m, width]);
+            let node = Node::new(NodeId(0), "Add", vec![Some(a), Some(b)], vec![y]);
+            assert!(claims_narrow_add(&node, &g, 29));
+            g.value_mut(b).set_shape(vec![width]);
+            assert!(claims_narrow_add(&node, &g, 29));
+            g.value_mut(a).set_shape(vec![m, Dim::Static(1)]);
+            g.value_mut(b).set_shape(vec![Dim::Static(1), n]);
+            g.value_mut(y).set_shape(vec![m, n]);
+            assert!(!claims_narrow_add(&node, &g, 29));
+        }
+    }
 
     #[test]
     fn narrow_add_rejects_broadcast_output_beyond_gpu_indexing() {

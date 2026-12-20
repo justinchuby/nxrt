@@ -22,7 +22,7 @@ pub(super) fn matches(node: &Node, opset: u64) -> bool {
 }
 
 // The fused plugin ABI treats opset 29 dilation as a standalone graph rule.
-// Claim it explicitly when the graph carries both concrete output descriptors.
+// Validate known extents here and resolve symbolic batch and length at binding.
 pub(super) fn claims_dilated(node: &Node, graph: &nxrt_ir::Graph) -> bool {
     let opset = graph.effective_opset(node).unwrap_or(0);
     if !node.is_default_domain() || opset < 29 || !matches(node, opset) {
@@ -50,35 +50,42 @@ pub(super) fn claims_dilated(node: &Node, graph: &nxrt_ir::Graph) -> bool {
     if spec.validate(&shapes, &dtypes).is_err() {
         return false;
     }
-    let static_shape = |slot: usize| {
-        shapes
-            .get(slot)
-            .and_then(|shape| nxrt_ir::as_static_shape(shape))
-    };
-    let (Some(x), Some(w)) = (static_shape(0), static_shape(1)) else {
+    let x = &shapes[0];
+    let Some(w) = nxrt_ir::as_static_shape(&shapes[1]) else {
         return false;
     };
-    let Ok([batch, channels, _, _, history, _]) = spec.geometry(
-        &x,
-        &w,
-        static_shape(2).as_deref(),
-        static_shape(3).as_deref(),
-    ) else {
+    let Ok(history) = spec.dilation.history_usize(w[2]) else {
         return false;
     };
-    node.outputs()
-        .iter()
-        .zip([x, vec![batch, channels, history]])
-        .all(|(slot, expected)| {
-            slot.is_some_and(|id| {
-                let value = graph.value(id);
-                value.tensor_dtype() == dtypes.first().copied()
-                    && value
-                        .tensor_shape()
-                        .and_then(|shape| nxrt_ir::as_static_shape(shape))
-                        == Some(expected)
+    if w[1] != 1 || x[1].as_static().is_some_and(|c| c != w[0]) {
+        return false;
+    }
+    let state = [
+        x[0],
+        nxrt_ir::Dim::Static(w[0]),
+        nxrt_ir::Dim::Static(history),
+    ];
+    let compatible = |a: &[nxrt_ir::Dim], b: &[nxrt_ir::Dim]| {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(l, r)| l.as_static().zip(r.as_static()).is_none_or(|(l, r)| l == r))
+    };
+    (!spec.past || compatible(&shapes[3], &state))
+        && (!spec.bias || compatible(&shapes[2], &state[1..2]))
+        && node
+            .outputs()
+            .iter()
+            .zip([x.as_slice(), state.as_slice()])
+            .all(|(slot, expected)| {
+                slot.is_some_and(|id| {
+                    let value = graph.value(id);
+                    value.tensor_dtype() == dtypes.first().copied()
+                        && value
+                            .tensor_shape()
+                            .is_some_and(|shape| compatible(shape, expected))
+                })
             })
-        })
 }
 
 fn error(detail: impl std::fmt::Display) -> EpError {
@@ -622,6 +629,30 @@ struct CausalConv {
 }
 
 impl Kernel for CausalConv {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        self.spec.standard
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[nxrt_ep_api::TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if !self.spec.standard {
+            return Ok(None);
+        }
+        let slot = |i: usize| inputs.get(i).filter(|v| v.present).map(|v| v.shape);
+        let (Some(x), Some(w), bias, past) = (slot(0), slot(1), slot(2), slot(3)) else {
+            return Err(error(
+                "bind the activation and convolution weight before resolving outputs",
+            ));
+        };
+        if self.spec.bias != bias.is_some() || self.spec.past != past.is_some() {
+            return Err(error("bind bias and past state in their declared slots"));
+        }
+        let [batch, channels, _, _, history, _] = self.spec.geometry(x, w, bias, past)?;
+        Ok(Some(vec![x.to_vec(), vec![batch, channels, history]]))
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let bad_io = || {
             error(
@@ -829,4 +860,23 @@ pub(super) fn copy_history(
             }
         }
     }
+}
+
+#[test]
+fn symbolic_dilated_history_is_checked_before_claiming() {
+    use nxrt_ir::{Attribute, Dim, Graph, NodeId, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let seq = Dim::Symbolic(g.intern_symbol("seq"));
+    let dtype = DataType::BFloat16;
+    let shape = vec![Dim::Static(1), Dim::Static(3), seq];
+    let x = g.create_value(dtype, shape.clone());
+    let w = g.create_value(dtype, static_shape([3, 1, 3]));
+    let y = g.create_value(dtype, shape);
+    let state = g.create_value(dtype, static_shape([1, 3, 4]));
+    let mut n = Node::new(NodeId(0), OP, vec![Some(x), Some(w)], vec![y, state]);
+    n.attributes.insert("dilation".into(), Attribute::Int(2));
+    assert!(claims_dilated(&n, &g));
+    g.value_mut(state).set_shape(static_shape([1, 3, 2]));
+    assert!(!claims_dilated(&n, &g));
 }
