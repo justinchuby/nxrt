@@ -21,10 +21,12 @@ pub(super) struct ResidentPlan {
     logits_shape: Vec<usize>,
     growth: Option<Growth>,
     explicit_fixed_turns: bool,
+    multi_row: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CursorExtent {
+    Query,
     Past,
     Present,
 }
@@ -41,7 +43,7 @@ impl Growth {
             self.symbols
                 .get(&symbol)
                 .is_none_or(|bound| *bound == extent),
-            "trusted Device state port '{port}' reuses symbol {symbol:?} for conflicting past and present extents; declare distinct ONNX dimensions"
+            "trusted Device port '{port}' reuses symbol {symbol:?} for conflicting query, past or present extents; declare distinct ONNX dimensions"
         );
         self.symbols.insert(symbol, extent);
         Ok(())
@@ -65,6 +67,7 @@ impl Growth {
                     match extent {
                         CursorExtent::Past => past,
                         CursorExtent::Present => present,
+                        CursorExtent::Query => present - past,
                     },
                 )
             })
@@ -78,6 +81,7 @@ impl NativeDecodeSession {
         provider: &PluginExecutionProvider,
         io: &nxrt_metadata::DecoderAbi,
         explicit_extents: bool,
+        multi_row: bool,
     ) -> anyhow::Result<()> {
         ensure!(
             !self.kv_inputs.is_empty()
@@ -99,17 +103,42 @@ impl NativeDecodeSession {
             "trusted Device decoder requires exactly one logits output and one output per recurrent state port"
         );
         let logits = &outputs[logits_slot];
+        let mut growth = Growth::default();
+        if multi_row {
+            ensure!(
+                explicit_extents,
+                "symbolic CUDA prefill requires a symbolic Device invocation"
+            );
+            let token_port = self
+                .step_input_name(NativeStepInputSource::TokenIds)
+                .context("symbolic CUDA prefill needs a declared token input")?;
+            ensure!(
+                self.step_inputs.len() == 1,
+                "symbolic CUDA prefill currently supports only token IDs and bounded append state; use an authored graph without auxiliary step inputs"
+            );
+            let token = self
+                .session
+                .inputs()
+                .iter()
+                .find(|input| input.name == token_port)
+                .context("symbolic CUDA prefill is missing its declared token input")?;
+            let (DataType::Int64, [Dim::Static(1), Dim::Symbolic(query)]) =
+                (token.dtype, token.shape.as_slice())
+            else {
+                anyhow::bail!("symbolic CUDA token port '{token_port}' must be INT64 [1, query]");
+            };
+            growth.bind(*query, CursorExtent::Query, token_port)?;
+        }
         let logits_shape = nxrt_ir::as_static_shape(&logits.shape)
-            .context("trusted Device decoder logits must have a fixed single-token shape")?;
+            .context("trusted Device decoder needs fixed single-token logits; export last-token logits for symbolic CUDA prefill")?;
         ensure!(
             logits.dtype == DataType::Float32
                 && matches!(logits_shape.as_slice(), [1, width] | [1, 1, width] if *width > 0),
             "trusted Device decoder requires fixed single-row FP32 logits"
         );
-        let mut growth = Growth::default();
         let replacements = self.session.inputs().iter().map(|input| {
             if !self.kv_inputs.contains(&input.name) {
-                ensure!(nxrt_ir::as_static_shape(&input.shape).is_some(),
+                ensure!(multi_row || nxrt_ir::as_static_shape(&input.shape).is_some(),
                     "trusted Device decoder input '{}' must have static dimensions outside authored append state", input.name);
                 return Ok(None);
             }
@@ -125,11 +154,12 @@ impl NativeDecodeSession {
             ensure!(slot != logits_slot && input.dtype == output.dtype && port.initializer.is_some(),
                 "trusted Device state '{}' must have an authored seed and a same-dtype successor distinct from logits", input.name);
             match (&binding.update, &port.recurrence) {
-                (StateUpdate::Replace, ShapeRecurrence::Invariant) => ensure!(
+                (StateUpdate::Replace, ShapeRecurrence::Invariant) if !multi_row => ensure!(
                     input.shape == output.shape && nxrt_ir::as_static_shape(&input.shape).is_some(),
                     "trusted Device replacement '{}' must match its successor's fixed shape", input.name
                 ),
-                (StateUpdate::Append, ShapeRecurrence::Growing { axis, .. }) if explicit_extents => {
+                (StateUpdate::Append, recurrence @ (ShapeRecurrence::Growing { axis, .. } | ShapeRecurrence::Bounded { axis, .. }))
+                    if explicit_extents && (multi_row || matches!(recurrence, ShapeRecurrence::Growing { .. })) => {
                     ensure!(group.update == Some(StateUpdate::Append)
                         && group.aliasing != nxrt_metadata::StateAliasing::Required
                         && group.sequence_axis == Some(*axis)
@@ -161,7 +191,7 @@ impl NativeDecodeSession {
             Ok(Some(if slot > logits_slot { slot - 1 } else { slot }))
         }).collect::<anyhow::Result<Vec<_>>>()?;
         ensure!(
-            !explicit_extents || !growth.symbols.is_empty(),
+            !explicit_extents || growth.maximum.is_some(),
             "explicit Device geometry requires at least one authored append-growing state port; use the fixed Device profile for invariant replacements"
         );
         let mut dispositions = vec![PluginOutputDisposition::Resident; outputs.len()];
@@ -183,6 +213,7 @@ impl NativeDecodeSession {
             logits_shape,
             growth: explicit_extents.then_some(growth),
             explicit_fixed_turns: false,
+            multi_row,
         });
         Ok(())
     }
@@ -195,6 +226,12 @@ impl NativeDecodeSession {
         self.resident_plan
             .as_ref()
             .is_some_and(|plan| plan.explicit_fixed_turns)
+    }
+
+    pub(crate) fn may_close_resident_owner(&self) -> bool {
+        self.resident_plan
+            .as_ref()
+            .is_some_and(|plan| plan.explicit_fixed_turns || plan.multi_row)
     }
 
     pub(crate) fn admit_explicit_fixed_cuda_turns(&mut self) -> anyhow::Result<()> {
@@ -214,36 +251,51 @@ impl NativeDecodeSession {
         candidate: &mut ResidentCandidate,
         pending: &[TokenId],
     ) -> anyhow::Result<LogitsRow> {
-        if let Some(growth) = self
+        let plan = self
             .resident_plan
             .as_ref()
-            .context("missing trusted Device decoder plan; reload the model")?
-            .growth
-            .as_ref()
-        {
+            .context("missing trusted Device decoder plan; reload the model")?;
+        let multi_row = plan.multi_row;
+        if let Some(growth) = &plan.growth {
             let end = candidate.position.checked_add(pending.len()).context(
                 "trusted Device decoder suffix overflows its position; shorten the conversation",
             )?;
             growth.check_limit(end)?;
         }
+        let mut chunks = if multi_row {
+            self.next_token_chunks(pending, candidate.position)
+                .unwrap_or_else(|| vec![pending.len()])
+                .into_iter()
+        } else {
+            Vec::new().into_iter()
+        };
         let mut logits = None;
-        for token in pending {
+        let mut offset = 0;
+        while offset < pending.len() {
+            let rows = if multi_row {
+                chunks
+                    .next()
+                    .context("symbolic CUDA prefill chunk plan omitted pending tokens")?
+            } else {
+                1
+            };
+            let end = offset
+                .checked_add(rows)
+                .context("symbolic CUDA prefill chunk offset overflow")?;
+            let tokens = pending
+                .get(offset..end)
+                .filter(|tokens| !tokens.is_empty())
+                .context("symbolic CUDA prefill chunk plan does not match the pending suffix")?;
             let position = candidate.position;
             let next = position
-                .checked_add(1)
+                .checked_add(rows)
                 .context("trusted Device decoder position overflow; shorten the conversation")?;
             ensure!(
                 candidate.current.is_some() == (position != 0),
                 "trusted Device recurrent owners and decoder cursor disagree at position {position}; reload the decoder"
             );
-            self.check_fixed_attention_context(position, 1)?;
-            let mut tensors = self.prepare_cpu_step_inputs(
-                std::slice::from_ref(token),
-                position,
-                next,
-                &[],
-                true,
-            )?;
+            self.check_fixed_attention_context(position, rows)?;
+            let mut tensors = self.prepare_cpu_step_inputs(tokens, position, next, &[], true)?;
             if candidate.current.is_none() {
                 for name in &self.kv_inputs {
                     tensors.push((name.clone(), self.make_empty_past(name)?));
@@ -269,6 +321,10 @@ impl NativeDecodeSession {
                 }
             }).collect::<anyhow::Result<Vec<_>>>()?;
             let bytes = candidate.step(plan, &bindings, extents.as_ref())?;
+            #[cfg(all(test, target_os = "linux", feature = "native-cuda"))]
+            if multi_row {
+                PREFILL_ROWS.with(|widths| widths.borrow_mut().push(rows));
+            }
             let logits_shape = plan.logits_shape.clone();
             drop(bindings);
             self.reclaim_cpu_step_inputs(tensors);
@@ -282,6 +338,7 @@ impl NativeDecodeSession {
             if candidate.committed.is_some() {
                 self.current_len = next;
             }
+            offset = end;
         }
         logits.context("trusted Device decoder requires a nonempty pending token suffix")
     }
@@ -293,6 +350,16 @@ type Owners = Rc<Vec<PluginDeviceTensor>>;
 thread_local! {
     static LAST_DISPOSABLE_SUCCESSOR: RefCell<Option<std::rc::Weak<Vec<PluginDeviceTensor>>>> =
         const { RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux", feature = "native-cuda"))]
+thread_local! {
+    static PREFILL_ROWS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(test, target_os = "linux", feature = "native-cuda"))]
+pub(crate) fn take_prefill_rows() -> Vec<usize> {
+    PREFILL_ROWS.with(|rows| std::mem::take(&mut *rows.borrow_mut()))
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -623,6 +690,29 @@ pub(crate) fn write_resident_fixture(
 mod tests {
     use super::*;
 
+    #[test]
+    fn symbolic_cuda_prefill_extents_separate_query_past_and_present() -> anyhow::Result<()> {
+        let mut graph = nxrt_ir::Graph::new();
+        let query = graph.intern_symbol("query");
+        let past = graph.intern_symbol("past");
+        let present = graph.intern_symbol("present");
+        let mut growth = Growth::default();
+        growth.bind(query, CursorExtent::Query, "ids")?;
+        growth.bind(past, CursorExtent::Past, "past")?;
+        growth.bind(present, CursorExtent::Present, "present")?;
+        growth.bind(query, CursorExtent::Query, "logits")?;
+        assert!(growth.bind(past, CursorExtent::Query, "ids").is_err());
+        assert_eq!(
+            growth.invocation(0, 3),
+            [(query, 3), (past, 0), (present, 3)].into()
+        );
+        assert_eq!(
+            growth.invocation(3, 5),
+            [(query, 2), (past, 3), (present, 5)].into()
+        );
+        Ok(())
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn fixture_library() -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> {
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -729,6 +819,7 @@ mod tests {
             logits_shape: vec![1],
             growth: None,
             explicit_fixed_turns: false,
+            multi_row: false,
         };
         drop(session);
         let seed = 7_f32.to_ne_bytes();
