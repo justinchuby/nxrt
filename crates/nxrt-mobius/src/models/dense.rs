@@ -46,17 +46,7 @@ impl Module for NormalizationModule {
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
         match self {
             Self::Rms(norm) => norm.forward(op, input),
-            Self::WeightlessRms(eps) => {
-                let sq = op.mul(&input, &input)?;
-                let mean = op.onnx(
-                    "ReduceMean",
-                    &[Input::Value(&sq), Input::Ints(&[-1])],
-                    &[("keepdims", Attribute::Int(1))],
-                )?;
-                let var_eps = op.onnx("Add", &[Input::Value(&mean), Input::F32(*eps)], &[])?;
-                let denom = op.unary("Sqrt", &var_eps)?;
-                op.div(&input, &denom)
-            }
+            Self::WeightlessRms(eps) => nn::unit_rms_norm(op, &input, *eps),
             Self::Layer(norm) => norm.forward(op, input),
             Self::HeadLayer(norm) => norm.forward(op, input),
         }
@@ -2557,23 +2547,7 @@ impl CausalBlock {
                                 &val,
                                 &[0, 0, heads as i64, self.width as i64],
                             )?;
-                            let sq = op.mul(&reshaped, &reshaped)?;
-                            let mean_sq = op.onnx(
-                                "ReduceMean",
-                                &[Input::Value(&sq), Input::Ints(&[-1])],
-                                &[("keepdims", Attribute::Int(1))],
-                            )?;
-                            let var_eps = op.onnx(
-                                "Add",
-                                &[Input::Value(&mean_sq), Input::F32(eps)],
-                                &[],
-                            )?;
-                            let denom = op.unary("Sqrt", &var_eps)?;
-                            let normed = op.onnx(
-                                "Div",
-                                &[Input::Value(&reshaped), Input::Value(&denom)],
-                                &[],
-                            )?;
+                            let normed = nn::unit_rms_norm(op, &reshaped, eps)?;
                             op.reshape_to(&normed, &[0, 0, -1])
                         };
                     let q = rms_per_head(op, query, self.query_heads)?;

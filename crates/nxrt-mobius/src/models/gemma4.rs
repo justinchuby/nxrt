@@ -22,18 +22,6 @@ use nxrt_ir::{Attribute, DataType};
 use nxrt_metadata::{SequenceInputKind, StatePortRole};
 use std::collections::BTreeSet;
 
-fn weightless_rms_norm(op: &mut OpBuilder<'_>, input: Value, epsilon: f32) -> Result<Value> {
-    let sq = op.mul(&input, &input)?;
-    let mean = op.onnx(
-        "ReduceMean",
-        &[Input::Value(&sq), Input::Ints(&[-1])],
-        &[("keepdims", Attribute::Int(1))],
-    )?;
-    let var_eps = op.onnx("Add", &[Input::Value(&mean), Input::F32(epsilon)], &[])?;
-    let denom = op.unary("Sqrt", &var_eps)?;
-    op.div(&input, &denom)
-}
-
 /// Build an additive 2D attention mask `[T_q, T_kv]` for a KV-shared Gemma 4
 /// layer attending to an earlier layer's already-updated `[B, H_kv, T_kv, D]`
 /// `present_k` / `present_v` cache. Query row `i` sits at key position
@@ -469,7 +457,7 @@ impl Gemma4 {
                                     &v_raw,
                                     &[0, 0, a.kv_heads as i64, a.head_width as i64],
                                 )?;
-                                let v_norm = weightless_rms_norm(op, v_4d, a.epsilon)?;
+                                let v_norm = crate::nn::unit_rms_norm(op, &v_4d, a.epsilon)?;
                                 let v = op.reshape_to(&v_norm, &[0, 0, -1])?;
                                 let (cos, sin) = a.rotary.phases(op, &layer_positions)?;
                                 let q = a.rotary.rotate(op, &q, &cos, &sin, a.heads)?;
@@ -623,7 +611,7 @@ impl Gemma4 {
                             let m_in = moe_pre_norm.forward(op, attn_out.clone())?;
                             // Gemma 4 custom router input (`gemma4.cpp:393-396`):
                             //   tmp = weightless_rms(attn_out) * (1 / sqrt(hidden)) * ffn_gate_inp.scale
-                            let r_rms = weightless_rms_norm(op, attn_out.clone(), self.epsilon)?;
+                            let r_rms = crate::nn::unit_rms_norm(op, &attn_out, self.epsilon)?;
                             let r_scaled = op.onnx(
                                 "Mul",
                                 &[(&r_rms).into(), Input::F32(1.0 / (self.hidden as f32).sqrt())],

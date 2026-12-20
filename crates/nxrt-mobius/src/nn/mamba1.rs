@@ -215,19 +215,7 @@ impl Mamba1Mixer {
         } else {
             input
         };
-        let sq = op.mul(&input_f32, &input_f32)?;
-        let mean = op.onnx(
-            "ReduceMean",
-            &[Input::Value(&sq), Input::Ints(&[-1])],
-            &[("keepdims", Attribute::Int(1))],
-        )?;
-        let var_eps = op.onnx(
-            "Add",
-            &[Input::Value(&mean), Input::F32(self.config.epsilon)],
-            &[],
-        )?;
-        let denom = op.unary("Sqrt", &var_eps)?;
-        let normed = op.div(&input_f32, &denom)?;
+        let normed = super::unit_rms_norm(op, &input_f32, self.config.epsilon)?;
         if self.config.dtype != DataType::Float32 {
             op.cast(&normed, self.config.dtype)
         } else {

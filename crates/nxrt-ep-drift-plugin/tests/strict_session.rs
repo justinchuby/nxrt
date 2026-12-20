@@ -4794,6 +4794,28 @@ fn check_packed_rms_normalization(
             assert_eq!(outputs[1].as_bytes(), encode(x_type, &inverse));
         }
     }
+    // Weightless RMS uses a single broadcast scalar for every head.
+    let mut unit = build(graph(
+        "RMSNormalization",
+        "",
+        DataType::Float32,
+        DataType::Float32,
+        &[2, 1, 3],
+        &[],
+        1,
+        false,
+    ))?;
+    let x = Tensor::from_f32(&[2, 1, 3], &data)?;
+    let scale = Tensor::from_f32(&[], &[1.])?;
+    let actual = unit.run(&[("x", &x), ("scale", &scale)])?;
+    assert_eq!(actual[0].shape, [2, 1, 3]);
+    for (row, out) in data
+        .chunks_exact(3)
+        .zip(actual[0].to_vec_f32().chunks_exact(3))
+    {
+        let rms = (row.iter().map(|x| x * x).sum::<f32>() / 3. + EPSILON).sqrt();
+        assert!(row.iter().zip(out).all(|(x, y)| (x / rms - y).abs() < 2e-6));
+    }
     let dtype = DataType::Float16;
     let mut empty = build(graph(
         "SimplifiedLayerNormalization",

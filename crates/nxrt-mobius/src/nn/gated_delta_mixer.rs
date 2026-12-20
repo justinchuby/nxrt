@@ -465,15 +465,7 @@ impl Module for RmsNormGated {
             RmsNorm::new(self.scale.clone(), self.epsilon, self.dtype)?.forward(op, input.hidden)?
         } else {
             let x32 = op.cast(&input.hidden, DataType::Float32)?;
-            let square = op.mul(&x32, &x32)?;
-            let mean = op.onnx(
-                "ReduceMean",
-                &[(&square).into(), Input::Ints(&[-1])],
-                &[("keepdims", Attribute::Int(1))],
-            )?;
-            let variance = op.onnx("Add", &[(&mean).into(), Input::F32(self.epsilon)], &[])?;
-            let rms = op.unary("Sqrt", &variance)?;
-            let normalized = op.div(&x32, &rms)?;
+            let normalized = super::unit_rms_norm(op, &x32, self.epsilon)?;
             let normalized = op.cast(&normalized, self.dtype)?;
             let scale = read_parameter(op, &self.scale, self.dtype)?;
             op.mul(&normalized, &scale)?
