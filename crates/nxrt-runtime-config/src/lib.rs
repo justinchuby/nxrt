@@ -3,6 +3,8 @@
 //! Add new library-internal runtime flags to [`RuntimeConfig`] instead of
 //! reading environment variables at their call sites.
 
+pub mod provider;
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -634,7 +636,7 @@ mod tests {
 
     #[test]
     fn runtime_settings_use_only_the_nxrt_namespace() {
-        RuntimeConfig::from_fn(|name| {
+        let _ = RuntimeConfig::from_fn(|name| {
             assert!(
                 name.starts_with("NXRT_"),
                 "unexpected runtime setting {name}"

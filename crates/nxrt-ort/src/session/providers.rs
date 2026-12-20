@@ -103,7 +103,7 @@ pub(super) fn append_execution_provider(
     available: &[String],
 ) -> Result<()> {
     use ep_compat::AppendStrategy;
-    match &provider.strategy {
+    match provider.binding() {
         AppendStrategy::HostDefault => Ok(()),
         #[cfg(feature = "cuda")]
         AppendStrategy::CudaTyped { device_id } => append_cuda_execution_provider(
@@ -115,7 +115,7 @@ pub(super) fn append_execution_provider(
             available,
         ),
         #[cfg(not(feature = "cuda"))]
-        AppendStrategy::CudaUnavailable => {
+        AppendStrategy::CudaTyped { .. } => {
             let _ = (
                 session_options,
                 graph_capture,

@@ -1,9 +1,8 @@
 use nxrt_runtime_config::{CudaDevice, ExecutionProviderEntry, IntraOpThreads, runtime_config};
 
 use super::CudaAttentionMode;
-use super::ep_compat::{ResolvedEp, capability, resolve_execution_provider};
+use super::ep_compat::{ResolvedEp, capability};
 use super::options::SessionOptions;
-use super::plugin::{invalid_plugin_configuration, resolve_inline_plugin};
 
 pub(super) fn execution_providers_from_env() -> Option<Vec<ResolvedEp>> {
     let entries = &runtime_config().execution_providers;
@@ -18,17 +17,7 @@ pub(super) fn execution_providers_from_env() -> Option<Vec<ResolvedEp>> {
 }
 
 pub(super) fn resolve_execution_provider_entry(entry: &ExecutionProviderEntry) -> ResolvedEp {
-    match entry {
-        ExecutionProviderEntry::Builtin(selection) if selection.name == "plugin" => {
-            invalid_plugin_configuration(
-                selection.clone(),
-                "Invalid bare NXRT_EP=plugin request: specify the plugin inline as \
-                 NXRT_EP=plugin:<library>[|name=<registration>][|device=<CPU|GPU|NPU>][|opt.<key>=<value>]",
-            )
-        }
-        ExecutionProviderEntry::Builtin(selection) => resolve_execution_provider(selection),
-        ExecutionProviderEntry::Plugin(spec) => resolve_inline_plugin(spec),
-    }
+    nxrt_runtime_config::provider::resolve_execution_provider_entry(entry, cuda_device_id_from_env)
 }
 
 pub(super) fn requested_non_cpu_provider(options: &SessionOptions) -> bool {
