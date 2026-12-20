@@ -332,7 +332,10 @@ fn resident_window_pipeline_matches_serial_render_and_resets() -> anyhow::Result
     let mut engine = Engine::from_dir(dir.path(), native_cpu_config())?;
     for n in [1281, 7, 769] {
         let codes: Vec<i64> = (0..n).map(|i| i / 512 + 1).collect();
-        let mut run = |name, extent| -> anyhow::Result<Vec<f32>> {
+        let mut run = |name,
+                       extent,
+                       control: Option<nxrt_engine::GenerationControl>|
+         -> anyhow::Result<Vec<f32>> {
             let req = PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(
                 vec![],
             )))
@@ -344,22 +347,45 @@ fn resident_window_pipeline_matches_serial_render_and_resets() -> anyhow::Result
                 "noise",
                 Value::from_slice_f32(&vec![0.; n as usize * 128], &[n, 128])?,
             );
+            let req = match control {
+                Some(c) => req.with_generation_control(c),
+                None => req,
+            };
             Ok(engine
                 .run_named_pipeline_outputs(name, req)?
                 .aggregate("audio")
                 .unwrap()
                 .to_vec_f32()?)
         };
-        let expected = run(None, n)?;
+        let expected = run(None, n, None)?;
         if n == 7 {
-            let error = run(Some("incremental"), n - 1).unwrap_err();
+            let error = run(Some("incremental"), n - 1, None).unwrap_err();
             assert!(
                 format!("{error:#}").contains("must have 6 rows"),
                 "{error:#}"
             );
         }
         assert_eq!(expected.len(), 4 * n as usize);
-        assert_eq!(run(Some("incremental"), n)?, expected);
+        if n == 1281 {
+            // Interrupt the producer with the first window already submitted.
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let owner = std::thread::current().id();
+            let steps = AtomicUsize::new(0);
+            let control = nxrt_engine::GenerationControl::new();
+            let cancel = control.clone();
+            let control = control.with_checkpoint(move |boundary| {
+                assert_eq!(std::thread::current().id(), owner);
+                if boundary == nxrt_engine::GenerationBoundary::BeforeWorkflowNode
+                    && steps.fetch_add(1, Ordering::Relaxed) == 1600
+                {
+                    cancel.cancel();
+                }
+                Ok(())
+            });
+            let error = run(Some("incremental"), n, Some(control)).unwrap_err();
+            assert!(error.is::<nxrt_engine::GenerationCancelled>(), "{error:#}");
+        }
+        assert_eq!(run(Some("incremental"), n, None)?, expected);
         assert!(engine.native_component_run_count().unwrap() > n as u64);
     }
     Ok(())

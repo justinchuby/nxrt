@@ -4,7 +4,64 @@ use super::*;
 use native_publication::{end_workflow_loop, loop_plan};
 use nxrt_metadata::WorkflowWindowEdge as Edge;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TrySendError};
+use std::time::Duration;
+
+// This flag only stops outstanding work after the owner stops accepting
+// packets. Workers never poll user callbacks or decide turn outcomes.
+struct StageHost<'a>(&'a AtomicBool);
+
+#[derive(Debug, thiserror::Error)]
+#[error("window owner stopped accepting output")]
+struct StageStopped;
+
+impl WorkflowNodeHost for StageHost<'_> {
+    fn hosted_contracts(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn execute_contract_node(&mut self, _: WorkflowNodeRequest<'_>) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    fn observe_boundary(&mut self, _: GenerationBoundary) -> anyhow::Result<()> {
+        if self.0.load(Ordering::Relaxed) {
+            return Err(StageStopped.into());
+        }
+        Ok(())
+    }
+}
+
+fn check_wait(host: &Option<&mut dyn WorkflowNodeHost>) -> anyhow::Result<()> {
+    if host
+        .as_deref()
+        .is_some_and(WorkflowNodeHost::cancellation_requested)
+    {
+        return Err(GenerationCancelled {
+            boundary: GenerationBoundary::BeforeWorkflowNode,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn receive_output(
+    rx: &mpsc::Receiver<Packet>,
+    host: &Option<&mut dyn WorkflowNodeHost>,
+) -> anyhow::Result<Option<Packet>> {
+    if host.is_none() {
+        return Ok(rx.recv().ok());
+    }
+    loop {
+        check_wait(host)?;
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(packet) => return Ok(Some(packet)),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+        }
+    }
+}
 
 struct StageStats {
     invocations: u64,
@@ -196,7 +253,9 @@ impl WorkflowRuntime {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         let components = self.backend.native_components.as_ref().unwrap();
+        let stopped = AtomicBool::new(false);
         std::thread::scope(|scope| {
+            let stopped = &stopped;
             let (tx, mut rx) = mpsc::sync_channel(1);
             let mut workers = Vec::new();
             for (i, ((names, key), inputs)) in stages.into_iter().zip(imports).enumerate() {
@@ -225,6 +284,7 @@ impl WorkflowRuntime {
                         dynamic,
                         rx,
                         next,
+                        &mut StageHost(stopped),
                     );
                     let set =
                         std::rc::Rc::into_inner(engine.backend.native_components.take().unwrap())
@@ -250,16 +310,18 @@ impl WorkflowRuntime {
                         )?,
                         "pipeline source stopped before its declared extent"
                     );
-                    let mut deliver =
-                        |packet: Packet, values: &mut PipelineTensors| -> anyhow::Result<()> {
-                            values.insert(output.to_owned(), packet.unpack()?);
-                            self.run_workflow_node(
-                                emit, workflow, values, symbols, dynamic, count, emits, refs,
-                                overrides, journal, telemetry, host,
-                            )
-                        };
+                    let mut deliver = |packet: Packet,
+                                       values: &mut PipelineTensors,
+                                       host: &mut Option<&mut dyn WorkflowNodeHost>|
+                     -> anyhow::Result<()> {
+                        values.insert(output.to_owned(), packet.unpack()?);
+                        self.run_workflow_node(
+                            emit, workflow, values, symbols, dynamic, count, emits, refs,
+                            overrides, journal, telemetry, host,
+                        )
+                    };
                     while let Ok(packet) = rx.try_recv() {
-                        deliver(packet, values)?;
+                        deliver(packet, values, host)?;
                     }
                     if step + 1 == required(&edges[0], index, total) {
                         let from = if index == 0 {
@@ -282,11 +344,12 @@ impl WorkflowRuntime {
                                     anyhow::bail!("pipeline consumer stopped")
                                 }
                                 Err(TrySendError::Full(p)) => {
+                                    check_wait(host)?;
                                     packet = p;
                                     if let Ok(p) =
                                         rx.recv_timeout(std::time::Duration::from_millis(2))
                                     {
-                                        deliver(p, values)?;
+                                        deliver(p, values, host)?;
                                     }
                                 }
                             }
@@ -296,7 +359,7 @@ impl WorkflowRuntime {
                 }
                 end_workflow_loop(&source, values);
                 drop(tx);
-                for packet in rx.iter() {
+                while let Some(packet) = receive_output(&rx, host)? {
                     values.insert(output.to_owned(), packet.unpack()?);
                     self.run_workflow_node(
                         emit, workflow, values, symbols, dynamic, count, emits, refs, overrides,
@@ -305,12 +368,16 @@ impl WorkflowRuntime {
                 }
                 Ok(())
             })();
+            if result.is_err() {
+                stopped.store(true, Ordering::Relaxed);
+            }
             drop(rx);
             let mut error = None;
             for worker in workers {
                 let (set, outcome) = worker.join().expect("window worker panicked");
                 components.borrow_mut().return_stage(set);
                 match outcome {
+                    Err(e) if e.is::<StageStopped>() => {}
                     Err(e) => {
                         if error.is_none() {
                             error = Some(e);
@@ -347,6 +414,7 @@ impl WorkflowRuntime {
         dynamic: &HashSet<String>,
         rx: mpsc::Receiver<Packet>,
         tx: mpsc::SyncSender<Packet>,
+        stage: &mut StageHost<'_>,
     ) -> anyhow::Result<StageStats> {
         let mut values = inputs
             .into_iter()
@@ -383,7 +451,7 @@ impl WorkflowRuntime {
             &HashMap::new(),
             &mut None,
             &mut telemetry,
-            &mut None,
+            &mut Some(stage),
         )?;
         let edge = &edges[0];
         let expected = if total == 0 {
@@ -445,7 +513,7 @@ impl WorkflowRuntime {
                     &HashMap::new(),
                     &mut None,
                     &mut telemetry,
-                    &mut None
+                    &mut Some(stage)
                 )?,
                 "window loop ended before its bound"
             );
@@ -482,4 +550,39 @@ impl WorkflowRuntime {
             elapsed: telemetry.stage_elapsed_ns,
         })
     }
+}
+
+#[test]
+fn window_wait_polls_cancellation_without_extra_checkpoints() {
+    use std::sync::atomic::AtomicUsize;
+    let polls = AtomicUsize::new(0);
+    let control = GenerationControl::from_cancellation_probe(move || {
+        polls.fetch_add(1, Ordering::Relaxed) > 0
+    })
+    .with_checkpoint(|_| panic!("waiting must not generate application checkpoints"));
+    let mut host = ControlledWorkflowHost {
+        inner: &mut None,
+        control: &control,
+    };
+    let (tx, rx) = mpsc::sync_channel(1);
+    let error = receive_output(&rx, &Some(&mut host))
+        .err()
+        .expect("cancel while the producer is still connected");
+    assert!(error.is::<GenerationCancelled>(), "{error:#}");
+    drop(tx);
+    assert!(receive_output(&rx, &None).unwrap().is_none());
+}
+
+#[test]
+fn window_stage_stops_at_the_next_node_after_owner_failure() {
+    let stopped = AtomicBool::new(false);
+    let mut stage = StageHost(&stopped);
+    stage
+        .observe_boundary(GenerationBoundary::BeforeWorkflowNode)
+        .unwrap();
+    stopped.store(true, Ordering::Relaxed);
+    let error = stage
+        .observe_boundary(GenerationBoundary::BeforeWorkflowNode)
+        .unwrap_err();
+    assert!(error.is::<StageStopped>());
 }

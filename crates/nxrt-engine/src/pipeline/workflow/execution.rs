@@ -62,6 +62,10 @@ impl WorkflowNodeHost for ControlledWorkflowHost<'_, '_> {
         Ok(())
     }
 
+    fn cancellation_requested(&self) -> bool {
+        self.control.cancellation_requested()
+    }
+
     fn observe_boundary(&mut self, boundary: GenerationBoundary) -> anyhow::Result<()> {
         self.control.check(boundary)?;
         if let Some(host) = self.inner.as_deref_mut() {
