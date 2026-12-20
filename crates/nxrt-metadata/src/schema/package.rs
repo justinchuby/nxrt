@@ -989,7 +989,6 @@ pub enum SpeculativeProposalExecution {
     /// Version 1 is the base layout. Version 2 requires a
     /// selector and block-local convolution through [`MaskedBlockStructure`].
     /// Neither version is inferred from optional ports or tensor names.
-    #[serde(rename = "dflash_flat_block")]
     MaskedBlock {
         /// Exact structural ABI version implemented by the reader.
         #[schemars(length(min = 1))]
@@ -1080,8 +1079,6 @@ pub enum SpeculativeProposalExecution {
     /// hidden-state output. Its head inputs, outputs, shared weights, and
     /// private-state lifetime are all declared here; it is not selected by a
     /// model family or a legacy sidecar.
-    // Preserve the published wire discriminator for existing model packages.
-    #[serde(rename = "mtp")]
     RecurrentHead {
         /// Target output that seeds the first step of each proposal unless
         /// a recurrent conditioning owner is explicitly declared. Such an owner
