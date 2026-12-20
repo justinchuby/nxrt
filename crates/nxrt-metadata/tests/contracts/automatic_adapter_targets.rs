@@ -5,7 +5,7 @@ use nxrt_metadata::{
 use serde_json::{Value, json};
 fn fixture() -> Value {
     serde_json::from_str(include_str!(
-        "fixtures/automatic_adapter_targets_v1_22.json"
+        "../fixtures/automatic_adapter_targets_v1_22.json"
     ))
     .unwrap()
 }

@@ -389,7 +389,7 @@ the package ships an artifact for — an `onnx` component or an `adapter`; a
 - `tests/fixtures/tiny-llm/inference_metadata.yaml` — the smallest complete
   converted single decoder.
 - `tests/fixtures/tiny-llm-scatter/` — the fixed-capacity variant.
-- `crates/nxrt-metadata/tests/decoder_workflow_roundtrip.rs` — the
+- `crates/nxrt-metadata/tests/contracts/decoder_workflow_roundtrip.rs` — the
   property every converted package must satisfy.
 
 ## Published-package audit

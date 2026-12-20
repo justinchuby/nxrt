@@ -10,7 +10,6 @@
 
 use nxrt_metadata::{
     BatchLayout, ComponentBatchCapacity, InferenceMetadata, TensorContract, VisionOutputBinding,
-    inference_metadata_schema_json,
     schema::{LENGTH_CONTENT_ROLES, PackedExtent},
     validate_metadata,
 };
@@ -1011,8 +1010,7 @@ fn the_batching_fields_are_absent_by_default_and_closed_to_older_readers() {
     // rejects a document that uses one of these rather than ignoring it. What
     // keeps existing packages working is that all of them are absent by
     // default, not any tolerance in the reader.
-    let schema = inference_metadata_schema_json().expect("schema serializes");
-    let schema: serde_json::Value = serde_json::from_str(&schema).expect("schema is JSON");
+    let schema = &*crate::SCHEMA;
 
     let contract = &schema["$defs"]["TensorContract"];
     assert_eq!(contract["additionalProperties"], serde_json::json!(false));
@@ -1059,8 +1057,7 @@ fn pixel_programs_can_emit_the_offsets_and_owner_of_a_packed_batch() {
     // The vocabulary is what a runtime dispatches on, so the published schema
     // has to offer the same roles the parser accepts — and the audio side, whose
     // levels mean windows rather than clips, offers the same two.
-    let schema = inference_metadata_schema_json().expect("schema serializes");
-    let schema: serde_json::Value = serde_json::from_str(&schema).expect("schema is JSON");
+    let schema = &*crate::SCHEMA;
     for vocabulary in ["VisionOutputContent", "AudioOutputContent"] {
         let known = schema["$defs"][vocabulary]["oneOf"][0]["enum"]
             .as_array()
@@ -2777,7 +2774,7 @@ pipeline:
 
 #[test]
 fn published_schema_omits_retired_batching_hints() {
-    let schema = inference_metadata_schema_json().expect("schema serializes");
+    let schema = crate::SCHEMA_JSON.as_str();
     assert!(!schema.contains("\"BatchInvariance\""));
     assert!(!schema.contains("\"batch_invariance\""));
     assert!(!schema.contains("\"continuous_batching\""));

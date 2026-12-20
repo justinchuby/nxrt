@@ -955,58 +955,14 @@ fn workflow_at(relative: &str) -> WorkflowSpec {
 #[test]
 fn the_matrix_holds_for_every_maintained_workflow() {
     for expected in MATRIX {
-        let workflow = workflow_at(expected.relative);
-        let classification = classify_workflow(&workflow);
-        let context = expected.relative;
-
-        assert_eq!(
-            classification.graph_component_count(),
+        assert_classifies(
+            expected.relative,
+            &workflow_at(expected.relative),
             expected.graph_components,
-            "{context}: graph component count",
-        );
-        assert_eq!(
-            classification.cardinality(),
             expected.cardinality,
-            "{context}: graph cardinality"
-        );
-        assert_eq!(
-            classification.decoder_component(),
             expected.decoder,
-            "{context}: recognized decoder component",
-        );
-        assert_eq!(
-            classification.is_single_decoder(),
             expected.single_decoder,
-            "{context}: layer 1 (declared roles)",
-        );
-        assert_eq!(
-            classification.contracted_single_decoder(),
             expected.contracted,
-            "{context}: layer 2 (roles plus the decode contract)",
-        );
-    }
-}
-
-/// The free functions are views onto the classification, not second answers.
-///
-/// `sole_decoder_component` and `is_single_decoder_workflow` are the names four
-/// crates already call. If either ever grew its own scan again, this fails.
-#[test]
-fn the_free_functions_are_the_classification() {
-    for expected in MATRIX {
-        let workflow = workflow_at(expected.relative);
-        let classification = classify_workflow(&workflow);
-        assert_eq!(
-            sole_decoder_component(&workflow),
-            classification.decoder_component(),
-            "{}: sole_decoder_component diverged from the classification",
-            expected.relative,
-        );
-        assert_eq!(
-            is_single_decoder_workflow(&workflow),
-            classification.is_single_decoder(),
-            "{}: is_single_decoder_workflow diverged from the classification",
-            expected.relative,
         );
     }
 }
@@ -1097,49 +1053,6 @@ fn is_candidate_document(path: &Path, name: &str) -> bool {
 
 // ── the layering invariant ───────────────────────────────────────────────────
 
-/// Layer 2 never admits a package layer 1 refuses.
-///
-/// This is the property the two hand-rolled recognizers could only be *observed*
-/// to have. It is asserted over the maintained corpus and over every adversarial
-/// shape below, because the shapes that could break it are exactly the ones no
-/// fixture has.
-fn assert_layers_are_nested(context: &str, workflow: &WorkflowSpec) {
-    let classification = classify_workflow(workflow);
-    if let Some(component) = classification.contracted_single_decoder() {
-        assert!(
-            classification.is_single_decoder(),
-            "{context}: layer 2 admitted '{component}' while layer 1 refused the package",
-        );
-        assert_eq!(
-            classification.decoder_component(),
-            Some(component),
-            "{context}: layer 2 named a component layer 1 does not call the decoder",
-        );
-        assert_eq!(
-            classification.cardinality(),
-            SingleGraph,
-            "{context}: layer 2 admitted a package that is not one graph",
-        );
-        assert_eq!(
-            classification.sole_graph_component(),
-            Some(component),
-            "{context}: layer 2 named something other than the package's only graph",
-        );
-    }
-    assert!(
-        !classification.decoder_evidence().contradictory()
-            || classification.contracted_single_decoder().is_none(),
-        "{context}: a contradictory declaration was still routed to the decode core",
-    );
-}
-
-#[test]
-fn the_layers_are_nested_for_every_maintained_workflow() {
-    for expected in MATRIX {
-        assert_layers_are_nested(expected.relative, &workflow_at(expected.relative));
-    }
-}
-
 // ── adversarial shapes no fixture has ────────────────────────────────────────
 
 /// The smallest complete single decoder: one ONNX graph, one runtime policy.
@@ -1187,7 +1100,43 @@ fn assert_classifies(
         contracted,
         "{context}: layer 2 (roles plus the decode contract)",
     );
-    assert_layers_are_nested(context, workflow);
+    assert_eq!(
+        sole_decoder_component(workflow),
+        decoder,
+        "{context}: decoder helper"
+    );
+    assert_eq!(
+        is_single_decoder_workflow(workflow),
+        single_decoder,
+        "{context}: single decoder helper"
+    );
+    // The contracted decoder must be the sole graph and the recognized decoder.
+    if let Some(component) = classification.contracted_single_decoder() {
+        assert!(
+            classification.is_single_decoder(),
+            "{context}: layer 2 admitted '{component}' while layer 1 refused the package",
+        );
+        assert_eq!(
+            classification.decoder_component(),
+            Some(component),
+            "{context}: layer 2 named a component layer 1 does not call the decoder",
+        );
+        assert_eq!(
+            classification.cardinality(),
+            SingleGraph,
+            "{context}: layer 2 admitted a package that is not one graph",
+        );
+        assert_eq!(
+            classification.sole_graph_component(),
+            Some(component),
+            "{context}: layer 2 named something other than the package's only graph",
+        );
+    }
+    assert!(
+        !classification.decoder_evidence().contradictory()
+            || classification.contracted_single_decoder().is_none(),
+        "{context}: a contradictory declaration was still routed to the decode core",
+    );
 }
 
 /// Steps the runtime implements are not graphs, however many a package declares.

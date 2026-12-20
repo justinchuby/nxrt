@@ -3,7 +3,7 @@ use std::fs;
 use nxrt_metadata::{load_metadata_package, parse_metadata, validate_metadata};
 
 const STATIC_CACHE: &str = include_str!(
-    "../../../tests/fixtures/onnx_genai_workflows/static_cache/inference_metadata.yaml"
+    "../../../../tests/fixtures/onnx_genai_workflows/static_cache/inference_metadata.yaml"
 );
 
 fn with_checkpoint(adapter: &str, version: &str) -> String {

@@ -21,7 +21,7 @@ fn errors(document: &str) -> Vec<String> {
 #[test]
 fn image_outputs_require_an_explicit_value_range() {
     let document = include_str!(
-        "../../../examples/inference_metadata/catalogue/07-stable-diffusion-text-to-image.yaml"
+        "../../../../examples/inference_metadata/catalogue/07-stable-diffusion-text-to-image.yaml"
     );
     let mut metadata = parse(document);
     metadata
@@ -45,7 +45,7 @@ fn image_outputs_require_an_explicit_value_range() {
 #[test]
 fn image_value_range_is_rejected_on_non_image_outputs() {
     let document = include_str!(
-        "../../../examples/inference_metadata/catalogue/07-stable-diffusion-text-to-image.yaml"
+        "../../../../examples/inference_metadata/catalogue/07-stable-diffusion-text-to-image.yaml"
     );
     let mut metadata = parse(document);
     metadata
@@ -862,7 +862,7 @@ tokens:
 #[test]
 fn generation_requires_one_token_authority_and_an_executable_stop_policy() {
     let document = include_str!(
-        "../../../tests/fixtures/onnx_genai_workflows/decoder/inference_metadata.yaml"
+        "../../../../tests/fixtures/onnx_genai_workflows/decoder/inference_metadata.yaml"
     );
     let metadata = parse(document);
     validate_metadata(&metadata).expect("the canonical generation fixture is valid");
@@ -904,7 +904,7 @@ fn generation_requires_one_token_authority_and_an_executable_stop_policy() {
 #[test]
 fn eos_authority_rejects_duplicates_and_workflow_literals() {
     let document = include_str!(
-        "../../../tests/fixtures/onnx_genai_workflows/decoder/inference_metadata.yaml"
+        "../../../../tests/fixtures/onnx_genai_workflows/decoder/inference_metadata.yaml"
     );
     let mut metadata = parse(document);
     metadata
@@ -1716,7 +1716,7 @@ fn an_audio_feature_tensor_must_stay_request_aligned() {
 #[test]
 fn preferred_end_of_turn_token_must_belong_to_the_generation_stop_set() {
     let mut document: serde_yaml::Value = serde_yaml::from_str(include_str!(
-        "../../../tests/fixtures/onnx_genai_workflows/decoder/inference_metadata.yaml"
+        "../../../../tests/fixtures/onnx_genai_workflows/decoder/inference_metadata.yaml"
     ))
     .unwrap();
     document["schema_version"] = serde_yaml::Value::String("v1".into());

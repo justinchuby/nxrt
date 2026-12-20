@@ -591,7 +591,7 @@ fn padding_a_non_time_dimension_does_not_require_ctc_lengths() {
 #[test]
 fn reusable_audio_preprocessing_names_ports_and_rejects_legacy_reuse() {
     let source = include_str!(
-        "../../../tests/fixtures/onnx_genai_workflows/audio_reuse/inference_metadata.yaml"
+        "../../../../tests/fixtures/onnx_genai_workflows/audio_reuse/inference_metadata.yaml"
     );
     let metadata = nxrt_metadata::parse_metadata(source, Some("yaml")).unwrap();
     validate_metadata(&metadata).unwrap();

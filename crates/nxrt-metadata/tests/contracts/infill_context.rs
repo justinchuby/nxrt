@@ -1,7 +1,7 @@
 use nxrt_metadata::{parse_metadata_json, validate_metadata};
 use serde_json::json;
 fn document() -> serde_json::Value {
-    serde_json::from_str(include_str!("fixtures/infill_context_v1_18.json")).unwrap()
+    serde_json::from_str(include_str!("../fixtures/infill_context_v1_18.json")).unwrap()
 }
 #[test]
 fn infill_contract_preserves_explicit_order_and_template() {

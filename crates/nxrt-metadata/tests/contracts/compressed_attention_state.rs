@@ -2,8 +2,8 @@ use std::path::Path;
 
 use nxrt_metadata::{
     CompressedRecordFormat, CompressionRatio, SUPPORTED_SCHEMA_VERSION, StateGroupProperties,
-    StateKind, StatePortRole, StateUpdate, inference_metadata_schema_json, load_metadata_from_dir,
-    parse_metadata, parse_metadata_json,
+    StateKind, StatePortRole, StateUpdate, load_metadata_from_dir, parse_metadata,
+    parse_metadata_json,
     state_plan::{StateCoordinateDomain, StateSemanticRole, resolve_state_plan},
     validate_metadata, version,
 };
@@ -492,9 +492,7 @@ fn known_fields_and_normative_extension_surfaces_remain_accepted() {
 
 #[test]
 fn published_schema_closes_every_compressed_state_object() {
-    let schema: serde_json::Value =
-        serde_json::from_str(&inference_metadata_schema_json().expect("schema serializes"))
-            .expect("schema is JSON");
+    let schema = &*crate::SCHEMA;
     assert_eq!(schema["additionalProperties"], serde_json::json!(false));
 
     for definition in [

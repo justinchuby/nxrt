@@ -2,7 +2,7 @@
 use nxrt_metadata::{parse_metadata, validate_metadata};
 use serde_json::{Value, json};
 fn package() -> Value {
-    serde_json::from_str(include_str!("../../../tests/fixtures/onnx_genai_workflows/transcription_features/inference_metadata.yaml")).unwrap()
+    serde_json::from_str(include_str!("../../../../tests/fixtures/onnx_genai_workflows/transcription_features/inference_metadata.yaml")).unwrap()
 }
 fn admit(value: &Value) -> Result<(), String> {
     let metadata =
