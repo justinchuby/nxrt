@@ -92,7 +92,7 @@ rollback and device lifetimes. Mobius never constructs an execution session.
 
 | Former Rust import | Owner |
 | --- | --- |
-| `nxrt_ort::profile`, `prof_span!` | `nxrt_decode::profile`, `nxrt_decode::prof_span!` |
+| `nxrt_ort::profile`, `prof_span!` | `nxrt_tracer::profile`, `nxrt_tracer::prof_span!` |
 | `nxrt_ort::ModelPackageSelection` | `onnx_model_package::SelectionRequest` |
 | `nxrt_ort::DeviceSampleParams` | `nxrt_ir::sample_logits::DeviceSampleParams` |
 | Both draft KV mode enums | `nxrt_metadata::ProposalCacheMode` |

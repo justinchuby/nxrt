@@ -124,6 +124,15 @@ impl MemoryCollector {
         self.lock().clone()
     }
 
+    /// Serialize directly from the bounded buffer without cloning every event.
+    pub(crate) fn append_json_events(&self, out: &mut Vec<serde_json::Value>) {
+        let events = self.lock();
+        out.reserve(events.len());
+        out.extend(events.iter().map(|event| {
+            serde_json::to_value(event).expect("TraceEvent serialization is infallible")
+        }));
+    }
+
     /// Number of events currently retained.
     #[must_use]
     pub fn len(&self) -> usize {

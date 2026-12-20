@@ -18,7 +18,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Does not own
 - Proposal head port defaults or batch storage contracts. Bind the chosen graph executor to nxrt-decode using the Mobius signature.
-- Shared stage timing storage. Instrument generation directly through `nxrt-decode` independently of the execution backend.
+- Shared stage timing storage. Instrument generation directly through `nxrt-tracer` independently of the execution backend.
 - Provider-specific fleet files, program sharing rules or backend composition. Client adapters supply placements through the execution interfaces.
 - Source-container parsing or GGUF role identity and header-scan defaults. Consume `nxrt-model-io` source roles; keep mapping admission and model construction in Engine ingress, not execution pipelines.
 - GGUF and PEFT LoRA source configuration, headers, and factor decoding: consume `nxrt-model-io` source facts and normalized factors. Keep target binding, admission, and cache ownership in the engine.

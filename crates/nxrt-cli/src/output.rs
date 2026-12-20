@@ -303,37 +303,11 @@ pub(super) fn load_chat_template(model_dir: &Path, raw: bool) -> Option<ChatTemp
     }
 }
 
-/// Write one timeline holding both the engine's spans and the runtime's.
-///
-/// The engine records through the ORT profiler while the native runtime and its
-/// execution providers record through `nxrt-tracer`. Exporting only the
-/// first is what left `native.session_run` an opaque block, so the two event
-/// lists are concatenated here — the one place that already sees both. They
-/// share a process and each thread keeps its own lane, so Perfetto nests the
-/// runtime's per-operator spans inside the engine's step spans on its own.
+/// Write the same combined stage and operator timeline served by the API.
 pub(super) fn write_merged_trace(path: &Path) -> anyhow::Result<()> {
-    let mut document = nxrt_decode::profile::trace_document();
-    let runtime_events = runtime_trace_events();
-    if !runtime_events.is_empty()
-        && let Some(events) = document
-            .get_mut("traceEvents")
-            .and_then(serde_json::Value::as_array_mut)
-    {
-        events.extend(runtime_events);
-    }
+    let document = nxrt_engine::runtime_trace::trace_document();
     std::fs::write(path, serde_json::to_vec(&document)?)?;
     Ok(())
-}
-
-/// The native runtime's spans as Chrome trace events, or empty when the native
-/// backend is not compiled in.
-fn runtime_trace_events() -> Vec<serde_json::Value> {
-    {
-        nxrt_engine::runtime_trace::collected_events()
-            .into_iter()
-            .filter_map(|event| serde_json::to_value(&event).ok())
-            .collect()
-    }
 }
 
 /// Print the compact per-turn stats line, if the session asked for it.

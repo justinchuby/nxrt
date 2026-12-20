@@ -21,10 +21,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use nxrt_decode::profile;
 use nxrt_engine::{Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest};
 use nxrt_model_io::{ChatMessage, ChatTemplate, Tokenizer};
 use nxrt_ort::SessionOptions;
+use nxrt_tracer::profile;
 
 #[derive(Debug, Clone, Copy)]
 struct RunTiming {
@@ -357,14 +357,11 @@ fn main() {
         println!("(set ONNX_GENAI_PROFILE=1 for the per-stage breakdown)");
     }
 
-    if profile::tracing_enabled() {
+    if let Some(path) = profile::trace_destination() {
         match profile::write_trace() {
             Ok(()) => println!(
                 "wrote Perfetto timeline to {} (open at https://ui.perfetto.dev)",
-                nxrt_runtime_config::runtime_config()
-                    .trace
-                    .as_deref()
-                    .map_or_else(String::new, |path| path.display().to_string())
+                path.display()
             ),
             Err(err) => eprintln!("failed to write trace: {err}"),
         }

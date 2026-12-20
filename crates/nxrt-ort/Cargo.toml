@@ -69,6 +69,7 @@ nxrt-kv = { workspace = true }
 # The shared absolute trace time base, so these spans land on the same timeline
 # as the ones the runtime and its execution providers record.
 nxrt-decode = { workspace = true }
+nxrt-tracer = { workspace = true }
 nxrt-metadata = { workspace = true }
 nxrt-runtime-config = { workspace = true }
 nxrt-ort-sys = { workspace = true }
