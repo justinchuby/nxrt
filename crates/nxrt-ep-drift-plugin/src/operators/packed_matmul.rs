@@ -1014,6 +1014,71 @@ struct CompiledTile {
     resident_weights: Option<usize>,
 }
 
+/// The same column width can be used for decode, verification and a prefill
+/// tail. Keep both recent geometries in the existing two slots. A dedicated
+/// resident bank uses a one-slot slice so it never shares a filled weight port.
+fn cached_tile<T>(
+    slots: &mut [Option<T>],
+    matches: impl Fn(&T) -> bool,
+    compile: impl FnOnce() -> Result<T>,
+) -> Result<&mut T> {
+    if let Some(index) = slots
+        .iter()
+        .position(|slot| slot.as_ref().is_some_and(&matches))
+    {
+        slots.swap(0, index);
+    } else {
+        let tile = compile()?;
+        slots.rotate_right(1);
+        slots[0] = Some(tile);
+    }
+    Ok(slots[0]
+        .as_mut()
+        .expect("selected or compiled a projection tile"))
+}
+
+#[test]
+fn cached_tiles_keep_alternating_shapes_and_retry_failed_builds() {
+    let mut slots = [None, None];
+    let mut builds = 0;
+    for key in [[1, 64], [8, 64], [1, 64], [8, 64], [1, 64], [1, 3], [1, 64]] {
+        let tile = cached_tile(
+            &mut slots,
+            |v| *v == key,
+            || {
+                builds += 1;
+                Ok(key)
+            },
+        )
+        .unwrap();
+        assert_eq!(*tile, key);
+    }
+    assert_eq!(builds, 3);
+    let before = slots;
+    assert!(
+        cached_tile(
+            &mut slots,
+            |_| false,
+            || Err(invalid("test compile failure"))
+        )
+        .is_err()
+    );
+    assert_eq!(slots, before);
+    for rows in [16, 3, 16, 3] {
+        let key = [rows, 64];
+        cached_tile(
+            &mut slots,
+            |v| *v == key,
+            || {
+                builds += 1;
+                Ok(key)
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(builds, 5);
+}
+
 pub(super) struct FillWeights<'a> {
     pub banks: &'a [&'a [u8]],
     pub resident: &'a mut Option<usize>,
@@ -1162,12 +1227,12 @@ impl Kernel for PackedMatMul {
                 let columns = column_tile.min(n - start_col);
                 let weights = &bank[start_col * row_bytes..(start_col + columns) * row_bytes];
                 let key = [row_count, columns];
-                let slot = if keep_decode_tiles {
-                    &mut compiled.decode[column_index]
+                let slots = if keep_decode_tiles {
+                    std::slice::from_mut(&mut compiled.decode[column_index])
                 } else {
-                    &mut compiled.transient[usize::from(columns != column_tile)]
+                    &mut compiled.transient[..]
                 };
-                if slot.as_ref().is_none_or(|tile| tile.dimensions != key) {
+                let compile = || {
                     let activation = [1, 1, row_count as i32, k as i32];
                     let words = [1, 1, 1, weights.len().div_ceil(4) as i32];
                     let output = [1, 1, row_count as i32, columns as i32];
@@ -1214,16 +1279,16 @@ impl Kernel for PackedMatMul {
                             &half_transpose(self.matrix.weights, k),
                         )?
                     };
-                    *slot = Some(CompiledTile {
+                    Ok(CompiledTile {
                         dimensions: key,
                         graph: DeviceGraph {
                             handle,
                             backend: Arc::clone(&self.backend),
                         },
                         resident_weights: None,
-                    });
-                }
-                let tile = slot.as_mut().expect("tile was compiled");
+                    })
+                };
+                let tile = cached_tile(slots, |tile| tile.dimensions == key, compile)?;
                 let graph = &tile.graph;
                 let mut run = |destination: *mut u32| {
                     let mut error = [0; 1024];
@@ -5284,17 +5349,18 @@ MAIN_FUNCTION($0) {{
                         count * depth * 4,
                     )
                 });
-                // A prefill tail can have one row too, but only decode retains its dedicated slot.
-                let slot =
-                    if rows == 1 && self.immutable_weights && self.backend.supports_filled_run() {
-                        &mut compiled[2]
+                // The final prefill row can reuse the immutable decode bank.
+                let slots =
+                    if count == 1 && self.immutable_weights && self.backend.supports_filled_run() {
+                        std::slice::from_mut(&mut compiled[2])
                     } else {
-                        &mut compiled[usize::from(count != ROW_TILE)]
+                        &mut compiled[..2]
                     };
-                if slot.as_ref().is_none_or(|tile| tile.dimensions[0] != count) {
-                    *slot = Some(geometry.compile(&self.backend, count)?);
-                }
-                let tile = slot.as_mut().expect("tile was compiled");
+                let tile = cached_tile(
+                    slots,
+                    |tile| tile.dimensions[0] == count,
+                    || geometry.compile(&self.backend, count),
+                )?;
                 let mut run = |destinations: &[*mut c_void]| -> Result<()> {
                     let graph = &tile.graph;
                     let mut error = [0; 1024];
