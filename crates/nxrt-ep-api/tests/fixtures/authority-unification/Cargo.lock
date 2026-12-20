@@ -65,26 +65,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a8241f3ebb85c056b509d4327ad0358fbbba6ffb340bf388f26350aeda225b1"
 
 [[package]]
-name = "bindgen"
-version = "0.72.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "993776b509cfb49c750f11b8f07a46fa23e0a1386ffc01fb1e7d343efc387895"
-dependencies = [
- "bitflags",
- "cexpr",
- "clang-sys",
- "itertools 0.13.0",
- "log",
- "prettyplease",
- "proc-macro2",
- "quote",
- "regex",
- "rustc-hash",
- "shlex 1.3.0",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -112,16 +92,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
 dependencies = [
  "find-msvc-tools",
- "shlex 2.0.1",
-]
-
-[[package]]
-name = "cexpr"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
-dependencies = [
- "nom",
+ "shlex",
 ]
 
 [[package]]
@@ -129,17 +100,6 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
-
-[[package]]
-name = "clang-sys"
-version = "1.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "157a8ba7b480713b56f4c09fd13fc3e0a22a5dfab8097ba61cbc5feef950788a"
-dependencies = [
- "glob",
- "libc",
- "libloading 0.8.9",
-]
 
 [[package]]
 name = "cpufeatures"
@@ -297,12 +257,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "glob"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
-
-[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -336,15 +290,6 @@ checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown",
-]
-
-[[package]]
-name = "itertools"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
-dependencies = [
- "either",
 ]
 
 [[package]]
@@ -483,26 +428,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "minimal-lexical"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
-
-[[package]]
 name = "multimap"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
-
-[[package]]
-name = "nom"
-version = "7.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
-dependencies = [
- "memchr",
- "minimal-lexical",
-]
 
 [[package]]
 name = "num-traits"
@@ -513,6 +442,10 @@ dependencies = [
  "autocfg",
  "libm",
 ]
+
+[[package]]
+name = "nxrt-api"
+version = "0.1.0-dev.9"
 
 [[package]]
 name = "nxrt-cost-model"
@@ -529,6 +462,8 @@ name = "nxrt-cuda-memory"
 version = "0.1.0-dev.9"
 dependencies = [
  "cudarc",
+ "libloading 0.8.9",
+ "nxrt-cuda-version-guard",
  "nxrt-memory-api",
  "nxrt-memory-governor",
  "nxrt-virtual-memory",
@@ -545,11 +480,11 @@ version = "0.1.0-dev.9"
 dependencies = [
  "getrandom 0.3.4",
  "libloading 0.8.9",
+ "nxrt-api",
  "nxrt-cost-model",
  "nxrt-ir",
  "nxrt-memory-api",
  "nxrt-memory-governor",
- "nxrt-ort-sys",
  "nxrt-tracer",
  "sha2",
  "thiserror 2.0.21",
@@ -571,6 +506,7 @@ dependencies = [
  "nxrt-memory-governor",
  "nxrt-optimizer",
  "nxrt-quantization",
+ "nxrt-tracer",
  "rayon",
  "regex",
  "smallvec",
@@ -595,6 +531,7 @@ dependencies = [
  "nxrt-memory-governor",
  "nxrt-optimizer",
  "nxrt-quantization",
+ "nxrt-tracer",
  "nxrt-virtual-memory",
  "thiserror 2.0.21",
  "tracing",
@@ -695,14 +632,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nxrt-ort-sys"
-version = "0.1.0-dev.9"
-dependencies = [
- "bindgen",
- "libloading 0.8.9",
-]
-
-[[package]]
 name = "nxrt-quantization"
 version = "0.1.0-dev.9"
 dependencies = [
@@ -716,7 +645,9 @@ version = "0.1.0-dev.9"
 dependencies = [
  "half",
  "libloading 0.8.9",
+ "nxrt-api",
  "nxrt-cost-model",
+ "nxrt-cuda-memory",
  "nxrt-ep-api",
  "nxrt-ep-cpu",
  "nxrt-ep-cuda",
@@ -875,7 +806,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be769465445e8c1474e9c5dac2018218498557af32d9ed057325ec9a41ae81bf"
 dependencies = [
  "heck",
- "itertools 0.14.0",
+ "itertools",
  "log",
  "multimap",
  "once_cell",
@@ -895,7 +826,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -1063,12 +994,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
-name = "rustc-hash"
-version = "2.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
-
-[[package]]
 name = "rustix"
 version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1181,12 +1106,6 @@ checksum = "b845214d6175804686b2bd482bcffe96651bb2d1200742b712003504a2dac1ab"
 dependencies = [
  "cc",
 ]
-
-[[package]]
-name = "shlex"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 
 [[package]]
 name = "shlex"

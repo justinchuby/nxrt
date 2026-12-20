@@ -40,7 +40,7 @@ nxrt-loader = { workspace = true }
 nxrt-shape-inference = { workspace = true }
 nxrt-ort-testkit = { workspace = true }
 libloading = { workspace = true }
-nxrt-ort-sys = { workspace = true }
+nxrt-api = { workspace = true }
 nxrt-ep-plugin = { path = "../nxrt-ep-plugin", version = "=0.1.0-dev.9", features = ["testutil"] }
 nxrt-ep-cpu = { workspace = true }
 nxrt-ir = { workspace = true }

@@ -4,8 +4,8 @@ use super::host::{HostGraph, HostKernelContext, status_error};
 use crate::resources::{
     ResourceBinding, ResourceClass, ResourceDomain, ResourceScope, ResourceSlot,
 };
+use nxrt_api as ort;
 use nxrt_ir::{DeviceId, DeviceType};
-use nxrt_ort_sys as ort;
 use std::{
     ffi::{CStr, c_char, c_void},
     ptr::{self, NonNull},

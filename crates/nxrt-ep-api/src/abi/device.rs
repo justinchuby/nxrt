@@ -7,8 +7,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use nxrt_api as ort;
 use nxrt_ir::{DataType, DeviceId, Dim, Graph, SymbolId, ValueId, checked_expected_bytes};
-use nxrt_ort_sys as ort;
 
 use super::{
     SubgraphClaim,

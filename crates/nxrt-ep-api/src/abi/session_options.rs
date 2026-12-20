@@ -5,7 +5,7 @@ use std::ffi::{CStr, CString, c_char, c_int};
 use std::ptr;
 use std::sync::Arc;
 
-use nxrt_ort_sys as ort;
+use nxrt_api as ort;
 
 use crate::error::{EpError, Result};
 

@@ -40,7 +40,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 
-use nxrt_ort_sys as ort;
+use nxrt_api as ort;
 
 /// Serialises all tests that load our EP plugin.
 ///
@@ -207,7 +207,7 @@ unsafe fn check_status(api: *const ort::OrtApi, status: *mut ort::OrtStatus, sta
 fn ort_api_sanity() {
     let process = skip_if_missing!(
         shared_ort_process(),
-        "ort_api_sanity: ORT not found; run `cargo build -p nxrt-ort-sys` first"
+        "ort_api_sanity: ORT not found; set NXRT_ORT_LIB_DIR to the reference library directory"
     );
     let api = process.api();
 

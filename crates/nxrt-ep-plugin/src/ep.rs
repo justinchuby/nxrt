@@ -8,9 +8,9 @@ use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use nxrt_api as ort;
 use nxrt_ep_api::provider::ExecutionProvider;
 use nxrt_ir::{DataType, DeviceType, NodeIndex};
-use nxrt_ort_sys as ort;
 
 /// Shared lifetime of a facade-owned provider. Final release, rather than any
 /// particular ORT callback, owns shutdown. Compiled info/state can outlive a facade.

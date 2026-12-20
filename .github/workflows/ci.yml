@@ -286,6 +286,11 @@ jobs:
         run: python -m pip install --upgrade numpy onnxscript
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Check standalone NXRT extension headers without an ORT SDK
+        run: |
+          for header in nxrt_native_arena.h nxrt_input_backing.h; do
+            cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c "crates/nxrt-ep-api/include/$header"
+          done
       - name: Check resource plugin header as C11
         if: ${{ !cancelled() }}
         run: >-
@@ -382,7 +387,7 @@ jobs:
       # expands to nothing and leaves a bare `cargo test`, which exits 0 having
       # tested cargo's `default-members` instead of this lane's set -- for this
       # lane that silently drops 14 crates (the whole plugin/ABI surface) and
-      # pulls in `nxrt-ort-sys`, which the DENYLIST exists to keep out.
+      # misses the explicit package selection enforced by the resolver.
       # The assignment makes a non-zero resolver exit fail the step under
       # `set -e`; the `test -n` covers a resolver that succeeds but prints
       # nothing. `verify` cannot catch this: it never reads this file, so a
@@ -648,17 +653,7 @@ jobs:
         run: python3 .github/scripts/verify_hotpath_invariants.py --self-test --source-scan
 
       # Rust warnings are errors: clippy is blocking for every crate CI tests.
-      # The package list is derived, not maintained here. It used to be a
-      # hand-written -p list repeated verbatim in three places, and the
-      # instruction above it said to first "confirm its normal+dev dependency
-      # tree contains no ort-sys/CUDA dependency". That premise was false, and
-      # measurably so: `nxrt-ep-cpu` and `nxrt-ep-api` were both
-      # on that list and both pull `nxrt-ort-sys`. It does not matter,
-      # because `cargo clippy` only ever *checks* -- it never links and never
-      # runs a test binary -- so the constraint that splits the test lanes into
-      # offline/ort-backed has no force here. The rule cost 21 tested crates
-      # their lint coverage for a reason that did not apply (#2058).
-      #
+      # Lint the full inventory across both offline and reference test lanes.
       # `workspace_test_packages.py verify` now fails if any tested package is
       # linted by nothing, so this list cannot silently fall behind again.
       # Only the explicit maintained matcher/template forks may inherit an exact
@@ -734,8 +729,7 @@ jobs:
       # are only reachable from cfg(target_arch="x86_64") code look live in all
       # of them and are dead code on ARM64 (#1037 broke both ARM64 lanes that
       # way).  That pass needs a real cross toolchain, not just a rustup
-      # target: ort-sys runs bindgen for the target, so clang needs arm64 libc
-      # headers, and nxrt-cpuinfo's cmake build script compiles C for
+      # target. The nxrt-cpuinfo build needs arm64 headers and a C compiler for
       # the target.  Without them the script hard-fails on CI rather than
       # quietly checking a subset that excludes nxrt-ep-cpu.
       - name: Install the aarch64 cross toolchain for the cross-arch pass
@@ -847,6 +841,10 @@ jobs:
             done
           done
           df -h "$GITHUB_WORKSPACE"
+      - name: Compare NXRT plugin ABI with pinned official headers
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/check_plugin_abi.sh
       - name: Provision explicit ORT reference runtime
         shell: bash
         run: |
@@ -978,7 +976,7 @@ jobs:
       - name: Fetch the locked dependency graph
         run: cargo fetch --locked
       # Never replace these explicit packages with bare `cargo test` or
-      # `--workspace`: that selects nxrt-ort-sys, whose reference tests
+      # `--workspace`. The latter selects nxrt-ort-sys, whose reference tests
       # require a separately provisioned ONNX Runtime distribution. The list is
       # derived from cargo metadata and the commented deny-list in
       # `.github/scripts/workspace_test_packages.py`, so new offline workspace
@@ -1407,10 +1405,7 @@ jobs:
 
       # CUDA uses dynamic loading, so compile coverage needs no GPU or toolkit.
       # The CUDA integration tests are compiled and reported as ignored unless
-      # the `gpu-tests` feature is enabled on a real CUDA runner. ORT-linked
-      # crates stay out of portable execution because nxrt-ort-sys
-      # downloads native ORT; the inventory step below deliberately pays that
-      # setup cost to compile (but not execute) the CUDA plugin E2E target.
+      # the `gpu-tests` feature is enabled on a real CUDA runner.
       # nxrt-python's feature check here provides compile coverage for
       # that integration path.
       - name: Check CUDA execution provider and Python feature
@@ -1647,8 +1642,7 @@ jobs:
       # CUDA uses dynamic loading, so compile coverage needs no GPU or toolkit,
       # but ep-cuda tests require a CUDA runtime/GPU and must not join the
       # portable test lane. This lane intentionally excludes macOS, where CUDA
-      # is unsupported. ORT-linked crates also stay out of portable tests because
-      # nxrt-ort-sys downloads native ORT; nxrt-python's feature
+      # is unsupported. The nxrt-python feature
       # check here provides compile coverage for that integration path.
       - name: Check CUDA execution provider and Python feature
         run: >-

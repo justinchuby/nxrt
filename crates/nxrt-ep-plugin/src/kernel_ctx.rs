@@ -24,9 +24,9 @@
 
 use std::ffi::{CStr, c_void};
 
+use nxrt_api as ort;
 use nxrt_ep_api::tensor::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
 use nxrt_ir::{DataType, DeviceId, DeviceType};
-use nxrt_ort_sys as ort;
 
 use crate::dim_vec::DimVec;
 

@@ -1,6 +1,6 @@
 //! Cold declarations from the selected image's actual compiled compute-info.
 use super::code::NativeCodeImage;
-use nxrt_ort_sys::OrtNodeComputeInfo;
+use nxrt_api::OrtNodeComputeInfo;
 use std::{ffi::c_char, mem::size_of, sync::Arc};
 
 pub const STATE_UNKNOWN: u32 = 0;

@@ -5,8 +5,8 @@ use super::{
     host::{HostKernelContext, status_error},
 };
 use crate::{RetainedInputBacking, TensorView};
+use nxrt_api as ort;
 use nxrt_ir::{DeviceId, DeviceType, ViewElementRange};
-use nxrt_ort_sys as ort;
 use std::{ffi::c_void, ptr};
 
 pub const API_NAME: &[u8] = b"nxrt.input_backing";

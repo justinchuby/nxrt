@@ -1,0 +1,12 @@
+[package]
+name = "nxrt-api"
+description = "NXRT plugin ABI types and function tables in pure Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["onnx", "runtime", "inference", "ffi"]
+categories = ["external-ffi-bindings", "science"]
+
+[lints]
+workspace = true

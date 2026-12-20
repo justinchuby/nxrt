@@ -2,7 +2,7 @@
 
 use std::{ffi::c_char, ptr};
 
-use nxrt_ep_plugin::{compute::ExportedComputeInfo, nxrt_ort_sys::OrtNodeComputeInfo};
+use nxrt_ep_plugin::{compute::ExportedComputeInfo, nxrt_api::OrtNodeComputeInfo};
 
 // ABI defined by nxrt-ep-api/include/nxrt_semantic_state.h.
 const VERSION: u32 = 1;

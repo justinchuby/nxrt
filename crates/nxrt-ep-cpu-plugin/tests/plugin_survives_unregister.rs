@@ -45,7 +45,7 @@
 use std::ffi::CString;
 use std::ptr;
 
-use nxrt_ort_sys as ort;
+use nxrt_api as ort;
 use nxrt_ort_testkit as ort_path;
 
 mod cdylib_resolve;

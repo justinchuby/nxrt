@@ -21,6 +21,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use nxrt_api as ort;
 use nxrt_ep_api::kernel::validate_kernel_sized_outputs;
 use nxrt_ep_api::kernel::{
     Kernel, KernelSizedOutput, KernelSizedOutputMetadata, KernelSizedOutputPolicy, OutputMetadata,
@@ -29,7 +30,6 @@ use nxrt_ep_api::kernel::{
 use nxrt_ep_api::tensor::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
 use nxrt_ep_api::{HostToDeviceCopier, WorkspaceContextKey, WorkspaceContextReader};
 use nxrt_ir::{DataType, DeviceId};
-use nxrt_ort_sys as ort;
 
 use crate::kernel_ctx::{
     CachedConstantInput, OutputAllocationError, allocate_output, read_inputs_into_with_cache,
