@@ -18,7 +18,7 @@
 //!   fusion is gated on the decode pool staying saturated *and* on the attended
 //!   KV exceeding last-level cache, so only the wide-KV geometries at the long
 //!   context lengths take it; the rest measure the unchanged per-head path.
-//!   Set `ONNX_GENAI_GQA_GROUP_FUSED=0` to force the per-head path for an A/B
+//!   Set `NXRT_GQA_GROUP_FUSED=0` to force the per-head path for an A/B
 //!   (the flag latches once per process, so run one process per setting).
 //!
 //! Geometries are real decoder configurations, named for their source model, so
@@ -222,7 +222,7 @@ fn gqa_kernel(
         .expect("CPU EP must register com.microsoft::GroupQueryAttention")
 }
 
-/// Whole-kernel decode through the EP registry. `ONNX_GENAI_GQA_GROUP_FUSED`
+/// Whole-kernel decode through the EP registry. `NXRT_GQA_GROUP_FUSED`
 /// latches on first read, so a single process measures a single setting: run
 /// the bench twice (once with the variable set to `0`, once to `1`) to get the
 /// A/B. The current setting is reported in the benchmark id.
@@ -231,7 +231,7 @@ fn bench_gqa_kernel_decode(c: &mut Criterion) {
     // Idempotent, and called from every group member rather than just the
     // first so coverage does not silently ride on `criterion_group!` order.
     common::init_decode_topology();
-    let fused = std::env::var("ONNX_GENAI_GQA_GROUP_FUSED").unwrap_or_else(|_| "default".into());
+    let fused = std::env::var("NXRT_GQA_GROUP_FUSED").unwrap_or_else(|_| "default".into());
     let mut group_bench = c.benchmark_group("gqa_kernel_decode");
     // 8 workers is the bounded decode-pool width the runtime uses for M=1.
     bind_decode_pool_width(8);

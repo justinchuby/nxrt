@@ -13,16 +13,16 @@ impl MilestoneBenchmarkConfig {
     }
     fn from_fn(lookup: impl Fn(&str) -> Option<OsString>) -> Self {
         Self {
-            mb_full: lookup("ONNX_GENAI_MB_FULL")
+            mb_full: lookup("NXRT_MB_FULL")
                 .and_then(|v| v.into_string().ok())
                 .map(PathBuf::from),
-            mb_target: lookup("ONNX_GENAI_MB_TARGET")
+            mb_target: lookup("NXRT_MB_TARGET")
                 .and_then(|v| v.into_string().ok())
                 .map(PathBuf::from),
-            mb_prompt: lookup("ONNX_GENAI_MB_PROMPT")
+            mb_prompt: lookup("NXRT_MB_PROMPT")
                 .and_then(|v| v.into_string().ok())
                 .unwrap_or_else(|| "<bos>The capital of France is".to_owned()),
-            mb_max: lookup("ONNX_GENAI_MB_MAX")
+            mb_max: lookup("NXRT_MB_MAX")
                 .and_then(|v| v.into_string().ok())
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(64),
@@ -42,10 +42,10 @@ mod tests {
         let explicit = MilestoneBenchmarkConfig::from_fn(|key| {
             Some(
                 match key {
-                    "ONNX_GENAI_MB_FULL" => "",
-                    "ONNX_GENAI_MB_TARGET" => "",
-                    "ONNX_GENAI_MB_PROMPT" => "",
-                    "ONNX_GENAI_MB_MAX" => "48",
+                    "NXRT_MB_FULL" => "",
+                    "NXRT_MB_TARGET" => "",
+                    "NXRT_MB_PROMPT" => "",
+                    "NXRT_MB_MAX" => "48",
                     _ => return None,
                 }
                 .into(),

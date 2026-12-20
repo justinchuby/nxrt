@@ -857,7 +857,7 @@ fn main() {
             samples,
             smoke,
             std::env::args().find_map(|arg| arg.strip_prefix("--qmoe-source=").map(str::to_owned))
-                .expect("QMoE benchmark requires --qmoe-source=mmap or --qmoe-source=inline; also set ONNX_GENAI_WEIGHT_OFFLOAD to 1 or 0 respectively")
+                .expect("QMoE benchmark requires --qmoe-source=mmap or --qmoe-source=inline; also set NXRT_WEIGHT_OFFLOAD to 1 or 0 respectively")
                 .parse().expect("invalid --qmoe-source; use mmap or inline"),
         );
         return;

@@ -3280,23 +3280,8 @@ fn output_overlaps_input(
     })
 }
 
-/// Whether the `M == 1` decode GEMV is used. On by default;
-/// `ONNX_GENAI_CPU_MM_HALF_GEMV=0` (or `off`) sends decode back through the
-/// blocking path for the whole process, so a regression can be bisected in the
-/// field without a rebuild, and so the A/B bench can measure both arms of the
-/// shipped binary. Read once and cached, like `half_prefill_gebp_enabled`.
-///
-/// The env var is read **once** into a `OnceLock`, which is correct for
-/// production — the process is configured at launch and every worker thread
-/// reads the same verdict — but toxic for a parallel test harness. A test that
-/// set the variable at runtime would get one of two wrong outcomes depending on
-/// which test happened to read it first: either the latch is already filled and
-/// the `set_var` does nothing, so both arms of an A/B silently run the *same*
-/// route and it passes while measuring nothing; or this test wins the race and
-/// pins its value process-wide for every later test. Tests must therefore never
-/// touch the variable; they use `HalfDecodeGemvScope`, a thread-local override
-/// that leaves the latch untouched. See #1736, and #1056 for the same trap in
-/// the weight-transpose cache.
+/// Decode uses GEMV in production. Tests can override it on the current thread
+/// with `HalfDecodeGemvScope` without affecting concurrent dispatch.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub(crate) fn half_decode_gemv_enabled() -> bool {
     #[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
@@ -3309,7 +3294,7 @@ pub(crate) fn half_decode_gemv_enabled() -> bool {
 #[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
 thread_local! {
     /// Test-only, per-thread override of the decode-GEMV gate. `None` defers to
-    /// the process-global latch; `Some(v)` forces `v` on **this thread only**,
+    /// the production default; `Some(v)` forces `v` on **this thread only**,
     /// so one test's arm cannot leak into another test running concurrently.
     /// Set exclusively through [`HalfDecodeGemvScope`]. Production never reads
     /// this — the `#[cfg(test)]` lookup in [`half_decode_gemv_enabled`] compiles
@@ -3323,9 +3308,6 @@ thread_local! {
 /// Constructing one forces [`half_decode_gemv_enabled`] to `enabled` on the
 /// current thread; dropping it restores the previous value, including on panic,
 /// so a failing test cannot leave the gate flipped for the tests that follow.
-/// This replaces `set_var`/`remove_var` on `ONNX_GENAI_CPU_MM_HALF_GEMV`, which
-/// could not work against a latched `OnceLock` and which is `unsafe` in edition
-/// 2024 precisely because it races concurrent readers.
 ///
 /// Being thread-local is what makes it safe under `cargo test`'s parallel
 /// harness, and it is sound here only because the gate is read on the thread
@@ -8459,8 +8441,7 @@ mod tests {
     /// This replaces a gate. `half_decode_prefers_gebp` used to hand every
     /// decode with `k * n >= HALF_PREFILL_GEBP_MIN_WEIGHT` to the fused
     /// widen-pack GEBP; re-measured through this kernel
-    /// (`benches/half_decode_gemv_ab.rs`, arms selected by
-    /// `ONNX_GENAI_CPU_MM_HALF_GEMV/GEBP`, `f32` control divided out) that
+    /// (`benches/half_decode_gemv_ab.rs`, `f32` control divided out) that
     /// divert is a 1.3x-5.0x loss at 8 threads and still a loss at the model
     /// shapes at 32 -- `k = 4096` 1.1x-2.4x, a 136M `lm_head` 1.16x. The
     /// mechanism is not tuning: the GEBP earns its packing by reusing a `B`

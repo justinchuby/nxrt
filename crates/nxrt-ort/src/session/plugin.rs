@@ -26,7 +26,7 @@ pub(super) fn resolve_inline_plugin(spec: &PluginSpec) -> ResolvedEp {
     if spec.library.as_os_str().is_empty() {
         return invalid_plugin_configuration(
             EpSelection::new("plugin"),
-            "Invalid ONNX_GENAI_EP inline plugin entry: plugin:<library> requires a non-empty library path",
+            "Invalid NXRT_EP inline plugin entry: plugin:<library> requires a non-empty library path",
         );
     }
     resolve_plugin_selection(
@@ -99,7 +99,7 @@ pub(super) fn append_plugin_execution_provider(
 ) -> Result<()> {
     if !plugin_path.is_file() {
         return Err(OrtError::InvalidArgument(format!(
-            "execution provider plugin library not found at {}; configure its actual path using ONNX_GENAI_EP=plugin:<library>",
+            "execution provider plugin library not found at {}; configure its actual path using NXRT_EP=plugin:<library>",
             plugin_path.display()
         )));
     }

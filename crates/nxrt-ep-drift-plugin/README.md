@@ -26,8 +26,8 @@ For native GenAI applications using environment configuration, set:
 
 ```sh
 export NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/libnxrt_drift_metal.dylib"
-export ONNX_GENAI_EP="plugin:$PWD/target/release/libnxrt_ep_drift_plugin.dylib|name=ml_drift:metal|device=GPU"
-export ONNX_GENAI_ORT_SESSION_OPTIONS='session.disable_cpu_ep_fallback=1'
+export NXRT_EP="plugin:$PWD/target/release/libnxrt_ep_drift_plugin.dylib|name=ml_drift:metal|device=GPU"
+export NXRT_ORT_SESSION_OPTIONS='session.disable_cpu_ep_fallback=1'
 ```
 
 Use `HostPluginPlacement::Exclusive` in `NativePluginSpec::host` for the same strict

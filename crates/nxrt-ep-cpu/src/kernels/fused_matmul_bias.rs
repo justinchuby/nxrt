@@ -496,13 +496,7 @@ mod route_tests {
         for (shape, values) in cases {
             let bias = Owned::f16(&shape, &values);
             let run = |gemv: bool| -> (Vec<f32>, u64) {
-                // Declining the transpose cache does not disable the GEMV, so
-                // the control here is the gate the kernel reads. Scope it
-                // thread-locally rather than through
-                // `ONNX_GENAI_CPU_MM_HALF_GEMV`: that variable latches in a
-                // `OnceLock`, so setting it at runtime either does nothing (and
-                // both arms silently run the same route) or pins the value for
-                // every later test in the process. See #1736.
+                // Scope the route to this test thread (#1736).
                 let _gate = HalfDecodeGemvScope::new(gemv);
                 reset_half_decode_gemv_calls();
                 let mut y = Owned::zeros_f32(&[1, n]);

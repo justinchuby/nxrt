@@ -8,7 +8,7 @@ even CPUs and a compact one shows 0..15 contiguous.
 import os, re, subprocess, sys, time, pathlib, collections
 
 BIN = sys.argv[1]
-env = dict(os.environ, ONNX_GENAI_CPU_DECODE_WIDTH="16")
+env = dict(os.environ, NXRT_CPU_DECODE_THREADS="16")
 p = subprocess.Popen([BIN], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 seen = {}
 deadline = time.time() + 25

@@ -22,7 +22,7 @@
 //!   the same directory and renamed into place, so a concurrent reader either
 //!   sees the whole artifact or no file at all.
 //!
-//! Set `ONNX_GENAI_KERNEL_CACHE=0` to disable, or `ONNX_GENAI_KERNEL_CACHE_DIR`
+//! Set `NXRT_KERNEL_CACHE=0` to disable, or `NXRT_KERNEL_CACHE_DIR`
 //! to relocate it.
 
 use std::path::{Path, PathBuf};
@@ -214,13 +214,13 @@ fn record_hit() {
 fn cache_dir() -> Option<&'static Path> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
-        if let Ok(value) = std::env::var("ONNX_GENAI_KERNEL_CACHE") {
+        if let Ok(value) = std::env::var("NXRT_KERNEL_CACHE") {
             let value = value.trim().to_ascii_lowercase();
             if matches!(value.as_str(), "0" | "off" | "false" | "no") {
                 return None;
             }
         }
-        let dir = match std::env::var_os("ONNX_GENAI_KERNEL_CACHE_DIR") {
+        let dir = match std::env::var_os("NXRT_KERNEL_CACHE_DIR") {
             Some(dir) => PathBuf::from(dir),
             None => base_cache_dir()?.join("nxrt").join("nvrtc"),
         };
@@ -319,12 +319,12 @@ fn store_in(dir: &Path, key: &CacheKey<'_>, bytes: &[u8]) {
 
 /// Total bytes the cache may occupy before the oldest entries are dropped.
 ///
-/// Override with `ONNX_GENAI_KERNEL_CACHE_MAX_BYTES`; zero disables pruning.
+/// Override with `NXRT_KERNEL_CACHE_MAX_BYTES`; zero disables pruning.
 fn cache_budget_bytes() -> u64 {
     const DEFAULT_BUDGET: u64 = 256 * 1024 * 1024;
     static BUDGET: OnceLock<u64> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        std::env::var("ONNX_GENAI_KERNEL_CACHE_MAX_BYTES")
+        std::env::var("NXRT_KERNEL_CACHE_MAX_BYTES")
             .ok()
             .and_then(|raw| raw.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_BUDGET)

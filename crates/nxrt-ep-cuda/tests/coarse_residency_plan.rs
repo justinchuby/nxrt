@@ -22,7 +22,7 @@ use nxrt_ep_cuda::coarse_residency::{
 fn env_var_name_is_the_documented_gate() {
     assert_eq!(
         COARSE_RESIDENCY_ENABLE_ENV,
-        "ONNX_GENAI_WEIGHT_OFFLOAD_COARSE_RESIDENCY_ENABLE"
+        "NXRT_WEIGHT_OFFLOAD_COARSE_RESIDENCY_ENABLE"
     );
 }
 

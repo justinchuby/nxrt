@@ -1,6 +1,6 @@
 //! Process-wide stage timings and Chrome trace events.
 //!
-//! Set `ONNX_GENAI_PROFILE=1` for aggregate statistics or `ONNX_GENAI_TRACE`
+//! Set `NXRT_PROFILE=1` for aggregate statistics or `NXRT_TRACE`
 //! for a timeline. Both settings are read on first use. A runtime trace
 //! destination can override the startup setting independently of aggregation.
 
@@ -41,8 +41,8 @@ impl Settings {
 
 static SETTINGS: LazyLock<Settings> = LazyLock::new(|| {
     Settings::new(
-        std::env::var("ONNX_GENAI_PROFILE").ok().as_deref(),
-        std::env::var("ONNX_GENAI_TRACE").ok(),
+        std::env::var("NXRT_PROFILE").ok().as_deref(),
+        std::env::var("NXRT_TRACE").ok(),
     )
 });
 

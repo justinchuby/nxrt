@@ -1569,7 +1569,7 @@ fn median_min_max(samples: &mut [f32]) -> (f32, f32, f32) {
 
 #[cfg(feature = "gpu-tests")]
 fn gpu_clock_witness(phase: &str) {
-    let physical_gpu = std::env::var("ONNX_GENAI_DSA_PHYSICAL_GPU").unwrap_or_else(|_| "0".into());
+    let physical_gpu = std::env::var("NXRT_DSA_PHYSICAL_GPU").unwrap_or_else(|_| "0".into());
     let out = std::process::Command::new("nvidia-smi")
         .args([
             "-i",
@@ -2097,23 +2097,23 @@ fn measure_dsa_index_select_real_glm_decode() {
 
 #[cfg(feature = "gpu-tests")]
 fn probe_real_glm_decode() {
-    let key_seq = std::env::var("ONNX_GENAI_DSA_PERF_T")
-        .expect("set ONNX_GENAI_DSA_PERF_T to 2048 or 8192")
+    let key_seq = std::env::var("NXRT_DSA_PERF_T")
+        .expect("set NXRT_DSA_PERF_T to 2048 or 8192")
         .parse::<usize>()
-        .expect("ONNX_GENAI_DSA_PERF_T must be an integer");
+        .expect("NXRT_DSA_PERF_T must be an integer");
     assert!(
         matches!(key_seq, 2048 | 8192),
         "real GLM perf probe only accepts T=2048 or T=8192"
     );
-    let control_first = match std::env::var("ONNX_GENAI_DSA_PERF_ORDER")
+    let control_first = match std::env::var("NXRT_DSA_PERF_ORDER")
         .unwrap_or_else(|_| "real-first".into())
         .as_str()
     {
         "control-first" => true,
         "real-first" => false,
-        other => panic!(
-            "ONNX_GENAI_DSA_PERF_ORDER must be 'real-first' or 'control-first', got {other:?}"
-        ),
+        other => {
+            panic!("NXRT_DSA_PERF_ORDER must be 'real-first' or 'control-first', got {other:?}")
+        }
     };
     let ep = require_cuda();
     gpu_clock_witness("before setup");

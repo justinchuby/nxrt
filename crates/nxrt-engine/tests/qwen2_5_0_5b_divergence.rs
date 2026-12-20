@@ -4,7 +4,7 @@
 //! the same 64-token sequence. Run the real-model lock with:
 //!
 //! ```bash
-//! ONNX_GENAI_QWEN05B_CUDA_DIR=/path/to/model \
+//! NXRT_QWEN05B_CUDA_DIR=/path/to/model \
 //! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine \
 //!   --features native-cuda --test qwen2_5_0_5b_divergence \
 //!   -- --ignored --nocapture
@@ -25,9 +25,5 @@ const EXPECTED_TOKENS: &[u32] = &[
 #[test]
 #[ignore = "requires the deployed Qwen2.5-0.5B int4 model and a CUDA device"]
 fn qwen2_5_0_5b_native_cuda_matches_ort_cuda() -> anyhow::Result<()> {
-    decode_lock::assert_native_matches_ort_greedy(
-        "ONNX_GENAI_QWEN05B_CUDA_DIR",
-        PROMPT,
-        EXPECTED_TOKENS,
-    )
+    decode_lock::assert_native_matches_ort_greedy("NXRT_QWEN05B_CUDA_DIR", PROMPT, EXPECTED_TOKENS)
 }

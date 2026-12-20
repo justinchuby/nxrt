@@ -376,7 +376,7 @@ that constructs and runs a canonical workflow.
   ORT/native/CUDA parity case; `gemma4_assistant_mixed` ->
   `gemma4_chained_workflow::mixed_head_dim_speculative_decode_equals_greedy_decode`
   on the new `gemma4_chained_mixed` package. `chained_proposer_real` is an
-  EAGLE-3 chain gated on `ONNX_GENAI_CHAINED_SPEC_PACKAGE` and never touched the
+  EAGLE-3 chain gated on `NXRT_CHAINED_SPEC_PACKAGE` and never touched the
   shared-KV path, so it is unaffected and stays as-is.
 
   Proven by `gemma4_chained_workflow` (8 cases) and

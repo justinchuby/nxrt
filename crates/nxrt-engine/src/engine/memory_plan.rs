@@ -9,7 +9,7 @@
 //! * the KV pool leased, but only on the ONNX Runtime path where the KV
 //!   geometry is known — the native path and the no-geometry fallback did not;
 //! * the CUDA weight-residency cache carried its **own** budget, defaulting to
-//!   4 GiB or read from `ONNX_GENAI_WEIGHT_OFFLOAD_DEVICE_BYTES`, reconciled
+//!   4 GiB or read from `NXRT_WEIGHT_OFFLOAD_DEVICE_BYTES`, reconciled
 //!   with nothing. Grant KV most of an 8 GiB card and let residency default to
 //!   4 GiB and both are individually satisfied while the card is
 //!   oversubscribed;

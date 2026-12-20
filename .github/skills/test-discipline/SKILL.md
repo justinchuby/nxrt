@@ -19,7 +19,7 @@ Local `cargo test -p <crate>` does not run the repository's policy scripts. When
 | Any Rust file | Workspace formatting | `cargo fmt --all -- --check` |
 | Public API, behavior, or counted fixtures | Update callers, tests, snapshots, expected counts, and docs | Targeted `cargo test` proving >0 tests executed |
 | Maintained upstream crates (`crates/onnx-genai-{tokenizers,toktrie-hf-tokenizers,fancy-regex,regex-automata,minijinja,minijinja-contrib,symphonia-*}`) | Refresh `UPSTREAM.json` (`maintained_files` SHA-256) and `CHANGES.md` on any `src/` or `tests/` edit (#3437 → #3475) | `python3 crates/<crate>/verify_distribution.py --source-root .`, `python3 .github/scripts/test_prepare_tokenizer_test_fixtures.py`, `python3 -m unittest discover -s scripts -p test_minijinja_distribution.py` |
-| `ONNX_GENAI_*` / `NXRT_*` env vars (added, renamed, removed, or mentioned in docs) | Keep docs, `KNOWN_UNIMPLEMENTED`, and `.github/scripts/env_var_registry.json` in sync. Register new runtime reads with owner, purpose and default; experiment-only reads also need retirement criteria. Do not add legacy entries. | `python3 .github/scripts/verify_documented_env_vars.py` |
+| `NXRT_*` env vars (added, renamed, removed, or mentioned in docs) | Keep docs, `KNOWN_UNIMPLEMENTED`, and `.github/scripts/env_var_registry.json` in sync. Register new runtime reads with owner, purpose and default; experiment-only reads also need retirement criteria. Do not add legacy entries. | `python3 .github/scripts/verify_documented_env_vars.py` |
 | CUDA test targets (`crates/nxrt-ep-cuda/tests/`) | Register `*_gpu` targets in `EXPECTED_CUDA_TARGETS_BY_DIR`; keep CPU-only tests in non-`*_gpu` targets (#1909) | `python3 .github/scripts/verify_cuda_test_honesty.py --source-scan` |
 | GitHub PR workflows (`.github/workflows/`) | Register in `WORKFLOW_JOB_INVENTORY` and `PR_TRIGGERED_WORKFLOWS` in `.github/scripts/workspace_test_packages.py` | `python3 .github/scripts/workspace_test_packages.py verify-workflow-integrity` |
 
@@ -62,7 +62,7 @@ Default local builds (`cargo test -p <crate>`) routinely miss CI lanes with stri
 ## Anti-Patterns
 
 - Editing a vendored/maintained crate's `src/` without updating its `UPSTREAM.json` hash and `CHANGES.md`.
-- Adding, renaming, or removing an `ONNX_GENAI_*` / `NXRT_*` env var without running `verify_documented_env_vars.py`.
+- Adding, renaming, or removing an `NXRT_*` env var without running `verify_documented_env_vars.py`.
 - Writing a kernel unit test with zero-filled outputs and shapes below the parallel/SIMD threshold, then assuming the parallel fused path is covered.
 - Converting an opaque C FFI pointer (`*const Ort*`) into `&Ort*` "for ergonomics".
 - Reading a temp cache directory in a test while the server/feed holding `.lock` files is still alive.

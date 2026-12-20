@@ -55,7 +55,7 @@
 //! - `mixed_fc1_cold`: fc1 (the largest tensor at this shape) zero-copy,
 //!   fc2/fc3 VRAM. A per-tensor "hot/cold mix" stand-in for A'.
 //! - `falsifiability`: reruns `all_zero_copy` with
-//!   `ONNX_GENAI_ZERO_COPY_HYBRID_COPY_INSTEAD`-equivalent semantics faked
+//!   `NXRT_ZERO_COPY_HYBRID_COPY_INSTEAD`-equivalent semantics faked
 //!   at this harness's own level -- i.e. it copies the exact same bytes into
 //!   a *second* VRAM buffer instead of registering them host-mapped, and
 //!   asserts the *host-mapped pointer* differs from any VRAM address range

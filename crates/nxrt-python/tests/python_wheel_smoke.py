@@ -31,10 +31,10 @@ def main():
            for requirement in distribution.requires or []):
         raise RuntimeError("nxrt must not require an ORT runtime for Native generation")
     os.environ["ONNX_GENAI_BACKEND"] = "ort"
-    os.environ["ONNX_GENAI_EP"] = "cpu"
+    os.environ["NXRT_EP"] = "cpu"
     with tempfile.TemporaryDirectory(prefix="nxrt-wheel-") as temporary:
         missing = str(Path(temporary) / "missing-reference-runtime")
-        for name in ("NXRT_ORT_LIB_DIR", "ONNX_GENAI_ORT_LIB", "ONNX_GENAI_ORT_LIB_DIR", "ORT_DYLIB_PATH"):
+        for name in ("NXRT_ORT_LIB", "NXRT_ORT_LIB_DIR", "ORT_DYLIB_PATH"):
             os.environ[name] = missing
         import nxrt
         from nxrt.genai import Engine, GenerateResult

@@ -4,34 +4,12 @@
 //! `Kernel::execute`, so what is timed is the path production takes — the
 //! dispatch decision included — rather than a kernel function called directly.
 //!
-//! Two arms, both reachable from one build by environment alone:
-//!
-//! | arm | how | route |
-//! |---|---|---|
-//! | fused GEBP | default | dequant fused into the packed-panel GEMM |
-//! | dequant + GEMM | `ONNX_GENAI_CPU_MM_INT8_GEBP=0` | materialize a `k x n` f32 weight per call, then SGEMM |
-//!
-//! The second arm is what shipped before: the native build's
-//! 8-bit prefill has no borrowed route at all, so it expands the whole weight
-//! to f32 in `[k, n]` order — four bytes written for every byte read, at stride
-//! `n`, on **every** call, because nothing caches that layout.
-//!
-//! Both a cold phase (fresh kernel per rep — what time-to-first-token pays) and
-//! a steady phase (warmed kernel) are reported. Neither arm caches anything
-//! here, so the two columns should agree; a divergence would mean one of them
-//! grew a hidden residency.
-//!
-//! `digest` is an order-sensitive hash of the whole output. `xarm` compares
-//! this arm's full output against the *other* arm's, computed in the same
-//! process by flipping the switch: that is the assignment == execution
-//! evidence, since it shows the route the timings separated by 17x is the one
-//! that produced these numbers. `max_rel` is measured against a
-//! dequantize-then-naive-GEMM oracle computed in f64.
+//! The benchmark reports cold and warmed execution and checks against an
+//! f64 dequantize-then-GEMM oracle.
 //!
 //! Run with:
 //! ```text
 //! cargo bench -p nxrt-ep-cpu --bench int8_prefill_route_ab
-//! ONNX_GENAI_CPU_MM_INT8_GEBP=0 cargo bench -p nxrt-ep-cpu --bench int8_prefill_route_ab
 //! ```
 //! `PROBE_SHAPE=small|big|wide` picks one shape; `PROBE_MS=prefill|cross` picks
 //! a row sweep, or pass an explicit comma-separated list such as

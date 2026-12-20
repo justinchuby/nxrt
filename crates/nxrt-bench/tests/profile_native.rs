@@ -86,7 +86,7 @@ fn native_cpu_synthetic_profile_reports_throughput() {
 #[test]
 fn native_cpu_synthetic_profile_reports_decode_stages_when_enabled() {
     let output = Command::new(env!("CARGO_BIN_EXE_profile_native"))
-        .env("ONNX_GENAI_PROFILE", "1")
+        .env("NXRT_PROFILE", "1")
         .args([
             "--synthetic",
             "--tokens",
@@ -124,25 +124,25 @@ fn native_cpu_synthetic_profile_reports_decode_stages_when_enabled() {
 /// This asserts the *generated token sequence* is identical between `compact`
 /// and `numa-split` decode of the same greedy prompt.
 ///
-/// `#[ignore]` + env-gated on a real model path (`ONNX_GENAI_NUMA_E2E_MODEL`),
+/// `#[ignore]` + env-gated on a real model path (`NXRT_NUMA_E2E_MODEL`),
 /// since it needs a downloaded model and a multi-node host to exercise the
 /// split; on a single-node host `numa-split` falls back to the flat path, so the
 /// sequences still match (the test stays valid, it just does not exercise the
 /// cross-node join). Run with:
-///   ONNX_GENAI_NUMA_E2E_MODEL=/path/to/model_dir \
+///   NXRT_NUMA_E2E_MODEL=/path/to/model_dir \
 ///     cargo test -p nxrt-bench --features bench-native,mlas \
 ///     --test profile_native -- --ignored numa_split_tokens_match_compact
 #[test]
-#[ignore = "needs a real int4 model via ONNX_GENAI_NUMA_E2E_MODEL and a multi-node host"]
+#[ignore = "needs a real int4 model via NXRT_NUMA_E2E_MODEL and a multi-node host"]
 fn numa_split_tokens_match_compact_end_to_end() {
-    let Ok(model) = std::env::var("ONNX_GENAI_NUMA_E2E_MODEL") else {
-        eprintln!("ONNX_GENAI_NUMA_E2E_MODEL unset; skipping numa-split e2e token-exactness test");
+    let Ok(model) = std::env::var("NXRT_NUMA_E2E_MODEL") else {
+        eprintln!("NXRT_NUMA_E2E_MODEL unset; skipping numa-split e2e token-exactness test");
         return;
     };
 
     let tokens_for = |affinity: &str| -> String {
         let output = Command::new(env!("CARGO_BIN_EXE_profile_native"))
-            .env("ONNX_GENAI_CPU_DECODE_AFFINITY", affinity)
+            .env("NXRT_CPU_DECODE_AFFINITY", affinity)
             .args([
                 "--model",
                 &model,
@@ -249,7 +249,7 @@ fn run_native_floor_benchmark(
 /// Resolve the compare binary path — shared between floor tests.
 fn resolve_compare_binary() -> Option<PathBuf> {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let compare = std::env::var("ONNX_GENAI_NATIVE_CPU_FLOOR_BIN")
+    let compare = std::env::var("NXRT_NATIVE_CPU_FLOOR_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|_| repo_root.join("target/release/compare"));
     if !compare.is_file() {
@@ -305,7 +305,7 @@ fn native_cpu_decode_throughput_regression_floor_on_apple_silicon() {
         sysctl_value("hw.memsize").and_then(|value| value.parse::<u64>().ok());
     let is_measurement_rig = p_cores == Some(8) && memsize == Some(32 * 1024 * 1024 * 1024);
 
-    let model = std::env::var("ONNX_GENAI_NATIVE_CPU_FLOOR_MODEL")
+    let model = std::env::var("NXRT_NATIVE_CPU_FLOOR_MODEL")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -355,7 +355,7 @@ fn native_cpu_decode_throughput_regression_floor_f16_on_apple_silicon() {
         sysctl_value("hw.memsize").and_then(|value| value.parse::<u64>().ok());
     let is_measurement_rig = p_cores == Some(8) && memsize == Some(32 * 1024 * 1024 * 1024);
 
-    let model = std::env::var("ONNX_GENAI_NATIVE_CPU_FLOOR_F16_MODEL")
+    let model = std::env::var("NXRT_NATIVE_CPU_FLOOR_F16_MODEL")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))

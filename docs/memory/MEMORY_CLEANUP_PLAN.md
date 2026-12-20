@@ -265,7 +265,7 @@ GPU/CPU execution splits, capture lifetime and asynchronous release ordering.
 
 `BlockQuantizedMoE` now admits dense execution only when the complete selected
 expert projection set (including an optional third projection) fits
-`ONNX_GENAI_CPU_DENSE_WEIGHT_CACHE_BYTES`. Otherwise it decodes a bounded tile per
+`NXRT_CPU_DENSE_WEIGHT_CACHE_BYTES`. Otherwise it decodes a bounded tile per
 Rayon shard and reuses it for the expert's tokens. Portable native compute uses
 up to four rows; the existing AVX2/MLAS routes retain one.
 Routing, activation, gates and accumulation share the existing implementation;
@@ -512,7 +512,7 @@ claim no new capacity, and disabled/oversize retention does not serialize
 transient operations through the cache fill gate.
 
 The common per-kernel f32 retention ceiling is `CpuWeightCacheLimits::dense_bytes`
-(default 256 MiB, read from `ONNX_GENAI_CPU_DENSE_WEIGHT_CACHE_BYTES`). The old
+(default 256 MiB, read from `NXRT_CPU_DENSE_WEIGHT_CACHE_BYTES`). The old
 block-only environment knob is removed without an alias; benchmark commands and
 current documentation use the common name. Retention and execution grants remain
 distinct: NBits may use an admitted temporary full expansion even when retention

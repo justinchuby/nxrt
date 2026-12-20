@@ -372,7 +372,7 @@ mod imp {
     pub fn timing_enabled() -> bool {
         static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *E.get_or_init(|| {
-            std::env::var("ONNX_GENAI_PROFILE_DISPATCH").is_ok_and(|v| v == "1" || v == "time")
+            std::env::var("NXRT_PROFILE_DISPATCH").is_ok_and(|v| v == "1" || v == "time")
         })
     }
 

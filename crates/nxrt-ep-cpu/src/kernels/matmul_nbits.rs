@@ -48,7 +48,7 @@ use crate::strided::numel;
 use crate::{CpuMemoryResources, DerivedWeightMemory};
 use floating_workspace::FloatingWorkspace;
 
-/// Opt-in native weight-preparation timing, gated by `ONNX_GENAI_PROFILE_MM=1`.
+/// Opt-in native weight-preparation timing, gated by `NXRT_PROFILE_MM=1`.
 mod mm_profile {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,7 +61,7 @@ mod mm_profile {
     pub fn enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
-            std::env::var("ONNX_GENAI_PROFILE_MM").is_ok_and(|v| {
+            std::env::var("NXRT_PROFILE_MM").is_ok_and(|v| {
                 let v = v.trim();
                 !v.is_empty() && v != "0"
             })
@@ -91,7 +91,7 @@ mod mm_profile {
 
 /// Overrides the bounded M=1 decode pool size; set to `0` to use the global
 /// Rayon pool as an escape hatch.
-pub(crate) const DECODE_THREADS_ENV: &str = "ONNX_GENAI_CPU_DECODE_THREADS";
+pub(crate) const DECODE_THREADS_ENV: &str = "NXRT_CPU_DECODE_THREADS";
 
 /// Process-local override set by first-class callers such as the CLI. Zero means
 /// no override, so the environment variable and automatic default still apply.
@@ -2369,7 +2369,7 @@ impl MatMulNBitsKernel {
     /// Standard-layout `B` size in bytes for this node
     /// (`[N, ceil(K / block_size), block_size * bits / 8]`), i.e. the number of
     /// packed weight bytes a prepack/dequant reads. Used only to size the
-    /// one-time prepack/dequant cost under `ONNX_GENAI_PROFILE_MM=1`.
+    /// one-time prepack/dequant cost under `NXRT_PROFILE_MM=1`.
     fn nbits_weight_bytes(&self) -> usize {
         let k_blocks = self.k.div_ceil(self.block_size);
         let blob_size = self.block_size * self.bits / 8;
@@ -2703,7 +2703,7 @@ fn configured_decode_threads() -> Option<usize> {
 
 /// The worker count for the persistent SPMD decode pool ([`crate::decode_spmd`]).
 ///
-/// It honors `ONNX_GENAI_CPU_DECODE_THREADS` when set (`0` opts out), but when
+/// It honors `NXRT_CPU_DECODE_THREADS` when set (`0` opts out), but when
 /// the variable is unset it uses a *different, higher* default than the flat
 /// pool: `default_persistent_threads` instead of the flat pool's eight-worker
 /// ceiling. Compact placement budgets the dispatcher and spawned workers
@@ -2807,7 +2807,7 @@ fn default_persistent_architecture_cap() -> Option<usize> {
 
 /// Set or clear a process-local CPU decode worker budget.
 ///
-/// This is the programmatic equivalent of `ONNX_GENAI_CPU_DECODE_THREADS`, with
+/// This is the programmatic equivalent of `NXRT_CPU_DECODE_THREADS`, with
 /// higher precedence. Call it before constructing a native decode session; pools
 /// are initialized lazily and retain their initial size for the process lifetime.
 ///
@@ -2831,7 +2831,7 @@ fn decode_threads_override() -> Option<usize> {
 /// The CPU decode thread budget, if one was configured explicitly.
 ///
 /// Returns the programmatic override set by [`set_decode_thread_budget`] when
-/// present, otherwise a positive `ONNX_GENAI_CPU_DECODE_THREADS`, otherwise
+/// present, otherwise a positive `NXRT_CPU_DECODE_THREADS`, otherwise
 /// `None`. Unlike [`configured_persistent_decode_threads`] this applies no
 /// default: `None` means "nobody asked for a specific width", which is what a
 /// caller needs to know before substituting a default of its own.
@@ -3009,10 +3009,10 @@ pub fn planned_nbits_retained_bytes(graph: &Graph) -> u64 {
 /// should be built with, given the explicit decode budget.
 ///
 /// Only an *explicit* budget bounds the global pool: the process-local override
-/// (from [`set_decode_thread_budget`]) or a positive `ONNX_GENAI_CPU_DECODE_THREADS`.
+/// (from [`set_decode_thread_budget`]) or a positive `NXRT_CPU_DECODE_THREADS`.
 /// An unset budget returns `None` so the default `available_parallelism()`
 /// sizing is left untouched (no regression to the out-of-box path); the opt-out
-/// `ONNX_GENAI_CPU_DECODE_THREADS=0` and any unparseable value likewise return
+/// `NXRT_CPU_DECODE_THREADS=0` and any unparseable value likewise return
 /// `None`. The result is clamped to `available` so a budget larger than the host
 /// never over-subscribes.
 fn resolve_rayon_global_threads(
@@ -3117,7 +3117,7 @@ pub(crate) fn try_bound_process_to_decode_budget() -> std::result::Result<(), St
     if crate::decode_affinity::explicit_decode_affinity_requested() {
         eprintln!(
             "nxrt: CPU decode budget {threads} bounds the native prefill Rayon pool; \
-             process CPU affinity is left to the explicit ONNX_GENAI_CPU_DECODE_AFFINITY setting"
+             process CPU affinity is left to the explicit NXRT_CPU_DECODE_AFFINITY setting"
         );
     } else if let Some(cpus) = crate::decode_affinity::select_budget_cpus(threads) {
         match crate::decode_affinity::set_current_thread_affinity(&cpus) {
@@ -3212,7 +3212,7 @@ fn performance_core_count() -> Option<usize> {
     }
 }
 
-/// Resolve the persistent-pool worker count from the raw `ONNX_GENAI_CPU_DECODE_THREADS`
+/// Resolve the persistent-pool worker count from the raw `NXRT_CPU_DECODE_THREADS`
 /// value and the host's logical CPU count. `Some("0")` opts out (`None`); an
 /// explicit positive count is honored (clamped to `available`); an unset or
 /// unparseable value falls back to `default_persistent_threads`.
@@ -3254,7 +3254,7 @@ fn available_parallelism() -> usize {
 /// repeating env reads or unnecessary OS queries.
 ///
 /// Once `DECODE_POOL` is built, its width is fixed for the process lifetime and
-/// returned directly. Explicit `ONNX_GENAI_CPU_DECODE_THREADS=0` opt-out (with
+/// returned directly. Explicit `NXRT_CPU_DECODE_THREADS=0` opt-out (with
 /// no programmatic override) also short-circuits in O(1). On non-Linux hosts
 /// (no per-thread affinity mask), the pre-build width is cached per thread; on
 /// Linux, pre-build calls read live `available_parallelism()` so same-thread
@@ -3344,7 +3344,7 @@ fn resolve_decode_threads_with_override(
 /// `[8, MAX_DENSE_DECODE_THREADS]`, lands inside the measured plateau on large
 /// hosts (24 workers on a 96-way 2-socket Xeon) while still using every core on
 /// small hosts. Derived purely from the logical CPU count (Rule 2, no per-model
-/// tuning); `ONNX_GENAI_CPU_DECODE_THREADS` overrides it.
+/// tuning); `NXRT_CPU_DECODE_THREADS` overrides it.
 fn default_dense_decode_threads(available: usize) -> Option<usize> {
     let available = std::num::NonZeroUsize::new(available)?.get();
     let scaled = (available / 4).max(1);
@@ -3356,7 +3356,7 @@ fn default_dense_decode_threads(available: usize) -> Option<usize> {
 }
 
 /// Resolve the dense-f32 decode pool worker count from the raw
-/// `ONNX_GENAI_CPU_DECODE_THREADS` value and the host's logical CPU count.
+/// `NXRT_CPU_DECODE_THREADS` value and the host's logical CPU count.
 /// `Some("0")` opts out (`None` → run on the global Rayon pool); an explicit
 /// positive count is honored (clamped to `available`); unset/unparseable falls
 /// back to [`default_dense_decode_threads`].
@@ -3614,7 +3614,7 @@ thread_local! {
 /// per-node sub-pool at the measured bandwidth knee; [`reserve_split_headroom`]
 /// is what then leaves room for the dispatcher, since a *fully*-subscribed split
 /// oversubscribes the cores and collapses throughput.
-/// `ONNX_GENAI_CPU_DECODE_THREADS` still overrides the count (and `0` opts out).
+/// `NXRT_CPU_DECODE_THREADS` still overrides the count (and `0` opts out).
 ///
 /// Note the per-node reserve frees one *logical* CPU rather than a physical
 /// core, so on an SMT host the on-node dispatcher gets a sibling rather than a
@@ -4128,7 +4128,7 @@ impl Drop for DecodeResidencyGuard {
 /// * `Ok(Some(pool))` -- install `f` on the decode pool; the residency flag is
 ///   set *inside* the installed closure (on the worker thread that actually runs
 ///   `f`, not the caller) and cleared by the RAII guard on exit or panic.
-/// * `Ok(None)` -- decode pool opted out (`ONNX_GENAI_CPU_DECODE_THREADS=0`); run
+/// * `Ok(None)` -- decode pool opted out (`NXRT_CPU_DECODE_THREADS=0`); run
 ///   `f` inline on the global rayon pool with the flag left `false`, so inner
 ///   `with_decode_pool` calls keep their existing global-pool behaviour.
 /// * `Err(_)` -- pool construction failed; run `f` inline with the flag `false`.
@@ -4167,11 +4167,11 @@ pub fn with_decode_pool_scope<R: Send>(
     if let Some(numa) = numa_pools() {
         if both_requested {
             report_decode_strategy_precedence(
-                "ONNX_GENAI_CPU_DECODE_AFFINITY=numa-split and the persistent \
-                 SPMD decode pool (ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL) are mutually \
+                "NXRT_CPU_DECODE_AFFINITY=numa-split and the persistent \
+                 SPMD decode pool (NXRT_CPU_DECODE_PERSISTENT_POOL) are mutually \
                  exclusive; numa-split is active because it has precedence and its two-level \
                  NUMA layout was built successfully. Set \
-                 ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL=0 to silence this if intentional",
+                 NXRT_CPU_DECODE_PERSISTENT_POOL=0 to silence this if intentional",
             );
         }
         return numa.install_scope(move || {
@@ -4194,8 +4194,8 @@ pub fn with_decode_pool_scope<R: Send>(
     if crate::decode_spmd::pools().is_some() {
         if both_requested {
             report_decode_strategy_precedence(
-                "ONNX_GENAI_CPU_DECODE_AFFINITY=numa-split and the persistent \
-                 SPMD decode pool (ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL) are mutually \
+                "NXRT_CPU_DECODE_AFFINITY=numa-split and the persistent \
+                 SPMD decode pool (NXRT_CPU_DECODE_PERSISTENT_POOL) are mutually \
                  exclusive; persistent SPMD is active because the higher-precedence \
                  numa-split layout was unavailable",
             );
@@ -4209,8 +4209,8 @@ pub fn with_decode_pool_scope<R: Send>(
     }
     if both_requested {
         report_decode_strategy_precedence(
-            "ONNX_GENAI_CPU_DECODE_AFFINITY=numa-split and the persistent SPMD \
-             decode pool (ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL) are mutually exclusive; \
+            "NXRT_CPU_DECODE_AFFINITY=numa-split and the persistent SPMD \
+             decode pool (NXRT_CPU_DECODE_PERSISTENT_POOL) are mutually exclusive; \
              neither strategy is active because no bounded decode worker count or usable \
              numa-split layout is available",
         );
@@ -4230,7 +4230,7 @@ fn with_spmd_decode_scope<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 
 /// Install the forward on the flat, bounded [`DECODE_POOL`] (the legacy decode
 /// path, used by `=0` or when the SPMD pool cannot be built). When the pool opts
-/// out (`ONNX_GENAI_CPU_DECODE_THREADS=0`) or fails to build, `f` runs on the
+/// out (`NXRT_CPU_DECODE_THREADS=0`) or fails to build, `f` runs on the
 /// global Rayon pool, preserving correctness.
 fn with_flat_decode_pool_scope<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     match DECODE_POOL.get_or_init(|| build_decode_pool(configured_decode_threads())) {
@@ -4265,7 +4265,7 @@ fn with_auto_calibrated_decode_scope<R: Send>(f: impl FnOnce() -> R + Send) -> R
 /// dense-f32 decode path. The multi-threaded MLAS GEMM behind each dense
 /// `MatMul` tiles its work across this pool's Rayon workers; the decode-residency
 /// flag makes any inner `with_decode_pool` calls run inline. When the pool
-/// opts out (`ONNX_GENAI_CPU_DECODE_THREADS=0`) or fails to build, `f` runs on
+/// opts out (`NXRT_CPU_DECODE_THREADS=0`) or fails to build, `f` runs on
 /// the global Rayon pool, preserving correctness.
 fn with_dense_decode_pool_scope<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     match DENSE_DECODE_POOL.get_or_init(|| build_decode_pool(configured_dense_decode_threads())) {
@@ -4516,7 +4516,7 @@ impl DotKernel {
         // lock and allocate on every generated token.
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
-            std::env::var("ONNX_GENAI_CPU_ARM64_INT4_DIRECT").is_ok_and(|value| {
+            std::env::var("NXRT_CPU_ARM64_INT4_DIRECT").is_ok_and(|value| {
                 let value = value.trim();
                 !value.is_empty() && value != "0"
             })
@@ -4533,7 +4533,7 @@ impl DotKernel {
         // Resolved once: see the note in `arm64_int4_direct_enabled`.
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
-            if let Ok(value) = std::env::var("ONNX_GENAI_CPU_ARM64_INT4_DIRECT") {
+            if let Ok(value) = std::env::var("NXRT_CPU_ARM64_INT4_DIRECT") {
                 let value = value.trim();
                 return !value.is_empty() && value != "0";
             }
@@ -6124,12 +6124,9 @@ fn borrowed_scales<'a>(view: &TensorView<'a>) -> Option<BorrowedScales<'a>> {
     }
 }
 
-/// A/B toggle for the register-blocked ("N-blocked") borrowed int4 decode
+/// The register-blocked ("N-blocked") borrowed int4 decode
 /// kernel that absorbs MLAS SQNBit CompFp32's activation-reuse locality without
-/// a resident packed copy. **On by default**; set
-/// `ONNX_GENAI_CPU_MM_INT4_NBLK=0` (or `off`) to fall back to the per-column
-/// path in the same binary. Production is the only writer of process state
-/// here: this is a read-only env probe, never mutated at runtime.
+/// a resident packed copy.
 ///
 /// It shipped default *off* in #1104 "until the win is measured", and then the
 /// measurement never happened, so `accuracy_level = 0` — the production
@@ -6468,7 +6465,7 @@ fn borrowed_int4_output_element(
 /// again.
 ///
 /// Measured at `4096x11008` over 5 interleaved reps, GEBP against the
-/// column-blocked route (`ONNX_GENAI_CPU_MM_INT4_GEBP=0`), with the gate forced
+/// column-blocked route, with the gate forced
 /// to 1 so both routes run at every `m`:
 ///
 /// | m | column-blocked | GEBP | GEBP / row |
@@ -6606,9 +6603,7 @@ const INT4_PREFILL_GEBP_MIN_ROWS_UNBLOCKED: usize = 1;
 /// hand the small shape a 1.37x regression at `m = 4` and 1.83x at `m = 2`; a
 /// flat `6` would give up 1.08x-2.08x on the large shape at `m = 3..5`.
 ///
-/// Reproduce with `PROBE_M_LIST=1,2,3,4,5,6,8,12` on the
-/// `int4_prefill_route_ab` bench, once with the default env and once with
-/// `ONNX_GENAI_CPU_MM_INT4_GEBP=0`.
+/// The `int4_prefill_route_ab` sweep used `PROBE_M_LIST=1,2,3,4,5,6,8,12`.
 ///
 /// Both regimes were measured on `block_size = 32` weights, which is also the
 /// smallest block the kernels that win below the crossover can take; see
@@ -6624,12 +6619,7 @@ fn int4_prefill_gebp_min_rows(packed_weight_bytes: usize, block_size: usize) -> 
     }
 }
 
-/// Kill switch for the fused-dequant GEBP prefill (issue #1117). Default **on**
-/// -- unlike the earlier `ONNX_GENAI_CPU_MM_INT4_PREFILL` probe this is a
-/// measured 15-24x win on the shapes it covers, so the burden of proof runs the
-/// other way. Set `ONNX_GENAI_CPU_MM_INT4_GEBP=0` (or `off`) to fall back to the
-/// row-serial path if a host ever disagrees. Read-only env probe -- production
-/// never mutates it at runtime.
+/// Minimum row count for the fused 8-bit prefill route.
 #[cfg(target_arch = "x86_64")]
 const INT8_PREFILL_GEBP_MIN_ROWS: usize = 2;
 
@@ -7031,13 +7021,7 @@ fn borrowed_affine_int4_matmul(
     }
 }
 
-/// Whether the x86 SIMD borrowed int4 path (issue #994) is enabled. On by
-/// default; set `ONNX_GENAI_CPU_DISABLE_INT4_SIMD=1` to fall back to the scalar
-/// unpack loop. This is an A/B escape hatch so the vectorised kernel can be
-/// diffed against the scalar reference in the *same* binary (same-run A/B is
-/// more trustworthy than a cross-build comparison). Resolved once via a
-/// `OnceLock`, mirroring `arm64_int4_direct_enabled`, so the per-token decode
-/// path never takes the process-wide env lock or allocates.
+/// Compute one borrowed int4 block dot product on x86 (#994).
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn borrowed_int4_block_dot_x86(
@@ -9657,11 +9641,6 @@ mod tests {
     /// can move a probe counter -- directly, or through a helper that does --
     /// to take the lock. It is pure text analysis, so it holds on every target
     /// including the aarch64 lanes this host cannot execute.
-    ///
-    /// `borrowed_int4_prefill_block_enabled` is in the list for the same
-    /// reason even though it moves no counter: it reads process-global env,
-    /// and a test that pins the int4 prefill route while another test flips
-    /// `ONNX_GENAI_CPU_MM_INT4_PREFILL` reads whichever won the race.
     #[test]
     fn every_probe_perturbing_test_takes_the_dispatch_lock() {
         const SOURCE: &str = include_str!("matmul_nbits.rs");
@@ -12477,12 +12456,12 @@ mod tests {
     /// `int8_matmul`). Both quantize the activation to int8 per block, which is
     /// where the band comes from, so the number below is a property of
     /// `accuracy_level = 4` rather than of either kernel. Non-Apple aarch64
-    /// defaults `ONNX_GENAI_CPU_ARM64_INT4_DIRECT` on and routes
+    /// defaults `NXRT_CPU_ARM64_INT4_DIRECT` on and routes
     /// `accuracy_level = 4` to `kai_sdot_matmul_m1`, a different quantisation
     /// scheme. That route has now been measured against this fixture and lands
     /// at `2.839095278992024e-3` -- inside the band, and bit-identical on
     /// Windows ARM64 (from the `Rust (Windows ARM64)` job log) and on Apple
-    /// aarch64 with `ONNX_GENAI_CPU_ARM64_INT4_DIRECT=1`. So the band is
+    /// aarch64 with `NXRT_CPU_ARM64_INT4_DIRECT=1`. So the band is
     /// asserted on both routes and the message names which one it measured.
     ///
     /// This previously asserted that the kai_sdot route was *not* taken, which
@@ -19199,7 +19178,7 @@ mod tests {
     ///
     /// The fix is structural, not a tolerance bump: the diversion was deleted
     /// (acc0 was its only caller, so it had no semantically valid use), so
-    /// `ONNX_GENAI_CPU_ARM64_INT4_DIRECT=1` can no longer reduce acc0 precision.
+    /// `NXRT_CPU_ARM64_INT4_DIRECT=1` can no longer reduce acc0 precision.
     /// The 8-bit sibling of this invariant is covered by
     /// [`matmulnbits_8bit_block128_execute_matches_dequant_f32_oracle`], whose
     /// SDOT routes are now gated on `accuracy_level == 4`.
@@ -19265,10 +19244,10 @@ mod tests {
     fn dispatch_gates_report_production_policy_under_cfg_test() {
         #[cfg(target_arch = "aarch64")]
         {
-            // Opt-in via ONNX_GENAI_CPU_ARM64_INT4_DIRECT; unset in CI. These
+            // Opt-in via NXRT_CPU_ARM64_INT4_DIRECT; unset in CI. These
             // kernels quantize activations to int8, so defaulting them on would
             // silently reduce accuracy_level=0 precision.
-            if std::env::var_os("ONNX_GENAI_CPU_ARM64_INT4_DIRECT").is_none() {
+            if std::env::var_os("NXRT_CPU_ARM64_INT4_DIRECT").is_none() {
                 assert!(
                     !DotKernel::arm64_int4_direct_enabled(),
                     "the aarch64 N16 SDOT direct kernels are opt-in and must stay off by default under test"
@@ -19953,7 +19932,7 @@ mod tests {
     /// precisely the one width nobody benchmarks. Every `t=1/2/4/8/16` row we
     /// publish carries a width label that, until this test, nothing verified:
     /// the harness reports the value it *requested* via
-    /// `ONNX_GENAI_CPU_DECODE_THREADS`, not the width the pool actually built.
+    /// `NXRT_CPU_DECODE_THREADS`, not the width the pool actually built.
     const BENCHMARKED_DECODE_WIDTHS: [usize; 5] = [1, 2, 4, 8, 16];
 
     /// Upper bound on the extra fully-subscribed probe width.
@@ -19971,7 +19950,7 @@ mod tests {
 
     /// Set on the realized-width child; its value is the requested width, or
     /// [`SPMD_WIDTH_CHILD_DEFAULT`] to exercise the *default* resolver instead.
-    const SPMD_WIDTH_CHILD_ENV: &str = "ONNX_GENAI_TEST_SPMD_REALIZED_WIDTH_CHILD";
+    const SPMD_WIDTH_CHILD_ENV: &str = "NXRT_TEST_SPMD_REALIZED_WIDTH_CHILD";
 
     /// Value of [`SPMD_WIDTH_CHILD_ENV`] that means "resolve the width yourself".
     ///
@@ -19982,7 +19961,7 @@ mod tests {
 
     /// Exact comma-separated CPU mask the default-width child must apply before
     /// it constructs the pool.
-    const SPMD_WIDTH_CHILD_MASK_ENV: &str = "ONNX_GENAI_TEST_SPMD_REALIZED_WIDTH_MASK";
+    const SPMD_WIDTH_CHILD_MASK_ENV: &str = "NXRT_TEST_SPMD_REALIZED_WIDTH_MASK";
 
     /// Marker for a runtime topology premise that this host cannot express.
     ///
@@ -19994,7 +19973,7 @@ mod tests {
     /// Set on a realized-width child to make it misreport its own placement.
     /// See [`placement_is_honest`] and
     /// [`a_pool_that_misreports_its_placement_is_caught_end_to_end`].
-    const PLACEMENT_DISHONEST_ENV: &str = "ONNX_GENAI_TEST_PLACEMENT_DISHONEST";
+    const PLACEMENT_DISHONEST_ENV: &str = "NXRT_TEST_PLACEMENT_DISHONEST";
 
     /// Attempts allowed for the realized-width child before a
     /// `STATUS_ACCESS_VIOLATION` is treated as a real failure.
@@ -20069,7 +20048,7 @@ mod tests {
 
     /// Set on the child half of
     /// [`a_consumed_retry_is_recorded_where_a_green_run_can_be_mined`].
-    const RETRY_RECORD_CHILD_ENV: &str = "ONNX_GENAI_TEST_RETRY_RECORD_CHILD";
+    const RETRY_RECORD_CHILD_ENV: &str = "NXRT_TEST_RETRY_RECORD_CHILD";
 
     /// Emitted by that child through `eprintln!` as the control arm.
     const RETRY_RECORD_CAPTURED_CONTROL: &str = "NXRT_ENV_RETRY_CAPTURED_CONTROL:";
@@ -22335,7 +22314,7 @@ mod tests {
     #[test]
     fn spmd_adaptive_calibrated_decode_is_bit_identical_to_flat() {
         // Token-exactness of the adaptive path: with
-        // `ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL=auto`, the calibrator may route
+        // `NXRT_CPU_DECODE_PERSISTENT_POOL=auto`, the calibrator may route
         // a decode step through the persistent pool. Because both paths are
         // token-exact (N-tile aligned, PR #110), the adaptive child's bytes must
         // be identical to the flat (`=0`) baseline. This guards the constraint

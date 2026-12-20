@@ -102,13 +102,13 @@ everything.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ONNX_GENAI_HOST_ALLOC_CACHE_BYTES` | `2147483648` (2 GiB) | Cap on total retained bytes per CPU EP. `0` disables retention entirely and restores the previous `HostAllocator` behaviour; that is also the control arm for A/B measurement. An unparseable value falls back to the default. |
+| `NXRT_HOST_ALLOC_CACHE_BYTES` | `2147483648` (2 GiB) | Cap on total retained bytes per CPU EP. `0` disables retention entirely and restores the previous `HostAllocator` behaviour; that is also the control arm for A/B measurement. An unparseable value falls back to the default. |
 
 ## Measured effect against ONNX Runtime
 
 Same binary, both arms in one interleaved `scripts/ort_ab/ab.py` invocation,
 5 trials x 9 runs x 3 warmups, medians of per-trial p50 native/ORT ratios. Lower
-is better; `nocache` is `ONNX_GENAI_HOST_ALLOC_CACHE_BYTES=0`.
+is better; `nocache` is `NXRT_HOST_ALLOC_CACHE_BYTES=0`.
 
 | Model | t | nocache | cache | change |
 |---|--:|--:|--:|--:|

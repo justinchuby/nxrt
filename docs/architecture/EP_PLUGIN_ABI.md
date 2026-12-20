@@ -25,10 +25,10 @@ Design invariants (fail-closed):
 
 Legacy plugins and C test fixtures that do not export `nxrt_ep_query_extensions_v1` fall back to individual legacy symbol probing; new plugins MUST export `nxrt_ep_query_extensions_v1`.
 
-### Runtime Discovery for First-Party CUDA Plugin (`ONNX_GENAI_CUDA_EP_LIB`)
+### Runtime Discovery for First-Party CUDA Plugin (`NXRT_CUDA_EP_LIB`)
 
 `nxrt-ep-api::abi::cuda_plugin::discover_cuda_plugin_library()` locates `libnxrt_ep_cuda_plugin.so` / `nxrt_ep_cuda_plugin.dll` in deterministic order:
-1. `ONNX_GENAI_CUDA_EP_LIB` (explicit full path override; fails closed if missing).
+1. `NXRT_CUDA_EP_LIB` (explicit full path override; fails closed if missing).
 2. Registered search roots (`set_cuda_plugin_search_paths`, e.g. installed Python wheel roots).
 3. Sibling of `current_exe()` (covers `target/{debug,release}` and colocated binary distributions).
 

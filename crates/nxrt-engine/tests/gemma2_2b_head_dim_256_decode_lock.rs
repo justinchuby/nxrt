@@ -12,7 +12,7 @@
 //! stream below was captured from the **f32** reference export and is
 //! **byte-identical** to the CPU EP and ORT streams for the same export (all
 //! three emit the same 24 token ids), and is graph-independent (identical with
-//! `ONNX_GENAI_CUDA_GRAPH=0` and `=1`).
+//! `NXRT_CUDA_GRAPH=0` and `=1`).
 //!
 //! Canonical export (persisted, reproduces this golden):
 //!   `GEMMA2_2B_CUDA_DIR=/home/justinchu/gemma2-2b-it-mobius-cpu-f32`

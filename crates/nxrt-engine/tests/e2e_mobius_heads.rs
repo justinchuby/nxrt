@@ -1,16 +1,16 @@
 //! Pinned-Mobius-head real-model smoke harness.
 //!
 //! The declarative manifest lives at `tests/e2e/mobius_heads.json`. It records
-//! the source Mobius PR head, the directory below `ONNX_GENAI_E2E_MODEL_DIR`,
+//! the source Mobius PR head, the directory below `NXRT_E2E_MODEL_DIR`,
 //! and a deterministic greedy smoke assertion for every target.
 //!
 //! This is intentionally opt-in because the exported artifacts are not
 //! versioned in this repository. Materialize each engine-ready model directory
-//! as `$ONNX_GENAI_E2E_MODEL_DIR/<artifact_subdir>` with the manifest's
+//! as `$NXRT_E2E_MODEL_DIR/<artifact_subdir>` with the manifest's
 //! `required_files`; then run:
 //!
 //! ```bash
-//! ONNX_GENAI_E2E_MODEL_DIR=/path/to/mobius-artifacts \
+//! NXRT_E2E_MODEL_DIR=/path/to/mobius-artifacts \
 //! cargo test -p nxrt-engine --test e2e_mobius_heads -- --ignored --nocapture
 //! ```
 //!
@@ -46,7 +46,7 @@ fn manifest() -> anyhow::Result<MobiusHeadManifest> {
 }
 
 fn artifact_root() -> Option<PathBuf> {
-    std::env::var_os("ONNX_GENAI_E2E_MODEL_DIR").map(PathBuf::from)
+    std::env::var_os("NXRT_E2E_MODEL_DIR").map(PathBuf::from)
 }
 
 fn model_is_present(root: &Path, model: &MobiusHead) -> bool {
@@ -87,19 +87,19 @@ fn model_is_present(root: &Path, model: &MobiusHead) -> bool {
 }
 
 #[test]
-#[ignore = "requires pinned Mobius artifacts via ONNX_GENAI_E2E_MODEL_DIR"]
+#[ignore = "requires pinned Mobius artifacts via NXRT_E2E_MODEL_DIR"]
 fn pinned_mobius_heads_generate_smoke_output() -> anyhow::Result<()> {
     let manifest = manifest()?;
     let Some(root) = artifact_root() else {
         eprintln!(
-            "skipping pinned Mobius E2E: set ONNX_GENAI_E2E_MODEL_DIR to a directory containing \
+            "skipping pinned Mobius E2E: set NXRT_E2E_MODEL_DIR to a directory containing \
              the manifest's artifact_subdir entries"
         );
         return Ok(());
     };
     if !root.is_dir() {
         eprintln!(
-            "skipping pinned Mobius E2E: ONNX_GENAI_E2E_MODEL_DIR is absent: {}",
+            "skipping pinned Mobius E2E: NXRT_E2E_MODEL_DIR is absent: {}",
             root.display()
         );
         return Ok(());

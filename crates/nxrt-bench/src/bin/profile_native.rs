@@ -26,18 +26,18 @@ use nxrt_ort::available_execution_providers;
 use nxrt_session::InferenceSession;
 use nxrt_tracer::profile;
 
-/// Honor `ONNX_GENAI_VRAM_LIMIT` in the profiler, mirroring the server CLI.
+/// Honor `NXRT_VRAM_LIMIT` in the profiler, mirroring the server CLI.
 ///
 /// The real fix for large-model residency is real CUDA device-capacity
 /// detection in the governor (so the default `Fraction(0.90)` just works), but
 /// this convenience lets an operator pin an explicit ceiling (bytes, `8GiB`,
 /// `0.9`, or `auto`) without going through the server.
 fn apply_vram_limit_env(config: &mut EngineConfig) -> Result<()> {
-    match std::env::var("ONNX_GENAI_VRAM_LIMIT") {
+    match std::env::var("NXRT_VRAM_LIMIT") {
         Ok(raw) if !raw.trim().is_empty() => {
             let limit = parse_resource_limit(raw.trim())
-                .map_err(|error| anyhow::anyhow!("invalid ONNX_GENAI_VRAM_LIMIT: {error}"))?;
-            eprintln!("profile_native: ONNX_GENAI_VRAM_LIMIT -> vram_limit={limit:?}");
+                .map_err(|error| anyhow::anyhow!("invalid NXRT_VRAM_LIMIT: {error}"))?;
+            eprintln!("profile_native: NXRT_VRAM_LIMIT -> vram_limit={limit:?}");
             config.limits.vram_limit = limit;
         }
         _ => {}
@@ -250,7 +250,7 @@ struct Args {
     /// ([`NativeDecodeSession::decode_greedy_batch`], the real captured decode
     /// step — not the stateless fused forward) across the comma-separated batch
     /// sizes in this list (e.g. `1,2,4,8`). For each `N` a fresh session is built
-    /// pinned to batch `N` (`ONNX_GENAI_NATIVE_DECODE_BATCH`), `--tokens` batch-N
+    /// pinned to batch `N` (`NXRT_NATIVE_DECODE_BATCH`), `--tokens` batch-N
     /// greedy steps are run from an empty past feeding an identical token to all
     /// `N` rows, and the weight-offload counters + CUDA-graph recapture counters
     /// are reported per shape. Because every row sees identical inputs from an
@@ -278,7 +278,7 @@ struct Args {
     /// `DecodeCudaState::extend_mask`) — every prompt is truncated to the shortest
     /// common token length `L` so all K rows step in lockstep. The tool then
     /// (1) runs each prompt **alone** at batch 1 (fresh
-    /// `ONNX_GENAI_NATIVE_DECODE_BATCH=1` session, reset between prompts),
+    /// `NXRT_NATIVE_DECODE_BATCH=1` session, reset between prompts),
     /// recording its `--tokens` greedy token stream, then (2) seeds all K
     /// genuinely-different prompts into one batch-K session (row `b` carries
     /// prompt `b`'s own tokens, position, and KV row) and runs the same
@@ -1102,7 +1102,7 @@ fn print_weight_offload_observability(emitted_tokens: u64) {
 }
 
 /// Dump the per-key weight-paging trace (#837 item 3 characterisation). Empty
-/// unless `ONNX_GENAI_WEIGHT_PAGING_KEY_TRACE` was set for the run, so this
+/// unless `NXRT_WEIGHT_PAGING_KEY_TRACE` was set for the run, so this
 /// prints nothing on a normal profile. `reads_per_step = reads / emitted_tokens`
 /// (one decode step per emitted token) is the discriminator: a bypassed key with
 /// `reads_per_step ~= 1` is read once per step, so admitting it saves its `len`
@@ -1178,7 +1178,7 @@ fn configure_ort_provider(args: &Args) -> Result<()> {
     // This single-threaded CLI sets provider selection before the process-wide
     // runtime configuration is first read while constructing ORT sessions.
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", requested_provider);
+        std::env::set_var("NXRT_EP", requested_provider);
     }
     let available_providers =
         available_execution_providers().context("query linked ONNX Runtime providers")?;
@@ -1329,7 +1329,7 @@ fn fused_tokens(prompt_tokens: &[u32], batch: usize) -> Vec<u32> {
 /// real captured decode step [`NativeDecodeSession::decode_greedy_batch`], not
 /// the stateless fused forward the stage 2a/2b sweeps measure. For each batch
 /// size `N` this rebuilds a fresh session pinned to batch `N`
-/// (`ONNX_GENAI_NATIVE_DECODE_BATCH`), runs `tokens` batch-N greedy decode steps
+/// (`NXRT_NATIVE_DECODE_BATCH`), runs `tokens` batch-N greedy decode steps
 /// from an empty past feeding an identical token to all `N` rows, and reports
 /// the weight-offload counters and the CUDA-graph recapture counters per shape.
 ///
@@ -1374,7 +1374,7 @@ fn run_native_decode_batch_sweep(
         // SAFETY: single-threaded benchmark setup; the batch extent is read once
         // at session construction below.
         unsafe {
-            std::env::set_var("ONNX_GENAI_NATIVE_DECODE_BATCH", batch.to_string());
+            std::env::set_var("NXRT_NATIVE_DECODE_BATCH", batch.to_string());
         }
         // Build the *fully governed* engine so the native decode session carries
         // the effective weight-offload policy (managed no-spill + stable-VA
@@ -1383,7 +1383,7 @@ fn run_native_decode_batch_sweep(
         // CUDA-graph capture stay ON while weights stream: the earlier bare-load
         // sweep reported a capture decline that was a harness artifact of the
         // default, not a runtime property. The batch extent is read from
-        // ONNX_GENAI_NATIVE_DECODE_BATCH during the native session load below.
+        // NXRT_NATIVE_DECODE_BATCH during the native session load below.
         let mut config = EngineConfig {
             decode_backend: EngineDecodeBackend::Native,
             decode_precision,
@@ -1595,7 +1595,7 @@ fn run_native_decode_batch_sweep(
 
     // SAFETY: single-threaded teardown.
     unsafe {
-        std::env::remove_var("ONNX_GENAI_NATIVE_DECODE_BATCH");
+        std::env::remove_var("NXRT_NATIVE_DECODE_BATCH");
     }
     Ok(())
 }
@@ -1645,7 +1645,7 @@ fn report_foreign_compute_apps(own_pid: u32) {
 /// back its native decode session mutably. Mirrors the construction in
 /// [`run_native_decode_batch_sweep`] so the weight-offload policy and stable-VA
 /// authority are the governed ones (trap #1: ask the runtime, do not tell it).
-/// The batch extent is read from `ONNX_GENAI_NATIVE_DECODE_BATCH`, which the
+/// The batch extent is read from `NXRT_NATIVE_DECODE_BATCH`, which the
 /// caller sets before invoking.
 fn build_governed_batch_engine(
     model_dir: &Path,
@@ -1820,7 +1820,7 @@ fn run_native_decode_solo_equivalence(
     // 1) Solo reference: each prompt alone at batch 1 (reset between prompts).
     // SAFETY: single-threaded benchmark setup.
     unsafe {
-        std::env::set_var("ONNX_GENAI_NATIVE_DECODE_BATCH", "1");
+        std::env::set_var("NXRT_NATIVE_DECODE_BATCH", "1");
     }
     let mut solo_engine = build_governed_batch_engine(model_dir, &device, decode_precision, 1)?;
     let solo_session = solo_engine
@@ -1840,7 +1840,7 @@ fn run_native_decode_solo_equivalence(
     // 2) Batch-K: all K prompts seeded into one session, stepping together.
     // SAFETY: single-threaded benchmark setup.
     unsafe {
-        std::env::set_var("ONNX_GENAI_NATIVE_DECODE_BATCH", batch.to_string());
+        std::env::set_var("NXRT_NATIVE_DECODE_BATCH", batch.to_string());
     }
     let mut batch_engine =
         build_governed_batch_engine(model_dir, &device, decode_precision, batch)?;
@@ -1852,7 +1852,7 @@ fn run_native_decode_solo_equivalence(
 
     // SAFETY: single-threaded teardown.
     unsafe {
-        std::env::remove_var("ONNX_GENAI_NATIVE_DECODE_BATCH");
+        std::env::remove_var("NXRT_NATIVE_DECODE_BATCH");
     }
 
     // 3) Assert each batch row reproduces its solo stream byte-for-byte.
@@ -2073,7 +2073,7 @@ fn run_native_decode_ragged_solo_equivalence(
     // 1) Solo reference: each prompt alone at batch 1 (reset between prompts).
     // SAFETY: single-threaded benchmark setup.
     unsafe {
-        std::env::set_var("ONNX_GENAI_NATIVE_DECODE_BATCH", "1");
+        std::env::set_var("NXRT_NATIVE_DECODE_BATCH", "1");
     }
     let mut solo_engine = build_governed_batch_engine(model_dir, &device, decode_precision, 1)?;
     let solo_session = solo_engine
@@ -2094,7 +2094,7 @@ fn run_native_decode_ragged_solo_equivalence(
     // 2) Ragged batch-K: all K different-length prompts seeded into one session.
     // SAFETY: single-threaded benchmark setup.
     unsafe {
-        std::env::set_var("ONNX_GENAI_NATIVE_DECODE_BATCH", batch.to_string());
+        std::env::set_var("NXRT_NATIVE_DECODE_BATCH", batch.to_string());
     }
     let mut batch_engine =
         build_governed_batch_engine(model_dir, &device, decode_precision, batch)?;
@@ -2123,7 +2123,7 @@ fn run_native_decode_ragged_solo_equivalence(
 
     // SAFETY: single-threaded teardown.
     unsafe {
-        std::env::remove_var("ONNX_GENAI_NATIVE_DECODE_BATCH");
+        std::env::remove_var("NXRT_NATIVE_DECODE_BATCH");
     }
 
     // 3) Assert each ragged batch row reproduces its solo stream byte-for-byte.
@@ -2476,7 +2476,7 @@ fn run_native_decode_mid_flight_solo_equivalence(
     // 1) Solo reference: each prompt alone at batch 1 for its own gen_target.
     // SAFETY: single-threaded benchmark setup.
     unsafe {
-        std::env::set_var("ONNX_GENAI_NATIVE_DECODE_BATCH", "1");
+        std::env::set_var("NXRT_NATIVE_DECODE_BATCH", "1");
     }
     let mut solo_engine = build_governed_batch_engine(model_dir, &device, decode_precision, 1)?;
     let solo_session = solo_engine
@@ -2501,7 +2501,7 @@ fn run_native_decode_mid_flight_solo_equivalence(
     // rest mid-flight as rows finish.
     // SAFETY: single-threaded benchmark setup.
     unsafe {
-        std::env::set_var("ONNX_GENAI_NATIVE_DECODE_BATCH", batch.to_string());
+        std::env::set_var("NXRT_NATIVE_DECODE_BATCH", batch.to_string());
     }
     let mut batch_engine =
         build_governed_batch_engine(model_dir, &device, decode_precision, batch)?;
@@ -2674,7 +2674,7 @@ fn run_native_decode_mid_flight_solo_equivalence(
     drop(batch_engine);
     // SAFETY: single-threaded teardown.
     unsafe {
-        std::env::remove_var("ONNX_GENAI_NATIVE_DECODE_BATCH");
+        std::env::remove_var("NXRT_NATIVE_DECODE_BATCH");
     }
 
     // Report the honest D2H cost of the host-logits seam.
@@ -2819,7 +2819,7 @@ fn run_native_decode_mid_flight_manager_solo_equivalence(
     // hand-driven gate's reference.
     // SAFETY: single-threaded benchmark setup.
     unsafe {
-        std::env::set_var("ONNX_GENAI_NATIVE_DECODE_BATCH", "1");
+        std::env::set_var("NXRT_NATIVE_DECODE_BATCH", "1");
     }
     let mut solo_engine = build_governed_batch_engine(model_dir, &device, decode_precision, 1)?;
     let solo_session = solo_engine
@@ -2846,7 +2846,7 @@ fn run_native_decode_mid_flight_manager_solo_equivalence(
     // host logits, and evicts finished rows.
     // SAFETY: single-threaded benchmark setup.
     unsafe {
-        std::env::set_var("ONNX_GENAI_NATIVE_DECODE_BATCH", batch.to_string());
+        std::env::set_var("NXRT_NATIVE_DECODE_BATCH", batch.to_string());
     }
     let mut batch_engine =
         build_governed_batch_engine(model_dir, &device, decode_precision, batch)?;
@@ -3014,7 +3014,7 @@ fn run_native_decode_mid_flight_manager_solo_equivalence(
     drop(batch_engine);
     // SAFETY: single-threaded teardown.
     unsafe {
-        std::env::remove_var("ONNX_GENAI_NATIVE_DECODE_BATCH");
+        std::env::remove_var("NXRT_NATIVE_DECODE_BATCH");
     }
 
     // Visibility: prove rows were admitted mid-flight (step > 0), not all at step 0.
@@ -3096,7 +3096,7 @@ fn run_steady(args: &Args, model_dir: &Path, device: NativeDecodeDevice) -> Resu
         // This single-threaded CLI sets provider selection before the process-wide
         // runtime configuration is first read while constructing the ORT session.
         unsafe {
-            std::env::set_var("ONNX_GENAI_EP", requested_provider);
+            std::env::set_var("NXRT_EP", requested_provider);
         }
     }
     let mut config = EngineConfig {
@@ -3651,10 +3651,10 @@ fn main() -> Result<()> {
     eprintln!(
         "profile_native: WEIGHT_OFFLOAD_BYTE_AWARE={:?} WEIGHT_OFFLOAD_EVICT_ORDER={:?} \
          MANAGED_WEIGHT_STREAMING={:?} CUDA_GRAPH={:?}",
-        std::env::var("ONNX_GENAI_WEIGHT_OFFLOAD_BYTE_AWARE").ok(),
-        std::env::var("ONNX_GENAI_WEIGHT_OFFLOAD_EVICT_ORDER").ok(),
-        std::env::var("ONNX_GENAI_MANAGED_WEIGHT_STREAMING").ok(),
-        std::env::var("ONNX_GENAI_CUDA_GRAPH").ok(),
+        std::env::var("NXRT_WEIGHT_OFFLOAD_BYTE_AWARE").ok(),
+        std::env::var("NXRT_WEIGHT_OFFLOAD_EVICT_ORDER").ok(),
+        std::env::var("NXRT_MANAGED_WEIGHT_STREAMING").ok(),
+        std::env::var("NXRT_CUDA_GRAPH").ok(),
     );
     if args.tokens == 0 || args.runs == 0 {
         bail!("--tokens and --runs must be greater than zero");

@@ -335,7 +335,7 @@ pub(crate) async fn admin_set_vram_limit(
 /// Stages are whatever the active decode path recorded — `ort.*` under ONNX
 /// Runtime, `native.*` under the native runtime — so the shape of the answer
 /// follows the backend without this endpoint knowing which one is in use.
-/// Empty until `ONNX_GENAI_PROFILE` is set, and empty is reported as empty
+/// Empty until `NXRT_PROFILE` is set, and empty is reported as empty
 /// rather than fabricated.
 pub(crate) async fn debug_profile(
     State(state): State<AppState>,
@@ -365,7 +365,7 @@ pub(crate) async fn debug_profile(
         .collect();
     Ok(Json(DebugProfileResponse {
         collecting: nxrt_serving::profile::enabled(),
-        note: "Stage totals accumulate across every request this process has served. Run with ONNX_GENAI_PROFILE=1 to collect them.",
+        note: "Stage totals accumulate across every request this process has served. Run with NXRT_PROFILE=1 to collect them.",
         stages,
         memory_strategy_plans,
     }))
@@ -382,7 +382,7 @@ pub(crate) async fn debug_trace() -> Json<DebugTraceResponse> {
             endpoint: PERFETTO_EXPORT_PATH,
             recorded_events,
             collecting,
-            note: "GET the endpoint for a Chrome Trace Event Format document (open in https://ui.perfetto.dev). Run with ONNX_GENAI_TRACE set to collect decode spans.",
+            note: "GET the endpoint for a Chrome Trace Event Format document (open in https://ui.perfetto.dev). Run with NXRT_TRACE set to collect decode spans.",
         },
         otlp_export: OTLP_EXPORT_STATUS,
         aggregate_profile: "/v1/debug/profile",

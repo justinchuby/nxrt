@@ -914,7 +914,7 @@ impl Executor {
                     && memo.growing_symbols == self.capture_growing_symbols
                     && memo.artifacts == self.provider_artifacts.scope()
                     && memo.collected.validity.is_current()
-                    && std::env::var_os("ONNX_GENAI_LOG_WORKSPACE_BOUND").is_none()
+                    && std::env::var_os("NXRT_LOG_WORKSPACE_BOUND").is_none()
             })
     }
 
@@ -1124,7 +1124,7 @@ impl Executor {
                     .resolve_workspace_input_shape(*value, symbols, node_id, node, index, policy),
             })
             .collect::<Result<Vec<_>>>()?;
-        if std::env::var("ONNX_GENAI_LOG_WORKSPACE_BOUND").is_ok() {
+        if std::env::var("NXRT_LOG_WORKSPACE_BOUND").is_ok() {
             for (index, planned) in planned_shapes.iter().enumerate() {
                 if let PlannedInputShape::Bounded { dims, applied } = planned {
                     eprintln!(

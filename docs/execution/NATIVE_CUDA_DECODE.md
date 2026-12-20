@@ -17,8 +17,8 @@ cargo build --locked --release -p nxrt-cli --features native-cuda --bin nxrt
 target/release/nxrt generate ./model --prompt "Hello" --device cuda
 ```
 
-Use `--device cuda:1` to choose device 1, or set `ONNX_GENAI_DEVICE` for the
-same native device selection through the environment. `ONNX_GENAI_EP`
+Use `--device cuda:1` to choose device 1, or set `NXRT_DEVICE` for the
+same native device selection through the environment. `NXRT_EP`
 configures the session's provider list; use `--device` for explicit native
 device selection.
 

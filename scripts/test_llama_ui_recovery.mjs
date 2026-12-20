@@ -43,7 +43,7 @@ const proof = {
   ],
   nativeEnvironment: {
     NXRT_ORT_LIB_DIR: "/nxrt-deliberately-missing-ort",
-    ONNX_GENAI_ORT_LIB: "/nxrt-deliberately-missing-ort/libonnxruntime.dylib",
+    NXRT_ORT_LIB: "/nxrt-deliberately-missing-ort/libonnxruntime.dylib",
   },
 };
 assert.equal(proof.upstream.commit, "c8abb2d842ab729f9a5fb819f6348fd0d62518ef");

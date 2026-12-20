@@ -1069,7 +1069,7 @@ impl Engine {
                 .any(|provider| !provider.caps.is_host()),
         )?;
 
-        // ORT CUDA graph capture is opt-in via ONNX_GENAI_CUDA_GRAPH (default
+        // ORT CUDA graph capture is opt-in via NXRT_CUDA_GRAPH (default
         // off, resolved per-EP as `ResolvedEp::graph_capture_env`): it fails with
         // unconstructed OrtValue outputs on some Foundry exports. Note that
         // requesting it is not sufficient — the decode session only captures on
@@ -1983,14 +1983,14 @@ impl Engine {
         // #1362: a prefill forward's activations scale with the tokens in it, so
         // an unchunked prompt makes peak device memory a function of prompt
         // On Native CPU, default to 1024-token prefill chunks (overridable via
-        // `ONNX_GENAI_CPU_PREFILL_CHUNK_SIZE`, `0` disables) so long-context
+        // `NXRT_CPU_PREFILL_CHUNK_SIZE`, `0` disables) so long-context
         // prompts keep intermediate activations bounded while amortizing
         // weight-streaming and per-chunk overhead.
         let effective_chunk = if native_session.inference_session().device_id().device_type
             == nxrt_ir::DeviceType::Cpu
             && !native_session.has_plugin_fused()
         {
-            match std::env::var("ONNX_GENAI_CPU_PREFILL_CHUNK_SIZE") {
+            match std::env::var("NXRT_CPU_PREFILL_CHUNK_SIZE") {
                 Ok(raw) => raw.trim().parse::<usize>().ok().filter(|&n| n > 0),
                 Err(_) => Some(1024),
             }
@@ -2094,7 +2094,7 @@ impl Engine {
             .context(
                 "the native execution provider holds a standing device pool the governor cannot \
                  grant alongside the model's other claims; lower \
-                 ONNX_GENAI_WEIGHT_OFFLOAD_DEVICE_BYTES or raise the device limit",
+                 NXRT_WEIGHT_OFFLOAD_DEVICE_BYTES or raise the device limit",
             )?;
 
         if governed_pool_bytes > 0 {
@@ -2193,7 +2193,7 @@ impl Engine {
                                 "cannot reserve {native_kv_bytes} bytes of KV for one sequence at \
                                  {max_context} tokens of context on {native_kv_tier:?}: {error}; \
                                  KV max length source: {max_context_source}; raise the limit for \
-                                 that tier, set ONNX_GENAI_CUDA_KV_MAX_LEN lower when supported, \
+                                 that tier, set NXRT_CUDA_KV_MAX_LEN lower when supported, \
                                  or re-export the model with a shorter declared context"
                             )
                         })?;
@@ -3287,7 +3287,7 @@ fn dynamic_lending_enabled() -> bool {
     nxrt_runtime_config::runtime_config().dynamic_kv_weight_lending
 }
 
-/// Whether `ONNX_GENAI_MANAGED_WEIGHT_STREAMING` forces the managed
+/// Whether `NXRT_MANAGED_WEIGHT_STREAMING` forces the managed
 /// weight-streaming path even where the WDDM shared-memory fallback would
 /// otherwise be auto-preferred (#864). Unconditional: read on every native load
 /// (any backend) so the operator override is honored regardless of features.
@@ -3394,7 +3394,7 @@ fn elastic_weight_budget_bytes(
 
 /// Environment override for the elastic-lending device headroom (issue #857).
 #[cfg(feature = "native-cuda")]
-const ELASTIC_LENDING_HEADROOM_BYTES_ENV: &str = "ONNX_GENAI_ELASTIC_LENDING_HEADROOM_BYTES";
+const ELASTIC_LENDING_HEADROOM_BYTES_ENV: &str = "NXRT_ELASTIC_LENDING_HEADROOM_BYTES";
 
 /// Default device bytes kept *unlent* below the managed no-spill limit under
 /// elastic weight lending (issue #857).
@@ -5168,13 +5168,13 @@ mod pool_sizing_tests {
     #[test]
     fn native_kv_reservation_uses_runtime_capacity_before_metadata() {
         let (max_len, source) = native_kv_reservation_max_context(
-            Some((4096, "ONNX_GENAI_CUDA_KV_MAX_LEN".into())),
+            Some((4096, "NXRT_CUDA_KV_MAX_LEN".into())),
             Some(131_072),
         )
         .expect("runtime capacity should be available");
 
         assert_eq!(max_len, 4096);
-        assert_eq!(source, "ONNX_GENAI_CUDA_KV_MAX_LEN");
+        assert_eq!(source, "NXRT_CUDA_KV_MAX_LEN");
     }
 
     #[test]

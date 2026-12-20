@@ -3074,7 +3074,7 @@ graph {name:"actual_post_decoder_target_adapter"
             let missing = logs.path().join("absent-onnxruntime-library");
             let mut child=ChildOwner(std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact","pipeline::token_policy::tests::native_interpreted_policy_executes_after_real_ort_load_refusal_in_fresh_process","--nocapture","--test-threads=1"])
-                .env(CHILD,"1").env("ONNX_GENAI_ORT_LIB",missing).env_remove("ONNX_GENAI_ORT_LIB_DIR").env_remove("NXRT_ORT_LIB_DIR")
+                .env(CHILD,"1").env("NXRT_ORT_LIB",missing).env_remove("NXRT_ORT_LIB_DIR").env_remove("NXRT_ORT_LIB_DIR")
                 .stdout(std::fs::File::create(&stdout).unwrap()).stderr(std::fs::File::create(&stderr).unwrap()).spawn().unwrap());
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             let status = loop {
@@ -3111,8 +3111,7 @@ graph {name:"actual_post_decoder_target_adapter"
         .expect("explicit ORT must fail in fresh invalid-library process");
         let message = format!("{error:#}");
         assert!(
-            message.contains("ONNX_GENAI_ORT_LIB")
-                && message.contains("absent-onnxruntime-library"),
+            message.contains("NXRT_ORT_LIB") && message.contains("absent-onnxruntime-library"),
             "{message}"
         );
         let mut engine = engine(EngineDecodeBackend::Native);

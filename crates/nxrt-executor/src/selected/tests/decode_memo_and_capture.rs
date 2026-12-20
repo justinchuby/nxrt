@@ -291,7 +291,7 @@ fn decode_plan_memo_rebuilds_and_replays() {
 /// This locks the property the memo must never violate: it changes only
 /// shape-resolution bookkeeping, never a produced byte. A full real-model
 /// engine-level lock is available by running the (ignored) decode-lock
-/// tests with `ONNX_GENAI_DECODE_MEMO=1`; this executor-level lock proves
+/// tests. This executor-level lock proves
 /// memo==non-memo bit-exactness on the real CPU kernels without a model
 /// fixture.
 #[test]

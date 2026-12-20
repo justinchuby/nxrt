@@ -8688,7 +8688,7 @@ fn the_plugin_ep_disables_the_decode_pool_in_ort() {
             return;
         }
     };
-    if std::env::var("ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL").is_ok() {
+    if std::env::var("NXRT_CPU_DECODE_PERSISTENT_POOL").is_ok() {
         eprintln!("*** SKIPPED: the environment asks for a specific pool mode ***");
         return;
     }

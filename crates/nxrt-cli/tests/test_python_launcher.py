@@ -52,23 +52,23 @@ class LauncherTests(unittest.TestCase):
         ):
             self.assertEqual(launcher.main(), 17)
         self.assertEqual(calls, [["nxrt", "version"]])
-        self.assertNotIn("ONNX_GENAI_ORT_LIB_DIR", os.environ)
+        self.assertNotIn("NXRT_ORT_LIB_DIR", os.environ)
 
     def test_installed_reference_is_ignored(self):
         capi = self.package("onnxruntime") / "capi"
         capi.mkdir()
         launcher._configure_optional_libraries()
-        self.assertNotIn("ONNX_GENAI_ORT_LIB_DIR", os.environ)
+        self.assertNotIn("NXRT_ORT_LIB_DIR", os.environ)
         self.assertNotIn("onnxruntime", sys.modules)
 
     def test_incomplete_reference_package_does_not_block_native(self):
         self.package("onnxruntime")
         launcher._configure_optional_libraries()
-        self.assertNotIn("ONNX_GENAI_ORT_LIB_DIR", os.environ)
+        self.assertNotIn("NXRT_ORT_LIB_DIR", os.environ)
 
     def test_explicit_reference_hints_are_preserved(self):
         self.package("onnxruntime")
-        for name in ("ONNX_GENAI_ORT_LIB", "ONNX_GENAI_ORT_LIB_DIR"):
+        for name in ("NXRT_ORT_LIB", "NXRT_ORT_LIB_DIR"):
             with (
                 self.subTest(name=name),
                 patch.dict(os.environ, {name: "/explicit/runtime"}, clear=True),
@@ -82,16 +82,16 @@ class LauncherTests(unittest.TestCase):
         library.touch()
         with patch.object(sys, "platform", "darwin"):
             launcher._configure_optional_libraries()
-            self.assertEqual(os.environ["ONNX_GENAI_METAL_EP_LIB"], str(library))
-            with patch.dict(os.environ, {"ONNX_GENAI_METAL_EP_LIB": ""}):
+            self.assertEqual(os.environ["NXRT_METAL_EP_LIB"], str(library))
+            with patch.dict(os.environ, {"NXRT_METAL_EP_LIB": ""}):
                 launcher._configure_optional_libraries()
-                self.assertEqual(os.environ["ONNX_GENAI_METAL_EP_LIB"], str(library))
+                self.assertEqual(os.environ["NXRT_METAL_EP_LIB"], str(library))
             with patch.dict(
-                os.environ, {"ONNX_GENAI_METAL_EP_LIB": "/explicit/plugin"}
+                os.environ, {"NXRT_METAL_EP_LIB": "/explicit/plugin"}
             ):
                 launcher._configure_optional_libraries()
                 self.assertEqual(
-                    os.environ["ONNX_GENAI_METAL_EP_LIB"], "/explicit/plugin"
+                    os.environ["NXRT_METAL_EP_LIB"], "/explicit/plugin"
                 )
         self.assertNotIn("onnxruntime_ep_mlx", sys.modules)
 
@@ -101,7 +101,7 @@ class LauncherTests(unittest.TestCase):
         with (
             patch.object(sys, "platform", "win32"),
             patch.object(os, "add_dll_directory", create=True) as add,
-            patch.dict(os.environ, {"ONNX_GENAI_ORT_LIB_DIR": str(capi)}),
+            patch.dict(os.environ, {"NXRT_ORT_LIB_DIR": str(capi)}),
         ):
             launcher._configure_optional_libraries()
         add.assert_not_called()

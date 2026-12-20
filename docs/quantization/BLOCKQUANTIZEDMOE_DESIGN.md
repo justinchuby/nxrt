@@ -467,7 +467,7 @@ still referenced by a graph.
 
 On 2026-08-27, the opt-in checkpoint proof ran all four mixed pairs on an
 idle physical A100, pinned with `CUDA_VISIBLE_DEVICES=4` and
-`ONNX_GENAI_CUDA_DEVICE=0`. It mmap-read the official UD-IQ1_S shards in place,
+`NXRT_CUDA_DEVICE=0`. It mmap-read the official UD-IQ1_S shards in place,
 then exercised the production `Executor`/device-binding path with all three
 independent gate/up/down banks, gated SiLU, `H=6144`, `I=2048`, and top-8
 routing. Low IDs 0–7, high IDs 248–255, repeated routes, broad-unique routes,

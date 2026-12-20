@@ -177,7 +177,7 @@ impl Drop for DeviceValidationSubmission {
 fn profile_ops_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("ONNX_GENAI_PROFILE_OPS").is_ok_and(|value| {
+        std::env::var("NXRT_PROFILE_OPS").is_ok_and(|value| {
             value == "1"
                 || value.eq_ignore_ascii_case("true")
                 || value.eq_ignore_ascii_case("sync")
@@ -186,15 +186,15 @@ fn profile_ops_enabled() -> bool {
     })
 }
 
-/// `ONNX_GENAI_PROFILE_OPS=sync` drains the execution provider after every
+/// `NXRT_PROFILE_OPS=sync` drains the execution provider after every
 /// node, so each op's time covers its device execution rather than only its
 /// host dispatch. Use with graph capture disabled; it serializes the device.
-/// `ONNX_GENAI_PROFILE_OPS=shapes` also drains and additionally keys each
+/// `NXRT_PROFILE_OPS=shapes` also drains and additionally keys each
 /// entry by the node's first output shape.
 fn profile_ops_sync() -> bool {
     static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SYNC.get_or_init(|| {
-        std::env::var("ONNX_GENAI_PROFILE_OPS").is_ok_and(|value| {
+        std::env::var("NXRT_PROFILE_OPS").is_ok_and(|value| {
             value.eq_ignore_ascii_case("sync") || value.eq_ignore_ascii_case("shapes")
         })
     })
@@ -203,8 +203,7 @@ fn profile_ops_sync() -> bool {
 fn profile_ops_by_shape() -> bool {
     static SHAPES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SHAPES.get_or_init(|| {
-        std::env::var("ONNX_GENAI_PROFILE_OPS")
-            .is_ok_and(|value| value.eq_ignore_ascii_case("shapes"))
+        std::env::var("NXRT_PROFILE_OPS").is_ok_and(|value| value.eq_ignore_ascii_case("shapes"))
     })
 }
 
@@ -603,7 +602,7 @@ static DENSE_PREFETCH_GAP_NODES: AtomicU64 = AtomicU64::new(0);
 static DENSE_PREFETCH_GAP_MAX: AtomicU64 = AtomicU64::new(0);
 
 pub const DENSE_WEIGHT_PREFETCH_LOOKAHEAD_ENV: &str =
-    "ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH_LOOKAHEAD_NODES";
+    "NXRT_WEIGHT_OFFLOAD_PREFETCH_LOOKAHEAD_NODES";
 const DEFAULT_DENSE_WEIGHT_PREFETCH_LOOKAHEAD_NODES: usize = 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -811,10 +810,10 @@ impl Executor {
             return Ok(());
         }
         // Observability (F5): a one-line memo activity summary when
-        // `ONNX_GENAI_DECODE_MEMO_STATS=1`, so an on-model A/B can confirm the
+        // `NXRT_DECODE_MEMO_STATS=1`, so an on-model A/B can confirm the
         // memo actually fired (`replayed>0`) rather than being silently gated out.
         if self.decode_memo_enabled
-            && std::env::var("ONNX_GENAI_DECODE_MEMO_STATS")
+            && std::env::var("NXRT_DECODE_MEMO_STATS")
                 .map(|v| matches!(v.as_str(), "1" | "true" | "on"))
                 .unwrap_or(false)
         {

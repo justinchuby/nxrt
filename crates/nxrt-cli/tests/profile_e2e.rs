@@ -29,10 +29,9 @@ fn scratch() -> tempfile::TempDir {
 fn run_cli(arguments: &[&str], environment: &[(&str, &str)]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_nxrt"))
         .args(arguments)
-        .env("ONNX_GENAI_BACKEND", "ort")
-        .env_remove("ONNX_GENAI_PROFILE")
-        .env_remove("ONNX_GENAI_TRACE")
-        .env("ONNX_GENAI_EP", "cpu")
+        .env_remove("NXRT_PROFILE")
+        .env_remove("NXRT_TRACE")
+        .env("NXRT_EP", "cpu")
         .envs(environment.iter().copied())
         .output()
         .expect("the nxrt binary must start");
@@ -101,7 +100,7 @@ fn generate_defaults_to_native_and_profiles_the_actual_backend() {
             "1",
         ],
         &[(
-            "ONNX_GENAI_ORT_LIB",
+            "NXRT_ORT_LIB",
             "/missing/nxrt-native-reference-test/onnxruntime",
         )],
     );
@@ -146,10 +145,10 @@ fn native_generate_trace_contains_execution_events_matching_the_profile_backend(
         ],
         &[
             (
-                "ONNX_GENAI_ORT_LIB",
+                "NXRT_ORT_LIB",
                 "/missing/nxrt-native-trace-reference-test/onnxruntime",
             ),
-            ("ONNX_GENAI_TRACE_VERBOSITY", "ops"),
+            ("NXRT_TRACE_VERBOSITY", "ops"),
         ],
     );
     assert!(

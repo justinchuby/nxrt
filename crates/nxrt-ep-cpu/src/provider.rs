@@ -125,7 +125,7 @@ impl std::fmt::Debug for CpuExecutionProvider {
 /// smaller to `HostAllocator` untouched, so the small-allocation path this
 /// project already measured as best-served-by-the-system-allocator is unchanged.
 ///
-/// Set `ONNX_GENAI_HOST_ALLOC_CACHE_BYTES=0` to get the old behaviour back.
+/// Set `NXRT_HOST_ALLOC_CACHE_BYTES=0` to get the old behaviour back.
 ///
 /// # Why one cache per EP rather than one per process
 ///
@@ -501,7 +501,7 @@ fn host_copy_parallel_min_bytes() -> usize {
 /// run a parallel kernel.
 ///
 /// `rayon::current_num_threads()` is the whole machine unless something bounded
-/// the global pool. `--native-threads` / `ONNX_GENAI_CPU_DECODE_THREADS` does
+/// the global pool. `--native-threads` / `NXRT_CPU_DECODE_THREADS` does
 /// bound it (`bound_process_to_decode_budget`), so reading the pool here
 /// respects an explicit budget while still capping at 8. The cap is an a priori
 /// choice, not a measured optimum - a host copy is bandwidth-bound, so widening

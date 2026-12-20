@@ -247,7 +247,7 @@ fn run_native_session(
     template: &ChatTemplate,
 ) -> Result<SessionResult> {
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cpu");
+        std::env::set_var("NXRT_EP", "cpu");
     }
 
     let mut config = EngineConfig {
@@ -370,7 +370,7 @@ fn run_ort_session(
     template: &ChatTemplate,
 ) -> Result<SessionResult> {
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cpu");
+        std::env::set_var("NXRT_EP", "cpu");
     }
 
     let available =

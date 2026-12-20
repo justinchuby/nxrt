@@ -86,7 +86,7 @@ In the strict CUDA profile, float32 `Relu` must run on CUDA device 0 with matchi
 outputs, while float64 `Gemm` must be declined. The double fixture is
 transportable and runs on CPU, so it detects an accidental CPU fallback.
 The runner's direct invocation is `conformance_runner --cuda MODEL.onnx CASE_DIR`.
-The switch enforces `ONNX_GENAI_REQUIRE_CUDA=1` even if inherited as `0` and
+The switch enforces `NXRT_REQUIRE_CUDA=1` even if inherited as `0` and
 rejects CPU or mixed placement. A graph that uses host sequence or control-flow
 dispatch is reported as `SKIP`, not as a CUDA pass or a provider decline. The
 float32 fixture binds an actual `input_0.nxrt` tensor. CUDA success includes `on CUDA:0` in the

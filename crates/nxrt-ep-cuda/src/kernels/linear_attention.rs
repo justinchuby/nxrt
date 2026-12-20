@@ -76,11 +76,11 @@ pub(crate) const FUSE_NEG_EXP_ATTR: &str = "com.microsoft.cuda_fuse_neg_exp";
 /// sum the retrieval/readout dot products in tree order rather than the serial
 /// kernel's left-to-right order, so fp32 results shift at the ULP level (still
 /// f32 accumulation) — greedy argmax is unaffected. Set
-/// `ONNX_GENAI_CUDA_DISABLE_LINATTN_WARP_COOP=1` (or `true`/`on`) to fall back to
+/// `NXRT_CUDA_DISABLE_LINATTN_WARP_COOP=1` (or `true`/`on`) to fall back to
 /// the serial kernel for A/B measurement or to de-risk a future model.
 fn linattn_warp_coop_disabled() -> bool {
     matches!(
-        crate::bench_tuning::var("ONNX_GENAI_CUDA_DISABLE_LINATTN_WARP_COOP").as_deref(),
+        crate::bench_tuning::var("NXRT_CUDA_DISABLE_LINATTN_WARP_COOP").as_deref(),
         Some("1") | Some("true") | Some("on")
     )
 }

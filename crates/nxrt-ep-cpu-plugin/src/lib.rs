@@ -183,7 +183,7 @@ fn private_block_descriptors_keep_packed_bytes_out_of_float_slots() {
 /// win. Prefill (`m > 1`) is unaffected either way: it splits the shards into
 /// row blocks, so the shard count is not a thread ceiling there.
 ///
-/// Setting `ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL` explicitly still wins, so a
+/// Setting `NXRT_CPU_DECODE_PERSISTENT_POOL` explicitly still wins, so a
 /// host that wants the pool can ask for it.
 ///
 /// This flips a default for the whole linked copy of `nxrt-ep-cpu`.

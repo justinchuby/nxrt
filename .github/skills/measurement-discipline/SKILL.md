@@ -28,7 +28,7 @@ each item, because the abstract rule is forgettable and the incident is not.
 
 The most expensive one. #834 concluded "the engine commits the full KV bucket
 eagerly" from `committed_len == capacity` — but the harness had set
-`ONNX_GENAI_KV_MIN_BUCKET = capacity`, and `kv_capacity_bucket` is
+`NXRT_KV_MIN_BUCKET = capacity`, and `kv_capacity_bucket` is
 `len.next_power_of_two().max(min_bucket).min(hard_max)`. The knob **forced** the
 observation. Re-running at the default bucket gave `committed_len = 256` with
 `max_len = 8192` — the engine commits on demand, exactly the opposite conclusion.

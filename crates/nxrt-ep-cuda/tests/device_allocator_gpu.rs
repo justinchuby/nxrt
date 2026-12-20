@@ -273,10 +273,6 @@ fn require_context(what: &str) -> Arc<CudaContext> {
 fn the_default_provider_allocates_through_the_built_in_vmm_arena() {
     use nxrt_ep_api::ExecutionProvider;
 
-    assert!(
-        std::env::var("ONNX_GENAI_CUDA_VMM").is_err(),
-        "this test must reach the arena with no opt-in; something set the removed flag"
-    );
     let provider = require_provider("the default built-in mechanism check");
     assert!(
         provider.commits_on_demand(),

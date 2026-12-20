@@ -14,9 +14,9 @@ FIXTURE = Path(__file__).resolve().parents[3] / "tests/fixtures/tiny-llm"
 @pytest.fixture
 def engine(monkeypatch, tmp_path):
     monkeypatch.setenv("ONNX_GENAI_BACKEND", "ort")
-    monkeypatch.setenv("ONNX_GENAI_EP", "cpu")
+    monkeypatch.setenv("NXRT_EP", "cpu")
     missing = str(tmp_path / "absent-reference")
-    for name in ("NXRT_ORT_LIB_DIR", "ONNX_GENAI_ORT_LIB", "ONNX_GENAI_ORT_LIB_DIR", "ORT_DYLIB_PATH"):
+    for name in ("NXRT_ORT_LIB", "NXRT_ORT_LIB_DIR", "ORT_DYLIB_PATH"):
         monkeypatch.setenv(name, missing)
     return Engine.from_dir(FIXTURE)
 

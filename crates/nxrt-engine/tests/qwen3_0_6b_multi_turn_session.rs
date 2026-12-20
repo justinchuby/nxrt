@@ -25,7 +25,7 @@
 //! huggingface-cli download justinchuby/qwen3-0.6b-onnx-genai \
 //!   --revision 38714511f57e01df01808b930168459a8e7aa9a3 --local-dir /path/to/pkg
 //!
-//! ONNX_GENAI_QWEN3_WORKFLOW_DIR=/path/to/pkg ONNX_GENAI_KV_MAX_LEN=1024 \
+//! NXRT_QWEN3_WORKFLOW_DIR=/path/to/pkg NXRT_CPU_KV_MAX_LEN=1024 \
 //!   cargo test -p nxrt-engine --test qwen3_0_6b_multi_turn_session \
 //!   -- --ignored --nocapture
 //! ```
@@ -46,11 +46,11 @@ const PINNED_METADATA_SHA256: &str =
 /// package is the wrong revision look identical, and the second is a regression
 /// reported as success.
 fn package() -> PathBuf {
-    let dir = std::env::var_os("ONNX_GENAI_QWEN3_WORKFLOW_DIR")
+    let dir = std::env::var_os("NXRT_QWEN3_WORKFLOW_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             panic!(
-                "set ONNX_GENAI_QWEN3_WORKFLOW_DIR to a checkout of \
+                "set NXRT_QWEN3_WORKFLOW_DIR to a checkout of \
                  justinchuby/qwen3-0.6b-onnx-genai@{PINNED_REVISION} (the published \
                  default revision)."
             )
@@ -91,7 +91,7 @@ fn tokens(ids: &[u32], max_new_tokens: usize) -> GenerateRequest {
 
 #[test]
 #[ignore = "requires justinchuby/qwen3-0.6b-onnx-genai@38714511 \
-            in ONNX_GENAI_QWEN3_WORKFLOW_DIR"]
+            in NXRT_QWEN3_WORKFLOW_DIR"]
 fn a_third_turn_decodes_the_conversation_and_not_its_own_prompt() -> anyhow::Result<()> {
     let mut engine = Engine::from_dir(&package(), EngineConfig::default())?;
     let opening = engine.tokenize("My name is Ada. Remember it.")?;

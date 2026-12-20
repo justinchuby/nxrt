@@ -34,8 +34,8 @@ fn requested_unavailable_execution_provider_errors_by_default() {
     let message = error.to_string();
     assert!(message.contains("CoreMLExecutionProvider"), "{message}");
     assert!(message.contains("was requested"), "{message}");
-    assert!(message.contains("ONNX_GENAI_EP=cpu"), "{message}");
-    assert!(message.contains("ONNX_GENAI_EP_FALLBACK=1"), "{message}");
+    assert!(message.contains("NXRT_EP=cpu"), "{message}");
+    assert!(message.contains("NXRT_EP_FALLBACK=1"), "{message}");
 }
 
 #[cfg(not(target_os = "macos"))]

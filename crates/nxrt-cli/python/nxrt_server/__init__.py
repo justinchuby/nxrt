@@ -17,12 +17,12 @@ def _package_directory(name: str) -> Path | None:
 
 def _configure_optional_libraries() -> None:
     """Locate the optional plugin without importing it."""
-    if sys.platform == "darwin" and not os.environ.get("ONNX_GENAI_METAL_EP_LIB"):
+    if sys.platform == "darwin" and not os.environ.get("NXRT_METAL_EP_LIB"):
         package = _package_directory("onnxruntime_ep_mlx")
         if package is not None:
             library = package / "libonnxruntime_mlx_ep.dylib"
             if library.is_file():
-                os.environ["ONNX_GENAI_METAL_EP_LIB"] = str(library)
+                os.environ["NXRT_METAL_EP_LIB"] = str(library)
 
 
 def main() -> int:

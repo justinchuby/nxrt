@@ -238,18 +238,17 @@ def main() -> None:
         )
     environment = os.environ.copy()
     for name in (
-        "ONNX_GENAI_BACKEND",
-        "ONNX_GENAI_ORT_LIB_DIR",
+        "NXRT_ORT_LIB_DIR",
         "PYTHONPATH",
         "LLAMA_API_KEY",
         "LLAMA_ARG_API_KEY_FILE",
     ):
         environment.pop(name, None)
-    environment["ONNX_GENAI_EP"] = "cpu"
+    environment["NXRT_EP"] = "cpu"
     with tempfile.TemporaryDirectory(prefix="nxrt-wheel-smoke-") as directory:
         temporary = Path(directory)
         profile = temporary / "profile.json"
-        environment["ONNX_GENAI_ORT_LIB"] = str(temporary / "missing-reference-runtime")
+        environment["NXRT_ORT_LIB"] = str(temporary / "missing-reference-runtime")
 
         def run(arguments, success=True):
             return run_command([CLI, *arguments], environment, success=success)

@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard};
 use nxrt_ir::{DataType, Graph, WeightRef};
 use nxrt_session::{InferenceSession, Tensor};
 
-const ENV_NAME: &str = "ONNX_GENAI_PROJECTION_FUSION";
+const ENV_NAME: &str = "NXRT_PROJECTION_FUSION";
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct ProjectionFusionEnv {

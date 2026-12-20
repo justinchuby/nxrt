@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 export RUST_MIN_STACK=${RUST_MIN_STACK:-16777216}
 export ORT_DYLIB_PATH=/nonexistent/nxrt-no-ort
-unset ONNX_GENAI_ORT_LIB
+unset NXRT_ORT_LIB
 lib="${CARGO_TARGET_DIR:-target}/debug"
 prefix=lib
 python=python3

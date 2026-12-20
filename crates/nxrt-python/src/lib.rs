@@ -135,7 +135,7 @@ fn cuda_execution_provider() -> PyResult<std::sync::Arc<dyn nxrt_ep_api::Executi
         |error| {
             PyRuntimeError::new_err(format!(
                 "CUDAExecutionProvider is unavailable at runtime: {error}. Install nxrt's \
-             `cuda` extra (or set ONNX_GENAI_CUDA_EP_LIB) and verify the NVIDIA driver, \
+             `cuda` extra (or set NXRT_CUDA_EP_LIB) and verify the NVIDIA driver, \
              or request \"CPUExecutionProvider\"."
             ))
         },
@@ -1908,7 +1908,7 @@ pub(crate) fn cuda_import_allocator(
     if !nxrt_ep_api::abi::cuda_plugin::probe_cuda_available(index) {
         return Err(PyRuntimeError::new_err(format!(
             "CUDA device {index} is unavailable via the dynamic CUDA plugin for zero-copy DLPack \
-             import; install `nxrt-ep-cuda` (or set ONNX_GENAI_CUDA_EP_LIB) and verify the NVIDIA driver"
+             import; install `nxrt-ep-cuda` (or set NXRT_CUDA_EP_LIB) and verify the NVIDIA driver"
         )));
     }
     let ep: Arc<dyn ExecutionProvider> = Arc::new(BorrowedCudaImportOwner {

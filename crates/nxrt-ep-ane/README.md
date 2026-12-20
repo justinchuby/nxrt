@@ -399,7 +399,7 @@ opting in.
 
 For the two Qwen2.5 Q4_0 GGUF checkpoints on M5 Ultra, compare the same
 probe with and without `--ane-linear`. Use eight Rayon threads,
-`ONNX_GENAI_PREFILL_LADDER=0`, context 512, seed IDs 100 200 300 and
+`NXRT_PREFILL_LADDER=0`, context 512, seed IDs 100 200 300 and
 `--ane-fp16 --ane-timing --fixed-attention --benchmark 2 6 1
 --prompt-lens 84,379 --last-logits --greedy-feedback`. The table reports
 warm prefill medians in ABBA order with 12 samples per cell.
@@ -688,7 +688,7 @@ number of dispatches are unchanged. The input timing now includes RMS
 arithmetic. The CPU fallback borrows space for the normalized activation
 and reuses the same executor scratch for both sequential kernels.
 
-For an A/B comparison, set both `ONNX_GENAI_CPU_DECODE_THREADS` and
+For an A/B comparison, set both `NXRT_CPU_DECODE_THREADS` and
 `RAYON_NUM_THREADS` to 20 and run the release probe four times using
 `--ane-fp16 --benchmark 1 6 16 --prompt-len 182 --last-logits` with the
 0.5B checkpoint, context and IDs above. Add `--ane-stage-input` on the
@@ -1128,7 +1128,7 @@ with open("catalog.json", "w") as dest:
     json.dump(dict(models=[dict(id=m["id"], path=m["path"])
                            for m in plan["models"]]), dest)
 PY
-export RAYON_NUM_THREADS=8 ONNX_GENAI_PREFILL_LADDER=0
+export RAYON_NUM_THREADS=8 NXRT_PREFILL_LADDER=0
 # Use the same NXRT_ML_DRIFT_BACKEND_LIBRARY as for the single-model test.
 target/release/examples/native_checkpoint_probe --serve-plan search.json \
   > measurements.jsonl && tail -1 measurements.jsonl > placement.json
@@ -1166,7 +1166,7 @@ Adaptive plans can change the prefill route per fresh request.
 When requests arrive independently, simultaneous starts and arrivals
 during generation can favor different placements. To replay the latter,
 start with the two-model search above and set the following before writing
-the JSON. Keep `ONNX_GENAI_PREFILL_LADDER=0` in both the probe and server.
+the JSON. Keep `NXRT_PREFILL_LADDER=0` in both the probe and server.
 
 ```python
 small, large = plan["models"]
@@ -1712,7 +1712,7 @@ no deployable plan. Only save the last JSON line on successful exit.
 
 The exported `cpu_cores` applies process-wide on `nxrt serve --apple-plan`.
 Omit `--cpu-cores` from the earlier server command to use it. An explicit
-flag or `ONNX_GENAI_CPU_CORES` takes precedence. A different value logs a warning. Omitting
+flag or `NXRT_CPU_CORES` takes precedence. A different value logs a warning. Omitting
 both budget fields in the probe retains the existing pool defaults.
 Worker counts do not pin threads to physical cores.
 
@@ -2304,7 +2304,7 @@ The server now exercises the selected alternate at its calibrated row
 count during plugin warmup. This allocates its program surfaces before
 readiness. Synthetic tokens never cross the KV handoff. The Host decoder
 resets after the probe, including after a failed forward. A failed reset
-stops startup. `ONNX_GENAI_SKIP_WARMUP=1` skips the entire plugin warmup,
+stops startup. `NXRT_SKIP_WARMUP=1` skips the entire plugin warmup,
 including this step. A lazy catalog pays startup cost at model load.
 
 For the dense FP16 path, Q4_0 conversion decodes one 32-value block at
@@ -3040,7 +3040,7 @@ target/release/nxrt serve target/ane-eval/qwen.gguf \
 #### Two-worker SSE measurements
 
 M5 Ultra, Qwen2.5 Instruct Q4_0, settings above with
-`ONNX_GENAI_PREFILL_LADDER=0` to keep exact prompt lengths. Send two
+`NXRT_PREFILL_LADDER=0` to keep exact prompt lengths. Send two
 concurrent POST requests to `/v1/completions` per round with 84 and 78
 input tokens, `temperature=0`, `stream=true`, `return_progress=true` and
 `max_tokens=24`. Take medians over the last 10 of 20 rounds. Decode uses

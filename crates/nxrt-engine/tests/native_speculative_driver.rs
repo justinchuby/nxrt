@@ -6,7 +6,7 @@
 //!   * A hermetic CPU test on the `tiny-native-engine` fixture that always runs
 //!     offline (token-identity + acceptance on a highly repetitive stream).
 //!   * An env-gated H200 test on the real Qwen2.5-0.5B int4 package, enabled with
-//!     `ONNX_GENAI_RUN_CUDA_SMOKE=1` exactly like
+//!     `NXRT_RUN_CUDA_SMOKE=1` exactly like
 //!     `native_decode::tests::native_cuda_verify_rewind_no_kv_corruption`.
 
 use nxrt_engine::{
@@ -98,7 +98,7 @@ fn native_prompt_lookup_respects_context_limit_cpu() -> anyhow::Result<()> {
 
 /// Env-gated H200 exit criterion on the real Qwen2.5-0.5B int4 package.
 ///
-/// Enabled with `ONNX_GENAI_RUN_CUDA_SMOKE=1`, mirroring WP1's GPU test
+/// Enabled with `NXRT_RUN_CUDA_SMOKE=1`, mirroring WP1's GPU test
 /// (`native_decode::tests::native_cuda_verify_rewind_no_kv_corruption`).
 ///
 /// IMPORTANT — bounded generation length. This model's ONNX Runtime CUDA
@@ -119,11 +119,11 @@ fn native_prompt_lookup_respects_context_limit_cpu() -> anyhow::Result<()> {
 /// speculation ships for production-length decodes.
 #[test]
 fn native_prompt_lookup_matches_plain_greedy_cuda() -> anyhow::Result<()> {
-    if std::env::var_os("ONNX_GENAI_RUN_CUDA_SMOKE").is_none() {
-        eprintln!("skipping CUDA smoke; set ONNX_GENAI_RUN_CUDA_SMOKE=1 to run");
+    if std::env::var_os("NXRT_RUN_CUDA_SMOKE").is_none() {
+        eprintln!("skipping CUDA smoke; set NXRT_RUN_CUDA_SMOKE=1 to run");
         return Ok(());
     }
-    let model_dir = std::env::var_os("ONNX_GENAI_NATIVE_SPEC_MODEL")
+    let model_dir = std::env::var_os("NXRT_NATIVE_SPEC_MODEL")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/home/justinchu/qwen2.5-0.5b-int4-onnx"));
     if !model_dir.join("model.onnx").is_file() {

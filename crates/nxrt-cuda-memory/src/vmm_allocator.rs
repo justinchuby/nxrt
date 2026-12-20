@@ -93,7 +93,7 @@ use cudarc::driver::CudaContext;
 /// now the only built-in mechanism, so there is nothing for a switch to select
 /// between: an unset flag would have to mean "use the arena" and a set one
 /// would mean the same thing.
-pub const CUDA_PHYSICAL_HANDLE_POOL_BYTES_ENV: &str = "ONNX_GENAI_CUDA_PHYSICAL_HANDLE_POOL_BYTES";
+pub const CUDA_PHYSICAL_HANDLE_POOL_BYTES_ENV: &str = "NXRT_CUDA_PHYSICAL_HANDLE_POOL_BYTES";
 
 /// Parse a retained-byte pool bound, without reading the environment.
 ///
@@ -3735,7 +3735,7 @@ mod tests {
     /// body to `true` survived every suite in the workspace, including the
     /// engine's. Its meaning also *changed* in Phase 7 — it used to require the
     /// now-deleted `ONNX_GENAI_CUDA_VMM` flag as well, so
-    /// `ONNX_GENAI_CUDA_PHYSICAL_HANDLE_POOL_BYTES` set on its own was ignored
+    /// `NXRT_CUDA_PHYSICAL_HANDLE_POOL_BYTES` set on its own was ignored
     /// and is now honoured. That change is deliberate and load-bearing: its
     /// only consumer is `engine/load.rs`'s `uses_governed_physical_pool`, which
     /// feeds `cuda_weight_startup_reservation`, and the arena now always

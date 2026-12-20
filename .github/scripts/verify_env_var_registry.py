@@ -357,6 +357,9 @@ def registry_errors(
 ) -> list[str]:
     expected = legacy | registered
     errors = []
+    for name, owner, _ in sorted(expected | set(reads)):
+        if name.startswith("ONNX_GENAI_"):
+            errors.append(f"{name} ({owner}) uses the retired prefix. Use NXRT_ instead.")
     for name, owner, scope in sorted(reads.keys() - expected):
         evidence = ", ".join(sorted(reads[name, owner, scope]))
         errors.append(f"{name} ({owner}, {scope}) read at {evidence} is not registered. "
@@ -366,7 +369,13 @@ def registry_errors(
         errors.append(f"{name} ({owner}, {scope}) has no matching reader. "
                       "Remove its registry entry or correct the owner/scope.")
     if base_legacy is not None:
-        for name, owner, _ in sorted(legacy - base_legacy):
+        # The base can predate the namespace change. Keep the owner and scope
+        # fixed so the rename cannot introduce a new legacy reader.
+        prior = {
+            (re.sub("^ONNX_GENAI_", "NXRT_", name), owner, scope)
+            for name, owner, scope in base_legacy
+        }
+        for name, owner, _ in sorted(legacy - prior):
             errors.append(f"{name} ({owner}) is a new legacy entry. Use 'registered' instead; "
                           "the legacy inventory can only shrink.")
     return errors

@@ -16,7 +16,7 @@ Cached preparation is scoped to the originating provider's workspace context;
 changing the selected pool width requires rebuilding the benchmark adapter.
 
 The complete f32 projection set of one selected expert must fit
-`ONNX_GENAI_CPU_DENSE_WEIGHT_CACHE_BYTES` to use dense execution. Otherwise the
+`NXRT_CPU_DENSE_WEIGHT_CACHE_BYTES` to use dense execution. Otherwise the
 CPU EP decodes one row per worker shard and reuses it for all grouped tokens.
 The default dense/cache path remains available for fitting experts. The change
 also removes duplicate CPU weight-contract exports; EP API owns those contracts.
@@ -45,7 +45,7 @@ The real expansion counter requires eight timed expansions for cold arms and
 zero for warm/streamed arms.
 
 Every arm sets `RAYON_NUM_THREADS=4` and
-`ONNX_GENAI_HOST_ALLOC_CACHE_FLOOR_BYTES=1048576`. The latter bypasses the existing
+`NXRT_HOST_ALLOC_CACHE_FLOOR_BYTES=1048576`. The latter bypasses the existing
 startup floor calibration, which otherwise touches roughly 512 MiB and obscures
 the weight-memory comparison in process peak RSS. It does not represent a
 startup-memory fix. The dense-cache budget is zero for streamed and 268435456
@@ -84,8 +84,8 @@ Select the resulting executable in `target/release/deps/` (not its `.d` file):
 
 ```sh
 RAYON_NUM_THREADS=4 \
-ONNX_GENAI_HOST_ALLOC_CACHE_FLOOR_BYTES=1048576 \
-ONNX_GENAI_CPU_DENSE_WEIGHT_CACHE_BYTES=0 \
+NXRT_HOST_ALLOC_CACHE_FLOOR_BYTES=1048576 \
+NXRT_CPU_DENSE_WEIGHT_CACHE_BYTES=0 \
 /path/to/bounded_expert_bench streamed 1 1024 4096 4 /tmp/streamed.f32
 ```
 

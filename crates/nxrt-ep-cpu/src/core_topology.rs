@@ -62,7 +62,7 @@
 //!   and the spread has 16. Neither arm dominates every co-tenant shape. The
 //!   deployment default therefore stays compact and leaves physical-core
 //!   headroom where SMT permits; dedicated hosts can explicitly select
-//!   `ONNX_GENAI_CPU_DECODE_PLACEMENT=spread`.
+//!   `NXRT_CPU_DECODE_PLACEMENT=spread`.
 //!
 //! Capping how many *spinning* workers live inside a mask remains a separate and
 //! still-useful lever.

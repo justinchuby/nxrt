@@ -68,7 +68,7 @@ use nxrt_session::InferenceSession;
 
 /// The native CPU EP's decode-pool width knob, read once into a `OnceLock` by
 /// the EP, so it must be set before the first session is built.
-const NATIVE_DECODE_THREADS_ENV: &str = "ONNX_GENAI_CPU_DECODE_THREADS";
+const NATIVE_DECODE_THREADS_ENV: &str = "NXRT_CPU_DECODE_THREADS";
 
 #[derive(Debug, Parser)]
 #[command(about = "Decode-shaped, gap-aware CPU benchmark with park/wake accounting")]
@@ -120,7 +120,7 @@ struct Args {
     /// host, which is what a server does.
     #[arg(long, default_value_t = 1)]
     sessions: usize,
-    /// Native CPU decode-pool width. `0` leaves `ONNX_GENAI_CPU_DECODE_THREADS`
+    /// Native CPU decode-pool width. `0` leaves `NXRT_CPU_DECODE_THREADS`
     /// exactly as inherited, which is what a user gets out of the box.
     #[arg(long, default_value_t = 0)]
     native_threads: usize,

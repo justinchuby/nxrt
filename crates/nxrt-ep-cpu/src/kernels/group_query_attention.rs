@@ -105,7 +105,7 @@ pub fn attention_split_count() -> usize {
 static GROUP_FUSION_OVERRIDE: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
 
 /// Whether the M=1 KV-group-fused decode path is enabled. **Opt-in**: set
-/// `ONNX_GENAI_GQA_GROUP_FUSED=1` (or `true`/`on`) to enable it.
+/// `NXRT_GQA_GROUP_FUSED=1` (or `true`/`on`) to enable it.
 ///
 /// The fused schedule is bit-identical and, where both gates open, is a
 /// 1.25x – 2.76x win on the attention operator, 1.31x end to end at a fixed
@@ -134,7 +134,7 @@ fn group_fusion_enabled() -> bool {
 /// Environment default for [`group_fusion_enabled`], latched on first read.
 fn group_fusion_env_default() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| match std::env::var("ONNX_GENAI_GQA_GROUP_FUSED") {
+    *ENABLED.get_or_init(|| match std::env::var("NXRT_GQA_GROUP_FUSED") {
         Ok(value) => matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "on"
@@ -492,9 +492,6 @@ fn parse_cache_size(raw: &str) -> Option<usize> {
 /// contention noise floor of +-9% measured from the no-op controls. 4 MiB is
 /// what `llc / fused_tasks` alone would admit on this host, and the measurement
 /// does not support admitting it - which is exactly why the `max` keeps 8 MiB.
-///
-/// `ONNX_GENAI_GQA_GROUP_FUSED_MIN_KV_BYTES` overrides the whole computation,
-/// including the floor, for recalibration on an unfamiliar host.
 fn group_fused_min_kv_bytes(fused_tasks: usize) -> usize {
     #[cfg(test)]
     {
@@ -1203,7 +1200,7 @@ fn write_decode_output(out: &mut TensorMut, data: &[f32]) -> Result<()> {
     write_dense_f32_narrow("GroupQueryAttention", out, data)
 }
 
-// ── temporary within-GQA phase profiling (gated by ONNX_GENAI_PROFILE_GQA) ────
+// ── temporary within-GQA phase profiling (gated by NXRT_PROFILE_GQA) ────
 #[cfg(feature = "gqa_phase_profile")]
 mod phase_prof {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1218,7 +1215,7 @@ mod phase_prof {
 
     pub fn enabled() -> bool {
         static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *E.get_or_init(|| std::env::var("ONNX_GENAI_PROFILE_GQA").is_ok_and(|v| v == "1"))
+        *E.get_or_init(|| std::env::var("NXRT_PROFILE_GQA").is_ok_and(|v| v == "1"))
     }
 
     pub struct Phase(Option<(Instant, &'static AtomicU64)>);
@@ -2172,7 +2169,7 @@ impl Kernel for GroupQueryAttentionKernel {
         // `group_fusion_saturates_pool` and `group_fusion_pays_for_traffic`.
         //
         // Measured end to end on Qwen3-0.6B-int4 at ~11.8k context with
-        // `ONNX_GENAI_CPU_DECODE_THREADS=8` (the only batch-1 configuration on a
+        // `NXRT_CPU_DECODE_THREADS=8` (the only batch-1 configuration on a
         // 16-core host where both gates open): median per-pair ratio 1.31x over
         // 5 interleaved trials, token output identical in every run. Note this
         // does not beat the *default* 16-worker per-head config (129 ms/token) —
@@ -4919,7 +4916,7 @@ mod tests {
     /// must stay opt-in. Guards against someone flipping the default back.
     #[test]
     fn group_fusion_is_opt_in_by_default() {
-        if std::env::var("ONNX_GENAI_GQA_GROUP_FUSED").is_ok() {
+        if std::env::var("NXRT_GQA_GROUP_FUSED").is_ok() {
             // The caller opted in for this process; nothing to assert.
             return;
         }
@@ -4928,7 +4925,7 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert!(
             !group_fusion_enabled(),
-            "KV-group-fused decode must stay opt-in (ONNX_GENAI_GQA_GROUP_FUSED=1)"
+            "KV-group-fused decode must stay opt-in (NXRT_GQA_GROUP_FUSED=1)"
         );
     }
 

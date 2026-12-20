@@ -2314,7 +2314,7 @@ mod ready_backstop_tests {
 
     /// Selects child mode for [`ready_leak_child`].
     #[cfg(target_os = "linux")]
-    const READY_LEAK_CHILD_ENV: &str = "ONNX_GENAI_TEST_TASK_POOL_READY_LEAK_CHILD";
+    const READY_LEAK_CHILD_ENV: &str = "NXRT_TEST_TASK_POOL_READY_LEAK_CHILD";
 
     /// Child half of [`a_failed_build_leaves_no_workers_running`].
     #[test]

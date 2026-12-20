@@ -100,7 +100,7 @@ def launch(binary, tokens, reps, cpus):
         "PROBE_MODEL": MODEL, "PROBE_BLOCK": str(BLOCK),
         "PROBE_ACCURACY": str(ACC), "PROBE_SESSIONS": str(SESSIONS),
         "PROBE_TOKENS": str(tokens), "PROBE_REPS": str(reps),
-        "ONNX_GENAI_CPU_DECODE_THREADS": str(WIDTH),
+        "NXRT_CPU_DECODE_THREADS": str(WIDTH),
     })
     r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
     busy0 = cpu_busy(cpus)

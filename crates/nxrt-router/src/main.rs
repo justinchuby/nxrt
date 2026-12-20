@@ -23,7 +23,7 @@ const POLL_TIMEOUT: Duration = Duration::from_secs(2);
 )]
 struct Cli {
     /// Path to the router YAML config (see docs/architecture/DESIGN.md §34.11).
-    #[arg(long, env = "ONNX_GENAI_ROUTER_CONFIG")]
+    #[arg(long, env = "NXRT_ROUTER_CONFIG")]
     config: PathBuf,
 
     /// Override the `listen` address from the config (host:port).

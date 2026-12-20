@@ -1,7 +1,9 @@
 # CPU matmul performance vs ONNX Runtime
 
 > This living journal preserves measurements and implementation notes from their
-> original revisions. References below to the "current tree", MLAS routes or
+> original revisions. The CPU routing overrides used for the historical A/B
+> measurements below have been removed.
+> References below to the "current tree", MLAS routes or
 > optional MLAS features refer to those revisions; the MLAS integration has now
 > been removed. Original numerical results remain historical, and do not establish
 > current native performance. See [current native validation](CPU_MLAS_MIGRATION.md).

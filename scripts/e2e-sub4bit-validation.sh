@@ -119,7 +119,7 @@ probe = """    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut
             BlockFormat::Iq4Xs => Some(&PROBED_IQ4_XS),
             _ => None,
         };
-        if std::env::var_os("ONNX_GENAI_BLOCK_QUANT_PROBE").is_some()
+        if std::env::var_os("NXRT_BLOCK_QUANT_PROBE").is_some()
             && probe.is_some_and(|probe| probe.set(()).is_ok())
         {
             eprintln!(
@@ -143,11 +143,11 @@ use nxrt_ort::Tokenizer;
 
 #[test]
 fn real_gguf_sub4bit_generates_coherently() -> anyhow::Result<()> {
-    let model_dir = PathBuf::from(std::env::var("ONNX_GENAI_E2E_SUB4BIT_MODEL")?);
+    let model_dir = PathBuf::from(std::env::var("NXRT_E2E_SUB4BIT_MODEL")?);
     let prompt = "The capital of France is";
     let tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))?;
     let prompt_tokens = tokenizer.encode(prompt)?;
-    let max_new_tokens = std::env::var("ONNX_GENAI_E2E_SUB4BIT_MAX")?.parse()?;
+    let max_new_tokens = std::env::var("NXRT_E2E_SUB4BIT_MAX")?.parse()?;
     let options = GenerateOptions {
         max_new_tokens,
         temperature: 0.0,
@@ -184,9 +184,9 @@ RS
 
 echo "Running native CPU generation; temporary diagnostic patches will be restored."
 CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
-ONNX_GENAI_E2E_SUB4BIT_MODEL="$MODEL_DIR" \
-ONNX_GENAI_E2E_SUB4BIT_MAX="$MAX_NEW_TOKENS" \
-ONNX_GENAI_BLOCK_QUANT_PROBE=1 \
+NXRT_E2E_SUB4BIT_MODEL="$MODEL_DIR" \
+NXRT_E2E_SUB4BIT_MAX="$MAX_NEW_TOKENS" \
+NXRT_BLOCK_QUANT_PROBE=1 \
   cargo test --release \
     --manifest-path "$ROOT/Cargo.toml" \
     -p nxrt-engine \

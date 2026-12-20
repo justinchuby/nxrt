@@ -99,9 +99,9 @@ def run(args):
     token_args = list(map(str, args.tokens))
     native_run.extend(token_args)
     llama_run.extend(token_args)
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("ONNX_GENAI_", "NXRT_"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NXRT_")}
     thread_env = {
-        "ONNX_GENAI_CPU_DECODE_THREADS": str(args.threads),
+        "NXRT_CPU_DECODE_THREADS": str(args.threads),
         "RAYON_NUM_THREADS": str(args.threads),
     }
     env.update(thread_env)

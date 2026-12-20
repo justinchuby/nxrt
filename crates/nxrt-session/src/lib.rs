@@ -266,7 +266,7 @@ mod error {
             "the heterogeneous executor cannot run this graph or API safely: \
              {placement_summary}. The first #603 execution slice supports fully-static, \
              tensor-only acyclic graphs through ordinary run/run_outputs; unset \
-             ONNX_GENAI_HETERO if you opted into mixed numeric placement"
+             NXRT_HETERO if you opted into mixed numeric placement"
         )]
         HeterogeneousExecutionUnsupported { placement_summary: String },
 
@@ -1922,7 +1922,7 @@ pub fn load_cuda_plugin_provider(
         None => PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
     };
     // SAFETY: `discover_cuda_plugin_library` resolved a local first-party CUDA
-    // plugin image (or explicit absolute `ONNX_GENAI_CUDA_EP_LIB` override).
+    // plugin image (or explicit absolute `NXRT_CUDA_EP_LIB` override).
     // `staged_device` preserves CPU fallback for unclaimed operators while
     // dispatching claimed subgraphs on CUDA.
     let spec = unsafe {
@@ -2640,7 +2640,7 @@ impl InferenceSession {
     /// Build a session from in-memory IR with explicitly ordered native providers.
     ///
     /// The ordered path prefers a whole-graph provider. Numeric partitioning
-    /// still requires `ONNX_GENAI_HETERO=1` and the supported static subset.
+    /// still requires `NXRT_HETERO=1` and the supported static subset.
     pub fn from_graph_with_providers(
         mut graph: nxrt_ir::Graph,
         weights: std::sync::Arc<nxrt_loader::WeightStore>,
@@ -2981,7 +2981,7 @@ impl InferenceSession {
     }
 
     /// How many times the single-trip `Scan` inline dual-path
-    /// (`ONNX_GENAI_SCAN_INLINE_SINGLE_TRIP`) engaged over this session's
+    /// (`NXRT_SCAN_INLINE_SINGLE_TRIP`) engaged over this session's
     /// lifetime. `> 0` after a decode run proves the runtime `trip_count == 1`
     /// inline path actually fired (not a silently gated-out pass); an on-model
     /// flag-on/flag-off A/B reads this alongside the token stream to prove the

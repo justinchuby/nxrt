@@ -548,7 +548,7 @@ arithmetic. Explicit `q8_0` arithmetic has its own packed-dot, scratch and numer
 contract in [PACKED_ACTIVATION_ARITHMETIC.md](PACKED_ACTIVATION_ARITHMETIC.md).
 
 `BlockQuantizedMoE` admits a complete expert's FC1/FC2/optional-FC3 f32 set only
-when it fits `ONNX_GENAI_CPU_DENSE_WEIGHT_CACHE_BYTES` (default 256 MiB). Constant
+when it fits `NXRT_CPU_DENSE_WEIGHT_CACHE_BYTES` (default 256 MiB). Constant
 projections use the existing kernel-local dense LRU. If the complete set does
 not fit, the kernel reuses a bounded decoded tile for all tokens in the group:
 up to four rows per shard for portable native compute, one for AVX2/MLAS. Budget zero selects this streamed path without

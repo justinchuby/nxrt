@@ -84,7 +84,7 @@ fn qwen3_0_6b_native_cuda_is_coherent_and_matches_ort_for_32_tokens() -> anyhow:
     }
 
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cuda");
+        std::env::set_var("NXRT_EP", "cuda");
     }
     let providers = nxrt_ort::available_execution_providers()?;
     assert!(

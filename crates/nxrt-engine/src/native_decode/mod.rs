@@ -199,7 +199,7 @@ pub struct NativeDecodeCudaOptions {
     pub weight_offload_stable_va: Option<bool>,
 
     /// Persistent decode batch extent, i.e. how many sequences one fused forward
-    /// advances (#750). `None` defers to `ONNX_GENAI_NATIVE_DECODE_BATCH`, which
+    /// advances (#750). `None` defers to `NXRT_NATIVE_DECODE_BATCH`, which
     /// itself defaults to `1`.
     ///
     /// This exists so batch-N can be *requested* rather than only enabled by an
@@ -3290,7 +3290,7 @@ impl NativeDecodeSession {
     /// Batch-N greedy decode step (stage 2b-impl-4, #750). Steps the pinned
     /// `batch` sequences together — one token per sequence — and returns the
     /// `batch` selected token ids. Requires a CUDA decode session pinned at the
-    /// same batch extent (via `ONNX_GENAI_NATIVE_DECODE_BATCH`) whose logits
+    /// same batch extent (via `NXRT_NATIVE_DECODE_BATCH`) whose logits
     /// binding supports the device-argmax fast path; otherwise it errors. This is
     /// the reachable batch-N exercise seam (the single-sequence generation driver
     /// is unchanged and stays the batch-1 byte-identity reference); it is used by
@@ -3421,7 +3421,7 @@ impl NativeDecodeSession {
     }
 
     /// The pinned persistent-decode batch extent (1 unless
-    /// `ONNX_GENAI_NATIVE_DECODE_BATCH` requested batch-N and a CUDA session was
+    /// `NXRT_NATIVE_DECODE_BATCH` requested batch-N and a CUDA session was
     /// built). Lets a harness confirm the session actually bound the batch grid.
     pub fn native_decode_batch(&self) -> usize {
         self.cuda.as_ref().map(DecodeCudaState::batch).unwrap_or(1)
@@ -4353,7 +4353,7 @@ const PLUGIN_PADDED_PREFILL_BUCKETS: &[usize] = &[
 ];
 
 fn plugin_prefill_ladder_enabled() -> bool {
-    std::env::var_os("ONNX_GENAI_PREFILL_LADDER").is_none_or(|value| value != "0")
+    std::env::var_os("NXRT_PREFILL_LADDER").is_none_or(|value| value != "0")
 }
 
 pub(super) fn padded_prefill_bucket(

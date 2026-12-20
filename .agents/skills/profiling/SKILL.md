@@ -61,17 +61,17 @@ kernel-sum report to find the dominant kernel (the % to attack).
 ## Per-op timing (no Nsight, CPU or CUDA)
 
 ```bash
-ONNX_GENAI_PROFILE_OPS=1 profile_native --model <dir> --ep <cpu|cuda> --steady --runs 3 --tokens 128
+NXRT_PROFILE_OPS=1 profile_native --model <dir> --ep <cpu|cuda> --steady --runs 3 --tokens 128
 ```
 
 `executor.rs` prints per-op-type total_ms/percent/calls per forward pass to
 stderr — a fast way to find which op-type dominates before reaching for Nsight.
 Those times are **host dispatch** only: with asynchronous launches a GPU op's
 device time lands on whichever later op blocks. On a box without Nsight, set
-`ONNX_GENAI_PROFILE_OPS=sync` (with `ONNX_GENAI_CUDA_GRAPH=0`) to drain the
+`NXRT_PROFILE_OPS=sync` (with `NXRT_CUDA_GRAPH=0`) to drain the
 provider after every node so each op type is charged its own device time; the
 per-node drain adds a fixed ~10-20 us per node, so compare op types, not the
-absolute total. `ONNX_GENAI_PROFILE_OPS=shapes` drains the same way and keys
+absolute total. `NXRT_PROFILE_OPS=shapes` drains the same way and keys
 each row by op type plus first-output shape, which separates e.g. the prefill
 `[512, 8192]` FFN projection from the `[512, 3072]` ones; profile a fixed-length
 prefill with `--prompt-file crates/nxrt-bench/testdata/long-prompt.txt
