@@ -68,12 +68,12 @@ impl Fixture {
         Ok(path)
     }
     fn executor(&self, delta: usize) -> anyhow::Result<NativeEagleExecutor> {
-        self.executor_mode(delta, nxrt_ort::Eagle3DraftKvMode::GrowCache)
+        self.executor_mode(delta, nxrt_metadata::ProposalCacheMode::GrowCache)
     }
     fn executor_mode(
         &self,
         delta: usize,
-        kv_mode: nxrt_ort::Eagle3DraftKvMode,
+        kv_mode: nxrt_metadata::ProposalCacheMode,
     ) -> anyhow::Result<NativeEagleExecutor> {
         let path = self.root.path().join("eagle.onnx.textproto");
         write_head(&path, delta)?;
@@ -82,7 +82,7 @@ impl Fixture {
     fn executor_from_head_file(
         &self,
         path: &Path,
-        kv_mode: nxrt_ort::Eagle3DraftKvMode,
+        kv_mode: nxrt_metadata::ProposalCacheMode,
     ) -> anyhow::Result<NativeEagleExecutor> {
         let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
             onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
@@ -666,7 +666,7 @@ fn engine_with_projection(
             token_map: None,
             vocab_size: 3,
             hidden_size: 3,
-            kv_mode: nxrt_ort::Eagle3DraftKvMode::GrowCache,
+            kv_mode: nxrt_metadata::ProposalCacheMode::GrowCache,
             num_speculative_tokens: 3,
         })
     } else {
@@ -1071,7 +1071,7 @@ fn eagle_capture_restore_share_the_original_cache_backing_until_last_owner_drops
 fn eagle_hidden_threaded_forwards_keep_one_original_owner_for_the_unchanged_empty_cache()
 -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
-    let executor = fixture.executor_mode(0, nxrt_ort::Eagle3DraftKvMode::HiddenThreaded)?;
+    let executor = fixture.executor_mode(0, nxrt_metadata::ProposalCacheMode::HiddenThreaded)?;
     let mut target = fixture.decoder(1)?;
     let context = [0, 1];
     let seed = selected(&target.decode(&context, 0)?)?;
@@ -1117,7 +1117,7 @@ fn eagle_declared_feature_inventory_executes_one_two_and_four_actual_target_port
             token_map: None,
             vocab_size: 3,
             hidden_size: 3,
-            kv_mode: nxrt_ort::Eagle3DraftKvMode::GrowCache,
+            kv_mode: nxrt_metadata::ProposalCacheMode::GrowCache,
             num_speculative_tokens: 2,
         };
         crate::config::validate_eagle3_config(&config)?;
@@ -1557,7 +1557,7 @@ fn eagle_complete_file_binds_all_loaded_embedding_map_feature_and_mode_assets_be
             token_map: Some(map.clone()),
             vocab_size: 4,
             hidden_size: 3,
-            kv_mode: nxrt_ort::Eagle3DraftKvMode::GrowCache,
+            kv_mode: nxrt_metadata::ProposalCacheMode::GrowCache,
             num_speculative_tokens: 3,
         };
         let load = |config: crate::Eagle3Config| {
@@ -1589,7 +1589,7 @@ fn eagle_complete_file_binds_all_loaded_embedding_map_feature_and_mode_assets_be
                     .collect::<Vec<_>>(),
             )?,
             2 => config.target_hidden_outputs.reverse(),
-            _ => config.kv_mode = nxrt_ort::Eagle3DraftKvMode::HiddenThreaded,
+            _ => config.kv_mode = nxrt_metadata::ProposalCacheMode::HiddenThreaded,
         }
         let mut bytes = Vec::new();
         let limits = crate::native_decode::NativeStateFileLimits::default();
@@ -1681,7 +1681,7 @@ fn per_cache_axis_executor(fixture: &Fixture, path: &Path) -> anyhow::Result<Nat
         None,
         hidden_names(),
         Eagle3DecodeOptions {
-            kv_mode: nxrt_ort::Eagle3DraftKvMode::GrowCache,
+            kv_mode: nxrt_metadata::ProposalCacheMode::GrowCache,
             batch_size: 1,
         },
         fixture.scope.clone(),
@@ -1896,7 +1896,8 @@ fn eagle_graph_failures_name_actual_component_and_retain_session_cause() -> anyh
     );
     let source = source.replacen(original, " initializer {name:\"bad_indices\" data_type:7 dims:3 int64_data:9 int64_data:9 int64_data:9}\n node {name:\"eagle_bad_gather\" op_type:\"Gather\" input:\"scores\" input:\"bad_indices\" output:\"draft_logits\" attribute {name:\"axis\" type:INT i:2}}", 1);
     std::fs::write(&path, source)?;
-    let model = fixture.executor_from_head_file(&path, nxrt_ort::Eagle3DraftKvMode::GrowCache)?;
+    let model =
+        fixture.executor_from_head_file(&path, nxrt_metadata::ProposalCacheMode::GrowCache)?;
     let mut target = fixture.decoder(1)?;
     let context = [0, 1];
     let seed = selected(&target.decode(&context, 0)?)?;

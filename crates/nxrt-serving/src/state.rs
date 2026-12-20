@@ -1012,7 +1012,7 @@ fn build_selected_handle(
         selected_config.engine_config.package_variant = spec.package_variant.clone();
     }
     let config = &selected_config;
-    let selection = nxrt_ort::ModelPackageSelection {
+    let selection = onnx_model_package::SelectionRequest {
         variant: config.engine_config.package_variant.clone(),
         ..Default::default()
     };
@@ -1048,7 +1048,7 @@ fn build_selected_handle(
     }
     let package = if let Some(prepared) = &prepared {
         Some(prepared.model_directory().clone())
-    } else if nxrt_ort::is_model_package_directory(model_dir) {
+    } else if onnx_model_package::is_model_package_directory(model_dir) {
         Some(
             ModelDirectory::load_with_package_selection(model_dir, &selection)
                 .context("resolve model-package variant before loading its serving contracts")?,

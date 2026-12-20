@@ -534,7 +534,7 @@ pub(crate) struct MtpModel {
     pub(crate) embedder: MtpEmbedder,
     pub(crate) lm_head: MtpLmHead,
     pub(crate) hidden_output: String,
-    pub(crate) kv_mode: nxrt_ort::MtpDraftKvMode,
+    pub(crate) kv_mode: nxrt_metadata::ProposalCacheMode,
     pub(crate) num_speculative_tokens: usize,
 }
 
@@ -674,7 +674,7 @@ impl MtpModel {
     fn proposer_from_parts(
         session: &MtpHeadModel,
         config: &ResolvedMtpConfig,
-        kv_mode: nxrt_ort::MtpDraftKvMode,
+        kv_mode: nxrt_metadata::ProposalCacheMode,
         embedder: MtpEmbedder,
         lm_head: MtpLmHead,
     ) -> anyhow::Result<crate::speculative::MtpProposer<'static, MtpEmbedder, MtpLmHead>> {
@@ -705,7 +705,7 @@ pub(crate) struct Eagle3Model {
     pub(crate) embedder: LinearEmbedder,
     pub(crate) token_map: Option<Vec<TokenId>>,
     pub(crate) hidden_outputs: Vec<String>,
-    pub(crate) kv_mode: nxrt_ort::Eagle3DraftKvMode,
+    pub(crate) kv_mode: nxrt_metadata::ProposalCacheMode,
     pub(crate) num_speculative_tokens: usize,
 }
 
@@ -850,7 +850,7 @@ impl Engine {
             ) {
                 tracing::warn!(error = %err, "startup plugin warmup S=1 greedy failed");
             } else if max_ctx >= 2 {
-                let sample_params = nxrt_ort::DeviceSampleParams {
+                let sample_params = nxrt_ir::sample_logits::DeviceSampleParams {
                     temperature: 0.8,
                     top_k: 40,
                     top_p: 0.95,

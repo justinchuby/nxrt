@@ -2,6 +2,9 @@
 //!
 //! Implements the spec from <https://github.com/onnx/onnx/issues/8184>
 
+mod draft_cache;
+pub use draft_cache::ProposalCacheMode;
+
 /// The spelling of the base schema version that emitters stamp.
 ///
 /// It stays `v1` because that is what every writer in this repository already
@@ -76,13 +79,13 @@ pub use schema::{
     KeyedWeightFileSpec, KeyedWeightFormat, KvCacheLayout, KvNamedLayout, KvOwnership, KvStrideDim,
     LayerIndices, LiteralValue, LoopStatePair, LoraTargetDescriptor, LoraTargetManifest,
     LoraTargetSlice, MediaContainer, MediaDelivery, MediaEncoding, MediaOutputContract,
-    MetadataExtension, ModelCapabilities, MtpConditioningInitialization, MtpHiddenStateLayout,
-    MtpKernelStateLifetime, MtpProposalState, OutputStage, OwnershipLevel, PACK_OFFSETS_CONTENT,
+    MetadataExtension, ModelCapabilities, OutputStage, OwnershipLevel, PACK_OFFSETS_CONTENT,
     PACK_OWNER_CONTENT, PackageFacts, PackedSpokenPolicy, PipelineSpec, PixelValueRange,
     PoolingKind, PortRole, PositionProgram, PreprocessingSpec, ProfileRequirement,
-    QuantizationIntent, RealtimeInputs, RealtimeMode, RealtimeSelections, RealtimeSpec,
-    RealtimeTextFraming, RuntimeInputRole, ScalarValue, SemanticInputRole, SequenceInputKind,
-    SequenceLengthScalarBroadcast, ServingServiceContract, SessionContinuation,
+    ProposalConditioningInitialization, ProposalHiddenLayout, ProposalKernelStateLifetime,
+    ProposalState, QuantizationIntent, RealtimeInputs, RealtimeMode, RealtimeSelections,
+    RealtimeSpec, RealtimeTextFraming, RuntimeInputRole, ScalarValue, SemanticInputRole,
+    SequenceInputKind, SequenceLengthScalarBroadcast, ServingServiceContract, SessionContinuation,
     SessionLeaseContract, SessionMutationPolicy, ShapeRecurrence, SpeculativeAcceptedPath,
     SpeculativeContract, SpeculativeProposalExecution, SpeculativeRecurrenceBinding,
     SpeculativeValueRef, SpeculativeVerification, SpeculativeVocabulary, StateAliasing,

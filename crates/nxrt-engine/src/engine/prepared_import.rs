@@ -751,7 +751,7 @@ impl PreparedModel {
         path: &Path,
         config: &EngineConfig,
         session_options: &SessionOptions,
-        selection: &nxrt_ort::ModelPackageSelection,
+        selection: &onnx_model_package::SelectionRequest,
         provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
         control: ModelLoadControl,
     ) -> anyhow::Result<Arc<Self>> {

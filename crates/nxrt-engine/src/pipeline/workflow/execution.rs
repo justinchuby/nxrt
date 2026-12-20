@@ -277,7 +277,7 @@ impl WorkflowRuntime {
                 ..
             } => {
                 let stage_started = std::time::Instant::now();
-                let mut component_span = nxrt_ort::profile::Span::new("workflow.component");
+                let mut component_span = nxrt_decode::profile::Span::new("workflow.component");
                 if component_span.is_tracing() {
                     component_span.set_arg("component", component.clone());
                 }

@@ -210,8 +210,8 @@ impl EaglePhysical {
         let steps = state.0.history.len() - state.0.anchor.len();
         let active = !state.0.anchor.is_empty();
         let cache_steps = match self.session.mode() {
-            nxrt_ort::Eagle3DraftKvMode::GrowCache => steps,
-            nxrt_ort::Eagle3DraftKvMode::HiddenThreaded => 0,
+            nxrt_metadata::ProposalCacheMode::GrowCache => steps,
+            nxrt_metadata::ProposalCacheMode::HiddenThreaded => 0,
         };
         anyhow::ensure!(
             state.0.cache.len() == cache_steps

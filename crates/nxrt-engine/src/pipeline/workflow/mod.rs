@@ -946,7 +946,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             Option<&dyn WorkflowNodeHost>,
         ) -> anyhow::Result<()>,
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
-        let _pass_span = nxrt_ort::profile::Span::new("workflow.pass");
+        let _pass_span = nxrt_decode::profile::Span::new("workflow.pass");
         #[cfg(not(feature = "native-backend"))]
         {
             self.execute_controlled_pass_inner(host, before_commit)

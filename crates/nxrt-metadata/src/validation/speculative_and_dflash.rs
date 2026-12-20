@@ -513,7 +513,7 @@ pub(super) fn validate_speculative_rollback(
             crate::schema::SpeculativeProposalExecution::Block => {}
             crate::schema::SpeculativeProposalExecution::Chained { .. } => {}
             crate::schema::SpeculativeProposalExecution::DflashFlatBlock { .. } => {}
-            crate::schema::SpeculativeProposalExecution::Mtp {
+            crate::schema::SpeculativeProposalExecution::RecurrentHead {
                 target_hidden,
                 target_hidden_input,
                 token_embedding_input,
@@ -549,7 +549,7 @@ pub(super) fn validate_speculative_rollback(
                     "speculative.proposal_execution.hidden_output",
                     errors,
                 );
-                if matches!(hidden_layout, crate::schema::MtpHiddenStateLayout::Bsh)
+                if matches!(hidden_layout, crate::schema::ProposalHiddenLayout::Bsh)
                     && *hc_mult != 1
                 {
                     errors.push(format!(
@@ -583,15 +583,15 @@ pub(super) fn validate_speculative_rollback(
                     }
                 }
                 match state {
-                    crate::schema::MtpProposalState::ProposalLocal if state_output.is_some() => {
+                    crate::schema::ProposalState::ProposalLocal if state_output.is_some() => {
                         errors.push(
                                 "speculative.proposal_execution.state_output requires \
-                                 state.kind accepted_prefix; proposal_local MTP state must not survive \
+                                 state.kind accepted_prefix; proposal_local proposal state must not survive \
                                  the proposal block"
                                     .to_string(),
                             );
                     }
-                    crate::schema::MtpProposalState::AcceptedPrefix {
+                    crate::schema::ProposalState::AcceptedPrefix {
                         recurrent,
                         conditioning,
                     } => {
@@ -603,18 +603,18 @@ pub(super) fn validate_speculative_rollback(
                             ([], None) => {},
                             ([binding], Some(policy)) => {
                                 if policy.state != binding.state {
-                                    errors.push("MTP conditioning.state must name the unique recurrent owner of target_hidden_input; do not select a second state owner".into());
+                                    errors.push("proposal conditioning.state must name the unique recurrent owner of target_hidden_input; do not select a second state owner".into());
                                 }
                                 if binding.output != *state_output.as_ref().unwrap_or(hidden_output) {
-                                    errors.push("MTP conditioning recurrence output must be the declared state_output (or hidden_output when no separate state_output exists)".into());
+                                    errors.push("proposal conditioning recurrence output must be the declared state_output (or hidden_output when no separate state_output exists)".into());
                                 }
                                 if workflow.state.get(&binding.state).is_some_and(|cell| cell.recurrence != crate::schema::ShapeRecurrence::Invariant) {
-                                    errors.push("MTP conditioning state must have invariant carry geometry; declare KV growth through separate cache ports".into());
+                                    errors.push("proposal conditioning state must have invariant carry geometry; declare KV growth through separate cache ports".into());
                                 }
                             }
-                            ([], Some(_)) => errors.push("MTP conditioning policy has no recurrent target_hidden_input owner; omit it for KV-only AcceptedPrefix, which uses a real target seed per proposal".into()),
-                            ([_], None) => errors.push("MTP recurrent target_hidden_input requires explicit conditioning.state and initialization=target_hidden_on_cold_or_reset; literal initializer and target seed cannot be ordered implicitly".into()),
-                            _ => errors.push("MTP target_hidden_input must have exactly one typed conditioning-state owner; remove duplicate feeds".into()),
+                            ([], Some(_)) => errors.push("proposal conditioning policy has no recurrent target_hidden_input owner; omit it for KV-only AcceptedPrefix, which uses a real target seed per proposal".into()),
+                            ([_], None) => errors.push("proposal recurrent target_hidden_input requires explicit conditioning.state and initialization=target_hidden_on_cold_or_reset; literal initializer and target seed cannot be ordered implicitly".into()),
+                            _ => errors.push("proposal target_hidden_input must have exactly one typed conditioning-state owner; remove duplicate feeds".into()),
                         }
 
                         if recurrent.is_empty() {
@@ -628,11 +628,11 @@ pub(super) fn validate_speculative_rollback(
                             speculative,
                             workflow,
                             recurrent,
-                            "MTP accepted-prefix",
+                            "proposal accepted-prefix",
                             errors,
                         );
                     }
-                    crate::schema::MtpProposalState::ProposalLocal => {}
+                    crate::schema::ProposalState::ProposalLocal => {}
                 }
             }
             crate::schema::SpeculativeProposalExecution::CandidateTree {

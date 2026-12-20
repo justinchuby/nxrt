@@ -1,7 +1,7 @@
 //! One timeline for the engine and everything an execution provider does inside it.
 //!
 //! The engine records its own spans (`loop.step`, `native.session_run`, …)
-//! through [`nxrt_ort::profile`], while the native runtime and its
+//! through [`nxrt_decode::profile`], while the native runtime and its
 //! execution providers record theirs — per-operator spans, and the per-kernel
 //! device/bytes/flops annotations the EPs attach — through
 //! [`nxrt_tracer`]. Those are two sinks, and the Perfetto export only
@@ -66,7 +66,7 @@ pub fn context() -> Option<TraceContext> {
             // operator spans in it — and an interactive session is exactly
             // where someone decides they want a timeline only after seeing
             // something odd. A disabled context costs one relaxed atomic load.
-            context.set_enabled(nxrt_ort::profile::tracing_enabled());
+            context.set_enabled(nxrt_decode::profile::tracing_enabled());
             // Publish it as the ambient context so provider worker threads —
             // which have neither an active span nor a handle to pass one
             // through — can open spans on their own lanes.

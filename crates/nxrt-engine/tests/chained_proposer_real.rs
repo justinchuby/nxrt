@@ -17,8 +17,8 @@ use anyhow::Context as _;
 use nxrt_engine::{
     Eagle3Config, Engine, EngineConfig, GeneratePrompt, GenerateRequest, SpeculativeMode,
 };
+use nxrt_metadata::ProposalCacheMode;
 use nxrt_metadata::SpeculativeProposalExecution;
-use nxrt_ort::Eagle3DraftKvMode;
 use std::path::{Path, PathBuf};
 
 fn request(prompt: &str) -> GenerateRequest {
@@ -43,7 +43,7 @@ fn engine(target: &Path, package: &Path, speculative: bool) -> anyhow::Result<En
             token_map: Some(package.join("draft_to_target.i64")),
             vocab_size: 151_936,
             hidden_size: 1024,
-            kv_mode: Eagle3DraftKvMode::GrowCache,
+            kv_mode: ProposalCacheMode::GrowCache,
             num_speculative_tokens: 6,
         })
     } else {

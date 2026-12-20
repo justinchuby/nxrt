@@ -1,9 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use nxrt_ort::{
-    Environment, MtpDecodeOptions, MtpDecodeSession, MtpDraftKvMode, Session, SessionOptions,
-};
+use nxrt_metadata::ProposalCacheMode;
+use nxrt_ort::{Environment, MtpDecodeOptions, MtpDecodeSession, Session, SessionOptions};
 
 const HIDDEN: usize = 16;
 
@@ -66,7 +65,7 @@ fn single_step_produces_hidden_state() {
     let session = load_head();
     let mut mtp =
         MtpDecodeSession::new(&session, MtpDecodeOptions::default()).expect("mtp session");
-    assert_eq!(mtp.mode(), MtpDraftKvMode::HiddenThreaded);
+    assert_eq!(mtp.mode(), ProposalCacheMode::HiddenThreaded);
 
     let embeds = lcg_weights(0xDEAD_BEEF, HIDDEN);
     let hidden = target_hidden();

@@ -202,8 +202,8 @@ impl HubModel {
     fn requested_sidecars(&self) -> &[SidecarKind] {
         self.sidecars.as_deref().unwrap_or(&[SidecarKind::Mmproj])
     }
-    pub fn package_selection(&self) -> nxrt_ort::ModelPackageSelection {
-        nxrt_ort::ModelPackageSelection {
+    pub fn package_selection(&self) -> onnx_model_package::SelectionRequest {
+        onnx_model_package::SelectionRequest {
             variant: self.variant().map(str::to_owned),
             ..Default::default()
         }

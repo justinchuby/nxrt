@@ -312,7 +312,7 @@ pub(super) fn load_chat_template(model_dir: &Path, raw: bool) -> Option<ChatTemp
 /// share a process and each thread keeps its own lane, so Perfetto nests the
 /// runtime's per-operator spans inside the engine's step spans on its own.
 pub(super) fn write_merged_trace(path: &Path) -> anyhow::Result<()> {
-    let mut document = nxrt_ort::profile::trace_document();
+    let mut document = nxrt_decode::profile::trace_document();
     let runtime_events = runtime_trace_events();
     if !runtime_events.is_empty()
         && let Some(events) = document

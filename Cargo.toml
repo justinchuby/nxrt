@@ -18,6 +18,7 @@ members = [
     "crates/nxrt-kv",
     "crates/nxrt-paged-attention-conformance",
     "crates/nxrt-scheduler",
+    "crates/nxrt-decode",
     "crates/nxrt-engine",
     "crates/nxrt-regex-automata",
     "crates/nxrt-fancy-regex",
@@ -111,6 +112,7 @@ default-members = [
     "crates/nxrt-runtime-config",
     "crates/nxrt-kv",
     "crates/nxrt-scheduler",
+    "crates/nxrt-decode",
     "crates/nxrt-engine",
     "crates/nxrt-ort",
     "crates/nxrt-model-io",
@@ -231,6 +233,7 @@ nxrt-comfyui-config = { path = "crates/nxrt-comfyui-config", version = "=0.1.0-d
 nxrt-runtime-config = { path = "crates/nxrt-runtime-config", version = "=0.1.0-dev.8" }
 nxrt-kv = { path = "crates/nxrt-kv", version = "=0.1.0-dev.8" }
 nxrt-scheduler = { path = "crates/nxrt-scheduler", version = "=0.1.0-dev.8" }
+nxrt-decode = { path = "crates/nxrt-decode", version = "=0.1.0-dev.8" }
 nxrt-engine = { path = "crates/nxrt-engine", version = "=0.1.0-dev.8" }
 nxrt-ort = { path = "crates/nxrt-ort", version = "=0.1.0-dev.8" }
 nxrt-ort-sys = { path = "crates/nxrt-ort-sys", version = "=0.1.0-dev.8" }

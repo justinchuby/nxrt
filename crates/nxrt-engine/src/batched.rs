@@ -1394,7 +1394,7 @@ impl<'a> ContinuousBatchManager<'a> {
             crate::processors::DeviceSamplingPlan::Greedy
             | crate::processors::DeviceSamplingPlan::Sampled => {
                 let mut preview_rng = row.state.rng.clone();
-                let params = nxrt_ort::DeviceSampleParams {
+                let params = nxrt_ir::sample_logits::DeviceSampleParams {
                     temperature: row.options.temperature,
                     top_k: row.options.top_k,
                     top_p: row.options.top_p,
@@ -2518,7 +2518,7 @@ const TOKEN_ID_BYTES: u32 = 4;
 fn device_sample_row(
     logits: &mut nxrt_ort::decode::BatchStepLogits,
     row: usize,
-    params: &nxrt_ort::DeviceSampleParams,
+    params: &nxrt_ir::sample_logits::DeviceSampleParams,
 ) -> anyhow::Result<TokenId> {
     match logits {
         nxrt_ort::decode::BatchStepLogits::Device(device) => device
@@ -3505,7 +3505,7 @@ mod tests {
         fn sample_row(
             &mut self,
             row: usize,
-            params: &nxrt_ort::DeviceSampleParams,
+            params: &nxrt_ir::sample_logits::DeviceSampleParams,
         ) -> nxrt_ort::Result<u32> {
             let logits = &self.logits[row];
             let token = if params.greedy {

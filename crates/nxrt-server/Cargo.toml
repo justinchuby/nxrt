@@ -52,7 +52,6 @@ image = { workspace = true, features = ["png", "jpeg"] }
 nxrt-apple-placement = { path = "../nxrt-apple-placement", version = "=0.1.0-dev.8", optional = true }
 
 [dev-dependencies]
-nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.8", default-features = false }
 regex = "1.12"
 nxrt-memory-api = { workspace = true }
 nxrt-serving = { workspace = true, features = ["test-support"] }

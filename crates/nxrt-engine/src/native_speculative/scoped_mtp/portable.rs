@@ -125,6 +125,10 @@ struct CarryLayout {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "RuntimeLayout is already boxed and its single allocation is reserved by runtime_storage_bytes before export. Keep the target descriptor inside that reservation."
+)]
 enum AlignmentLayout {
     Cold,
     Aligned {
@@ -137,7 +141,7 @@ enum AlignmentLayout {
 #[serde(deny_unknown_fields)]
 struct RuntimeLayout {
     accepted_private: bool,
-    kernel_lifetime: nxrt_metadata::MtpKernelStateLifetime,
+    kernel_lifetime: nxrt_metadata::ProposalKernelStateLifetime,
     cache_len: usize,
     cache: Vec<TensorLayout>,
     fixed: Option<FixedLayout>,
@@ -572,7 +576,7 @@ fn validate_runtime(
                 );
             }
             physical.inner.with_native_decode_ref(|session|{
-                let grows=session.mode()==nxrt_ort::MtpDraftKvMode::GrowCache;
+                let grows=session.mode()==nxrt_metadata::ProposalCacheMode::GrowCache;
                 let expected=if runtime.accepted_private&&grows {steps}else{0};
                 anyhow::ensure!(runtime.cache_len==expected&&runtime.carry.is_some()==(runtime.accepted_private&&steps>0),"Native MTP private KV/carry cursor differs from its declared strategy and actual global input provenance");
                 Ok(())

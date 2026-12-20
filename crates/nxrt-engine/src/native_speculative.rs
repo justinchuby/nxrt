@@ -1513,7 +1513,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
             } else if options.selects_greedily() {
                 sample_greedy(&base_logits)
             } else {
-                let params = nxrt_ort::DeviceSampleParams {
+                let params = nxrt_ir::sample_logits::DeviceSampleParams {
                     temperature: options.temperature,
                     top_k: options.top_k,
                     top_p: options.top_p,
@@ -2265,7 +2265,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 crate::decode::DecodeBackend::decode_argmax(self.session, &[anchor], base)?
                     .context("native single-forward fallback produced no argmax token")?
             } else {
-                let params = nxrt_ort::DeviceSampleParams {
+                let params = nxrt_ir::sample_logits::DeviceSampleParams {
                     temperature: options.temperature,
                     top_k: options.top_k,
                     top_p: options.top_p,
@@ -2414,7 +2414,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         } else {
             let temperature_last =
                 crate::processors::device_portable_temperature_last(chain).unwrap_or(false);
-            let mut params = nxrt_ort::DeviceSampleParams {
+            let mut params = nxrt_ir::sample_logits::DeviceSampleParams {
                 temperature: options.temperature,
                 top_k: options.top_k,
                 top_p: options.top_p,

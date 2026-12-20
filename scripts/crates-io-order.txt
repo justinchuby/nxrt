@@ -1,6 +1,7 @@
 nxrt-cuda-version-guard
 nxrt-tracer
 nxrt-runtime-config
+nxrt-decode
 nxrt-ort-sys
 nxrt-einsum-conformance
 nxrt-ir

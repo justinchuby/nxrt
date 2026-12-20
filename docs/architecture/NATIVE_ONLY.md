@@ -1,0 +1,102 @@
+# Native production execution
+
+## Decision and scope
+
+Every production entry point runs models through NXRT Native. The engine owns
+generation policy and workflow orchestration. Sessions and EPs own execution.
+A missing capability must identify the unsupported operation, device or input
+and suggest a supported configuration. Never silently load ONNX Runtime (ORT).
+
+Keep two independent compatibility checks. Run identical supported models
+against a real ORT installation as a numerical reference. Separately load EPs
+through the supported ORT plugin ABI and verify claims, execution, ownership,
+failure reporting and teardown. The ABI declarations in `nxrt-ort-sys` can
+remain in Native plugin bridges. The safe ORT execution wrapper and testkit
+belong in explicit reference tools and test dependencies only.
+
+## Starting point
+
+At 519c98f99 Native is the default decoder, but the engine still links
+`nxrt-ort`. Explicit Auto can choose ORT. Generic workflow values, package
+selection, profiling, sampling, device policy and speculative state cross the
+boundary. Removing the decoder selector alone cannot remove the dependency.
+The server manifest already uses the wrapper only for tests.
+
+## Landing order
+
+Each step must build independently. Update local AGENTS.md ownership and
+exercise affected consumers with each move. Keep a reviewed checkpoint for
+each independently testable change.
+
+1. **Extract shared contracts.** Move stage profiling, package selection,
+   sampling inputs, execution limits, device policy and common state into
+   the lowest suitable shared crates. Keep one source of truth. Make the
+   reference adapter consume them without depending on the engine.
+2. **Complete Native workflows.** Inventory session construction and every
+   value crossing the workflow boundary. Use Native tensors and explicit
+   transfers. Cover text, multimodal producers, control flow, adapters,
+   optional inputs, cancellation, memory limits and errors. Preserve device
+   residency and owner lifetimes. Compare with the reference before retiring
+   each remaining ORT-only execution route.
+3. **Unify decode.** Verify prefill, sampling, streaming, batching, cache
+   growth, prefix reuse, rollback and speculative verification including
+   MTP and Eagle3. Remove ORT decode, workflow execution, implicit fallback,
+   allocator and binding plumbing from production. Preserve independent
+   reference runs with identical feeds and deterministic settings.
+4. **Simplify public surfaces.** Remove the pre-release Ort and Auto engine
+   choices, ORT environment selection, redundant backend switches and
+   `nxrt::advanced::ort`. Document migration to Native and separate reference
+   tools. Update CLI help, examples, scripts, Python and C callers. Keep
+   supported NXRT ABI signatures, error and lifetime contracts. Keep EP
+   selection independent of engine selection.
+5. **Simplify builds.** Make Native unconditional. Remove `native-backend`,
+   ORT-only feature forwarding and obsolete packaging paths. Keep CPU-only
+   builds portable and accelerator features explicit. Remove stale
+   dependencies, branches, fixtures and documentation once equivalent tests
+   are running on the new path.
+6. **Enforce the boundary.** Check normal and build dependency edges for
+   nxrt, engine, serving, server, CLI, Python and both C surfaces under
+   default, minimal and supported accelerator features. Reject production
+   paths to nxrt-ort or nxrt-ort-testkit and dynamic ORT runtime loading.
+   Keep reference tests and plugin conformance in dedicated CI jobs that
+   require a real runtime and report nonzero executed test counts.
+
+## Acceptance and evidence
+
+Run Native acceptance tests with ORT unavailable. Compare output types,
+shapes, numerics with explicit tolerances, decode state transitions, failures
+and retry behavior. Check C and Python lifetimes and plugin ABI versions.
+Build and test minimal and default Rust consumers with warnings denied.
+Check packaging and dependency trees independently of dev dependencies.
+Compare cold startup, steady decode, state traffic, binary size and peak
+memory on the same fixtures and hardware. Serialize local timing runs with
+the default tq queue. Record unavailable platforms and pending checks
+separately. Completion requires removal of the production paths and review
+of the merged result, including the reference and ABI jobs.
+
+## Progress
+
+- Plan recorded against 519c98f99. Production migration is in progress.
+
+## Shared contracts and migration
+
+Mobius recognizes MTP and EAGLE-3 head signatures, resolves port names and
+cache axes, and maps model-specific proposals to structural contracts.
+`nxrt-metadata` describes a recurrent head, conditioning, state lifetime and
+cache recurrence. The serialized `kind: mtp` discriminator is unchanged so
+existing packages retain their meaning. The engine owns orchestration,
+rollback and device lifetimes. Mobius never constructs an execution session.
+
+| Former Rust import | Owner |
+| --- | --- |
+| `nxrt_ort::profile`, `prof_span!` | `nxrt_decode::profile`, `nxrt_decode::prof_span!` |
+| `nxrt_ort::ModelPackageSelection` | `onnx_model_package::SelectionRequest` |
+| `nxrt_ort::DeviceSampleParams` | `nxrt_ir::sample_logits::DeviceSampleParams` |
+| Both draft KV mode enums | `nxrt_metadata::ProposalCacheMode` |
+| MTP and EAGLE-3 head signatures | `nxrt_mobius::proposal::{mtp,eagle3}` |
+| `SpeculativeProposalExecution::Mtp` | `SpeculativeProposalExecution::RecurrentHead` |
+
+The decode profiler consumes the GenAI configuration snapshot and reads
+the tracer clock. This keeps the general runtime tracer independent of
+product configuration. Serving and Server have no direct ORT dependency.
+The engine still has execution paths to migrate.
