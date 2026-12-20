@@ -26253,3 +26253,71 @@ fn strict_packed_slice_reverse_odd_rows() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_selection_scans_keep_indices_and_visible_prefixes() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_named_value("x", DataType::Float32, static_shape([2, 5]));
+    let start = g.create_named_value("start", DataType::Int64, static_shape([1]));
+    let values = g.create_named_value("values", DataType::Float32, static_shape([2, 3]));
+    let indices = g.create_named_value("indices", DataType::Int64, static_shape([2, 3]));
+    let sum = g.create_named_value("sum", DataType::Float32, static_shape([2, 3]));
+    let product = g.create_named_value("product", DataType::Float32, static_shape([2, 3]));
+    let tail = g.create_named_value("tail", DataType::Float32, static_shape([1, 3]));
+    let mut constant = |v: i64, shape: Vec<usize>| {
+        let id = g.create_value(DataType::Int64, static_shape(shape.clone()));
+        g.set_initializer(
+            id,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, shape, v.to_le_bytes().to_vec()).into(),
+            ),
+        );
+        id
+    };
+    let k = constant(3, vec![1]);
+    let last = constant(-1, vec![]);
+    let first = constant(0, vec![]);
+    let end = constant(2, vec![1]);
+    g.set_inputs(vec![x, start]);
+    g.set_outputs(vec![indices, sum, product, tail]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "TopK",
+        vec![Some(x), Some(k)],
+        vec![values, indices],
+    ));
+    g.insert_node(Node::new(
+        NodeId(1),
+        "CumSum",
+        vec![Some(values), Some(last)],
+        vec![sum],
+    ));
+    let mut n = Node::new(
+        NodeId(2),
+        "CumProd",
+        vec![Some(values), Some(first)],
+        vec![product],
+    );
+    for attr in ["exclusive", "reverse"] {
+        n.attributes.insert(attr.into(), Attribute::Int(1));
+    }
+    g.insert_node(n);
+    g.insert_node(Node::new(
+        NodeId(3),
+        "Slice",
+        vec![Some(sum), Some(start), Some(end)],
+        vec![tail],
+    ));
+    let mut s = build(g)?;
+    let x = Tensor::from_f32(&[2, 5], &[1., 5., 3., 2., 4., 9., 8., 7., 10., 6.])?;
+    let start = Tensor::from_i64(&[1], &[1])?;
+    let out = s.run(&[("x", &x), ("start", &start)])?;
+    assert_eq!(out[0].to_vec_i64(), [1, 4, 2, 3, 0, 1]);
+    assert_eq!(out[1].to_vec_f32(), [5., 9., 12., 10., 19., 27.]);
+    assert_eq!(out[2].to_vec_f32(), [10., 9., 8., 1., 1., 1.]);
+    assert_eq!(out[3].to_vec_f32(), [10., 19., 27.]);
+    Ok(())
+}

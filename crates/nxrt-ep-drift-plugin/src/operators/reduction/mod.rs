@@ -238,8 +238,10 @@ impl Reduction {
         })
     }
 
-    pub(crate) fn graph_int64_scan(&self) -> bool {
-        matches!(self.operation, Operation::CumSum) && self.scan.is_some()
+    pub(crate) fn graph_scan(&self, dtype: DataType) -> bool {
+        self.scan.is_some()
+            && (dtype == DataType::Float32
+                || (dtype == DataType::Int64 && matches!(self.operation, Operation::CumSum)))
     }
 
     pub(crate) fn graph_sum_square(&self) -> bool {
@@ -257,11 +259,12 @@ impl Reduction {
         self.noop_empty_axes
     }
 
-    pub(crate) fn emit_graph_int64_scan(
+    pub(crate) fn emit_graph_scan(
         &self,
         builder: &mut crate::drift::builder::Builder,
         input: &crate::drift::builder::Value,
         shape: &[usize],
+        dtype: DataType,
         axis: i64,
     ) -> Result<crate::drift::builder::Value> {
         use crate::drift::builder::{Scalar, Tensor};
@@ -269,10 +272,39 @@ impl Reduction {
             .map_err(EpError::KernelFailed)?[0];
         let scan = self
             .scan
-            .filter(|_| self.graph_int64_scan())
+            .filter(|_| self.graph_scan(dtype))
             .ok_or_else(|| {
-                EpError::KernelFailed("whole-graph INT64 scan requires CumSum".into())
+                EpError::KernelFailed(
+                    "whole-graph scan requires FP32 CumSum/CumProd or INT64 CumSum".into(),
+                )
             })?;
+        if dtype == DataType::Float32 {
+            let port = crate::bhwc(shape).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "Drift floating scan requires a positive BHWC-compatible shape, got {shape:?}"
+                ))
+            })?;
+            let (grid, source) = lowering::scan_source(
+                port,
+                4 - shape.len() + axis,
+                scan,
+                matches!(self.operation, Operation::CumProd),
+            );
+            let src = builder.reshape(input, port)?;
+            let output = Tensor::new(port, Scalar::F32)?;
+            // SAFETY: the standalone scan generator assigns one thread to each
+            // disjoint line of this validated port and masks the final lanes.
+            let results = unsafe {
+                builder.shader(
+                    &source,
+                    &[(c"src", &src)],
+                    &[(c"output", output)],
+                    Some(grid.map(|n| n as u32)),
+                    None,
+                )
+            }?;
+            return builder.reshape(&results[0], input.shape());
+        }
         let (port, grid, stages) = lowering::scan_int64_sources(shape, axis, scan)?;
         let original = input.shape();
         let descriptor = Tensor::new(port, Scalar::I32)?;
