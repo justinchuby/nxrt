@@ -135,7 +135,9 @@ impl ImageInputContract {
 
 /// A resolved model source. Its private imported product keeps the original
 /// admitted mapping, executable graph and typed contracts together.
+#[derive(Clone)]
 pub struct PreparedModel {
+    execution: Option<Arc<ExecutionCopy>>,
     directory: ModelDirectory,
     original_source: std::path::PathBuf,
     control: ModelLoadControl,
@@ -232,7 +234,10 @@ impl PreparedModel {
             (
                 initial.get(),
                 larger.get(),
-                imported.kv_storage.1.data_type(),
+                (
+                    imported.kv_storage.0.data_type(),
+                    imported.kv_storage.1.data_type(),
+                ),
             ),
             cpu,
             scope,
@@ -269,9 +274,13 @@ impl PreparedModel {
              provider when opening the decoder"
         );
         imported.verify_sources_unchanged()?;
-        let io = imported.metadata.decoder_io().context(
+        let mut io = imported.metadata.decoder_io().cloned().context(
             "prepared GGUF has no decoder I/O contract; prepare a causal decoder, not an encoder or decision graph",
         )?;
+        let (key, value) = imported.kv_storage;
+        let types = (key.data_type(), value.data_type());
+        let mut graph = imported.graph.clone();
+        super::kv_storage::apply(&mut graph, &mut io, types).map_err(anyhow::Error::msg)?;
         let (cpu, scope) = imported.planning.exclusive_cpu_resources()?;
         let cpu: Arc<dyn nxrt_ep_api::ExecutionProvider> = Arc::new(
             nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(cpu)
@@ -293,7 +302,7 @@ impl PreparedModel {
             provider.name()
         );
         let mut builder = nxrt_session::InferenceSession::builder()
-            .model_graph_with_keyed_weights(imported.graph.clone(), imported.keyed_files.clone())
+            .model_graph_with_keyed_weights(graph, imported.keyed_files.clone())
             .external_weight_mapping_admission(imported.mapping.clone())
             .load_limits(imported.onnx_load_limits)
             .option("optimization", "basic")
@@ -319,11 +328,11 @@ impl PreparedModel {
                     metadata_max_len: Some(imported.effective_context),
                     ..Default::default()
                 },
-                Some(io),
+                Some(&io),
                 Some(scope),
             )?;
         if imported.fixed_attention && dimensions.is_empty() {
-            decoder.fixed_prefix_identity = Some(imported.identity);
+            decoder.fixed_prefix_identity = Some(storage_identity(imported.identity, types));
         }
         self.checkpoint(ModelLoadPhase::PublishModel)?;
         Ok(decoder)
@@ -374,13 +383,14 @@ impl PreparedModel {
             provider: provider.cloned(),
             imported: None,
             file_workflow: Some(Arc::new(product)),
+            execution: None,
             gguf_metadata_cache: std::sync::OnceLock::new(),
         }))
     }
     pub(super) fn native_source(&self) -> crate::native_model_source::NativeModelSource {
         match &self.imported {
             Some(imported) => crate::native_model_source::NativeModelSource::KeyedGraph(Box::new(
-                imported.graph.clone(),
+                self.execution_graph(imported).clone(),
             )),
             None => crate::native_model_source::NativeModelSource::File(
                 self.directory.model_path.clone(),
@@ -414,7 +424,9 @@ impl PreparedModel {
         limits: &nxrt_loader::OnnxLoadLimits,
     ) -> anyhow::Result<nxrt_model_io::GraphIoMetadata> {
         match &self.imported {
-            Some(imported) => Ok(nxrt_model_io::graph_io_from_ir(&imported.graph)?),
+            Some(imported) => Ok(nxrt_model_io::graph_io_from_ir(
+                self.execution_graph(imported),
+            )?),
             None => Ok(nxrt_model_io::graph_io_from_model_path_for_kv_pairs(
                 &self.directory.model_path,
                 kv_inputs,
@@ -569,7 +581,7 @@ impl PreparedModel {
             self.is_imported()
                 || (config.gguf_import.cache_type_k.is_none()
                     && config.gguf_import.cache_type_v.is_none()),
-            "cache-type-k/v select GGUF graph storage. ONNX packages declare their own K/V port types"
+            "cache-type-k/v select GGUF execution storage. ONNX packages declare their own K/V port types"
         );
         ensure!(
             self.is_imported() || !config.gguf_import.has_source_configs(),
@@ -662,7 +674,8 @@ impl PreparedModel {
                     imported.effective_context
                 );
                 ensure!(
-                    imported.kv_storage == config.gguf_import.cache_types()
+                    ((imported.paired_workflow.is_none() && imported.windowed_image.is_none())
+                        || imported.kv_storage == config.gguf_import.cache_types())
                         && imported.packed_activation_arithmetic
                             == config.gguf_import.packed_activation_arithmetic
                         && imported.fixed_attention == config.gguf_import.fixed_attention
@@ -699,7 +712,11 @@ impl PreparedModel {
             return workflow.directory.metadata.as_ref();
         }
         if let Some(imported) = &self.imported {
-            return Some(&imported.metadata);
+            return Some(
+                self.execution
+                    .as_ref()
+                    .map_or(&imported.metadata, |x| &x.metadata),
+            );
         }
         None
     }
@@ -765,6 +782,7 @@ impl PreparedModel {
             provider: provider.cloned(),
             imported: None,
             file_workflow: None,
+            execution: None,
             gguf_metadata_cache: std::sync::OnceLock::new(),
         }))
     }
@@ -791,6 +809,7 @@ impl PreparedModel {
                 provider: provider.cloned(),
                 imported: Some(imported),
                 file_workflow: None,
+                execution: None,
                 gguf_metadata_cache: std::sync::OnceLock::new(),
             }))
         }
@@ -1172,7 +1191,7 @@ impl PreparedImport {
         let byte_level = codec.byte_level || codec.byte_fallback;
         ensure!(
             matches!(config.kv_cache_dtype, KvDType::F16 | KvDType::F32),
-            "bare GGUF requires a floating-point paged KV mirror. Select f16 or f32 for --kv-cache-dtype and use --gguf-kv-storage to set graph storage"
+            "bare GGUF requires a floating-point paged KV mirror. Select f16 or f32 for --kv-cache-dtype and use --gguf-kv-storage to set execution storage"
         );
         let (key, value) = policy.cache_types();
         checkpoint(ModelLoadPhase::BuildGraph)?;
@@ -1184,7 +1203,6 @@ impl PreparedImport {
         let options = gguf::BuildOptions {
             sequence_source,
             context_limit: config.context_limit,
-            cache_dtype: key.data_type(),
             max_layers: config.onnx_load_limits.expanded_nodes.get(),
             max_tensors: policy.max_fact_values.get(),
             max_nodes: config.onnx_load_limits.expanded_nodes.get(),
@@ -1195,15 +1213,12 @@ impl PreparedImport {
         } else {
             parsed_configs.get(HF_CONFIG)
         };
-        let mut module = if windowed_peak_kv_bytes.is_some() {
+        let module = if windowed_peak_kv_bytes.is_some() {
             gguf::resolve_mrope(&group, options)
         } else {
             gguf::resolve(&group, options, decoder_config)
         }
         .context("resolve original GGUF semantic roles once")?;
-        if key != value {
-            module.set_value_cache_dtype(value.data_type())?;
-        }
         if policy.fixed_attention {
             ensure!(
                 sequence_source == nxrt_metadata::SequenceInputKind::TokenIds
@@ -1258,7 +1273,7 @@ impl PreparedImport {
                     source_bytes,
                     &format!(
                         "cache_dtype={:?}|kv_storage={:?}|ctx={:?}|device={:?}",
-                        options.cache_dtype,
+                        key.data_type(),
                         policy.cache_types(),
                         options.context_limit,
                         device
@@ -1341,7 +1356,7 @@ impl PreparedImport {
                     source_bytes,
                     &format!(
                         "cache_dtype={:?}|kv_storage={:?}|ctx={:?}|device={:?}",
-                        options.cache_dtype,
+                        key.data_type(),
                         policy.cache_types(),
                         options.context_limit,
                         device
@@ -1500,6 +1515,15 @@ impl PreparedImport {
             tokenizer.maximum_token_id()
         );
 
+        // Hosted workflows seal the typed graph and metadata together.
+        if config.mmproj.is_some() {
+            super::kv_storage::apply(
+                &mut product.graph,
+                &mut product.decoder,
+                (key.data_type(), value.data_type()),
+            )
+            .map_err(anyhow::Error::msg)?;
+        }
         let mut facts = product.metadata_facts();
         // This sealed product already owns the actual header-derived tokenizer.
         // There is no package-relative tokenizer artifact to materialize or
@@ -1755,4 +1779,71 @@ fn config_selections(
             };
             Ok((role.to_owned(), absolute))
         }).collect()
+}
+
+// Share the admitted source and immutable weights. Only graph structure and
+// derived contracts vary across execution configurations.
+struct ExecutionCopy {
+    graph: nxrt_ir::Graph,
+    metadata: InferenceMetadata,
+    identity: [u8; 32],
+}
+impl PreparedModel {
+    pub(super) fn for_execution(
+        self: &Arc<Self>,
+        policy: &super::GgufImportPolicy,
+    ) -> anyhow::Result<Arc<Self>> {
+        let Some(source) = self.import() else {
+            return Ok(self.clone());
+        };
+        if source.paired_workflow.is_some() || source.windowed_image.is_some() {
+            return Ok(self.clone());
+        }
+        let Some(mut abi) = source.metadata.decoder_io().cloned() else {
+            return Ok(self.clone());
+        };
+        let (k, v) = policy.cache_types();
+        let types = (k.data_type(), v.data_type());
+        let identity = storage_identity(source.identity, types);
+        if self
+            .execution
+            .as_ref()
+            .is_some_and(|existing| existing.identity == identity)
+        {
+            return Ok(self.clone());
+        }
+        let mut graph = source.graph.clone();
+        super::kv_storage::apply(&mut graph, &mut abi, types).map_err(anyhow::Error::msg)?;
+        ensure!(
+            graph.num_nodes() <= source.build_options.max_nodes,
+            "KV conversion exceeds the admitted graph node limit {}. Raise expanded_nodes or select F32 caches",
+            source.build_options.max_nodes
+        );
+        let mut metadata = source.metadata.clone();
+        metadata.set_derived_decoder_io(abi);
+        let mut copy = (**self).clone();
+        copy.execution = Some(Arc::new(ExecutionCopy {
+            graph,
+            metadata,
+            identity,
+        }));
+        Ok(Arc::new(copy))
+    }
+    pub(super) fn execution_graph<'a>(&'a self, source: &'a PreparedImport) -> &'a nxrt_ir::Graph {
+        self.execution.as_ref().map_or(&source.graph, |x| &x.graph)
+    }
+    pub(super) fn execution_identity(&self) -> Option<[u8; 32]> {
+        self.execution
+            .as_ref()
+            .map(|x| x.identity)
+            .or_else(|| self.import_identity())
+    }
+}
+fn storage_identity(source: [u8; 32], types: (nxrt_ir::DataType, nxrt_ir::DataType)) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"nxrt.kv.execution.v1");
+    hash.update(source);
+    hash.update([types.0 as u8, types.1 as u8]);
+    hash.finalize().into()
 }

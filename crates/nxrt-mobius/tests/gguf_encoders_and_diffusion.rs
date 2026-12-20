@@ -5,7 +5,6 @@
 //! 2. Exact scalar f64 numerical parity on BERT and T5 relative-position bias
 //! 3. T5 encoder + cross-attention causal decoder with KV cache updates
 //! 4. Masked diffusion full-sequence logits (`dream`, `llada`, `llada-moe`, `rnd1`)
-use nxrt_ir::DataType;
 use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_metadata::SequenceInputKind;
@@ -115,7 +114,6 @@ fn default_opts() -> BuildOptions {
     BuildOptions {
         sequence_source: SequenceInputKind::TokenIds,
         context_limit: None,
-        cache_dtype: DataType::Float32,
         max_layers: 32,
         max_tensors: 4096,
         max_nodes: 16384,

@@ -384,7 +384,6 @@ pub(super) fn resolve(
                 cos_sin_scale: 1.,
             },
             attention_scale: scale,
-            cache_dtype: options.cache_dtype,
             weights: DenseWeights {
                 embedding: "token_embd.weight".into(),
                 output_norm: crate::models::dense::NormalizationWeights::Affine {

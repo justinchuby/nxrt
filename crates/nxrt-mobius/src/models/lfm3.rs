@@ -29,8 +29,6 @@ pub(crate) struct Attention {
     pub(crate) heads: usize,
     pub(crate) kv_heads: usize,
     pub(crate) head_width: usize,
-    pub(crate) cache_dtype: DataType,
-    pub(crate) value_cache_dtype: DataType,
     pub(crate) window: Option<SlidingWindowMask>,
 }
 
@@ -76,7 +74,6 @@ impl Attention {
             CausalAttentionOptions {
                 query_heads: self.heads,
                 kv_heads: self.kv_heads,
-                cache_dtype: self.cache_dtype,
                 scale: None,
                 softcap: None,
                 sinks: None,
@@ -107,7 +104,6 @@ impl Attention {
             heads: self.heads,
             kv_heads: self.kv_heads,
             head_width: self.head_width,
-            cache_dtype: self.cache_dtype,
         }
         .forward(op, p, write_start, fixed_mask, cache)?;
         Ok((self.finish(op, x, ctx)?, cache))
@@ -269,7 +265,7 @@ impl Lfm3 {
                         i,
                         "key",
                         &shape,
-                        m.cache_dtype,
+                        DataType::Float32,
                         PortMode::Fixed(0),
                     )?;
                     let (value, mut v) = port(
@@ -277,7 +273,7 @@ impl Lfm3 {
                         i,
                         "value",
                         &shape,
-                        m.value_cache_dtype,
+                        DataType::Float32,
                         PortMode::Fixed(0),
                     )?;
                     k.role = Some(StatePortRole::Key);
@@ -291,9 +287,8 @@ impl Lfm3 {
                 Mixer::Attention(m) => {
                     let shape = [1, m.kv_heads as i64, 0, m.head_width as i64];
                     let mode = |role| match &m.window {
-                        Some(window) => PortMode::Bounded {
-                            axis: 2,
-                            name: "local_past_tokens",
+                        Some(window) => PortMode::LocalKv {
+                            role,
                             max: window.width().min(context),
                         },
                         None => PortMode::Append { max: context, role },
@@ -303,7 +298,7 @@ impl Lfm3 {
                         i,
                         "key",
                         &shape,
-                        m.cache_dtype,
+                        DataType::Float32,
                         mode(StatePortRole::Key),
                     )?;
                     let (value, v) = port(
@@ -311,7 +306,7 @@ impl Lfm3 {
                         i,
                         "value",
                         &shape,
-                        m.value_cache_dtype,
+                        DataType::Float32,
                         mode(StatePortRole::Value),
                     )?;
                     (

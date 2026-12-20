@@ -111,7 +111,7 @@ pub struct EngineArgs {
     /// Explicit semantic JSON source used by the selected GGUF frontend. May be repeated by role.
     #[arg(long, value_name = "ROLE=PATH", value_parser = parse_gguf_source_config)]
     pub gguf_source_config: Vec<(String, std::path::PathBuf)>,
-    /// Attention KV storage in bare GGUF graphs. Defaults to f16.
+    /// Attention KV storage for bare GGUF execution. Defaults to f16.
     /// --kv-cache-dtype independently controls the paged mirror.
     #[arg(long, value_name = "f32|f16|bf16|fp8", env = "NXRT_GGUF_KV_STORAGE", value_parser = parse_gguf_kv_storage)]
     pub gguf_kv_storage: Option<ImportedKvStorage>,
@@ -296,7 +296,7 @@ pub fn parse_gguf_kv_storage(input: &str) -> Result<ImportedKvStorage, String> {
             Ok(ImportedKvStorage::Float8E4M3Fn)
         }
         _ => Err(format!(
-            "What: {input:?} is not a bare-GGUF graph KV storage dtype. \
+            "What: {input:?} is not a bare-GGUF execution KV storage dtype. \
              Why: the imported attention cache supports only f32, f16, bf16, or fp8 (float8e4m3fn) storage. \
              How: pass --gguf-kv-storage f32, f16 (default), bf16, or fp8; quantized codecs such as int8 \
              require a non-GGUF model with --kv-cache-dtype."

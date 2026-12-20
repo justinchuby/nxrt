@@ -30,7 +30,6 @@ fn options(embeds: bool) -> BuildOptions {
         } else {
             nxrt_metadata::SequenceInputKind::TokenIds
         },
-        cache_dtype: DataType::Float32,
         context_limit: std::num::NonZeroUsize::new(6),
         max_layers: 16,
         max_tensors: 1000,
@@ -300,11 +299,6 @@ fn check(fused_qkv: bool, fused_experts: bool, bias: bool, zero_shared: bool) {
         .unwrap()
         .storage
         .shape = original_shape;
-    let mut half = options(false);
-    half.cache_dtype = DataType::Float16;
-    assert!(gguf::inspect_headers(&index, half, None).is_ok());
-    half.cache_dtype = DataType::Int8;
-    assert!(gguf::inspect_headers(&index, half, None).is_err());
     assert!(
         gguf::inspect_headers(&index, options(false), None).is_ok(),
         "healthy source retries after every rejection"

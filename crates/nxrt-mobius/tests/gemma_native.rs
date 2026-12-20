@@ -263,19 +263,21 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
         || Ok(()),
     )
     .unwrap();
-    let model = gguf::build(
-        &admitted_group,
-        BuildOptions {
-            sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
-            context_limit: None,
-            cache_dtype: dtype,
-            max_layers: 16,
-            max_tensors: 1000,
-            max_nodes: 2000,
-            max_inline_bytes: 65536,
-        },
-    )
-    .unwrap();
+    let model = runtime_cache::apply(
+        gguf::build(
+            &admitted_group,
+            BuildOptions {
+                sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
+                context_limit: None,
+                max_layers: 16,
+                max_tensors: 1000,
+                max_nodes: 2000,
+                max_inline_bytes: 65536,
+            },
+        )
+        .unwrap(),
+        dtype,
+    );
     // Inspect the actual compiled parameter, independently of the scalar fixture
     // and output tolerance: round-to-two-decimals is not primary Gemma semantics.
     // Identify the scalar on the actual token-lookup result, independent of
@@ -532,3 +534,6 @@ fn gemma_native_non_square_lookup_gain_keeps_unrounded_primary_semantics() {
     );
     assert_fixture(fixture, DataType::Float32, false);
 }
+
+#[path = "support/runtime_cache.rs"]
+mod runtime_cache;

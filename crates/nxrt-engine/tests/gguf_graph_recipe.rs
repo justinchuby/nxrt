@@ -92,14 +92,41 @@ fn near(actual: &[f32], expected: &[f32], name: &str) {
     }
 }
 fn assert_fixture(fixture: Fixture, factors: bool, cache_dtype: DataType) {
-    let (gguf, model) = fixture.model(factors, cache_dtype.to_onnx());
+    let (gguf, model) = fixture.model(factors);
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("weights.gguf");
     std::fs::write(&path, gguf).unwrap();
+    let (mut graph, store) = nxrt_loader::load_model_bytes_with_keyed_weights(
+        &model,
+        root.path(),
+        &[KeyedWeightFile::gguf(path)],
+        &nxrt_loader::OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    let names = (0..fixture.head_dims.len())
+        .flat_map(|i| {
+            ["key", "value"].map(move |part| {
+                (
+                    format!("past_key_values.{i}.{part}"),
+                    format!("present.{i}.{part}"),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    nxrt_session::kv_storage::specialize(
+        &mut graph,
+        names
+            .iter()
+            .map(|(past, present)| nxrt_session::kv_storage::CachePort {
+                input: Some(past),
+                output: Some(present),
+                dtype: cache_dtype,
+            }),
+    )
+    .unwrap();
     let mut session = InferenceSession::builder()
-        .model_bytes(model)
+        .model_graph(graph, store)
         .device(DevicePreference::Cpu)
-        .keyed_weight_file(KeyedWeightFile::gguf(path))
         .option("optimization", "none")
         .build()
         .unwrap();

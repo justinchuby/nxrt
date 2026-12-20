@@ -158,8 +158,6 @@ pub(crate) struct Definition {
 }
 
 pub(crate) struct NemoChonk {
-    cache_dtype: DataType,
-    pub(crate) value_cache_dtype: DataType,
     def: Definition,
 }
 
@@ -176,7 +174,7 @@ enum LayerPast {
 }
 
 impl NemoChonk {
-    pub(crate) fn new(def: Definition, cache_dtype: DataType) -> Result<Self> {
+    pub(crate) fn new(def: Definition) -> Result<Self> {
         if def.hidden == 0
             || def.context == 0
             || matches!(&def.topology, Topology::Trunk { layers, .. } if layers.is_empty())
@@ -185,11 +183,7 @@ impl NemoChonk {
                 "requires positive hidden/context and at least one original layer",
             ));
         }
-        Ok(Self {
-            def,
-            cache_dtype,
-            value_cache_dtype: cache_dtype,
-        })
+        Ok(Self { def })
     }
 
     pub(crate) fn source_context(&self) -> usize {
@@ -323,8 +317,8 @@ impl NemoChonk {
         let q = split(op, &m.q, h)?;
         let k = split(op, &m.k, 1)?;
         let v = split(op, &m.v, 1)?;
-        let present_k = super::state_ports::append_kv(op, past_k, &k, self.cache_dtype)?;
-        let present_v = super::state_ports::append_kv(op, past_v, &v, self.value_cache_dtype)?;
+        let present_k = super::state_ports::append_kv(op, past_k, &k)?;
+        let present_v = super::state_ports::append_kv(op, past_v, &v)?;
         let causal = nn::sparse_mask::causal(op, past_k, &present_k)?;
         let (mask, idx) = if let Some(past_idx) = past_idx {
             let (mask, idx) = self.sparse(op, m, x, past_idx, &causal)?;
@@ -335,8 +329,8 @@ impl NemoChonk {
                 None,
             )
         };
-        let keys = op.cast(&present_k, DataType::Float32)?;
-        let values = op.cast(&present_v, DataType::Float32)?;
+        let keys = present_k.clone();
+        let values = present_v.clone();
         let ctx = op.onnx(
             "Attention",
             &[
@@ -584,11 +578,7 @@ impl NemoChonk {
                 layer,
                 name,
                 &[1, 1, 0, self.def.attn_dim as i64],
-                if matches!(role, StatePortRole::Value) {
-                    self.value_cache_dtype
-                } else {
-                    self.cache_dtype
-                },
+                DataType::Float32,
                 PortMode::Append { max: context, role },
             )
         };

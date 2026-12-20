@@ -374,7 +374,6 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
         BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit: None,
-            cache_dtype: DataType::Float32,
             max_layers: 16,
             max_tensors: 1000,
             max_nodes: 2000,

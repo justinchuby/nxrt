@@ -146,14 +146,13 @@ impl CapacityPair {
             std::slice::from_ref(source),
             BuildOptions {
                 context_limit: None,
-                cache_dtype: DataType::Float16,
                 sequence_source: SequenceInputKind::TokenIds,
                 max_layers: 8,
                 max_tensors: 1024,
                 max_nodes: 16384,
                 max_inline_bytes: 1024 * 1024,
             },
-            DataType::Float16,
+            (DataType::Float16, DataType::Float16),
             old,
             new,
         )
@@ -162,7 +161,7 @@ impl CapacityPair {
     pub(super) fn build_sources(
         sources: &[AdmittedWeightSource],
         options: BuildOptions,
-        value_dtype: DataType,
+        types: (DataType, DataType),
         old: usize,
         new: usize,
     ) -> Result<Self, String> {
@@ -185,8 +184,8 @@ impl CapacityPair {
                 ..options
             };
             gguf::resolve(&group, options, None)
-                .and_then(|mut resolved| {
-                    if value_dtype!=options.cache_dtype {resolved.set_value_cache_dtype(value_dtype)?;}
+                .and_then(|resolved| {
+
                     if capacity > resolved.source_context() {
                         return Err(nxrt_mobius::MobiusError::InvalidArgument(format!(
                             "requested fixed capacity {capacity} exceeds source context {}; choose buckets within the original model context",
@@ -204,7 +203,7 @@ impl CapacityPair {
                         true,
                     )
                 })
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string()).and_then(|mut model|{crate::engine::kv_storage::apply(&mut model.graph,&mut model.decoder,types)?;Ok(model)})
         };
         let pair = Self {
             keyed_files: group.keyed_files(),

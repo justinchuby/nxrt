@@ -198,15 +198,26 @@ share Model I/O's default bounds: 256 members per role and 64 MiB per header.
 construction, major inline numeric graph constants and logical expansion
 inventory. These are coarse safeguards, not per-node or ordinary-header quota
 accounting. `ImportedKvStorage` declares
-graph KV storage separately from the paged mirror codec. Input embedding capacity, output logits width and tokenizer inventory
+execution KV storage separately from the paged mirror codec. Input embedding capacity, output logits width and tokenizer inventory
 remain independent; input-only IDs are legal when their real embedding row exists.
 
-For LFM3, the selected graph KV storage applies to attention keys and values,
+For LFM3, the selected execution KV storage applies to attention keys and values,
 not short-convolution history. Keys are rounded after normalization/RoPE and
 values after projection, before attention; attention accumulation remains
 Float32. Short-convolution history and audio-component state remain Float32.
 
 ### Independent attention cache precision
+
+Mobius emits one logical Float32 graph with key and value roles. A token-only
+decoder prepared once with `Engine::prepare_model_source` can run through
+`Engine::from_prepared` with different K/V settings. Native specializes a
+private graph and its state contracts before placement. Each pair has its own
+execution identity. EPs decide whether to fuse the conversion boundaries.
+A supported graph alone does not guarantee a fused kernel.
+
+Hosted companion workflows seal their execution contracts during preparation.
+Prepare them again to change precision. Windowed image execution requires
+Float32 for both components. Explicitly typed ONNX packages retain their ABI.
 
 Bare GGUF attention defaults to Float16 for both components. Set the common
 default with `--gguf-kv-storage` or `NXRT_GGUF_KV_STORAGE`. Each explicit

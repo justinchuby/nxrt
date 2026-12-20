@@ -297,20 +297,12 @@ fn verify_dsa_mhc_prefill_decode(
     let opts = BuildOptions {
         sequence_source: SequenceInputKind::TokenIds,
         context_limit: None,
-        cache_dtype: DataType::Float32,
         max_layers: 16,
         max_tensors: 1024,
         max_nodes: 16384,
         max_inline_bytes: 4 * 1024 * 1024,
     };
-    let half = gguf::build(
-        &group,
-        BuildOptions {
-            cache_dtype: DataType::Float16,
-            ..opts
-        },
-    )
-    .unwrap();
+    let half = runtime_cache::apply(gguf::build(&group, opts).unwrap(), DataType::Float16);
     for state in &half.decoder.state_groups {
         for port in &state.ports {
             if matches!(
@@ -552,3 +544,6 @@ fn all_17_dsa_mhc_and_kda_architectures_execute_prefill_and_decode() {
         verify_dsa_mhc_prefill_decode(&b, arch, &ops, vocab);
     }
 }
+
+#[path = "support/runtime_cache.rs"]
+mod runtime_cache;

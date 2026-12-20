@@ -65,7 +65,6 @@ fn options(embeds: bool) -> BuildOptions {
             nxrt_metadata::SequenceInputKind::TokenIds
         },
         context_limit: std::num::NonZeroUsize::new(6),
-        cache_dtype: DataType::Float32,
         max_layers: 16,
         max_tensors: 1000,
         max_nodes: 10000,
@@ -374,11 +373,6 @@ fn check(merged: bool, fused_experts: bool, kernel: usize) {
             .metadata
             .insert("qwen3next.feed_forward_length", ordinary);
     }
-    let mut half = options(false);
-    half.cache_dtype = DataType::Float16;
-    assert!(gguf::inspect_headers(&index, half, None).is_ok());
-    half.cache_dtype = DataType::Int8;
-    assert!(gguf::inspect_headers(&index, half, None).is_err());
     assert!(gguf::inspect_headers(&index, options(false), None).is_ok());
     assert_eq!(
         policy.reserves.load(Ordering::SeqCst),

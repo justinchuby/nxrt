@@ -35,7 +35,6 @@ fn options(embeds: bool) -> BuildOptions {
         } else {
             nxrt_metadata::SequenceInputKind::TokenIds
         },
-        cache_dtype: DataType::Float32,
         context_limit: std::num::NonZeroUsize::new(6),
         max_layers: 16,
         max_tensors: 1000,
@@ -463,9 +462,7 @@ fn check_dynamic_batch_cache_dtype(authored: &DeciSource, dtype: DataType) {
         || Ok(()),
     )
     .unwrap();
-    let mut opts = options(false);
-    opts.cache_dtype = dtype;
-    let built = gguf::build(&group, opts).unwrap();
+    let built = runtime_cache::apply(gguf::build(&group, options(false)).unwrap(), dtype);
     let layers = authored.cache_ordinals();
     for port in built.decoder.state_groups.iter().flat_map(|g| &g.ports) {
         assert_eq!(port.layer.map(|l| layers.contains(&l)), Some(true));
@@ -645,3 +642,5 @@ fn deci_original_stage_geometry_roles_and_unsupported_factors_refuse_then_mapped
     assert!(gguf::inspect_headers(&index, options(false), None).is_err());
     check(DeciSource::cohorts().remove(1));
 }
+#[path = "support/runtime_cache.rs"]
+mod runtime_cache;

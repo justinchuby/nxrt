@@ -340,7 +340,11 @@ checkpoint after activation. Opt-in growth does not replace existing producer
 defaults or fusion patterns, expose generic checkpoint import, or replace a
 shared Engine conversation executor.
 
-## FP8 KV cache
+## Authored ONNX packages with FP8 KV cache
+
+This section covers pre-typed external packages. For bare GGUF, Mobius emits
+logical Float32 K/V ports and Native selects the physical representation
+[at execution time](../BARE_GGUF_IMPORT.md#independent-attention-cache-precision).
 
 FP8 KV storage is a property of the *attention operator*, not of the cache
 tensor alone: the scales that dequantize the cache on read are node inputs

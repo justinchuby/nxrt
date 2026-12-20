@@ -7,7 +7,6 @@
 //!   `muse-spark`, `laguna`, `grovemoe`, `minimax-01`, `minimax-m3`,
 //!   `k2-horizon`, `beam`, `ergo`, `inkling2`, `plamo2`, `zaya1`,
 //!   `clover_moe`, `clef`.
-use nxrt_ir::DataType;
 use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_metadata::SequenceInputKind;
@@ -95,7 +94,6 @@ fn default_opts() -> BuildOptions {
     BuildOptions {
         sequence_source: SequenceInputKind::TokenIds,
         context_limit: None,
-        cache_dtype: DataType::Float32,
         max_layers: 16,
         max_tensors: 1024,
         max_nodes: 16384,

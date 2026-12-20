@@ -1,6 +1,5 @@
 //! Construct a graph from complete GGUF header prefixes and declared full file lengths.
 //! This does not load weight payloads or execute the model.
-use nxrt_ir::DataType;
 use nxrt_loader::{GgufMemberHeader, gguf_group_index};
 use nxrt_mobius::gguf::{self, BuildOptions};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -106,7 +105,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit: None,
-            cache_dtype: DataType::Float32,
             max_layers: 512,
             max_tensors: 100_000,
             max_nodes: 100_000,

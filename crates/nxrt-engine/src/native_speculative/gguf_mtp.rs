@@ -17,12 +17,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
-use nxrt_ir::DataType;
+
 use nxrt_mobius::gguf as mobius_gguf;
 use nxrt_session::Tensor;
 
 use crate::TokenId;
-use crate::engine::{EngineResourceGovernor, GgufImportPolicy, ImportedKvStorage};
+use crate::engine::{EngineResourceGovernor, GgufImportPolicy};
 use crate::native_decode::{NativeDecodeLoadOptions, NativeDecodeSession, RecurrentStateSnapshot};
 use crate::native_model_source::NativeModelSource;
 
@@ -50,7 +50,6 @@ impl GgufMtpRunner {
         target_sources: &[nxrt_loader::AdmittedWeightSource],
         device: crate::NativeDecodeDevice,
         context_limit: Option<NonZeroUsize>,
-        kv_storage: ImportedKvStorage,
         policy: &GgufImportPolicy,
         onnx_load_limits: &nxrt_loader::OnnxLoadLimits,
         governor: &Arc<EngineResourceGovernor>,
@@ -75,26 +74,17 @@ impl GgufMtpRunner {
         )
         .with_context(|| format!("index MTP sidecar GGUF '{}'", path.display()))?;
 
-        anyhow::ensure!(
-            policy.cache_types().0 == policy.cache_types().1,
-            "this speculative GGUF graph requires a shared K/V dtype. Disable speculation or select matching cache types"
-        );
-        let cache_dtype = match kv_storage {
-            ImportedKvStorage::Float32 => DataType::Float32,
-            ImportedKvStorage::Float16 => DataType::Float16,
-            ImportedKvStorage::Bfloat16 => DataType::BFloat16,
-            ImportedKvStorage::Float8E4M3Fn => DataType::Float8E4M3FN,
-        };
+        let (k, v) = policy.cache_types();
+        let (key_dtype, value_dtype) = (k.data_type(), v.data_type());
         let options = mobius_gguf::BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit,
-            cache_dtype,
             max_layers: onnx_load_limits.expanded_nodes.get(),
             max_tensors: policy.max_fact_values.get(),
             max_nodes: onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: policy.graph_bytes.get(),
         };
-        let (product, hidden_width) = crate::engine::gguf_sources::build_mtp_sidecar(
+        let (mut product, hidden_width) = crate::engine::gguf_sources::build_mtp_sidecar(
             &group,
             target_sources,
             options,
@@ -103,6 +93,12 @@ impl GgufMtpRunner {
         )
         .with_context(|| format!("build MTP sidecar graph from '{}'", path.display()))?;
 
+        crate::engine::kv_storage::apply(
+            &mut product.graph,
+            &mut product.decoder,
+            (key_dtype, value_dtype),
+        )
+        .map_err(anyhow::Error::msg)?;
         let keyed_files = group.keyed_files();
         let ordered_sources = group
             .index()

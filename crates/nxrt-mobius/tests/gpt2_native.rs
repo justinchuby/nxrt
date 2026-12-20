@@ -262,11 +262,10 @@ fn near(actual: &[f32], expected: &[f32], label: &str) {
     }
 }
 
-fn options(dtype: DataType) -> BuildOptions {
+fn options() -> BuildOptions {
     BuildOptions {
         sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
         context_limit: std::num::NonZeroUsize::new(4),
-        cache_dtype: dtype,
         max_layers: 16,
         max_tensors: 1000,
         max_nodes: 3000,
@@ -307,11 +306,11 @@ fn check(tied: bool, head_bias: bool, dtype: DataType) {
     )
     .unwrap();
     let make = |embeds: bool| {
-        let mut opt = options(dtype);
+        let mut opt = options();
         if embeds {
             opt.sequence_source = nxrt_metadata::SequenceInputKind::InputsEmbeds;
         }
-        let built = gguf::build(&admitted_group, opt).unwrap();
+        let built = runtime_cache::apply(gguf::build(&admitted_group, opt).unwrap(), dtype);
         InferenceSession::builder()
             .model_graph_with_keyed_weights(
                 built.graph,
@@ -447,7 +446,7 @@ fn check(tied: bool, head_bias: bool, dtype: DataType) {
             if tied { "tied" } else { "untied" },
             if head_bias { "bias" } else { "no-bias" }
         ));
-        let observation = serde_json::json!({"schema":"original-gpt2-native-arrays-v1","source_sha256":source.digest().iter().map(|byte|format!("{byte:02x}")).collect::<String>(),"source_bytes":source.bytes().len(),"tied_head":tied,"output_bias":head_bias,"cache_dtype":dtype.to_onnx(),"context_limit":options(dtype).context_limit.map(std::num::NonZeroUsize::get),"input_ids":ids,"position_ids":pos,"suites":exported_suites});
+        let observation = serde_json::json!({"schema":"original-gpt2-native-arrays-v1","source_sha256":source.digest().iter().map(|byte|format!("{byte:02x}")).collect::<String>(),"source_bytes":source.bytes().len(),"tied_head":tied,"output_bias":head_bias,"cache_dtype":dtype.to_onnx(),"context_limit":options().context_limit.map(std::num::NonZeroUsize::get),"input_ids":ids,"position_ids":pos,"suites":exported_suites});
         std::fs::write(file, serde_json::to_vec_pretty(&observation).unwrap()).unwrap();
     }
     let correct = f.expected(&ids, &pos, dtype, false);
@@ -459,7 +458,7 @@ fn check(tied: bool, head_bias: bool, dtype: DataType) {
             .any(|(a, b)| (a - b).abs() > 0.001),
         "fixture must detect append-clock positional lookup"
     );
-    let mut tensor_bound = options(dtype);
+    let mut tensor_bound = options();
     tensor_bound.max_tensors = index.tensors.len() - 1;
     let error = gguf::inspect_headers(&index, tensor_bound, None)
         .err()
@@ -474,7 +473,7 @@ fn check(tied: bool, head_bias: bool, dtype: DataType) {
         "general.type",
         nxrt_loader::GgufMetadataValue::String("adapter"),
     );
-    let error = gguf::inspect_headers(&index, options(dtype), None)
+    let error = gguf::inspect_headers(&index, options(), None)
         .err()
         .unwrap()
         .to_string();
@@ -489,21 +488,21 @@ fn check(tied: bool, head_bias: bool, dtype: DataType) {
     }
     // Strict source facts and mandatory bias errors do not poison a retry.
     let norm = index.tensors.remove("blk.0.ffn_norm.bias").unwrap();
-    assert!(gguf::inspect_headers(&index, options(dtype), None).is_err());
+    assert!(gguf::inspect_headers(&index, options(), None).is_err());
     index.tensors.insert("blk.0.ffn_norm.bias".into(), norm);
     index.metadata.insert(
         "gpt2.rope.dimension_count",
         nxrt_loader::GgufMetadataValue::Uint32(8),
     );
     assert!(
-        gguf::inspect_headers(&index, options(dtype), None)
+        gguf::inspect_headers(&index, options(), None)
             .err()
             .unwrap()
             .to_string()
             .contains("semantic consumer")
     );
     index.metadata.remove("gpt2.rope.dimension_count");
-    assert!(gguf::inspect_headers(&index, options(dtype), None).is_ok());
+    assert!(gguf::inspect_headers(&index, options(), None).is_ok());
 }
 #[test]
 fn gpt2_learned_positions_fused_nonfourfold_ffn_tied_and_untied_heads() {
@@ -519,3 +518,6 @@ fn gpt2_learned_positions_half_kv_boundaries() {
         check(true, true, dtype);
     }
 }
+
+#[path = "support/runtime_cache.rs"]
+mod runtime_cache;

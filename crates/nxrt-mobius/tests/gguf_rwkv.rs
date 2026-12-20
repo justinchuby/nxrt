@@ -5,7 +5,7 @@
 //! 2. `nxrt-session` seamlessly lowers and executes them on native CPU
 //! 3. Multi-token prefill logits match sequential single-token stateful decode
 //!    step-by-step to `< 1e-4` (exact recurrent state-carry invariance).
-use nxrt_ir::{DataType, ai_ggml};
+use nxrt_ir::ai_ggml;
 use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_metadata::SequenceInputKind;
@@ -118,7 +118,6 @@ fn verify_rwkv_chunk_equivalence(
     let opts = BuildOptions {
         sequence_source: SequenceInputKind::TokenIds,
         context_limit: None,
-        cache_dtype: DataType::Float32,
         max_layers: 16,
         max_tensors: 1024,
         max_nodes: 8192,

@@ -1059,7 +1059,6 @@ pub(super) fn resolve(
             PositionEncoding::None
         },
         attention_scale,
-        cache_dtype: options.cache_dtype,
         weights: DenseWeights {
             embedding: "token_embd.weight".into(),
             output_norm,

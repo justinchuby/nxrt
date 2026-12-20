@@ -21,7 +21,6 @@ fn options() -> BuildOptions {
     BuildOptions {
         sequence_source: SequenceInputKind::TokenIds,
         context_limit: None,
-        cache_dtype: DataType::Float32,
         max_layers: 8,
         max_tensors: 1024,
         max_nodes: 16384,
@@ -134,7 +133,6 @@ fn run_with_qsa_profiles(
     let index = &admitted_group.index().index;
     let options = BuildOptions {
         context_limit: context_limit.map(|limit| std::num::NonZeroUsize::new(limit).unwrap()),
-        cache_dtype,
         ..options()
     };
     let limits = nxrt_mobius::builder::Limits {
@@ -151,6 +149,7 @@ fn run_with_qsa_profiles(
             fixed_sparse_qsa,
         )
         .unwrap();
+    let built = runtime_cache::apply(built, cache_dtype);
     // This fixture's third group first completes at token six.
     let fixed_qsa = prefer_fixed_qsa && context_limit.is_some_and(|limit| limit <= 5);
     if let Some(limit) = context_limit {
@@ -583,7 +582,7 @@ fn qwen4exp_f16_kv_keeps_prefill_and_decode_consistent() {
         };
         for &name in caches {
             let whole = &whole_steps[0]["outputs"][name];
-            assert_eq!(whole["dtype"], "F16");
+            assert_eq!(whole["dtype"], if name == "pooled" { "F32" } else { "F16" });
             assert_eq!(
                 whole["shape"],
                 steps.last().unwrap()["outputs"][name]["shape"]
@@ -596,7 +595,7 @@ fn qwen4exp_f16_kv_keeps_prefill_and_decode_consistent() {
                 pool.as_array()
                     .unwrap()
                     .iter()
-                    .any(|v| v.as_u64().unwrap() & 0x7fff != 0)
+                    .any(|v| v.as_f64().unwrap() != 0.0)
             );
         }
     }
@@ -620,7 +619,7 @@ fn qwen4exp_logits_indices_select_before_projection_without_trimming_hidden() {
 }
 
 #[test]
-fn qwen4exp_task_refuses_unbound_media_and_invalid_kv_precision_then_healthy_build() {
+fn qwen4exp_task_refuses_unbound_media_then_healthy_build() {
     let bytes = SyntheticQwen4Fixture::new().single_file();
     let index = gguf_index(&bytes, bytes.len() as u64).unwrap();
     let mut options = options();
@@ -628,20 +627,6 @@ fn qwen4exp_task_refuses_unbound_media_and_invalid_kv_precision_then_healthy_bui
     let error = gguf::inspect_headers(&index, options, None).err().unwrap();
     assert!(error.to_string().contains("lexical IDs"), "{error}");
     options.sequence_source = SequenceInputKind::TokenIds;
-    for dtype in [
-        DataType::Float16,
-        DataType::BFloat16,
-        DataType::Float8E4M3FN,
-    ] {
-        options.cache_dtype = dtype;
-        gguf::inspect_headers(&index, options, None).unwrap();
-    }
-    options.cache_dtype = DataType::Int8;
-    let error = gguf::inspect_headers(&index, options, None)
-        .err()
-        .expect("Int8 is not a supported KV type");
-    assert!(error.to_string().contains("K/V storage"), "{error}");
-    options.cache_dtype = DataType::Float32;
     assert!(gguf::inspect_headers(&index, options, None).is_ok());
 }
 
@@ -712,3 +697,6 @@ mod admitted_source {
         "/tests/support/admitted_gguf_source.rs"
     ));
 }
+
+#[path = "support/runtime_cache.rs"]
+mod runtime_cache;

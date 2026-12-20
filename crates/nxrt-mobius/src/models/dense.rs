@@ -441,7 +441,6 @@ pub struct DenseDefinition {
     pub epsilon: f32,
     pub position: PositionEncoding,
     pub attention_scale: Option<f32>,
-    pub cache_dtype: DataType,
     pub weights: DenseWeights,
     pub layers: Vec<DenseLayerDefinition>,
     pub tensors: BTreeMap<String, TensorBinding>,
@@ -499,7 +498,6 @@ pub struct ResolvedDenseModel {
     attention_scale: Option<f32>,
     attention_softcap: Option<f32>,
     final_softcap: Option<f32>,
-    cache_dtype: DataType,
     weights: DenseWeights,
     tensors: BTreeMap<String, TensorBinding>,
 }
@@ -1071,14 +1069,7 @@ pub(crate) fn resolve_with_model_extensions(
             Softcap::new(cap).map_err(|error| invalid(field, error))?;
         }
     }
-    require(
-        "cache dtype",
-        matches!(
-            def.cache_dtype,
-            DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
-        ),
-        "cache must be float32/float16/bfloat16/float8_e4m3fn",
-    )?;
+
     for (name, t) in &def.tensors {
         require(
             name,
@@ -1663,7 +1654,6 @@ pub(crate) fn resolve_with_model_extensions(
         attention_scale: def.attention_scale,
         attention_softcap: def.attention_softcap,
         final_softcap: def.final_softcap,
-        cache_dtype: def.cache_dtype,
         weights: def.weights,
         tensors: def.tensors,
     })
@@ -2002,7 +1992,6 @@ impl Rotary {
 pub(crate) struct CausalAttentionOptions<'a> {
     pub query_heads: usize,
     pub kv_heads: usize,
-    pub cache_dtype: DataType,
     pub scale: Option<f32>,
     pub softcap: Option<f32>,
     pub sinks: Option<&'a Parameter>,
@@ -2029,39 +2018,24 @@ pub(crate) enum CausalAttentionMask<'a> {
         mask: &'a ChunkedAttentionMask,
     },
 }
-/// Format-independent causal Attention and cache storage boundary.
+/// Format-independent causal Attention and logical cache outputs.
 pub(crate) fn causal_attention(
     op: &mut OpBuilder<'_>,
     query: Value,
-    mut key: Value,
-    mut value: Value,
+    key: Value,
+    value: Value,
     cache: KvValues,
     options: CausalAttentionOptions<'_>,
 ) -> Result<(Value, KvValues)> {
     let CausalAttentionOptions {
         query_heads,
         kv_heads,
-        cache_dtype,
         scale,
         softcap,
         sinks,
         mask,
     } = options;
-    let (mut past_key, mut past_value) = (cache.key, cache.value);
-    let value_dtype = op
-        .type_info(&past_value)?
-        .ok_or_else(|| invalid("cache dtype", "missing value storage type"))?
-        .dtype;
-    if cache_dtype != DataType::Float32 {
-        let stored = op.cast(&key, cache_dtype)?;
-        key = op.cast(&stored, DataType::Float32)?;
-        past_key = op.cast(&past_key, DataType::Float32)?;
-    }
-    if value_dtype != DataType::Float32 {
-        let stored = op.cast(&value, value_dtype)?;
-        value = op.cast(&stored, DataType::Float32)?;
-        past_value = op.cast(&past_value, DataType::Float32)?;
-    }
+    let (past_key, past_value) = (cache.key, cache.value);
     let (query, scale) = op.attention_scale(query, scale)?;
     let (window, left_window_size, is_causal) = match mask {
         CausalAttentionMask::AppendOrder { mask, window } => {
@@ -2156,10 +2130,10 @@ pub(crate) fn causal_attention(
     let mut context = attended
         .next()
         .ok_or_else(|| invalid("attention", "canonical operator omitted context"))?;
-    let mut key = attended
+    let key = attended
         .next()
         .ok_or_else(|| invalid("attention", "canonical operator omitted present key"))?;
-    let mut value = attended
+    let value = attended
         .next()
         .ok_or_else(|| invalid("attention", "canonical operator omitted present value"))?;
     if let Some(sinks) = sinks {
@@ -2183,12 +2157,7 @@ pub(crate) fn causal_attention(
         let gated = op.mul(&ctx_4d, &gate)?;
         context = op.reshape_to(&gated, &[0, 0, -1])?;
     }
-    if cache_dtype != DataType::Float32 {
-        key = op.cast(&key, cache_dtype)?;
-    }
-    if value_dtype != DataType::Float32 {
-        value = op.cast(&value, value_dtype)?;
-    }
+
     Ok((context, KvValues { key, value }))
 }
 fn apply_gain(op: &mut OpBuilder<'_>, value: Value, gain: f32) -> Result<Value> {
@@ -2488,7 +2457,6 @@ struct CausalBlock {
     kv_heads: usize,
     width: usize,
     value_width: usize,
-    cache_dtype: DataType,
     attention_scale: Option<f32>,
     attention_value_scale: Option<f32>,
 }
@@ -2586,7 +2554,6 @@ impl CausalBlock {
                     heads: self.query_heads,
                     kv_heads: self.kv_heads,
                     head_width: self.width,
-                    cache_dtype: self.cache_dtype,
                 };
                 let mask = input.attention_mask.as_ref()
                     .ok_or_else(|| invalid("fixed KV", "missing causal mask"))?;
@@ -2601,7 +2568,6 @@ impl CausalBlock {
                     CausalAttentionOptions {
                         query_heads: self.query_heads,
                         kv_heads: self.kv_heads,
-                        cache_dtype: self.cache_dtype,
                         scale: self.attention_scale,
                         softcap: self.attention_softcap,
                         sinks: self.sinks.as_ref(),
@@ -2890,8 +2856,6 @@ pub struct DenseDecoder {
     input_vocab: usize,
     output_vocab: usize,
     max_sequence_length: usize,
-    cache_dtype: DataType,
-    pub(crate) value_cache_dtype: DataType,
     source_bindings: Vec<TensorBinding>,
 }
 impl DenseDecoder {
@@ -3233,7 +3197,6 @@ impl DenseDecoder {
                         kv_heads: weights.kv_heads,
                         width: causal.head_width,
                         value_width: causal.value_width,
-                        cache_dtype: c.cache_dtype,
                         attention_scale: c.attention_scale,
                         attention_value_scale: causal.extensions.attention_value_scale,
                     }))
@@ -3295,8 +3258,6 @@ impl DenseDecoder {
             input_vocab: c.input_vocab,
             output_vocab: c.output_vocab,
             max_sequence_length: c.max_sequence_length,
-            cache_dtype: c.cache_dtype,
-            value_cache_dtype: c.cache_dtype,
             source_bindings: c.tensors.values().cloned().collect(),
             blocks,
             cache_layers,
@@ -3727,7 +3688,7 @@ impl CausalLMTask {
                     i,
                     "key",
                     &shape,
-                    module.cache_dtype,
+                    DataType::Float32,
                     PortMode::Fixed(0),
                 )?;
                 let (value, mut v) = port(
@@ -3735,7 +3696,7 @@ impl CausalLMTask {
                     i,
                     "value",
                     &shape,
-                    module.value_cache_dtype,
+                    DataType::Float32,
                     PortMode::Fixed(0),
                 )?;
                 k.role = Some(nxrt_metadata::StatePortRole::Key);
@@ -3748,8 +3709,8 @@ impl CausalLMTask {
             let value_name = format!("past_key_values.{i}.value");
             let key_shape = vec![batch, layer.kv_heads.into(), past, layer.width.into()];
             let value_shape = vec![batch, layer.kv_heads.into(), past, layer.value_width.into()];
-            let key = graph.input(&key_name, module.cache_dtype, key_shape)?;
-            let value = graph.input(&value_name, module.value_cache_dtype, value_shape)?;
+            let key = graph.input(&key_name, DataType::Float32, key_shape)?;
+            let value = graph.input(&value_name, DataType::Float32, value_shape)?;
             caches.push(KvValues { key, value });
             for (input, output, role, width) in [
                 (
@@ -3765,23 +3726,7 @@ impl CausalLMTask {
                     layer.value_width,
                 ),
             ] {
-                let storage = if matches!(role, nxrt_metadata::StatePortRole::Value) {
-                    module.value_cache_dtype
-                } else {
-                    module.cache_dtype
-                };
-                let dtype = match storage {
-                    DataType::Float8E4M3FN => "float8_e4m3fn",
-                    DataType::Float32 => "float32",
-                    DataType::Float16 => "float16",
-                    DataType::BFloat16 => "bfloat16",
-                    other => {
-                        return Err(invalid(
-                            "cache dtype",
-                            format!("actual {other:?} has no validated dense cache contract"),
-                        ));
-                    }
-                };
+                let dtype = "float32";
                 cache_bindings.push(nxrt_metadata::DecoderStatePort {
                     input,
                     output,
@@ -3926,12 +3871,12 @@ impl CausalLMTask {
             let key = super::decision::zero_tensor(
                 &mut op,
                 &[1, layer.kv_heads as i64, 0, layer.width as i64],
-                module.cache_dtype,
+                DataType::Float32,
             )?;
             let value = super::decision::zero_tensor(
                 &mut op,
                 &[1, layer.kv_heads as i64, 0, layer.value_width as i64],
-                module.value_cache_dtype,
+                DataType::Float32,
             )?;
             caches.push(KvValues { key, value });
         }
@@ -4031,7 +3976,6 @@ mod tests {
                 cos_sin_scale: 1.,
             },
             attention_scale: None,
-            cache_dtype: DataType::Float32,
             weights: DenseWeights {
                 embedding,
                 output_norm: crate::models::dense::NormalizationWeights::Affine {

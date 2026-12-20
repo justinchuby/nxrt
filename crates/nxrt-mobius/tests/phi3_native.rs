@@ -35,7 +35,6 @@ fn options(embeds: bool, cap: usize) -> BuildOptions {
         } else {
             nxrt_metadata::SequenceInputKind::TokenIds
         },
-        cache_dtype: DataType::Float32,
         context_limit: std::num::NonZeroUsize::new(cap),
         max_layers: 16,
         max_tensors: 1000,

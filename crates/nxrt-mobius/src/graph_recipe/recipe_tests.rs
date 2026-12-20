@@ -34,7 +34,7 @@ fn fixture() -> Value {
         "llama.embedding_length":96, "llama.attention.head_count":[12,8,6],
         "llama.attention.head_count_kv":1,
         "llama.attention.layer_norm_rms_epsilon":0.00001
-    }, "tensors":weights, "policy":{"cache_dtype":1}})
+    }, "tensors":weights, "policy":{}})
 }
 fn compile(facts: &Value) -> Result<Vec<u8>> {
     let mut scratch = vec![0; 256 * 1024];
@@ -54,13 +54,14 @@ fn compile(facts: &Value) -> Result<Vec<u8>> {
 #[test]
 fn companion_product_builds_canonical_workflow_from_actual_mixed_geometry_ports() {
     use nxrt_metadata::TensorDimension;
-    for (code, dtype) in [(1, "float32"), (10, "float16"), (16, "bfloat16")] {
+    {
+        let dtype = "float32";
         let mut facts = fixture();
         facts["metadata"]["llama.context_length"] = 128.into();
         facts["metadata"]["tokenizer.ggml.eos_token_id"] = 15.into();
         facts["metadata"]["tokenizer.ggml.bos_token_id"] = 1.into();
         facts["policy"] = json!({
-            "cache_dtype":code,
+
             "graph_artifact":"decoder.onnx",
             "source_artifact":"source.gguf",
             "tokenizer_format":"gguf_vocabulary",
@@ -128,7 +129,7 @@ fn companion_product_refuses_missing_semantics_extra_graph_ports_and_output_over
     let mut facts = fixture();
     facts["metadata"]["llama.context_length"] = 128.into();
     facts["metadata"]["tokenizer.ggml.eos_token_id"] = 15.into();
-    facts["policy"] = json!({"cache_dtype":1,"graph_artifact":"decoder.onnx","source_artifact":"source.gguf","tokenizer_format":"gguf_vocabulary","tokenizer_byte_level":false,"tokenizer_vocab_size":16,"special_tokens":{"eos_token_id":[15,14],"bos_token_id":1,"eot_token_id":14,"sep_token_id":2}});
+    facts["policy"] = json!({"graph_artifact":"decoder.onnx","source_artifact":"source.gguf","tokenizer_format":"gguf_vocabulary","tokenizer_byte_level":false,"tokenizer_vocab_size":16,"special_tokens":{"eos_token_id":[15,14],"bos_token_id":1,"eot_token_id":14,"sep_token_id":2}});
     let io = model_graph_info_from_bytes(
         &compile(&facts).unwrap(),
         &nxrt_loader::OnnxLoadLimits::default(),
@@ -212,10 +213,11 @@ fn companion_product_refuses_missing_semantics_extra_graph_ports_and_output_over
 }
 
 #[test]
-fn dense_recipe_resolves_three_head_sizes_and_explicit_cache_storage_types() {
-    for (code, dtype) in [(1, "float32"), (10, "float16"), (16, "bfloat16")] {
-        let mut facts = fixture();
-        facts["policy"]["cache_dtype"] = code.into();
+fn dense_recipe_resolves_three_head_sizes_and_logical_float_cache_ports() {
+    {
+        let dtype = "float32";
+        let facts = fixture();
+
         let binary = compile(&facts).unwrap();
         let io =
             model_graph_info_from_bytes(&binary, &nxrt_loader::OnnxLoadLimits::default()).unwrap();

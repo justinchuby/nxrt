@@ -13,16 +13,12 @@
 use nxrt_ir::{Attribute, DataType, Graph, TensorData};
 
 use crate::{
-    MobiusError, Result,
+    Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::TensorBinding,
     gguf::eagle3::{Eagle3Facts, Eagle3Metadata},
     nn::{Activation, Linear, RmsNorm, read_parameter_rows},
 };
-
-fn invalid(msg: impl Into<String>) -> MobiusError {
-    MobiusError::InvalidArgument(msg.into())
-}
 
 pub struct BuiltEagle3Models {
     pub encoder_graph: Graph,
@@ -30,7 +26,6 @@ pub struct BuiltEagle3Models {
     pub decoder_graph: Graph,
     pub decoder_bindings: Vec<TensorBinding>,
     pub metadata: Eagle3Metadata,
-    pub cache_dtype: DataType,
 }
 
 fn slice_axis(
@@ -148,11 +143,7 @@ fn build_encoder_graph(facts: &Eagle3Facts, limits: Limits) -> Result<Graph> {
     graph.finish()
 }
 
-fn build_decoder_graph(
-    facts: &Eagle3Facts,
-    limits: Limits,
-    cache_dtype: DataType,
-) -> Result<Graph> {
+fn build_decoder_graph(facts: &Eagle3Facts, limits: Limits) -> Result<Graph> {
     let m = &facts.metadata;
     let q_width = (m.num_heads * m.head_dim) as i64;
     let kq_scale = 1.0f32 / (m.head_dim as f32).sqrt();
@@ -175,12 +166,12 @@ fn build_decoder_graph(
     )?;
     let ctx_k = graph.input(
         "ctx_k",
-        cache_dtype,
+        DataType::Float32,
         vec![1.into(), m.num_kv_heads.into(), ctx_seq, m.head_dim.into()],
     )?;
     let ctx_v = graph.input(
         "ctx_v",
-        cache_dtype,
+        DataType::Float32,
         vec![1.into(), m.num_kv_heads.into(), ctx_seq, m.head_dim.into()],
     )?;
 
@@ -259,24 +250,14 @@ fn build_decoder_graph(
         &[("perm", Attribute::Ints(vec![0, 2, 1, 3]))],
     )?;
 
-    let ck_f32 = if cache_dtype != DataType::Float32 {
-        op.cast(&ctx_k, DataType::Float32)?
-    } else {
-        ctx_k
-    };
-    let cv_f32 = if cache_dtype != DataType::Float32 {
-        op.cast(&ctx_v, DataType::Float32)?
-    } else {
-        ctx_v
-    };
     let k_all = op.onnx(
         "Concat",
-        &[(&ck_f32).into(), (&k_cur).into()],
+        &[(&ctx_k).into(), (&k_cur).into()],
         &[("axis", Attribute::Int(2))],
     )?;
     let v_all = op.onnx(
         "Concat",
-        &[(&cv_f32).into(), (&v_cur).into()],
+        &[(&ctx_v).into(), (&v_cur).into()],
         &[("axis", Attribute::Int(2))],
     )?;
 
@@ -353,43 +334,22 @@ fn build_decoder_graph(
     )?;
     let top1_id = top1_out[1].clone();
 
-    let present_k = if cache_dtype != DataType::Float32 {
-        op.cast(&k_cur, cache_dtype)?
-    } else {
-        k_cur
-    };
-    let present_v = if cache_dtype != DataType::Float32 {
-        op.cast(&v_cur, cache_dtype)?
-    } else {
-        v_cur
-    };
-
     graph.output("prenorm", &prenorm)?;
-    graph.output("present_k", &present_k)?;
-    graph.output("present_v", &present_v)?;
+    graph.output("present_k", &k_cur)?;
+    graph.output("present_v", &v_cur)?;
     graph.output("top1_id", &top1_id)?;
     graph.finish()
 }
 
-pub fn build_eagle3_models(
-    facts: &Eagle3Facts,
-    limits: Limits,
-    cache_dtype: DataType,
-) -> Result<BuiltEagle3Models> {
-    if !matches!(cache_dtype, DataType::Float16 | DataType::Float32) {
-        return Err(invalid(format!(
-            "EAGLE-3 KV cache requires Float16 or Float32, got {cache_dtype:?}"
-        )));
-    }
+pub fn build_eagle3_models(facts: &Eagle3Facts, limits: Limits) -> Result<BuiltEagle3Models> {
     let encoder_graph = build_encoder_graph(facts, limits)?;
-    let decoder_graph = build_decoder_graph(facts, limits, cache_dtype)?;
+    let decoder_graph = build_decoder_graph(facts, limits)?;
     Ok(BuiltEagle3Models {
         encoder_graph,
         encoder_bindings: facts.encoder_bindings(),
         decoder_graph,
         decoder_bindings: facts.decoder_bindings(),
         metadata: facts.metadata.clone(),
-        cache_dtype,
     })
 }
 
@@ -462,7 +422,7 @@ mod tests {
             max_nodes: 2048,
             max_inline_bytes: 1 << 20,
         };
-        let built = build_eagle3_models(&facts, limits, DataType::Float16).unwrap();
+        let built = build_eagle3_models(&facts, limits).unwrap();
         assert_eq!(built.encoder_graph.inputs().len(), 1);
         assert_eq!(built.encoder_graph.outputs().len(), 1);
         assert_eq!(built.decoder_graph.inputs().len(), 6);

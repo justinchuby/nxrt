@@ -18,3 +18,7 @@ For GGUF speculative companions, keep model pairing and hidden-layer selection
 in `gguf::speculative`. EAGLE-3 projection order, vocabulary mapping and
 shared weight aliases belong in `gguf::eagle3`. Operate on admitted source
 groups and typed graph facts. The caller retains file and execution ownership.
+
+## KV storage boundary
+
+Emit a single logical Float32 K/V graph for each bare GGUF topology. Declare key and value roles, shapes, update modes and bounds, including local windows. Keep physical cache choices, scaling and storage casts out of builders, headers and recipes. Preserve explicitly authored external ONNX types.

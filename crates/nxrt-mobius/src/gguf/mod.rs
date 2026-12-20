@@ -70,7 +70,6 @@ use nxrt_loader::{AdmittedGgufGroup, GgufIndex, GgufMetadataValue};
 pub struct BuildOptions {
     pub sequence_source: nxrt_metadata::SequenceInputKind,
     pub context_limit: Option<std::num::NonZeroUsize>,
-    pub cache_dtype: DataType,
     pub max_layers: usize,
     pub max_tensors: usize,
     pub max_nodes: usize,
@@ -93,7 +92,7 @@ pub fn build_eagle3_sidecar(
         max_nodes: options.max_nodes,
         max_inline_bytes: options.max_inline_bytes,
     };
-    crate::models::eagle3::build_eagle3_models(&facts, limits, options.cache_dtype)
+    crate::models::eagle3::build_eagle3_models(&facts, limits)
 }
 
 /// Build the stateless `inject` and fixed-block `draft` ONNX graphs for a
@@ -114,7 +113,7 @@ pub fn build_dflash2_sidecar(
         max_nodes: options.max_nodes,
         max_inline_bytes: options.max_inline_bytes,
     };
-    crate::models::dflash2::build_dflash2_models(&facts, limits, options.cache_dtype)
+    crate::models::dflash2::build_dflash2_models(&facts, limits)
 }
 
 /// Build an executable 1-layer Qwen4Exp MTP sidecar graph from an admitted GGUF
@@ -155,7 +154,6 @@ pub fn build_qwen4_mtp_sidecar(
         logits_indices_input,
         prefer_fixed_qsa,
         prefer_fixed_sparse_qsa,
-        options.cache_dtype,
     )
 }
 
@@ -360,50 +358,11 @@ enum ResolvedKind {
     Hybrid {
         facts: Box<qwen4exp_facts::Qwen4ExpDefinition>,
         module: Box<crate::models::hybrid::HybridBackbone>,
-        cache_dtype: DataType,
-        value_cache_dtype: DataType,
     },
 }
 impl ResolvedDecoder {
     /// Override V independently of the K storage selected during resolution.
     /// Recurrent and index state keep their own precision contracts.
-    pub fn set_value_cache_dtype(&mut self, dtype: DataType) -> Result<()> {
-        if !matches!(
-            dtype,
-            DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
-        ) {
-            return Err(MobiusError::InvalidArgument(format!(
-                "invalid V storage {dtype:?}"
-            )));
-        }
-        match &mut self.model {
-            ResolvedKind::Dense(module) => module.value_cache_dtype = dtype,
-            ResolvedKind::Sequential(module) => module.value_cache_dtype = dtype,
-            ResolvedKind::NemoChonk(module) => module.value_cache_dtype = dtype,
-            ResolvedKind::DsaMhc(module) => module.value_cache_dtype = dtype,
-            ResolvedKind::Gemma4(module) => {
-                for layer in &mut module.layers {
-                    layer.attn.value_cache_dtype = dtype;
-                }
-            }
-            ResolvedKind::Lfm3(module) => {
-                for layer in &mut module.layers {
-                    if let crate::models::lfm3::Mixer::Attention(attn) = &mut layer.mixer {
-                        attn.value_cache_dtype = dtype;
-                    }
-                }
-            }
-            ResolvedKind::Hybrid {
-                value_cache_dtype, ..
-            } => *value_cache_dtype = dtype,
-            _ => {
-                return Err(MobiusError::InvalidArgument(
-                    "decoder does not support independent K/V storage".into(),
-                ));
-            }
-        }
-        Ok(())
-    }
     fn source_value_requirements(&self) -> Result<Vec<UnvalidatedSourceValue>> {
         let bindings = match &self.model {
             ResolvedKind::Dense(module) => module.rotary_factor_bindings(),
@@ -855,12 +814,7 @@ impl ResolvedDecoder {
                     "non-causal encoder / masked diffusion / wavtokenizer GGUF requires build_encoder() or build_wavtokenizer() rather than the causal KV-cached decoder task".into(),
                 ));
             }
-            ResolvedKind::Hybrid {
-                facts,
-                module,
-                cache_dtype,
-                value_cache_dtype,
-            } => {
+            ResolvedKind::Hybrid { facts, module } => {
                 if sequence_source != nxrt_metadata::SequenceInputKind::TokenIds {
                     return Err(MobiusError::InvalidArgument("hybrid text task requires true token IDs; InputsEmbeds additionally needs explicit lexical IDs and actual media-position/mask producers, which this task does not declare".into()));
                 }
@@ -873,8 +827,6 @@ impl ResolvedDecoder {
                     valid_tokens_input,
                     prefer_fixed_qsa,
                     prefer_fixed_sparse_qsa,
-                    *cache_dtype,
-                    *value_cache_dtype,
                     extras,
                 )
             }
@@ -1173,20 +1125,7 @@ fn resolve_header_topology(
         Some(GgufMetadataValue::String(arch)) => decision::parse_decision_config(index, arch)?,
         _ => None,
     };
-    // A stateless scoring graph has no past/present contract. Changing
-    // retained cache precision must not round its intermediate activations.
-    let options = if decision.is_some() {
-        BuildOptions {
-            cache_dtype: DataType::Float32,
-            ..options
-        }
-    } else {
-        options
-    };
-    let wrap = |mut model| {
-        if let ResolvedKind::Sequential(module) = &mut model {
-            module.set_cache_dtype(options.cache_dtype)?;
-        }
+    let wrap = |model| {
         Ok(ResolvedDecoder {
             model,
             context_limit: options.context_limit,
@@ -1289,14 +1228,6 @@ fn resolve_header_topology(
         index.metadata.get("general.architecture"),
         Some(GgufMetadataValue::String("qwen4exp"))
     ) {
-        if !matches!(
-            options.cache_dtype,
-            DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
-        ) {
-            return Err(MobiusError::InvalidArgument(
-                "hybrid text task requires F32, F16, BF16 or FP8 K/V storage".into(),
-            ));
-        }
         let facts = qwen4exp_facts::Qwen4ExpDefinition::from_index(
             index,
             qwen4exp_facts::FactLimits {
@@ -1309,8 +1240,6 @@ fn resolve_header_topology(
         wrap(ResolvedKind::Hybrid {
             facts: Box::new(facts),
             module: Box::new(module),
-            cache_dtype: options.cache_dtype,
-            value_cache_dtype: options.cache_dtype,
         })
     } else {
         wrap(ResolvedKind::Dense(Box::new(resolve_dense(
@@ -1370,26 +1299,26 @@ fn resolve_dense(
         }
         Some(GgufMetadataValue::String("llama")) => {
             let config = dense::resolve_dense(
-                index, dense::DenseProfile::Llama, options.cache_dtype, options.max_layers, options.max_tensors,
+                index, dense::DenseProfile::Llama, options.max_layers, options.max_tensors,
             )?;
             model::DenseDecoder::new(config, options.max_inline_bytes)
         }
         Some(GgufMetadataValue::String("qwen2")) => {
-            let config=dense::resolve_dense(index,dense::DenseProfile::Qwen2,options.cache_dtype,options.max_layers,options.max_tensors)?;
+            let config=dense::resolve_dense(index,dense::DenseProfile::Qwen2,options.max_layers,options.max_tensors)?;
             model::DenseDecoder::new(config, options.max_inline_bytes)
         }
         Some(GgufMetadataValue::String("qwen3")) => {
             let config = dense::resolve_dense(index, dense::DenseProfile::Qwen3,
-                options.cache_dtype, options.max_layers, options.max_tensors)?;
+                options.max_layers, options.max_tensors)?;
             model::DenseDecoder::new(config, options.max_inline_bytes)
         }
         Some(GgufMetadataValue::String("qwen3moe")) => {
-            let config=dense::resolve_dense(index,dense::DenseProfile::Qwen3Moe,options.cache_dtype,options.max_layers,options.max_tensors)?;
+            let config=dense::resolve_dense(index,dense::DenseProfile::Qwen3Moe,options.max_layers,options.max_tensors)?;
             model::DenseDecoder::new(config,options.max_inline_bytes)
         }
         Some(GgufMetadataValue::String("gemma")) => {
             let config = dense::resolve_dense(index, dense::DenseProfile::Gemma,
-                options.cache_dtype, options.max_layers, options.max_tensors)?;
+                options.max_layers, options.max_tensors)?;
             model::DenseDecoder::new(config, options.max_inline_bytes)
         }
         Some(GgufMetadataValue::String(arch)) if modern_dense::supports(arch) => {

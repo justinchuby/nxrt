@@ -57,8 +57,6 @@ impl HybridCausalLMTask {
         valid_tokens_input: Option<&str>,
         prefer_fixed_qsa: bool,
         prefer_fixed_sparse_qsa: bool,
-        cache_dtype: DataType,
-        value_cache_dtype: DataType,
         extras: HybridExportExtras<'_>,
     ) -> Result<BuiltModel> {
         if task.sequence_source != SequenceInputKind::TokenIds {
@@ -151,7 +149,7 @@ impl HybridCausalLMTask {
                         i,
                         "fixed_key",
                         &[1, g.kv_heads as i64, capacity, g.key_width as i64],
-                        cache_dtype,
+                        DataType::Float32,
                         PortMode::Fixed(0),
                     )?;
                     let (value, mut v) = port(
@@ -159,7 +157,7 @@ impl HybridCausalLMTask {
                         i,
                         "fixed_value",
                         &[1, g.kv_heads as i64, capacity, g.value_width as i64],
-                        value_cache_dtype,
+                        DataType::Float32,
                         PortMode::Fixed(0),
                     )?;
                     k.role = Some(StatePortRole::Key);
@@ -182,7 +180,7 @@ impl HybridCausalLMTask {
                                 context.div_ceil(g.compression) as i64,
                                 g.index_width as i64,
                             ],
-                            cache_dtype,
+                            DataType::Float32,
                             PortMode::Fixed(0),
                         )?;
                         let (tail, tail_port) = port(
@@ -208,7 +206,7 @@ impl HybridCausalLMTask {
                         // The all-visible profile has no live indexer state.
                         // These shape witnesses are pruned from the executable.
                         let pooled_keys = graph.ops().constant(&TensorData::from_raw(
-                            cache_dtype,
+                            DataType::Float32,
                             vec![1, 0, g.index_width],
                             vec![],
                         ))?;
@@ -233,7 +231,7 @@ impl HybridCausalLMTask {
                         i,
                         "key",
                         &[1, g.kv_heads as i64, 0, g.key_width as i64],
-                        cache_dtype,
+                        DataType::Float32,
                         PortMode::Append {
                             max: context,
                             role: StatePortRole::Key,
@@ -244,7 +242,7 @@ impl HybridCausalLMTask {
                         i,
                         "value",
                         &[1, g.kv_heads as i64, 0, g.value_width as i64],
-                        value_cache_dtype,
+                        DataType::Float32,
                         PortMode::Append {
                             max: context,
                             role: StatePortRole::Value,

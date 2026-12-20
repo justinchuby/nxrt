@@ -134,7 +134,7 @@ fn config(
     bytes: &[u8],
     sources: &BTreeMap<String, String>,
     roles: &BTreeMap<String, String>,
-    dtype: DataType,
+    _dtype: DataType,
 ) -> DenseDefinition {
     let layers = vec![
         DenseLayerDefinition {
@@ -182,7 +182,6 @@ fn config(
             cos_sin_scale: 1.,
         },
         attention_scale: None,
-        cache_dtype: dtype,
         weights: DenseWeights {
             embedding: roles["token_embd.weight"].clone(),
             output_norm: nxrt_mobius::models::dense::NormalizationWeights::Affine {
@@ -436,7 +435,7 @@ fn optional_dense_stages_keep_sparse_original_cache_ids_and_match_full_native_ar
                         },
                     )
                     .unwrap();
-                    let abi = built.decoder_abi();
+                    let built=runtime_cache::apply(built,dtype);let abi = built.decoder_abi();
                     if !embeds {
                         canonical_seed_contracts(&built, &abi);
                     }
@@ -583,3 +582,5 @@ fn optional_dense_stages_keep_sparse_original_cache_ids_and_match_full_native_ar
     }
     assert_eq!(std::fs::read(path).unwrap(), bytes);
 }
+
+#[path="runtime_cache.rs"] mod runtime_cache;

@@ -17,14 +17,14 @@ impl FixedCapacityHostDecoder {
     pub(crate) fn open(
         sources: &[nxrt_loader::AdmittedWeightSource],
         options: nxrt_mobius::gguf::BuildOptions,
-        (initial, larger, value_dtype): (usize, usize, DataType),
+        (initial, larger, types): (usize, usize, (DataType, DataType)),
         resources: nxrt_ep_cpu::CpuMemoryResources,
         scope: crate::ProcessorAllocationScope,
         mapping: Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>,
         load_limits: nxrt_loader::OnnxLoadLimits,
         arithmetic: nxrt_ir::packed_arithmetic::ArithmeticPreference,
     ) -> anyhow::Result<Self> {
-        let pair = CapacityPair::build_sources(sources, options, value_dtype, initial, larger)
+        let pair = CapacityPair::build_sources(sources, options, types, initial, larger)
             .and_then(CapacityPair::with_logical_prefix)
             .map_err(anyhow::Error::msg)?;
         let provider = Arc::new(
@@ -579,14 +579,13 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
         sources,
         BuildOptions {
             context_limit: None,
-            cache_dtype: DataType::Float16,
             sequence_source: SequenceInputKind::TokenIds,
             max_layers: config.onnx_load_limits.expanded_nodes.get(),
             max_tensors: config.gguf_import.max_fact_values.get(),
             max_nodes: config.onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: config.gguf_import.graph_bytes.get(),
         },
-        DataType::Float16,
+        (DataType::Float16, DataType::Float16),
         8,
         16,
     )

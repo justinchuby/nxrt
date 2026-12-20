@@ -13,17 +13,15 @@ use std::collections::BTreeSet;
 fn invalid(s: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("causal state port: {s}"))
 }
-/// Append an attention component in its retained BNSH storage precision.
+/// Append an attention component along the logical BNSH sequence axis.
 pub(crate) fn append_kv(
     op: &mut crate::builder::OpBuilder<'_>,
     past: &Value,
     current: &Value,
-    dtype: DataType,
 ) -> Result<Value> {
-    let stored = op.cast(current, dtype)?;
     op.onnx(
         "Concat",
-        &[past.into(), (&stored).into()],
+        &[past.into(), current.into()],
         &[("axis", nxrt_ir::Attribute::Int(2))],
     )
 }
@@ -34,6 +32,11 @@ pub(crate) enum PortMode {
         axis: usize,
         name: &'static str,
         max: usize,
+    },
+    /// Sliding attention replaces a bounded window but still owns K/V roles.
+    LocalKv {
+        max: usize,
+        role: StatePortRole,
     },
     Append {
         max: usize,
@@ -50,15 +53,15 @@ pub(crate) fn port(
 ) -> Result<(Value, DecoderStatePort)> {
     let contract_dtype = match dtype {
         DataType::Int64 => "int64",
-        DataType::Float8E4M3FN => "float8_e4m3fn",
-        DataType::Float16 => "float16",
-        DataType::BFloat16 => "bfloat16",
         DataType::Float32 => "float32",
         _ => return Err(invalid(format!("unsupported state storage type {dtype:?}"))),
     };
     let (variable, seed, append, kind) = match mode {
         PortMode::Fixed(seed) => (None, seed, false, None),
         PortMode::Bounded { axis, name, max } => (Some((axis, name, max)), 0, false, None),
+        PortMode::LocalKv { max, role } => {
+            (Some((2, "local_past_tokens", max)), 0, false, Some(role))
+        }
         PortMode::Append { max, role } => (Some((2, "past_tokens", max)), 0, true, Some(role)),
     };
     let input = if append {

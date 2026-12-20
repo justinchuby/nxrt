@@ -11,13 +11,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
-use nxrt_ir::{DataType, Graph};
+use nxrt_ir::Graph;
 use nxrt_loader::AdmittedWeightSource;
 use nxrt_mobius::gguf as mobius_gguf;
 use nxrt_session::{DevicePreference, InferenceSession, KeyedWeightFile, Tensor};
 
 use crate::TokenId;
-use crate::engine::{EngineResourceGovernor, GgufImportPolicy, ImportedKvStorage};
+use crate::engine::{EngineResourceGovernor, GgufImportPolicy};
 
 const MASK_NEG_INF: f32 = -1.0e9;
 const MAX_EAGLE3_KV_BYTES: usize = 256 * 1024 * 1024;
@@ -122,7 +122,6 @@ fn build_eagle3_session(
 pub(crate) struct GgufEagle3Runner {
     path: PathBuf,
     metadata: mobius_gguf::eagle3::Eagle3Metadata,
-    cache_dtype: DataType,
     max_len: usize,
     /// Indices into the trunk's exported `hidden_tap_features` matching this
     /// EAGLE-3 sidecar's 3 `target_layers` in order.
@@ -152,7 +151,6 @@ impl GgufEagle3Runner {
         trunk_tap_layers: &[usize],
         device: crate::NativeDecodeDevice,
         context_limit: Option<std::num::NonZeroUsize>,
-        kv_storage: ImportedKvStorage,
         policy: &GgufImportPolicy,
         onnx_load_limits: &nxrt_loader::OnnxLoadLimits,
         governor: &Arc<EngineResourceGovernor>,
@@ -197,20 +195,11 @@ impl GgufEagle3Runner {
             None
         };
 
-        anyhow::ensure!(
-            policy.cache_types().0 == policy.cache_types().1,
-            "this speculative GGUF graph requires a shared K/V dtype. Disable speculation or select matching cache types"
-        );
-        let cache_dtype = match kv_storage {
-            ImportedKvStorage::Float32 => DataType::Float32,
-            ImportedKvStorage::Float16
-            | ImportedKvStorage::Bfloat16
-            | ImportedKvStorage::Float8E4M3Fn => DataType::Float16,
-        };
+        let (k, v) = policy.cache_types();
+        let (key_dtype, value_dtype) = (k.data_type(), v.data_type());
         let options = mobius_gguf::BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit,
-            cache_dtype,
             max_layers: onnx_load_limits.expanded_nodes.get(),
             max_tensors: policy.max_fact_values.get(),
             max_nodes: onnx_load_limits.expanded_nodes.get(),
@@ -231,13 +220,27 @@ impl GgufEagle3Runner {
             .with_context(|| format!("bind EAGLE-3 sidecar '{}' to target", path.display()))?;
 
         let max_len = context_limit.map_or(DEFAULT_EAGLE3_MAX_LEN, |n| n.get());
+        use nxrt_session::kv_storage::{CachePort, specialize};
+        specialize(
+            &mut built.decoder_graph,
+            [
+                ("ctx_k", "present_k", key_dtype),
+                ("ctx_v", "present_v", value_dtype),
+            ]
+            .map(|(input, output, dtype)| CachePort {
+                input: Some(input),
+                output: Some(output),
+                dtype,
+            }),
+        )
+        .map_err(anyhow::Error::msg)?;
         let m = &built.metadata;
-        let per_kv_bytes = [1, m.num_kv_heads, max_len, m.head_dim]
+        let elements = [1, m.num_kv_heads, max_len, m.head_dim]
             .iter()
-            .try_fold(built.cache_dtype.byte_size(), |acc, &d| acc.checked_mul(d))
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
             .context("EAGLE-3 KV cache byte size overflow")?;
-        let total_kv_bytes = per_kv_bytes
-            .checked_mul(2)
+        let total_kv_bytes = elements
+            .checked_mul(key_dtype.byte_size() + value_dtype.byte_size())
             .context("EAGLE-3 total KV byte size overflow")?;
         anyhow::ensure!(
             total_kv_bytes <= MAX_EAGLE3_KV_BYTES,
@@ -281,14 +284,23 @@ impl GgufEagle3Runner {
         )
         .with_context(|| format!("load EAGLE-3 decoder session from '{}'", path.display()))?;
 
+        let per_kv_bytes = elements * key_dtype.byte_size().max(value_dtype.byte_size());
         let mut zeros = Vec::new();
         zeros
             .try_reserve_exact(per_kv_bytes)
             .with_context(|| format!("fallibly reserve {per_kv_bytes} bytes for EAGLE-3 KV"))?;
         zeros.resize(per_kv_bytes, 0u8);
         let kv_shape = vec![1, m.num_kv_heads, max_len, m.head_dim];
-        let kv_k = Tensor::from_raw(built.cache_dtype, kv_shape.clone(), &zeros)?;
-        let kv_v = Tensor::from_raw(built.cache_dtype, kv_shape, &zeros)?;
+        let kv_k = Tensor::from_raw(
+            key_dtype,
+            kv_shape.clone(),
+            &zeros[..elements * key_dtype.byte_size()],
+        )?;
+        let kv_v = Tensor::from_raw(
+            value_dtype,
+            kv_shape,
+            &zeros[..elements * value_dtype.byte_size()],
+        )?;
 
         tracing::info!(
             path = %path.display(),
@@ -303,7 +315,6 @@ impl GgufEagle3Runner {
         Ok(Self {
             path: path.to_path_buf(),
             metadata: built.metadata,
-            cache_dtype: built.cache_dtype,
             max_len,
             trunk_tap_slots,
             trunk_tap_count: trunk_tap_layers.len(),
@@ -403,23 +414,9 @@ impl GgufEagle3Runner {
         }
         let ids: Vec<i64> = tokens.iter().map(|&t| i64::from(t)).collect();
         let pos: Vec<i64> = (0..s).map(|i| (start_pos + i) as i64).collect();
-        let elem_bytes = self.cache_dtype.byte_size();
-        let row_bytes = self.metadata.head_dim * elem_bytes;
-        let kv_heads = self.metadata.num_kv_heads;
-        let mut k_buf = vec![0u8; kv_heads * active_ctx * row_bytes];
-        let mut v_buf = vec![0u8; kv_heads * active_ctx * row_bytes];
-        let k_src = self.kv_k.as_bytes();
-        let v_src = self.kv_v.as_bytes();
-        for hd in 0..kv_heads {
-            let src_off = hd * self.max_len * row_bytes;
-            let dst_off = hd * active_ctx * row_bytes;
-            let copy_len = start_pos * row_bytes;
-            k_buf[dst_off..dst_off + copy_len].copy_from_slice(&k_src[src_off..src_off + copy_len]);
-            v_buf[dst_off..dst_off + copy_len].copy_from_slice(&v_src[src_off..src_off + copy_len]);
-        }
-        let ctx_shape = vec![1, kv_heads, active_ctx, self.metadata.head_dim];
-        let ctx_k = Tensor::from_raw(self.cache_dtype, ctx_shape.clone(), &k_buf)?;
-        let ctx_v = Tensor::from_raw(self.cache_dtype, ctx_shape, &v_buf)?;
+        let mut scratch = Vec::new();
+        let ctx_k = super::kv_rows::prefix(&self.kv_k, start_pos, active_ctx, &mut scratch)?;
+        let ctx_v = super::kv_rows::prefix(&self.kv_v, start_pos, active_ctx, &mut scratch)?;
         let ids_t = Tensor::from_i64(&[1, s], &ids)?;
         let g_t = Tensor::from_f32(&[1, s, h], g_rows)?;
         let pos_t = Tensor::from_i64(&[1, s], &pos)?;
@@ -441,17 +438,8 @@ impl GgufEagle3Runner {
         let prenorm = outputs[0]
             .try_as_slice_f32()
             .context("EAGLE-3 prenorm must be F32")?;
-        let pk = outputs[1].as_bytes();
-        let pv = outputs[2].as_bytes();
-        let k_dst = self.kv_k.unique_host_bytes_mut()?;
-        let v_dst = self.kv_v.unique_host_bytes_mut()?;
-        for hd in 0..kv_heads {
-            let src_off = hd * s * row_bytes;
-            let dst_off = (hd * self.max_len + start_pos) * row_bytes;
-            let len = s * row_bytes;
-            k_dst[dst_off..dst_off + len].copy_from_slice(&pk[src_off..src_off + len]);
-            v_dst[dst_off..dst_off + len].copy_from_slice(&pv[src_off..src_off + len]);
-        }
+        super::kv_rows::write(&mut self.kv_k, &outputs[1], start_pos, s)?;
+        super::kv_rows::write(&mut self.kv_v, &outputs[2], start_pos, s)?;
         self.kv_len = start_pos + s;
 
         let raw_id = i64::from_le_bytes(

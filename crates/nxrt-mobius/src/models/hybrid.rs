@@ -531,7 +531,7 @@ impl HybridBackbone {
             head,
         })
     }
-    fn validate(&self, op: &OpBuilder<'_>, input: &HybridInputs, fixed_cache: bool) -> Result<()> {
+    fn validate(&self, op: &OpBuilder<'_>, input: &HybridInputs, _fixed_cache: bool) -> Result<()> {
         if input.states.len() != self.layers.len() {
             return Err(invalid("state vector must match every actual layer"));
         }
@@ -621,24 +621,16 @@ impl HybridBackbone {
                 }
                 (Mixer::Indexed(module), MixerState::Indexed(state)) => {
                     let c = module.config;
-                    let key_dtype = op.type_info(&state.key)?.map(|ty| ty.dtype);
-                    let cache_dtype = match key_dtype {
-                        Some(dt @ (DataType::Float16 | DataType::BFloat16)) => dt,
-                        Some(dt @ DataType::Float8E4M3FN) => dt,
-                        _ => DataType::Float32,
-                    };
-                    tensor(&state.key, cache_dtype, 4, Some(c.head_width as i64))?;
-                    let value_dtype = op
-                        .type_info(&state.value)?
-                        .map_or(DataType::Float32, |t| t.dtype);
-                    tensor(&state.value, value_dtype, 4, Some(c.head_width as i64))?;
+                    tensor(&state.key, DataType::Float32, 4, Some(c.head_width as i64))?;
+                    tensor(
+                        &state.value,
+                        DataType::Float32,
+                        4,
+                        Some(c.head_width as i64),
+                    )?;
                     tensor(
                         &state.pooled_keys,
-                        if fixed_cache {
-                            cache_dtype
-                        } else {
-                            DataType::Float32
-                        },
+                        DataType::Float32,
                         3,
                         Some(c.indexer.head_width as i64),
                     )?;

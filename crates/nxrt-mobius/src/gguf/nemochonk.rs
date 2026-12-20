@@ -9,7 +9,6 @@ use crate::models::nemochonk::{
     Definition, Ffn, FfnKind, Gdp, Layer, Mixer, MoeFfn, Mqa, MtpBlock, NemoChonk, Norm, Stream,
     Topology,
 };
-use nxrt_ir::DataType;
 use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 use std::collections::BTreeMap;
 
@@ -211,18 +210,7 @@ fn resolve_for_task(
     draft: bool,
 ) -> Result<NemoChonk> {
     let layers = validate_common_header(index, P, options)?;
-    if !matches!(
-        options.cache_dtype,
-        DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
-    ) {
-        return Err(invalid(
-            "cache dtype",
-            format!(
-                "unsupported NemoChonk KV type {:?}. Select F16, BF16, FP8 or F32",
-                options.cache_dtype
-            ),
-        ));
-    }
+
     let nextn = opt_usize(index, &field("nextn_predict_layers"))?.unwrap_or(0);
     if nextn != usize::from(draft) || (draft && layers < 2) {
         return Err(invalid(
@@ -687,47 +675,44 @@ fn resolve_for_task(
             ffn,
         });
     }
-    NemoChonk::new(
-        Definition {
-            hidden,
-            context,
-            input_vocab,
-            output_vocab,
-            epsilon,
-            idx_epsilon,
-            lanes,
-            groups,
-            state,
-            inner,
-            conv,
-            decay_min,
-            idx_heads,
-            idx_dim,
-            top_k,
-            attn_heads,
-            attn_dim,
-            selected,
-            moe_scale,
-            moe_norm,
-            bias_logit: bias_space,
-            embedding,
-            output,
-            topology: if let Some((head, output_norm)) = trunk_head {
-                Topology::Trunk {
-                    head,
-                    output_norm,
-                    layers: resolved,
-                }
-            } else {
-                Topology::Draft(
-                    draft_block
-                        .ok_or_else(|| invalid("MTP topology", "missing resolved draft block"))?,
-                )
-            },
-            tensors,
+    NemoChonk::new(Definition {
+        hidden,
+        context,
+        input_vocab,
+        output_vocab,
+        epsilon,
+        idx_epsilon,
+        lanes,
+        groups,
+        state,
+        inner,
+        conv,
+        decay_min,
+        idx_heads,
+        idx_dim,
+        top_k,
+        attn_heads,
+        attn_dim,
+        selected,
+        moe_scale,
+        moe_norm,
+        bias_logit: bias_space,
+        embedding,
+        output,
+        topology: if let Some((head, output_norm)) = trunk_head {
+            Topology::Trunk {
+                head,
+                output_norm,
+                layers: resolved,
+            }
+        } else {
+            Topology::Draft(
+                draft_block
+                    .ok_or_else(|| invalid("MTP topology", "missing resolved draft block"))?,
+            )
         },
-        options.cache_dtype,
-    )
+        tensors,
+    })
 }
 
 fn resolved_stream(

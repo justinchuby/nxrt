@@ -2,7 +2,6 @@
 //! route or waveform preprocessing is invoked.
 
 use nxrt_engine::multimodal::positions::{MropeCursor, MropePositions, MropeSpan};
-use nxrt_ir::DataType;
 use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
@@ -80,7 +79,6 @@ fn opts() -> BuildOptions {
     BuildOptions {
         sequence_source: nxrt_metadata::SequenceInputKind::InputsEmbeds,
         context_limit: None,
-        cache_dtype: DataType::Float32,
         max_layers: 16,
         max_tensors: 1000,
         max_nodes: 2000,

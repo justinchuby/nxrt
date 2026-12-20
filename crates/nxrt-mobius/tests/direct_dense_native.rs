@@ -246,19 +246,21 @@ fn assert_fixture(
         || Ok(()),
     )
     .unwrap();
-    let model = gguf::build(
-        &admitted_group,
-        BuildOptions {
-            sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
-            context_limit: None,
-            cache_dtype: dtype,
-            max_layers: 16,
-            max_tensors: 1000,
-            max_nodes: 2000,
-            max_inline_bytes: 65536,
-        },
-    )
-    .unwrap();
+    let model = runtime_cache::apply(
+        gguf::build(
+            &admitted_group,
+            BuildOptions {
+                sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
+                context_limit: None,
+                max_layers: 16,
+                max_tensors: 1000,
+                max_nodes: 2000,
+                max_inline_bytes: 65536,
+            },
+        )
+        .unwrap(),
+        dtype,
+    );
     assert_eq!(model.input_vocab, fixture.vocab);
     let io = model.graph_info().unwrap();
     assert_eq!(io.inputs.len(), 2 + 2 * fixture.head_dims.len());
@@ -350,19 +352,21 @@ fn assert_fixture(
     if fixture.attention_window.is_some() {
         // Execute the wrong full-causal graph, rather than only evaluating a
         // scalar control. The same original mappings and RoPE positions remain.
-        let mut wrong_graph = gguf::build(
-            &admitted_group,
-            BuildOptions {
-                sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
-                context_limit: None,
-                cache_dtype: dtype,
-                max_layers: 16,
-                max_tensors: 1000,
-                max_nodes: 2000,
-                max_inline_bytes: 65536,
-            },
+        let mut wrong_graph = runtime_cache::apply(
+            gguf::build(
+                &admitted_group,
+                BuildOptions {
+                    sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
+                    context_limit: None,
+                    max_layers: 16,
+                    max_tensors: 1000,
+                    max_nodes: 2000,
+                    max_inline_bytes: 65536,
+                },
+            )
+            .unwrap(),
+            dtype,
         )
-        .unwrap()
         .graph;
         let attention_nodes = wrong_graph
             .nodes()
@@ -480,3 +484,6 @@ mod scaled_profiles {
         "/tests/support/scaled_dense_native_checks.rs"
     ));
 }
+
+#[path = "support/runtime_cache.rs"]
+mod runtime_cache;

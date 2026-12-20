@@ -45,7 +45,6 @@ enum Mode {
 fn options() -> BuildOptions {
     BuildOptions {
         sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
-        cache_dtype: DataType::Float32,
         context_limit: std::num::NonZeroUsize::new(8),
         max_layers: 8,
         max_tensors: 256,

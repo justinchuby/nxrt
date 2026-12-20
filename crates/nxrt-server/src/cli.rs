@@ -418,7 +418,7 @@ pub struct ServeArgs {
     /// Storage dtype for the host-side paged KV cache mirror.
     /// Accepted values: f16, f32, int8, fp8_e4m3fn, fp8_e5m2.
     /// Falls back to NXRT_KV_CACHE_DTYPE. Defaults to f16.
-    /// Bare GGUF accepts f16 or f32 here. Select its graph KV storage with --gguf-kv-storage.
+    /// Bare GGUF accepts f16 or f32 here. Select its execution KV storage with --gguf-kv-storage.
     #[arg(
         long,
         env = "NXRT_KV_CACHE_DTYPE",
