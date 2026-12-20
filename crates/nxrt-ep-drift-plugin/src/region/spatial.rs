@@ -1071,6 +1071,7 @@ fn build_conv3d_fp32_program(
     dilations: [i32; 3],
     pads: [i32; 3],
     groups: i32,
+    channels_last: bool,
 ) -> Conv3dProgram {
     let [id, ih, iw] = in_dhw;
     let [kd, kh, kw] = k_dhw;
@@ -1080,6 +1081,17 @@ fn build_conv3d_fp32_program(
     let [pd, pt, pl] = pads;
     let oc_g = oc / groups;
     let output_shape = [batch, oc, od * oh, ow];
+
+    let boundary_weight = if channels_last {
+        "args.weights.Read(fx,fy,channel/4,out_oc)[channel%4]".to_owned()
+    } else {
+        format!("args.weights.Read(fz*{kh}+fy,channel,fx/4,out_oc)[fx%4]")
+    };
+    let scalar_weight = if channels_last {
+        "args.weights.Read(fx,w_row,local/4,c)[local%4]"
+    } else {
+        "args.weights.Read(w_row, local, fx / 4, c)[fx % 4]"
+    };
 
     // Tiled Apple Silicon `simdgroup_float8x8` implicit-GEMM 3D convolution
     // with masked loads for partial tiles and horizontal padding. Each batch
@@ -1148,7 +1160,7 @@ fn build_conv3d_fp32_program(
               int ix=ox*{sw}-{pl}+fx;
               if(ix<0 || ix>={iw}) continue;
               sum+=args.src.Read(iz*{ih}+iy,channel,ix/4,batch_index)[ix%4]
-                  *args.weights.Read(fz*{kh}+fy,channel,fx/4,out_oc)[fx%4];
+                  *{boundary_weight};
             }}
           }}
         }}
@@ -1163,6 +1175,39 @@ fn build_conv3d_fp32_program(
         // and devices without enough reported threadgroup storage.
         let planes = filter_planes(kw, row_stride, max_workgroup_bytes);
         let filter_rows = 32 * planes;
+        // OHWI stores adjacent input channels together. Stage both
+        // layouts into the same workgroup tile without an intermediate.
+        let load_weights = if channels_last {
+            format!(
+                r#"
+          for (int f = 0; f < {planes}; ++f) {{
+            for (int j = 0; j < 8; j += 4) {{
+              int channel = ic0 + k_base + j;
+              float4 v = (oc_valid && channel < {ic} && base+f < {kw})
+                  ? args.weights.Read(base+f,w_row,channel/4,oc_idx)
+                  : float4(0.0f);
+              for (int l=0; l<4; ++l)
+                Ws[32*f+ch_local][k_base+j+l] = channel+l < {ic} ? v[l] : 0.0f;
+            }}
+          }}"#
+            )
+        } else {
+            format!(
+                r#"
+          #pragma unroll
+          for (int j = 0; j < 8; ++j) {{
+            int ic_w = ic0 + k_base + j;
+            float4 v = (oc_valid && ic_w < {ic})
+                ? args.weights.Read(w_row, ic_w, base/4, oc_idx)
+                : float4(0.0f);
+            #pragma unroll
+            for (int f = 0; f < {planes}; ++f) {{
+              Ws[32 * f + ch_local][k_base + j] = v[(base + f) & 3];
+            }}
+          }}
+"#
+            )
+        };
         let code = format!(
             r#"
 MAIN_FUNCTION($0) {{
@@ -1220,17 +1265,7 @@ MAIN_FUNCTION($0) {{
           if (p0 + 3 >= 0 && p0 + 3 < {in_row_w}) InRow[ch_local][{lane3}] = (ix0 + 3 >= 0 && ix0 + 3 < {iw}) ? v.w : 0.0f;
         }}
         for (int base = 0; base < {kw}; base += {planes}) {{
-          #pragma unroll
-          for (int j = 0; j < 8; ++j) {{
-            int ic_w = ic0 + k_base + j;
-            float4 v = (oc_valid && ic_w < {ic})
-                ? args.weights.Read(w_row, ic_w, base/4, oc_idx)
-                : float4(0.0f);
-            #pragma unroll
-            for (int f = 0; f < {planes}; ++f) {{
-              Ws[32 * f + ch_local][k_base + j] = v[(base + f) & 3];
-            }}
-          }}
+{load_weights}
           ucl::SyncThreads<WorkGroup, Local>();
           #pragma unroll
           for (int f = 0; f < {planes}; ++f) {{
@@ -1291,7 +1326,7 @@ MAIN_FUNCTION($0) {{
     } else {
         "0.0f"
     };
-    let code = if sw == 1 && dw == 1 && kw <= 9 && pl >= 0 {
+    let code = if !channels_last && sw == 1 && dw == 1 && kw <= 9 && pl >= 0 {
         let (left_pad_slices, mask_decls, tap_body) =
             emit_contiguous_width_taps(iw, kw, pl, "src_row", "w_row", "c");
         format!(
@@ -1342,7 +1377,7 @@ MAIN_FUNCTION($0) {{
         int src_row = z_src_base + iy;
         int w_row = z_w_base + fy;
         for (int fx = 0; fx < {kw}; ++fx) {{
-          float weight = args.weights.Read(w_row, local, fx / 4, c)[fx % 4];
+          float weight = {scalar_weight};
           for (int lane = 0; lane < 4; ++lane) {{
             int ox = 4 * slice + lane;
             if (ox >= {ow}) continue;
@@ -1432,6 +1467,7 @@ pub(super) fn convolution_3d(
         dilations,
         pads,
         groups,
+        false,
     );
     match (program.workgroup, bias) {
         (Some((grid, group)), Some(bias)) => builder.named_shader_workgroup(
@@ -1477,10 +1513,12 @@ pub(crate) fn emit_graph_conv3d(
     dilations: [i32; 3],
     pads: [i32; 3],
     groups: i32,
+    channels_last: bool,
 ) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Binary, Scalar, Tensor};
     let [batch, ic, _, _] = input.shape();
-    let [oc, ic_g, _, _] = weights.shape();
+    let [oc, second, _, last] = weights.shape();
+    let ic_g = if channels_last { last } else { second };
     let [id, ih, iw] = in_dhw;
     let [kd, kh, kw] = k_dhw;
     let [od, oh, ow] = out_dhw;
@@ -1530,6 +1568,7 @@ pub(crate) fn emit_graph_conv3d(
         dilations,
         pads,
         groups,
+        channels_last,
     );
     let out_desc = Tensor::new(program.output_shape, Scalar::F32)?;
     let (grid, group) = match program.workgroup {
@@ -1542,7 +1581,7 @@ pub(crate) fn emit_graph_conv3d(
         sh_ins.push((c"bias", b));
     }
     // SAFETY: coordinates are validated against exact `[batch, ic, id*ih, iw]`,
-    // `[oc, ic_g, kd*kh, kw]`, and `[batch, oc, od*oh, ow]` extents.
+    // filters in OI(DH)W or OHWI layout, and `[batch, oc, od*oh, ow]` extents.
     let res = unsafe {
         builder.shader(
             &program.code,
@@ -1663,6 +1702,7 @@ mod tests {
                 [1, 1, dilation],
                 [0, 0, 3],
                 1,
+                false,
             )
         };
         assert_eq!(

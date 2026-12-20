@@ -1,6 +1,6 @@
 //! Shared ONNX `Conv` dtype contracts.
 
-use crate::DataType;
+use crate::{DataType, Graph, Node, NodeId, ValueId};
 
 /// Schema boundary used when advertising kernels through schema-governed ABIs.
 ///
@@ -9,6 +9,48 @@ use crate::DataType;
 pub const SCHEMA_BF16_SINCE_OPSET: u64 = 22;
 pub const SCHEMA_PRE_BF16_DTYPES: &[DataType] = &[DataType::Float32, DataType::Float16];
 pub const DTYPES: &[DataType] = &[DataType::Float32, DataType::Float16, DataType::BFloat16];
+
+/// Match a private OHWI filter view consumed as OIHW by Conv or IOHW by
+/// ConvTranspose. The caller decides whether to index or pack the source.
+/// Preserve observable views and leave dynamic weight policy to the provider.
+pub fn channels_last_filter(graph: &Graph, conv: &Node) -> Option<(NodeId, ValueId)> {
+    let perm: &[i64] = match conv.op_type.as_str() {
+        "Conv" => &[0, 3, 1, 2],
+        "ConvTranspose" => &[3, 0, 1, 2],
+        _ => return None,
+    };
+    if !conv.is_default_domain() || !conv.overload.is_empty() || conv.has_runtime_artifact() {
+        return None;
+    }
+    let view = (*conv.inputs().get(1)?)?;
+    let transpose = graph.node(graph.value(view).producer()?);
+    if !transpose.is_default_domain()
+        || transpose.op_type != "Transpose"
+        || !transpose.overload.is_empty()
+        || transpose.has_runtime_artifact()
+        || transpose.attributes.len() != 1
+        || transpose.attr("perm")?.as_ints()? != perm
+        || graph.value(view).is_graph_output()
+        || graph.uses(view).as_slice() != [(conv.id(), 1)]
+    {
+        return None;
+    }
+    let ([Some(source)], [Some(_)]) = (transpose.inputs(), transpose.outputs()) else {
+        return None;
+    };
+    let shape = graph.value(*source).tensor_shape()?;
+    if graph.value(*source).tensor_dtype() != graph.value(view).tensor_dtype()
+        || shape.len() != 4
+        || !graph
+            .value(view)
+            .tensor_shape()?
+            .iter()
+            .eq(perm.iter().map(|&axis| &shape[axis as usize]))
+    {
+        return None;
+    }
+    Some((transpose.id(), *source))
+}
 
 /// Explicit 1D/2D/3D transposed convolution geometry shared by plugin ABI and EPs.
 #[derive(Clone, Debug)]

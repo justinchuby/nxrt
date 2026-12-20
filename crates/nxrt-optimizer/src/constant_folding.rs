@@ -1485,6 +1485,57 @@ fn resolve_reshape_dims(input_dims: &[usize], shape_vals: &[i64]) -> Option<Vec<
     Some(resolved)
 }
 
+/// Providers that require contiguous convolution filters can prepare an
+/// immutable mapped filter once. Keep general external tensors mapped.
+pub struct ConvFilterFolding;
+
+impl OptimizationPass for ConvFilterFolding {
+    fn name(&self) -> &str {
+        "ConvFilterFolding"
+    }
+
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> Result<()> {
+        let filters: Vec<_> = graph
+            .nodes()
+            .values()
+            .filter_map(|conv| nxrt_ir::conv::channels_last_filter(graph, conv))
+            .collect();
+        for (transpose, raw) in filters {
+            if !graph.is_constant_initializer(raw) {
+                continue;
+            }
+            let Some(weight @ WeightRef::External { dtype, dims, .. }) = graph.initializer(raw)
+            else {
+                continue;
+            };
+            let node = graph.node(transpose);
+            let Some(out) = node.outputs()[0] else {
+                continue;
+            };
+            if !nxrt_ir::conv::DTYPES.contains(dtype)
+                || graph.value(raw).tensor_dtype() != Some(*dtype)
+                || graph
+                    .value(raw)
+                    .tensor_shape()
+                    .and_then(|shape| nxrt_ir::as_static_shape(shape))
+                    .as_ref()
+                    != Some(dims)
+            {
+                continue;
+            }
+            let Some(bytes) = ctx.initializer_bytes(weight) else {
+                continue;
+            };
+            let Some(tensor) = transpose_data(node, *dtype, dims, bytes) else {
+                continue;
+            };
+            graph.remove_node(transpose);
+            graph.set_initializer(out, WeightRef::Inline(tensor.into()));
+        }
+        Ok(())
+    }
+}
+
 /// Fold `Transpose` of a constant tensor by physically permuting its raw
 /// bytes according to `perm` (or the default reversed-axis order). Bounded
 /// to [`MAX_WEIGHT_FOLD_ELEMS`]; sub-byte packed dtypes are rejected since
@@ -1495,11 +1546,20 @@ fn fold_transpose(graph: &Graph, node: &nxrt_ir::Node) -> Option<TensorData> {
     if data.dtype == DataType::String || !data.strings.is_empty() {
         return None;
     }
-    let elem_size = data.dtype.byte_size();
+    transpose_data(node, data.dtype, &data.dims, &data.data)
+}
+
+fn transpose_data(
+    node: &nxrt_ir::Node,
+    dtype: DataType,
+    dims: &[usize],
+    bytes: &[u8],
+) -> Option<TensorData> {
+    let elem_size = dtype.byte_size();
     if elem_size == 0 {
         return None;
     }
-    let rank = data.dims.len();
+    let rank = dims.len();
     let perm: Vec<usize> = match node.attr("perm").and_then(Attribute::as_ints) {
         Some(ints) => {
             if ints.len() != rank {
@@ -1523,17 +1583,17 @@ fn fold_transpose(graph: &Graph, node: &nxrt_ir::Node) -> Option<TensorData> {
             return None; // not a permutation
         }
     }
-    let numel = data.checked_numel()?;
+    let numel = nxrt_ir::checked_numel(dims)?;
     if numel > MAX_WEIGHT_FOLD_ELEMS {
         return None;
     }
-    if data.data.len() != numel.checked_mul(elem_size)? {
+    if bytes.len() != numel.checked_mul(elem_size)? {
         return None; // malformed tensor; be conservative
     }
-    let out_dims: Vec<usize> = perm.iter().map(|&p| data.dims[p]).collect();
+    let out_dims: Vec<usize> = perm.iter().map(|&p| dims[p]).collect();
     let mut in_strides = vec![1usize; rank];
     for i in (0..rank.saturating_sub(1)).rev() {
-        in_strides[i] = in_strides[i + 1].checked_mul(data.dims[i + 1])?;
+        in_strides[i] = in_strides[i + 1].checked_mul(dims[i + 1])?;
     }
     let mut out_strides = vec![1usize; rank];
     for i in (0..rank.saturating_sub(1)).rev() {
@@ -1553,9 +1613,9 @@ fn fold_transpose(graph: &Graph, node: &nxrt_ir::Node) -> Option<TensorData> {
         }
         let src = in_flat * elem_size;
         let dst = o * elem_size;
-        out_bytes[dst..dst + elem_size].copy_from_slice(&data.data[src..src + elem_size]);
+        out_bytes[dst..dst + elem_size].copy_from_slice(&bytes[src..src + elem_size]);
     }
-    Some(TensorData::from_raw(data.dtype, out_dims, out_bytes))
+    Some(TensorData::from_raw(dtype, out_dims, out_bytes))
 }
 
 fn read_i64(t: &TensorData) -> Option<Vec<i64>> {
@@ -3317,6 +3377,68 @@ mod tests {
         ConstantFolding.run(&mut g, &PassContext::new()).unwrap();
         let t = inline_const(&g, out).expect("large Reshape must still fold");
         assert_eq!(t.dims, vec![2, numel / 2]);
+    }
+
+    #[test]
+    fn mapped_conv_filter_folds_only_with_immutable_resolved_bytes() {
+        struct Source;
+        impl nxrt_ir::graph_rewrite::InitializerResolver for Source {
+            fn bytes<'a>(&'a self, _: &'a WeightRef) -> Option<&'a [u8]> {
+                Some(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+            }
+        }
+        let ctx = PassContext::new().with_initializer_resolver(std::sync::Arc::new(Source));
+        for (op, perm, shape, expected) in [
+            (
+                "Conv",
+                vec![0, 3, 1, 2],
+                [1, 2, 1, 3],
+                vec![0, 1, 4, 5, 8, 9, 2, 3, 6, 7, 10, 11],
+            ),
+            (
+                "ConvTranspose",
+                vec![3, 0, 1, 2],
+                [2, 1, 1, 3],
+                vec![0, 1, 4, 5, 8, 9, 2, 3, 6, 7, 10, 11],
+            ),
+        ] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let dt = DataType::BFloat16;
+            let raw = g.create_value(dt, static_shape([1, 1, 3, 2]));
+            g.set_initializer(
+                raw,
+                WeightRef::External {
+                    path: "filters.bin".into(),
+                    offset: 72,
+                    length: 12,
+                    dtype: dt,
+                    dims: vec![1, 1, 3, 2],
+                },
+            );
+            let view = g.create_value(dt, static_shape(shape));
+            let mut t = ints_attr_node("Transpose", vec![Some(raw)], vec![view]);
+            t.attributes.insert("perm".into(), Attribute::Ints(perm));
+            g.insert_node(t);
+            let x = g.create_value(dt, static_shape([1, 2, 1, 3]));
+            g.add_input(x);
+            let y = g.create_value(
+                dt,
+                static_shape([1, 1, 1, if op == "Conv" { 1 } else { 5 }]),
+            );
+            g.insert_node(ints_attr_node(op, vec![Some(x), Some(view)], vec![y]));
+            g.add_output(y);
+            let mut overridden = g.clone();
+            overridden.add_input(raw);
+            ConvFilterFolding.run(&mut overridden, &ctx).unwrap();
+            assert_eq!(overridden.num_nodes(), 2);
+            ConvFilterFolding.run(&mut g, &PassContext::new()).unwrap();
+            assert_eq!(g.num_nodes(), 2);
+            ConvFilterFolding.run(&mut g, &ctx).unwrap();
+            assert_eq!(g.num_nodes(), 1);
+            assert_eq!(inline_const(&g, view).unwrap().data, expected);
+            g.validate().unwrap();
+        }
     }
 
     #[test]

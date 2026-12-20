@@ -109,6 +109,7 @@ pub(crate) fn cpu_sparse_preparation_passes() -> Vec<Box<dyn OptimizationPass>> 
 
 pub(crate) fn cpu_compute_optimization_passes() -> Vec<Box<dyn OptimizationPass>> {
     let mut passes: Vec<Box<dyn OptimizationPass>> = vec![
+        Box::new(nxrt_optimizer::ConvFilterFolding),
         Box::new(CpuSiluFusion),
         Box::new(crate::storage_attention_fusion::StorageAttentionFusion::new()),
     ];
