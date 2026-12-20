@@ -413,6 +413,7 @@ fn resident_window_pipeline_matches_serial_render_and_resets() -> anyhow::Result
     render["steps"][3]["steps"][2]["iteration"]["locality_group"] = json!("solver");
     let mut stream = render.clone();
     stream["outputs"]["audio"]["media"]["delivery"] = json!("streaming");
+    stream["outputs"]["audio"]["media"]["prevent_clipping"] = json!(true);
     stream["manifest"] = json!({"window_edges":[
         {"cell":"codes","first":768,"stride":512,"hold_back":16,"inputs":["plan.windows","package.run","package.solver_evaluations","plan.initial","text.prompt","text.lyrics","noise"]},
         {"cell":"song","first":128,"stride":96,"hold_back":0,"inputs":["plan.chunks","package.run"]}

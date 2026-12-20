@@ -503,6 +503,21 @@ interleaved signed little-endian PCM16 at 48 kHz in stereo for this export.
 Read sample counts from the byte stream. HTTP chunk boundaries may change in
 transit.
 
+For a streaming waveform with peaks outside the PCM16 range, use
+`--stream-prevent-clipping` during metadata export. This sets
+`media.prevent_clipping: true` on both streaming programs. The setting
+affects conversion to signed PCM16 only. The raw float samples stay intact.
+
+Buffered WAV delivery uses one gain computed from the complete waveform.
+Streaming delivery cannot see future peaks. It uses the largest absolute
+sample across channels at each sample frame. Up to 0.875 full scale the
+samples pass through unchanged. Above that point a smooth curve maps the
+peak toward full scale, applying the same gain to every channel. For
+example, a peak of 1.0 becomes 0.9375. This changes loud transients but
+requires no lookahead or extra buffering. Splitting a waveform at different
+frame boundaries gives identical PCM16 bytes. Leave the option off to keep
+the usual hard clamp.
+
 To check time to first audio and continuous playback, run the
 [streaming PCM benchmark](../../scripts/bench_streaming_pcm.py) from the
 repository root. It reads the request body from standard input. The nine

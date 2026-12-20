@@ -144,7 +144,9 @@ class PackageTest(unittest.TestCase):
             for a, b in zip(short, long, strict=True):
                 np.testing.assert_array_equal(a, b[:64])
 
-    def publish(self, root, first=None, *, chunk=None, cache_encoders=False):
+    def publish(
+        self, root, first=None, *, chunk=None, cache_encoders=False, protect=False
+    ):
         import yaml
         from ace_music_generation import _publish_variants
 
@@ -170,8 +172,31 @@ class PackageTest(unittest.TestCase):
             {},
             first,
             stream_chunk_frames=chunk,
+            stream_prevent_clipping=protect,
             cache_encoders=cache_encoders,
         )
+
+    def test_stream_clipping_policy_is_explicit_and_scoped_to_streaming(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for enabled in (False, True):
+                self.publish(root, protect=enabled)
+                package = json.loads((root / "inference_metadata.yaml").read_text())[
+                    "pipeline"
+                ]
+                stream = json.loads((root / "stream.yaml").read_text())["pipeline"][
+                    "workflow"
+                ]
+                programs = package["additional_workflows"]
+                for workflow in [stream, programs["stream_audio"]]:
+                    media = workflow["outputs"]["audio"]["media"]
+                    self.assertEqual(media.get("prevent_clipping", False), enabled)
+                self.assertNotIn(
+                    "prevent_clipping",
+                    programs["render_audio"]["outputs"]["audio"]["media"],
+                )
 
     def test_stream_prefix_and_tail_are_contiguous(self):
         for first, chunk in [(96, None), (None, 112), (96, 112), (33, 64)]:

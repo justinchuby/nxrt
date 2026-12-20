@@ -1432,11 +1432,15 @@ def main() -> None:
                         help="Streaming decoder window in latent frames (default decoder capacity)")
     parser.add_argument("--stream-first-frames", type=int,
                         help="First streaming decoder window in latent frames (default regular streaming window)")
+    parser.add_argument("--stream-prevent-clipping", action="store_true",
+                        help="Soft-limit streaming PCM16 peaks with one gain across channels per sample frame")
     parser.add_argument("--cache-encoders", action="store_true",
                         help="Declare exact prompt and lyric encoder reuse for repeated inputs")
     parser.add_argument("--group-denoising", action="store_true",
                         help="Prefer finishing each flow solver loop before another worker starts one")
     args = parser.parse_args()
+    if args.stream_prevent_clipping and args.only and "metadata" not in args.only:
+        parser.error("--stream-prevent-clipping requires metadata export")
     if args.group_denoising and args.only and "metadata" not in args.only:
         parser.error("--group-denoising requires metadata export")
     if args.cache_encoders and args.only and "metadata" not in args.only:
@@ -1473,6 +1477,7 @@ def main() -> None:
         steps=args.steps,
         stream_first_frames=args.stream_first_frames,
         stream_chunk_frames=args.stream_chunk_frames,
+        stream_prevent_clipping=args.stream_prevent_clipping,
         cache_encoders=args.cache_encoders,
         group_denoising=args.group_denoising,
     )
