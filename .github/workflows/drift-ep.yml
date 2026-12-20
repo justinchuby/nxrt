@@ -176,6 +176,10 @@ jobs:
           grep -F '7 passed; 0 failed' drift-artifacts/matrix-input-metal.log
           unset NXRT_ML_DRIFT_BACKEND_LIBRARY
           export NXRT_ML_DRIFT_TEST_PLUGIN="$(python -c 'import nxrt_ep_drift as ep; print(ep.get_library_path())')"
+          cargo test --locked --release -p nxrt-ep-drift-plugin --test strict_session -- \
+            packed_matrix_projection --exact --ignored --nocapture \
+            | tee drift-artifacts/packed-matrix-projection.log
+          grep -F '1 passed; 0 failed' drift-artifacts/packed-matrix-projection.log
           NXRT_DRIFT_METAL_TIMING=1 cargo test --locked --release \
             -p nxrt-ep-drift-plugin --test strict_session -- \
             strict_mapped_half_projection --exact --ignored --nocapture \

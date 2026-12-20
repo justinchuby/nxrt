@@ -434,6 +434,11 @@ fn retained_grouped_replacement<'g>(
 
 fn admits_source_port(graph: &Graph, id: ValueId) -> bool {
     let value = graph.value(id);
+    // Packed byte banks are bound as complete 32-bit words in a whole
+    // graph. The standalone packed kernels can stage a partial final word.
+    if value.dtype() == DataType::Uint8 {
+        return matches!(value.tensor_shape().map(Vec::as_slice), Some([bytes]) if bytes.as_static().is_some_and(|n| n.is_multiple_of(4)));
+    }
     value.tensor_shape().is_some()
         && matches!(
             value.dtype(),
@@ -442,7 +447,6 @@ fn admits_source_port(graph: &Graph, id: ValueId) -> bool {
                 | DataType::BFloat16
                 | DataType::Float8E4M3FN
                 | DataType::Int64
-                | DataType::Uint8
         )
 }
 
@@ -880,9 +884,78 @@ pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
     bad.join(", ")
 }
 
+#[test]
+fn packed_bank_admission_respects_transport_and_partition_boundaries() {
+    use nxrt_ir::{Attribute, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 32]));
+    let w = g.create_value(DataType::Uint8, static_shape([68]));
+    let decoded = g.create_value(DataType::Float32, static_shape([2, 32]));
+    let rhs = g.create_value(DataType::Float32, static_shape([32, 2]));
+    let y = g.create_value(DataType::Float32, static_shape([1, 2]));
+    g.set_inputs(vec![x, w]);
+    g.set_outputs(vec![y]);
+    let mut dq = Node::new(NodeId(0), "DequantizePacked", vec![Some(w)], vec![decoded]);
+    dq.attributes
+        .insert("shape".into(), Attribute::Ints(vec![2, 32]));
+    dq.attributes
+        .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+    g.insert_node(dq);
+    g.insert_node(Node::new(
+        NodeId(1),
+        "Transpose",
+        vec![Some(decoded)],
+        vec![rhs],
+    ));
+    g.insert_node(Node::new(
+        NodeId(2),
+        "MatMul",
+        vec![Some(x), Some(rhs)],
+        vec![y],
+    ));
+    assert!(admits_source(&g));
+    assert!(!admits_default_whole_partition(&g));
+    let z = g.create_value(DataType::Float32, static_shape([1, 2]));
+    g.insert_node(Node::new(NodeId(3), "Neg", vec![Some(y)], vec![z]));
+    g.set_outputs(vec![z]);
+    assert!(admits_source(&g) && admits_default_whole_partition(&g));
+    let tail = g.create_value(DataType::Uint8, static_shape([34]));
+    assert!(!admits_source_port(&g, tail));
+}
+
 pub(crate) fn admits_default_whole_partition(graph: &Graph) -> bool {
     if !has_gpu_compute(graph) {
         return false;
+    }
+    // Prefer a single dedicated packed kernel when it covers the entire
+    // partition. Larger graphs retain whole-graph fusion and device residency.
+    if graph.outputs().iter().all(|&id| {
+        graph
+            .value(id)
+            .producer()
+            .is_some_and(|p| graph.node(p).op_type == "MatMul")
+    }) && graph
+        .nodes()
+        .values()
+        .any(|n| matches!(n.op_type.as_str(), "Cast" | "DequantizePacked"))
+    {
+        let covers = |pass: &dyn OptimizationPass| {
+            pass.closed_replacements(graph).is_ok_and(|proposals| {
+                proposals
+                    .iter()
+                    .any(|p| p.source_nodes.len() == graph.num_nodes())
+            })
+        };
+        if covers(
+            &nxrt_optimizer::packed_matmul::ParallelPackedMatMulFusion::selecting(
+                crate::packed_matmul::parallel::accepts,
+            ),
+        ) || covers(&PackedMatMulFusion::selecting(
+            crate::packed_matmul::accepts,
+        )) {
+            return false;
+        }
     }
     for node in graph.nodes().values() {
         if !node.is_default_domain() {

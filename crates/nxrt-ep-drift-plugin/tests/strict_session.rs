@@ -737,7 +737,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         )?,
         cpu.clone(),
     )?);
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum Source {
         Runtime,
         Inline,
@@ -1057,9 +1057,15 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
             );
         }
         let store = Arc::new(store);
+        // Keep decoded weights observable to prevent the reference provider
+        // from replacing the explicit FP32 dot product with a packed kernel.
+        let mut reference_graph = graph.clone();
+        let output_count = reference_graph.outputs().len();
+        reference_graph.add_output(decoded);
         let mut reference = InferenceSession::builder()
-            .model_graph(graph.clone(), store.clone())
+            .model_graph(reference_graph, store.clone())
             .execution_provider(cpu.clone())
+            .option("optimization", "none")
             .build()?;
         let mut session = InferenceSession::builder()
             .model_graph(graph, store)
@@ -1099,6 +1105,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
                 }
             }
             let expected = reference.run(&inputs)?;
+            let expected = &expected[..output_count];
             let before = unsafe { runs() };
             let actual = session.run(&inputs)?;
             assert_eq!(
@@ -1107,7 +1114,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
                 "packed rewrite did not execute"
             );
             assert_eq!(actual.len(), expected.len());
-            for (actual, expected) in actual.iter().zip(&expected) {
+            for (actual, expected) in actual.iter().zip(expected) {
                 assert_eq!(actual.shape, expected.shape);
                 for (index, (actual, expected)) in actual
                     .to_vec_f32()
@@ -1117,7 +1124,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
                 {
                     anyhow::ensure!(
                         (actual - expected).abs() <= 0.0002 * expected.abs().max(1.0),
-                        "{dtype:?} rows={rows} output[{index}], expected {expected}, got {actual}"
+                        "{dtype:?} {source:?} K={k} N={n} rows={rows} output[{index}], expected {expected}, got {actual}"
                     );
                 }
             }
