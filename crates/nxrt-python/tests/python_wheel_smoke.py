@@ -30,6 +30,7 @@ def main():
     if any("onnxruntime" in requirement.lower() and "extra ==" not in requirement
            for requirement in distribution.requires or []):
         raise RuntimeError("nxrt must not require an ORT runtime for Native generation")
+    # A stale backend setting must not switch Native generation to ORT.
     os.environ["ONNX_GENAI_BACKEND"] = "ort"
     os.environ["NXRT_EP"] = "cpu"
     with tempfile.TemporaryDirectory(prefix="nxrt-wheel-") as temporary:

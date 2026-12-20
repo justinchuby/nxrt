@@ -13,6 +13,7 @@ FIXTURE = Path(__file__).resolve().parents[3] / "tests/fixtures/tiny-llm"
 
 @pytest.fixture
 def engine(monkeypatch, tmp_path):
+    # A stale backend setting must not switch Native generation to ORT.
     monkeypatch.setenv("ONNX_GENAI_BACKEND", "ort")
     monkeypatch.setenv("NXRT_EP", "cpu")
     missing = str(tmp_path / "absent-reference")

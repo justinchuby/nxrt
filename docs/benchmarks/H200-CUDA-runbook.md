@@ -348,7 +348,8 @@ flag set used for the measured run.
 
 ### Reference result (H200, Qwen2.5-0.5B, greedy, 1024 output tokens)
 
-HTTP streaming, `NXRT_EP=cuda ONNX_GENAI_DEVICE_KV=1 NXRT_CUDA_GRAPH=1`,
+Historical HTTP streaming settings (the device-KV alias has been removed),
+CUDA EP with graph capture and device-resident KV,
 Foundry `cuda-gpu-4` variant, Ollama Q4_K_M all-layers-on-GPU:
 
 | runtime | TTFT ms | decode tok/s | total ms |
@@ -399,7 +400,7 @@ foundry service stop 2>/dev/null || true
 
 - **CUDA EP / flags** — Leon, *Feature-gated CUDA EP, CUDA graphs, and
   device-resident GQA KV* (`.squad/decisions.md`): `NXRT_EP=cuda`,
-  `NXRT_CUDA_DEVICE`, `NXRT_CUDA_GRAPH=1`, `ONNX_GENAI_DEVICE_KV=1`;
+  `NXRT_CUDA_DEVICE`, `NXRT_CUDA_GRAPH=1`;
   V2 CUDA provider API; `cuda` feature on `nxrt-ort`.
 - **Device-KV SIGSEGV caveat** — Leon, *Device-resident GQA KV + persistent
   IoBinding* — in-place share-buffer device tensors crash on ORT 1.27 WebGPU;

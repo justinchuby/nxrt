@@ -859,7 +859,7 @@ def self_test():
     print(f"self-test OK: verdict pinned to w{RULE_NARROW} vs w{RULE_WIDE} "
           f"under every --widths permutation tried; steal-tile arm label "
           f"distinguishes explicit, shipped-default, unrecorded and mixed, "
-          f"unhonoured tile counts are refused, a blank sweep is not reported "
+          f"a blank sweep is not reported "
           f"as a busy host, and neither the lock owner nor the binary path is "
           f"guessed")
 
