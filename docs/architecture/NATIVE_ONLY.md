@@ -204,3 +204,16 @@ For execution diagnostics use `execution_provider_status` and
 Use the declared embedding workflow where available. Decoder hidden-state
 extraction uses Native CPU. The differential test constructs the reference
 feeds directly and checks pooling against the full hidden-state output.
+
+### Continuous batches
+
+The loaded Native session reports the number of live sequences it can
+support. Persistent device batches execute a fused forward. Interleaved
+slots hold independent decoder state and share a worker. A single-sequence
+session can still run a list of requests in isolation. No ORT model-shape
+heuristic participates in this choice.
+
+A retired batch row reports zero retained cache tokens because the slot is
+free to accept another request. An isolated request may retain its processed
+prefix. Differential tests check both cache contracts and compare generation
+results independently of timing.

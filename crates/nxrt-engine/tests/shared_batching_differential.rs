@@ -6,19 +6,11 @@ use nxrt_engine::{
     ContinuousBatchDiagnostic, ContinuousBatchEvent, Engine, EngineConfig, GenerateOptions,
     GeneratePrompt, GenerateRequest, GenerateResult,
 };
-use nxrt_ort::SessionOptions;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::Once;
 
 fn shared_buffer_fixture() -> anyhow::Result<tempfile::TempDir> {
-    static ENABLE_SHARED_PRESENT: Once = Once::new();
-    ENABLE_SHARED_PRESENT.call_once(|| {
-        // This isolated test binary sets the CPU fixed-present opt-in before
-        // runtime configuration is first read.
-        unsafe { std::env::set_var("ONNX_GENAI_SHARED_KV_PRESENT_BINDING", "1") };
-    });
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/tiny-llm-sharedbuffer")
         .canonicalize()?;
@@ -47,13 +39,13 @@ fn shared_buffer_fixture() -> anyhow::Result<tempfile::TempDir> {
 }
 
 fn cpu_engine(model_dir: &Path) -> anyhow::Result<Engine> {
-    Engine::from_dir_with_session_options(
+    Engine::from_dir(
         model_dir,
         EngineConfig {
-            decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
+            native_decode_batch: Some(4),
             ..Default::default()
         },
-        SessionOptions::default().with_intra_op_threads(1),
     )
 }
 
@@ -84,7 +76,21 @@ fn isolated_results(
     requests
         .iter()
         .cloned()
-        .map(|request| cpu_engine(fixture)?.generate(request).map(without_timings))
+        .map(|request| {
+            let GeneratePrompt::TokenIds(tokens) = &request.prompt else {
+                unreachable!()
+            };
+            let prompt_len = tokens.len();
+            let mut result = without_timings(cpu_engine(fixture)?.generate(request)?);
+            // The isolated decoder retains all but the pending token. A
+            // completed batch row is released and must report no retention.
+            assert_eq!(
+                result.retained_cache_tokens,
+                prompt_len + result.token_ids.len() - 1
+            );
+            result.retained_cache_tokens = 0;
+            Ok(result)
+        })
         .collect()
 }
 
@@ -263,7 +269,7 @@ fn shared_row_abort_restores_only_that_row_and_retry_matches_isolated() -> anyho
         "commit_only rows must not publish token or completion events before the turn commits"
     );
     let before = manager.diagnostic()?;
-    assert_eq!(before.rows[0].generated_tokens, 1);
+    assert_eq!(before.rows[0].generated_tokens, 2);
     assert_eq!(before.rows[1].generated_tokens, 2);
     assert!(before.committed_output_journal.iter().all(Vec::is_empty));
 

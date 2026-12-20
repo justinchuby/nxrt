@@ -7,7 +7,6 @@ mod measurements;
 use measurements::{results_without_timings, without_timings};
 
 use nxrt_engine::{Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest};
-use nxrt_ort::SessionOptions;
 use std::path::{Path, PathBuf};
 
 fn fixture(name: &str) -> anyhow::Result<PathBuf> {
@@ -18,13 +17,12 @@ fn fixture(name: &str) -> anyhow::Result<PathBuf> {
 }
 
 fn cpu_engine(model_dir: &Path) -> anyhow::Result<Engine> {
-    Engine::from_dir_with_session_options(
+    Engine::from_dir(
         model_dir,
         EngineConfig {
-            decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
             ..Default::default()
         },
-        SessionOptions::default().with_intra_op_threads(1),
     )
 }
 
