@@ -591,6 +591,12 @@ MAIN_FUNCTION($0) {{
     }
 
     pub(super) fn claim_channel(node: &Node, graph: &Graph, opset: u64) -> Option<Self> {
+        let spec = Self::channel(node, graph, opset)?;
+        let dtype = graph.value(node.inputs()[0]?).dtype();
+        channel_storage_supported(&spec.kind, storage(dtype)?).then_some(spec)
+    }
+
+    pub(crate) fn channel(node: &Node, graph: &Graph, opset: u64) -> Option<Self> {
         if !node.is_default_domain() {
             return None;
         }
@@ -638,10 +644,9 @@ MAIN_FUNCTION($0) {{
             return None;
         };
         let [x, scale, bias, y] = [x, scale, bias, y].map(|&id| graph.value(id));
-        if !storage(x.dtype()).is_some_and(|storage| channel_storage_supported(&kind, storage))
-            || [scale, bias, y]
-                .iter()
-                .any(|value| value.dtype() != x.dtype())
+        if [scale, bias, y]
+            .iter()
+            .any(|value| value.dtype() != x.dtype())
         {
             return None;
         }

@@ -1072,18 +1072,32 @@ fn cached_replicas_preserve_order_across_waves() {
 #[test]
 #[ignore = "requires Apple Neural Engine"]
 fn uneven_query_tiles_keep_full_softmax_reduction() {
+    check_attention_tiles(1, 4097);
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn head_tiles_preserve_independent_keys_and_values() {
+    check_attention_tiles(2, 3072);
+}
+
+fn check_attention_tiles(heads: usize, rows: usize) {
     use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
     use nxrt_ir::{DeviceId, compute_contiguous_strides};
     let mut g = Graph::new();
     g.set_opset_import("", 29);
-    let shapes = [[1, 1, 4097, 16], [1, 1, 16, 4096], [1, 1, 4096, 16]];
+    let shapes = [
+        [1, heads, rows, 16],
+        [1, heads, 16, 4096],
+        [1, heads, 4096, 16],
+    ];
     let [q, k, v] = shapes.map(|shape| {
         let id = g.create_value(DataType::Float32, static_shape(shape));
         g.add_input(id);
         id
     });
-    let scores = op(&mut g, "MatMul", &[q, k], &[1, 1, 4097, 4096], &[]);
-    let p = op(&mut g, "Softmax", &[scores], &[1, 1, 4097, 4096], &[]);
+    let scores = op(&mut g, "MatMul", &[q, k], &[1, heads, rows, 4096], &[]);
+    let p = op(&mut g, "Softmax", &[scores], &[1, heads, rows, 4096], &[]);
     let y = op(&mut g, "MatMul", &[p, v], &shapes[0], &[]);
     g.add_output(y);
     let kernel = crate::AneExecutionProvider
@@ -1093,13 +1107,18 @@ fn uneven_query_tiles_keep_full_softmax_reduction() {
     // values at an endpoint to isolate the softmax axis and tile order
     // from rounding in long FP16 sums. The weighted result is tanh(x).
     let mut data = shapes.map(|s| vec![0f32; s.iter().product()]);
-    for i in 0..4097 {
+    for i in 0..heads * rows {
         data[0][i * 16] = (i % 17) as f32 / 8. - 1.;
     }
-    data[1][..2048].fill(1.);
-    data[1][2048..4096].fill(-1.);
-    data[2][..16].fill(2048.);
-    data[2][4095 * 16..].fill(-2048.);
+    for h in 0..heads {
+        let sign = if h.is_multiple_of(2) { 1. } else { -1. };
+        let offset = h * 16 * 4096;
+        data[1][offset..offset + 2048].fill(sign);
+        data[1][offset + 2048..offset + 4096].fill(-sign);
+        let scale = 2048. / (h + 1) as f32;
+        data[2][offset..offset + 16].fill(scale);
+        data[2][offset + 4095 * 16..offset + 4096 * 16].fill(-scale);
+    }
     let strides = shapes.map(|s| compute_contiguous_strides(&s).unwrap());
     let inputs = [0, 1, 2].map(|i| {
         TensorView::new(
@@ -1120,7 +1139,9 @@ fn uneven_query_tiles_keep_full_softmax_reduction() {
     );
     kernel.execute(&inputs, &mut [dst]).unwrap();
     for (i, row) in output.chunks_exact(16).enumerate() {
-        let expected = data[0][16 * i].tanh();
+        let h = i / rows;
+        let sign = if h.is_multiple_of(2) { 1. } else { -1. };
+        let expected = sign * data[0][16 * i].tanh() / (h + 1) as f32;
         assert!(
             row.iter().all(|&x| (x - expected).abs() < 0.003),
             "row {i} expected {expected}, got {row:?}"

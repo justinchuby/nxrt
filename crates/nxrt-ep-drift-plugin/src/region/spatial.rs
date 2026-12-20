@@ -1072,11 +1072,12 @@ fn build_conv3d_fp32_program(
     let output_shape = [batch, oc, od * oh, ow];
 
     // Tiled Apple Silicon `simdgroup_float8x8` implicit-GEMM 3D convolution
-    // with masked loads for partial tiles and horizontal padding.
+    // with masked loads for partial tiles and horizontal padding. Each batch
+    // owns a disjoint range of Z groups and reuses the same weights and bias.
     // Stride two needs two input planes. Only pay for that staging when
     // there is at least one full reduction fragment per tap.
     if supports_subgroup
-        && batch == 1
+        && batch > 0
         && groups == 1
         && (sw == 1 || (sw == 2 && ic >= 8))
         && dw == 1
@@ -1088,7 +1089,8 @@ fn build_conv3d_fp32_program(
         && ow >= 4
         && let Some(x_tiles) = ow.checked_add(31).map(|v| v / 32)
         && let Some(y_groups) = od.checked_mul(oh).and_then(|v| v.checked_mul(x_tiles))
-        && let Some(z_groups) = oc.checked_add(31).map(|v| v / 32)
+        && let Some(channel_tiles) = oc.checked_add(31).map(|v| v / 32)
+        && let Some(z_groups) = channel_tiles.checked_mul(batch)
     {
         // Stage each residue class of the horizontal stride contiguously.
         // For tap fx, input offset x * sw + fx lies in plane fx % sw
@@ -1135,7 +1137,7 @@ fn build_conv3d_fp32_program(
             for(int fx=0;fx<{kw};++fx) {{
               int ix=ox*{sw}-{pl}+fx;
               if(ix<0 || ix>={iw}) continue;
-              sum+=args.src.Read(iz*{ih}+iy,channel,ix/4)[ix%4]
+              sum+=args.src.Read(iz*{ih}+iy,channel,ix/4,batch_index)[ix%4]
                   *args.weights.Read(fz*{kh}+fy,channel,fx/4,out_oc)[fx%4];
             }}
           }}
@@ -1155,7 +1157,9 @@ MAIN_FUNCTION($0) {{
   int y = group_y / {x_tiles};
   int x_tile = group_y % {x_tiles};
   int ox0 = x_tile * 32;
-  int oc0 = ucl::GetGroupId<2>() * 32;
+  int group_z = ucl::GetGroupId<2>();
+  int batch_index = group_z / {channel_tiles};
+  int oc0 = (group_z % {channel_tiles}) * 32;
   int od_idx = y / {oh};
   int oy = y % {oh};
   int ix_start = ox0 * {sw} - {pl};
@@ -1191,7 +1195,7 @@ MAIN_FUNCTION($0) {{
         for (int s_step = 0; s_step < {load_steps}; ++s_step) {{
           int sl = s_first + sub + s_step * 4;
           float4 v = (ch_valid && sl >= 0 && sl < {src_slices})
-              ? args.src.Read(src_row, ic_load, sl)
+              ? args.src.Read(src_row, ic_load, sl, batch_index)
               : float4(0.0f);
           int ix0 = sl * 4;
           int p0 = ix0 - ix_start;
@@ -1244,11 +1248,11 @@ MAIN_FUNCTION($0) {{
 {repair}
     if (s0 < args.output.Slices()) {{
       float4 v0 = float4(Ws[ch_local][p0], Ws[ch_local][p0 + 1], Ws[ch_local][p0 + 2], Ws[ch_local][p0 + 3]) + b_val;
-      args.output.Write(v0, y, out_oc, s0);
+      args.output.Write(v0, y, out_oc, s0, batch_index);
     }}
     if (s0 + 1 < args.output.Slices()) {{
       float4 v1 = float4(Ws[ch_local][p0 + 4], Ws[ch_local][p0 + 5], Ws[ch_local][p0 + 6], Ws[ch_local][p0 + 7]) + b_val;
-      args.output.Write(v1, y, out_oc, s0 + 1);
+      args.output.Write(v1, y, out_oc, s0 + 1, batch_index);
     }}
   }}
 }}
