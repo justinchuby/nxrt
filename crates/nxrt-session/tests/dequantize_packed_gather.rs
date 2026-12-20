@@ -32,7 +32,7 @@ const PROFILES: &[(&str, usize, usize)] = &[
 ];
 
 fn graph(profile: &str, width: usize, dtype: DataType, expose_decoded: bool) -> Graph {
-    gather_graph(profile, width, dtype, expose_decoded, width * 3, 3)
+    gather_graph(profile, width, dtype, expose_decoded, width * 3, 3, None)
 }
 
 fn gather_graph(
@@ -42,6 +42,7 @@ fn gather_graph(
     expose_decoded: bool,
     row_elements: usize,
     index_count: usize,
+    constant_table: Option<&[u8]>,
 ) -> Graph {
     let rows = 4usize;
     let bytes = PROFILES
@@ -59,7 +60,16 @@ fn gather_graph(
     let decoded = graph.create_named_value("decoded", dtype, static_shape([rows, row_elements]));
     let output =
         graph.create_named_value("output", dtype, static_shape([index_count, row_elements]));
-    graph.add_input(packed);
+    match constant_table {
+        Some(table) => graph.set_initializer(
+            packed,
+            nxrt_ir::WeightRef::Inline(
+                nxrt_ir::TensorData::from_raw(DataType::Uint8, vec![table.len()], table.to_vec())
+                    .into(),
+            ),
+        ),
+        None => graph.add_input(packed),
+    }
     graph.add_input(indices);
     let mut dq = Node::new(
         NodeId(0),
@@ -381,7 +391,15 @@ fn packed_gather_cuda_empty_output_preserves_index_validation() {
     let runtime = provider.runtime();
     let build = |row_elements, count| {
         let session = InferenceSession::from_graph_with_provider(
-            gather_graph("q4_0", 32, DataType::Float32, false, row_elements, count),
+            gather_graph(
+                "q4_0",
+                32,
+                DataType::Float32,
+                false,
+                row_elements,
+                count,
+                None,
+            ),
             Arc::new(nxrt_loader::WeightStore::new()),
             Path::new("."),
             provider.clone(),
@@ -460,4 +478,91 @@ fn packed_gather_cuda_empty_output_preserves_index_validation() {
         .unwrap();
     assert_eq!(got[0].shape, [0, 32]);
     assert!(got[0].as_bytes().is_empty());
+}
+
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn packed_gather_cuda_constant_table_in_host_memory_matches_and_captures() {
+    use nxrt_ep_cuda::CudaExecutionProvider;
+    use nxrt_session::DeviceGraphCaptureResult;
+    use std::{path::Path, sync::Arc};
+
+    // A constant gather-only table is served from mapped host memory. Rows
+    // span two 16 KiB staging chunks, and q8_0 rows are not word aligned.
+    for &(profile, width, bytes, row_blocks) in &[("q8_0", 32, 34, 601), ("q5_k", 256, 176, 100)] {
+        let row_elements = width * row_blocks;
+        let table = (0..4 * row_blocks * bytes)
+            .map(|lane| ((lane * 13 + lane / bytes * 7 + 97) % 251) as u8)
+            .collect::<Vec<_>>();
+        let build = |expose_decoded| {
+            let session = InferenceSession::from_graph_with_provider(
+                gather_graph(
+                    profile,
+                    width,
+                    DataType::Float32,
+                    expose_decoded,
+                    row_elements,
+                    5,
+                    Some(&table),
+                ),
+                Arc::new(nxrt_loader::WeightStore::new()),
+                Path::new("."),
+                Arc::new(CudaExecutionProvider::initialized(0).expect("initialize CUDA")),
+                None,
+            )
+            .unwrap();
+            assert!(
+                session.execution_provider_fallback_report().is_none(),
+                "{profile}"
+            );
+            session
+        };
+        let mut fused = build(false);
+        let mut reference = build(true);
+        assert_eq!(ops(&fused, dequantize_packed_gather::OP), 1, "{profile}");
+        assert_eq!(
+            ops(&reference, dequantize_packed_gather::OP),
+            0,
+            "{profile}"
+        );
+
+        let first = Tensor::from_i64(&[5], &[3, 0, -1, 2, 3]).unwrap();
+        let expected = reference.run(&[("indices", &first)]).unwrap();
+        let got = fused.run(&[("indices", &first)]).unwrap();
+        assert_eq!(got[0].as_bytes(), expected[0].as_bytes(), "{profile}");
+
+        let mut bindings = [
+            fused
+                .allocate_device_binding(
+                    "indices",
+                    None::<String>,
+                    DataType::Int64,
+                    vec![5],
+                    vec![5],
+                )
+                .unwrap(),
+            fused
+                .allocate_device_output_binding(
+                    "output",
+                    DataType::Float32,
+                    vec![5, row_elements],
+                    vec![5, row_elements],
+                )
+                .unwrap(),
+        ];
+        bindings[0].write_bytes(0, first.as_bytes()).unwrap();
+        assert!(matches!(
+            fused
+                .try_capture_with_device_bindings(&[], &mut bindings)
+                .unwrap(),
+            DeviceGraphCaptureResult::Captured(_)
+        ));
+        let second = Tensor::from_i64(&[5], &[1, 1, 0, -2, 2]).unwrap();
+        bindings[0].write_bytes(0, second.as_bytes()).unwrap();
+        fused.replay_device_graph(&mut bindings).unwrap();
+        let mut replayed = vec![0u8; 5 * row_elements * 4];
+        bindings[1].read_bytes_into(&mut replayed).unwrap();
+        let expected = reference.run(&[("indices", &second)]).unwrap();
+        assert_eq!(replayed, expected[0].as_bytes(), "{profile} replay");
+    }
 }

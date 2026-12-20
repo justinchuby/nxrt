@@ -109,6 +109,9 @@ impl ExecutionProvider for CudaExecutionProvider {
     }
 
     fn prepares_immutable_constant(&self, node: &Node, input_idx: usize) -> bool {
+        if crate::kernels::host_resident_gather_table(node, input_idx) {
+            return true;
+        }
         node.domain() == nxrt_ir::RUNTIME_DOMAIN
             && node.op_type == "BlockQuantizedMoE"
             && matches!(input_idx, 2 | 4 | 6)
