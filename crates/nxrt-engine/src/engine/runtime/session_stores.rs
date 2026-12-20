@@ -267,10 +267,15 @@ impl SessionStore for NativeSessions<'_> {
                 .native_session
                 .as_mut()
                 .context("native decoder session is unavailable")?;
-            native.ensure_logical_state_owner(identity)?;
-            native.reset().with_context(|| {
-                format!("retire physical state for closing native session {id}")
-            })?;
+            if was_active && native.supports_explicit_fixed_resident_turns() {
+                engine.resident_decoder_state.clear();
+                native.current_len = 0;
+            } else {
+                native.ensure_logical_state_owner(identity)?;
+                native.reset().with_context(|| {
+                    format!("retire physical state for closing native session {id}")
+                })?;
+            }
         }
         engine.native_sessions.remove(&id);
         if was_active || owns_physical {

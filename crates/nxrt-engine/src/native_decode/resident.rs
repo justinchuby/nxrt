@@ -20,7 +20,7 @@ pub(super) struct ResidentPlan {
     resident_count: usize,
     logits_shape: Vec<usize>,
     growth: Option<Growth>,
-    disposable_turns: bool,
+    explicit_fixed_turns: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -182,7 +182,7 @@ impl NativeDecodeSession {
             resident_count: self.kv_inputs.len(),
             logits_shape,
             growth: explicit_extents.then_some(growth),
-            disposable_turns: false,
+            explicit_fixed_turns: false,
         });
         Ok(())
     }
@@ -191,21 +191,21 @@ impl NativeDecodeSession {
         self.resident_plan.is_some()
     }
 
-    pub(crate) fn supports_disposable_resident_turn(&self) -> bool {
+    pub(crate) fn supports_explicit_fixed_resident_turns(&self) -> bool {
         self.resident_plan
             .as_ref()
-            .is_some_and(|plan| plan.disposable_turns)
+            .is_some_and(|plan| plan.explicit_fixed_turns)
     }
 
-    pub(crate) fn admit_disposable_cuda_turns(&mut self) -> anyhow::Result<()> {
+    pub(crate) fn admit_explicit_fixed_cuda_turns(&mut self) -> anyhow::Result<()> {
         let plan = self.resident_plan.as_mut().context(
             "explicit CUDA did not produce a resident decoder plan; use a compatible authored decoder",
         )?;
         ensure!(
             plan.growth.is_none(),
-            "explicit CUDA stateless turns require fixed resident state geometry"
+            "explicit CUDA turn requires fixed resident state geometry"
         );
-        plan.disposable_turns = true;
+        plan.explicit_fixed_turns = true;
         Ok(())
     }
 
@@ -317,6 +317,16 @@ pub(crate) struct ResidentCandidate {
 }
 
 impl ResidentState {
+    pub(crate) fn clear(&mut self) {
+        self.0.borrow_mut().take();
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn retirement_probe(&self) -> Option<impl Fn() -> bool + use<>> {
+        let owner = self.0.borrow().as_ref().map(Rc::downgrade)?;
+        Some(move || owner.strong_count() == 0)
+    }
+
     pub(crate) fn begin(&self, position: usize) -> ResidentCandidate {
         ResidentCandidate {
             committed: Some(self.0.clone()),
@@ -719,7 +729,7 @@ mod tests {
             resident_count: 1,
             logits_shape: vec![1],
             growth: None,
-            disposable_turns: false,
+            explicit_fixed_turns: false,
         };
         drop(session);
         let seed = 7_f32.to_ne_bytes();

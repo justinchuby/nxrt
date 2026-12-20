@@ -181,7 +181,10 @@ impl Engine {
         Option<crate::pipeline::CommittedPcmBatch>,
         NativeQuantumContinuation,
     )> {
-        let pending = cursor.advance(
+        let turn_for_advance = turn
+            .as_mut()
+            .context("Native streaming lost its admitted physical authority before advance")?;
+        let pending = cursor.advance_with_resident(
             self.native_session
                 .as_mut()
                 .context("Native streaming decoder session is unavailable")?,
@@ -190,9 +193,11 @@ impl Engine {
                 .as_deref()
                 .context("Native streaming requires the package tokenizer")?,
             &quantum,
-            turn.as_ref()
-                .context("Native streaming lost its admitted physical authority before advance")?
-                .output_authority(),
+            &turn_for_advance.output_authority,
+            match &mut turn_for_advance.baseline {
+                NativeTurnBaseline::Resident { candidate, .. } => Some(candidate),
+                _ => None,
+            },
         )?;
         // Materialize the complete replacement while physical rollback
         // remains possible. Previous immutable history stays funded.
@@ -242,7 +247,20 @@ impl Engine {
         mut delivery: NativeStreamDelivery<'_, '_>,
         suspension: Option<&mut Option<PausedNativeResponse>>,
     ) -> anyhow::Result<Option<GenerateResult>> {
-        self.require_nonresident_decoder("resumable streaming")?;
+        let resident = self
+            .native_session
+            .as_ref()
+            .filter(|native| native.has_resident_plan());
+        let resident_stream = resident.is_some();
+        if let Some(native) = resident {
+            anyhow::ensure!(
+                native.supports_explicit_fixed_resident_turns()
+                    && session_id.is_some()
+                    && matches!(delivery, NativeStreamDelivery::Batches(_))
+                    && suspension.is_none(),
+                "trusted Device decoder does not support resumable streaming on this route; use named committed token batches with explicitly selected Native CUDA and fixed state, or use buffered generation"
+            );
+        }
         let _decoded_text_control =
             crate::decoded_text_control::bind(Some(authority.generation_control()));
         self.workflow.discard_committed_output_publications();
@@ -270,20 +288,33 @@ impl Engine {
         }
         self.resolve_native_speculation_options(&mut options);
         options.validate()?;
+        anyhow::ensure!(
+            !resident_stream
+                || (!options.cold_start
+                    && options.semantic_prefix_len.is_none()
+                    && options.num_speculative_tokens.is_none()
+                    && matches!(options.speculative_mode, None | Some(SpeculativeMode::None))),
+            "named CUDA plugin batch streaming requires append-only generation without cold reset, prefix snapshots or speculation; clear those request options"
+        );
         reject_native_request_speculation(&options)?;
         self.apply_eos_defaults(&mut options)?;
         options.max_context = self.max_context_for_request(&options);
         let supplied = self.tokenize_prompt(&request.prompt)?;
         let prompt = match session_id {
-            Some(id) => normalize_session_prompt(
-                &self
+            Some(id) => {
+                let history = &self
                     .native_sessions
                     .get(&id)
                     .with_context(|| format!("session {id} not found"))?
-                    .tokens,
-                supplied,
-                options.session_prompt_mode,
-            )?,
+                    .tokens;
+                let prompt =
+                    normalize_session_prompt(history, supplied, options.session_prompt_mode)?;
+                anyhow::ensure!(
+                    !resident_stream || prompt.starts_with(history),
+                    "named CUDA plugin streaming cannot replace committed tokens; append to the published conversation or close this session"
+                );
+                prompt
+            }
             None => supplied,
         };
         anyhow::ensure!(
@@ -445,7 +476,7 @@ impl Engine {
             if force_fresh_prefill {
                 self.prepare_native_semantic_owner(target, identity)?;
             }
-            {
+            if !resident_stream {
                 let native = self
                     .native_session
                     .as_mut()
@@ -470,6 +501,15 @@ impl Engine {
                     prefix: crate::decode_loop::PreparedPrompt::Reused { tokens: 0 },
                     semantic_snapshot: None,
                 }
+            } else if let Some(NativeTurnBaseline::Resident { candidate, .. }) =
+                turn.as_ref().map(|turn| &turn.baseline)
+            {
+                NativePreparedSessionPrompt {
+                    prefix: crate::decode_loop::PreparedPrompt::Exact {
+                        tokens: candidate.position(),
+                    },
+                    semantic_snapshot: None,
+                }
             } else {
                 self.prepare_native_session_prompt(
                     target,
@@ -480,7 +520,7 @@ impl Engine {
                 )?
             };
             let resume = prepared.prefix.tokens();
-            {
+            if !resident_stream {
                 let native = self
                     .native_session
                     .as_mut()
@@ -1956,6 +1996,262 @@ mod tests {
             }))
         }
     }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn resident_batch(
+        engine: &mut Engine,
+        id: SessionId,
+        prompt: Vec<TokenId>,
+        count: usize,
+        authority: StreamingGenerationControl,
+        cancel_after_first: bool,
+        batches: &Arc<std::sync::Mutex<Vec<crate::CommittedTokenBatch>>>,
+    ) -> anyhow::Result<GenerateResult> {
+        let mut request = request(prompt, count, false);
+        request.options.session_prompt_mode = crate::SessionPromptMode::Append;
+        request.options.top_logprobs = Some(2);
+        engine.generate_committed_batches_with_tool_policy_sink(
+            Some(id),
+            request,
+            ToolCallPolicy::Disabled,
+            authority.clone(),
+            None,
+            &mut RecordedBatchSink {
+                batches: batches.clone(),
+                cancel: cancel_after_first.then_some(authority),
+                reserve_count: 0,
+                fail_at: None,
+            },
+        )
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn resident_named_batches_keep_fenced_prefix_on_failure_retry_and_close() -> anyhow::Result<()>
+    {
+        let mut engine = engine()?;
+        let (_directory, mut decoder) =
+            crate::native_decode::resident::fixture_decoder_with_registration(
+                engine.governor(),
+                false,
+                "decoder-disposable",
+            )?;
+        decoder.admit_explicit_fixed_cuda_turns()?;
+        engine.native_session = Some(decoder);
+        let id = engine.create_session()?;
+        let batches = Arc::default();
+        let error = resident_batch(
+            &mut engine,
+            id,
+            vec![7],
+            2,
+            StreamingGenerationControl::new(),
+            true,
+            &batches,
+        )
+        .unwrap_err();
+        assert!(error.is::<GenerationCancelled>(), "{error:#}");
+        assert_eq!(batches.lock().unwrap().len(), 1);
+        assert_eq!(engine.session_token_count(id)?, 2);
+        assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 1);
+        let prior = engine
+            .resident_decoder_state
+            .retirement_probe()
+            .context("first batch must commit a resident successor")?;
+
+        let error = engine
+            .generate_committed_batches_with_tool_policy_sink(
+                Some(id),
+                request(vec![7, 1], 1, false),
+                ToolCallPolicy::Disabled,
+                StreamingGenerationControl::new(),
+                None,
+                &mut RecordedBatchSink {
+                    batches: batches.clone(),
+                    cancel: None,
+                    reserve_count: 0,
+                    fail_at: None,
+                },
+            )
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("cannot replace committed tokens"));
+        assert_eq!(batches.lock().unwrap().len(), 1);
+
+        let error = resident_batch(
+            &mut engine,
+            id,
+            vec![13],
+            1,
+            StreamingGenerationControl::new(),
+            false,
+            &batches,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("fixture failed after writing disposable state"),
+            "{error:#}"
+        );
+        assert_eq!(batches.lock().unwrap().len(), 1);
+        assert_eq!(engine.session_token_count(id)?, 2);
+        assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 1);
+        assert!(!prior());
+
+        for (input, expected_cursor) in [(9, 3), (11, 5)] {
+            let result = resident_batch(
+                &mut engine,
+                id,
+                vec![input],
+                1,
+                StreamingGenerationControl::new(),
+                false,
+                &batches,
+            )?;
+            assert_eq!(result.token_ids, [0]);
+            assert_eq!(result.retained_cache_tokens, expected_cursor);
+            assert_eq!(engine.session_token_count(id)?, expected_cursor + 1);
+        }
+        assert!(prior());
+        assert_eq!(batches.lock().unwrap().len(), 3);
+        let close_owner = engine
+            .resident_decoder_state
+            .retirement_probe()
+            .context("expected committed owner before close")?;
+        engine.close_session(id)?;
+        assert!(close_owner());
+        assert!(engine.session_token_count(id).is_err());
+        let fresh = engine.create_session()?;
+        let result = resident_batch(
+            &mut engine,
+            fresh,
+            vec![7],
+            1,
+            StreamingGenerationControl::new(),
+            false,
+            &batches,
+        )?;
+        assert_eq!(result.retained_cache_tokens, 1);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-cuda"))]
+    #[test]
+    #[ignore = "requires device 0 and the configured CUDA cdylib discoverable by ordinary Engine selection"]
+    fn explicit_cuda_resident_named_batches_resume_match_host_and_retire_on_close()
+    -> anyhow::Result<()> {
+        let (_directory, mut cuda, mut host) =
+            super::super::tests::authored_fixed_resident_engines()?;
+        let cuda_id = cuda.create_session()?;
+        let host_id = host.create_session()?;
+        let cuda_batches = Arc::default();
+        let host_batches = Arc::default();
+        for prompt in [vec![8], vec![], vec![]] {
+            let expected = resident_batch(
+                &mut host,
+                host_id,
+                prompt.clone(),
+                1,
+                StreamingGenerationControl::new(),
+                false,
+                &host_batches,
+            )?;
+            let actual = resident_batch(
+                &mut cuda,
+                cuda_id,
+                prompt,
+                1,
+                StreamingGenerationControl::new(),
+                false,
+                &cuda_batches,
+            )?;
+            assert_eq!(actual.token_ids, expected.token_ids);
+            assert_eq!(actual.retained_cache_tokens, expected.retained_cache_tokens);
+        }
+        assert_eq!(cuda_batches.lock().unwrap().len(), 3);
+        let prior_cursor = cuda.native_session.as_ref().unwrap().current_len();
+        let before = cuda.session_token_count(cuda_id)?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let probe = cancelled.clone();
+        let fences = AtomicUsize::new(0);
+        let authority = crate::GenerationControl::from_cancellation_probe(move || {
+            probe.load(Ordering::Acquire)
+        })
+        .with_checkpoint(move |boundary| {
+            if boundary == GenerationBoundary::BeforeSemanticCommit
+                && fences.fetch_add(1, Ordering::AcqRel) == 1
+            {
+                cancelled.store(true, Ordering::Release);
+            }
+            Ok(())
+        })
+        .into_streaming()?;
+        let error = resident_batch(
+            &mut cuda,
+            cuda_id,
+            vec![],
+            2,
+            authority,
+            false,
+            &cuda_batches,
+        )
+        .unwrap_err();
+        assert!(error.is::<GenerationCancelled>(), "{error:#}");
+        assert_eq!(cuda_batches.lock().unwrap().len(), 4);
+        assert_eq!(cuda.session_token_count(cuda_id)?, before + 1);
+        assert_eq!(
+            cuda.native_session.as_ref().unwrap().current_len(),
+            prior_cursor + 1
+        );
+        let expected_committed = resident_batch(
+            &mut host,
+            host_id,
+            vec![],
+            1,
+            StreamingGenerationControl::new(),
+            false,
+            &host_batches,
+        )?;
+        {
+            let published = cuda_batches.lock().unwrap();
+            let committed = &published.last().unwrap().events()[0];
+            assert_eq!(committed.token_id, expected_committed.token_ids[0]);
+            let expected = expected_committed
+                .logprobs
+                .as_ref()
+                .context("CPU control must score both logits")?;
+            assert!(committed.logprob.is_some());
+            assert_eq!(committed.logprob.as_ref(), expected.get(0));
+        }
+        let expected = resident_batch(
+            &mut host,
+            host_id,
+            vec![],
+            1,
+            StreamingGenerationControl::new(),
+            false,
+            &host_batches,
+        )?;
+        let actual = resident_batch(
+            &mut cuda,
+            cuda_id,
+            vec![],
+            1,
+            StreamingGenerationControl::new(),
+            false,
+            &cuda_batches,
+        )?;
+        assert_eq!(actual.token_ids, expected.token_ids);
+        assert!(actual.logprobs.is_some());
+        assert_eq!(actual.logprobs, expected.logprobs);
+        let owner = cuda
+            .resident_decoder_state
+            .retirement_probe()
+            .context("expected resident owner before close")?;
+        cuda.close_session(cuda_id)?;
+        assert!(owner());
+        assert!(cuda.session_token_count(cuda_id).is_err());
+        Ok(())
+    }
+
     #[test]
     fn native_ngram_batch_cancel_queue_refusal_and_forward_error_preserve_named_and_cached_prefix()
     -> anyhow::Result<()> {

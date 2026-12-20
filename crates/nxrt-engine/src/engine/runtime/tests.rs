@@ -460,7 +460,7 @@ fn disposable_resident_turn_keeps_named_state_after_fenced_failure_and_retry() -
             false,
             "decoder-disposable",
         )?;
-    decoder.admit_disposable_cuda_turns()?;
+    decoder.admit_explicit_fixed_cuda_turns()?;
     engine.native_session = Some(decoder);
     let mut named = disposable_request(vec![7], false);
     named.options.max_new_tokens = 1;
@@ -517,7 +517,7 @@ fn disposable_resident_turn_quarantines_an_unknown_fence() -> anyhow::Result<()>
             false,
             "decoder-disposable",
         )?;
-    decoder.admit_disposable_cuda_turns()?;
+    decoder.admit_explicit_fixed_cuda_turns()?;
     engine.native_session = Some(decoder);
     let error = engine
         .generate(disposable_request(vec![7, 14], false))
@@ -539,11 +539,8 @@ fn disposable_resident_turn_quarantines_an_unknown_fence() -> anyhow::Result<()>
 }
 
 #[cfg(all(target_os = "linux", feature = "native-cuda"))]
-#[test]
-#[ignore = "requires device 0 and the configured CUDA cdylib discoverable by ordinary Engine selection"]
-fn explicit_cuda_disposable_resident_turns_match_host_control() -> anyhow::Result<()> {
-    use crate::native_decode::resident::disposable_successor_retired;
-    use crate::pipeline::{GenerationBoundary, GenerationControl};
+pub(super) fn authored_fixed_resident_engines()
+-> anyhow::Result<(tempfile::TempDir, Engine, Engine)> {
     use nxrt_metadata::decoder_workflow::{DecoderFacts, decoder_workflow};
     use nxrt_metadata::{
         BatchLayout, ComponentImplementation, InferenceMetadata, PipelineSpec, TensorContract,
@@ -595,18 +592,28 @@ fn explicit_cuda_disposable_resident_turns_match_host_control() -> anyhow::Resul
         config.limits.vram_limit = nxrt_scheduler::ResourceLimit::Bytes(64 << 20);
         config
     };
-    let mut engine = Engine::from_dir(
+    let engine = Engine::from_dir(
         path,
         config(crate::NativeDecodeDevice::Cuda { index: Some(0) }),
     )?;
-    let mut host = Engine::from_dir(path, config(crate::NativeDecodeDevice::Cpu))?;
-    let authority = engine.governor().device_authority();
+    let host = Engine::from_dir(path, config(crate::NativeDecodeDevice::Cpu))?;
     let session = engine.native_session.as_ref().unwrap().inference_session();
     assert!(session.execution_provider_fallback_report().is_none());
     assert_eq!(
         session.graph().nodes().values().next().unwrap().op_type,
         "NativePluginFused",
     );
+    Ok((directory, engine, host))
+}
+
+#[cfg(all(target_os = "linux", feature = "native-cuda"))]
+#[test]
+#[ignore = "requires device 0 and the configured CUDA cdylib discoverable by ordinary Engine selection"]
+fn explicit_cuda_disposable_resident_turns_match_host_control() -> anyhow::Result<()> {
+    use crate::native_decode::resident::disposable_successor_retired;
+    use crate::pipeline::{GenerationBoundary, GenerationControl};
+    let (_directory, mut engine, mut host) = authored_fixed_resident_engines()?;
+    let authority = engine.governor().device_authority();
     let wait_for_bytes = |expected| -> anyhow::Result<()> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while authority.used_bytes() != expected {
