@@ -4131,6 +4131,11 @@ fn gemma4_kv_shared_layers_run_only_the_output_row_suffix() {
                     gguf::HybridExportExtras::default(),
                 )
                 .unwrap();
+            let nodes = built.graph.nodes();
+            assert!(!nodes.values().any(|n| n.op_type == "ReduceMean"));
+            assert!(nodes.values().any(|n| n.op_type == "RMSNormalization"
+                && matches!(n.inputs()[1].and_then(|id| built.graph.initializer(id)),
+                  Some(nxrt_ir::WeightRef::Inline(scale)) if scale.dims.is_empty() && scale.data.as_ref() == 1f32.to_le_bytes())));
             if indices.is_some() {
                 assert!(
                     built
