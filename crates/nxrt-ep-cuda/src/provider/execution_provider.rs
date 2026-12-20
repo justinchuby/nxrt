@@ -106,6 +106,14 @@ impl CudaExecutionProvider {
 }
 
 impl ExecutionProvider for CudaExecutionProvider {
+    fn graph_preparation(&self, _source: &nxrt_ir::Graph) -> nxrt_ep_api::GraphPreparation {
+        nxrt_ep_api::GraphPreparation::STANDARD
+    }
+
+    fn allows_weight_subgraph_precomputation(&self) -> bool {
+        true
+    }
+
     fn validate_external_device_range(
         &self,
         stream: usize,

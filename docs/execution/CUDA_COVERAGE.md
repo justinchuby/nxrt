@@ -353,6 +353,9 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 | `DeformConv` | `` | ✅ | **NVRTC-custom** | Opsets 19 and 22; fused N-D interpolation and grouped accumulation, with a specialized 2-D kernel. Supports up to 32 spatial axes on contiguous tensors. |
 | `RoiAlign` | `` | ✅ | **NVRTC-custom** | Standalone nxrt only, opsets 10/16/22. Supports f16/f32/f64 (bf16 from opset 22), Int64 batch indices, average/max pooling, and fixed/adaptive sampling. Device-side index validation requires eager execution; the ORT CUDA plugin does not advertise this op. |
 | `linalg_inv`, `linalg_cholesky_ex`, `linalg_solve_triangular`, `linalg_lu_factor_ex`, `linalg_lu_solve`, `linalg_qr`, `linalg_svd`, `linalg_eigh` | `pkg.torch.aten` | ✅ | **NVRTC-custom** | Opset-1 batched linear-algebra kernels for real Float16/BFloat16/Float32/Float64 (f32 opmath for half storage, f64 for f64) and `complex=1` packed `[..., 2]` complex64/complex128 (`linalg_ops.rs`, `linalg_ops.cu`). |
+| `ArrayFeatureExtractor`, `FeatureVectorizer`, `Binarizer`, `Normalizer`, `Scaler`, `Imputer` | `ai.onnx.ml` | ✅ | CUDA | Numeric feature extraction, packing and preprocessing. See `indexing_gpu.rs` for type and layout cases. |
+| `LabelEncoder`, `OneHotEncoder` | `ai.onnx.ml` | ✅ | CUDA | Device-supported numeric categories and values. String handling requires separate placement. |
+| `LinearRegressor`, `LinearClassifier`, `SVMRegressor`, `SVMClassifier`, `TreeEnsemble` | `ai.onnx.ml` | ✅ | CUDA | Numeric prediction and scoring. Tree traversal uses the ML-5 form and requires eager execution. |
 
 <!-- CUDA_COVERAGE_MATRIX_END -->
 
@@ -453,6 +456,8 @@ record what each wave landed and are not a statement about today.
 
 <!-- CUDA_CPU_ONLY_GAPS_START -->
 
+- `ai.onnx.ml::CategoryMapper` maps between integers and managed strings.
+  Keep this operation on a provider supporting string tensors.
 - Deliberately CPU-only (managed host strings): `ai.onnx::RegexFullMatch`,
   `ai.onnx::StringConcat`, and `ai.onnx::StringSplit`.
 - Open standard/contrib implementation gaps: `com.microsoft::CDist` and
@@ -474,6 +479,7 @@ record what each wave landed and are not a statement about today.
   `CausalConvWithState`, `SwiGLU`, `QMoE`, `BlockQuantizedMoE`,
   `PackedGroupedMatMul`, `GroupQueryAttention`, `PagedAttention`, and
   `PackedVarlenAttention`):
+  `pkg.nxrt._private::GatedCausalConvWithState`,
   `pkg.nxrt._private::BlockQuantizedMultiMatMul`,
   `pkg.nxrt._private::BlockQuantizedShortConv`,
   `pkg.nxrt._private::BlockQuantizedSwiGLU`,

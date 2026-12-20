@@ -691,6 +691,10 @@ fn specialized_gguf_node(op: &Node) -> Option<(Node, u64)> {
 }
 
 impl ExecutionProvider for CpuExecutionProvider {
+    fn graph_preparation(&self, _: &nxrt_ir::Graph) -> nxrt_ep_api::GraphPreparation {
+        nxrt_ep_api::GraphPreparation::STANDARD
+    }
+
     fn resource_domain(&self) -> Option<&nxrt_ep_api::resources::ResourceDomain> {
         self.context.resources.resource_domain()
     }

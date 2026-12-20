@@ -4312,6 +4312,27 @@ fn conformance_profile() -> Vec<ProfileEntry> {
     p.push(sweep("Col2Im", col2im_cases()));
 
     // ── Dedicated GPU parity suites (verified to name their op) ──────────────
+    for op in [
+        "ArrayFeatureExtractor",
+        "Binarizer",
+        "FeatureVectorizer",
+        "Imputer",
+        "LabelEncoder",
+        "LinearClassifier",
+        "LinearRegressor",
+        "Normalizer",
+        "OneHotEncoder",
+        "SVMClassifier",
+        "SVMRegressor",
+        "Scaler",
+        "TreeEnsemble",
+    ] {
+        p.push(dedicated(
+            op,
+            "indexing_gpu.rs",
+            "ONNX ML numeric kernels and feature semantics",
+        ));
+    }
     // Batch 10 (issue #67): normalization, global reductions, quantization, and
     // low-complexity data transforms.
     for op in [

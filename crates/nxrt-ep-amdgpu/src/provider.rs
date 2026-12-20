@@ -301,6 +301,14 @@ fn dense_output_match(outputs: usize) -> KernelMatch {
 }
 
 impl ExecutionProvider for AmdGpuExecutionProvider {
+    fn graph_preparation(&self, _source: &nxrt_ir::Graph) -> nxrt_ep_api::GraphPreparation {
+        nxrt_ep_api::GraphPreparation::STANDARD
+    }
+
+    fn allows_weight_subgraph_precomputation(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "amdgpu_ep"
     }

@@ -37,18 +37,6 @@ pub(super) fn prepare(
         })
         .transpose()?;
 
-    // Fold pure weight derivations before EP partitioning so they do not
-    // allocate accelerator buffers or recompute constant weights on each run.
-    if ep.device_type() != DeviceType::Cpu && ep.allows_weight_subgraph_precomputation() {
-        fold_constant_weight_subgraphs(
-            &mut graph,
-            &weights,
-            fallback_ep.as_ref(),
-            options.default_host_provider,
-            &load_limits,
-        );
-    }
-
     let execution_provider_fallback_report = place_graph(
         &mut graph,
         &weights,
@@ -104,23 +92,45 @@ fn place_graph(
     weights: &Arc<WeightStore>,
     ep: &mut Arc<dyn ExecutionProvider>,
     artifact_transaction: &mut ArtifactBuildTransaction,
-    &SelectedBuildOptions {
-        require_cuda,
-        ordered_probe,
-        preserve_single_opset,
-        ..
-    }: &SelectedBuildOptions,
+    options: &SelectedBuildOptions,
     fallback_ep: Option<&Arc<dyn ExecutionProvider>>,
     limits: &nxrt_loader::OnnxLoadLimits,
     model_path: Option<&std::path::Path>,
     authorize_fallback: impl FnOnce(FallbackRequest<'_>) -> Result<Arc<dyn ExecutionProvider>>,
 ) -> Result<Option<ExecutionProviderFallbackReport>> {
+    let &SelectedBuildOptions {
+        require_cuda,
+        ordered_probe,
+        preserve_single_opset,
+        ..
+    } = options;
     let mut placement_span = trace_span("session.node_placement", "session");
     let requested_provider = placement_span.as_ref().map(|_| ep.name().to_string());
     let requested_device = placement_span
         .as_ref()
         .map(|_| ep.device_type().trace_name().into_owned());
     let nodes_before_placement = graph.num_nodes();
+    // Save the source before any provider-owned work, including weight
+    // derivation. A fallback must see the same graph as the first provider.
+    let graph_before_ep_passes = (ep.device_type() == DeviceType::Cuda).then(|| graph.clone());
+    if let Some(prepare) = &options.prepare_candidate {
+        prepare(graph, weights, ep)?;
+    }
+    // Fold pure weight derivations before EP partitioning so they do not
+    // allocate accelerator buffers or recompute constant weights on each run.
+    if options.allow_weight_precomputation
+        && ep.device_type() != DeviceType::Cpu
+        && ep.allows_weight_subgraph_precomputation()
+    {
+        fold_constant_weight_subgraphs(
+            graph,
+            weights,
+            fallback_ep,
+            options.default_host_provider,
+            limits,
+        );
+    }
+
     // Validate before EP passes so optimizer postconditions cannot obscure the
     // original control-flow, cycle, or unsupported-operator diagnostic.
     validate_control_flow_signatures(graph)?;
@@ -132,7 +142,6 @@ fn place_graph(
     if !exclusive {
         reject_unsupported_operators(graph, ep.as_ref(), ordered_probe, true)?;
     }
-    let graph_before_ep_passes = graph.clone();
     let ep_pass_nodes_before = graph.num_nodes();
     crate::run_ep_scoped_passes(
         graph,
@@ -169,6 +178,11 @@ fn place_graph(
         .as_ref()
         .map_or(0, |report| report.declines.len());
     if let Some(report) = &mut execution_provider_fallback_report {
+        let graph_before_ep_passes = graph_before_ep_passes.ok_or_else(|| {
+            RuntimeError::Ep(EpError::KernelFailed(
+                "fallback requested without a source graph".into(),
+            ))
+        })?;
         let cpu = authorize_fallback(FallbackRequest {
             before_provider_passes: &graph_before_ep_passes,
             requested: ep,
@@ -179,6 +193,9 @@ fn place_graph(
         artifact_transaction.rebind(Arc::clone(&cpu))?;
         *graph = graph_before_ep_passes;
         *ep = cpu;
+        if let Some(prepare) = &options.prepare_candidate {
+            prepare(graph, weights, ep)?;
+        }
         crate::run_ep_scoped_passes(
             graph,
             weights,

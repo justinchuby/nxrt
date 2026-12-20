@@ -2939,6 +2939,7 @@ dependencies = [
  "nxrt-shape-inference",
  "nxrt-tensor",
  "nxrt-tracer",
+ "onnx-std",
  "prost",
  "rustfft",
  "tempfile",

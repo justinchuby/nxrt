@@ -1020,6 +1020,13 @@ fn batch_specializable(node: &Node, opset: u64) -> bool {
         ) || dropout::Dropout::legacy_identity(node, opset))
 }
 
+fn region_defaults() -> onnx_std::canonical::Canonicalization {
+    onnx_std::canonical::Canonicalization {
+        attributes: true,
+        ..Default::default()
+    }
+}
+
 impl ExecutionProvider for DriftProvider {
     fn name(&self) -> &str {
         "ml_drift"
@@ -1113,6 +1120,10 @@ impl ExecutionProvider for DriftProvider {
             passes.push(Box::new(region::HalfConvFusion));
             passes.push(Box::new(drift::transpose_matmul::Fuse));
         }
+        // Match the authored GGUF and projection topology first. Region
+        // lowering can rely on literal ONNX defaults, but Drift still uses
+        // physical arity to select kernels. Keep optional ports untouched.
+        passes.push(Box::new(region_defaults()));
         passes.push(Box::new(region::FuseRegions));
         passes.push(Box::new(elementwise::FuseSigmoidMul));
         passes
@@ -3438,6 +3449,34 @@ pub unsafe extern "C" fn ReleaseEpFactory(factory: *mut ort::OrtEpFactory) -> *m
 mod tests {
     use super::*;
     use nxrt_ir::{Attribute, NodeId, ValueId};
+
+    #[test]
+    fn region_defaults_resolve_version_without_padding_ports() {
+        use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
+        let mut g = nxrt_ir::Graph::new();
+        g.set_opset_import("", 11);
+        let x = g.create_named_value("x", DataType::Float32, nxrt_ir::static_shape([2, 2]));
+        g.add_input(x);
+        let y = g.create_named_value("y", DataType::Float32, nxrt_ir::static_shape([2, 2]));
+        g.add_output(y);
+        let id = g.insert_node(Node::new(
+            NodeId(0),
+            "Gemm",
+            vec![Some(x), Some(x)],
+            vec![y],
+        ));
+        let mut candidate = g.clone();
+        region_defaults()
+            .run(&mut candidate, &PassContext::new())
+            .unwrap();
+        assert_eq!(candidate.opset_import(""), Some(11));
+        assert_eq!(candidate.node(id).inputs().len(), 2);
+        assert!(matches!(
+            candidate.node(id).attr("alpha"),
+            Some(Attribute::Float(1.))
+        ));
+        assert!(g.node(id).attributes.is_empty());
+    }
 
     #[test]
     fn drift_specialized_gguf_gate_rejects_non_fp32_half_matmul_activation_or_output() {

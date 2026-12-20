@@ -1628,8 +1628,38 @@ impl WorkspaceUpgradeAttempts {
     }
 }
 
+/// Portable transformations requested by one provider on its private graph.
+/// The host intersects these requests with caller and export constraints.
+/// A provider can inspect the source first and use its own passes for a
+/// different target, pass order or normalization policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GraphPreparation {
+    /// Upgrade standard ONNX and ML independently to the latest supported opsets.
+    pub upgrade_opsets: bool,
+    /// Fold constant expressions and remove dead nodes.
+    pub fold_constants: bool,
+    /// Run portable fusions, including their prerequisite constant folding.
+    pub standard_fusions: bool,
+}
+
+impl GraphPreparation {
+    /// Shared first-party recipe. Optional slot padding is deliberately opt-in
+    /// through provider passes since kernels can inspect physical arity.
+    pub const STANDARD: Self = Self {
+        upgrade_opsets: true,
+        fold_constants: true,
+        standard_fusions: true,
+    };
+}
+
 /// The core EP interface. Every backend crate implements this (§4.1).
 pub trait ExecutionProvider: Send + Sync {
+    /// Called for this candidate only. The default keeps authored imports,
+    /// optional slots, attributes and topology for source matching.
+    fn graph_preparation(&self, _source: &Graph) -> GraphPreparation {
+        GraphPreparation::default()
+    }
+
     /// Validate metadata only for an external address on this provider's native stream.
     /// This does not acquire ownership or establish producer ordering.
     #[doc(hidden)]
@@ -1674,10 +1704,10 @@ pub trait ExecutionProvider: Send + Sync {
     fn device_id(&self) -> DeviceId;
 
     /// Permit the extra constant-weight evaluation pass used before accelerator
-    /// placement. A provider can veto it to preserve the original weight program
-    /// and its fallback kernel selection. Ordinary graph optimization still runs.
+    /// placement. Opt in independently of portable graph passes so a provider
+    /// can retain its authored weight program and fallback kernel selection.
     fn allows_weight_subgraph_precomputation(&self) -> bool {
-        true
+        false
     }
 
     /// Return this only when ordinary Host allocations retain the reported

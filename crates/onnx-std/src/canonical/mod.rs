@@ -112,5 +112,22 @@ impl Canonicalization {
     }
 }
 
+// Providers can compose the same rules with their existing partition passes.
+// Run on the supplied private scope only, without converting domain imports.
+impl nxrt_ir::graph_rewrite::OptimizationPass for Canonicalization {
+    fn name(&self) -> &str {
+        "CanonicalizeOnnxSignatures"
+    }
+
+    fn run(
+        &self,
+        graph: &mut Graph,
+        _: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        self.apply(graph);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests;
