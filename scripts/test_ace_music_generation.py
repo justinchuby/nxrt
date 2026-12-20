@@ -16,6 +16,44 @@ class FloatWorkflowTest(unittest.TestCase):
 
 
 class CodePolicyTest(FloatWorkflowTest):
+    def test_block_policy_commits_exactly_the_sequential_sample_prefix(self):
+        from ace_music_generation import write_verify_policy
+
+        first = 19
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _write_policy(root, first, CODE_COUNT)
+            write_verify_policy(root, first)
+            ordinary = ReferenceEvaluator(str(root / "token_policy.onnx"))
+            verify = ReferenceEvaluator(str(root / "verify_policy.onnx"))
+            for start, length in ((1, 1), (2, 4), (51, 4)):
+                codes = np.zeros(start + length, np.int64)
+                codes[:start] = 1
+                draws = np.linspace(0.02, 0.97, len(codes), dtype=np.float32)
+                scores = np.full((1, length, CODE_COUNT), -100, np.float32)
+                scores[:, :, 1:5] = [13, 10, 9, 8]
+                prefix = codes.copy()
+                expected = []
+                for row in range(length):
+                    token, prefix, *_ = ordinary.run(None, {
+                        "logits": scores[:, row:row + 1], "codes": prefix,
+                        "index": np.array([start + row], np.int64), "draws": draws,
+                    })
+                    expected.append((token.item(), prefix.copy()))
+                for keep in range(1, length + 1):
+                    draft = np.array([t for t, _ in expected[:-1]], np.int64)
+                    if keep < length:
+                        draft[keep - 1:] = first + 6
+                    result = verify.run(None, {
+                        "logits": scores, "codes": codes, "index": np.array([start], np.int64),
+                        "draws": draws, "proposals": draft,
+                    })
+                    token, updated, cursor, count, rejected, done = result
+                    self.assertEqual(token.item(), expected[keep - 1][0])
+                    np.testing.assert_array_equal(updated, expected[keep - 1][1])
+                    self.assertEqual((cursor.item(), count.item(), rejected.item(), done.item()),
+                                     (start + keep, keep, length - keep, keep == length))
+
     def test_full_and_restricted_projections(self):
         first = 7
         for width in (CODE_COUNT, CODE_COUNT + first):
@@ -691,3 +729,51 @@ class DraftGraphTest(FloatWorkflowTest):
                 bias = w["markov_head.markov_w1"][previous] @ w["markov_head.markov_w2"][4:9].T
                 np.testing.assert_allclose(scores, expected[:, i:i+1] + bias, atol=3e-6)
                 previous = scores.argmax(axis=-1) + 4
+
+
+class PrefixCommitTest(FloatWorkflowTest):
+    def test_commit_keeps_exact_rows_in_every_cache(self):
+        import onnx
+        import onnx_ir as ir
+        from onnxscript import GraphBuilder
+        from onnx_verify import prefix_commit
+
+        graph = ir.Graph([], [], nodes=[], opset_imports={"": 29}, name="verify")
+        builder = GraphBuilder(graph)
+        pairs = []
+
+        def state(kind, shape, slot, *, swapped=False):
+            past = builder.input("past_" + kind, dtype=ir.DataType.FLOAT, shape=shape)
+            inputs = [None] * 6
+            inputs[0] = builder.input("x_" + kind, dtype=ir.DataType.FLOAT, shape=[2, 3, 4])
+            inputs[slot + 3 if kind == "Attention" else 3] = past
+            node = ir.node(kind, inputs, num_outputs=slot + 1)
+            graph.append(node)
+            present = node.outputs[slot]
+            present.name = "next_" + kind
+            present.type = ir.TensorType(ir.DataType.FLOAT)
+            present.shape = ir.Shape(shape)
+            pairs.append((inputs[0] if swapped else past, present))
+
+        state("LinearAttention", [2, 1, 2, 3], 1)
+        state("CausalConvWithState", [2, 3, 3], 1)
+        state("Attention", [2, 1, "total", 2], 2)
+        model = ir.serde.serialize_model(prefix_commit(graph, pairs))
+        onnx.checker.check_model(model, full_check=True)
+        run = ReferenceEvaluator(model)
+        trajectory = np.arange(48, dtype=np.float32).reshape(2, 4, 1, 2, 3)
+        history = np.arange(42, dtype=np.float32).reshape(2, 3, 7)
+        kv = np.arange(40, dtype=np.float32).reshape(2, 1, 10, 2)
+        for keep in range(1, 5):
+            ssm, conv, cache = run.run(None, {
+                "rejected": np.array([4 - keep], dtype=np.int64),
+                "trace.next_LinearAttention": trajectory,
+                "trace.next_CausalConvWithState": history,
+                "next_Attention": kv,
+            })
+            np.testing.assert_array_equal(ssm, trajectory[:, keep - 1])
+            np.testing.assert_array_equal(conv, history[:, :, keep:keep + 3])
+            np.testing.assert_array_equal(cache, kv[:, :, :6 + keep])
+        state("Attention", [2, 1, "total", 2], 1, swapped=True)
+        with self.assertRaisesRegex(ValueError, "attention cache"):
+            prefix_commit(graph, pairs[-1:])

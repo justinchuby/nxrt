@@ -1038,13 +1038,27 @@ directory must contain its config and full SafeTensors checkpoint. Ordinary
 `lm_*` and `verify_*` graphs share the same target weight ranges. Verification
 exposes the selected residuals and returns one logits row per input token.
 
-Use `draft_append` on committed target visits to extend the feature cache.
-`draft_block` takes the next anchor, positions and that cache. Feed one
-base-logits row and the preceding global token ID to `draft_condition` for
-each proposal. Verify the anchor and proposals together. On rejection,
-discard speculative state and replay the anchor and accepted prefix from
-the committed state. This includes convolution and recurrent state as well
-as KV. Exporting these graphs does not activate speculative HTTP generation.
+Use `prefill_*` for the prompt. These stages expose the selected features
+without allocating a recurrent state per prompt position. Run `draft_append`
+only on committed visits. `draft_block` takes the next anchor, positions and
+the resulting cache. Pass each base-logits row and the preceding global
+token ID to `draft_condition`. Leave room for one target sample after the
+last proposal, shortening the block near the end of a request.
+
+Run `verify_*` on the anchor followed by the proposals. Give `verify_policy`
+the all-row logits, global proposal IDs without the anchor, and the same
+codes, draws and next output index used by the single-token policy. Codes
+already include the anchor. Each row uses its own preceding 50 codes and
+absolute draw. The first disagreement selects a correction. Full acceptance
+selects a bonus sample. That sample becomes the next anchor.
+
+`accepted_len` counts the input anchor and matching proposals. Supply
+`rejected` and the corresponding visit's `trace.*` and present KV outputs
+to `commit_*` to recover its next inputs without replay. On full acceptance
+the ordinary present outputs already describe the committed state. Keep
+separate state for every visit to a shared block. Limit draft feature
+updates to the accepted prefix. These graphs are opt-in artifacts and
+export alone does not enable speculative HTTP generation.
 
 **Example: ACE-Music V1 Flash DSpark settings.** The top-level entry below
 shows a subset of the optional settings for a drafter that works with the

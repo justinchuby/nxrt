@@ -49,10 +49,12 @@ from mobius.models.qwen35 import Qwen35DecoderLayer
 if __package__:
     from . import ace_music_dspark, ace_music_generation, export_precision, safetensor_export
     from .onnx_projections import OPSET, use_gated_activations, use_linear_gemm, use_optional_state_inputs
+    from .onnx_verify import prefix_commit
     from .safetensor_export import map_safetensors
 else:
     import ace_music_dspark, ace_music_generation, export_precision, safetensor_export
     from onnx_projections import OPSET, use_gated_activations, use_linear_gemm, use_optional_state_inputs
+    from onnx_verify import prefix_commit
     from safetensor_export import map_safetensors
 
 IR_VERSION = 14
@@ -203,10 +205,17 @@ def _match_weight_operands(graph: ir.Graph) -> None:
             graph.remove(restore, safe=True)
 
 
-def _save_model_external(model: ir.Model, path: Path, *, check: bool = True) -> None:
+def _save_model_external(model: ir.Model, path: Path, *, check: bool = True, verify_states=None) -> None:
     """Keep checkpoint references and inline only the generated constants."""
     _normalize_to_standard_opset29(model)
     _match_weight_operands(model.graph)
+    if verify_states is not None:
+        # Operand matching can replace state outputs with precision-boundary casts.
+        by_name = {value.name: value for value in model.graph.outputs}
+        commit = prefix_commit(model.graph, [(past, by_name[name]) for past, name in verify_states])
+        commit_path = path.with_name("commit_" + path.name.removeprefix("verify_"))
+        export_precision.save_model(commit, commit_path)
+        onnx.checker.check_model(str(commit_path), full_check=True)
     export_precision.save_model(model, path)
     if check:
         # Validate ONNX graph structure & opset 29 schema via onnx.checker on file path.
@@ -938,7 +947,8 @@ def _build_lm_stage(
     *,
     music_ids: slice,
     stage: str,  # "prelude" | "recurrent" | "coda"
-    verify_ports: set[str] | None = None,
+    tap_ports: set[str] | None = None,
+    verify: bool = False,
     max_pos: int = 2048,
 ) -> Path:
     print(f"  Exporting {out_path.name} (layers {layer_range.start}..{layer_range.stop}, stage={stage}, opset 29)...")
@@ -1016,7 +1026,7 @@ def _build_lm_stage(
         for local_i, (layer, pkv) in enumerate(zip(layers, past_states)):
             # Unpadded batch=1 causal decoding: attention_bias=None lets ONNX Attention(is_causal=1) mask causally.
             h, present = layer(op, h, None, pos_emb, pkv)
-            if verify_ports and f"tap.{local_i}" in verify_ports:
+            if tap_ports and f"tap.{local_i}" in tap_ports:
                 h.name = f"tap.{local_i}"
                 h.type = ir.TensorType(ir.DataType.FLOAT)
                 h.shape = ir.Shape(["batch", "sequence", hidden_dim])
@@ -1067,7 +1077,7 @@ def _build_lm_stage(
             final_norm = OffsetRMSNorm(hidden_dim, eps=arch.rms_norm_eps)
             _bind_module_weights(final_norm, lm_tensors, prefix="model.language_model.norm.")
             _register_module_params(gb, final_norm)
-            h_last = h if verify_ports is not None else op.Slice(
+            h_last = h if verify else op.Slice(
                 h,
                 op.Constant(value_ints=[-1]),
                 op.Constant(value_ints=[2**31 - 1]),
@@ -1077,11 +1087,15 @@ def _build_lm_stage(
             logits = _linear(gb, h_norm, "lm_head", lm_tensors["model.language_model.embed_tokens.weight"][music_ids])
             logits.name = "logits"
             logits.type = ir.TensorType(ir.DataType.FLOAT)
-            logits.shape = ir.Shape(["batch", "sequence" if verify_ports is not None else 1, music_ids.stop - music_ids.start])
+            logits.shape = ir.Shape(["batch", "sequence" if verify else 1, music_ids.stop - music_ids.start])
             primary_outputs = [logits]
 
         model = _finish_model(gb, primary_outputs + present_outputs + tapped)
-    _save_model_external(model, out_path, check=True)
+    verify_states = None
+    if verify:
+        inputs = (value for pair in past_states for value in pair)
+        verify_states = [(past, present.name) for past, present in zip(inputs, present_outputs, strict=True)]
+    _save_model_external(model, out_path, verify_states=verify_states)
     print(f"  saved {out_path}")
     return out_path
 
@@ -1121,17 +1135,18 @@ def export_lm(snapshot: Path, out_dir: Path, *, drafter: Path | None = None, max
             return safetensor_export.external_tensor(name, value if rows is None else value[rows])
 
         ace_music_dspark.export_graphs(out_dir, config, taps, music_ids, max_pos, tensor)
+        ace_music_generation.write_verify_policy(out_dir, music_ids.start)
 
     start = 0
     for stage, suffix, size in zip(("prelude", "recurrent", "coda"),
                                    ("prelude", "recurrent_block", "coda"), layout, strict=True):
-        for prefix in (("lm", "verify") if drafter else ("lm",)):
+        for prefix in (("lm", "prefill", "verify") if drafter else ("lm",)):
             name = f"{prefix}_{suffix}"
-            ports = {port for owner, _, port in taps if owner == stage} if prefix == "verify" else None
+            ports = {port for owner, _, port in taps if owner == stage} if prefix != "lm" else None
             _build_lm_stage(
                 name, arch, range(start, start + size), lm_tensors, loop_tensors, ortho_eps,
                 out_dir / f"{name}.onnx", music_ids=music_ids, stage=stage,
-                max_pos=max_pos, verify_ports=ports,
+                max_pos=max_pos, tap_ports=ports, verify=prefix == "verify",
             )
         start += size
     del lm_tensors, loop_tensors
