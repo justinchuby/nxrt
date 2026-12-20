@@ -1701,6 +1701,11 @@ pub(crate) trait WorkflowNodeHost {
         Ok(())
     }
 
+    /// Poll cancellation while waiting without invoking user checkpoints.
+    fn cancellation_requested(&self) -> bool {
+        false
+    }
+
     /// Observe an authored control boundary while the generic transaction is
     /// still provisional.
     fn observe_boundary(&mut self, _boundary: GenerationBoundary) -> anyhow::Result<()> {
