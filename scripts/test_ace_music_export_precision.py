@@ -4,6 +4,7 @@ import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import onnx
 
@@ -12,6 +13,49 @@ import export_precision
 
 @unittest.skipUnless(importlib.util.find_spec("mobius"), "requires the Mobius exporter")
 class CheckpointPrecisionTest(unittest.TestCase):
+    def test_staging_is_independent_and_portable(self):
+        import torch
+        from safetensors.torch import save_file
+
+        import safetensor_export as storage
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.safetensors"
+            save_file({"x": torch.ones(16, dtype=torch.float16)}, source)
+            original = source.read_bytes()
+            self.assertEqual(storage.stage_file(source, source), "in place")
+            for target in (root / "automatic.safetensors", root / "copy.safetensors"):
+                if target.name == "copy.safetensors":
+                    with patch.object(storage, "_clone", return_value=False):
+                        self.assertEqual(storage.stage_file(source, target), "copy")
+                else:
+                    storage.stage_file(source, target)
+                self.assertFalse(source.samefile(target))
+                self.assertEqual(target.read_bytes(), original)
+                target.write_bytes(b"independent")
+                self.assertEqual(source.read_bytes(), original)
+
+    def test_permutations_and_unsupported_strides(self):
+        import torch
+        from safetensors.torch import save_file
+
+        import safetensor_export as storage
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "weights.safetensors"
+            save_file({"conv": torch.zeros(3, 4, 5, 6, dtype=torch.float16)}, path)
+            original = storage.map_safetensors(path)["conv"]
+            self.assertTrue(original.is_meta)
+            view, perm = storage.contiguous_view(original.permute(3, 0, 1, 2))
+            self.assertEqual(perm, [3, 0, 1, 2])
+            self.assertEqual(view.shape, original.shape)
+            self.assertEqual(storage.external_tensor("conv", view).length, original.numel() * 2)
+            with self.assertRaisesRegex(ValueError, "contiguous checkpoint view"):
+                storage.external_tensor("conv", original[:, ::2])
+            with self.assertRaisesRegex(ValueError, "original dtype"):
+                storage.external_tensor("conv", original.float())
+
     def test_no_implicit_fp32_workflow(self):
         import convert_ace_music_v1_flash_mobius_opset29 as ace
 
@@ -39,7 +83,9 @@ class CheckpointPrecisionTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "bias.*--allow-fp32"):
                 ace.map_safetensors(snapshot)
             with export_precision.export_scope("FP32 source bias and workflow output"):
-                weights = ace.map_safetensors(snapshot)
+                package = root / "package"
+                weights = ace.map_safetensors(snapshot, destination=package / snapshot.name)
+                snapshot.unlink()
                 gb, op = ace._start_builder("mixed")
                 ids = gb.input("ids", dtype=ace.ir.DataType.INT64, shape=[1])
                 table = ace._initializer(gb, "table", weights["table"][2:30])
@@ -50,13 +96,22 @@ class CheckpointPrecisionTest(unittest.TestCase):
                 result.type = ace.ir.TensorType(ace.ir.DataType.FLOAT)
                 result.shape = ace.ir.Shape([1, 32])
                 gb.add_output(result, "output")
-                path = root / "mixed.onnx"
+                path = package / "mixed.onnx"
                 ace._save_model_external(ace.ir.Model(gb.graph, ir_version=14), path)
+            package.rename(root / "moved")
+            path = root / "moved" / path.name
+            refs = onnx.load(path, load_external_data=False).graph.initializer
+            self.assertFalse(list(root.rglob("*.onnx.data")))
+            self.assertEqual(len(refs), 3)
+            for tensor in refs:
+                fields = {kv.key: kv.value for kv in tensor.external_data}
+                self.assertEqual(fields["location"], snapshot.name)
+                self.assertFalse(tensor.raw_data)
             model = onnx.load(path)
             values = {value.name: value for value in model.graph.initializer}
             for name, expected, dtype in (
                 ("table", source["table"][2:30], onnx.TensorProto.BFLOAT16),
-                ("projection_T", source["projection"].T, onnx.TensorProto.FLOAT16),
+                ("projection", source["projection"], onnx.TensorProto.FLOAT16),
                 ("bias", source["bias"], onnx.TensorProto.FLOAT),
             ):
                 self.assertEqual(values[name].data_type, dtype)
@@ -67,6 +122,7 @@ class CheckpointPrecisionTest(unittest.TestCase):
 
     def test_looped_lm_preserves_each_stage(self):
         import torch
+        from safetensors.torch import save_file
 
         import convert_ace_music_v1_flash_mobius_opset29 as ace
 
@@ -101,14 +157,36 @@ class CheckpointPrecisionTest(unittest.TestCase):
                     "log_a": torch.ones(32, dtype=dtype),
                     "projection.weight": torch.ones(32, 32, dtype=dtype),
                 }
+                base = Path(directory)
+                save_file(weights, base / "lm.safetensors")
+                save_file(loop, base / "loop.safetensors")
+                weights = ace.map_safetensors(base / "lm.safetensors")
+                loop = ace.map_safetensors(base / "loop.safetensors")
                 for stage in ("prelude", "recurrent", "coda"):
                     path = Path(directory) / f"{stage}.onnx"
                     ace._build_lm_stage(
                         stage, arch, range(2), weights, loop, 1e-6, path,
                         music_ids=slice(8, 32), stage=stage, max_pos=16,
                     )
-                    graph = onnx.load(path).graph
+                    graph = onnx.load(path, load_external_data=False).graph
+                    external = {
+                        t.name: {kv.key: kv.value for kv in t.external_data}
+                        for t in graph.initializer if t.external_data
+                    }
+                    self.assertTrue(external)
+                    if stage == "prelude":
+                        table = external["embed_tokens.weight"]
+                    if stage == "coda":
+                        head = external["lm_head.weight_T"]
+                        self.assertEqual(head["location"], table["location"])
+                        self.assertEqual(int(head["offset"]), int(table["offset"]) + 8 * 32 * 2)
+                        self.assertEqual(int(head["length"]), 24 * 32 * 2)
                     types = {t.name: t.data_type for t in graph.initializer}
-                    matrices = [types[n.input[1]] for n in graph.node if n.op_type == "MatMul" and n.input[1] in types]
+                    matrices = []
+                    for node in graph.node:
+                        if node.op_type == "Transpose" and node.input[0] in types:
+                            types[node.output[0]] = types[node.input[0]]
+                        if node.op_type == "MatMul" and node.input[1] in types:
+                            matrices.append(types[node.input[1]])
                     self.assertTrue(matrices)
                     self.assertEqual(set(matrices), {ace.tensor_adapters.from_torch_dtype(dtype)})

@@ -105,6 +105,14 @@ def check_model(model, path):
 
 def save_model(model, path, *, external=False, **options):
     check_model(model, path)
+    if external or options.get("external_data") is not None:
+        for graph in model.graphs():
+            for value in graph.initializers.values():
+                if isinstance(value.const_value, ir.ExternalTensor):
+                    raise ValueError(
+                        f"{path} already references {value.const_value.location} for {value.name!r}. "
+                        "Omit external and external_data to preserve the original byte ranges."
+                    )
     if external:
         data_path = Path(str(path) + ".data")
         data_path.unlink(missing_ok=True)
