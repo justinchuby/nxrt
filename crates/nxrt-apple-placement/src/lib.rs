@@ -25,7 +25,8 @@ pub struct ApplePlacement {
     linear_prefill: bool,
     direct_input: bool,
     decode_pair_us: Option<std::num::NonZeroU16>,
-    prefill_pipelines: Option<NonZeroUsize>,
+    /// Maximum extra parallel programs per independent component pool.
+    pub prefill_pipelines: Option<NonZeroUsize>,
     pipeline_mix: Arc<[(NonZeroUsize, std::num::NonZeroU32)]>,
     tile_rows: NonZeroUsize,
     exact_prefill: Option<nxrt_ep_ane::prefill::ExactPrefill>,
@@ -90,6 +91,25 @@ impl std::fmt::Debug for Model {
 }
 
 impl ApplePlacement {
+    fn fund(
+        &self,
+        budget: &nxrt_ep_ane::prefill::RuntimeBudget,
+        scope: &nxrt_engine::ProcessorAllocationScope,
+    ) {
+        let scope = scope.clone();
+        let mut grants = Vec::new();
+        budget.initialize(self.weight_bytes, move |bytes| {
+            let grant = scope
+                .reserve_external(bytes, nxrt_engine::ProcessorAllocationRole::DerivedWeights)
+                .map_err(|e| format!(
+                    "could not reserve {bytes} ANE weight bytes. Reduce --ane-weight-bytes or raise the memory limit. {e:#}"
+                ))?;
+            grants.push(grant);
+            tracing::info!(bytes, "reserved additional ANE prefill weights");
+            Ok(())
+        });
+    }
+
     /// Shared model budget, with concrete projection choices made by the EP.
     pub fn split_prefill(library: PathBuf) -> Self {
         Self {
@@ -141,6 +161,21 @@ struct PlacementRun {
 }
 
 impl HostPlacement for ApplePlacement {
+    fn for_component(
+        &self,
+        scope: &nxrt_engine::ProcessorAllocationScope,
+    ) -> Result<Arc<dyn HostPlacement>> {
+        ensure!(
+            self.assigned.is_none() && self.prefix_owner.is_none() && self.siblings.is_none(),
+            "fixed region assignments and shared decoder pools are scoped to one graph. Select independent Host placement for a multi-graph workflow"
+        );
+        let mut policy = self.clone();
+        policy.linear_prefill = true;
+        let mut model = Model::new(&policy);
+        policy.fund(model.runtime.get_or_insert_with(Arc::default), scope);
+        policy.siblings = Some(Arc::new(model));
+        Ok(Arc::new(policy))
+    }
     fn attach(
         &self,
         cpu: Arc<dyn ExecutionProvider>,
@@ -233,15 +268,7 @@ impl HostPlacementRun for PlacementRun {
     ) -> Result<()> {
         let policy = &self.worker_policy;
         if let Some(budget) = policy.siblings.as_ref().and_then(|m| m.runtime.as_ref()) {
-            let scope = scope.clone();
-            let mut grants = Vec::new();
-            budget.initialize(policy.weight_bytes, move |bytes| {
-                let grant = scope.reserve_external(bytes, nxrt_engine::ProcessorAllocationRole::DerivedWeights)
-                    .map_err(|e| format!("could not reserve {bytes} ANE weight bytes. Reduce --ane-weight-bytes or raise the memory limit. {e:#}"))?;
-                grants.push(grant);
-                tracing::info!(bytes, "reserved additional ANE prefill weights");
-                Ok(())
-            });
+            policy.fund(budget, scope);
             return Ok(());
         }
         let regions = policy.profile().estimate_regions_with_pipeline_mix(
@@ -365,6 +392,7 @@ impl Drop for PlacementRun {
             reused_surface_bytes,
             padding_rows = self.counters.padding_rows(),
             paired_dispatches = self.counters.paired_dispatches(),
+            parallel_projection_pairs = self.counters.parallel_projection_pairs(),
             pipeline_pairs = self.counters.pipeline_pairs(),
             contraction_pairs = self.counters.contraction_pairs(),
             staged_bytes = self.counters.staged_bytes(),

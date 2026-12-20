@@ -209,12 +209,12 @@ impl Profile {
         }
     }
 
-    fn split_offer(self, region: &Region) -> Option<(Schedule, f64)> {
-        let Operation::Multi(group) = &region.op else {
+    pub(super) fn split_offer(self, region: &Region) -> Option<(Schedule, f64)> {
+        if !matches!(region.op, Operation::Multi(_) | Operation::Dense) {
             let saved = self.pipeline_saved_us(region);
             return (saved > 0.).then_some((self.feed_forward(region)?.schedule(), saved));
         };
-        let (cut, saved) = if let [n] = group.widths.as_ref() {
+        let (cut, saved) = if let [n] = region.output_widths() {
             // A biased single matrix has a dense host destination. Both
             // channel slices must have naturally aligned IOSurface rows.
             let alignment = ane::DataType::Float32.aligned_row_stride(1);
@@ -224,11 +224,11 @@ impl Profile {
             (1, n / 2)
         } else {
             let mut left = 0;
-            group
-                .widths
+            region
+                .output_widths()
                 .iter()
                 .enumerate()
-                .take(group.widths.len().saturating_sub(1))
+                .take(region.output_widths().len().saturating_sub(1))
                 .map(|(i, &n)| {
                     left += n;
                     (i + 1, left.min(region.n - left))

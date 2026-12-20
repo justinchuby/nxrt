@@ -70,6 +70,28 @@ pub struct Profile {
     pub staging_gb_s: f64,
     pub max_program_bytes: usize,
 }
+/// Only row-preserving, unscaled projections can use the shared bank.
+/// Return whether the last input is a per-channel bias.
+fn dense_projection(node: &Node) -> Option<bool> {
+    match (node.domain(), node.op_type.as_str()) {
+        ("", "MatMul") if node.attributes.is_empty() => Some(false),
+        ("com.microsoft", "FusedMatMulBias") if node.attributes.is_empty() => Some(true),
+        ("", "Gemm")
+            if node
+                .attributes
+                .iter()
+                .all(|(name, value)| match name.as_str() {
+                    "alpha" | "beta" => value.as_float() == Some(1.),
+                    "transA" | "transB" => value.as_int() == Some(0),
+                    _ => false,
+                }) =>
+        {
+            Some(node.inputs().len() == 3)
+        }
+        _ => None,
+    }
+}
+
 impl Profile {
     fn validate(self) -> Result<()> {
         if self
@@ -127,6 +149,34 @@ impl Profile {
                 && residual::projection_inputs(n) == Some(2)
                 && n.inputs()[2].is_some_and(|id| g.value(id).dtype() == DataType::Float32)
                 && packed::candidate(g, &residual::plain(n));
+        }
+        // MatMul with an invariant rank-two RHS preserves every leading
+        // activation axis. Batched RHS and overridable weights stay on Host.
+        if let Some(bias) = dense_projection(n) {
+            let [Some(_), Some(w), rest @ ..] = n.inputs() else {
+                return false;
+            };
+            let Some([_, width]) = g.initializer(*w).map(|w| w.dims()) else {
+                return false;
+            };
+            return self.linear_prefill
+                && n.overload.is_empty()
+                && !n.has_runtime_artifact()
+                && (if n.is_default_domain() {
+                    matches!(g.effective_opset(n), Some(9..=29))
+                } else {
+                    g.effective_opset(n) == Some(1)
+                })
+                && g.is_constant_initializer(*w)
+                && (if bias {
+                    matches!(rest, [Some(b)] if g.is_constant_initializer(*b) && g.initializer(*b).is_some_and(|b|b.dims()==[*width]))
+                } else {
+                    rest.is_empty()
+                })
+                && matches!(n.outputs(), [Some(_)])
+                && n.input_values()
+                    .chain(n.output_values())
+                    .all(|id| g.value(id).dtype() == DataType::Float32);
         }
         if n.op_type == HALF_OP {
             let [Some(x), Some(w)] = n.inputs() else {
@@ -547,6 +597,7 @@ enum Operation {
         hidden: Option<usize>,
     },
     Half,
+    Dense,
     SwiGlu {
         hidden: usize,
         formats: [Format; 3],
@@ -565,13 +616,13 @@ impl Operation {
             Self::Activated { bias, hidden, .. } => {
                 1 + usize::from(*bias) + usize::from(hidden.is_some())
             }
-            Self::Half => 1,
+            Self::Half | Self::Dense => 1,
             _ => self.packed_formats().len(),
         }
     }
     fn packed_formats(&self) -> &[Format] {
         match self {
-            Self::Half => &[],
+            Self::Half | Self::Dense => &[],
             Self::Multi(group) => &group.formats,
             Self::Linear(f) | Self::Activated { format: f, .. } => std::slice::from_ref(f),
             Self::SwiGlu { formats, .. } => formats,
@@ -627,7 +678,9 @@ impl Region {
 
     fn parameters(&self) -> usize {
         match self.op {
-            Operation::Multi(_) | Operation::Linear(_) | Operation::Half => self.k * self.n,
+            Operation::Multi(_) | Operation::Linear(_) | Operation::Half | Operation::Dense => {
+                self.k * self.n
+            }
             Operation::Activated { bias, hidden, .. } => {
                 hidden.unwrap_or(self.n)
                     * (self.k + usize::from(bias) + if hidden.is_some() { self.n } else { 0 })
@@ -638,7 +691,9 @@ impl Region {
     fn max_width(&self) -> usize {
         let width = self.k.max(self.n);
         match self.op {
-            Operation::Multi(_) | Operation::Linear(_) | Operation::Half => width,
+            Operation::Multi(_) | Operation::Linear(_) | Operation::Half | Operation::Dense => {
+                width
+            }
             Operation::Activated { hidden, .. } => width.max(hidden.unwrap_or(0)),
             Operation::SwiGlu { hidden, .. } => width.max(hidden),
         }
@@ -659,6 +714,36 @@ impl Region {
     fn parse(node: &Node, shapes: &[Vec<usize>]) -> Option<Self> {
         if let Some(pair) = node.runtime_artifact::<chain::Pair>() {
             return pair.region(shapes);
+        }
+        if let Some(bias) = dense_projection(node) {
+            let [x, w, rest @ ..] = shapes else {
+                return None;
+            };
+            if (node.op_type == "Gemm" && x.len() != 2) || x.is_empty() {
+                return None;
+            }
+            let &[k, n] = w.as_slice() else { return None };
+            if (bias && !matches!(rest,[b] if b.as_slice()==[n])) || (!bias && !rest.is_empty()) {
+                return None;
+            }
+            let rows = packed::activation_rows(x, k)?;
+            if k == 0
+                || n == 0
+                || k.max(n) > MAX_CHANNELS
+                || !k.is_multiple_of(ane::DataType::Float32.aligned_row_stride(1))
+                || rows == 0
+                || rows > i32::MAX as usize
+            {
+                return None;
+            }
+            rows.checked_mul(k.max(n))?.checked_mul(4)?;
+            k.checked_mul(n)?.checked_mul(4)?;
+            return Some(Self {
+                rows,
+                k,
+                n,
+                op: Operation::Dense,
+            });
         }
         if node.domain() == nxrt_ir::RUNTIME_DOMAIN && node.op_type == HALF_OP {
             let [x, w] = shapes else {
@@ -877,6 +962,15 @@ impl Region {
                     .map(|(i, &n)| constant(i, 0..n, 0..self.k, [n, self.k]))
                     .collect::<Result<_>>()?,
             ),
+            Operation::Dense => {
+                let width = if split_columns { self.n / 2 } else { self.n };
+                let mut tensors = Vec::new();
+                for start in (0..self.n).step_by(width) {
+                    let data = dense_columns(&weights[0], self.k, self.n, start..start + width)?;
+                    tensors.push(half_weight(bytemuck::cast_slice(&data), width, self.k)?);
+                }
+                Constants::Linear(tensors)
+            }
             Operation::Half => Constants::Linear(vec![half_weight(&weights[0], self.n, self.k)?]),
             Operation::Activated {
                 hidden: Some(hidden),
@@ -1383,6 +1477,43 @@ fn decode_slice(
     Ok(out)
 }
 
+// Convert only the requested columns from ONNX [K,N] to linear [N,K].
+// Source bytes can be unaligned in the original mapped initializer.
+fn dense_columns(
+    bytes: &[u8],
+    k: usize,
+    n: usize,
+    cols: std::ops::Range<usize>,
+) -> Result<Vec<half::f16>> {
+    if k.checked_mul(n).and_then(|x| x.checked_mul(4)) != Some(bytes.len())
+        || cols.is_empty()
+        || cols.end > n
+        || k == 0
+    {
+        return Err(error(format!(
+            "invalid F32 MatMul weight [{k},{n}] with {} bytes for columns {cols:?}. Check initializer storage",
+            bytes.len()
+        )));
+    }
+    // Pack directly into the column bank. Keep a short run of adjacent
+    // input weights hot instead of walking an entire matrix per column.
+    let mut result = vec![half::f16::ZERO; k * cols.len()];
+    for (tile, packed) in result.chunks_mut(32 * k).enumerate() {
+        let start = (cols.start + 32 * tile) * 4;
+        let end = start + packed.len() / k * 4;
+        for (i, row) in bytes.chunks_exact(n * 4).enumerate() {
+            for (column, src) in packed
+                .chunks_exact_mut(k)
+                .zip(row[start..end].chunks_exact(4))
+            {
+                let v = f32::from_le_bytes(src.try_into().expect("one F32 element"));
+                column[i] = half::f16::from_f32(v);
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn retained(req: &ep::GraphKernelRequest<'_>, slot: usize) -> Result<nxrt_ir::TensorBytes> {
     let weight = req
         .inputs
@@ -1703,6 +1834,12 @@ struct Projection {
     counters: Arc<Counters>,
 }
 impl Kernel for Projection {
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[ep::TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        self.layouts.resolve(inputs)
+    }
     fn can_run_in_place(&self, input_index: usize) -> bool {
         !matches!(self.region.op, Operation::Multi(_))
             && matches!(self.boundary, Boundary::Plain)
@@ -1792,6 +1929,12 @@ impl Kernel for Projection {
         }
         if let Operation::Multi(group) = &r.op {
             group.validate(inputs, outputs)?;
+        } else if matches!(r.op, Operation::Dense) && weights.len() == 2 {
+            if weights[1].shape != [r.n] || weights[1].dtype != DataType::Float32 {
+                return Err(error(
+                    "dense projection needs one F32 bias per output channel",
+                ));
+            }
         } else {
             let count = self.shared.banks.len();
             if weights.len() < count || weights[count..].iter().any(|v| !v.is_absent()) {
@@ -1819,7 +1962,8 @@ impl Kernel for Projection {
             if y.shape.split_last() != Some((n, prefix))
                 || y.dtype != DataType::Float32
                 || (!y.is_contiguous()
-                    && (r.rows > self.shared.tile || matches!(r.op, Operation::Multi(_))))
+                    && (r.rows > self.shared.tile
+                        || matches!(r.op, Operation::Multi(_) | Operation::Dense)))
             {
                 return Err(error(format!(
                     "expected dense F32 projection output [{},{n}], got {:?} {:?}",
@@ -2096,7 +2240,7 @@ impl Kernel for Projection {
                     }
                     continue;
                 }
-                if matches!(r.op, Operation::Multi(_))
+                if matches!(r.op, Operation::Multi(_) | Operation::Dense)
                     && let Some(bias) = multi::bias(inputs, i)
                 {
                     if split_columns {
@@ -2105,6 +2249,18 @@ impl Kernel for Projection {
                     } else {
                         multi::publish_parts(y, start * n, &[valid], bias)?;
                     }
+                    continue;
+                }
+                if split_columns && matches!(r.op, Operation::Dense) {
+                    let second = p.outputs[1].as_f32_slice().map_err(error)?;
+                    multi::publish_columns(
+                        y,
+                        start * n,
+                        n,
+                        &[valid, &second[..valid.len()]],
+                        None,
+                    )?;
+                    staged_output += 2 * valid.len();
                     continue;
                 }
                 if let Some(skip) = skip {
@@ -2472,8 +2628,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
                             self.profile.decode(&region) && self.profile.tile_rows.get() > 2
                         });
                     // Explicit grants and pools own their program count.
-                    let split = if self.parallel && self.admission.is_none() && self.pool.is_none()
-                    {
+                    let split = if self.parallel && admitted.is_none() && self.pool.is_none() {
                         let budget = match self.projection_budget {
                             ProjectionBudget::Extra(n) => n,
                             ProjectionBudget::Target(_) => cache.split_budget,
@@ -2502,14 +2657,10 @@ impl ExecutionProvider for MixedPrecisionProvider {
                     } else if let Some(slot) = admitted {
                         slot.pool_mode(self.profile, &region, &self.counters)?
                     } else if self.pool.is_some()
-                        && let Some(split) = self.profile.feed_forward(&region)
-                        && self.profile.pipeline_saved_us(&region) > 0.
+                        && let Some((schedule, _)) = self.profile.split_offer(&region)
                     {
                         // Unplanned pools have no ranking. The shared cap still applies.
-                        PoolMode::Pipeline {
-                            rank: 0,
-                            schedule: split.schedule(),
-                        }
+                        PoolMode::Pipeline { rank: 0, schedule }
                     } else {
                         PoolMode::Shared
                     };

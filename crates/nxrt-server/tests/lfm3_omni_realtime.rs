@@ -81,6 +81,7 @@ async fn speech(
     };
     let started = Instant::now();
     let mut first_pcm = None;
+    let mut frame16 = None;
     let mut text = String::new();
     let mut text_after_audio = false;
     send(client,json!({"type":"response.create","response":{"output_modalities":modalities,"max_output_tokens":slots}})).await?;
@@ -108,6 +109,9 @@ async fn speech(
                 "audio delta split a PCM16 sample"
             );
             pcm.extend(bytes);
+            if pcm.len() >= 16 * 1920 * 2 {
+                frame16.get_or_insert_with(|| started.elapsed());
+            }
         }
         if next["type"] == "response.done" {
             ensure!(
@@ -152,6 +156,7 @@ async fn speech(
         );
     }
     let elapsed = started.elapsed().as_secs_f64();
+    eprintln!("time to 16 audio frames: {frame16:?}");
     let first = first_pcm
         .context("native response did not publish an audio event")?
         .as_secs_f64();
@@ -174,6 +179,39 @@ async fn original_omni_realtime_websocket_streams_text_and_audio_turns_natively(
     let mut config = ServerConfig::default();
     config.engine_config.decode_backend = EngineDecodeBackend::Native;
     config.engine_config.native_device = Some(NativeDecodeDevice::Cpu);
+    match std::env::var("LFM3_OMNI_PLACEMENT").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("cpu") => {}
+        Ok("drift") => {
+            config.engine_config.native_device = Some(NativeDecodeDevice::Plugin {
+                library: source("LFM3_OMNI_DRIFT_LIBRARY")?,
+                registration_name: None,
+                session_options: Default::default(),
+                provider_name: "ml_drift:metal".into(),
+                require_full_graph: false,
+                dimension_overrides: Vec::new(),
+                plugin_host_resources: Some(nxrt_engine::NativePluginHostResources::MappedWeights),
+            });
+        }
+        #[cfg(feature = "ane")]
+        Ok(mode @ ("prefill" | "both" | "hybrid")) => {
+            let _ = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .try_init();
+            let mut policy = nxrt_apple_placement::ApplePlacement::new(mode != "prefill");
+            if mode == "hybrid" {
+                policy.drift_projection = Some(source("LFM3_OMNI_DRIFT_LIBRARY")?);
+            }
+            if let Ok(extra) = std::env::var("LFM3_OMNI_PIPELINES") {
+                policy.prefill_pipelines = Some(extra.parse()?);
+            }
+            config.engine_config.host_placement = Some(std::sync::Arc::new(policy));
+            config.engine_config.native_state_files = nxrt_engine::NativeStateFilePolicy::Disabled;
+        }
+        _ => anyhow::bail!(
+            "use cpu, drift or (with feature ane) prefill, both or hybrid for LFM3_OMNI_PLACEMENT"
+        ),
+    }
     config.engine_config.mmproj = Some(GgufSourceSelection::exact(vec![source(
         "LFM3_OMNI_MMPROJ",
     )?])?);
@@ -217,21 +255,33 @@ async fn original_omni_realtime_websocket_streams_text_and_audio_turns_natively(
         !pcm.is_empty() && pcm.len().is_multiple_of(2),
         "acceptance PCM16 must contain complete finite-width samples"
     );
-    for chunk in pcm.chunks(8192) {
-        send(
-            &mut client,
-            json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(chunk)}),
-        )
-        .await?;
+    let turns = std::env::var("LFM3_OMNI_AUDIO_TURNS")
+        .map_or(Ok(std::num::NonZeroUsize::MIN), |v| v.parse())?;
+    let mut audio_conditioned = 0;
+    for turn in 1..=turns.get() {
+        let label = if turn == 1 {
+            "audio-conditioned".to_owned()
+        } else {
+            format!("audio-conditioned-{turn}")
+        };
+        let ingestion = Instant::now();
+        for chunk in pcm.chunks(8192) {
+            send(
+                &mut client,
+                json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(chunk)}),
+            )
+            .await?;
+        }
+        send(&mut client, json!({"type":"input_audio_buffer.commit"})).await?;
+        until(&mut client, "input_audio_buffer.committed").await?;
+        eprintln!("audio append through commit: {:?}", ingestion.elapsed());
+        audio_conditioned =
+            speech(&mut client, &label, SpeechExpectation::SpokenArithmetic).await?;
+        eprintln!(
+            "{label} append through response.done: {:?}",
+            ingestion.elapsed()
+        );
     }
-    send(&mut client, json!({"type":"input_audio_buffer.commit"})).await?;
-    until(&mut client, "input_audio_buffer.committed").await?;
-    let audio_conditioned = speech(
-        &mut client,
-        "audio-conditioned",
-        SpeechExpectation::SpokenArithmetic,
-    )
-    .await?;
     send(&mut client,json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"Count from one to twenty in one sentence, separated by commas."}]}})).await?;
     until(&mut client, "conversation.item.added").await?;
     let mixed = speech(

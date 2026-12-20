@@ -36,7 +36,7 @@ fn weights(path: &Path) -> anyhow::Result<nxrt_session::KeyedWeightFile> {
 }
 fn load(models: &BTreeMap<String, NativeComponentGraph>) -> anyhow::Result<NativeComponentSet> {
     NativeComponentSet::load(
-        NativeComponentSources::KeyedGraphs(models),
+        NativeComponentSources::KeyedGraphs(models, None),
         &NativeDecodeDevice::Cpu,
         nxrt_ep_cpu::CpuMemoryResources::default(),
         None,
@@ -154,4 +154,105 @@ impl NativeComponentSet {
             inspect(name, &component.session);
         }
     }
+}
+
+#[test]
+fn keyed_host_placement_is_per_graph_and_reused_only_by_its_sibling() -> anyhow::Result<()> {
+    use crate::native_decode::{HostPlacement, HostPlacementRun};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    #[derive(Debug, Default, Clone)]
+    struct Policy {
+        owners: Arc<AtomicUsize>,
+        commits: Arc<AtomicUsize>,
+        prepared: bool,
+    }
+    impl HostPlacement for Policy {
+        fn for_component(
+            &self,
+            _: &crate::ProcessorAllocationScope,
+        ) -> anyhow::Result<Arc<dyn HostPlacement>> {
+            assert!(!self.prepared);
+            self.owners.fetch_add(1, SeqCst);
+            Ok(Arc::new(Self {
+                prepared: true,
+                ..self.clone()
+            }))
+        }
+        fn attach(
+            &self,
+            cpu: Arc<dyn nxrt_ep_api::ExecutionProvider>,
+        ) -> anyhow::Result<(
+            Arc<dyn nxrt_ep_api::ExecutionProvider>,
+            Box<dyn HostPlacementRun>,
+        )> {
+            assert!(self.prepared);
+            Ok((cpu, Box::new(self.clone())))
+        }
+    }
+    impl HostPlacementRun for Policy {
+        fn commit(&self, g: &Graph, _: &crate::ProcessorAllocationScope) -> anyhow::Result<()> {
+            assert!(g.num_nodes() > 0);
+            self.commits.fetch_add(1, SeqCst);
+            Ok(())
+        }
+        fn has_prefill_work(&self, _: &Graph, _: std::num::NonZeroUsize) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        fn worker_policy(&self) -> Arc<dyn HostPlacement> {
+            Arc::new(self.clone())
+        }
+    }
+    let root = tempfile::tempdir()?;
+    let source = weights(&root.path().join("weights.safetensors"))?;
+    let models = ["a", "b"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.to_owned(),
+                NativeComponentGraph {
+                    graph: graph([3, 2]),
+                    weights: vec![source.clone()],
+                },
+            )
+        })
+        .collect();
+    let governor = crate::engine::EngineResourceGovernor::new(
+        crate::ResourceLimits {
+            host_ram_limit: crate::ResourceLimit::Bytes(16 << 20),
+            vram_limit: crate::ResourceLimit::Bytes(1024),
+            ..Default::default()
+        },
+        false,
+        nxrt_scheduler::ModelKvConfig::known(1, 1),
+        0,
+    )?;
+    let scope = crate::ProcessorAllocationScope::external_host(
+        Arc::new(governor.memory().clone()),
+        &governor.process_memory_manager(),
+    )?;
+    let policy = Policy::default();
+    let load = |scope: &crate::ProcessorAllocationScope| {
+        NativeComponentSet::load(
+            NativeComponentSources::KeyedGraphs(&models, Some((&policy, scope))),
+            &NativeDecodeDevice::Cpu,
+            governor.managed_cpu_memory_resources(Default::default())?,
+            Some(governor.mapping_admission()),
+            &Default::default(),
+        )
+    };
+    let err = load(&crate::ProcessorAllocationScope::standalone(4096))
+        .err()
+        .context("unfunded scope must reject placement")?;
+    assert!(format!("{err:#}").contains("owning Host/process manager"));
+    policy.owners.store(0, SeqCst);
+    let mut set = load(&scope)?;
+    set.bind_semantic_payload_scope(scope)?;
+    assert_eq!(policy.commits.load(SeqCst), 2);
+    let program = set.prepare_program_sources(&["b".to_string()].into_iter().collect())?;
+    drop(set);
+    let sibling = program.build()?;
+    assert_eq!(policy.owners.load(SeqCst), 2);
+    assert_eq!(policy.commits.load(SeqCst), 3);
+    assert_eq!(sibling.components.len(), 1);
+    Ok(())
 }
