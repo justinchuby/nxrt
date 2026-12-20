@@ -3572,6 +3572,7 @@ dependencies = [
  "nxrt-memory-governor",
  "nxrt-metadata",
  "nxrt-model-io",
+ "nxrt-ort",
  "nxrt-preprocess",
  "nxrt-scheduler",
  "nxrt-tracer",

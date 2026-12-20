@@ -117,11 +117,8 @@ async fn assert_fim_ok(response: axum::response::Response) -> axum::response::Re
 }
 
 #[tokio::test]
-async fn raw_grammar_strip_wire_matches_native_and_ort_publication() {
-    for backend in [
-        nxrt_engine::EngineDecodeBackend::Native,
-        nxrt_engine::EngineDecodeBackend::Ort,
-    ] {
+async fn raw_grammar_strip_wire_matches_native_publication() {
+    {
         let scratch = tempfile::tempdir().unwrap();
         let source =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
@@ -147,10 +144,6 @@ async fn raw_grammar_strip_wire_matches_native_and_ort_publication() {
             Some("strip".into()),
             ServerConfig {
                 parallel: ParallelWorkerCount::ONE,
-                engine_config: nxrt_engine::EngineConfig {
-                    decode_backend: backend,
-                    ..Default::default()
-                },
                 ..Default::default()
             },
         )
@@ -198,7 +191,7 @@ async fn raw_grammar_strip_wire_matches_native_and_ort_publication() {
                     let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
                     assert!(
                         status.is_success(),
-                        "{backend:?} {path} mode={mode} stream={stream}: {}",
+                        "Native {path} mode={mode} stream={stream}: {}",
                         String::from_utf8_lossy(&bytes)
                     );
                     let content = if stream {
@@ -239,7 +232,7 @@ async fn raw_grammar_strip_wire_matches_native_and_ort_publication() {
                     };
                     assert_eq!(
                         content, "\"A\"",
-                        "{backend:?} {path} mode={mode} stream={stream}"
+                        "Native {path} mode={mode} stream={stream}"
                     );
                 }
             }
@@ -248,11 +241,8 @@ async fn raw_grammar_strip_wire_matches_native_and_ort_publication() {
 }
 
 #[tokio::test]
-async fn json_object_domain_wire_matches_schema_wrappers_in_native_and_ort() {
-    for backend in [
-        nxrt_engine::EngineDecodeBackend::Native,
-        nxrt_engine::EngineDecodeBackend::Ort,
-    ] {
+async fn json_object_domain_wire_matches_schema_wrappers_in_native() {
+    {
         let scratch = tempfile::tempdir().unwrap();
         let source =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
@@ -289,10 +279,6 @@ async fn json_object_domain_wire_matches_schema_wrappers_in_native_and_ort() {
             Some("json-domain".into()),
             ServerConfig {
                 parallel: ParallelWorkerCount::ONE,
-                engine_config: nxrt_engine::EngineConfig {
-                    decode_backend: backend,
-                    ..Default::default()
-                },
                 ..Default::default()
             },
         )
@@ -408,7 +394,7 @@ async fn json_object_domain_wire_matches_schema_wrappers_in_native_and_ort() {
                         assert_eq!(
                             status,
                             StatusCode::OK,
-                            "{backend:?} {path}: {body}: {}",
+                            "Native {path}: {body}: {}",
                             String::from_utf8_lossy(&bytes)
                         );
                         let expected = format!(
@@ -420,7 +406,7 @@ async fn json_object_domain_wire_matches_schema_wrappers_in_native_and_ort() {
                             let events = sse_json_events(&bytes);
                             assert!(
                                 events.iter().all(|event| event.get("error").is_none()),
-                                "{backend:?} {path}: {events:?}"
+                                "Native {path}: {events:?}"
                             );
                             let content = events
                                 .iter()
@@ -440,7 +426,7 @@ async fn json_object_domain_wire_matches_schema_wrappers_in_native_and_ort() {
                                     }
                                 })
                                 .collect::<String>();
-                            assert_eq!(content, expected, "{backend:?} {path}: {body}");
+                            assert_eq!(content, expected, "Native {path}: {body}");
                         } else {
                             let result: Value = serde_json::from_slice(&bytes).unwrap();
                             let content = if responses {
@@ -455,7 +441,7 @@ async fn json_object_domain_wire_matches_schema_wrappers_in_native_and_ort() {
                             assert_eq!(
                                 content,
                                 &json!(expected),
-                                "{backend:?} {path}: {body}: {result}"
+                                "Native {path}: {body}: {result}"
                             );
                         }
                     }
@@ -485,7 +471,7 @@ async fn json_object_domain_wire_matches_schema_wrappers_in_native_and_ort() {
             assert_eq!(
                 response.status(),
                 StatusCode::BAD_REQUEST,
-                "{backend:?}: false schema must fail before SSE: {body}"
+                "Native: false schema must fail before SSE: {body}"
             );
             assert!(
                 response
@@ -555,10 +541,7 @@ async fn json_object_domain_wire_matches_schema_wrappers_in_native_and_ort() {
 
 #[tokio::test]
 async fn lazy_json_wire_validates_raw_triggers_before_final_token_publication() {
-    for backend in [
-        nxrt_engine::EngineDecodeBackend::Native,
-        nxrt_engine::EngineDecodeBackend::Ort,
-    ] {
+    {
         let scratch = tempfile::tempdir().unwrap();
         let source =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
@@ -596,10 +579,6 @@ async fn lazy_json_wire_validates_raw_triggers_before_final_token_publication() 
             Some("lazy-json".into()),
             ServerConfig {
                 parallel: ParallelWorkerCount::ONE,
-                engine_config: nxrt_engine::EngineConfig {
-                    decode_backend: backend,
-                    ..Default::default()
-                },
                 ..Default::default()
             },
         )
@@ -662,14 +641,14 @@ async fn lazy_json_wire_validates_raw_triggers_before_final_token_publication() 
                         assert_eq!(
                             status,
                             StatusCode::OK,
-                            "{backend:?} {path}: {}",
+                            "Native {path}: {}",
                             String::from_utf8_lossy(&bytes)
                         );
                         if stream {
                             let events = sse_json_events(&bytes);
                             assert!(
                                 events.iter().all(|event| event.get("error").is_none()),
-                                "{backend:?} {path}: {events:?}"
+                                "Native {path}: {events:?}"
                             );
                             let content = events
                                 .iter()
@@ -683,7 +662,7 @@ async fn lazy_json_wire_validates_raw_triggers_before_final_token_publication() 
                                     }
                                 })
                                 .collect::<String>();
-                            assert_eq!(content, expected, "{backend:?} {path}");
+                            assert_eq!(content, expected, "Native {path}");
                         } else {
                             let result: Value = serde_json::from_slice(&bytes).unwrap();
                             let content = if path == "/completion" {
@@ -693,7 +672,7 @@ async fn lazy_json_wire_validates_raw_triggers_before_final_token_publication() 
                             } else {
                                 &result["choices"][0]["text"]
                             };
-                            assert_eq!(content, &json!(expected), "{backend:?} {path}: {result}");
+                            assert_eq!(content, &json!(expected), "Native {path}: {result}");
                         }
                     }
                 }
@@ -718,11 +697,7 @@ async fn lazy_json_wire_validates_raw_triggers_before_final_token_publication() 
                 )
                 .await
                 .unwrap();
-            assert_eq!(
-                response.status(),
-                StatusCode::BAD_REQUEST,
-                "{backend:?}: {body}"
-            );
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "Native: {body}");
             assert!(
                 response
                     .headers()
@@ -781,7 +756,7 @@ async fn lazy_json_wire_validates_raw_triggers_before_final_token_publication() 
             assert_eq!(
                 response.status(),
                 StatusCode::OK,
-                "{backend:?}: retry after rejected selected trigger"
+                "Native: retry after rejected selected trigger"
             );
             let result = json_body(response).await;
             assert_eq!(result["choices"][0]["text"], "{\"n\":1}", "{result}");
@@ -984,16 +959,11 @@ mod gbnf_wire {
     }
 
     #[tokio::test]
-    async fn gbnf_wire_ort_preserves_raw_framing_and_validates_before_sse() {
-        run(nxrt_engine::EngineDecodeBackend::Ort).await;
-    }
-
-    #[tokio::test]
     async fn gbnf_wire_native_preserves_raw_framing_and_validates_before_sse() {
-        run(nxrt_engine::EngineDecodeBackend::Native).await;
+        run().await;
     }
 
-    async fn run(backend: nxrt_engine::EngineDecodeBackend) {
+    async fn run() {
         let scratch = tempfile::tempdir().unwrap();
         let source =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
@@ -1031,10 +1001,6 @@ mod gbnf_wire {
             Some("gbnf-wire".into()),
             ServerConfig {
                 parallel: ParallelWorkerCount::ONE,
-                engine_config: nxrt_engine::EngineConfig {
-                    decode_backend: backend,
-                    ..Default::default()
-                },
                 ..Default::default()
             },
         )
@@ -1098,7 +1064,7 @@ mod gbnf_wire {
                     assert_eq!(
                         status,
                         StatusCode::OK,
-                        "{backend:?} {path} stream={stream}: {text}"
+                        "Native {path} stream={stream}: {text}"
                     );
                     if stream {
                         let events = sse_json_events(&bytes);
@@ -1193,7 +1159,7 @@ mod gbnf_wire {
                         assert_eq!(
                             status,
                             StatusCode::OK,
-                            "{backend:?} {path} lazy kind={kind} stream={stream}: {text}"
+                            "Native {path} lazy kind={kind} stream={stream}: {text}"
                         );
                         let content = if stream {
                             let events = sse_json_events(&bytes);
@@ -1228,7 +1194,7 @@ mod gbnf_wire {
                         assert_eq!(
                             content.trim(),
                             "helloworld",
-                            "{backend:?} {path} lazy kind={kind} stream={stream}: {text}"
+                            "Native {path} lazy kind={kind} stream={stream}: {text}"
                         );
                     }
                 }
@@ -1345,7 +1311,7 @@ mod gbnf_wire {
                         assert_eq!(
                             status,
                             StatusCode::OK,
-                            "{backend:?} {path}: {}",
+                            "Native {path}: {}",
                             String::from_utf8_lossy(&bytes)
                         );
                         let content = if stream {
@@ -1381,7 +1347,7 @@ mod gbnf_wire {
                         assert_eq!(
                             content,
                             if preserved { "tok24" } else { "" },
-                            "{backend:?} {path} stream={stream} logprobs={logprobs}"
+                            "Native {path} stream={stream} logprobs={logprobs}"
                         );
                     }
                 }
@@ -3432,16 +3398,16 @@ async fn multiple_workers_still_refuse_a_second_turn_on_one_session() {
 }
 
 #[test]
-fn multiple_ort_workers_fail_closed_for_composite_workflows() {
+fn multiple_native_workers_fail_closed_for_composite_workflows() {
     let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/onnx_genai_workflows/vlm");
+        .join("../../tests/fixtures/onnx_genai_workflows/speech_wav");
     let error = match AppState::load_with_config(
         &model_dir,
         Some("composite".to_string()),
         ServerConfig {
             parallel: ParallelWorkerCount::new(2).unwrap(),
             engine_config: EngineConfig {
-                decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+                decode_backend: nxrt_engine::EngineDecodeBackend::Native,
                 ..Default::default()
             },
             ..ServerConfig::default()
@@ -3451,7 +3417,10 @@ fn multiple_ort_workers_fail_closed_for_composite_workflows() {
         Err(error) => error,
     };
     let message = format!("{error:#}");
-    assert!(message.contains("composite pipeline"), "{message}");
+    assert!(
+        message.contains("independent owner capability"),
+        "{message}"
+    );
     assert!(message.contains("--parallel 1"), "{message}");
 }
 
@@ -7347,9 +7316,9 @@ async fn a_fim_completion_carrying_a_session_id_opens_no_session() {
     assert_eq!(plain.status(), StatusCode::OK);
 }
 
-/// An ORT decode-core session appends each request behind its retained KV.
+/// HTTP sends the full conversation. Matching KV saves work without appending history.
 #[tokio::test]
-async fn an_ort_decode_core_session_is_charged_for_what_it_attends() {
+async fn a_native_decode_core_session_is_charged_for_what_it_attends() {
     let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
     let state = AppState::load_with_config(
         &model_dir,
@@ -7357,7 +7326,7 @@ async fn an_ort_decode_core_session_is_charged_for_what_it_attends() {
         ServerConfig {
             parallel: ParallelWorkerCount::ONE,
             engine_config: EngineConfig {
-                decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+                decode_backend: nxrt_engine::EngineDecodeBackend::Native,
                 ..Default::default()
             },
             ..Default::default()
@@ -7388,9 +7357,12 @@ async fn an_ort_decode_core_session_is_charged_for_what_it_attends() {
         second["usage"]["prompt_tokens"]
             .as_u64()
             .expect("prompt tokens"),
-        first_prompt + retained,
-        "the continuing turn is charged the sequence it is appended to: {second}"
+        first_prompt,
+        "reusing the same rendered prompt must not duplicate the history: {second}"
     );
+    assert_eq!(second["timings"]["cache_n"], first_prompt - 1);
+    assert_eq!(second["timings"]["prompt_n"], 1);
+    assert_eq!(session_tokens(&second), retained);
 }
 
 /// A conversation beyond the model window is refused rather than returning an
@@ -7404,7 +7376,7 @@ async fn a_decode_core_conversation_past_the_window_is_refused_not_answered_empt
         ServerConfig {
             parallel: ParallelWorkerCount::ONE,
             engine_config: EngineConfig {
-                decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+                decode_backend: nxrt_engine::EngineDecodeBackend::Native,
                 ..Default::default()
             },
             ..Default::default()
@@ -7425,7 +7397,9 @@ async fn a_decode_core_conversation_past_the_window_is_refused_not_answered_empt
         "the first turn generates: {first}"
     );
 
-    let (status, second) = chat_turn_for(router, "tiny-llm", Some(session), message).await;
+    // Only the actual rendered input can overflow the 16-token window.
+    let over = format!("{message} {message}");
+    let (status, second) = chat_turn_for(router, "tiny-llm", Some(session), &over).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{second}");
     assert!(
         second["error"]["message"]

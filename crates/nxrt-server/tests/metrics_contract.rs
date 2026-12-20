@@ -1,4 +1,4 @@
-//! Actual Native CPU / explicit ORT requests. Each server owns an isolated
+//! Actual Native CPU requests. Each server owns an isolated
 //! observation authority; no process-static counter resets or mocked outputs.
 #![cfg(feature = "metrics")]
 use axum::{
@@ -6,8 +6,7 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use nxrt_engine::{
-    EngineConfig, EngineDecodeBackend, NativeDecodeDevice, SpeculativeMode,
-    execution_metrics::ExecutionMetrics,
+    EngineConfig, NativeDecodeDevice, SpeculativeMode, execution_metrics::ExecutionMetrics,
 };
 use nxrt_server::{AppState, ModelSpec, ServerConfig, app};
 use serde_json::{Value, json};
@@ -103,11 +102,10 @@ fn fixture(speculative: bool) -> tempfile::TempDir {
     std::fs::write(path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
     root
 }
-fn config(backend: EngineDecodeBackend) -> ServerConfig {
+fn config() -> ServerConfig {
     ServerConfig {
         parallel: nxrt_server::ParallelWorkerCount::ONE,
         engine_config: EngineConfig {
-            decode_backend: backend,
             native_device: Some(NativeDecodeDevice::Cpu),
             ..Default::default()
         },
@@ -231,9 +229,9 @@ async fn idle(metrics: &ExecutionMetrics) {
 
 #[tokio::test]
 async fn native_and_explicit_reference_expose_real_counter_types_and_first_token_window() {
-    for backend in [EngineDecodeBackend::Native, EngineDecodeBackend::Ort] {
+    {
         let root = fixture(false);
-        let (router, metrics) = router(root.path(), config(backend));
+        let (router, metrics) = router(root.path(), config());
         let (start, text, before) = scrape(&router).await;
         assert_complete(&before);
         let types = text
@@ -262,7 +260,7 @@ async fn native_and_explicit_reference_expose_real_counter_types_and_first_token
         assert_eq!(
             metric(&after, "prompt_tokens_total") - metric(&before, "prompt_tokens_total"),
             2.0,
-            "{backend:?}: actual input prompt tokens must not include a materialized generated tail"
+            "Native: actual input prompt tokens must not include a materialized generated tail"
         );
         assert_eq!(
             metric(&after, "tokens_predicted_total") - metric(&before, "tokens_predicted_total"),
@@ -270,23 +268,9 @@ async fn native_and_explicit_reference_expose_real_counter_types_and_first_token
         );
         assert_eq!(metric(&after, "predicted_tokens_seconds"), 0.0);
         assert!(metric(&after, "prompt_seconds_total") > 0.0);
-        // Native selects from one prompt forward. The reference executor also
-        // physically materializes the already-selected token to commit its KV.
-        // That extra forward is generation cost, never a third prompt token or
-        // a second prediction; its zero-output rate numerator remains zero.
-        let (forwards, maximum) = match backend {
-            EngineDecodeBackend::Native => {
-                assert_eq!(metric(&after, "tokens_predicted_seconds_total"), 0.0);
-                (1.0, 2.0)
-            }
-            EngineDecodeBackend::Ort => {
-                assert!(metric(&after, "tokens_predicted_seconds_total") > 0.0);
-                (2.0, 3.0)
-            }
-            _ => {
-                panic!("this execution oracle requires an explicit Native or ORT backend")
-            }
-        };
+        // Sampling from the prompt forward leaves the selected tail pending.
+        assert_eq!(metric(&after, "tokens_predicted_seconds_total"), 0.0);
+        let (forwards, maximum) = (1.0, 2.0);
         assert_eq!(metric(&after, "n_decode_total"), forwards);
         assert_eq!(metric(&after, "n_tokens_max"), maximum);
         assert_eq!(metrics.snapshot().busy_slots as f64, forwards);
@@ -317,9 +301,9 @@ async fn native_and_explicit_reference_expose_real_counter_types_and_first_token
 }
 #[tokio::test]
 async fn prefill_only_counts_actual_work_without_inventing_predictions() {
-    for backend in [EngineDecodeBackend::Native, EngineDecodeBackend::Ort] {
+    {
         let root = fixture(false);
-        let (router, metrics) = router(root.path(), config(backend));
+        let (router, metrics) = router(root.path(), config());
         let result =
             value(call(&router, "POST", "/completion", completion(0, false), &[]).await).await;
         assert_eq!(result["tokens_predicted"], 0);
@@ -334,7 +318,7 @@ async fn prefill_only_counts_actual_work_without_inventing_predictions() {
 #[tokio::test]
 async fn runtime_metrics_gate_refuses_with_actionable_501() {
     let root = fixture(false);
-    let mut disabled = config(EngineDecodeBackend::Native);
+    let mut disabled = config();
     disabled.endpoint_metrics = false;
     let (router, _) = router(root.path(), disabled);
     let response = call(&router, "GET", "/metrics", Value::Null, &[]).await;
@@ -352,8 +336,8 @@ async fn runtime_metrics_gate_refuses_with_actionable_501() {
 async fn independent_servers_do_not_share_execution_authority_or_scrape_windows() {
     let a = fixture(false);
     let b = fixture(false);
-    let (a, ma) = router(a.path(), config(EngineDecodeBackend::Native));
-    let (b, mb) = router(b.path(), config(EngineDecodeBackend::Native));
+    let (a, ma) = router(a.path(), config());
+    let (b, mb) = router(b.path(), config());
     value(call(&a, "POST", "/completion", completion(2, false), &[]).await).await;
     idle(&ma).await;
     assert_eq!(mb.snapshot().ordinary_forwards, 0);
@@ -365,7 +349,7 @@ async fn independent_servers_do_not_share_execution_authority_or_scrape_windows(
 #[tokio::test]
 async fn admission_refusal_performs_no_decode_and_keeps_valid_retry_usable() {
     let root = fixture(false);
-    let (router, metrics) = router(root.path(), config(EngineDecodeBackend::Native));
+    let (router, metrics) = router(root.path(), config());
     let mut invalid = completion(1, false);
     invalid["prompt"] = json!([u32::MAX]);
     let response = call(&router, "POST", "/completion", invalid, &[]).await;
@@ -379,7 +363,7 @@ async fn admission_refusal_performs_no_decode_and_keeps_valid_retry_usable() {
 #[tokio::test]
 async fn live_native_cancel_retains_real_compute_and_releases_request_ownership() {
     let root = fixture(false);
-    let (router, metrics) = router(root.path(), config(EngineDecodeBackend::Native));
+    let (router, metrics) = router(root.path(), config());
     let response = call(
         &router,
         "POST",
@@ -476,7 +460,7 @@ async fn live_native_cancel_retains_real_compute_and_releases_request_ownership(
 #[tokio::test]
 async fn dropping_real_stream_after_compute_does_not_erase_execution_counters() {
     let root = fixture(false);
-    let (router, metrics) = router(root.path(), config(EngineDecodeBackend::Native));
+    let (router, metrics) = router(root.path(), config());
     let response = call(&router, "POST", "/completion", completion(8192, true), &[]).await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
@@ -491,7 +475,7 @@ async fn dropping_real_stream_after_compute_does_not_erase_execution_counters() 
 #[tokio::test]
 async fn queue_gauge_tracks_actual_waiters_and_dropped_callers_release_on_worker_retirement() {
     let root = fixture(false);
-    let (router, metrics) = router(root.path(), config(EngineDecodeBackend::Native));
+    let (router, metrics) = router(root.path(), config());
     let first = call(&router, "POST", "/completion", completion(8192, true), &[]).await;
     assert_eq!(first.status(), StatusCode::OK);
     let second_router = router.clone();
@@ -543,7 +527,7 @@ async fn real_speculative_http_observations_reconcile_proposals_acceptance_and_p
                 .into(),
             );
             std::fs::write(metadata_path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
-            let mut speculative = config(EngineDecodeBackend::Native);
+            let mut speculative = config();
             speculative.engine_config.speculative_mode = if seeded {
                 SpeculativeMode::NgramSimple(nxrt_engine::NgramSimpleConfig::new(1, 2, 1).unwrap())
             } else {
@@ -553,8 +537,7 @@ async fn real_speculative_http_observations_reconcile_proposals_acceptance_and_p
                 }
             };
             speculative.engine_config.num_speculative_tokens = if seeded { 3 } else { 2 };
-            let (ordinary, ordinary_metrics) =
-                router(root.path(), config(EngineDecodeBackend::Native));
+            let (ordinary, ordinary_metrics) = router(root.path(), config());
             let (router, metrics) = router(root.path(), speculative);
             // One actual proposal quantum. Sequential verification keeps its last
             // selected token pending; only an explicitly prefix-equivalent target
@@ -643,7 +626,7 @@ async fn real_speculative_http_observations_reconcile_proposals_acceptance_and_p
 async fn arbitrary_non_decoder_profile_reports_missing_coverage_instead_of_fake_aliases() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/onnx_genai_workflows/decision");
-    let (router, _) = router(&root, config(EngineDecodeBackend::Native));
+    let (router, _) = router(&root, config());
     let result=value(call(&router,"POST","/v1/systemone",json!({"state":"hello","questions":{"select":{"type":"choice","instructions":"the","criteria":{"a":"hello","b":"world"}}}}),&[]).await).await;
     assert_eq!(result["answers"]["select"]["choice"], "a");
     let (_, _, values) = scrape(&router).await;
@@ -656,7 +639,7 @@ async fn arbitrary_non_decoder_profile_reports_missing_coverage_instead_of_fake_
 #[tokio::test]
 async fn idle_persistent_session_is_not_a_processing_request() {
     let root = fixture(false);
-    let (router, metrics) = router(root.path(), config(EngineDecodeBackend::Native));
+    let (router, metrics) = router(root.path(), config());
     let created = value(call(&router, "POST", "/v1/sessions", Value::Null, &[]).await).await;
     assert!(created["id"].as_str().is_some());
     let (_, _, values) = scrape(&router).await;
@@ -667,7 +650,7 @@ async fn idle_persistent_session_is_not_a_processing_request() {
 #[tokio::test]
 async fn unload_reload_preserves_server_lifetime_totals_across_two_real_models() {
     let root = fixture(false);
-    let c = config(EngineDecodeBackend::Native);
+    let c = config();
     let metrics = Arc::clone(&c.execution_metrics);
     let specs = ["a", "b"]
         .into_iter()
@@ -717,7 +700,7 @@ async fn unload_reload_preserves_server_lifetime_totals_across_two_real_models()
 #[tokio::test]
 async fn actual_native_cache_reuse_counts_tokens_not_hit_requests() {
     let root = fixture(false);
-    let (router, metrics) = router(root.path(), config(EngineDecodeBackend::Native));
+    let (router, metrics) = router(root.path(), config());
     let created = value(call(&router, "POST", "/v1/sessions", Value::Null, &[]).await).await;
     let id = created["id"].as_str().unwrap();
     let body = json!({"prompt":[0,0,0],"max_tokens":2,"temperature":0,"ignore_eos":true,"cache_prompt":true});
@@ -763,7 +746,7 @@ async fn actual_native_cache_reuse_counts_tokens_not_hit_requests() {
 #[tokio::test]
 async fn concurrent_http_scrapes_partition_one_actual_execution_window() {
     let root = fixture(false);
-    let (router, metrics) = router(root.path(), config(EngineDecodeBackend::Native));
+    let (router, metrics) = router(root.path(), config());
     value(call(&router, "POST", "/completion", completion(3, false), &[]).await).await;
     idle(&metrics).await;
     let (a, b) = tokio::join!(scrape(&router), scrape(&router));
@@ -791,7 +774,7 @@ async fn real_post_forward_sampling_failure_retains_work_and_corrected_source_re
     assert_eq!(original.matches(old).count(), 1);
     let broken = original.replace(old, r#"raw_data: "\000\000\300\177\000\000\300\177""#);
     std::fs::write(&path, broken).unwrap();
-    let c = config(EngineDecodeBackend::Native);
+    let c = config();
     let authority = Arc::clone(&c.execution_metrics);
     let (broken_router, _) = router(root.path(), c.clone());
     let mut body = completion(1, false);
@@ -840,8 +823,8 @@ async fn real_post_forward_sampling_failure_retains_work_and_corrected_source_re
 #[tokio::test]
 async fn real_decoder_hidden_embeddings_count_prompt_work_without_predictions() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-mtp-full");
-    for backend in [EngineDecodeBackend::Native, EngineDecodeBackend::Ort] {
-        let (router, metrics) = router(&root, config(backend));
+    {
+        let (router, metrics) = router(&root, config());
         let result = value(
             call(
                 &router,

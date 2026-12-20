@@ -898,13 +898,13 @@ mod ctc_transcription {
 mod metrics_batch_contract {
     use super::*;
     #[tokio::test]
-    async fn actual_reference_co_batch_reports_real_forwards_and_active_slots() {
+    async fn native_interleaved_batch_reports_real_forwards_and_active_slots() {
         let root =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm-batched");
         let config = ServerConfig {
             parallel: ParallelWorkerCount::ONE,
             engine_config: EngineConfig {
-                decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+                native_decode_batch: Some(2),
                 ..Default::default()
             },
             max_batch: Some(2),
@@ -1002,17 +1002,11 @@ mod metrics_batch_contract {
         let observed = metrics.snapshot();
         assert_eq!(observed.predicted_tokens, 8);
         assert_eq!(observed.prompt_tokens, 2);
-        // Two one-token prompts followed by four predictions require four
-        // shared physical forwards. Serial execution would require eight.
-        // Distinguish actual co-computation from merely two admitted owners.
-        assert_eq!(
-            observed.ordinary_forwards, 4,
-            "actual physical batch forward count"
-        );
-        assert_eq!(
-            observed.busy_slots, 8,
-            "two real active rows per physical forward"
-        );
+        // Two active CPU rows each execute four physical forwards.
+        // Interleaving does not turn the rows into one fused kernel.
+        assert_eq!(observed.ordinary_forwards, 8);
+        // Busy requests count both admitted owners at each forward.
+        assert_eq!(observed.busy_slots, 16);
         assert_eq!(observed.incomplete_observations, 0);
         assert_eq!(observed.unclassified_forwards, 0);
         let response = router
@@ -1036,7 +1030,7 @@ mod metrics_batch_contract {
             })
             .collect();
         assert_eq!(values["onnx_genai_llama_metrics_complete"], 1.0);
-        assert_eq!(values["llamacpp:n_decode_total"], 4.0);
+        assert_eq!(values["llamacpp:n_decode_total"], 8.0);
         assert_eq!(values["llamacpp:n_busy_slots_per_decode"], 2.0);
         assert_eq!(values["llamacpp:tokens_predicted_total"], 8.0);
     }
@@ -2062,12 +2056,12 @@ async fn model_props_total_slots_reports_real_owner_pool_and_native_slot_capabil
         ServerConfig {
             parallel: ParallelWorkerCount::new(2).unwrap(),
             engine_config: EngineConfig {
-                decode_backend: EngineDecodeBackend::Ort,
+                decode_backend: EngineDecodeBackend::Native,
                 ..Default::default()
             },
             ..Default::default()
         },
     )
     .unwrap();
-    check(state, 2, false).await;
+    check(state, 2, true).await;
 }

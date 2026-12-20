@@ -355,20 +355,21 @@ async fn native_automatic_lora_http_committed_stream_has_one_terminal_and_select
 }
 
 #[test]
-fn native_automatic_lora_rejects_explicit_ort_before_base_output() {
+fn native_automatic_lora_rejects_missing_factors_before_base_output() {
     let root = tempfile::tempdir().unwrap();
     fixture::build(root.path(), &source()).unwrap();
+    std::fs::remove_file(root.path().join("adapters/red/adapter_model.safetensors")).unwrap();
     let error = nxrt_engine::Engine::from_dir(
         root.path(),
         EngineConfig {
-            decode_backend: EngineDecodeBackend::Ort,
+            decode_backend: EngineDecodeBackend::Native,
             ..Default::default()
         },
     )
     .err()
-    .expect("ORT must not emit base output for an unresolved Native LoRA service");
+    .expect("Engine must not emit base output for an unresolved Native LoRA service");
     assert!(
-        format!("{error:#}").contains("required semantic extension"),
+        format!("{error:#}").contains("adapter_model.safetensors"),
         "{error:#}"
     );
 }

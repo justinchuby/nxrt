@@ -47,6 +47,7 @@ image = { workspace = true, features = ["png", "jpeg"] }
 libc = "0.2"
 
 [dev-dependencies]
+nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.9", default-features = false }
 tokio-stream.workspace = true
 futures-util = "0.3"
 axum = { workspace = true }

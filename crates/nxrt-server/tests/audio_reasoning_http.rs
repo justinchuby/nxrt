@@ -517,7 +517,7 @@ async fn native_audio_stream_disconnect_releases_conditioning_before_changed_wav
 }
 
 #[tokio::test]
-async fn native_audio_http_executes_after_explicit_ort_load_failure_in_fresh_process() {
+async fn native_audio_http_executes_with_missing_ort_in_fresh_process() {
     const CHILD: &str = "NXRT_AUDIO_NO_ORT_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let executable = std::env::current_exe().unwrap();
@@ -537,7 +537,7 @@ async fn native_audio_http_executes_after_explicit_ort_load_failure_in_fresh_pro
             command
                 .args([
                     "--exact",
-                    "native_audio_http_executes_after_explicit_ort_load_failure_in_fresh_process",
+                    "native_audio_http_executes_with_missing_ort_in_fresh_process",
                     "--nocapture",
                     "--test-threads=1",
                 ])
@@ -570,28 +570,15 @@ async fn native_audio_http_executes_after_explicit_ort_load_failure_in_fresh_pro
             "child selected no positive test: {stdout}"
         );
         assert!(
-            stdout.contains("explicit ORT refusal and Native buffered/SSE audio verified"),
+            stdout.contains("missing ORT and Native buffered/SSE audio verified"),
             "child did not reach real verification: {stdout}"
         );
         return;
     }
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
-    let error = nxrt_engine::Engine::from_dir(
-        &root,
-        EngineConfig {
-            decode_backend: EngineDecodeBackend::Ort,
-            ..Default::default()
-        },
-    )
-    .err()
-    .expect("explicit ORT must fail in this fresh invalid-library process");
-    let diagnostic = format!("{error:#}");
-    assert!(
-        diagnostic.contains("ONNX_GENAI_ORT_LIB")
-            && diagnostic.contains("absent-onnxruntime-library"),
-        "the explicit reference must reach the actual unavailable loader: {diagnostic}"
-    );
+    let invalid = std::env::var_os("ONNX_GENAI_ORT_LIB").unwrap();
+    assert!(!std::path::Path::new(&invalid).exists());
     let router = app(AppState::load_with_config(
         &root,
         Some("audio-native".into()),
@@ -662,7 +649,7 @@ async fn native_audio_http_executes_after_explicit_ort_load_failure_in_fresh_pro
         };
         assert_eq!(text.trim(), "world", "{wire}");
     }
-    println!("explicit ORT refusal and Native buffered/SSE audio verified");
+    println!("missing ORT and Native buffered/SSE audio verified");
 }
 #[tokio::test]
 async fn native_audio_normal_template_reasoning_stream_commits_one_terminal_and_exact_usage() {
