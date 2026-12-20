@@ -1046,9 +1046,19 @@ pub(crate) fn emit_graph_conv3d_half(
     Ok(res[0].clone())
 }
 
+fn filter_planes(kw: i32, row_stride: i32, max_workgroup_bytes: u32) -> i32 {
+    let bytes = 32 * (row_stride + kw * 36) * 4;
+    if kw <= 4 && bytes as u32 <= max_workgroup_bytes {
+        kw
+    } else {
+        1
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_conv3d_fp32_program(
     supports_subgroup: bool,
+    max_workgroup_bytes: u32,
     batch: i32,
     ic: i32,
     oc: i32,
@@ -1148,6 +1158,11 @@ fn build_conv3d_fp32_program(
 "#
             )
         };
+        // A filter row fitting one float4 can share its load and both
+        // barriers across all taps. Keep a single plane for wider filters
+        // and devices without enough reported threadgroup storage.
+        let planes = filter_planes(kw, row_stride, max_workgroup_bytes);
+        let filter_rows = 32 * planes;
         let code = format!(
             r#"
 MAIN_FUNCTION($0) {{
@@ -1170,7 +1185,7 @@ MAIN_FUNCTION($0) {{
   simdgroup_float8x8 c2 = simdgroup_float8x8(0.0f);
   simdgroup_float8x8 c3 = simdgroup_float8x8(0.0f);
   threadgroup float InRow[32][{row_stride}];
-  threadgroup float Ws[32][36];
+  threadgroup float Ws[{filter_rows}][36];
 
   int ch_local = tid >> 2;
   int sub = tid & 3;
@@ -1204,29 +1219,35 @@ MAIN_FUNCTION($0) {{
           if (p0 + 2 >= 0 && p0 + 2 < {in_row_w}) InRow[ch_local][{lane2}] = (ix0 + 2 >= 0 && ix0 + 2 < {iw}) ? v.z : 0.0f;
           if (p0 + 3 >= 0 && p0 + 3 < {in_row_w}) InRow[ch_local][{lane3}] = (ix0 + 3 >= 0 && ix0 + 3 < {iw}) ? v.w : 0.0f;
         }}
-        for (int fx = 0; fx < {kw}; ++fx) {{
-          int w_slice = fx >> 2;
-          int w_lane = fx & 3;
+        for (int base = 0; base < {kw}; base += {planes}) {{
           #pragma unroll
           for (int j = 0; j < 8; ++j) {{
             int ic_w = ic0 + k_base + j;
-            Ws[ch_local][k_base + j] = (oc_valid && ic_w < {ic})
-                ? args.weights.Read(w_row, ic_w, w_slice, oc_idx)[w_lane]
-                : 0.0f;
+            float4 v = (oc_valid && ic_w < {ic})
+                ? args.weights.Read(w_row, ic_w, base/4, oc_idx)
+                : float4(0.0f);
+            #pragma unroll
+            for (int f = 0; f < {planes}; ++f) {{
+              Ws[32 * f + ch_local][k_base + j] = v[(base + f) & 3];
+            }}
           }}
           ucl::SyncThreads<WorkGroup, Local>();
           #pragma unroll
-          for (int kk = 0; kk < 32; kk += 8) {{
-            simdgroup_float8x8 w_mat, x0, x1, x2, x3;
-            simdgroup_load(w_mat, &Ws[sg * 8][kk], 36);
-            simdgroup_load(x0, &InRow[kk][{tap} + 0], {row_stride});
-            simdgroup_load(x1, &InRow[kk][{tap} + 8], {row_stride});
-            simdgroup_load(x2, &InRow[kk][{tap} + 16], {row_stride});
-            simdgroup_load(x3, &InRow[kk][{tap} + 24], {row_stride});
-            simdgroup_multiply_accumulate(c0, w_mat, x0, c0);
-            simdgroup_multiply_accumulate(c1, w_mat, x1, c1);
-            simdgroup_multiply_accumulate(c2, w_mat, x2, c2);
-            simdgroup_multiply_accumulate(c3, w_mat, x3, c3);
+          for (int f = 0; f < {planes}; ++f) {{
+            int fx = base + f;
+            #pragma unroll
+            for (int kk = 0; kk < 32; kk += 8) {{
+              simdgroup_float8x8 w_mat, x0, x1, x2, x3;
+              simdgroup_load(w_mat, &Ws[32 * f + sg * 8][kk], 36);
+              simdgroup_load(x0, &InRow[kk][{tap} + 0], {row_stride});
+              simdgroup_load(x1, &InRow[kk][{tap} + 8], {row_stride});
+              simdgroup_load(x2, &InRow[kk][{tap} + 16], {row_stride});
+              simdgroup_load(x3, &InRow[kk][{tap} + 24], {row_stride});
+              simdgroup_multiply_accumulate(c0, w_mat, x0, c0);
+              simdgroup_multiply_accumulate(c1, w_mat, x1, c1);
+              simdgroup_multiply_accumulate(c2, w_mat, x2, c2);
+              simdgroup_multiply_accumulate(c3, w_mat, x3, c3);
+            }}
           }}
           ucl::SyncThreads<WorkGroup, Local>();
         }}
@@ -1398,6 +1419,7 @@ pub(super) fn convolution_3d(
 
     let program = build_conv3d_fp32_program(
         builder.supports_subgroup(),
+        builder.max_workgroup_bytes(),
         batch,
         ic,
         oc,
@@ -1495,6 +1517,7 @@ pub(crate) fn emit_graph_conv3d(
 
     let program = build_conv3d_fp32_program(
         supports_subgroup,
+        builder.max_workgroup_bytes()?,
         batch,
         ic,
         oc,
@@ -1610,10 +1633,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn filter_staging_respects_vector_and_device_bounds() {
+        for stride in [44, 76] {
+            for kw in 2..=4 {
+                let bytes = (32 * (stride + 36 * kw) * 4) as u32;
+                assert_eq!(filter_planes(kw, stride, bytes), kw);
+                assert_eq!(filter_planes(kw, stride, bytes - 1), 1);
+                assert_eq!(filter_planes(kw, stride, 0), 1);
+            }
+            assert_eq!(filter_planes(5, stride, u32::MAX), 1);
+        }
+    }
+
+    #[test]
     fn tiled_convolution_requires_contiguous_taps_and_supported_stride() {
         let program = |subgroup, channels, stride, dilation| {
             build_conv3d_fp32_program(
                 subgroup,
+                32768,
                 1,
                 channels,
                 9,

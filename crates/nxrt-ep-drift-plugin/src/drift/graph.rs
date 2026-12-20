@@ -15935,35 +15935,62 @@ fn metal_channel_statistics_reduce_only_the_spatial_suffix() -> anyhow::Result<(
 #[ignore = "requires the native Drift Metal backend"]
 fn metal_batched_convolution_preserves_tiles_and_tails() -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, static_shape};
-    for batch in [1, 2] {
+    for (batch, channels, taps, stride) in [
+        (1usize, 3, 3, 1),
+        (2, 3, 3, 1),
+        (2, 33, 2, 1),
+        (1, 35, 3, 2),
+        (2, 33, 4, 2),
+        (1, 9, 5, 1),
+    ] {
+        let pad = taps / 2;
+        let width = (35 + 2 * pad - taps) / stride + 1;
+        let row = 2 * width;
         let mut g = Graph::new();
         g.set_opset_import("", 29);
-        let shapes = [[batch, 3, 2, 35], [35, 3, 1, 3], [batch, 35, 2, 35]];
+        let shapes = [
+            [batch, channels, 2, 35],
+            [35, channels, 1, taps],
+            [batch, 35, 2, width],
+        ];
         let [x, w, y] = shapes.map(|shape| g.create_value(DataType::Float32, static_shape(shape)));
         g.set_inputs(vec![x, w]);
         g.set_outputs(vec![y]);
         let mut conv = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w)], vec![y]);
+        conv.attributes.insert(
+            "pads".into(),
+            Attribute::Ints(vec![0, pad as i64, 0, pad as i64]),
+        );
         conv.attributes
-            .insert("pads".into(), Attribute::Ints(vec![0, 1, 0, 1]));
+            .insert("strides".into(), Attribute::Ints(vec![1, stride as i64]));
         g.insert_node(conv);
         let data = [
-            (0..batch * 210).map(|i| i as f32).collect::<Vec<_>>(),
-            (0..315).map(|i| (i % 11) as f32 - 5.).collect(),
+            (0..batch * channels * 70)
+                .map(|i| (i % 19) as f32)
+                .collect::<Vec<_>>(),
+            (0..35 * channels * taps)
+                .map(|i| (i % 11) as f32 - 5.)
+                .collect(),
         ];
         let result = run_static_metal(&g, &data.each_ref().map(Vec::as_slice))?;
         for (i, &actual) in result.iter().enumerate() {
-            let b = i / (35 * 70);
-            let c = i / 70 % 35;
+            let b = i / (35 * row);
+            let c = i / row % 35;
             let mut expected = 0.;
-            for ic in 0..3 {
-                for tap in 0..3 {
-                    if (1..=35).contains(&(i % 35 + tap)) {
-                        expected += data[0][(b * 3 + ic) * 70 + i % 70 + tap - 1]
-                            * data[1][(c * 3 + ic) * 3 + tap];
+            for ic in 0..channels {
+                for tap in 0..taps {
+                    let ix = (i % width) * stride + tap;
+                    if (pad..pad + 35).contains(&ix) {
+                        expected += data[0]
+                            [(b * channels + ic) * 70 + (i / width % 2) * 35 + ix - pad]
+                            * data[1][(c * channels + ic) * taps + tap];
                     }
                 }
             }
-            assert_eq!(actual, expected, "batch {batch}, index {i}");
+            assert_eq!(
+                actual, expected,
+                "batch {batch}, taps {taps}, stride {stride}, index {i}"
+            );
         }
     }
     Ok(())
