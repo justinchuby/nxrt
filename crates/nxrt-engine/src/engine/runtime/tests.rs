@@ -258,7 +258,7 @@ fn explicit_native_cuda_engine_rejects_missing_plugin() -> anyhow::Result<()> {
             ])
             .env(CHILD, "1")
             .env(
-                nxrt_ep_api::abi::cuda_plugin::CUDA_EP_LIB_ENV,
+                nxrt_session::plugin_interop::cuda::CUDA_EP_LIB_ENV,
                 directory.path().join("missing-native-cuda-plugin"),
             )
             .output()?;
@@ -323,7 +323,7 @@ fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
     // SAFETY: the runner supplies the trusted CUDA plugin. Its Cast/Concat
     // path checks concrete output geometry and fences work before readback.
     let trusted = unsafe {
-        crate::StrictDevicePluginSpec::configured_cuda(
+        nxrt_session::plugin_interop::cuda::configured_device_spec(
             library,
             memory,
             PluginDeviceGeometry::Symbolic,

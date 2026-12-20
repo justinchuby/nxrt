@@ -3618,6 +3618,7 @@ dependencies = [
  "nxrt-memory-api",
  "nxrt-memory-governor",
  "nxrt-optimizer",
+ "nxrt-ort-sys",
  "nxrt-ort-testkit",
  "nxrt-shape-inference",
  "nxrt-tensor",

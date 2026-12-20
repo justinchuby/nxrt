@@ -552,7 +552,7 @@ mod tests {
         // SAFETY: this repository fixture is trusted. The CUDA-specific
         // selection must reject its missing configured factory before calling it.
         let spec = unsafe {
-            crate::StrictDevicePluginSpec::configured_cuda(
+            nxrt_session::plugin_interop::cuda::configured_device_spec(
                 library,
                 memory,
                 nxrt_session::plugin_interop::PluginDeviceGeometry::Static,

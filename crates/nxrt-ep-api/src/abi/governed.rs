@@ -49,7 +49,9 @@ impl GovernedDeviceMemory {
         Ok(Self(Arc::new(DeviceMemory { ordinal, governor })))
     }
 
-    pub(super) fn abi(&self) -> GovernedDeviceV1 {
+    /// Borrow this authority as a factory ABI record. Keep `self` alive for
+    /// as long as the plugin can use callbacks from this record.
+    pub fn abi(&self) -> GovernedDeviceV1 {
         GovernedDeviceV1 {
             ordinal: self.0.ordinal,
             context: Arc::as_ptr(&self.0).cast(),
@@ -62,7 +64,7 @@ impl GovernedDeviceMemory {
         }
     }
 
-    pub(super) fn ordinal(&self) -> u32 {
+    pub fn ordinal(&self) -> u32 {
         self.0.ordinal
     }
 }

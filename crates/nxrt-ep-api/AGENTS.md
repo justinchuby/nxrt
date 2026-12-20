@@ -13,6 +13,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Does not own
 - Concrete backend implementations (CPU/CUDA/QNN/Drift) or session executor orchestration.
+- Plugin installation discovery, provider-specific factory options, and platform hardware probing. The shared ABI transports caller-supplied hardware facts and negotiates capabilities; preserve existing versioned wire slots.
 - Duplicating operator schemas that already live in `nxrt-ir` (keep one canonical home per op contract).
 
 ## Dependency boundary

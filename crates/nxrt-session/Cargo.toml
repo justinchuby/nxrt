@@ -31,6 +31,7 @@ nxrt-shape-inference = { workspace = true }
 nxrt-optimizer = { workspace = true }
 onnx-std = { workspace = true }
 nxrt-ep-api = { workspace = true }
+nxrt-ort-sys = { workspace = true }
 nxrt-ep-cpu = { workspace = true }
 nxrt-tensor = { workspace = true }
 nxrt-executor = { workspace = true }

@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use nxrt_ep_amdgpu::AmdGpuExecutionProvider;
 use nxrt_ep_api::ExecutionProvider;
 use nxrt_ep_api::abi::GovernedDeviceV1;
-use nxrt_ep_api::abi::amdgpu_plugin::{AMDGPU_ORDINAL_OPTION, AMDGPU_PROVIDER_NAME};
 use nxrt_ep_api::abi::extensions::{
     CAP_CREATE_CONFIGURED_FACTORY_V1, CAP_RETAIN_MODEL_FUNCTION_V1, NxrtEpExtensionsV1,
     respond_extensions_v1,
@@ -17,6 +16,8 @@ use nxrt_ep_plugin::nxrt_ort_sys as ort;
 
 // The shared outbound adapter caches the host API for the life of the image.
 static BOUND_HOST: Mutex<Option<usize>> = Mutex::new(None);
+const AMDGPU_PROVIDER_NAME: &str = "amdgpu_ep";
+const AMDGPU_ORDINAL_OPTION: &str = "amdgpu.device_ordinal";
 const MASKED_FLASH_GRAPH: &[u8] = b"amdgpu.masked_flash_graph";
 
 unsafe fn query_api(api_base: *const ort::OrtApiBase, version: u32) -> *const ort::OrtApi {

@@ -20,7 +20,6 @@
       "NXRT_KV_CACHE_DIR",
       "NXRT_KV_CACHE_DISK_BYTES",
       "NXRT_KV_CACHE_RAM_BYTES",
-      "NXRT_LINKED_MODEL_CACHE",
       "NXRT_MANAGED_WEIGHT_STREAMING",
       "NXRT_NATIVE_DECODER_CAPTURE_STEP_INPUTS",
       "NXRT_NATIVE_DECODE_BATCH",
@@ -37,7 +36,6 @@
       "NXRT_WEIGHT_OFFLOAD_SCAN_RESISTANT"
     ],
     "nxrt-ep-api": [
-      "NXRT_CUDA_EP_LIB",
       "NXRT_WEIGHT_OFFLOAD",
       "NXRT_WEIGHT_OFFLOAD_ASYNC_PAGEIN",
       "NXRT_WEIGHT_OFFLOAD_BYTE_AWARE",
@@ -207,6 +205,13 @@
     ]
   },
   "registered": [
+    {
+      "name": "NXRT_CUDA_EP_LIB",
+      "owner": "nxrt-session",
+      "scope": "runtime",
+      "purpose": "Override first-party CUDA plugin discovery with a trusted absolute library path.",
+      "default": "Unset; discover the plugin in registered search roots and beside the executable."
+    },
     {
       "name": "NXRT_ACTIVATION_MEMORY_PLAN",
       "owner": "nxrt-executor",

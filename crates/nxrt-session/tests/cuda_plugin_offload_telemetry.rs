@@ -1,6 +1,6 @@
 #![cfg(all(not(miri), any(target_os = "macos", target_os = "linux")))]
 
-use nxrt_ep_api::abi::cuda_plugin::{
+use nxrt_session::plugin_interop::cuda::{
     CUDA_EP_LIB_ENV, cuda_plugin_filename, loaded_cuda_offload_stats, probe_cuda_available,
 };
 use std::{path::Path, process::Command};
@@ -26,7 +26,9 @@ fn observing_telemetry_never_loads_a_plugin() {
     let library = dir.join(cuda_plugin_filename());
     let built = Command::new("cc")
         .args(["-shared", "-fPIC"])
-        .arg(root.join("tests/fixtures/offload_telemetry.c"))
+        .arg("-I")
+        .arg(root.join("../nxrt-ep-api/include"))
+        .arg(root.join("tests/fixtures/cuda_plugin_offload_telemetry.c"))
         .arg("-o")
         .arg(&library)
         .status()
