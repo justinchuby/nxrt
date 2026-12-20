@@ -10,7 +10,10 @@ use std::time::Duration;
 
 // This flag only stops outstanding work after the owner stops accepting
 // packets. Workers never poll user callbacks or decide turn outcomes.
-struct StageHost<'a>(&'a AtomicBool);
+struct StageHost<'a> {
+    stopped: &'a AtomicBool,
+    first: bool,
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("window owner stopped accepting output")]
@@ -29,8 +32,12 @@ impl WorkflowNodeHost for StageHost<'_> {
         self.check_wait()
     }
 
+    fn first_window(&self) -> bool {
+        self.first
+    }
+
     fn check_wait(&self) -> anyhow::Result<()> {
-        if self.0.load(Ordering::Relaxed) {
+        if self.stopped.load(Ordering::Relaxed) {
             return Err(StageStopped.into());
         }
         Ok(())
@@ -277,7 +284,10 @@ impl WorkflowRuntime {
                         dynamic,
                         rx,
                         next,
-                        &mut StageHost(stopped),
+                        &mut StageHost {
+                            stopped,
+                            first: false,
+                        },
                     );
                     let set =
                         std::rc::Rc::into_inner(engine.backend.native_components.take().unwrap())
@@ -464,6 +474,7 @@ impl WorkflowRuntime {
         let mut _prefix_grant = None;
         let mut sent = 0;
         'windows: for i in 0..limit {
+            stage.first = i == 0;
             let need = required(edge, i, total);
             while need > stable {
                 let Ok(packet) = rx.recv() else {
@@ -571,7 +582,10 @@ fn window_wait_polls_cancellation_without_extra_checkpoints() {
 #[test]
 fn window_stage_stops_at_the_next_node_after_owner_failure() {
     let stopped = AtomicBool::new(false);
-    let mut stage = StageHost(&stopped);
+    let mut stage = StageHost {
+        stopped: &stopped,
+        first: false,
+    };
     stage
         .observe_boundary(GenerationBoundary::BeforeWorkflowNode)
         .unwrap();
