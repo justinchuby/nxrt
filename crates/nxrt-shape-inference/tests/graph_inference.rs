@@ -2789,3 +2789,88 @@ fn inferred_tensor_facts_are_visible_without_fabricating_unknown_rank() {
         }
     }
 }
+
+#[test]
+fn dynamic_attention_preserves_dtype_without_inventing_a_rank() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float16, nxrt_ir::static_shape([2, 16]));
+    let target = graph.create_named_value("target", DataType::Int64, nxrt_ir::static_shape([3]));
+    let weights = graph.create_named_value("w", DataType::Float32, nxrt_ir::static_shape([8, 8]));
+    for id in [x, target, weights] {
+        graph.add_input(id);
+    }
+    let mut input = x;
+    let mut outputs = Vec::new();
+    for (i, op) in [
+        "Reshape",
+        "Transpose",
+        "Cast",
+        "Mul",
+        "Softmax",
+        "MatMul",
+        "Transpose",
+        "Relu",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = graph.create_named_value(format!("v{i}"), DataType::Undefined, Shape::new());
+        graph.mark_value_type_unknown(y);
+        graph.mark_value_shape_unknown(y);
+        let mut inputs = vec![Some(input)];
+        match op {
+            "Reshape" => inputs.push(Some(target)),
+            "Mul" | "MatMul" => inputs.push(Some(weights)),
+            _ => {}
+        }
+        let mut n = node(i as u32, op, inputs, vec![y]);
+        if op == "Cast" {
+            n.attributes
+                .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+        }
+        graph.insert_node(n);
+        outputs.push(y);
+        input = y;
+    }
+    graph.add_output(input);
+    let opsets = graph.opset_imports().clone();
+    InferenceRegistry::default_registry()
+        .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
+        .unwrap();
+    for (i, id) in outputs.into_iter().enumerate() {
+        assert_eq!(
+            graph.value(id).dtype(),
+            if i < 2 {
+                DataType::Float16
+            } else {
+                DataType::Float32
+            },
+            "step {i}"
+        );
+        assert_eq!(graph.value(id).tensor_shape(), None, "step {i}");
+    }
+}
+
+#[test]
+fn gather_with_unranked_indices_does_not_allocate_a_scalar_slice() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let table =
+        graph.create_named_value("table", DataType::Float32, nxrt_ir::static_shape([2, 128]));
+    let ids = graph.create_named_value("ids", DataType::Int64, Shape::new());
+    graph.mark_value_shape_unknown(ids);
+    graph.add_input(ids);
+    graph.add_input(table);
+    let out = graph.create_named_value("out", DataType::Undefined, Shape::new());
+    graph.mark_value_type_unknown(out);
+    graph.mark_value_shape_unknown(out);
+    graph.insert_node(node(0, "Gather", vec![Some(table), Some(ids)], vec![out]));
+    graph.add_output(out);
+    let opsets = graph.opset_imports().clone();
+    InferenceRegistry::default_registry()
+        .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
+        .unwrap();
+    assert_eq!(graph.value(out).dtype(), DataType::Float32);
+    assert_eq!(graph.value(out).tensor_shape(), None);
+}

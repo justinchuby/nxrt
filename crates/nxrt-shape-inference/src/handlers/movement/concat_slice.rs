@@ -10,6 +10,7 @@ use super::{attr_ints, checked_extent, const_ints, validate_vector_input};
 
 /// `Concat`: sum the concat axis across inputs; other dims from input 0.
 pub fn concat(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     let Some(axis_attr) = ctx.node.attr("axis").and_then(Attribute::as_int) else {
         return Err(ShapeInferError::MissingAttribute {
             op: "Concat".into(),
@@ -125,6 +126,7 @@ fn concat_shape_data(ctx: &InferenceContext, present: &[usize]) -> Option<ShapeD
 
 /// `Slice` (opset ≥ 10 input-driven, with an opset < 10 attribute fallback).
 pub fn slice(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     let Some(data) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
         return Ok(());
     };

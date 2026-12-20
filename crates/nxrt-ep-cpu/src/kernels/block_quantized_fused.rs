@@ -1292,7 +1292,34 @@ impl BlockQuantizedMultiMatMulKernel {
     }
 }
 
+fn projection_shapes(
+    op: &str,
+    inputs: &[TensorMetadata<'_>],
+    k: usize,
+    widths: &[usize],
+) -> Result<Option<Vec<Vec<usize>>>> {
+    let Some(a) = inputs.first().filter(|x| x.present) else {
+        return Ok(None);
+    };
+    checked_prefix_rows(op, a.shape, k)?;
+    Ok(Some(
+        widths
+            .iter()
+            .map(|&n| {
+                let mut shape = a.shape.to_vec();
+                *shape.last_mut().expect("validated projection depth") = n;
+                shape
+            })
+            .collect(),
+    ))
+}
 impl Kernel for BlockQuantizedMultiMatMulKernel {
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        projection_shapes(OP_MULTI, inputs, self.k, &self.ns)
+    }
     fn shareable_constant_state(&self) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
         share_rows8(&self.rows8)
     }
@@ -2063,6 +2090,17 @@ impl BlockQuantizedSwiGluKernel {
 }
 
 impl Kernel for BlockQuantizedSwiGluKernel {
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        projection_shapes(
+            OP_SWIGLU,
+            inputs,
+            self.k,
+            &[if self.has_down { self.n } else { self.n_ff }],
+        )
+    }
     fn shareable_constant_state(&self) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
         share_rows8(&self.rows8)
     }
@@ -3201,6 +3239,18 @@ mod tests {
         let kernel = BlockQuantizedMultiMatMulFactory::default()
             .create(&make_node(OP_MULTI, attrs), &[])
             .unwrap();
+        assert_eq!(
+            kernel
+                .resolve_output_shapes(&[TensorMetadata::new(DataType::Float32, &[2, 3, k], true)])
+                .unwrap(),
+            Some(ns.iter().map(|&width| vec![2, 3, width]).collect())
+        );
+        assert!(
+            kernel
+                .resolve_output_shapes(&[TensorMetadata::new(DataType::Float32, &[k - 1], true)])
+                .is_err()
+        );
+        assert_eq!(kernel.resolve_output_shapes(&[]).unwrap(), None);
 
         let w0 = rand_packed(fmts[0], k, ns[0], 11);
         let w1 = rand_packed(fmts[1], k, ns[1], 22);
@@ -3472,6 +3522,18 @@ mod tests {
         let kernel = BlockQuantizedSwiGluFactory::default()
             .create(&make_node(OP_SWIGLU, attrs), &[])
             .unwrap();
+        assert_eq!(
+            kernel
+                .resolve_output_shapes(&[TensorMetadata::new(DataType::Float32, &[2, 3, k], true)])
+                .unwrap(),
+            Some(vec![vec![2, 3, n]])
+        );
+        assert!(
+            kernel
+                .resolve_output_shapes(&[TensorMetadata::new(DataType::Float32, &[k - 1], true)])
+                .is_err()
+        );
+        assert_eq!(kernel.resolve_output_shapes(&[]).unwrap(), None);
 
         let wg = rand_packed(fmt_g, k, n_ff, 701);
         let wu = rand_packed(fmt_u, k, n_ff, 702);

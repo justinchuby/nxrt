@@ -48,11 +48,12 @@ fn random(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 /// `RandomNormalLike`/`RandomUniformLike`/`Bernoulli`: same shape as the input;
 /// dtype is the `dtype` attribute when given, else the input's own dtype.
 fn random_like(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
-    let Some(input) = ctx.input_type(0).cloned() else {
-        return Ok(());
-    };
-    let dtype = dtype_attr(ctx).unwrap_or(input.dtype);
-    ctx.set_output(0, dtype, input.shape);
+    if let Some(dtype) = dtype_attr(ctx).or_else(|| ctx.input_dtype(0)) {
+        ctx.set_output_dtype(0, dtype);
+        if let Some(shape) = ctx.input_shape(0) {
+            ctx.set_output(0, dtype, shape.to_vec());
+        }
+    }
     Ok(())
 }
 

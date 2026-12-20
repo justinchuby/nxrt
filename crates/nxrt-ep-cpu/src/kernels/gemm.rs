@@ -417,6 +417,30 @@ impl GemmKernel {
 }
 
 impl Kernel for GemmKernel {
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        let [a, b, rest @ ..] = inputs else {
+            return Ok(None);
+        };
+        if !a.present || !b.present || rest.len() > 1 {
+            return Ok(None);
+        }
+        let geometry = self.geometry(a.shape, b.shape)?;
+        let shape = geometry
+            .axes
+            .output_dims(a.shape, b.shape)
+            .copied()
+            .collect::<Vec<_>>();
+        if let [bias] = rest
+            && bias.present
+        {
+            validate_bias(bias.shape, &shape).map_err(EpError::KernelFailed)?;
+        }
+        Ok(Some(vec![shape]))
+    }
+
     fn set_constant_inputs(&mut self, constant_inputs: &[bool]) {
         self.prepack.set_constant_inputs(constant_inputs);
     }
@@ -1352,6 +1376,23 @@ mod tests {
             .unwrap();
         assert_eq!(regions[2].bytes(), 0);
         assert_eq!(regions[3].bytes(), 16);
+    }
+
+    #[test]
+    fn graph_projection_resolves_batched_bias_and_rejects_a_wrong_width() {
+        use nxrt_ep_api::TensorMetadata;
+        let mut node = Node::new(NodeId(0), "Gemm", vec![], vec![]);
+        node.version = Some(29);
+        let kernel = GemmFactory::default().create(&node, &[]).unwrap();
+        let resolve = |bias: &[usize]| {
+            kernel.resolve_output_shapes(&[
+                TensorMetadata::new(nxrt_ir::DataType::Float32, &[2, 3, 4], true),
+                TensorMetadata::new(nxrt_ir::DataType::Float32, &[4, 7], true),
+                TensorMetadata::new(nxrt_ir::DataType::Float32, bias, true),
+            ])
+        };
+        assert_eq!(resolve(&[7]).unwrap(), Some(vec![vec![2, 3, 7]]));
+        assert!(resolve(&[6]).is_err());
     }
 
     #[test]

@@ -2623,7 +2623,32 @@ pub(super) fn untransposed_f16_decode_into(
     Ok(true)
 }
 
+pub(super) fn projection_shapes(
+    inputs: &[nxrt_ep_api::TensorMetadata<'_>],
+) -> Result<Option<Vec<Vec<usize>>>> {
+    let [a, b] = inputs else { return Ok(None) };
+    if !a.present || !b.present {
+        return Ok(None);
+    }
+    let geometry = matmul_geometry_from_shapes(a.shape, b.shape)?;
+    let mut shape = geometry.batch_shape;
+    if a.shape.len() > 1 {
+        shape.push(geometry.m);
+    }
+    if b.shape.len() > 1 {
+        shape.push(geometry.n);
+    }
+    Ok(Some(vec![shape]))
+}
+
 impl Kernel for MatMulKernel {
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[nxrt_ep_api::TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        projection_shapes(inputs)
+    }
+
     fn workspace_requirement(
         &self,
         _inputs: &[nxrt_ep_api::TensorMetadata<'_>],
@@ -4357,6 +4382,26 @@ mod result_workspace_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn graph_projection_resolves_broadcast_and_vector_matmul() {
+        let kernel = MatMulKernel::default();
+        let resolve = |a: &[usize], b: &[usize]| {
+            kernel.resolve_output_shapes(&[
+                nxrt_ep_api::TensorMetadata::new(DataType::Float32, a, true),
+                nxrt_ep_api::TensorMetadata::new(DataType::Float32, b, true),
+            ])
+        };
+        assert_eq!(
+            resolve(&[3], &[3]).unwrap(),
+            Some(vec![Vec::<usize>::new()])
+        );
+        assert_eq!(
+            resolve(&[2, 1, 4, 3], &[7, 3, 5]).unwrap(),
+            Some(vec![vec![2, 7, 4, 5]])
+        );
+        assert_eq!(resolve(&[0, 3], &[3]).unwrap(), Some(vec![vec![0]]));
+        assert!(resolve(&[3], &[4]).is_err());
+    }
     #[test]
     fn f64_projection_preserves_original_views_with_resolved_backend() {
         let a = crate::kernels::testutil::Owned::f64(&[1, 1], &[2.0]);

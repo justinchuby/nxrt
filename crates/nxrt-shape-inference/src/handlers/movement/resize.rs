@@ -192,6 +192,7 @@ fn infer_scales(
 /// `Resize` (opset 11+): infer from a constant `sizes` or `scales`
 /// vector. Runtime-computed vectors preserve only the output rank.
 pub fn resize(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     let Some(input) = ctx.input_type(0).cloned() else {
         return Ok(());
     };

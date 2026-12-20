@@ -220,6 +220,7 @@ fn range_float_len(
 
 /// `CumSum` does not change the input tensor's shape or dtype.
 fn cum_sum(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     if let Some(input) = ctx.input_type(0).cloned() {
         ctx.set_output_type(0, input);
     }
