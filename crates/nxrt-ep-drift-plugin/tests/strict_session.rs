@@ -11743,6 +11743,63 @@ fn check_top_k_payloads(path: &std::path::Path, device: &str) -> anyhow::Result<
         Arc::new(CpuExecutionProvider::new()?),
     )?);
 
+    // Runtime K prevents folding. Compare both output ports, including
+    // ties across workgroups and the packed index tail after K changes.
+    for (rows, width, largest) in [(1usize, 32768usize, true), (3, 4099, false)] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let count = Dim::Symbolic(graph.intern_symbol("count"));
+        let shape = vec![Dim::Static(rows), count];
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([rows, width]));
+        let k = graph.create_named_value("k", DataType::Int64, static_shape([1]));
+        let values = graph.create_named_value("values", DataType::Float32, shape.clone());
+        let indices = graph.create_named_value("indices", DataType::Int64, shape);
+        graph.add_input(x);
+        graph.add_input(k);
+        graph.add_output(values);
+        graph.add_output(indices);
+        let mut node = Node::new(
+            NodeId(0),
+            "TopK",
+            vec![Some(x), Some(k)],
+            vec![values, indices],
+        );
+        node.attributes
+            .insert("largest".into(), Attribute::Int(i64::from(largest)));
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_bytes(encode_model(&Model::new(&graph))?)
+            .execution_provider(provider.clone())
+            .build()?;
+        let scores: Vec<f32> = (0..rows * width)
+            .map(|i| ((i * 37) % 257) as f32 - 128.)
+            .collect();
+        let data = Tensor::from_f32(&[rows, width], &scores)?;
+        for size in [100usize, 7, 65, 100] {
+            let requested = Tensor::from_i64(&[1], &[size as i64])?;
+            let outs = session.run(&[("x", &data), ("k", &requested)])?;
+            let mut expected = Vec::new();
+            let mut expected_indices = Vec::new();
+            for row in scores.chunks_exact(width) {
+                let mut order: Vec<_> = (0..width).collect();
+                order.sort_by(|&a, &b| {
+                    if largest {
+                        row[b].total_cmp(&row[a])
+                    } else {
+                        row[a].total_cmp(&row[b])
+                    }
+                });
+                for &index in &order[..size] {
+                    expected.push(row[index]);
+                    expected_indices.push(index as i64);
+                }
+            }
+            assert_eq!(outs[0].shape, [rows, size]);
+            assert_eq!(outs[0].to_vec_f32(), expected);
+            assert_eq!(outs[1].to_vec_i64(), expected_indices);
+        }
+    }
+
     let build = |dtype, opset, axis, largest, wrong_attribute| {
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), opset);
