@@ -47,9 +47,19 @@
           product_hi |= 0x7ff00000u;
         } else if (exponent >= -1076) {
           // Four base-2^16 digits give a full significand product with 32-bit carries.
-          uint lhs[4] = {lhs_lo & 0xffffu, lhs_lo >> 16u, lhs_hi & 0xffffu, lhs_hi >> 16u};
-          uint rhs[4] = {rhs_lo & 0xffffu, rhs_lo >> 16u, rhs_hi & 0xffffu, rhs_hi >> 16u};
-          uint product[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+          // GLSL ES does not support C-style array initializers.
+          uint lhs[4];
+          lhs[0] = lhs_lo & 0xffffu;
+          lhs[1] = lhs_lo >> 16u;
+          lhs[2] = lhs_hi & 0xffffu;
+          lhs[3] = lhs_hi >> 16u;
+          uint rhs[4];
+          rhs[0] = rhs_lo & 0xffffu;
+          rhs[1] = rhs_lo >> 16u;
+          rhs[2] = rhs_hi & 0xffffu;
+          rhs[3] = rhs_hi >> 16u;
+          uint product[8];
+          for (int k = 0; k < 8; ++k) product[k] = 0u;
           for (int i = 0; i < 4; ++i) {
             uint carry = 0u;
             for (int j = 0; j < 4; ++j) {
@@ -59,10 +69,13 @@
             }
             product[i + 4] = carry;
           }
-          uint product_words[6] = {
-            product[0] | (product[1] << 16u), product[2] | (product[3] << 16u),
-            product[4] | (product[5] << 16u), product[6] | (product[7] << 16u), 0u, 0u,
-          };
+          uint product_words[6];
+          product_words[0] = product[0] | (product[1] << 16u);
+          product_words[1] = product[2] | (product[3] << 16u);
+          product_words[2] = product[4] | (product[5] << 16u);
+          product_words[3] = product[6] | (product[7] << 16u);
+          product_words[4] = 0u;
+          product_words[5] = 0u;
           uint shift = 52u;
           if (product_words[3] >= 0x0200u) {
             exponent += 1;
