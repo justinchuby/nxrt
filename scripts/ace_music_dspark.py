@@ -39,7 +39,7 @@ def target_taps(config, layout, depth):
     return [ports[i] for i in ids]
 
 
-def export_graphs(out, config, taps, music_ids, max_pos, tensor, *, sample=None):
+def export_graphs(out, config, taps, music_ids, max_pos, tensor, *, sample=None, draft_width=None):
     """The tensor callback returns source views, including contiguous vocabulary slices."""
     width = config["hidden_size"]
     heads, kv, dim = (config[k] for k in ("num_attention_heads", "num_key_value_heads", "head_dim"))
@@ -61,6 +61,13 @@ def export_graphs(out, config, taps, music_ids, max_pos, tensor, *, sample=None)
             or config["markov_head_type"] != "vanilla" or rope["rope_type"] != "default"
             or config["layer_types"] != ["full_attention"] * layers):
         raise ValueError("DSpark needs ungated full attention, default RoPE, SwiGLU and a vanilla Markov head")
+
+    if draft_width is not None:
+        if type(draft_width) is not int or not 1 <= draft_width <= block:
+            raise ValueError(f"Choose a draft width between 1 and {block}, got {draft_width}")
+        # Only the anchor contributes K/V. Removing trailing mask queries
+        # cannot change the receptive field of any retained query.
+        block = draft_width
 
     dtype = tensor("fc.weight", None).dtype
     if dtype not in (ir.DataType.FLOAT, ir.DataType.FLOAT16, ir.DataType.BFLOAT16):

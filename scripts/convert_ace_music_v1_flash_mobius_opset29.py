@@ -1105,6 +1105,7 @@ def export_lm(
     out_dir: Path,
     *,
     drafter: Path | None = None,
+    draft_width: int | None = None,
     max_pos: int = ace_music_generation.LM_POSITIONS,
     seed: int = 42,
 ) -> None:
@@ -1143,6 +1144,7 @@ def export_lm(
 
         ace_music_dspark.export_graphs(
             out_dir, config, taps, music_ids, max_pos, tensor,
+            draft_width=draft_width,
             sample=ace_music_generation.proposal_sampler(music_ids.start, music_ids.stop - music_ids.start),
         )
         ace_music_generation.write_verify_policy(out_dir, music_ids.start, seed=seed)
@@ -1425,7 +1427,18 @@ def convert_all(snapshot: Path, out_dir: Path, *, allow_fp32: str | None = None,
         _convert_all(snapshot, out_dir, **options)
 
 
-def _convert_all(snapshot: Path, out_dir: Path, *, only: set[str] | None = None, lm_positions: int = ace_music_generation.LM_POSITIONS, drafter: Path | None = None, **plan) -> None:
+def _convert_all(
+    snapshot: Path,
+    out_dir: Path,
+    *,
+    only: set[str] | None = None,
+    lm_positions: int = ace_music_generation.LM_POSITIONS,
+    drafter: Path | None = None,
+    draft_width: int | None = None,
+    **plan,
+) -> None:
+    if draft_width is not None and (drafter is None or (only is not None and "lm" not in only)):
+        raise ValueError("A draft width requires a drafter and LM export")
     out_dir.mkdir(parents=True, exist_ok=True)
     want = lambda k: (only is None) or (k in only)
 
@@ -1445,7 +1458,10 @@ def _convert_all(snapshot: Path, out_dir: Path, *, only: set[str] | None = None,
         del dit_tensors
         gc.collect()
     if want("lm"):
-        export_lm(snapshot, out_dir, max_pos=lm_positions, drafter=drafter, seed=plan.get("seed", 42))
+        export_lm(
+            snapshot, out_dir, max_pos=lm_positions, drafter=drafter,
+            draft_width=draft_width, seed=plan.get("seed", 42),
+        )
     if want("metadata"):
         depth = None
         if drafter is not None:
@@ -1465,6 +1481,8 @@ def main() -> None:
     )
     parser.add_argument("--drafter", type=Path,
                         help="Export DSpark proposal and all-row target verification graphs alongside the ordinary LM")
+    parser.add_argument("--draft-width", type=int,
+                        help="Maximum proposals per verification round (default checkpoint block size)")
     parser.add_argument("--bpm", type=int, default=104)
     parser.add_argument("--key", default="C major")
     parser.add_argument("--seed", type=int, default=42)
@@ -1518,6 +1536,8 @@ def main() -> None:
             parser.error(f"Cannot plan streaming windows from {config}: {exc}")
     if not 1 <= args.lm_positions <= ace_music_generation.INITIAL_STATE_ROWS:
         parser.error(f"--lm-positions must fit the initial-state table (1..{ace_music_generation.INITIAL_STATE_ROWS})")
+    if args.draft_width is not None and not args.drafter:
+        parser.error("--draft-width requires --drafter")
     if args.drafter and args.only and "lm" not in args.only:
         parser.error("--drafter requires exporting the LM. Use --only lm")
     if args.only and "lm" not in args.only and args.lm_positions != ace_music_generation.LM_POSITIONS:
@@ -1529,6 +1549,7 @@ def main() -> None:
         only=set(args.only) if args.only else None,
         lm_positions=args.lm_positions,
         drafter=args.drafter,
+        draft_width=args.draft_width,
         bpm=args.bpm,
         key=args.key,
         seed=args.seed,

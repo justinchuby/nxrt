@@ -1045,6 +1045,13 @@ the resulting cache. Pass each base-logits row and the preceding global
 token ID to `draft_condition`. Leave room for one target sample after the
 last proposal, shortening the block near the end of a request.
 
+Use `--draft-width 2` alongside `--drafter` to export a shorter proposal
+block when acceptance is low. The width must be between one and the
+checkpoint block size, inclusive. Omitting the flag uses the full block.
+The smaller graph omits trailing mask queries and their sampling work.
+Measure committed codes per second over the same prompts and sampler
+settings when choosing a width.
+
 Run `verify_*` on the anchor followed by the proposals. Give `verify_policy`
 the all-row logits, global proposals without the anchor, the committed
 codes (including the anchor), and the next output index. Also pass the
