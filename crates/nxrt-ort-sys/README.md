@@ -1,5 +1,9 @@
 # ONNX Runtime bindings and explicit reference runtime
 
+Workspace dependencies use the ABI declarations alone. Only nxrt-ort
+enables the reference-runtime feature for dynamic discovery and loading.
+Standalone nxrt-ort-sys tests enable that feature by default.
+
 Builds generate bindings from repository-owned ONNX Runtime 1.32.0 C API 32
 headers. Their provenance, hashes and upstream license are in
 [`third_party/onnxruntime`](third_party/onnxruntime/README.md). Binding generation

@@ -238,7 +238,7 @@ nxrt-scheduler = { path = "crates/nxrt-scheduler", version = "=0.1.0-dev.9" }
 nxrt-decode = { path = "crates/nxrt-decode", version = "=0.1.0-dev.9" }
 nxrt-engine = { path = "crates/nxrt-engine", version = "=0.1.0-dev.9" }
 nxrt-ort = { path = "crates/nxrt-ort", version = "=0.1.0-dev.9" }
-nxrt-ort-sys = { path = "crates/nxrt-ort-sys", version = "=0.1.0-dev.9" }
+nxrt-ort-sys = { default-features = false, path = "crates/nxrt-ort-sys", version = "=0.1.0-dev.9" }
 nxrt-genai-capi = { path = "crates/nxrt-genai-capi", version = "=0.1.0-dev.9" }
 nxrt-serving = { path = "crates/nxrt-serving", version = "=0.1.0-dev.9", default-features = false }
 nxrt-server = { path = "crates/nxrt-server", version = "=0.1.0-dev.9" }

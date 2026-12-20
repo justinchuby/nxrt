@@ -12,11 +12,21 @@ links = "onnxruntime"
 [lib]
 doctest = false
 
+[features]
+# Standalone reference tests exercise the pinned shared library. Every workspace
+# consumer opts out at the root, and only the reference adapter opts back in.
+default = ["reference-runtime"]
+reference-runtime = ["dep:libloading"]
+
+[[test]]
+name = "runtime"
+required-features = ["reference-runtime"]
+
 [build-dependencies]
 bindgen = "0.72"
 
 [dependencies]
-libloading = { workspace = true }
+libloading = { workspace = true, optional = true }
 
 [dev-dependencies]
 sha2 = "0.10"
