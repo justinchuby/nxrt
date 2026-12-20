@@ -368,6 +368,12 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         let mut claims = Vec::new();
         for node in graph.nodes().values() {
             let opset = graph.effective_opset(node).unwrap_or(0);
+            if self.masked_flash_aggregate
+                && crate::packed_get_rows::replay_geometry(graph, node, opset).is_ok()
+            {
+                claims.push(node.id());
+                continue;
+            }
             if self.masked_flash_graph && !cache_attention::is_masked(node) {
                 continue;
             }
@@ -407,6 +413,21 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             return Err(EpError::KernelFailed(
                 "AMD GPU closed rewrite requires the ordered operands certified by its proof; recompile the original ONNX region".into(),
             ));
+        }
+        if self.masked_flash_aggregate
+            && let Ok((geometry, index_dtype)) =
+                crate::packed_get_rows::replay_geometry(request.graph, request.node, opset)
+        {
+            return Ok(Box::new(GetRows::sealed(
+                geometry,
+                self.hip_kernel(
+                    &self.packed_rows_module,
+                    crate::packed_get_rows::SEALED_SOURCE,
+                    c"packed_get_rows",
+                )?,
+                self.device,
+                index_dtype,
+            )?));
         }
         if self.masked_flash_graph != cache_attention::is_masked(request.node) {
             return Err(EpError::KernelFailed(
@@ -1072,11 +1093,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     geometry,
                     self.hip_kernel(
                         &self.packed_rows_module,
-                        concat!(
-                            include_str!("packed_block32.hip"),
-                            include_str!("packed_get_rows.hip"),
-                            "\0"
-                        ),
+                        crate::packed_get_rows::SOURCE,
                         c"packed_get_rows",
                     )?,
                     self.hip.clone(),

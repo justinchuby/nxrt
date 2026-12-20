@@ -5,7 +5,7 @@ use std::{ffi::c_void, num::NonZeroUsize, ptr};
 use nxrt_ort_sys as ort;
 
 use super::host::{HostKernelContext, status_error};
-use crate::device_recording::ReplaySubmission;
+use crate::device_recording::{ReplayIndexSeal, ReplaySubmission};
 
 pub(super) const API_NAME: &[u8] = b"nxrt.device_submission";
 pub(super) const API_VERSION: u32 = 1;
@@ -50,19 +50,41 @@ type ScratchCallback = unsafe extern "C" fn(
     usize,
     *mut *mut c_void,
 ) -> ort::OrtStatusPtr;
+type IndexCallback =
+    unsafe extern "C" fn(*const ort::OrtKernelContext, ReplayIndexSeal, usize) -> u8;
 
 #[repr(C)]
 struct DeviceReplayScratchApi {
     size: u32,
     version: u32,
     allocate: ScratchCallback,
+    verify_index: IndexCallback,
 }
 
 static SCRATCH_API: DeviceReplayScratchApi = DeviceReplayScratchApi {
     size: size_of::<DeviceReplayScratchApi>() as u32,
     version: SCRATCH_VERSION,
     allocate: allocate_scratch,
+    verify_index,
 };
+
+unsafe extern "C" fn verify_index(
+    context: *const ort::OrtKernelContext,
+    seal: ReplayIndexSeal,
+    address: usize,
+) -> u8 {
+    if context.is_null() || address == 0 {
+        return 0;
+    }
+    // SAFETY: Only the Native host services this call for its live context.
+    let host = unsafe { &*context.cast::<HostKernelContext<'_>>() };
+    u8::from(
+        host.device_submission_active
+            && host.device_replay.is_some()
+            && host.device_index_seal == Some(seal)
+            && host.matches_sealed_index(seal.input, address),
+    )
+}
 
 pub(super) fn api_ptr() -> *const c_void {
     ptr::from_ref(&API).cast()
@@ -124,6 +146,7 @@ pub struct ReplayScratchAllocator<'a> {
     api: &'a ort::OrtApi,
     context: *const ort::OrtKernelContext,
     allocate: ScratchCallback,
+    verify_index: Option<IndexCallback>,
 }
 
 impl<'a> ReplayScratchAllocator<'a> {
@@ -156,18 +179,29 @@ impl<'a> ReplayScratchAllocator<'a> {
             return Err(unsupported());
         }
         let table = table.cast::<DeviceReplayScratchApi>();
-        if (unsafe { ptr::addr_of!((*table).size).read() } as usize)
-            < size_of::<DeviceReplayScratchApi>()
+        let size = unsafe { ptr::addr_of!((*table).size).read() } as usize;
+        if size < std::mem::offset_of!(DeviceReplayScratchApi, verify_index)
             || unsafe { ptr::addr_of!((*table).version).read() } != SCRATCH_VERSION
         {
             return Err(unsupported());
         }
         let allocate = unsafe { ptr::addr_of!((*table).allocate).read() };
+        let verify_index = (size >= size_of::<DeviceReplayScratchApi>())
+            .then(|| unsafe { ptr::addr_of!((*table).verify_index).read() });
         Ok(Self {
             api,
             context,
             allocate,
+            verify_index,
         })
+    }
+
+    /// # Safety
+    /// The context must still be active, and the address must come from the
+    /// exact routed GetRows operand, before any recording touches it.
+    pub unsafe fn verify_index(&self, seal: ReplayIndexSeal, address: usize) -> bool {
+        self.verify_index
+            .is_some_and(|verify| unsafe { verify(self.context, seal, address) == 1 })
     }
 
     /// # Safety
