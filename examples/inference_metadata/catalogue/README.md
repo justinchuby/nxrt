@@ -110,7 +110,33 @@ It writes the generated plan, score, raw tensors, stage timings and
 `song.wav` under the output directory. It uses the score header to
 resolve the tempo, key and metre. Supply `--lyrics lyrics.txt` and
 `--lyrics-language en` for vocals. This path rejects incomplete stages
-and uses the exported seed. Each program starts with its own empty KV, convolution and recurrent state.
+and uses the exported seed by default. Each program starts with its own
+empty KV, convolution and recurrent state.
+
+Pass `--seed 20261128` to change the seed without exporting new graphs.
+The `sample_plan`, `sample_abc` and `sample_planned` named programs take
+a float32 `draws` vector with one uniform draw per requested token.
+The last program also takes standard normal `noise` of shape
+`[frames, latent_width]`. The runner reads the width from metadata and uses
+seed + 1 for the music stage. Both paths share policy and model sessions.
+
+For the ten-song reference workload, export with `--planning --steps 15
+--lm-positions 24576`. Use the published `suite-v2.json` and `examples.json`
+from ACE-Music-V1-Flash. The runner checks the original digest before loading
+the model and writes a partial `results.json` after each song.
+
+```shell
+python scripts/benchmark_ace_music.py "$MODEL" "$SUITE" "$EXAMPLES" out/ten --mapped-plugin ml_drift:metal "$DRIFT_PLUGIN"
+```
+
+This measures sequential whole songs in one process. The first request
+includes model loading. Per-song wall time includes WAV writing and excludes
+the subsequent spectrum check. The overall timer includes those checks.
+The report records external weight types, stage times, raw PCM peak and RMS,
+silent blocks and the fraction of spectral energy above 12 kHz in the WAV.
+These diagnostics cannot establish perceptual quality. The runner uses the
+package sampling algorithms and random streams, so equal seeds across
+backends need not produce identical scores or durations.
 
 For lyrics with a fixed plan, add `--lyrics-language en` (or another lowercase language
 code) at export. Send the caption in `input` and lyrics in `instructions`
