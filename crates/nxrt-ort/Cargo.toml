@@ -72,7 +72,7 @@ nxrt-decode = { workspace = true }
 nxrt-tracer = { workspace = true }
 nxrt-metadata = { workspace = true }
 nxrt-runtime-config = { workspace = true }
-nxrt-ort-sys = { workspace = true }
+nxrt-ort-sys = { workspace = true, features = ["reference-runtime"] }
 nxrt-loader = { workspace = true }
 onnx-std = { workspace = true }
 serde = { workspace = true }
