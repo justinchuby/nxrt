@@ -185,6 +185,21 @@ part of this opt-in. The ORT and nxrt C ABIs do not change.
 - **Dynamic EPs may still specialize internally.** Dynamic EPs (such as CUDA Graph capture) may freeze shapes or bucket internally at capture time, while continuing to accept the same symbolic graph and metadata without forcing static shapes onto the package.
 - **Explicit static packages remain supported, not mandatory.** When a producer explicitly ships a fixed-capacity graph (`TensorDimension::Fixed` + `StateUpdate::IndexedScatter` + `PortRole::ValidTokens`), every EP honors its declared contract directly; no EP may reject symbolic packages merely because another EP prefers static shapes.
 
+### Host outputs sized during Compute
+
+For a synchronous Host graph kernel, `KernelContext_GetOutput` can allocate
+a fresh output through the selected provider as soon as the plugin supplies
+concrete dimensions. The plugin still borrows the pointer only for the
+duration of Compute. Acquiring the same slot twice requires identical
+dimensions. The executor validates all payloads before moving unique,
+same-provider allocations into its buffer table. Failure releases pending
+allocations through their original provider. Existing destinations, bound
+outputs, and empty tensors keep their ordinary publication paths.
+
+The executor phase counter `kernel_sized.moved_host_bytes` reports the
+payload bytes moved by ownership transfer. It excludes staging or layout
+conversions inside the plugin.
+
 ## 3. External Memory Mechanisms (`nxmem`)
 
 External memory allocators (ordinary allocation, optional lazy virtual backing, optional shared physical prefix mapping) are orthogonal to EP graph execution and use the standalone dependency-free `nxmem` C ABI (`crates/nxrt-memory-abi`, `crates/nxrt-memory-host`).

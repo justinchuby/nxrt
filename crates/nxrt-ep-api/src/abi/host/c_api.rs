@@ -2095,12 +2095,26 @@ pub(super) unsafe extern "C" fn host_kernel_context_get_output(
                 "KernelContext_GetOutput: output byte size overflows; reduce output dimensions",
             );
         };
-        if bytes.try_reserve_exact(size).is_err() {
-            return status_error(
-                "KernelContext_GetOutput: cannot allocate dynamic output payload; reduce the output size",
-            );
+        if let Some(plan) = context.output_provider
+            && size > 0
+            && plan.slots.get(index) == Some(&true)
+        {
+            value.storage = match crate::host_output::HostAllocation::new(plan.provider, size) {
+                Ok(owner) => HostOrtValueStorage::Output(owner),
+                Err(error) => {
+                    return status_error(&format!(
+                        "KernelContext_GetOutput: cannot allocate output {index} ({size} bytes): {error}"
+                    ));
+                }
+            };
+        } else {
+            if bytes.try_reserve_exact(size).is_err() {
+                return status_error(
+                    "KernelContext_GetOutput: cannot allocate dynamic output payload; reduce the output size",
+                );
+            }
+            bytes.resize(size, 0);
         }
-        bytes.resize(size, 0);
         value.tensor.dims = Some(HostDims::from_slice(dims));
     }
     if let Some(bound_dims) = value.tensor.dims.as_deref()

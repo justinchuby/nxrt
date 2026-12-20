@@ -1141,10 +1141,25 @@ impl Executor {
                 node,
                 workspace_planning,
             )?;
+            // Only offer storage that we can move into the live buffer table.
+            // Existing backing (including aliases and external bindings) must
+            // retain its own allocation and publication contract.
+            let fresh: SmallVec<[bool; 16]> = node
+                .outputs()
+                .iter()
+                .map(|slot| {
+                    slot.is_some_and(|v| {
+                        !external.outputs.contains_key(&v)
+                            && !ctx.buffers.contains_key(&v)
+                            && !ctx.shared_buffers.contains_key(&v)
+                    })
+                })
+                .collect();
             let execution = nxrt_ep_api::resources::KernelExecutionContext::new(
                 workspace.view(),
                 ctx.execution_resources.map(Arc::as_ref),
-            );
+            )
+            .with_output_provider(ep, &fresh);
             let mut owned = requested.clone();
             let bound_outputs: Vec<_> =
                 node.outputs()
@@ -1235,8 +1250,31 @@ impl Executor {
                     resolved.insert(*value, binding.shape.clone());
                 }
             }
-            for (&value, output) in output_ids.iter().zip(result) {
-                if let (Some(value), Some(output)) = (value, output) {
+            for ((&value, output), fresh) in output_ids.iter().zip(result).zip(fresh) {
+                if let (Some(value), Some(mut output)) = (value, output) {
+                    if fresh
+                        && !self.buffers.contains_key(&value)
+                        && let Some(buffer) = output.bytes.take_allocation(&self.ep)
+                    {
+                        phase_profile::record(
+                            "kernel_sized.moved_host_bytes",
+                            buffer.len() as u128,
+                        );
+                        // Reuse the ordinary output bookkeeping. The validated
+                        // buffer already fits exactly, so no resize or upload.
+                        let bytes = buffer.len();
+                        self.buffer_logical_lens.remove(&value);
+                        self.buffers.insert(value, buffer);
+                        self.prepare_tensor_output(
+                            value,
+                            output.dtype,
+                            output.shape,
+                            bytes,
+                            resolved,
+                            external,
+                        )?;
+                        continue;
+                    }
                     self.store_output_bytes(
                         value,
                         output.dtype,
