@@ -3,6 +3,8 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Represent caller limits in `PassContext`. Folding-only always pins imports. Detect conflicting node-local opsets through `Graph::conflicting_opset`. Keep provider decisions outside the IR.
+- Own the graph mutation and rewrite contracts used by preparation, including `OptimizationPass`, closed replacements and capture indexing. Arena IDs are local to a graph. Never infer rewrite provenance from equal numeric IDs.
 - Core typed ONNX graph IR (`Graph`, `Node`, `Value`, symbolic shapes, strided layouts, device annotations), invariant-preserving graph mutations, and declarative pattern rewriter.
 - Pure shape transforms and portable graph decompositions shared by providers, conversion tooling, and symbolic inference.
 

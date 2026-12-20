@@ -1630,6 +1630,18 @@ impl WorkspaceUpgradeAttempts {
 
 /// The core EP interface. Every backend crate implements this (§4.1).
 pub trait ExecutionProvider: Send + Sync {
+    /// Rewrite this private native candidate before kernel selection. The
+    /// default preserves the source. Providers run their own passes here,
+    /// respecting the source boundary and the caller's constraints. When
+    /// `ctx.folding_only()` holds, only fold constants and remove dead nodes.
+    fn optimize_graph(
+        &self,
+        _graph: &mut Graph,
+        _ctx: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        Ok(())
+    }
+
     /// Validate metadata only for an external address on this provider's native stream.
     /// This does not acquire ownership or establish producer ordering.
     #[doc(hidden)]
@@ -1674,10 +1686,10 @@ pub trait ExecutionProvider: Send + Sync {
     fn device_id(&self) -> DeviceId;
 
     /// Permit the extra constant-weight evaluation pass used before accelerator
-    /// placement. A provider can veto it to preserve the original weight program
-    /// and its fallback kernel selection. Ordinary graph optimization still runs.
+    /// placement. Opt in independently of portable graph passes so a provider
+    /// can retain its authored weight program and fallback kernel selection.
     fn allows_weight_subgraph_precomputation(&self) -> bool {
-        true
+        false
     }
 
     /// Return this only when ordinary Host allocations retain the reported

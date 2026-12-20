@@ -118,28 +118,6 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
         "contracts",
         "sanitizer",
     ),
-    "squad-ci.yml": (
-        "test",
-    ),
-    "squad-docs.yml": (
-        "build",
-    ),
-    "squad-insider-release.yml": (
-        "release",
-    ),
-    "squad-label-enforce.yml": (
-        "enforce",
-    ),
-    "squad-preview.yml": (
-        "validate",
-    ),
-    "squad-promote.yml": (
-        "Promote dev → preview",
-        "Promote preview → main (release)",
-    ),
-    "squad-release.yml": (
-        "release",
-    ),
     "visualizer-test.yml": (
         "Node security and leaf-accounting tests",
     ),
@@ -206,7 +184,6 @@ PR_TRIGGERED_WORKFLOWS: dict[str, dict[str | None, frozenset[str]]] = {
     "runtime-conformance.yml": {
         "sanitizer": frozenset({"github.event_name != 'pull_request'"}),
     },
-    "squad-ci.yml": {},
     "visualizer-test.yml": {},
     "weight-cache-guard.yml": {},
     "wiki-lint.yml": {},

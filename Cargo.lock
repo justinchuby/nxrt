@@ -2911,6 +2911,7 @@ dependencies = [
  "nxrt-ort-sys",
  "nxrt-ort-testkit",
  "onnx-std",
+ "prost",
 ]
 
 [[package]]
@@ -2938,6 +2939,7 @@ dependencies = [
  "nxrt-shape-inference",
  "nxrt-tensor",
  "nxrt-tracer",
+ "onnx-std",
  "prost",
  "rustfft",
  "tempfile",
@@ -2950,6 +2952,10 @@ dependencies = [
  "half",
  "nxrt-ep-api",
  "nxrt-ir",
+ "nxrt-loader",
+ "nxrt-optimizer",
+ "onnx-std",
+ "tracing",
 ]
 
 [[package]]
@@ -3576,6 +3582,7 @@ dependencies = [
  "nxrt-ep-api",
  "nxrt-ep-cpu",
  "nxrt-ep-cuda",
+ "nxrt-ep-ops",
  "nxrt-executor",
  "nxrt-hostmon",
  "nxrt-ir",

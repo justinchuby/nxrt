@@ -158,6 +158,8 @@ pub struct IncompatibleOp {
 pub struct ChangedNode {
     pub scope: String,
     pub node_id: NodeId,
+    /// Original node in this lexical scope, shared by every decomposition helper.
+    pub source_node: NodeId,
     pub domain: String,
     pub op_type: String,
     /// Effective standard source version for an existing node; `None` for a
@@ -723,7 +725,7 @@ impl VersionConverter {
                     },
                     scope,
                     report,
-                    true,
+                    id,
                 )?;
             }
         }
@@ -883,10 +885,11 @@ impl VersionConverter {
         range: VersionRange,
         scope: &ConversionScope,
         report: &mut ConvertReport,
-        count: bool,
+        source_node: NodeId,
     ) -> Result<(), ConvertError> {
         let label = scope.label.as_str();
         let selected = scope.domain;
+        let count = source_node == node_id;
         let original = graph.node(node_id).clone();
         let VersionRange {
             source: source_opset,
@@ -1001,10 +1004,10 @@ impl VersionConverter {
                                 },
                                 scope,
                                 report,
-                                false,
+                                source_node,
                             )?;
                         } else {
-                            record_changed(graph, id, scope, None, report);
+                            record_changed(graph, id, source_node, scope, None, report);
                         }
                     }
                 }
@@ -1063,10 +1066,10 @@ impl VersionConverter {
                                     },
                                     scope,
                                     report,
-                                    false,
+                                    source_node,
                                 )?;
                             } else {
-                                record_changed(graph, inserted, scope, None, report);
+                                record_changed(graph, inserted, source_node, scope, None, report);
                             }
                         }
                     }
@@ -1085,7 +1088,14 @@ impl VersionConverter {
         }
         // Record the final node once; a recursive invocation owns each standard helper.
         if !count || source_opset != target_opset {
-            record_changed(graph, node_id, scope, count.then_some(source_opset), report);
+            record_changed(
+                graph,
+                node_id,
+                source_node,
+                scope,
+                count.then_some(source_opset),
+                report,
+            );
         }
         if count {
             if decomposed {
@@ -1172,6 +1182,7 @@ fn inline_subgraph<'a>(node: &'a Node, key: &GraphAttribute) -> Option<&'a Graph
 fn record_changed(
     graph: &Graph,
     node_id: NodeId,
+    source_node: NodeId,
     scope: &ConversionScope,
     source_version: Option<u32>,
     report: &mut ConvertReport,
@@ -1180,6 +1191,7 @@ fn record_changed(
     report.changed_nodes.push(ChangedNode {
         scope: scope.label.clone(),
         node_id,
+        source_node,
         domain: node.domain().into(),
         op_type: node.op_type.clone(),
         source_version,

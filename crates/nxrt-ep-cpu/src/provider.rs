@@ -691,6 +691,14 @@ fn specialized_gguf_node(op: &Node) -> Option<(Node, u64)> {
 }
 
 impl ExecutionProvider for CpuExecutionProvider {
+    fn optimize_graph(
+        &self,
+        graph: &mut nxrt_ir::Graph,
+        ctx: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        nxrt_ep_ops::optimize::standard(graph, ctx, self)
+    }
+
     fn resource_domain(&self) -> Option<&nxrt_ep_api::resources::ResourceDomain> {
         self.context.resources.resource_domain()
     }

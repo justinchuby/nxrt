@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Enforce caller and export constraints. Run explicit strict conversion and required ingress lowering before placement. Pass the caller’s optimization limit to each private candidate. Keep basic folding and dead-node cleanup out of shared ingress so every provider sees the same source during placement. Plan heterogeneous placement in source IDs before preparing extracted partitions.
 - Native ONNX session construction, provider ordering, mixed placement/execution, sibling funding, and `EpContext` caching and export. Selected graph building and dispatch live in `nxrt-executor`; tensor and binding ownership lives in `nxrt-tensor`.
 - Validate caller-declared varying boundary axes and retain them through graph preparation; their resolution and interpretation for replay use the final graph.
 
@@ -11,4 +12,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Upward dependencies on any `onnx-genai-*` crate.
 
 ## Dependency boundary
-- Runtime orchestration layer; depends downward on `ir`, `loader`, `shape-inference`, `optimizer`, `onnx-std` (standard opset conversion), `cost-model`, `memory*`, `ep-api`, and registered built-in EPs. Must never depend on `onnx-genai-*`.
+- Runtime orchestration layer; depends downward on `ir`, `loader`, `shape-inference`, `optimizer`, `onnx-std` (conversion and private graph preparation), `cost-model`, `memory*`, `ep-api`, and registered built-in EPs. Must never depend on `onnx-genai-*`.
+
+## Graph preparation
+- Follow the [EP graph preparation plan](../../docs/architecture/EP_GRAPH_PREPARATION.md). Keep provider-specific normalization, opset targets and fusion choices out of session policy. Preserve source identities for competing providers. Give each ordered probe a fresh candidate. Keep plugin claims independent of the fallback provider’s native optimizations.

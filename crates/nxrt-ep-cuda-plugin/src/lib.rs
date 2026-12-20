@@ -2578,7 +2578,8 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
     #[cfg(feature = "cuda")]
     use nxrt_ep_api::abi::extensions::{
         CAP_CUDA_LEGACY_STREAM_FENCE_V1, CAP_DEVICE_ARGMAX_V1, CAP_DEVICE_GRAPH_V1,
-        CAP_DEVICE_RUNTIME_V1, CAP_OFFLOAD_TELEMETRY_V1, CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
+        CAP_DEVICE_RUNTIME_V1, CAP_OFFLOAD_TELEMETRY_V1, CAP_RETAIN_MODEL_FUNCTION_V1,
+        CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
     };
 
     #[cfg(feature = "cuda")]
@@ -2592,7 +2593,8 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
             | CAP_DEVICE_ARGMAX_V1
             | CAP_DEVICE_GRAPH_V1
             | CAP_CREATE_CONFIGURED_FACTORY_V1
-            | CAP_DEVICE_RUNTIME_V1,
+            | CAP_DEVICE_RUNTIME_V1
+            | CAP_RETAIN_MODEL_FUNCTION_V1,
         configure: Some(nxrt_ep_configure_v1),
         create_governed_factory: Some(nxrt_ep_create_governed_factory_v1),
         cuda_legacy_stream_fence: Some(nxrt_ep_cuda_legacy_stream_fence_v1),
@@ -2603,6 +2605,7 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
         query_device_graph_api: Some(cuda_ext_hooks::query_device_graph_api),
         create_configured_factory: Some(nxrt_ep_create_configured_factory_v1),
         query_device_runtime_api: Some(cuda_ext_hooks::query_device_runtime_api),
+        retain_model_function: Some(retain_packed_projection),
         ..NxrtEpExtensionsV1::default()
     };
     #[cfg(not(feature = "cuda"))]
@@ -2622,6 +2625,48 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
 }
 
 const _: nxrt_ep_api::abi::extensions::QueryEpExtensionsV1 = nxrt_ep_query_extensions_v1;
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn configured_cuda_retains_only_the_canonical_packed_projection() {
+    use nxrt_ir::{dequantize_packed::Format, gguf_functions};
+    use prost::Message;
+
+    let classify = |f: &nxrt_ir::onnx::FunctionProto, version| {
+        let bytes = f.encode_to_vec();
+        unsafe { retain_packed_projection(bytes.as_ptr(), bytes.len(), version) }
+    };
+    let mut canonical = gguf_functions::packed_mul_mat(Format::Q8_0, 2, 32).unwrap();
+    assert_eq!(classify(&canonical, 1), gguf_functions::PACKED_MUL_MAT_TAG);
+    assert_eq!(classify(&canonical, 2), 0);
+    let oversized =
+        gguf_functions::packed_mul_mat(Format::Q8_0, i64::from(i32::MAX) + 1, 32).unwrap();
+    assert_eq!(classify(&oversized, 1), 0);
+    canonical.node.last_mut().unwrap().op_type = "Add".into();
+    assert_eq!(classify(&canonical, 1), 0);
+}
+
+#[cfg(feature = "cuda")]
+unsafe extern "C" fn retain_packed_projection(function: *const u8, len: usize, opset: u64) -> u8 {
+    use prost::Message;
+
+    if function.is_null() || len == 0 || len > 16 * 1024 {
+        return 0;
+    }
+    std::panic::catch_unwind(|| {
+        // SAFETY: the Native callback contract provides `len` readable bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(function, len) };
+        match nxrt_ir::onnx::FunctionProto::decode(bytes) {
+            Ok(function) => {
+                nxrt_ep_cuda::CudaExecutionProvider::classify_packed_projection_function(
+                    &function, opset,
+                )
+            }
+            Err(_) => 0,
+        }
+    })
+    .unwrap_or(0)
+}
 
 /// The diagnostic message emitted when the plugin is built **without** the
 /// `cuda` feature. This is the exact string passed to `panic_to_fail_status`

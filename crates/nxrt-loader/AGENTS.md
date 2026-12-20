@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Keep native source structure checks separate from version-dependent operator checks. Pair `validate_native_source` with `validate_native_operators` on the chosen candidate before folding or execution. Use `validate_model_for_native_execution` when no conversion intervenes.
 - Model and weight ingress: ONNX protobuf/external-data loading, memory-mapped weights, SafeTensors/GGUF container indexing and header scanning, and function inlining into `nxrt-ir`.
 
 ## Does not own

@@ -425,7 +425,6 @@ fn allowlisted_unconditional_syncs() -> BTreeSet<String> {
         // its capture_support declaration rejects graph capture accordingly.
         "det.rs::execute_in_context".to_string(),
         "fused_gemm.rs::run".to_string(),
-        "gemm.rs::run".to_string(),
         // MHA declares CaptureSupport::unsupported for the existing cuBLASLt/softmax,
         // padding and output-transpose sync policy. A deferred policy success
         // is not a completion witness; prepared backing is not capture proof.

@@ -7,6 +7,8 @@ use nxrt_ep_api::{
 };
 use nxrt_ir::{DataType, DeviceId, DeviceType, Graph, Node, Shape, TensorLayout};
 mod lower;
+mod replicas;
+pub use replicas::{AneProgramCache, AneReplicas, Invocation};
 mod specialize;
 
 nxrt_ep_plugin::export_ep_factories!(|| Box::new(AneExecutionProvider));
@@ -78,7 +80,7 @@ impl ExecutionProvider for AneExecutionProvider {
     fn compile_claimed_partition(&self, g: &Graph) -> Result<Option<Box<dyn Kernel>>> {
         probe()?;
         let plan = lower::plan(g, true)?;
-        compile(g, plan, DataType::Float16).map(Some)
+        Ok(Some(Box::new(compile(g, &plan, DataType::Float16)?)))
     }
     fn allocate(&self, _: usize, _: usize) -> Result<DeviceBuffer> {
         Err(error(HOST_ONLY))
@@ -98,15 +100,20 @@ impl ExecutionProvider for AneExecutionProvider {
 }
 
 impl AneExecutionProvider {
-    /// Explicit FP16 compute with FP32 model ports. Specializes a symbolic
+    /// Explicit FP16 compute with FP32 ports and optional singleton INT64
+    /// feeds whose values are explicitly cast to FP32. Specializes a symbolic
     /// leading batch to one and validates that contract on every invocation.
     pub fn compile_fp32_with_fp16_compute(&self, g: &Graph) -> Result<Box<dyn Kernel>> {
         probe()?;
-        compile(g, specialize::plan(g)?, DataType::Float32)
+        Ok(Box::new(compile(
+            g,
+            &specialize::plan(g)?,
+            DataType::Float32,
+        )?))
     }
 }
 
-fn compile(g: &Graph, plan: lower::Plan, dtype: DataType) -> Result<Box<dyn Kernel>> {
+fn compile(g: &Graph, plan: &lower::Plan, dtype: DataType) -> Result<Partition> {
     let surface_dtype = if dtype == DataType::Float32 {
         ane::DataType::Float32
     } else {
@@ -122,6 +129,15 @@ fn compile(g: &Graph, plan: lower::Plan, dtype: DataType) -> Result<Box<dyn Kern
                 g.num_nodes(), plan.outputs.len()
             ))
         })?;
+    bind_partition(g, plan, dtype, program)
+}
+
+fn bind_partition(
+    g: &Graph,
+    plan: &lower::Plan,
+    dtype: DataType,
+    program: ane::Executable,
+) -> Result<Partition> {
     let mut feeds = Vec::new();
     for &tensor in program.feed_tensors() {
         let &index = plan
@@ -133,6 +149,7 @@ fn compile(g: &Graph, plan: lower::Plan, dtype: DataType) -> Result<Box<dyn Kern
             .and_then(|s| Ok(s.allocate()?))
             .map_err(|e| error(format!("input {index} IOSurface {:?}: {e}", tensor.shape())))?;
         feeds.push(Feed {
+            dtype: g.value(g.inputs()[index]).dtype(),
             index,
             shape: if dtype == DataType::Float32 {
                 specialize::dims(g, g.inputs()[index])?
@@ -153,16 +170,17 @@ fn compile(g: &Graph, plan: lower::Plan, dtype: DataType) -> Result<Box<dyn Kern
                 .map_err(|e| error(format!("output IOSurface {:?}: {e}", t.shape())))
         })
         .collect::<Result<_>>()?;
-    Ok(Box::new(Partition {
+    Ok(Partition {
         dtype,
         program,
         feeds,
         outputs,
         arity: g.inputs().len(),
-    }))
+    })
 }
 
 struct Feed {
+    dtype: DataType,
     shape: Vec<usize>,
     index: usize,
     buffer: ane::TensorData,
@@ -189,6 +207,37 @@ impl Kernel for Partition {
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        self.stage(inputs, outputs, None)?.run()?;
+        self.read(outputs)
+    }
+}
+struct Dispatch<'a> {
+    program: &'a ane::Executable,
+    feeds: Vec<&'a ane::TensorData>,
+    outputs: &'a [ane::TensorData],
+}
+impl Dispatch<'_> {
+    fn submit(&self) -> Result<ane::Submission> {
+        let bindings: Vec<_> = self.outputs.iter().collect();
+        self.program
+            .run_async(&self.feeds, Some(&bindings), None)
+            .map_err(|e| error(format!("submitting ANE partition: {e}")))
+    }
+    fn run(&self) -> Result<()> {
+        let bindings: Vec<_> = self.outputs.iter().collect();
+        self.program
+            .run(&self.feeds, Some(&bindings), None)
+            .map_err(|e| error(format!("executing partition: {e}")))?;
+        Ok(())
+    }
+}
+impl Partition {
+    fn stage<'a>(
+        &'a self,
+        inputs: &[TensorView],
+        outputs: &[TensorMut],
+        shared: Option<(&[TensorView], &'a [Feed])>,
+    ) -> Result<Dispatch<'a>> {
         if inputs.len() != self.arity || outputs.len() != self.outputs.len() {
             return Err(error(format!(
                 "expected {} inputs and {} outputs, got {} and {}",
@@ -210,16 +259,35 @@ impl Kernel for Partition {
             }
             host::validate_host_output("ANE", out)?;
         }
+        let mut feeds = Vec::with_capacity(self.feeds.len());
         for feed in &self.feeds {
             let i = feed.index;
             let buf = &feed.buffer;
             let v = &inputs[i];
-            if v.is_absent() || v.dtype != self.dtype || v.shape != feed.shape {
+            if v.is_absent() || v.dtype != feed.dtype || v.shape != feed.shape {
                 return Err(error(format!(
                     "expected {:?} input {i} {:?}, got {:?} {:?}",
-                    self.dtype, feed.shape, v.dtype, v.shape
+                    feed.dtype, feed.shape, v.dtype, v.shape
                 )));
             }
+            // Share the first lane's staged surface only within this wave.
+            // The next invocation can reuse the host address for different data.
+            if let Some((views, first)) = shared
+                && v.device.is_host_accessible()
+                && v.device == views[i].device
+                && v.data.0 == views[i].data.0
+                && v.byte_offset == views[i].byte_offset
+                && v.strides == views[i].strides
+                && v.is_contiguous()
+                && let Some(src) = first
+                    .iter()
+                    .find(|f| f.index == i && f.buffer.spec() == buf.spec())
+            {
+                v.validate()?;
+                feeds.push(&src.buffer);
+                continue;
+            }
+            feeds.push(buf);
             if feed.resident.as_ref().is_some_and(std::cell::Cell::get) {
                 continue;
             }
@@ -233,17 +301,31 @@ impl Kernel for Partition {
                 dense = host::to_dense_bytes(v)?;
                 &dense
             };
+            let converted;
+            let bytes = if feed.dtype == DataType::Int64 {
+                let value = i64::from_ne_bytes(
+                    bytes
+                        .try_into()
+                        .map_err(|_| error(format!("input {i} requires a single INT64 value")))?,
+                );
+                converted = (value as f32).to_ne_bytes();
+                &converted[..]
+            } else {
+                bytes
+            };
             buf.write_bytes(bytes)
                 .map_err(|e| error(format!("writing input {i} to IOSurface: {e}")))?;
             if let Some(loaded) = &feed.resident {
                 loaded.set(true);
             }
         }
-        let feeds: Vec<_> = self.feeds.iter().map(|feed| &feed.buffer).collect();
-        let bindings: Vec<_> = self.outputs.iter().collect();
-        self.program
-            .run(&feeds, Some(&bindings), None)
-            .map_err(|e| error(format!("executing partition: {e}")))?;
+        Ok(Dispatch {
+            program: &self.program,
+            feeds,
+            outputs: &self.outputs,
+        })
+    }
+    fn read(&self, outputs: &mut [TensorMut]) -> Result<()> {
         for (out, buffer) in outputs.iter_mut().zip(&self.outputs) {
             if self.dtype == DataType::Float32 && buffer.spec().is_contiguous() {
                 let data = buffer.as_f32_slice().map_err(error)?;

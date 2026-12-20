@@ -123,6 +123,8 @@ fn build_selected(
         ep,
         environment,
         SelectedBuildOptions {
+            allow_weight_precomputation: true,
+            pass_context: None,
             require_cuda,
             ordered_probe: false,
             preserve_single_opset: false,

@@ -55,3 +55,57 @@ pub fn run_passes(
     }
     Ok(())
 }
+
+/// Run a caller-selected folding pipeline and refresh shape facts between
+/// rounds. Require a shrinking graph before revisiting any Shape consumers.
+/// Keep every intermediate result exportable when the caller pins imports.
+pub fn run_folding_passes(
+    graph: &mut Graph,
+    passes: &[Box<dyn OptimizationPass>],
+    ctx: &PassContext,
+    refresh: impl Fn(&mut Graph, usize) -> bool,
+) -> Result<()> {
+    let preserve = ctx.preserves_opsets() && graph.conflicting_opset().is_none();
+    let trace = nxrt_tracer::global_context().filter(|trace| trace.is_enabled());
+    loop {
+        let before = graph.num_nodes();
+        {
+            let mut span = trace
+                .as_ref()
+                .map(|t| t.span("session.optimize_graph", "session"));
+            if preserve {
+                for pass in passes {
+                    let snapshot = graph.clone();
+                    run_passes(graph, std::slice::from_ref(pass), ctx)?;
+                    if graph.conflicting_opset().is_some() {
+                        *graph = snapshot;
+                    }
+                }
+            } else {
+                run_passes(graph, passes, ctx)?;
+            }
+            if let Some(span) = span.as_mut() {
+                span.set_args(
+                    Args::new()
+                        .with("passes", passes.len() as u64)
+                        .with("nodes_before", before as u64)
+                        .with("nodes_after_passes", graph.num_nodes() as u64),
+                );
+            }
+        }
+        let mut span = trace
+            .as_ref()
+            .map(|t| t.span("session.optimize_shape_inference", "session"));
+        let revisit = refresh(graph, before);
+        if let Some(span) = span.as_mut() {
+            span.set_args(
+                Args::new()
+                    .with("nodes", graph.num_nodes() as u64)
+                    .with("opset_domains", graph.opset_imports().len() as u64),
+            );
+        }
+        if !revisit || graph.num_nodes() >= before {
+            return Ok(());
+        }
+    }
+}

@@ -54,6 +54,39 @@ fn specialize_cuda_gguf_op(
 }
 
 impl CudaExecutionProvider {
+    /// Retain only canonical packed FP32 projections that use CUDA's packed kernel.
+    #[doc(hidden)]
+    pub fn classify_packed_projection_function(
+        function: &nxrt_ir::onnx::FunctionProto,
+        opset: u64,
+    ) -> u8 {
+        use nxrt_ir::{NodeId, ValueId, gguf_functions};
+        if opset != gguf_functions::VERSION as u64 {
+            return 0;
+        }
+        let mut call = Node::new(
+            NodeId(0),
+            &function.name,
+            vec![Some(ValueId(0)), Some(ValueId(1))],
+            vec![ValueId(2)],
+        );
+        call.set_domain(&function.domain);
+        call.overload.clone_from(&function.overload);
+        let Some(spec @ gguf_functions::VerifiedGgufOp::PackedMulMat(_)) =
+            gguf_functions::parse_for_function(&call, function)
+        else {
+            return 0;
+        };
+        let projection = specialize_cuda_gguf_op(&call, spec, None);
+        if projection.op_type == "BlockQuantizedMatMul"
+            && crate::kernels::block_quantized_matmul::unsupported_reason(&projection).is_none()
+        {
+            gguf_functions::PACKED_MUL_MAT_TAG
+        } else {
+            0
+        }
+    }
+
     /// The valid shared packed-arithmetic policy, if one was selected.
     fn packed_arithmetic_policy(
         &self,
@@ -73,6 +106,18 @@ impl CudaExecutionProvider {
 }
 
 impl ExecutionProvider for CudaExecutionProvider {
+    fn optimize_graph(
+        &self,
+        graph: &mut nxrt_ir::Graph,
+        ctx: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        nxrt_ep_ops::optimize::standard(graph, ctx, self)
+    }
+
+    fn allows_weight_subgraph_precomputation(&self) -> bool {
+        true
+    }
+
     fn validate_external_device_range(
         &self,
         stream: usize,

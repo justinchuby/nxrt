@@ -38,6 +38,7 @@ pub mod affine_gather;
 pub mod attention_window;
 pub mod bit_cast;
 pub mod bitshift;
+pub mod capability;
 pub mod det;
 pub mod epcontext;
 pub mod expert_banks;

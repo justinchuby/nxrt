@@ -702,6 +702,7 @@ struct SubgraphExtraction {
 
 fn extract_subgraph(parent: &Graph, partition: &Partition) -> SubgraphExtraction {
     let mut sub = Graph::new();
+    sub.ir_version = parent.ir_version;
     sub.set_opset_imports(parent.opset_imports().clone());
 
     let mut remap: HashMap<ValueId, ValueId> = HashMap::new();
@@ -872,6 +873,7 @@ impl HeterogeneousExecutor {
             providers,
             execution_resources,
             false,
+            crate::PreparationOptions::DISABLED,
             limits,
             None,
         )
@@ -888,6 +890,7 @@ impl HeterogeneousExecutor {
         providers: &[ProviderPlacement],
         execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
         log_growing_symbols: bool,
+        preparation: crate::PreparationOptions,
         limits: &OnnxLoadLimits,
         shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
     ) -> Result<Self> {
@@ -1017,6 +1020,7 @@ impl HeterogeneousExecutor {
                 crate::SessionRuntimePolicy::default()
                     .with_require_cuda(provider.device_type() == DeviceType::Cuda)
                     .with_log_growing_symbols(log_growing_symbols),
+                preparation,
                 false,
                 providers
                     .iter()

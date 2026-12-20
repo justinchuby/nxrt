@@ -52,6 +52,15 @@ pub trait InitializerResolver: Send + Sync {
     }
 }
 
+// Caller limits only. Providers choose the actual passes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RewriteLimit {
+    #[default]
+    Unrestricted,
+    PreserveOpsets,
+    FoldingOnly,
+}
+
 /// Shared, read-only context threaded through every pass.
 ///
 /// **Phase-1 minimalism.** The design in `docs/architecture/ORT2.md` §18.1 gives this struct
@@ -70,6 +79,7 @@ pub struct PassContext {
     initializer_resolver: Option<Arc<dyn InitializerResolver>>,
     model_path: Option<std::path::PathBuf>,
     require_serializable_graph: bool,
+    limit: RewriteLimit,
     // Phase 2b (deferred): pub cost_model: Arc<CostModel>,
     //                      pub ep_registry: Arc<EpRegistry>,
     //                      pub target_devices: Vec<DeviceId>,
@@ -83,6 +93,7 @@ impl std::fmt::Debug for PassContext {
                 &self.initializer_resolver.as_ref().map(|_| "<resolver>"),
             )
             .field("model_path", &self.model_path)
+            .field("limit", &self.limit)
             .field(
                 "require_serializable_graph",
                 &self.require_serializable_graph,
@@ -120,6 +131,31 @@ impl PassContext {
 
     pub fn requires_serializable_graph(&self) -> bool {
         self.require_serializable_graph
+    }
+
+    /// Keep operator versions fixed when the caller has pinned the imports.
+    #[must_use]
+    pub fn with_preserved_opsets(mut self) -> Self {
+        if self.limit == RewriteLimit::Unrestricted {
+            self.limit = RewriteLimit::PreserveOpsets;
+        }
+        self
+    }
+
+    pub fn preserves_opsets(&self) -> bool {
+        self.limit != RewriteLimit::Unrestricted
+    }
+
+    /// Limit a private candidate to constant folding and dead-node cleanup.
+    /// This also pins versions regardless of the order of caller constraints.
+    #[must_use]
+    pub fn with_folding_only(mut self) -> Self {
+        self.limit = RewriteLimit::FoldingOnly;
+        self
+    }
+
+    pub fn folding_only(&self) -> bool {
+        self.limit == RewriteLimit::FoldingOnly
     }
 
     /// Attach the resolver that exposes inline or externally mapped initializer

@@ -1028,8 +1028,11 @@ let report = converter.convert(&mut model, onnx_std::TARGET_OPSET)?;
 assert!(report.is_success(), "{}", report.diagnostics());
 ```
 
-Native sessions use `opset_conversion=auto` under full optimization: a proven
-upgrade is committed, otherwise the source graph is retained with a diagnostic.
+Under full optimization, `opset_conversion=auto` permits each native provider
+to upgrade its own candidate inside `ExecutionProvider::optimize_graph`.
+CPU, CUDA and AMD GPU call the shared EP helper directly. A provider using the default sees the source
+graph. A declined conversion leaves that domain at the source version.
+See [EP graph preparation](EP_GRAPH_PREPARATION.md) for placement and export rules.
 Automatic conversion accepts later operand types when the upgrade preserves
 semantics and the selected provider supports the result. For example, string
 `Equal` can run from opset 18. Type relationships, target restrictions and

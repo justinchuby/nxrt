@@ -65,6 +65,7 @@ pub(super) fn build_child(
         ep,
         SessionBuildEnvironment {
             placement_mode: BuildPlacement {
+                preparation: crate::PreparationOptions::DISABLED,
                 require_cuda: runtime_policy.require_cuda,
                 log_growing_symbols: runtime_policy.log_growing_symbols,
                 hetero_enabled,
@@ -152,6 +153,7 @@ fn try_build(
         &cpu,
         environment.selected.execution_resources.clone(),
         log_growing_symbols,
+        environment.placement_mode.preparation,
         limits,
         environment.selected.shared_weights.clone(),
     )
@@ -170,6 +172,7 @@ pub(super) fn build(
     cpu: &Arc<dyn ExecutionProvider>,
     execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
     log_growing_symbols: bool,
+    preparation: crate::PreparationOptions,
     limits: &nxrt_loader::OnnxLoadLimits,
     shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
 ) -> Result<SessionPlan> {
@@ -183,6 +186,7 @@ pub(super) fn build(
         providers,
         execution_resources.clone(),
         log_growing_symbols,
+        preparation,
         limits,
         shared_weights,
     )?;
@@ -194,6 +198,7 @@ pub(super) fn build(
         Arc::clone(weights),
         Arc::clone(cpu),
         BuildPlacement {
+            preparation: crate::PreparationOptions::DISABLED,
             require_cuda: false,
             log_growing_symbols,
             hetero_enabled: false,

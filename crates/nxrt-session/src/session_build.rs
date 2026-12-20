@@ -23,6 +23,7 @@ mod mixed;
 
 #[derive(Clone, Copy)]
 struct BuildPlacement {
+    preparation: crate::PreparationOptions,
     require_cuda: bool,
     log_growing_symbols: bool,
     hetero_enabled: bool,
@@ -168,6 +169,7 @@ pub(crate) fn build_ordered(
     fallback_ep: Option<Arc<dyn ExecutionProvider>>,
     execution_resources: Option<std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
     runtime_policy: crate::SessionRuntimePolicy,
+    preparation: crate::PreparationOptions,
     preserve_single_opset: bool,
     limits: &nxrt_loader::OnnxLoadLimits,
     model_path: Option<std::path::PathBuf>,
@@ -180,6 +182,7 @@ pub(crate) fn build_ordered(
         providers,
         runtime_policy,
         hetero_placement_env_enabled(),
+        preparation,
         preserve_single_opset,
         fallback_ep,
         execution_resources.clone(),
@@ -211,6 +214,7 @@ pub(crate) fn build_ordered_with_mode(
         providers,
         crate::SessionRuntimePolicy::default().with_require_cuda(require_cuda),
         hetero_enabled,
+        crate::PreparationOptions::default(),
         false,
         fallback_ep,
         execution_resources,
@@ -231,6 +235,7 @@ fn build_ordered_with_policy(
     providers: crate::ExecutionProviderOrder,
     runtime_policy: crate::SessionRuntimePolicy,
     hetero_enabled: bool,
+    preparation: crate::PreparationOptions,
     preserve_single_opset: bool,
     fallback_ep: Option<Arc<dyn ExecutionProvider>>,
     execution_resources: Option<std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
@@ -242,6 +247,16 @@ fn build_ordered_with_policy(
     use crate::hetero::{PlacementDecision, ProviderPlacement};
     use nxrt_ep_api::EpId;
 
+    // Export constrains every extracted partition, including automatic
+    // heterogeneous placement. Any explicit strict upgrade already ran.
+    let preparation = if preserve_single_opset {
+        crate::PreparationOptions {
+            conversion: crate::OpsetConversionPolicy::None,
+            ..preparation
+        }
+    } else {
+        preparation
+    };
     let require_cuda = runtime_policy.require_cuda;
     let log_growing_symbols = runtime_policy.log_growing_symbols;
     let crate::ExecutionProviderOrder {
@@ -281,6 +296,7 @@ fn build_ordered_with_policy(
                 weights,
                 chosen,
                 BuildPlacement {
+                    preparation,
                     require_cuda,
                     log_growing_symbols,
                     hetero_enabled: false,
@@ -315,6 +331,7 @@ fn build_ordered_with_policy(
             &cpu,
             execution_resources,
             log_growing_symbols,
+            preparation,
             limits,
             shared_weights,
         );
@@ -339,6 +356,7 @@ fn build_ordered_with_policy(
             primary,
             SessionBuildEnvironment {
                 placement_mode: BuildPlacement {
+                    preparation,
                     require_cuda,
                     log_growing_symbols,
                     hetero_enabled,
@@ -365,6 +383,7 @@ fn build_ordered_with_policy(
             primary,
             SessionBuildEnvironment {
                 placement_mode: BuildPlacement {
+                    preparation,
                     require_cuda: false,
                     log_growing_symbols,
                     hetero_enabled: false,
@@ -393,6 +412,7 @@ fn build_ordered_with_policy(
             Arc::clone(&weights),
             Arc::clone(ep),
             BuildPlacement {
+                preparation,
                 require_cuda: false,
                 log_growing_symbols,
                 hetero_enabled: false,
@@ -432,6 +452,7 @@ fn build_ordered_with_policy(
             primary,
             SessionBuildEnvironment {
                 placement_mode: BuildPlacement {
+                    preparation,
                     require_cuda: false,
                     log_growing_symbols,
                     hetero_enabled,
@@ -476,6 +497,7 @@ fn build_ordered_with_policy(
                     &cpu,
                     execution_resources.clone(),
                     log_growing_symbols,
+                    preparation,
                     limits,
                     shared_weights.clone(),
                 )
@@ -500,6 +522,7 @@ fn build_ordered_with_policy(
             weights,
             primary,
             BuildPlacement {
+                preparation,
                 require_cuda: false,
                 log_growing_symbols,
                 hetero_enabled: false,
@@ -523,6 +546,7 @@ fn build_ordered_with_policy(
             cpu,
             SessionBuildEnvironment {
                 placement_mode: BuildPlacement {
+                    preparation,
                     require_cuda: false,
                     log_growing_symbols,
                     hetero_enabled: false,
@@ -618,6 +642,7 @@ pub(crate) fn build_with_policy_and_mode(
         weights,
         ep,
         runtime_policy,
+        crate::PreparationOptions::DISABLED,
         hetero_enabled,
         fallback_ep,
         execution_resources,
@@ -635,6 +660,7 @@ pub(crate) fn build_with_policy_and_mode_and_shared_weights(
     weights: Arc<WeightStore>,
     ep: Arc<dyn ExecutionProvider>,
     runtime_policy: crate::SessionRuntimePolicy,
+    preparation: crate::PreparationOptions,
     hetero_enabled: bool,
     fallback_ep: Option<Arc<dyn ExecutionProvider>>,
     execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
@@ -647,6 +673,7 @@ pub(crate) fn build_with_policy_and_mode_and_shared_weights(
         ep,
         SessionBuildEnvironment {
             placement_mode: BuildPlacement {
+                preparation,
                 require_cuda: runtime_policy.require_cuda,
                 log_growing_symbols: runtime_policy.log_growing_symbols,
                 hetero_enabled,
@@ -699,12 +726,18 @@ fn build_selected_for_session(
     placement: BuildPlacement,
     environment: BuildEnvironment,
 ) -> Result<Executor> {
+    let pass_context = placement
+        .preparation
+        .pass_context(&weights, placement.preserve_single_opset);
     Ok(Executor::build_selected(
         graph,
         weights,
         ep,
         environment,
         SelectedBuildOptions {
+            allow_weight_precomputation: placement.preparation.level
+                != crate::OptimizationLevel::None,
+            pass_context,
             require_cuda: placement.require_cuda,
             ordered_probe: placement.ordered_probe,
             preserve_single_opset: placement.preserve_single_opset,

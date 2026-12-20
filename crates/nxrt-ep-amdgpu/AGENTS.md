@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md).
 
 ## Owns
+- Run `nxrt_ep_ops::optimize::standard` on private native candidates. Retain the separate accelerator weight precomputation opt-in. Preserve the plugin source contract when compiling an ORT partition.
 - The native Linux AMD GPU EP: provider admission, HIP/HIPRTC kernel modules, HIP device memory/stream ownership, and MIGraphX compilation of admitted ONNX operators.
 - Direct bindings for compatible device buffers. Keep transfers explicit when layouts, residency, or ownership require them.
 - Pointwise Add specializes equal FP32 shapes and a matching trailing vector; other admitted broadcasts use the general dense-stride kernel.
@@ -10,6 +11,7 @@ Follow the repository [`RULES.md`](../../RULES.md).
 - Standard FP32/FP16 Cast preserves declared storage and rounding at attention cache boundaries; the FP32 Attention path still consumes FP32 operands.
 - The strict adapter may select a closed FP16 cache round-trip Attention region. Its arithmetic retains the same current K/V half rounding and causal reduction; public FP16 present ports remain distinct and retain their original logical extents.
 - The FP16 cache kernel may use wave-local reduction for a single query with full 64-element key and value heads on a queried wave64 device and compatible compiled permutation ISA. Prefill and other widths retain the general launch.
+- The Native strict Device pre-factory option `amdgpu.masked_flash_graph=1` admits only closed gfx942 FP16 cache round-trip regions with an INT64 `[B,P+S]` mask, converted inside the region to a BOOL `[B,1,1,P+S]` view. Each invocation uses a HIP kernel graph, never a direct kernel submission or eager fallback. This does not register whole-model graph capture or retain borrowed tensor bindings across calls.
 - Dense FP32 Q5_0 projections on qualified gfx942 wave64 hardware can reuse decoded weights across four complete prompt rows for large prefill shapes. Keep original packed bytes, FP32 accumulation order, and the stock path for short prompts, incomplete tiles, and other dtypes/formats/devices.
 - Dense FP32 Q6_K projections can use the same tiling on qualified gfx942 wave64 hardware for large prefills with deep, narrow projections; preserve canonical Q6_K block decoding and the stock path elsewhere.
 - The EP may select graph regions and rewrite, fuse, lower, or compile them in its claim/compile path rather than interpret them op by op. Reuse shared IR/optimizer mechanisms for common patterns; keep provider-specific optimizations out of the generic runtime.

@@ -915,6 +915,10 @@ fn fixed_host_child_compiler() -> ChildCompiler {
 pub type DefaultHostProvider = fn() -> Result<Arc<dyn ExecutionProvider>>;
 
 pub struct SelectedBuildOptions {
+    /// Cold initializer access and caller constraints for the selected EP.
+    pub pass_context: Option<nxrt_ir::graph_rewrite::PassContext>,
+    /// Allow the extra accelerator weight pass only when the host and EP both opt in.
+    pub allow_weight_precomputation: bool,
     pub require_cuda: bool,
     pub log_growing_symbols: bool,
     pub ordered_probe: bool,
@@ -1043,6 +1047,8 @@ impl Executor {
                 shared_weights: None,
             },
             SelectedBuildOptions {
+                allow_weight_precomputation: true,
+                pass_context: None,
                 require_cuda: false,
                 log_growing_symbols: false,
                 ordered_probe: false,

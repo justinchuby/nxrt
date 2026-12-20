@@ -13,9 +13,7 @@ pub(super) enum OptionalPayload {
     Sequence(SequenceValue),
 }
 
-pub(super) fn is_optional_op(op: &str, domain: &str) -> bool {
-    domain.is_empty() && matches!(op, "Optional" | "OptionalHasElement" | "OptionalGetElement")
-}
+pub(super) use nxrt_ep_api::capability::is_optional_op;
 
 pub(super) fn graph_uses_optional_ops(graph: &Graph) -> bool {
     graph

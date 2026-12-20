@@ -24,6 +24,7 @@ nxrt-memory-api.workspace = true
 nxrt-memory-governor.workspace = true
 nxrt-shape-inference.workspace = true
 nxrt-optimizer.workspace = true
+onnx-std.workspace = true
 nxrt-quantization.workspace = true
 nxrt-ep-plugin = { path = "../nxrt-ep-plugin" }
 nxrt-executor.workspace = true

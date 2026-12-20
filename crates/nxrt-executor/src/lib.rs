@@ -142,10 +142,7 @@ pub use semantic_path::{
     NodeExecutionStateGraphStep, NodeExecutionStatePath, NodeStateVisitResult,
 };
 
-/// Whether the node is a standard ONNX operator with executable graph bodies.
-pub fn is_control_flow_op(op_type: &str, domain: &str) -> bool {
-    domain.is_empty() && matches!(op_type, "If" | "Loop" | "Scan")
-}
+pub use nxrt_ep_api::capability::is_control_flow_op;
 
 pub type Result<T> = std::result::Result<T, PreparationError>;
 

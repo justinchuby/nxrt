@@ -61,6 +61,8 @@ pub struct AmdGpuExecutionProvider {
     packed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     cache_attention_module: OnceLock<Result<Arc<HipKernel>>>,
+    masked_flash_module: OnceLock<Result<Arc<HipKernel>>>,
+    masked_flash_graph: bool,
     cache_attention_wave64_module: OnceLock<Option<Arc<HipKernel>>>,
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
     group_normalization_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -84,6 +86,19 @@ pub struct AmdGpuExecutionProvider {
 }
 
 impl AmdGpuExecutionProvider {
+    /// Opt in to the masked Flash-only region profile.
+    ///
+    /// # Safety
+    /// Only wire this into Native strict Device execution. The caller must
+    /// retain all bound tensor storage for the process lifetime if completion
+    /// is unconfirmed, as the strict Device invocation does. Do not expose
+    /// the opt-in provider through the standard ORT factory or direct executor.
+    #[doc(hidden)]
+    pub unsafe fn with_masked_flash_graph(mut self) -> Self {
+        self.masked_flash_graph = true;
+        self
+    }
+
     /// Open a visible GPU ordinal using a trusted ROCm installation's `lib` directory.
     pub fn load(library_dir: &Path, ordinal: u32) -> Result<Self> {
         if !library_dir.is_absolute() {
@@ -110,6 +125,8 @@ impl AmdGpuExecutionProvider {
             packed_rows_module: OnceLock::new(),
             attention_module: OnceLock::new(),
             cache_attention_module: OnceLock::new(),
+            masked_flash_module: OnceLock::new(),
+            masked_flash_graph: false,
             cache_attention_wave64_module: OnceLock::new(),
             rms_norm_module: OnceLock::new(),
             group_normalization_module: OnceLock::new(),
@@ -284,6 +301,18 @@ fn dense_output_match(outputs: usize) -> KernelMatch {
 }
 
 impl ExecutionProvider for AmdGpuExecutionProvider {
+    fn optimize_graph(
+        &self,
+        graph: &mut nxrt_ir::Graph,
+        ctx: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        nxrt_ep_ops::optimize::standard(graph, ctx, self)
+    }
+
+    fn allows_weight_subgraph_precomputation(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "amdgpu_ep"
     }
@@ -316,7 +345,9 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
     }
 
     fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
-        if self.hiprtc.is_ok() {
+        if self.masked_flash_graph {
+            vec![Box::new(cache_attention::MaskedFuse)]
+        } else if self.hiprtc.is_ok() {
             vec![
                 Box::new(rotary_phase::Fuse),
                 Box::new(swiglu::Fuse),
@@ -332,6 +363,9 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         let mut claims = Vec::new();
         for node in graph.nodes().values() {
             let opset = graph.effective_opset(node).unwrap_or(0);
+            if self.masked_flash_graph && !cache_attention::is_masked(node) {
+                continue;
+            }
             if rotary_phase::matches(node) {
                 rotary_phase::check_node(graph, node, opset)?;
                 claims.push(node.id());
@@ -366,6 +400,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 "AMD GPU closed rewrite requires the ordered operands certified by its proof; recompile the original ONNX region".into(),
             ));
         }
+        if self.masked_flash_graph != cache_attention::is_masked(request.node) {
+            return Err(EpError::KernelFailed(
+                "AMD masked Flash requires its graph-only Device factory; other operators cannot run eagerly in that factory".into(),
+            ));
+        }
         if swiglu::matches(request.node) {
             swiglu::check_node(request.graph, request.node, opset)
                 .map_err(|why| fp32_pair::unsupported(swiglu::OP, why))?;
@@ -395,8 +434,25 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             }));
         }
         if cache_attention::matches(request.node) {
+            let spec = cache_attention::check_node(request.graph, request.node, opset)?;
+            if cache_attention::is_masked(request.node) {
+                let kernel = self.hip_kernel(
+                    &self.masked_flash_module,
+                    concat!(include_str!("masked_flash.hip"), "\0"),
+                    c"nxrt_flash_f16_cache_tile16_gqa64_bool",
+                )?;
+                let graph_api = kernel.graph_api()?;
+                return Ok(Box::new(Attention {
+                    spec,
+                    kernel,
+                    device: self.device,
+                    cache: attention::Cache::Float16,
+                    wave64_decode: None,
+                    masked_graph: Some(graph_api),
+                }));
+            }
             return Ok(Box::new(Attention {
-                spec: cache_attention::check_node(request.graph, request.node, opset)?,
+                spec,
                 kernel: self.hip_kernel(
                     &self.cache_attention_module,
                     concat!(
@@ -409,6 +465,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 device: self.device,
                 cache: attention::Cache::Float16,
                 wave64_decode: self.cache_attention_wave64_kernel(),
+                masked_graph: None,
             }));
         }
         rotary_phase::check_node(request.graph, request.node, opset)?;
@@ -430,6 +487,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
+        if self.masked_flash_graph {
+            return KernelMatch::unsupported(
+                "AMD masked Flash graph-only factory admits only closed masked FP16-cache Attention regions",
+            );
+        }
         if linear_spec::matches(node) {
             if let Err(error) = &self.hiprtc {
                 return KernelMatch::unsupported(format!(
@@ -779,6 +841,9 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if self.masked_flash_graph {
+            return Err(EpError::KernelFailed("AMD masked Flash graph-only factory must compile a closed masked FP16-cache Attention region; it never creates eager kernels".into()));
+        }
         if gather_spec::matches(node) {
             return Ok(Box::new(gather::Gather::new(
                 gather_spec::Spec::parse(node, opset)?,
@@ -875,6 +940,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 )?,
                 device: self.device,
                 cache: attention::Cache::Float32,
+                masked_graph: None,
                 wave64_decode: None,
             }));
         }

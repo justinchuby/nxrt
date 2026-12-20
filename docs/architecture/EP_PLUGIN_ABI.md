@@ -58,6 +58,13 @@ Ordinary `--device cuda`, `NativeDecodeDevice::Cuda` and Session GPU selection
 continue to use the built-in CUDA EP, including its capture and binding APIs.
 The default plugin cutover is deferred.
 
+The configured CUDA route retains canonical FP32 `pkg.gguf::MulMat`
+projections over an owned immutable packed initializer rather than expanding
+their portable bodies into dense weights. Native checks the verified body,
+ordered operands, types and packed extent before claim and again before
+compilation. This is packed operator support for authored graphs, not bare
+GGUF support or a change to external ORT admission.
+
 ### Runtime discovery for the AMD GPU plugin
 
 On Linux, build `nxrt-ep-amdgpu-plugin` and install
@@ -83,6 +90,17 @@ not the order in which the claimed nodes encounter their inputs and outputs.
 Referenced provider-owned initializers stay in the Compile projection, not in
 the invocation input list. Unused initializers are not projected or uploaded.
 The plugin still routes its internal kernel slots.
+
+For an explicitly selected Native strict Device partition, the session option
+`nxrt.pre_factory.amdgpu.masked_flash_graph=1` opts into the gfx942 masked
+Flash region profile. It accepts a closed opset-29 FP16 cache round trip
+around causal Attention, including a dense INT64 `[batch, past + query]`
+mask's Cast to BOOL and Unsqueeze with immutable axes `[1, 2]`. Each call
+launches one HIP graph with mask conversion and dependent Flash nodes and
+waits for completion. Unsupported regions fail rather than launching
+eagerly or falling back. This profile does not admit a mask conversion
+shared with another region, select ordinary ROCm graphs, or retain graph
+addresses across invocations.
 
 ### Closed rewrites with strict Device initializers
 

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 mod group_normalization;
 mod transformer;
-pub(super) use transformer::{Activation, Mask, attention};
+pub(super) use transformer::{Activation, Mask, attention, query_tile, tiled_attention};
 mod tree;
 
 pub(super) struct Plan {
@@ -561,7 +561,10 @@ pub(super) fn op(
             b.transpose(x, perm)
         }
         ("LayerNormalization", [x, scale, rest @ ..])
-            if version >= 17 && rest.len() <= 1 && only(&["axis", "epsilon"]) =>
+            if version >= 17
+                && rest.len() <= 1
+                && only(&["axis", "epsilon", "stash_type"])
+                && n.attr("stash_type").is_none_or(|a| a.as_int() == Some(1)) =>
         {
             let a = axis()?;
             if !(a == -1 || a == x.shape().len() as i64 - 1)

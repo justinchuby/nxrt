@@ -1,0 +1,163 @@
+# EP-owned graph preparation
+
+## Goal
+
+A provider should be able to compile a single modern operator representation without requiring any other provider to accept its rewrites. The runtime loads and validates the graph, provides type and shape facts, coordinates placement and transfers, and manages execution, control flow, state and resources. Preserve ingress obligations such as lowering eligible Microsoft-domain nodes and restoring EPContext. Keep the resulting source graph available to providers that want it.
+
+The source graph is the contract for partitioning and diagnostics. A provider may match source patterns first, prepare a private graph, then match more patterns. A provider with no preparation policy receives the source form. An explicit caller request for strict conversion remains a separate contract. Disabling conversion must preserve authored versions, and disabling optimization must skip optional rewrites.
+
+## P0 — Establish ownership
+
+Document these boundaries here and in the crate instructions. Inventory session construction, provider queries, heterogeneous fallback, plugins, nested graphs, shape replay and export. Keep schema interpretation and version changes in ONNX tooling, reusable passes in compiler libraries and provider policy in the EP. Keep the EP API independent of concrete providers.
+
+## P1 — Canonicalize by schema
+
+Expose independently usable, idempotent passes for optional inputs, optional outputs and static attribute defaults. Resolve the actual operator revision using the domain import and node-local override. Represent omitted optional slots as None, including trailing slots. Preserve positional holes, variadic lengths, captures and actual zero-length tensors. Never fabricate a required argument. Preserve unknown domains, function references, explicit values, dynamic defaults, and attributes whose absence has meaning. Test omitted, empty and explicit forms against one another.
+
+## P2 — Share the pipeline and track origins
+
+Allow providers to compose conversion, normalization, inference, bounded constant folding, dead code elimination and fusion. Keep domain targets independent (standard 29, ML 5). A target import resolves each operator to its own schema revision. Convert IR features separately from operator versions. Never upgrade by editing a version number alone. Support source matching before preparation. Keep optional rewrites such as axis resolution, constant normalization, commutative ordering, identity or cast elimination and function inlining conditional on semantic proof.
+
+Track source node sets and boundary values through decomposition, helpers, folding and fusion. Use scope-local identities. Return claims in source coordinates. Reject partial decompositions and changed boundary contracts. Declined or failed speculative work cannot leak changes to another provider. Preserve weight backing and avoid graph copies during execution.
+
+## P3 — Migrate CPU first
+
+Use an explicit provider policy and the shared tools. Verify legacy Softmax, OneHot negative indices, reductions, Clip, Split, DFT, mixed types, string Equal, dynamic shapes and fusion parity. Retain a source path where conversion cannot preserve behavior or loses provider support. Keep strict, disabled and EPContext paths distinct.
+
+## P4 — Migrate other providers
+
+Exercise CUDA, Drift and other first-party providers with explicit choices. Keep unmodified third-party plugins on the source form. Match before lowering when the provider needs the original topology. Ensure a composite provider cannot impose a fallback's changes on its own claims. Test competing providers, control-flow captures, whole-graph claims and EPContext serialization.
+
+## P5 — Remove default global rewrites
+
+Remove session-owned automatic upgrades and global fusion. Keep public optimization settings as constraints on opted-in pipelines. Preserve required ingestion, structural validation, metadata inference, execution and explicit export contracts. Verify a no-op provider observes source imports, optional slots and attributes. Check that failed claims and retries see the same source.
+
+## P6 — Retire duplication and verify
+
+Remove obsolete checks and legacy paths only where every supported entry point has equivalent coverage, including eager calls and disabled conversion. Review the final dependency graph and documentation. Run focused tests at each stage, then native suites with ORT unavailable, formatting, lint and platform checks. Compare preparation time, execution, memory and fusion coverage against the source path. Serialize local performance runs through the default tq queue. Report skipped hardware checks separately. Record reviewed merges and remaining limitations here.
+
+## Provider API
+
+Use `onnx_std::pipeline::GraphPipeline` on a validated graph in its owning
+scope. The source stays borrowed until a stage needs a private copy. Select
+versions per domain and apply canonicalization only where the consuming
+compiler accepts padded signatures. A provider can inspect the current graph
+between stages and stop on any error.
+
+```rust
+let converter = onnx_std::VersionConverter::for_runtime();
+let ready = onnx_std::pipeline::GraphPipeline::new(source)
+    .convert(&converter, onnx_std::OpsetDomain::Standard, 29)?
+    .canonicalize(onnx_std::canonical::Canonicalization::ALL)
+    .infer_shapes()?
+    .finish()?;
+let source_region = ready.claim(&matched_node_ids)?;
+```
+
+An explicit `fuse` consumes a closed replacement. Each new node projects to
+the union of its original nodes. A general `pass` accepts an IR optimization
+pass and context, including constant folding. Such a pass can arbitrarily
+recycle arena IDs. Treat its scope as indivisible and use `claim_whole` on
+the selected partition, even if it folded entirely to initializers.
+A source claim is a set of source nodes and SSA input/output IDs. Providers
+must still validate executable support and order ports according to the
+source ABI. Inline subgraphs must be indexed before partition projection.
+
+`upgrade_ir` supports inference graphs from IR 3 through 13. Crossing IR 4
+removes immutable initializer declarations from formal inputs. Modern
+overridable defaults remain inputs. This API operates on private in-memory
+graphs. It does not rewrite serialized model metadata or training graphs.
+
+## Native provider integration
+
+P0 [#4049](https://github.com/justinchuby/nxrt/pull/4049), P1
+[#4051](https://github.com/justinchuby/nxrt/pull/4051) and P2
+[#4054](https://github.com/justinchuby/nxrt/pull/4054) established the
+ownership rules, generated schema facts and private graph pipeline.
+P3–P6 in [#4056](https://github.com/justinchuby/nxrt/pull/4056) share one placement change so no intermediate build runs both a
+global and a provider-selected optimization pipeline.
+
+| Entry point | Default behavior |
+| --- | --- |
+| Native CPU | Call `nxrt_ep_ops::optimize::standard` for automatic per-domain conversion, folding and portable fusions. Refresh inferred facts through `GraphPipeline`. |
+| Native CUDA and AMD GPU | Call the same helper and separately allow accelerator weight precomputation. CUDA fallback restores the pre-rewrite graph and runs the replacement provider’s own optimization code. |
+| Drift plugin | Keep source opsets and physical arities. Match GGUF and projection patterns before applying literal attribute defaults to the private region. The plugin checks the resulting executable partition against the original boundary. |
+| QNN, ANE and providers using the default hook | Keep source versions and topology for their own matching and compilation. A provider can still request custom passes. |
+| External plugin | No new C ABI dependency. Preserve the existing composite contract for dedicated fallback boundary passes. Keep fallback compute fusions after plugin claims. Never inherit the fallback's native optimization passes. |
+| Ordered and heterogeneous placement | Give each ordered probe an independent source candidate. Plan mixed placement in source IDs and prepare extracted partitions after assignment. Copy IR and domain imports into each scope. |
+
+`ExecutionProvider::optimize_graph` receives a private mutable graph and an
+IR pass context. The default implementation leaves the graph unchanged.
+An EP that wants only version conversion can call
+`nxrt_ep_ops::optimize::upgrade(graph, ctx, self)`. Providers can also
+compose their own `GraphPipeline` stages. The optional `onnx-passes`
+feature in `nxrt-ep-ops` supplies the shared native helpers.
+
+`optimization=all` invokes the provider hook. The shared standard helper
+retains bounded folding and dead-node elimination before and after fusion.
+With `optimization=basic`, the same provider hook receives a folding-only
+limit. The shared helper folds constants and removes dead nodes on the
+private candidate without changing operator versions. The default hook
+leaves the source intact at both levels. `optimization=none` skips the hook. The separate
+accelerator weight precomputation still requires host and provider permission.
+Strict conversion pins the resulting imports for subsequent automatic passes.
+Disabled conversion and export also pin imports.
+
+`Canonicalization` also implements the IR
+`OptimizationPass` interface for existing provider pass lists. Apply it to a
+private scope. Optional input and output padding remain independent because
+some kernels inspect physical operand counts.
+
+The host validates source structure before placement. Versioned checks run
+after automatic conversion and before folding. An ordered raw candidate may
+decline BF16 TopK-23 while a later candidate can safely upgrade it. An explicit
+strict conversion still runs against the configured order before placement.
+Export suppresses automatic upgrades even in mixed partitions. The host
+optimization level caps portable passes. Provider-specific compilation,
+required boundary handling and state legalization keep their own contracts.
+
+## P6 verification and retained paths
+
+Keep source-version checks for direct kernels, unconverted plugins,
+unproven conversions and callers selecting `opset_conversion=none`. The
+automatic converter checks only the current candidate. Only explicit strict
+conversion can report changes across the configured provider order.
+Prepared siblings and the mixed coordinator skip repeat portable preparation.
+No graph conversion runs in token execution.
+
+The ignored `graph_preparation_cost` release test builds a 64-node opset-11
+Relu/Softmax chain and checks its outputs against the legacy flattening
+semantics. The reference was 3b06eb036 with the identical test. The candidate
+was rebuilt from 508dc6d8a after the export and accelerator policy checks. The machine reported Apple M5 Ultra (Virtual). ORT was unavailable.
+Both graphs compiled to 72 nodes. For the final build, five ABBA blocks ran
+serially under the default `tq run` queue. Each of ten processes per arm
+used five warmups and 30 builds with 20 timed executions per build. Values
+are medians of process medians, with ranges. RSS uses macOS `/usr/bin/time -l`.
+
+| Metric | Reference | Provider-selected |
+| --- | --- | --- |
+| Build, ms | 2.560 (2.537–2.621) | 2.583 (2.511–2.722) |
+| Execution, µs | 23.558 (23.320–23.968) | 23.558 (23.216–24.404) |
+| Median process maximum RSS, bytes | 17,571,840 | 17,375,232 |
+
+The timing ranges overlap. This small CPU test cannot establish a throughput
+gain or predict GPU behavior, large-model memory or multi-provider placement
+cost. Projection, normalization and routed MoE tests cover fusion behavior
+separately. Hardware-specific kernels require their respective device suites.
+
+### Verification scope for #4056
+
+- Native session tests passed 580 cases with 30 ignored. A three-partition
+  test retained opset 17 on both simulated accelerator partitions while the
+  CPU partition selected 29. Disabling conversion kept all three at 17.
+  Both runs preserved IR 9, two transfers and byte-identical output.
+- CPU library tests passed 2,903 cases with 31 ignored in a serial run.
+  The native Bitwise dispatch assertion failed once under concurrent tests
+  and passed on its own and in the serial suite. No kernel change was made.
+  Executor, EP API, loader, ONNX tooling and plugin library tests passed.
+- CUDA library tests passed 914 cases with 62 ignored. The GPU test targets
+  compiled. The coverage inventory and parity profile now include existing
+  ML registrations. Drift passed 103 cases with 118 ignored. The Linux-only
+  AMD GPU provider and tests passed cross-target checking and Clippy for
+  x86_64-unknown-linux-gnu. These are host and compile checks. No CUDA,
+  ROCm, Metal, ANE or QNN hardware result is asserted.

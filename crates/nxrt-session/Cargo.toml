@@ -51,6 +51,7 @@ prost = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+nxrt-ep-ops = { workspace = true, features = ["onnx-passes"] }
 # Cold benchmark bank provenance only; never part of timed Session.run.
 libc = "0.2"
 nxrt-hostmon = { workspace = true }

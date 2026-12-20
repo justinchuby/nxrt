@@ -1,11 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use nxrt_ep_api::{EpId, ExecutionProvider, KernelMatch};
-use nxrt_ir::{
-    DataType, Graph, ModelFunction, ModelFunctionKey, Node, NodeId, Shape, TensorLayout, ValueId,
-    WeightRef,
-};
+use nxrt_ep_api::{EpId, ExecutionProvider};
+use nxrt_ir::{Graph, ModelFunction, ModelFunctionKey, Node, NodeId, ValueId, WeightRef};
 use nxrt_loader::{OnnxLoadLimits, function_inline::IrFunctionExpansionBudget};
 
 use crate::{PreparationError, Result, UnsupportedOperator};
@@ -23,76 +20,10 @@ pub struct ProviderPlacement {
     pub provider: Arc<dyn ExecutionProvider>,
 }
 
-pub const MANAGED_STRING_DEVICE_DECLINE: &str =
-    "managed tensor(string) values have no device representation; use a string-aware host provider";
-
-pub fn uses_managed_strings(graph: &Graph, node: &Node) -> bool {
-    node.inputs()
-        .iter()
-        .chain(node.outputs())
-        .flatten()
-        .any(|&value| graph.value(value).tensor_dtype() == Some(DataType::String))
-}
-
-/// Build shapes/dtypes/layouts for `node` from the graph, mirroring the
-/// capability probe in `reject_unsupported_operators`.
-fn node_capability_inputs(
-    graph: &Graph,
-    node: &Node,
-) -> (Vec<Shape>, Vec<DataType>, Vec<TensorLayout>) {
-    let shapes = node
-        .inputs()
-        .iter()
-        .map(|input| {
-            input
-                .map(|value| graph.value(value).shape().to_vec())
-                .unwrap_or_default()
-        })
-        .collect::<Vec<_>>();
-    let dtypes = node
-        .inputs()
-        .iter()
-        .map(|input| {
-            input
-                .map(|value| graph.value(value).dtype())
-                .unwrap_or(DataType::Undefined)
-        })
-        .collect::<Vec<_>>();
-    let layouts = node
-        .inputs()
-        .iter()
-        .map(|input| {
-            input
-                .map(|value| graph.value(value).layout.clone())
-                .unwrap_or_else(TensorLayout::contiguous)
-        })
-        .collect::<Vec<_>>();
-    (shapes, dtypes, layouts)
-}
-
-pub fn node_capability(
-    graph: &Graph,
-    node: &Node,
-    provider: &dyn ExecutionProvider,
-) -> KernelMatch {
-    let opset = graph.effective_opset(node).unwrap_or(u64::MAX);
-    node_capability_at_opset(graph, node, opset, provider)
-}
-
-/// Query the provider with the graph's input metadata at a resolved opset.
-/// A caller walking lexical subgraphs can supply an inherited opset.
-pub fn node_capability_at_opset(
-    graph: &Graph,
-    node: &Node,
-    opset: u64,
-    provider: &dyn ExecutionProvider,
-) -> KernelMatch {
-    if !provider.device_id().is_host_accessible() && uses_managed_strings(graph, node) {
-        return KernelMatch::unsupported(MANAGED_STRING_DEVICE_DECLINE);
-    }
-    let (shapes, dtypes, layouts) = node_capability_inputs(graph, node);
-    provider.supports_op(node, opset, &shapes, &dtypes, &layouts)
-}
+use nxrt_ep_api::capability::node_capability_inputs;
+pub use nxrt_ep_api::capability::{
+    MANAGED_STRING_DEVICE_DECLINE, node_capability, node_capability_at_opset, uses_managed_strings,
+};
 
 /// Assign every node to the highest-priority provider that supports it.
 ///

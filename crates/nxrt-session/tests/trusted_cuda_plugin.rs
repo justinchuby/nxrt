@@ -72,6 +72,148 @@ fn cuda_plugin_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
         .canonicalize()?)
 }
 
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::GovernedDeviceMemory;
+    use nxrt_ir::{ModelFunctionKey, dequantize_packed::Format, gguf_functions};
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use prost::Message as _;
+
+    let path = cuda_plugin_path()?;
+    let memory = GovernedDeviceMemory::new(
+        0,
+        Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::device(0),
+            64 << 20,
+            0,
+            0,
+        ))),
+    )?;
+    // SAFETY: the test runner supplies the CUDA plugin built from this checkout.
+    let spec = unsafe {
+        StrictDevicePluginSpec::configured_cuda(path, memory, PluginDeviceGeometry::Static)
+    }?;
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    let build = |tamper: bool, extra: bool, short: bool| -> SessionResult {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        graph.set_opset_import(gguf_functions::DOMAIN, gguf_functions::VERSION as u64);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 32]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2]));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut quant = Vec::new();
+        for code in [1u8, 2] {
+            quant.extend_from_slice(&0x3c00u16.to_le_bytes());
+            quant.extend([code; 32]);
+        }
+        let weight =
+            graph.create_named_value("packed", DataType::Uint8, static_shape([quant.len()]));
+        graph.set_initializer(
+            weight,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Uint8,
+                vec![quant.len()],
+                quant,
+            ))),
+        );
+        let declaration = gguf_functions::packed_mul_mat(Format::Q8_0, 2, 32).unwrap();
+        let mut f = declaration.clone();
+        if tamper {
+            f.node.last_mut().unwrap().output[0] = "product".into();
+            f.node.push(nxrt_ir::onnx::NodeProto {
+                op_type: "Identity".into(),
+                input: vec!["product".into()],
+                output: vec!["Y".into()],
+                ..Default::default()
+            });
+        }
+        let mut inputs = vec![Some(x), Some(weight)];
+        if extra {
+            let bias = graph.create_named_value("extra", DataType::Float32, static_shape([2]));
+            graph.add_input(bias);
+            inputs.push(Some(bias));
+        }
+        let mut node = Node::new(NodeId(0), &f.name, inputs, vec![y]);
+        node.set_domain(&f.domain);
+        node.overload.clone_from(&f.overload);
+        node.version = Some(gguf_functions::VERSION);
+        graph.insert_node(node);
+        let mut function = nxrt_loader::build_model_function(&f, Some(12), Arc::from([]))?;
+        function.declaration = declaration;
+        graph
+            .model_functions
+            .insert(ModelFunctionKey::from_function(&f), function);
+        let builder = InferenceSession::builder()
+            .execution_provider(Arc::new(PluginExecutionProvider::new(
+                spec.clone(),
+                cpu.clone(),
+            )?))
+            .option("optimization", "none");
+        if tamper {
+            // Isolate executable IR tampering without altering the canonical declaration.
+            return Ok(builder.model_graph(graph, Default::default()).build()?);
+        }
+        let mut bytes = nxrt_loader::encode_model(&nxrt_loader::encoder::Model::new(&graph))?;
+        if short {
+            let mut proto = nxrt_ir::onnx::ModelProto::decode(bytes.as_slice())?;
+            proto.graph.as_mut().unwrap().initializer[0].raw_data.pop();
+            bytes = proto.encode_to_vec();
+        }
+        Ok(builder.model_bytes(bytes).build()?)
+    };
+
+    let mut session = build(false, false, false)?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(session.graph().num_nodes(), 1);
+    let artifact = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("strict configured partition");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let projected = artifact.shape_graph();
+    assert_eq!(
+        projected.inputs().len(),
+        1,
+        "packed weight must not become a runtime input"
+    );
+    assert_eq!(
+        projected.num_nodes(),
+        1,
+        "portable body must not expand into dense scratch"
+    );
+    assert_eq!(
+        projected.nodes().values().next().unwrap().domain(),
+        gguf_functions::DOMAIN
+    );
+
+    let x = Tensor::from_f32(&[2, 32], &[1.; 64])?;
+    let output = session.run(&[("x", &x)])?;
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0].to_vec_f32(), [32., 64., 32., 64.]);
+    assert!(
+        build(true, false, false).is_err(),
+        "tampered body must not be retained"
+    );
+    assert!(
+        build(false, true, false).is_err(),
+        "extra operand must not become a CUDA bias"
+    );
+    assert!(
+        build(false, false, true).is_err(),
+        "short weight must be refused at load"
+    );
+    Ok(())
+}
+
 fn relu_graph(extent: usize) -> Graph {
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 13);

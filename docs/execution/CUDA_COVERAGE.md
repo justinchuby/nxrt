@@ -170,7 +170,7 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 |----|--------|--------|---------|-----------------------|
 | `MatMul` | `` | ✅ | **cuBLASLt** | Dense rank ≥ 2 with N-D batch broadcasting, f32/f16/bf16, true-fp32 accum (`matmul.rs`); rank-1 promotion pending. |
 | `Einsum` | `` | ✅ | **canonical semantic/index plan + cuBLASLt / generic NVRTC / zero-copy views** | Exhaustive native CUDA execution for every legal homogeneous numeric expression: Einsum-12 f16/f32/f64 and signed/unsigned 8/16/32/64-bit integers, plus BF16 only under Einsum-28. The capture-safe GenericNative kernel handles arbitrary operand count, strides, diagonals, broadcast products, named/reduced ellipses, reductions, scalars, zero extents, and arbitrary output order without host materialization or exponential intermediates. Bounded exact-DP/greedy trees use reusable device temporaries and eligible f32 binary steps use cuBLASLt; direct contiguous f16/f32 GEMM/BMM and zero-copy view paths remain fast paths. |
-| `Gemm` | `` | ✅ | **cuBLASLt** + NVRTC bias | f32, including Gemm-29 vector and N-D A. Shared rank-2 B; contiguous rows use one GEMM, and a real trailing-axis transpose across multiple batches uses strided-batched GEMM. C broadcasts to the full output. |
+| `Gemm` | `` | ✅ | **cuBLASLt** + NVRTC bias | f32, including Gemm-29 vector and N-D A. Shared rank-2 B; contiguous rows use one GEMM, and a real trailing-axis transpose across multiple batches uses strided-batched GEMM. C broadcasts to the full output. For eligible f32 projections over a transposed f16/bf16 weight initializer, the Native optimizer treats an omitted C and an explicit empty C slot alike. At up to eight activation rows the lowered kernel reads the stored weight without widening the whole matrix. |
 | `FusedMatMulBias` | `com.microsoft` | ✅ | **cuBLASLt** `CUBLASLT_EPILOGUE_BIAS` | Dense rank-2 f32/f16/bf16 with an exact per-N bias vector; bias add is fused into GEMM with no elementwise pass. |
 | `FusedGemm` | `com.microsoft` | ✅ | **cuBLASLt** `CUBLASLT_EPILOGUE_{BIAS,RELU_BIAS,GELU_BIAS}` | Dense rank-2 f32/f16/bf16; transA/transB and α. CUDA 13's `GELU_BIAS` is the tanh/0.044715 GELU approximation (H200 output differs from exact-erf at the expected ~2.2e-4 for x=1.5); cuBLASLt exposes no exact-erf selector, so this deliberately follows the vendor epilogue rather than adding a separate pass. Bias must be per-N and `beta=1` because `BIAS_POINTER` is unscaled; other β values fail explicitly. Missing `activation` defaults to Relu for the repository optimizer's existing `FusedGemm` contract; empty/Identity selects plain BIAS. |
 | `MatMulNBits` | `com.microsoft` | ✅ | **NVRTC-custom + cuBLASLt** | Supports optional packed zero points, group indices, and fused per-N bias. The native optimizer also lowers eligible standard FP32 `DequantizeLinear` → `MatMul` RHS patterns to a single packed GEMV that rounds each decoded weight before accumulation. |
@@ -353,6 +353,9 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 | `DeformConv` | `` | ✅ | **NVRTC-custom** | Opsets 19 and 22; fused N-D interpolation and grouped accumulation, with a specialized 2-D kernel. Supports up to 32 spatial axes on contiguous tensors. |
 | `RoiAlign` | `` | ✅ | **NVRTC-custom** | Standalone nxrt only, opsets 10/16/22. Supports f16/f32/f64 (bf16 from opset 22), Int64 batch indices, average/max pooling, and fixed/adaptive sampling. Device-side index validation requires eager execution; the ORT CUDA plugin does not advertise this op. |
 | `linalg_inv`, `linalg_cholesky_ex`, `linalg_solve_triangular`, `linalg_lu_factor_ex`, `linalg_lu_solve`, `linalg_qr`, `linalg_svd`, `linalg_eigh` | `pkg.torch.aten` | ✅ | **NVRTC-custom** | Opset-1 batched linear-algebra kernels for real Float16/BFloat16/Float32/Float64 (f32 opmath for half storage, f64 for f64) and `complex=1` packed `[..., 2]` complex64/complex128 (`linalg_ops.rs`, `linalg_ops.cu`). |
+| `ArrayFeatureExtractor`, `FeatureVectorizer`, `Binarizer`, `Normalizer`, `Scaler`, `Imputer` | `ai.onnx.ml` | ✅ | CUDA | Numeric feature extraction, packing and preprocessing. See `indexing_gpu.rs` for type and layout cases. |
+| `LabelEncoder`, `OneHotEncoder` | `ai.onnx.ml` | ✅ | CUDA | Device-supported numeric categories and values. String handling requires separate placement. |
+| `LinearRegressor`, `LinearClassifier`, `SVMRegressor`, `SVMClassifier`, `TreeEnsemble` | `ai.onnx.ml` | ✅ | CUDA | Numeric prediction and scoring. Tree traversal uses the ML-5 form and requires eager execution. |
 
 <!-- CUDA_COVERAGE_MATRIX_END -->
 
@@ -453,6 +456,8 @@ record what each wave landed and are not a statement about today.
 
 <!-- CUDA_CPU_ONLY_GAPS_START -->
 
+- `ai.onnx.ml::CategoryMapper` maps between integers and managed strings.
+  Keep this operation on a provider supporting string tensors.
 - Deliberately CPU-only (managed host strings): `ai.onnx::RegexFullMatch`,
   `ai.onnx::StringConcat`, and `ai.onnx::StringSplit`.
 - Open standard/contrib implementation gaps: `com.microsoft::CDist` and
@@ -474,6 +479,7 @@ record what each wave landed and are not a statement about today.
   `CausalConvWithState`, `SwiGLU`, `QMoE`, `BlockQuantizedMoE`,
   `PackedGroupedMatMul`, `GroupQueryAttention`, `PagedAttention`, and
   `PackedVarlenAttention`):
+  `pkg.nxrt._private::GatedCausalConvWithState`,
   `pkg.nxrt._private::BlockQuantizedMultiMatMul`,
   `pkg.nxrt._private::BlockQuantizedShortConv`,
   `pkg.nxrt._private::BlockQuantizedSwiGLU`,

@@ -411,64 +411,67 @@ fn clip_only_embeds_finite_immutable_scalar_bounds() {
 
 #[test]
 fn packed_head_slices_preserve_order_and_reject_escaping_rank_five_outputs() {
-    use nxrt_ir::Attribute::{Int, Ints};
-    let mut g = Graph::new();
-    g.set_opset_import("", 29);
-    let x = g.create_value(DataType::Float32, static_shape([2, 7, 48]));
-    g.add_input(x);
-    let shape = weight(&mut g, DataType::Int64, &[5], &[2i64, 7, 2, 3, 8]);
-    let view = op(&mut g, "Reshape", &[x, shape], &[2, 7, 2, 3, 8], &[]);
-    let transposed = op(
-        &mut g,
-        "Transpose",
-        &[view],
-        &[2, 2, 3, 7, 8],
-        &[("perm", Ints(vec![2, 0, 3, 1, 4]))],
-    );
-    let sizes = weight(&mut g, DataType::Int64, &[2], &[1i64, 1]);
-    let outputs = [0, 1].map(|_| g.create_value(DataType::Float32, static_shape([1, 2, 3, 7, 8])));
-    let mut split = Node::new(
-        NodeId(0),
-        "Split",
-        vec![Some(transposed), Some(sizes)],
-        outputs.to_vec(),
-    );
-    split.attributes.insert("axis".into(), Int(0));
-    let id = g.insert_node(split);
-    let axes = weight(&mut g, DataType::Int64, &[1], &[0i64]);
-    for index in [1, 0] {
-        let y = op(
+    for (order, rows, cols) in [(vec![2, 0, 3, 1, 4], 7, 8), (vec![2, 0, 3, 4, 1], 8, 7)] {
+        use nxrt_ir::Attribute::{Int, Ints};
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(DataType::Float32, static_shape([2, 7, 48]));
+        g.add_input(x);
+        let shape = weight(&mut g, DataType::Int64, &[5], &[2i64, 7, 2, 3, 8]);
+        let view = op(&mut g, "Reshape", &[x, shape], &[2, 7, 2, 3, 8], &[]);
+        let transposed = op(
             &mut g,
-            "Squeeze",
-            &[outputs[index], axes],
-            &[2, 3, 7, 8],
-            &[],
+            "Transpose",
+            &[view],
+            &[2, 2, 3, rows, cols],
+            &[("perm", Ints(order))],
         );
-        g.add_output(y);
-        let n = producer(&g, y, "Squeeze").unwrap();
-        assert!(
-            matches!(Region::detect(&g,n).unwrap(),Some(Region::ProjectionSlice{index:i,..}) if i==index)
+        let sizes = weight(&mut g, DataType::Int64, &[2], &[1i64, 1]);
+        let outputs =
+            [0, 1].map(|_| g.create_value(DataType::Float32, static_shape([1, 2, 3, rows, cols])));
+        let mut split = Node::new(
+            NodeId(0),
+            "Split",
+            vec![Some(transposed), Some(sizes)],
+            outputs.to_vec(),
         );
+        split.attributes.insert("axis".into(), Int(0));
+        let id = g.insert_node(split);
+        let axes = weight(&mut g, DataType::Int64, &[1], &[0i64]);
+        for index in [1, 0] {
+            let y = op(
+                &mut g,
+                "Squeeze",
+                &[outputs[index], axes],
+                &[2, 3, rows, cols],
+                &[],
+            );
+            g.add_output(y);
+            let n = producer(&g, y, "Squeeze").unwrap();
+            assert!(
+                matches!(Region::detect(&g,n).unwrap(),Some(Region::ProjectionSlice{index:i,..}) if i==index)
+            );
+        }
+        let p = build(&g).unwrap();
+        assert_eq!(p.outputs.len(), 2);
+        assert_eq!(
+            p.graph
+                .program(&p.outputs, &[Float32; 2])
+                .unwrap()
+                .feed_tensors()
+                .len(),
+            1
+        );
+        g.node_mut(id)
+            .attributes_mut()
+            .insert("axis".into(), Int(1));
+        assert!(build(&g).is_err());
+        g.node_mut(id)
+            .attributes_mut()
+            .insert("axis".into(), Int(0));
+        g.add_output(outputs[0]);
+        assert!(build(&g).is_err());
     }
-    let p = build(&g).unwrap();
-    assert_eq!(p.outputs.len(), 2);
-    assert_eq!(
-        p.graph
-            .program(&p.outputs, &[Float32; 2])
-            .unwrap()
-            .feed_tensors()
-            .len(),
-        1
-    );
-    g.node_mut(id)
-        .attributes_mut()
-        .insert("axis".into(), Int(1));
-    assert!(build(&g).is_err());
-    g.node_mut(id)
-        .attributes_mut()
-        .insert("axis".into(), Int(0));
-    g.add_output(outputs[0]);
-    assert!(build(&g).is_err());
 }
 
 #[test]
@@ -682,4 +685,466 @@ fn flattened_batch_norm_requires_immutable_statistics_through_identity() {
     build(&g).unwrap();
     g.add_input(var);
     assert!(build(&g).is_err());
+}
+
+#[test]
+fn unit_vector_fusion_requires_same_source_and_exact_l2_geometry() {
+    for (power, axis, same, valid) in [
+        (2f32, -1i64, true, true),
+        (3., -1, true, false),
+        (2., 1, true, false),
+        (2., -1, false, false),
+    ] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let shape = [1, 4, 16];
+        let x = g.create_value(DataType::Float32, static_shape(shape));
+        g.add_input(x);
+        let a = op(&mut g, "Abs", &[x], &shape, &[]);
+        let exp = weight(&mut g, DataType::Float32, &[], &[power]);
+        let s = op(&mut g, "Pow", &[a, exp], &shape, &[]);
+        let axes = weight(&mut g, DataType::Int64, &[1], &[axis]);
+        let r = op(&mut g, "ReduceSum", &[s, axes], &[1, 4, 1], &[]);
+        let half = weight(&mut g, DataType::Float32, &[], &[0.5f32]);
+        let root = op(&mut g, "Pow", &[r, half], &[1, 4, 1], &[]);
+        let eps = weight(&mut g, DataType::Float32, &[], &[1e-12f32]);
+        let c = op(&mut g, "Clip", &[root, eps], &[1, 4, 1], &[]);
+        let target = weight(&mut g, DataType::Int64, &[3], &[1i64, 4, 16]);
+        let d = op(&mut g, "Expand", &[c, target], &shape, &[]);
+        let y = op(&mut g, "Div", &[if same { x } else { a }, d], &shape, &[]);
+        g.add_output(y);
+        assert_eq!(
+            matches!(
+                Region::detect(&g, producer(&g, y, "Div").unwrap()).unwrap(),
+                Some(Region::UnitVector(_))
+            ),
+            valid
+        );
+        assert_eq!(build(&g).is_ok(), valid);
+        g.add_input(eps);
+        assert!(build(&g).is_err());
+    }
+}
+
+#[test]
+fn stack_keeps_both_trigonometric_sources_live() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = [1, 2, 4, 8];
+    let x = g.create_value(DataType::Float32, static_shape(shape));
+    g.add_input(x);
+    let axis = weight(&mut g, DataType::Int64, &[1], &[-1i64]);
+    let pair = ["Sin", "Cos"].map(|kind| {
+        let trig = op(&mut g, kind, &[x], &shape, &[]);
+        op(&mut g, "Unsqueeze", &[trig, axis], &[1, 2, 4, 8, 1], &[])
+    });
+    let cat = op(
+        &mut g,
+        "Concat",
+        &pair,
+        &[1, 2, 4, 8, 2],
+        &[("axis", Attribute::Int(4))],
+    );
+    let flat = weight(&mut g, DataType::Int64, &[4], &[1i64, 2, 4, 16]);
+    let y = op(&mut g, "Reshape", &[cat, flat], &[1, 2, 4, 16], &[]);
+    g.add_output(y);
+    build(&g).unwrap();
+    g.add_output(pair[1]);
+    assert!(build(&g).is_err());
+}
+
+#[test]
+fn one_sided_clip_rank_expansion_and_tile_validate_constants() {
+    for (repeat, valid) in [(2i64, true), (0, false), (3, false)] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(DataType::Float32, static_shape([2, 1]));
+        g.add_input(x);
+        let lo = weight(&mut g, DataType::Float32, &[], &[-1f32]);
+        let hi = weight(&mut g, DataType::Float32, &[], &[0.5f32]);
+        let a = op(&mut g, "Clip", &[x, lo], &[2, 1], &[]);
+        let c = op(&mut g, "Clip", &[a, lo, hi], &[2, 1], &[]);
+        g.set_node_inputs(
+            g.value(c).producer().unwrap(),
+            vec![Some(a), None, Some(hi)],
+        );
+        let shape = weight(&mut g, DataType::Int64, &[3], &[2i64, 2, 1]);
+        let e = op(&mut g, "Expand", &[c, shape], &[2, 2, 1], &[]);
+        let reps = weight(&mut g, DataType::Int64, &[3], &[1i64, repeat, 3]);
+        let y = op(&mut g, "Tile", &[e, reps], &[2, 4, 3], &[]);
+        g.add_output(y);
+        assert_eq!(build(&g).is_ok(), valid);
+        g.add_input(hi);
+        assert!(build(&g).is_err());
+    }
+}
+
+#[test]
+fn singleton_promotion_proves_every_consumer_before_cast() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Int64, static_shape([1]));
+    g.add_input(x);
+    let repeats = weight(&mut g, DataType::Int64, &[1], &[2i64]);
+    let expanded = g.create_value(DataType::Int64, static_shape([2]));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Expand",
+        vec![Some(x), Some(repeats)],
+        vec![expanded],
+    ));
+    let axis = weight(&mut g, DataType::Int64, &[1], &[1i64]);
+    let column = g.create_value(DataType::Int64, static_shape([2, 1]));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Unsqueeze",
+        vec![Some(expanded), Some(axis)],
+        vec![column],
+    ));
+    let cast = op(
+        &mut g,
+        "Cast",
+        &[column],
+        &[2, 1],
+        &[("to", Attribute::Int(1))],
+    );
+    let y = op(&mut g, "Cos", &[cast], &[2, 1], &[]);
+    g.add_output(y);
+    let plan = build(&g).unwrap();
+    assert_eq!(plan.inputs.len(), 1);
+    let mut escaped = g.clone();
+    escaped.add_output(column);
+    assert!(build(&escaped).is_err());
+    let bad = op(&mut g, "Add", &[x, cast], &[2, 1], &[]);
+    g.add_output(bad);
+    assert!(build(&g).is_err());
+}
+
+#[test]
+fn grouped_view_preserves_spatial_dimension_and_checks_affine() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 8, 128, 128]));
+    g.add_input(x);
+    let shape = weight(&mut g, DataType::Int64, &[3], &[1i64, 4, -1]);
+    let view = op(&mut g, "Reshape", &[x, shape], &[1, 4, 32768], &[]);
+    let scale = weight(&mut g, DataType::Float32, &[4], &[1f32; 4]);
+    let bias = weight(&mut g, DataType::Float32, &[4], &[0f32; 4]);
+    let norm = op(
+        &mut g,
+        "InstanceNormalization",
+        &[view, scale, bias],
+        &[1, 4, 32768],
+        &[],
+    );
+    let restore = weight(&mut g, DataType::Int64, &[4], &[1i64, 8, 128, 128]);
+    let y = op(&mut g, "Reshape", &[norm, restore], &[1, 8, 128, 128], &[]);
+    g.add_output(y);
+    assert!(matches!(
+        Region::detect(&g, producer(&g, y, "Reshape").unwrap()).unwrap(),
+        Some(Region::GroupView { groups: 4, .. })
+    ));
+    build(&g).unwrap();
+    g.add_input(bias);
+    assert!(build(&g).is_err());
+}
+
+#[test]
+fn explicit_float_stash_matches_default_and_rejects_other_types() {
+    for (stash, valid) in [(1, true), (10, false)] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(DataType::Float32, static_shape([1, 8, 16]));
+        g.add_input(x);
+        let scale = weight(&mut g, DataType::Float32, &[16], &[1f32; 16]);
+        let y = op(
+            &mut g,
+            "LayerNormalization",
+            &[x, scale],
+            &[1, 8, 16],
+            &[
+                ("axis", Attribute::Int(-1)),
+                ("stash_type", Attribute::Int(stash)),
+            ],
+        );
+        g.add_output(y);
+        assert_eq!(build(&g).is_ok(), valid);
+    }
+}
+
+fn projected_keys(rows: usize, heads: usize, width: usize) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let c = heads * width;
+    let x = g.create_value(DataType::Float32, static_shape([1, rows, c]));
+    g.add_input(x);
+    let mut w = vec![0f32; c * c];
+    for i in 0..c {
+        w[i * c + c - 1 - i] = 1.;
+    }
+    let weight_id = weight(&mut g, DataType::Float32, &[c, c], &w);
+    let k = op(&mut g, "MatMul", &[x, weight_id], &[1, rows, c], &[]);
+    let shape = weight(
+        &mut g,
+        DataType::Int64,
+        &[4],
+        &[1, rows as i64, heads as i64, width as i64],
+    );
+    let split = op(
+        &mut g,
+        "Reshape",
+        &[k, shape],
+        &[1, rows, heads, width],
+        &[],
+    );
+    let t = op(
+        &mut g,
+        "Transpose",
+        &[split],
+        &[1, heads, width, rows],
+        &[("perm", Attribute::Ints(vec![0, 2, 3, 1]))],
+    );
+    let scale = weight(&mut g, DataType::Float32, &[], &[0.5f32]);
+    let y = op(&mut g, "Mul", &[t, scale], &[1, heads, width, rows], &[]);
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn transpose_channels_keeps_shared_views_and_checks_permutation() {
+    let mut g = projected_keys(32, 3, 8);
+    let scale = producer(&g, g.outputs()[0], "Mul").unwrap();
+    let t = input(scale, 0).unwrap();
+    let tr = producer(&g, t, "Transpose").unwrap();
+    let view = input(tr, 0).unwrap();
+    assert!(matches!(
+        Region::detect(&g, tr).unwrap(),
+        Some(Region::TransposeChannels(_))
+    ));
+    g.add_output(view);
+    build(&g).unwrap();
+    g.node_mut(g.value(t).producer().unwrap())
+        .attributes_mut()
+        .insert("perm".into(), Attribute::Ints(vec![0, 2, 1, 3]));
+    assert!(build(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn projected_key_layout_matches_scalar_oracle_without_exposing_intermediates() {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::{DeviceId, compute_contiguous_strides};
+    for (rows, heads, width) in [(128, 4, 16), (4096, 8, 40)] {
+        let c = heads * width;
+        let g = projected_keys(rows, heads, width);
+        let kernel = crate::AneExecutionProvider
+            .compile_fp32_with_fp16_compute(&g)
+            .unwrap();
+        let data = (0..rows * c)
+            .map(|i| ((i * 53 + i / 17) % 239) as f32 / 128. - 1.)
+            .collect::<Vec<_>>();
+        let mut out = vec![0f32; data.len()];
+        let src = [1, rows, c];
+        let dst = [1, heads, width, rows];
+        let xs = compute_contiguous_strides(&src).unwrap();
+        let ys = compute_contiguous_strides(&dst).unwrap();
+        let x = TensorView::new(
+            DevicePtr(data.as_ptr().cast()),
+            DataType::Float32,
+            &src,
+            &xs,
+            DeviceId::cpu(),
+        );
+        let y = TensorMut::new(
+            DevicePtrMut(out.as_mut_ptr().cast()),
+            DataType::Float32,
+            &dst,
+            &ys,
+            DeviceId::cpu(),
+        );
+        kernel.execute(&[x], &mut [y]).unwrap();
+        for (i, v) in out.into_iter().enumerate() {
+            let expected = data[(i % rows) * c + c - 1 - i / rows] * 0.5;
+            assert!(
+                (v - expected).abs() < 1e-3,
+                "element {i} got {v}, expected {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tile_only_private_last_axis_attention() {
+    for (rows, axis, expose, tiled) in [
+        (4096, -1, false, true),
+        (4097, 3, false, true),
+        (4096, -1, true, false),
+        (4096, 2, false, false),
+        (16, -1, false, false),
+    ] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let [q, k, v] = [[1, 8, rows, 40], [1, 8, 40, 4096], [1, 8, 4096, 64]].map(|shape| {
+            let id = g.create_value(DataType::Float32, static_shape(shape));
+            g.add_input(id);
+            id
+        });
+        let shape = [1, 8, rows, 4096];
+        let scores = op(&mut g, "MatMul", &[q, k], &shape, &[]);
+        let p = op(
+            &mut g,
+            "Softmax",
+            &[scores],
+            &shape,
+            &[("axis", Attribute::Int(axis))],
+        );
+        let y = op(&mut g, "MatMul", &[p, v], &[1, 8, rows, 64], &[]);
+        g.add_output(y);
+        if expose {
+            g.add_output(p);
+        }
+        let r = Region::detect(&g, producer(&g, y, "MatMul").unwrap()).unwrap();
+        assert_eq!(
+            matches!(r,Some(Region::QueryTiles{inputs,tile}) if inputs==[q,k,v] && tile<rows && rows.div_ceil(tile)<=64),
+            tiled
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn cached_replicas_preserve_order_across_waves() {
+    use crate::{AneProgramCache, Invocation};
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::{DeviceId, compute_contiguous_strides};
+    use std::{num::NonZeroUsize, sync::Arc};
+    let mut cache = AneProgramCache::default();
+    let graph = Arc::new(projected_keys(128, 4, 16));
+    let shape = [1, 128, 64];
+    let dst = [1, 4, 16, 128];
+    let xs = compute_contiguous_strides(&shape).unwrap();
+    let ys = compute_contiguous_strides(&dst).unwrap();
+    for (count, spacing) in [(1, 0), (2, 0), (2, 250)] {
+        let count = NonZeroUsize::new(count).unwrap();
+        let slots = cache.prepare(&graph, count).unwrap().concurrency();
+        assert_eq!(slots, count.min(crate::engine_count().unwrap()).get());
+        let program = cache.prepare(&graph.clone(), count).unwrap();
+        let data = [2f32, 4., 6.].map(|x| vec![x; 8192]);
+        let mut out = [(); 5].map(|_| vec![f32::NAN; 8192]);
+        let inputs = [&data[0], &data[0], &data[1], &data[2], &data[0]].map(|x| {
+            [TensorView::new(
+                DevicePtr(x.as_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &xs,
+                DeviceId::cpu(),
+            )]
+        });
+        let mut outputs = out.each_mut().map(|y| {
+            [TensorMut::new(
+                DevicePtrMut(y.as_mut_ptr().cast()),
+                DataType::Float32,
+                &dst,
+                &ys,
+                DeviceId::cpu(),
+            )]
+        });
+        let mut jobs = inputs
+            .iter()
+            .zip(&mut outputs)
+            .map(|(inputs, outputs)| Invocation { inputs, outputs })
+            .collect::<Vec<_>>();
+        if spacing == 0 {
+            program.execute(&mut jobs).unwrap();
+        } else {
+            program
+                .execute_staggered(&mut jobs, std::time::Duration::from_micros(spacing))
+                .unwrap();
+        }
+        for (y, expected) in out.iter().zip([1., 1., 2., 3., 1.]) {
+            assert!(y.iter().all(|&x| x == expected));
+        }
+        assert!(cache.prepare(&Arc::new(Graph::new()), count).is_err());
+        assert_eq!(cache.prepare(&graph, count).unwrap().concurrency(), slots);
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn uneven_query_tiles_keep_full_softmax_reduction() {
+    check_attention_tiles(1, 4097);
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn head_tiles_preserve_independent_keys_and_values() {
+    check_attention_tiles(2, 3072);
+}
+
+fn check_attention_tiles(heads: usize, rows: usize) {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::{DeviceId, compute_contiguous_strides};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shapes = [
+        [1, heads, rows, 16],
+        [1, heads, 16, 4096],
+        [1, heads, 4096, 16],
+    ];
+    let [q, k, v] = shapes.map(|shape| {
+        let id = g.create_value(DataType::Float32, static_shape(shape));
+        g.add_input(id);
+        id
+    });
+    let scores = op(&mut g, "MatMul", &[q, k], &[1, heads, rows, 4096], &[]);
+    let p = op(&mut g, "Softmax", &[scores], &[1, heads, rows, 4096], &[]);
+    let y = op(&mut g, "MatMul", &[p, v], &shapes[0], &[]);
+    g.add_output(y);
+    let kernel = crate::AneExecutionProvider
+        .compile_fp32_with_fp16_compute(&g)
+        .unwrap();
+    // Two equal groups have scores x and -x. Concentrate each group's
+    // values at an endpoint to isolate the softmax axis and tile order
+    // from rounding in long FP16 sums. The weighted result is tanh(x).
+    let mut data = shapes.map(|s| vec![0f32; s.iter().product()]);
+    for i in 0..heads * rows {
+        data[0][i * 16] = (i % 17) as f32 / 8. - 1.;
+    }
+    for h in 0..heads {
+        let sign = if h.is_multiple_of(2) { 1. } else { -1. };
+        let offset = h * 16 * 4096;
+        data[1][offset..offset + 2048].fill(sign);
+        data[1][offset + 2048..offset + 4096].fill(-sign);
+        let scale = 2048. / (h + 1) as f32;
+        data[2][offset..offset + 16].fill(scale);
+        data[2][offset + 4095 * 16..offset + 4096 * 16].fill(-scale);
+    }
+    let strides = shapes.map(|s| compute_contiguous_strides(&s).unwrap());
+    let inputs = [0, 1, 2].map(|i| {
+        TensorView::new(
+            DevicePtr(data[i].as_ptr().cast()),
+            DataType::Float32,
+            &shapes[i],
+            &strides[i],
+            DeviceId::cpu(),
+        )
+    });
+    let mut output = vec![f32::NAN; data[0].len()];
+    let dst = TensorMut::new(
+        DevicePtrMut(output.as_mut_ptr().cast()),
+        DataType::Float32,
+        &shapes[0],
+        &strides[0],
+        DeviceId::cpu(),
+    );
+    kernel.execute(&inputs, &mut [dst]).unwrap();
+    for (i, row) in output.chunks_exact(16).enumerate() {
+        let h = i / rows;
+        let sign = if h.is_multiple_of(2) { 1. } else { -1. };
+        let expected = sign * data[0][16 * i].tanh() / (h + 1) as f32;
+        assert!(
+            row.iter().all(|&x| (x - expected).abs() < 0.003),
+            "row {i} expected {expected}, got {row:?}"
+        );
+    }
 }
