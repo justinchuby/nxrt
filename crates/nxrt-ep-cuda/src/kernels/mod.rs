@@ -51,6 +51,7 @@ pub mod data_transform;
 pub(crate) mod deform_conv;
 mod dequantize_packed;
 mod dequantize_packed_gather;
+pub(crate) use dequantize_packed_gather::host_resident_table as host_resident_gather_table;
 mod det;
 pub(crate) mod device_argmax;
 pub(crate) mod device_token_writer;
