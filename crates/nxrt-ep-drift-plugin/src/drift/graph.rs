@@ -946,9 +946,11 @@ fn packed_bank_admission_respects_transport_and_partition_boundaries() {
 }
 
 pub(crate) fn admits_default_whole_partition(graph: &Graph) -> bool {
-    if !has_gpu_compute(graph) {
-        return false;
-    }
+    has_gpu_compute(graph) && allows_graph_grouping(graph)
+}
+
+// Explicitly selected subregions have already established the compute anchor.
+fn allows_graph_grouping(graph: &Graph) -> bool {
     // Prefer a single dedicated packed kernel when it covers the entire
     // partition. Larger graphs retain whole-graph fusion and device residency.
     if graph.outputs().iter().all(|&id| {
@@ -8502,7 +8504,12 @@ fn l2_square_reduction(
 fn graph_reduction(graph: &Graph, node: &Node) -> Option<crate::reduction::Reduction> {
     let spec = crate::reduction::Reduction::for_node(node, graph.effective_opset(node)?)?;
     (spec.graph_primitive().is_some()
-        || spec.graph_int64_scan()
+        || node.input_values().next().is_some_and(|id| {
+            spec.graph_scan(graph.value(id).dtype())
+                && constant_i64_tensor(graph, node, 1, 0).is_ok()
+                && (graph.value(id).dtype() != DataType::Float32
+                    || graph.value(id).tensor_shape().is_some_and(|s| s.len() <= 4))
+        })
         || spec.graph_l2()
         || (spec.graph_sum_square()
             && node
@@ -10827,20 +10834,17 @@ fn emit(
             return Err(unsupported(node, "expected one data operand for reduction"));
         };
         let dtype = graph.value(data).dtype();
-        if spec.graph_int64_scan() {
+        if spec.graph_scan(dtype) {
             let shape = logical_shape(graph, data)?;
-            if dtype != DataType::Int64
-                || graph.value(output).dtype() != dtype
-                || shape != logical_shape(graph, output)?
-            {
+            if graph.value(output).dtype() != dtype || shape != logical_shape(graph, output)? {
                 return Err(unsupported(
                     node,
-                    "whole-graph CumSum needs matching INT64 shapes",
+                    "whole-graph scan needs matching input and output shapes and dtypes",
                 ));
             }
             let axis = constant_i64_tensor(graph, node, 1, 0)?[0];
             return spec
-                .emit_graph_int64_scan(builder, input, &shape, axis)
+                .emit_graph_scan(builder, input, &shape, dtype, axis)
                 .map_err(|error| unsupported(node, error));
         }
         if graph.value(output).dtype() != dtype

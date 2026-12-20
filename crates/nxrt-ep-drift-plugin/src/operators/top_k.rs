@@ -24,10 +24,14 @@ pub(super) struct TopK {
 }
 
 impl TopK {
+    pub(crate) fn last_axis(&self) -> bool {
+        self.axis + 1 == self.rank
+    }
+
     fn direct_indices(&self, dtype: DataType, expected: &[usize], subgroups: bool) -> bool {
         cfg!(target_endian = "little")
             && dtype == DataType::Float32
-            && self.axis + 1 == self.rank
+            && self.last_axis()
             && nxrt_ir::checked_numel(expected).is_some_and(|n| n <= ((i32::MAX - 3) / 2) as usize)
             && subgroups
     }
@@ -143,7 +147,8 @@ impl TopK {
         }
         .ok_or_else(invalid)?;
         let [b, h, w, channels] = input.shape();
-        if self.axis + 1 != shape.len()
+        if !self.last_axis()
+            || shape.len() != self.rank
             || !(1..=channels as usize).contains(&requested)
             || requested > i32::MAX as usize / 2
         {
