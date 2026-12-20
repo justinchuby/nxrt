@@ -952,7 +952,7 @@ fn bare_gguf_default_native_device_resolves_cpu_and_preserves_logits() {
     let mut engine = Engine::from_dir_with_session_options(
         &path,
         policy,
-        SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cpu")),
+        LoadOptions::with_execution_provider(nxrt_runtime_config::EpSelection::new("cpu")),
     )
     .unwrap();
     assert_eq!(engine.decode_backend(), EngineDecodeBackend::Native);
@@ -992,7 +992,8 @@ fn bare_gguf_prepared_auto_placement_is_frozen_and_rejects_explicit_device_chang
     let mut policy = config();
     policy.gguf_import = Default::default();
     policy.native_device = None;
-    let session_options = SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cpu"));
+    let session_options =
+        LoadOptions::with_execution_provider(nxrt_runtime_config::EpSelection::new("cpu"));
     let selection = onnx_model_package::SelectionRequest {
         execution_provider: Some("CPUExecutionProvider".to_owned()),
         ..Default::default()
@@ -1070,7 +1071,8 @@ fn bare_gguf_plugin_preparation_preserves_exact_placement_authority() {
             },
         )),
     });
-    let options = SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cpu"));
+    let options =
+        LoadOptions::with_execution_provider(nxrt_runtime_config::EpSelection::new("cpu"));
     let selection = onnx_model_package::SelectionRequest {
         execution_provider: Some("CPUExecutionProvider".into()),
         ..Default::default()
@@ -1159,7 +1161,7 @@ fn bare_gguf_explicit_cuda_refuses_before_source_admission_without_cpu_fallback(
     let error = match Engine::from_dir_with_session_options(
         &path,
         policy,
-        SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cpu")),
+        LoadOptions::with_execution_provider(nxrt_runtime_config::EpSelection::new("cpu")),
     ) {
         Ok(_) => panic!("an unavailable accelerator must not fall back to CPU"),
         Err(error) => error,
@@ -1197,7 +1199,7 @@ fn bare_gguf_loads_and_generates_repeatedly_on_automatic_native_cuda() {
     let mut cuda_engine = Engine::from_dir_with_session_options(
         &path,
         cuda_policy.clone(),
-        SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cuda")),
+        LoadOptions::with_execution_provider(nxrt_runtime_config::EpSelection::new("cuda")),
     )
     .unwrap();
     let prepared = Arc::clone(cuda_engine._prepared_model.as_ref().unwrap());

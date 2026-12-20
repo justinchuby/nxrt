@@ -238,7 +238,7 @@ fn load_native_worker(
     let (runtime, governor) = crate::pipeline::WorkflowRuntime::from_dir_with_session_options(
         root,
         config,
-        nxrt_ort::SessionOptions::default(),
+        crate::engine::LoadOptions::default(),
     )?;
     let decoder = crate::native_decode::NativeDecodeSession::load_with_resources(
         crate::native_model_source::NativeModelSource::File(root.join("decoder.onnx.textproto")),

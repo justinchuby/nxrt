@@ -9,12 +9,10 @@ use crate::memory_authority::{
 
 pub(super) fn explicit_cuda_selection(
     config: &EngineConfig,
-    session_options: &SessionOptions,
 ) -> anyhow::Result<Option<ExplicitCudaSelection>> {
     if let Some(crate::NativeDecodeDevice::Cuda { index }) = config.native_device {
         anyhow::ensure!(
-            !session_options.graph_capture
-                && nxrt_runtime_config::runtime_config().cuda_graph != Some(true),
+            nxrt_runtime_config::runtime_config().cuda_graph != Some(true),
             "explicit Native CUDA plugin decode does not support graph capture; disable capture or select another device"
         );
         anyhow::ensure!(
@@ -78,7 +76,7 @@ impl ExplicitCudaSelection {
 
 pub(crate) fn resolve_native_decode_device(
     configured: Option<crate::native_decode::NativeDecodeDevice>,
-    session_options: &SessionOptions,
+    session_options: &LoadOptions,
 ) -> anyhow::Result<crate::native_decode::NativeDecodeDevice> {
     use crate::native_decode::NativeDecodeDevice;
 
@@ -1894,7 +1892,7 @@ mod tests {
     fn an_explicitly_requested_device_is_never_second_guessed() {
         use crate::native_decode::NativeDecodeDevice;
 
-        let options = SessionOptions::default();
+        let options = LoadOptions::default();
 
         assert_eq!(
             resolve_native_decode_device(Some(NativeDecodeDevice::Cpu), &options).unwrap(),
@@ -1928,7 +1926,7 @@ mod tests {
     fn an_undeclared_device_probes_for_an_accelerator_instead_of_assuming_the_cpu() {
         use crate::native_decode::NativeDecodeDevice;
 
-        let resolved = resolve_native_decode_device(None, &SessionOptions::default()).unwrap();
+        let resolved = resolve_native_decode_device(None, &LoadOptions::default()).unwrap();
 
         if nxrt_ep_cuda::CudaExecutionProvider::is_available(0) {
             assert_eq!(

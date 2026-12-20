@@ -14,7 +14,7 @@ pub(crate) fn admit_native_only_device_backend(
         _ => return Ok(config),
     };
     anyhow::ensure!(
-        config.decode_backend != EngineDecodeBackend::Ort,
+        config.decode_backend == EngineDecodeBackend::Native,
         "{profile} requires the Native backend; select Native execution for the requested device"
     );
     Ok(config)
@@ -26,7 +26,7 @@ pub(crate) fn admit_startup_lora_backend(config: EngineConfig) -> anyhow::Result
         return Ok(config);
     }
     anyhow::ensure!(
-        config.decode_backend != EngineDecodeBackend::Ort,
+        config.decode_backend == EngineDecodeBackend::Native,
         "--lora/--lora-scaled startup registration requires Native CPU low-rank target execution; select --device cpu instead of the unsupported ORT reference path"
     );
     if let Some(device) = &config.native_device {
@@ -47,12 +47,13 @@ pub(crate) fn admit_keyed_weight_backend(
         return Ok(requested);
     }
     anyhow::ensure!(
-        requested != EngineDecodeBackend::Ort,
+        requested == EngineDecodeBackend::Native,
         "graph_weights requires the Native backend; select Native execution or materialize ordinary ONNX external data for the ORT reference backend"
     );
     Ok(EngineDecodeBackend::Native)
 }
 
+#[cfg(test)]
 pub(crate) fn ort_to_native_hint() -> &'static str {
     "ONNX Runtime could not load this model; if it requires native execution, \
      set decode_backend = EngineDecodeBackend::Native"
@@ -63,6 +64,7 @@ pub(crate) fn augment_backend_error<T>(
     backend: EngineDecodeBackend,
 ) -> anyhow::Result<T> {
     let hint = match backend {
+        #[cfg(test)]
         EngineDecodeBackend::Ort => ort_to_native_hint(),
         EngineDecodeBackend::Native => {
             "load Native decoder. Check the reported graph, device and resource requirements"

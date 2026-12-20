@@ -632,7 +632,7 @@ impl PreparedModel {
                     "prepared bare GGUF does not support the explicit Native CUDA plugin; leave the device unset to inherit the admitted placement or prepare a compatible authored ONNX package"
                 );
                 ensure!(
-                    config.decode_backend != EngineDecodeBackend::Ort
+                    config.decode_backend == EngineDecodeBackend::Native
                         && config.native_device.as_ref().is_none_or(
                             |requested| requested == &self.imported.as_ref().unwrap().device
                         ),
@@ -709,7 +709,7 @@ impl PreparedModel {
     pub(crate) fn resolve(
         path: &Path,
         config: &EngineConfig,
-        session_options: &SessionOptions,
+        session_options: &LoadOptions,
         selection: &onnx_model_package::SelectionRequest,
         provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
         control: ModelLoadControl,
@@ -759,7 +759,7 @@ impl PreparedModel {
     pub(super) fn resolve_gguf(
         selection: &GgufSourceSelection,
         config: &EngineConfig,
-        session_options: &SessionOptions,
+        session_options: &LoadOptions,
         provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
         control: ModelLoadControl,
     ) -> anyhow::Result<Arc<Self>> {
@@ -867,7 +867,7 @@ impl PreparedImport {
     fn prepare(
         selection: &GgufSourceSelection,
         config: &EngineConfig,
-        session_options: &SessionOptions,
+        session_options: &LoadOptions,
         provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
         control: &ModelLoadControl,
     ) -> anyhow::Result<Self> {
@@ -876,7 +876,7 @@ impl PreparedImport {
         use nxrt_mobius::gguf;
         use sha2::{Digest, Sha256};
         ensure!(
-            config.decode_backend != EngineDecodeBackend::Ort,
+            config.decode_backend == EngineDecodeBackend::Native,
             "bare GGUF source '{}' requires Native graph import with original Host source ownership; ORT is an explicit reference backend and cannot consume this admitted keyed-source capability",
             path.display()
         );

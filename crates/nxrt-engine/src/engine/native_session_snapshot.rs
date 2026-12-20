@@ -724,7 +724,9 @@ mod tests {
                 native_decode_batch: Some(1),
                 ..EngineConfig::default()
             },
-            nxrt_ort::SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cuda")),
+            crate::engine::LoadOptions::with_execution_provider(
+                nxrt_runtime_config::EpSelection::new("cuda"),
+            ),
         )?;
         let parked = engine.create_session()?;
         let peer = engine.create_session()?;

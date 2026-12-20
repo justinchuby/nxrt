@@ -20,7 +20,9 @@ use nxrt_model_io::DataType;
 use nxrt_model_io::PipelineModelDirectory;
 use nxrt_model_io::Tokenizer;
 use nxrt_model_io::Value;
-use nxrt_ort::{PipelineModels, SessionOptions};
+mod models;
+use crate::engine::LoadOptions;
+pub(crate) use models::WorkflowModels;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -541,7 +543,7 @@ mod dflash_constructor_admission_tests {
                 decode_backend: crate::EngineDecodeBackend::Ort,
                 ..EngineConfig::default()
             },
-            SessionOptions::default(),
+            LoadOptions::default(),
         )
         .err()
         .expect("the empty ONNX loader spy must reject model construction");
@@ -648,7 +650,7 @@ pub(crate) struct WorkflowRuntime {
     /// derived from a session are released before the session itself even if
     /// the explicit `Drop` below were ever removed.
     worker: runtime_state::WorkerRuntimeState,
-    /// §3.2 — the ORT and native handles this worker owns.
+    /// §3.2 — execution resources owned by this worker.
     backend: runtime_state::WorkerBackend,
 }
 
@@ -831,7 +833,7 @@ impl PreparedFileWorkflow {
     pub(crate) fn resolve(
         root: &Path,
         config: &EngineConfig,
-        options: &SessionOptions,
+        options: &LoadOptions,
         selection: &onnx_model_package::SelectionRequest,
     ) -> anyhow::Result<Option<Self>> {
         if !root.is_dir() {
@@ -1282,7 +1284,7 @@ impl WorkflowRuntime {
             Arc::new(governor.memory().clone()),
             &governor.process_memory_manager(),
         )?;
-        let mut models = PipelineModels::hosted(
+        let mut models = WorkflowModels::hosted(
             directory.clone(),
             crate::engine::session_options_with_load_limits(config.onnx_load_limits),
             Some(prepared.tokenizer().clone()),
@@ -1392,19 +1394,19 @@ impl WorkflowRuntime {
     /// engine: a runtime holding its own beside the engine's would let each
     /// believe it had the whole tier to itself, and every reservation would be
     /// counted twice.
-    pub fn from_dir_with_session_options(
+    pub(crate) fn from_dir_with_session_options(
         pipeline_dir: &Path,
         config: EngineConfig,
-        session_options: SessionOptions,
+        session_options: LoadOptions,
     ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
         let config = WorkflowPackageConfig::admit(pipeline_dir, config)?;
         Self::build(pipeline_dir, config, session_options, None)
     }
 
-    pub fn from_dir_with_session_options_and_memory_authority_provider(
+    pub(crate) fn from_dir_with_session_options_and_memory_authority_provider(
         pipeline_dir: &Path,
         config: EngineConfig,
-        session_options: SessionOptions,
+        session_options: LoadOptions,
         provider: Arc<dyn MemoryAuthorityProvider>,
     ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
         let config = WorkflowPackageConfig::admit(pipeline_dir, config)?;
@@ -1430,7 +1432,7 @@ impl WorkflowRuntime {
         workflow: WorkflowSpec,
         decode_backend: EngineDecodeBackend,
         memory_strategy_plan: MemoryStrategyPlan,
-        models: PipelineModels,
+        models: WorkflowModels,
         speculative: Option<nxrt_metadata::SpeculativeContract>,
         session_allocation_scope: crate::ProcessorAllocationScope,
     ) -> anyhow::Result<Self> {
@@ -1470,7 +1472,7 @@ impl WorkflowRuntime {
     fn build(
         pipeline_dir: &Path,
         config: WorkflowPackageConfig,
-        mut session_options: SessionOptions,
+        mut session_options: LoadOptions,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
         let config = config.into_inner();
@@ -1597,16 +1599,6 @@ impl WorkflowRuntime {
             &authority_domain,
             None,
         )?;
-        let mut component_session_options = session_options.clone();
-        component_session_options.graph_capture = false;
-        // Under Native, every component executes on a native `InferenceSession`
-        // (see `native_component`), so building an ORT `Session` for each one is
-        // redundant, pulls in the ORT runtime unnecessarily, double-loads
-        // weights, and misreports the execution provider — and a native-only
-        // operator would make ORT reject the graph at load. Build ORT sessions
-        // only for the ORT backend; under Native, load backend-neutral graph I/O
-        // only (`PipelineAssets::graph_io_metadata`) so the package's I/O
-        // contract stays available without an ORT session.
         let native_device = if decode_backend == EngineDecodeBackend::Native {
             anyhow::ensure!(
                 !matches!(
@@ -1622,22 +1614,8 @@ impl WorkflowRuntime {
         } else {
             None
         };
-        let models = if decode_backend == EngineDecodeBackend::Native {
-            nxrt_model_io::PipelineAssets::load_resolved(
-                directory.clone(),
-                component_session_options.onnx_load_limits,
-            )
-            .map(|assets| PipelineModels::from_assets(assets, component_session_options))
-            .map_err(anyhow::Error::from)
-        } else {
-            PipelineModels::load_resolved_with_component_options(
-                directory.clone(),
-                component_session_options,
-                session_options,
-            )
-            .map_err(anyhow::Error::from)
-        }
-        .map_err(|error| anyhow::anyhow!("Failed to load workflow components: {error}"))?;
+        let models = WorkflowModels::load(directory.clone(), session_options, decode_backend)
+            .map_err(|error| anyhow::anyhow!("Failed to load workflow components: {error}"))?;
 
         let speculative = directory
             .metadata
@@ -2348,7 +2326,7 @@ impl WorkflowRuntime {
             variant,
             self.plan.decode_backend,
             self.plan.memory_strategy_plan.clone(),
-            PipelineModels::hosted(
+            WorkflowModels::hosted(
                 directory,
                 crate::engine::session_options_with_load_limits(
                     self.backend.models.assets.onnx_load_limits,
@@ -2561,7 +2539,7 @@ impl WorkflowRuntime {
         &self.plan.memory_strategy_plan
     }
 
-    pub(crate) fn models(&self) -> &PipelineModels {
+    pub(crate) fn models(&self) -> &WorkflowModels {
         &self.backend.models
     }
 
@@ -2573,20 +2551,25 @@ impl WorkflowRuntime {
         if let Some(native) = self.backend.native_components.as_ref() {
             return native.borrow().device_label().to_string();
         }
-        let mut summaries = self
-            .backend
-            .models
-            .sessions
-            .values()
-            .map(|session| session.execution_provider_status().summary())
-            .collect::<Vec<_>>();
-        summaries.sort();
-        summaries.dedup();
-        if summaries.is_empty() {
-            "native".to_string()
-        } else {
-            summaries.join("; ")
+        #[cfg(test)]
+        {
+            let mut summaries = self
+                .backend
+                .models
+                .sessions
+                .values()
+                .map(|session| session.execution_provider_status().summary())
+                .collect::<Vec<_>>();
+            summaries.sort();
+            summaries.dedup();
+            if summaries.is_empty() {
+                "native".to_string()
+            } else {
+                summaries.join("; ")
+            }
         }
+        #[cfg(not(test))]
+        "native".to_string()
     }
 
     pub fn adapter_lifecycle_diagnostic(&self) -> AdapterLifecycleDiagnostic {
@@ -3049,7 +3032,7 @@ mod speculative_admission_tests {
             WorkflowRuntime::from_dir_with_session_options(
                 &fixture,
                 crate::fixture_engine_config(),
-                SessionOptions::default(),
+                LoadOptions::default(),
             ),
             "WorkflowRuntime::from_dir_with_session_options",
         );
@@ -3062,7 +3045,7 @@ mod speculative_admission_tests {
             WorkflowRuntime::from_dir_with_session_options_and_memory_authority_provider(
                 &fixture,
                 crate::fixture_engine_config(),
-                SessionOptions::default(),
+                LoadOptions::default(),
                 Arc::new(NeverCalledAuthorityProvider),
             ),
             "WorkflowRuntime::from_dir_with_session_options_and_memory_authority_provider",
@@ -3102,7 +3085,7 @@ mod speculative_admission_tests {
                 workflow,
                 EngineDecodeBackend::Ort,
                 MemoryStrategyPlan::unknown(0, None, "candidate-tree admission test"),
-                PipelineModels::hosted(directory, SessionOptions::default(), None),
+                WorkflowModels::hosted(directory, LoadOptions::default(), None),
                 metadata.speculative,
                 crate::ProcessorAllocationScope::standalone(16 * 1024 * 1024),
             ),
@@ -3353,7 +3336,7 @@ impl WorkflowRuntime {
         execution_admission.require_supported()?;
         let mut names = std::collections::BTreeSet::new();
         collect_program_components(&workflow.steps, &mut names);
-        let (native_components, share_ort_sessions) = {
+        let native_components = {
             if let Some(source) = self.worker.hosted_program_sources.borrow().as_ref() {
                 let prepared = source.subset(&names);
                 for name in &names {
@@ -3367,7 +3350,7 @@ impl WorkflowRuntime {
                         );
                     }
                 }
-                (Some(RefCell::new(prepared.build()?)), false)
+                Some(RefCell::new(prepared.build()?))
             } else if let Some(source) = self.backend.native_components.as_ref() {
                 let prepared = source.borrow().prepare_program_sources(&names)?;
                 for name in &names {
@@ -3381,9 +3364,9 @@ impl WorkflowRuntime {
                         );
                     }
                 }
-                (Some(RefCell::new(prepared.build()?)), false)
-            } else if !self.backend.models.sessions.is_empty() {
-                (None, true)
+                Some(RefCell::new(prepared.build()?))
+            } else if self.plan.decode_backend != EngineDecodeBackend::Native {
+                None
             } else {
                 anyhow::bail!(
                     "named workflow has no admitted loaded graph/weight source inventory; reload through the Native Engine source loader"
@@ -3392,13 +3375,7 @@ impl WorkflowRuntime {
         };
         {
             directory.spec.workflow = workflow.clone();
-            let mut models = if share_ort_sessions {
-                self.backend
-                    .models
-                    .shared_session_sibling(directory, &names)
-            } else {
-                self.backend.models.session_free_sibling(directory)
-            };
+            let mut models = self.backend.models.sibling(directory, &names);
             if let Some(set) = &native_components {
                 models
                     .assets

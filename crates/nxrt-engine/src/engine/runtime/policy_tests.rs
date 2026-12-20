@@ -60,7 +60,7 @@ mod canonical_refusal_tests {
             Engine::from_dir_with_session_options(
                 &decoder_package(),
                 crate::fixture_engine_config(),
-                nxrt_ort::SessionOptions::default(),
+                crate::engine::LoadOptions::default(),
             )?,
         ] {
             let workflow = engine

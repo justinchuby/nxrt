@@ -2,7 +2,7 @@
 //! Generation engine.
 //!
 //! The core orchestrator that ties together:
-//! - ORT sessions (model execution)
+//! - Native sessions (model execution)
 //! - KV cache manager (memory)
 //! - Scheduler (batching)
 //! - Logit processors (sampling)
@@ -277,8 +277,7 @@ pub use speculative::{
     SpeculativeProposerContext, SpeculativeStats, TokenEmbedder, argmax,
 };
 
-/// Test fixtures run Native when compiled in, and explicitly select ORT in the
-/// reference-only build. Production defaults and backend refusal are unchanged.
+/// Keep ordinary test fixtures on Native CPU regardless of accelerator settings.
 #[cfg(test)]
 pub(crate) fn fixture_engine_config() -> EngineConfig {
     EngineConfig {
@@ -327,3 +326,8 @@ mod strip_domain;
 
 mod regex_program;
 mod regex_replace;
+
+#[cfg(test)]
+extern crate self as nxrt_engine;
+#[cfg(test)]
+mod native_workflow_parity;

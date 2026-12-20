@@ -154,14 +154,18 @@ fn native_backend_rejects_cuda_without_cuda_feature() {
 
 #[cfg(feature = "native-cuda")]
 fn native_cuda_engine(model_dir: &Path) -> anyhow::Result<Engine> {
-    Engine::from_dir_with_session_options(
+    let engine = Engine::from_dir(
         model_dir,
         EngineConfig {
             decode_backend: EngineDecodeBackend::Native,
             ..EngineConfig::default()
         },
-        nxrt_ort::SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cuda")),
-    )
+    )?;
+    anyhow::ensure!(
+        engine.native_cuda_debug_stats().is_some(),
+        "automatic selection must load the built-in CUDA decoder for this fixture"
+    );
+    Ok(engine)
 }
 
 #[cfg(feature = "native-cuda")]
@@ -184,17 +188,13 @@ fn native_sub4_cuda_fallback_generates_coherent_decode() -> anyhow::Result<()> {
 
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
-    let mut declared = native_cuda_engine(&fixture)?;
-    let mut automatic = Engine::from_dir(&fixture, EngineConfig::default())?;
-
-    for engine in [&mut declared, &mut automatic] {
-        assert_eq!(
-            engine
-                .generate(greedy_request(GeneratePrompt::TokenIds(vec![0, 0]), 3))?
-                .token_ids,
-            vec![1, 1, 1]
-        );
-    }
+    let mut engine = native_cuda_engine(&fixture)?;
+    assert_eq!(
+        engine
+            .generate(greedy_request(GeneratePrompt::TokenIds(vec![0, 0]), 3))?
+            .token_ids,
+        vec![1, 1, 1]
+    );
     Ok(())
 }
 
@@ -221,14 +221,11 @@ fn engine_native_cuda_matches_cpu_tokens() -> anyhow::Result<()> {
 
     let mut cpu = Engine::from_dir(&fixture, config(NativeDecodeDevice::Cpu))?;
     let mut cuda = native_cuda_engine(&fixture)?;
-    let mut automatic_cuda = Engine::from_dir(&fixture, EngineConfig::default())?;
     let cpu_tokens = generate(&mut cpu)?;
     let cuda_tokens = generate(&mut cuda)?;
-    let automatic_tokens = generate(&mut automatic_cuda)?;
 
     assert_eq!(cpu_tokens.len(), 8);
     assert_eq!(cuda_tokens, cpu_tokens);
-    assert_eq!(automatic_tokens, cpu_tokens);
     assert!(cuda_tokens.iter().all(|&token| token == 1));
     Ok(())
 }

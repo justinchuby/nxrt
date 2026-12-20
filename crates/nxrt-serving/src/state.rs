@@ -1308,13 +1308,6 @@ fn build_pipeline_handle(
     authorities: Arc<ServerMemoryAuthorities>,
 ) -> anyhow::Result<ModelHandle> {
     let model_dir = spec.path.as_ref();
-    if config.engine_config.decode_backend == nxrt_engine::EngineDecodeBackend::Ort
-        && matches!(config.parallel, ParallelWorkerCount::Fixed(count) if count.get() > 1)
-    {
-        anyhow::bail!(
-            "the reference backend cannot run a parallel composite pipeline. Use --parallel 1 or select Native execution"
-        );
-    }
 
     let image_pipeline = crate::image_generation::ImagePipelineSpec::from_pipeline(&directory.spec);
     let world_model = crate::world_model::WorldModelSpec::from_pipeline(&directory.spec);

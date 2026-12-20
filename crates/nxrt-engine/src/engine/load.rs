@@ -7,16 +7,11 @@ use crate::memory_authority::{
 };
 use crate::model_f32_weights::F32WeightAllocator;
 
-#[allow(
-    clippy::field_reassign_with_default,
-    reason = "CUDA SessionOptions has private fields; initialize its defaults across feature sets"
-)]
-pub(crate) fn session_options_with_load_limits(
-    limits: nxrt_loader::OnnxLoadLimits,
-) -> SessionOptions {
-    let mut options = SessionOptions::default();
-    options.onnx_load_limits = limits;
-    options
+pub(crate) fn session_options_with_load_limits(limits: nxrt_loader::OnnxLoadLimits) -> LoadOptions {
+    LoadOptions {
+        onnx_load_limits: limits,
+        ..Default::default()
+    }
 }
 
 struct NativeLoadAuthority<'a> {
@@ -57,7 +52,7 @@ impl NativeCpuEngineWorkerFactory {
             Some(prepared) => Engine::from_prepared_impl(
                 Arc::clone(prepared),
                 self.config.clone(),
-                SessionOptions::default(),
+                LoadOptions::default(),
                 false,
                 Some(Arc::clone(&self.authorities)),
                 Some(&self.shared_cpu_derived_weights),
@@ -413,7 +408,7 @@ impl Engine {
         // The decode core owns the package's tokenizer; handing this runtime a
         // second copy would decode the same ids through a different object.
         let session_options = session_options_with_load_limits(*limits);
-        let models = nxrt_ort::PipelineModels::hosted(directory, session_options, None);
+        let models = crate::pipeline::WorkflowModels::hosted(directory, session_options, None);
         Ok(Box::new(crate::pipeline::WorkflowRuntime::hosted(
             model_directory.root.clone(),
             workflow,
@@ -436,7 +431,7 @@ impl Engine {
     /// executor for the package's declared decode step, which is a question
     /// about the contract that step names.
     pub fn from_dir(model_dir: &Path, config: EngineConfig) -> anyhow::Result<Self> {
-        Self::from_directory_entry(model_dir, config, SessionOptions::default(), false, None)
+        Self::from_directory_entry(model_dir, config, LoadOptions::default(), false, None)
     }
     pub fn from_dir_with_memory_authority_provider(
         model_dir: &Path,
@@ -446,15 +441,16 @@ impl Engine {
         Self::from_directory_entry(
             model_dir,
             config,
-            SessionOptions::default(),
+            LoadOptions::default(),
             false,
             Some(provider),
         )
     }
-    pub fn from_dir_with_session_options(
+    #[cfg(test)]
+    pub(crate) fn from_dir_with_session_options(
         model_dir: &Path,
         config: EngineConfig,
-        session_options: SessionOptions,
+        session_options: LoadOptions,
     ) -> anyhow::Result<Self> {
         Self::from_directory_entry(model_dir, config, session_options, true, None)
     }
@@ -463,7 +459,7 @@ impl Engine {
     fn from_directory_entry(
         model_dir: &Path,
         config: EngineConfig,
-        session_options: SessionOptions,
+        session_options: LoadOptions,
         programmatic: bool,
         provider: Option<SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<Self> {
@@ -519,7 +515,7 @@ impl Engine {
     fn from_interpreted_dir(
         model_dir: &Path,
         config: EngineConfig,
-        session_options: SessionOptions,
+        session_options: LoadOptions,
         provider: Option<Arc<dyn MemoryAuthorityProvider>>,
     ) -> anyhow::Result<Box<Self>> {
         anyhow::ensure!(
@@ -537,7 +533,7 @@ impl Engine {
         admit_stateful_ngram_backend(&config.speculative_mode, false)?;
         anyhow::ensure!(
             config.native_state_files != crate::NativeStateFilePolicy::Required
-                || config.decode_backend != EngineDecodeBackend::Ort,
+                || config.decode_backend == EngineDecodeBackend::Native,
             "native_state_files=Required needs complete Native CPU workflow participants; select backend=native rather than the ORT testing reference"
         );
 
@@ -610,7 +606,7 @@ impl Engine {
         Self::from_prepared_impl(
             prepared,
             config,
-            SessionOptions::default(),
+            LoadOptions::default(),
             false,
             None,
             None,
@@ -627,7 +623,7 @@ impl Engine {
         Self::from_prepared_impl(
             prepared,
             config,
-            SessionOptions::default(),
+            LoadOptions::default(),
             false,
             Some(provider),
             None,
@@ -639,7 +635,7 @@ impl Engine {
     fn from_dir_impl(
         model_dir: &Path,
         config: EngineConfig,
-        session_options: SessionOptions,
+        session_options: LoadOptions,
         session_options_are_programmatic: bool,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<Self> {
@@ -672,7 +668,7 @@ impl Engine {
     fn from_prepared_impl(
         prepared: Arc<PreparedModel>,
         config: EngineConfig,
-        session_options: SessionOptions,
+        session_options: LoadOptions,
         session_options_are_programmatic: bool,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
         shared_cpu_derived_weights: Option<&nxrt_ep_cpu::CpuMemoryResources>,
@@ -689,7 +685,7 @@ impl Engine {
                 anyhow::ensure!(
                     !axes.is_empty()
                         && !prepared.is_imported()
-                        && config.decode_backend != EngineDecodeBackend::Ort,
+                        && config.decode_backend == EngineDecodeBackend::Native,
                     "shared KV package load requires nonempty varying axes and a file-backed Native decoder"
                 );
                 anyhow::ensure!(
@@ -839,7 +835,7 @@ impl Engine {
     fn from_prepared_inner(
         prepared: Arc<PreparedModel>,
         mut config: EngineConfig,
-        mut session_options: SessionOptions,
+        mut session_options: LoadOptions,
         session_options_are_programmatic: bool,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
         shared_cpu_derived_weights: Option<&nxrt_ep_cpu::CpuMemoryResources>,
@@ -929,7 +925,7 @@ impl Engine {
         let explicit_cuda = if prepared.is_imported() {
             None
         } else {
-            super::governor::explicit_cuda_selection(&config, &session_options)?
+            super::governor::explicit_cuda_selection(&config)?
         };
         let native_device =
             resolve_native_decode_device(config.native_device.clone(), &session_options)?;
@@ -2403,7 +2399,7 @@ pub(super) fn maybe_fill_hybrid_io_from_graph(
 }
 
 fn package_selection_from_session_options(
-    session_options: &SessionOptions,
+    session_options: &LoadOptions,
     variant: Option<&str>,
 ) -> onnx_model_package::SelectionRequest {
     let execution_provider = session_options.execution_providers.first().map(|provider| {
@@ -2535,7 +2531,7 @@ pub(crate) fn validate_shared_authority_limit(
 }
 
 pub(crate) fn session_device_domain(
-    session_options: &SessionOptions,
+    session_options: &LoadOptions,
 ) -> anyhow::Result<DeviceCompatibilityDomain> {
     let Some(provider) = session_options
         .execution_providers
@@ -3792,7 +3788,7 @@ mod decode_core_coverage_tests {
             crate::pipeline::PreparedFileWorkflow::resolve(
                 root.path(),
                 &hosted_pcm_config(),
-                &SessionOptions::default(),
+                &LoadOptions::default(),
                 &onnx_model_package::SelectionRequest::default()
             )?
             .is_none()
@@ -3818,7 +3814,7 @@ mod decode_core_coverage_tests {
             crate::pipeline::PreparedFileWorkflow::resolve(
                 root.path(),
                 &hosted_pcm_config(),
-                &SessionOptions::default(),
+                &LoadOptions::default(),
                 &onnx_model_package::SelectionRequest::default()
             )?
             .is_none()
@@ -3830,7 +3826,7 @@ mod decode_core_coverage_tests {
         let error = match crate::pipeline::PreparedFileWorkflow::resolve(
             root.path(),
             &hosted_pcm_config(),
-            &SessionOptions::default(),
+            &LoadOptions::default(),
             &onnx_model_package::SelectionRequest::default(),
         ) {
             Err(error) => error,
@@ -3845,7 +3841,7 @@ mod decode_core_coverage_tests {
             crate::pipeline::PreparedFileWorkflow::resolve(
                 root.path(),
                 &hosted_pcm_config(),
-                &SessionOptions::default(),
+                &LoadOptions::default(),
                 &onnx_model_package::SelectionRequest::default()
             )?
             .is_some()
@@ -4025,8 +4021,12 @@ mod pool_sizing_tests {
 
         let environment = Environment::new("onnx-genai-engine-native-kv-geometry-test")
             .map_err(|e| anyhow::anyhow!("Failed to create ORT environment: {e}"))?;
-        let session = Session::new(&environment, &model_path, SessionOptions::default())
-            .map_err(|e| anyhow::anyhow!("Failed to load ORT fixture session: {e}"))?;
+        let session = Session::new(
+            &environment,
+            &model_path,
+            nxrt_ort::SessionOptions::default(),
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to load ORT fixture session: {e}"))?;
         let ort_kv_model =
             infer_kv_model_info(&session, Some(&io), config.page_size, config.kv_cache_dtype)?
                 .context("ORT fixture session should expose KV geometry")?;

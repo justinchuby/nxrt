@@ -380,7 +380,7 @@ fn explicit_native_cuda_resolves_and_runs_a_named_decoder() -> anyhow::Result<()
     };
     let authority =
         crate::DeviceMemoryAuthority::new(crate::DeviceCompatibilityDomain::Cuda(0), 64 << 20);
-    let spec = crate::engine::governor::explicit_cuda_selection(&config, &Default::default())?
+    let spec = crate::engine::governor::explicit_cuda_selection(&config)?
         .context("explicit Native CUDA did not resolve to a strict Device plugin")?
         .spec(authority.clone())?;
     let directory = tempfile::tempdir()?;
