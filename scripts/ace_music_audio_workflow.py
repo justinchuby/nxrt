@@ -566,9 +566,15 @@ def audio_models(*, textproto=False):
     }
 
 
-def stream_geometry(decoder, first_chunk):
-    chunk = decoder.get("chunk_frames", 128)
+def stream_geometry(decoder, first_chunk, stream_chunk=None):
+    capacity = decoder.get("chunk_frames", 128)
     overlap = decoder.get("chunk_overlap", 32)
+    chunk = capacity if stream_chunk is None else stream_chunk
+    if not overlap < chunk <= capacity:
+        raise ValueError(
+            f"--stream-chunk-frames must exceed decoder overlap {overlap} "
+            f"and be at most {capacity}, got {chunk}"
+        )
     first = chunk if first_chunk is None else first_chunk
     if not overlap < first <= chunk:
         raise ValueError(
@@ -578,11 +584,11 @@ def stream_geometry(decoder, first_chunk):
     return chunk, overlap, first
 
 
-def pipeline_windows(stream, out_dir, decoder, first_chunk=None):
+def pipeline_windows(stream, out_dir, decoder, first_chunk=None, *, stream_chunk=None):
     """Publish only stable rows. Each denoising pass unlocks one codec chunk."""
     import copy
 
-    chunk, overlap, first = stream_geometry(decoder, first_chunk)
+    chunk, overlap, first = stream_geometry(decoder, first_chunk, stream_chunk)
     hop = chunk - overlap
     window = chunk + REDO
     condition, source, prompt, lyrics, plan, denoise, codec = copy.deepcopy(
@@ -599,7 +605,8 @@ def pipeline_windows(stream, out_dir, decoder, first_chunk=None):
             lambda op, *args: _open_window(op, *args, window, hop, first + REDO),
         ),
     ]
-    if first != chunk:
+    # Buffered rendering still uses the original decoder geometry.
+    if first != chunk or chunk != decoder.get("chunk_frames", 128):
         helpers.append(
             (
                 codec["steps"][0],
