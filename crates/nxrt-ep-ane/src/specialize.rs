@@ -6,6 +6,8 @@ use half::f16;
 use nxrt_ir::{DataType, Graph, Node, TensorData, ValueId, WeightRef};
 use std::collections::{HashMap, HashSet};
 
+mod fourier;
+pub(super) use fourier::Fourier;
 mod movement;
 mod regions;
 mod vision;
@@ -527,7 +529,7 @@ fn build(g: &Graph) -> Result<lower::Plan> {
             [a, b, d, e] => c.b.placeholder([a, b, d, e], Float32)?,
             _ => return Err("expected rank 1..4 FP32 input".into()),
         };
-        inputs.insert(t, slot);
+        inputs.insert(t, (slot, None));
         c.values.insert(id, t);
     }
     for id in order {
@@ -561,6 +563,15 @@ fn build(g: &Graph) -> Result<lower::Plan> {
             )
             .into());
         }
+        // Match only after ordinary lowering validated every operator and shape.
+        // The native builder prunes the replaced path from the requested outputs.
+        let t = if let Some((slot, fourier)) = Fourier::detect(g, n, out) {
+            let port = c.b.placeholder([1, shape[1]], Float32)?;
+            inputs.insert(port, (slot, Some(fourier)));
+            port
+        } else {
+            t
+        };
         c.values.insert(out, t);
     }
     let outputs = g

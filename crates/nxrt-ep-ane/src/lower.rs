@@ -10,7 +10,7 @@ mod tree;
 
 pub(super) struct Plan {
     pub graph: Builder,
-    pub inputs: HashMap<Tensor, usize>,
+    pub inputs: HashMap<Tensor, (usize, Option<super::specialize::Fourier>)>,
     pub outputs: Vec<Tensor>,
 }
 
@@ -184,7 +184,7 @@ pub(super) fn plan(g: &Graph, materialize: bool) -> Result<Plan> {
                         .get(&value)
                         .ok_or_else(|| error(format!("unbound input {value:?} at {id:?}")))?;
                     let t = source(&b, &dims, None)?;
-                    inputs.insert(t, i);
+                    inputs.insert(t, (i, None));
                     t
                 };
                 tensors.insert(value, t);

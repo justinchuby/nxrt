@@ -179,9 +179,35 @@ of FP16 scores per tile and at most 64 tiles. When the split divides
 heads evenly and the tile budget allows, each head group uses two query
 chunks to reduce the live key and value footprint. Every row retains all keys.
 
-The end-to-end numerical check used a CPU text encoder and host Euler
-updates. It did not test an all-ANE pipeline or
-automatic plugin placement.
+The FP32 interface stages singleton Fourier features on the host when a
+scalar times an immutable frequency row feeds paired sine and cosine
+branches concatenated along the last axis. Computing the angles in FP32
+avoids rounding the phase before evaluating the periodic functions. The
+EP writes the bounded feature row directly into the input IOSurface and
+shares that binding within a wave. Other live consumers retain their
+original graph dependencies. The compiled graph still uses FP16 compute.
+
+To replay the 512 × 512 image regression from the repository root, set
+`SD` to the export above and use a fresh fixture directory. The generator
+uses NumPy and ONNX Runtime CPU with the original graphs. The hardware test
+uses the saved initial latent, CLIP context and Euler schedule for 20 steps
+of guidance at 7.5. The host updates the latent between ANE calls. The test
+exercises the explicit provider API independently of session placement.
+
+```sh
+python3 crates/nxrt-ep-ane/tests/diffusion_reference.py \
+  "$SD/text_encoder/model.onnx" "$SD/unet/model.onnx" \
+  "$SD/vae_decoder/model.onnx" /tmp/sd15-reference
+NXRT_ANE_MODEL="$SD/unet/model.onnx" NXRT_ANE_IO=/tmp/sd15-reference \
+NXRT_ANE_DECODER="$SD/vae_decoder/model.onnx" \
+cargo test -p nxrt-ep-ane --test graph -- --ignored --exact guided_diffusion_image --nocapture
+```
+
+The fixture checks mean absolute error on unclipped decoder outputs,
+globally and in every 64 × 64 tile. On M5 Ultra the old and new global
+errors were 0.0224 and 0.0117. Worst-tile errors were 0.1726 and 0.0710.
+The thresholds cover this fixed trajectory. Reduced precision can still
+change details on other seeds, so compare multiple prompts separately.
 
 ### Waveform models
 

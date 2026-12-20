@@ -5,16 +5,16 @@ use nxrt_ep_api::{DevicePtr, DevicePtrMut, ExecutionProvider, TensorMut, TensorV
 use nxrt_ir::{DataType::Float32, DeviceId, compute_contiguous_strides};
 use std::{fs, io::Write, time::Instant};
 
-#[test]
-#[ignore = "requires Apple Silicon and NXRT_ANE_MODEL and NXRT_ANE_IO directory with raw input"]
-fn strict_graph() -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::env::var("NXRT_ANE_MODEL")?;
+fn prepared_graph(
+    path: &str,
+    shape: Option<&str>,
+) -> Result<nxrt_ir::Graph, Box<dyn std::error::Error>> {
     let mut limits = nxrt_loader::OnnxLoadLimits::default();
     if let Ok(items) = std::env::var("NXRT_ANE_PROTO_ITEMS") {
         limits.proto_items = items.parse()?;
     }
     use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
-    let (mut g, weights) = nxrt_loader::load_model_with_weights(&path, &limits)?;
+    let (mut g, weights) = nxrt_loader::load_model_with_weights(path, &limits)?;
     // Retain mapped backing for external data, without copying parameter payloads.
     for (_, weight) in g.initializers_mut() {
         if let nxrt_ir::WeightRef::External { dtype, dims, .. } = weight {
@@ -33,7 +33,7 @@ fn strict_graph() -> Result<(), Box<dyn std::error::Error>> {
             .collect::<std::collections::HashSet<_>>();
         g.retain_inputs(|v| !overrides.contains(&v));
     }
-    if let Ok(shape) = std::env::var("NXRT_ANE_INPUT_SHAPE") {
+    if let Some(shape) = shape {
         let shapes = shape.split(';').collect::<Vec<_>>();
         if shapes.len() != g.inputs().len() {
             return Err("supply one semicolon-separated shape per graph input".into());
@@ -84,6 +84,14 @@ fn strict_graph() -> Result<(), Box<dyn std::error::Error>> {
     nxrt_optimizer::StandardOpFusion::new().run(&mut g, &PassContext::new())?;
     nxrt_optimizer::DeadNodeElimination.run(&mut g, &PassContext::new())?;
     println!("standard opset {:?}", g.opset_import(""));
+    Ok(g)
+}
+
+#[test]
+#[ignore = "requires Apple Silicon and NXRT_ANE_MODEL and NXRT_ANE_IO directory with raw input"]
+fn strict_graph() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::var("NXRT_ANE_MODEL")?;
+    let g = prepared_graph(&path, std::env::var("NXRT_ANE_INPUT_SHAPE").ok().as_deref())?;
     let ep = AneExecutionProvider;
     let start = Instant::now();
     if g.inputs().is_empty() {
@@ -187,5 +195,117 @@ fn strict_graph() -> Result<(), Box<dyn std::error::Error>> {
     }
     times.sort();
     println!("whole partition p50 {:?} p95 {:?}", times[50], times[95]);
+    Ok(())
+}
+
+// Replay the complete feedback loop. A small change to a noise prediction
+// can accumulate over twenty steps and remove a local feature in the image.
+#[test]
+#[ignore = "requires Apple Neural Engine and diffusion_reference.py fixtures"]
+fn guided_diffusion_image() -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_ane::{AneProgramCache, Invocation};
+    use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+    let dir = std::path::PathBuf::from(std::env::var("NXRT_ANE_IO")?);
+    let read = |name: &str, count: usize| -> std::io::Result<Vec<f32>> {
+        let bytes = fs::read(dir.join(name))?;
+        assert_eq!(bytes.len(), count * 4, "incorrect fixture size for {name}");
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect())
+    };
+    const N: usize = 4 * 64 * 64;
+    const C: usize = 77 * 768;
+    const IMAGE: usize = 3 * 512 * 512;
+    let mut x = read("latent.f32", N)?;
+    let context = read("context.f32", 2 * C)?;
+    let schedule = read("schedule.f32", 60)?;
+    let reference = read("image.f32", IMAGE)?;
+    let unet = Arc::new(prepared_graph(
+        &std::env::var("NXRT_ANE_MODEL")?,
+        Some("1,4,64,64;1;1,77,768"),
+    )?);
+    let mut cache = AneProgramCache::default();
+    let program = cache.prepare(&unet, NonZeroUsize::new(2).unwrap())?;
+    let mut scaled = vec![0f32; N];
+    let mut predictions = [(); 2].map(|_| vec![0f32; N]);
+    const SHAPE: &[usize] = &[1, 4, 64, 64];
+    const STRIDES: &[i64] = &[16384, 4096, 64, 1];
+    fn view<'a>(x: &'a [f32], shape: &'a [usize], strides: &'a [i64]) -> TensorView<'a> {
+        assert_eq!(x.len(), shape.iter().product::<usize>());
+        TensorView::new(
+            DevicePtr(x.as_ptr().cast()),
+            Float32,
+            shape,
+            strides,
+            DeviceId::cpu(),
+        )
+    }
+    for step in schedule.chunks_exact(3) {
+        for (dst, v) in scaled.iter_mut().zip(&x) {
+            *dst = *v / step[1];
+        }
+        let feeds = [0, 1].map(|i| {
+            [
+                view(&scaled, SHAPE, STRIDES),
+                view(&step[..1], &[1], &[1]),
+                view(
+                    &context[i * C..(i + 1) * C],
+                    &[1, 77, 768],
+                    &[59136, 768, 1],
+                ),
+            ]
+        });
+        let mut outputs = predictions.each_mut().map(|y| {
+            [TensorMut::new(
+                DevicePtrMut(y.as_mut_ptr().cast()),
+                Float32,
+                SHAPE,
+                STRIDES,
+                DeviceId::cpu(),
+            )]
+        });
+        let mut jobs = feeds
+            .iter()
+            .zip(&mut outputs)
+            .map(|(inputs, outputs)| Invocation { inputs, outputs })
+            .collect::<Vec<_>>();
+        program.execute_staggered(&mut jobs, Duration::from_micros(250))?;
+        let [negative, positive] = &predictions;
+        for (i, v) in x.iter_mut().enumerate() {
+            *v += step[2] * (negative[i] + 7.5 * (positive[i] - negative[i]));
+            assert!(v.is_finite(), "nonfinite latent at timestep {}", step[0]);
+        }
+    }
+    drop(cache);
+    drop(unet);
+    for v in &mut x {
+        *v /= 0.18215;
+    }
+    let decoder = prepared_graph(&std::env::var("NXRT_ANE_DECODER")?, Some("1,4,64,64"))?;
+    let kernel = AneExecutionProvider.compile_fp32_with_fp16_compute(&decoder)?;
+    let mut image = vec![f32::NAN; IMAGE];
+    let dst = TensorMut::new(
+        DevicePtrMut(image.as_mut_ptr().cast()),
+        Float32,
+        &[1, 3, 512, 512],
+        &[786432, 262144, 512, 1],
+        DeviceId::cpu(),
+    );
+    kernel.execute(&[view(&x, SHAPE, STRIDES)], &mut [dst])?;
+    // Check every 64x64 tile so smooth backgrounds cannot hide a missing detail.
+    let mut tiles = [0f64; 64];
+    for (i, (a, b)) in image.iter().zip(reference).enumerate() {
+        let e = f64::from((*a - b).abs());
+        assert!(e.is_finite());
+        tiles[(i / 512 % 512) / 64 * 8 + (i % 512) / 64] += e / (3. * 64. * 64.);
+    }
+    let mean = tiles.iter().sum::<f64>() / 64.;
+    let worst = tiles.into_iter().fold(0., f64::max);
+    println!("decoded MAE {mean}, worst tile MAE {worst}");
+    assert!(
+        mean < 0.02 && worst < 0.12,
+        "decoded MAE {mean}, worst tile {worst}"
+    );
     Ok(())
 }

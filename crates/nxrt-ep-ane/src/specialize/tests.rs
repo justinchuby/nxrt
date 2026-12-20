@@ -1148,3 +1148,94 @@ fn check_attention_tiles(heads: usize, rows: usize) {
         );
     }
 }
+
+fn fourier_pair(runtime_weight: bool) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1]));
+    g.add_input(x);
+    let axes = weight(&mut g, DataType::Int64, &[1], &[0i64]);
+    let row = op(&mut g, "Unsqueeze", &[x, axes], &[1, 1], &[]);
+    let frequencies = weight(
+        &mut g,
+        DataType::Float32,
+        &[1, 3],
+        &[0.94537f32, 0.5002, -0.24433],
+    );
+    if runtime_weight {
+        g.add_input(frequencies);
+    }
+    let phase = op(&mut g, "Mul", &[row, frequencies], &[1, 3], &[]);
+    let [s, c] = ["Sin", "Cos"].map(|kind| op(&mut g, kind, &[phase], &[1, 3], &[]));
+    for pair in [[s, c], [c, s]] {
+        let features = op(
+            &mut g,
+            "Concat",
+            &pair,
+            &[1, 6],
+            &[("axis", Attribute::Int(-1))],
+        );
+        let y = op(&mut g, "Neg", &[features], &[1, 6], &[]);
+        g.add_output(y);
+    }
+    g
+}
+
+#[test]
+fn fourier_features_require_immutable_frequencies() {
+    for runtime in [false, true] {
+        let plan = build(&fourier_pair(runtime)).unwrap();
+        assert_eq!(
+            plan.inputs.values().filter(|(_, f)| f.is_some()).count(),
+            if runtime { 0 } else { 2 }
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn fourier_features_preserve_phase_and_distinct_bindings() {
+    use crate::{AneProgramCache, Invocation};
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::DeviceId;
+    use std::{num::NonZeroUsize, sync::Arc};
+    let graph = Arc::new(fourier_pair(false));
+    let mut cache = AneProgramCache::default();
+    let program = cache
+        .prepare(&graph, NonZeroUsize::new(2).unwrap())
+        .unwrap();
+    for x in [999.125f32, 0.0, -812.25] {
+        let inputs = [TensorView::new(
+            DevicePtr(std::ptr::from_ref(&x).cast()),
+            DataType::Float32,
+            &[1],
+            &[1],
+            DeviceId::cpu(),
+        )];
+        let mut data = [[[f32::NAN; 6]; 2]; 2];
+        let mut outputs = data.each_mut().map(|lane| {
+            lane.each_mut().map(|row| {
+                TensorMut::new(
+                    DevicePtrMut(row.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &[1, 6],
+                    &[6, 1],
+                    DeviceId::cpu(),
+                )
+            })
+        });
+        let mut jobs = outputs.each_mut().map(|outputs| Invocation {
+            inputs: &inputs,
+            outputs,
+        });
+        program.execute(&mut jobs).unwrap();
+        for lane in data {
+            for (i, w) in [0.94537, 0.5002, -0.24433].into_iter().enumerate() {
+                let (s, c) = (x * w).sin_cos();
+                for (row, first, last) in [(lane[0], s, c), (lane[1], c, s)] {
+                    assert!((row[i] + first).abs() < 0.001 && (row[i + 3] + last).abs() < 0.001);
+                }
+            }
+        }
+    }
+}
