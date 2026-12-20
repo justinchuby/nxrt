@@ -8,7 +8,6 @@ struct Port {
     output: usize,
     rows: usize,
     depth: usize,
-    src: Vec<f32>,
     dst: Vec<f32>,
     input_stride: Vec<i64>,
     output_stride: Vec<i64>,
@@ -172,7 +171,7 @@ impl Bucket {
                 result_ids[output] = delta;
                 g.value_mut(x).set_shape(static_shape(xs));
 
-                let Some(len) = b
+                let Some(_len) = b
                     .checked_mul(h)
                     .and_then(|n| n.checked_mul(d))
                     .and_then(|n| n.checked_mul(cap + 1))
@@ -185,7 +184,6 @@ impl Bucket {
                     output,
                     rows: b * h,
                     depth: d,
-                    src: vec![0.; len - b * h * d],
                     dst: vec![0.; b * h * d],
                     input_stride: compute_contiguous_strides(&xs)
                         .map_err(|e| invalid(e.to_string()))?,
@@ -351,25 +349,43 @@ impl Bucket {
                     "Drift KV requires dense host FP32 past and present tensors",
                 ));
             }
+            // Use the device's host-visible allocation directly. Its address
+            // stays registered with the Metal backend across decode calls.
+            let exec = self
+                .kernel
+                .execution
+                .get_mut()
+                .map_err(|_| invalid("Drift KV execution lock poisoned"))?;
+            let buffer = match exec.history.entry(p.input) {
+                std::collections::hash_map::Entry::Occupied(v) => v.into_mut(),
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    let mut buffer = exec
+                        .device
+                        .allocate(p.rows * self.cap * p.depth * 4, true)?;
+                    buffer.host_bytes()?.fill(0);
+                    v.insert(buffer)
+                }
+            };
+            let storage = buffer.host_bytes()?;
             for row in 0..p.rows {
                 // Never let a masked value from a longer request poison a new
                 // reduction with NaN, even when it has a zero attention score.
                 if past < populated {
-                    p.src
-                        [(row * self.cap + past) * p.depth..(row * self.cap + populated) * p.depth]
-                        .fill(0.);
+                    storage[(row * self.cap + past) * p.depth * 4
+                        ..(row * self.cap + populated) * p.depth * 4]
+                        .fill(0);
                 }
                 // SAFETY: validated contiguous past and disjoint owned padded rows.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         x.data_ptr::<u8>().add(row * past * p.depth * 4),
-                        p.src.as_mut_ptr().add(row * self.cap * p.depth).cast(),
+                        storage.as_mut_ptr().add(row * self.cap * p.depth * 4),
                         past * p.depth * 4,
                     );
                 }
             }
             feeds[p.input] = TensorView::new(
-                DevicePtr(p.src.as_ptr().cast()),
+                DevicePtr(storage.as_ptr().cast()),
                 DataType::Float32,
                 &self.kernel.input_shapes[p.input].1,
                 &p.input_stride,
@@ -407,12 +423,21 @@ impl Bucket {
         self.kernel.execute(&feeds, &mut outs)?;
         for p in &self.ports {
             let y = outputs[p.output].data_ptr_mut::<u8>();
+            let storage = self
+                .kernel
+                .execution
+                .get_mut()
+                .map_err(|_| invalid("Drift KV execution lock poisoned"))?
+                .history
+                .get_mut(&p.input)
+                .ok_or_else(|| invalid("missing staged Drift KV history"))?
+                .host_bytes()?;
             for row in 0..p.rows {
                 // SAFETY: validated present shape [batch,heads,past+1,depth]. The
                 // separate delta buffer holds one contiguous token per head.
                 unsafe {
                     let dst = y.add(row * (past + 1) * p.depth * 4);
-                    let src = p.src.as_ptr().add(row * self.cap * p.depth);
+                    let src = storage.as_ptr().add(row * self.cap * p.depth * 4);
                     std::ptr::copy_nonoverlapping(src.cast(), dst, past * p.depth * 4);
                     std::ptr::copy_nonoverlapping(
                         p.dst.as_ptr().add(row * p.depth).cast(),

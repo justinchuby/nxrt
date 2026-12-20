@@ -14116,6 +14116,7 @@ fn prepare_graph_kernel(
         state_pairs,
         index_status,
         execution: Mutex::new(GraphExecution {
+            history: HashMap::new(),
             device,
             executable,
             resident: vec![false; inputs.len()],
@@ -14176,6 +14177,8 @@ struct GraphKernel {
 }
 
 struct GraphExecution {
+    // Owned by the same device and protected by the specialization lock.
+    history: HashMap<usize, Buffer<'static>>,
     resident: Vec<bool>,
     device: Device,
     executable: Executable,
@@ -14318,6 +14321,7 @@ impl Kernel for GraphKernel {
             row_bindings,
             recurrent,
             mappings,
+            ..
         } = &mut *execution;
         let input_started = graph_timer();
         let mut reusable_states = HashMap::new();
