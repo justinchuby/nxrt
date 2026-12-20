@@ -4,14 +4,17 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use nxrt_ep_api::{EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView};
+use nxrt_ep_api::{
+    EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView,
+    device_recording::{DeviceRecording, DeviceRecordingKernel},
+};
 use nxrt_ir::graph_rewrite::{self, ClosedReplacement, OptimizationPass, PassContext};
 use nxrt_ir::pattern::{
     BoundaryPolicy, Match, MatchBudgetScope, MatchOptions, MatchSession, Pattern,
 };
 use nxrt_ir::{Attribute, DataType, DeviceId, Dim, Graph, Node, Value, ValueId, WeightRef};
 
-use crate::hip::{HipKernel, overlaps, ptr_arg};
+use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
 
 const DOMAIN: &str = "pkg.nxrt._private.amdgpu";
 const OP: &str = "RotaryPhase";
@@ -19,6 +22,7 @@ const VERSION: u64 = 1;
 const THREADS: u32 = 128;
 const FLOAT: DataType = DataType::Float32;
 const POSITIONS: DataType = DataType::Int64;
+pub(crate) const SOURCE: &str = concat!(include_str!("rotary_phase.hip"), "\0");
 
 static PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
     Pattern::parse_ort(
@@ -243,6 +247,48 @@ fn unavailable(reason: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("AMD GPU rotary phase: {reason}"))
 }
 
+pub(crate) fn replay_width(graph: &Graph, node: &Node, opset: u64) -> Result<usize> {
+    check_node(graph, node, opset)?;
+    let ([Some(positions), Some(frequency)], [Some(cosine), Some(sine)]) =
+        (node.inputs(), node.outputs())
+    else {
+        return Err(unavailable(
+            "bind the ordered retained rotary operands and results",
+        ));
+    };
+    if !graph.inputs().contains(positions)
+        || graph.is_initializer(*positions)
+        || graph.value(*positions).producer().is_some()
+        || graph.inputs().contains(frequency)
+        || graph.initializer(*frequency).is_none()
+        || graph.value(*frequency).producer().is_some()
+    {
+        return Err(unavailable(
+            "retained rotary phase needs live Host positions and an immutable Compile-owned frequency vector",
+        ));
+    }
+    for (result, slot) in [(cosine, 1), (sine, 2)] {
+        let uses = graph.uses(*result);
+        if graph.outputs().contains(result)
+            || uses.is_empty()
+            || uses.iter().any(|&(user, operand)| {
+                let user = graph.node(user);
+                operand != slot
+                    || !crate::rotary_embedding::matches(user)
+                    || !matches!(user.inputs(), [Some(_), c, s]
+                        if *c == Some(*cosine) && *s == Some(*sine))
+            })
+        {
+            return Err(unavailable(
+                "retain cosine and sine only as ordered private scratch for their exact RotaryEmbedding consumers",
+            ));
+        }
+    }
+    graph.value(*frequency).shape()[0]
+        .as_static()
+        .ok_or_else(|| unavailable("bind a statically certified rotary frequency width"))
+}
+
 fn geometry(inputs: &[TensorMetadata<'_>]) -> Result<([usize; 3], usize, u32)> {
     let [positions, frequency] = inputs else {
         return Err(unavailable("bind positions and frequency"));
@@ -280,6 +326,26 @@ fn geometry(inputs: &[TensorMetadata<'_>]) -> Result<([usize; 3], usize, u32)> {
 pub(crate) struct RotaryPhase {
     pub(crate) kernel: Arc<HipKernel>,
     pub(crate) device: DeviceId,
+    pub(crate) retained: Option<(GraphApi, usize)>,
+}
+
+impl RotaryPhase {
+    pub(crate) fn replay_width(&self) -> Option<usize> {
+        self.retained
+            .filter(|_| self.kernel.replay_supported())
+            .map(|(_, width)| width)
+    }
+
+    fn check_replay_geometry(&self, shape: [usize; 3], count: usize) -> Result<()> {
+        if let Some((_, width)) = self.retained
+            && (shape[2] != width || count == 0)
+        {
+            return Err(unavailable(format!(
+                "bind nonempty retained phase with compiled width {width}, got {shape:?}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Kernel for RotaryPhase {
@@ -291,11 +357,56 @@ impl Kernel for RotaryPhase {
         &self,
         inputs: &[TensorMetadata<'_>],
     ) -> Result<Option<Vec<Vec<usize>>>> {
-        let (output, _, _) = geometry(inputs)?;
+        let (output, count, _) = geometry(inputs)?;
+        self.check_replay_geometry(output, count)?;
         Ok(Some(vec![output.to_vec(), output.to_vec()]))
     }
 
+    fn device_recording(&self) -> Option<&dyn DeviceRecordingKernel> {
+        self.retained.map(|_| self as &dyn DeviceRecordingKernel)
+    }
+
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        if self.retained.is_some() {
+            return Err(unavailable(
+                "direct execution is disabled for retained rotary phase",
+            ));
+        }
+        self.execute_bound(inputs, outputs, None)
+    }
+}
+
+impl DeviceRecordingKernel for RotaryPhase {
+    fn begin_recording(&self, stream: std::num::NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
+        let (api, _) = self
+            .retained
+            .ok_or_else(|| unavailable("ordinary rotary phase cannot record"))?;
+        InvocationGraph::for_partition(&self.kernel, api, stream)
+    }
+
+    unsafe fn record(
+        &self,
+        recording: &mut dyn DeviceRecording,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+    ) -> Result<()> {
+        let recording = InvocationGraph::from_recording(recording)?;
+        if self.retained.is_none() || !recording.is_retained() {
+            return Err(unavailable(
+                "use the certified Native retained rotary phase route",
+            ));
+        }
+        self.execute_bound(inputs, outputs, Some(recording))
+    }
+}
+
+impl RotaryPhase {
+    fn execute_bound(
+        &self,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+        recording: Option<&mut InvocationGraph>,
+    ) -> Result<()> {
         let ([positions, frequency], [cosine, sine]) = (inputs, outputs) else {
             return Err(unavailable("bind positions, frequency, cosine and sine"));
         };
@@ -303,6 +414,7 @@ impl Kernel for RotaryPhase {
             TensorMetadata::new(positions.dtype, positions.shape, !positions.is_absent()),
             TensorMetadata::new(frequency.dtype, frequency.shape, !frequency.is_absent()),
         ])?;
+        self.check_replay_geometry(shape, count)?;
         for input in inputs {
             input.validate()?;
             if input.device != self.device || !input.is_contiguous() {
@@ -364,6 +476,19 @@ impl Kernel for RotaryPhase {
             ptr_arg(&mut count),
             ptr_arg(&mut width),
         ];
+        if let Some(recording) = recording {
+            // SAFETY: The original phase ABI is unchanged. The retained
+            // host owns both checked outputs and inputs through its fence.
+            return unsafe {
+                self.kernel.record_graph_node(
+                    recording,
+                    "retained rotary phase",
+                    blocks,
+                    THREADS,
+                    &mut args,
+                )
+            };
+        }
         // SAFETY: ABI, device, extent, alignment and disjointness were checked;
         // launch synchronizes before the device borrows end.
         unsafe { self.kernel.launch(blocks, THREADS, &mut args) }

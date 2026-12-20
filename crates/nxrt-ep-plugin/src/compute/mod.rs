@@ -603,9 +603,93 @@ impl ExportedComputeInfo {
                     trailing_width,
                 })
             }
-
             _ => None,
         }
+    }
+
+    /// Certify two ordered independently allocated results sized from one
+    /// boundary input, with the other operand owned by Compile.
+    #[doc(hidden)]
+    pub fn replay_scratch_pair_from_weighted_input(
+        &self,
+        entry: usize,
+        trailing_width: usize,
+    ) -> Option<[nxrt_ep_api::device_recording::ReplayScratchSpec; 2]> {
+        let routing = self.routing.as_ref()?;
+        let (
+            [NodeInputSource::Ort(input), NodeInputSource::Weight(_)],
+            [
+                NodeOutputSink::Buffer(first),
+                NodeOutputSink::Buffer(second),
+            ],
+            [first_dtype, second_dtype],
+        ) = (
+            routing.input_sources.get(entry)?.as_slice(),
+            routing.output_sinks.get(entry)?.as_slice(),
+            self.entries.get(entry)?.output_dtypes.as_slice(),
+        )
+        else {
+            return None;
+        };
+        if trailing_width == 0
+            || first.checked_add(1) != Some(*second)
+            || first_dtype != second_dtype
+        {
+            return None;
+        }
+        Some(
+            [*first, *second].map(|slot| nxrt_ep_api::device_recording::ReplayScratchSpec {
+                slot,
+                source_input: *input,
+                onnx_dtype: first_dtype.to_onnx(),
+                trailing_width,
+            }),
+        )
+    }
+
+    /// Return the exact three certified source slots in compiled operand
+    /// order, and a new result with the first source's shape geometry.
+    #[doc(hidden)]
+    pub fn replay_scratch_from_three_prior(
+        &self,
+        entry: usize,
+        prior: &[nxrt_ep_api::device_recording::ReplayScratchSpec],
+    ) -> Option<(
+        [nxrt_ep_api::device_recording::ReplayScratchSpec; 3],
+        nxrt_ep_api::device_recording::ReplayScratchSpec,
+    )> {
+        let routing = self.routing.as_ref()?;
+        let (
+            [
+                NodeInputSource::Buffer(a),
+                NodeInputSource::Buffer(b),
+                NodeInputSource::Buffer(c),
+            ],
+            [NodeOutputSink::Buffer(slot)],
+            [dtype],
+        ) = (
+            routing.input_sources.get(entry)?.as_slice(),
+            routing.output_sinks.get(entry)?.as_slice(),
+            self.entries.get(entry)?.output_dtypes.as_slice(),
+        )
+        else {
+            return None;
+        };
+        if *slot != prior.len() || a == b || a == c || b == c {
+            return None;
+        }
+        let [Some(a), Some(b), Some(c)] = [a, b, c].map(|&index| {
+            prior
+                .get(index)
+                .copied()
+                .filter(|spec| spec.slot == index && spec.onnx_dtype == dtype.to_onnx())
+        }) else {
+            return None;
+        };
+        Some((
+            [a, b, c],
+            nxrt_ep_api::device_recording::ReplayScratchSpec { slot: *slot, ..a },
+        ))
     }
 
     /// Inherit only shape geometry from a previously certified scratch slot,

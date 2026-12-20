@@ -165,6 +165,64 @@ fn rotary_phase_matches_only_closed_regions_with_bound_final_axis() {
 }
 
 #[test]
+fn retained_phase_requires_owned_frequency_and_ordered_private_consumers() {
+    let Fixture {
+        mut graph,
+        positions,
+        frequency,
+        cosine,
+        sine,
+        ..
+    } = fixture(-1, false);
+    let mut shape = graph.value(positions).shape().to_vec();
+    shape.push(6.into());
+    let host = graph.create_value(FLOAT, shape.clone());
+    let x = graph.create_value(FLOAT, shape.clone());
+    let y = graph.create_value(FLOAT, shape.clone());
+    let output = graph.create_value(FLOAT, shape);
+    graph.add_input(host);
+    graph.set_outputs(vec![output]);
+    graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(host)], vec![x]));
+    let mut apply = Node::new(
+        NodeId(0),
+        "RotaryEmbedding",
+        vec![Some(x), Some(cosine), Some(sine)],
+        vec![y],
+    );
+    apply
+        .attributes
+        .insert("num_heads".into(), Attribute::Int(1));
+    let apply = graph.insert_node(apply);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Identity",
+        vec![Some(y)],
+        vec![output],
+    ));
+    bind_plugin_replacement(&mut graph, &Fuse);
+    let phase = graph.value(cosine).producer().unwrap();
+    assert_eq!(replay_width(&graph, graph.node(phase), VERSION).unwrap(), 3);
+    assert_eq!(
+        crate::rotary_embedding::replay_spec(&graph, graph.node(apply), crate::ONNX_OPSET)
+            .unwrap()
+            .1,
+        [6, 3, 3],
+    );
+    let mut replaceable = graph.clone();
+    replaceable.add_input(frequency);
+    assert!(replay_width(&replaceable, replaceable.node(phase), VERSION).is_err());
+    let mut escaping = graph.clone();
+    escaping.add_output(sine);
+    assert!(replay_width(&escaping, escaping.node(phase), VERSION).is_err());
+    graph.replace_input(apply, 1, Some(sine));
+    graph.replace_input(apply, 2, Some(cosine));
+    assert!(replay_width(&graph, graph.node(phase), VERSION).is_err());
+    assert!(
+        crate::rotary_embedding::replay_spec(&graph, graph.node(apply), crate::ONNX_OPSET).is_err()
+    );
+}
+
+#[test]
 fn rotary_phase_does_not_rewrite_direct_sessions_or_propose_an_unused_result() {
     let Fixture {
         mut graph,

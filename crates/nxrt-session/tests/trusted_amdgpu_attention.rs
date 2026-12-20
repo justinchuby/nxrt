@@ -207,6 +207,7 @@ enum FlashKey {
     PackedRmsProjection,
     PackedRmsProjectionBias,
     PackedRmsQ8ProjectionBias,
+    PackedRmsQ8ProjectionRotary,
 }
 
 #[test]
@@ -228,6 +229,75 @@ fn symbolic_rocm_retained_q5_projection_bias_feeds_masked_flash()
 fn symbolic_rocm_retained_q8_projection_bias_feeds_masked_flash()
 -> Result<(), Box<dyn std::error::Error>> {
     run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedRmsQ8ProjectionBias)
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_rotary_phase_and_embedding_feed_masked_flash()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedRmsQ8ProjectionRotary)
+}
+
+fn rotary_frequency(pair: usize) -> f32 {
+    ((pair * 5 % 17) as i32 - 8) as f32 * (1.0 / 128.0)
+}
+
+fn add_rotary_key_phase(
+    g: &mut Graph,
+    x: ValueId,
+    y: ValueId,
+    seq: SymbolId,
+) -> (ValueId, ValueId, ValueId, NodeId) {
+    let b = Dim::Static(1);
+    let s = Dim::Symbolic(seq);
+    let fp32 = DataType::Float32;
+    let i64 = DataType::Int64;
+    let positions = g.create_named_value("rotary_positions", i64, vec![b, s]);
+    g.add_input(positions);
+    let frequency = g.create_named_value("rotary_frequency", fp32, vec![32.into()]);
+    g.set_initializer(
+        frequency,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            fp32,
+            vec![32],
+            (0..32)
+                .flat_map(|i| rotary_frequency(i).to_le_bytes())
+                .collect(),
+        ))),
+    );
+    let axes = g.create_named_value("rotary_axes", i64, vec![1.into()]);
+    g.set_initializer(
+        axes,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            i64,
+            vec![1],
+            (-1i64).to_le_bytes().to_vec(),
+        ))),
+    );
+    let cast = g.create_value(fp32, vec![b, s]);
+    let column = g.create_value(fp32, vec![b, s, 1.into()]);
+    let phase = g.create_value(fp32, vec![b, s, 32.into()]);
+    let cosine = g.create_value(fp32, vec![b, s, 32.into()]);
+    let sine = g.create_value(fp32, vec![b, s, 32.into()]);
+    cast_port(g, positions, cast);
+    for (op, inputs, out) in [
+        ("Unsqueeze", vec![Some(cast), Some(axes)], column),
+        ("Mul", vec![Some(frequency), Some(column)], phase),
+        ("Cos", vec![Some(phase)], cosine),
+        ("Sin", vec![Some(phase)], sine),
+    ] {
+        g.insert_node(Node::new(NodeId(0), op, inputs, vec![out]));
+    }
+    let mut apply = Node::new(
+        NodeId(0),
+        "RotaryEmbedding",
+        vec![Some(x), Some(cosine), Some(sine)],
+        vec![y],
+    );
+    apply
+        .attributes
+        .insert("num_heads".into(), Attribute::Int(1));
+    (frequency, cosine, sine, g.insert_node(apply))
 }
 
 fn append_fixture_q5(bytes: &mut Vec<u8>, scale: u16, signed_code: impl Fn(usize) -> i8) {
@@ -511,7 +581,8 @@ fn run_masked_flash_with_growing_cache(
     key_source: FlashKey,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let packed = key_source != FlashKey::Host;
-    let q8 = key_source == FlashKey::PackedRmsQ8ProjectionBias;
+    let rotate = key_source == FlashKey::PackedRmsQ8ProjectionRotary;
+    let q8 = rotate || key_source == FlashKey::PackedRmsQ8ProjectionBias;
     let add_bias = q8 || key_source == FlashKey::PackedRmsProjectionBias;
     let project = add_bias || key_source == FlashKey::PackedRmsProjection;
     let normalize = project || key_source == FlashKey::PackedRmsNorm;
@@ -660,6 +731,7 @@ fn run_masked_flash_with_growing_cache(
         let mut graph =
             graph.isolate_region(&graph.topological_order()?, &boundary, graph.outputs())?;
         graph.set_inputs(inputs);
+        let mut rotary = None;
         if packed {
             use nxrt_ir::gguf_functions::{self, PackedGetRows};
             let rows = 7;
@@ -843,12 +915,20 @@ fn run_masked_flash_with_growing_cache(
                                 (0..64).flat_map(|col| bias_at(col).to_le_bytes()).collect(),
                             ))),
                         );
+                        let biased = if rotate {
+                            graph.create_value(DataType::Float32, graph.value(k).shape().to_vec())
+                        } else {
+                            k
+                        };
                         graph.insert_node(Node::new(
                             NodeId(0),
                             "Add",
                             vec![Some(projected), Some(bias)],
-                            vec![k],
+                            vec![biased],
                         ));
+                        if rotate {
+                            rotary = Some(add_rotary_key_phase(&mut graph, biased, k, seq));
+                        }
                     }
                 }
             }
@@ -860,6 +940,28 @@ fn run_masked_flash_with_growing_cache(
                 .option("optimization", "none")
                 .option("opset_conversion", "none")
         };
+        if let Some((frequency, cosine, sine, apply)) = rotary {
+            let mut replaceable = graph.clone();
+            replaceable.add_input(frequency);
+            let mut escaping = graph.clone();
+            escaping.add_output(cosine);
+            let mut swapped = graph.clone();
+            swapped.replace_input(apply, 1, Some(sine));
+            swapped.replace_input(apply, 2, Some(cosine));
+            for (bad, description) in [
+                (replaceable, "a caller-overridable frequency"),
+                (escaping, "an escaping cosine"),
+                (swapped, "swapped cosine and sine"),
+            ] {
+                assert!(
+                    build(bad)
+                        .execution_provider(provider.clone())
+                        .build()
+                        .is_err(),
+                    "retained rotary must reject {description} before submission"
+                );
+            }
+        }
         if packed {
             let mut derived = graph.clone();
             let get_rows = derived
@@ -1088,6 +1190,12 @@ fn run_masked_flash_with_growing_cache(
                 .map(|i| if all_false || i % 3 == 1 { 0 } else { -3 })
                 .collect();
             let mask = Tensor::from_i64(&[1, p + s], &bits)?;
+            let positions = (0..s)
+                .map(|row| (p + row + 1) as i64 * if row % 2 == 0 { 1 } else { -1 })
+                .collect::<Vec<_>>();
+            let position_tensor = rotate
+                .then(|| Tensor::from_i64(&[1, s], &positions))
+                .transpose()?;
             let mut binding = vec![
                 ("q", &q),
                 (if packed { "ids" } else { "k" }, &k),
@@ -1105,7 +1213,25 @@ fn run_masked_flash_with_growing_cache(
                 ]);
             }
             binding.push(("mask", &mask));
+            if let Some(positions) = &position_tensor {
+                binding.push(("rotary_positions", positions));
+            }
             let extents = HashMap::from([(seq, s), (past, p), (present, p + s)]);
+            if rotate && p == 0 {
+                let mut bad = binding
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, x))| (!matches!(index, 3 | 4 | 8 | 9)).then(|| x.as_bytes()))
+                    .collect::<Vec<_>>();
+                *bad.last_mut().unwrap() = Some(&[]);
+                let error = replay
+                    .as_mut()
+                    .unwrap()
+                    .run(&bad, &extents)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("needs 16 bytes"), "{error}");
+            }
             if packed && p == 2 {
                 let original = binding
                     .iter()
@@ -1210,9 +1336,10 @@ fn run_masked_flash_with_growing_cache(
                 assert_eq!(key, expected[1].as_bytes());
                 assert_eq!(value, expected[2].as_bytes());
                 if packed && branch == 0 {
-                    for (selected_id, appended) in ids
+                    for ((selected_id, position), appended) in ids
                         .iter()
                         .copied()
+                        .zip(positions.iter().copied())
                         .zip(key[key.len() - s * 128..].chunks_exact(128))
                     {
                         let row = if selected_id < 0 {
@@ -1233,18 +1360,34 @@ fn run_masked_flash_with_growing_cache(
                                 selected[col]
                             }
                         };
-                        for (col, word) in appended.chunks_exact(2).enumerate() {
-                            let scalar = if project {
+                        let activation = |col| {
+                            let value = if project {
                                 let [a, b] = projection_terms(col);
                                 intermediate(a.0) * (a.1 as f32 * 0.5)
                                     + intermediate(b.0) * (b.1 as f32 * 0.5)
                             } else {
                                 intermediate(col)
                             };
-                            let scalar = if add_bias {
-                                scalar + bias_at(col)
+                            if add_bias {
+                                value + bias_at(col)
                             } else {
-                                scalar
+                                value
+                            }
+                        };
+                        for (col, word) in appended.chunks_exact(2).enumerate() {
+                            let scalar = if rotate {
+                                let pair = col % 32;
+                                let angle = position as f32 * rotary_frequency(pair);
+                                let (sin, cos) = angle.sin_cos();
+                                let a = activation(pair) * cos;
+                                let b = activation(pair + 32) * cos;
+                                if col < 32 {
+                                    a - activation(pair + 32) * sin
+                                } else {
+                                    b + activation(pair) * sin
+                                }
+                            } else {
+                                activation(col)
                             };
                             assert_eq!(word, half::f16::from_f32(scalar).to_bits().to_ne_bytes());
                         }

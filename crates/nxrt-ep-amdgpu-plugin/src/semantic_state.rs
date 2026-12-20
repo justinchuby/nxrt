@@ -9,7 +9,8 @@ static API: SemanticStateApiV1 = SemanticStateApiV1::new(query);
 
 /// # Safety
 /// `info` must identify a live ComputeInfo compiled by this image, and both
-/// output addresses must be writable. The query performs no device work.
+/// `requested` must contain `requested_count` pairs and the output addresses
+/// must be writable for the supplied capacity. The query performs no device work.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nxrt_query_retained_device_v3(
     info: *const OrtNodeComputeInfo,
@@ -38,24 +39,20 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
         else {
             return 0;
         };
-        let Some(pair_count) = compiled
-            .entries
-            .len()
-            .checked_sub(count)
-            .and_then(|n| n.checked_mul(2))
-        else {
-            return 0;
-        };
-        if pair_count == 0 || pair_count != requested_count {
+        if requested_count == 0 || requested_count > compiled.entries.len().saturating_mul(2) {
             return 0;
         }
         // SAFETY: The Native caller supplies exactly this many initialized pairs.
         let mut requested: std::collections::HashSet<_> =
-            unsafe { std::slice::from_raw_parts(requested, pair_count) }
+            unsafe { std::slice::from_raw_parts(requested, requested_count) }
                 .iter()
                 .copied()
                 .collect();
+        if requested.len() != requested_count {
+            return 0;
+        }
         let mut scratch_specs = Vec::with_capacity(count);
+        let mut phases = std::collections::HashMap::new();
         let mut sealed = None;
         for (index, entry) in compiled.entries.iter().enumerate() {
             if let Some(dtype) = nxrt_ep_amdgpu::retained_mask_dtype(entry.kernel.as_ref()) {
@@ -94,6 +91,42 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                 scratch_specs.push(spec);
                 continue;
             }
+            if let Some((dtype, width)) =
+                nxrt_ep_amdgpu::retained_rotary_phase_spec(entry.kernel.as_ref())
+            {
+                let Some([cosine, sine]) =
+                    compiled.replay_scratch_pair_from_weighted_input(index, width)
+                else {
+                    return 0;
+                };
+                if cosine.slot != scratch_specs.len()
+                    || cosine.onnx_dtype != dtype.to_onnx()
+                    || phases.insert((cosine.slot, sine.slot), false).is_some()
+                {
+                    return 0;
+                }
+                scratch_specs.extend([cosine, sine]);
+                continue;
+            }
+            if let Some(widths) =
+                nxrt_ep_amdgpu::retained_rotary_embedding_widths(entry.kernel.as_ref())
+            {
+                let Some((sources, spec)) =
+                    compiled.replay_scratch_from_three_prior(index, &scratch_specs)
+                else {
+                    return 0;
+                };
+                let [_, cosine, sine] = sources;
+                let Some(used) = phases.get_mut(&(cosine.slot, sine.slot)) else {
+                    return 0;
+                };
+                if sources.map(|slot| slot.trailing_width) != widths {
+                    return 0;
+                }
+                *used = true;
+                scratch_specs.push(spec);
+                continue;
+            }
             let Some(ports) = nxrt_ep_amdgpu::retained_flash_state_pairs(entry.kernel.as_ref())
             else {
                 return 0;
@@ -108,7 +141,10 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                 }
             }
         }
-        if scratch_specs.len() != count || !requested.is_empty() {
+        if scratch_specs.len() != count
+            || !requested.is_empty()
+            || phases.values().any(|used| !used)
+        {
             return 0;
         }
         unsafe {

@@ -1,12 +1,16 @@
 use std::{ffi::c_void, sync::Arc};
 
-use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
-use nxrt_ir::{Attribute, DataType, DeviceId, Dim, Node, Shape, TensorLayout};
+use nxrt_ep_api::{
+    EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView,
+    device_recording::{DeviceRecording, DeviceRecordingKernel},
+};
+use nxrt_ir::{Attribute, DataType, DeviceId, Dim, Graph, Node, Shape, TensorLayout};
 
-use crate::hip::{HipKernel, overlaps, ptr_arg};
+use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
 
 const THREADS: u32 = 128;
 const FLOAT: DataType = DataType::Float32;
+pub(crate) const SOURCE: &str = concat!(include_str!("rotary_embedding.hip"), "\0");
 
 pub(crate) fn matches(node: &Node) -> bool {
     node.is_default_domain() && node.op_type == "RotaryEmbedding"
@@ -119,16 +123,173 @@ impl Spec {
         }
         Ok(())
     }
+
+    fn geometry(&self, x: &[usize], cos: &[usize], sin: &[usize]) -> Result<(usize, usize, usize)> {
+        let &[b, s, hidden] = x else {
+            return Err(unavailable(format!("bind rank-3 X, got {x:?}")));
+        };
+        let (head, rotary) = self.widths(hidden)?;
+        let expected = [b, s, rotary / 2];
+        if cos != expected || sin != expected {
+            return Err(unavailable(format!(
+                "bind cosine and sine {expected:?}; got {cos:?} and {sin:?}"
+            )));
+        }
+        Ok((hidden, head, rotary))
+    }
+}
+
+pub(crate) fn replay_spec(graph: &Graph, node: &Node, opset: u64) -> Result<(Spec, [usize; 3])> {
+    let spec = Spec::parse(node, opset)?;
+    let ([Some(x), Some(cosine), Some(sine)], [Some(y)]) = (node.inputs(), node.outputs()) else {
+        return Err(unavailable(
+            "bind only the certified activation, cosine and sine, and one result",
+        ));
+    };
+    if [x, cosine, sine].iter().any(|id| {
+        graph.inputs().contains(id)
+            || graph.outputs().contains(id)
+            || graph.value(**id).producer().is_none()
+    }) || graph.outputs().contains(y)
+    {
+        return Err(unavailable(
+            "retained RotaryEmbedding operands and result must be internal scratch",
+        ));
+    }
+    let phase = graph
+        .value(*cosine)
+        .producer()
+        .map(|id| graph.node(id))
+        .filter(|node| {
+            crate::rotary_phase::matches(node) && node.outputs() == [Some(*cosine), Some(*sine)]
+        })
+        .ok_or_else(|| unavailable("bind cosine then sine from the same compiled rotary phase"))?;
+    let phase_width =
+        crate::rotary_phase::replay_width(graph, phase, graph.effective_opset(phase).unwrap_or(0))?;
+    let [x, cosine, sine, y] = [x, cosine, sine, y].map(|id| graph.value(*id));
+    let operands = [x, cosine, sine];
+    spec.check_inputs(
+        &operands.map(|v| v.shape().to_vec()),
+        &operands.map(|v| v.dtype()),
+        &operands.map(|v| v.layout.clone()),
+    )?;
+    let Some(hidden) = x.shape().last().and_then(|dim| dim.as_static()) else {
+        return Err(unavailable("bind the compile-known activation width"));
+    };
+    if y.dtype() != FLOAT
+        || y.tensor_shape() != x.tensor_shape()
+        || !(y.layout.strides.is_none()
+            || nxrt_ir::as_static_shape(y.shape()).is_some_and(|s| y.layout.is_contiguous(&s)))
+    {
+        return Err(unavailable(
+            "retained RotaryEmbedding Y must preserve the dense FP32 activation shape",
+        ));
+    }
+    Ok((spec, [hidden, phase_width, phase_width]))
 }
 
 pub(crate) struct RotaryEmbedding {
     pub(crate) spec: Spec,
     pub(crate) kernel: Arc<HipKernel>,
     pub(crate) device: DeviceId,
+    pub(crate) retained: Option<(GraphApi, [usize; 3])>,
+}
+
+impl RotaryEmbedding {
+    pub(crate) fn replay_widths(&self) -> Option<[usize; 3]> {
+        self.retained
+            .filter(|_| self.kernel.replay_supported())
+            .map(|(_, widths)| widths)
+    }
+
+    fn check_replay_geometry(&self, x: &[usize], hidden: usize, rotary: usize) -> Result<()> {
+        if let Some((_, widths)) = self.retained
+            && (widths != [hidden, rotary / 2, rotary / 2] || x.contains(&0))
+        {
+            return Err(unavailable(format!(
+                "bind nonempty retained X and phase with compiled widths {widths:?}; got {x:?} and phase width {}",
+                rotary / 2
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Kernel for RotaryEmbedding {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        self.retained.is_some()
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if self.retained.is_none() {
+            return Ok(None);
+        }
+        let [x, cosine, sine] = inputs else {
+            return Err(unavailable(
+                "bind X and both phase inputs for retained metadata",
+            ));
+        };
+        if inputs
+            .iter()
+            .any(|input| !input.present || input.dtype != FLOAT)
+        {
+            return Err(unavailable(
+                "bind all three retained operands as present FP32 tensors",
+            ));
+        }
+        let (hidden, _, rotary) = self.spec.geometry(x.shape, cosine.shape, sine.shape)?;
+        self.check_replay_geometry(x.shape, hidden, rotary)?;
+        Ok(Some(vec![x.shape.to_vec()]))
+    }
+
+    fn device_recording(&self) -> Option<&dyn DeviceRecordingKernel> {
+        self.retained.map(|_| self as &dyn DeviceRecordingKernel)
+    }
+
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        if self.retained.is_some() {
+            return Err(unavailable(
+                "direct execution is disabled for retained RotaryEmbedding",
+            ));
+        }
+        self.execute_bound(inputs, outputs, None)
+    }
+}
+
+impl DeviceRecordingKernel for RotaryEmbedding {
+    fn begin_recording(&self, stream: std::num::NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
+        let (api, _) = self
+            .retained
+            .ok_or_else(|| unavailable("ordinary RotaryEmbedding cannot record"))?;
+        InvocationGraph::for_partition(&self.kernel, api, stream)
+    }
+
+    unsafe fn record(
+        &self,
+        recording: &mut dyn DeviceRecording,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+    ) -> Result<()> {
+        let recording = InvocationGraph::from_recording(recording)?;
+        if self.retained.is_none() || !recording.is_retained() {
+            return Err(unavailable(
+                "use the certified Native retained RotaryEmbedding route",
+            ));
+        }
+        self.execute_bound(inputs, outputs, Some(recording))
+    }
+}
+
+impl RotaryEmbedding {
+    fn execute_bound(
+        &self,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+        recording: Option<&mut InvocationGraph>,
+    ) -> Result<()> {
         let [y] = outputs else {
             return Err(unavailable("bind one result Y"));
         };
@@ -141,15 +302,12 @@ impl Kernel for RotaryEmbedding {
                 ));
             }
         };
-        let &[b, s, hidden] = x.shape else {
-            return Err(unavailable(format!("bind rank-3 X, got {:?}", x.shape)));
-        };
-        let (head, rotary) = self.spec.widths(hidden)?;
-        let expected = [b, s, rotary / 2];
-        if cos.shape != expected || sin.shape != expected || y.shape != x.shape {
+        let (hidden, head, rotary) = self.spec.geometry(x.shape, cos.shape, sin.shape)?;
+        self.check_replay_geometry(x.shape, hidden, rotary)?;
+        if y.shape != x.shape {
             return Err(unavailable(format!(
-                "bind cosine/sine {expected:?} and Y {:?}; got {:?}, {:?}, {:?}",
-                x.shape, cos.shape, sin.shape, y.shape
+                "bind Y with the activation shape {:?}, got {:?}",
+                x.shape, y.shape
             )));
         }
 
@@ -213,6 +371,19 @@ impl Kernel for RotaryEmbedding {
             ptr_arg(&mut rotary),
             ptr_arg(&mut interleaved),
         ];
+        if let Some(recording) = recording {
+            // SAFETY: The original RotaryEmbedding ABI is unchanged. The
+            // retained host pins activation, both phases and Y through its fence.
+            return unsafe {
+                self.kernel.record_graph_node(
+                    recording,
+                    "retained RotaryEmbedding",
+                    blocks,
+                    THREADS,
+                    &mut args,
+                )
+            };
+        }
         // SAFETY: ABI, device, shapes, extents and disjoint output storage are
         // checked above, and launch completes before the borrows end.
         unsafe { self.kernel.launch(blocks, THREADS, &mut args) }
