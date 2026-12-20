@@ -107,18 +107,13 @@ static GEMV_F16_COLMAJ_TEST_HITS: std::sync::atomic::AtomicUsize =
 static THIN_M_GEMM_TEST_HITS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Test-only counter: incremented each time the non-contiguous f16 rescue block
-/// is reached (M≥2, non-contiguous constant B on macOS).
+// Dispatch checks run concurrently. Count only the synchronous calls issued
+// by this test thread so a neighboring f16 case cannot trip a negative check.
 #[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
-static NONCONTIG_RESCUE_TEST_HITS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-/// Test-only counter: incremented each time the BNNS fp16→f32 prefill path is
-/// reached inside [`try_matmul_half_into`]. Guards against dispatch regressions where
-/// the portable half GEMM intercepts M≥2 fp16 on macOS before the AMX-backed
-/// BNNS path.
-#[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
-static BNNS_F16_TEST_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static NONCONTIG_RESCUE_TEST_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BNNS_F16_TEST_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Always-on counter: tracks total BNNS fp16 prefill calls for diagnostics.
 /// Queryable via [`bnns_prefill_stats`].
@@ -644,7 +639,9 @@ impl MatMulPrepack {
         Ok(None)
     }
 
-    /// Preserve load-time transpose warming inside the owning kernel’s policy.
+    /// Share the cache across shape specializations. Half weights retain their
+    /// eager packed layout. FP32 projections only need a transpose for thin
+    /// activations, whose row count is unknown at package load time.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub(crate) fn prepare_constants(
         &mut self,
@@ -676,6 +673,12 @@ impl MatMulPrepack {
             {
                 return Ok(false);
             }
+            if weight.dtype == DataType::Float32 {
+                // A wide GEMM consumes the original KxN storage directly. Publish
+                // an empty owner now and let the first GEMV or thin GEMM populate
+                // it once, under the same retention and funding policy.
+                return Ok(true);
+            }
             let Ok(n_stride) = i64::try_from(n) else {
                 return Ok(false);
             };
@@ -687,13 +690,9 @@ impl MatMulPrepack {
                 &strides,
                 nxrt_ir::DeviceId::cpu(),
             );
-            if weight.dtype == DataType::Float16 {
-                return Ok(self
-                    .transposed_b_half(&view, k, n, HalfFormat::F16)?
-                    .is_some());
-            } else {
-                return Ok(self.transposed_b(&view, k, n)?.is_some());
-            }
+            return Ok(self
+                .transposed_b_half(&view, k, n, HalfFormat::F16)?
+                .is_some());
         }
         Ok(false)
     }
@@ -3146,7 +3145,7 @@ impl MatMulKernel {
             self.prepack.constant_inputs[1],
         ) {
             #[cfg(test)]
-            NONCONTIG_RESCUE_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            NONCONTIG_RESCUE_TEST_HITS.set(NONCONTIG_RESCUE_TEST_HITS.get() + 1);
             let b_view = &inputs[1];
             let b_shape = b_view.shape;
             let b_strides = b_view.strides;
@@ -3439,7 +3438,7 @@ fn try_matmul_half_into(
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if format == HalfFormat::F16 && geom.m >= 2 && accelerate_gemm::bnns_matmul_available() {
             #[cfg(test)]
-            BNNS_F16_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            BNNS_F16_TEST_HITS.set(BNNS_F16_TEST_HITS.get() + 1);
             let t0 = std::time::Instant::now();
             bnns_half_dense_into(a_bits, b_bits, geom, out, tile)?;
             let elapsed = t0.elapsed();
@@ -6980,6 +6979,39 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     #[test]
+    fn large_f32_constant_is_transposed_only_on_demand_and_shared() {
+        let (k, n) = (2048, 2048);
+        let b = Owned::f32(&[k, n], &vec![0.25; k * n]);
+        let mut owner = MatMulPrepack::new(
+            crate::CpuMemoryResources::default()
+                .with_cache_retention(crate::CpuCacheRetention::new(true)),
+        );
+        owner.set_constant_inputs(&[false, true]);
+        assert!(
+            owner
+                .prepare_constants(&[
+                    None,
+                    Some(nxrt_ep_api::KernelConstantInput {
+                        dtype: b.dtype,
+                        shape: &b.shape,
+                        bytes: &b.bytes,
+                        immutable_owner: None,
+                    })
+                ])
+                .unwrap()
+        );
+        assert_eq!(owner.f32_transpose_stats(), (0, 0));
+        let mut peer = constant_b_prepack();
+        peer.adopt_shareable_constant_state(owner.shareable_constant_state().unwrap())
+            .unwrap();
+        let first = peer.transposed_b(&b.view(), k, n).unwrap().unwrap();
+        let second = owner.transposed_b(&b.view(), k, n).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(owner.f32_transpose_stats(), (1, k * n * 4));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[test]
     fn constant_preparation_warms_transpose_only_for_own_admitted_provider() {
         if retention_control_in_child(
             "kernels::matmul::tests::constant_preparation_warms_transpose_only_for_own_admitted_provider",
@@ -9895,9 +9927,6 @@ mod tests {
     #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
     #[test]
     fn fp16_m_ge2_prefill_reaches_bnns_not_half_gemm() {
-        #[cfg(any(target_os = "macos", target_os = "ios", test))]
-        use std::sync::atomic::Ordering;
-
         if !accelerate_gemm::bnns_matmul_available() {
             eprintln!("BNNS not available, skipping dispatch guard");
             return;
@@ -9914,11 +9943,11 @@ mod tests {
         let mut kernel = MatMulKernel::default();
         kernel.set_constant_inputs(&[false, true]);
 
-        let before = BNNS_F16_TEST_HITS.load(Ordering::SeqCst);
+        let before = BNNS_F16_TEST_HITS.get();
         kernel
             .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
-        let after = BNNS_F16_TEST_HITS.load(Ordering::SeqCst);
+        let after = BNNS_F16_TEST_HITS.get();
 
         assert!(
             after > before,
@@ -10104,9 +10133,6 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     #[test]
     fn f16_constant_non_contiguous_b_enters_rescue_block() {
-        #[cfg(any(target_os = "macos", target_os = "ios", test))]
-        use std::sync::atomic::Ordering;
-
         let (m, k, n) = (4, 32, 16);
         let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 97) as f32) * 0.01 - 0.5).collect();
         let b_data_transposed: Vec<f32> =
@@ -10121,11 +10147,11 @@ mod tests {
         // B IS constant — should enter rescue block
         kernel.set_constant_inputs(&[false, true]);
 
-        let before = NONCONTIG_RESCUE_TEST_HITS.load(Ordering::SeqCst);
+        let before = NONCONTIG_RESCUE_TEST_HITS.get();
         kernel
             .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
-        let after = NONCONTIG_RESCUE_TEST_HITS.load(Ordering::SeqCst);
+        let after = NONCONTIG_RESCUE_TEST_HITS.get();
 
         assert!(
             after > before,
@@ -10281,9 +10307,6 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     #[test]
     fn f16_m_ge2_non_constant_non_contiguous_b_does_not_enter_rescue() {
-        #[cfg(any(target_os = "macos", target_os = "ios", test))]
-        use std::sync::atomic::Ordering;
-
         let (m, k, n) = (4, 32, 16);
         let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 97) as f32) * 0.01 - 0.5).collect();
         let b_data_transposed: Vec<f32> =
@@ -10298,11 +10321,11 @@ mod tests {
         // Non-constant — must NOT enter rescue block
         kernel.set_constant_inputs(&[false, false]);
 
-        let before = NONCONTIG_RESCUE_TEST_HITS.load(Ordering::SeqCst);
+        let before = NONCONTIG_RESCUE_TEST_HITS.get();
         kernel
             .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
-        let after = NONCONTIG_RESCUE_TEST_HITS.load(Ordering::SeqCst);
+        let after = NONCONTIG_RESCUE_TEST_HITS.get();
 
         assert_eq!(
             before, after,
@@ -10323,9 +10346,6 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     #[test]
     fn f16_constant_non_contiguous_non_colmaj_b_enters_rescue() {
-        #[cfg(any(target_os = "macos", target_os = "ios", test))]
-        use std::sync::atomic::Ordering;
-
         let (m, k, n) = (4, 16, 8);
         let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 97) as f32) * 0.01 - 0.5).collect();
         // Non-column-major, non-contiguous: e.g. shape [K,N] with strides [2, 1]
@@ -10347,11 +10367,11 @@ mod tests {
         let mut kernel = MatMulKernel::default();
         kernel.set_constant_inputs(&[false, true]);
 
-        let before = NONCONTIG_RESCUE_TEST_HITS.load(Ordering::SeqCst);
+        let before = NONCONTIG_RESCUE_TEST_HITS.get();
         kernel
             .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
-        let after = NONCONTIG_RESCUE_TEST_HITS.load(Ordering::SeqCst);
+        let after = NONCONTIG_RESCUE_TEST_HITS.get();
 
         assert!(
             after > before,
@@ -10399,9 +10419,6 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     #[test]
     fn f32_m_ge2_does_not_enter_half_or_rescue_paths() {
-        #[cfg(any(target_os = "macos", target_os = "ios", test))]
-        use std::sync::atomic::Ordering;
-
         let (m, k, n) = (4, 32, 16);
         let a_data: Vec<f32> = (0..m * k).map(|i| (i as f32) * 0.01).collect();
         let b_data: Vec<f32> = (0..k * n).map(|i| (i as f32) * 0.001).collect();
@@ -10413,13 +10430,13 @@ mod tests {
         let mut kernel = MatMulKernel::default();
         kernel.set_constant_inputs(&[false, true]);
 
-        let rescue_before = NONCONTIG_RESCUE_TEST_HITS.load(Ordering::SeqCst);
-        let bnns_before = BNNS_F16_TEST_HITS.load(Ordering::SeqCst);
+        let rescue_before = NONCONTIG_RESCUE_TEST_HITS.get();
+        let bnns_before = BNNS_F16_TEST_HITS.get();
         kernel
             .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
-        let rescue_after = NONCONTIG_RESCUE_TEST_HITS.load(Ordering::SeqCst);
-        let bnns_after = BNNS_F16_TEST_HITS.load(Ordering::SeqCst);
+        let rescue_after = NONCONTIG_RESCUE_TEST_HITS.get();
+        let bnns_after = BNNS_F16_TEST_HITS.get();
 
         assert_eq!(
             rescue_before, rescue_after,
@@ -10439,9 +10456,6 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     #[test]
     fn bf16_non_contiguous_does_not_enter_f16_rescue() {
-        #[cfg(any(target_os = "macos", target_os = "ios", test))]
-        use std::sync::atomic::Ordering;
-
         let (m, k, n) = (4, 32, 16);
         let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 97) as f32) * 0.01 - 0.5).collect();
         let b_data_transposed: Vec<f32> =
@@ -10455,11 +10469,11 @@ mod tests {
         let mut kernel = MatMulKernel::default();
         kernel.set_constant_inputs(&[false, true]);
 
-        let before = NONCONTIG_RESCUE_TEST_HITS.load(Ordering::SeqCst);
+        let before = NONCONTIG_RESCUE_TEST_HITS.get();
         kernel
             .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
-        let after = NONCONTIG_RESCUE_TEST_HITS.load(Ordering::SeqCst);
+        let after = NONCONTIG_RESCUE_TEST_HITS.get();
 
         assert_eq!(
             before, after,

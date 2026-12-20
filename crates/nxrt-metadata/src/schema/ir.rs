@@ -1037,6 +1037,10 @@ pub struct MediaOutputContract {
     /// `sample_rate_hz`, the API boundary resamples before encoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_sample_rate_hz: Option<u32>,
+    /// Attenuate overloaded buffered samples with one shared gain before PCM16 conversion.
+    /// Float PCM remains unscaled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prevent_clipping: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channels: Option<u16>,
     #[serde(default)]

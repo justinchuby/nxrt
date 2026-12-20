@@ -178,3 +178,52 @@ fn ace_music_v1_flash_opset29_looped_transformer_and_streaming_dit_executes_nati
     assert_eq!(audio_shape_32, vec![1, 2, 15 * 16]);
     Ok(())
 }
+
+/// Use the full-weight package written by the Mobius converter with seed 42.
+/// No prepared token arrays, noise files or model-specific session calls.
+#[test]
+#[ignore = "requires a local ACE-Music V1 Flash opset-29 package"]
+fn instrumental_caption_to_wav_from_metadata() -> anyhow::Result<()> {
+    let path = std::env::var_os("NXRT_ACE_PACKAGE").ok_or_else(|| {
+        anyhow::anyhow!("set NXRT_ACE_PACKAGE to the directory containing inference_metadata.yaml")
+    })?;
+    let loading = std::time::Instant::now();
+    let mut engine = Engine::from_dir(Path::new(&path), native_cpu_config())?;
+    eprintln!("load {:?}", loading.elapsed());
+    let mut previous = None;
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        let caption =
+            "Warm jazzy piano, soft brushed drums and a swinging acoustic bass, instrumental";
+        let mut req = GenerateRequest::new(GeneratePrompt::Text(caption.into()));
+        req.options.max_new_tokens = 64;
+        let outputs = engine.run_generation_outputs(req.into())?;
+        let wav =
+            engine.encode_audio_output(&outputs, "audio", nxrt_engine::AudioOutputFormat::Wav)?;
+        let elapsed = start.elapsed();
+        let diagnostic = engine.workflow_performance_diagnostic();
+        eprintln!("render {elapsed:?} {:?}", diagnostic.last_stage_elapsed_ns);
+        let codes = outputs
+            .aggregate("tokens")
+            .or_else(|| outputs.rows("tokens").first().map(|(_, v)| *v))
+            .expect("music tokens")
+            .to_vec_i64()?;
+        assert_eq!(codes.len(), 64);
+        assert!(codes.iter().all(|id| (248077..=280844).contains(id)));
+        assert_eq!(engine.component_invocations()["token_policy"], 64);
+        assert_eq!((wav.sample_rate_hz, wav.channels), (48000, 2));
+        assert_eq!(&wav.bytes[..4], b"RIFF");
+        assert_eq!(wav.bytes.len(), 44 + 64 * 1920 * 4);
+        let pcm = outputs
+            .aggregate("audio")
+            .expect("stereo samples")
+            .to_vec_f32()?;
+        assert!(pcm.iter().all(|x| x.is_finite()));
+        assert!(pcm.iter().any(|x| x.abs() > 0.001));
+        if let Some(expected) = &previous {
+            assert_eq!(&codes, expected);
+        }
+        previous = Some(codes);
+    }
+    Ok(())
+}

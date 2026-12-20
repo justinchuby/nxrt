@@ -3356,6 +3356,10 @@
         "encoding": {
           "$ref": "#/$defs/MediaEncoding"
         },
+        "prevent_clipping": {
+          "description": "Attenuate overloaded buffered samples with one shared gain before PCM16 conversion.\nFloat PCM remains unscaled.",
+          "type": "boolean"
+        },
         "sample_rate_hz": {
           "description": "Sample rate of the encoded response.",
           "format": "uint32",
