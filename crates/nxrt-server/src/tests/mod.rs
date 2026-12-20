@@ -3232,21 +3232,21 @@ async fn status_reports_node_status_contract() {
 }
 
 #[tokio::test]
-async fn status_reports_each_configured_ort_worker() {
+async fn status_reports_each_configured_native_worker() {
     let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
     let state = AppState::load_with_config(
         &model_dir,
         Some("tiny-llm".to_string()),
         ServerConfig {
             engine_config: EngineConfig {
-                decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+                decode_backend: nxrt_engine::EngineDecodeBackend::Native,
                 ..Default::default()
             },
             parallel: ParallelWorkerCount::new(2).unwrap(),
             ..ServerConfig::default()
         },
     )
-    .expect("load fixture with two ORT workers");
+    .expect("load fixture with two Native workers");
 
     let response = app(state)
         .oneshot(
@@ -3274,14 +3274,14 @@ async fn resources_and_metrics_track_worker1_host_release_without_worker0_comman
         Some("tiny-llm".to_string()),
         ServerConfig {
             engine_config: EngineConfig {
-                decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+                decode_backend: nxrt_engine::EngineDecodeBackend::Native,
                 ..Default::default()
             },
             parallel: ParallelWorkerCount::new(2).unwrap(),
             ..ServerConfig::default()
         },
     )
-    .expect("load fixture with two ORT workers");
+    .expect("load fixture with two Native workers");
     let handle = state.registry.resolve("").unwrap().unwrap();
     let worker0_at_ready = handle
         .engine

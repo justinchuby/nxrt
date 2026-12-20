@@ -325,7 +325,7 @@ pub struct ServeArgs {
     /// Physical owner-thread slots. Negative values select up to four owners by the
     /// loaded profile capability; unsupported multi-owner profiles resolve one.
     /// Native CPU loads independent engines and charges each allocation to the
-    /// server quota; ORT reference workers share only admitted immutable sessions.
+    /// server quota.
     /// This does not enable physical batching or shared KV. Reduce this value
     /// when the model copies exceed memory quota. Falls back to LLAMA_ARG_N_PARALLEL.
     #[arg(

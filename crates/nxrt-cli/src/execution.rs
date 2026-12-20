@@ -9,7 +9,6 @@ use nxrt_engine::{
 use nxrt_engine::{EngineDecodeBackend, PipelineGenerateRequest, is_missing_required_input};
 use nxrt_metadata::GenerationDefaults;
 use nxrt_model_io::{ChatTemplate, Tokenizer};
-use nxrt_ort::SessionOptions;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
@@ -126,14 +125,6 @@ impl Backend {
                 prompt_template_source: PromptTemplateSource::Prepared(template),
             });
         }
-        Self::load_with_options(model_dir, config, SessionOptions::default())
-    }
-
-    pub(super) fn load_with_options(
-        model_dir: &Path,
-        config: EngineConfig,
-        session_options: SessionOptions,
-    ) -> anyhow::Result<Self> {
         let audio_decode_limits = config.audio_decode_limits;
         match multimodal::load(model_dir, &config.onnx_load_limits)? {
             Some(setup) => {
@@ -145,8 +136,7 @@ impl Backend {
                         setup.tokenizer_asset.path.display()
                     )
                 })?;
-                let engine =
-                    Engine::from_dir_with_session_options(model_dir, config, session_options)?;
+                let engine = Engine::from_dir(model_dir, config)?;
                 Ok(Self {
                     engine,
                     audio_decode_limits,
@@ -157,7 +147,7 @@ impl Backend {
                 })
             }
             None => Ok(Self {
-                engine: Engine::from_dir_with_session_options(model_dir, config, session_options)?,
+                engine: Engine::from_dir(model_dir, config)?,
                 audio_decode_limits,
                 tokenizer: None,
                 multimodal: None,

@@ -5,7 +5,7 @@
 //! - `generate` — one-shot text generation; image and speech generation use the server APIs
 //! - `show`     — inspect a model's resolved files and metadata
 //! - `list`     — list model directories under a models directory
-//! - `version`  — print version and available execution providers
+//! - `version`  — print version and built-in Native execution providers
 //!
 //! `generate` and `show` accept either a model directory or a config
 //! file inside it (a non-GGUF file resolves to its parent directory). A bare
@@ -96,7 +96,7 @@ enum Commands {
     List(ListArgs),
     /// Transcribe speech to text, from files or a live stream.
     Transcribe(Box<TranscribeArgs>),
-    /// Print version and available execution providers.
+    /// Print version and built-in Native execution providers.
     Version,
 }
 

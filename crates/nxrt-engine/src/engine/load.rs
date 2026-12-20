@@ -3,8 +3,7 @@
 use super::*;
 use crate::engine::memory_plan::Holder;
 use crate::memory_authority::{
-    DeviceCompatibilityDomain, EngineMemoryGovernor, MemoryAuthorityProvider,
-    SharedMemoryAuthorityProvider,
+    DeviceCompatibilityDomain, MemoryAuthorityProvider, SharedMemoryAuthorityProvider,
 };
 use crate::model_f32_weights::F32WeightAllocator;
 
@@ -23,47 +22,6 @@ struct NativeLoadAuthority<'a> {
     domain: &'a DeviceCompatibilityDomain,
     shared_cpu_derived_weights: Option<&'a nxrt_ep_cpu::CpuMemoryResources>,
     shared_decoder_source: Option<crate::native_model_source::NativeModelSource>,
-}
-
-/// Typed refusal for an ORT session-worker configuration the loaded engine
-/// cannot execute safely.
-#[derive(Debug, thiserror::Error)]
-pub enum OrtSessionWorkerLoadError {
-    #[error(
-        "ORT session workers require the ORT decode backend, but this model resolved to \
-         {backend:?}; set --backend ort or use --parallel 1"
-    )]
-    Backend { backend: EngineDecodeBackend },
-    #[error(
-        "ORT session workers currently support only a contracted single-decoder workflow; \
-         this package requires interpreted composite execution. Use --parallel 1."
-    )]
-    CompositeWorkflow,
-    #[error(
-        "ORT session workers do not yet support speculative, draft, MTP, or EAGLE execution; \
-         remove the speculative configuration or use --parallel 1"
-    )]
-    Speculative,
-    #[error(
-        "ORT session workers do not yet support an external KV connector because connector \
-         runtime state is worker-local; use the null connector or --parallel 1"
-    )]
-    ExternalKvConnector,
-    #[error(
-        "ORT session workers cannot share the loaded decoder session safely: {reason} \
-         Re-launch with --parallel 1 or select a provider/configuration that \
-         reports concurrent Run support."
-    )]
-    ConcurrentRunUnsupported { reason: String },
-    #[error("ORT session workers require the loaded decoder session, but this ORT engine has none")]
-    MissingSession,
-    #[error("ORT session workers require the loaded model tokenizer, but this engine has none")]
-    MissingTokenizer,
-    #[error(
-        "ORT session workers require the ORT environment that owns the shared session, but this \
-         engine has none"
-    )]
-    MissingEnvironment,
 }
 
 /// An independently loaded Native executor. Each engine is constructed,
@@ -282,152 +240,6 @@ impl Engine {
     }
 }
 
-struct SessionEnvironment<S, E> {
-    session: S,
-    // Rust drops fields in declaration order. The environment must therefore
-    // remain last so every session reference is released before its owner.
-    environment: E,
-}
-
-/// Immutable, `Send + Sync` construction plan for additional ORT engine
-/// workers. Every call to [`build_worker`](Self::build_worker) creates fresh
-/// mutable KV, scheduler, workflow, sampler, binding, and diagnostic state on
-/// the calling thread. It shares immutable `Arc`-owned runtime resources plus
-/// model-wide device/host/disk accounting authorities; no worker-local
-/// mutable execution state is reachable through the factory.
-pub struct OrtEngineWorkerFactory {
-    config: EngineConfig,
-    metadata: InferenceMetadata,
-    metadata_hints: MetadataHints,
-    kv_model: Option<KvModelInfo>,
-    decode_path: ModelDecodePath,
-    memory_strategy_plan: MemoryStrategyPlan,
-    workflow: crate::pipeline::HostedWorkflowWorkerFactory,
-    tokenizer: Arc<Tokenizer>,
-    memory_authority: EngineMemoryGovernor,
-    process_memory_manager: nxrt_memory_governor::ProcessMemoryManager,
-    host_sources: super::fixed_weights::NativeHostSources,
-    shared_memory_plan: Arc<std::sync::Mutex<crate::engine::memory_plan::ModelMemoryPlan>>,
-    fim_config: Option<FimConfig>,
-    num_speculative_tokens: usize,
-    // Final resource field; its own final field is the environment.
-    session_environment: SessionEnvironment<Arc<Session>, Arc<Environment>>,
-}
-
-impl OrtEngineWorkerFactory {
-    /// Construct one worker-local engine on the calling thread.
-    pub fn build_worker(&self) -> anyhow::Result<Engine> {
-        let governor = Arc::new(build_worker_governor(
-            &self.config,
-            self.kv_model.as_ref(),
-            &self.decode_path,
-            self.memory_authority.clone(),
-            self.process_memory_manager.clone(),
-            self.host_sources.clone(),
-        )?);
-        let kv_cache = allocate_kv_cache(&self.config, self.kv_model.as_ref(), &governor)?;
-        let scheduler = build_worker_scheduler(
-            &self.config,
-            self.kv_model.as_ref(),
-            &self.decode_path,
-            &governor,
-        )?;
-        Ok(Engine {
-            context_limit: self.config.context_limit,
-            session_fork_origin: SessionForkOrigin::new(),
-            workflow: Box::new(self.workflow.build()),
-            decode_backend: EngineDecodeBackend::Ort,
-            metadata: self.metadata.clone(),
-            metadata_hints: self.metadata_hints.clone(),
-            kv_cache,
-            prefix_cache: PrefixCache::new(),
-            kv_model: self.kv_model.clone(),
-            decode_path: self.decode_path.clone(),
-            scheduler,
-            governor,
-            sessions: HashMap::new(),
-            workflow_sessions: HashMap::new(),
-            // Local ids intentionally begin at one in every worker.
-            // SessionPlacement supplies the worker-qualified public identity.
-            workflow_session_ids: SharedSessionIds::new(),
-            session: Some(Arc::clone(&self.session_environment.session)),
-            native_session: None,
-            resident_decoder_state: Default::default(),
-            native_adapters: None,
-            weight_placement: None,
-            memory_strategy_plan: self.memory_strategy_plan.clone(),
-            native_sessions: HashMap::new(),
-            native_active_session: None,
-            native_session_ids: SharedSessionIds::new(),
-            native_access_counter: 0,
-            native_default_session: None,
-            native_max_sessions: 0,
-            native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
-            tiered_prefix_store: None,
-            tiered_prefix_model_hint: Vec::new(),
-            draft: None,
-            ort_mtp: None,
-            native_proposer: None,
-            proposer_pool: Arc::new(std::sync::Mutex::new(
-                crate::speculative::pool::ProposerPool::new(),
-            )),
-            sidecar_load_context: None,
-            eagle3: None,
-            tokenizer: Some(Arc::clone(&self.tokenizer)),
-            fim_config: self.fim_config.clone(),
-            num_speculative_tokens: self.num_speculative_tokens,
-            speculative_mode: SpeculativeMode::None,
-            #[cfg(any(test, feature = "test-output-staging"))]
-            native_stream_test_gate: None,
-            #[cfg(feature = "workflow-test-support")]
-            workflow_selection_test_gate: None,
-            last_speculative_stats: SpeculativeStats::default(),
-            connector: ConnectorBridge::null(),
-            _shared_memory_plan: Some(Arc::clone(&self.shared_memory_plan)),
-            external_kv_request: None,
-            _prepared_model: None,
-            _environment: Some(Arc::clone(&self.session_environment.environment)),
-        })
-    }
-}
-
-#[cfg(test)]
-mod worker_factory_drop_order_tests {
-    use std::sync::{Arc, Mutex};
-
-    use super::SessionEnvironment;
-
-    struct DropProbe {
-        name: &'static str,
-        order: Arc<Mutex<Vec<&'static str>>>,
-    }
-
-    impl Drop for DropProbe {
-        fn drop(&mut self) {
-            self.order.lock().unwrap().push(self.name);
-        }
-    }
-
-    #[test]
-    fn session_environment_releases_session_before_environment() {
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let resources = SessionEnvironment {
-            session: DropProbe {
-                name: "session",
-                order: Arc::clone(&order),
-            },
-            environment: DropProbe {
-                name: "environment",
-                order: Arc::clone(&order),
-            },
-        };
-
-        drop(resources);
-
-        assert_eq!(*order.lock().unwrap(), ["session", "environment"]);
-    }
-}
-
 impl Engine {
     /// Whether the decode core can execute every graph step this package
     /// declares.
@@ -484,107 +296,6 @@ impl Engine {
         }
         nxrt_metadata::classify_workflow(&target_workflow).contracted_single_decoder()
             == Some(speculative.target.as_str())
-    }
-
-    /// Freeze the immutable resources needed by additional ORT workers.
-    ///
-    /// The engine remains on its owner thread. The returned factory contains
-    /// only `Arc`-owned immutable ORT resources plus cloned configuration and
-    /// metadata, and constructs all mutable state on the worker that will own it.
-    pub fn ort_worker_factory(
-        &self,
-        model_directory: ModelDirectory,
-        config: EngineConfig,
-    ) -> Result<OrtEngineWorkerFactory, OrtSessionWorkerLoadError> {
-        if self.decode_backend != EngineDecodeBackend::Ort {
-            return Err(OrtSessionWorkerLoadError::Backend {
-                backend: self.decode_backend,
-            });
-        }
-        if !self.holds_decode_core() {
-            return Err(OrtSessionWorkerLoadError::CompositeWorkflow);
-        }
-        if self.draft.is_some()
-            || self.ort_mtp.is_some()
-            || self.eagle3.is_some()
-            || !matches!(self.speculative_mode, SpeculativeMode::None)
-            || self.speculative_contract().is_some()
-            || config.draft_model.is_some()
-            || !matches!(config.speculative_mode, SpeculativeMode::None)
-        {
-            return Err(OrtSessionWorkerLoadError::Speculative);
-        }
-        if !matches!(&config.kv_connector.backend, KvConnectorBackend::Null) {
-            return Err(OrtSessionWorkerLoadError::ExternalKvConnector);
-        }
-        let session = self
-            .session
-            .as_ref()
-            .ok_or(OrtSessionWorkerLoadError::MissingSession)?;
-        if let Some(reason) = session.concurrent_run_support().reason() {
-            return Err(OrtSessionWorkerLoadError::ConcurrentRunUnsupported {
-                reason: reason.to_string(),
-            });
-        }
-        let tokenizer = self
-            .tokenizer
-            .as_ref()
-            .ok_or(OrtSessionWorkerLoadError::MissingTokenizer)?;
-        let environment = self
-            ._environment
-            .as_ref()
-            .ok_or(OrtSessionWorkerLoadError::MissingEnvironment)?;
-        let workflow = self
-            .metadata
-            .pipeline
-            .as_ref()
-            .map(|pipeline| pipeline.workflow.clone())
-            .expect("a loaded decode core has a declared workflow");
-        let hosted_directory = nxrt_model_io::PipelineModelDirectory {
-            root: model_directory.root.clone(),
-            metadata_path: model_directory.metadata_path.clone(),
-            spec: nxrt_metadata::PipelineSpec {
-                additional_workflows: self
-                    .metadata
-                    .pipeline
-                    .as_ref()
-                    .expect("declared pipeline")
-                    .additional_workflows
-                    .clone(),
-                workflow,
-            },
-            adapters: None,
-            metadata: Some(self.metadata.clone()),
-            preprocessing: None,
-            model_paths: std::collections::BTreeMap::from([(
-                nxrt_metadata::decoder_workflow::DECODER_COMPONENT.to_string(),
-                model_directory.model_path.clone(),
-            )]),
-            tokenizer_assets: nxrt_model_io::PipelineTokenizerAssets {
-                shared: Some(model_directory.tokenizer_asset),
-                per_component: std::collections::BTreeMap::new(),
-            },
-        };
-        Ok(OrtEngineWorkerFactory {
-            config,
-            metadata: self.metadata.clone(),
-            metadata_hints: self.metadata_hints.clone(),
-            kv_model: self.kv_model.clone(),
-            decode_path: self.decode_path.clone(),
-            memory_strategy_plan: self.memory_strategy_plan.clone(),
-            workflow: self.workflow.hosted_worker_factory(hosted_directory),
-            tokenizer: Arc::clone(tokenizer),
-            memory_authority: self.governor.memory().clone(),
-            process_memory_manager: self.governor.process_memory_manager(),
-            host_sources: self.governor.host_sources(),
-            shared_memory_plan: self.governor.plan_keepalive(),
-            fim_config: self.fim_config.clone(),
-            num_speculative_tokens: self.num_speculative_tokens,
-            session_environment: SessionEnvironment {
-                session: Arc::clone(session),
-                environment: Arc::clone(environment),
-            },
-        })
     }
 
     /// Whether the decode core covers the workflow the package declares.
@@ -1551,7 +1262,6 @@ impl Engine {
             workflow_selection_test_gate: config.__test_hooks.workflow_selection_test_gate.clone(),
             last_speculative_stats: SpeculativeStats::default(),
             connector,
-            _shared_memory_plan: None,
         }))
     }
 
@@ -2801,7 +2511,6 @@ impl Engine {
             workflow_selection_test_gate: config.__test_hooks.workflow_selection_test_gate.clone(),
             last_speculative_stats: SpeculativeStats::default(),
             connector,
-            _shared_memory_plan: None,
             external_kv_request: None,
             _prepared_model: None,
             _environment: None,
@@ -3268,32 +2977,6 @@ fn build_governor_and_scheduler(
     });
     let scheduler = build_worker_scheduler(config, kv_model, decode_path, &governor)?;
     Ok((governor, scheduler))
-}
-
-fn build_worker_governor(
-    config: &EngineConfig,
-    kv_model: Option<&KvModelInfo>,
-    decode_path: &ModelDecodePath,
-    memory_authority: EngineMemoryGovernor,
-    process_memory_manager: nxrt_memory_governor::ProcessMemoryManager,
-    host_sources: super::fixed_weights::NativeHostSources,
-) -> anyhow::Result<EngineResourceGovernor> {
-    let governor_kv_config = match (kv_model, decode_path) {
-        (None, ModelDecodePath::StaticCache { .. } | ModelDecodePath::Generic) => {
-            governor_no_paged_kv_config(config)?
-        }
-        _ => governor_kv_config(kv_model, config)?,
-    };
-    EngineResourceGovernor::new_worker_with_shared_memory(
-        config.limits.clone(),
-        config.allow_runtime_override,
-        governor_kv_config,
-        None,
-        memory_authority,
-        process_memory_manager,
-        host_sources,
-    )
-    .map_err(|error| anyhow::anyhow!("Failed to initialize worker Resource Governor: {error}"))
 }
 
 fn build_worker_scheduler(

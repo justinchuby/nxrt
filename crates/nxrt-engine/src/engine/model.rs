@@ -155,10 +155,6 @@ pub struct Engine {
     /// Optional distributed KV connector bridge (DESIGN §38, K3). Inert when
     /// configured as `Null` (the default), preserving in-process-only behavior.
     pub(crate) connector: ConnectorBridge,
-    /// Keeps the one fixed-weight memory reservation alive until every engine
-    /// sharing the immutable ORT session has dropped.
-    pub(crate) _shared_memory_plan:
-        Option<Arc<std::sync::Mutex<crate::engine::memory_plan::ModelMemoryPlan>>>,
     pub(crate) external_kv_request: Option<Arc<ExternalKvRequest>>,
     /// ORT environment — MUST be the LAST field so it (and the plugin EP factory it owns via
     /// RegisterExecutionProviderLibrary) drops AFTER every Session/draft/mtp/eagle3 field above.
@@ -246,7 +242,6 @@ impl Engine {
             speculative_mode: SpeculativeMode::None,
             last_speculative_stats: SpeculativeStats::default(),
             connector: ConnectorBridge::null(),
-            _shared_memory_plan: None,
             external_kv_request: None,
             _prepared_model: None,
             _environment: None,

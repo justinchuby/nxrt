@@ -113,33 +113,45 @@ mod admission_tests {
         }
     }
 
+    fn native_worker_pool(
+        path: std::path::PathBuf,
+        config: nxrt_engine::EngineConfig,
+    ) -> anyhow::Result<(Engine, OwnerEngineWorkerFactory)> {
+        let provider = Arc::new(crate::state::ServerMemoryAuthorities::new(
+            config.limits.vram_limit,
+        ));
+        let engine = Engine::from_dir_with_memory_authority_provider(
+            &path,
+            config.clone(),
+            provider.clone(),
+        )?;
+        let factory = engine.native_cpu_worker_factory(path, config, provider)?;
+        Ok((
+            engine,
+            OwnerEngineWorkerFactory::NativeCpu(Box::new(factory)),
+        ))
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn two_ort_workers_run_distinct_sessions_concurrently_with_colliding_local_ids() {
+    async fn two_native_workers_run_distinct_sessions_concurrently_with_colliding_local_ids() {
         let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm");
-        let model_directory =
-            nxrt_model_io::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
         let config = nxrt_engine::EngineConfig {
-            decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
             ..nxrt_engine::EngineConfig::default()
         };
         let build_config = config.clone();
         let (driver, ()) = EngineDriver::start_workers(
             move || {
-                let engine = Engine::from_dir(&model_dir, build_config.clone())?;
-                let factory = Arc::new(
-                    engine
-                        .ort_worker_factory(model_directory, build_config)
-                        .expect("CPU ORT session supports concurrent Run"),
-                );
-                Ok((engine, (), Arc::new(OwnerEngineWorkerFactory::Ort(factory))))
+                let (engine, factory) = native_worker_pool(model_dir, build_config)?;
+                Ok((engine, (), Arc::new(factory)))
             },
             crate::ParallelWorkerCount::new(2).unwrap(),
             1,
             8,
             Arc::new(Default::default()),
         )
-        .expect("start two ORT workers");
+        .expect("start two Native workers");
 
         let first = driver.create_session().await.expect("first session");
         let second = driver.create_session().await.expect("second session");
@@ -201,29 +213,22 @@ mod admission_tests {
     async fn w2_resource_snapshot_tracks_worker1_host_release_without_worker0_command() {
         let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm");
-        let model_directory =
-            nxrt_model_io::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
         let config = nxrt_engine::EngineConfig {
-            decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
             ..nxrt_engine::EngineConfig::default()
         };
         let build_config = config.clone();
         let (driver, ()) = EngineDriver::start_workers(
             move || {
-                let engine = Engine::from_dir(&model_dir, build_config.clone())?;
-                let factory = Arc::new(
-                    engine
-                        .ort_worker_factory(model_directory, build_config)
-                        .expect("CPU ORT session supports concurrent Run"),
-                );
-                Ok((engine, (), Arc::new(OwnerEngineWorkerFactory::Ort(factory))))
+                let (engine, factory) = native_worker_pool(model_dir, build_config)?;
+                Ok((engine, (), Arc::new(factory)))
             },
             crate::ParallelWorkerCount::new(2).unwrap(),
             1,
             8,
             Arc::new(Default::default()),
         )
-        .expect("start two ORT workers");
+        .expect("start two Native workers");
 
         let mut worker0_at_ready = driver
             .resource_snapshot
@@ -284,29 +289,22 @@ mod admission_tests {
     async fn one_worker_failure_loses_only_its_sessions() {
         let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm");
-        let model_directory =
-            nxrt_model_io::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
         let config = nxrt_engine::EngineConfig {
-            decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
             ..nxrt_engine::EngineConfig::default()
         };
         let build_config = config.clone();
         let (driver, ()) = EngineDriver::start_workers(
             move || {
-                let engine = Engine::from_dir(&model_dir, build_config.clone())?;
-                let factory = Arc::new(
-                    engine
-                        .ort_worker_factory(model_directory, build_config)
-                        .expect("CPU ORT session supports concurrent Run"),
-                );
-                Ok((engine, (), Arc::new(OwnerEngineWorkerFactory::Ort(factory))))
+                let (engine, factory) = native_worker_pool(model_dir, build_config)?;
+                Ok((engine, (), Arc::new(factory)))
             },
             crate::ParallelWorkerCount::new(2).unwrap(),
             1,
             8,
             Arc::new(Default::default()),
         )
-        .expect("start two ORT workers");
+        .expect("start two Native workers");
         let lost = driver.create_session().await.expect("worker 0 session");
         let survivor = driver.create_session().await.expect("worker 1 session");
 
@@ -794,10 +792,8 @@ mod admission_tests {
     fn partial_worker_startup_rolls_back_and_joins_ready_workers() {
         let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm");
-        let model_directory =
-            nxrt_model_io::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
         let config = nxrt_engine::EngineConfig {
-            decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
             ..nxrt_engine::EngineConfig::default()
         };
         let build_config = config.clone();
@@ -806,17 +802,8 @@ mod admission_tests {
 
         let error = match EngineDriver::start_inner(
             move || {
-                let engine = Engine::from_dir(&model_dir, build_config.clone())?;
-                let factory = Arc::new(
-                    engine
-                        .ort_worker_factory(model_directory, build_config)
-                        .expect("CPU ORT session supports concurrent Run"),
-                );
-                Ok((
-                    engine,
-                    (),
-                    Some(Arc::new(OwnerEngineWorkerFactory::Ort(factory))),
-                ))
+                let (engine, factory) = native_worker_pool(model_dir, build_config)?;
+                Ok((engine, (), Some(Arc::new(factory))))
             },
             crate::ParallelWorkerCount::new(2).unwrap(),
             1,

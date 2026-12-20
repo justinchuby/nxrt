@@ -76,7 +76,6 @@ nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.8", default-fea
 nxrt-model-io = { workspace = true }
 nxrt-kv = { workspace = true }
 nxrt-metadata = { workspace = true }
-nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.8", default-features = false }
 nxrt-preprocess = { workspace = true }
 serde_json = { workspace = true }
 nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.8", default-features = false }

@@ -414,9 +414,8 @@ impl EngineDriver {
         )
     }
 
-    /// Start an opt-in pool whose first worker loads the shared immutable ORT
-    /// resources and whose remaining workers construct only worker-local state
-    /// from that factory.
+    /// Start a pool after the primary owner verifies independent execution.
+    /// Each worker builds, runs and drops its Engine on the owning thread.
     pub(crate) fn start_workers<Ready, Build>(
         build_engine: Build,
         worker_policy: crate::ParallelWorkerCount,
@@ -695,7 +694,7 @@ impl EngineDriver {
     ///
     /// Idempotent. **Blocking**: callers on an async task must go through
     /// `spawn_blocking`, because this waits for the worker to finish whatever
-    /// it is running. When it returns, the engine's ORT sessions, KV pages, and
+    /// it is running. When it returns, the engine's sessions, KV pages, and
     /// device allocations have been released on the thread that created them,
     /// and later commands report the stopped owner with a reload remedy.
     pub fn request_shutdown(&self) {
