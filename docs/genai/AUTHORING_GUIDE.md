@@ -624,8 +624,10 @@ The package remains usable after the source cache is removed.
 ONNX external data entries store the relative filename, absolute byte offset
 inside the file and byte length. The offset includes the eight-byte size field
 and the JSON header. Contiguous slices such as a tied output projection can
-reference a subrange. Use [Gemm-29 with `transB=1`](../../scripts/onnx_projections.py)
-for a projection from `[..., K]` through stored weights `[N, K]` to `[..., N]`.
+reference a subrange. Emit every dense Linear projection as
+[Gemm-29](../../scripts/onnx_projections.py). Use `transB=1` for stored weights
+`[N, K]` and the default `transB=0` for `[K, N]`. Both preserve leading axes
+from `[..., K]` to `[..., N]`. Keep dynamic attention products as `MatMul`.
 Keep explicit permutations for other layouts such as convolution kernels. Keep
 generated constants that have no checkpoint backing inside the graph.
 Use a fresh output directory when replacing an older export to avoid keeping

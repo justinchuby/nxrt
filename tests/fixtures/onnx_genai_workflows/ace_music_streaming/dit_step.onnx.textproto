@@ -110,7 +110,7 @@ graph {
     input: "tp"
     output: "tmp_1"
     name: "n8"
-    op_type: "MatMul"
+    op_type: "Gemm"
   }
   node {
     output: "tmp_2"
@@ -189,7 +189,7 @@ graph {
     input: "vw"
     output: "tmp_6"
     name: "n17"
-    op_type: "MatMul"
+    op_type: "Gemm"
   }
   node {
     input: "tmp_6"

@@ -48,11 +48,11 @@ from mobius.models.qwen35 import Qwen35DecoderLayer
 
 if __package__:
     from . import ace_music_generation, export_precision, safetensor_export
-    from .onnx_projections import use_transposed_gemm
+    from .onnx_projections import use_linear_gemm
     from .safetensor_export import map_safetensors
 else:
     import ace_music_generation, export_precision, safetensor_export
-    from onnx_projections import use_transposed_gemm
+    from onnx_projections import use_linear_gemm
     from safetensor_export import map_safetensors
 
 OPSET = 29
@@ -71,7 +71,7 @@ def _normalize_to_standard_opset29(model: ir.Model) -> ir.Model:
     - Rewrites `com.microsoft::CausalConvWithState` -> standard `""` opset 29.
     - Strips `v_num_heads` from standard `LinearAttention` when q==kv==v (matching ONNX 1.24.0 schema).
     - Sets IR version 14 and opset_imports = {"": 29}.
-    - Use Gemm-29 transB for projections over the original rank-two weight.
+    - Use Gemm-29 for both orientations of rank-two projection weights.
     """
     graph = model.graph
     for node in list(graph):
@@ -90,7 +90,7 @@ def _normalize_to_standard_opset29(model: ir.Model) -> ir.Model:
 
     graph.opset_imports.clear()
     graph.opset_imports[""] = OPSET
-    use_transposed_gemm(graph)
+    use_linear_gemm(graph)
     model.ir_version = IR_VERSION
     return model
 
@@ -108,6 +108,19 @@ def _initializer(gb: GraphBuilder, name: str, source: torch.Tensor) -> ir.Value:
     export_precision.record_source(value, tensor_adapters.from_torch_dtype(source.dtype))
     gb.graph.register_initializer(value)
     return gb.op.Transpose(value, perm=perm) if perm else value
+
+
+def _linear(gb: GraphBuilder, x: ir.Value, name: str, weight: torch.Tensor, bias: torch.Tensor | None = None) -> ir.Value:
+    """Project through logical [N,K] weights using their original file order."""
+    stored, perm = safetensor_export.contiguous_view(weight)
+    if stored.ndim != 2:
+        raise ValueError(f"{name}.weight has shape {tuple(weight.shape)}, expected a rank-two Linear weight [N,K]")
+    w = _initializer(gb, f"{name}.weight", stored)
+    y = gb.op.Gemm(x, w, transB=int(perm is None))
+    # A separately typed bias may require a different precision boundary.
+    if bias is not None:
+        y = gb.op.Add(y, _initializer(gb, f"{name}.bias", bias))
+    return y
 
 
 def _match_weight_operands(graph: ir.Graph) -> None:
@@ -559,12 +572,8 @@ def export_dit_prepare(dit_tensors: dict[str, torch.Tensor], out_dir: Path, *, m
     gb, op = _start_builder("ace_music_dit_prepare")
 
     def linear(x: ir.Value, key: str, *, has_bias: bool = True) -> ir.Value:
-        w = _initializer(gb, f"{key}.weight_T", dit_tensors[f"{key}.weight"].T)
-        y = op.MatMul(x, w)
-        if has_bias:
-            b = _initializer(gb, f"{key}.bias", dit_tensors[f"{key}.bias"])
-            y = op.Add(y, b)
-        return y
+        bias = dit_tensors[f"{key}.bias"] if has_bias else None
+        return _linear(gb, x, key, dit_tensors[f"{key}.weight"], bias)
 
     prompt_in = _add_input(gb, "prompt_h", ir.DataType.FLOAT, [1, "prompt_len", 1024])
     lyric_in = _add_input(gb, "lyric_h", ir.DataType.FLOAT, [1, "lyric_len", 1024])
@@ -760,12 +769,7 @@ def export_dit_step(dit_tensors: dict[str, torch.Tensor], dit_cfg: dict, out_dir
         gb.graph.register_initializer(sin_cache)
 
         def linear_2d(x: ir.Value, w_tensor: torch.Tensor, b_tensor: torch.Tensor | None, name: str) -> ir.Value:
-            wt = _initializer(gb, f"{name}.weight_T", w_tensor.T)
-            y = op.MatMul(x, wt)
-            if b_tensor is not None:
-                b = _initializer(gb, f"{name}.bias", b_tensor)
-                y = op.Add(y, b)
-            return y
+            return _linear(gb, x, name, w_tensor, b_tensor)
 
         # Inputs
         value_in = _add_input(gb, "value", ir.DataType.FLOAT, ["frames", 128])
@@ -1034,8 +1038,7 @@ def _build_lm_stage(
         if stage == "prelude":
             # Compute prelude_write = (h @ projection.T) * scale AND gather init_state[pos_ids]
             step = op.Softplus(_initializer(gb, "loop.dt_bias", loop_tensors["dt_bias"]))
-            proj_w_t = _initializer(gb, "loop.projection_T", loop_tensors["projection.weight"].T)
-            prelude_write = op.Mul(op.MatMul(h, proj_w_t), step)
+            prelude_write = op.Mul(_linear(gb, h, "loop.projection", loop_tensors["projection.weight"]), step)
             prelude_write.name = "hidden"
             prelude_write.type = ir.TensorType(ir.DataType.FLOAT)
             prelude_write.shape = ir.Shape(["batch", "sequence", hidden_dim])
@@ -1065,12 +1068,7 @@ def _build_lm_stage(
                 op.Constant(value_ints=[1]),
             )
             h_norm = final_norm(op, h_last)
-            lm_head_t = _initializer(
-                gb,
-                "lm_head.weight_T",
-                lm_tensors["model.language_model.embed_tokens.weight"][music_ids].T,
-            )
-            logits = op.MatMul(h_norm, lm_head_t)
+            logits = _linear(gb, h_norm, "lm_head", lm_tensors["model.language_model.embed_tokens.weight"][music_ids])
             logits.name = "logits"
             logits.type = ir.TensorType(ir.DataType.FLOAT)
             logits.shape = ir.Shape(["batch", 1, music_ids.stop - music_ids.start])

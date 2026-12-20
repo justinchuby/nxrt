@@ -226,7 +226,7 @@ graph {
     input: "pw"
     output: "tmp"
     name: "n17"
-    op_type: "MatMul"
+    op_type: "Gemm"
   }
   node {
     input: "h"
@@ -272,7 +272,7 @@ graph {
     input: "kvw"
     output: "tmp_0"
     name: "n21"
-    op_type: "MatMul"
+    op_type: "Gemm"
   }
   node {
     input: "b_dim"
@@ -313,7 +313,7 @@ graph {
     input: "vw"
     output: "tmp_3"
     name: "n25"
-    op_type: "MatMul"
+    op_type: "Gemm"
   }
   node {
     input: "b_dim"
@@ -669,7 +669,7 @@ graph {
     input: "iw"
     output: "tmp_23"
     name: "n61"
-    op_type: "MatMul"
+    op_type: "Gemm"
   }
   node {
     input: "tmp_23"

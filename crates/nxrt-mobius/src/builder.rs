@@ -1244,6 +1244,10 @@ impl OpBuilder<'_> {
     pub fn matmul(&mut self, x: &Value, y: &Value) -> Result<Value> {
         self.op(Operator::onnx("MatMul"), &[x.into(), y.into()], &[])
     }
+    /// Project through a matrix stored as [input, output].
+    pub fn gemm(&mut self, x: &Value, weight: &Value) -> Result<Value> {
+        self.op(Operator::onnx("Gemm"), &[x.into(), weight.into()], &[])
+    }
     /// Project through a matrix stored as [output, input].
     pub fn matmul_transposed_rhs(&mut self, x: &Value, weight: &Value) -> Result<Value> {
         self.op(
@@ -1333,8 +1337,7 @@ mod tests {
         type Outputs = Value;
         fn forward(&self, op: &mut OpBuilder<'_>, x: Value) -> Result<Value> {
             let weight = op.parameter(&self.weight)?;
-            let wt = op.transpose(&weight, &[1, 0])?;
-            op.matmul(&x, &wt)
+            op.matmul_transposed_rhs(&x, &weight)
         }
     }
     fn linear() -> Linear {

@@ -54,8 +54,7 @@ node { op_type: "RMSNormalization" input: {{ input | tojson }} input: {{ wref(st
 {%- endmacro %}
 {% macro linear(input, stem, output) -%}
 {% set _ = require(stem ~ '.bias', stem ~ '.bias' not in tensors or tensors[stem ~ '.bias'].shape == [tensors[stem ~ '.weight'].shape[0]], 'supply one bias value for each projection output feature') %}
-node { op_type: "Transpose" input: {{ wref(stem ~ '.weight') }} output: {{ ('transpose.' ~ stem) | tojson }} attribute { name: "perm" type: INTS ints: 1 ints: 0 } }
-node { op_type: "MatMul" input: {{ input | tojson }} input: {{ ('transpose.' ~ stem) | tojson }} output: {{ (output ~ '.unbiased' if stem ~ '.bias' in tensors else output) | tojson }} }
+node { op_type: "Gemm" input: {{ input | tojson }} input: {{ wref(stem ~ '.weight') }} attribute { name: "transB" type: INT i: 1 } output: {{ (output ~ '.unbiased' if stem ~ '.bias' in tensors else output) | tojson }} }
 {% if stem ~ '.bias' in tensors %}
 node { op_type: "Add" input: {{ (output ~ '.unbiased') | tojson }} input: {{ wref(stem ~ '.bias') }} output: {{ output | tojson }} }
 {% endif %}

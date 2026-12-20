@@ -65,6 +65,21 @@ class CheckpointPrecisionTest(unittest.TestCase):
                 ace.convert_all(root, root / "out", only={"metadata"})
             self.assertFalse((root / "out").exists())
 
+    def test_linear_reads_both_storage_orders(self):
+        import torch
+        import convert_ace_music_v1_flash_mobius_opset29 as ace
+
+        for transposed in (False, True):
+            gb, _ = ace._start_builder("linear")
+            x = gb.input("x", dtype=ace.ir.DataType.FLOAT, shape=[2, 4, 3])
+            stored = torch.arange(15, dtype=torch.float16).reshape((3, 5) if transposed else (5, 3))
+            y = ace._linear(gb, x, "linear", stored.T if transposed else stored)
+            self.assertEqual([node.op_type for node in gb.graph], ["Gemm"])
+            self.assertEqual(y.producer().attributes["transB"].as_int(), int(not transposed))
+            self.assertEqual(tuple(y.producer().inputs[1].shape), tuple(stored.shape))
+            with self.assertRaisesRegex(ValueError, "bad.weight.*rank-two"):
+                ace._linear(gb, x, "bad", stored.unsqueeze(0))
+
     def test_mixed_checkpoint_survives_layout_changes(self):
         import torch
         from safetensors.torch import save_file
@@ -177,7 +192,7 @@ class CheckpointPrecisionTest(unittest.TestCase):
                     if stage == "prelude":
                         table = external["embed_tokens.weight"]
                     if stage == "coda":
-                        head = external["lm_head.weight_T"]
+                        head = external["lm_head.weight"]
                         self.assertEqual(head["location"], table["location"])
                         self.assertEqual(int(head["offset"]), int(table["offset"]) + 8 * 32 * 2)
                         self.assertEqual(int(head["length"]), 24 * 32 * 2)
@@ -186,6 +201,7 @@ class CheckpointPrecisionTest(unittest.TestCase):
                     for node in graph.node:
                         if node.op_type == "Transpose" and node.input[0] in external:
                             self.fail(f"unexpected weight transpose: {node.input[0]}")
+                        self.assertNotEqual(node.op_type, "MatMul")
                         if node.op_type == "Gemm":
                             self.assertEqual({a.name: a.i for a in node.attribute}["transB"], 1)
                             self.assertIn(node.input[1], external)
