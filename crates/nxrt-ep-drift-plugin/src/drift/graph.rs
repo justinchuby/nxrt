@@ -11455,7 +11455,7 @@ fn is_graph_conv_or_transpose(graph: &Graph, node: &Node) -> bool {
         return false;
     }
     let rank_ok = if node.op_type == "ConvTranspose" {
-        rank == 3
+        matches!(rank, 3 | 4)
     } else {
         matches!(rank, 3..=5)
     };
@@ -11463,7 +11463,7 @@ fn is_graph_conv_or_transpose(graph: &Graph, node: &Node) -> bool {
         return false;
     }
     let group = node.attr("group").and_then(|a| a.as_int()).unwrap_or(1);
-    if group < 1 || (rank == 3 && group != 1) {
+    if group < 1 || ((rank == 3 || node.op_type == "ConvTranspose") && group != 1) {
         return false;
     }
     if node
@@ -11478,7 +11478,7 @@ fn is_graph_conv_or_transpose(graph: &Graph, node: &Node) -> bool {
             || node
                 .attr("dilations")
                 .and_then(|a| a.as_ints())
-                .is_some_and(|d| d != [1]))
+                .is_some_and(|d| d.len() != rank - 2 || d.iter().any(|&v| v != 1)))
     {
         return false;
     }
@@ -11614,11 +11614,146 @@ fn emit_graph_conv_or_transpose(
 ) -> Result<Value> {
     let x_shape = logical_shape(graph, node.inputs()[0].unwrap())?;
     match x_shape.len() {
+        3 | 4 if node.op_type == "ConvTranspose" && (x_shape.len() == 4 || x_shape[0] > 1) => {
+            emit_transpose_patches(graph, builder, node, inputs, output)
+        }
         3 => emit_graph_conv1d_or_transpose(graph, builder, node, inputs, output),
         4 | 5 if node.op_type == "Conv" => {
             emit_graph_conv2d_or_3d(graph, builder, node, inputs, output, subgroup)
         }
         _ => Err(unsupported(node, "unsupported Conv rank")),
+    }
+}
+
+/// Form the patch matrix as [batch, input spatial, output channel * taps].
+/// Keeping batch on the left lets every image share the same filter matrix.
+fn emit_transpose_patches(
+    graph: &Graph,
+    builder: &mut Builder,
+    node: &Node,
+    inputs: &[Value],
+    output: ValueId,
+) -> Result<Value> {
+    let [x, w, rest @ ..] = inputs else {
+        return Err(unsupported(node, "ConvTranspose needs data and filters"));
+    };
+    let dims = |id| -> Result<[i32; 4]> {
+        let s = logical_shape(graph, id)?;
+        let d = match s.as_slice() {
+            &[a, b, c] => [a, b, 1, c],
+            &[a, b, c, d] => [a, b, c, d],
+            _ => return Err(unsupported(node, "ConvTranspose expects rank 3 or 4")),
+        };
+        if d.contains(&0)
+            || d.into_iter()
+                .try_fold(1usize, usize::checked_mul)
+                .is_none_or(|n| n > i32::MAX as usize)
+        {
+            return Err(unsupported(
+                node,
+                "ConvTranspose requires nonempty i32-indexable tensors",
+            ));
+        }
+        Ok(d.map(|v| v as i32))
+    };
+    let [batch, ic, ih, iw] = dims(node.inputs()[0].unwrap())?;
+    let [wc, oc, kh, kw] = dims(node.inputs()[1].unwrap())?;
+    let [ob, co, oh, ow] = dims(output)?;
+    if batch != ob || ic != wc || co != oc {
+        return Err(unsupported(node, "ConvTranspose batch or channel mismatch"));
+    }
+    let rank = logical_shape(graph, node.inputs()[0].unwrap())?.len() - 2;
+    let attr = |name: &str, base: i64| -> Result<(i32, i32)> {
+        let vals = node
+            .attr(name)
+            .and_then(|a| a.as_ints())
+            .unwrap_or_default();
+        let h = if rank == 2 {
+            vals.first().copied().unwrap_or(base)
+        } else {
+            base
+        };
+        let w = vals.get(rank - 1).copied().unwrap_or(base);
+        if h < base
+            || w < base
+            || h > i32::MAX as i64 - oh as i64
+            || w > i32::MAX as i64 - ow as i64
+        {
+            return Err(unsupported(
+                node,
+                "ConvTranspose invalid strides or padding",
+            ));
+        }
+        Ok((h as i32, w as i32))
+    };
+    let (sh, sw) = attr("strides", 1)?;
+    let (pt, pl) = attr("pads", 0)?;
+    let width = oc * kh * kw;
+    if (batch * ih * iw).checked_mul(width).is_none() {
+        return Err(unsupported(
+            node,
+            "ConvTranspose patch matrix exceeds i32 indexing",
+        ));
+    }
+    let x = builder.reshape(x, [1, batch, ic, ih * iw])?;
+    let x = builder.transpose(&x, [0, 1, 3, 2])?;
+    let w = builder.reshape(w, [1, 1, ic, width])?;
+    let patches = builder.matmul(&x, &w)?;
+    let bias = rest
+        .first()
+        .map(|b| builder.reshape(b, [1, 1, 1, oc]))
+        .transpose()?;
+    let mut args = vec![(c"patches", &patches)];
+    let init = if let Some(b) = bias.as_ref() {
+        args.push((c"bias", b));
+        "args.bias.Read(0,0,c/4,0)[c%4]"
+    } else {
+        "0.0f"
+    };
+    let shader = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+ int s=ucl::GetGlobalId<0>(), y=ucl::GetGlobalId<1>(), bc=ucl::GetGlobalId<2>();
+ if(s>=args.output.Slices() || y>={oh} || bc>={batch}*{oc}) return;
+ int b=bc/{oc}, c=bc%{oc};
+ float4 v=ucl::Init<float4>(0.0f);
+ for(int lane=0;lane<4;++lane){{
+   int x=4*s+lane;
+   if(x>={ow}) continue;
+   float sum={init};
+   for(int ky=(y+{pt})%{sh};ky<{kh};ky+={sh}){{
+     if(ky>y+{pt}) break;
+     int iy=(y+{pt}-ky)/{sh};
+     if(iy>={ih}) continue;
+     for(int kx=(x+{pl})%{sw};kx<{kw};kx+={sw}){{
+       if(kx>x+{pl}) break;
+       int ix=(x+{pl}-kx)/{sw};
+       if(ix>={iw}) continue;
+       int j=(c*{kh}+ky)*{kw}+kx;
+       sum+=args.patches.Read(iy*{iw}+ix,b,j/4,0)[j%4];
+     }}
+   }}
+   v[lane]=sum;
+ }}
+ args.output.Write(v,y,c,s,b);
+}}
+"#
+    );
+    // SAFETY: Each thread writes one unique NCHW vector. Bounds above guard
+    // both spatial coordinates and j is bounded by oc * kh * kw.
+    let out = unsafe {
+        builder.shader(
+            &shader,
+            &args,
+            &[(c"output", Tensor::new([batch, oc, oh, ow], Scalar::F32)?)],
+            Some([(ow as u32).div_ceil(4), oh as u32, (batch * oc) as u32]),
+            None,
+        )
+    }?;
+    if rank == 1 {
+        builder.reshape(&out[0], [1, batch, oc, ow])
+    } else {
+        Ok(out[0].clone())
     }
 }
 
@@ -15553,5 +15688,61 @@ fn metal_conv1d_bias_links_into_residual_add() -> anyhow::Result<()> {
     ));
     let actual = run_static_metal(&g, &[&[1., 2., 3., 4., 5.], &[2.], &[-1.], &[3.; 5]])?;
     assert_eq!(actual, [4., 6., 8., 10., 12.]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_batched_transpose_convolution_patches() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, w, y] = [[2, 2, 2, 3], [2, 3, 2, 3], [2, 3, 3, 6]]
+        .map(|s| g.create_value(DataType::Float32, static_shape(s)));
+    let b = g.create_value(DataType::Float32, static_shape([3]));
+    g.set_inputs(vec![x, w, b]);
+    g.set_outputs(vec![y]);
+    let mut conv = Node::new(
+        NodeId(0),
+        "ConvTranspose",
+        vec![Some(x), Some(w), Some(b)],
+        vec![y],
+    );
+    conv.attributes
+        .insert("pads".into(), Attribute::Ints(vec![0, 1, 0, 0]));
+    conv.attributes
+        .insert("strides".into(), Attribute::Ints(vec![1, 2]));
+    g.insert_node(conv);
+    let x: Vec<_> = (0..24).map(|i| i as f32 - 5.).collect();
+    let w: Vec<_> = (0..36).map(|i| (i % 7) as f32 - 3.).collect();
+    let bias = [1., -1., 3.];
+    let actual = run_static_metal(&g, &[&x, &w, &bias])?;
+    let mut expected: Vec<_> = (0..108).map(|i| bias[i / 18 % 3]).collect();
+    for (i, v) in x.iter().enumerate() {
+        for (j, f) in w.iter().enumerate() {
+            let col = i % 3 * 2 + j % 3;
+            if col > 0 && i / 6 % 2 == j / 18 {
+                expected[i / 12 * 54 + j / 6 % 3 * 18 + (i / 3 % 2 + j / 3 % 2) * 6 + col - 1] +=
+                    v * f;
+            }
+        }
+    }
+    assert_eq!(actual, expected);
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, w, y] = [[2, 1, 2], [1, 1, 2], [2, 1, 3]]
+        .map(|s| g.create_value(DataType::Float32, static_shape(s)));
+    g.set_inputs(vec![x, w]);
+    g.set_outputs(vec![y]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "ConvTranspose",
+        vec![Some(x), Some(w)],
+        vec![y],
+    ));
+    assert_eq!(
+        run_static_metal(&g, &[&[1., 2., 3., 4.], &[2., 3.]])?,
+        [2., 7., 6., 6., 17., 12.]
+    );
     Ok(())
 }
