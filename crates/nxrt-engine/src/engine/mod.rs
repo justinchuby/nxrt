@@ -21,8 +21,8 @@ pub(crate) use crate::logits::{StopSequence, TokenId};
 pub(crate) use crate::processors::{
     build_processor_chain, load_fim_config_from_model_dir, push_unique_stop_sequence,
 };
-pub(crate) use crate::sampling::{Sampler, SamplingRng};
-pub(crate) use crate::session::{ActiveGenerate, DraftModel, DraftSession, EngineSession};
+pub(crate) use crate::sampling::Sampler;
+pub(crate) use crate::session::{DraftModel, DraftSession, EngineSession};
 pub(crate) use anyhow::Context;
 pub(crate) use nxrt_kv::{
     Device, KvCacheOps, KvDType, LocalTieredConnector, PagedKvCache, PrefixCache,
@@ -37,11 +37,9 @@ pub(crate) use nxrt_ort::SessionOptions;
 pub(crate) use nxrt_scheduler::{
     CapacityProvider, CapacityProviders, FixedCapacity, GovernorReconfigureOutcome,
     GovernorSnapshot, ModelKvConfig, Priority, ResourceError, ResourceGovernor, ResourceLimit,
-    ResourceLimits, ScheduleDecision, ScheduledBudgetCap, ScheduledRequest, Scheduler,
-    VramBreakdown,
+    ResourceLimits, ScheduledBudgetCap, ScheduledRequest, Scheduler, VramBreakdown,
 };
 pub(crate) use onnx_std::{MetadataHints, MetadataWarning, PlacementStrength};
-pub(crate) use runtime::DecoderTurnParticipant;
 pub(crate) use std::collections::HashMap;
 pub(crate) use std::path::Path;
 pub(crate) use std::sync::Arc;

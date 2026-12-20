@@ -1978,6 +1978,47 @@ mod tests {
         Ok(())
     }
 
+    /// Compare resumed logits with the original reference session after an
+    /// actual hot-tier eviction. Scheduling policy is tested on Native.
+    #[test]
+    #[ignore = "requires the ORT numerical reference"]
+    fn reference_paged_kv_restores_exact_logits() -> anyhow::Result<()> {
+        let _guard = model_test_lock();
+        let (_environment, session) = load_session("tiny-llm")?;
+        let io = fixture_io("tiny-llm")?;
+        let model = infer_kv_model_info(&session, Some(&io), 2, KvDType::F32)?.unwrap();
+        let mut cache = PagedKvCache::new_with_tensor_config(model.tensor_config, 8);
+        let seq = cache.create_sequence();
+        let mut original = DecodeState::new_with_io(&session, Some(&io))?;
+        let prompt = [2, 4, 3];
+        let outputs = run_decode_step(&session, &mut original, &prompt, 0)?;
+        mirror_present_kv_to_pages(&session, &model, &mut cache, seq, &outputs, 0, prompt.len())?;
+        let before = cache.page_table.stats().hot_evictions;
+        let moved = cache.preempt_sequence(seq)?;
+        assert!(moved > 0);
+        assert!(cache.page_table.stats().hot_evictions > before);
+        cache.restore_sequence(seq)?;
+        let mut resumed = DecodeState::new_with_io(&session, Some(&io))?;
+        load_materialized_past(
+            &session,
+            &model,
+            &mut resumed,
+            &cache.materialize_sequence(seq)?,
+        )?;
+        for (i, token) in [7, 5, 3, 1].into_iter().enumerate() {
+            let decode = |state: &mut DecodeState| {
+                let values = run_decode_step(&session, state, &[token], prompt.len() + i)?;
+                extract_next_token_logits_from_outputs(
+                    &session,
+                    &values,
+                    io.logits_output.as_deref(),
+                )
+            };
+            assert_eq!(decode(&mut resumed)?, decode(&mut original)?);
+        }
+        Ok(())
+    }
+
     fn materializes_past_values_in_model_input_layout() -> anyhow::Result<()> {
         let _guard = model_test_lock();
         let (_environment, session) = load_session("tiny-llm")?;

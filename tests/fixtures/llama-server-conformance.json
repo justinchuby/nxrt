@@ -4819,9 +4819,9 @@
       "kind": "rust",
       "source": "crates/nxrt-engine/src/execution_metrics.rs",
       "target": "lib",
-      "test": "execution_metrics::tests::actual_reference_normal_and_prioritized_finalization_preserve_prompt_provenance",
-      "execution_contract": "Actual explicit ORT ordinary and prioritized generation, including committed generated-tail KV materialization",
-      "assertions": "Two input tokens remain exactly two prompt tokens. Two predictions perform exactly three physical forwards with context4; finalization contributes real generation duration and no extra prediction/rate numerator.",
+      "test": "execution_metrics::tests::actual_reference_and_native_priority_preserve_prompt_provenance",
+      "execution_contract": "Ordinary ORT reference with generated-tail materialization and Native priority generation with a pending final token",
+      "assertions": "Two input tokens remain exactly two prompt tokens. Two predictions require three reference forwards through context 4 and two Native forwards through context 3. Both account for one generation rate step.",
       "source_markers": [],
       "package": "nxrt-engine",
       "package_manifest": "crates/nxrt-engine/Cargo.toml"
