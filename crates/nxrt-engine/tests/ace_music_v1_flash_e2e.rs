@@ -112,6 +112,60 @@ fn run_song(
 }
 
 #[test]
+fn prefill_cache_replays_only_empty_history_across_workers() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    for file in std::fs::read_dir(fixture("ace_music_streaming"))? {
+        let file = file?;
+        std::fs::copy(file.path(), dir.path().join(file.file_name()))?;
+    }
+    let path = dir.path().join("inference_metadata.yaml");
+    let mut doc: serde_json::Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
+    let mut declare = |names: &[&str]| -> anyhow::Result<()> {
+        doc["pipeline"]["workflow"]["manifest"] =
+            serde_json::json!({"prefill_cache_components": names});
+        std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+        Ok(())
+    };
+    declare(&["missing"])?;
+    let error = Engine::from_dir(dir.path(), native_cpu_config())
+        .err()
+        .expect("unknown graph");
+    assert!(
+        format!("{error:#}").contains("prefill_cache_components"),
+        "{error:#}"
+    );
+    declare(&["lm_prelude", "lm_recurrent_block", "lm_coda"])?;
+    let mut engine = Engine::from_dir(dir.path(), native_cpu_config())?;
+    let expected = run_song(&mut engine, 8)?;
+    let cold = engine.native_component_run_count().unwrap();
+    let factory = engine.invocation_worker_factory()?;
+    let (actual, warm) = std::thread::spawn(move || -> anyhow::Result<_> {
+        let mut worker = factory.build_worker()?;
+        Ok((
+            run_song(&mut worker, 8)?,
+            worker.native_component_run_count().unwrap(),
+        ))
+    })
+    .join()
+    .unwrap()?;
+    assert_eq!(actual, expected);
+    // Prelude, two recurrent calls and coda. Every later token still runs.
+    assert_eq!(cold - warm, 4);
+    let mut disabled = Engine::from_dir(
+        dir.path(),
+        EngineConfig {
+            pipeline_cache_bytes: 0,
+            ..native_cpu_config()
+        },
+    )?;
+    for round in 1..=2 {
+        assert_eq!(run_song(&mut disabled, 8)?, expected);
+        assert_eq!(disabled.native_component_run_count().unwrap(), cold * round);
+    }
+    Ok(())
+}
+
+#[test]
 fn ace_music_v1_flash_opset29_looped_transformer_and_streaming_dit_executes_natively()
 -> anyhow::Result<()> {
     let fixture = fixture("ace_music_streaming");

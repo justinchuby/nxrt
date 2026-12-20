@@ -1514,18 +1514,33 @@ impl WorkflowRuntime {
                              '{selected_component}' for '{component}' has no native session"
                     )
                 })?;
-                set.borrow_mut().run_component(
-                    selected_component,
-                    resolved,
-                    selected_outputs,
-                    output_shapes,
-                    observation,
-                    if private_host_workspace {
-                        super::native_component::NativeHostInvocationStorage::PrivateScratch
-                    } else {
-                        super::native_component::NativeHostInvocationStorage::CompletedReusable
-                    },
-                )
+                let execute = || {
+                    set.borrow_mut().run_component(
+                        selected_component,
+                        resolved,
+                        selected_outputs,
+                        output_shapes,
+                        observation,
+                        if private_host_workspace {
+                            super::native_component::NativeHostInvocationStorage::PrivateScratch
+                        } else {
+                            super::native_component::NativeHostInvocationStorage::CompletedReusable
+                        },
+                    )
+                };
+                if !private_host_workspace
+                    && component == selected_component
+                    && self
+                        .plan
+                        .workflow
+                        .manifest
+                        .prefill_cache_components
+                        .contains(component)
+                    && let Some(cache) = { set.borrow().prefill_for(component) }
+                {
+                    return cache.run(component, resolved, execute);
+                }
+                execute()
             }
             #[cfg(test)]
             EngineDecodeBackend::Ort => {
