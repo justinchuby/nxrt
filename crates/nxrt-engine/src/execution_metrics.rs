@@ -1259,15 +1259,18 @@ mod tests {
         assert_eq!(completed.busy_slots, 2);
     }
     #[test]
-    fn actual_reference_normal_and_prioritized_finalization_preserve_prompt_provenance()
-    -> anyhow::Result<()> {
+    fn actual_reference_and_native_priority_preserve_prompt_provenance() -> anyhow::Result<()> {
         for prioritized in [false, true] {
             let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../tests/fixtures/tiny-native-engine");
             let mut engine = crate::Engine::from_dir(
                 &root,
                 crate::EngineConfig {
-                    decode_backend: crate::EngineDecodeBackend::Ort,
+                    decode_backend: if prioritized {
+                        crate::EngineDecodeBackend::Native
+                    } else {
+                        crate::EngineDecodeBackend::Ort
+                    },
                     ..Default::default()
                 },
             )?;
@@ -1302,12 +1305,15 @@ mod tests {
                 "prioritized={prioritized}: generated KV-tail replay is not prompt input"
             );
             assert_eq!(observed.predicted_tokens, 2);
-            assert_eq!(
-                observed.ordinary_forwards, 3,
-                "prompt + second-token step + generated-tail KV materialization"
-            );
-            assert_eq!(observed.busy_slots, 3);
-            assert_eq!(observed.maximum_context, 4);
+            // Native leaves the last selected token pending. The reference
+            // executes one more forward to populate its paged KV mirror.
+            let forwards = if prioritized { 2 } else { 3 };
+            assert_eq!(observed.ordinary_forwards, forwards);
+            assert_eq!(observed.busy_slots, forwards);
+            assert_eq!(observed.maximum_context, if prioritized { 3 } else { 4 });
+            if prioritized {
+                assert_eq!(result.retained_cache_tokens, 3);
+            }
             assert!(observed.predicted_ns > 0);
             assert_eq!(
                 observed.window_generation_steps, 1,

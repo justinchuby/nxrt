@@ -2294,7 +2294,7 @@ fn generation_cache_prioritized_result_captures_committed_session_state() -> any
     let mut engine = Engine::from_dir(
         &fixture,
         EngineConfig {
-            decode_backend: EngineDecodeBackend::Ort,
+            decode_backend: EngineDecodeBackend::Native,
             ..Default::default()
         },
     )?;
@@ -2317,12 +2317,9 @@ fn generation_cache_prioritized_result_captures_committed_session_state() -> any
     assert_eq!(timing.prompt_tokens, 3);
     assert_eq!(timing.generated_tokens, 2);
     assert!(!timing.prompt_elapsed.is_zero());
-    let state = &engine.sessions[&session_id];
-    assert!(state.kv_token_count >= 3);
-    assert_eq!(
-        results[0].result.retained_cache_tokens,
-        state.kv_token_count
-    );
+    let retained = engine.native_session.as_ref().unwrap().current_len();
+    assert!(retained >= 3);
+    assert_eq!(results[0].result.retained_cache_tokens, retained);
     engine.close_session(session_id)?;
     Ok(())
 }

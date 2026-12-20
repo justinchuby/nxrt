@@ -1030,21 +1030,8 @@ impl WorkflowGenerationCursor {
         Ok(true)
     }
 
-    /// Release the loop's induction value and report the emitted token stream.
-    pub(crate) fn finish(
-        mut self,
-        runtime: &WorkflowRuntime,
-    ) -> anyhow::Result<(PipelineTensors, bool)> {
-        let loop_node = sole_generation_loop(runtime.plan.compiled_workflow.graph())?;
-        end_workflow_loop(&loop_plan(loop_node)?, &mut self.values);
-        runtime.publish_workflow_telemetry(self.telemetry);
-        let ended_by_predicate = runtime.last_generation_ended_by_predicate();
-        Ok((self.values, ended_by_predicate))
-    }
-
     /// Finalize response-level output while its final Native quantum remains
-    /// provisional. Normal ORT prioritized cursors retain their existing finish
-    /// path and never acquire this response output participant.
+    /// provisional.
     pub(crate) fn finish_native_publications(
         mut self,
         runtime: &WorkflowRuntime,

@@ -864,8 +864,8 @@ jobs:
           . ./scripts/test_step.sh
           run_test_step "ORT package reference" \
             cargo test --locked -p nxrt-serving --lib model_hub::package::tests::ort_reference_package_lifecycle -- --ignored --exact
-          run_test_step "ORT priority reference" \
-            cargo test --locked -p nxrt-engine --test priority_preemption ort_preemption_evicts_kv_and_preserves_output -- --ignored --exact
+          run_test_step "ORT paged KV reference" \
+            cargo test --locked -p nxrt-engine --lib kv_bridge::tests::reference_paged_kv_restores_exact_logits -- --ignored --exact
           run_test_step "ORT embedding reference" \
             cargo test --locked -p nxrt-engine --lib embedding::tests::pools_fixture_hidden_states_with_mean_last_and_normalization -- --ignored --exact
 
