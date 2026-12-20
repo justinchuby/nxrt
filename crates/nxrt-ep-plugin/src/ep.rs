@@ -540,7 +540,12 @@ fn ep_get_capability_inner(
     let reader = match unsafe {
         if exported.device_initializer_ownership != crate::factory::DeviceInitializerOwnership::None
         {
-            OutboundGraphReader::from_ort_graph_without_initializer_payloads(graph)
+            OutboundGraphReader::from_ort_graph_without_initializer_payloads(graph).and_then(
+                |mut reader| {
+                    reader.read_small_constant_metadata(graph)?;
+                    Ok(reader)
+                },
+            )
         } else {
             OutboundGraphReader::from_ort_graph(graph)
         }
@@ -740,6 +745,21 @@ fn ep_get_capability_inner(
                             ir_node.outputs().len(),
                         );
                         if shape_inference_reads_runtime_values(&strategy, ir_node) {
+                            let shape_in = ir_node.inputs().get(1).copied().flatten();
+                            let info = shape_in.map(|v| {
+                                let val = ir_graph.value(v);
+                                let prod = val.producer().map(|p| ir_graph.node(p).op_type.clone());
+                                format!(
+                                    "name={:?} init={} meta={} producer={prod:?} shape={:?}",
+                                    val.name,
+                                    ir_graph.is_initializer(v),
+                                    val.name.as_ref().is_some_and(|n| reader
+                                        .initializer_metadata()
+                                        .contains_key(n)),
+                                    val.shape()
+                                )
+                            });
+                            eprintln!("DIAG runtime-shape {} {info:?}", ir_node.op_type);
                             return false;
                         }
                     }
@@ -759,6 +779,12 @@ fn ep_get_capability_inner(
             return fail_status(&format!("GetCapability: whole-graph claim failed: {error}"));
         }
     };
+    eprintln!(
+        "DIAG rewritten_nodes={} owns_initializers={owns_initializers} strict_inits={}",
+        rewritten_nodes.len(),
+        strict_initializers.len()
+    );
+    diag_claims("initial", ir_graph, &claims);
 
     if claims.is_empty() {
         return ok_status();
@@ -801,6 +827,7 @@ fn ep_get_capability_inner(
             })
         })
         .collect();
+    diag_claims("after-shape", ir_graph, &claims);
 
     if claims.is_empty() {
         return ok_status();
@@ -845,13 +872,46 @@ fn ep_get_capability_inner(
                     && let Some(check) =
                         verified_owned_packed_call(node, ir_graph, &strict_initializers)
                 {
+                    if let Err(e) = &check {
+                        eprintln!("DIAG packed {} {:?}: {e}", node.op_type, node.name);
+                    }
                     return check.is_ok();
                 }
-                graph_kernel_nodes.contains(&nid)
-                    || node_passes_dtype_filter(node, ir_graph, &exported.registry_entries)
+                let ok = graph_kernel_nodes.contains(&nid)
+                    || node_passes_dtype_filter(node, ir_graph, &exported.registry_entries);
+                if !ok {
+                    let ins: Vec<_> = node
+                        .input_values()
+                        .map(|v| {
+                            format!(
+                                "{:?}{:?}",
+                                ir_graph.value(v).dtype(),
+                                ir_graph.value(v).shape()
+                            )
+                        })
+                        .collect();
+                    let outs: Vec<_> = node
+                        .output_values()
+                        .map(|v| {
+                            format!(
+                                "{:?}{:?}",
+                                ir_graph.value(v).dtype(),
+                                ir_graph.value(v).shape()
+                            )
+                        })
+                        .collect();
+                    eprintln!(
+                        "DIAG dtype-fail {}::{} v{:?} in={ins:?} out={outs:?}",
+                        node.domain(),
+                        node.op_type,
+                        node.version
+                    );
+                }
+                ok
             })
         })
         .collect();
+    diag_claims("after-dtype", ir_graph, &claims);
 
     if claims.is_empty() {
         return ok_status();
@@ -1034,6 +1094,27 @@ fn ort_descriptor_end_version(entry: &KernelRegistryEntry) -> i32 {
 
 fn is_standard_bitshift(node: &nxrt_ir::Node) -> bool {
     node.op_type == "BitShift" && nxrt_ir::normalize_domain(node.domain()).is_empty()
+}
+
+fn diag_claims(stage: &str, graph: &nxrt_ir::Graph, claims: &[nxrt_ep_api::abi::SubgraphClaim]) {
+    let claimed: std::collections::HashSet<_> = claims
+        .iter()
+        .flat_map(|c| c.node_ids.iter().copied())
+        .collect();
+    let mut hist = std::collections::BTreeMap::<String, usize>::new();
+    for (id, node) in graph.nodes().iter() {
+        if !claimed.contains(&id) {
+            *hist
+                .entry(format!("{}::{}", node.domain(), node.op_type))
+                .or_default() += 1;
+        }
+    }
+    eprintln!(
+        "DIAG {stage}: claims={} claimed={} total={} unclaimed={hist:?}",
+        claims.len(),
+        claimed.len(),
+        graph.nodes().len()
+    );
 }
 
 pub(crate) fn query_plugin_capabilities(

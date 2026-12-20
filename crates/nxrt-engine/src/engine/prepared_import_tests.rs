@@ -1020,7 +1020,7 @@ fn bare_gguf_prepared_auto_placement_is_frozen_and_rejects_explicit_device_chang
     };
     assert!(
         format!("{error:#}")
-            .contains("prepared bare GGUF does not support the explicit Native CUDA plugin"),
+            .contains("prepared GGUF capability requires its admitted Native placement"),
         "{error:#}"
     );
     let mut engine = Engine::from_prepared(prepared, policy).unwrap();

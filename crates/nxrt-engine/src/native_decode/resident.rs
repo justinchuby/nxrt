@@ -17,15 +17,23 @@ pub(super) struct ResidentPlan {
     invocation: PreparedDeviceInvocation,
     inputs: Vec<(String, Option<usize>)>,
     logits_slot: usize,
+    /// A non-state output the decoder does not consume, such as a hidden
+    /// state export. It stays on the Device and is released after each step.
+    discarded_slot: Option<usize>,
     resident_count: usize,
-    logits_shape: Vec<usize>,
+    logits_width: usize,
     growth: Option<Growth>,
+    /// Symbolic dimensions of non-state Host inputs, resolved per step from
+    /// the concrete step tensors.
+    host_symbols: Vec<(String, usize, SymbolId)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CursorExtent {
     Past,
     Present,
+    /// A single-sequence batch axis shared with the state ports.
+    Batch,
 }
 
 #[derive(Default)]
@@ -64,6 +72,7 @@ impl Growth {
                     match extent {
                         CursorExtent::Past => past,
                         CursorExtent::Present => present,
+                        CursorExtent::Batch => 1,
                     },
                 )
             })
@@ -77,10 +86,10 @@ impl NativeDecodeSession {
         provider: &PluginExecutionProvider,
         io: &nxrt_metadata::DecoderAbi,
         explicit_extents: bool,
+        max_len: Option<usize>,
     ) -> anyhow::Result<()> {
         ensure!(
             !self.kv_inputs.is_empty()
-                && self.hidden_output.is_none()
                 && self.cuda.is_none()
                 && self.compact_gqa.is_empty()
                 && self.prefix_window.is_none()
@@ -93,23 +102,54 @@ impl NativeDecodeSession {
         let outputs = self.session.outputs();
         let logits_slot = outputs.iter().position(|port| port.name == self.logits)
             .context("trusted Device decoder is missing its resolved logits output; check decoder I/O metadata")?;
+        let discarded_slot = self.hidden_output.as_ref().map(|name| {
+            outputs.iter().position(|port| &port.name == name)
+                .with_context(|| format!("trusted Device decoder is missing its declared hidden output '{name}'; check decoder I/O metadata"))
+        }).transpose()?;
         ensure!(
-            outputs.len() == self.kv_inputs.len() + 1,
-            "trusted Device decoder requires exactly one logits output and one output per recurrent state port"
+            outputs.len() == self.kv_inputs.len() + 1 + usize::from(discarded_slot.is_some()),
+            "trusted Device decoder requires one logits output, at most one hidden output and one output per recurrent state port"
         );
         let logits = &outputs[logits_slot];
-        let logits_shape = nxrt_ir::as_static_shape(&logits.shape)
-            .context("trusted Device decoder logits must have a fixed single-token shape")?;
+        // Logits are one row per step: every axis but the vocabulary is either
+        // 1 or a symbol the step binds to 1.
+        let logits_width = match logits.shape.as_slice() {
+            [rest @ .., Dim::Static(width)]
+                if *width > 0
+                    && matches!(rest.len(), 1 | 2)
+                    && rest.iter().all(|dim| match dim {
+                        Dim::Static(extent) => *extent == 1,
+                        Dim::Symbolic(_) => explicit_extents,
+                    }) =>
+            {
+                *width
+            }
+            _ => anyhow::bail!(
+                "trusted Device decoder requires single-row FP32 logits [1, V] or [1, 1, V], got {:?}",
+                logits.shape
+            ),
+        };
         ensure!(
-            logits.dtype == DataType::Float32
-                && matches!(logits_shape.as_slice(), [1, width] | [1, 1, width] if *width > 0),
-            "trusted Device decoder requires fixed single-row FP32 logits"
+            logits.dtype == DataType::Float32,
+            "trusted Device decoder requires FP32 logits, got {:?}",
+            logits.dtype
         );
         let mut growth = Growth::default();
+        let mut host_symbols = Vec::new();
         let replacements = self.session.inputs().iter().map(|input| {
             if !self.kv_inputs.contains(&input.name) {
-                ensure!(nxrt_ir::as_static_shape(&input.shape).is_some(),
-                    "trusted Device decoder input '{}' must have static dimensions outside authored append state", input.name);
+                for (axis, dim) in input.shape.iter().enumerate() {
+                    match dim {
+                        Dim::Static(_) => {}
+                        Dim::Symbolic(symbol) if explicit_extents => {
+                            host_symbols.push((input.name.clone(), axis, *symbol));
+                        }
+                        Dim::Symbolic(_) => anyhow::bail!(
+                            "trusted Device decoder input '{}' must have static dimensions outside authored append state",
+                            input.name
+                        ),
+                    }
+                }
                 return Ok(None);
             }
             let slot = outputs.iter().position(|out| self.present_to_past.get(&out.name) == Some(&input.name))
@@ -123,41 +163,58 @@ impl NativeDecodeSession {
                 .with_context(|| format!("missing resolved binding for trusted Device state '{}'", input.name))?;
             ensure!(slot != logits_slot && input.dtype == output.dtype && port.initializer.is_some(),
                 "trusted Device state '{}' must have an authored seed and a same-dtype successor distinct from logits", input.name);
-            match (&binding.update, &port.recurrence) {
-                (StateUpdate::Replace, ShapeRecurrence::Invariant) => ensure!(
-                    input.shape == output.shape && nxrt_ir::as_static_shape(&input.shape).is_some(),
-                    "trusted Device replacement '{}' must match its successor's fixed shape", input.name
-                ),
-                (StateUpdate::Append, ShapeRecurrence::Growing { axis, .. }) if explicit_extents => {
-                    ensure!(group.update == Some(StateUpdate::Append)
-                        && group.aliasing != nxrt_metadata::StateAliasing::Required
-                        && group.sequence_axis == Some(*axis)
-                        && binding.sequence_axis == Some(*axis) && input.shape.len() == output.shape.len(),
-                        "trusted Device append state '{}' requires separate owners and an authored growing axis shared by both ranked ports", input.name);
-                    let (Some(Dim::Symbolic(past)), Some(Dim::Symbolic(present))) =
-                        (input.shape.get(*axis), output.shape.get(*axis)) else {
-                        anyhow::bail!("trusted Device append state '{}' requires symbolic past and present axes", input.name);
-                    };
-                    ensure!(input.shape.iter().zip(&output.shape).enumerate().all(|(index, (a, b))|
-                        index == *axis || matches!(a, Dim::Static(extent) if *extent > 0) && a == b),
-                        "trusted Device append state '{}' requires equal fixed non-growing dimensions", input.name);
-                    let seed = self.make_empty_past(&input.name)?;
-                    ensure!(seed.shape.get(*axis) == Some(&0)
-                        && seed.shape.iter().zip(&input.shape).enumerate().all(|(index, (&extent, dim))|
-                            index == *axis || dim.as_static() == Some(extent)),
-                        "trusted Device append state '{}' requires a zero-history seed with the resolved non-growing dimensions", input.name);
-                    growth.bind(*past, CursorExtent::Past, &input.name)?;
-                    growth.bind(*present, CursorExtent::Present, &output.name)?;
-                    let maximum = port.maximum_extent.filter(|maximum| *maximum > 0)
-                        .with_context(|| format!(
-                            "trusted Device append state '{}' requires a resolved positive authored maximum; bind a literal maximum in its workflow",
-                            input.name
-                        ))?;
-                    growth.maximum = Some(growth.maximum.map_or(maximum, |old| old.min(maximum)));
+            // Imported decoders leave growth implicit: the resolved binding
+            // appends along its sequence axis.
+            let growing_axis = match (&binding.update, &port.recurrence) {
+                (StateUpdate::Replace, ShapeRecurrence::Invariant) => {
+                    ensure!(
+                        input.shape == output.shape && nxrt_ir::as_static_shape(&input.shape).is_some(),
+                        "trusted Device replacement '{}' must match its successor's fixed shape", input.name
+                    );
+                    None
                 }
-                _ => anyhow::bail!("trusted Device state '{}' requires invariant replacement or explicitly enabled authored append growth; select Host for other recurrence", input.name),
+                (StateUpdate::Append, ShapeRecurrence::Growing { axis, .. }) => Some(*axis),
+                (StateUpdate::Append, ShapeRecurrence::Invariant) if binding.sequence_axis.is_some() => {
+                    binding.sequence_axis
+                }
+                _ => anyhow::bail!("trusted Device state '{}' requires invariant replacement or append growth along a declared sequence axis; select Host for other recurrence", input.name),
+            };
+            if let Some(axis) = growing_axis {
+                ensure!(explicit_extents,
+                    "trusted Device append state '{}' requires symbolic Device geometry; configure the plugin with explicit extents", input.name);
+                ensure!(group.update.as_ref().is_none_or(|update| *update == StateUpdate::Append)
+                    && group.aliasing != nxrt_metadata::StateAliasing::Required
+                    && group.sequence_axis.is_none_or(|declared| declared == axis)
+                    && binding.sequence_axis == Some(axis) && input.shape.len() == output.shape.len(),
+                    "trusted Device append state '{}' requires separate owners and one growing axis shared by both ranked ports", input.name);
+                let (Some(Dim::Symbolic(past)), Some(Dim::Symbolic(present))) =
+                    (input.shape.get(axis), output.shape.get(axis)) else {
+                    anyhow::bail!("trusted Device append state '{}' requires symbolic past and present axes", input.name);
+                };
+                let batch_symbol = |dim: &Dim| matches!(dim, Dim::Symbolic(_)) && dim == &input.shape[0];
+                ensure!(input.shape.iter().zip(&output.shape).enumerate().all(|(index, (a, b))|
+                    index == axis || a == b && (matches!(a, Dim::Static(extent) if *extent > 0) || index == 0 && batch_symbol(a))),
+                    "trusted Device append state '{}' requires equal fixed non-growing dimensions", input.name);
+                let seed = self.make_empty_past(&input.name)?;
+                ensure!(seed.shape.get(axis) == Some(&0)
+                    && seed.shape.iter().zip(&input.shape).enumerate().all(|(index, (&extent, dim))|
+                        index == axis || dim.as_static().is_none_or(|fixed| fixed == extent)),
+                    "trusted Device append state '{}' requires a zero-history seed with the resolved non-growing dimensions", input.name);
+                growth.bind(*past, CursorExtent::Past, &input.name)?;
+                growth.bind(*present, CursorExtent::Present, &output.name)?;
+                if let Dim::Symbolic(batch) = &input.shape[0] && axis != 0 {
+                    growth.bind(*batch, CursorExtent::Batch, &input.name)?;
+                }
+                let maximum = port.maximum_extent.or(max_len).filter(|maximum| *maximum > 0)
+                    .with_context(|| format!(
+                        "trusted Device append state '{}' requires a positive maximum length; declare model.max_sequence_length or the port's maximum extent",
+                        input.name
+                    ))?;
+                growth.maximum = Some(growth.maximum.map_or(maximum, |old| old.min(maximum)));
             }
-            Ok(Some(if slot > logits_slot { slot - 1 } else { slot }))
+            let skipped = usize::from(slot > logits_slot)
+                + usize::from(discarded_slot.is_some_and(|hidden| slot > hidden));
+            Ok(Some(slot - skipped))
         }).collect::<anyhow::Result<Vec<_>>>()?;
         ensure!(
             !explicit_extents || !growth.symbols.is_empty(),
@@ -178,9 +235,11 @@ impl NativeDecodeSession {
                 .zip(replacements)
                 .collect(),
             logits_slot,
+            discarded_slot,
             resident_count: self.kv_inputs.len(),
-            logits_shape,
+            logits_width,
             growth: explicit_extents.then_some(growth),
+            host_symbols,
         });
         Ok(())
     }
@@ -237,7 +296,24 @@ impl NativeDecodeSession {
             let extents = plan
                 .growth
                 .as_ref()
-                .map(|growth| growth.invocation(self.current_len, next));
+                .map(|growth| -> anyhow::Result<_> {
+                    let mut extents = growth.invocation(self.current_len, next);
+                    for (port, axis, symbol) in &plan.host_symbols {
+                        let extent = tensors
+                            .iter()
+                            .find(|(name, _)| name == port)
+                            .and_then(|(_, tensor)| tensor.shape.get(*axis).copied())
+                            .with_context(|| format!(
+                                "trusted Device decoder input '{port}' has no step value for axis {axis}; check decoder I/O metadata"
+                            ))?;
+                        ensure!(
+                            *extents.entry(*symbol).or_insert(extent) == extent,
+                            "trusted Device decoder input '{port}' binds symbol {symbol:?} to {extent}, conflicting with another port; declare distinct ONNX dimensions"
+                        );
+                    }
+                    Ok(extents)
+                })
+                .transpose()?;
             let bindings = plan.inputs.iter().map(|(port, slot)| {
                 let host = || tensors.iter().find(|(name, _)| name == port)
                     .with_context(|| format!("trusted Device decoder input '{port}' has no Host value; check decoder I/O metadata"))
@@ -250,7 +326,7 @@ impl NativeDecodeSession {
                 }
             }).collect::<anyhow::Result<Vec<_>>>()?;
             let bytes = candidate.step(plan, &bindings, extents.as_ref())?;
-            let logits_shape = plan.logits_shape.clone();
+            let logits_shape = vec![1, plan.logits_width];
             drop(bindings);
             self.reclaim_cpu_step_inputs(tensors);
             let tensor = self.session.host_tensor_allocator()?.from_raw(
@@ -327,6 +403,7 @@ impl ResidentCandidate {
         for (slot, output) in outputs.into_iter().enumerate() {
             match output {
                 PluginDeviceOutput::Host(bytes) if slot == plan.logits_slot => logits = Some(bytes),
+                PluginDeviceOutput::Resident(_) if Some(slot) == plan.discarded_slot => {}
                 PluginDeviceOutput::Resident(owner) if slot != plan.logits_slot => {
                     successors.push(owner)
                 }

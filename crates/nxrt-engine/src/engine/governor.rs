@@ -67,7 +67,7 @@ impl ExplicitCudaSelection {
             nxrt_session::plugin_interop::cuda::configured_device_spec(
                 self.library,
                 memory,
-                PluginDeviceGeometry::Static,
+                PluginDeviceGeometry::Symbolic,
             )
         }
         .with_context(|| format!("configure the strict Native CUDA:{} plugin", self.ordinal))

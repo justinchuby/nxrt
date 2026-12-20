@@ -728,6 +728,7 @@ impl NativeDecodeSession {
                     .io
                     .context("trusted Device decoder is missing authored decoder I/O metadata")?,
                 explicit_extents,
+                options.metadata_max_len,
             )?;
         }
         Ok(native)
@@ -926,7 +927,7 @@ impl NativeDecodeSession {
                 None,
                 None,
             )?;
-            decoder.configure_resident_plan(&provider, io, false)?;
+            decoder.configure_resident_plan(&provider, io, false, options.metadata_max_len)?;
             return Ok(decoder);
         }
         Self::load_with_cuda_options_and_io(path, device, options, io, None, None, None)

@@ -596,6 +596,16 @@ static CUDA_ATTENTION_DTYPES: &[DataType] = &[
     DataType::Int64,
 ];
 
+/// Standard `Attention` additionally receives a boolean `attn_mask`.
+static CUDA_STANDARD_ATTENTION_DTYPES: &[DataType] = &[
+    DataType::Float32,
+    DataType::Float16,
+    DataType::BFloat16,
+    DataType::Int32,
+    DataType::Int64,
+    DataType::Bool,
+];
+
 /// Bounded CUDA Unique preserves the input dtype and produces i64 metadata.
 static CUDA_UNIQUE_DTYPES: &[DataType] = &[DataType::Float32, DataType::BFloat16, DataType::Int64];
 static CUDA_NMS_DTYPES: &[DataType] = &[DataType::Float32, DataType::Int64];
@@ -712,6 +722,7 @@ pub fn cuda_supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [Da
         // five-place registration contract half-wired: harmless today because
         // this function is only reached for ops the EP actually claims, but it
         // would let a future kernel look more registered than it is.
+        ("Attention", "" | "ai.onnx") => CUDA_STANDARD_ATTENTION_DTYPES,
         ("Attention", _)
         | ("GroupQueryAttention", _)
         | ("MultiHeadAttention", _)

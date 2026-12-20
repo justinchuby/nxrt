@@ -957,11 +957,7 @@ impl Engine {
             decode_backend == EngineDecodeBackend::Native,
             "ORT decoder execution is available through nxrt-ort reference sessions only"
         );
-        let explicit_cuda = if prepared.is_imported() {
-            None
-        } else {
-            super::governor::explicit_cuda_selection(&config)?
-        };
+        let explicit_cuda = super::governor::explicit_cuda_selection(&config)?;
         let native_device =
             resolve_native_decode_device(config.native_device.clone(), &session_options)?;
         // An imported GGUF retains original keyed mappings under its
