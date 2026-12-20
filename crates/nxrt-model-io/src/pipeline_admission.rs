@@ -59,7 +59,7 @@ fn validate_dflash_required_input_reachability(
     speculative: &nxrt_metadata::SpeculativeContract,
     signatures: &BTreeMap<String, ComponentSignature>,
 ) -> Result<()> {
-    let nxrt_metadata::SpeculativeProposalExecution::DflashFlatBlock {
+    let nxrt_metadata::SpeculativeProposalExecution::MaskedBlock {
         conditioning,
         block,
         outputs,
@@ -201,7 +201,7 @@ fn validate_speculative_shared_initializers(
             embedding.component.as_str(),
             embedding.table.as_str(),
         )],
-        nxrt_metadata::SpeculativeProposalExecution::DflashFlatBlock { shared_weights, .. } => {
+        nxrt_metadata::SpeculativeProposalExecution::MaskedBlock { shared_weights, .. } => {
             vec![
                 (
                     "DFlash input_embedding.table",

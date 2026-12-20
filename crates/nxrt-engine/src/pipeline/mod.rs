@@ -2132,7 +2132,7 @@ impl WorkflowRuntime {
                 .speculative
                 .as_ref()
                 .map(|contract| &contract.proposal_execution),
-            Some(nxrt_metadata::SpeculativeProposalExecution::DflashFlatBlock { .. })
+            Some(nxrt_metadata::SpeculativeProposalExecution::MaskedBlock { .. })
         )
     }
 

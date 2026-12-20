@@ -983,24 +983,25 @@ pub enum SpeculativeProposalExecution {
     /// One proposer invocation returns the complete token block.
     #[default]
     Block,
-    /// One DFlash invocation predicts every masked position of a flat block in
+    /// One proposer invocation predicts every masked position in
     /// parallel from explicitly bound target hidden features.
     ///
-    /// Version 1 is the base DFlash architecture. Version 2 adds the DFlash 2
-    /// selector and block-local convolution through [`DFlashStructure`];
-    /// neither version is inferred from optional ports or tensor names.
-    DflashFlatBlock {
+    /// Version 1 is the base layout. Version 2 requires a
+    /// selector and block-local convolution through [`MaskedBlockStructure`].
+    /// Neither version is inferred from optional ports or tensor names.
+    #[serde(rename = "dflash_flat_block")]
+    MaskedBlock {
         /// Exact structural ABI version implemented by the reader.
         #[schemars(length(min = 1))]
         version: String,
         /// Target hidden features and how they become one proposer input.
-        conditioning: Box<DFlashConditioning>,
+        conditioning: Box<MaskedBlockConditioning>,
         /// Anchor/masked-position layout and the proposer inputs carrying it.
-        block: Box<DFlashBlockLayout>,
+        block: Box<MaskedBlockLayout>,
         /// Proposer and verifier outputs consumed by the generic runtime.
-        outputs: Box<DFlashOutputs>,
+        outputs: Box<MaskedBlockOutputs>,
         /// Immutable target initializers reused by the proposer.
-        shared_weights: Box<DFlashSharedWeights>,
+        shared_weights: Box<MaskedBlockSharedWeights>,
         /// Mutable state cells owned only by the drafter.
         ///
         /// Every cell is also present in the enclosing contract's
@@ -1014,9 +1015,9 @@ pub enum SpeculativeProposalExecution {
         /// Sequence state is truncated on its declared state-group sequence
         /// axis. Fixed recurrent state selects an explicitly emitted
         /// per-prefix snapshot; a runtime never guesses from a port name.
-        accepted_prefix_state: Box<BTreeMap<String, DFlashStateCommit>>,
-        /// Base DFlash or an exact versioned structural extension.
-        structure: Box<DFlashStructure>,
+        accepted_prefix_state: Box<BTreeMap<String, MaskedBlockStateCommit>>,
+        /// Base layout or an exact versioned structural extension.
+        structure: Box<MaskedBlockStructure>,
     },
     /// Repeated proposer invocations form an autoregressive proposal chain.
     Chained {
@@ -1258,10 +1259,10 @@ pub enum CandidateTreeTopology {
     },
 }
 
-/// Explicit target-feature conditioning for a DFlash proposer.
+/// Explicit target-feature conditioning for a masked block proposer.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DFlashConditioning {
+pub struct MaskedBlockConditioning {
     /// Target component outputs, in concatenation order.
     ///
     /// A source must be a floating rank-3 `[batch, sequence, hidden]` output
@@ -1273,21 +1274,21 @@ pub struct DFlashConditioning {
     #[schemars(length(min = 1))]
     pub proposer_input: String,
     /// Structural operation used to combine multiple sources.
-    pub combination: DFlashFeatureCombination,
+    pub combination: MaskedBlockFeatureCombination,
 }
 
-/// How target hidden features are fused before DFlash consumes them.
+/// How target hidden features are fused before the proposer consumes them.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum DFlashFeatureCombination {
+pub enum MaskedBlockFeatureCombination {
     /// Concatenate sources in declaration order along `axis`.
     Concatenate { axis: usize },
 }
 
-/// Flat anchor-plus-mask block presented to one DFlash invocation.
+/// Anchor and masked positions presented to one proposer invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DFlashBlockLayout {
+pub struct MaskedBlockLayout {
     /// Proposer input receiving target-embedding rows for the anchor followed
     /// by the masked candidate positions.
     #[schemars(length(min = 1))]
@@ -1313,10 +1314,10 @@ pub struct DFlashBlockLayout {
     pub mask_token_id: u32,
 }
 
-/// Typed outputs of DFlash proposal and verification.
+/// Typed outputs of masked block proposal and verification.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DFlashOutputs {
+pub struct MaskedBlockOutputs {
     /// Proposer output containing selected candidate token ids
     /// `[batch, proposal]`.
     #[schemars(length(min = 1))]
@@ -1332,20 +1333,20 @@ pub struct DFlashOutputs {
     pub verifier_logits: SpeculativeValueRef,
 }
 
-/// Immutable target weights DFlash reuses.
+/// Immutable target weights reused by a masked block.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DFlashSharedWeights {
+pub struct MaskedBlockSharedWeights {
     /// Target token embedding table used for anchor and mask rows.
     pub input_embedding: TokenEmbeddingSource,
     /// Target output projection passed read-only to the proposer.
-    pub output_projection: DFlashOutputProjection,
+    pub output_projection: MaskedBlockOutputProjection,
 }
 
 /// Target LM-head initializer and the proposer input that borrows it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DFlashOutputProjection {
+pub struct MaskedBlockOutputProjection {
     /// Component owning the immutable initializer.
     #[schemars(length(min = 1))]
     pub component: String,
@@ -1356,13 +1357,13 @@ pub struct DFlashOutputProjection {
     #[schemars(length(min = 1))]
     pub proposer_input: String,
     /// Matrix layout required by the proposer graph.
-    pub layout: DFlashProjectionLayout,
+    pub layout: MaskedBlockProjectionLayout,
 }
 
 /// Layout of the shared output projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum DFlashProjectionLayout {
+pub enum MaskedBlockProjectionLayout {
     HiddenVocabulary,
     VocabularyHidden,
 }
@@ -1370,7 +1371,7 @@ pub enum DFlashProjectionLayout {
 /// How one speculative state cell is reduced to the accepted prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum DFlashStateCommit {
+pub enum MaskedBlockStateCommit {
     /// The component's ordinary state output grows on its declared sequence
     /// axis and is truncated to `baseline + accepted`.
     Sequence { source: SpeculativeValueRef },
@@ -1383,24 +1384,24 @@ pub enum DFlashStateCommit {
     },
 }
 
-/// Exact DFlash structural family.
+/// Exact masked block structural family.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum DFlashStructure {
-    /// Base DFlash: parallel masked-block prediction with target KV injection.
+pub enum MaskedBlockStructure {
+    /// The base layout uses parallel masked-block prediction with target KV injection.
     Base,
-    /// DFlash 2: base DFlash plus an explicit adjacent-candidate selector and
+    /// Version 2 adds an explicit adjacent-candidate selector and
     /// block-local dynamic convolution.
     SelectorConvolutionV1 {
-        selector: DFlashSelectorContract,
-        convolution: DFlashConvolutionContract,
+        selector: MaskedBlockSelectorContract,
+        convolution: MaskedBlockConvolutionContract,
     },
 }
 
-/// DFlash 2 adjacent-candidate selector ABI.
+/// Masked block v2 adjacent-candidate selector ABI.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DFlashSelectorContract {
+pub struct MaskedBlockSelectorContract {
     /// Proposer output containing the selected path `[batch, proposal]`.
     #[schemars(length(min = 1))]
     pub selected_tokens_output: String,
@@ -1418,10 +1419,10 @@ pub struct DFlashSelectorContract {
     pub rank: usize,
 }
 
-/// DFlash 2 block-local grouped dynamic convolution ABI.
+/// Masked block v2 block-local grouped dynamic convolution ABI.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DFlashConvolutionContract {
+pub struct MaskedBlockConvolutionContract {
     #[schemars(range(min = 2))]
     pub kernel_size: usize,
     #[schemars(range(min = 1))]
