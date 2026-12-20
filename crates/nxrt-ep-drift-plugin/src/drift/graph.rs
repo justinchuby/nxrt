@@ -3378,8 +3378,10 @@ fn compile_graph(
             let descriptor = match recurrent_layouts
                 .get(&id)
                 .or_else(|| flat_cache_layouts.get(&id))
+                .copied()
+                .or_else(|| pointwise_filter_port(graph, id))
             {
-                Some(descriptor) => *descriptor,
+                Some(descriptor) => descriptor,
                 None => tensor(graph, id)?,
             };
             bindings.push((slot, 0..descriptor.bytes));
@@ -7757,6 +7759,30 @@ fn aligned_wire(shape: &[usize], output: &[usize]) -> Option<[i32; 4]> {
         .map(|axis| axis.checked_sub(leading).map_or(1, |axis| shape[axis]))
         .collect();
     crate::bhwc(&kept)
+}
+
+// Conv1d consumes a one-tap filter as a matrix. Preserve its contiguous
+// word order at the input port instead of padding every scalar to a quad
+// and immediately reshaping it. Other consumers must see the logical rank.
+fn pointwise_filter_port(graph: &Graph, id: ValueId) -> Option<Tensor> {
+    let [(consumer, 1)] = graph.uses(id)[..] else {
+        return None;
+    };
+    let node = graph.node(consumer);
+    if node.op_type != "Conv"
+        || !node.is_default_domain()
+        || graph.value(id).dtype() != DataType::Float32
+        || graph.outputs().contains(&id)
+    {
+        return None;
+    }
+    let [rows, columns, 1] = *logical_shape(graph, id).ok()?.as_slice() else {
+        return None;
+    };
+    if columns <= 1 {
+        return None;
+    }
+    Tensor::new(crate::bhwc(&[rows, columns])?, Scalar::F32).ok()
 }
 
 pub(super) fn tensor(graph: &Graph, id: ValueId) -> Result<Tensor> {
@@ -16117,6 +16143,76 @@ fn metal_outer_product_sum_square_reciprocal() -> anyhow::Result<()> {
     let graph = vector_product_graph("a,b->ab");
     let actual = run_static_metal(&graph, &[&[1., -2.], &[2., -3., 4.]])?;
     assert!((actual[0] - 1.0 / 145.0).abs() < 1e-7);
+    Ok(())
+}
+
+#[cfg(test)]
+fn pointwise_filter_graph(batch: usize, channels: usize, taps: usize) -> Graph {
+    use nxrt_ir::static_shape;
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, w, y] = [
+        [batch, channels, 7],
+        [3, channels, taps],
+        [batch, 3, 8 - taps],
+    ]
+    .map(|shape| g.create_value(DataType::Float32, static_shape(shape)));
+    g.set_inputs(vec![x, w]);
+    g.set_outputs(vec![y]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Conv",
+        vec![Some(x), Some(w)],
+        vec![y],
+    ));
+    g
+}
+
+#[test]
+fn pointwise_filter_layout_requires_private_one_tap_weights() {
+    let mut g = pointwise_filter_graph(1, 5, 1);
+    let w = g.inputs()[1];
+    let port = pointwise_filter_port(&g, w).unwrap();
+    assert_eq!(port.shape(), [1, 1, 3, 5]);
+    assert_eq!(port.bytes, tensor(&g, w).unwrap().bytes);
+    assert!(pointwise_filter_port(&g, g.inputs()[0]).is_none());
+    let y = g.outputs()[0];
+    g.set_outputs(vec![y, w]);
+    assert!(pointwise_filter_port(&g, w).is_none());
+    g.set_outputs(vec![y]);
+    let alias = g.create_value(DataType::Float32, nxrt_ir::static_shape([3, 5, 1]));
+    g.insert_node(Node::new(NodeId(0), "Identity", vec![Some(w)], vec![alias]));
+    assert!(pointwise_filter_port(&g, w).is_none());
+    for g in [
+        pointwise_filter_graph(1, 5, 3),
+        pointwise_filter_graph(1, 1, 1),
+    ] {
+        assert!(pointwise_filter_port(&g, g.inputs()[1]).is_none());
+    }
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_pointwise_filter_matrix_preserves_tails_and_batches() -> anyhow::Result<()> {
+    for (batch, channels) in [(1, 4), (1, 5), (2, 5)] {
+        let g = pointwise_filter_graph(batch, channels, 1);
+        let x: Vec<_> = (0..batch * channels * 7).map(|i| i as f32 - 11.).collect();
+        let w: Vec<_> = (0..3 * channels).map(|i| i as f32 - 4.).collect();
+        let actual = run_static_metal(&g, &[&x, &w])?;
+        let mut expected = Vec::new();
+        for b in 0..batch {
+            for out in 0..3 {
+                for t in 0..7 {
+                    expected.push(
+                        (0..channels)
+                            .map(|c| x[(b * channels + c) * 7 + t] * w[out * channels + c])
+                            .sum::<f32>(),
+                    );
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+    }
     Ok(())
 }
 
