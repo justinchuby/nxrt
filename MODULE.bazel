@@ -1,0 +1,19 @@
+module(name = "nxrt")
+
+bazel_dep(name = "rules_rust", version = "0.76.1")
+
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust.toolchain(
+    edition = "2024",
+    file = "//:rust-toolchain.toml",
+)
+
+# Cargo owns the dependency versions. Never write back from Bazel.
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.from_cargo(
+    name = "crates",
+    cargo_lockfile = "//:Cargo.lock",
+    manifests = ["//:Cargo.toml"],
+    skip_cargo_lockfile_overwrite = True,
+)
+use_repo(crate, "crates")

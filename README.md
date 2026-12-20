@@ -223,6 +223,11 @@ Contributors and AI agents must read [RULES.md](RULES.md). Changes should
 include relevant validation; performance results need a stated model,
 hardware, backend, and measurement conditions.
 
+For an incremental build across multiple worktrees, the optional
+[Bazel build](scripts/bazel/README.md) supports a subset of Rust crates.
+Run `bazelisk test //...` for that subset or `bazelisk build //:nxrt-router`
+for the standalone router. Cargo remains the full workspace build.
+
 For a focused runtime development check:
 
 ```bash

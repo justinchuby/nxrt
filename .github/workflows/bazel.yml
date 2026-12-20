@@ -1,0 +1,27 @@
+name: Bazel
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/bazel.yml"
+      - ".bazel*"
+      - "BUILD.bazel"
+      - "MODULE.bazel*"
+      - "scripts/bazel/**"
+      - "rust-toolchain.toml"
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Bazel Rust targets
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and run the Rust targets with the pinned Bazel version
+        run: |
+          bazelisk test --lockfile_mode=error //...
+          bazel-bin/nxrt-router --help
+          git diff --exit-code -- Cargo.lock MODULE.bazel.lock

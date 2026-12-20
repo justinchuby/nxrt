@@ -179,3 +179,6 @@ roy_validate.log
 # Native Drift distribution and wheel inputs
 /drift-runtime/
 /drift-artifacts/
+
+# Bazel convenience symlinks
+/bazel-*

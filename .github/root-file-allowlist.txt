@@ -64,13 +64,19 @@ wiki
 xtask
 
 # Files
+.bazelignore
+.bazelrc
+.bazelversion
 .gitattributes
 .gitignore
 .gitmodules
 AGENTS.md
+BUILD.bazel
 Cargo.lock
 Cargo.toml
 LICENSE
+MODULE.bazel
+MODULE.bazel.lock
 README.md
 RULES.md
 THIRD_PARTY_NOTICES.md

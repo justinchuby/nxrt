@@ -1,0 +1,110 @@
+load("@crates//:crates.bzl", "all_crate_deps", "crate_edition")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_library")
+load("//scripts/bazel:rust.bzl", "nxrt_crate")
+
+nxrt_crate(name = "nxrt-runtime-config")
+
+nxrt_crate(name = "nxrt-cuda-version-guard")
+
+nxrt_crate(name = "nxrt-dlpack")
+
+nxrt_crate(name = "nxrt-operator-selection")
+
+nxrt_crate(name = "nxrt-memory-api")
+
+nxrt_crate(
+    name = "nxrt-memory-governor",
+    deps = [":nxrt-memory-api"],
+)
+
+MEMORY = [
+    ":nxrt-memory-api",
+    ":nxrt-memory-governor",
+]
+
+nxrt_crate(
+    name = "nxrt-kv",
+    dev = True,
+    deps = MEMORY,
+)
+
+nxrt_crate(
+    name = "nxrt-protocol-trace",
+    dev = True,
+    test_features = ["conformance"],
+)
+
+nxrt_crate(
+    name = "nxrt-scheduler",
+    dev = True,
+    test_deps = MEMORY + [
+        ":nxrt-kv",
+        ":nxrt-protocol-trace-conformance",
+    ],
+    deps = MEMORY + [
+        ":nxrt-kv",
+        ":nxrt-protocol-trace",
+    ],
+)
+
+nxrt_crate(
+    name = "nxrt-router",
+    binary = True,
+    dev = True,
+)
+
+# Generate the same prost bindings and serialized descriptor as Cargo.
+cargo_build_script(
+    name = "onnx-proto",
+    srcs = ["crates/nxrt-ir/build.rs"],
+    crate_root = "crates/nxrt-ir/build.rs",
+    data = ["crates/nxrt-ir/proto/onnx.proto3"],
+    edition = crate_edition(package_name = "crates/nxrt-ir"),
+    rundir = "crates/nxrt-ir",
+    deps = all_crate_deps(
+        package_name = "crates/nxrt-ir",
+        build = True,
+    ),
+)
+
+rust_library(
+    name = "nxrt-einsum-conformance",
+    testonly = True,
+    srcs = glob(["crates/nxrt-einsum-conformance/src/**/*.rs"]),
+    compile_data = ["crates/nxrt-einsum-conformance/fixtures/onnx-einsum-schema-authority.txt"],
+    crate_name = "nxrt_einsum_conformance",
+    crate_root = "crates/nxrt-einsum-conformance/src/lib.rs",
+    edition = crate_edition(package_name = "crates/nxrt-einsum-conformance"),
+    deps = all_crate_deps(package_name = "crates/nxrt-einsum-conformance"),
+)
+
+nxrt_crate(
+    name = "nxrt-ir",
+    fixtures = glob(["crates/nxrt-ir/tests/fixtures/patterns/*.ortpattern"]),
+    integration_deps = [":nxrt-einsum-conformance"],
+    deps = [":onnx-proto"],
+)
+
+nxrt_crate(
+    name = "nxrt-shape-inference",
+    integration_deps = [":nxrt-einsum-conformance"],
+    deps = [":nxrt-ir"],
+)
+
+# The planner tests live entirely in tests/planner.rs.
+nxrt_crate(
+    name = "nxrt-memory",
+    unit = False,
+    deps = [":nxrt-ir"],
+)
+
+nxrt_crate(
+    name = "nxrt-cost-model",
+    deps = [":nxrt-ir"],
+)
+
+nxrt_crate(
+    name = "nxrt-quantization",
+    deps = [":nxrt-ir"],
+)

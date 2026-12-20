@@ -1,0 +1,6 @@
+# Share only content-addressed actions across worktrees. Keep output bases private.
+build --disk_cache=~/.cache/nxrt/bazel
+build --experimental_disk_cache_gc_max_size=16G
+build --experimental_disk_cache_gc_max_age=7d
+build --experimental_disk_cache_gc_idle_delay=1m
+test --test_output=errors
