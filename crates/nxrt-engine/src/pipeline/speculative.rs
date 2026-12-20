@@ -4902,6 +4902,7 @@ impl WorkflowRuntime {
         let path = self
             .backend
             .models
+            .assets
             .directory
             .model_paths
             .get(&source.component)
@@ -4914,7 +4915,7 @@ impl WorkflowRuntime {
             .to_path_buf();
         let (graph, weights) = nxrt_loader::load_model_with_weights(
             &path,
-            &self.backend.models.session_options().onnx_load_limits,
+            &self.backend.models.assets.onnx_load_limits,
         )
         .with_context(|| {
             format!(
@@ -5059,6 +5060,7 @@ impl WorkflowRuntime {
         let path = self
             .backend
             .models
+            .assets
             .directory
             .model_paths
             .get(component)
@@ -5068,7 +5070,7 @@ impl WorkflowRuntime {
             .to_path_buf();
         let (graph, weights) = nxrt_loader::load_model_with_weights(
             &path,
-            &self.backend.models.session_options().onnx_load_limits,
+            &self.backend.models.assets.onnx_load_limits,
         )
         .with_context(|| format!("failed to read '{component}' to gather '{table}'"))?;
         let (value_id, info) = graph

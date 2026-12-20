@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Load PipelineAssets from an admitted directory with caller-provided limits. Share graph declarations and tokenizers without opening sessions or rereading workflow metadata.
 - Build session-free GraphIoMetadata from graph declarations using the typed port contract in nxrt-ir.
 - GGUF model tokenization, legacy tokenizer layout adapters, and bounded decoder stages shared with the engine. Use the upstream tokenizers crate directly.
 - Backend-neutral model asset discovery, config/tokenizer/chat-template loading, decoder I/O role contracts, and source format inspection. Owns exact/discover GGUF role identity and the default bounds for GGUF header/group inspection; callers own opening members.

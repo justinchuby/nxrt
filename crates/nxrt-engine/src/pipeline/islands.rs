@@ -1923,16 +1923,14 @@ fn link_models(
 
     for (index, invocation) in invocations.iter().enumerate() {
         let path = models
+            .assets
             .directory
             .model_paths
             .get(&invocation.component)
             .with_context(|| format!("component '{}' has no model path", invocation.component))?;
-        let bytes =
-            nxrt_loader::read_model_binary(path, &models.session_options().onnx_load_limits)?;
-        let mut source = nxrt_loader::proto::decode_model(
-            bytes.as_slice(),
-            &models.session_options().onnx_load_limits,
-        )?;
+        let bytes = nxrt_loader::read_model_binary(path, &models.assets.onnx_load_limits)?;
+        let mut source =
+            nxrt_loader::proto::decode_model(bytes.as_slice(), &models.assets.onnx_load_limits)?;
         merge_local_functions(&mut model.functions, &mut source, id, index);
         model.ir_version = model.ir_version.max(source.ir_version);
         for import in source.opset_import.drain(..) {
@@ -2140,7 +2138,7 @@ fn link_models(
     }
     let node_count = graph.node.len();
     let initializer_bytes = linked_initializer_bytes(&model)?;
-    let limits = &models.session_options().onnx_load_limits;
+    let limits = &models.assets.onnx_load_limits;
     let requested = model.encoded_len();
     if requested > limits.binary_bytes.get() {
         return Err(nxrt_loader::LoaderError::LoadLimit {
@@ -2640,7 +2638,7 @@ pipeline:
         std::fs::write(root.join("second.onnx.textproto"), IDENTITY).unwrap();
 
         let models = nxrt_ort::PipelineModels::load(&root).unwrap();
-        let workflow = models.directory.spec.workflow.clone();
+        let workflow = models.assets.directory.spec.workflow.clone();
         let mut graph = nxrt_metadata::lowering::compile_workflow(workflow.view())
             .unwrap()
             .graph()

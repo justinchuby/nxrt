@@ -150,8 +150,13 @@ fn shape_specific_diagnostics_are_uniform() -> anyhow::Result<()> {
     let workflow_models = workflow.models()?;
     assert!(workflow_models.sessions.is_empty());
     assert_eq!(
-        workflow_models.graph_io_metadata.keys().collect::<Vec<_>>(),
         workflow_models
+            .assets
+            .graph_io_metadata
+            .keys()
+            .collect::<Vec<_>>(),
+        workflow_models
+            .assets
             .directory
             .model_paths
             .keys()

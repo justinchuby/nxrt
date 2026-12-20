@@ -227,8 +227,7 @@ workflow outputs. Durable state capture still copies mutable payloads.
     `DataType ⇔ ir::DataType` mapping is retained where the native bridge needs
     it.
   * **Rubber-duck fix 1 — no ORT sessions under Native.** `PipelineEngine::build`
-    now loads component graphs with `PipelineModels::load_with_ort_session_filter(
-    …, |_| false)` under Native, so **zero** ORT `Session`s are constructed — the
+    now loads component graphs with `nxrt_model_io::PipelineAssets::load_resolved` under Native, so **zero** ORT `Session`s are constructed — the
     package's I/O contract stays available as backend-neutral `graph_io_metadata`
     (read from the ONNX graph without instantiating ORT). This removes the ORT
     dependency / double load / misreported EP, and lets a package whose component

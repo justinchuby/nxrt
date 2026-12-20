@@ -1377,10 +1377,10 @@ impl WorkflowRuntime {
         )?;
         let mut models = PipelineModels::hosted(
             directory.clone(),
-            SessionOptions::default(),
+            crate::engine::session_options_with_load_limits(config.onnx_load_limits),
             Some(prepared.tokenizer().clone()),
         );
-        models.graph_io_metadata = match prepared {
+        models.assets.graph_io_metadata = match prepared {
             HostedWorkflowSource::Keyed(product) => product
                 .graphs
                 .iter()
@@ -1748,7 +1748,7 @@ impl WorkflowRuntime {
         // weights, and misreports the execution provider — and a native-only
         // operator would make ORT reject the graph at load. Build ORT sessions
         // only for the ORT backend; under Native, load backend-neutral graph I/O
-        // only (`PipelineModels::graph_io_metadata`) so the package's I/O
+        // only (`PipelineAssets::graph_io_metadata`) so the package's I/O
         // contract stays available without an ORT session.
         let native_device = if decode_backend == EngineDecodeBackend::Native {
             Some(crate::engine::resolve_native_decode_device(
@@ -1759,17 +1759,19 @@ impl WorkflowRuntime {
             None
         };
         let models = if decode_backend == EngineDecodeBackend::Native {
-            PipelineModels::load_resolved_with_ort_session_filter(
+            nxrt_model_io::PipelineAssets::load_resolved(
                 directory.clone(),
-                component_session_options,
-                |_| false,
+                component_session_options.onnx_load_limits,
             )
+            .map(|assets| PipelineModels::from_assets(assets, component_session_options))
+            .map_err(anyhow::Error::from)
         } else {
             PipelineModels::load_resolved_with_component_options(
                 directory.clone(),
                 component_session_options,
                 session_options,
             )
+            .map_err(anyhow::Error::from)
         }
         .map_err(|error| anyhow::anyhow!("Failed to load workflow components: {error}"))?;
 
@@ -1984,7 +1986,7 @@ impl WorkflowRuntime {
                         )?;
                     }
                     components.require_portable_provider()?;
-                    components.portable_content_identity(&models, &graph_weights)
+                    components.portable_content_identity(&models.assets, &graph_weights)
                 })();
                 match support {
                     Ok(identity) => components.portable_identity = Some(identity),
@@ -2612,7 +2614,13 @@ impl WorkflowRuntime {
             variant,
             self.plan.decode_backend,
             self.plan.memory_strategy_plan.clone(),
-            PipelineModels::hosted(directory, SessionOptions::default(), None),
+            PipelineModels::hosted(
+                directory,
+                crate::engine::session_options_with_load_limits(
+                    self.backend.models.assets.onnx_load_limits,
+                ),
+                None,
+            ),
             self.plan.speculative.clone(),
             self.worker.session_allocation_scope.clone(),
         )?);
@@ -2908,12 +2916,13 @@ impl WorkflowRuntime {
     /// encode, and inventing an empty tokenizer for it would turn a load-time
     /// fact into a runtime surprise.
     pub(crate) fn package_tokenizer(&self) -> Option<&Tokenizer> {
-        self.backend.models.tokenizer_for("")
+        self.backend.models.assets.tokenizer_for("")
     }
 
     fn tokenizer(&self) -> anyhow::Result<&Tokenizer> {
         self.backend
             .models
+            .assets
             .tokenizer_for("")
             .context("no tokenizer available for this workflow package")
     }
@@ -4262,7 +4271,7 @@ impl WorkflowRuntime {
         runtime.run_workflow_outputs(request)
     }
     fn prepare_named_program(&self, name: &str) -> anyhow::Result<Self> {
-        let mut directory = self.backend.models.directory.clone();
+        let mut directory = self.backend.models.assets.directory.clone();
         let workflow = directory
             .spec
             .selected_workflow(Some(name))
@@ -4328,10 +4337,12 @@ impl WorkflowRuntime {
             };
             if let Some(set) = &native_components {
                 models
+                    .assets
                     .graph_io_metadata
                     .extend(set.borrow().loaded_graph_io()?);
             }
             let adapter_service = models
+                .assets
                 .directory
                 .adapters
                 .clone()
@@ -4439,6 +4450,7 @@ impl WorkflowRuntime {
         if self
             .backend
             .models
+            .assets
             .directory
             .spec
             .additional_workflows
@@ -4477,6 +4489,7 @@ impl WorkflowRuntime {
         for name in self
             .backend
             .models
+            .assets
             .directory
             .spec
             .additional_workflows

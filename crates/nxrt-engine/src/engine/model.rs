@@ -186,6 +186,7 @@ impl Engine {
         let memory_strategy_plan = workflow.memory_strategy_plan().clone();
         let metadata = workflow
             .models()
+            .assets
             .directory
             .metadata
             .clone()

@@ -152,3 +152,13 @@ reference tests can import nxrt-ort as a dev dependency in place of
 `nxrt::advanced::ort`. The facade's `cuda` feature builds the Native CUDA
 provider and requires its toolchain. `nxrt version` lists built-in providers
 without loading a reference library or probing hardware.
+
+### Workflow package inspection
+
+Use `nxrt_model_io::PipelineAssets::load_resolved(directory, limits)` for
+session-free inspection. It takes the admitted directory by value. Its
+graph ports and loaded tokenizers remain available to sibling programs.
+Multimodal setup uses the same limits and directory throughout inspection.
+Reference sessions can supply their own ports without re-parsing a graph.
+During migration the workflow executor still holds its session resources
+alongside these assets.
