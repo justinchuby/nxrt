@@ -49,7 +49,6 @@
     "nxrt-ep-cpu": [
       "NXRT_ATTENTION_KV_COMPUTE_DTYPE",
       "NXRT_CALIB_DEBUG",
-      "NXRT_CPU_ARM64_INT4_DIRECT",
       "NXRT_CPU_DECODE_AFFINITY",
       "NXRT_CPU_DECODE_BLOCKTIME_US",
       "NXRT_CPU_DECODE_CHUNK_PERMUTATION",
@@ -83,12 +82,10 @@
       "NXRT_KERNEL_CACHE",
       "NXRT_KERNEL_CACHE_DIR",
       "NXRT_KERNEL_CACHE_MAX_BYTES",
-      "NXRT_LMHEAD_CUBLASLT",
       "NXRT_MARLIN_M_GT_1",
       "NXRT_MARLIN_SPLITK",
       "NXRT_PREFILL_DOUBLE_BUFFER",
       "NXRT_QMOE_ROUTE_DUMP",
-      "NXRT_RMSNORM_MIN_HIDDEN",
       "NXRT_WEIGHT_OFFLOAD_COARSE_RESIDENCY_ENABLE",
       "NXRT_WEIGHT_OFFLOAD_PIN_BUDGET_BYTES",
       "NXRT_WEIGHT_OFFLOAD_PIN_KEYS",
@@ -282,14 +279,6 @@
       "retirement": "Remove after parity covers admitted dtypes and cold-load and steady-state comparisons establish the fold cost."
     },
     {
-      "name": "NXRT_CUDA_DISABLE_FP32_GAMMA_WARP_NORM",
-      "owner": "nxrt-ep-cuda",
-      "scope": "experiment",
-      "purpose": "Compare the warp normalization with fp32 gamma against its fallback reduction.",
-      "default": "Unset; use the warp route when eligible.",
-      "retirement": "Remove after numerical parity and decode crossover are verified on the supported CUDA architectures."
-    },
-    {
       "name": "NXRT_CUDA_DISABLE_IDENTITY_CAST_FOLD",
       "owner": "nxrt-ep-cuda",
       "scope": "experiment",
@@ -298,52 +287,12 @@
       "retirement": "Remove after parity and launch-count comparisons confirm elimination for the admitted graph boundaries."
     },
     {
-      "name": "NXRT_CUDA_DISABLE_INT8_SYMMETRIC_SPLITK",
-      "owner": "nxrt-ep-cuda",
-      "scope": "experiment",
-      "purpose": "Select the single-warp symmetric int8 GEMV instead of reassociating sums with split-K.",
-      "default": "Unset; allow split-K on eligible grid-starved shapes.",
-      "retirement": "Remove after cross-device greedy decode parity and the split-K crossover are established."
-    },
-    {
       "name": "NXRT_CUDA_DISABLE_LINATTN_GATING_FUSION",
       "owner": "nxrt-ep-cuda",
       "scope": "experiment",
       "purpose": "Leave linear-attention gating unfused for A/B measurement.",
       "default": "Unset; fuse eligible gating subgraphs.",
       "retirement": "Remove after the fused and unfused gates have parity and measured benefit across the supported shapes and dtypes."
-    },
-    {
-      "name": "NXRT_CUDA_DISABLE_LINATTN_WARP_COOP",
-      "owner": "nxrt-ep-cuda",
-      "scope": "experiment",
-      "purpose": "Compare the warp-cooperative linear-attention kernel with the serial kernel.",
-      "default": "Unset; use warp-cooperative reduction where eligible.",
-      "retirement": "Remove after state and output parity and latency are established across supported state widths and CUDA architectures."
-    },
-    {
-      "name": "NXRT_CUDA_DISABLE_NORM_CAST_FOLD",
-      "owner": "nxrt-ep-cuda",
-      "scope": "experiment",
-      "purpose": "Keep explicit Casts around normalization for A/B.",
-      "default": "Unset; fold eligible casts without changing their arithmetic.",
-      "retirement": "Remove after narrow-dtype rounding and the latency benefit are covered across admission branches."
-    },
-    {
-      "name": "NXRT_CUDA_DISABLE_RMSNORM_FUSION",
-      "owner": "nxrt-ep-cuda",
-      "scope": "experiment",
-      "purpose": "Keep the standalone RMSNorm launch for CUDA decode A/B.",
-      "default": "Unset; apply the existing shape- and device-derived fusion policy.",
-      "retirement": "Remove after the single-stream and batched crossover is confirmed across the supported GPU tiers."
-    },
-    {
-      "name": "NXRT_CUDA_DISABLE_SKIP_RMSNORM_BLOCK",
-      "owner": "nxrt-ep-cuda",
-      "scope": "experiment",
-      "purpose": "Force a comparison with the non-block skip-RMSNorm route.",
-      "default": "Unset; allow the block route when eligible.",
-      "retirement": "Remove after parity and the block/warp crossover are established across admitted token counts and hidden widths."
     },
     {
       "name": "NXRT_CUDA_ENABLE_FUSED_GEMM_FUSION",
@@ -378,14 +327,6 @@
       "retirement": "Remove after measuring exact full-model parity and a meaningful launch or serving latency crossover, or reject the experiment."
     },
     {
-      "name": "NXRT_CUDA_L2NORM_FUSION",
-      "owner": "nxrt-ep-cuda",
-      "scope": "experiment",
-      "purpose": "Set to 0 to keep the unfused ReduceSumSquare/Sqrt/Div chain for comparison.",
-      "default": "Unset; fuse eligible L2 normalization.",
-      "retirement": "Remove after parity and launch/latency gains are verified for admitted linear-attention shapes."
-    },
-    {
       "name": "NXRT_GEMV_FP16",
       "owner": "nxrt-ep-cuda",
       "scope": "experiment",
@@ -400,22 +341,6 @@
       "purpose": "Compare the block-32 int4 software-prefetched GEMV against the original entry.",
       "default": "Unset; allow software prefetch with the existing occupancy guard.",
       "retirement": "Remove after the occupancy policy preserves bit parity and avoids latency regressions across supported CUDA GPU tiers."
-    },
-    {
-      "name": "NXRT_GEMV_PIPE_WELLOCC",
-      "owner": "nxrt-ep-cuda",
-      "scope": "experiment",
-      "purpose": "Override the grid-occupancy decision between plain and pipelined GEMV entries.",
-      "default": "Unset; derive occupancy from grid size and the device SM count.",
-      "retirement": "Remove after the occupancy crossover is verified on grid-starved and wide launches across CUDA GPU tiers."
-    },
-    {
-      "name": "NXRT_GEMV_SPLITK_MULTICOL",
-      "owner": "nxrt-ep-cuda",
-      "scope": "experiment",
-      "purpose": "Compare wide split-K GEMV with and without column register blocking.",
-      "default": "Unset; permit multicolumn routing when the grid can sustain it.",
-      "retirement": "Remove after bit parity and the grid-fill crossover are verified on narrow and wide projections."
     },
     {
       "name": "NXRT_GEMV_SPLITK_SMALLN_SINGLECOL",
@@ -495,36 +420,12 @@
       "retirement": "Remove after paired kernel tests select both entries directly and device sweeps validate the default."
     },
     {
-      "name": "NXRT_SCALES_F16_ZP_SPLITK",
-      "owner": "nxrt-ep-cuda",
-      "scope": "experiment",
-      "purpose": "Compare asymmetric zero-point split-K against single-warp decode.",
-      "default": "Automatic selection by shape and SM count.",
-      "retirement": "Remove after paired kernel tests select both entries directly and device sweeps validate the default."
-    },
-    {
       "name": "NXRT_ZP_SPLITK_PREFETCH",
       "owner": "nxrt-ep-cuda",
       "scope": "experiment",
       "purpose": "Compare prefetched and plain zero-point split-K loads.",
       "default": "Prefetch on for eligible kernels.",
       "retirement": "Remove after paired kernel tests select both entries directly and device sweeps validate the default."
-    },
-    {
-      "name": "NXRT_DECODE_GEMV_LOOP_MAX_M",
-      "owner": "nxrt-ep-cuda",
-      "scope": "experiment",
-      "purpose": "Sweep the largest row count for looped decode GEMV.",
-      "default": "8 rows.",
-      "retirement": "Remove after crossover sweeps on multiple device classes validate the automatic threshold."
-    },
-    {
-      "name": "NXRT_DEQUANT_F16_GEMM_MIN_M",
-      "owner": "nxrt-ep-cuda",
-      "scope": "experiment",
-      "purpose": "Sweep the minimum row count to amortize fp16 dequantization.",
-      "default": "8 rows.",
-      "retirement": "Remove after crossover sweeps on multiple device classes validate the automatic threshold."
     }
   ]
 }

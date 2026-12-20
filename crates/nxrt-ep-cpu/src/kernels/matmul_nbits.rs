@@ -6,7 +6,7 @@
 //! first within each byte. For M=1 decode, constant quantized weights are
 //! prepacked once and reused by a N-parallel GEMV. For symmetric block-32
 //! int4 M=1, `accuracy_level=4` streams the packed weights directly into a VNNI
-//! dot product on x86, or an opt-in ARM dot-product int4 GEMV on aarch64. Other
+//! dot product on x86, or a KAI GEMV on eligible ARM64 targets. Other
 //! int4 accuracy-level-4 shapes keep the weights in int8 and quantize each
 //! activation into int8 per K-block (matching ORT/MLAS CompInt8).
 //! Only standard ONNX wire-layout weights are accepted.
@@ -438,11 +438,9 @@ impl SharedNBitsPackRegistry {
 struct NativePackCaches {
     int8_weight: NativeWeightCache<Int8Weight>,
     packed_int4_weight: NativeWeightCache<PackedInt4Weight>,
-    packed_int4_n16_weight: NativeWeightCache<PackedN16SdotWeight>,
     packed_kai_qsi4_weight: NativeWeightCache<PackedKaiSdotWeight>,
     packed_nbits_weight: NativeWeightCache<PackedNBitsWeight>,
     packed_u8_weight: NativeWeightCache<PackedU8Weight>,
-    packed_u8_n16_weight: NativeWeightCache<PackedN16SdotWeight>,
     packed_kai_qsi8_weight: NativeWeightCache<PackedKaiSdotWeight>,
     native_pack_fill: std::sync::Mutex<()>,
 }
@@ -451,11 +449,9 @@ impl NativePackCaches {
         Self {
             int8_weight: NativeWeightCache::new(memory),
             packed_int4_weight: NativeWeightCache::new(memory),
-            packed_int4_n16_weight: NativeWeightCache::new(memory),
             packed_kai_qsi4_weight: NativeWeightCache::new(memory),
             packed_nbits_weight: NativeWeightCache::new(memory),
             packed_u8_weight: NativeWeightCache::new(memory),
-            packed_u8_n16_weight: NativeWeightCache::new(memory),
             packed_kai_qsi8_weight: NativeWeightCache::new(memory),
             native_pack_fill: std::sync::Mutex::new(()),
         }
@@ -491,7 +487,10 @@ struct PackedInt4Weight {
     scales: Vec<f32>,
 }
 
+// N16 is exercised directly against the int8 and f32 oracles in tests.
+#[cfg(test)]
 const N16_SDOT_OUTPUTS: usize = 16;
+#[cfg(test)]
 const N16_SDOT_K_GROUP: usize = 4;
 
 /// Tile-major signed weights for ARM dot-product decode.
@@ -499,6 +498,7 @@ const N16_SDOT_K_GROUP: usize = 4;
 /// Layout: `[ceil(N/16), k_blocks, block_size/4, 16 outputs, 4 K lanes]`.
 /// Each four-output group can be loaded as one 16-byte vector and consumed by
 /// one `sdot`, leaving the four int32 lanes as four output columns.
+#[cfg(test)]
 struct PackedN16SdotWeight {
     values: Vec<i8>,
     scales: Vec<f32>,
@@ -681,7 +681,6 @@ enum NativePackLayout {
     Int4,
     Int8,
     U8,
-    N16,
     Kai,
 }
 
@@ -734,20 +733,6 @@ impl NativePackedWeight for PackedU8Weight {
     ) -> Result<Self> {
         Ok(numa_place_u8(
             kernel.prepack_u8_weight(packed, scales, zero_points)?,
-            kernel.n,
-        ))
-    }
-}
-impl NativePackedWeight for PackedN16SdotWeight {
-    const LAYOUT: NativePackLayout = NativePackLayout::N16;
-    fn build(
-        kernel: &MatMulNBitsKernel,
-        packed: &TensorView,
-        scales: &TensorView,
-        zero_points: Option<&TensorView>,
-    ) -> Result<Self> {
-        Ok(numa_place_n16_sdot(
-            kernel.prepack_n16_sdot_weight(packed, scales, zero_points)?,
             kernel.n,
         ))
     }
@@ -1657,27 +1642,6 @@ impl MatMulNBitsKernel {
                         dot_kernel,
                     );
                 })?;
-            } else if dot_kernel.uses_n16_sdot_direct() {
-                let prepared_weight = self.load_native_weight(
-                    &self.native_packs.packed_int4_n16_weight,
-                    can_prepack,
-                    &inputs[1],
-                    &inputs[2],
-                    zero_points,
-                )?;
-                let packed_weight = &*prepared_weight;
-                let result = result_slot.initialized();
-                with_decode_pool(|| {
-                    n16_sdot_matmul_m1(
-                        activations,
-                        packed_weight,
-                        result,
-                        self.k,
-                        self.n,
-                        self.block_size,
-                        dot_kernel,
-                    );
-                })?;
             } else {
                 let prepared_weight = self.load_native_weight(
                     &self.native_packs.packed_int4_weight,
@@ -1800,22 +1764,9 @@ impl MatMulNBitsKernel {
             // dequantize on the fly, instead of pre-expanding it to f32 (4x the
             // memory traffic) as the generic `weight_nk` path below does.
             //
-            // Precision gate: the two SDOT routes below are *not* full
-            // precision -- `kai_sdot_matmul_m1` quantizes the activations via
-            // `quantize_activation_qai8dxp` and `n16_sdot_u8_i16_matmul_m1` via
-            // `quantize_activation_signed`, both int8, costing ~1e-3 relative
-            // RMSE. That is ONNX CompInt8, so both are gated on
-            // `accuracy_level == 4`, matching the 4-bit SDOT routes above and
-            // the 0/1 == fp32 convention used throughout this kernel. They
-            // previously had no `accuracy_level` gate at all while
-            // `arm64_kai_sdot_direct_enabled` defaults *on* for non-Apple
-            // aarch64, so `accuracy_level = 0` 8-bit decode silently ran
-            // CompInt8 there. The final `else` does not quantize the
-            // activations to int8: it keeps them at f32 or, when
-            // `eight_bit_int16_activation()` is on *and the model asked for
-            // reduced precision*, at int16. int16 activations are far more
-            // accurate than int8 but they are NOT fp32, so they are gated too
-            // (`reduced_precision_activation_allowed`).
+            // KAI quantizes activations to int8. Only CompInt8 permits this,
+            // including on ARM64 platforms where KAI is the default. The
+            // fallback keeps f32 or uses int16 when reduced precision is allowed.
             let int8_compute_allowed = self.accuracy_level == 4;
             if int8_compute_allowed && dot_kernel.uses_kai_sdot_direct(self.bits, self.block_size) {
                 let prepared_weight = self.load_native_weight(
@@ -1829,30 +1780,6 @@ impl MatMulNBitsKernel {
                 let result = result_slot.initialized();
                 with_decode_pool(|| {
                     kai_sdot_matmul_m1(
-                        activations,
-                        packed_weight,
-                        result,
-                        self.k,
-                        self.n,
-                        self.block_size,
-                        dot_kernel,
-                    );
-                })?;
-            } else if int8_compute_allowed
-                && dot_kernel.uses_n16_sdot_direct()
-                && self.block_size == 128
-            {
-                let prepared_weight = self.load_native_weight(
-                    &self.native_packs.packed_u8_n16_weight,
-                    can_prepack,
-                    &inputs[1],
-                    &inputs[2],
-                    zero_points,
-                )?;
-                let packed_weight = &*prepared_weight;
-                let result = result_slot.initialized();
-                with_decode_pool(|| {
-                    n16_sdot_u8_i16_matmul_m1(
                         activations,
                         packed_weight,
                         result,
@@ -2165,7 +2092,7 @@ impl MatMulNBitsKernel {
                 NativePackLayout::Int4 => self.bits == 4 && zero_points.is_none(),
                 NativePackLayout::Int8 => self.bits == 4 && self.block_size.is_multiple_of(2),
                 NativePackLayout::U8 => self.bits == 8,
-                NativePackLayout::N16 | NativePackLayout::Kai => {
+                NativePackLayout::Kai => {
                     matches!(self.bits, 4 | 8) && self.block_size.is_multiple_of(4)
                 }
             };
@@ -2208,22 +2135,6 @@ impl MatMulNBitsKernel {
             NativePackLayout::U8 => {
                 let values = product(&[self.n, self.k])?;
                 let points = metadata.checked_mul(4).ok_or_else(overflow)?;
-                (
-                    values
-                        .checked_add(points)
-                        .and_then(|v| v.checked_add(scale_retained))
-                        .ok_or_else(overflow)?,
-                    raw.checked_sub(scale_bytes).ok_or_else(overflow)?,
-                )
-            }
-            NativePackLayout::N16 => {
-                let outputs = self
-                    .n
-                    .div_ceil(N16_SDOT_OUTPUTS)
-                    .checked_mul(N16_SDOT_OUTPUTS)
-                    .ok_or_else(overflow)?;
-                let values = product(&[outputs, blocks, self.block_size])?;
-                let points = metadata.checked_mul(2).ok_or_else(overflow)?;
                 (
                     values
                         .checked_add(points)
@@ -2421,28 +2332,6 @@ impl MatMulNBitsKernel {
             scales,
             block_sums,
         })
-    }
-
-    fn prepack_n16_sdot_weight(
-        &self,
-        packed: &TensorView,
-        scales: &TensorView,
-        zero_points: Option<&TensorView>,
-    ) -> Result<PackedN16SdotWeight> {
-        debug_assert!(matches!(self.bits, 4 | 8));
-        debug_assert!(self.block_size.is_multiple_of(N16_SDOT_K_GROUP));
-        let packed = to_dense_bytes(packed)?;
-        let scales = to_dense_compute_f32(scales)?;
-        let packed_zero_points = zero_points.map(to_dense_bytes).transpose()?;
-        Ok(prepack_n16_sdot_from_bytes(
-            &packed,
-            scales,
-            packed_zero_points.as_deref(),
-            self.n,
-            self.k,
-            self.bits,
-            self.block_size,
-        ))
     }
 
     fn prepack_kai_sdot_weight(
@@ -3873,24 +3762,6 @@ fn numa_place_int4(weight: PackedInt4Weight, n: usize) -> PackedInt4Weight {
     weight
 }
 
-fn numa_place_n16_sdot(weight: PackedN16SdotWeight, n: usize) -> PackedN16SdotWeight {
-    if let Some(numa) = numa_decode_active() {
-        return PackedN16SdotWeight {
-            values: numa.place_rows(&weight.values, n.div_ceil(N16_SDOT_OUTPUTS)),
-            scales: numa.place_rows(&weight.scales, n),
-            zero_point_offsets: numa.place_rows(&weight.zero_point_offsets, n),
-        };
-    }
-    if let Some(spmd) = spmd_decode_active() {
-        return PackedN16SdotWeight {
-            values: spmd.place_rows(&weight.values, n.div_ceil(N16_SDOT_OUTPUTS)),
-            scales: spmd.place_rows(&weight.scales, n),
-            zero_point_offsets: spmd.place_rows(&weight.zero_point_offsets, n),
-        };
-    }
-    weight
-}
-
 fn numa_place_kai_sdot(weight: PackedKaiSdotWeight, n: usize) -> PackedKaiSdotWeight {
     let tiles = n.div_ceil(KAI_SDOT_OUTPUTS);
     if let Some(numa) = numa_decode_active() {
@@ -4451,24 +4322,11 @@ impl DotKernel {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            matches!(self, DotKernel::NeonDot)
-                && block_size.is_multiple_of(32)
-                && Self::arm64_kai_sdot_direct_enabled()
+            self.uses_kai_sdot_direct(4, block_size)
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let _ = block_size;
-            false
-        }
-    }
-
-    fn uses_n16_sdot_direct(self) -> bool {
-        #[cfg(target_arch = "aarch64")]
-        {
-            matches!(self, DotKernel::NeonDot) && Self::arm64_int4_direct_enabled()
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
             false
         }
     }
@@ -4489,53 +4347,11 @@ impl DotKernel {
         }
     }
 
-    /// Whether the aarch64 N16 SDOT direct int4 kernels are enabled.
-    ///
-    /// These kernels quantize the f32 activations to int8
-    /// ([`quantize_activation_signed`]), so they are *not* numerically
-    /// equivalent to the fp32 reference and must stay opt-in. The body used to
-    /// be `#[cfg(test)] { true }` in front of a `#[cfg(not(test))]` production
-    /// policy, which meant every test silently ran this opt-in,
-    /// precision-reducing kernel while the shipped binary did not. Tests now
-    /// observe the same default the shipped binary uses.
+    // Keep macOS and iOS on their measured fallback. Other ARM64 targets
+    // use KAI when the dot-product feature and block layout permit it.
     #[cfg(target_arch = "aarch64")]
-    fn arm64_int4_direct_enabled() -> bool {
-        // The asymmetric N16 SDOT kernels are correctness-locked, but the
-        // first full-model Qwen3 measurement regressed decode throughput.
-        // Keep them opt-in while the microkernel is tightened.
-        //
-        // Resolved once: this gate is read from the per-token decode path,
-        // where `std::env::var` would take the process-wide environment
-        // lock and allocate on every generated token.
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            std::env::var("NXRT_CPU_ARM64_INT4_DIRECT").is_ok_and(|value| {
-                let value = value.trim();
-                !value.is_empty() && value != "0"
-            })
-        })
-    }
-
-    /// Whether the aarch64 KleidiAI SDOT direct kernels are enabled.
-    ///
-    /// Same test-fidelity fix as [`DotKernel::arm64_int4_direct_enabled`]: the
-    /// previous `#[cfg(test)] { true }` forced this on under test even on
-    /// macOS/iOS, where production defaults it off.
-    #[cfg(target_arch = "aarch64")]
-    fn arm64_kai_sdot_direct_enabled() -> bool {
-        // Resolved once: see the note in `arm64_int4_direct_enabled`.
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            if let Ok(value) = std::env::var("NXRT_CPU_ARM64_INT4_DIRECT") {
-                let value = value.trim();
-                return !value.is_empty() && value != "0";
-            }
-            // Validated against the f32 reference for the asymmetric block128
-            // shapes Qwen3 actually emits, so this path is on by default.
-            // Apple silicon keeps the existing route pending its own
-            // measurement pass.
-            !cfg!(any(target_os = "macos", target_os = "ios"))
-        })
+    const fn arm64_kai_sdot_direct_enabled() -> bool {
+        !cfg!(any(target_os = "macos", target_os = "ios"))
     }
 }
 
@@ -5262,6 +5078,7 @@ unsafe fn kai_accumulate_block_neon(
     vaddq_f32(total, vmulq_f32(block_f32, scale))
 }
 
+#[cfg(test)]
 fn prepack_n16_sdot_from_bytes(
     packed: &[u8],
     scales: Vec<f32>,
@@ -5328,6 +5145,7 @@ fn prepack_n16_sdot_from_bytes(
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn unpack_nbits(packed: &[u8], index: usize, bits: usize) -> u8 {
     if bits == 8 {
@@ -5339,6 +5157,7 @@ fn unpack_nbits(packed: &[u8], index: usize, bits: usize) -> u8 {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn n16_sdot_matmul_m1(
     activation: &[f32],
@@ -5400,6 +5219,7 @@ fn n16_sdot_matmul_m1(
     parallel_n16_output_rows(result, padded_k, compute);
 }
 
+#[cfg(test)]
 fn parallel_n16_output_rows<F>(result: &mut [f32], k: usize, compute: F)
 where
     F: Fn(usize, &mut [f32]) + Sync,
@@ -5430,6 +5250,7 @@ where
     }
 }
 
+#[cfg(test)]
 fn activation_signed_block_sums(activation: &[i8], k_blocks: usize, block_size: usize) -> Vec<i32> {
     let mut sums = vec![0i32; k_blocks];
     for (block, sum) in sums.iter_mut().enumerate() {
@@ -5443,6 +5264,7 @@ fn activation_signed_block_sums(activation: &[i8], k_blocks: usize, block_size: 
     sums
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn n16_sdot_matmul_m1_scalar(
     activation: &[i8],
@@ -5468,6 +5290,7 @@ fn n16_sdot_matmul_m1_scalar(
     }
 }
 
+#[cfg(test)]
 fn n16_sdot_int4_output_scalar(
     activation: &[i8],
     activation_scales: &[f32],
@@ -5499,6 +5322,7 @@ fn n16_sdot_int4_output_scalar(
     total
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 fn n16_sdot_u8_i16_matmul_m1(
     activation: &[f32],
@@ -5575,6 +5399,7 @@ fn n16_sdot_u8_i16_matmul_m1(
     parallel_n16_output_rows(result, k, compute);
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 fn n16_sdot_u8_i16_matmul_m1_scalar(
     activation: &[i16],
@@ -5600,6 +5425,7 @@ fn n16_sdot_u8_i16_matmul_m1_scalar(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 fn n16_sdot_bits8_output_scalar(
     activation: &[i16],
@@ -5646,7 +5472,7 @@ fn n16_sdot_bits8_output_scalar(
     total
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(test, target_arch = "aarch64"))]
 #[target_feature(enable = "dotprod")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn n16_sdot_matmul_m1_neon_dot(
@@ -5692,7 +5518,7 @@ unsafe fn n16_sdot_matmul_m1_neon_dot(
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(test, target_arch = "aarch64"))]
 #[target_feature(enable = "dotprod")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn n16_sdot_int4_quad_neon(
@@ -5751,7 +5577,7 @@ unsafe fn n16_sdot_int4_quad_neon(
     out
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(test, target_arch = "aarch64"))]
 #[target_feature(enable = "dotprod")]
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 unsafe fn n16_sdot_u8_i16_matmul_m1_neon_dot(
@@ -5797,7 +5623,7 @@ unsafe fn n16_sdot_u8_i16_matmul_m1_neon_dot(
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(test, target_arch = "aarch64"))]
 #[target_feature(enable = "dotprod")]
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 unsafe fn n16_sdot_bits8_quad_neon(
@@ -11076,8 +10902,6 @@ mod tests {
         check::<PackedInt4Weight>(4, |k| &k.native_packs.packed_int4_weight);
         check::<PackedNBitsWeight>(4, |k| &k.native_packs.packed_nbits_weight);
         check::<PackedU8Weight>(8, |k| &k.native_packs.packed_u8_weight);
-        check::<PackedN16SdotWeight>(4, |k| &k.native_packs.packed_int4_n16_weight);
-        check::<PackedN16SdotWeight>(8, |k| &k.native_packs.packed_u8_n16_weight);
         check::<PackedKaiSdotWeight>(4, |k| &k.native_packs.packed_kai_qsi4_weight);
         check::<PackedKaiSdotWeight>(8, |k| &k.native_packs.packed_kai_qsi8_weight);
     }
@@ -11355,8 +11179,6 @@ mod tests {
         check::<PackedInt4Weight>(4, |k| &k.native_packs.packed_int4_weight);
         check::<PackedNBitsWeight>(4, |k| &k.native_packs.packed_nbits_weight);
         check::<PackedU8Weight>(8, |k| &k.native_packs.packed_u8_weight);
-        check::<PackedN16SdotWeight>(4, |k| &k.native_packs.packed_int4_n16_weight);
-        check::<PackedN16SdotWeight>(8, |k| &k.native_packs.packed_u8_n16_weight);
         check::<PackedKaiSdotWeight>(4, |k| &k.native_packs.packed_kai_qsi4_weight);
         check::<PackedKaiSdotWeight>(8, |k| &k.native_packs.packed_kai_qsi8_weight);
     }
@@ -11480,17 +11302,6 @@ mod tests {
                                         w.values.len()
                                             + w.scales.len() * 4
                                             + w.zero_points.as_ref().map_or(0, Vec::len)
-                                    },
-                                );
-                                check::<PackedN16SdotWeight>(
-                                    &mut kernel,
-                                    &bv,
-                                    &sv,
-                                    zv.as_ref(),
-                                    |w| {
-                                        w.values.len()
-                                            + w.scales.len() * 4
-                                            + w.zero_point_offsets.len() * 2
                                     },
                                 );
                                 check::<PackedKaiSdotWeight>(
@@ -11663,7 +11474,6 @@ mod tests {
         for layout in [
             NativePackLayout::Int8,
             NativePackLayout::U8,
-            NativePackLayout::N16,
             NativePackLayout::Kai,
         ] {
             kernel.bits = if matches!(layout, NativePackLayout::U8) {
@@ -12449,13 +12259,8 @@ mod tests {
     /// `int8_matmul`). Both quantize the activation to int8 per block, which is
     /// where the band comes from, so the number below is a property of
     /// `accuracy_level = 4` rather than of either kernel. Non-Apple aarch64
-    /// defaults `NXRT_CPU_ARM64_INT4_DIRECT` on and routes
-    /// `accuracy_level = 4` to `kai_sdot_matmul_m1`, a different quantisation
-    /// scheme. That route has now been measured against this fixture and lands
-    /// at `2.839095278992024e-3` -- inside the band, and bit-identical on
-    /// Windows ARM64 (from the `Rust (Windows ARM64)` job log) and on Apple
-    /// aarch64 with `NXRT_CPU_ARM64_INT4_DIRECT=1`. So the band is
-    /// asserted on both routes and the message names which one it measured.
+    /// routes CompInt8 to `kai_sdot_matmul_m1`. Its measured error on
+    /// Windows ARM64 was `2.839095278992024e-3`, inside the same band.
     ///
     /// This previously asserted that the kai_sdot route was *not* taken, which
     /// was a guaranteed failure on `Rust (Windows ARM64)` -- that job runs
@@ -12904,16 +12709,10 @@ mod tests {
         if let Some(w) = kernel.native_packs.packed_int4_weight.get() {
             return Some(Arc::as_ptr(&w).cast());
         }
-        if let Some(w) = kernel.native_packs.packed_int4_n16_weight.get() {
-            return Some(Arc::as_ptr(&w).cast());
-        }
         if let Some(w) = kernel.native_packs.packed_kai_qsi4_weight.get() {
             return Some(Arc::as_ptr(&w).cast());
         }
         if let Some(w) = kernel.native_packs.packed_nbits_weight.get() {
-            return Some(Arc::as_ptr(&w).cast());
-        }
-        if let Some(w) = kernel.native_packs.packed_u8_n16_weight.get() {
             return Some(Arc::as_ptr(&w).cast());
         }
         if let Some(w) = kernel.native_packs.packed_kai_qsi8_weight.get() {
@@ -14716,7 +14515,6 @@ mod tests {
 
         assert_eq!(
             kernel.native_packs.packed_int4_weight.get().is_some()
-                || kernel.native_packs.packed_int4_n16_weight.get().is_some()
                 || kernel.native_packs.packed_kai_qsi4_weight.get().is_some(),
             direct_int4
         );
@@ -15021,18 +14819,8 @@ mod tests {
         }
     }
 
-    /// `INT4_DIRECT_M1_TEST_CALLS` and `N16_SDOT_M1_TEST_CALLS` instrument the
-    /// two non-KAI arms of the int4-direct `m = 1` chain. Until
-    /// `check_dispatch_reachability.py` learned the `TEST_CALLS` suffix neither
-    /// had any test reading it: three `fetch_add` sites incrementing into the
-    /// void, on a route that is the default int4 decode path wherever VNNI is
-    /// present. The counters read as coverage and enforced nothing.
-    ///
-    /// The assertion is an equality against the route predicate rather than a
-    /// bare `assert!(reached)`, so it is a real test on every lane: on a
-    /// non-VNNI x86_64 host it proves the route is *excluded* (and that the
-    /// answer is still correct without it), and on a VNNI or aarch64 host it
-    /// proves the route is taken.
+    /// Check that dispatch reaches the plain int4 kernel only when eligible
+    /// and never selects the test-only N16 reference.
     #[test]
     fn int4_direct_m1_counters_track_their_dispatch_predicates() {
         let _probe = lock_dispatch_probe();
@@ -15056,8 +14844,7 @@ mod tests {
         let dot = selected_dot_kernel();
         let direct = dot.supports_int4_direct(block_size, false);
         let expect_kai = direct && dot.uses_kai_sdot_direct(4, block_size);
-        let expect_n16 = direct && !expect_kai && dot.uses_n16_sdot_direct();
-        let expect_plain = direct && !expect_kai && !expect_n16;
+        let expect_plain = direct && !expect_kai;
 
         let kernel = accuracy4_kernel(k, n, block_size);
         let a = Owned::f32(&[1, k], &activations);
@@ -15076,12 +14863,11 @@ mod tests {
         assert_eq!(
             reached_plain, expect_plain,
             "int4_matmul_m1 must run exactly when the int4-direct chain falls \
-             through to it (direct={direct} kai={expect_kai} n16={expect_n16})"
+             through to it (direct={direct} kai={expect_kai})"
         );
-        assert_eq!(
-            reached_n16, expect_n16,
-            "n16_sdot_matmul_m1 must run exactly when uses_n16_sdot_direct() \
-             selects it (direct={direct})"
+        assert!(
+            !reached_n16,
+            "N16 is only used in direct kernel comparisons"
         );
 
         // Whichever arm ran, the answer is the same one. `accuracy_level = 4`
@@ -15841,15 +15627,6 @@ mod tests {
     /// Whether the executed 8-bit `m == 1` route quantizes the activations to
     /// int8, and therefore cannot be held to the fp32 oracle's tolerance.
     ///
-    /// Both the KleidiAI SDOT route (`kai_sdot_matmul_m1` ->
-    /// `quantize_activation_qai8dxp`) and the N16 SDOT route
-    /// (`n16_sdot_u8_i16_matmul_m1` -> `quantize_activation_signed`) do this,
-    /// and the KAI route is tried *first*. The predicate used to name only the
-    /// N16 route; that was latent because the dispatch gates were hard-wired
-    /// `true` under `cfg(test)`, so whenever KAI was active N16 was too. With
-    /// the gates now inheriting the production default the two can differ, so
-    /// the predicate has to mirror the real dispatch order.
-    ///
     /// `accuracy_level` mirrors the production gate: int8 activation compute is
     /// ONNX CompInt8 and is only reachable at `accuracy_level == 4`, so at
     /// every other level this returns `false` and the fp32 tolerance applies.
@@ -15859,7 +15636,6 @@ mod tests {
         }
         let dot_kernel = selected_dot_kernel();
         dot_kernel.uses_kai_sdot_direct(8, block_size)
-            || (dot_kernel.uses_n16_sdot_direct() && block_size == 128)
     }
 
     #[test]
@@ -19164,14 +18940,7 @@ mod tests {
     /// `m1_neon_dot` kernel that quantized the activations to int8 via
     /// `quantize_activation_signed`. That is CompInt8 accuracy delivered where
     /// CompFp32 was requested: it moved results by ~1e-3 relative, far outside
-    /// f32 reassociation. It only reached CI because
-    /// `DotKernel::arm64_int4_direct_enabled` was hard-wired `true` under
-    /// `cfg(test)` while production defaults it *off*, so every test ran an
-    /// opt-in, precision-reducing kernel that no shipped binary would pick.
-    ///
-    /// The fix is structural, not a tolerance bump: the diversion was deleted
-    /// (acc0 was its only caller, so it had no semantically valid use), so
-    /// `NXRT_CPU_ARM64_INT4_DIRECT=1` can no longer reduce acc0 precision.
+    /// f32 reassociation. Keep the production precision gate under test.
     /// The 8-bit sibling of this invariant is covered by
     /// [`matmulnbits_8bit_block128_execute_matches_dequant_f32_oracle`], whose
     /// SDOT routes are now gated on `accuracy_level == 4`.
@@ -19227,31 +18996,16 @@ mod tests {
         }
     }
 
-    /// The dispatch gates must report the *production* policy under `cfg(test)`.
-    ///
-    /// Pins the defect class directly: a `#[cfg(test)] { true }` in front of a
-    /// `#[cfg(not(test))]` policy body makes the whole suite exercise a
-    /// configuration no shipped binary uses, and silently disables any test of
-    /// the default. Re-introducing that pattern flips these assertions.
+    #[cfg(target_arch = "aarch64")]
     #[test]
-    fn dispatch_gates_report_production_policy_under_cfg_test() {
-        #[cfg(target_arch = "aarch64")]
-        {
-            // Opt-in via NXRT_CPU_ARM64_INT4_DIRECT; unset in CI. These
-            // kernels quantize activations to int8, so defaulting them on would
-            // silently reduce accuracy_level=0 precision.
-            if std::env::var_os("NXRT_CPU_ARM64_INT4_DIRECT").is_none() {
-                assert!(
-                    !DotKernel::arm64_int4_direct_enabled(),
-                    "the aarch64 N16 SDOT direct kernels are opt-in and must stay off by default under test"
-                );
-                assert_eq!(
-                    DotKernel::arm64_kai_sdot_direct_enabled(),
-                    !cfg!(any(target_os = "macos", target_os = "ios")),
-                    "the KleidiAI SDOT gate must match its documented per-OS production default"
-                );
-            }
+    fn kai_direct_dispatch_respects_platform_and_layout() {
+        let dot = DotKernel::NeonDot;
+        let enabled = !cfg!(any(target_os = "macos", target_os = "ios"));
+        for bits in [4, 8] {
+            assert_eq!(dot.uses_kai_sdot_direct(bits, 128), enabled);
+            assert!(!dot.uses_kai_sdot_direct(bits, 16));
         }
+        assert!(!dot.uses_kai_sdot_direct(2, 128));
     }
 
     #[test]

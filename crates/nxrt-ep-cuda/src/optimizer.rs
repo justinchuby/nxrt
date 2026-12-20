@@ -881,13 +881,6 @@ impl OptimizationPass for CudaRsqrtFusion {
     }
 }
 
-/// Environment opt-out for [`CudaL2NormalizeFusion`]. Setting
-/// `NXRT_CUDA_L2NORM_FUSION=0` keeps the exported unfused
-/// `ReduceSumSquare → Sqrt → Div` chain — for A/B measurement or rollback.
-fn l2_normalize_fusion_disabled() -> bool {
-    crate::bench_tuning::var_os("NXRT_CUDA_L2NORM_FUSION").is_some_and(|v| v == "0")
-}
-
 /// Collapse the Gated-DeltaNet query/key **L2 normalization** glue
 /// `Div(x, Sqrt(ReduceSumSquare(x, axis)))` into a single fused
 /// `LpNormalization` (`p = 2`) node.
@@ -998,9 +991,6 @@ impl OptimizationPass for CudaL2NormalizeFusion {
     }
 
     fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
-        if l2_normalize_fusion_disabled() {
-            return Ok(());
-        }
         let changed = L2_NORMALIZE.rewrite(
             graph,
             |graph, matched| {
@@ -1546,17 +1536,6 @@ impl OptimizationPass for CudaLinearAttentionGatingFusion {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CudaDropNormalizationCasts;
 
-/// Environment opt-out for [`CudaDropNormalizationCasts`], mirroring the other
-/// CUDA-fusion switches. Any value other than unset/empty/`0` restores the
-/// exact exported cast-wrapped normalization form (for A/B measurement or
-/// rollback).
-const NORM_CAST_FOLD_DISABLE_ENV: &str = "NXRT_CUDA_DISABLE_NORM_CAST_FOLD";
-
-pub(crate) fn norm_cast_fold_disabled() -> bool {
-    crate::bench_tuning::var_os(NORM_CAST_FOLD_DISABLE_ENV)
-        .is_some_and(|value| value != "0" && !value.is_empty())
-}
-
 /// A planned rewrite of one cast-wrapped normalization node.
 struct NormCastFoldPlan {
     node_id: NodeId,
@@ -1583,9 +1562,6 @@ impl OptimizationPass for CudaDropNormalizationCasts {
     }
 
     fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
-        if norm_cast_fold_disabled() {
-            return Ok(());
-        }
         // Fold one norm at a time, re-planning against the live graph. Adjacent
         // layers share a residual `Cast`, so folding one layer moves the value
         // its neighbour's plan referenced; re-planning after every rewrite keeps
@@ -2036,7 +2012,6 @@ impl OptimizationPass for CudaFp32ResidualRmsFusion {
 
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
         if ctx.requires_serializable_graph()
-            || norm_cast_fold_disabled()
             || crate::bench_tuning::var("NXRT_CUDA_ENABLE_F32_RESIDUAL_RMS_FUSION").as_deref()
                 != Some("1")
         {
@@ -2836,16 +2811,6 @@ fn rmsnorm_fusion_supports_block_size(block_size: i64) -> bool {
 /// covers the hidden size in 128-wide (`32 lanes * 4 halves`) chunks, so the
 /// fusion only fires when the hidden size is a whole multiple of 128.
 const RMSNORM_FUSION_WARP_HALF4_MULTIPLE: usize = 128;
-/// Setting this environment variable to a non-empty, non-`0` value disables the
-/// `SkipSimplifiedLayerNormalization` fusion, leaving the standalone norm launch
-/// in place. It exists purely for A/B benchmarking of the fused decode path.
-const RMSNORM_FUSION_DISABLE_ENV: &str = "NXRT_CUDA_DISABLE_RMSNORM_FUSION";
-
-fn rmsnorm_fusion_disabled() -> bool {
-    crate::bench_tuning::var_os(RMSNORM_FUSION_DISABLE_ENV)
-        .is_some_and(|value| value != "0" && !value.is_empty())
-}
-
 /// The **single calibrated anchor point** for the fold's M=1 hidden-size floor,
 /// and the fallback used when the device is unknown. See
 /// [`fusion_benefit_is_positive`] for how the live per-device floor is derived
@@ -2922,25 +2887,6 @@ fn derived_min_hidden(sm_count: u32) -> usize {
     (chunks.max(1) as usize) * RMSNORM_FUSION_WARP_HALF4_MULTIPLE
 }
 
-/// Optional environment override for the derived fold floor. It short-circuits
-/// the whole [`fusion_benefit_is_positive`] decision with an explicit hidden-size
-/// floor, so an operator can still force or suppress the byte-identical fold for
-/// A/B measurement or to cover the one case the derivation cannot reach on its
-/// own: **batched decode of a small model on a large GPU**, where the SM-derived
-/// floor stays high (protecting M=1) but M>=2 would benefit from folding, and the
-/// optimizer cannot see M to decide automatically. Lower it (e.g. to the model's
-/// hidden size) when serving such a workload. The fold changes the fp16 reduction
-/// order (not bit-identical; see [`CudaSkipRmsNormMatMulFusion`]), so greedy
-/// tokens are unchanged except at rare argmax near-ties.
-const RMSNORM_FUSION_MIN_HIDDEN_ENV: &str = "NXRT_RMSNORM_MIN_HIDDEN";
-
-fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(default)
-}
-
 /// Decide whether folding a `SkipSimplifiedLayerNormalization` into its following
 /// GEMV(s) is projected to be a net win, purely from the kernel's own cost model
 /// (no model identity, no per-model constants).
@@ -2982,25 +2928,22 @@ fn env_usize(name: &str, default: usize) -> usize {
 ///   deployment-wide "batched decode expected" hint threaded from session config
 ///   → EP → [`cuda_optimization_passes`] into this pass, and even then it would
 ///   be a build-time hint, not a per-step value. Until such a hint exists, the
-///   SM-derived floor covers the common (small-GPU) batch case automatically, and
-///   the `NXRT_RMSNORM_MIN_HIDDEN` override covers the residual case of a
-///   small model batched on a large GPU.
+///   SM-derived floor covers the common small-GPU batch case but remains
+///   conservative for batched small models on large GPUs.
 ///
 /// The `fanout`/`following_min_n` signals are accepted for completeness but the
 /// hidden floor is the decisive term. `device == None` (device unknown, e.g. in
 /// unit tests) falls back to [`RMSNORM_FUSION_MIN_HIDDEN`], reproducing the
-/// historical global behavior. The `NXRT_RMSNORM_MIN_HIDDEN` override, when
-/// set, wins over both.
+/// historical global behavior.
 fn fusion_benefit_is_positive(
     norm_size: usize,
     _fanout: usize,
     _following_min_n: usize,
     device: Option<CudaDeviceCapabilities>,
 ) -> bool {
-    let derived = device
+    let floor = device
         .map(|caps| derived_min_hidden(caps.multiprocessor_count()))
         .unwrap_or(RMSNORM_FUSION_MIN_HIDDEN);
-    let floor = env_usize(RMSNORM_FUSION_MIN_HIDDEN_ENV, derived);
     norm_size >= floor
 }
 
@@ -3077,9 +3020,6 @@ impl OptimizationPass for CudaSkipRmsNormMatMulFusion {
     }
 
     fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
-        if rmsnorm_fusion_disabled() {
-            return Ok(());
-        }
         let projections: std::collections::HashSet<NodeId> = {
             let session = MatchSession::new(graph)?;
             session
@@ -7485,7 +7425,6 @@ mod tests {
 
     #[test]
     fn cuda_passes_leave_sealed_silu_residual_fanout_bound_to_its_producer() {
-        let _env = EnvVarGuard::without_var(RMSNORM_FUSION_DISABLE_ENV);
         let hidden = RMSNORM_FUSION_MIN_HIDDEN;
         let mut graph = skip_rms_graph(hidden, hidden + 256);
         let sum = value_id_by_name(&graph, "sum");
@@ -7811,9 +7750,6 @@ mod tests {
 
     #[test]
     fn fusion_benefit_gate_is_device_derived() {
-        // Serialise against the parallel harness: this reads the real
-        // `NXRT_RMSNORM_MIN_HIDDEN` default through `fusion_benefit_is_positive`.
-        let _env = EnvVarGuard::without_var(RMSNORM_FUSION_MIN_HIDDEN_ENV);
         let h200 = CudaDeviceCapabilities::for_test((9, 0), 132, 0);
         let rtx4060 = CudaDeviceCapabilities::for_test((8, 9), 24, 0);
         // Hidden 896 (== qwen 0.5B, granite-1B MoE is 1024): below the H200 floor
@@ -7834,9 +7770,6 @@ mod tests {
 
     #[test]
     fn device_aware_gate_folds_small_hidden_on_consumer_gpu() {
-        // Serialise against the parallel harness: the pass reads the real
-        // `NXRT_RMSNORM_MIN_HIDDEN` default through `fusion_benefit_is_positive`.
-        let _env = EnvVarGuard::without_var(RMSNORM_FUSION_MIN_HIDDEN_ENV);
         // A fully fusable hidden-896 chain that the H200 floor (and the None
         // fallback) keep unfused, but a 24-SM consumer GPU folds — capturing the
         // M>=2 structural win on the exact small models (#1421). The fold changes
@@ -7869,32 +7802,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rmsnorm_min_hidden_env_override_wins_over_device_derivation() {
-        // `fusion_benefit_is_positive` resolves its floor as
-        // `env_usize(RMSNORM_FUSION_MIN_HIDDEN_ENV, derived_min_hidden(sm))`, so the
-        // override precedence is exactly `env_usize`'s: a set value replaces the
-        // derived default. Exercise that mechanism through a dedicated throwaway
-        // var so this test cannot perturb the real floor other tests read. The
-        // EnvVarGuard serialises on the process-global env lock and restores the
-        // probe var on drop, so it cannot race the parallel harness.
-        const PROBE: &str = "NXRT_TEST_RMSNORM_OVERRIDE_PROBE";
-        let mut env = EnvVarGuard::without_var(PROBE);
-        let derived = derived_min_hidden(24); // 256, the RTX 4060 default
-        assert_eq!(
-            env_usize(PROBE, derived),
-            derived,
-            "unset -> derived default"
-        );
-        env.set(PROBE, "4096");
-        assert_eq!(env_usize(PROBE, derived), 4096, "set -> override wins");
-        env.unset(PROBE);
-        assert_eq!(
-            env_usize(PROBE, derived),
-            derived,
-            "removed -> back to derived"
-        );
-    }
     /// `o_proj MatMulNBits (N == hidden)` → `SkipSimplifiedLayerNormalization`
     /// → gate + up `MatMulNBits` → `Silu(gate)` → `Mul(silu, up)`. Running the
     /// full CUDA pass list first collapses gate+up into one SwiGLU node, then the

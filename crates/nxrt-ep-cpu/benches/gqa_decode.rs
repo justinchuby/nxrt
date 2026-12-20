@@ -18,7 +18,7 @@
 //!   fusion is gated on the decode pool staying saturated *and* on the attended
 //!   KV exceeding last-level cache, so only the wide-KV geometries at the long
 //!   context lengths take it; the rest measure the unchanged per-head path.
-//!   Set `NXRT_GQA_GROUP_FUSED=0` to force the per-head path for an A/B
+//!   Set `NXRT_GQA_GROUP_FUSED=1` to compare fusion with the per-head default
 //!   (the flag latches once per process, so run one process per setting).
 //!
 //! Geometries are real decoder configurations, named for their source model, so

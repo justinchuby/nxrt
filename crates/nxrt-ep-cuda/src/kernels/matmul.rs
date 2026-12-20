@@ -186,7 +186,6 @@ enum PreparedPlan {
     F32Slot,
     Dense(usize),
     Candidate(CachedGemmPlan),
-    F16HandGemv,
 }
 
 struct PreparedDispatch {
@@ -196,14 +195,13 @@ struct PreparedDispatch {
 }
 
 impl PreparedPlan {
-    fn cached<'a>(&'a self, state: &'a MatMulWarmState) -> Result<Option<&'a CachedGemmPlan>> {
+    fn cached<'a>(&'a self, state: &'a MatMulWarmState) -> Result<&'a CachedGemmPlan> {
         let entry = match self {
             Self::F32Slot => state.f32_gemv.as_ref(),
             Self::Dense(index) => state.dense_plans.get(*index),
             Self::Candidate(plan) => Some(plan),
-            Self::F16HandGemv => return Ok(None),
         };
-        entry.map(Some).ok_or_else(|| EpError::KernelFailed("cuda_ep MatMul: the admitted host-plan cache entry disappeared; retain exclusive kernel execution ownership from refinement through admission and launch".into()))
+        entry.ok_or_else(|| EpError::KernelFailed("cuda_ep MatMul: the admitted host-plan cache entry disappeared; retain exclusive kernel execution ownership from refinement through admission and launch".into()))
     }
 }
 
@@ -450,28 +448,11 @@ fn inner_mismatch(a: &[usize], b: &[usize]) -> EpError {
 fn dense_metadata_preparation(
     plan: &MatMulPlan,
     dtype: GemmDtype,
-    use_cublaslt: bool,
 ) -> Option<nxrt_ep_api::WorkspacePreparation> {
     match plan.execution_route(dtype) {
         MatMulExecutionRoute::ExecutorWorkspaceGemm => None,
-        MatMulExecutionRoute::DenseGemv if dtype == GemmDtype::F16 && !use_cublaslt => Some(
-            nxrt_ep_api::WorkspacePreparation::Ready(WorkspaceRequirement::NONE),
-        ),
         _ => Some(nxrt_ep_api::WorkspacePreparation::Deferred),
     }
-}
-
-/// Whether the M==1 fp16 `lm_head` decode MatMul takes the capturable cuBLASLt
-/// plan path (default) instead of the hand fp16 GEMV. Default-ON: cuBLASLt is
-/// ~1.5x faster on the dense logits projection and, with the shape-keyed plan
-/// cache (the cached host plan), is CUDA-graph capturable
-/// across prefill/decode/verify shapes. Set `NXRT_LMHEAD_CUBLASLT` to
-/// `0`/`false`/`off` to fall back to the hand GEMV (the OFF escape hatch).
-fn lmhead_cublaslt_enabled() -> bool {
-    !matches!(
-        std::env::var("NXRT_LMHEAD_CUBLASLT").ok().as_deref(),
-        Some("0") | Some("false") | Some("off")
-    )
 }
 
 impl MatMulKernel {
@@ -570,12 +551,8 @@ impl MatMulKernel {
             ),
         );
         let f32_decode = dtype == GemmDtype::F32 && geometry.m == 1;
-        let selected = if matches!(
-            dense_metadata_preparation(&geometry, dtype, lmhead_cublaslt_enabled()),
-            Some(nxrt_ep_api::WorkspacePreparation::Ready(_))
-        ) {
-            PreparedPlan::F16HandGemv
-        } else if f32_decode && state.f32_gemv.as_ref().is_some_and(|p| p.matches(&params)) {
+        let selected = if f32_decode && state.f32_gemv.as_ref().is_some_and(|p| p.matches(&params))
+        {
             PreparedPlan::F32Slot
         } else if !f32_decode
             && let Some(index) = state.dense_plans.iter().position(|p| p.matches(&params))
@@ -594,11 +571,9 @@ impl MatMulKernel {
                 .staged_warm_cache_mutation("MatMul dense host-plan creation")?;
             PreparedPlan::Candidate(candidate)
         };
-        let (bytes, route) = selected
-            .cached(&state)?
-            .map_or((0, MatMulCaptureRoute::F16HandGemv), |p| {
-                (p.workspace_bytes(), p.route())
-            });
+        let cached = selected.cached(&state)?;
+        let bytes = cached.workspace_bytes();
+        let route = cached.route();
         state.prepared = Some(PreparedDispatch {
             signature: Self::signature(dtype, &geometry, route, inputs, outputs),
             plan: selected,
@@ -655,46 +630,43 @@ impl MatMulKernel {
                 return Err(EpError::KernelFailed("cuda_ep MatMul: a cold host-plan candidate cannot be launched during capture; eagerly execute it first".into()));
             }
             let params = dense_gemm_params(dtype, plan.m, plan.k, plan.n, a_ptr, b_ptr, c_ptr);
-            if let Some(cached) = prepared.plan.cached(&warm_state)? {
-                if !cached.matches(&params) {
-                    return Err(EpError::KernelFailed("cuda_ep MatMul: launch addresses violate the admitted plan's alignment contract; refine again with the actual addresses".into()));
-                }
-                let used = dense_workspace(cached.workspace_bytes(), workspace)?;
-                if capturing && used.bytes() != 0 {
-                    self.runtime.require_registered_workspace_capture(
-                        used,
-                        "MatMul dense cuBLASLt workspace",
-                    )?;
-                }
-                let replacing = if dtype == GemmDtype::F32 && plan.m == 1 {
-                    warm_state.f32_gemv.is_some()
-                } else {
-                    warm_state.dense_plans.len() == DENSE_PLAN_CACHE_CAP
-                };
-                if matches!(prepared.plan, PreparedPlan::Candidate(_)) && replacing {
-                    // Retain the existing conservative retirement boundary for
-                    // host descriptors which could still have queued users.
-                    self.runtime.drain_for_unmap()?;
-                }
-                match &cached.algorithm {
-                    DenseAlgorithm::CublasLt(host_plan) => {
-                        // SAFETY: validated geometry and exact alignment contract;
-                        // `used` covers this very plan's admitted scratch.
-                        unsafe {
-                            host_plan.launch(
-                                self.runtime.blas(),
-                                self.runtime.stream_ptr(),
-                                &params,
-                                cuptr(used.ptr().0.cast_const()),
-                            )
-                        }?;
-                    }
-                    DenseAlgorithm::F16HandGemv => {
-                        self.launch_dense_gemv_f16(a_ptr, b_ptr, c_ptr, plan.k, plan.n)?
-                    }
-                }
+            let cached = prepared.plan.cached(&warm_state)?;
+            if !cached.matches(&params) {
+                return Err(EpError::KernelFailed("cuda_ep MatMul: launch addresses violate the admitted plan's alignment contract; refine again with the actual addresses".into()));
+            }
+            let used = dense_workspace(cached.workspace_bytes(), workspace)?;
+            if capturing && used.bytes() != 0 {
+                self.runtime.require_registered_workspace_capture(
+                    used,
+                    "MatMul dense cuBLASLt workspace",
+                )?;
+            }
+            let replacing = if dtype == GemmDtype::F32 && plan.m == 1 {
+                warm_state.f32_gemv.is_some()
             } else {
-                self.launch_dense_gemv_f16(a_ptr, b_ptr, c_ptr, plan.k, plan.n)?;
+                warm_state.dense_plans.len() == DENSE_PLAN_CACHE_CAP
+            };
+            if matches!(prepared.plan, PreparedPlan::Candidate(_)) && replacing {
+                // Retain the existing conservative retirement boundary for
+                // host descriptors which could still have queued users.
+                self.runtime.drain_for_unmap()?;
+            }
+            match &cached.algorithm {
+                DenseAlgorithm::CublasLt(host_plan) => {
+                    // SAFETY: validated geometry and exact alignment contract;
+                    // `used` covers this very plan's admitted scratch.
+                    unsafe {
+                        host_plan.launch(
+                            self.runtime.blas(),
+                            self.runtime.stream_ptr(),
+                            &params,
+                            cuptr(used.ptr().0.cast_const()),
+                        )
+                    }?;
+                }
+                DenseAlgorithm::F16HandGemv => {
+                    self.launch_dense_gemv_f16(a_ptr, b_ptr, c_ptr, plan.k, plan.n)?
+                }
             }
             match prepared.plan {
                 PreparedPlan::Candidate(candidate) if dtype == GemmDtype::F32 && plan.m == 1 => {
@@ -853,9 +825,7 @@ impl Kernel for MatMulKernel {
         if let [a, b] = inputs {
             let dtype = gemm_dtype(a.dtype)?;
             let plan = matmul_plan(a.shape, b.shape)?;
-            if let Some(preparation) =
-                dense_metadata_preparation(&plan, dtype, lmhead_cublaslt_enabled())
-            {
+            if let Some(preparation) = dense_metadata_preparation(&plan, dtype) {
                 return Ok(preparation);
             }
         }
@@ -917,27 +887,35 @@ mod tests {
 
     #[test]
     fn dense_metadata_never_substitutes_zero_for_an_address_selected_plan() {
-        use nxrt_ep_api::WorkspacePreparation::{Deferred, Ready};
+        use nxrt_ep_api::WorkspacePreparation::Deferred;
         for (a, b) in [([1, 17], [17, 23]), ([4, 17], [17, 23])] {
             let plan = matmul_plan(&a, &b).unwrap();
             for dtype in [GemmDtype::F32, GemmDtype::F16, GemmDtype::Bf16] {
-                assert_eq!(
-                    dense_metadata_preparation(&plan, dtype, true),
-                    Some(Deferred)
-                );
-                let off = dense_metadata_preparation(&plan, dtype, false).unwrap();
-                if dtype == GemmDtype::F16 && a[0] == 1 {
-                    assert_eq!(off, Ready(WorkspaceRequirement::NONE));
-                } else {
-                    assert_eq!(off, Deferred);
-                }
+                assert_eq!(dense_metadata_preparation(&plan, dtype), Some(Deferred));
             }
         }
         let batched = matmul_plan(&[2, 4, 17], &[2, 17, 23]).unwrap();
-        assert_eq!(
-            dense_metadata_preparation(&batched, GemmDtype::F32, true),
-            None
-        );
+        assert_eq!(dense_metadata_preparation(&batched, GemmDtype::F32), None);
+    }
+
+    #[test]
+    fn fp16_gemv_fallback_keeps_its_capture_route_and_zero_scratch() {
+        let plan = PreparedPlan::Candidate(CachedGemmPlan {
+            dtype: GemmDtype::F16,
+            m: 1,
+            k: 17,
+            n: 23,
+            algorithm: DenseAlgorithm::F16HandGemv,
+        });
+        let state = MatMulWarmState {
+            f32_gemv: None,
+            dense_plans: Vec::new(),
+            capture_ready: None,
+            prepared: None,
+        };
+        let cached = plan.cached(&state).unwrap();
+        assert_eq!(cached.route(), MatMulCaptureRoute::F16HandGemv);
+        assert_eq!(cached.workspace_bytes(), 0);
     }
 
     #[test]
