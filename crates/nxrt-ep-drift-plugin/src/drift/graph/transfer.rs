@@ -14,9 +14,10 @@ pub(super) struct HostCopy {
 
 impl HostCopy {
     // SAFETY: each source row and optional delta must be readable and
-    // disjoint from its exclusively writable destination.
-    unsafe fn run(&self) {
-        for i in 0..self.rows {
+    // disjoint from its exclusively writable destination. The requested
+    // range must be a subset of 0..self.rows.
+    unsafe fn run(&self, rows: std::ops::Range<usize>) {
+        for i in rows {
             // SAFETY: the caller checked both row layouts and the delta extent.
             unsafe {
                 let dst = self.dst.add(i * self.dst_stride);
@@ -41,12 +42,40 @@ fn independent_transfers(copies: &[HostCopy]) -> bool {
             .map(|r| (r.bytes * r.rows) as u64)
             .sum::<u64>()
             >= MIN_PARALLEL_BYTES as u64
+        && copies.iter().all(|job| job.dst_stride >= job.bytes)
         && copies.iter().enumerate().all(|(i, job)| {
             copies[..i].iter().all(|prev| {
                 let (a, b) = (prev.dst.addr(), job.dst.addr());
                 a + prev.rows * prev.dst_stride <= b || b + job.rows * job.dst_stride <= a
             })
         })
+}
+
+// Spread large multi-row ports across workers without splitting a row
+// away from its appended token. Small transfers retain one job per port.
+#[cfg(any(target_vendor = "apple", test))]
+fn parts_per_port(copies: &[HostCopy]) -> usize {
+    const MAX_JOBS: usize = 32;
+    const MIN_ROW_BYTES: usize = 2 << 20;
+    let budget = MAX_JOBS / copies.len().max(1);
+    copies
+        .iter()
+        .fold(budget, |parts, job| {
+            if job.bytes < MIN_ROW_BYTES {
+                1
+            } else {
+                parts.min(job.rows)
+            }
+        })
+        .max(1)
+}
+
+#[cfg(any(target_vendor = "apple", test))]
+fn row_range(rows: usize, parts: usize, part: usize) -> std::ops::Range<usize> {
+    let width = rows / parts;
+    let extra = rows % parts;
+    let start = width * part + part.min(extra);
+    start..start + width + usize::from(part < extra)
 }
 
 // SAFETY: source and destination rows and optional tails must have their
@@ -56,23 +85,39 @@ pub(super) unsafe fn copy_host(copies: &mut [HostCopy]) {
     #[cfg(target_vendor = "apple")]
     if independent_transfers(copies) {
         use std::ffi::c_void;
-        unsafe extern "C-unwind" fn copy(ctx: *mut c_void, index: usize) {
-            // SAFETY: dispatch_apply_f invokes every in-bounds index once.
-            let job = unsafe { &*ctx.cast::<HostCopy>().add(index) };
-            // SAFETY: the caller guarantees live regions and we checked
-            // that no two workers write to the same bytes.
-            unsafe { job.run() };
+        struct Batch<'a> {
+            copies: &'a [HostCopy],
+            parts: usize,
         }
+        unsafe extern "C-unwind" fn copy(ctx: *mut c_void, index: usize) {
+            // SAFETY: the batch is immutable until synchronous apply returns.
+            let batch = unsafe { &*ctx.cast::<Batch<'_>>() };
+            let job = &batch.copies[index / batch.parts];
+            let part = index % batch.parts;
+            let rows = row_range(job.rows, batch.parts, part);
+            // SAFETY: ports are disjoint and each partition owns whole
+            // rows, including their tails, with no overlapping writes.
+            unsafe { job.run(rows) };
+        }
+        let mut batch = Batch {
+            copies,
+            parts: parts_per_port(copies),
+        };
         // SAFETY: synchronous dispatch joins all copies before returning.
         // Only the descriptors and disjoint host ranges cross threads.
         unsafe {
-            dispatch2::DispatchQueue::apply_f(copies.len(), None, copies.as_mut_ptr().cast(), copy)
+            dispatch2::DispatchQueue::apply_f(
+                copies.len() * batch.parts,
+                None,
+                std::ptr::from_mut(&mut batch).cast(),
+                copy,
+            )
         };
         return;
     }
     for job in copies {
         // SAFETY: guaranteed by the caller.
-        unsafe { job.run() };
+        unsafe { job.run(0..job.rows) };
     }
 }
 
@@ -124,8 +169,32 @@ fn weight_staging_preserves_unaligned_ranges_and_partial_stripes() {
 }
 
 #[test]
+fn large_ports_share_a_bounded_partition_count_and_cover_each_row_once() {
+    let descriptor = |rows| HostCopy {
+        src: std::ptr::null(),
+        dst: std::ptr::null_mut(),
+        rows,
+        bytes: 2 << 20,
+        src_stride: 2 << 20,
+        dst_stride: (2 << 20) + 4,
+        tail: None,
+    };
+    let mut copies = [descriptor(2), descriptor(5)];
+    let parts = parts_per_port(&copies);
+    assert_eq!(parts, 2);
+    for copy in &copies {
+        let rows = (0..parts).flat_map(|i| row_range(copy.rows, parts, i));
+        assert!(rows.eq(0..copy.rows));
+    }
+    copies[0].bytes -= 1;
+    assert_eq!(parts_per_port(&copies), 1);
+    let many = [descriptor(32), descriptor(33), descriptor(34)];
+    assert!(parts_per_port(&many) * many.len() <= 32);
+}
+
+#[test]
 fn history_transfers_preserve_padding_and_append_per_head() {
-    for width in [8, 1024 * 1024] {
+    for width in [8, 1024 * 1024, 2 * 1024 * 1024 + 3] {
         let stride = width + 12;
         let input: Vec<_> = (0..4 * width).map(|i| (i % 251) as u8).collect();
         let mut padded = vec![0xff; 4 * stride];
@@ -146,7 +215,14 @@ fn history_transfers_preserve_padding_and_append_per_head() {
                 tail: None,
             });
         }
-        assert_eq!(independent_transfers(&copies), width == 1024 * 1024);
+        assert_eq!(independent_transfers(&copies), width >= 1024 * 1024);
+        assert_eq!(
+            parts_per_port(&copies),
+            if width >= 2 << 20 { 2 } else { 1 }
+        );
+        copies[0].dst_stride = width - 1;
+        assert!(!independent_transfers(&copies));
+        copies[0].dst_stride = stride;
         // SAFETY: each pair of rows has its own chunk of padded storage.
         unsafe { copy_host(&mut copies) };
         copies.clear();
@@ -165,7 +241,11 @@ fn history_transfers_preserve_padding_and_append_per_head() {
                 tail: Some(delta.as_ptr()),
             });
         }
-        assert_eq!(independent_transfers(&copies), width == 1024 * 1024);
+        assert_eq!(independent_transfers(&copies), width >= 1024 * 1024);
+        assert_eq!(
+            parts_per_port(&copies),
+            if width >= 2 << 20 { 2 } else { 1 }
+        );
         // SAFETY: four readable rows, each with a separate four-byte delta.
         unsafe { copy_host(&mut copies) };
         // A second transfer beginning inside the first transfer's final
