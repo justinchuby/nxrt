@@ -320,28 +320,42 @@ sampling graph consumes LM logits and recent codes at each step. Its output
 feeds the next LM invocation. The seed and the solver schedule are export
 settings. Durations vary per request within the exported position budget.
 
-### Reusing deterministic prefill results
+### Reusing deterministic component results
 
-The exporter declares which components have reusable initial outputs in
-`generate`, `stream` and `codes`. For example, these names refer to the
-component registry of the same package.
+The exporter declares eligible components for each program. For example,
+the ACE Music converter declares LM prefill by default. With
+`--cache-encoders`, generation and streaming also reuse the encoded prompt
+and lyrics. The render programs receive only the encoder policy. Measure
+both single-request latency and concurrent throughput before enabling it.
+Skipping CPU work can increase overlap and contention on a shared device.
 
 ```yaml
 manifest:
   prefill_cache_components: [lm_prelude, lm_recurrent_block, lm_coda]
+  exact_cache_components: [prompt_encoder, lyrics_encoder]
 ```
 
 Listing a component asserts that its outputs depend only on immutable weights
 and its explicit input tensors. Omit sampling, random operators and components
-that read external or mutable state. At least one input must be empty, such as
-the initial KV history. All named inputs must match in dtype, shape and bytes,
-including any recurrent state. Changing the caption or the encoded duration
-changes the prefix. The sampler and subsequent decoding still run.
+that read external or mutable state. Choose one policy per component.
 
-The Native Host interpreter shares detached prefill snapshots within one
+- `prefill_cache_components` requires at least one empty input, such as
+  the initial KV history. Subsequent decoding skips cache lookup.
+- `exact_cache_components` checks every invocation, including nonempty
+  inputs. Use it for expensive deterministic encoders with recurring inputs.
+  Avoid it for high-frequency calls with changing state.
+
+Both policies match every named input by dtype, shape and bytes, including
+any recurrent state. Changing the caption or encoded duration invalidates
+only the affected matches. For example, an unchanged lyric input can still
+hit across captions. Sampling and audio generation still run.
+
+The Native Host interpreter shares detached snapshots within one
 loaded model across its resident programs and invocation workers. The cache
-requires an effect-free invocation-local root without adapters, speculative
-execution or persistent kernel state. Private workspaces and components with
+requires a declaration on the root workflow. Each resident program also
+declares its own eligible components. The root must be effect-free and
+invocation-local without adapters, speculative execution or persistent
+kernel state. Private workspaces and components with
 in-place KV bindings bypass it. The engine retains at most 32 entries under
 `EngineConfig::pipeline_cache_bytes` (512 MiB by default). Set it to zero
 to disable reuse, including when requests must be isolated. A cache miss or

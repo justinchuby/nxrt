@@ -144,7 +144,7 @@ class PackageTest(unittest.TestCase):
             for a, b in zip(short, long, strict=True):
                 np.testing.assert_array_equal(a, b[:64])
 
-    def publish(self, root, first=None):
+    def publish(self, root, first=None, *, cache_encoders=False):
         import yaml
         from ace_music_generation import _publish_variants
 
@@ -169,6 +169,7 @@ class PackageTest(unittest.TestCase):
             package["pipeline"]["additional_workflows"]["render_audio"],
             {},
             first,
+            cache_encoders=cache_encoders,
         )
 
     def test_stream_prefix_and_tail_are_contiguous(self):
@@ -272,6 +273,32 @@ class PackageTest(unittest.TestCase):
             ):
                 audio.pipeline_windows({}, None, {}, first)
 
+    def test_encoder_cache_only_declared_for_rendering_programs(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.publish(root, cache_encoders=True)
+            package = json.loads((root / "inference_metadata.yaml").read_text())[
+                "pipeline"
+            ]
+            workflows = {"generate": package["workflow"]}
+            for mode in ("stream", "codes", "continue_codes", "render"):
+                workflows[mode] = json.loads((root / f"{mode}.yaml").read_text())[
+                    "pipeline"
+                ]["workflow"]
+            programs = package["additional_workflows"]
+            for mode, spec in [*workflows.items(), *programs.items()]:
+                with self.subTest(mode=mode):
+                    manifest = spec.get("manifest", {})
+                    if mode in ("codes", "continue_codes"):
+                        self.assertNotIn("exact_cache_components", manifest)
+                    else:
+                        self.assertEqual(
+                            manifest["exact_cache_components"],
+                            ["prompt_encoder", "lyrics_encoder"],
+                        )
+
     def test_variants_use_the_same_graphs_and_transfer_code_rows(self):
         import json
 
@@ -356,6 +383,8 @@ class PackageTest(unittest.TestCase):
                 )
             for name in ("render", "render_audio"):
                 self.assertNotIn("prefill_cache_components", programs[name]["manifest"])
+            for spec in [*workflows.values(), *programs.values()]:
+                self.assertNotIn("exact_cache_components", spec.get("manifest", {}))
             self.assertNotIn("components", programs[entry])
             self.assertEqual(programs[entry]["steps"], stream["steps"])
             self.assertEqual(

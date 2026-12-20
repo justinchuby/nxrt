@@ -19,17 +19,33 @@ pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String
             return;
         }
     };
-    for name in &workflow.manifest.prefill_cache_components {
-        if !workflow.components.get(name).is_some_and(|c| {
-            matches!(
-                c.implementation,
-                crate::ComponentImplementation::Onnx { .. } | crate::ComponentImplementation::Graph
-            ) && c.effects.is_empty()
-                && c.cache_affects_state.is_empty()
-                && !c.application_overridable
-                && c.row_scope.is_none()
-        }) {
-            errors.push(format!("pipeline.workflow.manifest.prefill_cache_components '{name}' requires a deterministic, non-overridable graph component without effects, row scope or external state dependencies. Remove it from the cache declaration"));
+    let manifest = &workflow.manifest;
+    for name in manifest
+        .prefill_cache_components
+        .intersection(&manifest.exact_cache_components)
+    {
+        errors.push(format!("pipeline.workflow.manifest declares '{name}' in both prefill_cache_components and exact_cache_components. Select one cache policy per component"));
+    }
+    for (field, names) in [
+        (
+            "prefill_cache_components",
+            &manifest.prefill_cache_components,
+        ),
+        ("exact_cache_components", &manifest.exact_cache_components),
+    ] {
+        for name in names {
+            if !workflow.components.get(name).is_some_and(|c| {
+                matches!(
+                    c.implementation,
+                    crate::ComponentImplementation::Onnx { .. }
+                        | crate::ComponentImplementation::Graph
+                ) && c.effects.is_empty()
+                    && c.cache_affects_state.is_empty()
+                    && !c.application_overridable
+                    && c.row_scope.is_none()
+            }) {
+                errors.push(format!("pipeline.workflow.manifest.{field} '{name}' requires a deterministic, non-overridable graph component without effects, row scope or external state dependencies. Remove it from the cache declaration"));
+            }
         }
     }
     for name in &workflow.manifest.session_input_cells {

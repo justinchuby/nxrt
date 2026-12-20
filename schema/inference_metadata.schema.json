@@ -7580,6 +7580,14 @@
           },
           "type": "object"
         },
+        "exact_cache_components": {
+          "description": "Deterministic graph components eligible for exact reuse on every call,\nincluding nonempty inputs. All dependencies must be explicit inputs\nor immutable weights. Prefer prefill_cache_components for decoders.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
         "prefill_cache_components": {
           "description": "Deterministic graph components eligible for exact input reuse when\nan input tensor is empty (for example, an initial attention history).\nEvery observable dependency must be an input or immutable weight.",
           "items": {
