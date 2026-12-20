@@ -171,8 +171,9 @@ jobs:
             drift::graph::metal_matrix_right_operand_preserves_dense_rows_and_tails \
             drift::graph::metal_matrix_profile_keeps_only_aligned_imports \
             drift::tests::decoder_block::metal_matrix_input_rebinds_shared_rows \
+            drift::tests::decoder_block::metal_v5_whole_graph_onnx_attention \
             | tee drift-artifacts/matrix-input-metal.log
-          grep -F '6 passed; 0 failed' drift-artifacts/matrix-input-metal.log
+          grep -F '7 passed; 0 failed' drift-artifacts/matrix-input-metal.log
           unset NXRT_ML_DRIFT_BACKEND_LIBRARY
           export NXRT_ML_DRIFT_TEST_PLUGIN="$(python -c 'import nxrt_ep_drift as ep; print(ep.get_library_path())')"
           NXRT_DRIFT_METAL_TIMING=1 cargo test --locked --release \

@@ -259,8 +259,12 @@ fn assert_fixture(dtype: DataType, export: bool, window: Option<usize>) {
         .filter_map(|(id, n)| (n.op_type == "Attention").then_some(id))
         .collect::<Vec<_>>()
     {
-        assert_eq!(wrong_graph.node(id).inputs()[3].is_some(), window.is_some());
-        wrong_graph.replace_input(id, 3, None);
+        assert!(wrong_graph.node(id).inputs()[3].is_none());
+        let left = wrong_graph
+            .node_mut(id)
+            .attributes_mut()
+            .remove("left_window_size");
+        assert_eq!(left.and_then(|v| v.as_int()), window.map(|n| n as i64 - 1));
     }
     let make_session = |graph| {
         InferenceSession::builder()

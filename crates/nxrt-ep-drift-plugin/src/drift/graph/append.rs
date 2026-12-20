@@ -59,11 +59,16 @@ impl Bucket {
             if node.op_type != "Attention" || !node.is_default_domain() {
                 continue;
             }
+            // Padding history to the bucket capacity shifts the local window
+            // away from the actual append point.
             if node
-                .attr("softcap")
-                .and_then(|x| x.as_float())
-                .unwrap_or(0.)
-                != 0.
+                .attr("left_window_size")
+                .is_some_and(|v| v.as_int() != Some(-1))
+                || node
+                    .attr("softcap")
+                    .and_then(|x| x.as_float())
+                    .unwrap_or(0.)
+                    != 0.
                 || !matches!(
                     node.inputs(),
                     [Some(_), Some(_), Some(_), None, Some(_), Some(_)]

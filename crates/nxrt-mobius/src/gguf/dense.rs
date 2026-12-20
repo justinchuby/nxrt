@@ -704,7 +704,8 @@ mod tests {
     #[test]
     fn llama_explicit_uniform_window_masks_only_when_declared_and_rejects_pattern() -> Result<()> {
         let mut index = fixture(false, false);
-        for window in [None, Some(0), Some(2)] {
+        let mut baseline = None;
+        for window in [None, Some(0), Some(1), Some(2)] {
             index.metadata.remove("llama.attention.sliding_window");
             if let Some(window) = window {
                 index
@@ -723,7 +724,14 @@ mod tests {
                 .find(|(_, node)| node.op_type == "Attention")
                 .unwrap()
                 .1;
-            assert_eq!(attention.inputs()[3].is_some(), window == Some(2));
+            assert!(attention.inputs()[3].is_none());
+            assert_eq!(attention.attr("is_causal").unwrap().as_int(), Some(1));
+            assert_eq!(
+                attention.attr("left_window_size").and_then(|v| v.as_int()),
+                window.filter(|&n| n > 0).map(|n| i64::from(n) - 1)
+            );
+            let count = model.graph.num_nodes();
+            assert_eq!(count, *baseline.get_or_insert(count));
         }
         for (field, value) in [
             ("llama.attention.sliding_window_pattern", M::Uint32(2)),

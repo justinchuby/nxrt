@@ -135,6 +135,24 @@ class CheckpointPrecisionTest(unittest.TestCase):
                 if node.op_type == "Cast":
                     self.assertNotIn(node.input[0], values)
 
+    def test_same_dtype_projections_share_input_cast_and_keep_native_edges(self):
+        import convert_ace_music_v1_flash_mobius_opset29 as ace
+
+        ir = ace.ir
+        x = ir.val("x", ir.DataType.FLOAT, shape=(1, 4))
+        w = ir.val("w", ir.DataType.FLOAT16, shape=(4, 4))
+        w.meta["checkpoint_dtype"] = ir.DataType.FLOAT16
+        a = ir.node("Gemm", [x, w])
+        b = ir.node("Gemm", [x, w])
+        c = ir.node("Gemm", [a.outputs[0], w])
+        graph = ir.Graph([x], [b.outputs[0], c.outputs[0]], nodes=[a, b, c],
+                         initializers=[w], opset_imports={"": 29}, name="edges")
+        ace._match_weight_operands(graph)
+        self.assertIs(a.inputs[0], b.inputs[0])
+        self.assertIs(c.inputs[0], a.outputs[0])
+        self.assertEqual(sum(n.op_type == "Cast" for n in graph), 3)
+        self.assertTrue(all(v.dtype == ir.DataType.FLOAT for v in graph.outputs))
+
     def test_looped_lm_preserves_each_stage(self):
         import torch
         from safetensors.torch import save_file
@@ -151,6 +169,18 @@ class CheckpointPrecisionTest(unittest.TestCase):
             ),
             max_pos=16,
         )
+        with (ace.override_flags(experimental_opset29=True),
+              ace.build_context(ace.STANDARD_OPSET29_CAPS, ace.ir.DataType.FLOAT)):
+            layer = ace.Qwen35DecoderLayer(arch, layer_idx=0)
+            gb, op = ace._start_builder("refiner")
+            hidden = ace._add_input(gb, "hidden", ace.ir.DataType.FLOAT, [1, 5, 32])
+            _, query = ace._dit_gdn_with_query(op, layer.linear_attn, hidden, return_query=True)
+            self.assertEqual(query.producer().op_type, "Split")
+            self.assertIs(query, query.producer().outputs[0])
+            self.assertEqual(sum(n.op_type == "CausalConvWithState" for n in gb.graph), 1)
+            ace._normalize_to_standard_opset29(ace.ir.Model(gb.graph, ir_version=14))
+            conv = next(n for n in gb.graph if n.op_type == "CausalConvWithState")
+            self.assertEqual(len(conv.inputs), 2)
         for dtype in (torch.bfloat16, torch.float16):
             with (
                 self.subTest(dtype=dtype),

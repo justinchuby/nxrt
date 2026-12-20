@@ -484,14 +484,9 @@ impl Gemma4 {
                                         scale: Some(1.0),
                                         softcap: None,
                                         sinks: None,
-                                        mask: match attn_mask_4d.as_ref() {
-                                            Some(mask) => CausalAttentionMask::AppendOrderMasked {
-                                                mask,
-                                                window: a.window.as_ref(),
-                                            },
-                                            None => CausalAttentionMask::AppendOrder {
-                                                window: a.window.as_ref(),
-                                            },
+                                        mask: CausalAttentionMask::AppendOrder {
+                                            mask: attn_mask_4d.as_ref(),
+                                            window: a.window.as_ref(),
                                         },
                                     },
                                 )?;
@@ -551,7 +546,7 @@ impl Gemma4 {
                                     if let Some(window) = &a.window {
                                         attrs.push((
                                             "left_window_size",
-                                            Attribute::Int((window.width() - 1) as i64),
+                                            Attribute::Int(window.left_extent()),
                                         ));
                                     }
                                     op.onnx(
