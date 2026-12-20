@@ -211,11 +211,14 @@ fn resolve_for_task(
     draft: bool,
 ) -> Result<NemoChonk> {
     let layers = validate_common_header(index, P, options)?;
-    if !matches!(options.cache_dtype, DataType::Float32 | DataType::Float16) {
+    if !matches!(
+        options.cache_dtype,
+        DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
+    ) {
         return Err(invalid(
             "cache dtype",
             format!(
-                "unsupported NemoChonk KV type {:?}. Select F16 or F32",
+                "unsupported NemoChonk KV type {:?}. Select F16, BF16, FP8 or F32",
                 options.cache_dtype
             ),
         ));

@@ -1085,9 +1085,9 @@ pub(crate) fn resolve_with_model_extensions(
         "cache dtype",
         matches!(
             def.cache_dtype,
-            DataType::Float32 | DataType::Float16 | DataType::BFloat16
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
         ),
-        "cache must be float32/float16/bfloat16",
+        "cache must be float32/float16/bfloat16/float8_e4m3fn",
     )?;
     for (name, t) in &def.tensors {
         require(
@@ -2061,12 +2061,18 @@ pub(crate) fn causal_attention(
         mask,
     } = options;
     let (mut past_key, mut past_value) = (cache.key, cache.value);
+    let value_dtype = op
+        .type_info(&past_value)?
+        .ok_or_else(|| invalid("cache dtype", "missing value storage type"))?
+        .dtype;
     if cache_dtype != DataType::Float32 {
         let stored = op.cast(&key, cache_dtype)?;
         key = op.cast(&stored, DataType::Float32)?;
-        let stored = op.cast(&value, cache_dtype)?;
-        value = op.cast(&stored, DataType::Float32)?;
         past_key = op.cast(&past_key, DataType::Float32)?;
+    }
+    if value_dtype != DataType::Float32 {
+        let stored = op.cast(&value, value_dtype)?;
+        value = op.cast(&stored, DataType::Float32)?;
         past_value = op.cast(&past_value, DataType::Float32)?;
     }
     // Attention distributes sqrt(scale) over Q and K. Retain a signed
@@ -2227,7 +2233,9 @@ pub(crate) fn causal_attention(
     }
     if cache_dtype != DataType::Float32 {
         key = op.cast(&key, cache_dtype)?;
-        value = op.cast(&value, cache_dtype)?;
+    }
+    if value_dtype != DataType::Float32 {
+        value = op.cast(&value, value_dtype)?;
     }
     Ok((context, KvValues { key, value }))
 }
@@ -2954,6 +2962,7 @@ pub struct DenseDecoder {
     output_vocab: usize,
     max_sequence_length: usize,
     cache_dtype: DataType,
+    pub(crate) value_cache_dtype: DataType,
     source_bindings: Vec<TensorBinding>,
 }
 impl DenseDecoder {
@@ -3358,6 +3367,7 @@ impl DenseDecoder {
             output_vocab: c.output_vocab,
             max_sequence_length: c.max_sequence_length,
             cache_dtype: c.cache_dtype,
+            value_cache_dtype: c.cache_dtype,
             source_bindings: c.tensors.values().cloned().collect(),
             blocks,
             cache_layers,
@@ -3796,7 +3806,7 @@ impl CausalLMTask {
                     i,
                     "value",
                     &shape,
-                    module.cache_dtype,
+                    module.value_cache_dtype,
                     PortMode::Fixed(0),
                 )?;
                 k.role = Some(nxrt_metadata::StatePortRole::Key);
@@ -3810,19 +3820,8 @@ impl CausalLMTask {
             let key_shape = vec![batch, layer.kv_heads.into(), past, layer.width.into()];
             let value_shape = vec![batch, layer.kv_heads.into(), past, layer.value_width.into()];
             let key = graph.input(&key_name, module.cache_dtype, key_shape)?;
-            let value = graph.input(&value_name, module.cache_dtype, value_shape)?;
+            let value = graph.input(&value_name, module.value_cache_dtype, value_shape)?;
             caches.push(KvValues { key, value });
-            let dtype = match module.cache_dtype {
-                DataType::Float32 => "float32",
-                DataType::Float16 => "float16",
-                DataType::BFloat16 => "bfloat16",
-                other => {
-                    return Err(invalid(
-                        "cache dtype",
-                        format!("actual {other:?} has no validated dense cache contract"),
-                    ));
-                }
-            };
             for (input, output, role, width) in [
                 (
                     key_name,
@@ -3837,6 +3836,23 @@ impl CausalLMTask {
                     layer.value_width,
                 ),
             ] {
+                let storage = if matches!(role, nxrt_metadata::StatePortRole::Value) {
+                    module.value_cache_dtype
+                } else {
+                    module.cache_dtype
+                };
+                let dtype = match storage {
+                    DataType::Float8E4M3FN => "float8_e4m3fn",
+                    DataType::Float32 => "float32",
+                    DataType::Float16 => "float16",
+                    DataType::BFloat16 => "bfloat16",
+                    other => {
+                        return Err(invalid(
+                            "cache dtype",
+                            format!("actual {other:?} has no validated dense cache contract"),
+                        ));
+                    }
+                };
                 cache_bindings.push(nxrt_metadata::DecoderStatePort {
                     input,
                     output,
@@ -3986,7 +4002,7 @@ impl CausalLMTask {
             let value = super::decision::zero_tensor(
                 &mut op,
                 &[1, layer.kv_heads as i64, 0, layer.value_width as i64],
-                module.cache_dtype,
+                module.value_cache_dtype,
             )?;
             caches.push(KvValues { key, value });
         }

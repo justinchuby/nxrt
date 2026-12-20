@@ -9,7 +9,6 @@ mod admitted_source;
 mod fixture;
 #[path = "logical_attention_prefix.rs"]
 mod logical_prefix;
-#[cfg(test)]
 use nxrt_ir::DataType;
 use nxrt_ir::graph_io::{GraphTensorInfo, ModelGraphInfo};
 use nxrt_loader::{AdmittedGgufGroup, AdmittedWeightSource, KeyedWeightFile};
@@ -154,6 +153,7 @@ impl CapacityPair {
                 max_nodes: 16384,
                 max_inline_bytes: 1024 * 1024,
             },
+            DataType::Float16,
             old,
             new,
         )
@@ -162,6 +162,7 @@ impl CapacityPair {
     pub(super) fn build_sources(
         sources: &[AdmittedWeightSource],
         options: BuildOptions,
+        value_dtype: DataType,
         old: usize,
         new: usize,
     ) -> Result<Self, String> {
@@ -184,7 +185,8 @@ impl CapacityPair {
                 ..options
             };
             gguf::resolve(&group, options, None)
-                .and_then(|resolved| {
+                .and_then(|mut resolved| {
+                    if value_dtype!=options.cache_dtype {resolved.set_value_cache_dtype(value_dtype)?;}
                     if capacity > resolved.source_context() {
                         return Err(nxrt_mobius::MobiusError::InvalidArgument(format!(
                             "requested fixed capacity {capacity} exceeds source context {}; choose buckets within the original model context",

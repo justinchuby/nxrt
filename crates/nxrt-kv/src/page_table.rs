@@ -294,6 +294,10 @@ impl KvPageStoreFactory for HostPageStoreFactory {
 /// Scalar storage type for KV page tensors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KvDType {
+    /// BF16 bits in the shared 16-bit slab, without scaling.
+    BF16,
+    /// Graph-authored E4M3FN, scale exactly one. No secondary quantization.
+    Fp8E4M3FnUnit,
     /// IEEE binary16 key/value data without scales.
     F16,
     /// 32-bit floating point key/value data.
@@ -314,7 +318,8 @@ impl KvDType {
         let normalized = name.trim().to_ascii_lowercase().replace('-', "_");
         match normalized.as_str() {
             "f16" | "float16" | "fp16" | "half" => Ok(Self::F16),
-            "f32" | "float32" | "fp32" | "bfloat16" | "bf16" => Ok(Self::F32),
+            "f32" | "float32" | "fp32" => Ok(Self::F32),
+            "bfloat16" | "bf16" => Ok(Self::BF16),
             "int8" => Ok(Self::Int8),
             "float8_e4m3fn" | "fp8_e4m3fn" | "float8_e4m3" | "fp8_e4m3" => Ok(Self::Fp8E4M3Fn),
             "float8_e5m2" | "fp8_e5m2" => Ok(Self::Fp8E5M2),
@@ -324,21 +329,21 @@ impl KvDType {
 
     const fn fp8_format(self) -> Option<Fp8Format> {
         match self {
-            Self::Fp8E4M3Fn => Some(Fp8Format::E4M3Fn),
+            Self::Fp8E4M3FnUnit | Self::Fp8E4M3Fn => Some(Fp8Format::E4M3Fn),
             Self::Fp8E5M2 => Some(Fp8Format::E5M2),
-            Self::F32 | Self::F16 | Self::Int8 => None,
+            Self::F32 | Self::BF16 | Self::F16 | Self::Int8 => None,
         }
     }
 
     const fn is_quantized(self) -> bool {
-        !matches!(self, Self::F32 | Self::F16)
+        !matches!(self, Self::F32 | Self::BF16 | Self::F16)
     }
 
     const fn precision_rank(self) -> u8 {
         match self {
             Self::F32 => 4,
-            Self::F16 => 3,
-            Self::Fp8E4M3Fn | Self::Fp8E5M2 => 2,
+            Self::BF16 | Self::F16 => 3,
+            Self::Fp8E4M3FnUnit | Self::Fp8E4M3Fn | Self::Fp8E5M2 => 2,
             Self::Int8 => 1,
         }
     }
@@ -358,17 +363,16 @@ pub struct KvQuantConfig {
 }
 
 impl KvQuantConfig {
+    /// Preserve component types without applying policy defaults or scale conversion.
+    pub fn paired(key: KvDType, value: KvDType, num_layers: usize) -> Self {
+        Self {
+            layers: vec![LayerKvDType { key, value }; num_layers],
+        }
+    }
+
     /// Use one dtype for every key and value layer.
     pub fn homogeneous(dtype: KvDType, num_layers: usize) -> Self {
-        Self {
-            layers: vec![
-                LayerKvDType {
-                    key: dtype,
-                    value: dtype,
-                };
-                num_layers
-            ],
-        }
+        Self::paired(dtype, dtype, num_layers)
     }
 
     /// Build a precision policy from a runtime-owned KV storage policy.
@@ -673,7 +677,8 @@ impl Page {
                     });
                     match dtype {
                         KvDType::F32 => data_len += component_len,
-                        KvDType::F16 => f16_len += component_len,
+                        KvDType::Fp8E4M3FnUnit => fp8_len += component_len,
+                        KvDType::BF16 | KvDType::F16 => f16_len += component_len,
                         KvDType::Int8 => {
                             quantized_len += component_len;
                             scale_len += scale_slots;
@@ -777,6 +782,8 @@ impl Page {
         let mut types = Vec::new();
         for storage in &self.storage_layout {
             let name = match storage.dtype {
+                KvDType::BF16 => "bf16",
+                KvDType::Fp8E4M3FnUnit => "fp8-e4m3fn-unit",
                 KvDType::F16 => "f16",
                 KvDType::F32 => "f32",
                 KvDType::Int8 => "int8",
@@ -831,6 +838,13 @@ impl Page {
         let head_len = page_size * head_dim;
         let within = head * head_len + token_offset * head_dim + dim;
         Ok(match storage.dtype {
+            KvDType::BF16 => {
+                half::bf16::from_bits(view.f16_data[storage.f16_offset + within].to_bits()).to_f32()
+            }
+            KvDType::Fp8E4M3FnUnit => decode_fp8(
+                view.fp8_data[storage.fp8_offset + within],
+                Fp8Format::E4M3Fn,
+            ),
             KvDType::F16 => view.f16_data[storage.f16_offset + within].to_f32(),
             KvDType::F32 => view.data[storage.data_offset + within],
             KvDType::Int8 => {
@@ -877,6 +891,24 @@ impl Page {
         let head_len = page_size * head_dim;
         let within = head * head_len + token_offset * head_dim;
         match storage.dtype {
+            KvDType::BF16 => {
+                let offset = storage.f16_offset + within;
+                for (out, &v) in view.f16_data[offset..offset + head_dim]
+                    .iter_mut()
+                    .zip(values)
+                {
+                    *out = half::f16::from_bits(half::bf16::from_f32(v).to_bits());
+                }
+            }
+            KvDType::Fp8E4M3FnUnit => {
+                let offset = storage.fp8_offset + within;
+                for (out, &v) in view.fp8_data[offset..offset + head_dim]
+                    .iter_mut()
+                    .zip(values)
+                {
+                    *out = encode_fp8(v, Fp8Format::E4M3Fn);
+                }
+            }
             KvDType::F16 => {
                 use half::slice::HalfFloatSliceExt;
                 let offset = storage.f16_offset + within;
@@ -1596,7 +1628,10 @@ impl PageTable {
             let scale_slots = (geom.num_kv_heads * page_size) as u64;
             for kind in [KvKind::Key, KvKind::Value] {
                 per_page = per_page.saturating_add(match quant_config.dtype(layer, kind) {
-                    KvDType::F16 => component_len.saturating_mul(size_of::<half::f16>() as u64),
+                    KvDType::Fp8E4M3FnUnit => component_len,
+                    KvDType::BF16 | KvDType::F16 => {
+                        component_len.saturating_mul(size_of::<half::f16>() as u64)
+                    }
                     KvDType::F32 => component_len.saturating_mul(f32_bytes),
                     KvDType::Int8 => component_len.saturating_add(scale_slots * f32_bytes),
                     KvDType::Fp8E4M3Fn | KvDType::Fp8E5M2 => {

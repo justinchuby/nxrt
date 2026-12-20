@@ -354,7 +354,7 @@ impl ConnectorBridge {
                 kv_data: payload,
                 priority,
                 ttl: None,
-                // This bridge only stores lossless F32 copies whose original
+                // This bridge only stores lossless typed copies whose original
                 // prompt can be prefetched again on a miss.
                 disposition: StateStorageDisposition::new(true, true),
             };
@@ -515,8 +515,8 @@ mod tests {
             dtype: KvPayloadDtype::F32,
             layers: (0..2)
                 .map(|_| KvLayerPayload {
-                    key: vec![0.0; per_layer],
-                    value: vec![0.0; per_layer],
+                    key: vec![0; per_layer * 4],
+                    value: vec![0; per_layer * 4],
                 })
                 .collect(),
         }

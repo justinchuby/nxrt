@@ -826,6 +826,7 @@ impl DecodeCpuKvState {
         heads: usize,
         width: usize,
         end: usize,
+        dtype: DataType,
     ) -> anyhow::Result<(&mut DeviceIoBinding, usize)> {
         let index = self
             .pairs
@@ -835,7 +836,9 @@ impl DecodeCpuKvState {
         let binding = &mut self.bindings[index];
         let (blocks, capacity, row_bytes) = live_kv_geometry(binding, end)?;
         anyhow::ensure!(
-            blocks == heads && binding.dtype == DataType::Float32 && row_bytes == width * 4,
+            blocks == heads
+                && binding.dtype == dtype
+                && width.checked_mul(dtype.byte_size()) == Some(row_bytes),
             "unexpected CPU cache geometry"
         );
         Ok((binding, capacity))
@@ -1487,10 +1490,10 @@ impl CpuKvBindingGeometry {
     ) -> Result<Self, String> {
         if !matches!(
             past.dtype,
-            DataType::Float32 | DataType::Float16 | DataType::BFloat16
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
         ) {
             return Err(format!(
-                "unsupported KV dtype {:?} (expected Float32, Float16, or BFloat16)",
+                "unsupported KV dtype {:?} (expected Float32, Float16, BFloat16, or Float8E4M3FN)",
                 past.dtype
             ));
         }
@@ -1605,7 +1608,13 @@ impl NativeDecodeSession {
                 || rows >= capacity
                 || heads == 0
                 || width == 0
-                || tensor.dtype != DataType::Float16
+                || !matches!(
+                    tensor.dtype,
+                    DataType::Float16
+                        | DataType::Float8E4M3FN
+                        | DataType::BFloat16
+                        | DataType::Float32
+                )
                 || tensor.device() != self.session.device_id()
             {
                 tracing::debug!(
@@ -1622,12 +1631,19 @@ impl NativeDecodeSession {
             let Ok(bytes) = tensor.try_as_host_bytes() else {
                 return Ok(None);
             };
-            if !(bytes.as_ptr() as usize).is_multiple_of(2)
+            if !(bytes.as_ptr() as usize).is_multiple_of(tensor.dtype.byte_size())
                 || nxrt_ir::checked_expected_bytes(tensor.dtype, &tensor.shape) != Some(bytes.len())
             {
                 return Ok(None);
             }
-            plans.push((past.clone(), present.clone(), heads, capacity, width));
+            plans.push((
+                past.clone(),
+                present.clone(),
+                heads,
+                capacity,
+                width,
+                tensor.dtype,
+            ));
         }
         if plans.is_empty() {
             return Ok(None);
@@ -1673,13 +1689,13 @@ impl NativeDecodeSession {
             }
         }
         let mut outputs = Vec::with_capacity(plans.len());
-        for (_, present, heads, _, width) in &plans {
+        for (_, present, heads, _, width, dtype) in &plans {
             let shape = vec![1, *heads, rows, *width];
             let output = self
                 .session
                 .allocate_device_output_binding(
                     present.clone(),
-                    DataType::Float16,
+                    *dtype,
                     shape.clone(),
                     shape,
                 )
@@ -1736,7 +1752,7 @@ impl NativeDecodeSession {
                     "compact Native KV output '{}' returned a separate tensor; fix the provider's v1 bound output implementation",
                     meta.name
                 );
-                let (past, _, heads, capacity, width) = &plans[index];
+                let (past, _, heads, capacity, width, dtype) = &plans[index];
                 let bytes = outputs[index].read_bytes().with_context(|| {
                     format!(
                         "read completed compact Native KV output '{}'; discard this verification",
@@ -1744,7 +1760,7 @@ impl NativeDecodeSession {
                     )
                 })?;
                 anyhow::ensure!(
-                    nxrt_ir::checked_expected_bytes(DataType::Float16, &[1, *heads, rows, *width])
+                    nxrt_ir::checked_expected_bytes(*dtype, &[1, *heads, rows, *width])
                         == Some(bytes.len()),
                     "compact Native KV output '{}' does not cover exactly {rows} draft rows; fix the provider's v1 output geometry",
                     meta.name
@@ -1753,7 +1769,7 @@ impl NativeDecodeSession {
                     past: past.clone(),
                     heads: *heads,
                     capacity: *capacity,
-                    row_bytes: *width * 2,
+                    row_bytes: *width * dtype.byte_size(),
                     bytes,
                 });
                 continue;
@@ -2407,7 +2423,7 @@ impl NativeDecodeSession {
         anyhow::ensure!(
             matches!(
                 output.dtype,
-                DataType::Float32 | DataType::Float16 | DataType::BFloat16
+                DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
             ),
             "hidden-state output '{name}' must be floating point, got {:?}",
             output.dtype
@@ -4087,54 +4103,59 @@ mod fixed_kv_append_tests {
     -> anyhow::Result<()> {
         let session = super::super::tests::tiny_decoder(false);
         let (heads, init_cap, dim) = (2usize, 4usize, 3usize);
-        let dtype = DataType::Float16;
-        let row_bytes = dim * dtype.byte_size();
-        let mut binding = session.allocate_device_binding_fixed_strides(
-            "past_k",
-            "present_k",
-            dtype,
-            vec![1, heads, init_cap, dim],
-            vec![1, heads, 2, dim],
-        )?;
-        assert!(binding.fixed_physical_strides());
-        // Write distinct bytes into live rows (0..2) of head 0 and head 1.
-        let h0_live: Vec<u8> = (0..2 * row_bytes).map(|i| (i + 1) as u8).collect();
-        let h1_live: Vec<u8> = (0..2 * row_bytes).map(|i| (i + 51) as u8).collect();
-        binding.write_bytes(0, &h0_live)?;
-        binding.write_bytes(init_cap * row_bytes, &h1_live)?;
+        for dtype in [
+            DataType::Float16,
+            DataType::Float8E4M3FN,
+            DataType::BFloat16,
+        ] {
+            let row_bytes = dim * dtype.byte_size();
+            let mut binding = session.allocate_device_binding_fixed_strides(
+                "past_k",
+                "present_k",
+                dtype,
+                vec![1, heads, init_cap, dim],
+                vec![1, heads, 2, dim],
+            )?;
+            assert!(binding.fixed_physical_strides());
+            // Write distinct bytes into live rows (0..2) of head 0 and head 1.
+            let h0_live: Vec<u8> = (0..2 * row_bytes).map(|i| (i + 1) as u8).collect();
+            let h1_live: Vec<u8> = (0..2 * row_bytes).map(|i| (i + 51) as u8).collect();
+            binding.write_bytes(0, &h0_live)?;
+            binding.write_bytes(init_cap * row_bytes, &h1_live)?;
 
-        let mut kv = DecodeCpuKvState::from_parts_for_test(
-            vec![binding],
-            vec![("present_k".into(), "past_k".into())],
-            init_cap,
-            2,
-        );
-        // Grow past initial capacity (4 -> 8): live rows must migrate to new head
-        // strides while preserving `fixed_physical_strides() == true`.
-        kv.grow_to(&session, 6, 2)?;
-        assert_eq!(kv.max_len, 8);
-        assert_eq!(kv.logical_len, 2);
-        let grown = kv.binding_for_test(0);
-        assert!(grown.fixed_physical_strides());
-        assert_eq!(grown.physical_shape(), &[1, heads, 8, dim]);
-        let mut got_h0 = vec![0u8; 2 * row_bytes];
-        let mut got_h1 = vec![0u8; 2 * row_bytes];
-        grown.read_bytes_range_into(0, &mut got_h0)?;
-        grown.read_bytes_range_into(8 * row_bytes, &mut got_h1)?;
-        assert_eq!(got_h0, h0_live);
-        assert_eq!(got_h1, h1_live);
+            let mut kv = DecodeCpuKvState::from_parts_for_test(
+                vec![binding],
+                vec![("present_k".into(), "past_k".into())],
+                init_cap,
+                2,
+            );
+            // Grow past initial capacity (4 -> 8): live rows must migrate to new head
+            // strides while preserving `fixed_physical_strides() == true`.
+            kv.grow_to(&session, 6, 2)?;
+            assert_eq!(kv.max_len, 8);
+            assert_eq!(kv.logical_len, 2);
+            let grown = kv.binding_for_test(0);
+            assert!(grown.fixed_physical_strides());
+            assert_eq!(grown.physical_shape(), &[1, heads, 8, dim]);
+            let mut got_h0 = vec![0u8; 2 * row_bytes];
+            let mut got_h1 = vec![0u8; 2 * row_bytes];
+            grown.read_bytes_range_into(0, &mut got_h0)?;
+            grown.read_bytes_range_into(8 * row_bytes, &mut got_h1)?;
+            assert_eq!(got_h0, h0_live);
+            assert_eq!(got_h1, h1_live);
 
-        // Snapshot + mutate + restore must round-trip cleanly on fixed-stride KV.
-        let alloc = session.host_tensor_allocator()?;
-        let snap = kv.snapshot(&alloc, super::super::NativeSnapshotPurpose::Independent)?;
-        kv.set_logical_len(0)?;
-        kv.restore_snapshot(&snap)?;
-        assert_eq!(kv.logical_len, 2);
-        let restored = kv.binding_for_test(0);
-        restored.read_bytes_range_into(0, &mut got_h0)?;
-        restored.read_bytes_range_into(8 * row_bytes, &mut got_h1)?;
-        assert_eq!(got_h0, h0_live);
-        assert_eq!(got_h1, h1_live);
+            // Snapshot + mutate + restore must round-trip cleanly on fixed-stride KV.
+            let alloc = session.host_tensor_allocator()?;
+            let snap = kv.snapshot(&alloc, super::super::NativeSnapshotPurpose::Independent)?;
+            kv.set_logical_len(0)?;
+            kv.restore_snapshot(&snap)?;
+            assert_eq!(kv.logical_len, 2);
+            let restored = kv.binding_for_test(0);
+            restored.read_bytes_range_into(0, &mut got_h0)?;
+            restored.read_bytes_range_into(8 * row_bytes, &mut got_h1)?;
+            assert_eq!(got_h0, h0_live);
+            assert_eq!(got_h1, h1_live);
+        }
         Ok(())
     }
 }

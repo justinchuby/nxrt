@@ -180,7 +180,7 @@ impl LocalTieredConnector {
                 DiskKvBackingStore::new(&disk.path)
                     .map_err(|error| {
                         ConnectorError::Backend(format!(
-                            "cannot initialize lossless F32 disk tier at '{}': {error}",
+                            "cannot initialize lossless KV disk tier at '{}': {error}",
                             disk.path.display()
                         ))
                     })
@@ -524,11 +524,8 @@ impl KvCacheConnector for LocalTieredConnector {
             ));
         }
         let num_pages = self.pages_for(entry.key.num_tokens);
-        // Honest accounting: report the bytes we actually hold (real f32 KV),
-        // not the placeholder page estimate.
-        // TODO(K4-fp8): when `config.compression == Fp8`, compress the stored
-        // payload with `self.fp8_format` and account for the halved size here.
-        // f32 round-trip is intentionally implemented first for correctness.
+        // Charge the actual encoded bytes. Lossless spills preserve both
+        // component formats, including already rounded E4M3FN rows.
         let size_bytes = entry.kv_data.byte_size();
         let path = Self::key_path(&entry.key);
         let scale = self.fp8_format;
@@ -791,9 +788,11 @@ mod tests {
             .map(|l| KvLayerPayload {
                 key: (0..per_layer)
                     .map(|i| seed + (l * 100 + i) as f32)
+                    .flat_map(f32::to_ne_bytes)
                     .collect(),
                 value: (0..per_layer)
                     .map(|i| -(seed + (l * 100 + i) as f32))
+                    .flat_map(f32::to_ne_bytes)
                     .collect(),
             })
             .collect();
@@ -1340,7 +1339,7 @@ mod tests {
         .unwrap();
         std::fs::remove_file(unavailable_path).unwrap();
         assert!(matches!(error, ConnectorError::Backend(message) if
-            message.contains("cannot initialize lossless F32 disk tier")));
+            message.contains("cannot initialize lossless KV disk tier")));
     }
 
     #[tokio::test]
@@ -1487,7 +1486,10 @@ mod tests {
                             }
                         }
                     }
-                    KvLayerPayload { key: k, value: v }
+                    KvLayerPayload {
+                        key: k.into_iter().flat_map(f32::to_ne_bytes).collect(),
+                        value: v.into_iter().flat_map(f32::to_ne_bytes).collect(),
+                    }
                 })
                 .collect(),
         };

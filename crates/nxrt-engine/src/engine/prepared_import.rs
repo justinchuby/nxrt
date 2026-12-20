@@ -223,14 +223,17 @@ impl PreparedModel {
             "fixed-capacity Host growth {initial} -> {larger} exceeds the prepared context ceiling {}; prepare the model with a context limit of at least {larger}, or request a smaller destination within this ceiling",
             imported.effective_context,
         );
-        let mut options = imported.build_options;
-        options.cache_dtype = nxrt_ir::DataType::Float16;
+        let options = imported.build_options;
         let (cpu, scope) = imported.planning.exclusive_cpu_resources()
             .context("admit exclusive fixed-capacity Host execution on the prepared source's memory authority")?;
         let decoder = crate::native_decode::FixedCapacityHostDecoder::open(
             &imported.sources,
             options,
-            (initial.get(), larger.get()),
+            (
+                initial.get(),
+                larger.get(),
+                imported.kv_storage.1.data_type(),
+            ),
             cpu,
             scope,
             imported.mapping.clone(),
@@ -562,6 +565,12 @@ impl PreparedModel {
             "windowed image worker requires a prepared original GGUF decoder and its mmproj; the selected package has no such worker"
         );
         ensure!(
+            self.is_imported()
+                || (config.gguf_import.cache_type_k.is_none()
+                    && config.gguf_import.cache_type_v.is_none()),
+            "cache-type-k/v select GGUF graph storage. ONNX packages declare their own K/V port types"
+        );
+        ensure!(
             self.is_imported() || !config.gguf_import.has_source_configs(),
             "prepared package has no GGUF JSON source configuration consumer; remove --hf-config/--gguf-source-config or prepare the original GGUF source with those explicit configurations"
         );
@@ -652,7 +661,7 @@ impl PreparedModel {
                     imported.effective_context
                 );
                 ensure!(
-                    imported.kv_storage == config.gguf_import.kv_storage
+                    imported.kv_storage == config.gguf_import.cache_types()
                         && imported.fixed_attention == config.gguf_import.fixed_attention
                         && imported
                             .windowed_image
@@ -832,7 +841,7 @@ pub(crate) struct PreparedImport {
     pub(super) windowed_image: Option<crate::multimodal::windowed_image::WindowedImageWorker>,
     fixed_attention: bool,
     pub(super) residuals: Vec<nxrt_ir::ValueId>,
-    kv_storage: super::ImportedKvStorage,
+    kv_storage: (super::ImportedKvStorage, super::ImportedKvStorage),
     pub(super) source_context: usize,
     pub(super) effective_context: usize,
     /// Ordered trunk layer indices actually exported in `hidden_tap_features`.
@@ -917,7 +926,11 @@ impl PreparedImport {
         if windowed_peak_kv_bytes.is_some() {
             ensure!(
                 selection_mmproj.is_some()
-                    && policy.kv_storage == super::ImportedKvStorage::Float32
+                    && policy.cache_types()
+                        == (
+                            super::ImportedKvStorage::Float32,
+                            super::ImportedKvStorage::Float32
+                        )
                     && !policy.fixed_attention
                     && !policy.has_source_configs()
                     && config.native_decode_batch.unwrap_or(1) == 1
@@ -1157,12 +1170,7 @@ impl PreparedImport {
             matches!(config.kv_cache_dtype, KvDType::F16 | KvDType::F32),
             "bare GGUF requires a floating-point paged KV mirror. Select f16 or f32 for --kv-cache-dtype and use --gguf-kv-storage to set graph storage"
         );
-        let dtype = match policy.kv_storage {
-            super::ImportedKvStorage::Float32 => nxrt_ir::DataType::Float32,
-            super::ImportedKvStorage::Float16 => nxrt_ir::DataType::Float16,
-            super::ImportedKvStorage::Bfloat16 => nxrt_ir::DataType::BFloat16,
-            super::ImportedKvStorage::Float8E4M3Fn => nxrt_ir::DataType::Float8E4M3FN,
-        };
+        let (key, value) = policy.cache_types();
         checkpoint(ModelLoadPhase::BuildGraph)?;
         let sequence_source = if config.mmproj.is_some() {
             nxrt_metadata::SequenceInputKind::InputsEmbeds
@@ -1172,7 +1180,7 @@ impl PreparedImport {
         let options = gguf::BuildOptions {
             sequence_source,
             context_limit: config.context_limit,
-            cache_dtype: dtype,
+            cache_dtype: key.data_type(),
             max_layers: config.onnx_load_limits.expanded_nodes.get(),
             max_tensors: policy.max_fact_values.get(),
             max_nodes: config.onnx_load_limits.expanded_nodes.get(),
@@ -1183,12 +1191,15 @@ impl PreparedImport {
         } else {
             parsed_configs.get(HF_CONFIG)
         };
-        let module = if windowed_peak_kv_bytes.is_some() {
+        let mut module = if windowed_peak_kv_bytes.is_some() {
             gguf::resolve_mrope(&group, options)
         } else {
             gguf::resolve(&group, options, decoder_config)
         }
         .context("resolve original GGUF semantic roles once")?;
+        if key != value {
+            module.set_value_cache_dtype(value.data_type())?;
+        }
         if policy.fixed_attention {
             ensure!(
                 sequence_source == nxrt_metadata::SequenceInputKind::TokenIds
@@ -1243,7 +1254,10 @@ impl PreparedImport {
                     source_bytes,
                     &format!(
                         "cache_dtype={:?}|kv_storage={:?}|ctx={:?}|device={:?}",
-                        options.cache_dtype, policy.kv_storage, options.context_limit, device
+                        options.cache_dtype,
+                        policy.cache_types(),
+                        options.context_limit,
+                        device
                     ),
                     &digests,
                 )?;
@@ -1278,7 +1292,7 @@ impl PreparedImport {
                 identity,
                 fixed_attention: policy.fixed_attention,
                 residuals: Vec::new(),
-                kv_storage: policy.kv_storage,
+                kv_storage: policy.cache_types(),
                 source_context,
                 effective_context,
                 exported_tap_layers: Vec::new(),
@@ -1321,7 +1335,10 @@ impl PreparedImport {
                     source_bytes,
                     &format!(
                         "cache_dtype={:?}|kv_storage={:?}|ctx={:?}|device={:?}",
-                        options.cache_dtype, policy.kv_storage, options.context_limit, device
+                        options.cache_dtype,
+                        policy.cache_types(),
+                        options.context_limit,
+                        device
                     ),
                     &digests,
                 )?;
@@ -1356,7 +1373,7 @@ impl PreparedImport {
                 identity,
                 fixed_attention: policy.fixed_attention,
                 residuals: Vec::new(),
-                kv_storage: policy.kv_storage,
+                kv_storage: policy.cache_types(),
                 source_context,
                 effective_context,
                 exported_tap_layers: Vec::new(),
@@ -1612,7 +1629,7 @@ impl PreparedImport {
             identity,
             residuals,
             fixed_attention: policy.fixed_attention,
-            kv_storage: policy.kv_storage,
+            kv_storage: policy.cache_types(),
             source_context,
             effective_context,
             exported_tap_layers: union_taps,

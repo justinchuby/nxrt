@@ -1447,7 +1447,8 @@ pub(crate) fn governor_kv_config(
             .and_then(|value| value.checked_mul(head_dim))
             .context("KV page value count overflowed Resource Governor accounting")?;
         let layer_bytes = match config.kv_cache_dtype {
-            KvDType::F16 => values.checked_mul(2),
+            KvDType::Fp8E4M3FnUnit => Some(values),
+            KvDType::BF16 | KvDType::F16 => values.checked_mul(2),
             KvDType::F32 => values.checked_mul(4),
             KvDType::Int8 | KvDType::Fp8E4M3Fn | KvDType::Fp8E5M2 => {
                 let scales = 2_u64

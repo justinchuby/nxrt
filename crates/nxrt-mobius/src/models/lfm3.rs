@@ -30,6 +30,7 @@ pub(crate) struct Attention {
     pub(crate) kv_heads: usize,
     pub(crate) head_width: usize,
     pub(crate) cache_dtype: DataType,
+    pub(crate) value_cache_dtype: DataType,
     pub(crate) window: Option<SlidingWindowMask>,
 }
 
@@ -275,7 +276,7 @@ impl Lfm3 {
                         i,
                         "value",
                         &shape,
-                        m.cache_dtype,
+                        m.value_cache_dtype,
                         PortMode::Fixed(0),
                     )?;
                     k.role = Some(StatePortRole::Key);
@@ -309,7 +310,7 @@ impl Lfm3 {
                         i,
                         "value",
                         &shape,
-                        m.cache_dtype,
+                        m.value_cache_dtype,
                         mode(StatePortRole::Value),
                     )?;
                     (

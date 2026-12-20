@@ -663,9 +663,18 @@ fn scatter_unsupported_reason(
         ));
     }
     let data_dtype = input_dtypes[0];
+    if data_dtype == DataType::Float8E4M3FN
+        && (op != "ScatterElements"
+            || ScatterReduction::parse(node, opset) != Ok(ScatterReduction::None))
+    {
+        return Some(format!(
+            "{op}: FP8 supports only ScatterElements replacement"
+        ));
+    }
     if !matches!(
         data_dtype,
-        DataType::Float32
+        DataType::Float8E4M3FN
+            | DataType::Float32
             | DataType::Float16
             | DataType::BFloat16
             | DataType::Float64
@@ -699,6 +708,35 @@ fn scatter_unsupported_reason(
         ));
     }
     None
+}
+
+/// Replacement copies the exact encoding, including NaNs and signed zero.
+/// Narrow the views to bytes locally so no arithmetic dispatch accepts FP8.
+pub(super) fn scatter_fp8_bytes(
+    inputs: &[TensorView],
+    output: &mut TensorMut,
+    update: usize,
+    run: impl FnOnce(&[TensorView], &mut [TensorMut]) -> Result<()>,
+) -> Result<()> {
+    if inputs[update].dtype != DataType::Float8E4M3FN || output.dtype != DataType::Float8E4M3FN {
+        return Err(EpError::KernelFailed(
+            "FP8 scatter needs matching cache, update and output types".into(),
+        ));
+    }
+    let mut views = [inputs[0]; 3];
+    views[..inputs.len()].copy_from_slice(inputs);
+    views[0].dtype = DataType::Uint8;
+    views[update].dtype = DataType::Uint8;
+    let mut bytes = TensorMut::new(
+        output.data,
+        DataType::Uint8,
+        output.shape,
+        output.strides,
+        output.device,
+    )
+    .with_byte_offset(output.byte_offset);
+    bytes.absent = output.absent;
+    run(&views[..inputs.len()], std::slice::from_mut(&mut bytes))
 }
 
 impl Kernel for ScatterNDKernel {
@@ -747,6 +785,16 @@ impl Kernel for ScatterElementsKernel {
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("ScatterElements", inputs, outputs, 3, 3, 1)?;
+        if inputs[0].dtype == DataType::Float8E4M3FN {
+            if self.reduction != ScatterReduction::None {
+                return Err(EpError::KernelFailed(
+                    "FP8 ScatterElements requires replacement".into(),
+                ));
+            }
+            return scatter_fp8_bytes(inputs, &mut outputs[0], 2, |x, y| {
+                scatter_elements_typed::<u8>(self, x, y)
+            });
+        }
         dispatch_arith!(inputs[0].dtype, "ScatterElements", T => {
             scatter_elements_typed::<T>(self, inputs, outputs)
         })

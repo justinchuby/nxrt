@@ -10,6 +10,8 @@ use crate::dtype::{
 };
 
 enum Storage<'a> {
+    F8(Cow<'a, [u8]>),
+    StridedF8(*const u8, PhantomData<&'a ()>),
     F32(Cow<'a, [f32]>),
     F16(Cow<'a, [u16]>),
     Bf16(Cow<'a, [u16]>),
@@ -50,9 +52,32 @@ impl Storage<'_> {
         }
     }
 
+    // Safety: as for half_slice, the interval must lie within one initialized slab.
+    unsafe fn fp8_slice(&self, start: usize, len: usize) -> &[u8] {
+        match self {
+            Self::F8(data) => &data[start..start + len],
+            Self::StridedF8(ptr, _) => unsafe { std::slice::from_raw_parts(ptr.add(start), len) },
+            _ => unreachable!("FP8 storage required"),
+        }
+    }
+
     fn read(&self, start: usize, out: &mut [f32]) {
         let len = out.len();
         match self {
+            Self::F8(_) | Self::StridedF8(_, _) => {
+                // The ONNX Cast contract uses unit scale and finite saturation.
+                // Decode only this tile, before the existing FP32 reductions.
+                static LUT: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| {
+                    std::array::from_fn(|x| {
+                        nxrt_ep_api::float8_cast::Float8::E4M3FN.decode(x as u8) as f32
+                    })
+                });
+                let lut = &*LUT;
+                // SAFETY: read_rows has bounded this interval to the current head.
+                for (dst, &code) in out.iter_mut().zip(unsafe { self.fp8_slice(start, len) }) {
+                    *dst = lut[usize::from(code)];
+                }
+            }
             Self::F32(data) => out.copy_from_slice(&data[start..start + len]),
             Self::F16(data) => widen_f16_slice_into(&data[start..start + len], out),
             Self::Bf16(data) => widen_bf16_slice_quieting_into(&data[start..start + len], out),
@@ -193,13 +218,34 @@ fn half_bits<'a>(view: &'a TensorView<'_>) -> Result<Cow<'a, [u16]>> {
 
 impl<'a> StoredTensor<'a> {
     fn new(view: &'a TensorView<'_>, name: &str, heads: Option<usize>) -> Result<Self> {
-        validate_f32_widen_input("StorageAttention", view)?;
+        if view.dtype == DataType::Float8E4M3FN {
+            view.validate()?;
+            if !view.device.is_host_accessible() {
+                return Err(EpError::KernelFailed(
+                    "StorageAttention requires host-accessible FP8 rows".into(),
+                ));
+            }
+        } else {
+            validate_f32_widen_input("StorageAttention", view)?;
+        }
         let (shape, sequence_major) = tensor_shape(view.shape, name, heads)?;
         let [_, h_count, s_count, d_count] = shape;
         let default_head_stride = s_count * d_count;
         let default_batch_stride = h_count * default_head_stride;
         if !sequence_major {
             match view.dtype {
+                DataType::Float8E4M3FN => {
+                    if let Some((batch_stride, head_stride)) = strided_bhsd_borrow_strides(view, 1)
+                    {
+                        return Ok(Self {
+                            data: Storage::StridedF8(view.data_ptr::<u8>(), PhantomData),
+                            shape,
+                            sequence_major,
+                            batch_stride,
+                            head_stride,
+                        });
+                    }
+                }
                 DataType::Float16 | DataType::BFloat16 => {
                     if let Some((s0, s1)) = strided_bhsd_borrow_strides(view, align_of::<u16>()) {
                         let ptr = view.data_ptr::<u16>();
@@ -232,12 +278,24 @@ impl<'a> StoredTensor<'a> {
             }
         }
         let data = match view.dtype {
+            DataType::Float8E4M3FN if view.numel() == 0 => Storage::F8(Cow::Borrowed(&[])),
+            DataType::Float8E4M3FN if view.is_contiguous() => {
+                // SAFETY: validated contiguous, initialized Host bytes, borrowed for the call.
+                Storage::F8(Cow::Borrowed(unsafe {
+                    std::slice::from_raw_parts(view.data_ptr::<u8>(), view.numel())
+                }))
+            }
+            // A non-row-contiguous transpose needs a gather. Keep it encoded
+            // so the scratch requirement is one byte per element, never FP32.
+            DataType::Float8E4M3FN => {
+                Storage::F8(Cow::Owned(crate::kernels::to_dense_bytes(view)?))
+            }
             DataType::Float16 => Storage::F16(half_bits(view)?),
             DataType::BFloat16 => Storage::Bf16(half_bits(view)?),
             DataType::Float32 => Storage::F32(to_dense_f32_widen("StorageAttention", view)?),
             other => {
                 return Err(EpError::KernelFailed(format!(
-                    "StorageAttention: {name} uses {other:?}; use declared Float32, Float16 or BFloat16 storage without changing the query precision"
+                    "StorageAttention: {name} uses {other:?}; use declared Float32, Float16, BFloat16 or Float8E4M3FN storage without changing the query precision"
                 )));
             }
         };
@@ -616,6 +674,8 @@ impl<'a> Cache<'a> {
                 return false;
             }
             let src_base = match &past.data {
+                Storage::F8(Cow::Borrowed(s)) => s.as_ptr() as usize,
+                Storage::StridedF8(p, _) => *p as usize,
                 Storage::F32(Cow::Borrowed(s)) => s.as_ptr().cast::<u8>() as usize,
                 Storage::F16(Cow::Borrowed(s)) | Storage::Bf16(Cow::Borrowed(s)) => {
                     s.as_ptr().cast::<u8>() as usize
@@ -650,6 +710,20 @@ impl<'a> Cache<'a> {
             let [pb, ph, ps, pd] = past.shape;
             let total_elems = pb * ph * ps * pd;
             let data = match &past.data {
+                Storage::F8(_) | Storage::StridedF8(_, _) => {
+                    let mut bytes = Vec::with_capacity(total_elems);
+                    for b in 0..pb {
+                        for h in 0..ph {
+                            for t in 0..ps {
+                                // SAFETY: stage only initialized rows before an overlapping write.
+                                bytes.extend_from_slice(unsafe {
+                                    past.data.fp8_slice(past.row_offset(b, h, t), pd)
+                                });
+                            }
+                        }
+                    }
+                    Storage::F8(Cow::Owned(bytes))
+                }
                 Storage::F32(_) | Storage::StridedF32(_, _) => {
                     let mut buf = Vec::with_capacity(total_elems);
                     for b in 0..pb {
@@ -742,6 +816,21 @@ impl<'a> Cache<'a> {
             let ptr = out_ptr;
             let dst_bytes = unsafe { ptr.0.add(base_elem * elem_bytes) };
             match &src.data {
+                Storage::F8(_) | Storage::StridedF8(_, _) => {
+                    let rows = if src.sequence_major { s_count } else { 1 };
+                    let len = s_count * d_count / rows;
+                    for t in 0..rows {
+                        // SAFETY: each source and destination is a validated row (or whole head).
+                        // Exact past aliases require no write, shifted overlap was staged above.
+                        unsafe {
+                            let bytes = src.data.fp8_slice(src.row_offset(b, h, t), len);
+                            let dst = dst_bytes.add(t * len);
+                            if !std::ptr::eq(bytes.as_ptr(), dst) {
+                                std::ptr::copy(bytes.as_ptr(), dst, len);
+                            }
+                        }
+                    }
+                }
                 Storage::F32(_) | Storage::StridedF32(_, _) => {
                     if !src.sequence_major {
                         let src_off = b * src.batch_stride + h * src.head_stride;
@@ -827,6 +916,8 @@ impl<'a> Cache<'a> {
     #[cfg(test)]
     fn borrows_storage(&self) -> bool {
         let borrowed = |tensor: &StoredTensor<'_>| match &tensor.data {
+            Storage::F8(data) => matches!(data, Cow::Borrowed(_)),
+            Storage::StridedF8(_, _) => true,
             Storage::F32(data) => matches!(data, Cow::Borrowed(_)),
             Storage::F16(data) | Storage::Bf16(data) => matches!(data, Cow::Borrowed(_)),
             Storage::StridedF32(_, _) | Storage::StridedF16(_, _) | Storage::StridedBf16(_, _) => {
@@ -1004,6 +1095,14 @@ mod tests {
                 assert_eq!(row.as_slice(), &expected[base..base + 5]);
             }
         }
+        let mut fp8 = Owned::zeros(DataType::Float8E4M3FN, &[1, 2, 3, 5]);
+        fp8.bytes = (0..30).collect();
+        let fp8 = fp8.with_view(&[1, 3, 2, 5], &[30, 5, 15, 1]);
+        let view = fp8.view();
+        let cache = Cache::new(&view, None, "V", None).unwrap();
+        let mut out = Owned::zeros(DataType::Float8E4M3FN, &[1, 3, 2, 5]);
+        cache.write_present(&mut out.view_mut()).unwrap();
+        assert_eq!(out.bytes[5..10], [15, 16, 17, 18, 19]);
         let wrong = Owned::bf16(&[1, 3, 1, 5], &[0.; 15]);
         let wrong_view = wrong.view();
         let error = Cache::new(&current_view, Some(&wrong_view), "K", None)

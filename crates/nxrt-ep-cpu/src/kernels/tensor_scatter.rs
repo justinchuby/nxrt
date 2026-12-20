@@ -93,7 +93,7 @@ fn tensor_scatter_unsupported_reason(input_dtypes: &[DataType]) -> Option<String
     // admits bool and the float8 variants). Declining here keeps the claim
     // honest: a dtype this kernel cannot dispatch must not be accepted and then
     // fail at execute, which is a hard session failure rather than a fallback.
-    if !ARITH_DISPATCHABLE.contains(&input_dtypes[0]) {
+    if input_dtypes[0] != DataType::Float8E4M3FN && !ARITH_DISPATCHABLE.contains(&input_dtypes[0]) {
         return Some(format!(
             "TensorScatter: cache dtype {:?} is not implemented by the CPU kernel",
             input_dtypes[0]
@@ -156,6 +156,11 @@ impl Kernel for TensorScatterKernel {
             }
         }
         validate_host_output("TensorScatter", &outputs[0])?;
+        if inputs[0].dtype == DataType::Float8E4M3FN {
+            return super::indexing::scatter_fp8_bytes(inputs, &mut outputs[0], 1, |x, y| {
+                tensor_scatter_typed::<u8>(self, x, y)
+            });
+        }
         dispatch_arith!(inputs[0].dtype, "TensorScatter", T => {
             tensor_scatter_typed::<T>(self, inputs, outputs)
         })
@@ -922,6 +927,25 @@ mod tests {
 
     #[test]
     fn an_ordinary_kv_cache_node_is_claimed() {
+        use super::super::testutil::Owned;
+        let dtype = DataType::Float8E4M3FN;
+        assert!(tensor_scatter_unsupported_reason(&[dtype, dtype, DataType::Int64]).is_none());
+        let mut past = Owned::zeros(dtype, &[1, 1, 3, 2]);
+        past.bytes.copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        let mut update = Owned::zeros(dtype, &[1, 1, 1, 2]);
+        update.bytes.copy_from_slice(&[0x80, 0x7f]);
+        let indices = Owned::i64(&[1], &[1]);
+        let mut out = Owned::zeros(dtype, &past.shape);
+        TensorScatterKernel {
+            axis: 2,
+            mode: WriteMode::Linear,
+        }
+        .execute(
+            &[past.view(), update.view(), indices.view()],
+            &mut [out.view_mut()],
+        )
+        .unwrap();
+        assert_eq!(out.bytes, [1, 2, 0x80, 0x7f, 5, 6]);
         // f16 cache with Int64 write_indices is the realistic decode-phase node
         // and must not decline.
         assert!(

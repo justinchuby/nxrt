@@ -134,7 +134,7 @@ fn native_kv_tensor_spec(info: &TensorInfo) -> anyhow::Result<KvTensorSpec> {
     if !is_supported_kv_dtype(info.dtype) {
         anyhow::bail!(
             "past KV input '{}' has dtype {:?}, which the paged KV cache cannot store \
-             (its pages hold Float32, Float16, or BFloat16). The declaration is well \
+             (its pages hold Float32, Float16, BFloat16, or Float8E4M3FN). The declaration is well \
              formed; this backend lacks the capability.",
             info.name,
             info.dtype
@@ -160,6 +160,7 @@ fn native_kv_tensor_spec(info: &TensorInfo) -> anyhow::Result<KvTensorSpec> {
             DataType::Float32 => KvStorageType::Float32,
             DataType::Float16 => KvStorageType::Float16,
             DataType::BFloat16 => KvStorageType::BFloat16,
+            DataType::Float8E4M3FN => KvStorageType::Float8E4M3Fn,
             _ => unreachable!("validated above"),
         },
         shape,
@@ -208,9 +209,22 @@ fn resolve_kv_layers(
     let mut layers = Vec::with_capacity(port_layers.len());
     for ports in port_layers {
         let key_present_info = require_present_kv_output(graph, &ports.key_present)?;
-        require_present_kv_output(graph, &ports.value_present)?;
+        let value_present_info = require_present_kv_output(graph, &ports.value_present)?;
         let key_past_info = require_kv_input(graph, &ports.key_past)?;
         let value_past_info = require_kv_input(graph, &ports.value_past)?;
+        for (past, present) in [
+            (&key_past_info, &key_present_info),
+            (&value_past_info, &value_present_info),
+        ] {
+            anyhow::ensure!(
+                past.dtype == present.dtype,
+                "KV port {} uses {:?} but {} uses {:?}. Each past/present pair must preserve its storage dtype",
+                past.name,
+                past.dtype,
+                present.name,
+                present.dtype
+            );
+        }
         layers.push(ResolvedKvLayer {
             key_past: ports.key_past,
             #[cfg(test)]
@@ -379,7 +393,7 @@ fn require_present_kv_output(graph: &dyn GraphIo, name: &str) -> anyhow::Result<
     if !is_supported_kv_dtype(info.dtype) {
         anyhow::bail!(
             "KV present output '{name}' has dtype {:?}, which the paged KV cache cannot \
-             store (its pages hold Float32, Float16, or BFloat16). The declaration is \
+             store (its pages hold Float32, Float16, BFloat16, or Float8E4M3FN). The declaration is \
              well formed; this backend lacks the capability.",
             info.dtype
         );
@@ -424,7 +438,7 @@ pub(crate) fn layer_configs_from_key_outputs(
 pub(crate) fn infer_kv_heads_and_head_dim(info: &TensorInfo) -> anyhow::Result<(usize, usize)> {
     if !is_supported_kv_dtype(info.dtype) || info.shape.len() < 3 {
         anyhow::bail!(
-            "present KV output '{}' must be Float32, Float16, or BFloat16 rank >= 3, got {:?} {:?}",
+            "present KV output '{}' must be Float32, Float16, BFloat16, or Float8E4M3FN rank >= 3, got {:?} {:?}",
             info.name,
             info.dtype,
             info.shape
@@ -447,20 +461,11 @@ pub(crate) fn infer_kv_heads_and_head_dim(info: &TensorInfo) -> anyhow::Result<(
     Ok((num_kv_heads, head_dim))
 }
 
-/// KV element types the *paged* KV cache can store.
-///
-/// This is a storage capability of this backend, not a property of the metadata
-/// format: `KvStorageType` has fp32 and 16-bit float pages and nothing narrower,
-/// and the host paged-mirror path widens 16-bit float values to fp32 page
-/// storage. A package may legitimately declare an FP8 cache — the format can
-/// name `float8_e4m3fn` — and it will be refused here, by name, because these
-/// pages cannot hold it. Callers surface that as an unsupported-capability
-/// error so the reader knows to change backend or EP, not to edit the
-/// document.
+/// Native storage uses the logical port dtype. FP8 is unit-scale E4M3FN.
 fn is_supported_kv_dtype(dtype: DataType) -> bool {
     matches!(
         dtype,
-        DataType::Float32 | DataType::Float16 | DataType::BFloat16
+        DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
     )
 }
 
@@ -555,10 +560,11 @@ mod reference {
             .as_raw_bytes()
             .with_context(|| format!("read host present KV tensor ({dtype:?} {shape:?})"))?;
         let elem_bytes = match dtype {
+            DataType::Float8E4M3FN => 1usize,
             DataType::Float32 => 4usize,
             DataType::Float16 | DataType::BFloat16 => 2usize,
             other => anyhow::bail!(
-                "cannot mirror {other:?} present KV tensor to f32 pages; expected Float32, Float16, or BFloat16"
+                "cannot mirror {other:?} present KV tensor to f32 pages; expected Float32, Float16, BFloat16, or Float8E4M3FN"
             ),
         };
         let axes = kv_tensor_axes(shape, config, token_pos)?;
@@ -575,6 +581,7 @@ mod reference {
             anyhow::ensure!(flat < numel, "present KV tensor index out of bounds");
             let off = flat * elem_bytes;
             Ok(match dtype {
+                DataType::Float8E4M3FN => nxrt_kv::decode_fp8(raw[off], nxrt_kv::Fp8Format::E4M3Fn),
                 DataType::Float32 => {
                     f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
                 }
@@ -602,6 +609,11 @@ mod reference {
                 anyhow::ensure!(end <= numel, "present KV tensor index out of bounds");
                 let slice = &raw[base * elem_bytes..end * elem_bytes];
                 match dtype {
+                    DataType::Float8E4M3FN => token.extend(
+                        slice
+                            .iter()
+                            .map(|&byte| nxrt_kv::decode_fp8(byte, nxrt_kv::Fp8Format::E4M3Fn)),
+                    ),
                     DataType::Float32 => {
                         for chunk in slice.chunks_exact(4) {
                             token
@@ -1098,7 +1110,10 @@ mod reference {
                     }
                 }
             }
-            payload_layers.push(KvLayerPayload { key, value });
+            payload_layers.push(KvLayerPayload {
+                key: key.into_iter().flat_map(f32::to_ne_bytes).collect(),
+                value: value.into_iter().flat_map(f32::to_ne_bytes).collect(),
+            });
         }
         Ok(KvPayload {
             num_tokens,
@@ -1110,11 +1125,6 @@ mod reference {
         })
     }
 
-    /// Whether `kv_model`'s past KV inputs are plain f32 in the ORT graph — the
-    /// only dtype the connector payload round-trips today. Non-f32 KV (fp16/fp8/
-    /// int8) is skipped so a dtype mismatch can never corrupt injected output. The
-    /// check uses the model's actual past-input dtype (not the coarser
-    /// [`KvDType`], which folds fp16 into `F32`).
     /// Whether the ORT decoder `session` declares loop-carried recurrent state
     /// (hybrid conv/recurrent `fixed_state` alongside attention KV).
     ///
@@ -1529,7 +1539,7 @@ mod tests {
             infer_kv_heads_and_head_dim(&wrong_dtype)
                 .unwrap_err()
                 .to_string()
-                .contains("must be Float32, Float16, or BFloat16 rank >= 3")
+                .contains("must be Float32, Float16, BFloat16, or Float8E4M3FN rank >= 3")
         );
         let unknown_head_dim = TensorInfo {
             shape: vec![-1, 2, -1, -1],
@@ -2432,16 +2442,22 @@ mod tests {
                         let idx = (h * NUM_TOKENS + t) * HEAD_DIM + d;
                         let expected = (1000 * l + 100 * h + 10 * abs_t + d) as f32;
                         assert_eq!(
-                            layer.key[idx], expected,
+                            f32::from_ne_bytes(layer.key[idx * 4..idx * 4 + 4].try_into().unwrap()),
+                            expected,
                             "layer={l} head={h} token={t}(abs={abs_t}) dim={d}: key mismatch \
                              (got {}, expected {expected})",
-                            layer.key[idx]
+                            f32::from_ne_bytes(layer.key[idx * 4..idx * 4 + 4].try_into().unwrap())
                         );
                         assert_eq!(
-                            layer.value[idx], -expected,
+                            f32::from_ne_bytes(
+                                layer.value[idx * 4..idx * 4 + 4].try_into().unwrap()
+                            ),
+                            -expected,
                             "layer={l} head={h} token={t}(abs={abs_t}) dim={d}: value mismatch \
                              (got {}, expected {expected})",
-                            layer.value[idx]
+                            f32::from_ne_bytes(
+                                layer.value[idx * 4..idx * 4 + 4].try_into().unwrap()
+                            )
                         );
                     }
                 }
