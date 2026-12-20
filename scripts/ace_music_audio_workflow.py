@@ -1,8 +1,5 @@
 """Author the windowed ACE-Music audio program using portable ONNX and workflow IR."""
 
-import json
-import textwrap
-
 import numpy as np
 import onnx
 import onnx_ir as ir
@@ -21,6 +18,8 @@ SOLVER_EVALUATIONS = 16
 
 def solver_schedule(evaluations):
     """Uniform-grid AB3 with midpoint startup, in descending flow time."""
+    if evaluations < 2:
+        raise ValueError("AB3 midpoint startup requires at least two evaluations")
     dt = 1.0 / (evaluations - 1)
     rows = [[1.0, -dt / 2, 0, 0, 1], [1.0 - dt / 2, -dt, dt / 2, 0, 0]]
     for i in range(1, evaluations - 1):
@@ -79,8 +78,8 @@ def _open_window(op, codes, noise, song, index):
     return op.Slice(codes, start, end, [0]), window_noise, previous, rows, mask, state
 
 
-def _predict_input(op, state, reference, noise, mask, index):
-    schedule = op.Constant(value=ir.tensor(solver_schedule(SOLVER_EVALUATIONS)))
+def _predict_input(op, state, reference, noise, mask, index, evaluations):
+    schedule = op.Constant(value=ir.tensor(solver_schedule(evaluations)))
     row = op.Gather(schedule, op.Squeeze(index, [0]))
     time = op.Slice(row, [0], [1], [0])
     weights = op.Slice(row, [1], [4], [0])
@@ -142,7 +141,7 @@ def _trim_pcm(op, pcm, start, end):
     return (op.Slice(pcm, start, end, [2]),)
 
 
-def _helper_specs(codec_chunk, codec_overlap, samples_per_frame):
+def _helper_specs(codec_chunk, codec_overlap, samples_per_frame, evaluations):
     return {
         "audio_plan": (
             lambda op, noise: _plan(op, noise, codec_chunk, codec_overlap),
@@ -162,7 +161,7 @@ def _helper_specs(codec_chunk, codec_overlap, samples_per_frame):
             },
         ),
         "flow_input": (
-            _predict_input,
+            lambda op, *args: _predict_input(op, *args, evaluations),
             {
                 "state": SOLVER,
                 "reference": WINDOW_ROWS,
@@ -281,7 +280,7 @@ def _state(spec, initializer):
     }
 
 
-def audio_workflow():
+def audio_workflow(evaluations=SOLVER_EVALUATIONS):
     """Return a named workflow that accepts codebook IDs and explicit flow noise."""
 
     def app(name, spec):
@@ -307,7 +306,7 @@ def audio_workflow():
             "music_codes": app("music_codes", IDS),
             "noise": app("noise", SONG),
             "package.run": literal((B, []), True),
-            "package.solver_evaluations": literal(COUNT, SOLVER_EVALUATIONS),
+            "package.solver_evaluations": literal(COUNT, evaluations),
         },
         "outputs": {
             "audio": {
@@ -482,13 +481,16 @@ def audio_helpers(
     codec_chunk=128,
     codec_overlap=32,
     samples_per_frame=1920,
+    evaluations=SOLVER_EVALUATIONS,
     textproto=False,
 ):
     if not 0 <= codec_overlap < codec_chunk or samples_per_frame <= 0:
         raise ValueError(
             "Decoder requires a positive chunk and samples per frame, with overlap smaller than the chunk"
         )
-    specs = _helper_specs(codec_chunk, codec_overlap, samples_per_frame)
+    if evaluations < 2:
+        raise ValueError("AB3 needs at least two evaluations")
+    specs = _helper_specs(codec_chunk, codec_overlap, samples_per_frame, evaluations)
     if out_dir is not None:
         for name, (build, inputs, outputs) in specs.items():
             _save_helper(out_dir, name, build, inputs, outputs, textproto=textproto)
@@ -539,26 +541,3 @@ def audio_models(*, textproto=False):
             textproto=textproto,
         ),
     }
-
-
-def add_audio_workflow(metadata):
-    head, separator, tail = metadata.partition("    state:\n")
-    if not separator:
-        raise ValueError(
-            "ACE-Music metadata must declare the root workflow state after its components"
-        )
-    components = "".join(
-        f"      {name}: {json.dumps(component)}\n"
-        for name, component in (audio_models() | audio_helpers()).items()
-    )
-    return (
-        head
-        + components
-        + separator
-        + tail
-        + (
-            "  additional_workflows:\n    render_audio:\n"
-            + textwrap.indent(json.dumps(audio_workflow(), indent=2), "      ")
-            + "\n"
-        )
-    )

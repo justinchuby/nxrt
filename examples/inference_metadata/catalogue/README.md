@@ -53,23 +53,32 @@ Run the ACE-Music Native CPU tests against the checked-in
 cargo test -p nxrt-engine --test ace_music_v1_flash_e2e
 ```
 
-The tests do not run Python or download weights. The full-weight converter in
-`scripts/convert_ace_music_v1_flash_mobius_opset29.py` takes a local checkpoint
-snapshot and an output directory. In that package the root workflow emits LM
-token IDs, and `render_audio` is a separate named workflow that accepts
-`prompt_ids` and `lyric_ids` (single-row IDs from the DiT tokenizer),
-`music_codes` (a nonempty vector of zero-based codebook IDs), and `noise`
-(`[frames, 128]` float32, one row per code). The caller maps published LM token
-IDs into the music codebook and supplies noise; neither requires a model-name
-branch in NXRT. Execute `render_audio` with `Engine::run_named_pipeline_outputs`.
+The tests use weight-free graphs. To build and run a full package with a
+local ACE-Music V1 Flash snapshot and Mobius installed, use
 
-The named workflow prepares each denoising window, advances the solver, keeps
-locked overlap, and trims overlapping decoder chunks before appending stereo
-PCM. The output declares its 48 kHz rate and channel count. It is buffered and
-is distinct from the catalogue's illustrative interleaved streaming workflow.
-The standalone `ace_music_v1_flash_render` example is a reference harness, not
-the interpreter for this metadata. The Native test exercises the authored
-window and chunk scheduling with weight-free graph stand-ins.
+```shell
+python scripts/convert_ace_music_v1_flash_mobius_opset29.py --snapshot "$SNAPSHOT" --output-dir "$MODEL" --steps 8
+cargo run --release -p nxrt-engine --no-default-features --example ace_music_v1_flash_render -- "$MODEL" "Warm jazzy piano and brushed drums" 64 out.wav
+NXRT_ACE_PACKAGE="$MODEL" cargo test --release -p nxrt-engine --no-default-features --test ace_music_v1_flash_e2e instrumental_caption -- --ignored
+```
+
+Open the directory with `Engine::from_dir`, pass a plain single-line
+caption as `GeneratePrompt::Text` and set `max_new_tokens` to the number
+of music frames (25 per second). The prompt and frames share a 2048-position
+LM budget. The default workflow builds the instrumental conditions, samples
+music codes, runs the windowed solver and decodes stereo audio. Read
+`tokens` and `audio` from `run_generation_outputs` and use `encode_audio_output`
+for buffered 48 kHz PCM16 WAV. Both channels share one gain if peaks exceed
+full scale. The float output retains the original amplitude.
+
+The converter fixes the instrumental plan with `--bpm`, `--key`, `--seed`
+and `--steps` (default 16). Rebuild just the workflow graphs and metadata with
+`--only metadata` to change these values. This also accepts an existing
+full-vocabulary LM. Re-export the LM to restrict the projection to music codes.
+
+For callers with their own conditioning, `run_named_pipeline_outputs` still
+accepts `render_audio` with single-row DiT `prompt_ids` and `lyric_ids`,
+zero-based `music_codes` and float32 `noise` of shape `[frames, 128]`.
 
 ## Shared-prefix alternating branches
 

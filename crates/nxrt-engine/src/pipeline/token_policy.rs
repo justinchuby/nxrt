@@ -1779,6 +1779,23 @@ pub(crate) fn run_structured_generation(
             }
             .into());
         }
+        // Graph-owned sampling still consumes request prompt tokens. Honor
+        // explicit tensor overrides and leave application inputs untouched.
+        if let crate::GeneratePrompt::Text(text) = &request.request.prompt
+            && runtime.workflow_spec().inputs.iter().any(|(name, input)| {
+                matches!(input.source, nxrt_metadata::WorkflowInputSource::Request)
+                    && matches!(
+                        input.role,
+                        nxrt_metadata::SemanticInputRole::Runtime {
+                            role: nxrt_metadata::RuntimeInputRole::PromptTokens,
+                            ..
+                        }
+                    )
+                    && !request.inputs.contains_key(name)
+            })
+        {
+            request.request.prompt = crate::GeneratePrompt::TokenIds(runtime.tokenize(text)?);
+        }
         return runtime.run_workflow_outputs(request);
     }
     validate_structured_selection_edges(runtime.workflow_spec(), &policies)

@@ -1,0 +1,281 @@
+"""Author the instrumental caption -> codes -> stereo workflow for ACE-Music."""
+
+import json
+import shutil
+
+import numpy as np
+import onnx
+import onnx_ir as ir
+import yaml
+from tokenizers import Tokenizer
+
+if __package__:
+    from . import ace_music_audio_workflow as audio
+    from .prepare_ace_music_v1_flash import conditions
+else:
+    import ace_music_audio_workflow as audio
+    from prepare_ace_music_v1_flash import conditions
+
+MAX_SECONDS = 82  # ceil(2048 LM positions / 25 Hz), including the prompt budget
+FPS = 25
+CODE_COUNT = 32768
+
+
+def _draws(seed, count):
+    """Xorshift64 draws in the same order as the original fixed-plan renderer."""
+    x = seed or 0x9E3779B97F4A7C15
+    for _ in range(count):
+        x ^= (x << 13) & ((1 << 64) - 1)
+        x ^= x >> 7
+        x ^= (x << 17) & ((1 << 64) - 1)
+        yield (x >> 40) / (1 << 24)
+
+
+def _conditioning(tokenizer, bpm, key, seed):
+    def encode(text):
+        return tokenizer.encode(text, add_special_tokens=False).ids
+
+    lm, prompt, lyric = conditions("CAPTION_SLOT", bpm, key, MAX_SECONDS)
+    before, middle, after = lm.split("CAPTION_SLOT")
+    # Leading spaces in the YAML caption may form one BPE token with the first word.
+    vocab = tokenizer.get_vocab()
+    spaced = [
+        vocab.get("Ġ" + tokenizer.id_to_token(i), -1)
+        for i in range(tokenizer.get_vocab_size())
+    ]
+    sizes = [encode(str(i)) for i in range(MAX_SECONDS + 1)]
+    offsets = np.cumsum([0] + [len(row) for row in sizes])
+    digits = [token for row in sizes for token in row]
+    capacity = MAX_SECONDS * FPS
+    noise = (
+        np.random.default_rng(seed)
+        .standard_normal((capacity, audio.LATENT_WIDTH))
+        .astype("float32")
+    )
+    draws = np.fromiter(_draws(seed, capacity), dtype=np.float32)
+
+    def build(op, tokens, frames):
+        caption = op.Squeeze(tokens, [0])
+        head = op.Gather(spaced, op.Slice(caption, [0], [1], [0]))
+        joined = op.GreaterOrEqual(head, [0])
+        first = op.Where(joined, head, encode(" "))
+        rest = op.Slice(
+            caption, op.Cast(joined, to=ir.DataType.INT64), op.Shape(caption), [0]
+        )
+        seconds = op.Div(op.Add(frames, [FPS - 1]), [FPS])
+        starts = op.Gather(offsets[:-1].tolist(), seconds)
+        ends = op.Gather(offsets[1:].tolist(), seconds)
+        duration = op.Slice(digits, starts, ends, [0])
+
+        def row(*items):
+            return op.Unsqueeze(op.Concat(*items, axis=0), [0])
+
+        plan, end = after.split(f"duration: {MAX_SECONDS}")
+        prefix, suffix = prompt.split("CAPTION_SLOT")
+        metadata, tail = suffix.split(f"duration: {MAX_SECONDS}")
+        return (
+            row(
+                encode(before),
+                caption,
+                encode(middle.rstrip(" ")),
+                first,
+                rest,
+                encode(plan + "duration: "),
+                duration,
+                encode(end),
+            ),
+            row(
+                encode(prefix),
+                caption,
+                encode(metadata + "duration: "),
+                duration,
+                encode(tail),
+            ),
+            op.Constant(value=ir.tensor(np.array([encode(lyric)], dtype=np.int64))),
+            op.Slice(op.Constant(value=ir.tensor(noise)), [0], frames, [0]),
+            op.Slice(op.Constant(value=ir.tensor(draws)), [0], frames, [0]),
+            op.Expand([0], frames),
+        )
+
+    return build
+
+
+def _sample(first_music, width):
+    def build(op, logits, codes, index, draws):
+        scores = op.Reshape(logits, [-1])
+        if width != CODE_COUNT:
+            scores = op.Slice(scores, [first_music], [first_music + CODE_COUNT], [0])
+        recent = op.Slice(codes, op.Max([0], op.Sub(index, [50])), index, [0])
+        # One factor per occurrence, including duplicates in the last 50 codes.
+        factors = op.ScatterElements(
+            op.Expand([1.0], [CODE_COUNT]),
+            recent,
+            op.Expand([1.2], op.Shape(recent)),
+            reduction="mul",
+        )
+        adjusted = op.Where(
+            op.Greater(scores, 0.0), op.Div(scores, factors), op.Mul(scores, factors)
+        )
+        top, ids = op.TopK(adjusted, [100], axis=0, largest=1, sorted=1, _outputs=2)
+        cumulative = op.CumSum(op.Softmax(top, axis=0), 0)
+
+        def rank(threshold):
+            return op.ArgMax(
+                op.Cast(op.GreaterOrEqual(cumulative, threshold), to=ir.DataType.FLOAT),
+                axis=0,
+                keepdims=1,
+            )
+
+        limit = op.Gather(cumulative, rank(0.95))
+        selected = op.Gather(ids, rank(op.Mul(op.Gather(draws, index), limit)))
+        return (
+            op.Unsqueeze(op.Add(selected, [first_music]), [0]),
+            op.ScatterElements(codes, index, selected),
+            op.Less(op.Add(index, [1]), op.Shape(codes)),
+            op.Equal(op.Add(index, [1]), op.Shape(codes)),
+            op.Identity([1]),
+        )
+
+    return build
+
+
+def codebook(tokenizer):
+    first = tokenizer.token_to_id("<|00000|>")
+    if first is None or any(
+        tokenizer.token_to_id(f"<|{i:05d}|>") != first + i for i in range(CODE_COUNT)
+    ):
+        raise ValueError(
+            "expected consecutive music tokens in the ACE-Music LM tokenizer"
+        )
+    return slice(first, first + CODE_COUNT)
+
+
+def _write_policy(out_dir, first, width):
+    policy_inputs = {
+        "logits": (audio.F, [1, 1, width]),
+        "codes": audio.IDS,
+        "index": audio.COUNT,
+        "draws": (audio.F, ["frames"]),
+    }
+    policy_outputs = {
+        "token": (audio.I, [1, 1]),
+        "updated": audio.IDS,
+        "active": (audio.B, [1]),
+        "done": (audio.B, [1]),
+        "accepted_len": audio.COUNT,
+    }
+    audio._save_helper(
+        out_dir, "token_policy", _sample(first, width), policy_inputs, policy_outputs
+    )
+    component = audio._component("token_policy", policy_inputs, policy_outputs)
+    return component
+
+
+def write_package(
+    snapshot, out_dir, source, *, bpm=104, key="C major", seed=42, steps=16
+):
+    if not 0 <= seed < 2**64:
+        raise ValueError("use an unsigned 64-bit seed for music sampling")
+    path = snapshot / "dit/tokenizer/tokenizer.json"
+    tokenizer = Tokenizer.from_file(str(path))
+    lm = Tokenizer.from_file(str(snapshot / "lm/tokenizer.json"))
+    first = codebook(lm).start
+    coda = onnx.load(out_dir / "lm_coda.onnx", load_external_data=False)
+    width = (
+        next(v for v in coda.graph.output if v.name == "logits")
+        .type.tensor_type.shape.dim[-1]
+        .dim_value
+    )
+    if width not in (CODE_COUNT, lm.get_vocab_size()):
+        raise ValueError(
+            f"lm_coda has {width} logits, re-export the codebook or full vocabulary"
+        )
+    decoder = json.loads((snapshot / "decoder/config.json").read_text())
+    if tokenizer.get_vocab(False) != lm.get_vocab(False):
+        raise ValueError("caption BPE vocabularies must agree for both text towers")
+    shutil.copyfile(path, out_dir / "tokenizer.json")
+    package = yaml.safe_load(source)
+    package["package"] = {
+        "tokenizer": {
+            "algorithm": "bpe",
+            "vocab_size": tokenizer.get_vocab_size(),
+            "byte_level": True,
+            "artifacts": [{"location": "tokenizer.json"}],
+        }
+    }
+    root = package["pipeline"]["workflow"]
+    components = root["components"]
+    components.update(
+        audio.audio_models()
+        | audio.audio_helpers(
+            out_dir,
+            codec_chunk=decoder.get("chunk_frames", 128),
+            codec_overlap=decoder.get("chunk_overlap", 32),
+            samples_per_frame=decoder.get("samples_per_latent", 1920),
+            evaluations=steps,
+        )
+    )
+    inputs = root["inputs"]
+    program = audio.audio_workflow(steps)
+    package["pipeline"]["additional_workflows"] = {"render_audio": program}
+    for name in ("package.run", "package.solver_evaluations"):
+        inputs[name] = program["inputs"][name]
+    first_inputs = {"tokens": (audio.I, [1, "caption_length"]), "frames": audio.COUNT}
+    first_outputs = {
+        "prefix": (audio.I, [1, "sequence"]),
+        "prompt_ids": (audio.I, [1, "prompt_seq"]),
+        "lyric_ids": (audio.I, [1, "lyric_seq"]),
+        "noise": audio.SONG,
+        "draws": (audio.F, ["frames"]),
+        "empty_codes": audio.IDS,
+    }
+    audio._save_helper(
+        out_dir,
+        "condition",
+        _conditioning(tokenizer, bpm, key, seed),
+        first_inputs,
+        first_outputs,
+    )
+    condition = audio._component("condition", first_inputs, first_outputs)
+    condition["ports"]["inputs"]["tokens"] = inputs["request.input_ids"]["contract"]
+    condition["ports"]["outputs"]["prefix"] = root["state"]["sequence"]["contract"]
+    components["condition"] = condition
+    components["lm_coda"]["ports"]["outputs"]["logits"]["shape"][-1] = width
+    component = _write_policy(out_dir, first, width)
+    component["ports"]["inputs"]["logits"] = components["lm_coda"]["ports"]["outputs"][
+        "logits"
+    ]
+    for name in ("token", "active", "done", "accepted_len"):
+        contract = component["ports"]["outputs"][name]
+        contract["shape"] = ["batch", *contract["shape"][1:]]
+        contract["batch_layout"] = {"kind": "request_aligned", "axis": 0}
+    components["token_policy"] = component
+    (loop,) = root["steps"]
+    loop["iteration"] = {
+        "value": "sample.index",
+        "contract": audio._contract(audio.COUNT),
+    }
+    root["state"]["music_codes"] = audio._state(audio.IDS, "empty_codes")
+    root["state"].update(program["state"])
+    output = program["outputs"]["audio"]
+    root["outputs"]["audio"] = {
+        **output,
+        "media": dict(
+            output["media"],
+            container="wav",
+            encoding="pcm_s16_le",
+            prevent_clipping=True,
+        ),
+    }
+    root["steps"] = [
+        audio._invoke(
+            "condition",
+            {"tokens": "request.input_ids", "frames": "request.max_iterations"},
+            {k: k for k in first_outputs},
+        ),
+        loop,
+        *program["steps"],
+    ]
+    (out_dir / "inference_metadata.yaml").write_text(
+        json.dumps(package, indent=2), encoding="utf-8"
+    )

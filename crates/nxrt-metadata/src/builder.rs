@@ -1856,6 +1856,7 @@ pipeline:
                     encoding: crate::MediaEncoding::PcmS16Le,
                     sample_rate_hz: Some(24_000),
                     source_sample_rate_hz: None,
+                    prevent_clipping: false,
                     channels: Some(1),
                     delivery: crate::MediaDelivery::Buffered,
                 },

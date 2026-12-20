@@ -196,6 +196,14 @@ pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String
                     "workflow output '{name}' media.source_sample_rate_hz must be greater than zero"
                 ));
             }
+            if media.prevent_clipping
+                && (output.stage != crate::schema::OutputStage::PreAdapter
+                    || media.delivery != crate::schema::MediaDelivery::Buffered
+                    || media.container != crate::schema::MediaContainer::Wav
+                    || media.encoding != crate::schema::MediaEncoding::PcmS16Le)
+            {
+                errors.push(format!("workflow output '{name}' media.prevent_clipping requires buffered pre-adapter PCM16 WAV delivery. Disable it or provide the complete float waveform before encoding"));
+            }
             if media.channels == Some(0) {
                 errors.push(format!(
                     "workflow output '{name}' media.channels must be greater than zero"

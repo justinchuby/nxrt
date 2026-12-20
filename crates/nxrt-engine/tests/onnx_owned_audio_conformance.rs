@@ -173,3 +173,26 @@ fn onnx_owned_nested_audio_workflow_executes_nested_generation() -> anyhow::Resu
     assert!(samples.iter().all(|sample| sample.is_finite()));
     Ok(())
 }
+
+#[test]
+fn graph_owned_speech_accepts_text_using_the_packaged_tokenizer() -> anyhow::Result<()> {
+    use nxrt_engine::{EngineDecodeBackend, GeneratePrompt, GenerateRequest, NativeDecodeDevice};
+    let mut engine = Engine::from_dir(
+        &fixture("speech_wav"),
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(NativeDecodeDevice::Cpu),
+            ..Default::default()
+        },
+    )?;
+    let text = "the quick brown fox";
+    let ids = engine.tokenize(text)?;
+    let expected = engine.run_pipeline_outputs(hermetic_workflows::speech_request(&ids, 8)?)?;
+    let request = GenerateRequest::new(GeneratePrompt::Text(text.into()));
+    let actual = engine.run_generation_outputs(request.into())?;
+    assert_eq!(
+        actual["audio"].to_vec_f32()?,
+        expected["audio"].to_vec_f32()?
+    );
+    Ok(())
+}
