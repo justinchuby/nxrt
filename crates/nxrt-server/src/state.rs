@@ -150,8 +150,6 @@ pub struct ServerConfig {
     pub max_sessions: usize,
     /// Maximum generation requests admitted to the driver, including active and queued work.
     pub max_queue_depth: usize,
-    /// Number of distinct-session ORT engine workers. `1` preserves the
-    /// historical single-owner execution path exactly.
     pub parallel: ParallelWorkerCount,
     /// Operator-requested maximum continuous-batch width (`--max-batch`). `None`
     /// leaves the server default in place and clamps silently to what the decode

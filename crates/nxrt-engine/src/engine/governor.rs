@@ -280,7 +280,7 @@ pub struct EngineResourceGovernor {
     /// lease rather than subtracted before the ledger sees it.
     ///
     /// Kept for its Drop: unloading the model returns these bytes to the tier.
-    plan: Arc<std::sync::Mutex<ModelMemoryPlan>>,
+    plan: std::sync::Mutex<ModelMemoryPlan>,
     cpu_resources: nxrt_ep_cpu::CpuMemoryResources,
     host_sources: super::fixed_weights::NativeHostSources,
     // Capability-selected consumers share one actual managed Host domain.
@@ -374,17 +374,10 @@ impl HostPlanningDomain {
     }
 }
 
-enum GovernorMemorySource<'a> {
-    Resolve {
-        provider: Option<&'a SharedMemoryAuthorityProvider>,
-        domain: Option<&'a DeviceCompatibilityDomain>,
-        host_planning: Option<HostPlanningDomain>,
-    },
-    Shared {
-        memory: EngineMemoryGovernor,
-        manager: nxrt_memory_governor::ProcessMemoryManager,
-        host_sources: super::fixed_weights::NativeHostSources,
-    },
+struct GovernorMemorySource<'a> {
+    provider: Option<&'a SharedMemoryAuthorityProvider>,
+    domain: Option<&'a DeviceCompatibilityDomain>,
+    host_planning: Option<HostPlanningDomain>,
 }
 
 impl EngineResourceGovernor {
@@ -419,7 +412,7 @@ impl EngineResourceGovernor {
             capacities,
             kv_config,
             (model_weights_bytes, model_weights_bytes),
-            GovernorMemorySource::Resolve {
+            GovernorMemorySource {
                 provider: None,
                 domain: None,
                 host_planning: None,
@@ -443,39 +436,10 @@ impl EngineResourceGovernor {
             capacities,
             kv_config,
             (model_weights_bytes, model_weights_bytes),
-            GovernorMemorySource::Resolve {
+            GovernorMemorySource {
                 provider,
                 domain,
                 host_planning: None,
-            },
-        )
-    }
-
-    /// Build a worker-local governor over the model's shared tier authorities.
-    ///
-    /// Policy, plans, and diagnostics remain worker-local. Device, host, and
-    /// disk leases all charge the same model-wide ledgers, so adding workers
-    /// cannot multiply any configured memory ceiling.
-    pub(crate) fn new_worker_with_shared_memory(
-        limits: ResourceLimits,
-        allow_runtime_override: bool,
-        kv_config: ModelKvConfig,
-        cuda_device_index: Option<u32>,
-        memory: EngineMemoryGovernor,
-        process_memory_manager: nxrt_memory_governor::ProcessMemoryManager,
-        host_sources: super::fixed_weights::NativeHostSources,
-    ) -> Result<Self, ResourceError> {
-        let capacities = capacity_providers_for_device(&limits, cuda_device_index);
-        Self::new_with_capacities_and_authority(
-            limits,
-            allow_runtime_override,
-            capacities,
-            kv_config,
-            (0, 0),
-            GovernorMemorySource::Shared {
-                memory,
-                manager: process_memory_manager,
-                host_sources,
             },
         )
     }
@@ -506,7 +470,7 @@ impl EngineResourceGovernor {
             capacities,
             kv_config,
             (model_weights_bytes, reservation_bytes),
-            GovernorMemorySource::Resolve {
+            GovernorMemorySource {
                 provider,
                 domain,
                 host_planning,
@@ -537,7 +501,7 @@ impl EngineResourceGovernor {
             capacities,
             kv_config,
             (model_weights_bytes, reservation_bytes),
-            GovernorMemorySource::Resolve {
+            GovernorMemorySource {
                 provider,
                 domain,
                 host_planning,
@@ -678,99 +642,84 @@ impl EngineResourceGovernor {
                  weights, KV, and activations share this single cap (#1295)"
             );
         }
-        let production_authority = matches!(
-            &source,
-            GovernorMemorySource::Resolve {
-                provider: Some(_),
-                ..
-            } | GovernorMemorySource::Shared { .. }
-        );
-        let planned_host_sources = match &source {
-            GovernorMemorySource::Resolve { host_planning, .. } => host_planning
-                .as_ref()
-                .map(|planning| planning.host_sources.clone()),
-            GovernorMemorySource::Shared { host_sources, .. } => Some(host_sources.clone()),
-        };
-        let (memory, process_memory_manager) = match source {
-            GovernorMemorySource::Shared {
-                memory, manager, ..
-            } => (memory, manager),
-            GovernorMemorySource::Resolve {
-                provider,
-                domain,
-                host_planning,
-            } => {
-                let device = match (provider, domain) {
-                    (Some(provider), Some(domain)) => provider
-                        .authority(domain, device_ceiling_bytes)
-                        .map_err(|error| {
-                            ResourceError::initialization(
-                                "acquiring the shared device memory authority",
-                                error.into_boxed_dyn_error(),
+        let GovernorMemorySource {
+            provider,
+            domain,
+            host_planning,
+        } = source;
+        let production_authority = provider.is_some();
+        let planned_host_sources = host_planning
+            .as_ref()
+            .map(|planning| planning.host_sources.clone());
+        let (memory, process_memory_manager) = {
+            let device = match (provider, domain) {
+                (Some(provider), Some(domain)) => provider
+                    .authority(domain, device_ceiling_bytes)
+                    .map_err(|error| {
+                        ResourceError::initialization(
+                            "acquiring the shared device memory authority",
+                            error.into_boxed_dyn_error(),
+                        )
+                    })?,
+                (None, Some(domain)) => {
+                    DeviceMemoryAuthority::new(domain.clone(), device_ceiling_bytes)
+                }
+                _ => DeviceMemoryAuthority::new(
+                    DeviceCompatibilityDomain::Accelerator {
+                        backend: "standalone".to_string(),
+                        index: 0,
+                    },
+                    device_ceiling_bytes,
+                ),
+            };
+            if let Some(planning) = host_planning {
+                if planning.resolved.host_ram_bytes != snapshot.resolved_limits.host_ram_bytes
+                    || planning.resolved.disk_spill_bytes
+                        != snapshot.resolved_limits.disk_spill_bytes
+                {
+                    return Err(ResourceError::AuthorityConfigurationConflict {
+                        planned_host: planning.resolved.host_ram_bytes,
+                        planned_disk: planning.resolved.disk_spill_bytes,
+                        resolved_host: snapshot.resolved_limits.host_ram_bytes,
+                        resolved_disk: snapshot.resolved_limits.disk_spill_bytes,
+                    });
+                }
+                (
+                    EngineMemoryGovernor::with_local(device, planning.local),
+                    planning.manager,
+                )
+            } else {
+                let memory = match provider {
+                    Some(provider) => {
+                        let host = provider
+                            .host_authority(
+                                snapshot.resolved_limits.host_ram_bytes,
+                                snapshot.disk_spill.as_ref().map_or(0, |tier| tier.limit),
                             )
-                        })?,
-                    (None, Some(domain)) => {
-                        DeviceMemoryAuthority::new(domain.clone(), device_ceiling_bytes)
+                            .map_err(|error| {
+                                ResourceError::initialization(
+                                    "acquiring canonical Host/Disk authority",
+                                    error.into_boxed_dyn_error(),
+                                )
+                            })?;
+                        EngineMemoryGovernor::with_local(device, host.governor())
                     }
-                    _ => DeviceMemoryAuthority::new(
-                        DeviceCompatibilityDomain::Accelerator {
-                            backend: "standalone".to_string(),
-                            index: 0,
-                        },
-                        device_ceiling_bytes,
+                    None => EngineMemoryGovernor::new(
+                        device,
+                        snapshot.resolved_limits.host_ram_bytes,
+                        snapshot.disk_spill.as_ref().map_or(0, |tier| tier.limit),
                     ),
                 };
-                if let Some(planning) = host_planning {
-                    if planning.resolved.host_ram_bytes != snapshot.resolved_limits.host_ram_bytes
-                        || planning.resolved.disk_spill_bytes
-                            != snapshot.resolved_limits.disk_spill_bytes
-                    {
-                        return Err(ResourceError::AuthorityConfigurationConflict {
-                            planned_host: planning.resolved.host_ram_bytes,
-                            planned_disk: planning.resolved.disk_spill_bytes,
-                            resolved_host: snapshot.resolved_limits.host_ram_bytes,
-                            resolved_disk: snapshot.resolved_limits.disk_spill_bytes,
-                        });
-                    }
-                    (
-                        EngineMemoryGovernor::with_local(device, planning.local),
-                        planning.manager,
-                    )
-                } else {
-                    let memory = match provider {
-                        Some(provider) => {
-                            let host = provider
-                                .host_authority(
-                                    snapshot.resolved_limits.host_ram_bytes,
-                                    snapshot.disk_spill.as_ref().map_or(0, |tier| tier.limit),
-                                )
-                                .map_err(|error| {
-                                    ResourceError::initialization(
-                                        "acquiring canonical Host/Disk authority",
-                                        error.into_boxed_dyn_error(),
-                                    )
-                                })?;
-                            EngineMemoryGovernor::with_local(device, host.governor())
-                        }
-                        None => EngineMemoryGovernor::new(
-                            device,
-                            snapshot.resolved_limits.host_ram_bytes,
-                            snapshot.disk_spill.as_ref().map_or(0, |tier| tier.limit),
-                        ),
-                    };
-                    let process_memory_manager = match provider {
-                        Some(provider) => provider.process_memory_manager(),
-                        None => {
-                            nxrt_memory_governor::ProcessMemoryManager::new().map_err(|error| {
-                                ResourceError::initialization(
-                                    "constructing the local process memory manager",
-                                    Box::new(error),
-                                )
-                            })?
-                        }
-                    };
-                    (memory, process_memory_manager)
-                }
+                let process_memory_manager = match provider {
+                    Some(provider) => provider.process_memory_manager(),
+                    None => nxrt_memory_governor::ProcessMemoryManager::new().map_err(|error| {
+                        ResourceError::initialization(
+                            "constructing the local process memory manager",
+                            Box::new(error),
+                        )
+                    })?,
+                };
+                (memory, process_memory_manager)
             }
         };
         // A reservation that "does not fit under the resolved ceiling" is only a
@@ -905,7 +854,7 @@ impl EngineResourceGovernor {
             allow_runtime_override,
             memory,
             process_memory_manager,
-            plan: Arc::new(std::sync::Mutex::new(plan)),
+            plan: std::sync::Mutex::new(plan),
             cpu_resources,
             host_sources,
             managed_host_buffers: std::sync::Mutex::new(None),
@@ -920,10 +869,6 @@ impl EngineResourceGovernor {
     /// Every claim this model makes, in one place.
     pub(crate) fn plan(&self) -> std::sync::MutexGuard<'_, ModelMemoryPlan> {
         self.plan.lock().expect("model memory plan lock poisoned")
-    }
-
-    pub(crate) fn plan_keepalive(&self) -> Arc<std::sync::Mutex<ModelMemoryPlan>> {
-        Arc::clone(&self.plan)
     }
 
     /// What this model actually holds, per holder, as leases rather than as the
@@ -1075,10 +1020,6 @@ impl EngineResourceGovernor {
                 kv_pool_bytes,
             },
         ))
-    }
-
-    pub(crate) fn host_sources(&self) -> super::fixed_weights::NativeHostSources {
-        self.host_sources.clone()
     }
 
     pub(crate) fn mapping_admission(
@@ -1819,22 +1760,28 @@ mod tests {
             disk_spill_limit: None,
             os_memory_reserve: None,
         };
-        let kv = governor_no_paged_kv_config(&EngineConfig::default()).unwrap();
-        let root = EngineResourceGovernor::new(limits.clone(), false, kv, 0).unwrap();
+        // Both owners consume the same admitted Host planning domain, as in Native loading.
+        let planning = HostPlanningDomain::resolve(&limits, None, None).unwrap();
+        let build = || {
+            EngineResourceGovernor::new_with_authority_and_reservation(
+                limits.clone(),
+                false,
+                governor_no_paged_kv_config(&EngineConfig::default()).unwrap(),
+                0,
+                0,
+                None,
+                None,
+                None,
+                Some(planning.clone()),
+            )
+            .unwrap()
+        };
+        let root = build();
+        let worker = build();
         assert_eq!(
             root.memory.authority_id(Tier::Host).device(),
             nxrt_memory_api::DeviceKey::HOST
         );
-        let worker = EngineResourceGovernor::new_worker_with_shared_memory(
-            limits,
-            false,
-            governor_no_paged_kv_config(&EngineConfig::default()).unwrap(),
-            None,
-            root.memory.clone(),
-            root.process_memory_manager.clone(),
-            root.host_sources(),
-        )
-        .unwrap();
         assert!(Arc::ptr_eq(
             &root.mapping_admission(),
             &worker.mapping_admission()
@@ -2051,7 +1998,7 @@ mod tests {
             capacities,
             kv_config,
             (0, 0),
-            GovernorMemorySource::Resolve {
+            GovernorMemorySource {
                 provider: None,
                 domain: Some(&domain),
                 host_planning: None,

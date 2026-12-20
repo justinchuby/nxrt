@@ -88,12 +88,10 @@ pub(super) fn list(models_dir: &Path) -> anyhow::Result<()> {
 
 pub(super) fn version() {
     println!("nxrt {}", env!("CARGO_PKG_VERSION"));
-    let mut providers = vec!["cpu"];
-    if cfg!(feature = "ort-cuda") {
-        providers.push("cuda");
-    }
-    println!("execution providers: {}", providers.join(", "));
-    let ort_report = nxrt_ort::onnxruntime_library_report();
-    println!("onnx runtime: {ort_report}");
-    println!("select an execution provider at runtime with ONNX_GENAI_EP (e.g. cpu, cuda).");
+    let providers = if cfg!(feature = "native-cuda") {
+        "cpu, cuda"
+    } else {
+        "cpu"
+    };
+    println!("built-in Native execution providers: {providers}");
 }

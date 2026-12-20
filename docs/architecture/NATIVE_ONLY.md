@@ -138,3 +138,17 @@ types have no Auto variant. Engine construction uses the supplied options
 and ignores `ONNX_GENAI_BACKEND`. During migration the CLI parser and
 explicit reference comparisons can still request ORT. Device discovery
 remains independent of this change.
+
+### Parallel service workers
+
+Use `Engine::native_worker_factory` for independent Native owners.
+The primary verifies the loaded execution profile before spawning siblings.
+All owners share the supplied memory authority and keep session state local.
+The ORT shared-session factory has been removed. Reference session lifetime
+tests run separately in nxrt-ort.
+
+The facade and CLI no longer depend directly on nxrt-ort. Downstream
+reference tests can import nxrt-ort as a dev dependency in place of
+`nxrt::advanced::ort`. The facade's `cuda` feature builds the Native CUDA
+provider and requires its toolchain. `nxrt version` lists built-in providers
+without loading a reference library or probing hardware.

@@ -78,7 +78,7 @@ pub use value::OrtValueExt;
 /// Human-readable report of the ONNX Runtime shared library selected for this process.
 ///
 /// Calling this resolves ORT if it has not already been loaded, so it is suitable
-/// for CLI diagnostics such as `nxrt version`.
+/// only for explicit reference diagnostics.
 #[must_use]
 pub fn onnxruntime_library_report() -> String {
     let previous_report_setting = nxrt_ort_sys::set_ort_selection_report_enabled(false);

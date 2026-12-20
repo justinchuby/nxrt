@@ -5,8 +5,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Context;
 use nxrt_engine::{
     BatchingCapability, EmbeddingOptions, EncodedAudio, EngineGovernorError, FimConfig,
-    GenerationControl, GovernorSnapshot, OrtEngineWorkerFactory, ResourceLimit,
-    SchedulerAdmissionError, ToolCallPolicy,
+    GenerationControl, GovernorSnapshot, ResourceLimit, SchedulerAdmissionError, ToolCallPolicy,
 };
 use nxrt_engine::{
     Engine, GenerateOptions, GenerateRequest, GenerateResult, GenerateToken, SessionId, TokenId,
@@ -53,14 +52,12 @@ pub(super) const MICROBATCH_SETTLE_WAIT: Duration = Duration::from_millis(1);
 pub(super) const MICROBATCH_POLL_WAIT: Duration = Duration::from_micros(250);
 
 pub(crate) enum OwnerEngineWorkerFactory {
-    Ort(Arc<OrtEngineWorkerFactory>),
     NativeCpu(Box<nxrt_engine::NativeCpuEngineWorkerFactory>),
     Serial { reason: String },
 }
 impl OwnerEngineWorkerFactory {
     pub(super) fn build_worker(&self) -> anyhow::Result<Engine> {
         match self {
-            Self::Ort(factory) => factory.build_worker(),
             Self::NativeCpu(factory) => factory.build_worker(),
             Self::Serial { reason } => {
                 anyhow::bail!("this profile admits one owner: {reason}; use --parallel 1")
@@ -91,7 +88,6 @@ impl WorkerPolicyResolution {
         factory: Option<&OwnerEngineWorkerFactory>,
     ) -> anyhow::Result<Self> {
         let (independent_owners, reason) = match factory {
-            Some(OwnerEngineWorkerFactory::Ort(_)) => (true, "ORT reference owners share admitted immutable sessions and own distinct mutable runtime state".to_owned()),
             Some(OwnerEngineWorkerFactory::NativeCpu(_)) => (true,"Native CPU owners load independent engines and charge each allocation to the canonical server quota; no shared KV or shared-weight claim".to_owned()),
             Some(OwnerEngineWorkerFactory::Serial { reason }) => (false,reason.clone()),
             None => (false,"one independently owned executor was explicitly requested".to_owned()),

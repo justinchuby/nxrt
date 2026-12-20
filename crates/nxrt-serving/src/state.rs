@@ -346,8 +346,7 @@ pub struct RuntimeConfig {
     pub max_sessions: usize,
     /// Maximum generation requests admitted to the driver, including active and queued work.
     pub max_queue_depth: usize,
-    /// Number of distinct-session ORT engine workers. `1` preserves the
-    /// historical single-owner execution path exactly.
+    /// Independent Native owners. One worker keeps execution serial.
     pub parallel: ParallelWorkerCount,
     /// Operator-requested maximum continuous-batch width (`--max-batch`). `None`
     /// leaves the server default in place and clamps silently to what the decode
@@ -812,12 +811,8 @@ fn resolve_tool_protocol(
     Ok((protocol, metadata_path.map(Path::to_path_buf)))
 }
 
-/// Refuse an explicit `--max-batch > 1` that the engine's decode path cannot
-/// honor. This is the startup-time enforcement for issue #750: the native
-/// backend (and legacy / non-shared-buffer past/present ORT models) can only
-/// decode one sequence at a time, so accepting `--max-batch 8` and silently
-/// serving one-at-a-time is dishonest. A `None` request (operator did not set
-/// the flag) is never refused — the default width is clamped silently instead.
+/// Reject explicit widths that exceed the loaded executor's capabilities.
+/// An omitted width lets the scheduler clamp its default to that capability.
 pub fn enforce_requested_max_batch(
     engine: &Engine,
     requested: Option<usize>,
@@ -1192,7 +1187,6 @@ fn build_selected_handle(
     let configured_max_batch = config.max_batch;
     let worker_policy = config.parallel;
     let worker_count = worker_policy.get();
-    let engine_model_directory = model_directory.clone();
     let publication_prepared = prepared.clone();
     let (engine_driver, fim_config) = if worker_count == 1 {
         EngineDriver::start(
@@ -1243,24 +1237,16 @@ fn build_selected_handle(
                 enforce_requested_max_batch(&engine, configured_max_batch)?;
                 engine.warmup_plugin_pipelines()?;
                 let fim_config = engine.fim_config().cloned();
-                let proposed = match engine.decode_backend() {
-                    nxrt_engine::EngineDecodeBackend::Ort => engine
-                        .ort_worker_factory(engine_model_directory, engine_config)
-                        .map(|factory| {
-                            crate::driver::OwnerEngineWorkerFactory::Ort(Arc::new(factory))
-                        })
-                        .map_err(anyhow::Error::new),
-                    _ => engine
-                        .native_worker_factory(
-                            engine_model_dir,
-                            engine_config,
-                            authorities,
-                            matches!(worker_policy, ParallelWorkerCount::Fixed(_)),
-                        )
-                        .map(|factory| {
-                            crate::driver::OwnerEngineWorkerFactory::NativeCpu(Box::new(factory))
-                        }),
-                };
+                let proposed = engine
+                    .native_worker_factory(
+                        engine_model_dir,
+                        engine_config,
+                        authorities,
+                        matches!(worker_policy, ParallelWorkerCount::Fixed(_)),
+                    )
+                    .map(|factory| {
+                        crate::driver::OwnerEngineWorkerFactory::NativeCpu(Box::new(factory))
+                    });
                 let factory = match (worker_policy, proposed) {
                     (_, Ok(factory)) => factory,
                     (ParallelWorkerCount::Auto, Err(error)) => crate::driver::OwnerEngineWorkerFactory::Serial { reason: format!("loaded profile has no admitted multi-owner factory: {error:#}") },
@@ -1313,21 +1299,12 @@ fn build_pipeline_handle(
     authorities: Arc<ServerMemoryAuthorities>,
 ) -> anyhow::Result<ModelHandle> {
     let model_dir = spec.path.as_ref();
-    // The ORT reference factory explicitly excludes interpreted composite
-    // workflows. Reject that declared mismatch before unrelated asset I/O;
-    // Native CPU workflows still consume the actual loaded-executor proof.
     if config.engine_config.decode_backend == nxrt_engine::EngineDecodeBackend::Ort
         && matches!(config.parallel, ParallelWorkerCount::Fixed(count) if count.get() > 1)
     {
-        return Err(anyhow::Error::new(
-            nxrt_engine::OrtSessionWorkerLoadError::CompositeWorkflow,
-        ))
-        .with_context(|| {
-            format!(
-                "--parallel {} cannot serve this composite pipeline with ORT reference owners",
-                config.parallel.get()
-            )
-        });
+        anyhow::bail!(
+            "the reference backend cannot run a parallel composite pipeline. Use --parallel 1 or select Native execution"
+        );
     }
 
     let image_pipeline = crate::image_generation::ImagePipelineSpec::from_pipeline(&directory.spec);
@@ -1402,16 +1379,10 @@ fn build_pipeline_handle(
             // workflows can still hold the same isolated CPU decode core.
             // Consume the actual executor proof, and keep unsupported composed
             // profiles serial under Auto rather than guessing from metadata.
-            let factory = if engine_config.decode_backend == nxrt_engine::EngineDecodeBackend::Ort {
-                crate::driver::OwnerEngineWorkerFactory::Serial {
-                    reason: nxrt_engine::OrtSessionWorkerLoadError::CompositeWorkflow.to_string(),
-                }
-            } else {
-                match engine.native_cpu_worker_factory(engine_model_dir, engine_config, authorities) {
+            let factory =                 match engine.native_cpu_worker_factory(engine_model_dir, engine_config, authorities) {
                 Ok(factory) => crate::driver::OwnerEngineWorkerFactory::NativeCpu(Box::new(factory)),
                 Err(error) if (matches!(worker_policy, ParallelWorkerCount::Auto) || worker_policy.get() == 1) => crate::driver::OwnerEngineWorkerFactory::Serial { reason: format!("profile has no independent owner capability: {error:#}") },
                 Err(error) => return Err(error).context(format!("--parallel {} requires an independent owner capability for this workflow; use --parallel 1", worker_policy.get())),
-            }
             };
             Ok((engine, (), Arc::new(factory)))
         },

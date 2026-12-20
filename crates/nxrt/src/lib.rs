@@ -1,6 +1,6 @@
 //! # nxrt
 //!
-//! A Rust inference runtime for generative AI models built on ONNX Runtime.
+//! A Rust inference runtime for generative AI models using ONNX graphs.
 //!
 //! Reference implementation of the ONNX inference metadata standard
 //! ([onnx/onnx#8184](https://github.com/onnx/onnx/issues/8184)).
@@ -28,12 +28,11 @@ pub mod serving {
 }
 
 /// Advanced lower-level crate access for embedders needing direct control over
-/// internal engine, ORT, KV, metadata, preprocessing, or scheduler APIs.
+/// internal engine, KV, metadata, preprocessing, or scheduler APIs.
 pub mod advanced {
     pub use nxrt_engine as engine;
     pub use nxrt_kv as kv;
     pub use nxrt_metadata as metadata;
-    pub use nxrt_ort as ort;
     pub use nxrt_preprocess as preprocess;
     pub use nxrt_scheduler as scheduler;
 }
