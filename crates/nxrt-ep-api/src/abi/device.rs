@@ -512,7 +512,7 @@ pub(super) struct DeviceScratch {
     info: *const ort::OrtMemoryInfo,
     live: HashSet<*mut c_void>,
     buffers: Vec<DeviceBuffer>,
-    replay: Option<(Rc<DeviceBuffer>, bool)>,
+    replay: Option<replay::ScratchLoans>,
 }
 
 impl DeviceScratch {
@@ -528,15 +528,10 @@ impl DeviceScratch {
                 "scratch memory descriptor differs from the registered device; request scratch on this invocation's device",
             ));
         }
-        if let Some((storage, used)) = &mut self.replay {
-            if *used || bytes > storage.len || !self.live.insert(storage.token) {
-                return Err(kernel_error(format!(
-                    "retained scratch request of {bytes} bytes is not the single distinct allocation within its {}-byte budget; recreate the plan with a supported route and sufficient logical capacity",
-                    storage.len
-                )));
-            }
-            *used = true;
-            return Ok(storage.token);
+        if self.replay.is_some() {
+            return Err(kernel_error(
+                "retained Device scratch must name its compiled slot and dtype; use the active Native replay scratch callback",
+            ));
         }
         let buffer = self.allocator.allocate(
             &TensorSpec {
@@ -550,6 +545,28 @@ impl DeviceScratch {
         let token = buffer.token;
         self.buffers.push(buffer);
         Ok(token)
+    }
+
+    pub(super) fn allocate_replay(
+        &mut self,
+        info: *const ort::OrtMemoryInfo,
+        slot: usize,
+        onnx_dtype: i32,
+        bytes: usize,
+    ) -> Result<*mut c_void> {
+        if memory_info::identity(info)
+            .is_none_or(|identity| Some(identity) != memory_info::identity(self.info))
+        {
+            return Err(kernel_error(
+                "retained scratch descriptor is not from the exact Device; use the compiled invocation's device",
+            ));
+        }
+        let replay = self.replay.as_mut().ok_or_else(|| {
+            kernel_error(
+                "no retained scratch authorizes this Compute call; use a prepared replay slot",
+            )
+        })?;
+        replay.take(slot, onnx_dtype, bytes, &mut self.live)
     }
 }
 
@@ -1929,6 +1946,7 @@ mod tests {
         }
         unsafe extern "C" fn free(_: *mut ort::OrtAllocator, data: *mut c_void) {
             let value = unsafe { Box::from_raw(data.cast::<u32>()) };
+            DEVICE_FREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if *value == SCRATCH_MARKER {
                 SCRATCH_FREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1969,6 +1987,7 @@ mod tests {
             scratch: *mut u32,
             producer: *mut u32,
             recording: *const u32,
+            rejected_before_scratch: bool,
         }
         unsafe extern "C" fn handle(raw: *mut ort::OrtSyncStreamImpl) -> *mut c_void {
             raw.cast()
@@ -1989,7 +2008,9 @@ mod tests {
                     return ptr::null_mut();
                 }
             }
-            if scratch.is_null() || unsafe { *scratch } != SCRATCH_MARKER {
+            if !unsafe { (*raw.cast::<Stream>()).rejected_before_scratch }
+                && (scratch.is_null() || unsafe { *scratch } != SCRATCH_MARKER)
+            {
                 return status_error("fake compute scratch was not retained through flush");
             }
             if pending[0].is_null() {
@@ -2026,6 +2047,7 @@ mod tests {
                     scratch: ptr::null_mut(),
                     producer: ptr::null_mut(),
                     recording: ptr::null(),
+                    rejected_before_scratch: false,
                 }))
                 .cast();
             }
@@ -2040,6 +2062,8 @@ mod tests {
         static STATE_RELEASES: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
         static SCRATCH_FREES: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        static DEVICE_FREES: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
         static FLUSHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         static FAIL_FLUSH: std::sync::atomic::AtomicBool =
@@ -2293,19 +2317,45 @@ mod tests {
                 if !status.is_null() {
                     return status;
                 }
-                let mut scratch = ptr::null_mut();
-                let status =
-                    api.KernelContext_GetScratchBuffer.unwrap()(ctx, descriptor, 4, &mut scratch);
-                if !status.is_null() {
-                    return status;
-                }
-                *scratch.cast::<u32>() = SCRATCH_MARKER;
-                *host_data.cast::<u32>() = *seed_data.cast::<u32>();
+                let token = *seed_data.cast::<u32>();
+                *host_data.cast::<u32>() = token;
                 (*stream).recording = state.cast();
-                (*stream).scratch = scratch.cast();
                 (*stream).pending = [host_data.cast(), ptr::null_mut()];
-                if *seed_data.cast::<u32>() == 99 {
+                (*stream).rejected_before_scratch = token == 92;
+                let scratch =
+                    match super::super::device_submission::ReplayScratchAllocator::discover(
+                        api, ctx,
+                    ) {
+                        Ok(allocator) => allocator,
+                        Err(error) => return status_error(&error),
+                    };
+                if token == 92 {
+                    return match scratch.allocate(descriptor, 1, DataType::Uint8.to_onnx(), 1) {
+                        Ok(_) => status_error("mock unexpectedly accepted swapped scratch"),
+                        Err(error) => status_error(&error),
+                    };
+                }
+                let first = match scratch.allocate(descriptor, 0, DataType::Uint32.to_onnx(), 4) {
+                    Ok(ptr) => ptr,
+                    Err(error) => return status_error(&error),
+                };
+                *first.cast::<u32>() = SCRATCH_MARKER;
+                (*stream).scratch = first.cast();
+                if token == 99 {
                     return status_error("fake retained Compute failed after partial recording");
+                }
+                if token != 90 {
+                    let (slot, dtype, bytes) = match token {
+                        91 => (0, DataType::Uint32, 4),
+                        93 => (1, DataType::Uint8, 2),
+                        94 => (1, DataType::Bool, 1),
+                        _ => (1, DataType::Uint8, 1),
+                    };
+                    match scratch.allocate(descriptor, slot, dtype.to_onnx(), bytes) {
+                        Ok(second) if second != first => {}
+                        Ok(_) => return status_error("mock typed scratch ports alias"),
+                        Err(error) => return status_error(&error),
+                    }
                 }
                 let len = super::super::ffi_helpers::ort_value_from_ptr(prior).byte_len();
                 let status = api.KernelContext_GetOutput.unwrap()(
@@ -2323,7 +2373,7 @@ mod tests {
                     return status;
                 }
                 ptr::copy_nonoverlapping(prior_data.cast::<u8>(), successor_data.cast::<u8>(), len);
-                *successor_data.cast::<u8>().add(len) = *seed_data.cast::<u32>() as u8;
+                *successor_data.cast::<u8>().add(len) = token as u8;
             }
             REPLAY_CALLS.with_borrow_mut(|calls| {
                 calls.push((
@@ -2736,6 +2786,7 @@ mod tests {
             inputs: vec![
                 scalar.clone(),
                 shape("past".into(), DataType::Uint8, vec![Dim::Symbolic(past)]),
+                shape("mask".into(), DataType::Uint8, vec![3.into()]),
             ],
             outputs: vec![
                 scalar,
@@ -2757,24 +2808,37 @@ mod tests {
                 .contains("does not authorize retained replay"),
             "{error}"
         );
+        let scratch = [
+            crate::device_recording::ReplayScratchSpec {
+                slot: 0,
+                source_input: 0,
+                onnx_dtype: DataType::Uint32.to_onnx(),
+            },
+            crate::device_recording::ReplayScratchSpec {
+                slot: 1,
+                source_input: 0,
+                onnx_dtype: DataType::Uint8.to_onnx(),
+            },
+        ];
         let mut replay =
-            replay::prepare_authorized(&compiled, &[0, 1], &capacity, &[(1, 1)], 0, 1).unwrap();
+            replay::prepare_authorized(&compiled, &[0, 1], &capacity, &[(1, 1)], &scratch).unwrap();
         let input = |value: u32| value.to_ne_bytes();
+        let mask = Some(&[1u8, 2, 3][..]);
         assert!(
             replay
-                .run(&[Some(&input(9)), None], &bindings(1, 2))
+                .run(&[Some(&input(9)), None, mask], &bindings(1, 2))
                 .is_err()
         );
         assert!(
             replay
-                .run(&[Some(&input(9)), Some(&[])], &bindings(0, 1))
+                .run(&[Some(&input(9)), Some(&[]), mask], &bindings(0, 1))
                 .is_err()
         );
         REPLAY_CALLS.with_borrow(|calls| assert!(calls.is_empty()));
         for p in 0..3 {
             let bytes = input(p as u32 + 1);
             let result = replay
-                .run(&[Some(&bytes), None], &bindings(p, p + 1))
+                .run(&[Some(&bytes), None, mask], &bindings(p, p + 1))
                 .unwrap();
             assert_eq!(result[1].as_deref().unwrap(), &([1, 2, 3][..p + 1]));
         }
@@ -2797,9 +2861,22 @@ mod tests {
             assert_eq!((old0, new0), (new1, old1));
             assert!(first.generation < second.generation && second.generation < third.generation);
         });
+        for (mode, expected) in [
+            (90, "only 1 of 2 compiled scratch slots"),
+            (91, "next compiled slot is 1"),
+            (92, "next compiled slot is 0"),
+            (93, "1 logical bytes"),
+            (94, "expected Uint8"),
+        ] {
+            let error = replay
+                .run(&[Some(&input(mode)), None, mask], &bindings(3, 4))
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{mode}: {error}");
+            assert_eq!(compiled.calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+        }
         let releases = STATE_RELEASES.load(std::sync::atomic::Ordering::Relaxed);
         let rejected = replay
-            .run(&[Some(&input(99)), None], &bindings(3, 4))
+            .run(&[Some(&input(99)), None, mask], &bindings(3, 4))
             .unwrap_err();
         assert!(
             rejected
@@ -2813,13 +2890,14 @@ mod tests {
         );
         let releases = releases + 1;
         let frees = SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed);
+        let device_frees = DEVICE_FREES.load(std::sync::atomic::Ordering::Relaxed);
         FAIL_FLUSH.store(true, std::sync::atomic::Ordering::Relaxed);
-        let failed = replay.run(&[Some(&input(99)), None], &bindings(3, 4));
+        let failed = replay.run(&[Some(&input(99)), None, mask], &bindings(3, 4));
         FAIL_FLUSH.store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(failed.unwrap_err().to_string().contains("quarantined"));
         assert!(
             replay
-                .run(&[Some(&input(4)), None], &bindings(3, 4))
+                .run(&[Some(&input(4)), None, mask], &bindings(3, 4))
                 .unwrap_err()
                 .to_string()
                 .contains("quarantined")
@@ -2835,6 +2913,11 @@ mod tests {
             SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed),
             frees,
             "both scratch banks stay pinned on unknown completion"
+        );
+        assert_eq!(
+            DEVICE_FREES.load(std::sync::atomic::Ordering::Relaxed),
+            device_frees,
+            "none of the two-bank backing is freed without a fence"
         );
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {

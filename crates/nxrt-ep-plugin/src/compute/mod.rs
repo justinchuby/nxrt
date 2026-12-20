@@ -540,20 +540,34 @@ fn attach_mapped_inputs<'a>(
 }
 
 impl ExportedComputeInfo {
-    /// The initial retained Device profile has one scratch value, whose size
-    /// the first compiled entry can bound from its single boundary operand.
+    /// Count the entire routed scratch boundary of the aggregate plan.
     #[doc(hidden)]
-    pub fn replay_scratch_source(&self) -> Option<usize> {
+    pub fn replay_scratch_count(&self) -> Option<usize> {
         let routing = self.routing.as_ref()?;
-        if !self.device_recording || routing.num_intermediate_buffers != 1 {
-            return None;
-        }
+        self.device_recording
+            .then_some(routing.num_intermediate_buffers)
+    }
 
+    /// A provider-certified entry whose intermediate preserves the element
+    /// count of its sole public input can bind one typed scratch port.
+    #[doc(hidden)]
+    pub fn replay_scratch_source(
+        &self,
+        entry: usize,
+    ) -> Option<nxrt_ep_api::device_recording::ReplayScratchSpec> {
+        let routing = self.routing.as_ref()?;
         match (
-            routing.input_sources.first()?.as_slice(),
-            routing.output_sinks.first()?.as_slice(),
+            routing.input_sources.get(entry)?.as_slice(),
+            routing.output_sinks.get(entry)?.as_slice(),
+            self.entries.get(entry)?.output_dtypes.as_slice(),
         ) {
-            ([NodeInputSource::Ort(input)], [NodeOutputSink::Buffer(0)]) => Some(*input),
+            ([NodeInputSource::Ort(input)], [NodeOutputSink::Buffer(slot)], [dtype]) => {
+                Some(nxrt_ep_api::device_recording::ReplayScratchSpec {
+                    slot: *slot,
+                    source_input: *input,
+                    onnx_dtype: dtype.to_onnx(),
+                })
+            }
             _ => None,
         }
     }
@@ -1879,6 +1893,8 @@ unsafe extern "C" fn compute_execute(
             return fail_status("Compute: host ORT API not available");
         }
         let api_ref = unsafe { &*api };
+        let mut replay_scratch = None;
+        let mut replay_scratch_requests = 0;
         if exported.device_recording {
             if exported.routing.is_none() {
                 return fail_status(
@@ -1919,6 +1935,16 @@ unsafe extern "C" fn compute_execute(
                 }
             }
             if let (Some(binding), Some(recording)) = (replay, device_recording.as_mut()) {
+                // SAFETY: v2 just certified this Native context as retained.
+                match unsafe {
+                    nxrt_ep_api::abi::device_submission::ReplayScratchAllocator::discover(
+                        api_ref,
+                        kernel_context,
+                    )
+                } {
+                    Ok(allocator) => replay_scratch = Some(allocator),
+                    Err(error) => return fail_status(&error),
+                }
                 // SAFETY: Native owns this state, graph and all backing. It
                 // does not issue a new attempt until the prior one is fenced.
                 if let Err(error) = unsafe { recording.begin_replay(binding) } {
@@ -2900,9 +2926,21 @@ unsafe extern "C" fn compute_execute(
                         let (storage, device) = match intermediate_scratch {
                             Some(mem_info) => {
                                 match unsafe {
-                                    alloc_scratch(api_ref, kernel_context, mem_info, byte_len)
+                                    if let Some(replay) = &replay_scratch {
+                                        replay.allocate(
+                                            mem_info,
+                                            buf_idx,
+                                            dtype.to_onnx(),
+                                            byte_len,
+                                        )
+                                    } else {
+                                        alloc_scratch(api_ref, kernel_context, mem_info, byte_len)
+                                    }
                                 } {
                                     Ok(ptr) => {
+                                        if replay_scratch.is_some() {
+                                            replay_scratch_requests += 1;
+                                        }
                                         let device = match unsafe {
                                             crate::kernel_ctx::device_from_memory_info(
                                                 api_ref,
@@ -3700,6 +3738,13 @@ unsafe extern "C" fn compute_execute(
         if status.is_null()
             && let Some(recording) = device_recording.as_deref_mut()
         {
+            if replay_scratch.is_some()
+                && exported.replay_scratch_count() != Some(replay_scratch_requests)
+            {
+                return fail_status(
+                    "Compute: retained recording did not acquire the complete compiled scratch route; do not enqueue the incomplete graph",
+                );
+            }
             // SAFETY: The complete plan recorded without submission. Native
             // flushes this certified stream before returning outputs or releasing
             // State and bindings; it quarantines them on unknown completion.

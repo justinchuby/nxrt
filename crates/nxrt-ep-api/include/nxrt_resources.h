@@ -139,16 +139,32 @@ typedef struct NxrtDeviceReplayStatePair {
   size_t present;
 } NxrtDeviceReplayStatePair;
 
+/* v3 (explicit version 3 lookup) acquires an already-owned scratch slot in
+ * compiled order. Dtype and bytes describe the logical view, not capacity.
+ * The address must not escape the certified replay recording. */
+typedef struct NxrtDeviceReplayScratchApi {
+  uint32_t struct_size;
+  uint32_t version;
+  OrtStatus* (*allocate)(const OrtKernelContext*, const OrtMemoryInfo*,
+                         size_t slot, int32_t dtype, size_t bytes, void**);
+} NxrtDeviceReplayScratchApi;
+typedef struct NxrtDeviceReplayScratchSpec {
+  size_t slot;
+  size_t source_input;
+  int32_t onnx_dtype;
+} NxrtDeviceReplayScratchSpec;
+
 /* An optional export from the compiled plugin image:
- * uint8_t nxrt_query_retained_device_v1(const OrtNodeComputeInfo*,
+ * uint8_t nxrt_query_retained_device_v2(const OrtNodeComputeInfo*,
  *                                      const NxrtDeviceReplayStatePair*,
  *                                      size_t pair_count,
- *                                      size_t* scratch_input,
- *                                      size_t* scratch_divisor);
- * Return 1 only for the exact compiled graph-only plan, with one internal
- * scratch allocation bounded by the ceiling bytes of the designated input
- * divided by the nonzero divisor. The requested pairs must match the entire
- * compiled carry boundary. No retained allocations or Compute call
+ *                                      NxrtDeviceReplayScratchSpec* scratch,
+ *                                      size_t* scratch_count);
+ * Return 1 only for the exact compiled graph-only plan and complete carry
+ * boundary. scratch_count's input is writable array capacity, its output
+ * is the complete ordered scratch route (at most pair_count entries).
+ * Each scratch dtype and source
+ * input determine physical capacity and runtime logical bytes. No retained allocations or Compute call
  * may precede this authorization.
  */
 #ifdef __cplusplus
