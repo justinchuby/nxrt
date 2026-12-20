@@ -1349,6 +1349,25 @@ mod tests {
     }
 
     #[test]
+    fn empty_cache_uses_a_single_typed_fill() -> Result<()> {
+        for dtype in [DataType::Float16, DataType::BFloat16, DataType::Float32] {
+            let mut g = builder();
+            let mut op = g.ops();
+            let y = crate::nn::zeros(&mut op, Input::Ints(&[1, 2, 0, 8]), dtype)?;
+            assert_eq!(op.type_info(&y)?.unwrap().dtype, dtype);
+            assert_eq!(g.graph.num_nodes(), 1);
+            let n = g.graph.nodes().values().next().unwrap();
+            assert_eq!(n.op_type, "ConstantOfShape");
+            if dtype != DataType::Float32 {
+                assert!(
+                    matches!(n.attr("value"), Some(Attribute::Tensor(t)) if t.dtype==dtype && t.data==[0,0] && t.dims==[1])
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn known_f32_cast_reuses_edge_and_preserves_narrowing_round_trip() -> Result<()> {
         let mut graph = builder();
         let x = graph.input("x", DataType::Float32, vec![3.into()])?;
