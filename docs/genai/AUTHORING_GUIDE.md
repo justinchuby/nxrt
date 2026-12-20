@@ -612,6 +612,24 @@ and decoder calls on long songs. Check playback stalls over several
 windows under the expected concurrency. A change in window size can
 change the audio. Use a separate serial PCM reference for each schedule.
 
+#### Export precision
+
+Keep each checkpoint weight in its original dtype across slicing, packing and
+transposition. Reject unsupported source types. The ACE exporter requires
+`--allow-fp32 "ACE state and PCM contracts"` because its workflow uses FP32
+activations, recurrent state and audio. This opt-in also permits existing FP32
+weights. It never authorizes changing a weight's precision. The reason is
+recorded in ONNX metadata as `nxrt.export.fp32_reason`.
+
+New Python checkpoint exporters should use
+[`export_precision`](../../scripts/export_precision.py). Register the CLI option
+with `add_precision_argument`, enter `export_scope(args.allow_fp32)`, record
+the checkpoint dtype with `record_source`, then use `save_model` or
+`save_package`. Check all components before publishing a package. Keep
+activation casts separate from checkpoint storage. Run
+`python -m unittest discover -s scripts -p 'test_*export_precision.py'`
+in the exporter environment.
+
 #### Keeping repeated graph calls together
 
 A Native workflow can ask workers sharing one loaded model to finish a

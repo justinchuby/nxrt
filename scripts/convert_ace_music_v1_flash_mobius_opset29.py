@@ -32,7 +32,6 @@ import onnx_ir as ir
 import torch
 from onnx_ir import tensor_adapters
 from onnxscript import GraphBuilder, OpBuilder, nn
-from safetensors import safe_open
 
 from mobius._build_context import build_context
 from mobius._configs import ArchitectureConfig
@@ -49,9 +48,9 @@ from mobius.components._rotary_embedding import (  # noqa: E402
 from mobius.models.qwen35 import Qwen35DecoderLayer
 
 if __package__:
-    from . import ace_music_generation
+    from . import ace_music_generation, export_precision
 else:
-    import ace_music_generation
+    import ace_music_generation, export_precision
 
 OPSET = 29
 IR_VERSION = 14
@@ -80,7 +79,11 @@ def map_safetensors(path: Path) -> dict[str, torch.Tensor]:
         warnings.simplefilter("ignore", UserWarning)
         for name, entry in header.items():
             begin, end = (8 + length + offset for offset in entry["data_offsets"])
+            if entry["dtype"] not in dtypes:
+                raise ValueError(f"{path} weight {name}: unsupported {entry['dtype']}. Add native support before export.")
             dtype = dtypes[entry["dtype"]]
+            if dtype == torch.float32:
+                export_precision.require_fp32(f"{path} weight {name!r}")
             if end == begin:
                 tensors[name] = torch.empty(entry["shape"], dtype=dtype)
                 continue
@@ -139,6 +142,8 @@ def _normalize_to_standard_opset29(model: ir.Model) -> ir.Model:
                                 const_value=ir.tensor(t_arr, name=f"{inp.name}_T"),
                             )
                             graph.initializers.pop(inp.name, None)
+                            if "checkpoint_dtype" in inp.meta:
+                                export_precision.record_source(t_val, inp.meta["checkpoint_dtype"])
                             graph.register_initializer(t_val)
                             ir.convenience.replace_all_uses_with(out, t_val)
                             to_remove.append(node)
@@ -151,19 +156,85 @@ def _normalize_to_standard_opset29(model: ir.Model) -> ir.Model:
     return model
 
 
+def _source_tensor(name: str, source: torch.Tensor):
+    tensor = tensor_adapters.TorchTensor(source.detach().cpu().contiguous(), name=name)
+    return tensor
+
+
+def _initializer(gb: GraphBuilder, name: str, source: torch.Tensor) -> ir.Value:
+    tensor = _source_tensor(name, source)
+    value = ir.val(name, const_value=tensor)
+    export_precision.record_source(value, tensor_adapters.from_torch_dtype(source.dtype))
+    gb.graph.register_initializer(value)
+    return value
+
+
+def _match_weight_operands(graph: ir.Graph) -> None:
+    """Keep FP32 workflow boundaries. Cast activations, never the checkpoint matrices."""
+    # GraphBuilder inferred intermediate types before the activation boundaries
+    # existed. Let ONNX re-infer them, preserving public state and I/O contracts.
+    for node in graph:
+        for output in node.outputs:
+            if not output.is_graph_output() and output.dtype in (ir.DataType.BFLOAT16, ir.DataType.FLOAT16):
+                output.type = None
+                output.shape = None
+    for node in list(graph):
+        weights = [
+            value for value in node.inputs if value is not None and value.is_initializer()
+            and value.dtype in (ir.DataType.BFLOAT16, ir.DataType.FLOAT16)
+        ]
+        if not weights or node.op_type == "Cast":
+            continue
+        dtype = weights[0].dtype
+        # Only the data port of a gather/slice is floating. Attention's mask and
+        # sequence length have independent types. CastLike already selects its type.
+        if node.op_type in ("Gather", "Slice", "Transpose", "Exp", "Softplus"):
+            ports = ()
+        elif node.op_type == "CastLike":
+            if node.inputs[1] not in weights:
+                continue
+            ports = ()
+        elif node.op_type == "Attention":
+            ports = (0, 1, 2)
+        elif node.op_type in ("Add", "Mul", "MatMul", "Conv", "ConvTranspose", "CausalConvWithState", "Concat"):
+            ports = range(len(node.inputs))
+        else:
+            raise ValueError(
+                f"{node.op_type} consumes {weights[0].name} ({dtype}). "
+                "Declare the operator's native data ports before exporting."
+            )
+        for index in ports:
+            value = node.inputs[index]
+            if value is None or (value.is_initializer() and value.dtype == dtype):
+                continue
+            if value.is_initializer() and value.dtype != dtype:
+                # Scalar literals such as the offset in OffsetRMSNorm are generated
+                # by the builder. Never reconcile two different source weights.
+                if "checkpoint_dtype" in value.meta or value.const_value.size != 1:
+                    raise ValueError(
+                        f"{node.op_type} weights {weights[0].name} ({dtype}) and "
+                        f"{value.name} ({value.dtype}) need matching types. "
+                        "Use a mixed-type operator or compatible checkpoint."
+                    )
+            cast = ir.node("Cast", [value], {"to": int(dtype)})
+            graph.insert_before(node, cast)
+            node.replace_input_with(index, cast.outputs[0])
+        for output in node.outputs:
+            if not output.uses() and not output.is_graph_output():
+                continue
+            name = output.name
+            output.name = f"{name}_native"
+            output.type = ir.TensorType(dtype)
+            restored = ir.val(name, dtype=ir.DataType.FLOAT, shape=output.shape)
+            output.replace_all_uses_with(restored, replace_graph_outputs=True)
+            graph.insert_after(node, ir.node("Cast", [output], {"to": int(ir.DataType.FLOAT)}, outputs=[restored]))
+
+
 def _save_model_external(model: ir.Model, path: Path, *, check: bool = True) -> None:
     """Save an ir.Model to `path` with weights in `<stem>.onnx.data`."""
     _normalize_to_standard_opset29(model)
-    data_name = f"{path.name}.data"
-    data_path = path.parent / data_name
-    if data_path.exists():
-        data_path.unlink()
-    ir.save(
-        model,
-        str(path),
-        external_data=data_name,
-        size_threshold_bytes=1024,
-    )
+    _match_weight_operands(model.graph)
+    export_precision.save_model(model, path, external=True, size_threshold_bytes=1024)
     if check:
         # Validate ONNX graph structure & opset 29 schema via onnx.checker on file path.
         onnx.checker.check_model(str(path), full_check=True)
@@ -174,7 +245,6 @@ def _bind_module_weights(
     state: dict[str, torch.Tensor],
     *,
     prefix: str = "",
-    dtype: torch.dtype = torch.float32,
 ) -> None:
     """Populate `onnxscript.nn.Parameter` values on `module` from `state`."""
     missing = []
@@ -185,11 +255,12 @@ def _bind_module_weights(
                 continue
             missing.append(full_key)
             continue
-        t = state[full_key].detach().to(dtype=dtype, device="cpu").contiguous()
+        tensor = _source_tensor(full_key, state[full_key])
         param.name = full_key
-        param.type = ir.TensorType(ir.DataType.FLOAT if dtype == torch.float32 else ir.DataType.BFLOAT16)
-        param.shape = ir.Shape(list(t.shape))
-        param.const_value = tensor_adapters.TorchTensor(t, name=full_key)
+        param.type = ir.TensorType(tensor.dtype)
+        param.shape = tensor.shape
+        param.const_value = tensor
+        export_precision.record_source(param, tensor_adapters.from_torch_dtype(state[full_key].dtype))
     if missing:
         raise KeyError(f"Missing {len(missing)} weights (first 8: {missing[:8]})")
 
@@ -316,23 +387,16 @@ def export_audio_decoder(snapshot: Path, out_dir: Path) -> Path:
     hop = int(cfg.get("hop_size", 480))
     spl = int(cfg.get("samples_per_latent", 1920))
 
-    with safe_open(str(dec_dir / "weights.safetensors"), framework="numpy") as f:
-        w = {k: f.get_tensor(k).astype(np.float32, copy=False) for k in f.keys()}
+    w = map_safetensors(dec_dir / "weights.safetensors")
 
     gb, op = _start_builder("ace_music_audio_decoder")
 
-    def const_init(name: str, arr: np.ndarray) -> ir.Value:
+    def const_init(name: str, arr: np.ndarray | torch.Tensor) -> ir.Value:
         if name in gb.graph.initializers:
             return gb.graph.initializers[name]
-        arr = np.ascontiguousarray(arr)
-        v = ir.val(
-            name=name,
-            type=ir.TensorType(ir.DataType.FLOAT),
-            shape=ir.Shape(arr.shape),
-            const_value=ir.tensor(arr, name=name),
-        )
-        gb.graph.register_initializer(v)
-        return v
+        if isinstance(arr, np.ndarray):
+            arr = torch.from_numpy(np.ascontiguousarray(arr))
+        return _initializer(gb, name, arr)
 
     def snake1d(x: ir.Value, prefix: str) -> ir.Value:
         a = const_init(f"{prefix}.alpha", w[f"{prefix}.alpha"].reshape(1, -1, 1))
@@ -369,7 +433,7 @@ def export_audio_decoder(snapshot: Path, out_dir: Path) -> Path:
         # Main path: act -> conv1(3x3, pad=1) -> act -> transposed_conv
         h = snake2d(x, f"{prefix}.act")
         # Saved conv2d weight is OHWI -> permute(0, 3, 1, 2) = OIHW
-        c1w = const_init(f"{prefix}.conv1.weight", np.transpose(w[f"{prefix}.conv1.weight"], (0, 3, 1, 2)))
+        c1w = const_init(f"{prefix}.conv1.weight", w[f"{prefix}.conv1.weight"].permute(0, 3, 1, 2))
         c1b = const_init(f"{prefix}.conv1.bias", w[f"{prefix}.conv1.bias"])
         h = op.Conv(h, c1w, c1b, kernel_shape=[3, 3], pads=[1, 1, 1, 1])
 
@@ -379,7 +443,7 @@ def export_audio_decoder(snapshot: Path, out_dir: Path) -> Path:
         # Saved ConvTranspose2d weight is [out_c, kt, kf, in_c] -> permute(3, 0, 1, 2) = [in_c, out_c, kt, kf]
         tcw = const_init(
             f"{prefix}.transposed_conv.weight",
-            np.transpose(w[f"{prefix}.transposed_conv.weight"], (3, 0, 1, 2)),
+            w[f"{prefix}.transposed_conv.weight"].permute(3, 0, 1, 2),
         )
         tcb = const_init(f"{prefix}.transposed_conv.bias", w[f"{prefix}.transposed_conv.bias"])
         h = op.ConvTranspose(h, tcw, tcb, kernel_shape=[kt, kf], strides=[ts, fs], pads=[pt, pf, pt, pf])
@@ -429,7 +493,7 @@ def export_audio_decoder(snapshot: Path, out_dir: Path) -> Path:
         z_lr = decoder_block(z_lr, f"decoder_stream.{idx}", stride, has_shortcut=has_sc)
 
     # output_conv: 7x7 pad=3, saved as OHWI [2, 7, 7, C0] -> OIHW [2, C0, 7, 7]
-    ocw = const_init("output_conv.weight", np.transpose(w["output_conv.weight"], (0, 3, 1, 2)))
+    ocw = const_init("output_conv.weight", w["output_conv.weight"].permute(0, 3, 1, 2))
     ocb = const_init("output_conv.bias", w["output_conv.bias"])
     stereo_spec = op.Conv(z_lr, ocw, ocb, kernel_shape=[7, 7], pads=[3, 3, 3, 3])  # [2*B, 2, T_stft, 2048]
 
@@ -514,14 +578,8 @@ def export_text_encoder(
         gb.graph.register_initializer(cos_cache)
         gb.graph.register_initializer(sin_cache)
 
-        embed_w = dit_tensors[f"{prefix}.embed_tokens.weight"].to(torch.float32).contiguous()
-        embed_val = ir.val(
-            name=f"{prefix}.embed_tokens.weight",
-            type=ir.TensorType(ir.DataType.FLOAT),
-            shape=ir.Shape(list(embed_w.shape)),
-            const_value=tensor_adapters.TorchTensor(embed_w, name=f"{prefix}.embed_tokens.weight"),
-        )
-        gb.graph.register_initializer(embed_val)
+        embed_name = f"{prefix}.embed_tokens.weight"
+        embed_val = _initializer(gb, embed_name, dit_tensors[embed_name])
 
         input_ids = _add_input(gb, "input_ids", ir.DataType.INT64, ["batch", "text_seq"])
         seq_len = op.Squeeze(op.Shape(input_ids, start=1, end=2), op.Constant(value_ints=[0]))
@@ -554,22 +612,11 @@ def export_dit_prepare(dit_tensors: dict[str, torch.Tensor], out_dir: Path, *, m
     print("[3a/5] Exporting dit_prepare.onnx (opset 29)...")
     gb, op = _start_builder("ace_music_dit_prepare")
 
-    def init_f32(name: str, t: torch.Tensor) -> ir.Value:
-        t = t.detach().to(torch.float32).contiguous()
-        v = ir.val(
-            name=name,
-            type=ir.TensorType(ir.DataType.FLOAT),
-            shape=ir.Shape(list(t.shape)),
-            const_value=tensor_adapters.TorchTensor(t, name=name),
-        )
-        gb.graph.register_initializer(v)
-        return v
-
     def linear(x: ir.Value, key: str, *, has_bias: bool = True) -> ir.Value:
-        w = init_f32(f"{key}.weight_T", dit_tensors[f"{key}.weight"].to(torch.float32).T.contiguous())
+        w = _initializer(gb, f"{key}.weight_T", dit_tensors[f"{key}.weight"].T)
         y = op.MatMul(x, w)
         if has_bias:
-            b = init_f32(f"{key}.bias", dit_tensors[f"{key}.bias"])
+            b = _initializer(gb, f"{key}.bias", dit_tensors[f"{key}.bias"])
             y = op.Add(y, b)
         return y
 
@@ -580,11 +627,12 @@ def export_dit_prepare(dit_tensors: dict[str, torch.Tensor], out_dir: Path, *, m
     # prefix_h = [prompt_proj(prompt), lyric_proj(lyric), null_token]
     p_h = linear(prompt_in, "model.prompt_proj")
     l_h = linear(lyric_in, "model.lyric_proj")
-    null_tok = init_f32("model.vocal_ref_encoder.null_token", dit_tensors["model.vocal_ref_encoder.null_token"])
+    null_tok = _initializer(gb, "model.vocal_ref_encoder.null_token", dit_tensors["model.vocal_ref_encoder.null_token"])
     prefix_h = op.Concat(p_h, l_h, null_tok, axis=1)
 
     # music_h = ace_music_token_proj(ace_music_token_embed(music_tokens))
-    tok_emb_tbl = init_f32(
+    tok_emb_tbl = _initializer(
+        gb,
         "model.embeddings.ace_music_token_embed.weight",
         dit_tensors["model.embeddings.ace_music_token_embed.weight"],
     )
@@ -594,15 +642,15 @@ def export_dit_prepare(dit_tensors: dict[str, torch.Tensor], out_dir: Path, *, m
     # static_tail = [src_proj(silence[:frames]), mask_embed(ones), time_embed(marks)]
     frames = op.Shape(music_tokens, start=0, end=1)
     frames_s = op.Squeeze(frames, op.Constant(value_ints=[0]))
-    silence_tbl = init_f32("silence_latents", dit_tensors["silence_latents"][0, :max_frames])
+    silence_tbl = _initializer(gb, "silence_latents", dit_tensors["silence_latents"][0, :max_frames])
     source = op.Slice(silence_tbl, op.Constant(value_ints=[0]), frames, op.Constant(value_ints=[0]))
     src_emb = linear(source, "model.src_proj")
 
-    mask_tbl = init_f32("model.embeddings.mask_embed.weight", dit_tensors["model.embeddings.mask_embed.weight"])
+    mask_tbl = _initializer(gb, "model.embeddings.mask_embed.weight", dit_tensors["model.embeddings.mask_embed.weight"])
     ones_idx = op.ConstantOfShape(frames, value=ir.tensor(np.array([1], dtype=np.int64)))
     mask_emb = op.Gather(mask_tbl, ones_idx, axis=0)
 
-    time_tbl = init_f32("model.embeddings.time_embed.weight", dit_tensors["model.embeddings.time_embed.weight"])
+    time_tbl = _initializer(gb, "model.embeddings.time_embed.weight", dit_tensors["model.embeddings.time_embed.weight"])
     time_max = int(dit_tensors["model.embeddings.time_embed.weight"].shape[0]) - 1
     pos = op.Range(op.Constant(value_int=0), frames_s, op.Constant(value_int=1))
     c5 = op.Constant(value_int=5)
@@ -765,22 +813,11 @@ def export_dit_step(dit_tensors: dict[str, torch.Tensor], dit_cfg: dict, out_dir
         gb.graph.register_initializer(cos_cache)
         gb.graph.register_initializer(sin_cache)
 
-        def init_f32(name: str, t: torch.Tensor) -> ir.Value:
-            t = t.detach().to(torch.float32).contiguous()
-            v = ir.val(
-                name=name,
-                type=ir.TensorType(ir.DataType.FLOAT),
-                shape=ir.Shape(list(t.shape)),
-                const_value=tensor_adapters.TorchTensor(t, name=name),
-            )
-            gb.graph.register_initializer(v)
-            return v
-
         def linear_2d(x: ir.Value, w_tensor: torch.Tensor, b_tensor: torch.Tensor | None, name: str) -> ir.Value:
-            wt = init_f32(f"{name}.weight_T", w_tensor.to(torch.float32).T.contiguous())
+            wt = _initializer(gb, f"{name}.weight_T", w_tensor.T)
             y = op.MatMul(x, wt)
             if b_tensor is not None:
-                b = init_f32(f"{name}.bias", b_tensor)
+                b = _initializer(gb, f"{name}.bias", b_tensor)
                 y = op.Add(y, b)
             return y
 
@@ -809,7 +846,7 @@ def export_dit_step(dit_tensors: dict[str, torch.Tensor], dit_cfg: dict, out_dir
         # TimestepEmbedding(time): sinusoidal [1, 256] -> Linear -> SiLU -> Linear -> [1, 1, 2048]
         half = 128
         freqs_np = np.exp(-math.log(10000.0) * np.arange(0, half, dtype=np.float32) / half)
-        freqs = init_f32("t_embed.freqs", torch.from_numpy(freqs_np[None, :]))
+        freqs = _initializer(gb, "t_embed.freqs", torch.from_numpy(freqs_np[None, :]))
         t_col = op.Unsqueeze(time_in, op.Constant(value_ints=[1]))  # [1, 1]
         angles = op.Mul(t_col, freqs)  # [1, 128]
         t_freq = op.Concat(op.Cos(angles), op.Sin(angles), axis=-1)  # [1, 256]
@@ -862,15 +899,18 @@ def export_dit_step(dit_tensors: dict[str, torch.Tensor], dit_cfg: dict, out_dir
 
                 # Refiner cross-attention on audio rows: query [1, frames, 2048] vs refiner_key/value [1, 16, 2048]
                 audio_q = op.Slice(query, audio_start, total_len, axis1)
-                rk = init_f32(
+                rk = _initializer(
+                    gb,
                     f"layers.{idx}.refiner_key",
                     dit_tensors[f"model.transformer.layers.{idx}.refiner_key"].unsqueeze(0),
                 )
-                rv = init_f32(
+                rv = _initializer(
+                    gb,
                     f"layers.{idx}.refiner_value",
                     dit_tensors[f"model.transformer.layers.{idx}.refiner_value"].unsqueeze(0),
                 )
-                rscale = init_f32(
+                rscale = _initializer(
+                    gb,
                     f"layers.{idx}.refiner_scale",
                     dit_tensors[f"model.transformer.layers.{idx}.refiner_scale"],
                 )
@@ -964,17 +1004,6 @@ def _build_lm_stage(
         gb.graph.register_initializer(cos_cache)
         gb.graph.register_initializer(sin_cache)
 
-        def init_f32(iname: str, t: torch.Tensor) -> ir.Value:
-            t = t.detach().to(torch.float32).contiguous()
-            v = ir.val(
-                name=iname,
-                type=ir.TensorType(ir.DataType.FLOAT),
-                shape=ir.Shape(list(t.shape)),
-                const_value=tensor_adapters.TorchTensor(t, name=iname),
-            )
-            gb.graph.register_initializer(v)
-            return v
-
         hidden_dim = arch.hidden_size
         kv_heads = arch.num_key_value_heads
         head_dim = arch.head_dim
@@ -987,16 +1016,16 @@ def _build_lm_stage(
         # Primary inputs per stage
         if stage == "prelude":
             input_ids = _add_input(gb, "input_ids", ir.DataType.INT64, ["batch", "sequence"])
-            embed_w = init_f32("embed_tokens.weight", lm_tensors["model.language_model.embed_tokens.weight"])
+            embed_w = _initializer(gb, "embed_tokens.weight", lm_tensors["model.language_model.embed_tokens.weight"])
             h = op.Gather(embed_w, input_ids, axis=0)
             seq_len_1d = op.Shape(input_ids, start=1, end=2)
         elif stage == "recurrent":
             state_in = _add_input(gb, "state_in", ir.DataType.FLOAT, ["batch", "sequence", hidden_dim])
             prelude_write = _add_input(gb, "prelude_write", ir.DataType.FLOAT, ["batch", "sequence", hidden_dim])
             # Exact ACE-Music-V1-Flash orthogonal injection (`loop_boundary.py::inject`)
-            step = torch.nn.functional.softplus(loop_tensors["dt_bias"].float())
-            decay_t = torch.exp(-step * loop_tensors["log_a"].float().exp())
-            decay_v = init_f32("loop.decay", decay_t)
+            step = op.Softplus(_initializer(gb, "loop.dt_bias", loop_tensors["dt_bias"]))
+            log_a = _initializer(gb, "loop.log_a", loop_tensors["log_a"])
+            decay_v = op.Exp(op.Mul(op.Neg(step), op.Exp(log_a)))
             eps_v = op.Constant(value_float=float(ortho_eps))
             retained = op.Mul(state_in, decay_v)
             axis_last = op.Constant(value_ints=[-1])
@@ -1058,10 +1087,9 @@ def _build_lm_stage(
         primary_outputs: list[ir.Value] = []
         if stage == "prelude":
             # Compute prelude_write = (h @ projection.T) * scale AND gather init_state[pos_ids]
-            step = torch.nn.functional.softplus(loop_tensors["dt_bias"].float())
-            proj_w_t = init_f32("loop.projection_T", loop_tensors["projection.weight"].float().T.contiguous())
-            scale_v = init_f32("loop.scale", step)
-            prelude_write = op.Mul(op.MatMul(h, proj_w_t), scale_v)
+            step = op.Softplus(_initializer(gb, "loop.dt_bias", loop_tensors["dt_bias"]))
+            proj_w_t = _initializer(gb, "loop.projection_T", loop_tensors["projection.weight"].T)
+            prelude_write = op.Mul(op.MatMul(h, proj_w_t), step)
             prelude_write.name = "hidden"
             prelude_write.type = ir.TensorType(ir.DataType.FLOAT)
             prelude_write.shape = ir.Shape(["batch", "sequence", hidden_dim])
@@ -1069,7 +1097,7 @@ def _build_lm_stage(
             # Match upstream seed-42 initial_state table: randn(24576, 2048, seed=42) / sqrt(2048)
             gen = torch.Generator(device="cpu").manual_seed(42)
             full_init = torch.randn(ace_music_generation.INITIAL_STATE_ROWS, hidden_dim, generator=gen) / math.sqrt(hidden_dim)
-            init_tbl = init_f32("loop.initial_state", full_init[:max_pos].contiguous())
+            init_tbl = _initializer(gb, "loop.initial_state", full_init[:max_pos].contiguous())
             init_state = op.Gather(init_tbl, pos_ids, axis=0)
             init_state.name = "init_state"
             init_state.type = ir.TensorType(ir.DataType.FLOAT)
@@ -1091,9 +1119,10 @@ def _build_lm_stage(
                 op.Constant(value_ints=[1]),
             )
             h_norm = final_norm(op, h_last)
-            lm_head_t = init_f32(
+            lm_head_t = _initializer(
+                gb,
                 "lm_head.weight_T",
-                lm_tensors["model.language_model.embed_tokens.weight"][music_ids].to(torch.float32).T.contiguous(),
+                lm_tensors["model.language_model.embed_tokens.weight"][music_ids].T,
             )
             logits = op.MatMul(h_norm, lm_head_t)
             logits.name = "logits"
@@ -1113,7 +1142,7 @@ def export_lm(snapshot: Path, out_dir: Path, *, max_pos: int = ace_music_generat
 
     lm_dir = snapshot / "lm"
     # The fixed-duration instrumental workflow can only select music codes.
-    # Restrict the tied output vocabulary before widening or transposing it.
+    # Restrict the tied output vocabulary before transposing it.
     music_ids = ace_music_generation.codebook(Tokenizer.from_file(str(lm_dir / "tokenizer.json")))
     raw_cfg = json.loads((lm_dir / "config.json").read_text())
     text_cfg = raw_cfg.get("text_config") or raw_cfg
@@ -1387,7 +1416,13 @@ pipeline:
     return p
 
 
-def convert_all(snapshot: Path, out_dir: Path, *, only: set[str] | None = None, lm_positions: int = ace_music_generation.LM_POSITIONS, **plan) -> None:
+def convert_all(snapshot: Path, out_dir: Path, *, allow_fp32: str | None = None, **options) -> None:
+    with export_precision.export_scope(allow_fp32):
+        export_precision.require_fp32("ACE-Music workflow activation, state and PCM contracts")
+        _convert_all(snapshot, out_dir, **options)
+
+
+def _convert_all(snapshot: Path, out_dir: Path, *, only: set[str] | None = None, lm_positions: int = ace_music_generation.LM_POSITIONS, **plan) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     want = lambda k: (only is None) or (k in only)
 
@@ -1438,7 +1473,10 @@ def main() -> None:
                         help="Declare exact prompt and lyric encoder reuse for repeated inputs")
     parser.add_argument("--group-denoising", action="store_true",
                         help="Prefer finishing each flow solver loop before another worker starts one")
+    export_precision.add_precision_argument(parser)
     args = parser.parse_args()
+    if args.allow_fp32 is None:
+        parser.error('ACE-Music declares FP32 state and audio ports. Supply --allow-fp32 "reason" to export.')
     if args.stream_prevent_clipping and args.only and "metadata" not in args.only:
         parser.error("--stream-prevent-clipping requires metadata export")
     if args.group_denoising and args.only and "metadata" not in args.only:
@@ -1469,6 +1507,7 @@ def main() -> None:
     convert_all(
         args.snapshot,
         args.output_dir,
+        allow_fp32=args.allow_fp32,
         only=set(args.only) if args.only else None,
         lm_positions=args.lm_positions,
         bpm=args.bpm,

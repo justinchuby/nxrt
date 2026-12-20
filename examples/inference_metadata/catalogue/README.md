@@ -70,7 +70,7 @@ The tests use weight-free graphs. To build and run a full package with a
 local ACE-Music V1 Flash snapshot and Mobius installed, use
 
 ```shell
-python scripts/convert_ace_music_v1_flash_mobius_opset29.py --snapshot "$SNAPSHOT" --output-dir "$MODEL" --steps 8 --seed 42 --bpm 104 --key "C major"
+python scripts/convert_ace_music_v1_flash_mobius_opset29.py --snapshot "$SNAPSHOT" --output-dir "$MODEL" --allow-fp32 "ACE state and PCM contracts" --steps 8 --seed 42 --bpm 104 --key "C major"
 cargo run --release -p nxrt-engine --no-default-features --example ace_music_v1_flash_render -- "$MODEL" "Warm jazzy piano and brushed drums" 64 out.wav
 NXRT_ACE_PACKAGE="$MODEL" cargo test --release -p nxrt-engine --no-default-features --test ace_music_v1_flash_e2e instrumental_caption -- --ignored
 ```

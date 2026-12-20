@@ -5,6 +5,11 @@ import onnx
 import onnx_ir as ir
 from onnxscript import GraphBuilder
 
+if __package__:
+    from . import export_precision
+else:
+    import export_precision
+
 OPSET = 29
 LATENT_WIDTH = 128
 AUDIO_RATE_HZ = 48_000
@@ -266,8 +271,12 @@ def _save_helper(out_dir, name, build, inputs, outputs, *, textproto=False):
         value.type = ir.TensorType(DTYPES[dtype])
         value.shape = ir.Shape(shape)
         builder.add_output(value, port)
-    proto = ir.serde.serialize_model(ir.Model(g, ir_version=14))
+    model = ir.Model(g, ir_version=14)
+    if not textproto:
+        export_precision.check_model(model, name)
+    proto = ir.serde.serialize_model(model)
     onnx.checker.check_model(proto, full_check=True)
+    # export-precision: checked above before protobuf validation, or a text fixture
     onnx.save(
         proto,
         out_dir / _artifact(name, textproto),
