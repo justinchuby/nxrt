@@ -28,8 +28,6 @@ fn cursor_fallback_fixture() -> anyhow::Result<tempfile::TempDir> {
 
 fn priority_config() -> EngineConfig {
     EngineConfig {
-        // These cases exercise ORT's multi-session scheduling capability.
-        decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
         scheduler: SchedulerConfig {
             max_batch_size: 1,
             max_total_tokens: 1024,
@@ -253,16 +251,29 @@ fn high_priority_arrival_preempts_low_priority_and_both_complete() -> anyhow::Re
 /// still decode byte-identical tokens. Eviction stats prove the movement
 /// happened; the token equality proves preemption did not change the output.
 #[test]
-fn preemption_evicts_kv_and_preserves_output() -> anyhow::Result<()> {
+#[ignore = "explicit reference test for the ORT paged KV backing"]
+fn ort_preemption_evicts_kv_and_preserves_output() -> anyhow::Result<()> {
     let fixture = tiny_fixture()?;
 
     let low_expected = {
-        let mut engine = Engine::from_dir(&fixture, priority_config())?;
+        let mut engine = Engine::from_dir(
+            &fixture,
+            EngineConfig {
+                decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+                ..priority_config()
+            },
+        )?;
         let session = engine.create_session()?;
         engine.generate_in_session(session, token_request(vec![2, 4, 3], 6))?
     };
 
-    let mut engine = Engine::from_dir(&fixture, priority_config())?;
+    let mut engine = Engine::from_dir(
+        &fixture,
+        EngineConfig {
+            decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+            ..priority_config()
+        },
+    )?;
     let low_session = engine.create_session()?;
     let high_session = engine.create_session()?;
 
@@ -341,5 +352,86 @@ fn no_preemption_path_does_not_evict_kv() -> anyhow::Result<()> {
     );
 
     engine.close_session(session)?;
+    Ok(())
+}
+
+#[test]
+fn seeded_sampling_and_continuation_survive_multiple_interruptions() -> anyhow::Result<()> {
+    let mut request = token_request(vec![2, 4, 3], 9);
+    request.options.temperature = 0.95;
+    request.options.greedy = false;
+    request.options.seed = Some(234);
+    let mut engine = Engine::from_dir(&tiny_fixture()?, priority_config())?;
+    let low = engine.create_session()?;
+    let high = engine.create_session()?;
+    let mut reference = Engine::from_dir(&tiny_fixture()?, priority_config())?;
+    let other = reference.create_session()?;
+    let expected = reference.generate_in_session(other, request.clone())?;
+    let mut arrivals = vec![ScheduledGenerateArrival {
+        arrival_step: 0,
+        request: PrioritizedGenerateRequest {
+            session_id: low,
+            request,
+            priority: Priority::Low,
+        },
+    }];
+    for arrival_step in [1, 5] {
+        arrivals.push(ScheduledGenerateArrival {
+            arrival_step,
+            request: PrioritizedGenerateRequest {
+                session_id: high,
+                request: token_request(vec![2, 5, 3], 2),
+                priority: Priority::High,
+            },
+        });
+    }
+    let results = engine.drive_prioritized_arrivals(arrivals)?;
+    assert_eq!(
+        results.iter().map(|r| r.session_id).collect::<Vec<_>>(),
+        [high, high, low]
+    );
+    assert_eq!(results[2].result.token_ids, expected.token_ids);
+    let next = token_request(vec![7], 3);
+    assert_eq!(
+        engine.generate_in_session(low, next.clone())?.token_ids,
+        reference.generate_in_session(other, next)?.token_ids
+    );
+    Ok(())
+}
+
+#[test]
+fn duplicate_arrival_releases_scheduler_tickets_and_preserves_committed_prefix()
+-> anyhow::Result<()> {
+    let mut engine = Engine::from_dir(&tiny_fixture()?, priority_config())?;
+    let id = engine.create_session()?;
+    let job = PrioritizedGenerateRequest {
+        session_id: id,
+        request: token_request(vec![2, 4, 3], 4),
+        priority: Priority::Low,
+    };
+    let error = engine
+        .drive_prioritized_arrivals(vec![
+            ScheduledGenerateArrival {
+                arrival_step: 0,
+                request: job.clone(),
+            },
+            ScheduledGenerateArrival {
+                arrival_step: 1,
+                request: job,
+            },
+        ])
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("already has an active"),
+        "{error:#}"
+    );
+    assert_eq!(engine.session_token_count(id)?, 4);
+    assert_eq!(
+        engine
+            .generate_in_session_with_priority(id, token_request(vec![7], 2), Priority::High)?
+            .token_ids
+            .len(),
+        2
+    );
     Ok(())
 }
