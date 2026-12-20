@@ -4330,7 +4330,32 @@ impl DecodeCudaState {
         Ok(())
     }
 
-    pub(crate) fn rewind(&mut self, target_len: usize) -> anyhow::Result<()> {
+    pub(crate) fn rewind(
+        &mut self,
+        target_len: usize,
+        session: &InferenceSession,
+    ) -> anyhow::Result<()> {
+        if target_len != 0 || self.snapshot_state_indices().next().is_none() {
+            return self.rewind_device(target_len);
+        }
+        // The fixed-state zeroing below uses the default stream; the next
+        // turn can checkpoint this same generation on the provider stream.
+        self.sync_state_bindings("complete CUDA work before rewinding fixed state")?;
+        let rewind = self.rewind_device(0);
+        let completion = native_cuda_device_barrier(session)
+            .context("complete zeroing before reusing the empty CUDA generation");
+        let result = match (rewind, completion) {
+            (Ok(()), completion) => completion,
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(completion)) => Err(error.context(format!("{completion:#}"))),
+        };
+        if let Err(error) = &result {
+            self.poison_current_generation(format!("{error:#}; reset and replay the decoder"));
+        }
+        result
+    }
+
+    fn rewind_device(&mut self, target_len: usize) -> anyhow::Result<()> {
         if let Some(mask_index) = self.mask_binding {
             if target_len < self.logical_len {
                 // Clear the now-invalid mask tail on *every* row (the mask binding is
@@ -4609,7 +4634,7 @@ impl DecodeCudaState {
                     .context("reset verify CUDA graph before resetting decoder generation")?;
             }
             self.reset_verify_graph_phase();
-            self.rewind(0)
+            self.rewind_device(0)
                 .context("zero CUDA state for the next decoder generation")?;
             // Fixed-state zeroing also uses cudart's default stream, not just
             // the binder's compute and transfer streams.
