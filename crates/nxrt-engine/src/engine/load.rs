@@ -1500,15 +1500,17 @@ impl Engine {
                     && config.fixed_pipeline.is_none()),
             "symbolic explicit CUDA prefill requires a single strict decoder; remove Host prefill, placement or split execution"
         );
-        if explicit_geometry == Some(PluginDeviceGeometry::Symbolic)
+        let declared_indexed_logits = if explicit_geometry == Some(PluginDeviceGeometry::Symbolic)
             && let Some(io) = decoder_abi
         {
-            validate_symbolic_cuda_indexed_logits(
+            declared_symbolic_cuda_indexed_logits_shape(
                 &model_directory.model_path,
                 &config.onnx_load_limits,
                 io,
-            )?;
-        }
+            )?
+        } else {
+            None
+        };
         let native_device = match explicit_cuda {
             Some(selection) => crate::NativeDecodeDevice::TrustedDevicePlugin(selection.spec(
                 governor.device_authority(),
@@ -1700,6 +1702,20 @@ impl Engine {
                 )
             }
             .context("Failed to load native decoder session")?;
+            if let Some(expected) = &declared_indexed_logits {
+                let name = target.logits_output_name();
+                let output = target
+                    .inference_session()
+                    .outputs()
+                    .iter()
+                    .find(|port| port.name == name)
+                    .with_context(|| format!("indexed CUDA prefill is missing its declared logits output '{name}'; correct the decoder logits role"))?;
+                anyhow::ensure!(
+                    output.shape == *expected,
+                    "indexed CUDA logits '{name}' compiled to {:?} instead of the declared single-row shape {expected:?}; export matching batch, row and vocabulary extents",
+                    output.shape
+                );
+            }
             if windowed_cuda {
                 anyhow::ensure!(
                     target.commits_on_demand(),
@@ -2433,15 +2449,15 @@ fn compute_model_artifact_fingerprint(model_path: &Path, vocab_size: u64) -> Vec
 
 /// Check the declared output before permissive loader inference can replace its
 /// axes (for example, replacing `query` with `logit_rows` after a Gather).
-pub(super) fn validate_symbolic_cuda_indexed_logits(
+pub(super) fn declared_symbolic_cuda_indexed_logits_shape(
     model_path: &std::path::Path,
     limits: &nxrt_loader::OnnxLoadLimits,
     io: &nxrt_metadata::DecoderAbi,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<Vec<nxrt_ir::Dim>>> {
     use nxrt_metadata::TensorDimension::{Any, Fixed, Symbol};
 
     let Some(indices) = io.logits_indices_input.as_deref() else {
-        return Ok(());
+        return Ok(None);
     };
     let tokens = io.token_input.as_deref().context(
         "indexed CUDA prefill requires a declared token input; set the decoder token role",
@@ -2482,12 +2498,14 @@ pub(super) fn validate_symbolic_cuda_indexed_logits(
             );
         }
     }
-    let shape = shape(logits)?;
-    anyhow::ensure!(
-        matches!(shape.len(), 2 | 3),
-        "indexed CUDA logits '{logits}' have declared shape {shape:?}; export [1, vocab] or [1, 1, vocab]"
-    );
-    for (axis, dim) in shape[..shape.len() - 1].iter().enumerate() {
+    let logits_shape = shape(logits)?;
+    let (width, unit_axes) = logits_shape.split_last().filter(|(_, axes)| matches!(axes.len(), 1 | 2))
+        .with_context(|| format!("indexed CUDA logits '{logits}' have declared shape {logits_shape:?}; export [1, vocab] or [1, 1, vocab]"))?;
+    let width = match width {
+        Fixed(value) => usize::try_from(*value).ok().filter(|value| *value > 0),
+        _ => None,
+    }.with_context(|| format!("indexed CUDA logits '{logits}' have declared shape {logits_shape:?}; export a fixed positive vocabulary extent independent of the batch and index axes"))?;
+    for (axis, dim) in unit_axes.iter().enumerate() {
         anyhow::ensure!(
             matches!(dim, Fixed(1) | Any)
                 || matches!(dim, Symbol(_))
@@ -2495,7 +2513,9 @@ pub(super) fn validate_symbolic_cuda_indexed_logits(
             "indexed CUDA logits '{logits}' axis {axis} is declared as {dim:?}; declare extent 1 or share the unit axis of '{tokens}' or '{indices}', not a query or state axis"
         );
     }
-    Ok(())
+    let mut expected = vec![nxrt_ir::Dim::Static(1); unit_axes.len()];
+    expected.push(nxrt_ir::Dim::Static(width));
+    Ok(Some(expected))
 }
 
 /// Fill the resolved decode ABI from the ONNX graph's declared ports when the

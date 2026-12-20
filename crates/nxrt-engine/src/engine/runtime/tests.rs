@@ -1002,7 +1002,7 @@ fn symbolic_cuda_prefill_authored_package_metadata() -> anyhow::Result<()> {
 #[cfg(all(target_os = "linux", feature = "native-cuda"))]
 #[test]
 fn indexed_cuda_prefill_rejects_conflicting_declared_logits_axis() -> anyhow::Result<()> {
-    use crate::engine::load::validate_symbolic_cuda_indexed_logits;
+    use crate::engine::load::declared_symbolic_cuda_indexed_logits_shape;
 
     let package = authored_symbolic_resident_package(true)?;
     let metadata = nxrt_metadata::load_metadata(&package.path().join("inference_metadata.yaml"))?;
@@ -1011,7 +1011,14 @@ fn indexed_cuda_prefill_rejects_conflicting_declared_logits_axis() -> anyhow::Re
         .context("expected indexed decoder ABI")?;
     let model = package.path().join("model.onnx.textproto");
     let source = std::fs::read_to_string(&model)?;
-    validate_symbolic_cuda_indexed_logits(&model, &Default::default(), io)?;
+    assert_eq!(
+        declared_symbolic_cuda_indexed_logits_shape(&model, &Default::default(), io)?,
+        Some(vec![
+            nxrt_ir::Dim::Static(1),
+            nxrt_ir::Dim::Static(1),
+            nxrt_ir::Dim::Static(2)
+        ])
+    );
     let output_dims = r#"dim { dim_param: "logit_rows" } dim { dim_value: 2 }"#;
     assert!(source.contains(output_dims));
     for incompatible in [r#"dim_param: "query""#, "dim_value: 2"] {
@@ -1022,7 +1029,7 @@ fn indexed_cuda_prefill_rejects_conflicting_declared_logits_axis() -> anyhow::Re
                 &format!("dim {{ {incompatible} }} dim {{ dim_value: 2 }}"),
             ),
         )?;
-        let error = validate_symbolic_cuda_indexed_logits(&model, &Default::default(), io)
+        let error = declared_symbolic_cuda_indexed_logits_shape(&model, &Default::default(), io)
             .unwrap_err()
             .to_string();
         assert!(error.contains("logits 'logits' axis 1"), "{error}");
@@ -1031,12 +1038,26 @@ fn indexed_cuda_prefill_rejects_conflicting_declared_logits_axis() -> anyhow::Re
         &model,
         source.replace(r#"dim_param: "present""#, r#"dim_param: "logit_rows""#),
     )?;
-    let error = validate_symbolic_cuda_indexed_logits(&model, &Default::default(), io)
+    let error = declared_symbolic_cuda_indexed_logits_shape(&model, &Default::default(), io)
         .unwrap_err()
         .to_string();
     assert!(
         error.contains("varying axis 2 of 'next_key'")
             && error.contains("unit axis 0 of 'logits_indices'"),
+        "{error}"
+    );
+    std::fs::write(
+        &model,
+        source.replace(
+            output_dims,
+            r#"dim { dim_param: "logit_rows" } dim { dim_param: "logit_rows" }"#,
+        ),
+    )?;
+    let error = declared_symbolic_cuda_indexed_logits_shape(&model, &Default::default(), io)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("fixed positive vocabulary extent"),
         "{error}"
     );
     Ok(())
