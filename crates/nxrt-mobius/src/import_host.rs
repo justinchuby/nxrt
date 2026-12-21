@@ -8,10 +8,13 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use nxrt_ir::{Attribute, WeightRef, graph_rewrite::InitializerResolver};
+use nxrt_ir::{
+    Attribute, TARGET_ONNX_OPSET, WeightRef, graph_rewrite::InitializerResolver, is_default_domain,
+};
 use nxrt_metadata::extensions::{
     ExtensionConsumerSupport, ExtensionId, ExtensionSurface, admit_exact,
 };
+use nxrt_shape_inference::InferenceRegistry;
 
 use crate::{
     assembly::{ModelArtifact, ModelAssembly},
@@ -374,9 +377,10 @@ fn check_size(label: &str, actual: usize, max: usize) -> Result<()> {
 }
 
 fn check_artifact<W>(artifact: &ModelArtifact<W>, limits: HostLimits) -> Result<()> {
+    let standard = InferenceRegistry::default_registry();
     let mut pending = artifact
         .components()
-        .map(|(_, component)| component.component().graph())
+        .map(|(_, component)| (component.component().graph(), None))
         .collect::<Vec<_>>();
     let mut nodes = 0usize;
     let mut inline = 0usize;
@@ -391,7 +395,8 @@ fn check_artifact<W>(artifact: &ModelArtifact<W>, limits: HostLimits) -> Result<
         })?;
         check_size("metadata bytes", bytes.len(), limits.metadata_bytes)?;
     }
-    while let Some(graph) = pending.pop() {
+    while let Some((graph, inherited_opset)) = pending.pop() {
+        let opset = graph.opset_import("").or(inherited_opset);
         nodes = nodes.saturating_add(graph.nodes().len());
         check_size("aggregate graph nodes", nodes, limits.graph.max_nodes)?;
         if !graph.sparse_initializers().is_empty() || !graph.model_functions.is_empty() {
@@ -404,12 +409,29 @@ fn check_artifact<W>(artifact: &ModelArtifact<W>, limits: HostLimits) -> Result<
                 inline = inline.saturating_add(tensor.data.len());
             }
         }
-        pending.extend(graph.subgraphs().values());
+        pending.extend(graph.subgraphs().values().map(|body| (body, opset)));
         for node in graph.nodes().values() {
+            let version = node.local_opset().or(opset);
+            if !is_default_domain(node.domain())
+                || !version.is_some_and(|version| {
+                    version <= TARGET_ONNX_OPSET
+                        && standard.get("", &node.op_type, version).is_some()
+                })
+            {
+                return Err(reject(format!(
+                    "graph {:?} node {:?} emits {:?}::{:?} at opset {version:?}, outside the portable host's standard ONNX operator set; decompose it to recognized default-domain ONNX operators or use direct assembly with an appropriate consumer",
+                    graph.name,
+                    node.name,
+                    node.domain(),
+                    node.op_type
+                )));
+            }
             for attribute in node.attributes.values() {
                 match attribute {
-                    Attribute::Graph(body) => pending.push(body.as_ref()),
-                    Attribute::Graphs(bodies) => pending.extend(bodies),
+                    Attribute::Graph(body) => pending.push((body.as_ref(), opset)),
+                    Attribute::Graphs(bodies) => {
+                        pending.extend(bodies.iter().map(|body| (body, opset)))
+                    }
                     Attribute::Tensor(tensor) => inline = inline.saturating_add(tensor.data.len()),
                     Attribute::Tensors(tensors) => {
                         for tensor in tensors {

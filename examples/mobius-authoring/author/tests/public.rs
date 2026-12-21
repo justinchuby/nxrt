@@ -423,24 +423,28 @@ impl SourceImporter<ProvisionalOwner> for Provisional {
                     dims: vec![1],
                 },
             ),
-            b"budget" => graph.add_input(input),
+            b"budget" | b"custom-domain" | b"unknown-standard" => graph.add_input(input),
             b"cancel" => {
                 graph.add_input(input);
                 self.cancel.store(true, Ordering::Relaxed);
             }
-            _ => {
-                return Err(
-                    "select missing, borrow-only, retained, budget, or cancel for this fixture"
-                        .into(),
-                );
-            }
+            _ => return Err("select a declared source variant for this fixture".into()),
         }
-        graph.insert_node(Node::new(
+        let mut node = Node::new(
             NodeId(0),
-            "Identity",
+            if selection == b"unknown-standard" {
+                "FakeStandardOperator"
+            } else {
+                "Identity"
+            },
             vec![Some(input)],
             vec![output],
-        ));
+        );
+        if selection == b"custom-domain" {
+            graph.set_opset_import("org.example.device", 1);
+            node.set_domain("org.example.device");
+        }
+        graph.insert_node(node);
         graph.add_output(output);
         Ok(ModelAssembly::new(
             "provisional",
@@ -506,4 +510,16 @@ fn rejected_assemblies_release_provisional_owners() {
     assert!(rejected.to_string().contains("graph nodes"));
     assert!(matches!(reject(b"cancel"), HostError::Cancelled));
     assert_eq!(drops.load(Ordering::SeqCst), 5);
+    cancel.store(false, Ordering::Relaxed);
+    assert!(
+        reject(b"custom-domain")
+            .to_string()
+            .contains("outside the portable host's standard ONNX operator set")
+    );
+    assert!(
+        reject(b"unknown-standard")
+            .to_string()
+            .contains("FakeStandardOperator")
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 7);
 }

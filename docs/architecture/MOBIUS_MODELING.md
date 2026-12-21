@@ -101,9 +101,10 @@ alongside the source identity in a cache key.
 The host cannot sandbox linked code or bound the memory it allocates
 internally. It limits admitted bytes, forwards graph construction limits, and
 checks aggregate emitted graph/inline/asset/metadata sizes before returning
-the result. This host accepts portable forms with no extra runtime semantics;
-v1 does not account for sparse constants or model-local functions. Direct
-assembly is independent of that host policy.
+the result. This host accepts recognized default-domain operators through
+opset 29, including in nested graphs. That is not an EP support guarantee.
+V1 does not accept sparse constants, model-local functions or additional
+runtime semantic requirements. Direct assembly is independent of that policy.
 
 The [registry conformance examples](../../examples/mobius-authoring/README.md)
 use the versioned APIs from two separate crates, then reopen ONNX in an
