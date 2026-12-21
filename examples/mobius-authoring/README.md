@@ -12,10 +12,10 @@ application:
   The result keeps its original owner after the host is dropped.
 
 The `native` reader is a separate crate with **no** dependency on either
-author, Mobius, Torch, Transformers, or ORT. It opens the two stateless ONNX
-outputs and compares Native CPU results to scalar formulas. The checkpoint
-case checks graph and backing identity; it does not run that graph through
-the reader.
+author, Mobius, Torch, Transformers, or ORT. It opens the stateless ONNX
+outputs and the checkpoint graph with its package-local original SafeTensors
+bytes, after the source directory has been deleted. It compares all three
+Native CPU results to scalar formulas.
 
 ## Run against release archives without publishing
 
@@ -38,7 +38,7 @@ workspace with its own lockfile. It rejects path/git/source replacements,
 runtime/EP dependencies in the authoring examples, and importer/ORT
 dependencies in the execution-only example. Cargo tests run locked and offline
 after resolution. A success receipt requires exactly **5 authoring**, **2
-checkpoint**, and **1 Native** tests with zero ignored. `--construction-only`
+checkpoint**, and **2 Native** tests with zero ignored. `--construction-only`
 skips the separate Native reader; it is not evidence of runtime execution.
 
 This is a source compatibility example for `0.1.0-dev.9`; internal packages

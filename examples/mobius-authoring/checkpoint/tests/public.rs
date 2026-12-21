@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, WeightRef};
-use nxrt_loader::WeightStore;
+use nxrt_loader::{Model, WeightStore, encoder::encode_model_with_external_data};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::{
     assembly::ModelAssembly,
@@ -22,8 +22,9 @@ use nxrt_mobius::{
         Selection, SourceImporter, ValidatedInput,
     },
     models::dense::{
-        AttentionDefinition, DenseDefinition, DenseLayerDefinition, DenseWeights, FinishDefinition,
-        NormalizationKind, NormalizationWeights, PositionEncoding, ResidualKind,
+        AttentionDefinition, DenseDefinition, DenseLayerDefinition, DenseWeights,
+        FeedForwardWeights, FinishDefinition, NormalizationKind, NormalizationWeights,
+        PositionEncoding, ResidualKind,
     },
     nn::Activation,
 };
@@ -73,7 +74,8 @@ fn resolve(config: &[u8], tensors: CheckpointTensors<'_>) -> Result<DenseDefinit
     for (name, shape) in [
         ("token_table", vec![c.vocab, c.width]),
         ("rms_scale", vec![c.width]),
-        ("residual_projection", vec![c.width, c.width]),
+        ("ffn_up", vec![c.width, c.width]),
+        ("ffn_down", vec![c.width, c.width]),
     ] {
         let facts = tensors
             .get(name)
@@ -104,7 +106,7 @@ fn resolve(config: &[u8], tensors: CheckpointTensors<'_>) -> Result<DenseDefinit
         embedding_gain: 1.,
         residual_gain: 1.,
         logits_gain: 1.,
-        activation: Activation::Silu,
+        activation: Activation::Relu,
         hidden: c.width,
         max_sequence_length: 16,
         declared_input_vocab: Some(c.vocab),
@@ -121,12 +123,16 @@ fn resolve(config: &[u8], tensors: CheckpointTensors<'_>) -> Result<DenseDefinit
         },
         layers: vec![DenseLayerDefinition {
             residual: ResidualKind::Sequential,
-            attention: AttentionDefinition::Projection {
+            attention: AttentionDefinition::Absent,
+            finish: FinishDefinition::FeedForward {
+                weights: Box::new(FeedForwardWeights::Plain {
+                    up: linear("ffn_up"),
+                    down: linear("ffn_down"),
+                }),
                 norm: None,
-                projection: linear("residual_projection"),
                 post_norm: None,
+                declared_width: Some(c.width),
             },
-            finish: FinishDefinition::PreserveInput,
         }],
         tensors: bindings,
     })
@@ -208,8 +214,12 @@ fn fixture(root: &Path) {
             json!({"dtype":"F32","shape":[2],"data_offsets":[24,32]}),
         ),
         (
-            "residual_projection",
+            "ffn_up",
             json!({"dtype":"F32","shape":[2,2],"data_offsets":[32,48]}),
+        ),
+        (
+            "ffn_down",
+            json!({"dtype":"F32","shape":[2,2],"data_offsets":[48,64]}),
         ),
     ]
     .into_iter()
@@ -219,9 +229,11 @@ fn fixture(root: &Path) {
     let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
     bytes.extend(header);
     bytes.extend(
-        [1_f32, 0., 0., 1., 1., 1., 1., 1., 0.25, 0., 0., 0.25]
-            .into_iter()
-            .flat_map(f32::to_le_bytes),
+        [
+            1_f32, 0., 0., 1., 1., 1., 1., 1., 1., 0., 0., 1., 0.25, 0., 0., 0.25,
+        ]
+        .into_iter()
+        .flat_map(f32::to_le_bytes),
     );
     fs::write(root.join("model.safetensors"), bytes).unwrap();
     config(root, 1);
@@ -279,10 +291,31 @@ fn independent_checkpoint_convention_keeps_original_weight_owner() {
         .values()
         .filter(|weight| matches!(weight, WeightRef::External { .. }))
         .count();
-    assert_eq!(original, 3);
+    assert_eq!(original, 4);
     assert_eq!(owner.0.load(Ordering::SeqCst), 1);
+    let package = PathBuf::from(std::env::var_os("MOBIUS_CONFORMANCE_ARTIFACTS").unwrap())
+        .join("portable-checkpoint");
+    fs::create_dir(&package).unwrap();
+    let locations = graph
+        .initializers()
+        .values()
+        .filter_map(|weight| component.weights().external_backing_location(weight))
+        .map(|(path, _, _)| (path, "weights.safetensors".into()))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(locations.len(), 1);
+    let source = root.path().join("model.safetensors");
+    let copy = package.join("weights.safetensors");
+    fs::copy(&source, &copy).unwrap();
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&copy).unwrap());
+    let bytes = encode_model_with_external_data(
+        &Model::new(graph).with_weights(component.weights()),
+        &locations,
+    )
+    .unwrap();
+    fs::write(package.join("model.onnx"), bytes).unwrap();
     drop(imported);
     assert_eq!(owner.0.load(Ordering::SeqCst), 0);
+    root.close().unwrap();
 }
 
 #[test]

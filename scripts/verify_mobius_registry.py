@@ -34,7 +34,10 @@ SUITES = {
         "independent_checkpoint_convention_keeps_original_weight_owner",
         "resolver_refuses_wrong_revision_and_releases_bad_bindings",
     }),
-    "native": ("portable", {"native_cpu_reopens_portable_onnx_without_author_or_importers"}),
+    "native": ("portable", {
+        "native_cpu_reopens_checkpoint_with_only_packaged_external_weights",
+        "native_cpu_reopens_portable_onnx_without_author_or_importers",
+    }),
 }
 CONSTRUCTION_FORBIDDEN = ("nxrt-ep-", "nxrt-session", "nxrt-ort", "ort", "ort-sys")
 NATIVE_FORBIDDEN = ("nxrt-ort", "ort", "ort-sys", "nxrt-mobius", "onnx-torch-importer",

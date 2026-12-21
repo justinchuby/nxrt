@@ -28,5 +28,37 @@ fn native_cpu_reopens_portable_onnx_without_author_or_importers() {
                 "{name}: {actual} != {expected}"
             );
         }
+
+        #[test]
+        fn native_cpu_reopens_checkpoint_with_only_packaged_external_weights() {
+            let dir = PathBuf::from(std::env::var_os("MOBIUS_CONFORMANCE_ARTIFACTS").unwrap());
+            let mut session = InferenceSession::builder()
+                .model(dir.join("portable-checkpoint").join("model.onnx"))
+                .device(DevicePreference::Cpu)
+                .build()
+                .unwrap();
+            let tokens = Tensor::from_i64(&[1, 2], &[0, 1]).unwrap();
+            let positions = Tensor::from_i64(&[1, 2], &[0, 1]).unwrap();
+            let logits = session
+                .outputs()
+                .iter()
+                .position(|port| port.name == "logits")
+                .unwrap();
+            let result = session
+                .run(&[("input_ids", &tokens), ("position_ids", &positions)])
+                .unwrap();
+            assert_eq!(result[logits].shape, [1, 2, 3]);
+            let value = 1.25_f32 / (1.25_f32.powi(2) / 2. + 1e-5).sqrt();
+            for (actual, expected) in result[logits]
+                .to_vec_f32()
+                .into_iter()
+                .zip([value, 0., value, 0., value, value])
+            {
+                assert!(
+                    (actual - expected).abs() < 1e-6,
+                    "checkpoint: {actual} != {expected}"
+                );
+            }
+        }
     }
 }
