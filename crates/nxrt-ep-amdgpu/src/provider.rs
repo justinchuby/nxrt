@@ -406,8 +406,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 claims.push(node.id());
                 continue;
             }
-            if self.masked_flash_aggregate && pointwise::is_bias_add_family(node) {
-                pointwise::replay_bias_width(graph, node, opset)?;
+            if self.masked_flash_aggregate && pointwise::is_retained_add_family(node) {
+                pointwise::replay_add(graph, node, opset)?;
                 claims.push(node.id());
                 continue;
             }
@@ -516,11 +516,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 device: self.device,
             }));
         }
-        if self.masked_flash_aggregate && pointwise::is_bias_add_family(request.node) {
-            let width = pointwise::replay_bias_width(request.graph, request.node, opset)?;
+        if self.masked_flash_aggregate && pointwise::is_retained_add_family(request.node) {
+            let spec = pointwise::replay_add(request.graph, request.node, opset)?;
             let module = pointwise::Module::Arithmetic;
-            return Ok(Box::new(pointwise::Pointwise::retained_bias(
-                width,
+            return Ok(Box::new(pointwise::Pointwise::retained_add(
+                spec,
                 self.hip_kernel(&self.pointwise_module, module.source(), module.entrypoint())?,
                 self.device,
             )?));

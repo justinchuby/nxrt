@@ -79,9 +79,25 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                 scratch_specs.push(spec);
                 continue;
             }
-            let widths = crate::retained_projection_widths(entry.kernel.as_ref()).or_else(|| {
-                crate::retained_bias_add_width(entry.kernel.as_ref()).map(|width| (width, width))
-            });
+            if let Some(add) = crate::retained_add_spec(entry.kernel.as_ref()) {
+                use crate::pointwise::RetainedAdd;
+                let spec = match add {
+                    RetainedAdd::Bias(width) => compiled.replay_scratch_from_prior(
+                        index,
+                        &scratch_specs,
+                        Some((width, width)),
+                    ),
+                    RetainedAdd::Dense(width) => {
+                        compiled.replay_scratch_from_equal_prior_pair(index, &scratch_specs, width)
+                    }
+                };
+                let Some(spec) = spec else {
+                    return 0;
+                };
+                scratch_specs.push(spec);
+                continue;
+            }
+            let widths = crate::retained_projection_widths(entry.kernel.as_ref());
             if let Some(depth) = crate::retained_flash_host_projection_depth(entry.kernel.as_ref())
             {
                 let Some(source) =
