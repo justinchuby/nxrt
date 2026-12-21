@@ -187,6 +187,125 @@ __device__ static void nxrt_flash_single_query(
     output[row * 64 + lane] = state.finish();
 }
 
+// Scratch-only replacement for the S1 branch. The stock prefill is unchanged.
+struct NxrtOrderedTile {
+    float pv[64];
+    float scores[16];
+    float maximum;
+    float denominator;
+    unsigned int flags;
+    unsigned int exceptional;
+};
+static_assert(sizeof(NxrtOrderedTile) == 336);
+
+__device__ static float nxrt_ordered_scores(
+    const float (&q)[4], const NxrtFlashHalf* prior, const float* current,
+    NxrtFlashU64 past, NxrtFlashU64 start, unsigned int count, unsigned int lane,
+    float root_scale, const unsigned char* mask) {
+    const unsigned int subgroup = lane / 16;
+    const unsigned int d = lane % 16;
+    const float neg_inf = -__builtin_inff();
+    float score = neg_inf;
+#pragma unroll
+    for (unsigned int first = 0; first < 16; first += 4) {
+        const unsigned int token_in_tile = first + subgroup;
+        float dot = 0.0f;
+        if (token_in_tile < count) {
+            float p[4];
+#pragma unroll
+            for (unsigned int j = 0; j < 4; ++j) {
+                const float k = nxrt_flash_single_kv(prior, current, past, start + token_in_tile, d + j * 16);
+                p[j] = nxrt_flash_product(q[j], k * root_scale);
+            }
+            dot = (p[0] + p[2]) + (p[1] + p[3]);
+        }
+        dot = nxrt_flash_subwave_sum(dot, lane);
+        const float selected = nxrt_flash_wave_read(dot, (lane % 4) * 16);
+        if (lane / 4 == first / 4 && lane < count)
+            score = selected + (mask[start + lane] ? 0.0f : neg_inf);
+    }
+    return score;
+}
+
+__device__ static void nxrt_flash_ordered_cta(
+    const float* query, const float* key, const float* value,
+    const NxrtFlashHalf* past_key, const NxrtFlashHalf* past_value, float* output,
+    NxrtFlashU64 past, NxrtFlashU64 q_heads, NxrtFlashU64 kv_heads, NxrtFlashU64 row,
+    unsigned int thread, float root_scale, const unsigned char* bool_mask) {
+    using U = NxrtFlashU64;
+    __shared__ NxrtOrderedTile packets[4];
+    const U batch = row / q_heads;
+    const U group = batch * kv_heads + (row % q_heads) / (q_heads / kv_heads);
+    const U total = past + 1;
+    const unsigned int wave = thread / 64;
+    const unsigned int lane = thread % 64;
+    const unsigned int d = lane % 16;
+    query += row * 64;
+    key += group * 64;
+    value += group * 64;
+    if (past) {
+        past_key += group * past * 64;
+        past_value += group * past * 64;
+    }
+    bool_mask += batch * total;
+    float q[4];
+#pragma unroll
+    for (unsigned int j = 0; j < 4; ++j) q[j] = query[d + j * 16] * root_scale;
+    const float neg_inf = -__builtin_inff();
+    NxrtFlashRow state{neg_inf, 0.0f, 0.0f, 0.0f, 0u};
+    for (U base = 0; base < total; base += 64) {
+        const U start = base + wave * 16;
+        if (start < total) {
+            const unsigned int count = total - start < 16 ? static_cast<unsigned int>(total - start) : 16;
+            const float score = nxrt_ordered_scores(q, past_key, key, past, start, count, lane, root_scale, bool_mask);
+            const auto tile = nxrt_flash_tile(score, lane);
+            float pv = 0.0f;
+            bool exceptional = false;
+            if (tile.max_score != neg_inf) {
+                for (unsigned int t = 0; t < count; ++t) {
+                    const float w = nxrt_flash_wave_read(tile.lane_weight, t);
+                    const float v = nxrt_flash_single_kv(past_value, value, past, start + t, lane);
+                    const bool finite = __builtin_isfinite(v);
+                    pv = __builtin_fmaf(w, finite ? v : 0.0f, pv);
+                    exceptional |= !finite;
+                }
+            }
+            const bool any_exception = __builtin_amdgcn_ballot_w64(exceptional) != 0;
+            auto& out = packets[wave];
+            out.pv[lane] = pv;
+            if (lane < 16) out.scores[lane] = score;
+            if (lane == 0) {
+                out.maximum = tile.max_score;
+                out.denominator = tile.denominator;
+                out.flags = tile.flags;
+                out.exceptional = any_exception;
+            }
+        }
+        __syncthreads();
+        if (wave == 0) {
+            for (unsigned int pos = 0; pos < 4 && base + pos * 16 < total; ++pos) {
+                const auto& in = packets[pos];
+                state.flags |= in.flags;
+                const float maximum = in.maximum;
+                if (maximum == neg_inf) continue;
+                const bool inherited = __builtin_amdgcn_ballot_w64(!__builtin_isfinite(state.special_pv)) != 0;
+                if (in.exceptional || inherited) {
+                    const U first = base + pos * 16;
+                    const unsigned int count = total - first < 16 ? static_cast<unsigned int>(total - first) : 16;
+                    float legacy_max = state.max_score;
+                    for (unsigned int t = 0; t < count; ++t) {
+                        const float v = nxrt_flash_single_kv(past_value, value, past, first + t, lane);
+                        nxrt_flash_exception(in.scores[t], v, legacy_max, state.special_pv);
+                    }
+                }
+                state.merge(maximum, in.denominator, in.pv[lane]);
+            }
+        }
+        __syncthreads();
+    }
+    if (wave == 0) output[row * 64 + lane] = state.finish();
+}
+
 // The replay owner validates the FP16-cache ABI, 64-element K/V heads, all
 // logical extents and disjoint resident buffers before adding this graph node.
 extern "C" __global__ void nxrt_flash_f16_cache_tile16_gqa64_bool(
@@ -224,6 +343,12 @@ extern "C" __global__ void nxrt_flash_f16_cache_tile16_gqa64_bool(
             h = static_cast<Half>(widened);
         }
         present[i] = h;
+        return;
+    }
+    if (seq == 1 && blockDim.x == 256) {
+        nxrt_flash_ordered_cta(query, key, value, past_key, past_value, output,
+                              past, q_heads, kv_heads, blockIdx.x - copy_blocks,
+                              thread, root_scale, bool_mask);
         return;
     }
     if (seq == 1) {
