@@ -11,6 +11,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Contiguous borrowed-run Host tensor views through `HostTensorRef`.
 - Checked host-visible buffer copying, raw allocation, and settled managed Host release; providers retain their backing owners and cache policy.
 - Owned plugin partition artifacts: the exact compiled kernel, its source graph for shape replay, and queries against its pinned ABI capabilities.
+- Opt-in Native retained Device turns preserve a read-only committed cache bank across provisional forwards. Authorize the same compiled replay route, price all three banks and shared ingress before allocating, and cache at most one graph for each destination and its exact predecessor. Rollback copies no Device data; unproven completion quarantines the entire plan.
 
 ## Does not own
 - Concrete backend implementations (CPU/CUDA/QNN/Drift) or session executor orchestration.

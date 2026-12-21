@@ -248,18 +248,73 @@ impl ReplayLayout {
 
 struct ReplayBank {
     state: Option<State>,
+    recorded_source: Option<usize>,
     outputs: Vec<Rc<DeviceBuffer>>,
     scratch: Vec<Rc<DeviceBuffer>>,
     slot: u64,
 }
 
 struct ReplayOwner {
-    banks: [ReplayBank; 2],
+    banks: Vec<ReplayBank>,
     inputs: Vec<Option<Rc<DeviceBuffer>>>,
     transfer: Transfer,
     stream: Option<InvocationStream>,
     generation: u64,
-    last: Option<(usize, Partition)>,
+    last: Option<ReplayPosition>,
+}
+
+#[derive(Clone)]
+struct ReplayPosition {
+    bank: usize,
+    partition: Partition,
+}
+
+enum ReplayCursor<'a> {
+    Committed,
+    Provisional {
+        current: Option<&'a ReplayPosition>,
+        pinned: Option<usize>,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::abi) enum ReplayMode {
+    Step,
+    Turn { backing_limit: usize },
+}
+
+impl ReplayMode {
+    fn banks(self) -> usize {
+        match self {
+            Self::Step => 2,
+            Self::Turn { .. } => 3,
+        }
+    }
+
+    fn is_turn(self) -> bool {
+        matches!(self, Self::Turn { .. })
+    }
+}
+
+fn replay_backing_bytes(
+    inputs: &[Option<&TensorSpec>],
+    outputs: &[&TensorSpec],
+    scratch: &[TensorSpec],
+    banks: usize,
+) -> Option<usize> {
+    let bytes = |spec: &TensorSpec| spec.len.max(spec.dtype.byte_size());
+    let input = inputs
+        .iter()
+        .flatten()
+        .map(|spec| bytes(spec))
+        .try_fold(0usize, usize::checked_add)?;
+    let bank = outputs
+        .iter()
+        .copied()
+        .chain(scratch)
+        .map(bytes)
+        .try_fold(0usize, usize::checked_add)?;
+    bank.checked_mul(banks)?.checked_add(input)
 }
 
 #[derive(Clone, Copy)]
@@ -364,8 +419,8 @@ impl IndexPlan {
 
 impl Drop for ReplayOwner {
     fn drop(&mut self) {
-        // Each graph embeds addresses in both banks. Retire both states
-        // before either bank or the exact issuing stream can be released.
+        // Graphs embed predecessor and successor addresses. Retire all states
+        // before releasing any backing or the exact issuing stream.
         for bank in &mut self.banks {
             bank.state = None;
         }
@@ -381,6 +436,7 @@ pub struct PreparedDeviceReplay {
     scratch: Vec<TypedScratch>,
     index_plans: [Option<IndexPlan>; REPLAY_INDEX_LIMIT],
     host_slots: Box<[usize]>,
+    mode: ReplayMode,
 }
 
 fn available(boundary: &DeviceBoundary) -> Result<std::sync::MutexGuard<'_, DeviceTransaction>> {
@@ -400,6 +456,7 @@ pub(crate) fn prepare_replay(
     host_slots: &[usize],
     maximum_extents: &HashMap<SymbolId, usize>,
     pairs: &[(usize, usize)],
+    mode: ReplayMode,
 ) -> Result<PreparedDeviceReplay> {
     let runtime = &shared.runtime;
     if runtime.device.is_none()
@@ -476,6 +533,7 @@ pub(crate) fn prepare_replay(
         pairs,
         &scratch,
         &indices[..index_count],
+        mode,
     )
 }
 
@@ -486,6 +544,7 @@ pub(super) fn prepare_authorized(
     pairs: &[(usize, usize)],
     specs: &[ReplayScratchSpec],
     indices: &[ReplayIndexSpec],
+    mode: ReplayMode,
 ) -> Result<PreparedDeviceReplay> {
     let runtime = &shared.runtime;
     let Some((boundary, DeviceContract::Explicit(template))) =
@@ -520,6 +579,37 @@ pub(super) fn prepare_authorized(
         .iter()
         .map(|item| item.resolve(&layout.capacity.inputs))
         .collect::<Result<Vec<_>>>()?;
+    let inputs = layout
+        .capacity
+        .inputs
+        .iter()
+        .zip(&layout.carry)
+        .map(|(spec, carry)| carry.is_none().then_some(spec))
+        .collect::<Vec<_>>();
+    let outputs = layout
+        .capacity
+        .outputs
+        .iter()
+        .enumerate()
+        .map(|(index, spec)| {
+            layout
+                .carry
+                .iter()
+                .position(|mapped| *mapped == Some(index))
+                .map(|input| &layout.capacity.inputs[input])
+                .filter(|input| input.len > spec.len)
+                .unwrap_or(spec)
+        })
+        .collect::<Vec<_>>();
+    if let ReplayMode::Turn { backing_limit } = mode {
+        let bytes = replay_backing_bytes(&inputs, &outputs, &capacity, mode.banks())
+            .ok_or_else(|| kernel_error("retained turn backing size is unrepresentable; choose smaller logical ceilings"))?;
+        if bytes > backing_limit {
+            return Err(kernel_error(format!(
+                "retained turn needs {bytes} Device backing bytes across three banks and shared inputs, above the {backing_limit}-byte limit; reduce logical ceilings or fund the complete turn"
+            )));
+        }
+    }
     let _transaction = available(boundary)?;
     let stream = InvocationStream::create(runtime, boundary)?.ok_or_else(unsupported)?;
     let allocator = DeviceAllocator::create(runtime, boundary.info)?;
@@ -531,7 +621,7 @@ pub(super) fn prepare_authorized(
     }
     let slot = NEXT_SLOT
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-            next.checked_add(2)
+            next.checked_add(mode.banks() as u64)
         })
         .map_err(|_| {
             kernel_error("retained Device slot identities are exhausted; restart the process")
@@ -542,49 +632,32 @@ pub(super) fn prepare_authorized(
             .allocate(spec, boundary.info, &mut live)
             .map(Rc::new)
     };
-    let inputs = layout
-        .capacity
-        .inputs
-        .iter()
-        .zip(&layout.carry)
-        .map(|(spec, carry)| {
-            if carry.is_some() {
-                Ok(None)
-            } else {
-                allocate(spec).map(Some)
-            }
-        })
+    let inputs = inputs
+        .into_iter()
+        .map(|spec| spec.map(&mut allocate).transpose())
         .collect::<Result<_>>()?;
     let mut bank = |slot| -> Result<ReplayBank> {
-        let outputs = layout
-            .capacity
-            .outputs
+        let outputs = outputs
             .iter()
-            .enumerate()
-            .map(|(index, spec)| {
-                if let Some(input) = layout
-                    .carry
-                    .iter()
-                    .position(|mapped| *mapped == Some(index))
-                    && layout.capacity.inputs[input].len > spec.len
-                {
-                    return allocate(&layout.capacity.inputs[input]);
-                }
-                allocate(spec)
-            })
+            .copied()
+            .map(&mut allocate)
             .collect::<Result<_>>()?;
         let scratch = capacity.iter().map(&mut allocate).collect::<Result<_>>()?;
         Ok(ReplayBank {
             state: None,
+            recorded_source: None,
             outputs,
             scratch,
             slot,
         })
     };
+    let banks = (0..mode.banks())
+        .map(|offset| bank(slot + offset as u64))
+        .collect::<Result<_>>()?;
     Ok(PreparedDeviceReplay {
         shared: shared.clone(),
         owner: Some(ReplayOwner {
-            banks: [bank(slot)?, bank(slot + 1)?],
+            banks,
             inputs,
             transfer,
             stream: Some(stream),
@@ -595,6 +668,7 @@ pub(super) fn prepare_authorized(
         scratch,
         index_plans,
         host_slots: host_slots.into(),
+        mode,
     })
 }
 
@@ -626,6 +700,56 @@ impl PreparedDeviceReplay {
         inputs: &[Option<&[u8]>],
         extents: &HashMap<SymbolId, usize>,
     ) -> Result<Vec<Option<Vec<u8>>>> {
+        if self.mode.is_turn() {
+            return Err(kernel_error(
+                "this retained Device plan requires an explicit turn; begin a turn before running or committing state",
+            ));
+        }
+        let (outputs, successor) = self.run_forward(inputs, extents, ReplayCursor::Committed)?;
+        self.owner.as_mut().expect("fenced replay owner").last = Some(successor);
+        Ok(outputs)
+    }
+
+    /// Begin a provisional multi-forward turn on a three-bank replay plan.
+    /// The guard borrows the plan exclusively; a second turn cannot begin
+    /// until this turn commits, rolls back, or is dropped.
+    ///
+    /// ```compile_fail
+    /// use nxrt_ep_api::abi::PreparedDeviceReplay;
+    /// fn nested(plan: &mut PreparedDeviceReplay) {
+    ///     let turn = plan.begin_turn().unwrap();
+    ///     let _nested = plan.begin_turn().unwrap();
+    ///     turn.rollback().unwrap();
+    /// }
+    /// ```
+    #[doc(hidden)]
+    pub fn begin_turn(&mut self) -> Result<PreparedDeviceReplayTurn<'_>> {
+        if !self.mode.is_turn() {
+            return Err(kernel_error(
+                "two-bank Device replay cannot preserve a turn baseline; prepare the opt-in three-bank turn plan",
+            ));
+        }
+        let current = self
+            .owner
+            .as_ref()
+            .ok_or_else(quarantined_replay)?
+            .last
+            .clone();
+        Ok(PreparedDeviceReplayTurn {
+            plan: self,
+            pinned: current.as_ref().map(|last| last.bank),
+            current,
+            progressed: false,
+            failed: false,
+        })
+    }
+
+    fn run_forward(
+        &mut self,
+        inputs: &[Option<&[u8]>],
+        extents: &HashMap<SymbolId, usize>,
+        cursor: ReplayCursor<'_>,
+    ) -> Result<(Vec<Option<Vec<u8>>>, ReplayPosition)> {
         let shared = &self.shared;
         let runtime = &shared.runtime;
         let partition = shared
@@ -634,27 +758,31 @@ impl PreparedDeviceReplay {
             .expect("replay Device contract")
             .invocation_partition(Some(extents))?
             .into_owned();
-        let owner = self.owner.as_mut().ok_or_else(|| {
-            kernel_error("retained Device slot is quarantined; restart before replay")
-        })?;
-        self.layout.validate(
-            &partition,
-            owner.last.as_ref().map(|(_, last)| last),
-            inputs,
-        )?;
+        let owner = self.owner.as_mut().ok_or_else(quarantined_replay)?;
+        let (last, pinned) = match cursor {
+            ReplayCursor::Committed => (owner.last.as_ref(), None),
+            ReplayCursor::Provisional { current, pinned } => (current, pinned),
+        };
+        self.layout
+            .validate(&partition, last.map(|last| &last.partition), inputs)?;
         let mut index_seals = [None; REPLAY_INDEX_LIMIT];
         for (out, plan) in index_seals.iter_mut().zip(self.index_plans) {
             *out = plan.map(|plan| plan.resolve(&partition)).transpose()?;
         }
         let boundary = runtime.device.as_ref().expect("replay Device boundary");
         let mut transaction = available(boundary)?;
-        let slot = owner.last.as_ref().map_or(0, |(bank, _)| 1 - *bank);
+        let predecessor = last.map(|last| last.bank);
+        let slot = (0..owner.banks.len())
+            .find(|&slot| Some(slot) != predecessor && Some(slot) != pinned)
+            .ok_or_else(|| kernel_error("retained Device replay has no bank disjoint from its predecessor and committed turn; recreate the plan"))?;
+        // Even empty past inputs need a valid, disjoint Device token.
+        let source = predecessor.unwrap_or_else(|| (slot + 1) % owner.banks.len());
         let mut live = HashSet::new();
         let mut uploads = Vec::new();
         let mut bound = Vec::with_capacity(partition.inputs.len());
         for (index, spec) in partition.inputs.iter().enumerate() {
             let (buffer, writable) = if let Some(output) = self.layout.carry[index] {
-                (&owner.banks[1 - slot].outputs[output], false)
+                (&owner.banks[source].outputs[output], false)
             } else {
                 if let Some(bytes) = inputs[index].filter(|bytes| !bytes.is_empty()) {
                     let SubmissionInput::Staged(Some(staged)) = stage_input(spec, bytes)? else {
@@ -714,8 +842,14 @@ impl PreparedDeviceReplay {
             kernel_error("retained Device generation is exhausted; recreate the plan")
         })?;
         let bank = &mut owner.banks[slot];
+        if bank.recorded_source != Some(source) {
+            // An executable retains only this exact predecessor/successor
+            // pair. Bound the cache to one executable per destination bank.
+            bank.state = None;
+        }
         if bank.state.is_none() {
             bank.state = Some(State::create(shared)?);
+            bank.recorded_source = Some(source);
         }
         let state = bank.state.as_ref().expect("retained state");
         let mut context = HostKernelContext::device(bound, outputs);
@@ -785,7 +919,14 @@ impl PreparedDeviceReplay {
                     error,
                     completed: true,
                 })?;
-            let written = context.acquired_device_outputs()?;
+            let written = context
+                .acquired_device_outputs()
+                .map_err(|error| ComputeFailure {
+                    error,
+                    // This is descriptor validation after a proven fence, not a
+                    // transfer failure. Preserve the existing Step policy.
+                    completed: self.mode.is_turn(),
+                })?;
             for (index, host) in &mut readbacks {
                 owner.transfer.copy(
                     shared.index,
@@ -798,8 +939,8 @@ impl PreparedDeviceReplay {
         })();
         if let Err(failure) = outcome {
             if failure.completed {
-                // The prior committed bank was read-only. Invalidating this
-                // slot's partial executable cannot change published state.
+                // Both the predecessor and the pinned turn baseline were
+                // read-only. Retiring this slot cannot change either.
                 bank.state = None;
                 owner.stream = context.stream.take();
                 return Err(failure.error);
@@ -820,15 +961,126 @@ impl PreparedDeviceReplay {
                 Some(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec());
         }
         owner.stream = context.stream.take();
-        owner.last = Some((slot, partition));
         shared.calls.fetch_add(1, Ordering::Relaxed);
-        Ok(result)
+        Ok((
+            result,
+            ReplayPosition {
+                bank: slot,
+                partition,
+            },
+        ))
+    }
+}
+
+fn quarantined_replay() -> EpError {
+    kernel_error(
+        "retained Device replay is quarantined because completion is unproven; restart before replay",
+    )
+}
+
+/// One provisional turn. A failed forward prevents commit. Dropping the
+/// guard rolls back completed work without copying Device state. An unknown
+/// fence still quarantines the entire plan and cannot be rolled back safely.
+#[must_use = "commit the retained Device turn to publish its candidate state, or drop it to roll back"]
+pub struct PreparedDeviceReplayTurn<'a> {
+    plan: &'a mut PreparedDeviceReplay,
+    pinned: Option<usize>,
+    current: Option<ReplayPosition>,
+    progressed: bool,
+    failed: bool,
+}
+
+impl PreparedDeviceReplayTurn<'_> {
+    /// Return fenced Host outputs for use inside this provisional turn.
+    /// Do not publish external responses until the whole turn commits.
+    pub fn run(
+        &mut self,
+        inputs: &[Option<&[u8]>],
+        extents: &HashMap<SymbolId, usize>,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        if self.failed {
+            return Err(if self.plan.owner.is_none() {
+                quarantined_replay()
+            } else {
+                kernel_error(
+                    "retained Device turn has a failed forward; roll back before beginning another turn",
+                )
+            });
+        }
+        let cursor = ReplayCursor::Provisional {
+            current: self.current.as_ref(),
+            pinned: self.pinned,
+        };
+        match self.plan.run_forward(inputs, extents, cursor) {
+            Ok((outputs, successor)) => {
+                self.current = Some(successor);
+                self.progressed = true;
+                Ok(outputs)
+            }
+            Err(error) => {
+                self.failed = true;
+                Err(error)
+            }
+        }
+    }
+
+    /// Publish the final already-fenced successor logically, without a Device copy.
+    pub fn commit(mut self) -> Result<()> {
+        let owner = self.plan.owner.as_mut().ok_or_else(quarantined_replay)?;
+        if self.failed || !self.progressed {
+            return Err(kernel_error(
+                "cannot commit a failed or empty retained Device turn; begin a fresh turn and complete at least one forward",
+            ));
+        }
+        owner.last = self.current.take();
+        Ok(())
+    }
+
+    /// Explicitly discard this turn while keeping the last committed owner.
+    pub fn rollback(self) -> Result<()> {
+        if self.plan.owner.is_none() {
+            return Err(quarantined_replay());
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_turn_backing_budget_includes_empty_ingress_and_checks_total_overflow() {
+        let empty = TensorSpec {
+            dtype: DataType::Int64,
+            shape: vec![0],
+            len: 0,
+        };
+        let output = TensorSpec {
+            dtype: DataType::Float32,
+            shape: vec![2],
+            len: 8,
+        };
+        let scratch = TensorSpec {
+            dtype: DataType::Float32,
+            shape: vec![4],
+            len: 16,
+        };
+        assert_eq!(
+            replay_backing_bytes(
+                &[Some(&empty), None],
+                &[&output],
+                std::slice::from_ref(&scratch),
+                3
+            ),
+            Some(80)
+        );
+        let huge = TensorSpec {
+            len: usize::MAX / 2 + 1,
+            ..scratch
+        };
+        assert_eq!(replay_backing_bytes(&[], &[&output], &[huge], 3), None);
+    }
 
     #[test]
     fn replay_index_route_keeps_fixed_and_logical_bounds_independent() {
