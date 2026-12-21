@@ -16,7 +16,7 @@ import numpy as np
 from tokenizers import Tokenizer
 import yaml
 
-from ace_music_sampling import draws_for, noise_for, verification_draws
+from ace_music_sampling import CODE_COUNT, draws_for, noise_for, verification_draws
 from prepare_ace_music_v1_flash import RESERVED, dit_conditions, lm_chat
 
 
@@ -144,6 +144,19 @@ def request_variates(programs, name, seed, count):
     return program, values
 
 
+def render_codes(root, manifest, count):
+    """Pass one request row to the vector renderer without rewriting the file."""
+    info = manifest.get("music_codes", {})
+    path = root / "codes" / "music_codes.bin"
+    if (info.get("dtype") != "int64" or info.get("shape") != [1, count]
+            or count <= 0 or path.stat().st_size != count * 8):
+        raise ValueError(f"Expected one row of {count} int64 music codes in {path}")
+    codes = np.memmap(path, dtype="<i8", mode="r")
+    if codes.min() < 0 or codes.max() >= CODE_COUNT:
+        raise ValueError(f"Expected local music codes in [0, {CODE_COUNT}) in {path}")
+    return dict(name="music_codes", dtype="i64", file=str(path.relative_to(root)), shape=[count])
+
+
 @contextmanager
 def session(args):
     """Open the package once, with independent workflow state for each song."""
@@ -161,15 +174,17 @@ def session(args):
     if not {"plan", "abc"}.issubset(programs):
         raise ValueError("Re-export --planning --only metadata to include resident plan and abc programs")
 
+    if args.split_stages and not {"sample_codes", "render_audio"}.issubset(programs):
+        raise ValueError("Re-export --planning --only metadata for separate code and render stages")
     plugin = ["--mapped-plugin", *args.mapped_plugin] if args.mapped_plugin else []
     command = [args.runner, "--variant", variant, *plugin, package, "-"]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as worker:
-        yield partial(generate, worker, lm, dit, pipeline)
+        yield partial(generate, worker, lm, dit, pipeline, split_stages=args.split_stages)
     if worker.returncode:
         raise subprocess.CalledProcessError(worker.returncode, command)
 
 
-def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *, started=None):
+def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *, started=None, split_stages=False):
     if started is None:
         started = time.monotonic()
     root = root.resolve()
@@ -177,6 +192,24 @@ def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *
     chat = chat_prompt(caption, lyrics)
     programs = pipeline["additional_workflows"]
     timing = {"stages_ms": {}, "tokens": {}}
+
+    if split_stages and seed is None:
+        raise ValueError("Supply --seed with --split-stages for reproducible noise and sampling")
+
+    def submit(name, program, ids, inputs, count):
+        spec = root / f"{name}.json"
+        spec.write_text(json.dumps(dict(
+            program=program,
+            prompt_tokens=ids, inputs=inputs, outputs_dir=name, max_new_tokens=count,
+        )))
+        worker.stdin.write(json.dumps(str(spec)) + "\n")
+        worker.stdin.flush()
+        if worker.stdout.readline() != "ok\n":
+            raise ValueError(f"Workflow runner did not finish {name}. Check the diagnostics for {spec}")
+        directory = root / name
+        manifest = json.loads((directory / "outputs.json").read_text())
+        timing["stages_ms"][name] = manifest["__timing_ms"]
+        return directory, manifest
 
     def invoke(name, prefix, count, **texts):
         workflow = pipeline["workflow"] if name == "planned" else programs[name]
@@ -200,21 +233,20 @@ def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *
             filename = port + ".i64"
             np.asarray(row, dtype="<i8").tofile(root / filename)
             inputs.append(dict(name=port, dtype="i64", file=filename, shape=[1, len(row)]))
-        spec = root / f"{name}.json"
-        spec.write_text(json.dumps(dict(
-            program=program,
-            prompt_tokens=ids, inputs=inputs, outputs_dir=name, max_new_tokens=count,
-        )))
-        worker.stdin.write(json.dumps(str(spec)) + "\n")
-        worker.stdin.flush()
-        if worker.stdout.readline() != "ok\n":
-            raise ValueError(f"Workflow runner did not finish {name}. Check the diagnostics for {spec}")
-        directory = root / name
-        manifest = json.loads((directory / "outputs.json").read_text())
-        timing["stages_ms"][name] = manifest["__timing_ms"]
+        split = name == "planned" and split_stages
+        if split:
+            program = "sample_codes"
+            code_inputs = [x for x in inputs if x["name"] in programs[program]["inputs"]]
+            directory, manifest = submit("codes", program, ids, code_inputs, count)
+        else:
+            directory, manifest = submit(name, program, ids, inputs, count)
         if name == "planned":
             if "verification_counts" in workflow["outputs"]:
                 timing["music_verification"] = verification_stats(directory, manifest, count)
+            if split:
+                render_inputs = [x for x in inputs if x["name"] in programs["render_audio"]["inputs"]]
+                render_inputs.append(render_codes(root, manifest, count))
+                directory, manifest = submit("render", "render_audio", [], render_inputs, count)
             timing.update(write_audio(directory, manifest, count, root / "song.wav"))
             return
         ids = np.fromfile(directory / "tokens.row.0.bin", dtype="<i8")
@@ -251,6 +283,7 @@ if __name__ == "__main__":
     parser.add_argument("--lyrics", type=Path)
     parser.add_argument("--lyrics-language")
     parser.add_argument("--mapped-plugin", nargs=2, metavar=("PROVIDER", "LIBRARY"))
+    parser.add_argument("--split-stages", action="store_true", help="Time music codes and rendering separately using a request seed")
     parser.add_argument("--dspark", action="store_true", help="Verify draft blocks during music-code generation")
     parser.add_argument("--runner", default="target/release/examples/run_workflow_package")
     try:

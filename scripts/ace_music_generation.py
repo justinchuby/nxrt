@@ -14,19 +14,18 @@ from tokenizers import Tokenizer
 if __package__:
     from . import ace_music_audio_workflow as audio, onnx_verify
     from .prepare_ace_music_v1_flash import RESERVED, conditions
-    from .ace_music_sampling import draws_for, noise_for, verification_draws
+    from .ace_music_sampling import CODE_COUNT, draws_for, noise_for, verification_draws
 else:
     import ace_music_audio_workflow as audio
     import onnx_verify
     from prepare_ace_music_v1_flash import RESERVED, conditions
-    from ace_music_sampling import draws_for, noise_for, verification_draws
+    from ace_music_sampling import CODE_COUNT, draws_for, noise_for, verification_draws
 
 TEXT_POSITIONS = 2048
 LM_POSITIONS = 8192
 INITIAL_STATE_ROWS = 24576
 MAX_PLAN_SECONDS = 600
 FPS = 25
-CODE_COUNT = 32768
 TOP_K = 100
 REPETITION_WINDOW = 50
 REPETITION_PENALTY = 1.2
@@ -484,6 +483,23 @@ def _request_sampling_programs(out_dir, root, programs):
 _VERIFY_INPUTS = {name: (audio.F, ["frames"]) for name in ("accept_draws", "redraws")}
 
 
+def _sample_codes(song, renderer, codes, publish_codes):
+    """Publish local codebook indices before the shared renderer, including for DSpark."""
+    boundary = len(song["steps"]) - len(renderer["steps"])
+    if boundary <= 0 or song["steps"][boundary:] != renderer["steps"]:
+        raise ValueError("Expected the planned song to end with the shared audio renderer")
+    return {
+        **song,
+        "inputs": {k: v for k, v in song["inputs"].items() if k not in renderer["inputs"]},
+        "state": {k: v for k, v in song["state"].items() if k not in renderer["state"]},
+        "outputs": {
+            **{k: v for k, v in song["outputs"].items() if k not in renderer["outputs"]},
+            "music_codes": codes["outputs"]["music_codes"],
+        },
+        "steps": [*song["steps"][:boundary], *publish_codes],
+    }
+
+
 def _planned_song(out_dir, root, seed, *, speculative=False):
     """Use a completed LM prefix and independent DiT token rows supplied by the caller."""
     workflow = copy.deepcopy(root)
@@ -855,6 +871,15 @@ def _publish_variants(
         "batch_layout": {"kind": "request_aligned", "axis": 0},
     }
     pack["ports"]["outputs"]["row"] = row_contract
+    publish_codes = [
+        audio._invoke("code_row", {"codes": "music_codes"}, {"row": "final.codes"}),
+        {
+            "kind": "emit",
+            "value": "final.codes",
+            "output": "music_codes",
+            "mode": "replace",
+        },
+    ]
     codes = {
         **root,
         "components": {k: v for k, v in components.items() if k not in render_graphs}
@@ -869,17 +894,7 @@ def _publish_variants(
                 "stage": "pre_adapter",
             },
         },
-        "steps": [
-            condition,
-            loop,
-            audio._invoke("code_row", {"codes": "music_codes"}, {"row": "final.codes"}),
-            {
-                "kind": "emit",
-                "value": "final.codes",
-                "output": "music_codes",
-                "mode": "replace",
-            },
-        ],
+        "steps": [condition, loop, *publish_codes],
     }
     # Recover the requested duration from the actual code row. This prevents
     # a caller's token budget from truncating a cached score or its noise.
@@ -981,6 +996,9 @@ def _publish_variants(
                 key: _resident_text_program(workflow, spec) for key, spec, _ in text_entries
             }
             programs.update(_request_sampling_programs(out_dir, workflow, programs))
+            workflow["components"]["code_row"] = pack
+            programs["sample_codes"] = _sample_codes(programs["sample_planned"], program, codes, publish_codes)
+            programs["render_audio"] = program
             workflow.setdefault("manifest", {})["resident_programs"] = list(programs)
             planning_programs[name] = programs
             entries.append((name, workflow, entry))

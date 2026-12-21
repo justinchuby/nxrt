@@ -2,6 +2,8 @@
 
 import numpy as np
 
+CODE_COUNT = 32768
+
 
 def _draws(seed, count):
     """Xorshift64 draws in the same order as the original fixed-plan renderer."""
