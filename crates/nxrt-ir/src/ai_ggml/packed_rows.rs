@@ -72,8 +72,11 @@ impl PackedRows {
     pub fn decode(self, graph: &mut Graph, packed: ValueId) -> ValueId {
         let mut body = Body(graph);
         let lead = leading_shape(&mut body, packed);
-        let (_, bytes) = self.format.block();
-        let blocks = body.reshape(packed, &[-1, bytes as i64], Uint8);
+        let (block, bytes) = self.format.block();
+        // Keep explicit extents: an empty history cannot infer a `-1` axis.
+        let split = body.vector(&[(self.width / block) as i64, bytes as i64]);
+        let split = body.op("Concat", &[lead, split], Int64, [("axis", Attribute::Int(0))]);
+        let blocks = body.binary("Reshape", packed, split, Uint8);
         let half = |body: &mut Body<'_>, start: i64| {
             let low = columns(body, blocks, start, start + 1);
             let high = columns(body, blocks, start + 1, start + 2);
@@ -124,7 +127,7 @@ fn leading_shape(body: &mut Body<'_>, value: ValueId) -> ValueId {
 fn columns(body: &mut Body<'_>, blocks: ValueId, start: i64, end: i64) -> ValueId {
     let starts = body.vector(&[start]);
     let ends = body.vector(&[end]);
-    let axes = body.vector(&[1]);
+    let axes = body.vector(&[-1]);
     body.op("Slice", &[blocks, starts, ends, axes], Uint8, [])
 }
 

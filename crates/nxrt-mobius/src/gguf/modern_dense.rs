@@ -774,6 +774,10 @@ struct ModernDenseProfile {
     /// Post-attention / post-feed-forward norm epsilon when it differs from
     /// `attention.layer_norm_rms_epsilon` (`muse-glimmer` uses 1e-8).
     post_norm_epsilon: Option<f32>,
+    /// `attention.sliding_window` must be present and positive.
+    requires_sliding_window: bool,
+    /// Every layer must carry `post_attention_norm` and `post_ffw_norm`.
+    requires_post_norms: bool,
 }
 
 fn profile_for(arch: &str) -> Option<ModernDenseProfile> {
@@ -799,6 +803,8 @@ fn profile_for(arch: &str) -> Option<ModernDenseProfile> {
         swa_rope_base_follows_global: false,
         unit_rms_embedding_norm: false,
         post_norm_epsilon: None,
+        requires_sliding_window: false,
+        requires_post_norms: false,
     };
     Some(match arch {
         "gemma3" => ModernDenseProfile {
@@ -948,6 +954,7 @@ fn profile_for(arch: &str) -> Option<ModernDenseProfile> {
             rotary_layout: RotaryLayout::SplitHalves,
             separate_swa_rope: true,
             swa_rope_base_follows_global: true,
+            requires_post_norms: true,
             ..base
         },
         "bitnet" => ModernDenseProfile {
@@ -1066,6 +1073,8 @@ fn profile_for(arch: &str) -> Option<ModernDenseProfile> {
             swa_rope_base_follows_global: true,
             unit_rms_embedding_norm: true,
             post_norm_epsilon: Some(1e-8),
+            requires_sliding_window: true,
+            requires_post_norms: true,
             ..base
         },
         "hrm_text" => ModernDenseProfile {
@@ -1211,11 +1220,11 @@ pub(super) fn resolve(
     }
 
     let raw_swa = opt_usize(index, &key("attention.sliding_window"))?;
-    if arch == "muse-glimmer" && !raw_swa.is_some_and(|w| w > 0) {
+    if profile.requires_sliding_window && !raw_swa.is_some_and(|w| w > 0) {
         return Err(invalid(
             &key("attention.sliding_window"),
             &format!(
-                "Muse Glimmer requires a positive sliding window for its local layers, found {raw_swa:?}; set it from the source checkpoint's sliding_window"
+                "{arch} requires a positive sliding window for its local layers, found {raw_swa:?}; set it from the source checkpoint's sliding_window"
             ),
         ));
     }
@@ -1480,13 +1489,7 @@ pub(super) fn resolve(
             &format!("{stem}.post_ffw_norm"),
             profile.normalization,
         );
-        if arch == "plamo3" && (attn_post_norm.is_none() || ffn_post_norm.is_none()) {
-            return Err(invalid(
-                &stem,
-                "PLaMo 3 requires blk.{i}.post_attention_norm and blk.{i}.post_ffw_norm tensors",
-            ));
-        }
-        if arch == "muse-glimmer" {
+        if profile.requires_post_norms {
             for (slot, name) in [
                 (&attn_post_norm, "post_attention_norm"),
                 (&ffn_post_norm, "post_ffw_norm"),
@@ -1494,7 +1497,9 @@ pub(super) fn resolve(
                 if slot.is_none() {
                     return Err(invalid(
                         &format!("{stem}.{name}.weight"),
-                        "Muse Glimmer applies this RMSNorm on every layer; the GGUF lacks the tensor, so re-export the checkpoint with it",
+                        format!(
+                            "{arch} applies this RMSNorm on every layer; the GGUF lacks the tensor, so re-export the checkpoint with it"
+                        ),
                     ));
                 }
             }
