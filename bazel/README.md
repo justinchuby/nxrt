@@ -39,6 +39,11 @@ then build this manual target explicitly with the exported absolute prefix.
 bazelisk build --repo_env=MLX_PREFIX //:nxrt-ep-mlx
 ```
 
+On macOS the Bazel deployment target is 14.0, matching the MLX SDK and
+Metal build scripts. Check the linked plugin with
+`xcrun vtool -show-build bazel-bin/libnxrt_ep_mlx.dylib`. The `minos` field
+should be 14.0 even when the build uses a newer SDK.
+
 Bazel tracks the SDK prefix, headers and dylibs. Keep the SDK installed at
 that prefix for runtime loading. The IR, server assets, CPUInfo and MLX use
 the same code generators as Cargo. Use Cargo for all feature combinations,

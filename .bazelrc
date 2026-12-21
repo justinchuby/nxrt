@@ -12,3 +12,6 @@ common --enable_platform_specific_config
 build:windows --enable_runfiles
 startup --windows_enable_symlinks
 build:windows --action_env=LIBCLANG_PATH
+
+# Match the MLX SDK and Metal build scripts instead of inheriting the Xcode SDK version.
+build:macos --macos_minimum_os=14.0
