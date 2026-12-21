@@ -152,7 +152,9 @@ nxrt can undo casts in an already-exported graph.
 | `MatMul`, `Einsum`, `Range` | Float64 is native. Integer `MatMul` is not covered by the native floating projection kernel; 8/16-bit `MatMul` is also outside the opset-21 schema. Integer `Einsum` has a native path. Opset-21 `Range` does not accept the narrow or unsigned types for which ndonnx inserts casts. |
 | `If`, `Concat` | The `If` workaround is Spox-side value propagation, not a missing runtime kernel. The `Concat` wrapper chooses a default axis and requires known rank in the Python frontend. |
 
-CPU `Softmax` and `LogSoftmax` also preserve Float64 when both ports use it.
+Native CPU tests cover all nine Float64 transcendental cases above at opsets
+21 and 29. CPU `Softmax` and `LogSoftmax` also preserve Float64 when both ports
+use it, including at opset 29.
 They subtract the maximum in Float64, reuse the destination for intermediate
 values, and parallelize independent slabs. Non-final axes use column tiles.
 When input and output overlap or require materialization, the kernels use

@@ -269,8 +269,9 @@ fn normalize_slab<const LOG: bool>(data: &mut [f64], inner: usize) {
 
 #[cfg(test)]
 mod tests {
+    use crate::CpuExecutionProvider;
     use crate::kernels::testutil::{Owned, PreparedTestKernel};
-    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, ExecutionProvider, TensorMut, TensorView};
     use nxrt_ir::{Attribute, DataType, DeviceId, Node, NodeId};
 
     fn check_pair(log: bool, delta: f64, [a, b]: [f64; 2]) {
@@ -283,7 +284,7 @@ mod tests {
 
     #[test]
     fn native_f64_softmax_preserves_axis_precision_and_strided_outputs() {
-        let registry = crate::kernels::build_cpu_registry().unwrap();
+        let ep = CpuExecutionProvider::new().unwrap();
         let shape = [2, 65];
         let mut values = [1e10; 130];
         values[65..].fill(1e10 + 1.0);
@@ -293,14 +294,21 @@ mod tests {
             .collect::<Vec<_>>();
         let dense = Owned::f64(&shape, &values);
         let strided = Owned::f64(&[260], &physical).with_view(&shape, &[130, 2]);
-        for op in ["Softmax", "LogSoftmax"] {
+        for (opset, op) in [21, 29]
+            .into_iter()
+            .flat_map(|opset| ["Softmax", "LogSoftmax"].map(|op| (opset, op)))
+        {
             let mut node = Node::new(NodeId(0), op, vec![], vec![]);
             node.attributes.insert("axis".into(), Attribute::Int(0));
-            let kernel = registry
-                .lookup(op, "", 21)
-                .unwrap()
-                .create(&node, &[])
-                .unwrap();
+            let claim = ep.supports_op(
+                &node,
+                opset,
+                &[nxrt_ir::static_shape(shape)],
+                &[DataType::Float64],
+                &[],
+            );
+            assert!(claim.is_supported(), "{op} at opset {opset}: {claim:?}");
+            let kernel = ep.get_kernel(&node, &[shape.to_vec()], opset).unwrap();
             let mut out = Owned::f64(&shape, &[f64::NAN; 130]);
             kernel
                 .execute_prepared(&[dense.view()], &mut [out.view_mut()])

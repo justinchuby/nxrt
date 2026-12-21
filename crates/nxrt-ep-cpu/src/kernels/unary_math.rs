@@ -647,7 +647,9 @@ pub(super) fn run_dense_unary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CpuExecutionProvider;
     use crate::kernels::testutil::Owned;
+    use nxrt_ep_api::ExecutionProvider;
 
     fn run(op: MathOp, x: &Owned, out: &mut Owned) {
         UnaryMathKernel { op, opset: None }
@@ -657,7 +659,7 @@ mod tests {
 
     #[test]
     fn ndonnx_float64_transcendentals_run_without_casts() {
-        let registry = crate::kernels::build_cpu_registry().unwrap();
+        let ep = CpuExecutionProvider::new().unwrap();
         type Case = (&'static str, f64, fn(f64) -> f64);
         let cases: [Case; 9] = [
             ("Acos", 1.0 - f64::EPSILON, f64::acos),
@@ -670,18 +672,23 @@ mod tests {
             ("Sinh", 100.0, f64::sinh),
             ("Tan", 1e-100, f64::tan),
         ];
-        for (op, value, reference) in cases {
-            let mut node = Node::new(nxrt_ir::NodeId(0), op, vec![], vec![]);
-            node.version = Some(21);
-            let kernel = registry
-                .lookup(op, "", 21)
-                .unwrap()
-                .create(&node, &[])
-                .unwrap();
-            let x = Owned::f64(&[1], &[value]);
-            let mut y = Owned::f64(&[1], &[f64::NAN]);
-            kernel.execute(&[x.view()], &mut [y.view_mut()]).unwrap();
-            assert_eq!(y.to_f64(), [reference(value)], "{op}");
+        for opset in [21, 29] {
+            for (op, value, reference) in cases {
+                let node = Node::new(nxrt_ir::NodeId(0), op, vec![], vec![]);
+                let claim = ep.supports_op(
+                    &node,
+                    opset,
+                    &[nxrt_ir::static_shape([1])],
+                    &[DataType::Float64],
+                    &[],
+                );
+                assert!(claim.is_supported(), "{op} at opset {opset}: {claim:?}");
+                let kernel = ep.get_kernel(&node, &[vec![1]], opset).unwrap();
+                let x = Owned::f64(&[1], &[value]);
+                let mut y = Owned::f64(&[1], &[f64::NAN]);
+                kernel.execute(&[x.view()], &mut [y.view_mut()]).unwrap();
+                assert_eq!(y.to_f64(), [reference(value)], "{op} at opset {opset}");
+            }
         }
     }
 
