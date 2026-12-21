@@ -165,6 +165,8 @@ pub enum TemplateContentPart {
     Image,
     /// One structural audio slot. No waveform or fetchable locator enters the template.
     Audio {},
+    /// One structural video slot. No frames or fetchable locator enter the template.
+    Video {},
     MediaMarker {
         text: String,
     },
@@ -185,6 +187,7 @@ impl TemplateContent {
                         TemplateContentPart::Text { text: value } | TemplateContentPart::MediaMarker { text: value } => text.push_str(value),
                         TemplateContentPart::Image => return Err(ModelIoError::InvalidArgument("a typed image slot requires a model-authored image template; do not flatten it into text".into())),
                         TemplateContentPart::Audio {} => return Err(ModelIoError::InvalidArgument("a typed audio slot requires a model-authored audio template; do not flatten it into text".into())),
+                        TemplateContentPart::Video {} => return Err(ModelIoError::InvalidArgument("a typed video slot requires a model-authored video template; do not flatten it into text".into())),
                         TemplateContentPart::ToolReference { .. } => return Err(ModelIoError::InvalidArgument("tool_reference content requires a chat template that renders typed references; provide a model-authored template instead of a plain prompt".into())),
                     }
                 }

@@ -549,6 +549,41 @@ impl PreparedModel {
         )
     }
 
+    /// Whether this model was paired with a Muse Glimmer 1.5 image/video projector.
+    pub fn has_muse_media_worker(&self) -> bool {
+        self.import()
+            .is_some_and(|imported| imported.muse_media.is_some())
+    }
+
+    /// Render typed text, image and video parts with the original Muse
+    /// template. Supply the encoded attachments in
+    /// [`PreparedMuseChatPrompt::media_kinds`] order when generating.
+    pub fn prepare_muse_chat_prompt(
+        self: &Arc<Self>,
+        messages: &[nxrt_model_io::ChatMessage],
+        limits: nxrt_model_io::TemplateLimits,
+    ) -> anyhow::Result<crate::multimodal::muse_media::PreparedMuseChatPrompt> {
+        let imported = self
+            .import()
+            .context("Muse media chat requires the original GGUF decoder and its mmproj")?;
+        let worker = imported
+            .muse_media
+            .as_ref()
+            .context("Muse media chat requires a decoder paired with a muse-glimmer-1.5 mmproj")?;
+        let template = imported
+            .chat_template
+            .as_ref()
+            .context("Muse media chat requires the original decoder-owned chat template")?;
+        let (tokens, slots, rendered) =
+            worker.prepare_chat_prompt(template, &imported.tokenizer, messages, limits)?;
+        Ok(crate::multimodal::muse_media::PreparedMuseChatPrompt {
+            model: Arc::clone(self),
+            tokens,
+            slots,
+            rendered,
+        })
+    }
+
     pub fn model_directory(&self) -> &ModelDirectory {
         &self.directory
     }
@@ -1148,6 +1183,7 @@ pub(crate) struct PreparedImport {
     pub(super) audio_geometry: Option<PreparedAudioGeometry>,
     pub(super) windowed_image: Option<crate::multimodal::windowed_image::WindowedImageWorker>,
     pub(super) windowed_audio: Option<crate::multimodal::windowed_audio::WindowedAudioWorker>,
+    pub(super) muse_media: Option<crate::multimodal::muse_media::MuseMediaWorker>,
     fixed_attention: bool,
     pub(super) residuals: Vec<nxrt_ir::ValueId>,
     kv_storage: super::KvStoragePlan,
@@ -1654,6 +1690,7 @@ impl PreparedImport {
                 audio_geometry: None,
                 windowed_image: None,
                 windowed_audio: None,
+                muse_media: None,
                 adapter_product: None,
                 directory,
                 metadata,
@@ -1737,6 +1774,7 @@ impl PreparedImport {
                 audio_geometry: None,
                 windowed_image: None,
                 windowed_audio: None,
+                muse_media: None,
                 adapter_product: None,
                 directory,
                 metadata,
@@ -2010,6 +2048,7 @@ impl PreparedImport {
             audio_geometry: None,
             windowed_image: None,
             windowed_audio: None,
+            muse_media: None,
             adapter_product,
             directory,
             metadata,
@@ -2085,6 +2124,24 @@ impl PreparedImport {
                 match frontend
                     .context("ordinary paired GGUF load lost its admitted mmproj frontend")?
                 {
+                    gguf::MmprojFrontend::Vision
+                        if gguf::clip::is_muse_glimmer_1_5(&group.index().index) =>
+                    {
+                        let worker = crate::multimodal::muse_media::MuseMediaWorker::new(
+                            &group,
+                            &imported.tokenizer,
+                            &product,
+                            imported.keyed_files.clone(),
+                            config,
+                        )?;
+                        super::prepared_image::attach_muse_media(
+                            &mut imported,
+                            product,
+                            metadata_document,
+                            worker,
+                            config,
+                        )?
+                    }
                     gguf::MmprojFrontend::Vision => super::prepared_image::attach(
                         &mut imported,
                         product,

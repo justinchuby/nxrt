@@ -19,6 +19,7 @@ struct NativePipelineInvocation<'a> {
 enum WindowedInput<'a> {
     Image(crate::multimodal::windowed_image::WindowedTurnFeatures<'a>),
     Audio(crate::multimodal::windowed_audio::AudioTurn<'a>),
+    Muse(crate::multimodal::muse_media::MuseTurn<'a>),
 }
 
 impl NativePipelineCache {
@@ -596,6 +597,98 @@ impl Engine {
         )
     }
 
+    /// Run one stateless Muse Glimmer 1.5 request whose prompt came from
+    /// [`crate::PreparedModel::prepare_muse_chat_prompt`]. `media` supplies
+    /// encoded images and videos in the prompt's typed-slot order; the CPU
+    /// projector expands each slot to its exact feature rows.
+    pub fn generate_muse_media_cpu(
+        &mut self,
+        request: GenerateRequest,
+        media: &[crate::multimodal::muse_media::MuseMediaInput],
+        control: Option<crate::GenerationControl>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.generate_muse_media_cpu_inner(
+            request,
+            media,
+            control,
+            false,
+            crate::ServingCallbacks::default(),
+        )
+    }
+
+    /// [`Self::generate_muse_media_cpu`] with token streaming.
+    pub fn generate_muse_media_cpu_with_callback(
+        &mut self,
+        request: GenerateRequest,
+        media: &[crate::multimodal::muse_media::MuseMediaInput],
+        callback: &mut GenerateTokenCallback<'_>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.generate_muse_media_cpu_inner(
+            request,
+            media,
+            None,
+            false,
+            crate::ServingCallbacks {
+                admitted: None,
+                token: Some(callback),
+                stream: None,
+            },
+        )
+    }
+
+    pub(crate) fn generate_muse_media_cpu_inner(
+        &mut self,
+        mut request: GenerateRequest,
+        media: &[crate::multimodal::muse_media::MuseMediaInput],
+        control: Option<crate::GenerationControl>,
+        reserve_output: bool,
+        callbacks: crate::ServingCallbacks<'_>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.workflow.require_execution_admitted()?;
+        let prepared = self
+            ._prepared_model
+            .clone()
+            .context("missing prepared Muse Glimmer model")?;
+        let imported = prepared
+            .import()
+            .context("Muse Glimmer media needs the original paired GGUF sources")?;
+        let worker = imported.muse_media.as_ref().context(
+            "Muse Glimmer media requires a decoder loaded with its muse-glimmer-1.5 mmproj",
+        )?;
+        request.options.validate()?;
+        self.validate_adapter_request(&request.options)?;
+        anyhow::ensure!(
+            matches!(
+                request.options.speculative_mode,
+                None | Some(SpeculativeMode::None)
+            ) && request.options.num_speculative_tokens.is_none()
+                && request.options.semantic_prefix_len.is_none(),
+            "Muse Glimmer media turns are stateless and cannot use speculation or a retained semantic prefix"
+        );
+        anyhow::ensure!(
+            self.native_active_session.is_none()
+                || self.native_active_session == self.native_default_session,
+            "Muse Glimmer media cannot replace an active named decoder owner"
+        );
+        if let Some(control) = &control {
+            control.check(crate::GenerationBoundary::BeforeWorkflowNode)?;
+        }
+        let (prompt_rows, turn) =
+            worker.plan(&mut request, media, &imported.tokenizer, reserve_output)?;
+        self.generate_native_cold_with_callback_with_bound_adapters(
+            request.clone(),
+            ToolCallPolicy::Disabled,
+            control.as_ref(),
+            callbacks.admitted,
+            callbacks.token,
+            Some(NativePipelineInvocation {
+                request: PipelineGenerateRequest::new(request),
+                cache: NativePipelineCache::StatelessMediaHost,
+                windowed: Some((prompt_rows, WindowedInput::Muse(turn))),
+            }),
+        )
+    }
+
     /// Execute a model-bound image on a dedicated strict eager Native CUDA
     /// decoder. The CPU produces embeddings and positions for the existing
     /// eager input bridge; the Device allocator governs KV. No reusable state
@@ -1028,6 +1121,14 @@ impl Engine {
                         request
                             .inputs
                             .insert("image.features".into(), worker.project(image, cpu)?);
+                    }
+                    WindowedInput::Muse(muse) => {
+                        if muse.has_media()
+                            && let Some(control) = control
+                        {
+                            control.check(crate::GenerationBoundary::BeforeImageProjection)?;
+                        }
+                        muse.project(&cpu()?, request)?;
                     }
                     WindowedInput::Audio(audio) => {
                         if let Some(control) = control {

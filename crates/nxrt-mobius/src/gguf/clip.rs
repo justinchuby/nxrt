@@ -1236,6 +1236,12 @@ impl ResolvedMuseGlimmerVision {
     }
 }
 
+/// Whether the companion declares the Muse Glimmer 1.5 vision projector,
+/// which needs [`resolve_muse_glimmer`] rather than [`build`].
+pub fn is_muse_glimmer_1_5(i: &GgufIndex<'_>) -> bool {
+    ProjectorRole::Vision.require(i).ok() == Some(MUSE_GLIMMER_1_5)
+}
+
 /// Resolve the declared Muse Glimmer 1.5 projector: two-slice temporal patch
 /// convolution, bilinear learned positions, split 2D rotary, sparse window
 /// attention (every fourth and the final block global), video 2x2 pooling,

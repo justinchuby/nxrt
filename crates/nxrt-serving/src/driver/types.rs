@@ -775,6 +775,7 @@ impl DriverFailure {
         if error.chain().any(|source| {
             source.is::<nxrt_engine::multimodal::windowed_image::WindowedImageKvLimitExceeded>()
                 || source.is::<nxrt_engine::multimodal::windowed_audio::InvalidWindowedAudio>()
+                || source.is::<nxrt_engine::multimodal::muse_media::InvalidMuseMedia>()
         }) {
             return Self {
                 message: format!("{error:#}"),

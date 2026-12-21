@@ -208,15 +208,47 @@ and every failure names the limit or missing executable. Frames are decoded at
 the stored size; they are scaled only for a non-square pixel aspect ratio,
 with the same filter as llama.cpp.
 
-**Status:** these are the Mobius projector graph and preprocessing planners.
-They are exercised by a synthetic scalar oracle
-(`crates/nxrt-mobius/tests/gguf_muse_glimmer_vision.rs`), Pillow 13 Lanczos
-values, and the sampling/grid unit tests. They are not yet bound to the
-Engine, CLI or HTTP. Loading a Muse `mmproj` for generation still returns the
-actionable refusal above, and HTTP `input_video` is not accepted. Real-weight
-image/video acceptance has not run yet, either on the four published
-projectors (Unsloth BF16/Q4_K_M/Q8_0 and Meta INT4) or against
-`llama-mtmd-cli` b13581.
+Loading a decoder with a `muse-glimmer-1.5` `mmproj` prepares an explicit
+Native CPU media worker. Each image or video is compiled for its exact
+rectangle and projected on the CPU. The interior delimiters and timestamps are
+embedded with the decoder's own token table, and the whole run is spliced as one
+contiguous feature block with sequential positions. Media turns are buffered
+and stateless. They reject sessions, streaming, tools, speculation (including
+DFlash) and retained prefixes. A model loaded this way accepts only these
+entry points, including for text-only turns; ordinary generation is refused
+with an error that names them.
+
+- **Library:** render with `PreparedModel::prepare_muse_chat_prompt` using
+  typed `TemplateContentPart::Image` and `TemplateContentPart::Video {}` parts.
+  Then call `Engine::generate_muse_media_cpu` with
+  `MuseMediaInput::{Image, Video}` bytes in `media_kinds()` order.
+- **CLI:**
+  `nxrt generate model.gguf "describe" --mmproj mmproj.gguf --image a.png --video clip.mp4 --video-codec-dir <ffmpeg-bin>`.
+  The prompt lists all `--image` files, then all `--video` files, then the
+  text, in one user message.
+- **HTTP:** `nxrt-server … --mmproj mmproj.gguf --video-codec-dir <ffmpeg-bin>`
+  accepts, in any order, within one user message:
+  - `{"type":"image_url","image_url":{"url":…}}`
+  - `{"type":"input_video","input_video":{"data":…}}` (llama.cpp)
+  - `{"type":"video_url","video_url":{"url":…}}`
+
+  Each value is an HTTP(S) URL, a `data:image/…;base64,` or
+  `data:video/…;base64,` URI, or raw base64. All attachments share the
+  20 MB encoded budget. Requests must use `stream=false` and no session.
+  Video parts on any other model are rejected.
+
+Without `--video-codec-dir`, images and text still work, and video requests
+fail with an error naming the flag.
+
+**Status:** the projector graph is exercised by a synthetic scalar oracle
+(`crates/nxrt-mobius/tests/gguf_muse_glimmer_vision.rs`). Preprocessing is
+covered by Pillow 13 Lanczos reference values and the sampling, grid and
+FFmpeg frame-accounting unit tests. The Engine, CLI and HTTP binding has
+compiled only through formatting checks, and has not yet run against real
+weights. Real-weight image and video acceptance on the four published
+projectors (Unsloth BF16/Q4_K_M/Q8_0 and Meta INT4) against `llama-mtmd-cli`
+b13581 is still pending.
+
 For one encoded audio span, prepare a separate explicit Native CPU Engine with
 `GgufImportPolicy::single_window_audio_max_peak_kv_bytes`, the original Qwen2A
 `mmproj`, the matching thinker JSON as `hf_config`, and the matching preprocessor

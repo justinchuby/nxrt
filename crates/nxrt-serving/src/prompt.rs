@@ -462,6 +462,9 @@ pub(crate) fn prepare_windowed_audio_chat_input(
                                 TemplateContentPart::ToolReference { name: name.clone() }
                             }
                             ChatMessageContentPart::ImageUrl { .. } => TemplateContentPart::Image,
+                            ChatMessageContentPart::VideoUrl { .. } => {
+                                TemplateContentPart::Video {}
+                            }
                         })
                         .collect(),
                 );
@@ -506,6 +509,133 @@ pub(crate) fn prepare_windowed_audio_chat_input(
         pipeline_input: Some(nxrt_engine::GenerationMedia::WindowedCpuAudio {
             prompt: Box::new(prompt),
             encoded,
+            reserve_output: request.requested_output_budget().is_some(),
+        }),
+    })
+}
+
+/// Muse Glimmer 1.5: render typed image and video parts with the original
+/// template, then fetch each attachment in slot order. The Engine decodes,
+/// projects and expands the slots; the physical prompt count is reported by
+/// the completed turn.
+pub(crate) async fn prepare_muse_chat_input(
+    request: &ChatCompletionRequest,
+    handle: &ModelHandle,
+    config: &RuntimeConfig,
+    model: &Arc<nxrt_engine::PreparedModel>,
+    output_budget: usize,
+) -> Result<PreparedChatInput, InputError> {
+    use crate::types::{ChatMessageContent, ChatMessageContentPart};
+    use nxrt_engine::multimodal::muse_media::MuseMediaInput;
+    use nxrt_model_io::{TemplateContent, TemplateContentPart, TemplateLimits};
+    if !request.input_audio().is_empty()
+        || request.tools.is_some()
+        || request.tool_choice.is_some()
+        || request.parallel_tool_calls.is_some()
+        || request.speculative.is_some()
+        || request.continue_final_message.is_enabled()
+        || !request.add_generation_prompt
+        || !request.chat_template_kwargs.is_empty()
+        || request.reasoning_effort.is_some()
+    {
+        return Err(InputError::invalid_request(
+            "Muse Glimmer media chat accepts text, image_url and input_video/video_url parts with the original default-generation template; omit audio, tools, speculation, continuation, reasoning_effort and template overrides",
+        ));
+    }
+    let invalid =
+        |error| InputError::invalid_request(format!("prepare Muse Glimmer media chat: {error:#}"));
+    let mut sources = Vec::new();
+    let messages = request
+        .messages
+        .iter()
+        .map(|message| {
+            let mut rendered = template_message(message, None, None)?;
+            if let Some(ChatMessageContent::Parts(parts)) = &message.content {
+                rendered.content = TemplateContent::Parts(
+                    parts
+                        .iter()
+                        .map(|part| match part {
+                            ChatMessageContentPart::Text { text } => {
+                                Ok(TemplateContentPart::Text { text: text.clone() })
+                            }
+                            ChatMessageContentPart::ImageUrl { image_url } => {
+                                sources.push((false, image_url.url.as_str()));
+                                Ok(TemplateContentPart::Image)
+                            }
+                            ChatMessageContentPart::VideoUrl { video_url } => {
+                                sources.push((true, video_url.url.as_str()));
+                                Ok(TemplateContentPart::Video {})
+                            }
+                            ChatMessageContentPart::InputAudio { .. }
+                            | ChatMessageContentPart::ToolReference { .. } => Err(anyhow::anyhow!(
+                                "Muse Glimmer media chat has no audio or tool_reference contract; remove those parts"
+                            )),
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()?,
+                );
+            }
+            Ok(rendered)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()
+        .map_err(invalid)?;
+    let prompt = model
+        .prepare_muse_chat_prompt(
+            &messages,
+            TemplateLimits {
+                max_output_bytes: config.max_transcription_prompt_bytes,
+                max_operations: config.max_transcription_template_operations,
+            },
+        )
+        .map_err(invalid)?;
+    let context = PromptContext {
+        processor_validation: ProcessorValidation::DriverOwnedBeforeSse,
+        reasoning_defaults: Some(&config.reasoning_defaults),
+        chat_template: model.chat_template(),
+        response_template: handle.response_template.as_ref(),
+        tool_protocol: None,
+        image_placeholder: None,
+        generation_defaults: handle.generation_defaults.as_ref(),
+        default_reasoning_effort: config.default_reasoning_effort,
+    };
+    let mut prepared = prepare_generate_request_with_prompt(
+        request,
+        &handle.tokenizer,
+        &context,
+        output_budget,
+        config.output_buffer_bytes,
+        prompt.rendered().to_owned(),
+        prompt.token_ids().to_vec(),
+    )
+    .map_err(invalid)?;
+    crate::lora::apply_request(request, handle, &mut prepared.request.options, false)?;
+    let mut remaining = crate::media_input::MAX_ENCODED_MEDIA_BYTES;
+    let mut media = Vec::with_capacity(sources.len());
+    for (index, (video, url)) in sources.into_iter().enumerate() {
+        let limit = std::num::NonZeroUsize::new(remaining).ok_or_else(|| {
+            InputError::invalid_request(format!(
+                "media attachment {index} exceeds the {}-byte aggregate encoded media budget; send fewer or smaller attachments",
+                crate::media_input::MAX_ENCODED_MEDIA_BYTES
+            ))
+        })?;
+        let bytes = if video {
+            crate::media_input::fetch_video(url, limit).await
+        } else {
+            crate::media_input::fetch_image(url, limit).await
+        }
+        .with_context(|| format!("fetch media attachment {index}"))
+        .map_err(invalid)?;
+        remaining -= bytes.len();
+        media.push(if video {
+            MuseMediaInput::Video(bytes)
+        } else {
+            MuseMediaInput::Image(bytes)
+        });
+    }
+    Ok(PreparedChatInput {
+        prepared,
+        pipeline_input: Some(nxrt_engine::GenerationMedia::MuseCpu {
+            prompt: Box::new(prompt),
+            media,
             reserve_output: request.requested_output_budget().is_some(),
         }),
     })
@@ -567,7 +697,8 @@ async fn prepare_windowed_chat_input(
                                     text: String::new(),
                                 })
                             }
-                            ChatMessageContentPart::InputAudio { .. } => None,
+                            ChatMessageContentPart::InputAudio { .. }
+                            | ChatMessageContentPart::VideoUrl { .. } => None,
                         })
                         .collect(),
                 );

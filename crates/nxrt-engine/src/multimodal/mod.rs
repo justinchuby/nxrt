@@ -12,6 +12,7 @@ use nxrt_model_io::Value;
 use crate::PipelineGenerateRequest;
 
 mod audio;
+pub mod muse_media;
 pub mod positions;
 pub mod windowed_audio;
 pub(crate) mod windowed_embedding;

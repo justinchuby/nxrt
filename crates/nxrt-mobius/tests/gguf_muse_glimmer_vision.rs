@@ -363,7 +363,12 @@ fn map(bytes: Vec<u8>) -> Mapped {
     }
 }
 
-fn run(mapped: &Mapped, built: nxrt_mobius::models::clip::BuiltClip, shape: &[usize], pixels: &[f32]) -> Vec<f32> {
+fn run(
+    mapped: &Mapped,
+    built: nxrt_mobius::models::clip::BuiltClip,
+    shape: &[usize],
+    pixels: &[f32],
+) -> Vec<f32> {
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(
             built.artifact.graph,
@@ -453,7 +458,7 @@ fn muse_glimmer_geometry_and_selector_errors_are_actionable() {
     let weights = Weights::new();
     let mapped = map(weights.container(MUSE_GLIMMER_1_5, &[]));
     let index = mapped.source.gguf_index().unwrap();
-    let error = |r: Result<nxrt_mobius::models::clip::BuiltClip, _>| match r {
+    let error = |r: nxrt_mobius::Result<nxrt_mobius::models::clip::BuiltClip>| match r {
         Ok(_) => panic!("expected refusal"),
         Err(e) => e.to_string(),
     };

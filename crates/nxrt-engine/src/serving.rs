@@ -16,6 +16,12 @@ pub enum GenerationMedia {
         encoded: Vec<u8>,
         reserve_output: bool,
     },
+    /// Muse Glimmer 1.5 typed images and videos in the prompt's slot order.
+    MuseCpu {
+        prompt: Box<crate::multimodal::muse_media::PreparedMuseChatPrompt>,
+        media: Vec<crate::multimodal::muse_media::MuseMediaInput>,
+        reserve_output: bool,
+    },
 }
 
 /// One turn on the engine that owns the optional session. Move the control
@@ -101,6 +107,36 @@ impl Engine {
                     },
                     &encoded,
                     prompt.insertion,
+                    Some(control),
+                    reserve_output,
+                    ServingCallbacks {
+                        admitted,
+                        token,
+                        stream: None,
+                    },
+                )
+            }
+            Some(GenerationMedia::MuseCpu {
+                prompt,
+                media,
+                reserve_output,
+            }) => {
+                anyhow::ensure!(
+                    session_id.is_none() && stream.is_none() && !tool_call_policy.observes_output(),
+                    "Muse Glimmer media generation is buffered, stateless and has no tool execution contract; remove streaming, session and tool options"
+                );
+                anyhow::ensure!(
+                    self._prepared_model
+                        .as_ref()
+                        .is_some_and(|model| std::sync::Arc::ptr_eq(model, &prompt.model)),
+                    "prepared Muse prompt belongs to a different loaded model; render the prompt with this model's original template"
+                );
+                self.generate_muse_media_cpu_inner(
+                    GenerateRequest {
+                        prompt: crate::GeneratePrompt::TokenIds(prompt.tokens),
+                        options: request.options,
+                    },
+                    &media,
                     Some(control),
                     reserve_output,
                     ServingCallbacks {
