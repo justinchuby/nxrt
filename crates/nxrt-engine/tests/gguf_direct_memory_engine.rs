@@ -576,6 +576,16 @@ fn one_prepared_raw_gguf_builds_independent_native_owners_and_cancelled_turn_ret
         Engine::prepare_model_source(&path, &config, None, ModelLoadControl::uncancelled())?;
     let mut primary = Engine::from_prepared(Arc::clone(&prepared), config.clone())?;
     let mut other = Engine::from_prepared(Arc::clone(&prepared), config)?;
+    assert_eq!(
+        primary
+            .metadata()
+            .model
+            .as_ref()
+            .context("loaded dense GGUF must declare model capabilities")?
+            .target_verification,
+        nxrt_metadata::TargetVerification::PrefixEquivalent,
+        "append-order dense targets declare batch verification even without a drafter"
+    );
     // Real public consumers retain one prepared capability. Private backing-ID
     // witnesses belong to Engine unit tests; identical output is NOT such proof.
     drop(prepared);
