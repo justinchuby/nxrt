@@ -15,7 +15,7 @@ use nxrt_metadata::{
     LiteralValue, ScalarValue, ShapeRecurrence, StateAliasing, StateKind, StateManagement,
     StateReleaseBoundary, WorkflowStateScope, parse_metadata,
 };
-use nxrt_session::Tensor;
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_torch_importer::promotion::{
     PromotionKind, PromotionOperand, ScalarCategory, promote_operands,
 };
@@ -270,6 +270,130 @@ fn archive_prefix_multi_model_and_selection_errors() {
         imported.graph.opset_imports().get(""),
         Some(&DEFAULT_IMPORT_OPSET_VERSION)
     );
+}
+
+#[test]
+fn dense_linear_opset29_preserves_parameters_and_native_results() {
+    // Same asymmetric case as Mobius's stateless_linear fixture.
+    let input = Tensor::from_f32(&[2, 3], &[2., -1., 3., -3., 4., 1.]).unwrap();
+    let weight = f32_bytes_le(&[1., 2., -1., -2., 1., 3., 0., -3., 2., 4., -1., 1.]);
+    let bias = f32_bytes_le(&[0.5, -1.5, 2., -0.25]);
+    for (with_bias, expected) in [
+        (false, [-3., 4., 9., 12., 4., 13., -10., -15.]),
+        (true, [-2.5, 2.5, 11., 11.75, 4.5, 11.5, -8., -15.25]),
+    ] {
+        let mut builder = Pt2FixtureBuilder::new("package/");
+        let mut inputs = vec![json!({"as_tensor": {"name": "x"}})];
+        let mut specs = vec![json!({"user_input": {"arg": inputs[0]}})];
+        let mut args = vec![json!({"name": "input", "arg": inputs[0], "kind": 1})];
+        let mut tensors = json!({"x": dense_meta(7, &[2, 3]), "out": dense_meta(7, &[2, 4])});
+        let mut config = json!({});
+        let parameters = [("weight", &[4, 3][..], &weight)]
+            .into_iter()
+            .chain(with_bias.then_some(("bias", &[4][..], &bias)));
+        for (name, shape, bytes) in parameters {
+            let arg = json!({"as_tensor": {"name": name}});
+            inputs.push(arg.clone());
+            args.push(json!({"name": name, "arg": arg, "kind": 1}));
+            specs.push(json!({"parameter": {"arg": {"name": name}, "parameter_name": name}}));
+            let meta = dense_meta(7, shape);
+            tensors[name] = meta.clone();
+            config[name] = json!({
+                "path_name": name, "is_param": true, "use_pickle": false, "tensor_meta": meta,
+            });
+            builder.add_bytes(&format!("data/weights/{name}"), bytes.clone());
+        }
+        let ep = wrap_ep(
+            json!({
+                "inputs": inputs,
+                "outputs": [{"as_tensor": {"name": "out"}}],
+                "nodes": [{
+                    "target": "torch.ops.aten.linear.default", "inputs": args,
+                    "outputs": [{"as_tensor": {"name": "out"}}], "metadata": {}, "name": "linear"
+                }],
+                "tensor_values": tensors,
+                "sym_int_values": {},
+                "sym_bool_values": {}
+            }),
+            json!({
+                "input_specs": specs,
+                "output_specs": [{"user_output": {"arg": {"as_tensor": {"name": "out"}}}}]
+            }),
+            Some(vec!["x"]),
+        );
+        builder.add_model(
+            "model",
+            &ep,
+            &json!({"config": config}),
+            &json!({"config": {}}),
+        );
+        let pt2 = builder.build();
+
+        for (optimize, session_optimization) in [(false, "none"), (true, "all")] {
+            let imported = import_pt2_bytes(
+                &pt2,
+                &ImportOptions {
+                    optimize,
+                    ..ImportOptions::default()
+                },
+            )
+            .unwrap();
+            assert!(imported.stateful_io.is_empty());
+            assert!(imported.inference_metadata.is_none());
+            let graph = &imported.graph;
+            assert_eq!(graph.opset_import(""), Some(29));
+            if !optimize {
+                assert_eq!(graph.nodes().len(), 1 + usize::from(with_bias));
+                assert_eq!(graph.initializers().len(), 1 + usize::from(with_bias));
+                let &[x] = graph.inputs() else {
+                    panic!("expected only x")
+                };
+                let &[y] = graph.outputs() else {
+                    panic!("expected only out")
+                };
+                assert_eq!(graph.value(x).name.as_deref(), Some("x"));
+                assert_eq!(graph.value(y).name.as_deref(), Some("output_0_out"));
+                let last = graph.node(graph.value(y).producer().unwrap());
+                let gemm = if with_bias {
+                    assert_eq!(last.op_type, "Add");
+                    assert!(last.is_default_domain());
+                    let &[Some(projected), Some(b)] = last.inputs() else {
+                        panic!("expected Add of the projection and bias");
+                    };
+                    assert_eq!(graph.value(b).name.as_deref(), Some("bias"));
+                    let b = graph.initializer(b).unwrap();
+                    assert_eq!((b.dtype(), b.dims()), (DataType::Float32, &[4][..]));
+                    assert_eq!(imported.weights.bytes(b), Some(bias.as_slice()));
+                    graph.node(graph.value(projected).producer().unwrap())
+                } else {
+                    last
+                };
+                assert_eq!(graph.effective_opset(gemm), Some(29));
+                assert_eq!(nxrt_ir::gemm::projection_trans_b(graph, gemm), Some(true));
+                let &[Some(a), Some(w)] = gemm.inputs() else {
+                    panic!("expected Gemm with only activation and weight");
+                };
+                assert_eq!(a, x);
+                assert_eq!(graph.value(w).name.as_deref(), Some("weight"));
+                let w = graph.initializer(w).unwrap();
+                assert_eq!((w.dtype(), w.dims()), (DataType::Float32, &[4, 3][..]));
+                assert_eq!(imported.weights.bytes(w), Some(weight.as_slice()));
+            }
+            let mut session = InferenceSession::builder()
+                .model_graph(imported.graph, imported.weights)
+                .device(DevicePreference::Cpu)
+                .option("optimization", session_optimization)
+                .build()
+                .unwrap();
+            let outputs = session.run(&[("x", &input)]).unwrap();
+            let [output] = outputs.as_slice() else {
+                panic!("expected only out")
+            };
+            assert_eq!(output.shape, [2, 4]);
+            assert_eq!(output.dtype, DataType::Float32);
+            assert_eq!(output.to_vec_f32(), expected);
+        }
+    }
 }
 
 #[test]

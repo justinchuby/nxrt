@@ -342,7 +342,7 @@ fn raw_phi3(facts: &[oracle::Phi3Fact], tensors: &[oracle::Phi3Tensor]) -> Vec<u
 }
 #[test]
 fn phi3_both_original_banks_and_semantic_failures_refuse_before_build_then_valid_source_retries() {
-    // Same actual source group, distinct header-only inspection vs admitted resolve.
+    // The header can describe both obligations without admitting either payload.
     for (cap, bad_long, selected) in [(6, true, "short"), (12, false, "long")] {
         let mut source = Phi3Source::partial();
         let (short, long) = source.factors.as_mut().unwrap();
@@ -352,20 +352,11 @@ fn phi3_both_original_banks_and_semantic_failures_refuse_before_build_then_valid
             short[0] = f32::NAN;
         }
         let bytes = source.bytes();
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("unselected-nan.gguf"), &bytes).unwrap();
-        let admitted = OpenedWeightSource::open_confined(
-            root.path(),
-            "unselected-nan.gguf",
-            "unselected-nan.gguf",
-        )
-        .unwrap()
-        .admit_and_map(Arc::new(Mapping), || Ok(()))
-        .unwrap();
-        let sources = [admitted];
-        let group = AdmittedGgufGroup::from_sources(&sources, 1, 65536, || Ok(())).unwrap();
-        let inspection: gguf::HeaderInspection =
-            gguf::inspect_headers(&group.index().index, options(false, cap), None).unwrap();
+        let views = nxrt_loader::gguf_views(&bytes).unwrap();
+        let header = views.header_prefix();
+        assert!(nxrt_loader::gguf_views(header).is_err());
+        let index = nxrt_loader::gguf_index(header, bytes.len() as u64).unwrap();
+        let inspection = gguf::inspect_headers(&index, options(false, cap), None).unwrap();
         assert_eq!(inspection.unvalidated_source_values().len(), 2);
         let logical = inspection
             .source_bindings()
@@ -403,6 +394,18 @@ fn phi3_both_original_banks_and_semantic_failures_refuse_before_build_then_valid
             emitted,
             std::collections::BTreeSet::from([selected_key.as_str()])
         );
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("unselected-nan.gguf"), &bytes).unwrap();
+        let admitted = OpenedWeightSource::open_confined(
+            root.path(),
+            "unselected-nan.gguf",
+            "unselected-nan.gguf",
+        )
+        .unwrap()
+        .admit_and_map(Arc::new(Mapping), || Ok(()))
+        .unwrap();
+        let sources = [admitted];
+        let group = AdmittedGgufGroup::from_sources(&sources, 1, 65536, || Ok(())).unwrap();
         let error = gguf::resolve(&group, options(false, cap), None)
             .err()
             .unwrap()
