@@ -124,6 +124,9 @@ pub enum ShapeInference {
     Unsqueeze { axes: Vec<i64> },
     /// Reshape — output shape read from input[1] at Compute time.
     ReshapeData { allowzero: bool },
+    /// Reshape whose shape operand is a known constant: the output shape
+    /// follows from the data shape alone, so input[1] is never read.
+    ReshapeConstant { shape: Vec<i64>, allowzero: bool },
     /// Pad — output shape from signed pads and optional axes.
     Pad(nxrt_ir::pad::Parameters),
     /// Split — output shapes from the axis and static or runtime sizes.
@@ -330,47 +333,64 @@ impl ShapeInference {
         shapes: &[Vec<Option<usize>>],
         outputs: usize,
     ) -> Self {
-        if node.is_default_domain()
-            && matches!(node.op_type.as_str(), "Squeeze" | "Unsqueeze")
-            && node.local_opset().is_some_and(|version| version >= 13)
-            && node.attr("axes").is_none()
-            && let Some(Some(value)) = node.inputs().get(1)
-        {
-            let initializer = if graph.is_constant_initializer(*value) {
-                match graph.initializers().get(value) {
-                    Some(nxrt_ir::WeightRef::Inline(tensor)) => Some(tensor),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let tensor = initializer.or_else(|| {
+        // An immutable rank-1 int64 operand known from inline storage or
+        // copied host metadata.
+        let constant_i64_operand = |slot: usize| -> Option<Vec<i64>> {
+            let value = node.inputs().get(slot).copied().flatten()?;
+            if !graph.is_constant_initializer(value) {
+                return None;
+            }
+            let tensor = match graph.initializers().get(&value) {
+                Some(nxrt_ir::WeightRef::Inline(tensor)) => Some(tensor),
+                _ => None,
+            }
+            .or_else(|| {
                 metadata.and_then(|metadata| {
                     graph
-                        .value(*value)
+                        .value(value)
                         .name
                         .as_ref()
                         .and_then(|name| metadata.get(name))
                 })
-            });
-            if let Some(tensor) = tensor
-                && tensor.dtype == DataType::Int64
+            })?;
+            (tensor.dtype == DataType::Int64
                 && tensor.dims.len() == 1
-                && tensor.checked_expected_bytes() == Some(tensor.data.len())
-            {
-                let axes = tensor
+                && tensor.checked_expected_bytes() == Some(tensor.data.len()))
+            .then(|| {
+                tensor
                     .data
                     .chunks_exact(8)
                     .map(|bytes| {
                         i64::from_le_bytes(bytes.try_into().expect("validated int64 metadata"))
                     })
-                    .collect();
-                let mut planned = node.clone();
-                planned
-                    .attributes
-                    .insert("axes".into(), nxrt_ir::Attribute::Ints(axes));
-                return Self::for_node(&planned, shapes, outputs);
-            }
+                    .collect()
+            })
+        };
+        if node.is_default_domain()
+            && node.op_type == "Reshape"
+            && node.local_opset().is_some_and(|version| version >= 5)
+            && let Some(shape) = constant_i64_operand(1)
+        {
+            return Self::ReshapeConstant {
+                shape,
+                allowzero: node
+                    .attr("allowzero")
+                    .and_then(nxrt_ir::Attribute::as_int)
+                    .unwrap_or(0)
+                    != 0,
+            };
+        }
+        if node.is_default_domain()
+            && matches!(node.op_type.as_str(), "Squeeze" | "Unsqueeze")
+            && node.local_opset().is_some_and(|version| version >= 13)
+            && node.attr("axes").is_none()
+            && let Some(axes) = constant_i64_operand(1)
+        {
+            let mut planned = node.clone();
+            planned
+                .attributes
+                .insert("axes".into(), nxrt_ir::Attribute::Ints(axes));
+            return Self::for_node(&planned, shapes, outputs);
         }
         Self::for_node(node, shapes, outputs)
     }
@@ -1842,63 +1862,18 @@ pub(super) fn infer_shapes(
             if inputs.len() < 2 {
                 return Err(format!("Reshape: expected 2 inputs, got {}", inputs.len()));
             }
-            let data_shape = inputs[0].shape;
             // Read the shape tensor from input[1].
             let shape_vals = unsafe { read_i64_tensor(&inputs[1]) }?;
-            let in_numel: usize = data_shape.iter().product();
+            Ok(vec![resolve_reshape(
+                inputs[0].shape,
+                &shape_vals,
+                *allowzero,
+            )?])
+        }
 
-            let mut out: Vec<usize> = Vec::with_capacity(shape_vals.len());
-            let mut infer_idx: Option<usize> = None;
-            let mut known_prod: usize = 1;
-
-            for (i, &v) in shape_vals.iter().enumerate() {
-                match v {
-                    0 if !allowzero => {
-                        // Copy from input shape at same index.
-                        let d = data_shape.get(i).copied().ok_or_else(|| {
-                            format!(
-                                "Reshape: dim 0 at index {i} but input rank is {}",
-                                data_shape.len()
-                            )
-                        })?;
-                        out.push(d);
-                        known_prod *= d;
-                    }
-                    0 => {
-                        // allowzero == true: preserve literal 0 dimension.
-                        out.push(0);
-                        known_prod = 0;
-                    }
-                    -1 => {
-                        if infer_idx.is_some() {
-                            return Err("Reshape: only one -1 dimension allowed".into());
-                        }
-                        infer_idx = Some(i);
-                        out.push(0); // placeholder
-                    }
-                    d if d > 0 => {
-                        let d = d as usize;
-                        out.push(d);
-                        known_prod *= d;
-                    }
-                    _ => {
-                        return Err(format!("Reshape: invalid shape value {v}"));
-                    }
-                }
-            }
-
-            if let Some(idx) = infer_idx {
-                if known_prod == 0 {
-                    return Err("Reshape: cannot infer -1 dimension when known product is 0".into());
-                }
-                if !in_numel.is_multiple_of(known_prod) {
-                    return Err(format!(
-                        "Reshape: cannot infer -1: {in_numel} elements not divisible by {known_prod}"
-                    ));
-                }
-                out[idx] = in_numel / known_prod;
-            }
-            Ok(vec![out])
+        ShapeInference::ReshapeConstant { shape, allowzero } => {
+            let data = inputs.first().ok_or("Reshape: expected a data input")?;
+            Ok(vec![resolve_reshape(data.shape, shape, *allowzero)?])
         }
 
         ShapeInference::Pad(spec) => {
@@ -2614,4 +2589,63 @@ unsafe fn read_i64_tensor(view: &TensorView<'_>) -> Result<Vec<i64>, String> {
     let ptr = view.data.0.cast::<i64>();
     let vals = unsafe { std::slice::from_raw_parts(ptr, numel) }.to_vec();
     Ok(vals)
+}
+
+/// ONNX Reshape output shape for `data_shape` and a requested `shape_vals`.
+fn resolve_reshape(
+    data_shape: &[usize],
+    shape_vals: &[i64],
+    allowzero: bool,
+) -> Result<Vec<usize>, String> {
+    let in_numel: usize = data_shape.iter().product();
+    let mut out: Vec<usize> = Vec::with_capacity(shape_vals.len());
+    let mut infer_idx: Option<usize> = None;
+    let mut known_prod: usize = 1;
+    for (i, &v) in shape_vals.iter().enumerate() {
+        match v {
+            0 if !allowzero => {
+                // Copy from input shape at same index.
+                let d = data_shape.get(i).copied().ok_or_else(|| {
+                    format!(
+                        "Reshape: dim 0 at index {i} but input rank is {}",
+                        data_shape.len()
+                    )
+                })?;
+                out.push(d);
+                known_prod *= d;
+            }
+            0 => {
+                // allowzero == true: preserve literal 0 dimension.
+                out.push(0);
+                known_prod = 0;
+            }
+            -1 => {
+                if infer_idx.is_some() {
+                    return Err("Reshape: only one -1 dimension allowed".into());
+                }
+                infer_idx = Some(i);
+                out.push(0); // placeholder
+            }
+            d if d > 0 => {
+                let d = d as usize;
+                out.push(d);
+                known_prod *= d;
+            }
+            _ => {
+                return Err(format!("Reshape: invalid shape value {v}"));
+            }
+        }
+    }
+    if let Some(idx) = infer_idx {
+        if known_prod == 0 {
+            return Err("Reshape: cannot infer -1 dimension when known product is 0".into());
+        }
+        if !in_numel.is_multiple_of(known_prod) {
+            return Err(format!(
+                "Reshape: cannot infer -1: {in_numel} elements not divisible by {known_prod}"
+            ));
+        }
+        out[idx] = in_numel / known_prod;
+    }
+    Ok(out)
 }

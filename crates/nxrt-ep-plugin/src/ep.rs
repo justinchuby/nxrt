@@ -540,7 +540,12 @@ fn ep_get_capability_inner(
     let reader = match unsafe {
         if exported.device_initializer_ownership != crate::factory::DeviceInitializerOwnership::None
         {
-            OutboundGraphReader::from_ort_graph_without_initializer_payloads(graph)
+            OutboundGraphReader::from_ort_graph_without_initializer_payloads(graph).and_then(
+                |mut reader| {
+                    reader.read_small_constant_metadata(graph)?;
+                    Ok(reader)
+                },
+            )
         } else {
             OutboundGraphReader::from_ort_graph(graph)
         }
@@ -3122,6 +3127,24 @@ mod tests {
             crate::compute::ShapeInference::SqueezeAllUnitDims
         ));
         assert!(!shape_inference_reads_runtime_values(&strategy, &squeeze));
+
+        let reshape = Node::new(
+            NodeId(0),
+            "Reshape",
+            vec![Some(ValueId(0)), Some(ValueId(1))],
+            vec![ValueId(100)],
+        );
+        assert!(shape_inference_reads_runtime_values(
+            &crate::compute::ShapeInference::ReshapeData { allowzero: false },
+            &reshape
+        ));
+        assert!(!shape_inference_reads_runtime_values(
+            &crate::compute::ShapeInference::ReshapeConstant {
+                shape: vec![0, -1],
+                allowzero: false
+            },
+            &reshape
+        ));
 
         let mut reduction = Node::new(
             NodeId(0),
