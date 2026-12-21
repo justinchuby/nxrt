@@ -1686,28 +1686,26 @@ fn lower_bilinear(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let w = ctx.tensor_arg("weight", 2)?;
     let bias = ctx.opt_tensor_arg("bias", 3)?;
 
-    let batch_sh = ctx.builder.shape(x1, Some(0), Some(-1));
-    let in1_sh = ctx.builder.shape(x1, Some(-1), None);
-    let in2_sh = ctx.builder.shape(x2, Some(-1), None);
-    let out_sh = ctx.builder.shape(w, Some(0), Some(1));
-
-    let w_perm = ctx.builder.transpose(w, vec![1, 0, 2]);
-    let flat_cols = ctx.builder.mul(out_sh, in2_sh);
-    let w_flat_sh = ctx.builder.concat(&[in1_sh, flat_cols], 0);
-    let w_flat = ctx.builder.reshape(w_perm, w_flat_sh, false);
-
-    let tmp = ctx.builder.matmul(x1, w_flat);
-    let tmp_sh = ctx.builder.concat(&[batch_sh, out_sh, in2_sh], 0);
-    let tmp_3d = ctx.builder.reshape(tmp, tmp_sh, false);
-
-    let x2_u = ctx.builder.unsqueeze(x2, &[-1]);
-    let prod = ctx.builder.matmul(tmp_3d, x2_u);
-    let neg1 = ctx.builder.const_i64_vec(&[-1]);
-    let mut out = ctx.builder.squeeze(prod, Some(neg1));
+    // [O,I,J] already stores O*I rows of J coefficients. Contract J
+    // first so Gemm can read those rows without permuting the weight.
+    let rows = ctx.builder.emit1(
+        "Flatten",
+        vec![Some(w)],
+        ctx.builder.dtype(w),
+        vec![("axis", Attribute::Int(2))],
+    );
+    let projected = ctx.builder.gemm(x2, rows, None, 1.0, 1.0, false, true);
+    let batch = ctx.builder.shape(x2, Some(0), Some(-1));
+    let oi = ctx.builder.shape(w, Some(0), Some(2));
+    let shape = ctx.builder.concat(&[batch, oi], 0);
+    let matrix = ctx.builder.reshape(projected, shape, true);
+    let column = ctx.builder.unsqueeze(x1, &[-1]);
+    let product = ctx.builder.matmul(matrix, column);
+    let axis = ctx.builder.const_i64_vec(&[-1]);
+    let mut out = ctx.builder.squeeze(product, Some(axis));
     if let Some(b) = bias {
-        let dt = ctx.builder.dtype(out);
-        let b_cast = ctx.builder.cast(b, dt);
-        out = ctx.builder.add(out, b_cast);
+        let bias = ctx.builder.cast(b, ctx.builder.dtype(out));
+        out = ctx.builder.add(out, bias);
     }
     Ok(vec![out])
 }

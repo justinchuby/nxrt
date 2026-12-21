@@ -574,8 +574,8 @@ impl RwkvDecoder {
             &[(&dd_4d).into()],
             &[("perm", Attribute::Ints(vec![0, 2, 1, 3]))],
         )?;
-        let w2_4d = op.onnx("Unsqueeze", &[(&w2_t).into(), Input::Ints(&[0])], &[])?;
-        let deltas = op.onnx("MatMul", &[(&dd_p).into(), (&w2_4d).into()], &[])?; // [B, 5, T, hidden]
+        // MatMul broadcasts the five projection matrices across the batch.
+        let deltas = op.matmul(&dd_p, &w2_t)?; // [B, 5, T, hidden]
 
         let lerp_5 = match &v6.lerp {
             Rwkv6Lerp::Fused(key) => {

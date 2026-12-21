@@ -3584,3 +3584,44 @@ fn importer_source_emits_zero_com_microsoft_ops() {
         hits.join("\n")
     );
 }
+
+#[test]
+fn bilinear_preserves_weight_layout_and_leading_axes() {
+    let bytes = build_stateless_pt2(
+        &[
+            ("a", 7, &[1, 2, 2]),
+            ("b", 7, &[1, 2, 3]),
+            ("w", 7, &[2, 2, 3]),
+            ("bias", 7, &[2]),
+        ],
+        &["y"],
+        json!([{
+            "target":"torch.ops.aten.bilinear.default",
+            "inputs":[
+                {"name":"input1","arg":{"as_tensor":{"name":"a"}}},
+                {"name":"input2","arg":{"as_tensor":{"name":"b"}}},
+                {"name":"weight","arg":{"as_tensor":{"name":"w"}}},
+                {"name":"bias","arg":{"as_tensor":{"name":"bias"}}}
+            ],
+            "outputs":[{"as_tensor":{"name":"y"}}],
+            "name":"bilinear"
+        }]),
+        vec![("y", 7, &[1, 2, 2])],
+    );
+    let imported = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
+    assert!(has_op(&imported.graph, "Gemm"));
+    assert!(!has_op(&imported.graph, "Transpose"));
+    let mut session = native_cpu_session(imported);
+    let a = t_f32(&[1, 2, 2], &[1., 2., 3., -1.]);
+    let b = t_f32(&[1, 2, 3], &[1., 0., 1., 0., 1., 0.]);
+    let w = t_f32(
+        &[2, 2, 3],
+        &[1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.],
+    );
+    let bias = t_f32(&[2], &[1., -1.]);
+    let out = session
+        .run(&[("a", &a), ("b", &b), ("w", &w), ("bias", &bias)])
+        .unwrap();
+    assert_eq!(out[0].shape, [1, 2, 2]);
+    assert_eq!(out[0].to_vec_f32(), &[25., 59., 2., 12.]);
+}

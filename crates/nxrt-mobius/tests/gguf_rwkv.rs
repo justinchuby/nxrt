@@ -155,6 +155,19 @@ fn verify_rwkv_chunk_equivalence(
         };
         assert_eq!(count("SwiGLU"), count(expected_ggml_op));
         assert_eq!(count("Swish"), 0);
+        assert_eq!(count("MatMul"), count(expected_ggml_op));
+        for node in built
+            .graph
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "MatMul")
+        {
+            let rhs = built.graph.value(node.inputs()[1].unwrap());
+            assert_eq!(
+                built.graph.node(rhs.producer().unwrap()).op_type,
+                "Transpose"
+            );
+        }
     }
 
     let mut session = InferenceSession::builder()
