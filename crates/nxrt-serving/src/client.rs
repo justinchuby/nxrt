@@ -173,13 +173,19 @@ impl Chat<'_> {
     pub async fn generate(self) -> Result<ChatResponse> {
         let (_, _lease, turn) = self.submit(GenerationDelivery::Buffered).await?;
         let events = admit(turn.generation).await?;
-        crate::metrics::add_prompt_tokens(turn.prefilled_tokens);
+        if let Some((_, prefilled)) = turn.usage.prepared() {
+            crate::metrics::add_prompt_tokens(prefilled);
+        }
         let generation = collect(events).await?;
+        let (prompt_tokens, prefilled_tokens) = turn.usage.completed(&generation.result)?;
+        if turn.usage.prepared().is_none() {
+            crate::metrics::add_prompt_tokens(prefilled_tokens);
+        }
         let output = turn.projection.buffered(&generation.result)?;
         Ok(ChatResponse {
             output,
             generation,
-            prompt_tokens: turn.prompt_tokens,
+            prompt_tokens,
         })
     }
     /// Dropping the stream closes the bounded receiver, signalling cancellation
@@ -187,10 +193,13 @@ impl Chat<'_> {
     pub async fn stream(self) -> Result<ChatStream> {
         let (id, lease, turn) = self.submit(GenerationDelivery::Streaming).await?;
         let events = admit(turn.generation).await?;
-        crate::metrics::add_prompt_tokens(turn.prefilled_tokens);
+        let (prompt_tokens, prefilled_tokens) = turn.usage.prepared().context(
+            "streaming Chat needs prompt usage before dispatch; use buffered Chat for single-window audio",
+        )?;
+        crate::metrics::add_prompt_tokens(prefilled_tokens);
         Ok(ChatStream {
             id,
-            prompt_tokens: turn.prompt_tokens,
+            prompt_tokens,
             active: Some(Active {
                 events,
                 gate: turn.initial_gate,

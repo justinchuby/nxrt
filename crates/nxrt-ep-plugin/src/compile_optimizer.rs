@@ -166,6 +166,7 @@ pub(super) struct DeviceRewrite {
 pub(super) fn device_initializer_rewrite(
     original: &Graph,
     metadata: &HashMap<String, Arc<nxrt_ir::TensorData>>,
+    owned_shape_metadata: &HashMap<String, Arc<nxrt_ir::TensorData>>,
     owned: &[ValueId],
     provider: &dyn ExecutionProvider,
     entries: &[KernelRegistryEntry],
@@ -186,14 +187,36 @@ pub(super) fn device_initializer_rewrite(
     }
 
     let seeded = seed_metadata(original, metadata);
+    let reshape_seeded = std::cell::OnceCell::new();
     let slots: HashMap<_, _> = owned.iter().enumerate().map(|(i, &id)| (id, i)).collect();
     let order = original.topological_order().map_err(|e| e.to_string())?;
     let matcher = MatchSession::new(original).map_err(|e| e.to_string())?;
     let mut rewritten = Cow::Borrowed(original);
     let mut claimed = HashSet::new();
     for pass in passes {
+        let evidence = if pass.uses_owned_reshape_facts() {
+            reshape_seeded.get_or_init(|| {
+                let reshape_facts = original
+                    .nodes()
+                    .values()
+                    .filter(|node| node.is_default_domain() && node.op_type == "Reshape")
+                    .filter_map(|node| node.inputs().get(1).copied().flatten())
+                    .filter(|id| slots.contains_key(id) && original.is_constant_initializer(*id))
+                    .filter_map(|id| {
+                        let name = original.value(id).name.as_ref()?;
+                        let fact = owned_shape_metadata.get(name)?;
+                        (fact.dtype == nxrt_ir::DataType::Int64
+                            && matches!(fact.dims.as_slice(), [1..=5]))
+                        .then(|| (name.clone(), Arc::clone(fact)))
+                    })
+                    .collect();
+                seed_metadata(seeded.as_ref(), &reshape_facts).into_owned()
+            })
+        } else {
+            seeded.as_ref()
+        };
         for proposal in pass
-            .closed_replacements(seeded.as_ref())
+            .closed_replacements(evidence)
             .map_err(|error| format!("Device claim rewrite '{}': {error}", pass.name()))?
         {
             if (proposal.replacement.has_runtime_artifact()
@@ -961,7 +984,8 @@ mod tests {
             events: Arc::default(),
         };
         let plan = |source: &Graph, owned: &[ValueId], probe: &DeviceRewriteProbe| {
-            device_initializer_rewrite(source, &metadata, owned, probe, &[], &[]).unwrap()
+            device_initializer_rewrite(source, &metadata, &HashMap::new(), owned, probe, &[], &[])
+                .unwrap()
         };
         let rewrite = plan(&original, &all_owned, &probe).expect("verified ordinary sibling");
         assert_eq!(rewrite.graph.num_nodes(), 2);
@@ -1037,9 +1061,17 @@ mod tests {
             let provider = ep::EpHandle::Shared(Arc::new(Mutex::new(Box::new(probe))));
             let plan = |source: &Graph| {
                 provider.with(|probe| {
-                    device_initializer_rewrite(source, &metadata, &owned, probe, &[], &[])
-                        .unwrap()
-                        .expect("device rewrite admitted in both phases")
+                    device_initializer_rewrite(
+                        source,
+                        &metadata,
+                        &HashMap::new(),
+                        &owned,
+                        probe,
+                        &[],
+                        &[],
+                    )
+                    .unwrap()
+                    .expect("device rewrite admitted in both phases")
                 })
             };
             assert_eq!(plan(&source).graph.num_nodes(), 1);
@@ -1137,7 +1169,8 @@ mod tests {
             events: Arc::default(),
         };
         let admit = |source: &Graph, metadata: &_, probe: &DeviceRewriteProbe| {
-            device_initializer_rewrite(source, metadata, &owned, probe, &[], &[]).unwrap()
+            device_initializer_rewrite(source, metadata, &HashMap::new(), &owned, probe, &[], &[])
+                .unwrap()
         };
         let mut escapes = source.clone();
         let unsqueeze = escapes.topological_order().unwrap()[0];
@@ -1164,7 +1197,8 @@ mod tests {
             events: Arc::default(),
         };
         let admit = |source: &Graph, probe: &DeviceRewriteProbe| {
-            device_initializer_rewrite(source, &metadata, &owned, probe, &[], &[]).unwrap()
+            device_initializer_rewrite(source, &metadata, &HashMap::new(), &owned, probe, &[], &[])
+                .unwrap()
         };
         for required in [false, true] {
             let mut source = source.clone();

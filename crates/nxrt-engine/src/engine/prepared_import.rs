@@ -509,6 +509,49 @@ impl PreparedModel {
         )
     }
 
+    /// Whether this model was prepared for explicit one-window Native CPU audio.
+    pub fn has_windowed_audio_worker(&self) -> bool {
+        self.import()
+            .is_some_and(|imported| imported.windowed_audio.is_some())
+    }
+
+    /// Resolve one structural user audio slot against this explicit CPU
+    /// worker's original chat template and tokenizer. The returned lexical
+    /// IDs and insertion index are not an encoded-audio or KV admission.
+    pub fn prepare_single_window_audio_chat_prompt(
+        self: &Arc<Self>,
+        messages: &[nxrt_model_io::ChatMessage],
+        limits: nxrt_model_io::TemplateLimits,
+    ) -> anyhow::Result<crate::multimodal::windowed_audio::PreparedWindowedChatAudio> {
+        let imported = self
+            .import()
+            .context("audio chat preparation requires the original GGUF decoder and projector")?;
+        let worker = imported.windowed_audio.as_ref().context(
+            "audio chat preparation requires the explicit Native CPU one-window audio worker",
+        )?;
+        let template = imported
+            .chat_template
+            .as_ref()
+            .context("audio chat preparation requires the original decoder-owned chat template")?;
+        let facts = imported
+            .metadata
+            .package
+            .as_ref()
+            .and_then(|package| package.tokenizer.as_ref())
+            .and_then(|tokenizer| tokenizer.special_tokens.as_ref())
+            .context("prepared audio decoder is missing its original tokenizer role facts")?;
+        let (tokens, insertion, rendered) =
+            worker.prepare_chat_prompt(template, &imported.tokenizer, facts, messages, limits)?;
+        Ok(
+            crate::multimodal::windowed_audio::PreparedWindowedChatAudio {
+                model: Arc::clone(self),
+                tokens,
+                insertion,
+                rendered,
+            },
+        )
+    }
+
     pub fn model_directory(&self) -> &ModelDirectory {
         &self.directory
     }

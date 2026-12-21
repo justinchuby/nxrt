@@ -22,6 +22,19 @@ pub struct ReplayStatePair {
     pub present: usize,
 }
 
+/// Exact two-writer route returned only by the optional recurrent Replace v1 query.
+#[doc(hidden)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecurrentReplaceRouteV1 {
+    pub convolution: ReplayStatePair,
+    pub recurrent: ReplayStatePair,
+    pub context_output: usize,
+    pub convolution_scratch: ReplayScratchSpec,
+    pub convolution_geometry: [usize; 2],
+    pub recurrent_geometry: [usize; 3],
+}
+
 /// Physical capacity derives from a compiled boundary input's element count
 /// and the actual typed intermediate. The slot is the compiled buffer sink.
 #[repr(C)]
@@ -129,6 +142,18 @@ pub trait DeviceRecording: Any + Send {
     unsafe fn enqueue(&mut self) -> Result<()>;
 }
 
+/// One graph-local recording requirement, not a Device wire descriptor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedI64Shape {
+    pub input: usize,
+    pub value: nxrt_ir::ValueId,
+    pub expected: Vec<i64>,
+}
+
+/// Bound the number and length of rank-one expectations at Compile.
+pub const OWNED_I64_SHAPE_OPERAND_LIMIT: usize = 16;
+pub const OWNED_I64_SHAPE_ELEMENT_LIMIT: usize = 5;
+
 /// This kernel can record into a partition graph without an eager execution,
 /// reading device payloads, or requiring per-entry workspace.
 pub trait DeviceRecordingKernel {
@@ -137,6 +162,13 @@ pub trait DeviceRecordingKernel {
     /// initializer before publishing the recording; no value is exposed here.
     fn owned_i64_zero_input(&self) -> Option<usize> {
         None
+    }
+
+    /// Exact bounded shape operands required by a structurally nominated
+    /// strict Device rewrite. The adapter verifies the recorded value ID,
+    /// rank-one INT64 payload and compiled Weight slot before publication.
+    fn owned_i64_shape_inputs(&self) -> &[OwnedI64Shape] {
+        &[]
     }
 
     /// A positional operand that must be certified by the Native host before

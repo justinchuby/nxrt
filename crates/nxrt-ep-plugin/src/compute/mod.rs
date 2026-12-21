@@ -1059,6 +1059,101 @@ impl ExportedComputeInfo {
         }
     }
 
+    /// Certify the fixed two-writer replacement route, not an arbitrary sink list.
+    #[doc(hidden)]
+    pub fn replay_recurrent_replace_ports(
+        &self,
+    ) -> Option<(
+        nxrt_ep_api::device_recording::ReplayStatePair,
+        nxrt_ep_api::device_recording::ReplayStatePair,
+        usize,
+        nxrt_ep_api::device_recording::ReplayScratchSpec,
+    )> {
+        use nxrt_ep_api::device_recording::{ReplayScratchSpec, ReplayStatePair};
+        let routing = self.routing.as_ref()?;
+        if self.replay_scratch_count()? != 1 {
+            return None;
+        }
+        let [conv, readout] = self.entries.as_slice() else {
+            return None;
+        };
+        let [conv_inputs, readout_inputs] = routing.input_sources.as_slice() else {
+            return None;
+        };
+        let [conv_outputs, readout_outputs] = routing.output_sinks.as_slice() else {
+            return None;
+        };
+        let (
+            [
+                NodeInputSource::Ort(x),
+                NodeInputSource::Weight(_),
+                NodeInputSource::Absent,
+                NodeInputSource::Ort(history),
+                conv_shape @ ..,
+            ],
+            [
+                NodeInputSource::Buffer(0),
+                NodeInputSource::Ort(decay),
+                NodeInputSource::Ort(beta),
+                NodeInputSource::Ort(matrix),
+                readout_weights @ ..,
+            ],
+            [NodeOutputSink::Buffer(0), NodeOutputSink::Ort(new_history)],
+            [
+                NodeOutputSink::Ort(context),
+                NodeOutputSink::Ort(new_matrix),
+            ],
+        ) = (
+            conv_inputs.as_slice(),
+            readout_inputs.as_slice(),
+            conv_outputs.as_slice(),
+            readout_outputs.as_slice(),
+        )
+        else {
+            return None;
+        };
+        if conv.output_dtypes != [DataType::Float32; 2]
+            || readout.output_dtypes != [DataType::Float32; 2]
+            || !matches!(conv_shape, [NodeInputSource::Weight(_)])
+            || !matches!(
+                readout_weights,
+                [NodeInputSource::Weight(_), NodeInputSource::Weight(_), ..]
+            )
+            || readout_weights
+                .iter()
+                .any(|source| !matches!(source, NodeInputSource::Weight(_)))
+            || [x, decay, beta, history, matrix]
+                .into_iter()
+                .collect::<HashSet<_>>()
+                .len()
+                != 5
+            || [context, new_history, new_matrix]
+                .into_iter()
+                .collect::<HashSet<_>>()
+                .len()
+                != 3
+        {
+            return None;
+        }
+        Some((
+            ReplayStatePair {
+                past: *history,
+                present: *new_history,
+            },
+            ReplayStatePair {
+                past: *matrix,
+                present: *new_matrix,
+            },
+            *context,
+            ReplayScratchSpec {
+                slot: 0,
+                source_input: *x,
+                onnx_dtype: DataType::Float32.to_onnx(),
+                trailing_width: 0,
+            },
+        ))
+    }
+
     pub fn new(entries: Vec<CompiledKernelEntry>, provider: Option<crate::ep::EpHandle>) -> Self {
         let uses_state_scratch = entries.iter().any(|entry| {
             entry.num_inputs > SCRATCH_MAX_CAPACITY || entry.num_outputs > SCRATCH_MAX_CAPACITY

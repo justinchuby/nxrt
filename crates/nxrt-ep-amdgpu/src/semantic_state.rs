@@ -3,11 +3,73 @@ use std::ffi::c_char;
 use nxrt_ep_api::abi::extensions::write_c_error;
 use nxrt_ep_api::abi::semantic_state::{STATE_UNKNOWN, STATELESS, SemanticStateApiV1};
 use nxrt_ep_api::device_recording::{
-    REPLAY_INDEX_LIMIT, ReplayIndexSeal, ReplayIndexSpec, ReplayScratchSpec, ReplayStatePair,
+    REPLAY_INDEX_LIMIT, RecurrentReplaceRouteV1, ReplayIndexSeal, ReplayIndexSpec,
+    ReplayScratchSpec, ReplayStatePair,
 };
 use nxrt_ep_plugin::{compute::ExportedComputeInfo, nxrt_api::OrtNodeComputeInfo};
 
 static API: SemanticStateApiV1 = SemanticStateApiV1::new(query);
+
+/// # Safety
+/// `info` must be a live compiled info from this image and `route` must be
+/// writable for one exact v1 descriptor. No Device work is submitted.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_query_recurrent_replace_device_v1(
+    info: *const OrtNodeComputeInfo,
+    route: *mut RecurrentReplaceRouteV1,
+) -> u8 {
+    std::panic::catch_unwind(|| {
+        if route.is_null() {
+            return 0;
+        }
+        let Some(compiled) = (unsafe { ExportedComputeInfo::from_callback(info) }) else {
+            return 0;
+        };
+        let Some(proof) = recurrent_replace_route(compiled) else {
+            return 0;
+        };
+        // SAFETY: Native supplies one writable descriptor for this version.
+        unsafe { route.write(proof) };
+        1
+    })
+    .unwrap_or(0)
+}
+
+fn recurrent_replace_route(compiled: &ExportedComputeInfo) -> Option<RecurrentReplaceRouteV1> {
+    use crate::recurrent_region::{Spec, Writer};
+    let [conv, readout] = compiled.entries.as_slice() else {
+        return None;
+    };
+    let writer = |kernel: &dyn nxrt_ep_api::Kernel| {
+        let writer = kernel.as_any().downcast_ref::<Writer>()?;
+        writer.kernel.replay_supported().then_some(writer.spec)
+    };
+    let Spec::Conv {
+        channels, history, ..
+    } = writer(conv.kernel.as_ref())?
+    else {
+        return None;
+    };
+    let Spec::Readout {
+        value_heads,
+        d_k,
+        d_v,
+        ..
+    } = writer(readout.kernel.as_ref())?
+    else {
+        return None;
+    };
+    let (convolution, recurrent, context_output, convolution_scratch) =
+        compiled.replay_recurrent_replace_ports()?;
+    Some(RecurrentReplaceRouteV1 {
+        convolution,
+        recurrent,
+        context_output,
+        convolution_scratch,
+        convolution_geometry: [channels, history],
+        recurrent_geometry: [value_heads, d_k, d_v],
+    })
+}
 
 /// # Safety
 /// `info` must identify a live ComputeInfo compiled by this image, and both

@@ -80,6 +80,8 @@ pub struct AmdGpuExecutionProvider {
     ml_linear_module: OnceLock<Result<Arc<HipKernel>>>,
     ml_preprocess_module: OnceLock<Result<Arc<HipKernel>>>,
     residual_rms_module: OnceLock<Result<Arc<HipKernel>>>,
+    recurrent_conv_module: OnceLock<Result<Arc<HipKernel>>>,
+    recurrent_delta_module: OnceLock<Result<Arc<HipKernel>>>,
     rotary_embedding_module: OnceLock<Result<Arc<HipKernel>>>,
     rotary_phase_module: OnceLock<Result<Arc<HipKernel>>>,
     tree_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -151,6 +153,8 @@ impl AmdGpuExecutionProvider {
             ml_linear_module: OnceLock::new(),
             ml_preprocess_module: OnceLock::new(),
             residual_rms_module: OnceLock::new(),
+            recurrent_conv_module: OnceLock::new(),
+            recurrent_delta_module: OnceLock::new(),
             rotary_embedding_module: OnceLock::new(),
             rotary_phase_module: OnceLock::new(),
             tree_module: OnceLock::new(),
@@ -399,6 +403,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 Box::new(cache_attention::MaskedFuse),
                 Box::new(residual_rms::Fuse),
                 Box::new(swiglu::Fuse),
+                Box::new(crate::recurrent_region::Fuse),
             ]
         } else if self.masked_flash_graph {
             vec![Box::new(cache_attention::MaskedFuse)]
@@ -418,6 +423,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         let mut claims = Vec::new();
         for node in graph.nodes().values() {
             let opset = graph.effective_opset(node).unwrap_or(0);
+            if self.masked_flash_aggregate && crate::recurrent_region::matches(node) {
+                crate::recurrent_region::spec(graph, node, opset)?;
+                claims.push(node.id());
+                continue;
+            }
             if self.masked_flash_aggregate && crate::packed_projection::replay_family(node) {
                 crate::packed_projection::replay_geometry(graph, node, opset)?;
                 claims.push(node.id());
@@ -507,6 +517,29 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             return Err(EpError::KernelFailed(
                 "AMD GPU closed rewrite requires the ordered operands certified by its proof; recompile the original ONNX region".into(),
             ));
+        }
+        if self.masked_flash_aggregate && crate::recurrent_region::matches(request.node) {
+            use crate::recurrent_region::{SOURCE, Spec, Writer};
+            let (spec, shape_operands) =
+                crate::recurrent_region::spec(request.graph, request.node, opset)?;
+            let cache = match spec {
+                Spec::Conv { .. } => &self.recurrent_conv_module,
+                Spec::Readout { .. } => &self.recurrent_delta_module,
+            };
+            let kernel = self.hip_kernel(cache, SOURCE, spec.entry())?;
+            let rms_kernel = spec
+                .rms()
+                .map(|_| self.hip_kernel(&self.rms_norm_module, rms_norm::SOURCE, c"rms_norm"))
+                .transpose()?;
+            return Ok(Box::new(Writer {
+                spec,
+                api: kernel.graph_api()?,
+                kernel,
+                rms_kernel,
+                device: self.device,
+                inputs: request.inputs.len(),
+                shape_operands,
+            }));
         }
         if self.masked_flash_aggregate
             && let Ok((geometry, index_dtype)) =

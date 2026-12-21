@@ -1,7 +1,7 @@
 use super::{super::device_submission::ActiveIndexSeal, *};
 use crate::device_recording::{
-    REPLAY_INDEX_LIMIT, ReplayIndexSeal, ReplayIndexSpec, ReplayScratchSpec, ReplayStatePair,
-    ReplaySubmission,
+    REPLAY_INDEX_LIMIT, RecurrentReplaceRouteV1, ReplayIndexSeal, ReplayIndexSpec,
+    ReplayScratchSpec, ReplayStatePair, ReplaySubmission,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -179,6 +179,32 @@ struct ReplayLayout {
     capacity: Partition,
     carry: Vec<Option<usize>>,
     fixed: Option<FixedPairLayout>,
+    replace: Option<RecurrentReplaceLayout>,
+}
+
+struct RecurrentReplaceLayout {
+    empty_output: Option<usize>,
+}
+
+/// Authored fixed-state roles supported by the exact replacement-only route.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecurrentReplaceRole {
+    ConvolutionHistory,
+    GatedDeltaMatrix,
+}
+
+/// The hidden caller must resolve these fields from the actual authored state
+/// declaration. This is separate from the plugin's executable route certificate.
+#[doc(hidden)]
+pub struct AuthoredRecurrentReplace<'a> {
+    pub pair: ReplayStatePair,
+    pub role: RecurrentReplaceRole,
+    pub shape: &'a [usize],
+    pub dtype: DataType,
+    pub invariant_replace: bool,
+    pub forbid_aliasing: bool,
+    pub literal_fp32_seed: Option<f32>,
 }
 
 struct FixedPairLayout {
@@ -259,6 +285,7 @@ impl ReplayLayout {
             capacity,
             carry,
             fixed: None,
+            replace: None,
         })
     }
 
@@ -414,6 +441,24 @@ impl ReplayLayout {
                     continue;
                 }
                 let prior = committed.map(|prior| &prior.partition.outputs[output]);
+                if self.replace.is_some() {
+                    let capacity = &self.capacity.inputs[index];
+                    let exact = |view: &TensorSpec| {
+                        view.dtype == capacity.dtype
+                            && view.shape == capacity.shape
+                            && view.len == capacity.len
+                    };
+                    if host.is_some()
+                        || !exact(spec)
+                        || !exact(&next.outputs[output])
+                        || prior.is_some_and(|prior| !exact(prior))
+                    {
+                        return Err(kernel_error(format!(
+                            "recurrent replacement input {index} and successor {output} require their exact invariant FP32 shapes and no Host override"
+                        )));
+                    }
+                    continue;
+                }
                 if host.is_some()
                     || prior.map_or(spec.len != 0, |prior| {
                         prior.shape != spec.shape
@@ -519,17 +564,25 @@ fn replay_backing_bytes(
 }
 
 fn check_fixed_backing(ports: impl IntoIterator<Item = (usize, usize)>) -> Result<()> {
+    check_disjoint_backing(ports, "fixed", "ingress and both complete banks")
+}
+
+fn check_disjoint_backing(
+    ports: impl IntoIterator<Item = (usize, usize)>,
+    route: &str,
+    required: &str,
+) -> Result<()> {
     let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
     for (start, bytes) in ports {
         let end = start.checked_add(bytes).filter(|_| start != 0 && bytes != 0)
-            .ok_or_else(|| kernel_error("fixed retained Device backing has an invalid address or extent; use a compatible allocator"))?;
+            .ok_or_else(|| kernel_error(format!("{route} retained Device backing has an invalid address or extent; use a compatible allocator")))?;
         if ranges
             .iter()
             .any(|range| start < range.end && range.start < end)
         {
-            return Err(kernel_error(
-                "fixed retained Device backing overlaps a live port; allocate disjoint ingress and both complete banks",
-            ));
+            return Err(kernel_error(format!(
+                "{route} retained Device backing overlaps a live port; allocate disjoint {required}",
+            )));
         }
         ranges.push(start..end);
     }
@@ -679,6 +732,188 @@ fn require_replay_partition(shared: &PluginKernelShared) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+type QueryRecurrentReplaceV1 =
+    unsafe extern "C" fn(*const ort::OrtNodeComputeInfo, *mut RecurrentReplaceRouteV1) -> u8;
+
+pub(in crate::abi) fn prepare_recurrent_replace(
+    shared: &Arc<PluginKernelShared>,
+    host_slots: &[usize],
+    maximum_extents: &HashMap<SymbolId, usize>,
+    authored: &[AuthoredRecurrentReplace<'_>; 2],
+    backing_limit: usize,
+) -> Result<PreparedDeviceReplay> {
+    require_replay_partition(shared)?;
+    let unsupported = || {
+        kernel_error(
+            "this compiled Device image does not authorize the exact replacement-only recurrent route; use an explicitly certified two-writer plan",
+        )
+    };
+    // SAFETY: The optional symbol and ComputeInfo belong to the same pinned image.
+    let query = unsafe {
+        shared
+            .runtime
+            .lib
+            .library()
+            .get::<QueryRecurrentReplaceV1>(b"nxrt_query_recurrent_replace_device_v1\0")
+    }
+    .map_err(|_| unsupported())?;
+    let invalid_pair = ReplayStatePair {
+        past: usize::MAX,
+        present: usize::MAX,
+    };
+    let mut route = RecurrentReplaceRouteV1 {
+        convolution: invalid_pair,
+        recurrent: invalid_pair,
+        context_output: usize::MAX,
+        convolution_scratch: ReplayScratchSpec::default(),
+        convolution_geometry: [0; 2],
+        recurrent_geometry: [0; 3],
+    };
+    // SAFETY: The v1 query receives live info and one writable initialized descriptor.
+    if unsafe { query(shared.info, &mut route) } != 1 {
+        return Err(unsupported());
+    }
+    prepare_recurrent_replace_authorized(
+        shared,
+        host_slots,
+        maximum_extents,
+        authored,
+        route,
+        backing_limit,
+    )
+}
+
+pub(super) fn prepare_recurrent_replace_authorized(
+    shared: &Arc<PluginKernelShared>,
+    host_slots: &[usize],
+    maximum_extents: &HashMap<SymbolId, usize>,
+    authored: &[AuthoredRecurrentReplace<'_>; 2],
+    route: RecurrentReplaceRouteV1,
+    backing_limit: usize,
+) -> Result<PreparedDeviceReplay> {
+    require_replay_partition(shared)?;
+    let Some(DeviceContract::Explicit(template)) = shared.device_contract.as_ref() else {
+        return Err(kernel_error(
+            "retained replay requires an exact symbolic strict Device partition",
+        ));
+    };
+    let CompactReplayLayout {
+        layout,
+        scratch,
+        index_plans,
+    } = resolve_recurrent_replace_layout(template, host_slots, maximum_extents, authored, route)?;
+    prepare_layout(
+        shared,
+        host_slots,
+        layout,
+        scratch,
+        index_plans,
+        ReplayMode::Turn { backing_limit },
+    )
+}
+
+fn resolve_recurrent_replace_layout(
+    template: &PartitionTemplate,
+    host_slots: &[usize],
+    maximum_extents: &HashMap<SymbolId, usize>,
+    authored: &[AuthoredRecurrentReplace<'_>; 2],
+    route: RecurrentReplaceRouteV1,
+) -> Result<CompactReplayLayout> {
+    let invalid = || {
+        kernel_error(
+            "invalid recurrent replacement route: bind the exact private FP32 convolution and matrix pairs, one conv scratch, and the certified Host context",
+        )
+    };
+    let [channels, history] = route.convolution_geometry;
+    let [heads, key_width, value_width] = route.recurrent_geometry;
+    let scratch = route.convolution_scratch;
+    let pairs = [route.convolution, route.recurrent];
+    if template.inputs.len() != 5
+        || template.outputs.len() != 3
+        || host_slots != [route.context_output]
+        || route.context_output >= 3
+        || channels == 0
+        || heads == 0
+        || key_width == 0
+        || value_width == 0
+        || scratch.slot != 0
+        || scratch.trailing_width != 0
+        || scratch.onnx_dtype != DataType::Float32.to_onnx()
+        || scratch.source_input >= 5
+        || pairs[0].past == pairs[1].past
+        || pairs[0].present == pairs[1].present
+        || pairs.iter().any(|pair| {
+            pair.past >= 5
+                || pair.present >= 3
+                || pair.past == scratch.source_input
+                || pair.present == route.context_output
+        })
+    {
+        return Err(invalid());
+    }
+    let x = &template.inputs[scratch.source_input];
+    let &[Dim::Static(1), Dim::Static(c), Dim::Symbolic(query)] = x.dims.as_slice() else {
+        return Err(invalid());
+    };
+    let context = &template.outputs[route.context_output];
+    if x.dtype != DataType::Float32
+        || c != channels
+        || context.dtype != DataType::Float32
+        || context.dims
+            != [
+                Dim::Static(1),
+                Dim::Symbolic(query),
+                heads.into(),
+                value_width.into(),
+            ]
+    {
+        return Err(invalid());
+    }
+    for (state, pair, role, dims) in [
+        (
+            &authored[0],
+            pairs[0],
+            RecurrentReplaceRole::ConvolutionHistory,
+            &[1, channels, history][..],
+        ),
+        (
+            &authored[1],
+            pairs[1],
+            RecurrentReplaceRole::GatedDeltaMatrix,
+            &[1, heads, key_width, value_width][..],
+        ),
+    ] {
+        let exact = |port: &TensorShape| {
+            port.dtype == DataType::Float32
+                && port
+                    .dims
+                    .iter()
+                    .map(|dim| dim.as_static())
+                    .eq(dims.iter().copied().map(Some))
+        };
+        if state.pair != pair
+            || state.role != role
+            || state.shape != dims
+            || state.dtype != DataType::Float32
+            || !state.invariant_replace
+            || !state.forbid_aliasing
+            || state.literal_fp32_seed.map(f32::to_bits) != Some(0)
+            || !exact(&template.inputs[pair.past])
+            || !exact(&template.outputs[pair.present])
+        {
+            return Err(kernel_error(format!(
+                "recurrent {role:?} carry {pair:?} requires matching authored invariant FP32 Replace ports {dims:?}, forbidden aliasing and a literal +0 seed"
+            )));
+        }
+    }
+    let empty_output = (history == 0).then_some(route.convolution.present);
+    let capacity = template.resolve_boundary(maximum_extents, true, empty_output)?;
+    let ports = pairs.map(|p| (p.past, p.present));
+    let mut resolved = resolve_compact_layout(capacity, host_slots, &ports, &[scratch], &[])?;
+    resolved.layout.replace = Some(RecurrentReplaceLayout { empty_output });
+    Ok(resolved)
 }
 
 pub(crate) fn prepare_replay(
@@ -1069,6 +1304,26 @@ fn prepare_layout(
                 .map(|buffer| (buffer.token.addr(), buffer.len)),
         )?;
     }
+    if layout.replace.is_some() {
+        let allocation = |buffer: &Rc<DeviceBuffer>, spec: &TensorSpec| {
+            (buffer.token.addr(), spec.len.max(spec.dtype.byte_size()))
+        };
+        check_disjoint_backing(
+            inputs
+                .iter()
+                .zip(&layout.capacity.inputs)
+                .filter_map(|(buffer, spec)| buffer.as_ref().map(|buffer| allocation(buffer, spec)))
+                .chain(banks.iter().flat_map(|bank| {
+                    bank.outputs
+                        .iter()
+                        .zip(outputs.iter().copied())
+                        .chain(bank.scratch.iter().zip(&capacity))
+                        .map(|(buffer, spec)| allocation(buffer, spec))
+                })),
+            "recurrent",
+            "ingress and all replacement banks",
+        )?;
+    }
     Ok(PreparedDeviceReplay {
         shared: shared.clone(),
         owner: Some(ReplayOwner {
@@ -1175,12 +1430,18 @@ impl PreparedDeviceReplay {
     ) -> Result<(Vec<Option<Vec<u8>>>, ReplayPosition)> {
         let shared = &self.shared;
         let runtime = &shared.runtime;
-        let partition = shared
+        let contract = shared
             .device_contract
             .as_ref()
-            .expect("replay Device contract")
-            .invocation_partition(Some(extents))?
-            .into_owned();
+            .expect("replay Device contract");
+        let partition = if let Some(replace) = &self.layout.replace {
+            let DeviceContract::Explicit(template) = contract else {
+                unreachable!("replacement admission requires an explicit Device contract");
+            };
+            template.resolve_boundary(extents, true, replace.empty_output)?
+        } else {
+            contract.invocation_partition(Some(extents))?.into_owned()
+        };
         let owner = self.owner.as_mut().ok_or_else(quarantined_replay)?;
         let (last, pinned) = match cursor {
             ReplayCursor::Committed => (owner.last.as_ref(), None),
@@ -1209,7 +1470,14 @@ impl PreparedDeviceReplay {
         let mut bound = Vec::with_capacity(partition.inputs.len());
         for (index, spec) in partition.inputs.iter().enumerate() {
             let (buffer, writable) = if let Some(output) = self.layout.carry[index] {
-                (&owner.banks[source].outputs[output], false)
+                let seed = self.layout.replace.is_some() && predecessor.is_none() && spec.len != 0;
+                if seed {
+                    uploads.push((
+                        index,
+                        spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))?,
+                    ));
+                }
+                (&owner.banks[source].outputs[output], seed)
             } else {
                 if let Some(bytes) = inputs[index].filter(|bytes| !bytes.is_empty()) {
                     let SubmissionInput::Staged(Some(staged)) = stage_input(spec, bytes)? else {
@@ -1313,6 +1581,18 @@ impl PreparedDeviceReplay {
                         .expect("bound input"),
                     Some(&stream),
                 )?;
+                if self.layout.replace.is_some() && self.layout.carry[*index].is_some() {
+                    let Some(HostOrtValue {
+                        storage: HostOrtValueStorage::Replay { writable, .. },
+                        ..
+                    }) = &mut context.device_inputs_mut()[*index]
+                    else {
+                        return Err(kernel_error(
+                            "recurrent seed lost its exact owned input; recreate the plan",
+                        ));
+                    };
+                    *writable = false;
+                }
             }
             for input in index_seals
                 .iter()
@@ -1594,6 +1874,156 @@ impl Drop for OwnedPreparedDeviceReplayTurn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recurrent_replay_accepts_only_private_invariant_state_and_certified_empty_history() {
+        let query = SymbolId(0);
+        let fp32 = |dims| TensorShape {
+            name: None,
+            dtype: DataType::Float32,
+            dims,
+        };
+        for history in [0, 2] {
+            let x = || fp32(vec![1.into(), 40.into(), Dim::Symbolic(query)]);
+            let conv = || fp32(vec![1.into(), 40.into(), history.into()]);
+            let matrix = || fp32(vec![1.into(), 6.into(), 4.into(), 4.into()]);
+            let context = || fp32(vec![1.into(), Dim::Symbolic(query), 6.into(), 4.into()]);
+            let gate = || fp32(vec![1.into(), Dim::Symbolic(query), 6.into()]);
+            let template = PartitionTemplate {
+                inputs: vec![x(), conv(), matrix(), gate(), gate()],
+                outputs: vec![context(), conv(), matrix()],
+            };
+            let route = RecurrentReplaceRouteV1 {
+                convolution: ReplayStatePair {
+                    past: 1,
+                    present: 1,
+                },
+                recurrent: ReplayStatePair {
+                    past: 2,
+                    present: 2,
+                },
+                context_output: 0,
+                convolution_scratch: ReplayScratchSpec {
+                    slot: 0,
+                    source_input: 0,
+                    trailing_width: 0,
+                    onnx_dtype: DataType::Float32.to_onnx(),
+                },
+                convolution_geometry: [40, history],
+                recurrent_geometry: [6, 4, 4],
+            };
+            let conv_shape = [1, 40, history];
+            let matrix_shape = [1, 6, 4, 4];
+            let author = || {
+                [
+                    AuthoredRecurrentReplace {
+                        pair: route.convolution,
+                        role: RecurrentReplaceRole::ConvolutionHistory,
+                        shape: &conv_shape,
+                        dtype: DataType::Float32,
+                        invariant_replace: true,
+                        forbid_aliasing: true,
+                        literal_fp32_seed: Some(0.0),
+                    },
+                    AuthoredRecurrentReplace {
+                        pair: route.recurrent,
+                        role: RecurrentReplaceRole::GatedDeltaMatrix,
+                        shape: &matrix_shape,
+                        dtype: DataType::Float32,
+                        invariant_replace: true,
+                        forbid_aliasing: true,
+                        literal_fp32_seed: Some(0.0),
+                    },
+                ]
+            };
+            let empty = (history == 0).then_some(1);
+            let max = HashMap::from([(query, 6)]);
+            let step = HashMap::from([(query, 1)]);
+            let capacity = template.resolve_boundary(&max, true, empty).unwrap();
+            let next = template.resolve_boundary(&step, true, empty).unwrap();
+            if history == 0 {
+                assert!(template.resolve_boundary(&max, true, None).is_err());
+                assert!(template.resolve_boundary(&step, true, Some(2)).is_err());
+            }
+            let x = [0; 40 * 4];
+            let gate = [0; 6 * 4];
+            let inputs = [
+                Some(x.as_slice()),
+                None,
+                None,
+                Some(gate.as_slice()),
+                Some(gate.as_slice()),
+            ];
+            let compact = ReplayLayout::new(capacity, &[(1, 1), (2, 2)], &[0]).unwrap();
+            assert!(compact.validate(&next, None, &inputs).is_err());
+
+            let authored = author();
+            let mut invalid_seed = author();
+            invalid_seed[1].literal_fp32_seed = Some(-0.0);
+            assert!(
+                resolve_recurrent_replace_layout(&template, &[0], &max, &invalid_seed, route)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("literal +0 seed")
+            );
+            let duplicate = RecurrentReplaceRouteV1 {
+                recurrent: route.convolution,
+                ..route
+            };
+            assert!(
+                resolve_recurrent_replace_layout(&template, &[0], &max, &authored, duplicate)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("invalid recurrent replacement route")
+            );
+            let mut fixed_inputs = template.inputs.clone();
+            fixed_inputs[0].dims[2] = 6.into();
+            let fixed = PartitionTemplate {
+                inputs: fixed_inputs,
+                outputs: template.outputs.clone(),
+            };
+            assert!(
+                resolve_recurrent_replace_layout(&fixed, &[0], &max, &authored, route).is_err()
+            );
+
+            let layout = resolve_recurrent_replace_layout(&template, &[0], &max, &authored, route)
+                .unwrap()
+                .layout;
+            let committed = ReplayPosition {
+                bank: 1,
+                partition: template.resolve_boundary(&max, true, empty).unwrap(),
+                live_prefix: 0,
+            };
+            assert_eq!(layout.validate(&next, None, &inputs).unwrap(), None);
+            assert_eq!(
+                layout.validate(&next, Some(&committed), &inputs).unwrap(),
+                None
+            );
+            assert!(
+                layout
+                    .validate(
+                        &next,
+                        Some(&committed),
+                        &[inputs[0], Some(&[]), None, inputs[3], inputs[4]]
+                    )
+                    .unwrap_err()
+                    .to_string()
+                    .contains("no Host override")
+            );
+            let mut wrong = template.resolve_boundary(&step, true, empty).unwrap();
+            wrong.outputs[1].shape[1] = 39;
+            wrong.outputs[1].len = 39 * history * 4;
+            assert!(
+                layout
+                    .validate(&wrong, Some(&committed), &inputs)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("exact invariant FP32 shapes")
+            );
+        }
+    }
 
     fn fixed_partition(query: usize) -> Partition {
         let tensor = |dtype, shape: &[usize]| TensorSpec {
