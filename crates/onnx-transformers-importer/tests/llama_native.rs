@@ -1,0 +1,751 @@
+use nxrt_ir::{Attribute, DataType, Graph, WeightRef};
+use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource, WeightStore};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use onnx_gguf_importer::BuildOptions;
+use onnx_transformers_importer::{ImportOptions, ImportedCheckpoint, import_checkpoint};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+mod oracle {
+    #![allow(
+        dead_code,
+        reason = "This test uses only the dense Llama subset of the shared scalar oracle."
+    )]
+    include!("../../onnx-gguf-importer/tests/support/gguf_decoder_oracle.rs");
+
+    pub fn gguf(fixture: &Fixture) -> Vec<u8> {
+        let u32_fact = |name: &str, value: usize| {
+            (
+                format!("llama.{name}"),
+                4,
+                u32::try_from(value).unwrap().to_le_bytes().to_vec(),
+            )
+        };
+        wire::container(
+            &[
+                ("general.architecture".into(), 8, wire::string("llama")),
+                u32_fact("embedding_length", fixture.hidden),
+                u32_fact("context_length", 64),
+                u32_fact("block_count", fixture.head_dims.len()),
+                u32_fact("attention.head_count", fixture.hidden / HEAD),
+                u32_fact("attention.head_count_kv", fixture.kv_heads),
+                u32_fact("feed_forward_length", 2 * fixture.hidden),
+                u32_fact("rope.dimension_count", HEAD),
+                (
+                    "llama.attention.layer_norm_rms_epsilon".into(),
+                    6,
+                    1e-5f32.to_le_bytes().to_vec(),
+                ),
+            ],
+            &fixture.wire,
+        )
+    }
+
+    const HEAD: usize = super::HEAD;
+}
+
+const HEAD: usize = 4;
+const HIDDEN: usize = 8;
+const LAYERS: usize = 2;
+const EMBEDDING: &str = "model.embed_tokens.weight";
+const HEAD_KEY: &str = "lm_head.weight";
+const Q: &str = "model.layers.0.self_attn.q_proj.weight";
+const K: &str = "model.layers.0.self_attn.k_proj.weight";
+const V: &str = "model.layers.0.self_attn.v_proj.weight";
+const SINGLE: &str = "model.safetensors";
+const INDEX: &str = "model.safetensors.index.json";
+const SHARD_A: &str = "model-00001-of-00002.safetensors";
+const SHARD_B: &str = "model-00002-of-00002.safetensors";
+const ATOL: f32 = 0.00015;
+const RTOL: f32 = 0.00015;
+
+#[derive(Debug, Default)]
+struct Admission {
+    calls: AtomicUsize,
+    live: Arc<AtomicUsize>,
+}
+
+#[derive(Debug)]
+struct Lease(Arc<AtomicUsize>);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl ExternalMappingAdmission for Admission {
+    fn reserve(
+        &self,
+        _path: &Path,
+        _bytes: u64,
+    ) -> Result<Box<dyn ExternalMappingLease>, Box<dyn std::error::Error + Send + Sync>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.live.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(Lease(self.live.clone())))
+    }
+}
+
+fn config() -> Value {
+    json!({
+        "model_type": "llama", "architectures": ["LlamaForCausalLM"],
+        "hidden_size": HIDDEN, "intermediate_size": 2 * HIDDEN, "num_hidden_layers": LAYERS,
+        "num_attention_heads": HIDDEN / HEAD, "num_key_value_heads": 1,
+        "max_position_embeddings": 64, "vocab_size": 7, "rms_norm_eps": 1e-5,
+        "hidden_act": "silu", "rope_theta": 10000., "tie_word_embeddings": false,
+        "torch_dtype": "float32"
+    })
+}
+
+fn fixture() -> oracle::Fixture {
+    let mut fixture = oracle::Fixture::new(HIDDEN, vec![HEAD; LAYERS]);
+    for (name, _, _, bytes) in &mut fixture.wire {
+        if name.contains("norm") {
+            let values = fixture.weights.get_mut(name).unwrap();
+            for (i, value) in values.iter_mut().enumerate() {
+                *value = 0.85 + i as f32 * 0.04;
+            }
+            *bytes = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+        }
+    }
+    fixture
+}
+
+#[derive(Clone)]
+struct SourceTensor {
+    name: String,
+    shape: Vec<usize>,
+    bytes: Vec<u8>,
+    dtype: &'static str,
+}
+
+fn hf_key(gguf: &str) -> String {
+    match gguf {
+        "token_embd.weight" => EMBEDDING.into(),
+        "output.weight" => HEAD_KEY.into(),
+        "output_norm.weight" => "model.norm.weight".into(),
+        name => {
+            let fields: Vec<_> = name.split('.').collect();
+            let role = match fields[2] {
+                "attn_norm" => "input_layernorm",
+                "attn_q" => "self_attn.q_proj",
+                "attn_k" => "self_attn.k_proj",
+                "attn_v" => "self_attn.v_proj",
+                "attn_output" => "self_attn.o_proj",
+                "ffn_norm" => "post_attention_layernorm",
+                "ffn_gate" => "mlp.gate_proj",
+                "ffn_up" => "mlp.up_proj",
+                "ffn_down" => "mlp.down_proj",
+                other => panic!("unexpected fixture role {other}"),
+            };
+            format!("model.layers.{}.{role}.weight", fields[1])
+        }
+    }
+}
+
+// For each head GGUF stores [r0,i0,r1,i1]; Transformers stores [r0,r1,i0,i1].
+// The fixture writes native source rows, not a conversion performed by either importer.
+fn hf_tensors(fixture: &oracle::Fixture, permute: bool, dtype: &'static str) -> Vec<SourceTensor> {
+    fixture
+        .wire
+        .iter()
+        .map(|(key, _, shape, _)| {
+            let values = &fixture.weights[key];
+            let values =
+                if permute && (key.ends_with("attn_q.weight") || key.ends_with("attn_k.weight")) {
+                    values
+                        .chunks_exact(HEAD * HIDDEN)
+                        .flat_map(|head| {
+                            [0, 2, 1, 3].into_iter().flat_map(|row| {
+                                head[row * HIDDEN..(row + 1) * HIDDEN].iter().copied()
+                            })
+                        })
+                        .collect()
+                } else {
+                    values.clone()
+                };
+            let bytes = match dtype {
+                "F32" => values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                "F16" => values
+                    .iter()
+                    .flat_map(|&x| half::f16::from_f32(x).to_le_bytes())
+                    .collect(),
+                "BF16" => values
+                    .iter()
+                    .flat_map(|&x| half::bf16::from_f32(x).to_le_bytes())
+                    .collect(),
+                other => panic!("unexpected fixture dtype {other}"),
+            };
+            SourceTensor {
+                name: hf_key(key),
+                shape: shape.iter().map(|&x| x as usize).collect(),
+                bytes,
+                dtype,
+            }
+        })
+        .collect()
+}
+
+fn write_shard(path: &Path, tensors: &[&SourceTensor]) -> BTreeMap<String, usize> {
+    let mut header = serde_json::Map::new();
+    let mut payload = Vec::new();
+    let mut offsets = BTreeMap::new();
+    for tensor in tensors {
+        let start = payload.len();
+        payload.extend_from_slice(&tensor.bytes);
+        assert!(offsets.insert(tensor.name.clone(), start).is_none());
+        header.insert(
+            tensor.name.clone(),
+            json!({
+                "dtype": tensor.dtype, "shape": tensor.shape, "data_offsets": [start, payload.len()]
+            }),
+        );
+    }
+    let mut json = serde_json::to_vec(&header).unwrap();
+    json.resize(json.len().next_multiple_of(8), b' ');
+    let end = 8 + json.len();
+    let mut file = (json.len() as u64).to_le_bytes().to_vec();
+    file.extend(json);
+    file.extend(payload);
+    fs::write(path, file).unwrap();
+    for offset in offsets.values_mut() {
+        *offset += end;
+    }
+    offsets
+}
+
+fn write_config(root: &Path, config: &Value) {
+    fs::write(
+        root.join("config.json"),
+        serde_json::to_vec(config).unwrap(),
+    )
+    .unwrap();
+}
+
+fn write_checkpoint(
+    root: &Path,
+    config: &Value,
+    tensors: &[SourceTensor],
+    sharded: bool,
+) -> BTreeMap<String, (PathBuf, usize)> {
+    write_config(root, config);
+    let mut windows = BTreeMap::new();
+    let mut weight_map = BTreeMap::new();
+    let shards: &[&str] = if sharded {
+        &[SHARD_A, SHARD_B]
+    } else {
+        &[SINGLE]
+    };
+    for (i, &shard) in shards.iter().enumerate() {
+        let here: Vec<_> = tensors.iter().skip(i).step_by(shards.len()).collect();
+        let path = root.join(shard);
+        for (key, offset) in write_shard(&path, &here) {
+            weight_map.insert(key.clone(), shard);
+            windows.insert(key, (path.canonicalize().unwrap(), offset));
+        }
+    }
+    if sharded {
+        fs::write(
+            root.join(INDEX),
+            serde_json::to_vec(&json!({"weight_map":weight_map})).unwrap(),
+        )
+        .unwrap();
+    }
+    windows
+}
+
+fn import(root: &Path, admission: Arc<Admission>) -> ImportedCheckpoint {
+    import_checkpoint(root, admission, ImportOptions::default()).unwrap_or_else(|e| panic!("{e:#}"))
+}
+
+fn reject(root: &Path, required: &str) {
+    let admission = Arc::new(Admission::default());
+    let error = match import_checkpoint(root, admission.clone(), ImportOptions::default()) {
+        Ok(_) => panic!("unexpected successful import; expected {required:?}"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        error.contains(required),
+        "expected {required:?}, got {error}"
+    );
+    assert_eq!(admission.live.load(Ordering::SeqCst), 0);
+}
+
+fn assert_original(
+    imported: &ImportedCheckpoint,
+    expected: &[SourceTensor],
+    windows: &BTreeMap<String, (PathBuf, usize)>,
+    admission: &Admission,
+    shards: usize,
+    tied: bool,
+) {
+    let mut maps = BTreeMap::<_, usize>::new();
+    for tensor in expected {
+        let bound = imported.weights.named_initializer(&tensor.name);
+        if tied && tensor.name == HEAD_KEY {
+            assert!(
+                bound.is_none(),
+                "a tied head must share the original embedding initializer"
+            );
+            continue;
+        }
+        let bound = bound.unwrap_or_else(|| panic!("missing {}", tensor.name));
+        let weight = bound.weight();
+        assert_eq!(weight.dims(), tensor.shape);
+        assert_eq!(
+            weight.dtype(),
+            match tensor.dtype {
+                "F32" => DataType::Float32,
+                "F16" => DataType::Float16,
+                "BF16" => DataType::BFloat16,
+                other => panic!("unexpected fixture dtype {other}"),
+            }
+        );
+        assert_eq!(imported.weights.bytes(weight).unwrap(), tensor.bytes);
+        let (id, offset, length) = imported.weights.external_mmap_provenance(weight).unwrap();
+        let (expected_path, expected_offset) = &windows[&tensor.name];
+        assert!(matches!(weight, WeightRef::External { path, .. } if path == expected_path));
+        assert_eq!((offset, length), (*expected_offset, tensor.bytes.len()));
+        assert_eq!(*maps.entry(expected_path).or_insert(id), id);
+    }
+    assert_eq!(maps.values().collect::<BTreeSet<_>>().len(), shards);
+    assert_eq!(admission.calls.load(Ordering::SeqCst), shards);
+    assert_eq!(admission.live.load(Ordering::SeqCst), shards);
+}
+
+fn session(graph: Graph, weights: Arc<WeightStore>, optimization: &str) -> InferenceSession {
+    InferenceSession::builder()
+        .model_graph(graph, weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", optimization)
+        .build()
+        .unwrap()
+}
+
+fn near(actual: &[f32], expected: &[f32], label: &str) {
+    assert_eq!(actual.len(), expected.len(), "{label}");
+    for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+        assert!(
+            a.is_finite() && e.is_finite() && (a - e).abs() <= ATOL + RTOL * e.abs(),
+            "{label}[{i}] Native={a} reference={e}"
+        );
+    }
+}
+
+fn check_trace(
+    graph: Graph,
+    weights: Arc<WeightStore>,
+    optimization: &str,
+    fixture: &oracle::Fixture,
+    hf_basis: bool,
+) -> Vec<BTreeMap<String, Vec<f32>>> {
+    let mut session = session(graph, weights, optimization);
+    let ids = [1, 3, 2, 5, 4];
+    let position_ids = [0, 2, 5, 8, 11];
+    let mut before = 0;
+    let mut cache = BTreeMap::new();
+    for layer in 0..LAYERS {
+        for role in ["key", "value"] {
+            cache.insert(
+                format!("past_key_values.{layer}.{role}"),
+                Tensor::zeros(DataType::Float32, vec![1, 1, 0, HEAD]).unwrap(),
+            );
+        }
+    }
+    let mut trace = Vec::new();
+    for after in [3, 4, 5] {
+        let count = after - before;
+        let input = Tensor::from_i64(&[1, count], &ids[before..after]).unwrap();
+        let positions = Tensor::from_i64(&[1, count], &position_ids[before..after]).unwrap();
+        let mut inputs = vec![("input_ids", &input), ("position_ids", &positions)];
+        inputs.extend(cache.iter().map(|(name, tensor)| (name.as_str(), tensor)));
+        let output_names: Vec<_> = session.outputs().iter().map(|p| p.name.clone()).collect();
+        let outputs = session.run(&inputs).unwrap();
+        let reference = fixture.reference_positions(
+            &ids[..after]
+                .iter()
+                .map(|&id| id as usize)
+                .collect::<Vec<_>>(),
+            &position_ids[..after],
+            1.,
+            DataType::Float32.to_onnx(),
+        );
+        let mut compared = BTreeMap::new();
+        cache.clear();
+        assert_eq!(outputs.len(), 2 + 2 * LAYERS);
+        for (name, out) in output_names.into_iter().zip(outputs) {
+            assert_eq!(out.dtype, DataType::Float32, "{name}");
+            let mut values = out.to_vec_f32();
+            let expected = &reference[&name];
+            if name.starts_with("present.") {
+                assert_eq!(out.shape, [1, 1, after, HEAD], "{name}");
+                // Feed back the unmodified cache. Only normalize the compared K basis.
+                cache.insert(name.replacen("present.", "past_key_values.", 1), out);
+                if hf_basis && name.ends_with(".key") {
+                    for head in values.chunks_exact_mut(HEAD) {
+                        head.swap(1, 2);
+                    }
+                }
+                near(&values, expected, &name);
+            } else {
+                let width = if name == "logits" {
+                    fixture.vocab
+                } else {
+                    HIDDEN
+                };
+                assert_eq!(out.shape, [1, count, width], "{name}");
+                near(&values, &expected[before * width..], &name);
+            }
+            compared.insert(name, values);
+        }
+        trace.push(compared);
+        before = after;
+    }
+    trace
+}
+
+#[test]
+fn paired_llama_matches_scalar_prefill_decode_and_both_cache_roles() {
+    let fixture = fixture();
+    let hf = tempfile::tempdir().unwrap();
+    let tensors = hf_tensors(&fixture, true, "F32");
+    let unpermuted = hf_tensors(&fixture, false, "F32");
+    for key in [Q, K, V] {
+        let tensor = tensors.iter().find(|t| t.name == key).unwrap();
+        let original = unpermuted.iter().find(|t| t.name == key).unwrap();
+        let row_bytes = HIDDEN * 4;
+        for (actual, source) in tensor
+            .bytes
+            .chunks_exact(HEAD * row_bytes)
+            .zip(original.bytes.chunks_exact(HEAD * row_bytes))
+        {
+            let row = |r: usize| &source[r * row_bytes..(r + 1) * row_bytes];
+            if key == V {
+                assert_eq!(actual, source);
+            } else {
+                assert_ne!(row(1), row(2));
+                assert_eq!(actual, [row(0), row(2), row(1), row(3)].concat());
+            }
+        }
+    }
+    let mut wrong_layout = fixture.clone();
+    wrong_layout.rotary_split_half = true;
+    let expected = fixture.reference(&[1, 3, 2, 5], 1., 1);
+    let wrong = wrong_layout.reference(&[1, 3, 2, 5], 1., 1);
+    assert!(
+        wrong["logits"]
+            .iter()
+            .zip(&expected["logits"])
+            .any(|(a, b)| (a - b).abs() > 0.005),
+        "the fixture must detect using identical Q/K rows with different rotary pairing"
+    );
+
+    let windows = write_checkpoint(hf.path(), &config(), &tensors, true);
+    let admission = Arc::new(Admission::default());
+    let imported = import(hf.path(), admission.clone());
+    assert_original(&imported, &tensors, &windows, &admission, 2, false);
+
+    let gguf = tempfile::tempdir().unwrap();
+    let member = "fixture.gguf";
+    fs::write(gguf.path().join(member), oracle::gguf(&fixture)).unwrap();
+    let gguf_admission = Arc::new(Admission::default());
+    let source = OpenedWeightSource::open_confined(gguf.path(), member, member)
+        .unwrap()
+        .admit_and_map(gguf_admission.clone(), || Ok(()))
+        .unwrap();
+    let group = AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        source.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
+    let gguf_model = onnx_gguf_importer::build(
+        &group,
+        BuildOptions {
+            sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
+            context_limit: None,
+            max_layers: 16,
+            max_tensors: 1000,
+            max_nodes: 2000,
+            max_inline_bytes: 65536,
+        },
+    )
+    .unwrap();
+    let hf_info = imported.model.graph_info().unwrap();
+    let gguf_info = gguf_model.graph_info().unwrap();
+    assert_eq!(hf_info.inputs, gguf_info.inputs);
+    assert_eq!(hf_info.outputs, gguf_info.outputs);
+    assert_eq!(
+        hf_info
+            .inputs
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "input_ids",
+            "position_ids",
+            "past_key_values.0.key",
+            "past_key_values.0.value",
+            "past_key_values.1.key",
+            "past_key_values.1.value",
+        ]
+    );
+    assert_eq!(
+        hf_info
+            .outputs
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            "logits",
+            "last_hidden_state",
+            "present.0.key",
+            "present.0.value",
+            "present.1.key",
+            "present.1.value"
+        ])
+    );
+    for (graph, interleaved) in [(&imported.model.graph, 0), (&gguf_model.graph, 1)] {
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .filter(|(_, node)| node.op_type == "Gemm")
+                .count()
+                >= 7 * LAYERS + 1
+        );
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .filter(|(_, node)| node.op_type == "Gemm")
+                .all(|(_, node)| {
+                    matches!(node.attributes.get("transB"), Some(Attribute::Int(1)))
+                })
+        );
+        let rotations: Vec<_> = graph
+            .nodes()
+            .iter()
+            .filter(|(_, node)| node.op_type == "RotaryEmbedding")
+            .map(|(_, node)| node.attr("interleaved").and_then(Attribute::as_int))
+            .collect();
+        assert_eq!(rotations, vec![Some(interleaved); 2 * LAYERS]);
+    }
+    let (gguf_graph, gguf_weights) = nxrt_loader::bind_graph_keyed_weights(
+        gguf_model.graph,
+        &[KeyedWeightFile::gguf_source(source.clone())],
+        Some(gguf_admission.clone()),
+        &Default::default(),
+    )
+    .unwrap();
+    for (key, _, _, bytes) in &fixture.wire {
+        let bound = gguf_weights.named_initializer(key).unwrap();
+        assert_eq!(gguf_weights.bytes(bound.weight()).unwrap(), bytes);
+        assert_eq!(
+            gguf_weights
+                .external_mmap_provenance(bound.weight())
+                .unwrap()
+                .0,
+            source.mapping().identity()
+        );
+    }
+    assert_eq!(gguf_admission.calls.load(Ordering::SeqCst), 1);
+
+    for optimization in ["none", "all"] {
+        let inline = check_trace(
+            imported.model.graph.clone(),
+            imported.weights.clone(),
+            optimization,
+            &fixture,
+            true,
+        );
+        let gguf = check_trace(
+            gguf_graph.clone(),
+            gguf_weights.clone(),
+            optimization,
+            &fixture,
+            false,
+        );
+        for (hf, gguf) in inline.iter().zip(&gguf) {
+            for (name, expected) in gguf {
+                near(&hf[name], expected, name);
+            }
+        }
+    }
+}
+
+#[test]
+fn single_file_ties_keep_one_initializer_and_narrow_storage() {
+    for (dtype, name, explicit) in [("F16", "float16", false), ("BF16", "bfloat16", true)] {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config["tie_word_embeddings"] = json!(true);
+        config.as_object_mut().unwrap().remove("torch_dtype");
+        config["dtype"] = json!(name);
+        config.as_object_mut().unwrap().remove("rope_theta");
+        config["rope_parameters"] = json!({"rope_type":"default", "rope_theta":10000.});
+        let mut fixture = fixture();
+        fixture.weights.remove("output.weight");
+        fixture.wire.retain(|(key, ..)| key != "output.weight");
+        for weight in fixture.weights.values_mut().flatten() {
+            *weight = if dtype == "F16" {
+                half::f16::from_f32(*weight).to_f32()
+            } else {
+                half::bf16::from_f32(*weight).to_f32()
+            };
+        }
+        let mut tensors = hf_tensors(&fixture, true, dtype);
+        if explicit {
+            let mut copy = tensors
+                .iter()
+                .find(|t| t.name == EMBEDDING)
+                .unwrap()
+                .clone();
+            copy.name = HEAD_KEY.into();
+            tensors.push(copy);
+        }
+        let windows = write_checkpoint(root.path(), &config, &tensors, false);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(&imported, &tensors, &windows, &admission, 1, true);
+        assert!(
+            imported
+                .model
+                .graph
+                .nodes()
+                .iter()
+                .any(|(_, node)| node.op_type == "Cast")
+        );
+        check_trace(
+            imported.model.graph,
+            imported.weights,
+            "none",
+            &fixture,
+            true,
+        );
+        assert_eq!(admission.live.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn rejects_unsupported_configuration_and_original_tensor_contracts() {
+    let root = tempfile::tempdir().unwrap();
+    let tensors = hf_tensors(&fixture(), true, "F32");
+    write_checkpoint(root.path(), &config(), &tensors, false);
+    for (field, value) in [
+        ("model_type", json!("custom")),
+        ("architectures", json!(["CustomCausalLM"])),
+        ("auto_map", json!({"AutoModel": "custom.Code"})),
+        ("num_key_value_heads", json!(3)),
+        ("head_dim", json!(3)),
+        ("hidden_act", json!("gelu")),
+        ("rms_norm_eps", json!(0)),
+        ("attention_bias", json!(true)),
+        ("mlp_bias", json!(true)),
+        ("rope_scaling", json!({"rope_type": "llama3"})),
+        (
+            "rope_parameters",
+            json!({"rope_type": "linear", "rope_theta": 10000.}),
+        ),
+        ("torch_dtype", json!("float8")),
+        ("dtype", json!("float16")),
+        ("quantization_config", json!({"quant_method": "awq"})),
+    ] {
+        let mut changed = config();
+        changed[field] = value;
+        write_config(root.path(), &changed);
+        reject(root.path(), field);
+    }
+    let mut undeclared = config();
+    undeclared.as_object_mut().unwrap().remove("torch_dtype");
+    write_config(root.path(), &undeclared);
+    reject(root.path(), "explicitly declared float32");
+    let mut tied = config();
+    tied["tie_word_embeddings"] = json!(true);
+    write_config(root.path(), &tied);
+    reject(root.path(), "explicit lm_head.weight differs");
+    write_config(root.path(), &config());
+    for (key, expected) in [(HEAD_KEY, "requires an independent lm_head.weight"), (Q, Q)] {
+        let missing: Vec<_> = tensors.iter().filter(|t| t.name != key).collect();
+        write_shard(&root.path().join(SINGLE), &missing);
+        reject(root.path(), expected);
+    }
+    for (key, shape) in [
+        (K, vec![HIDDEN, HEAD]),
+        (V, vec![HIDDEN, HEAD]),
+        (
+            "model.layers.0.mlp.down_proj.weight",
+            vec![2 * HIDDEN, HIDDEN],
+        ),
+    ] {
+        let mut transposed = tensors.clone();
+        transposed.iter_mut().find(|t| t.name == key).unwrap().shape = shape;
+        write_shard(
+            &root.path().join(SINGLE),
+            &transposed.iter().collect::<Vec<_>>(),
+        );
+        reject(root.path(), &format!("tensor {key:?} has"));
+    }
+    let mut wrong_layers = config();
+    wrong_layers["num_hidden_layers"] = json!(1);
+    write_checkpoint(root.path(), &wrong_layers, &tensors, false);
+    reject(root.path(), "unexpected Llama tensor \"model.layers.1.");
+}
+
+#[test]
+fn rejects_missing_duplicate_mismatched_and_unconfined_shards() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let params = hf_tensors(&fixture(), true, "F32");
+    write_checkpoint(root, &config(), &params, true);
+    let path = root.join(INDEX);
+    let original = fs::read(&path).unwrap();
+    let map: Value = serde_json::from_slice(&original).unwrap();
+    let mut bad = map.clone();
+    let previous = bad["weight_map"][K].as_str().unwrap();
+    bad["weight_map"][K] = json!(if previous == SHARD_A {
+        SHARD_B
+    } else {
+        SHARD_A
+    });
+    fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    reject(root, "but the index declares");
+    bad = map.clone();
+    bad["weight_map"]["extra.weight"] = json!(SHARD_A);
+    fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    reject(root, "that tensor is missing");
+    bad = map.clone();
+    bad["weight_map"][K] = json!("../escape.safetensors");
+    fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    reject(root, "confined");
+    fs::write(
+        &path,
+        format!(r#"{{"weight_map":{{"{K}":"{SHARD_A}","{K}":"{SHARD_B}"}}}}"#),
+    )
+    .unwrap();
+    reject(root, "duplicate weight_map key");
+    fs::write(&path, original).unwrap();
+    fs::remove_file(root.join(SHARD_B)).unwrap();
+    reject(root, SHARD_B);
+    write_shard(&root.join(SHARD_B), &[&params[0]]);
+    reject(root, "is duplicated in shard");
+    write_shard(&root.join(SINGLE), &params.iter().collect::<Vec<_>>());
+    reject(root, "exactly one of");
+}

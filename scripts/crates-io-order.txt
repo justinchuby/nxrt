@@ -54,6 +54,7 @@ nxrt-ep-qnn
 nxrt-capi
 nxrt-mobius
 onnx-gguf-importer
+onnx-transformers-importer
 onnx-torch-importer
 nxrt-decode
 nxrt-ort

@@ -5,6 +5,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## Owns
 - Keep native source structure checks separate from version-dependent operator checks. Pair `validate_native_source` with `validate_native_operators` on the chosen candidate before folding or execution. Use `validate_model_for_native_execution` when no conversion intervenes.
 - Model and weight ingress: ONNX protobuf/external-data loading, memory-mapped weights, SafeTensors/GGUF container indexing and header scanning, and function inlining into `nxrt-ir`.
+- Confine and pin original SafeTensors members; validate shard key ownership against the caller's declared map without interpreting model tensor roles.
 
 ## Does not own
 - Graph execution, EP kernels, KV caching, HTTP/Hub networking, or GenAI generation policies.
