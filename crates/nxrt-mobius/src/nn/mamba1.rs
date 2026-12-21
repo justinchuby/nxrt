@@ -7,6 +7,9 @@ use super::{
     CausalDepthwiseConv, Linear, ShortConvActivation, ShortConvInputs, compute_dtype, invalid,
     read_parameter, split_last,
 };
+use crate::state::{
+    LinearAttentionInputs, LinearAttentionOptions, LinearAttentionUpdate, emit_linear_attention,
+};
 use crate::{
     Result,
     builder::{Input, Module, OpBuilder, Parameter, Value},
@@ -291,35 +294,19 @@ impl Module for Mamba1Mixer {
         //    value = x * dt [B, T, d_inner*1], past_state = [B, d_inner, d_state, 1],
         //    decay = dt * A_neg [B, T, d_inner*d_state].
         let x_dt = op.mul(&x, &dt)?;
-        let mut la_outputs = op
-            .onnx_multi(
-                "LinearAttention",
-                2,
-                &[
-                    Input::Value(&c_proj),
-                    Input::Value(&b_proj),
-                    Input::Value(&x_dt),
-                    match &input.recurrent_state {
-                        Some(state) => Input::Value(state),
-                        None => Input::Missing,
-                    },
-                    Input::Value(&decay_flat),
-                ],
-                &[
-                    ("q_num_heads", Attribute::Int(1)),
-                    ("kv_num_heads", Attribute::Int(1)),
-                    ("v_num_heads", Attribute::Int(cfg.d_inner as i64)),
-                    ("scale", Attribute::Float(1.0)),
-                    ("update_rule", Attribute::String(b"gated".to_vec())),
-                ],
-            )?
-            .into_iter();
-        let ssm_y = la_outputs
-            .next()
-            .ok_or_else(|| invalid("Mamba-1 LinearAttention missing output"))?;
-        let present_state = la_outputs
-            .next()
-            .ok_or_else(|| invalid("Mamba-1 LinearAttention missing present_state"))?;
+        let (ssm_y, present_state, _) = emit_linear_attention(
+            op,
+            LinearAttentionInputs {
+                query: &c_proj,
+                key: &b_proj,
+                value: &x_dt,
+                update: LinearAttentionUpdate::Gated {
+                    log_decay: &decay_flat,
+                },
+            },
+            input.recurrent_state.as_ref(),
+            LinearAttentionOptions::grouped(1, cfg.d_inner)?,
+        )?;
 
         // 7. Skip connection + SiLU(z) gating + out_proj
         let mut d_skip = read_parameter(op, &self.d_skip, cfg.dtype)?;

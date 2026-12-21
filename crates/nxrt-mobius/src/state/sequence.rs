@@ -5,7 +5,7 @@ use crate::{
     nn::ShortConvActivation,
 };
 use nxrt_ir::{Attribute, DataType, Dim, Shape};
-use nxrt_metadata::{ScalarValue, StateAliasing, StateKind, StateUpdate};
+use nxrt_metadata::{LiteralValue, ScalarValue, StateAliasing, StateKind, StateUpdate};
 use std::num::NonZeroUsize;
 
 /// One graph-local feedback pair. Names are chosen by the author, not inferred.
@@ -43,8 +43,96 @@ pub(super) fn fixed_port(
         role: None,
         layer: None,
         batch_axis,
-        initial,
+        initial: initial.map(LiteralValue::Scalar),
         growth: None,
+    }
+}
+
+/// Model-local replacement not represented by KV, convolution or a matrix
+/// recurrence, e.g. a coordinate history or a strided audio filter overlap.
+pub(crate) struct ModelReplacement(Edge<1>);
+
+impl ModelReplacement {
+    pub(crate) fn value(&self) -> &Value {
+        &self.0.values[0]
+    }
+}
+
+impl GraphBuilder {
+    pub(crate) fn fixed_audio_overlap(
+        &mut self,
+        names: StateNames<'_>,
+        layer: usize,
+        shape: Shape,
+    ) -> Result<ModelReplacement> {
+        let mut port = fixed_port(
+            names.input,
+            names.output,
+            DataType::Float32,
+            shape,
+            Some(0),
+            Some(ScalarValue::Float(0.)),
+        );
+        port.layer = Some(layer);
+        self.declare(replacement(names.group), [port])
+            .map(ModelReplacement)
+    }
+
+    pub(crate) fn coordinate_history(
+        &mut self,
+        batch: Dim,
+        past: Dim,
+        capacity: NonZeroUsize,
+    ) -> Result<ModelReplacement> {
+        if i64::try_from(capacity.get()).is_err() {
+            return Err(invalid(format!(
+                "coordinate history capacity {capacity} exceeds INT64"
+            )));
+        }
+
+        pub(crate) fn indexer_history(
+            &mut self,
+            names: StateNames<'_>,
+            layer: usize,
+            batch: Dim,
+            past: Dim,
+            width: NonZeroUsize,
+            capacity: NonZeroUsize,
+        ) -> Result<ModelReplacement> {
+            let mut port = fixed_port(
+                names.input,
+                names.output,
+                DataType::Float32,
+                vec![batch, past, width.get().into()],
+                Some(0),
+                Some(ScalarValue::Float(0.)),
+            );
+            port.layer = Some(layer);
+            port.growth = Some((1, capacity, ""));
+            self.declare(replacement(names.group), [port])
+                .map(ModelReplacement)
+        }
+        let name = "position_history";
+        let mut port = fixed_port(
+            "past_position_history",
+            "present_position_history",
+            DataType::Int32,
+            vec![batch, past],
+            Some(0),
+            None,
+        );
+        port.initial = Some(LiteralValue::Elements(Vec::new()));
+        port.growth = Some((1, capacity, ""));
+        self.declare(replacement(name), [port])
+            .map(ModelReplacement)
+    }
+
+    pub(crate) fn replace_model_state(
+        &mut self,
+        input: &ModelReplacement,
+        present: Value,
+    ) -> Result<()> {
+        self.bind(&input.0, &input.0.successor([present]))
     }
 }
 
@@ -106,6 +194,23 @@ pub struct LinearAttentionOptions {
     pub value_heads: Option<NonZeroUsize>,
     pub scale: f32,
     pub trajectory: bool,
+}
+
+impl LinearAttentionOptions {
+    pub(crate) fn grouped(key_heads: usize, value_heads: usize) -> Result<Self> {
+        let heads = |count| {
+            NonZeroUsize::new(count).ok_or_else(|| {
+                invalid("LinearAttention grouped key and value head counts must be positive")
+            })
+        };
+        Ok(Self {
+            query_heads: heads(key_heads)?,
+            key_heads: heads(key_heads)?,
+            value_heads: Some(heads(value_heads)?),
+            scale: 1.,
+            trajectory: false,
+        })
+    }
 }
 
 pub struct LinearAttentionOutput {
@@ -174,8 +279,17 @@ impl GraphBuilder {
         names: StateNames<'_>,
         spec: RecurrentStateSpec,
     ) -> Result<RecurrentState> {
+        self.declare_recurrent_state(names, spec, None)
+    }
+
+    pub(crate) fn declare_recurrent_state(
+        &mut self,
+        names: StateNames<'_>,
+        spec: RecurrentStateSpec,
+        layer: Option<usize>,
+    ) -> Result<RecurrentState> {
         compute_dtype(spec.dtype)?;
-        let port = fixed_port(
+        let mut port = fixed_port(
             names.input,
             names.output,
             spec.dtype,
@@ -188,6 +302,7 @@ impl GraphBuilder {
             Some(0),
             Some(ScalarValue::Float(0.)),
         );
+        port.layer = layer;
         self.declare(replacement(names.group), [port])
             .map(RecurrentState)
     }

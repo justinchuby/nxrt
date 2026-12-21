@@ -1,15 +1,12 @@
 //! Streaming convolutional downsampler, hybrid causal encoder and connector.
 //! Graph state is explicit; PCM analysis and utterance boundaries belong to the task.
-use super::{
-    causal_stack::BoundLayers,
-    lfm3::Layer,
-    state_ports::{PortMode, group, port},
-};
+use super::{causal_stack::BoundLayers, lfm3::Layer};
 use crate::{
     Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::GraphArtifact,
     nn::{self, LayerNorm, Linear, Mlp, RmsNorm},
+    state::StateNames,
 };
 use nxrt_ir::{Attribute, DataType};
 use nxrt_metadata::DecoderStateGroup;
@@ -95,25 +92,31 @@ impl CausalAudio {
         )?;
         let positions = graph.input("position_ids", DataType::Int64, vec![1.into(), tokens])?;
         let mut downsample_states = Vec::new();
-        let mut groups = Vec::new();
         for (i, stage) in self.downsample.iter().enumerate() {
             let spatial = &stage.spatial;
-            let shape = [
-                1,
-                spatial.input_channels as i64,
-                spatial.frequency as i64,
-                (spatial.kernel[1] - spatial.stride) as i64,
-            ];
-            let (value, p) = port(
-                &mut graph,
+            let history = spatial.kernel[1]
+                .checked_sub(spatial.stride)
+                .ok_or_else(|| {
+                    crate::MobiusError::InvalidArgument(format!(
+                        "audio downsample layer {i} stride {} exceeds temporal kernel {}",
+                        spatial.stride, spatial.kernel[1]
+                    ))
+                })?;
+            let state = graph.fixed_audio_overlap(
+                StateNames {
+                    group: &format!("audio.downsample.{i}"),
+                    input: &format!("past_state.{i}.downsample"),
+                    output: &format!("present_state.{i}.downsample"),
+                },
                 i,
-                "downsample",
-                &shape,
-                DataType::Float32,
-                PortMode::Fixed(0),
+                vec![
+                    1.into(),
+                    spatial.input_channels.into(),
+                    spatial.frequency.into(),
+                    history.into(),
+                ],
             )?;
-            groups.push(group(format!("audio.downsample.{i}"), vec![p], false));
-            downsample_states.push(value);
+            downsample_states.push((state, history));
         }
         let layers = BoundLayers::bind(
             &mut graph,
@@ -125,25 +128,24 @@ impl CausalAudio {
         let mut op = graph.ops();
         let mut x = mel;
         let mut outputs = Vec::new();
-        for ((stage, past), g) in self.downsample.iter().zip(downsample_states).zip(&groups) {
+        for (stage, (past, history)) in self.downsample.iter().zip(downsample_states) {
             let spatial = &stage.spatial;
             x = op.onnx(
                 "Concat",
-                &[(&past).into(), (&x).into()],
+                &[past.value().into(), (&x).into()],
                 &[("axis", Attribute::Int(3))],
             )?;
-            let history = spatial.kernel[1] - spatial.stride;
             let next = op.onnx(
                 "Slice",
                 &[
                     (&x).into(),
                     Input::Ints(&[-(history as i64)]),
-                    Input::Ints(&[i64::MAX]),
+                    Input::Ints(&[if history == 0 { 0 } else { i64::MAX }]),
                     Input::Ints(&[3]),
                 ],
                 &[],
             )?;
-            outputs.push((g.ports[0].output.clone(), next));
+            outputs.push((past, next));
             x = spatial.conv(&mut op, x, spatial.stride)?;
             if let Some(pointwise) = &stage.pointwise {
                 x = pointwise.conv(&mut op, x, 1)?;
@@ -162,14 +164,13 @@ impl CausalAudio {
         x = self.connector_norm.forward(&mut op, x)?;
         x = self.connector.forward(&mut op, x)?;
         graph.output("inputs_embeds", &x)?;
-        for (name, value) in outputs {
-            graph.output(&name, &value)?;
+        for (past, value) in outputs {
+            graph.replace_model_state(&past, value)?;
         }
         for state in layer_states {
             state.bind(&mut graph)?;
         }
-        let (graph, layer_groups) = graph.finish_component()?.into_parts();
-        groups.extend(layer_groups);
+        let (graph, mut groups) = graph.finish_component()?.into_parts();
         let names: std::collections::BTreeSet<_> = groups.iter().map(|g| g.name.clone()).collect();
         for g in &mut groups {
             g.capabilities.cascade = names.iter().filter(|n| **n != g.name).cloned().collect();

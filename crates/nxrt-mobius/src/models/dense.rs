@@ -3702,12 +3702,11 @@ impl CausalLMTask {
         } else {
             None
         };
-        let (position_history, history_group) = if module.position_history {
-            let (value, group) =
-                super::state_ports::position_history(&mut graph, batch, past, capacity.get())?;
+        let (position_history, history_state) = if module.position_history {
+            let state = graph.coordinate_history(batch, past, capacity)?;
             (
-                Some(PositionHistory::new(&graph.ops(), value)?),
-                Some(group),
+                Some(PositionHistory::new(&graph.ops(), state.value().clone())?),
+                Some(state),
             )
         } else {
             (None, None)
@@ -3775,12 +3774,22 @@ impl CausalLMTask {
         for (state, cache) in cache_states.iter().zip(result.caches) {
             graph.bind_causal_kv(state, cache.key, cache.value)?;
         }
-        if history_group.is_some() {
+        if let Some(state) = &history_state {
             let history = result.position_history.ok_or_else(||invalid("position history","position-ordered task lost its actual output; retain the same declared history participant"))?;
-            graph.output("present_position_history", history.value())?;
+            graph.replace_model_state(state, history.value().clone())?;
         }
         let (graph, groups) = graph.finish_component()?.into_parts();
         let mut groups = groups.into_iter();
+        let history_group = if history_state.is_some() {
+            Some(groups.next().ok_or_else(|| {
+                invalid(
+                    "position history",
+                    "the finalized component lost its coordinate carry",
+                )
+            })?)
+        } else {
+            None
+        };
         let mut cache_group = groups.next().map(|mut first| {
             first.name = "decoder_kv".into();
             first.ports.extend(groups.flat_map(|group| group.ports));

@@ -10,6 +10,7 @@ pub use hidden::{
     RecurrentLayout, RecurrentOptions, RecurrentOutput,
 };
 pub use rng::{PhiloxSeed, RngState};
+pub(crate) use sequence::ModelReplacement;
 pub use sequence::{
     ConvHistory, ConvHistorySpec, LinearAttentionInputs, LinearAttentionOptions,
     LinearAttentionOutput, LinearAttentionUpdate, RecurrentState, RecurrentStateSpec, StateNames,
@@ -86,7 +87,7 @@ struct Port {
     role: Option<StatePortRole>,
     layer: Option<usize>,
     batch_axis: Option<usize>,
-    initial: Option<ScalarValue>,
+    initial: Option<LiteralValue>,
     growth: Option<(usize, NonZeroUsize, &'static str)>,
 }
 
@@ -115,6 +116,31 @@ fn group(
         quantization: None,
         ports: Vec::new(),
     }
+}
+
+/// Compose equivalent graph-local declarations into one existing service
+/// group. Tensor names, order and actual port contracts remain unchanged.
+pub(crate) fn coalesce_group(
+    name: &str,
+    mut declarations: impl Iterator<Item = DecoderStateGroup>,
+) -> Result<Option<DecoderStateGroup>> {
+    let Some(mut group) = declarations.next() else {
+        return Ok(None);
+    };
+    group.name = name.into();
+    let mut ports = std::mem::take(&mut group.ports);
+    for mut declaration in declarations {
+        declaration.name = name.into();
+        let next = std::mem::take(&mut declaration.ports);
+        if declaration != group {
+            return Err(invalid(format!(
+                "cannot combine incompatible declarations into service group {name:?}; preserve separate state semantics"
+            )));
+        }
+        ports.extend(next);
+    }
+    group.ports = ports;
+    Ok(Some(group))
 }
 
 impl GraphBuilder {
@@ -166,7 +192,7 @@ impl GraphBuilder {
                 DecoderStateInitializer {
                     origin: DecoderStateInitializerOrigin::Literal,
                     contract: initial,
-                    value: LiteralValue::Scalar(value),
+                    value,
                 }
             });
             group.ports.push(DecoderStatePort {
@@ -496,7 +522,8 @@ impl GraphBuilder {
             role: (!matches!(update, KvUpdate::Local { roles: false })).then_some(role),
             layer: Some(layer),
             batch_axis: Some(0),
-            initial: (update != KvUpdate::UnboundedAppend).then_some(ScalarValue::Float(0.)),
+            initial: (update != KvUpdate::UnboundedAppend)
+                .then_some(LiteralValue::Scalar(ScalarValue::Float(0.))),
             growth: bounded.then_some((2, spec.capacity, maximum_name)),
         };
         let mut declaration = group(
