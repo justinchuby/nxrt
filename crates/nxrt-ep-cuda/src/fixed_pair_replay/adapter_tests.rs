@@ -141,15 +141,17 @@ impl ExecutionProvider for Probe {
         assert!(opset == 1 && request.inputs == request.node.inputs());
         let proof = Proof::for_node(request.graph, request.node).unwrap();
         assert_eq!(Some(proof.profile), self.profile);
-        let other_profile = match proof.profile {
-            Profile::ByQueryShape => Profile::SingletonFlash,
-            Profile::SingletonFlash => Profile::ByQueryShape,
-        };
-        assert!(
-            !claims(request.graph, request.node, other_profile),
-            "an owned fixed-pair proof must not cross factory profiles"
-        );
-        Ok(Box::new(ProbeKernel::Fixed(proof.geometry)))
+        for profile in [
+            Profile::ByQueryShape,
+            Profile::SingletonFlash,
+            Profile::TransitionFlash,
+        ] {
+            assert_eq!(
+                claims(request.graph, request.node, profile),
+                profile == proof.profile
+            );
+        }
+        Ok(Box::new(ProbeKernel::Fixed(proof.geometry, proof.profile)))
     }
     fn upload_sealed_constant_parts(
         &self,
@@ -212,7 +214,7 @@ impl SealedDeviceAllocation for ProbeAllocation {
 }
 
 enum ProbeKernel {
-    Fixed(Geometry),
+    Fixed(Geometry, Profile),
     Identity { recordable: bool },
 }
 
@@ -222,28 +224,32 @@ impl Kernel for ProbeKernel {
     }
     fn device_recording(&self) -> Option<&dyn DeviceRecordingKernel> {
         match self {
-            Self::Fixed(_) | Self::Identity { recordable: true } => Some(self),
+            Self::Fixed(..) | Self::Identity { recordable: true } => Some(self),
             Self::Identity { recordable: false } => None,
         }
     }
     fn supports_metadata_output_shapes(&self) -> bool {
-        matches!(self, Self::Fixed(_))
+        matches!(self, Self::Fixed(..))
     }
-    fn resolve_output_shapes(&self, _: &[TensorMetadata<'_>]) -> Result<Option<Vec<Vec<usize>>>> {
-        let Self::Fixed(g) = self else {
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        let Self::Fixed(g, profile) = *self else {
             return Ok(None);
         };
-        Ok(Some(vec![
-            g.cache().to_vec(),
-            g.cache().to_vec(),
-            g.query().to_vec(),
-        ]))
+        let g = if profile == Profile::TransitionFlash {
+            transition_geometry(g, inputs)?
+        } else {
+            g
+        };
+        Ok(Some(output_shapes(g)))
     }
 }
 
 impl DeviceRecordingKernel for ProbeKernel {
     fn owned_i64_zero_input(&self) -> Option<usize> {
-        matches!(self, Self::Fixed(_)).then_some(ZERO)
+        matches!(self, Self::Fixed(..)).then_some(ZERO)
     }
     fn begin_recording(&self, _: NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
         Err(unavailable())
@@ -302,6 +308,7 @@ fn check(operation: &str, status: ort::OrtStatusPtr) -> nxrt_ep_api::Result<()> 
 struct Case {
     fixture: Fixture,
     query_rows: usize,
+    symbolic: bool,
     profile: Option<Profile>,
     staged: bool,
     entry: Option<KernelRegistryEntry>,
@@ -321,7 +328,9 @@ enum Fixture {
 
 fn run_case(case: Case) {
     use nxrt_ep_plugin::{device::DeviceSupport, factory};
-    let cache = if case.query_rows == source::PREFILL_ROWS {
+    let cache = if case.symbolic {
+        [1, 2, source::TRANSITION_CAPACITY, 2]
+    } else if case.query_rows == source::PREFILL_ROWS {
         source::PREFILL_CACHE
     } else if case.profile == Some(Profile::SingletonFlash) {
         [1, 2, source::SINGLETON_FLASH_CAPACITY, 2]
@@ -329,6 +338,9 @@ fn run_case(case: Case) {
         source::CACHE
     };
     let mut graph = match case.fixture {
+        Fixture::Fixed | Fixture::Mixed if case.symbolic => {
+            source::authored_transition(case.index, case.escape)
+        }
         Fixture::Fixed | Fixture::Mixed => {
             source::authored_fixed(case.index, case.escape, case.query_rows, cache[2])
         }
@@ -530,19 +542,52 @@ fn run_case(case: Case) {
                         entry.output_dtypes,
                         [DataType::Float16, DataType::Float16, DataType::Float32]
                     );
-                    let nxrt_ep_plugin::compute::ShapeInference::StaticOutputs(shapes) =
-                        &entry.shape_inference
-                    else {
-                        panic!("expected three fixed compiled output shapes");
-                    };
-                    assert_eq!(
-                        shapes,
-                        &[
-                            cache.to_vec(),
-                            cache.to_vec(),
-                            vec![1, 2, case.query_rows, 2]
-                        ]
-                    );
+                    use nxrt_ep_plugin::compute::ShapeInference;
+                    if case.symbolic {
+                        assert!(matches!(
+                            entry.shape_inference,
+                            ShapeInference::GraphMetadata { .. }
+                        ));
+                        for width in [1, 2, 1, 3] {
+                            let update = [1, 2, width, 2];
+                            let positions = [1, width];
+                            let inputs = [
+                                TensorMetadata::new(DataType::Float16, &cache, true),
+                                TensorMetadata::new(DataType::Float16, &cache, true),
+                                TensorMetadata::new(DataType::Float16, &update, true),
+                                TensorMetadata::new(DataType::Float16, &update, true),
+                                TensorMetadata::new(DataType::Float32, &update, true),
+                                TensorMetadata::new(DataType::Int64, &positions, true),
+                                TensorMetadata::new(DataType::Int64, &[], true),
+                            ];
+                            let resolved = entry.kernel.resolve_output_shapes(&inputs);
+                            if width <= 2 {
+                                assert_eq!(
+                                    resolved.unwrap().unwrap(),
+                                    [cache.to_vec(), cache.to_vec(), update.to_vec()]
+                                );
+                            } else {
+                                assert!(
+                                    resolved
+                                        .unwrap_err()
+                                        .to_string()
+                                        .contains("one or two rows")
+                                );
+                            }
+                        }
+                    } else {
+                        let ShapeInference::StaticOutputs(shapes) = &entry.shape_inference else {
+                            panic!("expected three fixed compiled output shapes");
+                        };
+                        assert_eq!(
+                            shapes,
+                            &[
+                                cache.to_vec(),
+                                cache.to_vec(),
+                                vec![1, 2, case.query_rows, 2]
+                            ]
+                        );
+                    }
                     assert_eq!(compiled.replay_scratch_count(), Some(0));
                     let pairs = [
                         ReplayStatePair {
@@ -644,6 +689,7 @@ fn configured_fixed_pair_capability_and_compile_driverless() {
     let positive = || Case {
         fixture: Fixture::Fixed,
         query_rows: source::ROW[2],
+        symbolic: false,
         profile: Some(Profile::ByQueryShape),
         staged: false,
         entry: profile_descriptor(true, true),
@@ -653,6 +699,27 @@ fn configured_fixed_pair_capability_and_compile_driverless() {
         claimed: true,
     };
     run_case(positive());
+    run_case(Case {
+        symbolic: true,
+        profile: Some(Profile::TransitionFlash),
+        ..positive()
+    });
+    run_case(Case {
+        symbolic: true,
+        profile: Some(Profile::TransitionFlash),
+        index: 1,
+        ..positive()
+    });
+    run_case(Case {
+        symbolic: true,
+        claimed: false,
+        ..positive()
+    });
+    run_case(Case {
+        profile: Some(Profile::TransitionFlash),
+        claimed: false,
+        ..positive()
+    });
     run_case(Case {
         profile: Some(Profile::SingletonFlash),
         ..positive()
