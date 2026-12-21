@@ -152,7 +152,7 @@ impl CapacityPair {
                 max_nodes: 16384,
                 max_inline_bytes: 1024 * 1024,
             },
-            crate::KvStoragePlan::uniform(DataType::Float16, DataType::Float16),
+            crate::KvStoragePlan::uniform(crate::ImportedKvStorage::Float16, crate::ImportedKvStorage::Float16),
             old,
             new,
         )
