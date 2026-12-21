@@ -10,7 +10,8 @@ use std::{
 };
 
 use nxrt_ir::{
-    DataType, Graph, Node, NodeId, WeightRef, graph_rewrite::InitializerResolver, static_shape,
+    DataType, Graph, Node, NodeId, TensorBytes, WeightRef, graph_rewrite::InitializerResolver,
+    static_shape,
 };
 use nxrt_loader::{Model, WeightStore, encode_model};
 use nxrt_metadata::extensions::{ExtensionId, ExtensionSurface};
@@ -355,17 +356,29 @@ fn custom_pt2_lowering_writes_standard_onnx() {
     imported.write_onnx(artifact("gate.onnx")).unwrap();
 }
 
-struct EmptyOwner(Arc<AtomicUsize>);
+struct ProvisionalOwner {
+    drops: Arc<AtomicUsize>,
+    bytes: Option<TensorBytes>,
+    may_retain: bool,
+}
 
-impl Drop for EmptyOwner {
+impl Drop for ProvisionalOwner {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.drops.fetch_add(1, Ordering::SeqCst);
     }
 }
 
-impl InitializerResolver for EmptyOwner {
+impl InitializerResolver for ProvisionalOwner {
     fn bytes<'a>(&'a self, _: &'a WeightRef) -> Option<&'a [u8]> {
-        None
+        self.bytes.as_deref()
+    }
+
+    fn retained_bytes(&self, _: &WeightRef) -> Option<TensorBytes> {
+        if self.may_retain {
+            self.bytes.clone()
+        } else {
+            None
+        }
     }
 }
 
@@ -374,7 +387,7 @@ struct Provisional {
     cancel: Arc<AtomicBool>,
 }
 
-impl SourceImporter<EmptyOwner> for Provisional {
+impl SourceImporter<ProvisionalOwner> for Provisional {
     fn descriptor(&self) -> Descriptor {
         descriptor("org.example.provisional", SCHEMA)
     }
@@ -386,17 +399,24 @@ impl SourceImporter<EmptyOwner> for Provisional {
     fn import(
         &self,
         source: ValidatedInput<'_>,
-        _: &mut ImportContext<'_, EmptyOwner>,
-    ) -> Result<ModelAssembly<EmptyOwner>, AdapterError> {
+        _: &mut ImportContext<'_, ProvisionalOwner>,
+    ) -> Result<ModelAssembly<ProvisionalOwner>, AdapterError> {
         let mut graph = Graph::new();
         graph.set_opset_import("", 29);
         let input = graph.create_named_value("input", DataType::Float32, static_shape([1]));
         let output = graph.create_named_value("output", DataType::Float32, static_shape([1]));
-        match source.bytes() {
-            b"missing" => graph.set_initializer(
+        let selection = source.bytes();
+        let owner = ProvisionalOwner {
+            drops: self.drops.clone(),
+            bytes: matches!(selection, b"borrow-only" | b"retained")
+                .then(|| TensorBytes::from(1_f32.to_le_bytes().to_vec())),
+            may_retain: selection == b"retained",
+        };
+        match selection {
+            b"missing" | b"borrow-only" | b"retained" => graph.set_initializer(
                 input,
                 WeightRef::External {
-                    path: "unavailable.bin".into(),
+                    path: "provisional.bin".into(),
                     offset: 0,
                     length: 4,
                     dtype: DataType::Float32,
@@ -408,7 +428,12 @@ impl SourceImporter<EmptyOwner> for Provisional {
                 graph.add_input(input);
                 self.cancel.store(true, Ordering::Relaxed);
             }
-            _ => return Err("select missing, budget, or cancel for this fixture".into()),
+            _ => {
+                return Err(
+                    "select missing, borrow-only, retained, budget, or cancel for this fixture"
+                        .into(),
+                );
+            }
         }
         graph.insert_node(Node::new(
             NodeId(0),
@@ -420,7 +445,7 @@ impl SourceImporter<EmptyOwner> for Provisional {
         Ok(ModelAssembly::new(
             "provisional",
             ComponentArtifact::from_graph(graph),
-            Arc::new(EmptyOwner(self.drops.clone())),
+            Arc::new(owner),
         ))
     }
 }
@@ -429,18 +454,23 @@ impl SourceImporter<EmptyOwner> for Provisional {
 fn rejected_assemblies_release_provisional_owners() {
     let drops = Arc::new(AtomicUsize::new(0));
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut host = ImportHost::new(HostLimits {
+    let make_host = |limits| {
+        let mut host = ImportHost::new(limits);
+        host.register_importer(Provisional {
+            drops: drops.clone(),
+            cancel: cancel.clone(),
+        })
+        .unwrap();
+        host
+    };
+    let host = make_host(LIMITS);
+    let budget = make_host(HostLimits {
         graph: Limits {
             max_nodes: 0,
             max_inline_bytes: 0,
         },
         ..LIMITS
     });
-    host.register_importer(Provisional {
-        drops: drops.clone(),
-        cancel: cancel.clone(),
-    })
-    .unwrap();
     let reject = |bytes| {
         host.import(bytes, SCHEMA, Selection::Auto, &[], &cancel)
             .err()
@@ -448,8 +478,32 @@ fn rejected_assemblies_release_provisional_owners() {
     };
     assert!(reject(b"missing").to_string().contains("immutable window"));
     assert_eq!(drops.load(Ordering::SeqCst), 1);
-    assert!(reject(b"budget").to_string().contains("graph nodes"));
+    let denied = reject(b"borrow-only").to_string();
+    assert!(denied.contains("provisional.bin") && denied.contains("offset 0, length 4"));
     assert_eq!(drops.load(Ordering::SeqCst), 2);
-    assert!(matches!(reject(b"cancel"), HostError::Cancelled));
+    let valid = host
+        .import(b"retained", SCHEMA, Selection::Auto, &[], &cancel)
+        .unwrap();
+    let component = valid.artifact.single().unwrap();
+    let weight = component
+        .component()
+        .graph()
+        .initializers()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(
+        component.weights().bytes(weight),
+        Some(1_f32.to_le_bytes().as_slice())
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+    drop(valid);
     assert_eq!(drops.load(Ordering::SeqCst), 3);
+    let rejected = budget
+        .import(b"budget", SCHEMA, Selection::Auto, &[], &cancel)
+        .err()
+        .unwrap();
+    assert!(rejected.to_string().contains("graph nodes"));
+    assert!(matches!(reject(b"cancel"), HostError::Cancelled));
+    assert_eq!(drops.load(Ordering::SeqCst), 5);
 }
