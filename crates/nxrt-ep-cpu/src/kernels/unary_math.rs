@@ -122,15 +122,19 @@ impl MathOp {
         }
     }
 
-    #[inline]
-    fn apply_f64(self, x: f64) -> f64 {
+    fn execute_f64(self, input: &TensorView, output: &mut TensorMut) -> Result<()> {
+        macro_rules! run {
+            ($f:expr) => {
+                execute_typed_unary::<f64>(self.name(), input, output, true, $f)
+            };
+        }
         match self {
-            MathOp::Abs => x.abs(),
-            MathOp::Neg => -x,
-            MathOp::Reciprocal => 1.0 / x,
-            MathOp::Exp => x.exp(),
-            MathOp::Log => x.ln(),
-            MathOp::Sign => {
+            MathOp::Abs => run!(f64::abs),
+            MathOp::Neg => run!(|x| -x),
+            MathOp::Reciprocal => run!(f64::recip),
+            MathOp::Exp => run!(f64::exp),
+            MathOp::Log => run!(f64::ln),
+            MathOp::Sign => run!(|x: f64| {
                 if x.is_nan() {
                     x
                 } else if x > 0.0 {
@@ -140,37 +144,37 @@ impl MathOp {
                 } else {
                     0.0
                 }
-            }
-            MathOp::Floor => x.floor(),
-            MathOp::Ceil => x.ceil(),
-            MathOp::Round => x.round_ties_even(),
-            MathOp::Sin => x.sin(),
-            MathOp::Cos => x.cos(),
-            MathOp::Sigmoid => {
+            }),
+            MathOp::Floor => run!(f64::floor),
+            MathOp::Ceil => run!(f64::ceil),
+            MathOp::Round => run!(f64::round_ties_even),
+            MathOp::Sin => run!(f64::sin),
+            MathOp::Cos => run!(f64::cos),
+            MathOp::Sigmoid => run!(|x: f64| {
                 if x >= 0.0 {
                     1.0 / (1.0 + (-x).exp())
                 } else {
                     let e = x.exp();
                     e / (1.0 + e)
                 }
-            }
-            MathOp::Softplus => {
+            }),
+            MathOp::Softplus => run!(|x: f64| {
                 if x > 0.0 {
                     x + (-x).exp().ln_1p()
                 } else {
                     x.exp().ln_1p()
                 }
-            }
-            MathOp::Softsign => x / (1.0 + x.abs()),
-            MathOp::Acos => x.acos(),
-            MathOp::Acosh => x.acosh(),
-            MathOp::Asin => x.asin(),
-            MathOp::Asinh => x.asinh(),
-            MathOp::Atan => x.atan(),
-            MathOp::Atanh => x.atanh(),
-            MathOp::Cosh => x.cosh(),
-            MathOp::Sinh => x.sinh(),
-            MathOp::Tan => x.tan(),
+            }),
+            MathOp::Softsign => run!(|x: f64| x / (1.0 + x.abs())),
+            MathOp::Acos => run!(f64::acos),
+            MathOp::Acosh => run!(f64::acosh),
+            MathOp::Asin => run!(f64::asin),
+            MathOp::Asinh => run!(f64::asinh),
+            MathOp::Atan => run!(f64::atan),
+            MathOp::Atanh => run!(f64::atanh),
+            MathOp::Cosh => run!(f64::cosh),
+            MathOp::Sinh => run!(f64::sinh),
+            MathOp::Tan => run!(f64::tan),
         }
     }
 }
@@ -276,11 +280,11 @@ pub(super) fn execute_typed_unary<T: NumericElem + Copy + Send + Sync>(
         {
             let x_cow = to_dense_borrowed::<T>(op, input)?;
             let x: &[T] = &x_cow;
-            let mut read_ranges = Vec::with_capacity(1);
-            if let Cow::Borrowed(s) = &x_cow {
-                read_ranges.push(slice_byte_range(s));
-            }
-            direct = output_direct_write_eligible_typed::<T>(output, len, &read_ranges);
+            let read_range = match &x_cow {
+                Cow::Borrowed(s) => Some(slice_byte_range(s)),
+                Cow::Owned(_) => None,
+            };
+            direct = output_direct_write_eligible_typed::<T>(output, len, read_range.as_slice());
             let fill = |dst: &mut [MaybeUninit<T>]| {
                 if can_parallel {
                     let min_elems = UNARY_TASK_WORK_ELEMS.clamp(1, len);
@@ -289,8 +293,8 @@ pub(super) fn execute_typed_unary<T: NumericElem + Copy + Send + Sync>(
                             crate::task_runtime::chunk_runs_mut(dst, 1, min_elems, |start, run| {
                                 let _fp = fp_guarded
                                     .then(crate::task_runtime::StandardFpModeGuard::enter);
-                                for (i, slot) in run.iter_mut().enumerate() {
-                                    slot.write(f(x[start + i]));
+                                for (&v, slot) in x[start..start + run.len()].iter().zip(run) {
+                                    slot.write(f(v));
                                 }
                             });
                         record_parallel_unary_dispatch(backend);
@@ -473,14 +477,7 @@ impl Kernel for UnaryMathKernel {
             return Err(EpError::KernelFailed(reason));
         }
         if inputs[0].dtype == DataType::Float64 {
-            let op = self.op;
-            return execute_typed_unary::<f64>(
-                op.name(),
-                &inputs[0],
-                &mut outputs[0],
-                true,
-                move |v| op.apply_f64(v),
-            );
+            return self.op.execute_f64(&inputs[0], &mut outputs[0]);
         }
         if self.op == MathOp::Abs {
             macro_rules! signed_abs {
@@ -656,6 +653,36 @@ mod tests {
         UnaryMathKernel { op, opset: None }
             .execute(&[x.view()], &mut [out.view_mut()])
             .unwrap();
+    }
+
+    #[test]
+    fn ndonnx_float64_transcendentals_run_without_casts() {
+        let registry = crate::kernels::build_cpu_registry().unwrap();
+        type Case = (&'static str, f64, fn(f64) -> f64);
+        let cases: [Case; 9] = [
+            ("Acos", 1.0 - f64::EPSILON, f64::acos),
+            ("Acosh", 1.0 + f64::EPSILON, f64::acosh),
+            ("Asin", 1.0 - f64::EPSILON, f64::asin),
+            ("Asinh", 1e100, f64::asinh),
+            ("Atan", 1e-100, f64::atan),
+            ("Atanh", 1.0 - f64::EPSILON, f64::atanh),
+            ("Cosh", 100.0, f64::cosh),
+            ("Sinh", 100.0, f64::sinh),
+            ("Tan", 1e-100, f64::tan),
+        ];
+        for (op, value, reference) in cases {
+            let mut node = Node::new(nxrt_ir::NodeId(0), op, vec![], vec![]);
+            node.version = Some(21);
+            let kernel = registry
+                .lookup(op, "", 21)
+                .unwrap()
+                .create(&node, &[])
+                .unwrap();
+            let x = Owned::f64(&[1], &[value]);
+            let mut y = Owned::f64(&[1], &[f64::NAN]);
+            kernel.execute(&[x.view()], &mut [y.view_mut()]).unwrap();
+            assert_eq!(y.to_f64(), [reference(value)], "{op}");
+        }
     }
 
     #[test]
@@ -1154,7 +1181,13 @@ mod tests {
         }
         for (i, slot) in uninit.iter().enumerate() {
             let got = unsafe { slot.assume_init() };
-            let want = MathOp::Sigmoid.apply_f64(vals[i]);
+            let v = vals[i];
+            let want = if v >= 0.0 {
+                1.0 / (1.0 + (-v).exp())
+            } else {
+                let e = v.exp();
+                e / (1.0 + e)
+            };
             assert!((got - want).abs() <= 1e-14, "idx {i}: {got} != {want}");
         }
 
@@ -1190,7 +1223,7 @@ mod tests {
             );
         }
         for (i, &got) in inplace.iter().enumerate() {
-            assert_eq!(got, MathOp::Softsign.apply_f64(vals[i]));
+            assert_eq!(got, vals[i] / (1.0 + vals[i].abs()));
         }
 
         // 3. Int8/Int16 Neg and Int8/Uint8 Sign.

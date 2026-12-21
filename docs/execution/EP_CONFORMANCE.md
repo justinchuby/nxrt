@@ -134,6 +134,30 @@ The CUDA test requires `gpu-tests` and CUDA device execution; it cannot pass
 via CPU fallback. ORT plugins retain their pre-existing Celu-12 advertisement
 and routing; the typed Celu-28 path is standalone-only.
 
+## Native CPU and ndonnx compatibility
+
+The [ndonnx compatibility layer](https://github.com/Quantco/ndonnx/blob/c799461a14775cf076a77794c2fe542fcbe2fb02/ndonnx/_typed_array/ort_compat.py)
+targets ONNX opset 21 and `ai.onnx.ml` opset 4. The table compares its detours
+with the native CPU kernel contracts at those opsets. It does not imply that
+nxrt can undo casts in an already-exported graph.
+
+| Detour | Native CPU status |
+|---|---|
+| Float64 `Acos`, `Acosh`, `Asin`, `Asinh`, `Atan`, `Atanh`, `Cosh`, `Sinh`, `Tan` | Direct Float64 execution. No Float32 cast needed. `Cos`, `Sin`, `Sqrt` and `Tanh` also take Float64. Their integer inputs still need a cast, as does unsigned `Neg`: the opset-21 schemas do not accept those types. |
+| `Min`, `Max`, `Pad`, `Where`, `Unique`, `Trilu`, `NonZero` | The relevant ndonnx dtype detours are not needed by native CPU. `NonZero` tests Float64 directly, including values too small for Float32. Keep elementwise `Min`/`Max` for broadcasted `clip` bounds; ONNX `Clip` bounds are scalar. |
+| `TopK`, `ArgMin`, `ArgMax` | Native CPU accepts the unsigned types in the opset-21 schemas. `TopK(sorted=0)` is legal; CPU may still return the winners sorted because their order is unspecified. |
+| `CumSum`, `BitShift`, `Pow` | Native `CumSum` accepts `UInt32`/`UInt64`, and `BitShift` accepts `UInt16`; small integer `CumSum` inputs and signed `BitShift` inputs are outside the opset-21 schemas. `Pow` accepts narrow and unsigned exponents, but its base constraint is narrower. Large integer exponents are still evaluated via a floating representation. |
+| `LabelEncoder` | Native CPU accepts the ML-4 schema types, including Float32, Int16 and Int32. Bool and the unsigned types still need a representation supported by the schema. |
+| `ReduceSum`, `ReduceProd`, `ReduceMin`, `ReduceMax`, `ReduceMean` | Float64 is native. At opset 21, the unsigned `UInt32`/`UInt64` reductions remain CPU coverage gaps; `ReduceMean` also lacks direct integer execution. `ReduceMin`/`ReduceMax` accept Bool, but not every integer type in their schema. |
+| `MatMul`, `Einsum`, `Range` | Float64 is native. Integer `MatMul` is not covered by the native floating projection kernel; 8/16-bit `MatMul` is also outside the opset-21 schema. Integer `Einsum` has a native path. Opset-21 `Range` does not accept the narrow or unsigned types for which ndonnx inserts casts. |
+| `If`, `Concat` | The `If` workaround is Spox-side value propagation, not a missing runtime kernel. The `Concat` wrapper chooses a default axis and requires known rank in the Python frontend. |
+
+CPU `Softmax` and `LogSoftmax` also preserve Float64 when both ports use it.
+They subtract the maximum in Float64, reuse the destination for intermediate
+values, and parallelize independent slabs. Non-final axes use column tiles.
+When input and output overlap or require materialization, the kernels use
+admitted Host workspace. The Float32 SIMD paths are unchanged.
+
 ## Next steps
 
 1. Add per-EP expected-failure profiles and CI around the Python adapter

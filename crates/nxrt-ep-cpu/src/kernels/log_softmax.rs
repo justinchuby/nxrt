@@ -6,7 +6,7 @@ use crate::dtype::{
 };
 use nxrt_ep_api::{
     EpError, Kernel, KernelFactory, OutputMetadata, Result, TensorMetadata, TensorMut, TensorView,
-    WorkspacePreparation, WorkspaceView,
+    WorkspaceExecutionPreparation, WorkspacePreparation, WorkspaceView,
 };
 use nxrt_ir::Node;
 use std::mem::MaybeUninit;
@@ -428,6 +428,9 @@ impl LogSoftmaxKernel {
         }
         let input = TensorMetadata::new(inputs[0].dtype, inputs[0].shape, !inputs[0].is_absent());
         let geometry = self.geometry(&[input], &[OutputMetadata::from_view(&outputs[0])])?;
+        if geometry.is_wide() {
+            return geometry.run_wide::<true>("LogSoftmax", &inputs[0], &mut outputs[0], workspace);
+        }
         validate_f32_widen_input("LogSoftmax", &inputs[0]).map_err(|error| EpError::KernelFailed(format!("LogSoftmax: X view is invalid: {error}; bind a valid floating Host-accessible input view")))?;
         outputs[0].validate().map_err(|error| {
             EpError::KernelFailed(format!(
@@ -490,7 +493,7 @@ impl LogSoftmaxKernel {
                     );
                 } else {
                     // Snapshot every source value before reducing or publishing.
-                    // Conversion retains its existing ISA paths and f64->f32 semantics.
+                    // Conversion retains its existing ISA paths.
                     to_dense_f32_widen_into("LogSoftmax", &inputs[0], y)?;
                     if output_direct_write_eligible(&outputs[0], geometry.count, &[]) {
                         // SAFETY: `outputs[0]` is disjoint from exclusive workspace `y`,
@@ -524,9 +527,46 @@ impl Kernel for LogSoftmaxKernel {
         inputs: &[TensorMetadata<'_>],
         outputs: &[OutputMetadata<'_>],
     ) -> Result<WorkspacePreparation> {
-        Ok(WorkspacePreparation::Ready(
-            self.geometry(inputs, outputs)?.workspace.requirement(),
-        ))
+        let geometry = self.geometry(inputs, outputs)?;
+        Ok(if geometry.is_wide() {
+            WorkspacePreparation::Deferred
+        } else {
+            WorkspacePreparation::Ready(geometry.workspace.requirement())
+        })
+    }
+    fn workspace_requirement_for_execution(
+        &self,
+        inputs: &[TensorView],
+        outputs: &[TensorMut],
+        metadata: &[TensorMetadata<'_>],
+        facts: &[OutputMetadata<'_>],
+        _cached: Option<WorkspacePreparation>,
+    ) -> Result<WorkspaceExecutionPreparation> {
+        let geometry = self.geometry(metadata, facts)?;
+        let requirement = if geometry.is_wide() {
+            let views = match (inputs, outputs) {
+                ([input], [output])
+                    if input.dtype == metadata[0].dtype
+                        && output.dtype == geometry.output_dtype
+                        && input.shape == metadata[0].shape
+                        && output.shape == input.shape
+                        && !input.is_absent()
+                        && !output.is_absent() =>
+                {
+                    Some((input, output))
+                }
+                ([_], [_]) => {
+                    return Err(EpError::KernelFailed(
+                        "LogSoftmax: X/Y views do not match workspace metadata; refresh metadata for the actual bindings".into(),
+                    ));
+                }
+                _ => None,
+            };
+            geometry.wide_requirement("LogSoftmax", views)?
+        } else {
+            geometry.workspace.requirement()
+        };
+        Ok(WorkspaceExecutionPreparation::Ready(requirement))
     }
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.run(inputs, outputs, None)
@@ -872,13 +912,12 @@ mod tests {
         let x = Owned::f64(&[2, 3], &values.map(f64::from));
         let mut out = Owned::zeros(DataType::Float64, &[2, 3]);
         run(1, false, &x, &mut out);
-        assert_eq!(
-            out.to_f64(),
-            y.to_f32()
-                .iter()
-                .copied()
-                .map(f64::from)
-                .collect::<Vec<_>>()
+        approx(
+            &out.to_f64()
+                .into_iter()
+                .map(|v| v as f32)
+                .collect::<Vec<_>>(),
+            &y.to_f32(),
         );
     }
     #[test]
