@@ -59,3 +59,31 @@ For programmatic bare-GGUF preparation, use the canonical absolute path in
 the trusted plugin spec, symbolic geometry with the standard plugin factory,
 FP16 K/V, and an explicit positive device byte ceiling. The Engine load may
 inherit the prepared device or request the same spec and ceiling explicitly.
+
+## SmolLM2 Q8_0 bare-GGUF replay
+
+Use the [pinned SmolLM2-135M-Instruct Q8_0 checkpoint](https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q8_0.gguf).
+The checkpoint carries its own tokenizer; no authored ONNX package is needed.
+The driverless test checks import, strict AMD preparation, and the original
+graph's 60 FP16 K/V pairs without loading HIP.
+
+```sh
+export SMOLLM2_AMD_GGUF="$scratch/SmolLM2-135M-Instruct-Q8_0.gguf"
+curl -fL 'https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q8_0.gguf' \
+  -o "$SMOLLM2_AMD_GGUF"
+printf '%s  %s\n' 5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83 \
+  "$SMOLLM2_AMD_GGUF" | sha256sum --check
+cargo test --locked --release -p nxrt-engine --lib \
+  -- engine::runtime::tests::amd_dense_coverage::smollm2_q8_bare_retained_amd_preparation \
+  --ignored --exact --nocapture
+```
+
+For the engine test, build and stage the same AMD plugin and test executable
+as above. Use the same `SMOLLM2_AMD_GGUF` and run the test under the queue
+and host lock on a shared gfx942 machine. It checks strict Device compile,
+CPU token/logprob agreement, and a different continuation after cancellation.
+
+```sh
+"$probe" --ignored --exact --nocapture \
+  engine::runtime::tests::amd_dense_coverage::smollm2_q8_bare_retained_amd_named_turns
+```
