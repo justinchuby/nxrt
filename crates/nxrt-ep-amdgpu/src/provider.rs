@@ -69,6 +69,7 @@ pub struct AmdGpuExecutionProvider {
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
     group_normalization_module: OnceLock<Result<Arc<HipKernel>>>,
     gather_module: OnceLock<Result<Arc<HipKernel>>>,
+    retained_gather_module: OnceLock<Result<Arc<HipKernel>>>,
     label_lookup_module: OnceLock<Result<Arc<HipKernel>>>,
     one_hot_module: OnceLock<Result<Arc<HipKernel>>>,
     feature_extractor_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -136,6 +137,7 @@ impl AmdGpuExecutionProvider {
             rms_norm_module: OnceLock::new(),
             group_normalization_module: OnceLock::new(),
             gather_module: OnceLock::new(),
+            retained_gather_module: OnceLock::new(),
             label_lookup_module: OnceLock::new(),
             one_hot_module: OnceLock::new(),
             feature_extractor_module: OnceLock::new(),
@@ -406,6 +408,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 claims.push(node.id());
                 continue;
             }
+            if self.masked_flash_aggregate && gather::matches(node) {
+                gather::replay_spec(graph, node, opset)?;
+                claims.push(node.id());
+                continue;
+            }
             if self.masked_flash_aggregate && pointwise::is_retained_add_family(node) {
                 pointwise::replay_add(graph, node, opset)?;
                 claims.push(node.id());
@@ -512,6 +519,21 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             return Ok(Box::new(RmsNorm {
                 spec,
                 graph_api: Some(kernel.graph_api()?),
+                kernel,
+                device: self.device,
+            }));
+        }
+        if self.masked_flash_aggregate && gather::matches(request.node) {
+            let (spec, width) = gather::replay_spec(request.graph, request.node, opset)?;
+            let kernel = self.hip_kernel(
+                &self.retained_gather_module,
+                &gather::RETAINED_SOURCE,
+                c"gather_sealed_axis1",
+            )?;
+            return Ok(Box::new(gather::RetainedGather {
+                spec,
+                width,
+                graph_api: kernel.graph_api()?,
                 kernel,
                 device: self.device,
             }));

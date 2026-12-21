@@ -2,7 +2,9 @@ use std::ffi::c_char;
 
 use nxrt_ep_api::abi::extensions::write_c_error;
 use nxrt_ep_api::abi::semantic_state::{STATE_UNKNOWN, STATELESS, SemanticStateApiV1};
-use nxrt_ep_api::device_recording::{ReplayIndexSeal, ReplayScratchSpec, ReplayStatePair};
+use nxrt_ep_api::device_recording::{
+    REPLAY_INDEX_LIMIT, ReplayIndexSeal, ReplayIndexSpec, ReplayScratchSpec, ReplayStatePair,
+};
 use nxrt_ep_plugin::{compute::ExportedComputeInfo, nxrt_api::OrtNodeComputeInfo};
 
 static API: SemanticStateApiV1 = SemanticStateApiV1::new(query);
@@ -20,15 +22,75 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
     scratch_count: *mut usize,
     index_seal: *mut ReplayIndexSeal,
 ) -> u8 {
+    // SAFETY: v3's one fixed proof and the complete route use the supplied capacities.
+    unsafe {
+        query_retained(
+            info,
+            requested,
+            requested_count,
+            scratch,
+            scratch_count,
+            IndexTarget::Fixed(index_seal),
+        )
+    }
+}
+
+/// # Safety
+/// As v3, with a second independent descriptor array of capacity `*index_count`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_query_retained_device_v4(
+    info: *const OrtNodeComputeInfo,
+    requested: *const ReplayStatePair,
+    requested_count: usize,
+    scratch: *mut ReplayScratchSpec,
+    scratch_count: *mut usize,
+    indices: *mut ReplayIndexSpec,
+    index_count: *mut usize,
+) -> u8 {
+    // SAFETY: the Native v4 query supplies both writable arrays and their capacities.
+    unsafe {
+        query_retained(
+            info,
+            requested,
+            requested_count,
+            scratch,
+            scratch_count,
+            IndexTarget::Route {
+                indices,
+                count: index_count,
+            },
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum IndexTarget {
+    Fixed(*mut ReplayIndexSeal),
+    Route {
+        indices: *mut ReplayIndexSpec,
+        count: *mut usize,
+    },
+}
+
+unsafe fn query_retained(
+    info: *const OrtNodeComputeInfo,
+    requested: *const ReplayStatePair,
+    requested_count: usize,
+    scratch: *mut ReplayScratchSpec,
+    scratch_count: *mut usize,
+    target: IndexTarget,
+) -> u8 {
     std::panic::catch_unwind(|| {
-        if info.is_null()
-            || requested.is_null()
-            || scratch.is_null()
-            || scratch_count.is_null()
-            || index_seal.is_null()
-        {
+        if info.is_null() || requested.is_null() || scratch.is_null() || scratch_count.is_null() {
             return 0;
         }
+        let index_capacity = match target {
+            IndexTarget::Fixed(out) if !out.is_null() => 1,
+            IndexTarget::Route { indices, count } if !indices.is_null() && !count.is_null() => {
+                unsafe { count.read() }.min(REPLAY_INDEX_LIMIT)
+            }
+            _ => return 0,
+        };
         // SAFETY: The Native host calls this on the exact compiled info from
         // this image, not a factory or another provider's artifact.
         let compiled = unsafe { &*info.cast::<ExportedComputeInfo>() };
@@ -51,7 +113,8 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
         let mut scratch_specs = Vec::with_capacity(count);
         let mut phases = std::collections::HashMap::new();
         let mut flash_contexts = std::collections::HashSet::new();
-        let mut sealed = None;
+        let mut sealed = Vec::<ReplayIndexSpec>::new();
+        let mut observable_rms = std::collections::HashSet::new();
         for (index, entry) in compiled.entries.iter().enumerate() {
             if let Some(dtype) = crate::retained_mask_dtype(entry.kernel.as_ref()) {
                 let Some(spec) = compiled.replay_scratch_source(index) else {
@@ -70,9 +133,45 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                 ) else {
                     return 0;
                 };
-                if spec.slot != scratch_specs.len() || sealed.replace(seal).is_some() {
+                if spec.slot != scratch_specs.len()
+                    || sealed.len() == index_capacity
+                    || sealed
+                        .iter()
+                        .any(|other| other.input == seal.input || other.fixed_seal().is_some())
+                {
                     return 0;
                 }
+                sealed.push(ReplayIndexSpec::fixed(seal));
+                scratch_specs.push(spec);
+                continue;
+            }
+            if let Some(gather) = entry
+                .kernel
+                .as_any()
+                .downcast_ref::<crate::gather::RetainedGather>()
+            {
+                if !matches!(target, IndexTarget::Route { .. }) || !gather.kernel.replay_supported()
+                {
+                    return 0;
+                }
+                let Some((seal, spec)) = compiled.replay_scratch_from_observable_index(
+                    index,
+                    scratch_specs.len(),
+                    gather.width,
+                ) else {
+                    return 0;
+                };
+                if sealed.len() == index_capacity
+                    || sealed
+                        .iter()
+                        .any(|other| other.input == seal.input || other.output_axis().is_some())
+                    || !seal
+                        .output_axis()
+                        .is_some_and(|(slot, axis)| axis == 1 && observable_rms.contains(&slot))
+                {
+                    return 0;
+                }
+                sealed.push(seal);
                 scratch_specs.push(spec);
                 continue;
             }
@@ -113,13 +212,18 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                     compiled.replay_scratch_from_prior(index, &scratch_specs, widths)
                 {
                     scratch_specs.push(spec);
-                } else if !rms
-                    || compiled
-                        .replay_observable_result_from_prior(index, &scratch_specs)
-                        .is_none_or(|output| {
-                            requested_pairs.iter().any(|pair| pair.present == output)
-                        })
-                {
+                } else if rms {
+                    let Some(output) =
+                        compiled.replay_observable_result_from_prior(index, &scratch_specs)
+                    else {
+                        return 0;
+                    };
+                    if requested_pairs.iter().any(|pair| pair.present == output)
+                        || !observable_rms.insert(output)
+                    {
+                        return 0;
+                    }
+                } else {
                     return 0;
                 }
                 continue;
@@ -206,9 +310,25 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
             return 0;
         }
         unsafe {
+            match target {
+                IndexTarget::Fixed(out) => {
+                    let seal = match sealed.as_slice() {
+                        [] => ReplayIndexSeal::default(),
+                        [spec] => match spec.fixed_seal() {
+                            Some(seal) => seal,
+                            None => return 0,
+                        },
+                        _ => return 0,
+                    };
+                    out.write(seal);
+                }
+                IndexTarget::Route { indices, count } => {
+                    std::ptr::copy_nonoverlapping(sealed.as_ptr(), indices, sealed.len());
+                    count.write(sealed.len());
+                }
+            }
             std::ptr::copy_nonoverlapping(scratch_specs.as_ptr(), scratch, count);
             scratch_count.write(count);
-            index_seal.write(sealed.unwrap_or_default());
         }
         1
     })

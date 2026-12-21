@@ -960,6 +960,64 @@ impl ExportedComputeInfo {
         Some(seal)
     }
 
+    fn replay_output_axis_index(
+        &self,
+        entry: usize,
+    ) -> Option<nxrt_ep_api::device_recording::ReplayIndexSpec> {
+        let recording = self.entries.get(entry)?.kernel.device_recording()?;
+        let axis = recording.index_output_axis()?;
+        if recording.index_seal().is_some() {
+            return None;
+        }
+        let operands = self.routing.as_ref()?.input_sources.get(entry)?;
+        let (NodeInputSource::OrtOutput(output), NodeInputSource::Ort(indices)) =
+            (operands.get(axis.data)?, operands.get(axis.indices)?)
+        else {
+            return None;
+        };
+        Some(
+            nxrt_ep_api::device_recording::ReplayIndexSpec::logical_output(
+                *indices,
+                axis.onnx_dtype,
+                *output,
+                axis.axis,
+            ),
+        )
+    }
+
+    /// Certify the scratch result of selecting one row from a public output.
+    /// The provider proves `[1,S,W]` data and `[1]` indices, so the exact
+    /// result's `W` elements are sized from the one index, not `S` or capacity.
+    #[doc(hidden)]
+    pub fn replay_scratch_from_observable_index(
+        &self,
+        entry: usize,
+        next: usize,
+        width: usize,
+    ) -> Option<(
+        nxrt_ep_api::device_recording::ReplayIndexSpec,
+        nxrt_ep_api::device_recording::ReplayScratchSpec,
+    )> {
+        let seal = self.replay_output_axis_index(entry)?;
+        let [NodeOutputSink::Buffer(slot)] =
+            self.routing.as_ref()?.output_sinks.get(entry)?.as_slice()
+        else {
+            return None;
+        };
+        let [dtype] = self.entries.get(entry)?.output_dtypes.as_slice() else {
+            return None;
+        };
+        (*slot == next && width != 0 && *dtype == DataType::Float32).then_some((
+            seal,
+            nxrt_ep_api::device_recording::ReplayScratchSpec {
+                slot: *slot,
+                source_input: seal.input,
+                onnx_dtype: dtype.to_onnx(),
+                trailing_width: width,
+            },
+        ))
+    }
+
     /// Resolve provider-certified recurrent operand/result positions to
     /// original compiled boundary ports without interpreting operator names.
     #[doc(hidden)]
@@ -2652,6 +2710,49 @@ unsafe extern "C" fn compute_execute(
                                 // via `view.is_absent()`.
                                 kernel_inputs.push(TensorView::absent(DataType::Undefined));
                             }
+                        }
+                    }
+
+                    if exported.device_recording
+                        && let Some(axis) = entry
+                            .kernel
+                            .device_recording()
+                            .and_then(|recorder| recorder.index_output_axis())
+                    {
+                        let (Some(seal), Some(verifier), Some(data), Some(indices)) = (
+                            exported.replay_output_axis_index(node_idx),
+                            &replay_scratch,
+                            kernel_inputs.get(axis.data),
+                            kernel_inputs.get(axis.indices),
+                        ) else {
+                            return fail_status(
+                                "Compute: logical Gather requires the exact public Device data operand and sealed Host index slot",
+                            );
+                        };
+                        let Some(rows) = data
+                            .shape
+                            .get(axis.axis)
+                            .and_then(|&extent| i64::try_from(extent).ok().filter(|&n| n > 0))
+                        else {
+                            return fail_status(
+                                "Compute: logical Gather requires a positive signed extent on the actual routed Device axis",
+                            );
+                        };
+                        // SAFETY: the routed view and active Native verifier are for
+                        // this Compute. Do not read the uploaded index on the host.
+                        if indices.dtype.to_onnx() != seal.onnx_dtype
+                            || !unsafe {
+                                verifier.verify_logical_index(
+                                    seal,
+                                    rows,
+                                    indices.data_ptr::<c_void>().addr(),
+                                    data.data_ptr::<c_void>().addr(),
+                                )
+                            }
+                        {
+                            return fail_status(
+                                "Compute: logical Gather has no active sealed upload matching its exact index slot and current Device extent; bind current signed Host indices",
+                            );
                         }
                     }
 

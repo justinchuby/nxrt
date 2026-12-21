@@ -1370,7 +1370,7 @@ fn seal_host_indices(staged: &HostOrtValue, spec: &TensorSpec, bound: i64) -> Re
         || !spec.len.is_multiple_of(width)
     {
         return Err(kernel_error(
-            "retained index validation requires exact nonempty signed Host bytes and a positive packed table row bound",
+            "retained index validation requires exact nonempty signed Host bytes and a positive logical bound",
         ));
     }
 
@@ -1387,7 +1387,7 @@ fn seal_host_indices(staged: &HostOrtValue, spec: &TensorSpec, bound: i64) -> Re
         if !(-bound..bound).contains(&raw) {
             return Err(EpError::InvalidTensorData {
                 reason: format!(
-                    "retained packed GetRows index {offset} is {raw}, outside [{}, {bound}); supply in-range signed Host indices",
+                    "retained index {offset} is {raw}, outside [{}, {bound}); supply in-range signed Host indices",
                     -bound
                 ),
             });
@@ -2929,11 +2929,13 @@ mod tests {
             &capacity,
             &[(1, 1)],
             &scratch,
-            Some(crate::device_recording::ReplayIndexSeal {
-                input: 0,
-                onnx_dtype: DataType::Int32.to_onnx(),
-                rows: 128,
-            }),
+            &[crate::device_recording::ReplayIndexSpec::fixed(
+                crate::device_recording::ReplayIndexSeal {
+                    input: 0,
+                    onnx_dtype: DataType::Int32.to_onnx(),
+                    rows: 128,
+                },
+            )],
         )
         .unwrap();
         let input = |value: u32| value.to_ne_bytes();
