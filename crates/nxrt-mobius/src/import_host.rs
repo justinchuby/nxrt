@@ -21,6 +21,7 @@ use crate::{
 pub const API_VERSION: u32 = 1;
 pub type AdapterError = Box<dyn Error + Send + Sync>;
 type Result<T> = std::result::Result<T, HostError>;
+type Registry<T> = BTreeMap<&'static str, (Descriptor, T)>;
 
 /// One version of an input convention or factory specification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,8 +138,8 @@ pub struct Imported<W> {
 
 pub struct ImportHost<W> {
     limits: HostLimits,
-    importers: BTreeMap<&'static str, (Descriptor, Box<dyn SourceImporter<W>>)>,
-    factories: BTreeMap<&'static str, (Descriptor, Box<dyn ModelFactory<W>>)>,
+    importers: Registry<Box<dyn SourceImporter<W>>>,
+    factories: Registry<Box<dyn ModelFactory<W>>>,
 }
 
 pub struct BuildContext<'a> {
@@ -181,22 +182,8 @@ impl<W: InitializerResolver> ImportContext<'_, W> {
         schema: Schema,
         bytes: &[u8],
     ) -> Result<ModelAssembly<W>> {
-        self.build.check_cancelled()?;
-        check_size("factory spec", bytes.len(), self.host.limits.spec_bytes)?;
-        let (descriptor, factory) = self.host.factories.get(id).ok_or_else(|| {
-            reject(format!(
-                "model factory {id:?} is not registered; select a linked factory"
-            ))
-        })?;
-        let spec = admit_input(*descriptor, schema, bytes)?;
-        let assembly = factory
-            .build(spec, &self.build)
-            .map_err(|source| HostError::Adapter {
-                id: descriptor.id,
-                source,
-            })?;
-        self.build.check_cancelled()?;
-        self.used.push(*descriptor);
+        let (assembly, descriptor) = self.host.dispatch_factory(id, schema, bytes, &self.build)?;
+        self.used.push(descriptor);
         Ok(assembly)
     }
 }
@@ -222,6 +209,64 @@ impl<W: InitializerResolver> ImportHost<W> {
         register(&mut self.factories, descriptor, factory)
     }
 
+    /// Select a model factory independently of any source importer.
+    pub fn build_model(
+        &self,
+        id: &str,
+        schema: Schema,
+        spec: &[u8],
+        semantic_options: &[u8],
+        cancelled: &AtomicBool,
+    ) -> Result<(ModelArtifact<W>, Descriptor)> {
+        let build = self.build_context(semantic_options, cancelled)?;
+        let (assembly, descriptor) = self.dispatch_factory(id, schema, spec, &build)?;
+        Ok((finish(assembly, &build)?, descriptor))
+    }
+
+    fn build_context<'a>(
+        &self,
+        semantic_options: &'a [u8],
+        cancelled: &'a AtomicBool,
+    ) -> Result<BuildContext<'a>> {
+        let build = BuildContext {
+            limits: self.limits,
+            semantic_options,
+            cancelled,
+        };
+        build.check_cancelled()?;
+        check_size(
+            "semantic options",
+            semantic_options.len(),
+            self.limits.spec_bytes,
+        )?;
+        Ok(build)
+    }
+
+    fn dispatch_factory(
+        &self,
+        id: &str,
+        schema: Schema,
+        bytes: &[u8],
+        build: &BuildContext<'_>,
+    ) -> Result<(ModelAssembly<W>, Descriptor)> {
+        build.check_cancelled()?;
+        check_size("factory spec", bytes.len(), self.limits.spec_bytes)?;
+        let (descriptor, factory) = self.factories.get(id).ok_or_else(|| {
+            reject(format!(
+                "model factory {id:?} is not registered; select a linked factory"
+            ))
+        })?;
+        let spec = admit_input(*descriptor, schema, bytes)?;
+        let assembly = factory
+            .build(spec, build)
+            .map_err(|source| HostError::Adapter {
+                id: descriptor.id,
+                source,
+            })?;
+        build.check_cancelled()?;
+        Ok((assembly, *descriptor))
+    }
+
     /// A shared borrow freezes registration for this import. On any failure
     /// the provisional assembly and its owners are dropped.
     pub fn import(
@@ -232,18 +277,8 @@ impl<W: InitializerResolver> ImportHost<W> {
         semantic_options: &[u8],
         cancelled: &AtomicBool,
     ) -> Result<Imported<W>> {
-        let build = BuildContext {
-            limits: self.limits,
-            semantic_options,
-            cancelled,
-        };
-        build.check_cancelled()?;
+        let build = self.build_context(semantic_options, cancelled)?;
         check_size("source", bytes.len(), self.limits.source_bytes)?;
-        check_size(
-            "semantic options",
-            semantic_options.len(),
-            self.limits.spec_bytes,
-        )?;
         let (descriptor, importer) = match selection {
             Selection::Explicit(id) => self.importers.get(id).ok_or_else(|| {
                 reject(format!(
@@ -252,15 +287,26 @@ impl<W: InitializerResolver> ImportHost<W> {
             })?,
             Selection::Auto => {
                 let mut claims = Vec::new();
+                let mut compatible = false;
                 let header = &bytes[..bytes.len().min(self.limits.probe_bytes)];
                 for entry in self.importers.values() {
                     build.check_cancelled()?;
+                    if entry.0.input != schema {
+                        continue;
+                    }
+                    compatible = true;
                     if entry.1.probe(header) {
                         claims.push(entry);
                     }
                 }
                 match claims.as_slice() {
                     [entry] => *entry,
+                    [] if !compatible => {
+                        return Err(reject(format!(
+                            "no importer registered for schema {} revision {}; register a matching adapter or select the correct source schema",
+                            schema.id, schema.revision
+                        )));
+                    }
                     [] => {
                         return Err(reject(
                             "no importer claimed the bounded source header; select the correct importer explicitly",
@@ -292,12 +338,8 @@ impl<W: InitializerResolver> ImportHost<W> {
                     id: descriptor.id,
                     source,
                 })?;
-        context.build.check_cancelled()?;
-        let artifact = assembly.finish()?;
-        check_artifact(&artifact, self.limits)?;
-        context.build.check_cancelled()?;
         Ok(Imported {
-            artifact,
+            artifact: finish(assembly, &context.build)?,
             provenance: Provenance {
                 importer: *descriptor,
                 factories: context.used,
@@ -305,6 +347,17 @@ impl<W: InitializerResolver> ImportHost<W> {
             },
         })
     }
+}
+
+fn finish<W: InitializerResolver>(
+    assembly: ModelAssembly<W>,
+    context: &BuildContext<'_>,
+) -> Result<ModelArtifact<W>> {
+    context.check_cancelled()?;
+    let artifact = assembly.finish()?;
+    check_artifact(&artifact, context.limits)?;
+    context.check_cancelled()?;
+    Ok(artifact)
 }
 
 fn reject(detail: impl Into<String>) -> HostError {
@@ -381,11 +434,7 @@ fn check_artifact<W>(artifact: &ModelArtifact<W>, limits: HostLimits) -> Result<
     Ok(())
 }
 
-fn register<T>(
-    entries: &mut BTreeMap<&'static str, (Descriptor, T)>,
-    descriptor: Descriptor,
-    implementation: T,
-) -> Result<()> {
+fn register<T>(entries: &mut Registry<T>, descriptor: Descriptor, implementation: T) -> Result<()> {
     let qualified = |id: &str| {
         id.contains('.')
             && id.split('.').all(|segment| {

@@ -1,0 +1,47 @@
+# Mobius Rust authoring conformance
+
+The two independent authoring crates use the same public APIs available to an
+application:
+
+- `author` composes a new gated residual topology with `Module`, selects it
+  through the optional host, and lowers a custom PT2 tensor op to standard
+  ONNX. It also checks dispatch, cancellation, limits, missing owners and
+  required semantic rejection.
+- `checkpoint` registers its own manifest convention and Transformers config
+  resolver. It reuses the built-in typed dense model over admitted SafeTensors.
+  The result keeps its original owner after the host is dropped.
+
+The `native` reader is a separate crate with **no** dependency on either
+author, Mobius, Torch, Transformers, or ORT. It opens the two stateless ONNX
+outputs and compares Native CPU results to scalar formulas. The checkpoint
+case checks graph and backing identity; it does not run that graph through
+the reader.
+
+## Run against release archives without publishing
+
+1. Prepare reviewed `.crate` archives with `cargo package --locked --no-verify`
+   for the frontend/construction/runtime packages and their workspace release
+   dependencies. Cargo must prepare them together where a dependency version
+   is not yet on crates.io. The dependency-first release list is
+   [`scripts/crates-io-order.txt`](../../scripts/crates-io-order.txt). Do not
+   use a stale `target/package` directory from another revision.
+2. Queue the following command using your shared workload queue. Use a short
+   new output directory outside the checkout.
+
+   ```text
+   python scripts/verify_mobius_registry.py --packages PATH_TO_PACKAGE_DIR --output NEW_OUTPUT_DIR --jobs 2
+   ```
+
+The harness serves supplied archives with exact checksums over a temporary
+loopback sparse registry. Each example is copied to a fresh standalone Cargo
+workspace with its own lockfile. It rejects path/git/source replacements,
+runtime/EP dependencies in the authoring examples, and importer/ORT
+dependencies in the execution-only example. Cargo tests run locked and offline
+after resolution. A success receipt requires exactly **5 authoring**, **2
+checkpoint**, and **1 Native** tests with zero ignored. `--construction-only`
+skips the separate Native reader; it is not evidence of runtime execution.
+
+This is a source compatibility example for `0.1.0-dev.9`; internal packages
+should be kept at the same prerelease revision. There is no binary plugin
+interface. See the [authoring guide](../../docs/architecture/MOBIUS_MODELING.md)
+for supported combinations and security boundaries.

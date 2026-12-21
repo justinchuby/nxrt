@@ -87,6 +87,28 @@ runtime semantic support. Typed required semantics go through
 `nxrt-metadata`'s existing consumer admission; device execution uses the
 separate EP claim/compile and plugin interfaces.
 
+When an application must select implementations at runtime, `import_host` is
+optional. Register a `SourceImporter` and, independently, any `ModelFactory`.
+The app supplies its admitted byte slice, source schema and cancellation flag.
+Auto selection probes only the bounded header for handlers of that schema and
+reports no match or ambiguity. Explicit selection skips probes, not schema
+and source validation. The host checks a factory's schema before its
+callback decodes the spec. Both adapters produce a `ModelAssembly` with
+caller-owned weights; neither owns package materialization. Provenance
+records the selected implementation versions and semantic options for use
+alongside the source identity in a cache key.
+
+The host cannot sandbox linked code or bound the memory it allocates
+internally. It limits admitted bytes, forwards graph construction limits, and
+checks aggregate emitted graph/inline/asset/metadata sizes before returning
+the result. This host accepts portable forms with no extra runtime semantics;
+v1 does not account for sparse constants or model-local functions. Direct
+assembly is independent of that host policy.
+
+The [registry conformance examples](../../examples/mobius-authoring/README.md)
+use the versioned APIs from two separate crates, then reopen ONNX in an
+independent Native-only reader.
+
 ## Layers
 
 1. **Input frontends** resolve container facts into validated semantic geometry

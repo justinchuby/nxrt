@@ -10,16 +10,15 @@ type ResolveDense = dyn Fn(&[u8], CheckpointTensors<'_>) -> Result<DenseDefiniti
 /// Read-only tensor directory. A resolver cannot replace the admitted owner or
 /// reinterpret its storage; it supplies topology and semantic role bindings.
 #[derive(Clone, Copy)]
-pub struct CheckpointTensors<'a>(&'a AdmittedSafeTensors);
+pub struct CheckpointTensors<'a>(&'a BTreeMap<&'a str, &'a KeyedTensorMetadata>);
 
 impl<'a> CheckpointTensors<'a> {
     pub fn iter(self) -> impl Iterator<Item = (&'a str, &'a KeyedTensorMetadata)> {
-        self.0.tensors()
+        self.0.iter().map(|(&key, &metadata)| (key, metadata))
     }
 
     pub fn get(self, name: &str) -> Option<&'a KeyedTensorMetadata> {
-        self.iter()
-            .find_map(|(key, tensor)| (key == name).then_some(tensor))
+        self.0.get(name).copied()
     }
 }
 
@@ -141,14 +140,14 @@ impl Selected<'_> {
             }
             Choice::Registered { identity, resolve } => (identity, resolve),
         };
-        let tensors = CheckpointTensors(source);
+        let lookup = source.tensors().collect::<BTreeMap<_, _>>();
+        let tensors = CheckpointTensors(&lookup);
         let definition = resolve(bytes, tensors).with_context(|| {
             format!(
                 "resolve Transformers model_type {:?} config revision {:?}",
                 identity.model_type, identity.nxrt_config_revision
             )
         })?;
-        let lookup = tensors.iter().collect::<BTreeMap<_, _>>();
         for (key, binding) in &definition.tensors {
             let actual = lookup.get(key.as_str()).with_context(|| format!(
                 "resolver bound absent SafeTensors key {key:?}; restore the checkpoint or correct its role binding"

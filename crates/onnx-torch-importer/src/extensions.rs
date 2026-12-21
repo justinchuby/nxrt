@@ -26,19 +26,27 @@ pub struct TensorOperand<'a> {
 
 /// Scoped emission for pure, attribute-free tensor decompositions. V1 does
 /// not expose arbitrary nodes, constants, subgraphs, writes, or random effects.
-pub struct PureTensorOps<'a>(OpBuilder<'a>);
+pub struct PureTensorOps<'a> {
+    ops: OpBuilder<'a>,
+    expected: &'a [(DataType, Shape)],
+}
 
 impl PureTensorOps<'_> {
+    /// Expected output dtypes and shapes in the staged graph's dimension namespace.
+    pub fn expected_outputs(&self) -> &[(DataType, Shape)] {
+        self.expected
+    }
+
     pub fn silu(&mut self, input: Value) -> nxrt_mobius::Result<Value> {
-        Activation::Silu.forward(&mut self.0, input)
+        Activation::Silu.forward(&mut self.ops, input)
     }
 
     pub fn mul(&mut self, a: &Value, b: &Value) -> nxrt_mobius::Result<Value> {
-        self.0.mul(a, b)
+        self.ops.mul(a, b)
     }
 
     pub fn add(&mut self, a: &Value, b: &Value) -> nxrt_mobius::Result<Value> {
-        self.0.add(a, b)
+        self.ops.add(a, b)
     }
 }
 
@@ -83,12 +91,15 @@ impl TorchLowerings {
                     && valid(ns)
                     && valid(op)
                     && valid(overload)
+                    && !op.ends_with('_')
+                    && overload != "out"
             }
             _ => false,
         };
         if !custom || is_supported_target(target) || is_stripped_node(target) {
             return Err(registration_error(
-                "register a non-built-in namespace.op.overload for a pure source operator".into(),
+                "register a non-built-in namespace.op.overload without in-place or out semantics"
+                    .into(),
             ));
         }
         let versions = self.ops.entry(target.into()).or_default();
@@ -221,8 +232,18 @@ fn expand(ctx: &mut LoweringCtx<'_, '_>, lower: &Lower) -> Result<Vec<ValueId>> 
         return Err(ctx.err("custom lowering needs at least one tensor output; effect-only operators are unsupported"));
     }
 
-    let values = lower(&mut PureTensorOps(stage.ops()), &inputs)
-        .map_err(|error| ctx.err(format!("custom lowering failed: {error}")))?;
+    let values = lower(
+        &mut PureTensorOps {
+            ops: stage.ops(),
+            expected: &expected,
+        },
+        &inputs,
+    )
+    .map_err(|source| ImportError::CustomLowering {
+        node: ctx.node_label.clone(),
+        target: ctx.node.target.clone(),
+        source,
+    })?;
     if values.len() != expected.len() {
         return Err(ctx.err(format!(
             "custom lowering returned {} tensor results, expected {}; return one value per source output",
