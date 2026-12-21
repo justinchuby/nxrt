@@ -148,9 +148,17 @@ the model and writes a partial `results.json` after each song.
 python scripts/benchmark_ace_music.py "$MODEL" "$SUITE" "$EXAMPLES" out/ten --mapped-plugin ml_drift:metal "$DRIFT_PLUGIN"
 ```
 
-This measures sequential whole songs in one process. The first request
-includes model loading. Per-song wall time includes WAV writing and excludes
-the subsequent spectrum check. The overall timer includes those checks.
+The benchmark runs sequential whole songs in one process and uses the
+reference model-selected duration by default. Use `--fixed-duration` to
+compare against the length in the plan. The first request includes model
+loading. Per-song `generation_seconds` ends when the worker returns the
+complete PCM file. Per-song `wall_seconds` includes WAV writing. The overall
+wall timer also includes the spectrum checks.
+
+The summary divides total audio seconds by total generation seconds for
+`realtime` and reports the inverse as `rtf`. Stage rates use the worker's
+active run time. The music rate is available when sampling and rendering
+are separate. Buffered results do not measure streaming first-audio latency.
 The report records external weight types, stage times, raw PCM peak and RMS,
 silent blocks and the fraction of spectral energy above 12 kHz in the WAV.
 These diagnostics cannot establish perceptual quality. The runner uses the
@@ -159,7 +167,7 @@ backends need not produce identical scores or durations.
 
 To let the LM end a song, export with `--planning --only lm metadata`
 in an existing audio package. Pass `--until-stop --seed 42` to
-`run_ace_music_planned.py` or `--until-stop` to the benchmark. For DSpark,
+`run_ace_music_planned.py`. For DSpark,
 include `--drafter PATH` when exporting the LM and metadata, then combine
 `--dspark` and `--until-stop`. Fixed and variable lengths share the target
 graphs. Only the target can end the song, during prefill, correction or
@@ -170,7 +178,7 @@ first end token, 600 seconds, or the remaining context limit. Only local
 codes before the end token go to
 `render_audio`. A stop before the first code raises an empty-song error.
 The runner reports the conditioning length, budget, actual length and
-termination reason. Without this option the plan determines the length.
+termination reason. The single-song runner defaults to the planned length.
 
 For buffered rendering, `--buffered-chunk-frames 256` at metadata export
 keeps the checkpoint overlap and reduces repeated codec work at the cost

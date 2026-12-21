@@ -5,6 +5,7 @@ from collections import Counter
 import hashlib
 import json
 from pathlib import Path
+from statistics import median
 import subprocess
 import sys
 import time
@@ -75,6 +76,32 @@ def audio_quality(path):
     return {"energy_fraction_above_12khz": treble / energy, "silent_100ms_blocks": silent}
 
 
+def summarize(samples):
+    """Aggregate sequential requests through buffered PCM delivery, excluding WAV export."""
+    durations = [s["generation_seconds"] for s in samples]
+    elapsed = sum(durations)
+    audio = sum(s["audio_seconds"] for s in samples)
+    stages = {}
+    for name, key in (("plan", "plan"), ("abc", "abc"), ("music", "codes")):
+        # Whole-song runs combine music generation and rendering in one call.
+        if samples and all(key in s["stages_ms"] for s in samples):
+            seconds = sum(s["stages_ms"][key]["run"] for s in samples) / 1000
+            tokens = sum(s["tokens"][name] for s in samples)
+            stages[name] = {"tokens": tokens, "active_seconds": seconds,
+                            "tok_s": tokens / seconds if seconds else None}
+    return {
+        "succeeded": len(samples),
+        "generation_seconds": elapsed,
+        "audio_seconds": audio,
+        "realtime": audio / elapsed if elapsed else None,
+        "rtf": elapsed / audio if audio else None,
+        "mean_seconds": elapsed / len(samples) if samples else None,
+        "median_seconds": median(durations) if samples else None,
+        "slowest_seconds": max(durations, default=None),
+        "stages": stages,
+    }
+
+
 def run(args):
     cases = load_cases(json.loads(args.suite.read_text()), json.loads(args.examples.read_text()))
     variant = "planned_dspark" if args.dspark else "planned"
@@ -96,6 +123,7 @@ def run(args):
     }
 
     def save():
+        report["summary"] = summarize(report["samples"])
         temporary = results.with_suffix(".tmp")
         temporary.write_text(json.dumps(report, indent=2, allow_nan=False))
         temporary.replace(results)
@@ -121,18 +149,26 @@ def run(args):
         save()
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path)
     parser.add_argument("suite", type=Path)
     parser.add_argument("examples", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--mapped-plugin", nargs=2, metavar=("PROVIDER", "LIBRARY"))
-    parser.add_argument("--until-stop", action="store_true", help="Sample through the first music stop or context budget, then render the actual codes")
+    duration = parser.add_mutually_exclusive_group()
+    duration.add_argument("--until-stop", action="store_true", default=True,
+                          help="Use the reference model-selected song length (default)")
+    duration.add_argument("--fixed-duration", action="store_false", dest="until_stop",
+                          help="Use the planned length for a non-reference comparison")
     parser.add_argument("--split-stages", action="store_true", help="Time music codes and rendering separately using a request seed")
     parser.add_argument("--dspark", action="store_true", help="Verify draft blocks during music-code generation")
     parser.add_argument("--runner", default="target/release/examples/run_workflow_package")
+    return parser.parse_args(argv)
+
+
+if __name__ == "__main__":
     try:
-        run(parser.parse_args())
+        run(parse_args())
     except (OSError, ValueError, KeyError, yaml.YAMLError, subprocess.CalledProcessError) as exc:
         sys.exit(f"ACE benchmark failed: {exc}")
