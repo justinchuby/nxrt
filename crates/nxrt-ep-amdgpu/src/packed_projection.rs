@@ -250,6 +250,25 @@ pub(crate) fn replay_q5_family(node: &Node) -> bool {
         if spec.format == Format::Q5_0)
 }
 
+pub(crate) fn is_retained_private_q8_projection(graph: &Graph, node: &Node) -> bool {
+    let [Some(output)] = node.outputs() else {
+        return false;
+    };
+    // Exclude the public-result path before checking geometry: that path
+    // consults its source producer and would recurse through Flash.
+    !graph.outputs().contains(output)
+        && matches!(
+            replay_geometry(graph, node, graph.effective_opset(node).unwrap_or(0)),
+            Ok((
+                Geometry {
+                    encoding: Encoding::Q8,
+                    ..
+                },
+                None
+            ))
+        )
+}
+
 pub(crate) fn replay_geometry(
     graph: &Graph,
     node: &Node,
