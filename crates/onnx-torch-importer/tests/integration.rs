@@ -7,6 +7,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
+use std::num::NonZeroU32;
 
 use common::native_cpu_session;
 use nxrt_ir::DataType;
@@ -16,6 +17,7 @@ use nxrt_metadata::{
     StateReleaseBoundary, WorkflowStateScope, parse_metadata,
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use onnx_torch_importer::extensions::TorchLowerings;
 use onnx_torch_importer::promotion::{
     PromotionKind, PromotionOperand, ScalarCategory, promote_operands,
 };
@@ -180,6 +182,156 @@ fn assert_close(actual: &[f32], expected: &[f32], atol: f32) {
             "element {i} mismatch: actual={a}, expected={e} (atol={atol})\nfull actual: {actual:?}\nfull expected: {expected:?}"
         );
     }
+}
+
+fn custom_gate_pt2(result_shape: &[i64]) -> Vec<u8> {
+    let tensors = [
+        json!({"as_tensor": {"name": "gate"}}),
+        json!({"as_tensor": {"name": "up"}}),
+    ];
+    let result = json!({"as_tensor": {"name": "out"}});
+    let ep = wrap_ep(
+        json!({
+            "inputs": tensors, "outputs": [result],
+            "nodes": [{
+                "target": "torch.ops.acme.gated.default", "name": "acme_gate",
+                "inputs": [
+                    {"name":"gate","arg":tensors[0],"kind":1},
+                    {"name":"up","arg":tensors[1],"kind":1}
+                ],
+                "outputs":[result]
+            }],
+            "tensor_values":{"gate":dense_meta(7,&[2]),"up":dense_meta(7,&[2]),"out":dense_meta(7,result_shape)}
+        }),
+        json!({
+            "input_specs":[{"user_input":{"arg":tensors[0]}},{"user_input":{"arg":tensors[1]}}],
+            "output_specs":[{"user_output":{"arg":result}}]
+        }),
+        Some(vec!["gate", "up"]),
+    );
+    let mut archive = Pt2FixtureBuilder::new("");
+    archive.add_model("model", &ep, &json!({"config":{}}), &json!({"config":{}}));
+    archive.build()
+}
+
+#[test]
+fn scoped_torch_lowering_reopens_portable_graph_for_native_cpu() {
+    let one = NonZeroU32::MIN;
+    let mut hooks = TorchLowerings::default();
+    hooks
+        .register_pure("acme.gated.default", one, |ops, inputs| {
+            let gate = ops.silu(inputs[0].value.clone())?;
+            Ok(vec![ops.mul(&gate, &inputs[1].value)?])
+        })
+        .unwrap();
+    let options = ImportOptions {
+        optimize: false,
+        ..Default::default()
+    };
+    let source = custom_gate_pt2(&[2]);
+    assert!(matches!(
+        import_pt2_bytes(&source, &options),
+        Err(ImportError::UnsupportedOps(_))
+    ));
+    let program = hooks.import_bytes(&source, &options, one).unwrap();
+    for (name, count) in [("Swish", 1), ("Mul", 1)] {
+        assert_eq!(
+            program
+                .graph
+                .nodes()
+                .values()
+                .filter(|node| node.op_type == name)
+                .count(),
+            count
+        );
+    }
+    assert!(
+        program
+            .graph
+            .nodes()
+            .values()
+            .all(|node| node.is_default_domain())
+    );
+    assert!(program.inference_metadata.is_none());
+    let bytes = nxrt_loader::encode_model(&program.to_onnx_model()).unwrap();
+    drop((program, hooks, source));
+    let mut session = InferenceSession::builder()
+        .model_bytes(bytes)
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap();
+    let a = Tensor::from_f32(&[2], &[-1., 2.]).unwrap();
+    let b = Tensor::from_f32(&[2], &[3., 4.]).unwrap();
+    let out = session.run(&[("gate", &a), ("up", &b)]).unwrap();
+    assert_eq!(out[0].dtype, DataType::Float32);
+    assert_eq!(out[0].shape, [2]);
+    assert_close(
+        &out[0].to_vec_f32(),
+        &[-3. / (1. + 1_f32.exp()), 8. / (1. + (-2_f32).exp())],
+        1e-6,
+    );
+}
+
+#[test]
+fn scoped_torch_lowering_rejects_bad_dispatch_and_contracts() {
+    let one = NonZeroU32::MIN;
+    let two = NonZeroU32::new(2).unwrap();
+    let mut hooks = TorchLowerings::default();
+    let target = "acme.gated.default";
+    let lower = |_: &mut onnx_torch_importer::extensions::PureTensorOps<'_>,
+                 values: &[onnx_torch_importer::extensions::TensorOperand<'_>]| {
+        Ok(vec![values[0].value.clone()])
+    };
+    assert!(
+        hooks
+            .register_pure("aten.relu.default", one, lower)
+            .is_err()
+    );
+    hooks.register_pure(target, one, lower).unwrap();
+    assert!(
+        hooks
+            .register_pure(target, one, lower)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate")
+    );
+    let source = custom_gate_pt2(&[2]);
+    let options = ImportOptions::default();
+    assert!(
+        hooks
+            .import_bytes(&source, &options, two)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("revision 2")
+    );
+    assert!(
+        hooks
+            .import_bytes(&custom_gate_pt2(&[3]), &options, one)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("expected Float32")
+    );
+
+    let mut other = nxrt_mobius::builder::GraphBuilder::new(nxrt_mobius::builder::Limits {
+        max_nodes: 1,
+        max_inline_bytes: 0,
+    });
+    let foreign = other
+        .input("foreign", DataType::Float32, nxrt_ir::static_shape([2]))
+        .unwrap();
+    hooks
+        .register_pure(target, two, move |_, _| Ok(vec![foreign.clone()]))
+        .unwrap();
+    assert!(
+        hooks
+            .import_bytes(&source, &options, two)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("different graph")
+    );
 }
 
 #[test]

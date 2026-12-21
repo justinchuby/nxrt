@@ -4,6 +4,7 @@ Follow the repository [`RULES.md`](../../RULES.md), especially Rule 7.
 
 ## Owns
 - Resolve explicitly supported local Transformers configuration and SafeTensors tensor roles into source-neutral Mobius declarations.
+- Admit app-selected architecture/config revisions and validate their returned bindings against the same SafeTensors index as the built-in frontend.
 - Describe the original retained storage dtype and layout; reject unsupported or ambiguous configurations instead of substituting model behavior.
 
 ## Does not own

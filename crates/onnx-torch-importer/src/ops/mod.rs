@@ -741,6 +741,7 @@ pub(crate) fn lower_fx_graph(
     builder: &mut IrBuilder<'_>,
     prepared: &mut PreparedSignature,
     fx_graph: &FxGraph,
+    lowerings: Option<crate::extensions::SelectedLowerings<'_>>,
 ) -> Result<()> {
     // Mark complex inputs on builder.
     for name in &prepared.complex_names {
@@ -766,7 +767,8 @@ pub(crate) fn lower_fx_graph(
         // If we already found unsupported ops earlier, only collect remaining unsupported targets
         // so we report the complete inventory without failing on missing downstream SSA values.
         if !unsupported.is_empty() {
-            if !is_supported_target(&target) {
+            if !is_supported_target(&target) && !lowerings.is_some_and(|set| set.contains(&target))
+            {
                 let ctx = LoweringCtx {
                     builder,
                     env: &mut prepared.env,
@@ -802,7 +804,13 @@ pub(crate) fn lower_fx_graph(
             node_label,
         };
 
-        match dispatch_node(&mut ctx) {
+        let outcome = match dispatch_node(&mut ctx) {
+            DispatchOutcome::Unsupported => lowerings
+                .and_then(|set| set.lower(&mut ctx))
+                .map_or(DispatchOutcome::Unsupported, DispatchOutcome::from),
+            other => other,
+        };
+        match outcome {
             DispatchOutcome::Lowered(outputs) => {
                 bind_node_outputs(
                     ctx.builder,
@@ -992,7 +1000,7 @@ pub(crate) fn dispatch_node(ctx: &mut LoweringCtx<'_, '_>) -> DispatchOutcome {
     DispatchOutcome::Unsupported
 }
 
-fn is_supported_target(target: &str) -> bool {
+pub(crate) fn is_supported_target(target: &str) -> bool {
     symbolic::supports(target)
         || hop::supports(target)
         || fft::supports(target)

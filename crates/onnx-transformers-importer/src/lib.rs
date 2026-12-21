@@ -1,5 +1,6 @@
 //! A local, data-only Transformers frontend for dense Llama causal decoders.
 mod config;
+mod resolver;
 
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
@@ -27,6 +28,8 @@ use serde::{
     de::{IgnoredAny, MapAccess, Visitor},
 };
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
+
+pub use resolver::{ArchitectureResolvers, CheckpointTensors};
 
 const CONFIG: &str = "config.json";
 const SINGLE: &str = "model.safetensors";
@@ -69,15 +72,36 @@ pub fn import_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedCheckpoint> {
+    import_checkpoint_impl(directory, admission, options, None)
+}
+
+/// Import with app-supplied, data-only architecture resolvers. The built-in
+/// Llama schema is always resolved by this frontend, never by a registration.
+pub fn import_checkpoint_with_resolvers(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    resolvers: &ArchitectureResolvers,
+) -> Result<ImportedCheckpoint> {
+    import_checkpoint_impl(directory, admission, options, Some(resolvers))
+}
+
+fn import_checkpoint_impl(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    resolvers: Option<&ArchitectureResolvers>,
+) -> Result<ImportedCheckpoint> {
     let read = |member, limit| -> Result<Vec<u8>> {
         Ok(OpenedWeightSource::open_confined(directory, member, member)?.read_metadata(limit)?)
     };
-    let config: config::Config = serde_json::from_slice(&read(CONFIG, 1024 * 1024)?)
-        .with_context(|| format!("read {CONFIG} in {}; supply a supported built-in Llama config, without custom code or unknown fields", directory.display()))?;
-    let geometry = config.geometry().context("resolve Llama config.json")?;
-    let declared_dtype = config
-        .declared_dtype()
-        .context("resolve Llama config.json precision")?;
+    let bytes = read(CONFIG, 1024 * 1024)?;
+    let resolve = resolver::select(&bytes, resolvers).with_context(|| {
+        format!(
+            "select architecture from {CONFIG} in {}",
+            directory.display()
+        )
+    })?;
     let present = |name| match directory.join(name).symlink_metadata() {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -120,10 +144,9 @@ pub fn import_checkpoint(
                 directory.display()
             )
         })?;
-    let definition = definition(config, geometry, declared_dtype, &source)?;
-    let resolved = dense::resolve(definition, 512, 16_384).context(
-        "resolve Mobius dense Llama roles; check the original config and parameter geometry",
-    )?;
+    let definition = resolve.definition(&bytes, &source)?;
+    let resolved = dense::resolve(definition, 512, 16_384)
+        .context("resolve Mobius dense roles; check the original config and parameter geometry")?;
     let module = dense::DenseDecoder::new(resolved, options.graph_limits.max_inline_bytes)
         .context("construct Mobius dense decoder within the graph limits")?;
     let mut model = dense::CausalLMTask {
@@ -133,14 +156,14 @@ pub fn import_checkpoint(
         },
     }
     .build(&module, options.graph_limits)
-    .context("build the portable Llama graph; check geometry and graph limits")?;
+    .context("build the portable dense graph; check geometry and graph limits")?;
     let (graph, weights) = bind_graph_keyed_weights(
         model.graph,
         &source.keyed_files(),
         Some(admission),
         &Default::default(),
     )
-    .context("bind Llama graph initializers to the original SafeTensors mappings")?;
+    .context("bind dense graph initializers to the original SafeTensors mappings")?;
     model.graph = graph;
     Ok(ImportedCheckpoint { model, weights })
 }

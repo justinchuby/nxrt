@@ -7,6 +7,7 @@ pub mod assembly;
 pub mod builder;
 pub mod component;
 pub mod functional;
+pub mod import_host;
 pub mod io;
 pub mod metadata;
 pub mod models;
