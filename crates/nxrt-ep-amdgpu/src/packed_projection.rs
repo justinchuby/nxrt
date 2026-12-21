@@ -65,7 +65,7 @@ impl Encoding {
     }
 
     fn supports_retained(self) -> bool {
-        matches!(self, Self::Q5 | Self::Q8)
+        matches!(self, Self::Q5 | Self::Q8 | Self::Q6K)
     }
 }
 
@@ -234,7 +234,7 @@ pub(crate) fn replay_q5_family(node: &Node) -> bool {
 pub(crate) fn replay_geometry(graph: &Graph, node: &Node, opset: u64) -> Result<(Geometry, bool)> {
     let geometry = Geometry::from_spec(node, opset, gguf_functions::parse_verified(node))?;
     if !geometry.encoding.supports_retained() {
-        return Err(unavailable("use a verified Q5_0 or Q8_0 MulMat call"));
+        return Err(unavailable("use a verified Q5_0, Q8_0 or Q6_K MulMat call"));
     }
     let ([Some(x), Some(weight)], [Some(y)]) = (node.inputs(), node.outputs()) else {
         return Err(unavailable("bind activation, immutable weight and output"));
@@ -339,7 +339,7 @@ impl Projection {
     ) -> Result<Self> {
         if !geometry.encoding.supports_retained() {
             return Err(unavailable(
-                "record only the original per-row Q5_0 or Q8_0 kernel",
+                "record only the original per-row Q5_0, Q8_0 or Q6_K kernel",
             ));
         }
         Ok(Self {
@@ -547,19 +547,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retained_block32_requires_verified_projection_and_exact_dense_geometry() {
-        for (format, packed_bytes) in [(Format::Q5_0, 64 * 22), (Format::Q8_0, 64 * 34)] {
-            check_retained_projection(format, packed_bytes);
+    fn retained_projection_requires_verified_projection_and_exact_dense_geometry() {
+        for (format, depth, packed_bytes) in [
+            (Format::Q5_0, 32, 64 * 22),
+            (Format::Q8_0, 32, 64 * 34),
+            (Format::Q6K, 512, 64 * 2 * 210),
+        ] {
+            check_retained_projection(format, depth, packed_bytes);
         }
     }
 
-    fn check_retained_projection(format: Format, packed_bytes: usize) {
+    fn check_retained_projection(format: Format, depth: usize, packed_bytes: usize) {
         use nxrt_ir::{Dim, NodeId, WeightRef};
         let mut graph = Graph::new();
         graph.set_opset_import("", 29);
         graph.set_opset_import(gguf_functions::DOMAIN, 1);
         let seq = Dim::Symbolic(graph.intern_symbol("seq"));
-        let activation = vec![1.into(), seq, 32.into()];
+        let activation = vec![1.into(), seq, depth.into()];
         let host = graph.create_value(DataType::Float32, activation.clone());
         let x = graph.create_value(DataType::Float32, activation);
         let w = graph.create_value(DataType::Uint8, vec![packed_bytes.into()]);
@@ -573,7 +577,7 @@ mod tests {
         let y = graph.create_value(DataType::Float32, vec![1.into(), seq, 64.into()]);
         graph.set_inputs(vec![host]);
         graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(host)], vec![x]));
-        let fun = gguf_functions::packed_mul_mat(format, 64, 32).unwrap();
+        let fun = gguf_functions::packed_mul_mat(format, 64, depth as i64).unwrap();
         let mut call = Node::new(NodeId(0), &fun.name, vec![Some(x), Some(w)], vec![y]);
         call.set_domain(&fun.domain);
         call.overload = fun.overload.clone();
@@ -582,7 +586,7 @@ mod tests {
         let tag = gguf_functions::verify_tag(&fun).and_then(std::num::NonZeroU8::new);
         graph.node_mut(id).set_verified_function_specialization(tag);
         let (geometry, terminal) = replay_geometry(&graph, graph.node(id), 1).unwrap();
-        assert_eq!((geometry.depth, geometry.width), (32, 64));
+        assert_eq!((geometry.depth, geometry.width), (depth, 64));
         assert!(!terminal);
         let mut mutable_weight = graph.clone();
         mutable_weight.add_input(w);
@@ -606,24 +610,22 @@ mod tests {
     }
 
     #[test]
-    fn retained_projection_does_not_claim_k_quant_calls() {
+    fn retained_projection_does_not_claim_q4_k_calls() {
         use nxrt_ir::{NodeId, ValueId, dequantize_packed::Format};
 
-        for format in [Format::Q4K, Format::Q6K] {
-            let fun = gguf_functions::packed_mul_mat(format, 64, 256).unwrap();
-            let mut call = Node::new(
-                NodeId(0),
-                &fun.name,
-                vec![Some(ValueId(0)), Some(ValueId(1))],
-                vec![ValueId(2)],
-            );
-            call.set_domain(&fun.domain);
-            call.overload = fun.overload.clone();
-            let tag = gguf_functions::verify_tag(&fun).and_then(std::num::NonZeroU8::new);
-            call.set_verified_function_specialization(tag);
-            assert!(gguf_functions::parse_verified(&call).is_some());
-            assert!(!replay_family(&call), "{format:?}");
-        }
+        let fun = gguf_functions::packed_mul_mat(Format::Q4K, 64, 256).unwrap();
+        let mut call = Node::new(
+            NodeId(0),
+            &fun.name,
+            vec![Some(ValueId(0)), Some(ValueId(1))],
+            vec![ValueId(2)],
+        );
+        call.set_domain(&fun.domain);
+        call.overload = fun.overload.clone();
+        let tag = gguf_functions::verify_tag(&fun).and_then(std::num::NonZeroU8::new);
+        call.set_verified_function_specialization(tag);
+        assert!(gguf_functions::parse_verified(&call).is_some());
+        assert!(!replay_family(&call));
     }
 
     fn packed_geometry(format: Format, width: usize, depth: usize) -> Geometry {
