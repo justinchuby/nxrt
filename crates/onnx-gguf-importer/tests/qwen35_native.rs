@@ -837,5 +837,5 @@ fn qwen35_kernel_one_preserves_real_empty_convolution_history() {
     check_kernel(false, true, false, 1);
 }
 
-#[path = "support/runtime_cache.rs"]
+#[path = "../../nxrt-mobius/tests/support/runtime_cache.rs"]
 mod runtime_cache;

@@ -363,5 +363,5 @@ fn gptneox_dual_norm_and_original_qkv_layout_have_strong_wrong_controls() {
     }
 }
 
-#[path = "support/runtime_cache.rs"]
+#[path = "../../nxrt-mobius/tests/support/runtime_cache.rs"]
 mod runtime_cache;

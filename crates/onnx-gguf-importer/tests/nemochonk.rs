@@ -594,5 +594,5 @@ fn nemo_wide_residual_gdp_sparse_mqa_and_latent_moe_execute_and_carry() {
     }
 }
 
-#[path = "support/runtime_cache.rs"]
+#[path = "../../nxrt-mobius/tests/support/runtime_cache.rs"]
 mod runtime_cache;

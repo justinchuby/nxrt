@@ -461,5 +461,5 @@ fn qwen3_native_authored_q4_per_head_rms_matches_scalar_multistep() {
     }
 }
 
-#[path = "support/runtime_cache.rs"]
+#[path = "../../nxrt-mobius/tests/support/runtime_cache.rs"]
 mod runtime_cache;

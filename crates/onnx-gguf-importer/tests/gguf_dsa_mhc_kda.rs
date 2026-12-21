@@ -544,5 +544,5 @@ fn all_17_dsa_mhc_and_kda_architectures_execute_prefill_and_decode() {
     }
 }
 
-#[path = "support/runtime_cache.rs"]
+#[path = "../../nxrt-mobius/tests/support/runtime_cache.rs"]
 mod runtime_cache;

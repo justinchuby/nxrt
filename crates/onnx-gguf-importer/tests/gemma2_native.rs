@@ -821,5 +821,5 @@ fn gemma2_explicit_companion_closes_missing_scale_with_native_complete_states_an
     source.verify_unchanged().unwrap();
 }
 
-#[path = "support/runtime_cache.rs"]
+#[path = "../../nxrt-mobius/tests/support/runtime_cache.rs"]
 mod runtime_cache;

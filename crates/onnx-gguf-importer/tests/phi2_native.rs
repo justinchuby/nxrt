@@ -578,5 +578,5 @@ fn phi2_declared_nonfourfold_ffn_executes_original_geometry() {
     assert_fixture_with_ffn(Layout::Fused, DataType::Float32, false, 40);
 }
 
-#[path = "support/runtime_cache.rs"]
+#[path = "../../nxrt-mobius/tests/support/runtime_cache.rs"]
 mod runtime_cache;

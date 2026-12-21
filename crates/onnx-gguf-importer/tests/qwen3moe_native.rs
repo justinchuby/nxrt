@@ -656,5 +656,5 @@ fn qwen3moe_invalid_expert_source_and_topk_refuse_then_valid_retry() {
     assert_fixture(valid, DataType::Float32, false);
 }
 
-#[path = "support/runtime_cache.rs"]
+#[path = "../../nxrt-mobius/tests/support/runtime_cache.rs"]
 mod runtime_cache;

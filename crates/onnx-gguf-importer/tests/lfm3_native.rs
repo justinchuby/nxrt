@@ -1099,5 +1099,5 @@ fn vendor_lfm3(
     }
 }
 
-#[path = "support/runtime_cache.rs"]
+#[path = "../../nxrt-mobius/tests/support/runtime_cache.rs"]
 mod runtime_cache;

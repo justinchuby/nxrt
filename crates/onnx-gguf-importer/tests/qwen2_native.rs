@@ -424,5 +424,5 @@ fn qwen2_native_authored_q4_bias_matches_split_half_scalar_multistep() {
     }
 }
 
-#[path = "support/runtime_cache.rs"]
+#[path = "../../nxrt-mobius/tests/support/runtime_cache.rs"]
 mod runtime_cache;

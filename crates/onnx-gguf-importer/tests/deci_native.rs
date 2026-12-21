@@ -642,5 +642,5 @@ fn deci_original_stage_geometry_roles_and_unsupported_factors_refuse_then_mapped
     assert!(gguf::inspect_headers(&index, options(false), None).is_err());
     check(DeciSource::cohorts().remove(1));
 }
-#[path = "support/runtime_cache.rs"]
+#[path = "../../nxrt-mobius/tests/support/runtime_cache.rs"]
 mod runtime_cache;

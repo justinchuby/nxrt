@@ -535,5 +535,5 @@ fn gemma_native_non_square_lookup_gain_keeps_unrounded_primary_semantics() {
     assert_fixture(fixture, DataType::Float32, false);
 }
 
-#[path = "support/runtime_cache.rs"]
+#[path = "../../nxrt-mobius/tests/support/runtime_cache.rs"]
 mod runtime_cache;
