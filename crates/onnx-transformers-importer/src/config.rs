@@ -19,7 +19,7 @@ pub(crate) struct Config {
     pub max_position_embeddings: usize,
     hidden_act: String,
     pub rms_norm_eps: f32,
-    rope_theta: Option<f32>,
+    rope_theta: Option<f64>,
     rope_parameters: Option<RopeParameters>,
     rope_scaling: Option<IgnoredAny>,
     partial_rotary_factor: Option<f32>,
@@ -54,7 +54,7 @@ pub(crate) struct Config {
 #[serde(deny_unknown_fields)]
 struct RopeParameters {
     rope_type: String,
-    rope_theta: f32,
+    rope_theta: f64,
 }
 
 pub(crate) struct Geometry {
@@ -62,7 +62,7 @@ pub(crate) struct Geometry {
     pub head_dim: usize,
     pub query_width: usize,
     pub kv_width: usize,
-    pub rope_theta: f32,
+    pub rope_theta: f64,
 }
 
 impl Config {
