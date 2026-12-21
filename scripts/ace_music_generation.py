@@ -215,8 +215,10 @@ def _normalized(op, probs, cutoff, limit):
     return op.Where(op.LessOrEqual(list(range(TOP_K)), cutoff), op.Div(probs, limit), 0.0)
 
 
-def write_verify_policy(out_dir, first_music, *, seed=42, request_draws=False):
+def write_verify_policy(out_dir, first_music, *, seed=42, request_draws=False, stops=(), until_stop=False):
     """Use two independent streams indexed by absolute output position."""
+    if until_stop and not (request_draws and stops):
+        raise ValueError("Stopping verification needs target stop rows and request draws")
     if not request_draws:
         rng = np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(1,)))
         streams = rng.random((2, MAX_PLAN_SECONDS * FPS), dtype=np.float32)
@@ -225,6 +227,8 @@ def write_verify_policy(out_dir, first_music, *, seed=42, request_draws=False):
     def decide(op, logits, codes, index, proposals, proposal_ids, proposal_probs,
                accept_draws=None, redraws=None, previous_counts=None):
         scores = op.Squeeze(logits, [0])
+        if stops and not until_stop:
+            scores = op.Slice(scores, [len(stops)], [len(stops) + CODE_COUNT], [1])
         rows = op.Shape(scores, start=0, end=1)
         positions = op.Range(op.Squeeze(index, [0]), op.Squeeze(op.Add(index, rows), [0]), 1)
         draft = op.Sub(proposals, [first_music])
@@ -233,8 +237,14 @@ def write_verify_policy(out_dir, first_music, *, seed=42, request_draws=False):
         history = op.Concat(op.Slice(codes, [0], index, [0]), draft, axis=0)
         offsets = op.Add(op.Unsqueeze(positions, [1]), list(range(-REPETITION_WINDOW, 0)))
         recent = op.Gather(history, op.Max(offsets, [0]))
+        if until_stop:
+            recent = op.Add(recent, [len(stops)])
         factors = _repetition_factors(op, recent, op.Shape(scores), offsets=offsets)
         ids, probs, _, cutoff, limit = _nucleus(op, scores, factors, block=True)
+        if until_stop:
+            # Draft support is music-only. Negative target IDs carry zero
+            # proposal mass, so only a correction or bonus can terminate.
+            ids = op.Sub(ids, [len(stops)])
         sources = (accept_draws, redraws) if request_draws else tuple(
             op.Constant(value=ir.tensor(stream)) for stream in streams
         )
@@ -244,10 +254,17 @@ def write_verify_policy(out_dir, first_music, *, seed=42, request_draws=False):
         )
         keep = op.Shape(selected)
         updated = op.ScatterElements(codes, op.Slice(positions, [0], keep, [0]), selected)
-        token = op.Unsqueeze(op.Add(op.Gather(selected, [-1]), [first_music]), [0])
+        last = op.Gather(selected, [-1])
         cursor = op.Add(index, keep)
-        result = (token, updated, cursor, keep, op.Sub(rows, keep),
-                  op.Equal(cursor, op.Shape(codes)), op.Less(cursor, op.Shape(codes)))
+        token = op.Add(last, [first_music])
+        done = op.Equal(cursor, op.Shape(codes))
+        if until_stop:
+            terminal = op.Less(last, [0])
+            token = op.Where(terminal, op.Gather(list(stops), op.Min(last, [-1])), token)
+            done = op.Or(done, terminal)
+        # The target consumed the anchor plus accepted proposals. A terminal
+        # replaces the next anchor and never enters either cache.
+        result = (op.Unsqueeze(token, [0]), updated, cursor, keep, op.Sub(rows, keep), done, op.Not(done))
         if request_draws:
             # The final logits row is for correction or bonus sampling, never a proposal.
             delta = op.Concat([1], op.Shape(proposals), axis=0)
@@ -255,8 +272,10 @@ def write_verify_policy(out_dir, first_music, *, seed=42, request_draws=False):
         return result
 
     name = "sample_verify_policy" if request_draws else "verify_policy"
+    if until_stop:
+        name = "stop_verify_policy"
     audio._save_helper(out_dir, name, decide, {
-        "logits": (audio.F, [1, "sequence", CODE_COUNT]),
+        "logits": (audio.F, [1, "sequence", CODE_COUNT + len(stops)]),
         "codes": audio.IDS, "index": audio.COUNT,
         "proposals": (audio.I, ["draft"]),
         "proposal_ids": (audio.I, ["sequence", TOP_K]),
@@ -484,7 +503,7 @@ def _resident_program(root, workflow):
                 bind(step["steps"])
 
     bind(program["steps"])
-    for group in program["serving"]["state_service"]["groups"].values():
+    for group in program.get("serving", {}).get("state_service", {}).get("groups", {}).values():
         if "port_templates" in group:
             group["port_templates"] = {
                 aliases[key]: ports for key, ports in group["port_templates"].items()
@@ -547,9 +566,14 @@ def _until_stop_program(out_dir, workflow, codes, tokenizer):
                        {"codes": audio.IDS}, {"row": (audio.I, [1, "music_length"])})
     program = copy.deepcopy(codes)
     components = program["components"] = copy.deepcopy(workflow["components"])
-    for key, name in [("lm_coda", "stop_coda"), ("token_policy", "stop_policy"), ("code_row", "finished_row")]:
-        components[key]["implementation"]["artifact"] = name + ".onnx"
-    components["lm_coda"]["ports"]["outputs"]["logits"]["shape"][-1] = width
+    if "sample_verify_policy" in components:
+        write_verify_policy(out_dir, first, stops=stops, request_draws=True, until_stop=True)
+        components["sample_verify_policy"]["implementation"]["artifact"] = "stop_verify_policy.onnx"
+    else:
+        components["lm_coda"]["implementation"]["artifact"] = "stop_coda.onnx"
+        components["lm_coda"]["ports"]["outputs"]["logits"]["shape"][-1] = width
+    components["code_row"]["implementation"]["artifact"] = "finished_row.onnx"
+    components["token_policy"]["implementation"]["artifact"] = "stop_policy.onnx"
     components["token_policy"]["ports"]["inputs"]["logits"]["shape"][-1] = width
     for contract in (components["code_row"]["ports"]["outputs"]["row"], program["outputs"]["music_codes"]["contract"]):
         contract["shape"] = [1, "music_length"]
@@ -733,9 +757,10 @@ def write_package(
         *program["steps"],
     ]
     if draft_depth is not None:
-        write_verify_policy(out_dir, first, seed=seed)
+        stops = music_stops(lm, first) if planning else ()
+        write_verify_policy(out_dir, first, seed=seed, stops=stops)
         if planning:
-            write_verify_policy(out_dir, first, request_draws=True)
+            write_verify_policy(out_dir, first, request_draws=True, stops=stops)
     if planning:
         shutil.copyfile(snapshot / "lm/tokenizer.json", out_dir / "lm_tokenizer.json")
     _publish_variants(
@@ -1058,7 +1083,7 @@ def _publish_variants(
             workflow["components"]["code_row"] = pack
             programs["sample_codes"] = _sample_codes(programs["sample_planned"], program, codes, publish_codes)
             programs["render_audio"] = program
-            if name == "planned" and (out_dir / "stop_coda.onnx").is_file():
+            if (out_dir / "stop_coda.onnx").is_file():
                 programs["sample_until_stop"] = _until_stop_program(
                     out_dir, workflow, programs["sample_codes"], text_variants[0]
                 )
@@ -1073,10 +1098,28 @@ def _publish_variants(
             from . import ace_music_speculative
         else:
             import ace_music_speculative
-        speculative = ace_music_speculative.workflow(out_dir, root, draft_depth)
+        draft_root = root
+        if text_variants is not None:
+            tokenizer = text_variants[0]
+            first = codebook(tokenizer).start
+            skip = len(music_stops(tokenizer, first))
+            width = CODE_COUNT + skip
+            for stage in ("prefill_coda", "verify_coda"):
+                component = ace_music_speculative._component(out_dir, stage)
+                if component["ports"]["outputs"]["logits"]["shape"][-1] != width:
+                    raise ValueError(f"{stage} must score {width} rows. Re-export --planning --drafter with --only lm metadata")
+
+            def fixed_prefill(op, logits, codes, index, draws):
+                scores = op.Slice(logits, [skip], [width], [2])
+                return _sample(first, CODE_COUNT)(op, scores, codes, index, draws)
+
+            _policy_graph(out_dir, "fixed_prefill_policy", width, fixed_prefill)
+            policy = ace_music_speculative._component(out_dir, "fixed_prefill_policy")
+            draft_root = {**root, "components": {**root["components"], "token_policy": policy}}
+        speculative = ace_music_speculative.workflow(out_dir, draft_root, draft_depth)
         entries.append(("dspark", speculative, "prefill_prelude"))
         if text_variants is not None:
-            planned = _planned_song(out_dir, root, text_variants[1], speculative=True)
+            planned = _planned_song(out_dir, draft_root, text_variants[1], speculative=True)
             draft_song = ace_music_speculative.workflow(
                 out_dir, planned, draft_depth, policy="sample_verify_policy"
             )
