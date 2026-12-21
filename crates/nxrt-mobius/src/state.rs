@@ -51,7 +51,7 @@ struct Edge<const N: usize> {
     declaration: usize,
     anchor: Value,
     values: [Value; N],
-    depth: usize,
+    is_input: bool,
 }
 
 impl<const N: usize> Edge<N> {
@@ -60,7 +60,7 @@ impl<const N: usize> Edge<N> {
             declaration: self.declaration,
             anchor: self.anchor.clone(),
             values,
-            depth: self.depth + 1,
+            is_input: false,
         }
     }
 }
@@ -202,7 +202,7 @@ impl GraphBuilder {
             values,
             declaration,
             anchor,
-            depth: 0,
+            is_input: true,
         })
     }
 
@@ -232,7 +232,7 @@ impl GraphBuilder {
         self.check_write(input)?;
         self.check_edge(next)?;
         let decl = &self.states.0[input.declaration];
-        if input.depth != 0 || next.depth == 0 || input.anchor != next.anchor {
+        if !input.is_input || next.is_input || input.anchor != next.anchor {
             return Err(invalid(format!(
                 "incompatible or stale feedback for group {:?}; bind its original input to a successor from the same declaration",
                 decl.group.name
@@ -530,7 +530,7 @@ impl OpBuilder<'_> {
         let heads = (q.shape[1].as_const(), k.shape[1].as_const());
         if q.shape[0] != k.shape[0]
             || q.shape[3] != k.shape[3]
-            || !matches!(heads, (Some(q), Some(k)) if k > 0 && q > 0 && q.is_multiple_of(k))
+            || !matches!(heads, (Some(q), Some(k)) if k > 0 && q > 0 && q % k == 0)
             || q.shape[2].as_const() == Some(0)
             || k.shape[2].as_const() == Some(0)
         {
