@@ -19,7 +19,11 @@ extern "C" __global__ void packed_get_rows(
         const unsigned long long source = static_cast<unsigned long long>(row) * width + lane % width;
         const unsigned char* block = packed + source / block_width * block_bytes;
         const unsigned int element = source % block_width;
+#ifdef NXRT_PACKED_ROWS_Q4_K
+        output[lane] = q4_k_value(block, element);
+#else
         output[lane] = table_is_q5 ? packed_block32_value<true>(block, element)
                                    : packed_block32_value<false>(block, element);
+#endif
     }
 }
