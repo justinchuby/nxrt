@@ -17,6 +17,12 @@ The projection-only branch does not apply an output bias. A causal zero-FFN stag
 
 Typed state ports carry original semantic layer ordinals. Causal layers 0 and 3 therefore expose states 0 and 3 even when physical cache storage is compact. Canonical contracts retain actual cache dtype, symbolic batch, literal empty seed, prefix reuse, recurrence, update, snapshot/fork and forbidden aliasing. Runtime code does not infer layer IDs from tensor names.
 
+For dynamic token-ID decoders whose K/V owners all use unwindowed
+append-order attention, the Dense task declares append on sequence axis 2,
+bounded by the built task context. Each seed preserves the port's head count
+and width and starts with zero history. Physical cache precision is still
+selected on the execution copy, not by the Dense task.
+
 The initial DECI frontend reads scalar-or-array head/FFN schedules, original canonical adjacent-pair Q/K rows, equal global key/value/rotary width, ordinary none/linear RoPE and a full-vocabulary or genuinely tied output head. Its first query head count must establish primary global geometry. Static/LongRoPE factor banks, unsupported window/topology facts and inactive optional biases remain outside this profile.
 
 [Actual validation](../validation/2026-12-06-deci/) records 126 Native definitions across 20 binaries, 306 complete independent original-GGUF NumPy comparisons (maximum absolute difference `5.245208740234375e-6`), and 11 prepared Native Engine wrappers producing 51 cases. Three DECI sources retain cache ordinals `[0,1,2]`, `[0,3]` and `[0]`, giving 136, 102 and 68 arrays. Finite controls test wrong rotary layout, FFN-only residual, zero-FFN hidden updates and live cache-only K/V where applicable; compacted IDs are a structural negative, not a logit sensitivity claim.
