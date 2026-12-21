@@ -102,6 +102,13 @@ audio projector weights through `mm.a.*`; unscoped `mm.*` belongs to vision.
 Audio-only companions may use scoped and legacy unscoped names for distinct
 projector slots, but duplicate aliases for the same slot are rejected.
 
+To reproduce the opt-in CPU frontend fixture, run
+`python crates/nxrt-mobius/tests/fixtures/run_qwen2a_encoded_contract.py`.
+It verifies two pinned upstream JSON files and a 512 KiB projector header
+range, then tests an encoded WAV through mel preprocessing and checks the
+original projector's graph geometry. It does not run projector weights,
+splice embeddings, or enable encoded-audio serving. Normal tests stay offline.
+
 For standalone decoder verification, `nxrt_mobius::gguf::build_mrope` lowers
 declared `qwen2vl.rope.dimension_sections` into an explicit INT64
 `[3, batch, tokens]` position input ordered as temporal, height, width. The

@@ -1,6 +1,8 @@
 //! Native CPU execution tests covering modern GGUF `mmproj` vision, audio,
 //! quantized (`pkg.gguf` Q8_0), multi-image batched, and combined dual-modality
 //! splicing workflows.
+#[path = "support/qwen2a_encoded_contract.rs"]
+mod qwen2a_encoded_contract;
 #[path = "support/build_gguf_lora.rs"]
 mod wire;
 use nxrt_ir::DataType;
