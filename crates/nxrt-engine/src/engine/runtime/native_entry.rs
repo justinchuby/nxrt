@@ -571,6 +571,14 @@ impl Engine {
         admission_callback: Option<&mut dyn FnMut()>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
+        anyhow::ensure!(
+            !self.uses_configured_cuda_gguf()
+                || (matches!(
+                    request.options.speculative_mode,
+                    None | Some(SpeculativeMode::None)
+                ) && request.options.num_speculative_tokens.is_none()),
+            "explicit Native CUDA bare GGUF does not support speculative request modes or widths; remove those options or prepare the source on Native CPU"
+        );
         let bindings = self.prepare_native_adapter_bindings(&mut request.options)?;
         self.with_native_parameter_bindings(bindings, |engine| {
             engine.generate_native_in_session_with_callbacks_with_bound_adapters(

@@ -1299,6 +1299,223 @@ fn symbolic_cuda_declared_hidden_requires_query_aligned_fp32() -> anyhow::Result
     Ok(())
 }
 
+#[cfg(all(target_os = "linux", feature = "native-cuda"))]
+#[test]
+#[ignore = "requires the original Qwen Q4_K_M GGUF and the configured CUDA cdylib on an NVIDIA GPU"]
+fn explicit_cuda_bare_gguf_runs_original_indexed_decoder() -> anyhow::Result<()> {
+    use crate::NativeDecodeDevice::{Cpu, Cuda};
+    use crate::native_decode::resident::take_prefill_rows;
+    use nxrt_ep_api::abi::PluginPartitionArtifact;
+
+    let path = PathBuf::from(
+        std::env::var_os("QWEN25_CUDA_GGUF_TEST_FILE")
+            .context("set the pinned original GGUF path")?,
+    );
+    let source = nxrt_model_io::gguf_source::GgufSourceSelection::exact(vec![path])?;
+    let config = |device| {
+        let mut config = EngineConfig {
+            native_device: device,
+            context_limit: std::num::NonZeroUsize::new(128),
+            ..Default::default()
+        };
+        config.limits.vram_limit = nxrt_scheduler::ResourceLimit::Bytes(2 << 30);
+        config
+    };
+    let prepare = |config: &EngineConfig| {
+        Engine::prepare_gguf_source(
+            &source,
+            config,
+            None,
+            crate::ModelLoadControl::uncancelled(),
+        )
+    };
+    let selected = config(Some(Cuda { index: None }));
+    let prepared = prepare(&selected)?;
+    let imported = prepared
+        .import()
+        .context("expected original admitted GGUF weights")?;
+    assert_eq!(imported.device, Cuda { index: Some(0) });
+    assert_eq!(imported.keyed_files.len(), 1);
+    let digest = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert_eq!(
+        digest(imported.sources[0].digest()),
+        "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"
+    );
+    assert_eq!(
+        imported.explicit_cuda.as_ref().map(|route| route.ordinal()),
+        Some(0)
+    );
+    let Err(conflict) =
+        Engine::from_prepared(prepared.clone(), config(Some(Cuda { index: Some(1) })))
+    else {
+        anyhow::bail!("prepared CUDA capability was reinterpreted as another ordinal");
+    };
+    assert!(
+        format!("{conflict:#}").contains("pins the configured Native CUDA:0"),
+        "{conflict:#}"
+    );
+    let prepared_abi = prepared
+        .inference_metadata()
+        .and_then(nxrt_metadata::InferenceMetadata::decoder_io)
+        .context("the prepared source must already carry the FP16 execution contract")?;
+    let [group] = prepared_abi.state_groups.as_slice() else {
+        anyhow::bail!("missing complete append group");
+    };
+    assert_eq!(group.ports.len(), 48);
+    assert!(
+        group
+            .ports
+            .iter()
+            .all(|port| port.contract.dtype == "float16" && port.maximum_extent == Some(128))
+    );
+    assert_eq!(
+        prepared_abi.hidden_output.as_deref(),
+        Some("last_hidden_state")
+    );
+
+    let mut cuda = Engine::from_prepared(prepared, config(None))?;
+    let decoder = cuda
+        .native_session
+        .as_mut()
+        .context("the public CUDA Engine omitted its decoder")?;
+    let session = decoder.inference_session();
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(session.graph().num_nodes(), 1);
+    let artifact = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .and_then(|node| node.runtime_artifact::<PluginPartitionArtifact>())
+        .context(
+            "the public bare-GGUF Engine did not compile as a strict configured plugin partition",
+        )?;
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    assert_eq!(artifact.shape_graph().num_nodes(), 635);
+    assert_eq!(artifact.shape_graph().inputs().len(), 52);
+    assert_eq!(artifact.shape_graph().outputs().len(), 50);
+    let mut structural = artifact.shape_graph().clone();
+    let external = structural
+        .initializers()
+        .iter()
+        .filter_map(|(&id, weight)| {
+            if let nxrt_ir::WeightRef::External { dtype, dims, .. } = weight {
+                Some((
+                    id,
+                    nxrt_ir::WeightRef::Unresolved {
+                        dtype: *dtype,
+                        dims: dims.clone(),
+                    },
+                ))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    for (id, reference) in external {
+        structural.set_initializer(id, reference);
+    }
+    let fingerprint = nxrt_loader::encoder::keyed_graph_digest(&structural)?;
+    eprintln!(
+        "original explicit GGUF compiled graph={}",
+        digest(fingerprint)
+    );
+    decoder.set_prefill_chunk_size(Some(2));
+
+    let cpu_config = config(Some(Cpu));
+    let mut cpu = Engine::from_prepared(prepare(&cpu_config)?, cpu_config)?;
+    let request = |tokens: Vec<crate::TokenId>| {
+        let mut request = disposable_request(tokens, false);
+        request.options.session_prompt_mode = crate::SessionPromptMode::Append;
+        request.options.max_new_tokens = 1;
+        request.options.top_logprobs = Some(1);
+        request
+    };
+    let compare =
+        |actual: &crate::GenerateResult, expected: &crate::GenerateResult| -> anyhow::Result<()> {
+            assert_eq!(actual.token_ids, expected.token_ids);
+            let (actual, expected) = (
+                actual
+                    .logprobs
+                    .as_ref()
+                    .and_then(|scores| scores.first())
+                    .context("CUDA omitted logprobs")?,
+                expected
+                    .logprobs
+                    .as_ref()
+                    .and_then(|scores| scores.first())
+                    .context("CPU omitted logprobs")?,
+            );
+            let delta = (actual.logprob() - expected.logprob()).abs();
+            eprintln!(
+                "original explicit GGUF token={} CUDA={} CPU={} abs_logprob_delta={delta}",
+                actual.token_id(),
+                actual.logprob(),
+                expected.logprob()
+            );
+            assert!(delta <= 0.15, "selected logprob delta {delta} exceeds 0.15");
+            Ok(())
+        };
+    let prompt = cpu.tokenize("The capital city of France is")?;
+    assert!(prompt.len() > 2);
+    let cuda_id = cuda.create_session()?;
+    let cpu_id = cpu.create_session()?;
+    let mut speculative = request(prompt.clone());
+    speculative.options.speculative_mode = Some(crate::SpeculativeMode::PromptLookup {
+        ngram: 1,
+        max_tokens: 2,
+    });
+    let error = cuda.generate_in_session(cuda_id, speculative).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("does not support speculative request modes"),
+        "{error:#}"
+    );
+    assert_eq!(cuda.session_token_count(cuda_id)?, 0);
+    let initial = request(prompt.clone());
+    let expected = cpu.generate_in_session(cpu_id, initial.clone())?;
+    let actual = cuda.generate_in_session(cuda_id, initial)?;
+    compare(&actual, &expected)?;
+    let widths = take_prefill_rows();
+    assert!(widths.len() > 1 && widths.iter().all(|&n| (1..=2).contains(&n)));
+    assert_eq!(widths.iter().sum::<usize>(), prompt.len());
+    assert_eq!(actual.retained_cache_tokens, prompt.len());
+    eprintln!(
+        "original explicit GGUF prefill widths={widths:?} cache={}",
+        actual.retained_cache_tokens
+    );
+    let continuation = request(Vec::new());
+    let expected = cpu.generate_in_session(cpu_id, continuation.clone())?;
+    let actual = cuda.generate_in_session(cuda_id, continuation)?;
+    compare(&actual, &expected)?;
+    assert_eq!(take_prefill_rows(), [1]);
+    assert_eq!(actual.retained_cache_tokens, prompt.len() + 1);
+    eprintln!(
+        "original explicit GGUF continuation cache={}",
+        actual.retained_cache_tokens
+    );
+    let error = cuda.embed(&prompt).unwrap_err();
+    assert!(format!("{error:#}").contains("not embeddings"), "{error:#}");
+    let error = cuda
+        .generate_with_sampler(request(prompt), Box::new(crate::sampling::GreedySampler))
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("requires a named buffered session"),
+        "{error:#}"
+    );
+    let error = cuda
+        .set_active_speculative_mode(crate::SpeculativeMode::PromptLookup {
+            ngram: 1,
+            max_tokens: 2,
+        })
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("does not support speculative modes"),
+        "{error:#}"
+    );
+    cuda.close_session(cuda_id)?;
+    Ok(())
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn finish_resident_named_turn(
     engine: &mut Engine,

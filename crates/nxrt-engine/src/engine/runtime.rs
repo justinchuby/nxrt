@@ -1875,6 +1875,10 @@ impl Engine {
         request: GenerateRequest,
         sampler: Box<dyn Sampler>,
     ) -> anyhow::Result<GenerateResult> {
+        anyhow::ensure!(
+            !self.uses_configured_cuda_gguf(),
+            "explicit Native CUDA bare GGUF requires a named buffered session; use generate_in_session_with_sampler or prepare the source on Native CPU"
+        );
         let session_id = self.create_session()?;
         let result = self.generate_in_session_with_sampler(session_id, request, sampler);
         let close_result = self.close_session(session_id);
@@ -1890,6 +1894,12 @@ impl Engine {
     /// reported separately by generation timings and verification statistics.
     pub fn resolved_speculative_mode(&self) -> &SpeculativeMode {
         &self.speculative_mode
+    }
+
+    pub(crate) fn uses_configured_cuda_gguf(&self) -> bool {
+        self._prepared_model
+            .as_ref()
+            .is_some_and(|model| model.is_configured_cuda_gguf())
     }
 
     #[cfg(test)]

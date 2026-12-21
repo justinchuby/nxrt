@@ -60,6 +60,10 @@ impl Engine {
         input_ids: &[TokenId],
         options: EmbeddingOptions,
     ) -> anyhow::Result<Vec<f32>> {
+        anyhow::ensure!(
+            !self.uses_configured_cuda_gguf(),
+            "explicit Native CUDA bare GGUF supports named buffered text generation, not embeddings; prepare this source on Native CPU for embeddings"
+        );
         let _phase =
             crate::execution_metrics::phase(crate::execution_metrics::ExecutionClass::Prompt);
         if input_ids.is_empty() {

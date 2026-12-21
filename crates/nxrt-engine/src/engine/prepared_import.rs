@@ -600,6 +600,14 @@ impl PreparedModel {
         if self.is_imported() {
             {
                 let imported = self.imported.as_ref().unwrap();
+                validate_prepared_gguf_cuda_request(
+                    &imported.device,
+                    imported
+                        .explicit_cuda
+                        .as_ref()
+                        .map(super::governor::ExplicitCudaSelection::ordinal),
+                    config,
+                )?;
                 if !config.startup_lora.is_empty() {
                     imported.adapter_product.as_ref().context("prepared GGUF has no complete original GGUF linear adapter source product; prepare a fresh model with the actual startup sources before enabling LoRA")?.validate_capacity(config.startup_lora.len())?;
                 }
@@ -647,21 +655,8 @@ impl PreparedModel {
                     "prepared model companion source selection changed; prepare a fresh capability instead of adding/removing/replacing its admitted member role"
                 );
                 ensure!(
-                    !matches!(
-                        config.native_device,
-                        Some(crate::NativeDecodeDevice::Cuda { .. })
-                    ),
-                    "prepared bare GGUF does not support the explicit Native CUDA plugin; leave the device unset to inherit the admitted placement or prepare a compatible authored ONNX package"
-                );
-                ensure!(
-                    config.decode_backend == EngineDecodeBackend::Native
-                        && config.native_device.as_ref().is_none_or(
-                            |requested| requested == &self.imported.as_ref().unwrap().device
-                        ),
-                    "prepared GGUF capability requires its admitted Native placement {:?}, received backend {:?} and device {:?}; leave the device unset to inherit it, or prepare a fresh capability for a different target/cache configuration",
-                    imported.device,
-                    config.decode_backend,
-                    config.native_device
+                    config.decode_backend == EngineDecodeBackend::Native,
+                    "prepared GGUF requires its admitted Native backend; select Native rather than ORT"
                 );
                 let imported = self.imported.as_ref().unwrap();
                 let effective_context =
@@ -802,7 +797,8 @@ impl PreparedModel {
                 provider,
                 &control,
             )?);
-            Ok(Arc::new(Self {
+            let configured_cuda = imported.explicit_cuda.is_some();
+            let model = Arc::new(Self {
                 directory: imported.directory.clone(),
                 original_source: imported.directory.model_path.clone(),
                 control,
@@ -811,7 +807,12 @@ impl PreparedModel {
                 file_workflow: None,
                 execution: None,
                 gguf_metadata_cache: std::sync::OnceLock::new(),
-            }))
+            });
+            if configured_cuda {
+                model.for_execution(&config.gguf_import)
+            } else {
+                Ok(model)
+            }
         }
     }
     pub(super) fn startup_adapter_product(
@@ -838,6 +839,63 @@ impl PreparedModel {
 struct AdmittedConfig {
     selection: std::path::PathBuf,
     source: nxrt_loader::AdmittedWeightSource,
+}
+
+fn validate_configured_cuda_gguf_policy(config: &EngineConfig) -> anyhow::Result<()> {
+    use super::ImportedKvStorage::Float16;
+    let policy = &config.gguf_import;
+    ensure!(
+        config.decode_backend == EngineDecodeBackend::Native
+            && policy.cache_types() == (Float16, Float16)
+            && policy.packed_activation_arithmetic
+                == nxrt_ir::packed_arithmetic::ArithmeticPreference::Q8
+            && config.decode_precision == nxrt_session::DecodePrecision::Model
+            && !policy.fixed_attention,
+        "explicit Native CUDA bare GGUF requires indexed text with FP16 K/V, default packed activation arithmetic and no fixed-attention or precision override; restore those options or select Native CPU"
+    );
+    ensure!(
+        config.mmproj.is_none()
+            && config.package_variant.is_none()
+            && policy.windowed_image_peak_kv_bytes()?.is_none()
+            && !policy.has_source_configs()
+            && config.startup_lora.is_empty()
+            && !config.speculative_pool.needs_verify_traces()
+            && config.native_shared_kv_axes.is_none()
+            && config.host_prefill.is_none()
+            && config.host_placement.is_none()
+            && config.fixed_pipeline.is_none()
+            && config.native_state_files == crate::NativeStateFilePolicy::Disabled
+            && matches!(config.kv_connector.backend, crate::KvConnectorBackend::Null),
+        "explicit Native CUDA bare GGUF supports a single decoder for named buffered text; remove companion/source configs, adapters, speculative sidecars, split placement, state files or KV connectors, or select Native CPU"
+    );
+    super::governor::validate_configured_cuda_options(config)
+}
+
+fn validate_prepared_gguf_cuda_request(
+    device: &crate::NativeDecodeDevice,
+    configured_ordinal: Option<u32>,
+    config: &EngineConfig,
+) -> anyhow::Result<()> {
+    use crate::NativeDecodeDevice::Cuda;
+    match (configured_ordinal, config.native_device.as_ref()) {
+        (Some(_), None) => validate_configured_cuda_gguf_policy(config),
+        (Some(ordinal), Some(Cuda { index })) if index.unwrap_or(0) == ordinal => {
+            validate_configured_cuda_gguf_policy(config)
+        }
+        (Some(ordinal), requested) => anyhow::bail!(
+            "prepared GGUF pins the configured Native CUDA:{ordinal} plugin, not {requested:?}; prepare a fresh capability to change devices"
+        ),
+        (None, Some(Cuda { .. })) => anyhow::bail!(
+            "prepared GGUF was not admitted for the explicit Native CUDA plugin; prepare the source again with the explicit device or leave the device unset to inherit placement"
+        ),
+        (None, requested) => {
+            ensure!(
+                requested.is_none_or(|requested| requested == device),
+                "prepared GGUF capability requires its admitted Native placement {device:?}, received {requested:?}; leave the device unset or prepare a fresh capability"
+            );
+            Ok(())
+        }
+    }
 }
 
 pub(crate) struct PreparedImport {
@@ -874,6 +932,7 @@ pub(crate) struct PreparedImport {
     // Placement is resolved once against the actual preparation options. A
     // later worker must not re-probe a changed environment or accelerator.
     pub(super) device: crate::NativeDecodeDevice,
+    pub(super) explicit_cuda: Option<super::governor::ExplicitCudaSelection>,
     /// Source-preserving executable IR. Clones share constant payloads; the
     /// admitted GGUF capability supplies external initializers at session load.
     pub(super) graph: nxrt_ir::Graph,
@@ -912,18 +971,31 @@ impl PreparedImport {
             "bare GGUF source '{}' requires Native graph import with original Host source ownership; ORT is an explicit reference backend and cannot consume this admitted keyed-source capability",
             path.display()
         );
-        ensure!(
-            !matches!(
-                config.native_device,
-                Some(crate::NativeDecodeDevice::Cuda { .. })
-            ),
-            "bare GGUF '{}' is not supported by the explicit Native CUDA plugin route; use an authored compatible ONNX package or select Native CPU explicitly",
-            path.display()
-        );
-        let device = resolve_native_decode_device(config.native_device.clone(), session_options)
-            .context("resolve Native device before admitting the bare GGUF source")?;
-        super::governor::ensure_native_decode_device_available(&device)
-            .context("verify Native device availability before admitting the bare GGUF source")?;
+        let explicit_cuda =
+            if let Some(crate::NativeDecodeDevice::Cuda { index }) = config.native_device {
+                validate_configured_cuda_gguf_policy(config)?;
+                Some(
+                    super::governor::ExplicitCudaSelection::discover(index.unwrap_or(0))
+                        .and_then(super::governor::ExplicitCudaSelection::pin_for_gguf).context(
+                        "select the configured CUDA plugin before admitting the bare GGUF source",
+                    )?,
+                )
+            } else {
+                None
+            };
+        let device = if let Some(selection) = &explicit_cuda {
+            crate::NativeDecodeDevice::Cuda {
+                index: Some(selection.ordinal()),
+            }
+        } else {
+            let device =
+                resolve_native_decode_device(config.native_device.clone(), session_options)
+                    .context("resolve Native device before admitting the bare GGUF source")?;
+            super::governor::ensure_native_decode_device_available(&device).context(
+                "verify Native device availability before admitting the bare GGUF source",
+            )?;
+            device
+        };
         ensure!(
             device.supports_bare_gguf_import(),
             "bare GGUF graph import has no original keyed source admission for {device:?}; select Native CPU, CUDA, HybridExperts, or Plugin, or use a package supporting that device; no CPU fallback was performed"
@@ -1237,6 +1309,14 @@ impl PreparedImport {
         let attention_mask = (sequence_source == nxrt_metadata::SequenceInputKind::TokenIds
             && module.supports_attention_mask())
         .then_some("attention_mask");
+        ensure!(
+            explicit_cuda.is_none()
+                || (!module.is_non_causal_encoder()
+                    && module.decision_config().is_none()
+                    && logits_indices.is_some()
+                    && attention_mask.is_some()),
+            "explicit Native CUDA bare GGUF requires a causal indexed token decoder with its generated attention mask; select Native CPU for this source"
+        );
         if let Some(decision_cfg) = module.decision_config().cloned() {
             ensure!(
                 config.mmproj.is_none() && config.startup_lora.is_empty(),
@@ -1318,6 +1398,7 @@ impl PreparedImport {
                 effective_context,
                 exported_tap_layers: Vec::new(),
                 device,
+                explicit_cuda: None,
                 graph,
             });
         }
@@ -1401,6 +1482,7 @@ impl PreparedImport {
                 effective_context,
                 exported_tap_layers: Vec::new(),
                 device,
+                explicit_cuda: None,
                 graph,
             });
         }
@@ -1675,6 +1757,7 @@ impl PreparedImport {
             effective_context,
             exported_tap_layers: union_taps,
             device,
+            explicit_cuda,
             graph,
         };
         if let Some((group, frontend)) = companion_group {
@@ -1787,6 +1870,7 @@ struct ExecutionCopy {
     graph: nxrt_ir::Graph,
     metadata: InferenceMetadata,
     identity: [u8; 32],
+    configured_cuda_outputs: Option<super::load::DeclaredSymbolicCudaOutputs>,
 }
 impl PreparedModel {
     pub(super) fn for_execution(
@@ -1800,6 +1884,10 @@ impl PreparedModel {
             return Ok(self.clone());
         }
         let Some(mut abi) = source.metadata.decoder_io().cloned() else {
+            ensure!(
+                source.explicit_cuda.is_none(),
+                "explicit Native CUDA bare GGUF requires an authored decoder ABI; select Native CPU for this source"
+            );
             return Ok(self.clone());
         };
         let (k, v) = policy.cache_types();
@@ -1820,17 +1908,39 @@ impl PreparedModel {
             source.build_options.max_nodes
         );
         let mut metadata = source.metadata.clone();
+        let configured_cuda_outputs = if source.explicit_cuda.is_some() {
+            ensure!(
+                metadata.speculative.is_none(),
+                "explicit Native CUDA bare GGUF does not admit speculative decoder contracts; select Native CPU for this source"
+            );
+            Some(validate_configured_cuda_gguf_graph(
+                &graph,
+                &abi,
+                source.effective_context,
+            )?)
+        } else {
+            None
+        };
         metadata.set_derived_decoder_io(abi);
         let mut copy = (**self).clone();
         copy.execution = Some(Arc::new(ExecutionCopy {
             graph,
             metadata,
             identity,
+            configured_cuda_outputs,
         }));
         Ok(Arc::new(copy))
     }
     pub(super) fn execution_graph<'a>(&'a self, source: &'a PreparedImport) -> &'a nxrt_ir::Graph {
         self.execution.as_ref().map_or(&source.graph, |x| &x.graph)
+    }
+    pub(super) fn configured_cuda_gguf_outputs(
+        &self,
+    ) -> Option<&super::load::DeclaredSymbolicCudaOutputs> {
+        self.execution.as_ref()?.configured_cuda_outputs.as_ref()
+    }
+    pub(crate) fn is_configured_cuda_gguf(&self) -> bool {
+        self.configured_cuda_gguf_outputs().is_some()
     }
     pub(super) fn execution_identity(&self) -> Option<[u8; 32]> {
         self.execution
@@ -1838,6 +1948,251 @@ impl PreparedModel {
             .map(|x| x.identity)
             .or_else(|| self.import_identity())
     }
+}
+
+fn validate_configured_cuda_gguf_graph(
+    graph: &nxrt_ir::Graph,
+    io: &nxrt_metadata::DecoderAbi,
+    maximum: usize,
+) -> anyhow::Result<super::load::DeclaredSymbolicCudaOutputs> {
+    use nxrt_ir::{DataType, Dim, ValueId};
+    use nxrt_metadata::{
+        BatchLayout, SequenceInputKind, ShapeRecurrence, StateAliasing, StateKind, StatePortRole,
+        StateUpdate, TensorContract, TensorDimension,
+    };
+    let unsupported = "explicit Native CUDA bare GGUF requires an indexed token decoder with bounded FP16 append K/V; select Native CPU for this graph";
+    ensure!(
+        graph.subgraphs().is_empty()
+            && io.sequence_source == Some(SequenceInputKind::TokenIds)
+            && io.hidden_output.is_some(),
+        "{unsupported}"
+    );
+    let [group] = io.state_groups.as_slice() else {
+        anyhow::bail!("{unsupported}");
+    };
+    ensure!(
+        maximum > 0
+            && group.kind == StateKind::FullAttention
+            && group.layout == "head_major_bnsh"
+            && group.update == Some(StateUpdate::Append)
+            && group.sequence_axis == Some(2)
+            && group.aliasing == StateAliasing::Forbidden
+            && !group.ports.is_empty(),
+        "{unsupported}; state group '{}' is not declared as bounded, separate-owner full attention append",
+        group.name
+    );
+    let port_id = |ports: &[ValueId], name: &str| {
+        ports
+            .iter()
+            .copied()
+            .find(|&id| graph.value(id).name.as_deref() == Some(name))
+            .with_context(|| format!("{unsupported}; missing graph port '{name}'"))
+    };
+    let step_input = |name: Option<&str>| {
+        port_id(
+            graph.inputs(),
+            name.with_context(|| unsupported.to_owned())?,
+        )
+    };
+    let tokens = step_input(io.token_input.as_deref())?;
+    let positions = step_input(io.position_ids_input.as_deref())?;
+    let indices = step_input(io.logits_indices_input.as_deref())?;
+    let mask = step_input(io.attention_mask_input.as_deref())?;
+    let token = graph.value(tokens);
+    let position = graph.value(positions);
+    let mask_port = graph.value(mask);
+    let index_port = graph.value(indices);
+    let &[
+        batch @ (Dim::Static(1) | Dim::Symbolic(_)),
+        Dim::Symbolic(query),
+    ] = token.shape()
+    else {
+        anyhow::bail!("{unsupported}; token input must have one batch and a symbolic query axis");
+    };
+    ensure!(
+        token.dtype() == DataType::Int64
+            && position.dtype() == DataType::Int64
+            && position.shape() == token.shape()
+            && mask_port.dtype() == DataType::Int64
+            && matches!(mask_port.shape(), [b, Dim::Symbolic(total)] if *b == batch && *total != query)
+            && index_port.dtype() == DataType::Int64
+            && matches!(index_port.shape(), [Dim::Static(1) | Dim::Symbolic(_)]),
+        "{unsupported}; expected INT64 positions [batch, query], mask [batch, past+query] and a single logits index"
+    );
+    let mut inputs = std::collections::HashSet::from([tokens, positions, indices, mask]);
+    let logits = port_id(
+        graph.outputs(),
+        io.logits_output.as_deref().context(unsupported)?,
+    )?;
+    let hidden = port_id(
+        graph.outputs(),
+        io.hidden_output.as_deref().context(unsupported)?,
+    )?;
+    ensure!(
+        graph.value(logits).dtype() == DataType::Float32,
+        "{unsupported}; selected logits must be FP32"
+    );
+    let mut outputs = std::collections::HashSet::from([logits, hidden]);
+    ensure!(
+        inputs.len() == 4 && outputs.len() == 2,
+        "{unsupported}; role ports must be distinct"
+    );
+    let cast_source = |id, dtype| -> Option<ValueId> {
+        let value = graph.value(id);
+        let node = graph.node(value.producer()?);
+        match node.inputs() {
+            [Some(input)]
+                if node.is_default_domain() && node.op_type == "Cast" && value.dtype() == dtype =>
+            {
+                Some(*input)
+            }
+            _ => None,
+        }
+    };
+    let mut layers = std::collections::BTreeMap::<usize, [Option<nxrt_ir::NodeId>; 2]>::new();
+    for port in &group.ports {
+        let input = port_id(graph.inputs(), &port.input)?;
+        let output = port_id(graph.outputs(), &port.output)?;
+        let seed = port
+            .initializer
+            .as_ref()
+            .with_context(|| format!("{unsupported}; '{}' has no typed empty seed", port.input))?;
+        let past = graph.value(input);
+        let present = graph.value(output);
+        let (
+            [
+                past_batch,
+                Dim::Static(heads),
+                Dim::Symbolic(past_rows),
+                Dim::Static(width),
+            ],
+            [
+                present_batch,
+                Dim::Static(next_heads),
+                Dim::Symbolic(next_rows),
+                Dim::Static(next_width),
+            ],
+        ) = (past.shape(), present.shape())
+        else {
+            anyhow::bail!(
+                "{unsupported}; '{}' needs rank-4 symbolic past and present",
+                port.input
+            );
+        };
+        ensure!(
+            *past_batch == batch
+                && *present_batch == batch
+                && heads == next_heads
+                && width == next_width
+                && *heads > 0
+                && *width > 0
+                && *past_rows != query
+                && past_rows != next_rows
+                && *next_rows != query
+                && matches!(mask_port.shape(), [_, Dim::Symbolic(total)] if total != past_rows)
+                && past.dtype() == DataType::Float16
+                && present.dtype() == DataType::Float16
+                && port.contract.dtype == "float16"
+                && seed.contract.dtype == "float16"
+                && matches!(port.recurrence, ShapeRecurrence::Bounded { axis: 2, .. })
+                && port.maximum_extent == Some(maximum)
+                && matches!(seed.contract.shape.as_slice(),
+                        [TensorDimension::Symbol(_) | TensorDimension::Fixed(1),
+                         TensorDimension::Fixed(seed_heads), TensorDimension::Fixed(0),
+                         TensorDimension::Fixed(seed_width)]
+                        if usize::try_from(*seed_heads).ok() == Some(*heads)
+                            && usize::try_from(*seed_width).ok() == Some(*width))
+                && port.batch_axis == Some(0)
+                && inputs.insert(input)
+                && outputs.insert(output),
+            "{unsupported}; '{}' needs distinct paired FP16 state with an empty seed and the declared context bound {maximum}",
+            port.input
+        );
+        let half = match port.role {
+            Some(StatePortRole::Key) => 0,
+            Some(StatePortRole::Value) => 1,
+            _ => anyhow::bail!(
+                "{unsupported}; '{}' has no exact key or value role",
+                port.input
+            ),
+        };
+        let logical = cast_source(output, DataType::Float16).with_context(|| {
+            format!(
+                "{unsupported}; '{}' is not an FP16 store of a logical successor",
+                port.output
+            )
+        })?;
+        let node_id = graph.value(logical).producer().context(unsupported)?;
+        let node = graph.node(node_id);
+        ensure!(
+            node.is_default_domain()
+                && node.op_type == "Attention"
+                && node.outputs().get(half + 1) == Some(&Some(logical))
+                && node
+                    .inputs()
+                    .get(half + 4)
+                    .copied()
+                    .flatten()
+                    .and_then(|id| cast_source(id, DataType::Float32))
+                    == Some(input),
+            "{unsupported}; '{}' is not paired through the matching standard Attention past/present slots",
+            port.input
+        );
+        let entry = layers.entry(port.layer.context(unsupported)?).or_default();
+        ensure!(
+            entry[half].replace(node_id).is_none(),
+            "{unsupported}; duplicate state ownership for '{}'",
+            port.input
+        );
+    }
+    ensure!(
+        layers
+            .values()
+            .all(|pair| pair[0].is_some() && pair[0] == pair[1])
+            && inputs.len() == graph.inputs().len()
+            && outputs.len() == graph.outputs().len(),
+        "{unsupported}; expected a complete K/V pair per Attention owner and no unbound graph ports"
+    );
+    let contracts = graph
+        .inputs()
+        .iter()
+        .chain(graph.outputs())
+        .map(|&id| {
+            let value = graph.value(id);
+            let name = value.name.clone().context(unsupported)?;
+            let dtype = match value.dtype() {
+                DataType::Int64 => "int64",
+                DataType::Float16 => "float16",
+                DataType::Float32 => "float32",
+                _ => anyhow::bail!(
+                    "{unsupported}; port '{name}' has unsupported type {:?}",
+                    value.dtype()
+                ),
+            };
+            let shape = value
+                .tensor_shape()
+                .context(unsupported)?
+                .iter()
+                .map(|dim| {
+                    Ok(match dim {
+                        Dim::Static(extent) => TensorDimension::Fixed(i64::try_from(*extent)?),
+                        Dim::Symbolic(symbol) => TensorDimension::Symbol(format!("{symbol:?}")),
+                    })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            Ok((
+                name,
+                TensorContract {
+                    dtype: dtype.into(),
+                    shape,
+                    optional: false,
+                    batch_layout: BatchLayout::Shared,
+                    padding: vec![],
+                },
+            ))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    super::load::check_symbolic_cuda_outputs(&contracts, io)
 }
 fn storage_identity(source: [u8; 32], types: (nxrt_ir::DataType, nxrt_ir::DataType)) -> [u8; 32] {
     use sha2::{Digest, Sha256};

@@ -87,7 +87,7 @@ An authored symbolic decoder may also declare a query-aligned FP32 hidden
 output `[1, query, features]`, independent of logits selection. Generation
 keeps it on Device outside the KV carry. The existing embedding API reads the
 hidden output on request without changing a named session's KV or cursor.
-Bare GGUF, interpreted workflows, graph replay, weight offload, speculative
+Interpreted workflows, graph replay, weight offload, speculative
 streaming, and legacy per-token streaming callbacks remain unsupported.
 Explicit Native `--device cuda[:N]`, `EngineConfig.native_device =
 Some(NativeDecodeDevice::Cuda { .. })`, and Session
@@ -103,8 +103,15 @@ projections and unbatched `pkg.gguf::GetRows` embeddings over owned immutable
 packed initializers rather than expanding their portable bodies into dense
 weights. `GetRows` takes INT32 or INT64 indices. Native checks the verified body,
 ordered operands, types and packed extent before claim and again before
-compilation. This is packed operator support for authored graphs, not bare
-GGUF support or a change to external ORT admission.
+compilation. External ORT admission is unchanged.
+
+Explicit Native CUDA can also prepare a bare GGUF for **named buffered text
+generation** when its imported graph proves the indexed token decoder
+contract, including absolute positions, a full-prefix mask, query-aligned
+hidden output, and bounded, separate-owner FP16 append K/V. The prepared
+source pins the configured CUDA plugin and device ordinal; leaving the device
+unset when loading that source inherits the pinned route. Incompatible
+graphs or policies fail without fallback. Automatic GGUF placement is unchanged.
 
 Configured Native CUDA accepts a Bool mask produced inside the partition, or
 a supported floating-point mask, at standard ONNX `Attention` input 3. Q, K,
