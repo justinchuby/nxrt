@@ -160,10 +160,15 @@ pub(super) fn resize_rgb(
 ) -> anyhow::Result<RgbImage> {
     validate_image_dimensions(width, height, "resized image")?;
     if interpolation == Interpolation::PillowBicubic {
-        return super::pillow::resize(rgb, width, height);
+        return super::pillow::resize(rgb, width, height, super::pillow::PillowFilter::Bicubic);
+    }
+    if interpolation == Interpolation::PillowLanczos {
+        return super::pillow::resize(rgb, width, height, super::pillow::PillowFilter::Lanczos);
     }
     let filter = match interpolation {
-        Interpolation::PillowBicubic => unreachable!("handled above"),
+        Interpolation::PillowBicubic | Interpolation::PillowLanczos => {
+            unreachable!("handled above")
+        }
         Interpolation::Bicubic => FilterType::CatmullRom,
         Interpolation::Bilinear => FilterType::Triangle,
         Interpolation::Lanczos3 => FilterType::Lanczos3,

@@ -1598,6 +1598,7 @@ fn parse_interpolation(value: Option<&str>) -> anyhow::Result<Interpolation> {
     match value.unwrap_or("bicubic") {
         "bicubic" => Ok(Interpolation::Bicubic),
         "pillow_bicubic" => Ok(Interpolation::PillowBicubic),
+        "pillow_lanczos" => Ok(Interpolation::PillowLanczos),
         "bilinear" => Ok(Interpolation::Bilinear),
         "lanczos" | "lanczos3" => Ok(Interpolation::Lanczos3),
         other => anyhow::bail!("unsupported image interpolation '{other}'"),
@@ -1659,6 +1660,7 @@ fn preprocessing_from_metadata(
     {
         "bicubic" => Interpolation::Bicubic,
         "pillow_bicubic" => Interpolation::PillowBicubic,
+        "pillow_lanczos" => Interpolation::PillowLanczos,
         "bilinear" => Interpolation::Bilinear,
         "lanczos" | "lanczos3" => Interpolation::Lanczos3,
         other => anyhow::bail!("unsupported image interpolation '{other}'"),
