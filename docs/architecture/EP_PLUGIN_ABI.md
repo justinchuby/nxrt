@@ -80,6 +80,9 @@ stateless generation or committed-batch streaming.
 Authored decoders may declare INT64 position IDs `[1, query]` and a
 one-element INT64 logits index. The Engine binds one sequence, passes absolute
 positions, and requests the final logits row of each chunk.
+An authored INT64 attention-mask input `[1, past+query]` receives the canonical
+text visibility mask for the complete prefix at each chunk. This route does
+not accept request-static or routed overrides to generated mask inputs.
 An authored symbolic decoder may also declare a query-aligned FP32 hidden
 output `[1, query, features]`, independent of logits selection. Generation
 keeps it on Device outside the KV carry. The existing embedding API reads the

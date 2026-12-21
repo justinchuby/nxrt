@@ -142,6 +142,24 @@ impl NativeDecodeSession {
             if let Some(slot) = hidden_slot {
                 hidden_width = Some(query_aligned_hidden_width(&outputs[slot], *query)?);
             }
+            ensure!(
+                self.step_input_name(NativeStepInputSource::AttentionMask)
+                    == io.attention_mask_input.as_deref(),
+                "symbolic CUDA prefill requires the authored AttentionMask role to name its exact generated mask input; remove ambiguous input roles"
+            );
+            for input in self.session.inputs() {
+                ensure!(
+                    usize::from(self.kv_inputs.contains(&input.name))
+                        + self
+                            .step_inputs
+                            .iter()
+                            .filter(|binding| binding.name == input.name)
+                            .count()
+                        == 1,
+                    "symbolic CUDA input '{}' needs exactly one generated or recurrent binding; declare its role or select Host for routed inputs",
+                    input.name
+                );
+            }
             for binding in &self.step_inputs {
                 let input = self
                     .session
@@ -160,9 +178,12 @@ impl NativeDecodeSession {
                     ) => {
                         growth.bind(*rows, CursorExtent::Query, &binding.name)?;
                     }
+                    (NativeStepInputSource::AttentionMask, _, _) => {
+                        bind_causal_mask_extent(&mut growth, input)?;
+                    }
                     (NativeStepInputSource::LogitsIndices, DataType::Int64, [Dim::Static(1)]) => {}
                     _ => anyhow::bail!(
-                        "symbolic CUDA prefill cannot bind '{}' ({:?}, {:?} {:?}); use INT64 token/position ports [1, query] and optionally a one-element INT64 last-logit index",
+                        "symbolic CUDA prefill cannot bind '{}' ({:?}, {:?} {:?}); use INT64 token/position ports [1, query], an optional mask [1, past+query] or one-element INT64 last-logit index",
                         binding.name,
                         binding.source,
                         input.dtype,
@@ -484,6 +505,20 @@ fn resident_host_input_bytes<'a>(
     let (_, tensor) = tensors.iter().find(|(name, _)| name == port)
         .with_context(|| format!("trusted Device decoder input '{port}' has no Host value; check decoder I/O metadata"))?;
     Ok(tensor.try_as_host_bytes()?)
+}
+
+fn bind_causal_mask_extent(growth: &mut Growth, mask: &nxrt_session::IoMeta) -> anyhow::Result<()> {
+    let (DataType::Int64, [Dim::Static(1), Dim::Symbolic(total)]) =
+        (mask.dtype, mask.shape.as_slice())
+    else {
+        anyhow::bail!(
+            "symbolic CUDA mask '{}' has {:?} {:?}; export INT64 [1, past+query] with a symbolic total extent",
+            mask.name,
+            mask.dtype,
+            mask.shape
+        );
+    };
+    growth.bind(*total, CursorExtent::Present, &mask.name)
 }
 
 fn query_aligned_hidden_width(
@@ -913,6 +948,44 @@ mod tests {
             growth.invocation(3, 5),
             [(query, 2), (past, 3), (present, 5)].into()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn symbolic_cuda_mask_uses_the_full_prefix_not_just_the_current_chunk() -> anyhow::Result<()> {
+        let mut graph = nxrt_ir::Graph::new();
+        let query = graph.intern_symbol("query");
+        let past = graph.intern_symbol("past");
+        let total = graph.intern_symbol("total");
+        let mut growth = Growth::default();
+        growth.bind(query, CursorExtent::Query, "ids")?;
+        growth.bind(past, CursorExtent::Past, "past")?;
+        let mut mask = nxrt_session::IoMeta {
+            name: "mask".into(),
+            dtype: DataType::Int64,
+            shape: vec![Dim::Static(1), Dim::Symbolic(total)],
+        };
+        bind_causal_mask_extent(&mut growth, &mask)?;
+        assert_eq!(growth.invocation(0, 5)[&total], 5);
+        assert_eq!(growth.invocation(5, 7)[&total], 7);
+        assert_eq!(growth.invocation(7, 8)[&total], 8);
+        for symbol in [query, past] {
+            mask.shape[1] = Dim::Symbolic(symbol);
+            let error = bind_causal_mask_extent(&mut growth, &mask).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("conflicting query, past or present extents")
+            );
+        }
+        mask.shape[1] = Dim::Static(8);
+        assert!(bind_causal_mask_extent(&mut growth, &mask).is_err());
+        mask.shape[1] = Dim::Symbolic(total);
+        mask.dtype = DataType::Bool;
+        assert!(bind_causal_mask_extent(&mut growth, &mask).is_err());
+        mask.dtype = DataType::Int64;
+        mask.shape.push(Dim::Static(1));
+        assert!(bind_causal_mask_extent(&mut growth, &mask).is_err());
         Ok(())
     }
 
