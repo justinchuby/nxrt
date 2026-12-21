@@ -250,7 +250,7 @@ mod cuda_impl {
             .collect();
         entries.extend(crate::fixed_pair_replay::profile_descriptor(
             configured_native,
-            ep.fixed_pair_replay,
+            ep.fixed_pair_replay.is_some(),
         ));
         entries
     }
@@ -612,7 +612,7 @@ unsafe fn create_factories(
             let is_governed = governed.is_some();
             let fixed_pair_replay = per_factory_config
                 .as_ref()
-                .is_some_and(|cfg| cfg.fixed_pair_replay);
+                .is_some_and(|cfg| cfg.fixed_pair_replay.is_some());
             // Attempt to construct the CUDA EP. If no GPU is available, fail
             // closed with an actionable error.
             let (ep, stream_handle, entries, preflight, owned_capture_active) =
@@ -839,7 +839,7 @@ static WHEEL_SEARCH: std::sync::Mutex<WheelSearch> =
 pub(crate) struct PluginPreFactoryConfig {
     ordinal: Option<u32>,
     offload_policy: Option<nxrt_ep_api::offload::DeviceOffloadPolicy>,
-    fixed_pair_replay: bool,
+    fixed_pair_replay: Option<crate::fixed_pair_replay::Profile>,
 }
 
 #[cfg(feature = "cuda")]
@@ -847,7 +847,7 @@ static PLUGIN_CONFIG: std::sync::Mutex<PluginPreFactoryConfig> =
     std::sync::Mutex::new(PluginPreFactoryConfig {
         ordinal: None,
         offload_policy: None,
-        fixed_pair_replay: false,
+        fixed_pair_replay: None,
     });
 
 #[cfg(feature = "cuda")]
@@ -967,7 +967,7 @@ struct ParsedPreFactoryOptions {
     wheel_roots: Option<Vec<std::path::PathBuf>>,
     ordinal: Option<u32>,
     offload_pairs: Vec<(String, String)>,
-    fixed_pair_replay: bool,
+    fixed_pair_replay: Option<crate::fixed_pair_replay::Profile>,
 }
 
 /// Parse and eagerly validate `cuda.wheel_search_paths`, `cuda.device_ordinal`,
@@ -1012,12 +1012,16 @@ unsafe fn parse_cuda_plugin_kv_pairs(
                 .map_err(|_| format!("{caller}: invalid cuda.device_ordinal '{value_str}'"))?;
             parsed.ordinal = Some(ordinal);
         } else if key_str == "cuda.fixed_pair_replay" {
-            if parsed.fixed_pair_replay || value_str != "1" {
-                return Err(format!(
-                    "{caller}: private cuda.fixed_pair_replay requires exactly one explicit value of 1"
-                ));
-            }
-            parsed.fixed_pair_replay = true;
+            use crate::fixed_pair_replay::Profile;
+            parsed.fixed_pair_replay = match (parsed.fixed_pair_replay, value_str) {
+                (None, "1") => Some(Profile::ByQueryShape),
+                (None, "singleton-flash") => Some(Profile::SingletonFlash),
+                _ => {
+                    return Err(format!(
+                        "{caller}: private cuda.fixed_pair_replay requires exactly one value: 1 or singleton-flash"
+                    ));
+                }
+            };
         } else if key_str.starts_with("cuda.offload.") {
             let applied = probe
                 .apply_configure_pair(key_str, value_str)
@@ -1075,7 +1079,7 @@ pub unsafe extern "C" fn nxrt_ep_configure_v1(
         else {
             return 1;
         };
-        if parsed.fixed_pair_replay {
+        if parsed.fixed_pair_replay.is_some() {
             return 1; // Never enable the retained profile on the shared image.
         }
 
@@ -1479,7 +1483,8 @@ pub unsafe extern "C" fn nxrt_ep_create_configured_factory_v1(
             );
         }
     };
-    if parsed.fixed_pair_replay && (governed.is_null() || !unsafe { native_replay_host(api_base) })
+    if parsed.fixed_pair_replay.is_some()
+        && (governed.is_null() || !unsafe { native_replay_host(api_base) })
     {
         return create_status_for_api_base(
             api_base,
@@ -3049,37 +3054,62 @@ mod tests {
 
     #[test]
     fn fixed_pair_selector_is_private_to_the_governed_native_factory() {
+        use crate::fixed_pair_replay::Profile;
         let key = c"cuda.fixed_pair_replay".as_ptr();
-        let value = c"1".as_ptr();
         let api = nxrt_ep_api::abi::host_ort_api_base();
         let mut out = std::ptr::null_mut();
         // SAFETY: the Native API is process-static and the strings/output
-        // remain live. Both rejected configurations return before GPU setup.
+        // remain live. Rejected configurations return before GPU setup.
         unsafe {
             assert!(super::native_replay_host(api));
-            assert_eq!(super::nxrt_ep_configure_v1(&key, &value, 1), 1);
-            let status = super::nxrt_ep_create_configured_factory_v1(
-                std::ptr::null(),
-                c"cuda_ep".as_ptr(),
-                api,
-                &key,
-                &value,
-                1,
-                &mut out,
-            );
-            let error = nxrt_ep_api::abi::check_host_status(
-                std::path::Path::new("fixed pair selector"),
-                "configured factory",
-                status,
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(error.contains("Device governor"), "{error}");
-            assert!(out.is_null());
+            for (value, expected) in [
+                (c"1", Profile::ByQueryShape),
+                (c"singleton-flash", Profile::SingletonFlash),
+            ] {
+                let value = value.as_ptr();
+                assert_eq!(super::nxrt_ep_configure_v1(&key, &value, 1), 1);
+                let status = super::nxrt_ep_create_configured_factory_v1(
+                    std::ptr::null(),
+                    c"cuda_ep".as_ptr(),
+                    api,
+                    &key,
+                    &value,
+                    1,
+                    &mut out,
+                );
+                let error = nxrt_ep_api::abi::check_host_status(
+                    std::path::Path::new("fixed pair selector"),
+                    "configured factory",
+                    status,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(error.contains("Device governor"), "{error}");
+                assert!(out.is_null());
+                assert_eq!(
+                    super::parse_cuda_plugin_kv_pairs(&key, &value, 1, "configured factory")
+                        .unwrap()
+                        .fixed_pair_replay,
+                    Some(expected),
+                );
+            }
             assert!(
-                super::parse_cuda_plugin_kv_pairs(&key, &value, 1, "configured factory")
-                    .unwrap()
-                    .fixed_pair_replay
+                super::parse_cuda_plugin_kv_pairs(
+                    &key,
+                    &c"flash".as_ptr(),
+                    1,
+                    "configured factory"
+                )
+                .is_err()
+            );
+            assert!(
+                super::parse_cuda_plugin_kv_pairs(
+                    [key, key].as_ptr(),
+                    [c"1".as_ptr(), c"singleton-flash".as_ptr()].as_ptr(),
+                    2,
+                    "configured factory",
+                )
+                .is_err()
             );
         }
     }

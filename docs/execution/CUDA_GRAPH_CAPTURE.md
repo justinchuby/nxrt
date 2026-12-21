@@ -59,13 +59,16 @@ position against a separate live cursor; it uses no adapter scratch and exposes
 only Y to the Host. The Native invocation publishes the next K/V pair only
 after Device completion, leaving the inactive tail outside the valid prefix.
 
-This opt-in path is distinct from decoder-wide capture. The singleton plan uses
-**row attention**, not Flash. A fixed multi-row plan requires the warp-tiled
-masked Flash prefill kernel, not the row kernel or a variant needing opt-in
-dynamic shared memory. The physical query shape is fixed for that plan, while
-its live K/V extent advances independently of the per-row mask. There is no
-prefill-to-decode plan transition, production Qwen enablement, or change to
-default or external ORT behavior.
+This opt-in path is distinct from decoder-wide capture. The private configured
+selector `cuda.fixed_pair_replay=1` keeps **row attention** for singleton
+queries and requires warp-tiled masked Flash for a fixed multi-row plan. The
+separate private value `singleton-flash` requires one query row and the
+warp-tiled Flash kernel on the same canonical mask and external FP16 binding,
+with no row or eager fallback. Neither Flash mode needs opt-in dynamic shared
+memory. The physical query shape is fixed for the plan, while its live K/V
+extent advances independently of the per-row mask. There is no prefill-to-decode
+plan transition, production Qwen enablement, or change to default or external
+ORT behavior.
 
 To reproduce on Linux with CUDA 13 and an idle NVIDIA GPU, build the trusted
 cdylib and the fixture separately. The `gpu-tests` feature enables the fixture's
@@ -105,9 +108,23 @@ passing node trace, two graph executables alternate over four launches. Each
 runs the paired append, control preparation, then masked Flash prefill; the
 issuing stream fences before Host readback. The fixture should show no eager
 math kernels or device-to-device copies. It checks correctness and replay, not
-throughput or injected hardware/completion failures. The separate
+throughput or injected hardware/completion failures. To exercise the one-row
+Flash plan instead, select `configured_cuda_fixed_pair_replays_singleton_masked_flash`.
+It starts with one live key and advances to capacity 18, crossing the 16-key
+tile boundary while reusing both banks. A canonical accepted row always includes
+its current key. This fixture uses the `d128` Flash entry; it does not qualify
+the wider `d256` entry. The related
+`configured_cuda_fixed_pair_replays_singleton_masked_flash_nonfinite` fixture
+checks visible NaN and signed infinity components when their weights underflow
+in a tile or after the row maximum changes, and when a nonzero subnormal
+weight would round to zero only due to the half scaling. The singleton Flash
+profile classifies those components against the final Flash normalization,
+independently of its half-scaled finite accumulator. The scalar CPU oracle uses
+the authored graph's exact K/V updates and active prefix, without the SIMD zero-weight
+shortcut. The separate `configured_cuda_fixed_pair_row_nonfinite_oracle` uses
+the same inputs on the row profile for the equivalent cases. The original
 `configured_cuda_fixed_pair_replays_closed_mixed_attention` fixture covers the
-singleton plan.
+original singleton row plan.
 
 ## Replay lifetime
 

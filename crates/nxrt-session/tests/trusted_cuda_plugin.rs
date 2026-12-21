@@ -164,7 +164,7 @@ fn fixed_pair_prefill_source_uses_distinct_prefixes_per_query()
 fn configured_cuda_fixed_pair_replays_closed_mixed_attention()
 -> Result<(), Box<dyn std::error::Error>> {
     use fixed_pair_source::{CACHE, ROW};
-    check_configured_fixed_pair_replay(ROW[2], CACHE[2], 5)
+    check_configured_fixed_pair_replay("1", ROW[2], CACHE[2], 5, false)
 }
 
 #[test]
@@ -173,16 +173,196 @@ fn configured_cuda_fixed_pair_replays_masked_flash_prefill()
 -> Result<(), Box<dyn std::error::Error>> {
     use fixed_pair_source::{PREFILL_CACHE, PREFILL_ROWS};
     check_configured_fixed_pair_replay(
+        "1",
         PREFILL_ROWS,
         PREFILL_CACHE[2],
         PREFILL_CACHE[2] / PREFILL_ROWS,
+        false,
     )
 }
 
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn configured_cuda_fixed_pair_replays_singleton_masked_flash()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{ROW, SINGLETON_FLASH_CAPACITY};
+    check_configured_fixed_pair_replay(
+        "singleton-flash",
+        ROW[2],
+        SINGLETON_FLASH_CAPACITY,
+        SINGLETON_FLASH_CAPACITY,
+        false,
+    )
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn configured_cuda_fixed_pair_replays_singleton_masked_flash_nonfinite()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_fixed_pair_exceptional_values("singleton-flash")
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn configured_cuda_fixed_pair_row_nonfinite_oracle() -> Result<(), Box<dyn std::error::Error>> {
+    check_fixed_pair_exceptional_values("1")
+}
+
+fn check_fixed_pair_exceptional_values(profile: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{ROW, SINGLETON_FLASH_CAPACITY};
+    check_configured_fixed_pair_replay(
+        profile,
+        ROW[2],
+        SINGLETON_FLASH_CAPACITY,
+        SINGLETON_FLASH_CAPACITY,
+        true,
+    )
+}
+
+fn fixed_pair_exceptional_data(pos: i64) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    const P: f32 = f32::INFINITY;
+    const N: f32 = f32::NAN;
+    const M: f32 = f32::NEG_INFINITY;
+    match pos {
+        0 => ([0.; 4], [N, 1., P, M], [0., 0., 0., 1.]),
+        // Head 1 has two live infinities of the same sign in each channel;
+        // only the lower-logit weight rounds to zero.
+        1 => ([400., 0., 400., 0.], [3., 5., P, M], [1., 0., 1., 0.]),
+        // Head 0's logit gap is about 103.38: the final weight is the least
+        // positive FP32 subnormal, but half of it rounds to zero.
+        2 => ([0.; 4], [7., P, 3., -3.], [0.3655, 0., 0., 1.]),
+        3 => ([0.; 4], [0., M, 4., -4.], [0., 0., 0., 1.]),
+        16 => ([0., 0., 0., 20.], [1.; 4], [0., 0., 0., 1.]),
+        17 => ([0., 0., 0., 400.], [2.; 4], [0., 0., 0., 1.]),
+        _ => ([0.; 4], [1.; 4], [0., 0., 0., 1.]),
+    }
+}
+
+fn fixed_pair_scalar_y(carries: &[Tensor], q: &[f32], live: usize, capacity: usize) -> [f32; 4] {
+    use nxrt_ep_cpu::kernels::sdpa::{
+        NoBias, NoMask, ScaleMode, SdpaConfig, SdpaTensors, sdpa_f32_scalar,
+    };
+    // The authored CPU TensorScatters supply the physical carries. The
+    // canonical mask admits [0, live) in each head. Run the independent
+    // scalar P*V on that region, not the CPU SIMD zero-weight shortcut.
+    let prefix = |tensor: &Tensor| {
+        tensor
+            .as_bytes()
+            .chunks_exact(capacity * 4)
+            .flat_map(|head| head[..live * 4].chunks_exact(2))
+            .map(|pair| half::f16::from_le_bytes(pair.try_into().unwrap()).to_f32())
+            .collect::<Vec<_>>()
+    };
+    let k = prefix(&carries[0]);
+    let v = prefix(&carries[1]);
+    let mut y = [0.; 4];
+    sdpa_f32_scalar(
+        &SdpaTensors {
+            q,
+            k: &k,
+            v: &v,
+            batch: 1,
+            num_heads: 2,
+            num_kv_heads: 2,
+            q_seq: 1,
+            kv_seq: live,
+            head_size: 2,
+            v_head_size: 2,
+        },
+        &SdpaConfig {
+            scale: ScaleMode::SplitSqrt(2_f32.sqrt().recip()),
+            softcap: None,
+            causal: false,
+            past_seq: 0,
+            causal_fill: f32::NEG_INFINITY,
+        },
+        &NoBias,
+        &NoMask,
+        &mut y,
+        None,
+    );
+    y
+}
+
+fn assert_fixed_pair_values(actual: &[f32], expected: &[f32], live: usize, source: &str) {
+    assert_eq!(actual.len(), expected.len());
+    for (channel, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+        assert!(
+            if b.is_nan() {
+                a.is_nan()
+            } else if b.is_infinite() {
+                a == b
+            } else {
+                (a - b).abs() < 1e-5
+            },
+            "{source}: live={live}, channel={channel}: actual={a}, expected={b}"
+        );
+    }
+}
+
+fn fixed_pair_exceptional_expected(live: usize) -> [f32; 4] {
+    const P: f32 = f32::INFINITY;
+    const N: f32 = f32::NAN;
+    const M: f32 = f32::NEG_INFINITY;
+    match live {
+        1 => [N, 1., P, M],
+        2 => [N, 5., N, N], // Same-tile underflow for visible NaN and both infinity signs.
+        3 => [N, P, P, M],
+        4..=17 => [N, N, P, M], // Mixed signs in head 0; head 1 survives the first rescale.
+        18 => [N, N, N, N],     // The later tile pushes head 1's infinite values to zero weight.
+        _ => unreachable!("expected classes only cover the capacity-18 singleton fixture"),
+    }
+}
+
+fn fixed_pair_f16(data: &[f32]) -> Vec<u8> {
+    data.iter()
+        .flat_map(|x| half::f16::from_f32(*x).to_le_bytes())
+        .collect()
+}
+
+#[test]
+fn fixed_pair_singleton_nonfinite_scalar_oracle_uses_authored_carries()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{ROW, SINGLETON_FLASH_CAPACITY as CAP, authored_fixed};
+    let cache = [1, 2, CAP, 2];
+    let zero = vec![0; cache.iter().product::<usize>() * 2];
+    let mut pk = Tensor::from_raw(DataType::Float16, cache.to_vec(), &zero)?;
+    let mut pv = Tensor::from_raw(DataType::Float16, cache.to_vec(), &zero)?;
+    let mut reference = InferenceSession::from_graph(authored_fixed(0, false, 1, CAP))?;
+    for past in 0..CAP {
+        let pos = i64::try_from(past)?;
+        let (key, val, query) = fixed_pair_exceptional_data(pos);
+        let uk = Tensor::from_raw(DataType::Float16, ROW.to_vec(), &fixed_pair_f16(&key))?;
+        let uv = Tensor::from_raw(DataType::Float16, ROW.to_vec(), &fixed_pair_f16(&val))?;
+        let q = Tensor::from_f32(&ROW, &query)?;
+        let positions = Tensor::from_i64(&[1, 1], &[pos])?;
+        let mut want = reference.run(&[
+            ("pk", &pk),
+            ("pv", &pv),
+            ("uk", &uk),
+            ("uv", &uv),
+            ("q", &q),
+            ("position_ids", &positions),
+        ])?;
+        let live = past + 1;
+        assert_fixed_pair_values(
+            &fixed_pair_scalar_y(&want[..2], &query, live, CAP),
+            &fixed_pair_exceptional_expected(live),
+            live,
+            "authored scalar oracle vs IEEE classes",
+        );
+        pk = want.remove(0);
+        pv = want.remove(0);
+    }
+    Ok(())
+}
+
 fn check_configured_fixed_pair_replay(
+    profile: &str,
     query_rows: usize,
     capacity: usize,
     steps: usize,
+    exceptional: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use fixed_pair_source::authored_fixed;
     use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginOutputDisposition, PluginSessionOptions};
@@ -210,7 +390,7 @@ fn check_configured_fixed_pair_replay(
         let cfg = if retained {
             PluginSessionOptions::new([(
                 "nxrt.pre_factory.cuda.fixed_pair_replay".into(),
-                "1".into(),
+                profile.into(),
             )])?
         } else {
             PluginSessionOptions::default()
@@ -270,11 +450,7 @@ fn check_configured_fixed_pair_replay(
     let invocation = artifact.kernel().prepare_device_invocation(&dispositions)?;
     let mut replay = invocation.prepare_fixed_pair_replay(&HashMap::new(), &pairs)?;
     let mut reference = InferenceSession::from_graph(source)?;
-    let f16 = |data: &[f32]| {
-        data.iter()
-            .flat_map(|x| half::f16::from_f32(*x).to_le_bytes())
-            .collect::<Vec<_>>()
-    };
+    let f16 = fixed_pair_f16;
     let cache = [1, 2, capacity, 2];
     let row = [1, 2, query_rows, 2];
     let zero = f16(&vec![0.; cache.iter().product()]);
@@ -301,30 +477,38 @@ fn check_configured_fixed_pair_replay(
                 })
                 .collect::<Vec<_>>()
         };
-        let k = f16(&values(|head, pos| {
-            if head == 0 {
-                [0.5 * (pos + 1.), -0.5]
-            } else {
-                [0.25, 0.75 * pos]
-            }
-        }));
-        let v = f16(&values(|head, pos| {
-            if head == 0 {
-                [1. + pos, 2. + pos]
-            } else {
-                [-2. - pos, 3. - pos]
-            }
-        }));
-        let q_bytes = values(|head, pos| {
-            if head == 0 {
-                [1. + 0.125 * pos, 0.5]
-            } else {
-                [-0.75, 0.25 - 0.125 * pos]
-            }
-        })
-        .into_iter()
-        .flat_map(f32::to_le_bytes)
-        .collect::<Vec<_>>();
+        let (k, v, query) = if exceptional {
+            let (k, v, q) = fixed_pair_exceptional_data(positions[0]);
+            (f16(&k), f16(&v), q.to_vec())
+        } else {
+            (
+                f16(&values(|head, pos| {
+                    if head == 0 {
+                        [0.5 * (pos + 1.), -0.5]
+                    } else {
+                        [0.25, 0.75 * pos]
+                    }
+                })),
+                f16(&values(|head, pos| {
+                    if head == 0 {
+                        [1. + pos, 2. + pos]
+                    } else {
+                        [-2. - pos, 3. - pos]
+                    }
+                })),
+                values(|head, pos| {
+                    if head == 0 {
+                        [1. + 0.125 * pos, 0.5]
+                    } else {
+                        [-0.75, 0.25 - 0.125 * pos]
+                    }
+                }),
+            )
+        };
+        let q_bytes = query
+            .iter()
+            .flat_map(|p| p.to_le_bytes())
+            .collect::<Vec<_>>();
         let pos = encode_positions(&positions);
         let mut inputs = vec![None; 6];
         for (port, data) in [
@@ -366,15 +550,28 @@ fn check_configured_fixed_pair_replay(
         ])?;
         let values = got[out_slot("y")].as_deref().unwrap();
         assert_eq!(values.len(), want[2].as_bytes().len());
-        for (actual, expected) in values
-            .chunks_exact(4)
-            .zip(want[2].as_bytes().chunks_exact(4))
-        {
-            let a = f32::from_ne_bytes(actual.try_into().unwrap());
-            let b = f32::from_ne_bytes(expected.try_into().unwrap());
-            assert!(
-                (a - b).abs() < 1e-5,
-                "prefix {past}: CUDA {a}, authored {b}"
+        let decode = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(4)
+                .map(|p| f32::from_ne_bytes(p.try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let actual = decode(values);
+        if exceptional {
+            let expected = fixed_pair_scalar_y(&want[..2], &query, live, capacity);
+            assert_fixed_pair_values(
+                &expected,
+                &fixed_pair_exceptional_expected(live),
+                live,
+                "scalar oracle vs IEEE classes",
+            );
+            assert_fixed_pair_values(&actual, &expected, live, "CUDA exceptional vs scalar");
+        } else {
+            assert_fixed_pair_values(
+                &actual,
+                &decode(want[2].as_bytes()),
+                live,
+                "CUDA vs authored CPU Y",
             );
         }
         #[cfg(feature = "gpu-tests")]

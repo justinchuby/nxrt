@@ -1033,7 +1033,7 @@ extern "C" __global__ void attention_combine(
 // 32-lane row accesses into bank-conflict-free shared memory (stride MAX_D+4).
 // Supports f32/f16/bf16, 3D/4D Q/K/V/Y, GQA, causal/window tile skipping,
 // softcap, pad_limits, offsets, dev_len, and all ONNX mask kinds/ranks.
-template <int MAX_D>
+template <int MAX_D, bool PRESERVE_LIVE_NONFINITE>
 __device__ __forceinline__ void attention_flash_prefill_impl(
     const void* q, const void* key, const void* value,
     const void* mask, void* y,
@@ -1144,6 +1144,8 @@ __device__ __forceinline__ void attention_flash_prefill_impl(
       : ((b * q_heads + qh) * q_seq + qi) * head_size;
   float q_reg[PER_LANE];
   float o_reg[PER_LANE];
+  unsigned int exceptional[PER_LANE];
+  float min_inf_logit[PER_LANE];
   #pragma unroll
   for (int r = 0; r < PER_LANE; ++r) {
     const unsigned long long p = (unsigned long long)lane + (unsigned long long)r * 32ULL;
@@ -1151,6 +1153,10 @@ __device__ __forceinline__ void attention_flash_prefill_impl(
         ? (load_float(q, qoff + p, dtype) * sqrt_scale)
         : 0.0f;
     o_reg[r] = 0.0f;
+    if (PRESERVE_LIVE_NONFINITE) {
+      exceptional[r] = 0;
+      min_inf_logit[r] = -NEG_INF;
+    }
   }
   float m_i = NEG_INF;
   float l_i = 0.0f;
@@ -1171,15 +1177,20 @@ __device__ __forceinline__ void attention_flash_prefill_impl(
       const int kj = warp + pass * 8;
       if (kj < tile_len) {
         const unsigned long long j = tile_j + (unsigned long long)kj;
+        // The special profile has exactly one query row. Only load its
+        // visible tile keys; the CTA range already excludes the inactive tail.
+        const bool visible = !PRESERVE_LIVE_NONFINITE ||
+            mask_bias(mask, mask_kind, mask_rank, md0, md1, md2, md3,
+                      b, qh, 0, j, total_seq) != NEG_INF;
         const unsigned long long koff = kv_base + j * head_size;
         const unsigned long long voff = v_base + j * v_head_size;
         #pragma unroll
         for (int r = 0; r < PER_LANE; ++r) {
           const unsigned long long p = (unsigned long long)lane + (unsigned long long)r * 32ULL;
-          k_sh[kj][p] = (p < head_size)
+          k_sh[kj][p] = (visible && p < head_size)
               ? (load_float(key, koff + p, kv_dtype) * sqrt_scale)
               : 0.0f;
-          v_sh[kj][p] = (p < v_head_size)
+          v_sh[kj][p] = (visible && p < v_head_size)
               ? load_float(value, voff + p, kv_dtype)
               : 0.0f;
         }
@@ -1207,6 +1218,7 @@ __device__ __forceinline__ void attention_flash_prefill_impl(
       }
 
       // 16-lane parallel softcap + causal/window/pad + attention mask.
+      bool visible = false;
       if (lane < tile_len) {
         const unsigned long long j = tile_j + (unsigned long long)lane;
         if (j < row_begin || j >= row_end) {
@@ -1215,8 +1227,28 @@ __device__ __forceinline__ void attention_flash_prefill_impl(
           if (softcap != 0.0f) {
             my_s = softcap * tanhf(my_s / softcap);
           }
-          my_s += mask_bias(mask, mask_kind, mask_rank, md0, md1, md2, md3,
-                            b, qh, qi, j, total_seq);
+          const float bias = mask_bias(mask, mask_kind, mask_rank, md0, md1, md2, md3,
+                                       b, qh, qi, j, total_seq);
+          visible = bias != NEG_INF;
+          my_s = PRESERVE_LIVE_NONFINITE && !visible ? NEG_INF : my_s + bias;
+        }
+      }
+
+      if (PRESERVE_LIVE_NONFINITE) {
+        const unsigned int visible_keys = __ballot_sync(0xffffffffu, visible);
+        for (int kj = 0; kj < tile_len; ++kj) {
+          if ((visible_keys & (1u << kj)) == 0) continue;
+          const float logit = __shfl_sync(0xffffffffu, my_s, kj);
+          #pragma unroll
+          for (int r = 0; r < PER_LANE; ++r) {
+            const float vv = v_sh[kj][lane + r * 32];
+            if (isnan(vv)) {
+              exceptional[r] |= 1u;
+            } else if (isinf(vv)) {
+              exceptional[r] |= vv > 0.0f ? 2u : 4u;
+              min_inf_logit[r] = fminf(min_inf_logit[r], logit);
+            }
+          }
         }
       }
 
@@ -1264,7 +1296,10 @@ __device__ __forceinline__ void attention_flash_prefill_impl(
           if (p_kj != 0.0f) {
             #pragma unroll
             for (int r = 0; r < PER_LANE; ++r) {
-              o_reg[r] = fmaf(p_kj, v_sh[kj][lane + r * 32], o_reg[r]);
+              const float vv = v_sh[kj][lane + r * 32];
+              if (!PRESERVE_LIVE_NONFINITE || isfinite(vv)) {
+                o_reg[r] = fmaf(p_kj, vv, o_reg[r]);
+              }
             }
           }
         }
@@ -1284,8 +1319,21 @@ __device__ __forceinline__ void attention_flash_prefill_impl(
       const unsigned long long c = (unsigned long long)lane + (unsigned long long)r * 32ULL;
       if (c < v_head_size) {
         float out_v;
-        if (row_has_nan) {
+        if (row_has_nan || (PRESERVE_LIVE_NONFINITE && isnan(l_i))) {
           out_v = nan_val;
+        } else if (PRESERVE_LIVE_NONFINITE && exceptional[r] != 0u) {
+          // Defer infinities until the final normalization. A later tile can
+          // drive a previously nonzero weight to zero, and the half-scaled
+          // online accumulator is not the final probability. The smallest
+          // visible infinite-value logit suffices to detect any zero weight.
+          const float p = l_i > 0.0f
+              ? expf(min_inf_logit[r] - m_i) * (1.0f / l_i)
+              : 0.0f;
+          if ((exceptional[r] & 1u) || exceptional[r] == 6u || !(p > 0.0f)) {
+            out_v = nan_val;
+          } else {
+            out_v = exceptional[r] == 2u ? -NEG_INF : NEG_INF;
+          }
         } else if (isfinite(o_reg[r]) && fabsf(o_reg[r]) > half_flt_max) {
           out_v = copysignf(3.4028234663852886e38f, o_reg[r]);
         } else {
@@ -1297,53 +1345,32 @@ __device__ __forceinline__ void attention_flash_prefill_impl(
   }
 }
 
-extern "C" __global__ void attention_flash_prefill_d128(
-    const void* q, const void* key, const void* value,
-    const void* mask, void* y,
-    const long long* offsets, const long long* pad_limits, long long default_offset,
-    unsigned long long batch, unsigned long long q_heads, unsigned long long q_seq,
-    unsigned long long kv_heads, unsigned long long total_seq_arg,
-    unsigned long long cap,
-    unsigned long long head_size, unsigned long long v_head_size,
-    unsigned long long group,
-    int dtype, int kv_dtype, int q_is_3d, int out_is_3d, int is_causal,
-    float sqrt_scale, float softcap,
-    int mask_kind, int mask_rank,
-    unsigned long long md0, unsigned long long md1,
-    unsigned long long md2, unsigned long long md3,
-    const int* dev_len,
-    long long window_left, long long window_right) {
-  attention_flash_prefill_impl<128>(
-      q, key, value, mask, y, offsets, pad_limits, default_offset,
-      batch, q_heads, q_seq, kv_heads, total_seq_arg, cap,
-      head_size, v_head_size, group, dtype, kv_dtype, q_is_3d, out_is_3d, is_causal,
-      sqrt_scale, softcap, mask_kind, mask_rank, md0, md1, md2, md3,
-      dev_len, window_left, window_right);
+#define WARP_FLASH_ENTRY(name, max_d, preserve_live_nonfinite)                       \
+extern "C" __global__ void name(                                                    \
+    const void* q, const void* key, const void* value, const void* mask, void* y,     \
+    const long long* offsets, const long long* pad_limits, long long default_offset,  \
+    unsigned long long batch, unsigned long long q_heads, unsigned long long q_seq,  \
+    unsigned long long kv_heads, unsigned long long total_seq_arg,                    \
+    unsigned long long cap, unsigned long long head_size,                            \
+    unsigned long long v_head_size, unsigned long long group,                        \
+    int dtype, int kv_dtype, int q_is_3d, int out_is_3d, int is_causal,                 \
+    float sqrt_scale, float softcap, int mask_kind, int mask_rank,                    \
+    unsigned long long md0, unsigned long long md1,                                   \
+    unsigned long long md2, unsigned long long md3,                                   \
+    const int* dev_len, long long window_left, long long window_right) {              \
+  attention_flash_prefill_impl<max_d, preserve_live_nonfinite>(                      \
+      q, key, value, mask, y, offsets, pad_limits, default_offset,                     \
+      batch, q_heads, q_seq, kv_heads, total_seq_arg, cap,                             \
+      head_size, v_head_size, group, dtype, kv_dtype, q_is_3d, out_is_3d, is_causal,    \
+      sqrt_scale, softcap, mask_kind, mask_rank, md0, md1, md2, md3,                   \
+      dev_len, window_left, window_right);                                            \
 }
 
-extern "C" __global__ void attention_flash_prefill_d256(
-    const void* q, const void* key, const void* value,
-    const void* mask, void* y,
-    const long long* offsets, const long long* pad_limits, long long default_offset,
-    unsigned long long batch, unsigned long long q_heads, unsigned long long q_seq,
-    unsigned long long kv_heads, unsigned long long total_seq_arg,
-    unsigned long long cap,
-    unsigned long long head_size, unsigned long long v_head_size,
-    unsigned long long group,
-    int dtype, int kv_dtype, int q_is_3d, int out_is_3d, int is_causal,
-    float sqrt_scale, float softcap,
-    int mask_kind, int mask_rank,
-    unsigned long long md0, unsigned long long md1,
-    unsigned long long md2, unsigned long long md3,
-    const int* dev_len,
-    long long window_left, long long window_right) {
-  attention_flash_prefill_impl<256>(
-      q, key, value, mask, y, offsets, pad_limits, default_offset,
-      batch, q_heads, q_seq, kv_heads, total_seq_arg, cap,
-      head_size, v_head_size, group, dtype, kv_dtype, q_is_3d, out_is_3d, is_causal,
-      sqrt_scale, softcap, mask_kind, mask_rank, md0, md1, md2, md3,
-      dev_len, window_left, window_right);
-}
+WARP_FLASH_ENTRY(attention_flash_prefill_d128, 128, false)
+WARP_FLASH_ENTRY(attention_flash_prefill_d256, 256, false)
+WARP_FLASH_ENTRY(attention_flash_singleton_d128, 128, true)
+WARP_FLASH_ENTRY(attention_flash_singleton_d256, 256, true)
+#undef WARP_FLASH_ENTRY
 
 // Register-tiled FlashAttention-2 prefill. One CTA covers NCOLS = 8*CPW
 // queries of one (batch, head). While scoring, each lane owns two keys of a
@@ -1857,6 +1884,7 @@ pub(crate) fn unsupported_reason(
 pub struct StandardAttentionKernel {
     runtime: Arc<CudaRuntime>,
     narrow_kv_storage: bool,
+    recorded_singleton_flash: bool,
     /// Explicit score scale; `None` → default `1/sqrt(head_size)`.
     scale: Option<f32>,
     is_causal: bool,
@@ -2109,6 +2137,67 @@ pub(crate) fn supports_recorded_external_prefill(
         && select_tiled_prefill(q_rows, width, width, u32::MAX).is_none()
 }
 
+pub(crate) fn supports_recorded_external_singleton_flash(q_heads: usize, width: usize) -> bool {
+    (1..=u16::MAX as usize).contains(&q_heads) && (1..=256).contains(&width)
+}
+
+#[derive(Clone, Copy)]
+struct FlashLaunch {
+    entry: &'static str,
+    tiled: Option<TiledPrefill>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_flash_launch(
+    batch: usize,
+    q_heads: usize,
+    q_seq: usize,
+    head_size: usize,
+    v_head_size: usize,
+    want_qk: bool,
+    tiled_budget: u32,
+    read_external: bool,
+    recorded_singleton_flash: bool,
+) -> Result<Option<FlashLaunch>> {
+    let tiled = if recorded_singleton_flash {
+        if !read_external
+            || batch != 1
+            || q_seq != 1
+            || head_size != v_head_size
+            || want_qk
+            || !supports_recorded_external_singleton_flash(q_heads, head_size)
+        {
+            return Err(EpError::KernelFailed(
+                "CUDA retained singleton Flash requires one masked FP32 query over an external FP16 K/V pair with equal head widths at most 256 and only Y; compile the supported fixed-pair geometry".into(),
+            ));
+        }
+        return Ok(Some(FlashLaunch {
+            entry: if head_size <= 128 {
+                "attention_flash_singleton_d128"
+            } else {
+                "attention_flash_singleton_d256"
+            },
+            tiled: None,
+        }));
+    } else if use_flash_prefill(
+        batch,
+        q_heads,
+        q_seq,
+        head_size,
+        v_head_size,
+        want_qk,
+        tiled_budget,
+    ) {
+        select_tiled_prefill(q_seq, head_size, v_head_size, tiled_budget)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(FlashLaunch {
+        entry: flash_prefill_entry(tiled, head_size, v_head_size),
+        tiled,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn std_attention_workspace_layout(
     batch: usize,
@@ -2178,7 +2267,7 @@ fn std_attention_workspace_layout(
 
 /// Report the exact governed composite scratch a default-domain `Attention`
 /// dispatch can materialize (#736), for prepare-only planning. When
-/// `use_flash_prefill` is true, tiled online-softmax prefill stages zero
+/// Flash is selected, tiled online softmax stages zero
 /// global score bytes; otherwise `attention_row` stages the
 /// `batch·q_heads·q_seq·total_seq` fp32 scores in device memory. Dense aliased
 /// K/V growth adds disjoint `present_*_expected·element_bytes` regions;
@@ -2198,6 +2287,7 @@ fn std_attention_workspace_requirement(
     output_slots: [bool; 4],
     outputs: &[OutputMetadata<'_>],
     tiled_budget: u32,
+    recorded_singleton_flash: bool,
 ) -> Result<WorkspaceRequirement> {
     let (Some(q), Some(k), Some(v)) = (inputs.first(), inputs.get(1), inputs.get(2)) else {
         return Ok(WorkspaceRequirement::NONE);
@@ -2340,7 +2430,7 @@ fn std_attention_workspace_requirement(
         .unwrap_or(0);
     let present_key_scratch = !output_slots[1] && !read_external;
     let present_value_scratch = !output_slots[2] && !read_external;
-    let stage_scores = !use_flash_prefill(
+    let stage_scores = select_flash_launch(
         batch,
         q_heads,
         q_seq,
@@ -2348,7 +2438,10 @@ fn std_attention_workspace_requirement(
         value_head_size,
         output_slots[3],
         tiled_budget,
-    );
+        read_external,
+        recorded_singleton_flash,
+    )?
+    .is_none();
     let layout = std_attention_workspace_layout(
         batch,
         q_heads,
@@ -2557,6 +2650,7 @@ impl StandardAttentionFactory {
         Ok(Box::new(StandardAttentionKernel {
             runtime: self.runtime.clone(),
             narrow_kv_storage,
+            recorded_singleton_flash: false,
             scale,
             is_causal,
             window: AttentionWindow::from_node(node, u64::from(self.since_version))?,
@@ -2859,10 +2953,14 @@ impl StandardAttentionKernel {
         Ok(())
     }
 
-    pub(crate) fn new_recorded_external(runtime: Arc<CudaRuntime>) -> Self {
+    pub(crate) fn new_recorded_external(
+        runtime: Arc<CudaRuntime>,
+        recorded_singleton_flash: bool,
+    ) -> Self {
         Self {
             runtime,
             narrow_kv_storage: true,
+            recorded_singleton_flash,
             scale: None,
             is_causal: false,
             window: AttentionWindow::default(),
@@ -2910,6 +3008,11 @@ impl StandardAttentionKernel {
         // invocation republishes readiness; errors cannot retain stale proof.
         let prior_signature = warm_state.take();
         let capturing = self.runtime.is_capturing()?;
+        if self.recorded_singleton_flash && !prepare_recording && !capturing {
+            return Err(EpError::KernelFailed(
+                "CUDA singleton Flash is available only in the retained fixed-pair recorder; use the configured Native Device replay plan".into(),
+            ));
+        }
         check_arity("Attention", inputs, outputs, 3, 7, 1)?;
         if outputs.len() > 4 {
             return Err(EpError::KernelFailed(format!(
@@ -3412,7 +3515,7 @@ impl StandardAttentionKernel {
             .runtime
             .capabilities()
             .max_shared_memory_per_block_optin();
-        let flash_prefill = use_flash_prefill(
+        let flash = select_flash_launch(
             batch,
             q_heads,
             q_seq,
@@ -3420,12 +3523,9 @@ impl StandardAttentionKernel {
             v_head_size,
             want_qk,
             tiled_budget,
-        );
-        let tiled = if flash_prefill {
-            select_tiled_prefill(q_seq, head_size, v_head_size, tiled_budget)
-        } else {
-            None
-        };
+            read_external,
+            self.recorded_singleton_flash,
+        )?;
         let workspace_layout = std_attention_workspace_layout(
             batch,
             q_heads,
@@ -3437,7 +3537,7 @@ impl StandardAttentionKernel {
             value_cap,
             v_head_size,
             element_bytes,
-            !flash_prefill,
+            flash.is_none(),
             stage_key,
             stage_value,
             present_key_out.is_none() && !read_external,
@@ -3481,14 +3581,12 @@ impl StandardAttentionKernel {
                     "CUDA recorded StorageAttention requires metadata preparation outside capture for the exact external FP16 binding".into(),
                 ));
             }
-            let entry = if q_seq == 1 {
-                "attention_row"
-            } else if flash_prefill && tiled.is_none() {
-                flash_prefill_entry(tiled, head_size, v_head_size)
-            } else {
-                return Err(EpError::KernelFailed(
+            let entry = match flash {
+                Some(FlashLaunch { entry, tiled: None }) => entry,
+                None if q_seq == 1 => "attention_row",
+                _ => return Err(EpError::KernelFailed(
                     "CUDA recorded StorageAttention prefill requires warp-tiled Flash without dynamic shared-memory configuration; use a supported fixed query geometry".into(),
-                ));
+                )),
             };
             for entry in ["prepare_nonpad_controls", entry] {
                 self.runtime
@@ -3807,8 +3905,7 @@ impl StandardAttentionKernel {
                     })
                 }
                 .map_err(|error| driver_err("launch attention_combine", error))?;
-            } else if flash_prefill {
-                let entry = flash_prefill_entry(tiled, head_size, v_head_size);
+            } else if let Some(FlashLaunch { entry, tiled }) = flash {
                 let func =
                     self.runtime
                         .nvrtc_function(ATTENTION_MODULE, ATTENTION_SOURCE, entry)?;
@@ -3949,6 +4046,7 @@ impl StandardAttentionKernel {
             self.runtime
                 .capabilities()
                 .max_shared_memory_per_block_optin(),
+            self.recorded_singleton_flash,
         )
     }
 }
@@ -4124,6 +4222,7 @@ mod alias_tests {
             window: AttentionWindow::default(),
             runtime: rt.clone(),
             narrow_kv_storage: true,
+            recorded_singleton_flash: false,
             scale: None,
             is_causal: true,
             q_num_heads: None,
@@ -4346,6 +4445,7 @@ mod alias_tests {
             window: AttentionWindow::default(),
             runtime: rt.clone(),
             narrow_kv_storage: false,
+            recorded_singleton_flash: false,
             scale: None,
             is_causal: true,
             q_num_heads: Some(heads),
@@ -4526,6 +4626,7 @@ mod alias_tests {
             window: AttentionWindow::default(),
             runtime: rt.clone(),
             narrow_kv_storage: kv != DataType::Float32,
+            recorded_singleton_flash: false,
             scale: None,
             is_causal: true,
             q_num_heads: Some(heads),
@@ -4720,6 +4821,7 @@ mod alias_tests {
             window: AttentionWindow::default(),
             runtime: rt.clone(),
             narrow_kv_storage: false,
+            recorded_singleton_flash: false,
             scale: None,
             is_causal: false,
             q_num_heads: Some(1),
@@ -4854,6 +4956,7 @@ mod alias_tests {
             window: AttentionWindow::default(),
             runtime: rt.clone(),
             narrow_kv_storage: false,
+            recorded_singleton_flash: false,
             scale: None,
             is_causal: false,
             q_num_heads: Some(1),
@@ -4911,6 +5014,7 @@ mod alias_tests {
         let make_kernel = || StandardAttentionKernel {
             runtime: rt.clone(),
             narrow_kv_storage: false,
+            recorded_singleton_flash: false,
             scale: None,
             is_causal: true,
             window: AttentionWindow::default(),
@@ -5105,6 +5209,7 @@ mod workspace_governance_tests {
             slots(count),
             &outputs,
             0,
+            false,
         )
     }
     // CPU-only unit tests (no GPU needed) for the governed default-domain
@@ -5113,6 +5218,57 @@ mod workspace_governance_tests {
     use super::*;
     use nxrt_ep_api::TensorMetadata;
     use nxrt_memory_api::MemoryRole;
+
+    #[test]
+    fn fixed_pair_recorded_singleton_flash_has_no_row_or_other_geometry_fallback() {
+        let select = |q_rows, width, external, singleton| {
+            select_flash_launch(1, 2, q_rows, width, width, false, 0, external, singleton)
+        };
+        assert!(select(1, 128, true, false).unwrap().is_none());
+        let launch = select(1, 128, true, true).unwrap().unwrap();
+        assert_eq!(launch.entry, "attention_flash_singleton_d128");
+        assert!(launch.tiled.is_none());
+        let launch = select(1, 256, true, true).unwrap().unwrap();
+        assert_eq!(launch.entry, "attention_flash_singleton_d256");
+        assert!(launch.tiled.is_none());
+        for (q_rows, width, external) in [(2, 128, true), (1, 257, true), (1, 128, false)] {
+            assert!(select(q_rows, width, external, true).is_err());
+        }
+
+        let q = [1, 2, 1, 2];
+        let cache = [1, 2, 128, 2];
+        let inputs = [
+            meta(DataType::Float32, &q),
+            meta(DataType::Float16, &cache),
+            meta(DataType::Float16, &cache),
+            meta(DataType::Bool, &[128]),
+            TensorMetadata::new(DataType::Float16, &[], false),
+            TensorMetadata::new(DataType::Float16, &[], false),
+            meta(DataType::Int64, &[1]),
+        ];
+        let outputs = [OutputMetadata::tensor(DataType::Float32, &q)];
+        let work = |singleton| {
+            std_attention_workspace_requirement(
+                &inputs,
+                None,
+                None,
+                false,
+                false,
+                [true, false, false, false],
+                &outputs,
+                0,
+                singleton,
+            )
+            .unwrap()
+            .capacity
+            .minimum()
+        };
+        assert_eq!(
+            work(false) - work(true),
+            2 * 128 * 4,
+            "only the ordinary row allocates scores"
+        );
+    }
 
     #[test]
     fn masked_external_fp16_workspace_does_not_stash_full_cache() {
@@ -5275,7 +5431,7 @@ mod workspace_governance_tests {
             OutputMetadata::tensor(DataType::Float32, &[1, 1, 2, 5]),
         ];
         let req = std_attention_workspace_requirement(
-            &inputs, None, None, true, false, slots, &outputs, 0,
+            &inputs, None, None, true, false, slots, &outputs, 0, false,
         )
         .unwrap();
         let expected = std_attention_workspace_layout(
@@ -5339,6 +5495,7 @@ mod workspace_governance_tests {
             [true, true, true, false],
             &outputs,
             0,
+            false,
         )
         .unwrap();
         assert_eq!(req.capacity.minimum(), expected.bytes() as u64);
@@ -5533,6 +5690,7 @@ mod workspace_governance_tests {
                 [true, true, true, false],
                 outputs,
                 0,
+                false,
             )
             .unwrap()
         };
@@ -5577,6 +5735,7 @@ mod workspace_governance_tests {
                 [true, true, true, false],
                 outputs,
                 0,
+                false,
             )
         };
         let known = requirement(&outputs).unwrap();

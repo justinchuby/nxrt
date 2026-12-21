@@ -363,7 +363,7 @@ pub struct CudaExecutionProvider {
     registry: OpRegistry,
     conv_transpose_contract: ConvTransposeContract,
     native_einsum_dtype_extensions: bool,
-    pub(crate) fixed_pair_replay: bool,
+    pub(crate) fixed_pair_replay: Option<crate::fixed_pair_replay::Profile>,
     csa_metrics: Arc<CsaMetrics>,
     /// Device weight-offload policy resolved from the environment. When enabled,
     /// the EP advertises the `nxrt` weight-paging capability and pages lazy
@@ -883,7 +883,7 @@ impl CudaExecutionProvider {
             registry,
             conv_transpose_contract,
             native_einsum_dtype_extensions,
-            fixed_pair_replay: false,
+            fixed_pair_replay: None,
             csa_metrics,
             offload_policy,
             residency,
