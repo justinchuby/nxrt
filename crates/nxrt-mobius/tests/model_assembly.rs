@@ -128,6 +128,8 @@ fn classifier_matches_in_memory_and_directory_with_original_safetensors() {
         assert!(encode_model_with_external_data(&export, &unsafe_location).is_err());
         assert!(encode_model_with_external_data(&export, &BTreeMap::new()).is_err());
         materialize(component, &model_path, &locations);
+        drop(model);
+        assert!(weak.upgrade().is_none());
         let reopened = nxrt_loader::load_model(&model_path, &Default::default()).unwrap();
         assert!(
             reopened
@@ -139,8 +141,6 @@ fn classifier_matches_in_memory_and_directory_with_original_safetensors() {
             std::fs::read(&source).unwrap(),
             stateless_linear::safetensors(bias)
         );
-        drop(model);
-        assert!(weak.upgrade().is_none());
         let actual = evaluate(&mut directory_session(&model_path), &input);
         assert_eq!(actual.to_vec_f32(), stateless_linear::expected(bias));
     }
@@ -256,7 +256,10 @@ fn three_component_workflow_reopens_without_cache_or_duplicate_weight_files() {
     let mut input = Tensor::from_f32(&[2, 3], &stateless_linear::INPUT).unwrap();
     let locations = external_locations(model.component("encoder").unwrap(), "weights.safetensors");
     assert_eq!(locations.len(), 1);
-    for name in COMPONENTS {
+    let encoded = stateless_linear::expected(true);
+    let denoised = [-2., 1., 13., 11.5, 5., 10., -6., -15.5];
+    let stages = COMPONENTS.into_iter().zip([encoded, denoised, encoded]);
+    for (name, expected) in stages.clone() {
         let component = model.component(name).unwrap();
         assert!(Arc::ptr_eq(&owner, component.weights()));
         for weight in component
@@ -276,8 +279,8 @@ fn three_component_workflow_reopens_without_cache_or_duplicate_weight_files() {
             &locations,
         );
         input = evaluate(&mut memory_session(component), &input);
+        assert_eq!(input.to_vec_f32(), expected, "in-memory {name}");
     }
-    assert_eq!(input.to_vec_f32(), stateless_linear::expected(true));
     let metadata_path = directory.path().join("inference_metadata.json");
     let value = serde_json::to_value(model.metadata().unwrap()).unwrap();
     std::fs::write(&metadata_path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
@@ -288,13 +291,13 @@ fn three_component_workflow_reopens_without_cache_or_duplicate_weight_files() {
     let reopened = nxrt_metadata::load_metadata(&metadata_path).unwrap();
     assert_eq!(serde_json::to_value(&reopened).unwrap(), value);
     let mut input = Tensor::from_f32(&[2, 3], &stateless_linear::INPUT).unwrap();
-    for name in COMPONENTS {
+    for (name, expected) in stages {
         input = evaluate(
             &mut directory_session(&directory.path().join(format!("{name}.onnx"))),
             &input,
         );
+        assert_eq!(input.to_vec_f32(), expected, "reopened {name}");
     }
-    assert_eq!(input.to_vec_f32(), stateless_linear::expected(true));
     assert_eq!(
         std::fs::read(&original).unwrap(),
         stateless_linear::safetensors(true)
@@ -467,7 +470,7 @@ fn standalone_metadata_checks_tokenizer_assets_without_a_workflow() {
                 algorithm: None,
                 vocab_size: None,
                 byte_level: false,
-                artifacts: vec![nxrt_metadata::TokenizerArtifact {
+                artifacts: vec![nxrt_metadata::schema::TokenizerArtifact {
                     location: "tokenizer.json".into(),
                     format: nxrt_metadata::TokenizerArtifactFormat::HuggingFaceJson,
                 }],
