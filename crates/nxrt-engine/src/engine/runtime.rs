@@ -391,19 +391,25 @@ impl Engine {
         self.max_context_for_request(options)
     }
 
-    /// One explicit global generation ceiling, checked against actual resolved
-    /// prompt positions before any prefill/forward or mutable turn admission.
+    pub(super) fn retained_amd_context_limit(&self) -> Option<usize> {
+        self.native_session
+            .as_ref()
+            .and_then(|native| native.retained_amd_context_limit())
+    }
+
+    /// Check the Engine or retained backing ceiling against actual prompt
+    /// positions before any forward or mutable turn admission.
     pub(super) fn apply_generation_context_limit(
         &self,
         prompt_positions: usize,
         options: &mut GenerateOptions,
     ) -> anyhow::Result<()> {
-        if self.context_limit.is_none() {
+        if self.context_limit.is_none() && self.retained_amd_context_limit().is_none() {
             return Ok(());
         }
         let maximum = self
             .max_context_for_request(options)
-            .context("configured Engine context ceiling has no effective bound")?;
+            .context("configured Engine or retained backing ceiling has no effective bound")?;
         if prompt_positions >= maximum {
             return Err(crate::ContextLimitError::ExceededPrompt {
                 maximum,
@@ -1875,6 +1881,13 @@ impl Engine {
         request: GenerateRequest,
         sampler: Box<dyn Sampler>,
     ) -> anyhow::Result<GenerateResult> {
+        anyhow::ensure!(
+            !self
+                .native_session
+                .as_ref()
+                .is_some_and(|native| native.has_retained_amd_plan()),
+            "retained AMD generation requires a named buffered session; use generate_in_session_with_sampler"
+        );
         anyhow::ensure!(
             !self.uses_configured_cuda_gguf(),
             "explicit Native CUDA bare GGUF requires a named buffered session; use generate_in_session_with_sampler or prepare the source on Native CPU"

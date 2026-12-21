@@ -343,7 +343,7 @@ impl Engine {
                 .model
                 .as_ref()
                 .and_then(|model| model.max_sequence_length),
-            None,
+            self.retained_amd_context_limit(),
         );
         match (declared, self.context_limit) {
             (Some(limit), Some(cap)) => Some(limit.min(cap.get())),

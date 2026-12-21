@@ -413,11 +413,22 @@ impl NativeDecoderTurnParticipant {
                     "trusted Device decoder only supports one named, append-only conversation without speculation; reload the model to change physical owners"
                 );
                 let tokens = engine.native_sessions[&session_id].tokens.as_slice();
+                if native.has_retained_amd_plan() {
+                    anyhow::ensure!(
+                        prompt.starts_with(tokens),
+                        "retained AMD conversations cannot replace any committed token; append to the complete named history"
+                    );
+                }
                 anyhow::ensure!(
                     length < prompt.len() && tokens.get(..length) == prompt.get(..length),
                     "trusted Device decoder cannot rewind or replace resident state at position {length}; append to the committed prefix"
                 );
-                (engine.resident_decoder_state.begin(length), Some(length))
+                let candidate = if native.has_retained_amd_plan() {
+                    native.begin_retained_amd_candidate(&engine.resident_decoder_state, length)?
+                } else {
+                    engine.resident_decoder_state.begin(length)
+                };
+                (candidate, Some(length))
             };
             return Ok(Self {
                 #[cfg(feature = "native-cuda")]
@@ -663,13 +674,23 @@ impl NativeDecoderTurnParticipant {
         );
         let outcome = self.turn.commit_runtime_participant()?;
         if let NativeTurnBaseline::Resident { candidate, .. } = self.baseline {
-            candidate.commit();
+            candidate.commit()?;
         }
+
         self.output_authority.turn.set(NativeOutputPhase::Committed);
         Ok(NativeCommittedTurn {
             authority: self.output_authority,
             _outcome: outcome,
         })
+    }
+
+    pub(crate) fn retained_commit_position(&self) -> Option<usize> {
+        match &self.baseline {
+            NativeTurnBaseline::Resident { candidate, .. } if candidate.is_retained() => {
+                Some(candidate.position())
+            }
+            _ => None,
+        }
     }
 
     /// Cancel a Host turn before any owner switch, reset, conditioning, or
@@ -690,17 +711,22 @@ impl NativeDecoderTurnParticipant {
         engine.last_speculative_stats = self.speculative_stats;
         engine.connector.restore_stats(self.connector_stats);
         if let NativeTurnBaseline::Resident {
-            rollback_position, ..
-        } = &self.baseline
+            rollback_position,
+            candidate,
+        } = self.baseline
         {
-            if let Some(position) = rollback_position {
+            if let Some(position) = rollback_position.filter(|_| !candidate.is_retained()) {
                 let decoder = engine
                     .native_session
                     .as_mut()
                     .context("trusted Device decoder disappeared during abort; reload the model")?;
-                decoder.current_len = *position;
+                decoder.current_len = position;
             }
-            return Ok(self.turn.abort(reason)?);
+            let outcome = self.turn.abort(reason)?;
+            candidate
+                .rollback()
+                .context("abort retained Device turn without publishing provisional KV")?;
+            return Ok(outcome);
         }
         #[cfg(feature = "native-cuda")]
         if let Some(undo) = self.cuda_owner_swap.take() {

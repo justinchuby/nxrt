@@ -73,12 +73,15 @@ mod partition_artifact;
 pub mod shared_tensor;
 mod weights;
 
+#[doc(hidden)]
+pub use device::{
+    DeviceReplayTurnOwner, OwnedPreparedDeviceReplayTurn, PreparedDeviceReplay,
+    PreparedDeviceReplayTurn,
+};
 pub use device::{
     PluginDeviceInput, PluginDeviceOutput, PluginDeviceTensor, PluginHardwareDevice,
     PluginOutputDisposition,
 };
-#[doc(hidden)]
-pub use device::{PreparedDeviceReplay, PreparedDeviceReplayTurn};
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
 
 /// The Native host ABI used when a caller explicitly manages a plugin factory.

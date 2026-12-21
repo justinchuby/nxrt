@@ -93,6 +93,10 @@ enum DecoderLoadPolicy {
     Configured,
     StrictEagerCuda,
     SymbolicCudaResident,
+    RetainedAmd {
+        maximum: Option<usize>,
+        backing_limit: usize,
+    },
 }
 
 #[derive(Clone)]
@@ -448,6 +452,32 @@ impl NativeDecodeSession {
         )
     }
 
+    pub(crate) fn requests_retained_amd(device: &NativeDecodeDevice) -> bool {
+        matches!(device, NativeDecodeDevice::TrustedDevicePlugin(config)
+            if config.spec().device_type() == DeviceType::Rocm
+                && config.spec().provider_name() == "amdgpu_ep"
+                && config.spec().options().pre_factory_iter().any(|entry| entry == ("amdgpu.masked_flash_graph", "aggregate")))
+    }
+
+    pub(crate) fn load_retained_amd(
+        source: NativeModelSource,
+        device: NativeDecodeDevice,
+        options: NativeDecodeLoadOptions<'_>,
+        maximum: Option<usize>,
+        backing_limit: usize,
+    ) -> anyhow::Result<Self> {
+        Self::load_placed_with_policy(
+            source,
+            device,
+            options,
+            None,
+            DecoderLoadPolicy::RetainedAmd {
+                maximum,
+                backing_limit,
+            },
+        )
+    }
+
     fn load_placed_with_policy(
         source: NativeModelSource,
         device: NativeDecodeDevice,
@@ -456,6 +486,20 @@ impl NativeDecodeSession {
         policy: DecoderLoadPolicy,
     ) -> anyhow::Result<Self> {
         let strict_eager_cuda = policy == DecoderLoadPolicy::StrictEagerCuda;
+        let retained_amd = matches!(policy, DecoderLoadPolicy::RetainedAmd { .. });
+        anyhow::ensure!(
+            retained_amd == Self::requests_retained_amd(&device),
+            "trusted AMD aggregate recording requires the explicit authored retained Engine route; choose a different plugin profile instead of ordinary Device execution"
+        );
+        if retained_amd {
+            anyhow::ensure!(
+                matches!(&device, NativeDecodeDevice::TrustedDevicePlugin(config) if config.spec().profile().uses_symbolic_geometry())
+                    && placement.is_none()
+                    && options.decode_batch.is_none_or(|n| n == 1)
+                    && options.decode_precision == nxrt_session::DecodePrecision::Model,
+                "retained AMD generation requires symbolic strict Device geometry, one sequence, no Host placement and the authored model precision"
+            );
+        }
         anyhow::ensure!(
             !strict_eager_cuda
                 || (matches!(&device, NativeDecodeDevice::Cuda { .. }) && placement.is_none()),
@@ -555,7 +599,24 @@ impl NativeDecodeSession {
         if matches!(&device, NativeDecodeDevice::Cuda { .. }) {
             builder = with_declared_state_extents(builder, options.io);
         }
-        if policy == DecoderLoadPolicy::SymbolicCudaResident {
+        if retained_amd {
+            let io = options
+                .io
+                .context("retained AMD generation requires authored decoder I/O")?;
+            let token = io
+                .token_input
+                .as_deref()
+                .context("retained AMD generation requires a declared token port")?;
+            let indices = io
+                .logits_indices_input
+                .as_deref()
+                .context("retained AMD generation requires a declared logits index port")?;
+            builder = builder
+                .option("optimization", "none")
+                .option("opset_conversion", "none")
+                .dimension_override(token, 0, 1)
+                .dimension_override(indices, 0, 1);
+        } else if policy == DecoderLoadPolicy::SymbolicCudaResident {
             let io = options
                 .io
                 .context("symbolic CUDA prefill requires authored decoder I/O")?;
@@ -754,14 +815,27 @@ impl NativeDecodeSession {
         native.cpu_owner_isolation = cpu_owner_isolation;
         native.placement_run = placement_run;
         if let Some((provider, explicit_extents)) = resident_provider {
-            native.configure_resident_plan(
-                &provider,
-                options
-                    .io
-                    .context("trusted Device decoder is missing authored decoder I/O metadata")?,
-                explicit_extents,
-                policy == DecoderLoadPolicy::SymbolicCudaResident,
-            )?;
+            let io = options
+                .io
+                .context("trusted Device decoder is missing authored decoder I/O metadata")?;
+            if let DecoderLoadPolicy::RetainedAmd {
+                maximum,
+                backing_limit,
+            } = policy
+            {
+                let maximum = match (maximum, options.metadata_max_len) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                native.configure_retained_amd_plan(&provider, io, maximum, backing_limit)?;
+            } else {
+                native.configure_resident_plan(
+                    &provider,
+                    io,
+                    explicit_extents,
+                    policy == DecoderLoadPolicy::SymbolicCudaResident,
+                )?;
+            }
         }
         Ok(native)
     }

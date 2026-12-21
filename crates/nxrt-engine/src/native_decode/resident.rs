@@ -13,8 +13,10 @@ use nxrt_session::{
 
 use super::*;
 
+mod amd;
+
 pub(super) struct ResidentPlan {
-    invocation: PreparedDeviceInvocation,
+    invocation: ResidentInvocation,
     inputs: Vec<(String, Option<usize>)>,
     logits_slot: usize,
     hidden: Option<ResidentHidden>,
@@ -23,6 +25,17 @@ pub(super) struct ResidentPlan {
     growth: Option<Growth>,
     explicit_fixed_turns: bool,
     multi_row: bool,
+}
+
+enum ResidentInvocation {
+    Ordinary(PreparedDeviceInvocation),
+    RetainedAmd {
+        invocation: PreparedDeviceInvocation,
+        ceilings: HashMap<SymbolId, usize>,
+        pairs: Vec<(usize, usize)>,
+        backing_limit: usize,
+        query_limit: usize,
+    },
 }
 
 struct ResidentHidden {
@@ -276,7 +289,7 @@ impl NativeDecodeSession {
             .prepare_resident_invocation(&self.session, &dispositions)
             .context("prepare the complete trusted Device decoder invocation; check plugin support and decoder I/O metadata")?;
         self.resident_plan = Some(ResidentPlan {
-            invocation,
+            invocation: ResidentInvocation::Ordinary(invocation),
             inputs: self
                 .session
                 .inputs()
@@ -363,6 +376,66 @@ impl NativeDecodeSession {
         self.resident_plan.is_some()
     }
 
+    pub(crate) fn has_retained_amd_plan(&self) -> bool {
+        self.resident_plan
+            .as_ref()
+            .is_some_and(|plan| matches!(plan.invocation, ResidentInvocation::RetainedAmd { .. }))
+    }
+
+    pub(crate) fn retained_amd_context_limit(&self) -> Option<usize> {
+        let plan = self.resident_plan.as_ref()?;
+        if matches!(plan.invocation, ResidentInvocation::RetainedAmd { .. }) {
+            plan.growth.as_ref()?.maximum
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn begin_retained_amd_candidate(
+        &self,
+        state: &ResidentState,
+        position: usize,
+    ) -> anyhow::Result<ResidentCandidate> {
+        let Some(ResidentInvocation::RetainedAmd {
+            invocation,
+            ceilings,
+            pairs,
+            backing_limit,
+            ..
+        }) = self.resident_plan.as_ref().map(|plan| &plan.invocation)
+        else {
+            anyhow::bail!(
+                "missing authored AMD retained turn owner; reload the explicit trusted decoder"
+            )
+        };
+        let mut slot = state.retained.try_borrow_mut().context(
+            "AMD retained owner is already being prepared; finish the current admission",
+        )?;
+        if slot.is_none() {
+            ensure!(
+                position == 0,
+                "AMD retained decoder has a nonempty logical cursor without its Device owner; reload the model"
+            );
+            let replay = invocation.prepare_replay_for_turns(ceilings, pairs, *backing_limit)
+                .context("authorize and fund the original strict AMD retained replay; there is no eager fallback")?;
+            *slot = Some((
+                Arc::clone(self.physical_output_origin()),
+                nxrt_ep_api::abi::DeviceReplayTurnOwner::new(replay)?,
+            ));
+        }
+        let (origin, owner) = slot.as_ref().expect("checked AMD retained owner");
+        ensure!(
+            Arc::ptr_eq(origin, self.physical_output_origin()),
+            "AMD retained replay belongs to another physical decoder; reload before switching Device owners"
+        );
+        Ok(ResidentCandidate {
+            committed: None,
+            current: None,
+            position,
+            retained: Some(owner.begin()?),
+        })
+    }
+
     pub(super) fn has_resident_hidden(&self) -> bool {
         self.resident_plan
             .as_ref()
@@ -398,6 +471,9 @@ impl NativeDecodeSession {
         candidate: &mut ResidentCandidate,
         pending: &[TokenId],
     ) -> anyhow::Result<LogitsRow> {
+        if self.has_retained_amd_plan() {
+            return self.retained_amd_next_logits(candidate, pending);
+        }
         let plan = self
             .resident_plan
             .as_ref()
@@ -606,31 +682,37 @@ pub(crate) fn disposable_successor_retired() -> bool {
 
 /// Owned by the local runtime, never by the Send compiled decoder cache.
 #[derive(Default)]
-pub(crate) struct ResidentState(Rc<RefCell<Option<Owners>>>);
+pub(crate) struct ResidentState {
+    legacy: Rc<RefCell<Option<Owners>>>,
+    retained: RefCell<Option<(Arc<()>, nxrt_ep_api::abi::DeviceReplayTurnOwner)>>,
+}
 
 /// Dropping a candidate abandons all turn-private versions.
 pub(crate) struct ResidentCandidate {
     committed: Option<Rc<RefCell<Option<Owners>>>>,
     current: Option<Owners>,
     position: usize,
+    retained: Option<nxrt_ep_api::abi::OwnedPreparedDeviceReplayTurn>,
 }
 
 impl ResidentState {
     pub(crate) fn clear(&mut self) {
-        self.0.borrow_mut().take();
+        self.legacy.borrow_mut().take();
+        self.retained.get_mut().take();
     }
 
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn retirement_probe(&self) -> Option<impl Fn() -> bool + use<>> {
-        let owner = self.0.borrow().as_ref().map(Rc::downgrade)?;
+        let owner = self.legacy.borrow().as_ref().map(Rc::downgrade)?;
         Some(move || owner.strong_count() == 0)
     }
 
     pub(crate) fn begin(&self, position: usize) -> ResidentCandidate {
         ResidentCandidate {
-            committed: Some(self.0.clone()),
-            current: self.0.borrow().clone(),
+            committed: Some(self.legacy.clone()),
+            current: self.legacy.borrow().clone(),
             position,
+            retained: None,
         }
     }
 }
@@ -646,6 +728,7 @@ impl ResidentCandidate {
             committed: None,
             current: None,
             position: 0,
+            retained: None,
         }
     }
 
@@ -653,10 +736,25 @@ impl ResidentCandidate {
         self.position
     }
 
-    pub(crate) fn commit(self) {
+    pub(crate) fn is_retained(&self) -> bool {
+        self.retained.is_some()
+    }
+
+    pub(crate) fn commit(self) -> anyhow::Result<()> {
+        if let Some(retained) = self.retained {
+            retained.commit()?;
+        }
         if let Some(committed) = self.committed {
             *committed.borrow_mut() = self.current;
         }
+        Ok(())
+    }
+
+    pub(crate) fn rollback(self) -> anyhow::Result<()> {
+        if let Some(retained) = self.retained {
+            retained.rollback()?;
+        }
+        Ok(())
     }
 
     /// `index` addresses only state successors in Session output order.
@@ -683,7 +781,12 @@ impl ResidentCandidate {
                 }
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let outputs = plan.invocation.run(inputs, extents)
+        let ResidentInvocation::Ordinary(invocation) = &plan.invocation else {
+            anyhow::bail!(
+                "a retained AMD turn cannot execute through the ordinary Device invocation"
+            )
+        };
+        let outputs = invocation.run(inputs, extents)
             .context("execute trusted resident decoder partition; check Device plugin support for the complete decoder graph")?;
         let mut logits = None;
         let mut successors = Vec::with_capacity(resident_count);
@@ -1112,7 +1215,7 @@ mod tests {
         let state = ResidentState::default();
         let mut first = state.begin(0);
         decoder.resident_next_logits(&mut first, &[7])?;
-        first.commit();
+        first.commit()?;
         let prior = state
             .retirement_probe()
             .context("expected committed owner")?;
@@ -1208,13 +1311,13 @@ mod tests {
             .execution_provider(provider.clone())
             .build()?;
         let plan = ResidentPlan {
-            invocation: provider.prepare_resident_invocation(
+            invocation: ResidentInvocation::Ordinary(provider.prepare_resident_invocation(
                 &session,
                 &[
                     PluginOutputDisposition::Resident,
                     PluginOutputDisposition::Host,
                 ],
-            )?,
+            )?),
             inputs: vec![("state".into(), Some(0))],
             logits_slot: 1,
             hidden: None,
@@ -1233,7 +1336,7 @@ mod tests {
         let state = ResidentState::default();
         let mut first = state.begin(0);
         assert_eq!(first.step(&plan, &bindings, None)?, seed);
-        first.commit();
+        first.commit()?;
         {
             let mut abort = state.begin(1);
             assert_eq!(abort.step(&plan, &bindings, None)?, 8_f32.to_ne_bytes());
@@ -1241,7 +1344,7 @@ mod tests {
         }
         let mut retry = state.begin(1);
         assert_eq!(retry.step(&plan, &bindings, None)?, 8_f32.to_ne_bytes());
-        retry.commit();
+        retry.commit()?;
         assert_eq!(
             state.begin(2).step(&plan, &bindings, None)?,
             9_f32.to_ne_bytes()

@@ -2403,6 +2403,10 @@ impl NativeDecodeSession {
         requested: Option<&str>,
     ) -> anyhow::Result<(Vec<usize>, Vec<f32>, String)> {
         anyhow::ensure!(
+            !self.has_retained_amd_plan(),
+            "retained AMD supports named buffered text only; load a Host decoder to extract embeddings"
+        );
+        anyhow::ensure!(
             self.cuda.is_none(),
             "native embedding extraction requires host-accessible outputs; select the native CPU device for this operation"
         );
