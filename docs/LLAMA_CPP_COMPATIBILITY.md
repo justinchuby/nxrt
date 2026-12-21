@@ -1072,7 +1072,7 @@ parity. These upstream capabilities remain incomplete:
   implemented; nxrt enforces context bounds rather than discarding request
   tokens. `reasoning_format: "none"` is not supported.
 - **Media and tools:** Chat supports images by data URI, raw base64 or
-  HTTP(S), but not llama.cpp's opt-in `file://` loading or `input_video`.
+  HTTP(S), but not llama.cpp's opt-in `file://` loading or `input_video`. Muse Glimmer 1.5 video has a projector graph and an FFmpeg-backed sampler, but no chat route yet; see [bare GGUF import](BARE_GGUF_IMPORT.md#muse-glimmer-15-image-and-video-projectors).
   OpenAI embeddings admit text and token IDs, not llama.cpp's multimodal part
   objects. Chat media and tool output remain gated on model declarations;
   declaring a tool or streaming a tool call does not enable server-side tool
