@@ -1203,6 +1203,7 @@ def export_lm(
     if len(layout) != 3 or any(type(n) is not int or n <= 0 for n in layout) or sum(layout) != len(arch.layer_types):
         raise ValueError(f"LM loop.layout {layout} must partition {len(arch.layer_types)} layers into three stages")
     taps = []
+    stops = ace_music_generation.music_stops(tokenizer, music_ids.start) if planning else ()
     if drafter is not None:
         config = json.loads((drafter / "config.json").read_text())
         if config["hidden_size"] != arch.hidden_size or config["vocab_size"] != text_cfg["vocab_size"]:
@@ -1228,7 +1229,7 @@ def export_lm(
             draft_width=draft_width,
             sample=ace_music_generation.proposal_sampler(music_ids.start, music_ids.stop - music_ids.start),
         )
-        ace_music_generation.write_verify_policy(out_dir, music_ids.start, seed=seed)
+        ace_music_generation.write_verify_policy(out_dir, music_ids.start, seed=seed, stops=stops)
 
     start = 0
     for stage, suffix, size in zip(("prelude", "recurrent", "coda"),
@@ -1240,12 +1241,13 @@ def export_lm(
                 name, arch, range(start, start + size), lm_tensors, loop_tensors, ortho_eps,
                 out_dir / f"{name}.onnx", projection_rows=music_ids, stage=stage,
                 max_pos=max_pos, tap_ports=ports, verify=prefix == "verify",
+                stop_rows=stops if stage == "coda" and prefix != "lm" else (),
             )
         if planning and stage == "coda":
             _build_lm_stage(
                 "stop_coda", arch, range(start, start + size), lm_tensors, loop_tensors, ortho_eps,
                 out_dir / "stop_coda.onnx", projection_rows=music_ids, stage=stage, max_pos=max_pos,
-                stop_rows=ace_music_generation.music_stops(tokenizer, music_ids.start),
+                stop_rows=stops,
             )
             # Text and music partition the tied embedding. Neither task needs
             # the other vocabulary projected at each decode position.

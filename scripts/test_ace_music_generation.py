@@ -205,6 +205,11 @@ class CodePolicyTest(FloatWorkflowTest):
                 self.assertEqual(np.frombuffer(wav.readframes(1), dtype="<i2").tolist(), [32767, -16384])
 
     def test_until_stop_derives_noise_and_pcm_length_from_returned_codes(self):
+        for speculative in (False, True):
+            with self.subTest(speculative=speculative):
+                self._check_until_stop(speculative)
+
+    def _check_until_stop(self, speculative):
         import io
         import json
         from types import SimpleNamespace
@@ -219,6 +224,9 @@ class CodePolicyTest(FloatWorkflowTest):
             programs["render_audio"] = {"inputs": {"noise": {"contract": {"shape": ["frames", 128]}},
                                                     "prompt_ids": {}, "lyric_ids": {}}}
             workflow = {"inputs": programs["plan"]["inputs"], "outputs": {}}
+            if speculative:
+                programs["sample_until_stop"]["inputs"].update(accept_draws={}, redraws={})
+                workflow["outputs"]["verification_counts"] = {}
             pipeline = {"workflow": workflow, "additional_workflows": programs}
             worker = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO("ok\n" * 4))
             tokenizer = SimpleNamespace(encode=lambda *a, **kw: SimpleNamespace(ids=[1, 2]),
@@ -228,6 +236,9 @@ class CodePolicyTest(FloatWorkflowTest):
                 folder.mkdir()
                 manifest = {"__timing_ms": {}}
                 if stage == "codes":
+                    if speculative:
+                        manifest["verification_counts"] = {"dtype": "int64", "shape": [2]}
+                        np.asarray([2, 4], "<i8").tofile(folder / "verification_counts.bin")
                     manifest["music_codes"] = {"dtype": "int64", "shape": [1, 3]}
                     np.asarray([4, 5, 6], "<i8").tofile(folder / "music_codes.bin")
                 elif stage == "render":
@@ -239,6 +250,10 @@ class CodePolicyTest(FloatWorkflowTest):
             with patch.object(runner, "song_inputs", return_value=("prefix", "p", "l", 750)):
                 result = runner.generate(worker, tokenizer, tokenizer, pipeline, root, "piano",
                                          "[Instrumental]", None, 42, until_stop=True)
+            if speculative:
+                self.assertEqual(result["music_verification"]["accepted"], 1)
+                for stream in ("accept_draws", "redraws"):
+                    self.assertEqual((root / f"planned.{stream}.f32").stat().st_size, 30 * 4)
             self.assertEqual(result["music_budget"], 30)
             self.assertEqual(result["condition_frames"], 750)
             self.assertEqual(result["music_end"], "stop")
@@ -429,6 +444,39 @@ class CodePolicyTest(FloatWorkflowTest):
                 self.assertEqual(result[4].item(), 2 - keep)
                 self.assertEqual(result[1][1], 2 if keep == 2 else 3)
                 np.testing.assert_array_equal(result[-1], [3, 4])
+
+    def test_stop_after_each_draft_prefix_and_fixed_length_mask(self):
+        from ace_music_generation import write_verify_policy
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for dynamic in (False, True):
+                write_verify_policy(root, 19, request_draws=True, stops=(3, 8), until_stop=dynamic)
+            fixed = ReferenceEvaluator(str(root / "sample_verify_policy.onnx"))
+            verify = ReferenceEvaluator(str(root / "stop_verify_policy.onnx"))
+            probs = np.zeros((3, 100), np.float32)
+            probs[0, 2] = probs[1, 3] = 1
+            for prefix in range(3):
+                for col, stop in enumerate((3, 8)):
+                    logits = np.full((1, 3, CODE_COUNT + 2), -100, np.float32)
+                    logits[0, range(3), [4, 5, 6]] = 10
+                    logits[0, prefix, col] = 100
+                    feeds = {
+                        "logits": logits, "codes": np.zeros(6, np.int64), "index": np.array([1], np.int64),
+                        "proposals": np.array([21, 22], np.int64),
+                        "proposal_ids": np.tile(np.arange(100, dtype=np.int64), (3, 1)), "proposal_probs": probs,
+                        "counts": np.array([2, 3], np.int64),
+                        "accept_draws": np.full(6, 0.5, np.float32), "redraws": np.full(6, 0.5, np.float32),
+                    }
+                    result = verify.run(None, feeds)
+                    self.assertEqual(result[0].item(), stop)
+                    expected = [0] + [2, 3][:prefix] + [col - 2] + [0] * (4 - prefix)
+                    np.testing.assert_array_equal(result[1], expected)
+                    self.assertEqual([x.item() for x in result[2:7]], [prefix + 2, prefix + 1, 2 - prefix, True, False])
+                    np.testing.assert_array_equal(result[-1], [3, 5])
+                    masked = fixed.run(None, feeds)
+                    np.testing.assert_array_equal(masked[1], [0, 2, 3, 4, 0, 0])
+                    self.assertFalse(masked[5].item())
 
     def test_point_mass_policy_commits_exactly_the_sequential_sample_prefix(self):
         from ace_music_generation import write_verify_policy
