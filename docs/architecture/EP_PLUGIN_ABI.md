@@ -50,6 +50,31 @@ a factory or opening a device. A scoped zero declines the call; it is not
 retried with the image-wide `retain_model_function` callback. Existing
 profiles and images without the new slot keep the image-wide behavior.
 
+To reproduce the AMD retained Q4_K token-row check, build the AMD plugin from
+the same checkout and stage it beside the `trusted_amdgpu_attention` test
+executable. The fixture contains its own packed table; no model download is
+needed. Use ROCm/HIPRTC and a gfx942 device, and hold the shared host queue and
+lock when applicable.
+
+```sh
+export CARGO_TARGET_DIR="$(mktemp -d)"
+cargo build --locked --release -p nxrt-ep-amdgpu
+cargo test --locked --release -p nxrt-session --test trusted_amdgpu_attention \
+  --no-run --message-format=json > "$CARGO_TARGET_DIR/regional-build.json"
+probe=$(python3 -c 'import json,sys
+with open(sys.argv[1]) as f:
+    probe, = [r["executable"] for r in map(json.loads,f)
+              if r.get("executable") and r["target"]["name"] == "trusted_amdgpu_attention"]
+print(probe)' "$CARGO_TARGET_DIR/regional-build.json")
+cp "$CARGO_TARGET_DIR/release/libnxrt_ep_amdgpu.so" "$(dirname "$probe")/"
+"$probe" --ignored --exact --nocapture \
+  symbolic_rocm_retained_q4_k_token_rows_feed_masked_flash
+```
+
+The test checks signed index boundaries, packed row samples across all three
+blocks, retained state after a rejected submission, and actual masked Flash
+against CPU. It is a regional check, not a GPT-2 acceptance test.
+
 ### Runtime Discovery for First-Party CUDA Plugin (`NXRT_CUDA_EP_LIB`)
 
 `nxrt_session::plugin_interop::cuda::discover_cuda_plugin_library()` locates `libnxrt_ep_cuda.so` / `nxrt_ep_cuda.dll` in deterministic order:
