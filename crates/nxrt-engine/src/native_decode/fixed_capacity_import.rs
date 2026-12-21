@@ -585,7 +585,10 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
             max_nodes: config.onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: config.gguf_import.graph_bytes.get(),
         },
-        crate::KvStoragePlan::uniform(crate::ImportedKvStorage::Float16, crate::ImportedKvStorage::Float16),
+        crate::KvStoragePlan::uniform(
+            crate::ImportedKvStorage::Float16,
+            crate::ImportedKvStorage::Float16,
+        ),
         8,
         16,
     )

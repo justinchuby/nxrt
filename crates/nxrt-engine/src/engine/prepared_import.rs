@@ -329,7 +329,8 @@ impl PreparedModel {
                 Some(scope),
             )?;
         if imported.fixed_attention && dimensions.is_empty() {
-            decoder.fixed_prefix_identity = Some(storage_identity(imported.identity, types));
+            decoder.fixed_prefix_identity =
+                Some(storage_identity(imported.identity, imported.kv_storage));
         }
         self.checkpoint(ModelLoadPhase::PublishModel)?;
         Ok(decoder)
