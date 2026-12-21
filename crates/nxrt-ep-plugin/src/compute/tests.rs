@@ -2923,6 +2923,72 @@ fn reshape_allowzero_preserves_literal_zero_dim() {
     assert_eq!(res, vec![vec![1, 4, 0, 4, 4]]);
 }
 
+#[test]
+fn constant_reshape_shapes_plan_from_the_data_shape_alone() {
+    use nxrt_ir::{Graph, TensorData, WeightRef, static_shape};
+    let target: Vec<u8> = [0i64, 0, 16, -1]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mut graph = Graph::new();
+    let data = graph.create_value(DataType::Float32, static_shape([1, 1, 2048]));
+    let shape = graph.create_named_value("shape", DataType::Int64, static_shape([4]));
+    let output = graph.create_value(DataType::Float32, static_shape([1, 1, 16, 128]));
+    let mut node = Node::new(
+        NodeId(0),
+        "Reshape",
+        vec![Some(data), Some(shape)],
+        vec![output],
+    );
+    node.version = Some(21);
+    let shapes = [vec![Some(1), Some(1), Some(2048)], vec![Some(4)]];
+    let planned = |graph: &Graph, metadata| {
+        ShapeInference::for_graph_node(&node, graph, metadata, &shapes, 1)
+    };
+    assert!(matches!(
+        planned(&graph, None),
+        ShapeInference::ReshapeData { allowzero: false }
+    ));
+    // A constant whose payload is not in the reader is planned from its
+    // copied host metadata.
+    graph.set_initializer(
+        shape,
+        WeightRef::Unresolved {
+            dtype: DataType::Int64,
+            dims: vec![4],
+        },
+    );
+    let tensor = std::sync::Arc::new(TensorData::from_raw(
+        DataType::Int64,
+        vec![4],
+        target.clone(),
+    ));
+    let metadata = std::collections::HashMap::from([("shape".to_owned(), tensor)]);
+    for strategy in [planned(&graph, Some(&metadata)), {
+        graph.set_initializer(
+            shape,
+            WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![4], target).into()),
+        );
+        planned(&graph, None)
+    }] {
+        let ShapeInference::ReshapeConstant { shape, allowzero } = &strategy else {
+            panic!("expected a constant reshape plan, got {strategy:?}");
+        };
+        assert_eq!((shape.as_slice(), *allowzero), (&[0, 0, 16, -1][..], false));
+        let d = [1usize, 1, 2048];
+        let dst = [2048i64, 2048, 1];
+        // Only the data input is supplied: the shape operand is never read.
+        let res = infer(&strategy, &[view(&d, &dst)]).unwrap();
+        assert_eq!(res, vec![vec![1, 1, 16, 128]]);
+    }
+    // An initializer exposed as an input can be overridden at runtime.
+    graph.add_input(shape);
+    assert!(matches!(
+        planned(&graph, Some(&metadata)),
+        ShapeInference::ReshapeData { .. }
+    ));
+}
+
 // ── Slice (data-dependent) ────────────────────────────────────────────────
 
 #[test]

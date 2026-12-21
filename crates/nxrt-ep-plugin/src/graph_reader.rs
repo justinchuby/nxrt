@@ -837,8 +837,12 @@ impl OutboundGraphReader {
         unsafe { self.device_rewrite_metadata_from_api(crate::status::host_api(), graph) }
     }
 
+    /// Bounded metadata for owned immutable rank-1 `Int64` shape operands that
+    /// strict Device planning resolves without a runtime host read: `Reshape`
+    /// shapes and input-based `Squeeze`/`Unsqueeze` axes.
+    ///
     /// SAFETY: `graph` is the live callback projection used to construct `self`.
-    pub(crate) unsafe fn owned_unsqueeze_metadata(
+    pub(crate) unsafe fn owned_shape_operand_metadata(
         &self,
         graph: *const ort::OrtGraph,
         owned: &[ValueId],
@@ -848,9 +852,16 @@ impl OutboundGraphReader {
             .nodes()
             .values()
             .filter(|node| {
+                let opset = node.local_opset().unwrap_or(0);
                 node.is_default_domain()
-                    && node.op_type == "Unsqueeze"
-                    && crate::shared_shapes::native_shape_operands(node) == Some(&[1][..])
+                    && match node.op_type.as_str() {
+                        "Unsqueeze" => {
+                            crate::shared_shapes::native_shape_operands(node) == Some(&[1][..])
+                        }
+                        "Squeeze" => opset >= 13 && node.attr("axes").is_none(),
+                        "Reshape" => opset >= 5,
+                        _ => false,
+                    }
             })
             .filter_map(|node| node.inputs().get(1).copied().flatten())
             .filter(|id| owned.contains(id) && self.graph.is_constant_initializer(*id))

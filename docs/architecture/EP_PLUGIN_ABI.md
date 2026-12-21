@@ -134,9 +134,9 @@ Referenced provider-owned initializers stay in the Compile projection, not in
 the invocation input list. Unused initializers are not projected or uploaded.
 The plugin still routes its internal kernel slots.
 
-Strict Device shape planning can specialize input-based `Unsqueeze` using
-bounded immutable owned `Int64` axes in both capability discovery and
-compilation. The kernel still receives its original initializer binding;
+Strict Device shape planning can specialize `Reshape` and input-based
+`Squeeze`/`Unsqueeze` using bounded immutable owned rank-1 `Int64` operands in
+both capability discovery and compilation. The kernel still receives its original initializer binding;
 runtime and overridable axes are not accepted by this path.
 
 For an explicitly selected Native strict Device partition, the session option
