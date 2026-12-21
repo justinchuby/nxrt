@@ -12,7 +12,7 @@ const WORDS: usize = 6;
 
 /// Caller-owned root key for the noncryptographic Random123 Philox4x32-10 profile.
 /// A state tensor is UINT32[6]: block low/high, stream low/high, key low/high.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct PhiloxSeed(u64);
 
 impl PhiloxSeed {

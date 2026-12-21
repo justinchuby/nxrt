@@ -79,10 +79,10 @@ impl ComponentArtifact {
                     .into(),
             )
         })?;
-        if self.graph.inputs().contains(&id) || self.graph.outputs().contains(&id) {
-            if let Some(name) = self.graph.value(id).name.as_deref() {
-                return Ok(name);
-            }
+        if (self.graph.inputs().contains(&id) || self.graph.outputs().contains(&id))
+            && let Some(name) = self.graph.value(id).name.as_deref()
+        {
+            return Ok(name);
         }
         Err(MobiusError::InvalidArgument("component value is not a public port; bind the actual input or output before finalization".into()))
     }

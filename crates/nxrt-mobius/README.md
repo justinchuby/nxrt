@@ -255,7 +255,10 @@ The append graph uses standard opset-29 `Concat` and `Attention`. Its caller
 supplies masks when needed and must check dynamic chunk/cache bounds before
 execution; no ONNX operator asserts those bounds. The LFM3 fixed-capacity
 profile authors a distinct indexed write and preserves its `TensorScatter`
-ABI and permission for in-place reuse. Aliasing is forbidden for append.
+ABI and permission for in-place reuse. Its existing metadata describes the
+complete returned buffers as replacement state; workflow-level indexed
+scatter needs separate cursor and valid-length declarations. Aliasing is
+forbidden for append.
 
 For random generation, `PhiloxSeed::new(seed).root()` and `.split(&labels)`
 prepare caller-owned streams. Split labels are nonzero and distinct within a
