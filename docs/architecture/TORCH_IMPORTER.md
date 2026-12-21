@@ -106,7 +106,7 @@ When `stateful_io` is non-empty (or `ImportOptions::metadata_policy == MetadataP
 
 ## 5. ATen Lowering Coverage
 
-Lowering rules are ported directly from `torch-onnx` (`_ir_builder.py`, `_promotion.py`, and `_torchlib/ops/`) into safe Rust targeting ONNX IR 14 / opset 29 native operators, with zero `com.microsoft` emissions:
+Lowering rules are ported directly from `torch-onnx` (`_ir_builder.py`, `_promotion.py`, and `_torchlib/ops/`) into safe Rust targeting ONNX IR 14 / opset 29 native operators, with zero `com.microsoft` emissions. Dense `aten.linear.default` resolves arguments and lossless floating-point operand widening here, then uses `nxrt_mobius::functional::linear` on the same graph. It retains `[out, in]` weight storage and emits two-input `Gemm` with `transB=1`, followed by `Add` for broadcastable bias that does not expand the projection. Export vector, batched-weight, or complex projections as explicit operations; decomposed and scaled `addmm` are not folded into this path.
 
 - **Core, Prims, SymOps, Factories, Embedding, Normalization, and Neural Network Ops:**
   - `symops` (`src/ops/symops.rs`): `torch.sym_*`, `aten.sym_size`, Python `operator.*`, `math.*`.

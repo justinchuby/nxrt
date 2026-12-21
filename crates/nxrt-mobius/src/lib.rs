@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 pub mod builder;
 pub mod component;
+pub mod functional;
 pub mod gguf;
 pub mod graph_recipe;
 pub mod io;

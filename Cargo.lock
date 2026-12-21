@@ -3876,6 +3876,7 @@ dependencies = [
  "nxrt-ir",
  "nxrt-loader",
  "nxrt-metadata",
+ "nxrt-mobius",
  "nxrt-optimizer",
  "nxrt-session",
  "nxrt-shape-inference",

@@ -2,6 +2,7 @@
 use crate::{
     MobiusError, Result,
     builder::{Input, Module, OpBuilder, Parameter, Value},
+    functional::{self, WeightOrientation},
 };
 use nxrt_ir::{Attribute, DataType};
 
@@ -249,11 +250,18 @@ impl Module for Linear {
             None => input,
         };
         let weight = read_parameter(op, &self.weight, self.dtype)?;
-        let mut output = op.matmul_transposed_rhs(&input, &weight)?;
-        if let Some(bias) = &self.bias {
-            let bias = read_parameter(op, bias, self.dtype)?;
-            output = op.add(&output, &bias)?;
-        }
+        let bias = self
+            .bias
+            .as_ref()
+            .map(|bias| read_parameter(op, bias, self.dtype))
+            .transpose()?;
+        let output = functional::linear(
+            op,
+            &input,
+            &weight,
+            bias.as_ref(),
+            WeightOrientation::OutputInput,
+        )?;
         match self.bounds.as_deref() {
             Some([_, _, lo, hi]) => self.clip(op, output, lo, hi),
             None => Ok(output),

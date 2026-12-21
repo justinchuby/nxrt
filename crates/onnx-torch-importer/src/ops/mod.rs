@@ -908,6 +908,11 @@ pub(crate) fn dispatch_node(ctx: &mut LoweringCtx<'_, '_>) -> DispatchOutcome {
         return out;
     }
     if node_has_complex_input(ctx) {
+        if target == "aten.linear.default" {
+            return DispatchOutcome::Error(ctx.err(
+                "complex Linear cannot use a real Gemm; export transpose (without conjugation), complex matmul, and optional bias add explicitly",
+            ));
+        }
         if target == "aten.full.default"
             && let Some(out) = factories::try_lower(ctx, &target)
         {
