@@ -1,4 +1,4 @@
-//! Configured Native singleton replay for a closed FP16 TensorScatter pair.
+//! Configured Native replay for a closed FP16 TensorScatter pair.
 
 use std::{
     ffi::c_void,
@@ -21,7 +21,7 @@ use nxrt_memory_api::{MemoryRole, ProviderContextIdentity, QuarantineReason};
 
 use crate::{
     error::driver_err,
-    kernels::standard_attention::StandardAttentionKernel,
+    kernels::standard_attention::{StandardAttentionKernel, supports_recorded_external_prefill},
     runtime::{CudaRuntime, NativeDeviceAllocation, cuptr},
 };
 
@@ -81,6 +81,7 @@ static PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
 struct Geometry {
     heads: usize,
     query_heads: usize,
+    query_rows: usize,
     capacity: usize,
     width: usize,
 }
@@ -90,10 +91,16 @@ impl Geometry {
         [1, self.heads, self.capacity, self.width]
     }
     fn update(self) -> [usize; 4] {
-        [1, self.heads, 1, self.width]
+        [1, self.heads, self.query_rows, self.width]
     }
     fn query(self) -> [usize; 4] {
-        [1, self.query_heads, 1, self.width]
+        [1, self.query_heads, self.query_rows, self.width]
+    }
+    fn positions(self) -> [usize; 2] {
+        [1, self.query_rows]
+    }
+    fn mask(self) -> [usize; 4] {
+        [1, 1, self.query_rows, self.capacity]
     }
 }
 
@@ -188,7 +195,7 @@ impl OptimizationPass for Fuse {
             else {
                 continue;
             };
-            let Some([1, query_heads, 1, q_width]) =
+            let Some([1, query_heads, query_rows, q_width]) =
                 static_shape(q).and_then(|s| <[_; 4]>::try_from(s).ok())
             else {
                 continue;
@@ -197,14 +204,20 @@ impl OptimizationPass for Fuse {
                 || query_heads == 0
                 || !query_heads.is_multiple_of(heads)
                 || capacity == 0
+                || query_rows == 0
+                || query_rows > capacity
+                || query_rows.checked_mul(capacity).is_none()
                 || width == 0
                 || width != q_width
+                || (query_rows > 1
+                    && !supports_recorded_external_prefill(query_heads, query_rows, width))
             {
                 continue;
             }
             let geometry = Geometry {
                 heads,
                 query_heads,
+                query_rows,
                 capacity,
                 width,
             };
@@ -225,7 +238,7 @@ impl OptimizationPass for Fuse {
                 || [q, output[2]]
                     .into_iter()
                     .any(|id| !exact(id, f32, &geometry.query()))
-                || !exact(pos, DataType::Int64, &[1, 1])
+                || !exact(pos, DataType::Int64, &geometry.positions())
                 || !exact(zero, DataType::Int64, &[])
             {
                 continue;
@@ -246,8 +259,8 @@ impl OptimizationPass for Fuse {
             let mask = val("mask")?;
             if !exact(start, DataType::Int64, &[1])
                 || !exact(cols, DataType::Int64, &[capacity])
-                || !exact(rows, DataType::Int64, &[1, 1, 1, 1])
-                || !exact(mask, DataType::Bool, &[1, 1, 1, capacity])
+                || !exact(rows, DataType::Int64, &[1, 1, query_rows, 1])
+                || !exact(mask, DataType::Bool, &geometry.mask())
                 || !attrs(producer(start), &[("axis", 1)])
                 || (!y.attributes.is_empty() && !attrs(y, &[("is_causal", 0)]))
                 || !producer(mask).attributes.is_empty()
@@ -428,18 +441,25 @@ extern "C" __global__ void fixed_pair_append(
     const unsigned short *uk, const unsigned short *uv, const long long *positions,
     unsigned short *nk, unsigned short *nv, unsigned char *mask, long long *length,
     unsigned int *latch, unsigned long long heads, unsigned long long cap,
-    unsigned long long width) {
-  const long long pos = positions[0];
-  if (pos < 0 || (unsigned long long)pos >= cap) {
+    unsigned long long width, unsigned long long rows) {
+  const long long pos = rows == 0 || rows > cap ? -1 : positions[0];
+  if (pos < 0 || (unsigned long long)pos > cap - rows) {
     if (threadIdx.x == 0) { *length = 0; atomicOr(latch, 1u); }
     return;
   }
   const unsigned long long past = (unsigned long long)pos;
-  const unsigned long long end = past + 1;
+  // Every thread validates the full immutable span before writing either bank.
+  for (unsigned long long row = 1; row < rows; ++row) {
+    if (positions[row] != (long long)(past + row)) {
+      if (threadIdx.x == 0) { *length = 0; atomicOr(latch, 1u); }
+      return;
+    }
+  }
+  const unsigned long long end = past + rows;
   const unsigned long long live_words = end * width;
   if (threadIdx.x == 0) *length = (long long)end;
-  for (unsigned long long j = threadIdx.x; j < cap; j += blockDim.x)
-    mask[j] = j < end;
+  for (unsigned long long i = threadIdx.x; i < cap * rows; i += blockDim.x)
+    mask[i] = i % cap <= past + i / cap;
   for (unsigned long long i = threadIdx.x; i < heads * live_words; i += blockDim.x) {
     const unsigned long long h = i / live_words, j = i % live_words;
     const unsigned long long dst = h * cap * width + j;
@@ -447,7 +467,7 @@ extern "C" __global__ void fixed_pair_append(
       nk[dst] = pk[dst];
       nv[dst] = pv[dst];
     } else {
-      const unsigned long long src = h * width + j - past * width;
+      const unsigned long long src = h * rows * width + j - past * width;
       nk[dst] = uk[src];
       nv[dst] = uv[src];
     }
@@ -481,13 +501,14 @@ impl Recording {
         let cache = g.cache();
         let update = g.update();
         let query = g.query();
+        let positions = g.positions();
         let expected = [
             (f16, &cache[..]),
             (f16, &cache[..]),
             (f16, &update[..]),
             (f16, &update[..]),
             (f32, &query[..]),
-            (DataType::Int64, &[1, 1][..]),
+            (DataType::Int64, &positions[..]),
             (DataType::Int64, &[][..]),
         ];
         let mut endpoints = [0; 10];
@@ -542,10 +563,19 @@ impl Recording {
         let role = MemoryRole::Workspace { step_scoped: false };
         let alloc = |bytes| NativeDeviceAllocation::allocate_shared(&self.runtime, bytes, role);
         let latch = alloc(size_of::<u32>())?;
-        let mask = alloc(g.capacity)?;
+        let mask_dims = g.mask();
+        let mask_size = g.capacity.checked_mul(g.query_rows).ok_or_else(|| {
+            refuse("fixed attention mask exceeds addressable size; reduce capacity or query rows")
+        })?;
+        let mask = alloc(mask_size)?;
         let length = alloc(size_of::<i64>())?;
         let cache_strides = compute_contiguous_strides(&cache)?;
-        let bool_shape = [g.capacity];
+        let bool_shape = if g.query_rows == 1 {
+            &mask_dims[3..]
+        } else {
+            &mask_dims[..]
+        };
+        let bool_strides = compute_contiguous_strides(bool_shape)?;
         let attention_inputs = [
             *q,
             TensorView::new(
@@ -565,8 +595,8 @@ impl Recording {
             TensorView::new(
                 DevicePtr(mask.ptr() as *const c_void),
                 DataType::Bool,
-                &bool_shape,
-                &[1],
+                bool_shape,
+                &bool_strides,
                 device,
             ),
             TensorView::absent(f16),
@@ -629,7 +659,12 @@ impl Recording {
                 )
             }
             .map_err(|error| driver_err("record fixed append latch reset", error))?;
-            let (h, c, w) = (g.heads as u64, g.capacity as u64, g.width as u64);
+            let (h, c, w, rows) = (
+                g.heads as u64,
+                g.capacity as u64,
+                g.width as u64,
+                g.query_rows as u64,
+            );
             let mut launch = self.runtime.stream().launch_builder(&function);
             for slot in [0, 1, 2, 3, 5, 7, 8] {
                 launch.arg(&endpoints[slot]);
@@ -640,7 +675,8 @@ impl Recording {
                 .arg(&latch_ptr)
                 .arg(&h)
                 .arg(&c)
-                .arg(&w);
+                .arg(&w)
+                .arg(&rows);
             // SAFETY: endpoint views and types were checked before capture, and
             // the kernel bounds every load/store by the validated live span.
             unsafe {
@@ -755,7 +791,7 @@ unsafe extern "C" fn nxrt_cuda_test_audit_fixed_pair(
             let _owner = audit.owner.upgrade()?;
             let runtime = audit.runtime.upgrade()?;
             let g = audit.geometry;
-            if live >= g.capacity || bytes != 2 * g.heads * live * g.width * 2 {
+            if live > g.capacity || bytes != 2 * g.heads * live * g.width * 2 {
                 return None;
             }
             // SAFETY: the test lends `bytes` writable bytes and retains the replay
@@ -780,7 +816,7 @@ unsafe extern "C" fn nxrt_cuda_test_audit_fixed_pair(
                                 audit.endpoints[7 + side] + base,
                             )
                             .ok()?;
-                        if check_tail != 0 {
+                        if check_tail != 0 && live < g.capacity {
                             runtime
                                 .dtoh(&mut tail, audit.endpoints[7 + side] + last)
                                 .ok()?;
@@ -788,9 +824,11 @@ unsafe extern "C" fn nxrt_cuda_test_audit_fixed_pair(
                                 return None;
                             }
                         }
-                        // This is the inactive predecessor, and its last row is
-                        // outside both the current and next checked live spans.
-                        runtime.htod(&poison, audit.endpoints[side] + last).ok()?;
+                        if live < g.capacity {
+                            // The inactive predecessor's last row is outside the
+                            // current live span; a later append may overwrite it.
+                            runtime.htod(&poison, audit.endpoints[side] + last).ok()?;
+                        }
                     }
                 }
             }
@@ -944,5 +982,11 @@ mod tests {
             ))),
         );
         assert!(Fuse.closed_replacements(&wrong_range).unwrap().is_empty());
+
+        let prefill =
+            source::authored_fixed(0, false, source::PREFILL_ROWS, source::PREFILL_CACHE[2]);
+        assert_eq!(Fuse.closed_replacements(&prefill).unwrap().len(), 1);
+        let opt_in_tiled = source::authored_fixed(0, false, 32, 64);
+        assert!(Fuse.closed_replacements(&opt_in_tiled).unwrap().is_empty());
     }
 }

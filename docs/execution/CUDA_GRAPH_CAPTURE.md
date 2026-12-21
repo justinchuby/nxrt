@@ -52,19 +52,20 @@ for the hardware validation.
 
 The configured, governed CUDA plugin can record a closed ONNX opset-29 region:
 two linear `TensorScatter` updates to fixed contiguous FP16 K/V banks, widening
-casts into standard attention, and a canonical prefix mask from the singleton
-position. Q and Y are FP32. Compile checks the exact immutable Gather index
+casts into standard attention, and a canonical prefix mask from all query
+positions. Q and Y are FP32. Compile checks the exact immutable Gather index
 and binds the two ordered carry pairs. The Native invocation checks the staged
 position against a separate live cursor; it uses no adapter scratch and exposes
 only Y to the Host. The Native invocation publishes the next K/V pair only
 after Device completion, leaving the inactive tail outside the valid prefix.
 
-This opt-in path is distinct from decoder-wide capture. It records singleton
-**row attention**, not Flash Attention or multi-row prefill, and does not
-enable replay for production Qwen or change default or external ORT behavior.
-The hardware fixture rejects a noncontiguous position before submission and
-verifies that a valid retry uses the prior pair. It does not inject a hardware
-or completion failure.
+This opt-in path is distinct from decoder-wide capture. The singleton plan uses
+**row attention**, not Flash. A fixed multi-row plan requires the warp-tiled
+masked Flash prefill kernel, not the row kernel or a variant needing opt-in
+dynamic shared memory. The physical query shape is fixed for that plan, while
+its live K/V extent advances independently of the per-row mask. There is no
+prefill-to-decode plan transition, production Qwen enablement, or change to
+default or external ORT behavior.
 
 To reproduce on Linux with CUDA 13 and an idle NVIDIA GPU, build the trusted
 cdylib and the fixture separately. The `gpu-tests` feature enables the fixture's
@@ -88,7 +89,7 @@ assert len(paths) == 1, paths
 print(paths[0])
 PY
 )
-test_name=configured_cuda_fixed_pair_replays_closed_mixed_attention
+test_name=configured_cuda_fixed_pair_replays_masked_flash_prefill
 "$exe" "$test_name" --exact --ignored --list | grep -Fx "$test_name: test"
 scripts/hostlock.sh run --owner cuda-fixed-pair-fixture --reason retained-replay -- \
     env NXRT_CUDA_PLUGIN_PATH="${CARGO_TARGET_DIR:-$PWD/target}/debug/libnxrt_ep_cuda.so" \
@@ -96,12 +97,17 @@ scripts/hostlock.sh run --owner cuda-fixed-pair-fixture --reason retained-replay
     "$exe" "$test_name" --exact --ignored --nocapture
 ```
 
-The test checks five live lengths (1–5), both exact FP16 K/V prefixes, poisoned
-tails, and Y against the portable graph on CPU. In a passing node trace, two
-graph executables alternate over five launches. Each runs the paired append,
-control preparation, then row attention; the issuing stream fences before
-Host readback. The fixture should show no eager math kernels or device-to-device
-copies. This is a correctness and replay check, not a throughput benchmark.
+The multi-row fixture appends two rows per forward at live lengths 2, 4, 6, and
+8. It compares both exact FP16 K/V prefixes and Y against the portable CPU
+graph, checks poisoned tails, and rejects a bad second position without
+advancing the prior pair. It also checks refusal past physical capacity. In a
+passing node trace, two graph executables alternate over four launches. Each
+runs the paired append, control preparation, then masked Flash prefill; the
+issuing stream fences before Host readback. The fixture should show no eager
+math kernels or device-to-device copies. It checks correctness and replay, not
+throughput or injected hardware/completion failures. The separate
+`configured_cuda_fixed_pair_replays_closed_mixed_attention` fixture covers the
+singleton plan.
 
 ## Replay lifetime
 

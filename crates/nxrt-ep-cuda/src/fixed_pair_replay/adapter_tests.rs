@@ -29,6 +29,7 @@ use nxrt_memory_api::AllocationIdentity;
 struct Probe {
     profile: bool,
     fixture: Fixture,
+    capacity: usize,
     uploads: Arc<Mutex<Vec<usize>>>,
     copier: Arc<RefusingCopier>,
 }
@@ -165,7 +166,7 @@ impl ExecutionProvider for Probe {
                 &0i64.to_le_bytes(),
                 &1i64.to_le_bytes(),
                 &[1i64.to_le_bytes(), 3i64.to_le_bytes()].concat(),
-                &6i64.to_le_bytes(),
+                &i64::try_from(self.capacity).unwrap().to_le_bytes(),
             ]
         );
         self.uploads.lock().unwrap().push(size);
@@ -290,6 +291,7 @@ fn check(operation: &str, status: ort::OrtStatusPtr) -> nxrt_ep_api::Result<()> 
 
 struct Case {
     fixture: Fixture,
+    query_rows: usize,
     profile: bool,
     staged: bool,
     entry: Option<KernelRegistryEntry>,
@@ -309,8 +311,15 @@ enum Fixture {
 
 fn run_case(case: Case) {
     use nxrt_ep_plugin::{device::DeviceSupport, factory};
+    let cache = if case.query_rows == source::PREFILL_ROWS {
+        source::PREFILL_CACHE
+    } else {
+        source::CACHE
+    };
     let mut graph = match case.fixture {
-        Fixture::Fixed | Fixture::Mixed => source::authored(case.index, case.escape),
+        Fixture::Fixed | Fixture::Mixed => {
+            source::authored_fixed(case.index, case.escape, case.query_rows, cache[2])
+        }
         Fixture::OrdinaryIdentity | Fixture::RecordingIdentity => {
             let mut graph = Graph::new();
             graph.set_opset_import("", 29);
@@ -359,6 +368,7 @@ fn run_case(case: Case) {
     let backend = Arc::new(Mutex::new(Box::new(Probe {
         profile: case.profile,
         fixture: case.fixture,
+        capacity: cache[2],
         uploads: uploads.clone(),
         copier: copier.clone(),
     }) as Box<dyn ExecutionProvider + Send>));
@@ -516,9 +526,9 @@ fn run_case(case: Case) {
                     assert_eq!(
                         shapes,
                         &[
-                            source::CACHE.to_vec(),
-                            source::CACHE.to_vec(),
-                            source::ROW.to_vec()
+                            cache.to_vec(),
+                            cache.to_vec(),
+                            vec![1, 2, case.query_rows, 2]
                         ]
                     );
                     assert_eq!(compiled.replay_scratch_count(), Some(0));
@@ -621,6 +631,7 @@ fn configured_fixed_pair_capability_and_compile_driverless() {
     }
     let positive = || Case {
         fixture: Fixture::Fixed,
+        query_rows: source::ROW[2],
         profile: true,
         staged: false,
         entry: profile_descriptor(true, true),
@@ -630,6 +641,15 @@ fn configured_fixed_pair_capability_and_compile_driverless() {
         claimed: true,
     };
     run_case(positive());
+    run_case(Case {
+        query_rows: source::PREFILL_ROWS,
+        ..positive()
+    });
+    run_case(Case {
+        query_rows: source::PREFILL_ROWS,
+        index: 1,
+        ..positive()
+    });
     run_case(Case {
         fixture: Fixture::OrdinaryIdentity,
         ..positive()
