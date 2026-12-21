@@ -3,12 +3,46 @@ use std::ffi::c_char;
 use nxrt_ep_api::abi::extensions::write_c_error;
 use nxrt_ep_api::abi::semantic_state::{STATE_UNKNOWN, STATELESS, SemanticStateApiV1};
 use nxrt_ep_api::device_recording::{
-    REPLAY_INDEX_LIMIT, RecurrentReplaceRouteV1, ReplayIndexSeal, ReplayIndexSpec,
-    ReplayScratchSpec, ReplayStatePair,
+    PairedRecurrentRouteV1, REPLAY_INDEX_LIMIT, RecurrentReplaceRouteV1, ReplayIndexSeal,
+    ReplayIndexSpec, ReplayScratchSpec, ReplayStatePair,
 };
 use nxrt_ep_plugin::{compute::ExportedComputeInfo, nxrt_api::OrtNodeComputeInfo};
 
 static API: SemanticStateApiV1 = SemanticStateApiV1::new(query);
+
+/// # Safety
+/// `info` must be live from this image and `route` writable for one descriptor.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_query_paired_recurrent_device_v1(
+    info: *const OrtNodeComputeInfo,
+    route: *mut PairedRecurrentRouteV1,
+) -> u8 {
+    std::panic::catch_unwind(|| {
+        if route.is_null() {
+            return 0;
+        }
+        let Some(info) = (unsafe { ExportedComputeInfo::from_callback(info) }) else {
+            return 0;
+        };
+        let [entry] = info.entries.as_slice() else {
+            return 0;
+        };
+        if !entry
+            .kernel
+            .as_any()
+            .is::<crate::recurrent_region::paired_q8::Compiled>()
+        {
+            return 0;
+        }
+        let Some(proof) = info.paired_recurrent_route() else {
+            return 0;
+        };
+        // SAFETY: Native supplies one writable descriptor for this version.
+        unsafe { route.write(proof) };
+        1
+    })
+    .unwrap_or(0)
+}
 
 /// # Safety
 /// `info` must be a live compiled info from this image and `route` must be
