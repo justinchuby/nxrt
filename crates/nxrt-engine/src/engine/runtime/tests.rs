@@ -541,6 +541,88 @@ fn disposable_resident_turn_quarantines_an_unknown_fence() -> anyhow::Result<()>
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn retained_amd_close_retires_only_the_settled_active_owner() -> anyhow::Result<()> {
+    let mut engine = tiny_native_cold_engine()?;
+    let (_directory, decoder) =
+        crate::native_decode::resident::retained_close_fixture_decoder(engine.governor())?;
+    let origin = decoder.physical_output_origin().clone();
+    engine.native_session = Some(decoder);
+    let mut request = disposable_request(vec![7], false);
+    request.options.max_new_tokens = 1;
+    let owner = engine.create_session()?;
+    let inactive = engine.create_session()?;
+    assert_eq!(
+        engine
+            .generate_in_session(owner, request.clone())?
+            .retained_cache_tokens,
+        1
+    );
+    engine.close_session(inactive)?;
+    assert_eq!(engine.native_active_session, Some(owner));
+    assert_eq!(engine.session_token_count(owner)?, 2);
+
+    let checkout = engine
+        .native_session
+        .as_ref()
+        .unwrap()
+        .begin_retained_amd_candidate(&engine.resident_decoder_state, 1)?;
+    let error = engine.close_session(owner).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("already owns this plan"),
+        "{error:#}"
+    );
+    assert_eq!(engine.native_active_session, Some(owner));
+    checkout.rollback()?;
+
+    engine.close_session(owner)?;
+    assert!(engine.session_token_count(owner).is_err());
+    assert_eq!(engine.native_active_session, None);
+    let native = engine.native_session.as_ref().unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        native.physical_output_origin(),
+        &origin
+    ));
+    assert_eq!(native.current_len(), 0);
+
+    let fresh = engine.create_session()?;
+    assert_eq!(engine.session_token_count(fresh)?, 0);
+    // The fixture's next stream rejects any surviving Device allocation, and
+    // token 7 requires an empty prefix on both requests.
+    let result = engine.generate_in_session(fresh, request)?;
+    assert_eq!(result.retained_cache_tokens, 1);
+    assert_eq!(result.prefix_cache_hit_len, 0);
+    engine.close_session(fresh)?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn retained_amd_close_preserves_unknown_completion_quarantine() -> anyhow::Result<()> {
+    let mut engine = tiny_native_cold_engine()?;
+    let (_directory, decoder) =
+        crate::native_decode::resident::retained_close_fixture_decoder(engine.governor())?;
+    engine.native_session = Some(decoder);
+    let owner = engine.create_session()?;
+    let mut request = disposable_request(vec![7], false);
+    request.options.max_new_tokens = 1;
+    engine.generate_in_session(owner, request.clone())?;
+    request.prompt = GeneratePrompt::TokenIds(vec![14]);
+    let error = engine.generate_in_session(owner, request).unwrap_err();
+    assert!(format!("{error:#}").contains("quarantined"), "{error:#}");
+
+    let close = engine.close_session(owner).unwrap_err();
+    assert!(
+        format!("{close:#}").contains("completion is unproven"),
+        "{close:#}"
+    );
+    assert_eq!(engine.native_active_session, Some(owner));
+    assert_eq!(engine.session_token_count(owner)?, 2);
+    assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 1);
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", feature = "native-cuda"))]
 pub(super) fn authored_fixed_resident_engines()
 -> anyhow::Result<(tempfile::TempDir, Engine, Engine)> {
@@ -863,6 +945,19 @@ fn assert_retained_amd_named_turns(mut amd: Engine, mut cpu: Engine) -> anyhow::
     compare(&next, &expected);
     assert_eq!(next.retained_cache_tokens, 78);
     println!("AMD named continuation committed P=77 then P=78");
+
+    amd.close_session(session)?;
+    cpu.close_session(reference)?;
+    let session = amd.create_session()?;
+    let reference = cpu.create_session()?;
+    let fresh = request(prompt.into_iter().cycle().take(40).collect());
+    let actual = amd.generate_in_session(session, fresh.clone())?;
+    let expected = cpu.generate_in_session(reference, fresh)?;
+    compare(&actual, &expected);
+    assert_eq!(actual.prefix_cache_hit_len, 0);
+    assert_eq!(actual.retained_cache_tokens, 40);
+    amd.close_session(session)?;
+    cpu.close_session(reference)?;
     Ok(())
 }
 

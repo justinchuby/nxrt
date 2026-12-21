@@ -1,4 +1,5 @@
 #include "onnxruntime_c_api.h"
+#include "../../../nxrt-ep-api/include/nxrt_resources.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -13,6 +14,7 @@ size_t fixture_staged_compute_calls(void) { return staged_compute_calls; }
 static size_t resident_calls;
 static size_t resident_uploads, resident_readbacks;
 static size_t stream_creations;
+static size_t retained_allocations;
 
 size_t fixture_device_stream_creations(void) { return stream_creations; }
 
@@ -32,9 +34,11 @@ static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
     *pending += 1;
     return NULL;
 }
-static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10; }
+static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11; }
 static OrtStatus *create_stream(OrtEpFactory *factory, const OrtMemoryDevice *device,
                                 const OrtKeyValuePairs *options, OrtSyncStreamImpl **out) {
+    if (mode == 11 && retained_allocations)
+        return api->CreateStatus(ORT_FAIL, "previous retained fixture still owns Device buffers");
     struct ResidentStream *stream = calloc(1, sizeof(*stream));
     if (!stream)
         return api->CreateStatus(ORT_FAIL, "fixture could not allocate stream");
@@ -76,6 +80,44 @@ static OrtStatus *create_state(OrtNodeComputeInfo *info, OrtNodeComputeContext *
 }
 
 static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContext *context) {
+    if (mode == 11) {
+        const OrtValue *input;
+        const void *token, *past;
+        OrtValue *output;
+        void *logits, *present, *scratch;
+        const OrtMemoryInfo *memory_info;
+        const void *capability;
+        NxrtDeviceReplaySubmission submission;
+        size_t bytes;
+        CHECK(api->GetExecutionProviderApi("nxrt.device_submission", 2, &capability));
+        CHECK(((const NxrtDeviceReplayApi *)capability)->active_slot(context, &submission));
+        if (!submission.stream || submission.plan != (uintptr_t)info)
+            return api->CreateStatus(ORT_FAIL, "fixture requires the exact retained replay slot");
+        CHECK(api->KernelContext_GetInput(context, 0, &input));
+        CHECK(api->GetTensorData(input, &token));
+        CHECK(api->KernelContext_GetInput(context, 1, &input));
+        CHECK(api->GetTensorData(input, &past));
+        CHECK(api->GetTensorSizeInBytes(input, &bytes));
+        int64_t id = *(const int64_t *)token;
+        if (id == 7 && bytes)
+            return api->CreateStatus(ORT_FAIL, "fresh retained fixture inherited another prefix");
+        const int64_t logits_shape[] = {1, 1};
+        const int64_t state_shape[] = {1, (int64_t)(bytes / sizeof(float)) + 1};
+        CHECK(api->KernelContext_GetOutput(context, 0, logits_shape, 2, &output));
+        CHECK(api->GetTensorMutableData(output, &logits));
+        CHECK(api->GetTensorMemoryInfo(output, &memory_info));
+        CHECK(api->GetExecutionProviderApi("nxrt.device_submission", 3, &capability));
+        CHECK(((const NxrtDeviceReplayScratchApi *)capability)->allocate(
+            context, memory_info, 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, sizeof(id), &scratch));
+        *(int64_t *)scratch = id;
+        CHECK(api->KernelContext_GetOutput(context, 1, state_shape, 2, &output));
+        CHECK(api->GetTensorMutableData(output, &present));
+        memcpy(present, past, bytes);
+        ((float *)present)[bytes / sizeof(float)] = (float)id;
+        *(float *)logits = (float)id;
+        ((struct ResidentStream *)submission.stream)->pending = id == 14 ? NULL : logits;
+        return NULL;
+    }
     if (mode == 10) {
         const OrtValue *input;
         const void *token, *past;
@@ -297,6 +339,19 @@ static OrtNodeComputeInfo info = {
     .ReleaseState = release_state,
 };
 
+uint8_t nxrt_query_retained_device_v3(const OrtNodeComputeInfo *actual,
+                                     const NxrtDeviceReplayStatePair *pairs,
+                                     size_t pair_count, NxrtDeviceReplayScratchSpec *scratch,
+                                     size_t *count, NxrtDeviceReplayIndexSeal *seal) {
+    if (mode != 11 || actual != &info || pair_count != 1 || pairs[0].past != 1 ||
+        pairs[0].present != 1 || !*count)
+        return 0;
+    scratch[0] = (NxrtDeviceReplayScratchSpec){0, 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, 0};
+    *count = 1;
+    *seal = (NxrtDeviceReplayIndexSeal){0};
+    return 1;
+}
+
 static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fused,
                           size_t count, OrtNodeComputeInfo **infos, OrtNode **contexts) {
     size_t nodes;
@@ -429,8 +484,15 @@ struct Allocator {
     OrtAllocator api;
     const OrtMemoryInfo *memory;
 };
-static void *alloc(OrtAllocator *allocator, size_t size) { return malloc(size); }
-static void dealloc(OrtAllocator *allocator, void *data) { free(data); }
+static void *alloc(OrtAllocator *allocator, size_t size) {
+    void *data = malloc(size);
+    if (data && mode == 11) ++retained_allocations;
+    return data;
+}
+static void dealloc(OrtAllocator *allocator, void *data) {
+    if (data && mode == 11) --retained_allocations;
+    free(data);
+}
 static const OrtMemoryInfo *memory(const OrtAllocator *allocator) {
     return ((const struct Allocator *)allocator)->memory;
 }
@@ -450,7 +512,7 @@ static bool can_copy(const OrtDataTransferImpl *transfer, const OrtMemoryDevice 
                      const OrtMemoryDevice *dst) { return true; }
 static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtValue **dst,
                        OrtSyncStream **streams, size_t count) {
-    if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && mode != 8 && mode != 9 && mode != 10 && streams != NULL))
+    if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && mode != 8 && mode != 9 && mode != 10 && mode != 11 && streams != NULL))
         return api->CreateStatus(ORT_FAIL, "expected one synchronous boundary copy");
     if (mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10) {
         if (streams && *streams)
@@ -463,7 +525,7 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
     CHECK(api->GetTensorData(src[0], &from));
     CHECK(api->GetTensorMutableData(dst[0], &to));
     size_t bytes = sizeof(float) * (mode == 1 ? 2 : 1);
-    if (mode == 5 || mode == 6 || mode == 7 || mode == 8 || mode == 9 || mode == 10)
+    if (mode == 5 || mode == 6 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11)
         CHECK(api->GetTensorSizeInBytes(src[0], &bytes));
     memcpy(to, from, bytes);
     ++copies;
@@ -529,6 +591,7 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
            name && !strcmp(name, "staged") ? 6 :
            name && !strcmp(name, "explicit-extents") ? 7 :
            name && !strcmp(name, "decoder-growing") ? 8 :
+           name && !strcmp(name, "decoder-retained-close") ? 11 :
            name && !strcmp(name, "decoder-hidden") ? 10 : 0;
     copies = 0;
     *count = capacity ? 1 : 0;
