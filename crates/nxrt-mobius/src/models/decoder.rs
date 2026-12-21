@@ -58,6 +58,24 @@ pub(crate) fn head_major_decoder_abi(
     sequence_source: nxrt_metadata::SequenceInputKind,
     cache_bindings: &[nxrt_metadata::DecoderStatePort],
 ) -> nxrt_metadata::DecoderAbi {
+    let mut abi = head_major_decoder_io(sequence_source, cache_bindings);
+    if !cache_bindings.is_empty() {
+        let mut group =
+            super::state_ports::group("decoder_kv".into(), cache_bindings.to_vec(), true);
+        group.update = None;
+        group.reuse = nxrt_metadata::StateReuse {
+            prefix_reusable: true,
+            evictable_prefix: true,
+        };
+        abi.state_groups.push(group);
+    }
+    abi
+}
+
+pub(crate) fn head_major_decoder_io(
+    sequence_source: nxrt_metadata::SequenceInputKind,
+    cache_bindings: &[nxrt_metadata::DecoderStatePort],
+) -> nxrt_metadata::DecoderAbi {
     use nxrt_metadata::{
         DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing,
     };
@@ -83,20 +101,6 @@ pub(crate) fn head_major_decoder_abi(
                 .collect(),
         ),
         aliasing: Some(StateAliasing::Forbidden),
-        state_groups: if cache_bindings.is_empty() {
-            Vec::new()
-        } else {
-            let mut group =
-                super::state_ports::group("decoder_kv".into(), cache_bindings.to_vec(), true);
-            // Match the existing canonical raw-Dense fallback, while retaining
-            // explicit original layer ordinals and actual typed port contracts.
-            group.update = None;
-            group.reuse = nxrt_metadata::StateReuse {
-                prefix_reusable: true,
-                evictable_prefix: true,
-            };
-            vec![group]
-        },
         ..DecoderAbi::default()
     }
 }

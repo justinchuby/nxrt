@@ -12,8 +12,9 @@ use crate::{
     component::TensorBinding,
     nn::{
         CausalDepthwiseConv, GatedMlp, Linear, Projection3, ProjectionValues, RmsNorm,
-        ShortConvInputs, SlidingWindowMask, split_last,
+        SlidingWindowMask, split_last,
     },
+    state::{ConvHistory, StateNames},
 };
 use nxrt_ir::DataType;
 use nxrt_metadata::{LoopStatePair, SequenceInputKind, StatePortRole};
@@ -159,23 +160,17 @@ impl ShortConv {
         &self,
         op: &mut OpBuilder<'_>,
         x: Value,
-        past: Value,
+        past: &ConvHistory,
         hidden: usize,
-    ) -> Result<(Value, Value)> {
+    ) -> Result<(Value, ConvHistory)> {
         let bcx = self.input.forward(op, x)?;
         let pieces = split_last(op, &bcx, &[hidden; 3])?;
         let bx = op.mul(&pieces[0], &pieces[2])?;
         let bx = op.transpose(&bx, &[0, 2, 1])?;
-        let y = self.conv.forward(
-            op,
-            ShortConvInputs {
-                input: bx,
-                past: Some(past),
-            },
-        )?;
-        let conv = op.transpose(&y.output, &[0, 2, 1])?;
+        let (output, present) = self.conv.forward_with_history(op, &bx, past)?;
+        let conv = op.transpose(&output, &[0, 2, 1])?;
         let gated = op.mul(&pieces[1], &conv)?;
-        Ok((self.out.forward(op, gated)?, y.present))
+        Ok((self.out.forward(op, gated)?, present))
     }
 }
 
@@ -209,13 +204,17 @@ pub struct Lfm3(Lfm3Definition);
 enum BoundMixer<'a> {
     Attention(&'a Attention, KvValues),
     IndexedAttention(&'a Attention, crate::state::KvCache),
-    ShortConv(&'a ShortConv, Value),
+    ShortConv(&'a ShortConv, ConvHistory),
 }
 
 enum LayerState {
     Indexed {
         input: crate::state::KvCache,
         next: crate::state::KvCache,
+    },
+    Conv {
+        input: ConvHistory,
+        next: ConvHistory,
     },
     Legacy(Vec<Value>),
 }
@@ -412,18 +411,17 @@ impl Lfm3 {
                     )
                 }
                 Mixer::ShortConv(m) => {
-                    let (past, p) = port(
+                    let past = m.conv.declare_history(
                         &mut graph,
-                        i,
-                        "shortconv",
-                        &[1, self.0.hidden as i64, m.conv.history_width() as i64],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
+                        StateNames {
+                            group: &format!("lfm3.{i}.shortconv"),
+                            input: &format!("past_state.{i}.shortconv"),
+                            output: &format!("present_state.{i}.shortconv"),
+                        },
+                        1.into(),
+                        Some(i),
                     )?;
-                    (
-                        BoundMixer::ShortConv(m, past),
-                        Some(group(format!("lfm3.{i}.shortconv"), vec![p], false)),
-                    )
+                    (BoundMixer::ShortConv(m, past), None)
                 }
             };
             groups.push(state_group);
@@ -490,9 +488,9 @@ impl Lfm3 {
                         }
                         BoundMixer::ShortConv(m, past) => {
                             let (y, history) = op.with_scope("short_conv", |op| {
-                                m.forward(op, x, past, self.0.hidden)
+                                m.forward(op, x, &past, self.0.hidden)
                             })?;
-                            (y, LayerState::Legacy(vec![history]))
+                            (y, LayerState::Conv { input: past, next: history })
                         }
                     };
                     if let Some((post, _)) = &layer.sandwich {
@@ -545,6 +543,9 @@ impl Lfm3 {
                     }
                 }
                 (None, LayerState::Indexed { input, next }) => graph.kv_output(&input, &next)?,
+                (None, LayerState::Conv { input, next }) => {
+                    graph.conv_history_output(&input, &next)?
+                }
                 _ => {
                     return Err(crate::MobiusError::InvalidArgument(format!(
                         "LFM3 layer {layer} state outputs do not match its declarations; keep the cache profile consistent with the mixer"
@@ -555,7 +556,7 @@ impl Lfm3 {
         let (graph, authored) = graph.finish_component()?.into_parts();
         let mut authored = authored.into_iter();
         let mut groups = groups.into_iter().enumerate().map(|(layer, legacy)| legacy.or_else(|| authored.next())
-            .ok_or_else(|| crate::MobiusError::InvalidArgument(format!("LFM3 layer {layer} is missing its indexed KV declaration; finalize the matching component"))))
+            .ok_or_else(|| crate::MobiusError::InvalidArgument(format!("LFM3 layer {layer} is missing its authored state declaration; finalize the matching component"))))
             .collect::<Result<Vec<_>>>()?;
         let names: BTreeSet<_> = groups.iter().map(|g| g.name.clone()).collect();
         for group in &mut groups {
