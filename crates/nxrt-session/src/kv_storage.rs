@@ -243,6 +243,7 @@ fn packed(
             let split = reshape(graph, current, &[0, 0, heads as i64, width as i64]);
             let encoded = rows.encode(graph, split);
             let stored = graph.create_value(DataType::Uint8, Vec::new());
+            graph.mark_value_shape_unknown(stored);
             let mut transpose =
                 Node::new(NodeId(0), "Transpose", vec![Some(encoded)], vec![stored]);
             transpose
@@ -291,6 +292,7 @@ fn reshape(graph: &mut Graph, input: ValueId, dims: &[i64]) -> ValueId {
         ),
     );
     let output = graph.create_value(graph.value(input).dtype(), Vec::new());
+    graph.mark_value_shape_unknown(output);
     graph.insert_node(Node::new(
         NodeId(0),
         "Reshape",
