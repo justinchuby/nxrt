@@ -10,7 +10,21 @@ use super::*;
 
 /// Bound the activation and scratch geometry of each forward, independently
 /// of the authored logical context ceiling.
-const QUERY_LIMIT: usize = 32;
+const DEFAULT_QUERY_LIMIT: usize = 32;
+const PREFERRED_QUERY_LIMIT: usize = 128;
+
+fn select_query_limit(
+    maximum: usize,
+    fits: impl FnOnce(usize) -> anyhow::Result<bool>,
+) -> anyhow::Result<usize> {
+    let fallback = maximum.min(DEFAULT_QUERY_LIMIT);
+    let preferred = maximum.min(PREFERRED_QUERY_LIMIT);
+    if preferred > fallback && fits(preferred)? {
+        Ok(preferred)
+    } else {
+        Ok(fallback)
+    }
+}
 
 pub(crate) fn retained_amd_dimension_overrides(
     io: &DecoderAbi,
@@ -341,26 +355,33 @@ impl NativeDecodeSession {
             maximum > 0 && maximum <= i64::MAX as usize,
             "retained AMD context ceiling must be positive and fit signed positions"
         );
-        let query_limit = maximum.min(QUERY_LIMIT);
-        let ceilings = config
-            .growth
-            .symbols
-            .iter()
-            .map(|(&symbol, role)| {
-                (
-                    symbol,
-                    match role {
-                        CursorExtent::Query => query_limit,
-                        CursorExtent::Past => maximum - 1,
-                        CursorExtent::Present => maximum,
-                    },
-                )
-            })
-            .collect();
         let mut dispositions = vec![PluginOutputDisposition::Resident; outputs.len()];
         dispositions[config.logits] = PluginOutputDisposition::Host;
         dispositions[config.hidden] = PluginOutputDisposition::Host;
         let invocation = provider.prepare_resident_invocation(&self.session, &dispositions)?;
+        let ceilings_for = |query_limit| {
+            config
+                .growth
+                .symbols
+                .iter()
+                .map(|(&symbol, role)| {
+                    (
+                        symbol,
+                        match role {
+                            CursorExtent::Query => query_limit,
+                            CursorExtent::Past => maximum - 1,
+                            CursorExtent::Present => maximum,
+                        },
+                    )
+                })
+                .collect()
+        };
+        let query_limit = select_query_limit(maximum, |preferred| {
+            invocation
+                .replay_turn_backing_fits(&ceilings_for(preferred), &config.pairs, backing_limit)
+                .context("price retained AMD prefill backing for the compiled Device route")
+        })?;
+        let ceilings = ceilings_for(query_limit);
         self.resident_plan = Some(ResidentPlan {
             invocation: ResidentInvocation::RetainedAmd {
                 invocation,
@@ -464,6 +485,35 @@ mod tests {
         BatchLayout, DecoderStateGroup, DecoderStateInitializer, DecoderStateInitializerOrigin,
         DecoderStatePort, LiteralValue, ScalarValue, TensorContract, TensorDimension,
     };
+
+    #[test]
+    fn retained_amd_query_limit_uses_only_a_valid_preferred_quote() -> anyhow::Result<()> {
+        // A short authored context does not require the wider plan to be priced.
+        assert_eq!(
+            select_query_limit(17, |_| panic!("no wider query fits the context"))?,
+            17
+        );
+        for (maximum, expected_quote, limit, selected) in [
+            (2048, 128, 27_328, 128),
+            (2048, 128, 27_327, 32),
+            (64, 64, 27_328, 64),
+        ] {
+            assert_eq!(
+                select_query_limit(maximum, |rows| {
+                    assert_eq!(rows, expected_quote);
+                    Ok(27_328 <= limit)
+                })?,
+                selected
+            );
+        }
+        assert!(
+            select_query_limit(2048, |_| anyhow::bail!("missing compiled scratch route"))
+                .unwrap_err()
+                .to_string()
+                .contains("missing compiled scratch route")
+        );
+        Ok(())
+    }
 
     #[test]
     fn authored_amd_admission_requires_explicit_trusted_aggregate_profile() -> anyhow::Result<()> {

@@ -561,6 +561,25 @@ impl PreparedDeviceInvocation {
         )
     }
 
+    /// Price the exact retained Turn route without allocating Device backing.
+    /// Only a valid over-budget plan returns false. Preparing the turn repeats
+    /// authorization and all capacity checks on this same compiled invocation.
+    #[doc(hidden)]
+    pub fn replay_turn_backing_fits(
+        &self,
+        maximum_extents: &HashMap<nxrt_ir::SymbolId, usize>,
+        state_pairs: &[(usize, usize)],
+        backing_limit: usize,
+    ) -> Result<bool> {
+        super::PreparedDeviceReplay::turn_backing_fits(
+            &self.kernel.shared,
+            &self.host_slots,
+            maximum_extents,
+            state_pairs,
+            backing_limit,
+        )
+    }
+
     /// Prepare a private retained plan for atomic multi-forward turns. The
     /// committed predecessor stays read-only while two other banks are used
     /// provisionally. The byte limit covers all Native Device backing owned by

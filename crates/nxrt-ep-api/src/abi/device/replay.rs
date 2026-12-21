@@ -670,6 +670,17 @@ fn available(boundary: &DeviceBoundary) -> Result<std::sync::MutexGuard<'_, Devi
     Ok(guard)
 }
 
+fn require_replay_partition(shared: &PluginKernelShared) -> Result<()> {
+    if shared.runtime.device.is_none()
+        || !matches!(shared.device_contract, Some(DeviceContract::Explicit(_)))
+    {
+        return Err(kernel_error(
+            "retained replay requires an exact symbolic strict Device partition",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare_replay(
     shared: &Arc<PluginKernelShared>,
     host_slots: &[usize],
@@ -677,14 +688,59 @@ pub(crate) fn prepare_replay(
     pairs: &[(usize, usize)],
     mode: ReplayMode,
 ) -> Result<PreparedDeviceReplay> {
-    let runtime = &shared.runtime;
-    if runtime.device.is_none()
-        || !matches!(shared.device_contract, Some(DeviceContract::Explicit(_)))
-    {
-        return Err(kernel_error(
-            "retained replay requires an exact symbolic strict Device partition",
-        ));
+    require_replay_partition(shared)?;
+    if !matches!(mode, ReplayMode::FixedStep) {
+        let route = authorize_compact_route(shared, pairs)?;
+        return prepare_authorized(
+            shared,
+            host_slots,
+            maximum_extents,
+            pairs,
+            &route.scratch,
+            &route.indices,
+            mode,
+        );
     }
+
+    let unsupported = || {
+        kernel_error(
+            "this compiled Device plan does not authorize fixed-pair replay; select a closed compiled FP16 append and prefix-bounded attention region",
+        )
+    };
+    if pairs.len() != 2 {
+        return Err(unsupported());
+    }
+    let requested = pairs
+        .iter()
+        .map(|&(past, present)| ReplayStatePair { past, present })
+        .collect::<Vec<_>>();
+    // SAFETY: the provider image is pinned by this exact compiled info.
+    let query = unsafe {
+        shared
+            .runtime
+            .lib
+            .library()
+            .get::<QueryFixedPairV1>(b"nxrt_query_retained_fixed_pair_device_v1\0")
+    }
+    .map_err(|_| unsupported())?;
+    let mut input = FixedPairRoute::UNSET;
+    // SAFETY: the inputs are two initialized ordered pairs and the output
+    // is the versioned structure. A refusal never falls back to compact.
+    if unsafe { query(shared.info, requested.as_ptr(), requested.len(), &mut input) } != 1 {
+        return Err(unsupported());
+    }
+    prepare_fixed_authorized(shared, host_slots, maximum_extents, pairs, input)
+}
+
+struct CompactReplayRoute {
+    scratch: Vec<ReplayScratchSpec>,
+    indices: Vec<ReplayIndexSpec>,
+}
+
+fn authorize_compact_route(
+    shared: &PluginKernelShared,
+    pairs: &[(usize, usize)],
+) -> Result<CompactReplayRoute> {
     let unsupported = || {
         kernel_error(
             "this compiled Device plan does not authorize retained replay with these state pairs; select a supported aggregate partition and supply its exact compiled past/present ports",
@@ -694,30 +750,7 @@ pub(crate) fn prepare_replay(
         .iter()
         .map(|&(past, present)| ReplayStatePair { past, present })
         .collect::<Vec<_>>();
-    let library = runtime.lib.library();
-    if matches!(mode, ReplayMode::FixedStep) {
-        let unsupported = || {
-            kernel_error(
-                "this compiled Device plan does not authorize fixed-pair replay; select a closed compiled FP16 append and prefix-bounded attention region",
-            )
-        };
-        if requested.len() != 2 {
-            return Err(unsupported());
-        }
-        // SAFETY: the provider image is pinned by this exact compiled info.
-        let query = unsafe {
-            library.get::<QueryFixedPairV1>(b"nxrt_query_retained_fixed_pair_device_v1\0")
-        }
-        .map_err(|_| unsupported())?;
-        let mut input = FixedPairRoute::UNSET;
-        // SAFETY: the inputs are two initialized ordered pairs and the output
-        // is the versioned structure. A refusal never falls back to compact.
-        if unsafe { query(shared.info, requested.as_ptr(), requested.len(), &mut input) } != 1 {
-            return Err(unsupported());
-        }
-        return prepare_fixed_authorized(shared, host_slots, maximum_extents, pairs, input);
-    }
-
+    let library = shared.runtime.lib.library();
     let mut indices = [ReplayIndexSpec::default(); REPLAY_INDEX_LIMIT];
     // SAFETY: Both optional symbols come from the image pinned by this exact
     // compiled info. A present v4 query is authoritative, even on refusal.
@@ -768,15 +801,10 @@ pub(crate) fn prepare_replay(
         indices[0] = ReplayIndexSpec::fixed(seal);
         (scratch, usize::from(seal != ReplayIndexSeal::default()))
     };
-    prepare_authorized(
-        shared,
-        host_slots,
-        maximum_extents,
-        pairs,
-        &scratch,
-        &indices[..index_count],
-        mode,
-    )
+    Ok(CompactReplayRoute {
+        scratch,
+        indices: indices[..index_count].to_vec(),
+    })
 }
 
 pub(super) fn prepare_authorized(
@@ -788,7 +816,39 @@ pub(super) fn prepare_authorized(
     indices: &[ReplayIndexSpec],
     mode: ReplayMode,
 ) -> Result<PreparedDeviceReplay> {
-    let layout = ReplayLayout::new(replay_capacity(shared, maximum_extents)?, pairs, host_slots)?;
+    let CompactReplayLayout {
+        layout,
+        scratch,
+        index_plans,
+    } = resolve_compact_layout(
+        replay_capacity(shared, maximum_extents)?,
+        host_slots,
+        pairs,
+        specs,
+        indices,
+    )?;
+    if matches!(mode, ReplayMode::FixedStep) {
+        return Err(kernel_error(
+            "fixed-pair replay requires its own authorized layout; use the matching compiled plugin",
+        ));
+    }
+    prepare_layout(shared, host_slots, layout, scratch, index_plans, mode)
+}
+
+struct CompactReplayLayout {
+    layout: ReplayLayout,
+    scratch: Vec<TypedScratch>,
+    index_plans: [Option<IndexPlan>; REPLAY_INDEX_LIMIT],
+}
+
+fn resolve_compact_layout(
+    partition: Partition,
+    host_slots: &[usize],
+    pairs: &[(usize, usize)],
+    specs: &[ReplayScratchSpec],
+    indices: &[ReplayIndexSpec],
+) -> Result<CompactReplayLayout> {
+    let layout = ReplayLayout::new(partition, pairs, host_slots)?;
     let index_plans = IndexPlan::compile_route(indices, &layout, host_slots)?;
     let scratch = specs.iter().enumerate().map(|(order, spec)| {
         let dtype = DataType::from_onnx(spec.onnx_dtype)
@@ -801,12 +861,16 @@ pub(super) fn prepare_authorized(
             ))),
         }
     }).collect::<Result<Vec<_>>>()?;
-    if scratch.is_empty() || matches!(mode, ReplayMode::FixedStep) {
+    if scratch.is_empty() {
         return Err(kernel_error(
             "compact retained replay requires an exact nonempty typed scratch route; use the matching compiled plugin",
         ));
     }
-    prepare_layout(shared, host_slots, layout, scratch, index_plans, mode)
+    Ok(CompactReplayLayout {
+        layout,
+        scratch,
+        index_plans,
+    })
 }
 
 fn replay_capacity(
@@ -849,19 +913,16 @@ pub(super) fn prepare_fixed_authorized(
     )
 }
 
-fn prepare_layout(
-    shared: &Arc<PluginKernelShared>,
-    host_slots: &[usize],
-    layout: ReplayLayout,
-    scratch: Vec<TypedScratch>,
-    index_plans: [Option<IndexPlan>; REPLAY_INDEX_LIMIT],
-    mode: ReplayMode,
-) -> Result<PreparedDeviceReplay> {
-    let runtime = &shared.runtime;
-    let boundary = runtime
-        .device
-        .as_ref()
-        .expect("checked retained Device boundary");
+struct ReplayBacking<'a> {
+    inputs: Vec<Option<&'a TensorSpec>>,
+    outputs: Vec<&'a TensorSpec>,
+    scratch: Vec<TensorSpec>,
+}
+
+fn resolve_backing<'a>(
+    layout: &'a ReplayLayout,
+    scratch: &[TypedScratch],
+) -> Result<ReplayBacking<'a>> {
     let capacity = scratch
         .iter()
         .map(|item| item.resolve(&layout.capacity.inputs))
@@ -888,15 +949,69 @@ fn prepare_layout(
                 .unwrap_or(spec)
         })
         .collect::<Vec<_>>();
+    Ok(ReplayBacking {
+        inputs,
+        outputs,
+        scratch: capacity,
+    })
+}
+
+impl ReplayBacking<'_> {
+    fn turn_bytes(&self, mode: ReplayMode) -> Result<usize> {
+        replay_backing_bytes(&self.inputs, &self.outputs, &self.scratch, mode.banks())
+            .ok_or_else(|| kernel_error("retained turn backing size is unrepresentable; choose smaller logical ceilings"))
+    }
+}
+
+impl PreparedDeviceReplay {
+    pub(in crate::abi) fn turn_backing_fits(
+        shared: &PluginKernelShared,
+        host_slots: &[usize],
+        maximum_extents: &HashMap<SymbolId, usize>,
+        pairs: &[(usize, usize)],
+        backing_limit: usize,
+    ) -> Result<bool> {
+        require_replay_partition(shared)?;
+        let route = authorize_compact_route(shared, pairs)?;
+        let compact = resolve_compact_layout(
+            replay_capacity(shared, maximum_extents)?,
+            host_slots,
+            pairs,
+            &route.scratch,
+            &route.indices,
+        )?;
+        let mode = ReplayMode::Turn { backing_limit };
+        Ok(resolve_backing(&compact.layout, &compact.scratch)?.turn_bytes(mode)? <= backing_limit)
+    }
+}
+
+fn prepare_layout(
+    shared: &Arc<PluginKernelShared>,
+    host_slots: &[usize],
+    layout: ReplayLayout,
+    scratch: Vec<TypedScratch>,
+    index_plans: [Option<IndexPlan>; REPLAY_INDEX_LIMIT],
+    mode: ReplayMode,
+) -> Result<PreparedDeviceReplay> {
+    let runtime = &shared.runtime;
+    let boundary = runtime
+        .device
+        .as_ref()
+        .expect("checked retained Device boundary");
+    let backing = resolve_backing(&layout, &scratch)?;
     if let ReplayMode::Turn { backing_limit } = mode {
-        let bytes = replay_backing_bytes(&inputs, &outputs, &capacity, mode.banks())
-            .ok_or_else(|| kernel_error("retained turn backing size is unrepresentable; choose smaller logical ceilings"))?;
+        let bytes = backing.turn_bytes(mode)?;
         if bytes > backing_limit {
             return Err(kernel_error(format!(
                 "retained turn needs {bytes} Device backing bytes across three banks and shared inputs, above the {backing_limit}-byte limit; reduce logical ceilings or fund the complete turn"
             )));
         }
     }
+    let ReplayBacking {
+        inputs,
+        outputs,
+        scratch: capacity,
+    } = backing;
     let _transaction = available(boundary)?;
     let stream = InvocationStream::create(runtime, boundary)?.ok_or_else(|| {
         kernel_error(
@@ -1658,6 +1773,63 @@ mod tests {
             ..scratch
         };
         assert_eq!(replay_backing_bytes(&[], &[&output], &[huge], 3), None);
+    }
+
+    #[test]
+    fn compact_turn_price_prefers_checked_typed_capacity_without_a_device() -> Result<()> {
+        let tensor = |dtype, shape: &[usize]| TensorSpec {
+            dtype,
+            shape: shape.to_vec(),
+            len: checked_expected_bytes(dtype, shape).unwrap(),
+        };
+        let metadata = |query| Partition {
+            inputs: vec![
+                tensor(DataType::Int64, &[1, query]),
+                tensor(DataType::Float16, &[1, 2, 15, 8]),
+            ],
+            outputs: vec![
+                tensor(DataType::Float32, &[1, 1, 16]),
+                tensor(DataType::Float16, &[1, 2, 16, 8]),
+            ],
+            staged_only: false,
+        };
+        let spec = ReplayScratchSpec {
+            slot: 0,
+            source_input: 0,
+            onnx_dtype: DataType::Float32.to_onnx(),
+            trailing_width: 16,
+        };
+        let price = |query, spec| {
+            let plan = resolve_compact_layout(metadata(query), &[0], &[(1, 1)], &[spec], &[])?;
+            resolve_backing(&plan.layout, &plan.scratch)?
+                .turn_bytes(ReplayMode::Turn { backing_limit: 0 })
+        };
+        assert_eq!(price(32, spec)?, 8_128);
+        assert_eq!(price(128, spec)?, 27_328);
+        // The carried prior is not separately charged; the larger present
+        // covers it in every bank. Neither branch has an allocator to use.
+        assert!(price(128, spec)? <= 27_328);
+        assert!(price(128, spec)? > 27_327 && price(32, spec)? <= 27_327);
+        assert!(price(0, spec).is_err());
+        for malformed in [
+            ReplayScratchSpec { slot: 1, ..spec },
+            ReplayScratchSpec {
+                source_input: 1,
+                ..spec
+            },
+            ReplayScratchSpec {
+                onnx_dtype: DataType::String.to_onnx(),
+                ..spec
+            },
+        ] {
+            assert!(
+                price(128, malformed)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid retained scratch descriptor")
+            );
+        }
+        Ok(())
     }
 
     #[test]
