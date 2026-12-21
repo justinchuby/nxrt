@@ -213,6 +213,7 @@ enum FlashKey {
     PackedResidualSwiGlu,
     PackedResidualSwiGluQ6K,
     PackedResidualSwiGluQ4K,
+    PackedResidualDenseAdd,
 }
 
 #[derive(Clone, Copy)]
@@ -233,7 +234,7 @@ impl FixtureKDown {
 impl FlashKey {
     fn k_down(self) -> Option<FixtureKDown> {
         match self {
-            Self::PackedResidualSwiGluQ4K => Some(FixtureKDown::Q4),
+            Self::PackedResidualSwiGluQ4K | Self::PackedResidualDenseAdd => Some(FixtureKDown::Q4),
             Self::PackedResidualSwiGluQ6K => Some(FixtureKDown::Q6),
             _ => None,
         }
@@ -301,6 +302,13 @@ fn symbolic_rocm_retained_q6_k_down_projection_feeds_masked_flash()
 fn symbolic_rocm_retained_q4_k_down_projection_feeds_masked_flash()
 -> Result<(), Box<dyn std::error::Error>> {
     run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedResidualSwiGluQ4K)
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_dense_add_of_two_live_producers_feeds_masked_flash()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedResidualDenseAdd)
 }
 
 fn rotary_frequency(pair: usize) -> f32 {
@@ -688,6 +696,7 @@ fn consume_fixture_residual(
     lhs: ValueId,
     swiglu_path: bool,
     k_down: Option<FixtureKDown>,
+    dense_add: bool,
 ) -> Result<(NodeId, ValueId, ValueId), Box<dyn std::error::Error>> {
     let rhs = g.outputs()[0];
     let (residual, downstream) = (g.inputs()[6], g.inputs()[7]);
@@ -728,7 +737,20 @@ fn consume_fixture_residual(
         .insert("epsilon".into(), Attribute::Float(1e-5));
     g.insert_node(rms);
     if swiglu_path {
-        consume_fixture_swiglu(g, normalized, downstream, k_down)?;
+        let projected = if dense_add {
+            g.create_value(fp32, g.value(downstream).shape().to_vec())
+        } else {
+            downstream
+        };
+        consume_fixture_swiglu(g, normalized, projected, k_down)?;
+        if dense_add {
+            g.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                vec![Some(residual), Some(projected)],
+                vec![downstream],
+            ));
+        }
     } else {
         add_fixture_q5_projection(
             g,
@@ -752,6 +774,7 @@ fn check_residual_fixture_kv(
     past_probe: bool,
 ) {
     let k_down = key_source.k_down();
+    let dense_add = key_source == FlashKey::PackedResidualDenseAdd;
     let wide = k_down.is_some();
     let swiglu_path = wide || key_source == FlashKey::PackedResidualSwiGlu;
     let values = current_values.to_vec_f32();
@@ -813,6 +836,19 @@ fn check_residual_fixture_kv(
                 );
             }
         }
+        if dense_add {
+            for omit in [0, 1] {
+                assert!(
+                    (0..64).any(|col| {
+                        let a = residual[col];
+                        let b = downstream(col, false);
+                        let one_operand = if omit == 0 { b } else { a };
+                        half::f16::from_f32(a + b) != half::f16::from_f32(one_operand)
+                    }),
+                    "the FP16 observation must distinguish addition from either producer alone"
+                );
+            }
+        }
         for (col, (r, n)) in key.chunks_exact(2).zip(value.chunks_exact(2)).enumerate() {
             let exact = half::f16::from_f32(residual[col]);
             assert_eq!(
@@ -825,10 +861,15 @@ fn check_residual_fixture_kv(
                 exact.to_bits().to_ne_bytes(),
                 "residual cache row {row} lane {col}"
             );
-            let normalized = half::f16::from_f32(if swiglu_path {
+            let projected = if swiglu_path {
                 downstream(col, false)
             } else {
                 norm(col).mul_add(1.0, 0.0)
+            };
+            let normalized = half::f16::from_f32(if dense_add {
+                residual[col] + projected
+            } else {
+                projected
             });
             assert_eq!(
                 n,
@@ -1108,6 +1149,7 @@ fn run_masked_flash_with_growing_cache(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let packed = key_source != FlashKey::Host;
     let k_down = key_source.k_down();
+    let dense_add = key_source == FlashKey::PackedResidualDenseAdd;
     let swiglu_path = k_down.is_some() || key_source == FlashKey::PackedResidualSwiGlu;
     let residual_path = swiglu_path || key_source == FlashKey::PackedResidualRms;
     let flash_context = residual_path || key_source == FlashKey::PackedFlashContextProjection;
@@ -1487,6 +1529,7 @@ fn run_masked_flash_with_growing_cache(
                 gathered_rows.ok_or("missing residual fixture rows")?,
                 swiglu_path,
                 k_down,
+                dense_add,
             )?)
         } else {
             None
@@ -1628,6 +1671,41 @@ fn run_masked_flash_with_growing_cache(
                             .build()
                             .is_err(),
                         "retained K-quant projection must reject {description} before submission"
+                    );
+                }
+            }
+            if dense_add {
+                let add = graph
+                    .nodes()
+                    .values()
+                    .find(|node| {
+                        node.op_type == "Add"
+                            && node
+                                .output_values()
+                                .any(|id| graph.value(id).name.as_deref() == Some("second_v"))
+                    })
+                    .unwrap();
+                let (lhs, rhs) = (add.inputs()[0].unwrap(), add.inputs()[1].unwrap());
+                let mut alias = graph.clone();
+                alias.replace_input(add.id(), 0, Some(rhs));
+                let mut foreign = graph.clone();
+                let external =
+                    foreign.create_value(DataType::Float32, graph.value(lhs).shape().to_vec());
+                foreign.add_input(external);
+                foreign.replace_input(add.id(), 0, Some(external));
+                let mut escaping = graph.clone();
+                escaping.add_output(add.outputs()[0].unwrap());
+                for (bad, description) in [
+                    (alias, "a duplicate producer"),
+                    (foreign, "a foreign same-shape operand"),
+                    (escaping, "a public result"),
+                ] {
+                    assert!(
+                        build(bad)
+                            .execution_provider(provider.clone())
+                            .build()
+                            .is_err(),
+                        "retained dense Add must reject {description} before submission"
                     );
                 }
             }

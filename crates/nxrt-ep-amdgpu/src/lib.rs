@@ -86,12 +86,13 @@ pub fn retained_flash_host_projection_depth(kernel: &dyn nxrt_ep_api::Kernel) ->
 }
 
 #[cfg(target_os = "linux")]
-#[doc(hidden)]
-pub fn retained_bias_add_width(kernel: &dyn nxrt_ep_api::Kernel) -> Option<usize> {
+pub(crate) fn retained_add_spec(
+    kernel: &dyn nxrt_ep_api::Kernel,
+) -> Option<pointwise::RetainedAdd> {
     kernel
         .as_any()
         .downcast_ref::<pointwise::Pointwise>()?
-        .retained_bias_width()
+        .retained_add_spec()
 }
 
 #[cfg(target_os = "linux")]

@@ -160,8 +160,30 @@ pub(crate) fn matches(node: &Node) -> bool {
     (node.is_default_domain() && node.op_type == "Cast") || named_op(node).is_some()
 }
 
-pub(crate) fn is_bias_add_family(node: &Node) -> bool {
+pub(crate) fn is_retained_add_family(node: &Node) -> bool {
     matches!(named_op(node), Some(Op::Add))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetainedAdd {
+    Bias(usize),
+    Dense(usize),
+}
+
+impl RetainedAdd {
+    fn check_shapes(self, left: &[usize], right: &[usize], output: &[usize]) -> Result<()> {
+        match self {
+            Self::Bias(width) => check_bias_shapes(left, right, output, width),
+            Self::Dense(width)
+                if left == right && left == output && left.last() == Some(&width) =>
+            {
+                Ok(())
+            }
+            Self::Dense(width) => Err(invalid(format_args!(
+                "retained dense Add requires equal input and output shapes with compiled width {width}; got {left:?}, {right:?} and {output:?}"
+            ))),
+        }
+    }
 }
 
 fn check_bias_shapes<T: PartialEq + std::fmt::Debug>(
@@ -180,7 +202,7 @@ fn check_bias_shapes<T: PartialEq + std::fmt::Debug>(
     )))
 }
 
-pub(crate) fn replay_bias_width(graph: &Graph, node: &Node, opset: u64) -> Result<usize> {
+fn replay_bias_width(graph: &Graph, node: &Node, opset: u64) -> Result<usize> {
     let op = Op::parse(node, opset)?;
     let (Op::Add, [Some(x), Some(bias)], [Some(y)]) = (op, node.inputs(), node.outputs()) else {
         return Err(invalid("retained pointwise requires standard Add(X, bias)"));
@@ -224,6 +246,50 @@ pub(crate) fn replay_bias_width(graph: &Graph, node: &Node, opset: u64) -> Resul
         ));
     }
     Ok(width)
+}
+
+fn replay_dense_width(graph: &Graph, node: &Node, opset: u64) -> Result<usize> {
+    let op = Op::parse(node, opset)?;
+    let (Op::Add, [Some(a), Some(b)], [Some(y)]) = (op, node.inputs(), node.outputs()) else {
+        return Err(invalid(
+            "retained dense pointwise requires standard binary Add",
+        ));
+    };
+    if node.has_runtime_artifact()
+        || a == b
+        || [a, b].iter().any(|id| {
+            graph.value(**id).producer().is_none()
+                || graph.inputs().contains(id)
+                || graph.outputs().contains(id)
+                || graph.is_initializer(**id)
+        })
+        || graph.outputs().contains(y)
+        || graph.uses(*y).is_empty()
+    {
+        return Err(invalid(
+            "retained dense Add requires two distinct internal scratch producers and a live private result",
+        ));
+    }
+    let [a, b, y] = [a, b, y].map(|id| graph.value(*id));
+    crate::fp32_pair::check_values("retained dense Add", a, b)?;
+    crate::fp32_pair::check_values("retained dense Add", a, y)?;
+    a.shape()
+        .last()
+        .and_then(|dim| dim.as_static())
+        .filter(|&width| width > 0)
+        .ok_or_else(|| {
+            invalid("retained dense Add requires a positive compile-known trailing width")
+        })
+}
+
+pub(crate) fn replay_add(graph: &Graph, node: &Node, opset: u64) -> Result<RetainedAdd> {
+    if matches!(node.inputs(), [_, Some(rhs)] if graph.value(*rhs).producer().is_some()
+        && !graph.is_initializer(*rhs))
+    {
+        replay_dense_width(graph, node, opset).map(RetainedAdd::Dense)
+    } else {
+        replay_bias_width(graph, node, opset).map(RetainedAdd::Bias)
+    }
 }
 
 fn named_op(node: &Node) -> Option<Op> {
@@ -457,7 +523,7 @@ pub(crate) struct Pointwise {
     op: Op,
     kernel: Arc<HipKernel>,
     device: DeviceId,
-    retained: Option<(usize, GraphApi)>,
+    retained: Option<(RetainedAdd, GraphApi)>,
 }
 
 impl Pointwise {
@@ -470,23 +536,23 @@ impl Pointwise {
         }
     }
 
-    pub(crate) fn retained_bias(
-        width: usize,
+    pub(crate) fn retained_add(
+        spec: RetainedAdd,
         kernel: Arc<HipKernel>,
         device: DeviceId,
     ) -> Result<Self> {
         Ok(Self {
             op: Op::Add,
-            retained: Some((width, kernel.graph_api()?)),
+            retained: Some((spec, kernel.graph_api()?)),
             kernel,
             device,
         })
     }
 
-    pub(crate) fn retained_bias_width(&self) -> Option<usize> {
+    pub(crate) fn retained_add_spec(&self) -> Option<RetainedAdd> {
         self.retained
             .filter(|_| self.kernel.replay_supported())
-            .map(|(width, _)| width)
+            .map(|(spec, _)| spec)
     }
 }
 
@@ -502,14 +568,14 @@ impl Kernel for Pointwise {
         if inputs.len() != self.op.arity() || inputs.iter().any(|input| !input.present) {
             return Err(invalid("bind all pointwise input operands"));
         }
-        if let Some((width, _)) = self.retained {
-            let [x, bias] = inputs else {
-                return Err(invalid("bind X and bias metadata for retained Add"));
+        if let Some((spec, _)) = self.retained {
+            let [left, right] = inputs else {
+                return Err(invalid("bind two retained Add operands"));
             };
-            if x.dtype != DataType::Float32 || bias.dtype != DataType::Float32 {
-                return Err(invalid("retain only Float32 X and bias operands"));
+            if left.dtype != DataType::Float32 || right.dtype != DataType::Float32 {
+                return Err(invalid("bind FP32 operands for retained Add"));
             }
-            check_bias_shapes(x.shape, bias.shape, x.shape, width)?;
+            spec.check_shapes(left.shape, right.shape, left.shape)?;
         }
         let dtypes = inputs.iter().map(|input| input.dtype).collect::<Vec<_>>();
         let (kind, dtype) = self.op.kind(&dtypes)?;
@@ -546,7 +612,7 @@ impl Kernel for Pointwise {
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
         if self.retained.is_some() {
             return Err(invalid(
-                "use the retained Native replay path for bias Add; direct execution is disabled",
+                "use the retained Native replay path for Add; direct execution is disabled",
             ));
         }
         self.execute_bound(inputs, outputs, None)
@@ -557,7 +623,7 @@ impl DeviceRecordingKernel for Pointwise {
     fn begin_recording(&self, stream: std::num::NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
         let (_, api) = self
             .retained
-            .ok_or_else(|| invalid("ordinary pointwise cannot begin retained bias recording"))?;
+            .ok_or_else(|| invalid("ordinary pointwise cannot begin retained Add recording"))?;
         InvocationGraph::for_partition(&self.kernel, api, stream)
     }
 
@@ -568,17 +634,16 @@ impl DeviceRecordingKernel for Pointwise {
         outputs: &mut [TensorMut<'_>],
     ) -> Result<()> {
         let recording = InvocationGraph::from_recording(recording)?;
-        let (Some((width, _)), [x, bias], [y]) = (self.retained, inputs, &*outputs) else {
-            return Err(invalid(
-                "bind the certified retained Add input, bias and output",
-            ));
+        let (Some((spec, _)), [left, right], [y]) = (self.retained, inputs, &*outputs) else {
+            return Err(invalid("bind the certified retained Add inputs and output"));
         };
-        if !recording.is_retained() || [x.dtype, bias.dtype, y.dtype] != [DataType::Float32; 3] {
+        if !recording.is_retained() || [left.dtype, right.dtype, y.dtype] != [DataType::Float32; 3]
+        {
             return Err(invalid(
-                "retained bias Add needs a certified Native recording with Float32 operands",
+                "retained Add needs a certified Native recording with FP32 operands",
             ));
         }
-        check_bias_shapes(x.shape, bias.shape, y.shape, width)?;
+        spec.check_shapes(left.shape, right.shape, y.shape)?;
         self.execute_bound(inputs, outputs, Some(recording))
     }
 }
@@ -660,7 +725,7 @@ impl Pointwise {
         }
         if count == 0 {
             if recording.is_some() {
-                return Err(invalid("retained bias Add requires nonempty logical rows"));
+                return Err(invalid("retained Add requires nonempty logical rows"));
             }
             return Ok(());
         }
@@ -681,13 +746,8 @@ impl Pointwise {
             // SAFETY: The ordinary pointwise ABI is unchanged. The retained
             // host owns the validated operands and output through its fence.
             return unsafe {
-                self.kernel.record_graph_node(
-                    recording,
-                    "retained bias Add",
-                    blocks,
-                    THREADS,
-                    &mut args,
-                )
+                self.kernel
+                    .record_graph_node(recording, "retained Add", blocks, THREADS, &mut args)
             };
         }
         // SAFETY: element sizes, dense extents, broadcast strides and disjoint
@@ -699,6 +759,67 @@ impl Pointwise {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_dense_add_requires_equal_private_producers_and_result() {
+        use nxrt_ir::{Dim, NodeId};
+
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let seq = Dim::Symbolic(graph.intern_symbol("seq"));
+        let shape = vec![1.into(), seq, 64.into()];
+        let [a, b, lhs, rhs, output, observed] =
+            std::array::from_fn(|_| graph.create_value(DataType::Float32, shape.clone()));
+        graph.set_inputs(vec![a, b]);
+        graph.set_outputs(vec![observed]);
+        for (src, dst) in [(a, lhs), (b, rhs)] {
+            graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(src)], vec![dst]));
+        }
+        let add = graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(lhs), Some(rhs)],
+            vec![output],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(output)],
+            vec![observed],
+        ));
+        assert_eq!(
+            replay_add(&graph, graph.node(add), 29).unwrap(),
+            RetainedAdd::Dense(64)
+        );
+        let mut different = graph.clone();
+        let other = different.intern_symbol("other_seq");
+        different.value_mut(rhs).set_dim(1, other.into());
+        assert!(replay_add(&different, different.node(add), 29).is_err());
+        let mut aliased = graph.clone();
+        aliased.replace_input(add, 0, Some(rhs));
+        assert!(replay_add(&aliased, aliased.node(add), 29).is_err());
+        let mut foreign = graph.clone();
+        foreign.replace_input(add, 0, Some(a));
+        let error = replay_add(&foreign, foreign.node(add), 29).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("distinct internal scratch producers"),
+            "{error}"
+        );
+        graph.add_output(output);
+        assert!(replay_add(&graph, graph.node(add), 29).is_err());
+        assert!(
+            RetainedAdd::Dense(64)
+                .check_shapes(&[1, 2, 64], &[1, 1, 64], &[1, 2, 64])
+                .is_err()
+        );
+        assert!(
+            RetainedAdd::Dense(64)
+                .check_shapes(&[1, 2, 96], &[1, 2, 96], &[1, 2, 96])
+                .is_err()
+        );
+    }
 
     #[test]
     fn retained_bias_admits_only_dense_fp32_internal_shape_and_constant_vector() {
