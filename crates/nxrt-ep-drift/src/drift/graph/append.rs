@@ -3,7 +3,7 @@ use super::*;
 use nxrt_ep_api::{DevicePtr, DevicePtrMut};
 use nxrt_ir::{DeviceId, compute_contiguous_strides, static_shape};
 
-use super::transfer::{HostCopy, copy_host};
+use super::transfer::{HostCopy, Tail, copy_host};
 
 struct Port {
     input: usize,
@@ -11,19 +11,22 @@ struct Port {
     rows: usize,
     depth: usize,
     dst: Vec<f32>,
+    packed_heads: Option<usize>,
     input_stride: Vec<i64>,
     output_stride: Vec<i64>,
 }
 pub(super) struct Bucket {
     ports: Vec<Port>,
     cap: usize,
+    width: usize,
+    positions: Vec<i64>,
     mask: Vec<i64>,
     populated: usize,
 
     pub(super) kernel: GraphKernel,
 }
 
-// Reserve the final position for the new token. Resolve the same physical
+// Reserve room for at least one new token. Resolve the same physical
 // geometry for a logical prefix on growth, rewind and independent requests.
 // Otherwise a single long decode forces all subsequent shorter decodes to
 // attend over its masked high-water mark.
@@ -37,11 +40,32 @@ fn history_capacity(past: usize) -> Option<usize> {
         .filter(|&n| n < i32::MAX as usize)
 }
 
+// Keep long prompt processing on the exact-shape path. A short append
+// reuses the same specialization as the history grows or rewinds.
+pub(super) fn block_geometry(graph: &Graph) -> Option<(usize, usize)> {
+    let n = graph
+        .nodes()
+        .values()
+        .find(|n| n.is_default_domain() && n.op_type == "Attention")?;
+    let past = *logical_shape(graph, n.inputs().get(4).copied().flatten()?)
+        .ok()?
+        .get(2)?;
+    let shape = logical_shape(graph, n.inputs().first().copied().flatten()?).ok()?;
+    let width = match shape.as_slice() {
+        [_, q, _] | [_, _, q, _] => *q,
+        _ => return None,
+    };
+    // Bound extra masked work to 32 query rows per head. Larger prompt
+    // chunks retain their exact-length kernels.
+    (past > 0 && (2..=32).contains(&width)).then_some((past, width))
+}
+
 impl Bucket {
     pub(super) fn build(
         parent: &SymbolicGraph,
         graph: &Graph,
         past: usize,
+        width: usize,
         cache: &Specializations,
     ) -> Result<Option<Self>> {
         if !parent.host_alias_pairs.is_empty() {
@@ -50,8 +74,11 @@ impl Bucket {
         let Some(cap) = history_capacity(past) else {
             return Ok(None);
         };
+        let Some(total) = cap.checked_add(width).filter(|&n| n <= i32::MAX as usize) else {
+            return Ok(None);
+        };
         let mut g = graph.clone();
-        let mask = g.create_value(DataType::Bool, static_shape([1, cap + 1]));
+        let mask = g.create_value(DataType::Bool, static_shape([1, total]));
         let mut ports = vec![];
         let mut range = None;
         let mut result_ids = g.outputs().to_vec();
@@ -75,6 +102,10 @@ impl Bucket {
                 )
                 || node.outputs().len() != 3
             {
+                return Ok(None);
+            }
+            let query = logical_shape(graph, node.inputs()[0].expect("checked Attention inputs"))?;
+            if query.iter().rev().nth(1) != Some(&width) {
                 return Ok(None);
             }
             for (i, o) in [(4, 1), (5, 2)] {
@@ -105,7 +136,10 @@ impl Bucket {
                 let &[b, h, t, d] = shape.as_slice() else {
                     return Ok(None);
                 };
-                if t != past || logical_shape(graph, y)? != [b, h, t + 1, d] || shape.contains(&0) {
+                if t != past
+                    || logical_shape(graph, y)? != [b, h, t + width, d]
+                    || shape.contains(&0)
+                {
                     return Ok(None);
                 }
                 for (user, slot) in graph.uses(x) {
@@ -162,7 +196,9 @@ impl Bucket {
                         || graph.uses(end).as_slice() != [(r, 1)]
                         || graph.outputs().contains(&end)
                         || graph.outputs().contains(&pos)
-                        || logical_shape(graph, pos)? != [1]
+                        || logical_shape(graph, pos)? != [width]
+                        || (width > 1
+                            && constant_i64_tensor(graph, rng, 2, 0).ok().as_deref() != Some(&[1]))
                         || graph.value(pos).dtype() != DataType::Int64
                         || range.replace(pos).is_some()
                     {
@@ -170,13 +206,13 @@ impl Bucket {
                     }
                 }
                 let xs = [b, h, cap, d];
-                // Only publish the new token from the device. In a single-token
-                // decode both BSH and BHSD have the same contiguous storage.
+                // Publish only the appended block. Packed BSH needs head-major
+                // ordering when both the sequence and head axes are nontrivial.
                 let Some(delta) = node.inputs()[o] else {
                     return Ok(None);
                 };
                 let ys = logical_shape(graph, delta)?;
-                if (ys != [b, h, 1, d] && ys != [b, 1, h * d])
+                if (ys != [b, h, width, d] && ys != [b, width, h * d])
                     || graph.value(delta).dtype() != DataType::Float32
                     || result_ids.contains(&delta)
                     || graph.value(delta).producer().is_none()
@@ -189,7 +225,7 @@ impl Bucket {
                 let Some(_len) = b
                     .checked_mul(h)
                     .and_then(|n| n.checked_mul(d))
-                    .and_then(|n| n.checked_mul(cap + 1))
+                    .and_then(|n| n.checked_mul(total))
                     .filter(|&n| n <= 32 * 1024 * 1024)
                 else {
                     return Ok(None);
@@ -199,7 +235,8 @@ impl Bucket {
                     output,
                     rows: b * h,
                     depth: d,
-                    dst: vec![0.; b * h * d],
+                    dst: vec![0.; b * h * width * d],
+                    packed_heads: (ys.len() == 3 && width > 1 && h > 1).then_some(h),
                     input_stride: compute_contiguous_strides(&xs)
                         .map_err(|e| invalid(e.to_string()))?,
                     output_stride: compute_contiguous_strides(&ys)
@@ -215,7 +252,7 @@ impl Bucket {
             return Ok(None);
         }
         let mut ins = g.inputs().to_vec();
-        let indices = g.create_value(DataType::Int64, static_shape([1, cap + 1]));
+        let indices = g.create_value(DataType::Int64, static_shape([1, total]));
         let pos = g.create_value(DataType::Int64, static_shape([1]));
         ins.extend([indices, pos]);
         g.insert_node(Node::new(
@@ -224,8 +261,17 @@ impl Bucket {
             vec![Some(indices), Some(pos)],
             vec![mask],
         ));
+        let mut positions = Vec::new();
         if let Some(old) = range {
-            g.replace_all_uses(old, pos);
+            let replacement = if width == 1 {
+                pos
+            } else {
+                positions.resize(width, 0);
+                let ids = g.create_value(DataType::Int64, static_shape([width]));
+                ins.push(ids);
+                ids
+            };
+            g.replace_all_uses(old, replacement);
         }
         g.set_inputs(ins);
         g.set_outputs(result_ids);
@@ -243,14 +289,18 @@ impl Bucket {
         kernel.set_profile_constants(&parent.constants)?;
         if graph_timer().is_some() {
             eprintln!(
-                "drift-graph-append past={past} capacity={cap} ports={}",
+                "drift-graph-append past={past} width={width} capacity={cap} ports={}",
                 ports.len()
             );
         }
         Ok(Some(Self {
             ports,
             cap,
-            mask: (0..cap as i64).chain([0]).collect(),
+            width,
+            positions,
+            mask: (0..cap as i64)
+                .chain(std::iter::repeat_n(0, width))
+                .collect(),
             populated: 0,
 
             kernel,
@@ -260,14 +310,16 @@ impl Bucket {
         self.ports
             .iter()
             .fold(self.kernel.repack_bytes, |sum, port| {
-                // Build checked this extent including the one-token output.
-                sum.saturating_add(port.rows * (self.cap + 1) * port.depth * 4)
+                // Build checked this extent including the appended block.
+                sum.saturating_add(port.rows * (self.cap + self.width) * port.depth * 4)
             })
     }
 
     pub(super) fn matches(&self, inputs: &[TensorMetadata<'_>]) -> Option<usize> {
         let past = *inputs.get(self.ports[0].input)?.shape.get(2)?;
-        if history_capacity(past)? != self.cap || inputs.len() + 2 != self.kernel.input_shapes.len()
+        if history_capacity(past)? != self.cap
+            || inputs.len() + 2 + usize::from(!self.positions.is_empty())
+                != self.kernel.input_shapes.len()
         {
             return None;
         }
@@ -294,7 +346,7 @@ impl Bucket {
             .collect();
         for p in &self.ports {
             out[p.output] = self.kernel.input_shapes[p.input].1.clone();
-            out[p.output][2] = past + 1;
+            out[p.output][2] = past + self.width;
         }
         out
     }
@@ -401,8 +453,8 @@ impl Bucket {
         self.populated = past;
 
         let pos = [past as i64];
-        let mask_shape = [1, self.cap + 1];
-        let stride = [self.cap as i64 + 1, 1];
+        let mask_shape = [1, self.cap + self.width];
+        let stride = [mask_shape[1] as i64, 1];
         feeds.push(TensorView::new(
             DevicePtr(self.mask.as_ptr().cast()),
             DataType::Int64,
@@ -419,10 +471,32 @@ impl Bucket {
                 host,
             ));
         }
+        let position_shape = [self.width];
+        if !self.positions.is_empty() {
+            for (offset, value) in self.positions.iter_mut().enumerate() {
+                *value = (past + offset) as i64;
+            }
+            feeds.push(TensorView::new(
+                DevicePtr(self.positions.as_ptr().cast()),
+                DataType::Int64,
+                &position_shape,
+                &[1],
+                host,
+            ));
+        }
         let run_start = graph_timer();
         self.kernel.execute(&feeds, &mut outs)?;
         let publish_start = graph_timer();
         for p in &self.ports {
+            let data = p.dst.as_ptr().cast();
+            let delta = match p.packed_heads {
+                Some(heads) => Tail::Packed {
+                    data,
+                    heads,
+                    tokens: self.width,
+                },
+                None => Tail::Contiguous(data),
+            };
             let y = outputs[p.output].data_ptr_mut::<u8>();
             let storage = self
                 .kernel
@@ -439,8 +513,8 @@ impl Bucket {
                 rows: p.rows,
                 bytes: past * p.depth * 4,
                 src_stride: self.cap * p.depth * 4,
-                dst_stride: (past + 1) * p.depth * 4,
-                tail: Some(p.dst.as_ptr().cast()),
+                dst_stride: (past + self.width) * p.depth * 4,
+                tail: Some(delta),
             });
         }
         // SAFETY: the validated outputs do not alias the private history.
@@ -463,6 +537,31 @@ impl Bucket {
 }
 
 #[test]
+fn block_geometry_only_selects_short_queries_with_history() {
+    for (past, width, expected) in [
+        (0, 3, None),
+        (12, 1, None),
+        (12, 3, Some((12, 3))),
+        (12, 33, None),
+    ] {
+        for shape in [vec![1, width, 8], vec![1, 2, width, 4]] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let q = g.create_value(DataType::Float32, static_shape(shape));
+            let cache = g.create_value(DataType::Float32, static_shape([1, 2, past, 4]));
+            let output = g.create_value(DataType::Float32, static_shape([1, width, 8]));
+            g.insert_node(Node::new(
+                NodeId(0),
+                "Attention",
+                vec![Some(q), Some(q), Some(q), None, Some(cache), Some(cache)],
+                vec![output],
+            ));
+            assert_eq!(block_geometry(&g), expected);
+        }
+    }
+}
+
+#[test]
 fn history_capacity_accounts_for_append_and_rejects_overflow() {
     assert_eq!(history_capacity(0), None);
     assert_eq!(history_capacity(1), Some(1023));
@@ -476,13 +575,21 @@ fn history_capacity_accounts_for_append_and_rejects_overflow() {
 #[test]
 #[ignore = "requires the native Drift Metal backend"]
 fn metal_append_padding_keeps_logical_cache_and_resets() -> anyhow::Result<()> {
+    for width in [1, 3] {
+        check_append(width)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn check_append(width: usize) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, Dim};
     let mut g = Graph::new();
     g.set_opset_import("", 29);
     let f = DataType::Float32;
     let past = Dim::Symbolic(g.intern_symbol("past"));
     let total = Dim::Symbolic(g.intern_symbol("total"));
-    let [q, x, k, v, out] = [(); 5].map(|_| g.create_value(f, static_shape([1, 1, 8])));
+    let [q, x, k, v, out] = [(); 5].map(|_| g.create_value(f, static_shape([1, width, 8])));
     let [pk, pv, nk, nv] = [past, past, total, total]
         .map(|d| g.create_value(f, vec![Dim::Static(1), Dim::Static(2), d, Dim::Static(4)]));
     g.set_inputs(vec![q, x, pk, pv]);
@@ -491,8 +598,10 @@ fn metal_append_padding_keeps_logical_cache_and_resets() -> anyhow::Result<()> {
         WeightRef::Inline(
             nxrt_ir::TensorData::from_raw(
                 f,
-                vec![1, 1, 8],
-                (1..=8).flat_map(|i| (i as f32).to_le_bytes()).collect(),
+                vec![1, width, 8],
+                (1..=8 * width)
+                    .flat_map(|i| (i as f32).to_le_bytes())
+                    .collect(),
             )
             .into(),
         ),
@@ -543,17 +652,17 @@ fn metal_append_padding_keeps_logical_cache_and_resets() -> anyhow::Result<()> {
     .into_iter()
     .enumerate()
     {
-        let one = [1, 1, 8];
+        let one = [1, width, 8];
         let prev = [1, 2, t, 4];
-        let next = [1, 2, t + 1, 4];
+        let next = [1, 2, t + width, 4];
         let stride = compute_contiguous_strides(&prev)?;
         let dst_stride = compute_contiguous_strides(&next)?;
-        let row = [8, 8, 1];
+        let row = compute_contiguous_strides(&one)?;
         // A rewind may also switch to a different prefix of the same length.
         let history = if step % 2 == 0 { 1.0 } else { -1.0 };
         let data = [
-            vec![0f32; 8],
-            (1..=8).map(|i| i as f32).collect(),
+            vec![0f32; 8 * width],
+            (1..=8 * width).map(|i| i as f32).collect(),
             vec![7.; t * 8],
             vec![history; t * 8],
         ];
@@ -571,9 +680,9 @@ fn metal_append_padding_keeps_logical_cache_and_resets() -> anyhow::Result<()> {
             })
             .collect();
         let mut dst = [
-            vec![f32::NAN; 8],
-            vec![f32::NAN; (t + 1) * 8],
-            vec![f32::NAN; (t + 1) * 8],
+            vec![f32::NAN; 8 * width],
+            vec![f32::NAN; (t + width) * 8],
+            vec![f32::NAN; (t + width) * 8],
         ];
         let mut outs: Vec<_> = dst
             .iter_mut()
@@ -641,20 +750,26 @@ fn metal_append_padding_keeps_logical_cache_and_resets() -> anyhow::Result<()> {
             assert_eq!(*constant_handle.get_or_insert(handle), handle, "past={t}");
         }
         for (source, output) in data[2..].iter().zip(&dst[1..]) {
-            for (row, after) in output.chunks_exact((t + 1) * 4).enumerate() {
+            for (row, after) in output.chunks_exact((t + width) * 4).enumerate() {
                 assert_eq!(&after[..t * 4], &source[row * t * 4..(row + 1) * t * 4]);
             }
         }
-        for i in 0..8 {
-            let a = (i + 1) as f32;
-            assert!(
-                (dst[0][i] - (history * t as f32 + 2. * a) / (t + 1) as f32).abs() < 1e-4,
-                "{t} {i} {:?}",
-                dst[0]
-            );
-            let idx = (i / 4 * (t + 1) + t) * 4 + i % 4;
-            assert_eq!(dst[1][idx], a);
-            assert_eq!(dst[2][idx], 2. * a);
+        for token in 0..width {
+            for i in 0..8 {
+                let a = (token * 8 + i + 1) as f32;
+                let sum = (0..=token)
+                    .map(|j| 2. * (j * 8 + i + 1) as f32)
+                    .sum::<f32>();
+                let expected = (history * t as f32 + sum) / (t + token + 1) as f32;
+                let actual = dst[0][token * 8 + i];
+                assert!(
+                    (actual - expected).abs() < 1e-4,
+                    "past={t} token={token} i={i} {actual} vs {expected}"
+                );
+                let idx = (i / 4 * (t + width) + t + token) * 4 + i % 4;
+                assert_eq!(dst[1][idx], a);
+                assert_eq!(dst[2][idx], 2. * a);
+            }
         }
     }
     assert_eq!(alternate_hits, 3);

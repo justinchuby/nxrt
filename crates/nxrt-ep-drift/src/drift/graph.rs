@@ -14402,9 +14402,12 @@ impl Kernel for SymbolicGraph {
                 graph
             };
             let decode_past = single_query_past(&graph);
-            if let Some(p) = decode_past
+            let append = decode_past
+                .map(|p| (p, 1))
+                .or_else(|| append::block_geometry(&graph));
+            if let Some((p, width)) = append
                 && p > 0
-                && let Some(b) = append::Bucket::build(self, &graph, p, &cache)?
+                && let Some(b) = append::Bucket::build(self, &graph, p, width, &cache)?
             {
                 cache.activate_bucket(b)?;
                 return cache.run_bucket(inputs, outputs, p);
