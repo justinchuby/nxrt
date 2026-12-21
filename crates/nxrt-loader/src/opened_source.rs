@@ -44,6 +44,8 @@ struct Opened {
     member: PathBuf,
     label: String,
     file: File,
+    #[cfg(not(any(unix, windows)))]
+    metadata_cursor: std::sync::Mutex<()>,
     stamp: Stamp,
 }
 /// Only open_confined can create this source-root/member proof. It opens a
@@ -150,6 +152,8 @@ impl OpenedWeightSource {
             member,
             label: logical_label.into(),
             file,
+            #[cfg(not(any(unix, windows)))]
+            metadata_cursor: std::sync::Mutex::new(()),
             stamp: Stamp::of(&opened),
         })))
     }
@@ -184,7 +188,7 @@ impl OpenedWeightSource {
             })?;
         self.verify_unchanged()?;
         let mut bytes = vec![0; len];
-        read_source_block(self.file(), &mut bytes, 0).map_err(|source| {
+        self.read_metadata_bytes(&mut bytes).map_err(|source| {
             LoaderError::OpenedSourceValidation {
                 label: self.logical_label().into(),
                 source: Box::new(source),
@@ -192,6 +196,22 @@ impl OpenedWeightSource {
         })?;
         self.verify_unchanged()?;
         Ok(bytes)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn read_metadata_bytes(&self, bytes: &mut [u8]) -> std::io::Result<()> {
+        read_source_block(self.file(), bytes, 0)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn read_metadata_bytes(&self, bytes: &mut [u8]) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let _cursor = self.0.metadata_cursor.lock().map_err(|_| {
+            std::io::Error::other("metadata reader is unavailable; reopen the source and retry")
+        })?;
+        let mut file = self.file();
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(bytes)
     }
     /// Opened-file length/mtime/identity detect ordinary content modification,
     /// not hostile writes that restore timestamps. ctime/nlink are intentionally

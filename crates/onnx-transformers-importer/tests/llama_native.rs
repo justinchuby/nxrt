@@ -53,8 +53,8 @@ mod oracle {
     const HEAD: usize = super::HEAD;
 }
 
-const HEAD: usize = 4;
-const HIDDEN: usize = 8;
+const HEAD: usize = 6;
+const HIDDEN: usize = 12;
 const LAYERS: usize = 2;
 const EMBEDDING: &str = "model.embed_tokens.weight";
 const HEAD_KEY: &str = "lm_head.weight";
@@ -152,7 +152,7 @@ fn hf_key(gguf: &str) -> String {
     }
 }
 
-// For each head GGUF stores [r0,i0,r1,i1]; Transformers stores [r0,r1,i0,i1].
+// Per head, GGUF interleaves real/imaginary rows; Transformers stores them in halves.
 // The fixture writes native source rows, not a conversion performed by either importer.
 fn hf_tensors(fixture: &oracle::Fixture, permute: bool, dtype: &'static str) -> Vec<SourceTensor> {
     fixture
@@ -165,9 +165,12 @@ fn hf_tensors(fixture: &oracle::Fixture, permute: bool, dtype: &'static str) -> 
                     values
                         .chunks_exact(HEAD * HIDDEN)
                         .flat_map(|head| {
-                            [0, 2, 1, 3].into_iter().flat_map(|row| {
-                                head[row * HIDDEN..(row + 1) * HIDDEN].iter().copied()
-                            })
+                            (0..HEAD)
+                                .step_by(2)
+                                .chain((1..HEAD).step_by(2))
+                                .flat_map(move |row| {
+                                    head[row * HIDDEN..(row + 1) * HIDDEN].iter().copied()
+                                })
                         })
                         .collect()
                 } else {
@@ -392,7 +395,8 @@ fn check_trace(
                 cache.insert(name.replacen("present.", "past_key_values.", 1), out);
                 if hf_basis && name.ends_with(".key") {
                     for head in values.chunks_exact_mut(HEAD) {
-                        head.swap(1, 2);
+                        let adjacent = [head[0], head[3], head[1], head[4], head[2], head[5]];
+                        head.copy_from_slice(&adjacent);
                     }
                 }
                 near(&values, expected, &name);
@@ -433,7 +437,10 @@ fn paired_llama_matches_scalar_prefill_decode_and_both_cache_roles() {
                 assert_eq!(actual, source);
             } else {
                 assert_ne!(row(1), row(2));
-                assert_eq!(actual, [row(0), row(2), row(1), row(3)].concat());
+                assert_eq!(
+                    actual,
+                    [row(0), row(2), row(4), row(1), row(3), row(5)].concat()
+                );
             }
         }
     }
@@ -483,6 +490,7 @@ fn paired_llama_matches_scalar_prefill_decode_and_both_cache_roles() {
     .unwrap();
     let hf_info = imported.model.graph_info().unwrap();
     let gguf_info = gguf_model.graph_info().unwrap();
+    assert_eq!(imported.model.decoder_abi(), gguf_model.decoder_abi());
     assert_eq!(hf_info.inputs, gguf_info.inputs);
     assert_eq!(hf_info.outputs, gguf_info.outputs);
     assert_eq!(

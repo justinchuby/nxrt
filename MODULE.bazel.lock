@@ -457,7 +457,7 @@
   "facts": {
     "@@rules_rust+//crate_universe:extensions.bzl%crate": {
       "crates": {
-        "checksum": "5ba4f08c845ae0283565c01b694436036fb622c6a686ac799a731fac73ccfc00",
+        "checksum": "65e7f28cdbaa886fbe460dc0b1b70c66b3beae3643d8a4b3a1fe4f4a1b2c3f32",
         "crates": {
           "adler2 2.0.1": "{\"common_attrs\":{\"edition\":\"2021\"},\"license\":\"0BSD OR MIT OR Apache-2.0\",\"repository\":{\"Http\":{\"sha256\":\"320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa\",\"url\":\"https://static.crates.io/crates/adler2/2.0.1/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"adler2\",\"crate_root\":\"src/lib.rs\"}}]}",
           "ahash 0.8.15": "{\"build_script_attrs\":{\"deps\":[{\"id\":\"version_check 0.9.5\",\"target\":\"version_check\"}]},\"common_attrs\":{\"crate_features\":[\"default\",\"getrandom\",\"runtime-rng\",\"serde\",\"std\"],\"deps\":{\"common\":[{\"id\":\"cfg-if 1.0.5\",\"target\":\"cfg_if\"},{\"id\":\"getrandom 0.4.3\",\"target\":\"getrandom\"},{\"id\":\"serde 1.0.230\",\"target\":\"serde\"},{\"id\":\"zerocopy 0.8.66\",\"target\":\"zerocopy\"}],\"selects\":{\"cfg(not(all(target_arch = \\\"arm\\\", target_os = \\\"none\\\")))\":[{\"id\":\"once_cell 1.21.4\",\"target\":\"once_cell\"}]}},\"edition\":\"2018\",\"extra_deps\":[\":build_script_build\"]},\"license\":\"MIT OR Apache-2.0\",\"repository\":{\"Http\":{\"sha256\":\"3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519\",\"url\":\"https://static.crates.io/crates/ahash/0.8.15/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"ahash\",\"crate_root\":\"src/lib.rs\"}},{\"BuildScript\":{\"crate_name\":\"build_script_build\",\"crate_root\":\"build.rs\"}}]}",
@@ -794,6 +794,7 @@
           "onnx-std 0.1.0-dev.9": "{\"common_attrs\":{\"deps\":[{\"id\":\"half 2.7.1\",\"target\":\"half\"},{\"id\":\"prost 0.13.5\",\"target\":\"prost\"},{\"id\":\"prost-reflect 0.14.7\",\"target\":\"prost_reflect\"},{\"id\":\"serde 1.0.230\",\"target\":\"serde\"},{\"id\":\"serde_json 1.0.157\",\"target\":\"serde_json\"},{\"id\":\"serde_yaml 0.9.34+deprecated\",\"target\":\"serde_yaml\"},{\"id\":\"thiserror 2.0.21\",\"target\":\"thiserror\"}],\"edition\":\"2024\"},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"Library\":{\"crate_name\":\"onnx_std\",\"crate_root\":\"src/lib.rs\"}}]}",
           "onnx-std-python 0.1.0-dev.9": "{\"build_script_attrs\":{\"link_deps\":[{\"id\":\"pyo3 0.29.0\",\"target\":\"pyo3\"}]},\"common_attrs\":{\"crate_features\":[\"default\"],\"deps\":[{\"id\":\"pyo3 0.29.0\",\"target\":\"pyo3\"}],\"edition\":\"2024\",\"extra_deps\":[\":build_script_build\"]},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"BuildScript\":{\"crate_name\":\"build_script_build\",\"crate_root\":\"build.rs\"}}]}",
           "onnx-torch-importer 0.1.0-dev.9": "{\"common_attrs\":{\"deps\":[{\"id\":\"flate2 1.1.11\",\"target\":\"flate2\"},{\"id\":\"half 2.7.1\",\"target\":\"half\"},{\"id\":\"serde 1.0.230\",\"target\":\"serde\"},{\"id\":\"serde_json 1.0.157\",\"target\":\"serde_json\"},{\"id\":\"thiserror 2.0.21\",\"target\":\"thiserror\"}],\"deps_dev\":[{\"id\":\"zip 9.8.2\",\"target\":\"zip\"}],\"edition\":\"2024\"},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"Library\":{\"crate_name\":\"onnx_torch_importer\",\"crate_root\":\"src/lib.rs\"}}]}",
+          "onnx-transformers-importer 0.1.0-dev.9": "{\"common_attrs\":{\"deps\":[{\"id\":\"anyhow 1.0.105\",\"target\":\"anyhow\"},{\"id\":\"serde 1.0.230\",\"target\":\"serde\"},{\"id\":\"serde_json 1.0.157\",\"target\":\"serde_json\"}],\"deps_dev\":[{\"id\":\"half 2.7.1\",\"target\":\"half\"},{\"id\":\"tempfile 3.27.0\",\"target\":\"tempfile\"}],\"edition\":\"2024\"},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"Library\":{\"crate_name\":\"onnx_transformers_importer\",\"crate_root\":\"src/lib.rs\"}}]}",
           "oorandom 11.1.5": "{\"common_attrs\":{\"edition\":\"2018\"},\"license\":\"MIT\",\"repository\":{\"Http\":{\"sha256\":\"d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e\",\"url\":\"https://static.crates.io/crates/oorandom/11.1.5/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"oorandom\",\"crate_root\":\"src/lib.rs\"}}]}",
           "ordered-float 2.10.1": "{\"common_attrs\":{\"crate_features\":[\"default\",\"std\"],\"deps\":[{\"id\":\"num-traits 0.2.19\",\"target\":\"num_traits\"}],\"edition\":\"2018\"},\"license\":\"MIT\",\"repository\":{\"Http\":{\"sha256\":\"68f19d67e5a2795c94e73e0bb1cc1a7edeb2e28efd39e2e1c9b7a40c1108b11c\",\"url\":\"https://static.crates.io/crates/ordered-float/2.10.1/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"ordered_float\",\"crate_root\":\"src/lib.rs\"}}]}",
           "outref 0.5.2": "{\"common_attrs\":{\"edition\":\"2021\"},\"license\":\"MIT\",\"repository\":{\"Http\":{\"sha256\":\"1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e\",\"url\":\"https://static.crates.io/crates/outref/0.5.2/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"outref\",\"crate_root\":\"src/lib.rs\"}}]}",
@@ -1205,10 +1206,10 @@
         "inputs": {
           "cargo_bazel_version": "\"0.18.0\"",
           "cargo_config": "\"sha256:74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b\"",
-          "cargo_lock": "\"sha256:c94e5a39465ff2aae66949247d3389a45899cffa74cdd6efd981269fc5bd5b8d\"",
+          "cargo_lock": "\"sha256:4d525c3bde9ba745bd9d83cda316f559aa614fffc738405659cba69ce86156d5\"",
           "direct_packages": "\"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\"",
-          "manifests": "\"sha256:9c6ea2c62cfb241e026f7b2c993c5562c92213efb6098a2c72e5ccf979981f37\"",
-          "resolution": "\"sha256:3ae789907baf3542a02ed8881bb8886ff5cb0c1129df2176849132872f0d5d69\"",
+          "manifests": "\"sha256:30d73dbc87295eef3ce8091cda092b6f560ce9104e42debed6cfb31122f8d65f\"",
+          "resolution": "\"sha256:c33dec1a99da58c025eecf7a34e64bbb05f8f82ff5a5d4a2f67578ef51251fd8\"",
           "resolver_version": "\"2\"",
           "rustc_cfgs": "\"sha256:956e1dcbff0ede81a69d0ef23db2edbfb34a6cba8cdc0413ba232f34bc1a64f3\"",
           "rustc_release": "\"1.100.1\"",
@@ -1298,6 +1299,7 @@
           "onnx-std 0.1.0-dev.9": "\"crates/onnx-std\"",
           "onnx-std-python 0.1.0-dev.9": "\"crates/onnx-std-python\"",
           "onnx-torch-importer 0.1.0-dev.9": "\"crates/onnx-torch-importer\"",
+          "onnx-transformers-importer 0.1.0-dev.9": "\"crates/onnx-transformers-importer\"",
           "xtask 0.1.0-dev.9": "\"xtask\""
         }
       }
