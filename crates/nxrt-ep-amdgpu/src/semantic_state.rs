@@ -43,11 +43,8 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
             return 0;
         }
         // SAFETY: The Native caller supplies exactly this many initialized pairs.
-        let mut requested: std::collections::HashSet<_> =
-            unsafe { std::slice::from_raw_parts(requested, requested_count) }
-                .iter()
-                .copied()
-                .collect();
+        let requested_pairs = unsafe { std::slice::from_raw_parts(requested, requested_count) };
+        let mut requested: std::collections::HashSet<_> = requested_pairs.iter().copied().collect();
         if requested.len() != requested_count {
             return 0;
         }
@@ -110,12 +107,21 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                 }
                 continue;
             }
-            if widths.is_some() || crate::is_retained_rms_norm(entry.kernel.as_ref()) {
-                let Some(spec) = compiled.replay_scratch_from_prior(index, &scratch_specs, widths)
-                else {
+            let rms = crate::is_retained_rms_norm(entry.kernel.as_ref());
+            if widths.is_some() || rms {
+                if let Some(spec) =
+                    compiled.replay_scratch_from_prior(index, &scratch_specs, widths)
+                {
+                    scratch_specs.push(spec);
+                } else if !rms
+                    || compiled
+                        .replay_observable_result_from_prior(index, &scratch_specs)
+                        .is_none_or(|output| {
+                            requested_pairs.iter().any(|pair| pair.present == output)
+                        })
+                {
                     return 0;
-                };
-                scratch_specs.push(spec);
+                }
                 continue;
             }
             if let Some(width) = crate::retained_residual_rms_width(entry.kernel.as_ref()) {

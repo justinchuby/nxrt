@@ -605,6 +605,95 @@ fn retained_scratch_geometry_needs_certified_source_and_owned_weight() {
 }
 
 #[test]
+fn retained_observable_result_requires_unique_sink_and_later_device_reader() {
+    use nxrt_ep_api::device_recording::ReplayScratchSpec;
+    let entry = || CompiledKernelEntry {
+        kernel: Box::new(DeviceKernelSizedMock {
+            prepares: Arc::new(AtomicUsize::new(0)),
+            materializes: Arc::new(AtomicUsize::new(0)),
+        }),
+        num_inputs: 2,
+        num_outputs: 1,
+        output_dtypes: vec![DataType::Float32],
+        absent_output_slots: Default::default(),
+        shape_inference: ShapeInference::StaticOutputs(vec![vec![1, 2, 64]]),
+        input_slots: Vec::new(),
+    };
+    let mut compiled = ExportedComputeInfo::new(vec![entry(), entry(), entry()], None);
+    let route = SubgraphRouting {
+        input_sources: vec![
+            vec![NodeInputSource::Ort(0), NodeInputSource::Weight(0)],
+            vec![NodeInputSource::Buffer(0), NodeInputSource::Weight(1)],
+            vec![NodeInputSource::OrtOutput(2), NodeInputSource::Weight(2)],
+        ],
+        output_sinks: vec![
+            vec![NodeOutputSink::Buffer(0)],
+            vec![NodeOutputSink::Ort(2)],
+            vec![NodeOutputSink::Ort(0)],
+        ],
+        num_intermediate_buffers: 1,
+    };
+    let prior = ReplayScratchSpec {
+        slot: 0,
+        source_input: 0,
+        onnx_dtype: DataType::Float32.to_onnx(),
+        trailing_width: 64,
+    };
+    compiled.set_routing(route.clone());
+    assert_eq!(
+        compiled.replay_observable_result_from_prior(1, &[prior]),
+        Some(2)
+    );
+    assert!(
+        compiled
+            .replay_scratch_from_prior(1, &[prior], None)
+            .is_none()
+    );
+    for wrong in [
+        ReplayScratchSpec { slot: 1, ..prior },
+        ReplayScratchSpec {
+            trailing_width: 0,
+            ..prior
+        },
+        ReplayScratchSpec {
+            onnx_dtype: DataType::Bool.to_onnx(),
+            ..prior
+        },
+    ] {
+        assert!(
+            compiled
+                .replay_observable_result_from_prior(1, &[wrong])
+                .is_none()
+        );
+    }
+
+    for (entry, operand, input) in [
+        (0, 0, NodeInputSource::OrtOutput(2)),
+        (1, 0, NodeInputSource::OrtOutput(2)),
+        (1, 1, NodeInputSource::Ort(1)),
+        (2, 0, NodeInputSource::OrtOutput(0)),
+        (2, 0, NodeInputSource::Buffer(0)),
+    ] {
+        let mut bad = route.clone();
+        bad.input_sources[entry][operand] = input;
+        compiled.set_routing(bad);
+        assert!(
+            compiled
+                .replay_observable_result_from_prior(1, &[prior])
+                .is_none()
+        );
+    }
+    let mut duplicate = route;
+    duplicate.output_sinks[2][0] = NodeOutputSink::Ort(2);
+    compiled.set_routing(duplicate);
+    assert!(
+        compiled
+            .replay_observable_result_from_prior(1, &[prior])
+            .is_none()
+    );
+}
+
+#[test]
 fn kernel_sized_dispatch_invokes_algorithm_once() {
     let calls = Arc::new(AtomicUsize::new(0));
     let kernel = KernelSizedMock {
