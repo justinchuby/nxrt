@@ -246,6 +246,24 @@ class CodePolicyTest(FloatWorkflowTest):
                 self.assertEqual(token.item(), 17 + ids[int(draw > 0.5)])
                 self.assertEqual(updated[-1], token.item() - 17)
 
+    def test_verification_stats_exclude_prefill_and_bonus(self):
+        from run_ace_music_planned import verification_stats
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = {"verification_counts": {"dtype": "int64", "shape": [2]}}
+            path = root / "verification_counts.bin"
+            np.array([3, 5], "<i8").tofile(path)
+            self.assertEqual(verification_stats(root, manifest, 7), {
+                "rounds": 3, "proposed": 5, "accepted": 3, "acceptance": 0.6, "codes_per_round": 2,
+            })
+            with self.assertRaisesRegex(ValueError, "Inconsistent verification counts"):
+                verification_stats(root, manifest, 10)
+            np.zeros(2, "<i8").tofile(path)
+            self.assertIsNone(verification_stats(root, manifest, 1)["codes_per_round"])
+            np.array([1, 0], "<i8").tofile(path)
+            self.assertIsNone(verification_stats(root, manifest, 2)["acceptance"])
+
     def test_speculative_request_draws_match_exported_prefix_and_change_decisions(self):
         from ace_music_generation import _song_inputs, write_verify_policy
         import ace_music_audio_workflow as audio
@@ -281,11 +299,13 @@ class CodePolicyTest(FloatWorkflowTest):
                     "logits": logits, "codes": np.zeros(8, np.int64), "index": np.array([1], np.int64),
                     "proposals": np.array([21], np.int64),
                     "proposal_ids": np.tile(np.arange(100, dtype=np.int64), (2, 1)), "proposal_probs": probs,
+                    "counts": np.array([2, 3], np.int64),
                     "accept_draws": np.full(8, accept, np.float32), "redraws": inputs["redraws"],
                 })
                 self.assertEqual(result[3].item(), keep)
                 self.assertEqual(result[4].item(), 2 - keep)
                 self.assertEqual(result[1][1], 2 if keep == 2 else 3)
+                np.testing.assert_array_equal(result[-1], [3, 4])
 
     def test_point_mass_policy_commits_exactly_the_sequential_sample_prefix(self):
         from ace_music_generation import write_verify_policy

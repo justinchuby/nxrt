@@ -205,10 +205,13 @@ def _normalized(op, probs, cutoff, limit):
 
 def write_verify_policy(out_dir, first_music, *, seed=42, request_draws=False):
     """Use two independent streams indexed by absolute output position."""
-    rng = np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(1,)))
-    streams = rng.random((2, MAX_PLAN_SECONDS * FPS), dtype=np.float32)
+    if not request_draws:
+        rng = np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(1,)))
+        streams = rng.random((2, MAX_PLAN_SECONDS * FPS), dtype=np.float32)
+    counts = (audio.I, [2])
 
-    def decide(op, logits, codes, index, proposals, proposal_ids, proposal_probs, *uniforms):
+    def decide(op, logits, codes, index, proposals, proposal_ids, proposal_probs,
+               accept_draws=None, redraws=None, previous_counts=None):
         scores = op.Squeeze(logits, [0])
         rows = op.Shape(scores, start=0, end=1)
         positions = op.Range(op.Squeeze(index, [0]), op.Squeeze(op.Add(index, rows), [0]), 1)
@@ -223,7 +226,9 @@ def write_verify_policy(out_dir, first_music, *, seed=42, request_draws=False):
             op.Where(op.Less(offsets, [0]), 1.0, REPETITION_PENALTY), axis=1, reduction="mul",
         )
         ids, probs, _, cutoff, limit = _nucleus(op, scores, factors, block=True)
-        sources = uniforms or tuple(op.Constant(value=ir.tensor(stream)) for stream in streams)
+        sources = (accept_draws, redraws) if request_draws else tuple(
+            op.Constant(value=ir.tensor(stream)) for stream in streams
+        )
         accept, redraw = (op.Gather(stream, positions) for stream in sources)
         selected = onnx_verify.sampled_prefix(
             op, draft, proposal_ids, proposal_probs, ids, _normalized(op, probs, cutoff, limit), accept, redraw
@@ -232,7 +237,13 @@ def write_verify_policy(out_dir, first_music, *, seed=42, request_draws=False):
         updated = op.ScatterElements(codes, op.Slice(positions, [0], keep, [0]), selected)
         token = op.Unsqueeze(op.Add(op.Gather(selected, [-1]), [first_music]), [0])
         cursor = op.Add(index, keep)
-        return token, updated, cursor, keep, op.Sub(rows, keep), op.Equal(cursor, op.Shape(codes)), op.Less(cursor, op.Shape(codes))
+        result = (token, updated, cursor, keep, op.Sub(rows, keep),
+                  op.Equal(cursor, op.Shape(codes)), op.Less(cursor, op.Shape(codes)))
+        if request_draws:
+            # The final logits row is for correction or bonus sampling, never a proposal.
+            delta = op.Concat([1], op.Shape(proposals), axis=0)
+            return (*result, op.Add(previous_counts, delta))
+        return result
 
     name = "sample_verify_policy" if request_draws else "verify_policy"
     audio._save_helper(out_dir, name, decide, {
@@ -241,10 +252,11 @@ def write_verify_policy(out_dir, first_music, *, seed=42, request_draws=False):
         "proposals": (audio.I, ["draft"]),
         "proposal_ids": (audio.I, ["sequence", TOP_K]),
         "proposal_probs": (audio.F, ["sequence", TOP_K]),
-        **(_VERIFY_INPUTS if request_draws else {}),
+        **({**_VERIFY_INPUTS, "counts": counts} if request_draws else {}),
     }, {
         "token": (audio.I, [1, 1]), "updated": audio.IDS, "cursor": audio.COUNT,
         "accepted_len": audio.COUNT, "rejected": audio.COUNT, "done": (audio.B, [1]), "active": (audio.B, [1]),
+        **({"updated_counts": counts} if request_draws else {}),
     })
 
 
