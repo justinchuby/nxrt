@@ -35,6 +35,11 @@ impl PartialEq for Value {
     }
 }
 impl Eq for Value {}
+impl Value {
+    pub(crate) fn in_graph(&self, origin: &Arc<()>) -> Option<ValueId> {
+        Arc::ptr_eq(&self.origin, origin).then_some(self.id)
+    }
+}
 /// Graph-independent original-source descriptor. Realize once per graph, not once per module call.
 #[derive(Clone, Debug)]
 pub struct Parameter(Arc<TensorBinding>);
@@ -127,6 +132,7 @@ pub struct GraphBuilder {
     serial: usize,
     inline_bytes: usize,
     next_symbol: u32,
+    pub(crate) states: crate::state::Declarations,
 }
 impl GraphBuilder {
     pub fn new(limits: Limits) -> Self {
@@ -152,6 +158,7 @@ impl GraphBuilder {
             serial: 0,
             inline_bytes: 0,
             next_symbol: INFERENCE_FLOOR,
+            states: Default::default(),
         }
     }
     /// Set the logical ONNX graph name (`GraphProto.name`), e.g. the model identifier.
@@ -179,12 +186,15 @@ impl GraphBuilder {
         Ok(Dim::Symbolic(self.graph.intern_symbol(name)))
     }
     pub(crate) fn check(&self, value: &Value) -> Result<ValueId> {
-        if !Arc::ptr_eq(&self.origin, &value.origin) || self.graph.try_value(value.id).is_none() {
-            return Err(invalid(
+        value.in_graph(&self.origin).filter(|&id| self.graph.try_value(id).is_some()).ok_or_else(|| {
+            invalid(
                 "value belongs to a different graph; realize the module parameters in this task graph and pass its own inputs",
-            ));
-        }
-        Ok(value.id)
+            )
+        })
+    }
+
+    pub(crate) fn origin(&self) -> Arc<()> {
+        self.origin.clone()
     }
     fn handle(&self, id: ValueId) -> Value {
         Value {
@@ -192,7 +202,7 @@ impl GraphBuilder {
             id,
         }
     }
-    fn vacant(&self, name: &str) -> Result<()> {
+    pub(crate) fn vacant(&self, name: &str) -> Result<()> {
         if name.is_empty() || self.names.contains(name) {
             return Err(invalid(format!(
                 "port/source name {name:?} is empty or already defined; use one unique task ABI name"
@@ -336,7 +346,42 @@ impl GraphBuilder {
             }
         }
     }
-    pub fn finish(mut self) -> Result<Graph> {
+    pub(crate) fn state_dimension(&self, dim: Dim) -> Result<nxrt_metadata::TensorDimension> {
+        use nxrt_metadata::TensorDimension;
+        match dim {
+            Dim::Static(n) => i64::try_from(n)
+                .map(TensorDimension::Fixed)
+                .map_err(|_| invalid(format!("state dimension {n} exceeds int64"))),
+            Dim::Symbolic(id) => self
+                .graph
+                .symbol_constraints
+                .get(&id)
+                .and_then(|constraints| constraints.name.as_deref())
+                .map(|name| TensorDimension::Symbol(name.into()))
+                .ok_or_else(|| invalid("state port requires a named dimension from this builder")),
+        }
+    }
+
+    pub(crate) fn require_state_output(&self, value: &Value) -> Result<()> {
+        let id = self.check(value)?;
+        if self.graph.value(id).producer().is_none() || self.graph.outputs().contains(&id) {
+            return Err(invalid(
+                "state successor must have a distinct, unbound producer; bind it once before exposing any additional outputs",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<Graph> {
+        if !self.states.is_empty() {
+            return Err(invalid(
+                "this graph declares state; use finish_component to retain its feedback bindings",
+            ));
+        }
+        self.finish_graph()
+    }
+
+    pub(crate) fn finish_graph(mut self) -> Result<Graph> {
         if self.graph.outputs().is_empty() {
             return Err(invalid(
                 "task has no output ports; bind the actual outputs before finish",
@@ -385,7 +430,7 @@ impl GraphBuilder {
 }
 
 pub struct OpBuilder<'a> {
-    builder: &'a mut GraphBuilder,
+    pub(crate) builder: &'a mut GraphBuilder,
 }
 impl OpBuilder<'_> {
     /// Look up or emit a pure, deterministic pair of graph values anchored on
