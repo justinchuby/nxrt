@@ -116,10 +116,75 @@ fn fixed_pair_mixed_source_preserves_visible_prefix_and_physical_fp16_tails()
 }
 
 #[test]
+fn fixed_pair_prefill_source_uses_distinct_prefixes_per_query()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{PREFILL_CACHE, PREFILL_ROWS, authored_fixed};
+    let rows = [1, 2, PREFILL_ROWS, 2];
+    let bytes = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let mut source =
+        InferenceSession::from_graph(authored_fixed(0, false, PREFILL_ROWS, PREFILL_CACHE[2]))?;
+    let past = Tensor::from_raw(
+        DataType::Float16,
+        PREFILL_CACHE.to_vec(),
+        &bytes(&vec![999.; PREFILL_CACHE.iter().product()]),
+    )?;
+    let key = Tensor::from_raw(DataType::Float16, rows.to_vec(), &bytes(&[0.; 8]))?;
+    let value = Tensor::from_raw(
+        DataType::Float16,
+        rows.to_vec(),
+        &bytes(&[2., 4., 6., 8., 10., 20., 30., 40.]),
+    )?;
+    let q = Tensor::from_f32(&rows, &[0.; 8])?;
+    let positions = Tensor::from_i64(&[1, PREFILL_ROWS], &[0, 1])?;
+    let outputs = source.run(&[
+        ("pk", &past),
+        ("pv", &past),
+        ("uk", &key),
+        ("uv", &value),
+        ("q", &q),
+        ("position_ids", &positions),
+    ])?;
+    assert_eq!(
+        outputs[2].as_bytes(),
+        [2_f32, 4., 4., 6., 10., 20., 20., 30.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn configured_cuda_fixed_pair_replays_closed_mixed_attention()
 -> Result<(), Box<dyn std::error::Error>> {
-    use fixed_pair_source::{CACHE, ROW, authored};
+    use fixed_pair_source::{CACHE, ROW};
+    check_configured_fixed_pair_replay(ROW[2], CACHE[2], 5)
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn configured_cuda_fixed_pair_replays_masked_flash_prefill()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{PREFILL_CACHE, PREFILL_ROWS};
+    check_configured_fixed_pair_replay(
+        PREFILL_ROWS,
+        PREFILL_CACHE[2],
+        PREFILL_CACHE[2] / PREFILL_ROWS,
+    )
+}
+
+fn check_configured_fixed_pair_replay(
+    query_rows: usize,
+    capacity: usize,
+    steps: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::authored_fixed;
     use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginOutputDisposition, PluginSessionOptions};
     use nxrt_memory_api::DeviceKey;
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
@@ -171,6 +236,7 @@ fn configured_cuda_fixed_pair_replays_closed_mixed_attention()
             .build()?)
     };
 
+    let authored = |index, escape| authored_fixed(index, escape, query_rows, capacity);
     let source = authored(0, false);
     let gpu = build(source.clone(), true)?;
     assert!(gpu.execution_provider_fallback_report().is_none());
@@ -209,48 +275,87 @@ fn configured_cuda_fixed_pair_replays_closed_mixed_attention()
             .flat_map(|x| half::f16::from_f32(*x).to_le_bytes())
             .collect::<Vec<_>>()
     };
-    let mut pk = Tensor::from_raw(DataType::Float16, CACHE.to_vec(), &f16(&[0.; 24]))?;
-    let mut pv = Tensor::from_raw(DataType::Float16, CACHE.to_vec(), &f16(&[0.; 24]))?;
-    for past in 0..5_i64 {
-        let k = f16(&[0.5 * (past + 1) as f32, -0.5, 0.25, 0.75 * past as f32]);
-        let v = f16(&[1. + past as f32, 2., -2., 3. - past as f32]);
-        let q_bytes = [
-            1_f32 + 0.125 * past as f32,
-            0.5,
-            -0.75,
-            0.25 - 0.125 * past as f32,
-        ]
+    let cache = [1, 2, capacity, 2];
+    let row = [1, 2, query_rows, 2];
+    let zero = f16(&vec![0.; cache.iter().product()]);
+    let mut pk = Tensor::from_raw(DataType::Float16, cache.to_vec(), &zero)?;
+    let mut pv = Tensor::from_raw(DataType::Float16, cache.to_vec(), &zero)?;
+    let encode_positions = |positions: &[i64]| {
+        positions
+            .iter()
+            .flat_map(|pos| pos.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    for step in 0..steps {
+        let past = step * query_rows;
+        let live = past + query_rows;
+        let positions = (past..live)
+            .map(i64::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        let values = |head_values: fn(usize, f32) -> [f32; 2]| {
+            (0..row[1])
+                .flat_map(|head| {
+                    positions
+                        .iter()
+                        .flat_map(move |&pos| head_values(head, pos as f32))
+                })
+                .collect::<Vec<_>>()
+        };
+        let k = f16(&values(|head, pos| {
+            if head == 0 {
+                [0.5 * (pos + 1.), -0.5]
+            } else {
+                [0.25, 0.75 * pos]
+            }
+        }));
+        let v = f16(&values(|head, pos| {
+            if head == 0 {
+                [1. + pos, 2. + pos]
+            } else {
+                [-2. - pos, 3. - pos]
+            }
+        }));
+        let q_bytes = values(|head, pos| {
+            if head == 0 {
+                [1. + 0.125 * pos, 0.5]
+            } else {
+                [-0.75, 0.25 - 0.125 * pos]
+            }
+        })
         .into_iter()
         .flat_map(f32::to_le_bytes)
         .collect::<Vec<_>>();
-        let pos = past.to_le_bytes();
-        let invalid = 3_i64.to_le_bytes();
+        let pos = encode_positions(&positions);
         let mut inputs = vec![None; 6];
         for (port, data) in [
             ("uk", k.as_slice()),
             ("uv", v.as_slice()),
             ("q", q_bytes.as_slice()),
-            ("position_ids", &pos),
+            ("position_ids", pos.as_slice()),
         ] {
             inputs[in_slot(port)] = Some(data);
         }
         if past == 2 {
-            inputs[in_slot("position_ids")] = Some(&invalid);
+            let mut invalid = positions.clone();
+            *invalid.last_mut().unwrap() += 1;
+            let invalid = encode_positions(&invalid);
+            let mut rejected = inputs.clone();
+            rejected[in_slot("position_ids")] = Some(&invalid);
+            let error = replay
+                .run(&rejected, &HashMap::new())
+                .unwrap_err()
+                .to_string();
             assert!(
-                replay
-                    .run(&inputs, &HashMap::new())
-                    .unwrap_err()
-                    .to_string()
-                    .contains("contiguous")
+                error.contains(&format!("position_ids row {}", query_rows - 1)),
+                "{error}"
             );
-            inputs[in_slot("position_ids")] = Some(&pos);
         }
         let got = replay.run(&inputs, &HashMap::new())?;
         assert!(got[out_slot("nk")].is_none() && got[out_slot("nv")].is_none());
-        let uk = Tensor::from_raw(DataType::Float16, ROW.to_vec(), &k)?;
-        let uv = Tensor::from_raw(DataType::Float16, ROW.to_vec(), &v)?;
-        let q = Tensor::from_raw(DataType::Float32, ROW.to_vec(), &q_bytes)?;
-        let position = Tensor::from_i64(&[1, 1], &[past])?;
+        let uk = Tensor::from_raw(DataType::Float16, row.to_vec(), &k)?;
+        let uv = Tensor::from_raw(DataType::Float16, row.to_vec(), &v)?;
+        let q = Tensor::from_raw(DataType::Float32, row.to_vec(), &q_bytes)?;
+        let position = Tensor::from_i64(&[1, query_rows], &positions)?;
         let mut want = reference.run(&[
             ("pk", &pk),
             ("pv", &pv),
@@ -274,14 +379,13 @@ fn configured_cuda_fixed_pair_replays_closed_mixed_attention()
         }
         #[cfg(feature = "gpu-tests")]
         {
-            let live = past as usize + 1;
-            let prefix = live * CACHE[3] * 2;
-            let capacity = CACHE[2] * CACHE[3] * 2;
+            let prefix = live * cache[3] * 2;
+            let head_bytes = capacity * cache[3] * 2;
             let expected: Vec<_> = want[..2]
                 .iter()
                 .flat_map(|out| {
                     out.as_bytes()
-                        .chunks_exact(capacity)
+                        .chunks_exact(head_bytes)
                         .flat_map(|head| &head[..prefix])
                 })
                 .copied()
@@ -305,6 +409,21 @@ fn configured_cuda_fixed_pair_replays_closed_mixed_attention()
         }
         pk = want.remove(0);
         pv = want.remove(0);
+        if live == capacity {
+            let exhausted = (capacity..capacity + query_rows)
+                .map(i64::try_from)
+                .collect::<Result<Vec<_>, _>>()?;
+            let exhausted = encode_positions(&exhausted);
+            inputs[in_slot("position_ids")] = Some(&exhausted);
+            let error = replay
+                .run(&inputs, &HashMap::new())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("capacity is {capacity}")),
+                "{error}"
+            );
+        }
     }
     let error = build(authored(1, false), true)
         .err()

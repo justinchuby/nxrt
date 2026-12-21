@@ -7,19 +7,27 @@ use nxrt_ir::{
 const CAP: usize = 6;
 pub(super) const CACHE: [usize; 4] = [1, 2, CAP, 2];
 pub(super) const ROW: [usize; 4] = [1, 2, 1, 2];
+pub(super) const PREFILL_ROWS: usize = 2;
+pub(super) const PREFILL_CACHE: [usize; 4] = [1, 2, 8, 2];
 
 pub(super) fn authored(index: i64, escape: bool) -> Graph {
+    authored_fixed(index, escape, ROW[2], CACHE[2])
+}
+
+pub(super) fn authored_fixed(index: i64, escape: bool, query: usize, capacity: usize) -> Graph {
     use DataType::{Bool, Float16, Float32, Int64};
 
     let mut g = Graph::new();
     g.set_opset_import("", 29);
+    let cache = [1, 2, capacity, 2];
+    let row = [1, 2, query, 2];
     let [pk, pv, uk, uv, q, pos] = [
-        ("pk", Float16, CACHE.as_slice()),
-        ("pv", Float16, CACHE.as_slice()),
-        ("uk", Float16, ROW.as_slice()),
-        ("uv", Float16, ROW.as_slice()),
-        ("q", Float32, ROW.as_slice()),
-        ("position_ids", Int64, &[1, 1]),
+        ("pk", Float16, cache.as_slice()),
+        ("pv", Float16, cache.as_slice()),
+        ("uk", Float16, row.as_slice()),
+        ("uv", Float16, row.as_slice()),
+        ("q", Float32, row.as_slice()),
+        ("position_ids", Int64, &[1, query]),
     ]
     .map(|(name, dtype, shape)| {
         let value = g.create_named_value(name, dtype, static_shape(shape.iter().copied()));
@@ -29,7 +37,7 @@ pub(super) fn authored(index: i64, escape: bool) -> Graph {
     let [index, first, limit, step, axes] = [
         ("gather_index", &[][..], &[index][..]),
         ("range_first", &[], &[0]),
-        ("range_limit", &[], &[CAP as i64]),
+        ("range_limit", &[], &[i64::try_from(capacity).unwrap()]),
         ("range_step", &[], &[1]),
         ("query_axes", &[2], &[1, 3]),
     ]
@@ -79,7 +87,7 @@ pub(super) fn authored(index: i64, escape: bool) -> Graph {
         "TensorScatter",
         &[pk, uk, start],
         Float16,
-        &CACHE,
+        &cache,
         &scatter,
     );
     let nv = op(
@@ -87,23 +95,37 @@ pub(super) fn authored(index: i64, escape: bool) -> Graph {
         "TensorScatter",
         &[pv, uv, start],
         Float16,
-        &CACHE,
+        &cache,
         &scatter,
     );
     let widen = [("to", Attribute::Int(i64::from(Float32.to_onnx())))];
-    let k = op("widened_k", "Cast", &[nk], Float32, &CACHE, &widen);
-    let v = op("widened_v", "Cast", &[nv], Float32, &CACHE, &widen);
-    let cols = op("cols", "Range", &[first, limit, step], Int64, &[CAP], &[]);
-    let rows = op("rows", "Unsqueeze", &[pos, axes], Int64, &[1, 1, 1, 1], &[]);
+    let k = op("widened_k", "Cast", &[nk], Float32, &cache, &widen);
+    let v = op("widened_v", "Cast", &[nv], Float32, &cache, &widen);
+    let cols = op(
+        "cols",
+        "Range",
+        &[first, limit, step],
+        Int64,
+        &[capacity],
+        &[],
+    );
+    let rows = op(
+        "rows",
+        "Unsqueeze",
+        &[pos, axes],
+        Int64,
+        &[1, 1, query, 1],
+        &[],
+    );
     let mask = op(
         "mask",
         "LessOrEqual",
         &[cols, rows],
         Bool,
-        &[1, 1, 1, CAP],
+        &[1, 1, query, capacity],
         &[],
     );
-    let y = op("y", "Attention", &[q, k, v, mask], Float32, &ROW, &[]);
+    let y = op("y", "Attention", &[q, k, v, mask], Float32, &row, &[]);
     for id in [nk, nv, y] {
         g.add_output(id);
     }

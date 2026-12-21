@@ -2086,6 +2086,29 @@ fn select_tiled_prefill(
         .filter(|tiled| head_size > 256 || v_head_size > 256 || 2 * q_seq >= tiled.queries)
 }
 
+fn flash_prefill_entry(
+    tiled: Option<TiledPrefill>,
+    head_size: usize,
+    v_head_size: usize,
+) -> &'static str {
+    match tiled {
+        Some(tiled) => tiled.entry,
+        None if head_size <= 128 && v_head_size <= 128 => "attention_flash_prefill_d128",
+        None => "attention_flash_prefill_d256",
+    }
+}
+
+/// This retained profile records only the warp-tiled prefill variants. The
+/// selection must not depend on device opt-in dynamic shared memory.
+pub(crate) fn supports_recorded_external_prefill(
+    q_heads: usize,
+    q_rows: usize,
+    width: usize,
+) -> bool {
+    use_flash_prefill(1, q_heads, q_rows, width, width, false, 0)
+        && select_tiled_prefill(q_rows, width, width, u32::MAX).is_none()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn std_attention_workspace_layout(
     batch: usize,
@@ -3398,6 +3421,11 @@ impl StandardAttentionKernel {
             want_qk,
             tiled_budget,
         );
+        let tiled = if flash_prefill {
+            select_tiled_prefill(q_seq, head_size, v_head_size, tiled_budget)
+        } else {
+            None
+        };
         let workspace_layout = std_attention_workspace_layout(
             batch,
             q_heads,
@@ -3448,12 +3476,21 @@ impl StandardAttentionKernel {
             signature.split = split_cfg;
         }
         if prepare_recording {
-            if capturing || !read_external || q_seq != 1 || capture_signature.is_none() {
+            if capturing || !read_external || capture_signature.is_none() {
                 return Err(EpError::KernelFailed(
-                    "CUDA recorded StorageAttention requires an eager metadata preparation of the exact singleton external FP16 binding".into(),
+                    "CUDA recorded StorageAttention requires metadata preparation outside capture for the exact external FP16 binding".into(),
                 ));
             }
-            for entry in ["prepare_nonpad_controls", "attention_row"] {
+            let entry = if q_seq == 1 {
+                "attention_row"
+            } else if flash_prefill && tiled.is_none() {
+                flash_prefill_entry(tiled, head_size, v_head_size)
+            } else {
+                return Err(EpError::KernelFailed(
+                    "CUDA recorded StorageAttention prefill requires warp-tiled Flash without dynamic shared-memory configuration; use a supported fixed query geometry".into(),
+                ));
+            };
+            for entry in ["prepare_nonpad_controls", entry] {
                 self.runtime
                     .nvrtc_function(ATTENTION_MODULE, ATTENTION_SOURCE, entry)?;
             }
@@ -3660,10 +3697,7 @@ impl StandardAttentionKernel {
             }
         }
 
-        // Launch the attention kernel. Decode with a fixed-capacity cache
-        // takes the FlashDecoding split-KV path (fills the machine at wide
-        // context); every other shape takes the monolithic one-block-per-row
-        // `attention_row`.
+        // Launch split-KV decode, Flash prefill, or the remaining row path.
         let total_rows = total_rows_u;
         if total_rows > 0 {
             let batch_u = batch as u64;
@@ -3774,14 +3808,7 @@ impl StandardAttentionKernel {
                 }
                 .map_err(|error| driver_err("launch attention_combine", error))?;
             } else if flash_prefill {
-                let tiled = select_tiled_prefill(q_seq, head_size, v_head_size, tiled_budget);
-                let entry = match tiled {
-                    Some(tiled) => tiled.entry,
-                    None if head_size <= 128 && v_head_size <= 128 => {
-                        "attention_flash_prefill_d128"
-                    }
-                    None => "attention_flash_prefill_d256",
-                };
+                let entry = flash_prefill_entry(tiled, head_size, v_head_size);
                 let func =
                     self.runtime
                         .nvrtc_function(ATTENTION_MODULE, ATTENTION_SOURCE, entry)?;

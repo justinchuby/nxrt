@@ -2522,11 +2522,15 @@ mod tests {
             ptr::null_mut()
         }
 
+        static FIXED_COMPUTES: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+
         unsafe extern "C" fn compute_fixed_pair(
             info: *mut ort::OrtNodeComputeInfo,
             state: *mut c_void,
             ctx: *mut ort::OrtKernelContext,
         ) -> ort::OrtStatusPtr {
+            FIXED_COMPUTES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // SAFETY: all ABI objects are confined to this mock Compute call.
             unsafe {
                 let api = &*host::ort_api();
@@ -3600,17 +3604,11 @@ mod tests {
             positions: 5,
             output: 2,
         };
-        let allocated = DEVICE_ALLOCS.load(std::sync::atomic::Ordering::Relaxed);
-        FIXED_POISON.set(true);
-        let mut replay =
-            replay::prepare_fixed_authorized(&compiled, &[2], &ceilings, &pairs, route).unwrap();
-        FIXED_POISON.set(false);
-        assert_eq!(
-            DEVICE_ALLOCS.load(std::sync::atomic::Ordering::Relaxed) - allocated,
-            4 + 2 * 3,
-            "only four ingress owners and the two banks of physical K/V/Y; no dummy scratch"
-        );
-        let mut step = |positions: &[i64], keys: &[u16], values: &[u16], marker: f32| {
+        let step = |replay: &mut PreparedDeviceReplay,
+                    positions: &[i64],
+                    keys: &[u16],
+                    values: &[u16],
+                    marker: f32| {
             let pos = positions
                 .iter()
                 .flat_map(|p| p.to_ne_bytes())
@@ -3656,30 +3654,91 @@ mod tests {
                 .map(|bytes| u32::from_ne_bytes(bytes.try_into().unwrap()))
                 .collect::<Vec<_>>()
         };
+        let allocated = DEVICE_ALLOCS.load(std::sync::atomic::Ordering::Relaxed);
+        let mut full =
+            replay::prepare_fixed_authorized(&compiled, &[2], &ceilings, &pairs, route).unwrap();
+        assert_eq!(
+            output(step(&mut full, &[0, 1], &[1, 2], &[10, 20], 0.).unwrap()),
+            [34, 33]
+        );
+        assert_eq!(
+            output(step(&mut full, &[2, 3], &[3, 4], &[30, 40], 0.).unwrap()),
+            [111, 110]
+        );
+        let uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
+        let computes = FIXED_COMPUTES.load(std::sync::atomic::Ordering::Relaxed);
+        let error = step(&mut full, &[4, 6], &[99, 99], &[99, 99], 0.)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("position_ids row 1 is 6, expected 5"),
+            "{error}"
+        );
+        assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), uploads);
+        assert_eq!(
+            FIXED_COMPUTES.load(std::sync::atomic::Ordering::Relaxed),
+            computes
+        );
+        assert_eq!(
+            output(step(&mut full, &[4, 5], &[5, 6], &[50, 60], 0.).unwrap()),
+            [232, 231]
+        );
+        let uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
+        let computes = FIXED_COMPUTES.load(std::sync::atomic::Ordering::Relaxed);
+        let error = step(&mut full, &[6, 7], &[99, 99], &[99, 99], 0.)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("6 with 2 rows but capacity is 6"), "{error}");
+        assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), uploads);
+        assert_eq!(
+            FIXED_COMPUTES.load(std::sync::atomic::Ordering::Relaxed),
+            computes
+        );
+        assert_eq!(
+            DEVICE_ALLOCS.load(std::sync::atomic::Ordering::Relaxed) - allocated,
+            10
+        );
+        drop(full);
+
+        let allocated = DEVICE_ALLOCS.load(std::sync::atomic::Ordering::Relaxed);
+        FIXED_POISON.set(true);
+        let mut replay =
+            replay::prepare_fixed_authorized(&compiled, &[2], &ceilings, &pairs, route).unwrap();
+        FIXED_POISON.set(false);
+        assert_eq!(
+            DEVICE_ALLOCS.load(std::sync::atomic::Ordering::Relaxed) - allocated,
+            4 + 2 * 3,
+            "only four ingress owners and the two banks of physical K/V/Y; no dummy scratch"
+        );
         let uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
         assert!(
-            step(&[1, 2], &[1, 2], &[10, 20], 0.).is_err(),
+            step(&mut replay, &[1, 2], &[1, 2], &[10, 20], 0.).is_err(),
             "cold history must start at zero"
         );
         assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), uploads);
         assert_eq!(
-            output(step(&[0, 1], &[1, 2], &[10, 20], 0.).unwrap()),
+            output(step(&mut replay, &[0, 1], &[1, 2], &[10, 20], 0.).unwrap()),
             [34, 33]
         );
         let uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
+        let computes = FIXED_COMPUTES.load(std::sync::atomic::Ordering::Relaxed);
         for invalid in [[1, 2], [2, 2], [2, 4], [2, -1]] {
             assert!(matches!(
-                step(&invalid, &[3, 4], &[30, 40], 0.),
+                step(&mut replay, &invalid, &[3, 4], &[30, 40], 0.),
                 Err(EpError::InvalidTensorData { .. })
             ));
         }
         assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), uploads);
+        assert_eq!(
+            FIXED_COMPUTES.load(std::sync::atomic::Ordering::Relaxed),
+            computes
+        );
         for (marker, message) in [
             (-1., "failed after writing K only"),
             (-2., "read-only tensor storage"),
             (-3., "did not acquire output 1"),
         ] {
-            let error = step(&[2, 3], &[99, 99], &[99, 99], marker)
+            let error = step(&mut replay, &[2, 3], &[99, 99], &[99, 99], marker)
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -3687,7 +3746,10 @@ mod tests {
                 "{error}"
             );
         }
-        assert_eq!(output(step(&[2], &[3], &[30], 0.).unwrap()), [67]);
+        assert_eq!(
+            output(step(&mut replay, &[2], &[3], &[30], 0.).unwrap()),
+            [67]
+        );
         assert_eq!(
             DEVICE_ALLOCS.load(std::sync::atomic::Ordering::Relaxed) - allocated,
             10,
@@ -3696,12 +3758,14 @@ mod tests {
         let released = DEVICE_FREES.load(std::sync::atomic::Ordering::Relaxed);
         let calls = compiled.calls.load(std::sync::atomic::Ordering::Relaxed);
         FAIL_FLUSH.store(true, std::sync::atomic::Ordering::Relaxed);
-        let error = step(&[3], &[4], &[40], 0.).unwrap_err().to_string();
+        let error = step(&mut replay, &[3], &[4], &[40], 0.)
+            .unwrap_err()
+            .to_string();
         FAIL_FLUSH.store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(error.contains("quarantined"), "{error}");
         let uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
         assert!(
-            step(&[3], &[4], &[40], 0.)
+            step(&mut replay, &[3], &[4], &[40], 0.)
                 .unwrap_err()
                 .to_string()
                 .contains("quarantined")
