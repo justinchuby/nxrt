@@ -366,19 +366,31 @@ class CodePolicyTest(FloatWorkflowTest):
             np.testing.assert_array_equal(factors[:, 0], np.ones(width + 1, np.float32))
             np.testing.assert_array_equal(factors[:, 1], np.array([1.2 ** int(i) for i in counts], np.float32))
 
-    def test_abc_repetition_factor_uses_the_full_score_window(self):
+    def test_fixed_history_excludes_padding_future_and_expired_tokens(self):
         import ace_music_audio_workflow as audio
-        from ace_music_generation import ABC_PENALTY, ABC_WINDOW, _repetition_factors
+        import onnx
+        from ace_music_generation import (
+            ABC_PENALTY, ABC_WINDOW, REPETITION_PENALTY, REPETITION_WINDOW, _history_factors,
+        )
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            audio._save_helper(root, "abc_factors", lambda op, recent: (
-                _repetition_factors(op, recent, [2], penalty=ABC_PENALTY, window=ABC_WINDOW),
-            ), {"recent": audio.IDS}, {"factors": (audio.F, [2])})
-            sampler = ReferenceEvaluator(str(root / "abc_factors.onnx"))
-            for count in (0, 1, 50, 100):
-                factors, = sampler.run(None, {"recent": np.zeros(count, np.int64)})
-                np.testing.assert_array_equal(factors, np.array([1.005 ** count, 1.0], np.float32))
+            for window, penalty, shift in [(ABC_WINDOW, ABC_PENALTY, 0), (REPETITION_WINDOW, REPETITION_PENALTY, 2)]:
+                audio._save_helper(root, "history", lambda op, codes, index: (
+                    _history_factors(op, codes, index, 4, window=window, penalty=penalty, shift=shift),
+                ), {"codes": audio.IDS, "index": audio.COUNT}, {"factors": (audio.F, [4])})
+                model = onnx.load(root / "history.onnx")
+                self.assertNotIn("Slice", [n.op_type for n in model.graph.node])
+                sampler = ReferenceEvaluator(model)
+                for count in (0, 1, window - 1, window, window + 1, 3 * window):
+                    codes = np.full(3 * window + 1, -99, np.int64)
+                    codes[:count] = 0
+                    if count > window:
+                        codes[count - window - 1] = 1
+                    factors, = sampler.run(None, {"codes": codes, "index": np.array([count], np.int64)})
+                    expected = np.ones(4, np.float32)
+                    expected[shift] = penalty ** min(count, window)
+                    np.testing.assert_array_equal(factors, expected)
 
     def test_draft_reports_the_penalized_truncated_distribution_it_samples(self):
         import ace_music_audio_workflow as audio
@@ -502,6 +514,36 @@ class CodePolicyTest(FloatWorkflowTest):
                     masked = fixed.run(None, feeds)
                     np.testing.assert_array_equal(masked[1], [0, 2, 3, 4, 0, 0])
                     self.assertFalse(masked[5].item())
+
+    def test_verify_repetition_expires_one_code_per_accepted_proposal(self):
+        import onnx
+        from ace_music_generation import REPETITION_WINDOW, write_verify_policy
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_verify_policy(root, 19, request_draws=True)
+            model = onnx.load(root / "sample_verify_policy.onnx")
+            self.assertFalse(any(n.op_type == "Slice" and n.input[0] == "codes" for n in model.graph.node))
+            verify = ReferenceEvaluator(model)
+            # The first code expires after the first proposal. The new proposal
+            # must immediately count toward the second row's repetition penalty.
+            start = REPETITION_WINDOW
+            codes = np.full(start + 2, 7, np.int64)
+            codes[0] = 2
+            logits = np.full((1, 2, CODE_COUNT), -100, np.float32)
+            logits[0, :, 2:4] = 100
+            probs = np.zeros((2, 100), np.float32)
+            probs[0, 3] = 1
+            result = verify.run(None, {
+                "logits": logits, "codes": codes, "index": np.array([start], np.int64),
+                "proposals": np.array([22], np.int64),
+                "proposal_ids": np.tile(np.arange(100, dtype=np.int64), (2, 1)),
+                "proposal_probs": probs, "counts": np.zeros(2, np.int64),
+                "accept_draws": np.full(len(codes), 0.5, np.float32),
+                "redraws": np.full(len(codes), 0.5, np.float32),
+            })
+            np.testing.assert_array_equal(result[1][-2:], [3, 2])
+            self.assertEqual(result[3].item(), 2)
 
     def test_point_mass_policy_commits_exactly_the_sequential_sample_prefix(self):
         from ace_music_generation import write_verify_policy
