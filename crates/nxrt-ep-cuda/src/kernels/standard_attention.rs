@@ -524,7 +524,7 @@ extern "C" __global__ void attention_row(
     int mask_kind, int mask_rank,
     unsigned long long md0, unsigned long long md1,
     unsigned long long md2, unsigned long long md3,
-    int qk_mode, int want_qk, const int* dev_len,
+    int qk_mode, int want_qk, const int* dev_len, int external_kv,
     long long window_left, long long window_right) {
   const unsigned long long row = blockIdx.x;
   const unsigned long long total_rows = batch * q_heads * q_seq;
@@ -558,8 +558,13 @@ extern "C" __global__ void attention_row(
   const long long pad_limit = pad_limits != nullptr ? pad_limits[b] : -1LL;
   const long long position = (long long)i + offset;
   unsigned long long begin = 0, end = total_seq;
-  if (window_left >= 0 || window_right >= 0) {
-    if (pad_limit >= 0) end = min(end, (unsigned long long)pad_limit);
+  const bool windowed = window_left >= 0 || window_right >= 0;
+  // The direct reader does not own the bytes after the live prefix. Bound
+  // both QK and P*V before loading, even when every mask bit is false.
+  if ((external_kv || windowed) && pad_limit >= 0) {
+    end = min(end, (unsigned long long)pad_limit);
+  }
+  if (windowed) {
     if (window_left >= 0 && position > window_left) {
       begin = min(end, (unsigned long long)(position - window_left));
     }
@@ -3795,6 +3800,7 @@ impl StandardAttentionKernel {
                     "attention_row",
                 )?;
                 let mut builder = self.runtime.stream().launch_builder(&func);
+                let external_kv = i32::from(read_external);
                 builder
                     .arg(&q_ptr)
                     .arg(&key_kv_ptr)
@@ -3831,6 +3837,7 @@ impl StandardAttentionKernel {
                     .arg(&qk_mode)
                     .arg(&want_qk_i)
                     .arg(&dev_len_ptr)
+                    .arg(&external_kv)
                     .arg(&window_left)
                     .arg(&window_right);
                 unsafe {
@@ -4159,8 +4166,43 @@ mod alias_tests {
             [4., 20.],
             "a short mask must still hide later valid cache positions"
         );
+        let dirty_keys = encode(&[
+            0.,
+            0.,
+            f32::NAN,
+            f32::INFINITY,
+            9.,
+            9.,
+            0.,
+            2.,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            9.,
+            9.,
+        ]);
+        let dirty_values = encode(&[
+            2.,
+            4.,
+            f32::NAN,
+            f32::INFINITY,
+            1000.,
+            1000.,
+            10.,
+            20.,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            1000.,
+            1000.,
+        ]);
+        // Model the inactive bank bytes left by a longer, fenced but refused
+        // attempt. Keep the owners and strides, and only certify two rows on retry.
+        // SAFETY: the fixed owners cover the complete fixtures.
+        unsafe {
+            rt.htod(&dirty_keys, k.ptr()).unwrap();
+            rt.htod(&dirty_values, v.ptr()).unwrap();
+        }
         assert!(
-            run(1, 4, [0; 6], &[1, 3, 1, 2])
+            run(2, 4, [0; 6], &[1, 3, 1, 2])
                 .unwrap_err()
                 .to_string()
                 .contains("cannot address")
@@ -4170,10 +4212,27 @@ mod alias_tests {
             [0xff; 16],
             "invalid mask cannot publish Y"
         );
-        assert_eq!(read(k.ptr(), keys.len()), keys, "reader cannot mutate K");
+        let sparse = [0, 1, 0, 1, 1, 1];
         assert_eq!(
-            read(v.ptr(), values.len()),
-            values,
+            run(2, 2, sparse, &[1, 1, 1, 6]).unwrap(),
+            [0., 4., 0., 20.],
+            "Flash prefill must exclude the dirty tail, including an all-masked causal row"
+        );
+        assert_eq!(
+            run(1, 2, sparse, &[1, 1, 1, 6]).unwrap(),
+            [4., 20.],
+            "singleton must not multiply a masked probability by nonfinite tail V"
+        );
+        assert_eq!(run(1, 2, [0; 6], &[1, 1, 1, 6]).unwrap(), [0., 0.]);
+        assert_eq!(run(1, 0, [1; 6], &[1, 1, 1, 6]).unwrap(), [0., 0.]);
+        assert_eq!(
+            read(k.ptr(), dirty_keys.len()),
+            dirty_keys,
+            "reader cannot mutate K"
+        );
+        assert_eq!(
+            read(v.ptr(), dirty_values.len()),
+            dirty_values,
             "reader cannot mutate V"
         );
     }
