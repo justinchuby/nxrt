@@ -24,6 +24,9 @@ use crate::{
 use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 use std::collections::BTreeMap;
 
+mod qwen2a_window;
+pub use qwen2a_window::{Qwen2aWindowInput, Qwen2aWindowRecipe};
+
 /// Typed audio frontend preprocessing family derived from the `mmproj` projector type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AudioPreprocessKind {
@@ -790,6 +793,14 @@ pub fn build_qwen2a_for_mel_frames(
     mel_frames: usize,
 ) -> Result<BuiltQwen2aAudio> {
     let resolved = resolve_audio(i, options, Some(mel_frames))?;
+    build_resolved_qwen2a(&resolved, options, mel_frames)
+}
+
+fn build_resolved_qwen2a(
+    resolved: &ResolvedAudio,
+    options: BuildOptions,
+    mel_frames: usize,
+) -> Result<BuiltQwen2aAudio> {
     let mut model = resolved.module.build_with_frames(
         Limits {
             max_nodes: options.max_nodes,
@@ -800,6 +811,10 @@ pub fn build_qwen2a_for_mel_frames(
     package_functions::package_gguf_functions(&mut model.artifact.graph)?;
     Ok(BuiltQwen2aAudio {
         model,
-        projected_frames: mel_frames.div_ceil(2) / 2,
+        projected_frames: qwen2a_projected_frames(mel_frames),
     })
+}
+
+fn qwen2a_projected_frames(mel_frames: usize) -> usize {
+    mel_frames.div_ceil(2) / 2
 }

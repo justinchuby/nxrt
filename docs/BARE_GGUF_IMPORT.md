@@ -162,6 +162,46 @@ The supplied byte slice is bounded before preprocessing;
 this cap is not process RSS accounting. Raw workflow inputs cannot enter this
 route.
 
+For one encoded audio span, prepare a separate explicit Native CPU Engine with
+`GgufImportPolicy::single_window_audio_max_peak_kv_bytes`, the original Qwen2A
+`mmproj`, the matching thinker JSON as `hf_config`, and the matching preprocessor
+JSON under the `audio_processor` auxiliary role. The decoder must support
+MRoPE and FP32 append KV. Pass encoded audio and a pretokenized prompt to
+`Engine::generate_single_window_audio_cpu`, with the insertion index immediately
+after the original audio opener and before the original closer. Omit the audio
+placeholder ID; the Engine inserts the exact number of completed projector
+rows and derives the rotary tape for those rows.
+
+The worker rejects recordings outside one encoder window and checks physical
+context and peak Host KV before running the projector. A failed or cancelled
+turn does not commit decoder state; a successful turn does not retain audio
+KV. This is an opt-in Engine API, not an HTTP or CLI route. It does not admit
+mixed media, multi-window audio, or CUDA, and it does not change automatic
+companion detection.
+
+To reproduce the original Omni acceptance, put the following verified local
+files in `OMNI_AUDIO_ACCEPTANCE_ROOT`. Use `sha256sum` or `Get-FileHash` to
+check each file before running the probe. The probe never downloads assets.
+
+| Local file | Source | SHA-256 |
+|---|---|---|
+| `Qwen2.5-Omni-3B-Q4_K_M.gguf` | [Pinned GGUF release](https://huggingface.co/ggml-org/Qwen2.5-Omni-3B-GGUF/tree/75f1b73b657a50f5092502799457ccb4a4a1f9df) | `4b0bd358c1e9ec55dd3055ef6d71c958c821533d85916a10cfa89c4552a86e29` |
+| `mmproj-Qwen2.5-Omni-3B-f16.gguf` | Same GGUF release | `f6d9276e9fa4f060c7abdbe886786cf31a8911b62770f8a54b7581b7b99fa27e` |
+| `config.json` | [Pinned thinker config](https://huggingface.co/Qwen/Qwen2.5-Omni-3B/blob/f75b40e3da2003cdd6e1829b1f420ca70797c34e/config.json) | `20790f362c37a1718a3e764f597ae33dfc20177399762018dffaabf8321d4dd1` |
+| `preprocessor.json` | [Pinned `preprocessor_config.json`](https://huggingface.co/Qwen/Qwen2.5-Omni-3B/blob/f75b40e3da2003cdd6e1829b1f420ca70797c34e/preprocessor_config.json) | `b47055ce61463ce143e9aab741d55c0aa520801a0a5d63be73c5b17cecb6bc69` |
+
+```sh
+cargo test --locked -p nxrt-engine --test gguf_single_window_audio_native \
+  -- --ignored --exact original_omni_cpu_audio_prepare_project_splice_continue_and_retire --nocapture
+```
+
+The ignored probe runs the actual `prepare_model_source` → `from_prepared` →
+`generate_single_window_audio_cpu` path with a 641-sample WAV and the original
+tokenizer. It checks one projected row, decoder continuation, and audio KV
+retirement. The pinned run observed 15 lexical and 16 physical positions.
+The synthetic regression checks exact rotary coordinates; the original probe
+neither captures the tape nor compares to an upstream numerical reference.
+
 To opt into one still image per stateless `/v1/chat/completions` request:
 
 ```sh
