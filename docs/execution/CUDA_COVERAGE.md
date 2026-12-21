@@ -474,6 +474,8 @@ record what each wave landed and are not a statement about today.
   Its external-cache FP16 form with contiguous BNSH K/V and a Bool mask
   reads the existing fixed-capacity allocations directly. `nonpad_kv_seqlen`
   supplies the valid extent independently of any false bits in the mask.
+  Flash prefill and the row kernel bound K/V reads to that prefix, even if
+  the backing tail contains nonfinite values from an earlier write.
   Single-query execution uses `attention_row`, not FlashAttention.
   The rewrite retains original ONNX Attention when graph work observes a
   present cache; a bound output can expose its physical backing extent. It
