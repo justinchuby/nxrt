@@ -1020,7 +1020,7 @@ fn bare_gguf_prepared_auto_placement_is_frozen_and_rejects_explicit_device_chang
     };
     assert!(
         format!("{error:#}")
-            .contains("prepared bare GGUF does not support the explicit Native CUDA plugin"),
+            .contains("prepared GGUF was not admitted for the explicit Native CUDA plugin"),
         "{error:#}"
     );
     let mut engine = Engine::from_prepared(prepared, policy).unwrap();
@@ -1152,7 +1152,7 @@ fn bare_gguf_plugin_preparation_preserves_exact_placement_authority() {
 }
 
 #[test]
-fn bare_gguf_explicit_cuda_refuses_before_source_admission_without_cpu_fallback() {
+fn bare_gguf_explicit_cuda_rejects_unverified_storage_before_source_admission() {
     let root = tempfile::tempdir().unwrap();
 
     let path = root.path().join("explicit-device.gguf");
@@ -1173,9 +1173,7 @@ fn bare_gguf_explicit_cuda_refuses_before_source_admission_without_cpu_fallback(
     };
     let message = format!("{error:#}");
     assert!(
-        message.contains("bare GGUF")
-            && message.contains("explicit Native CUDA plugin")
-            && message.contains("select Native CPU explicitly"),
+        message.contains("explicit Native CUDA bare GGUF requires indexed text with FP16 K/V"),
         "{message}"
     );
     assert_eq!(
@@ -1183,6 +1181,155 @@ fn bare_gguf_explicit_cuda_refuses_before_source_admission_without_cpu_fallback(
         1,
         "unsupported placement leaves only the immutable original source"
     );
+}
+
+#[test]
+fn bare_gguf_explicit_cuda_prepared_authority_requires_the_pinned_route() -> anyhow::Result<()> {
+    use crate::NativeDecodeDevice::{Cpu, Cuda};
+    let pinned = Cuda { index: Some(0) };
+    let mut config = EngineConfig::default();
+    validate_prepared_gguf_cuda_request(&pinned, Some(0), &config)?;
+    config.native_device = Some(Cuda { index: None });
+    validate_prepared_gguf_cuda_request(&pinned, Some(0), &config)?;
+    assert!(
+        validate_prepared_gguf_cuda_request(&pinned, None, &config)
+            .unwrap_err()
+            .to_string()
+            .contains("was not admitted")
+    );
+    for device in [Cpu, Cuda { index: Some(1) }] {
+        config.native_device = Some(device);
+        assert!(
+            validate_prepared_gguf_cuda_request(&pinned, Some(0), &config)
+                .unwrap_err()
+                .to_string()
+                .contains("pins the configured Native CUDA:0")
+        );
+    }
+    config.native_device = None;
+    config.gguf_import.fixed_attention = true;
+    assert!(
+        validate_prepared_gguf_cuda_request(&pinned, Some(0), &config)
+            .unwrap_err()
+            .to_string()
+            .contains("no fixed-attention")
+    );
+    Ok(())
+}
+
+#[test]
+fn bare_gguf_explicit_cuda_fp16_contract_checks_real_lowered_roles() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("typed-ports.gguf");
+    std::fs::write(
+        &path,
+        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
+    )?;
+    let source = GgufSourceSelection::exact(vec![path])?;
+    let config = EngineConfig {
+        native_device: Some(crate::NativeDecodeDevice::Cpu),
+        context_limit: std::num::NonZeroUsize::new(12),
+        ..Default::default()
+    };
+    let prepared =
+        Engine::prepare_gguf_source(&source, &config, None, ModelLoadControl::uncancelled())?
+            .for_execution(&config.gguf_import)?;
+    let imported = prepared
+        .import()
+        .context("expected original admitted graph")?;
+    let abi = prepared
+        .inference_metadata()
+        .and_then(InferenceMetadata::decoder_io)
+        .context("expected typed decoder ABI")?;
+    let graph = prepared.execution_graph(imported);
+    validate_configured_cuda_gguf_graph(graph, abi, 12)?;
+
+    let mut bad_logits = graph.clone();
+    let logits = *bad_logits
+        .outputs()
+        .iter()
+        .find(|&&id| bad_logits.value(id).name.as_deref() == abi.logits_output.as_deref())
+        .context("expected logits output")?;
+    bad_logits.value_mut(logits).set_dtype(DataType::Float16);
+    assert!(
+        validate_configured_cuda_gguf_graph(&bad_logits, abi, 12)
+            .unwrap_err()
+            .to_string()
+            .contains("selected logits must be FP32")
+    );
+
+    let mut malformed = abi.clone();
+    malformed.state_groups[0].update = None;
+    assert!(
+        validate_configured_cuda_gguf_graph(graph, &malformed, 12)
+            .unwrap_err()
+            .to_string()
+            .contains("bounded, separate-owner")
+    );
+    let mut malformed = abi.clone();
+    malformed.state_groups[0].ports[0].maximum_extent = Some(10);
+    assert!(
+        validate_configured_cuda_gguf_graph(graph, &malformed, 12)
+            .unwrap_err()
+            .to_string()
+            .contains("declared context bound 12")
+    );
+    let mut malformed = abi.clone();
+    malformed.attention_mask_input = malformed.position_ids_input.clone();
+    assert!(
+        validate_configured_cuda_gguf_graph(graph, &malformed, 12)
+            .unwrap_err()
+            .to_string()
+            .contains("mask [batch, past+query]")
+    );
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+#[test]
+fn bare_gguf_explicit_cuda_missing_plugin_never_admits_weights() -> anyhow::Result<()> {
+    const CHILD: &str = "NXRT_TEST_EXPLICIT_GGUF_CUDA_MISSING_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "bare_gguf_explicit_cuda_missing_plugin_never_admits_weights",
+                "--nocapture",
+            ])
+            .env(CHILD, directory.path())
+            .env(
+                nxrt_session::plugin_interop::cuda::CUDA_EP_LIB_ENV,
+                directory.path().join("missing.so"),
+            )
+            .output()?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+    let missing_source =
+        std::path::PathBuf::from(std::env::var_os(CHILD).context("expected child fixture root")?)
+            .join("must-not-open.gguf");
+    let source = GgufSourceSelection::exact(vec![missing_source])?;
+    let config = EngineConfig {
+        native_device: Some(crate::NativeDecodeDevice::Cuda { index: None }),
+        ..Default::default()
+    };
+    let Err(error) =
+        Engine::prepare_gguf_source(&source, &config, None, ModelLoadControl::uncancelled())
+    else {
+        anyhow::bail!("missing plugin cannot admit weights or fall back to CPU");
+    };
+    let reason = format!("{error:#}");
+    assert!(
+        reason.contains("before admitting the bare GGUF source")
+            && reason.contains("no fallback was performed"),
+        "{reason}"
+    );
+    Ok(())
 }
 
 #[cfg(feature = "native-cuda")]
@@ -1216,7 +1363,7 @@ fn bare_gguf_loads_and_generates_repeatedly_on_automatic_native_cuda() {
     let Err(error) = Engine::from_prepared(prepared, cuda_policy) else {
         panic!("an explicit selector must not reopen an automatically prepared built-in decoder");
     };
-    assert!(format!("{error:#}").contains("does not support the explicit Native CUDA plugin"));
+    assert!(format!("{error:#}").contains("was not admitted for the explicit Native CUDA plugin"));
 
     let make_req = || crate::GenerateRequest {
         prompt: crate::GeneratePrompt::TokenIds(vec![0, 1, 3]),

@@ -958,8 +958,8 @@ impl Engine {
             decode_backend == EngineDecodeBackend::Native,
             "ORT decoder execution is available through nxrt-ort reference sessions only"
         );
-        let explicit_cuda = if prepared.is_imported() {
-            None
+        let explicit_cuda = if let Some(imported) = prepared.import() {
+            imported.explicit_cuda.clone()
         } else {
             super::governor::explicit_cuda_selection(&config)?
         };
@@ -1483,11 +1483,13 @@ impl Engine {
         });
         use nxrt_ep_api::abi::PluginDeviceGeometry;
         let explicit_geometry = explicit_cuda.as_ref().map(|_| {
-            if decoder_abi.is_some_and(|io| {
-                io.state_groups
-                    .iter()
-                    .any(|group| group.update == Some(nxrt_metadata::StateUpdate::Append))
-            }) {
+            if prepared.is_imported()
+                || decoder_abi.is_some_and(|io| {
+                    io.state_groups
+                        .iter()
+                        .any(|group| group.update == Some(nxrt_metadata::StateUpdate::Append))
+                })
+            {
                 PluginDeviceGeometry::Symbolic
             } else {
                 PluginDeviceGeometry::Static
@@ -1506,11 +1508,17 @@ impl Engine {
             if let Some(hidden) = io.hidden_output.as_deref() {
                 require_authored_symbolic_cuda_hidden_role(&metadata, hidden)?;
             }
-            declared_symbolic_cuda_outputs(
-                &model_directory.model_path,
-                &config.onnx_load_limits,
-                io,
-            )?
+            if prepared.is_imported() {
+                prepared.configured_cuda_gguf_outputs().context(
+                    "configured Native CUDA bare GGUF requires its admitted FP16 graph proof; prepare the source again",
+                )?.clone()
+            } else {
+                declared_symbolic_cuda_outputs(
+                    &model_directory.model_path,
+                    &config.onnx_load_limits,
+                    io,
+                )?
+            }
         } else {
             Default::default()
         };
@@ -2275,14 +2283,18 @@ impl Engine {
             &governor,
         )?;
         let tiered_prefix_store = config.open_tiered_prefix_store()?;
-        let mut tiered_prefix_model_hint = compute_model_artifact_fingerprint(
-            &model_directory.model_path,
-            metadata
-                .model
-                .as_ref()
-                .and_then(|m| m.vocab_size)
-                .unwrap_or(0) as u64,
-        );
+        let mut tiered_prefix_model_hint = if prepared.is_configured_cuda_gguf() {
+            b"nxrt.configured-cuda-gguf.v1".to_vec()
+        } else {
+            compute_model_artifact_fingerprint(
+                &model_directory.model_path,
+                metadata
+                    .model
+                    .as_ref()
+                    .and_then(|m| m.vocab_size)
+                    .unwrap_or(0) as u64,
+            )
+        };
         // Include packed arithmetic and both physical cache types. A logical
         // source can back multiple incompatible tiered prefix stores.
         if let Some(identity) = prepared.execution_identity() {
@@ -2463,7 +2475,7 @@ fn compute_model_artifact_fingerprint(model_path: &Path, vocab_size: u64) -> Vec
     h.finalize().to_vec()
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct DeclaredSymbolicCudaOutputs {
     pub(super) indexed_logits: Option<Vec<nxrt_ir::Dim>>,
     hidden: Option<(String, usize)>,
@@ -2491,18 +2503,25 @@ pub(super) fn declared_symbolic_cuda_outputs(
     limits: &nxrt_loader::OnnxLoadLimits,
     io: &nxrt_metadata::DecoderAbi,
 ) -> anyhow::Result<DeclaredSymbolicCudaOutputs> {
-    use nxrt_metadata::TensorDimension::{Any, Fixed, Symbol};
-
     if io.logits_indices_input.is_none()
         && io.hidden_output.is_none()
         && io.attention_mask_input.is_none()
     {
         return Ok(Default::default());
     }
+    let contracts = crate::graph_port_contracts(model_path, limits)?;
+    check_symbolic_cuda_outputs(&contracts, io)
+}
+
+pub(super) fn check_symbolic_cuda_outputs(
+    contracts: &std::collections::BTreeMap<String, nxrt_metadata::TensorContract>,
+    io: &nxrt_metadata::DecoderAbi,
+) -> anyhow::Result<DeclaredSymbolicCudaOutputs> {
+    use nxrt_metadata::TensorDimension::{Any, Fixed, Symbol};
+
     let tokens = io.token_input.as_deref().context(
         "symbolic CUDA prefill requires a declared token input; set the decoder token role",
     )?;
-    let contracts = crate::graph_port_contracts(model_path, limits)?;
     let shape = |name: &str| {
         contracts
             .get(name)

@@ -822,6 +822,10 @@ impl Engine {
         &mut self,
         mode: SpeculativeMode,
     ) -> anyhow::Result<crate::SpeculativePoolStatus> {
+        anyhow::ensure!(
+            !self.uses_configured_cuda_gguf() || matches!(mode, SpeculativeMode::None),
+            "explicit Native CUDA bare GGUF does not support speculative modes; keep speculation disabled or prepare the source on Native CPU"
+        );
         let trunk_supports_mtp = self.trunk_supports_gguf_mtp();
         let trunk_supports_dflash2 = self.trunk_supports_dflash2();
         {
@@ -853,6 +857,10 @@ impl Engine {
         path: &std::path::Path,
         activate: Option<SpeculativeMode>,
     ) -> anyhow::Result<crate::SpeculativePoolStatus> {
+        anyhow::ensure!(
+            !self.uses_configured_cuda_gguf(),
+            "explicit Native CUDA bare GGUF does not support speculative sidecars; prepare the source on Native CPU to attach one"
+        );
         crate::speculative::pool::validate_sidecar_path(path)?;
         {
             let ctx = self.sidecar_load_context.as_ref().context(
