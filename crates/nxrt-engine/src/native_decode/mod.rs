@@ -2536,6 +2536,13 @@ impl NativeDecodeSession {
         self.has_verify_trajectories()
     }
 
+    pub(crate) fn supports_dflash2_target(&self) -> bool {
+        self.has_hidden_tap_output()
+            && self.target_verification == nxrt_metadata::TargetVerification::PrefixEquivalent
+            && (self.has_verify_trajectories()
+                || (!self.has_recurrent_state() && self.supports_past_snapshots()))
+    }
+
     pub(crate) fn clear_verify_traces(&mut self) {
         self.last_verify_traces = None;
     }

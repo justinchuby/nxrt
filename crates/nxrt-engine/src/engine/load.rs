@@ -2315,8 +2315,8 @@ impl Engine {
         let trunk_supports_mtp = native_session
             .gguf_mtp_target_is_admitted()
             .context("resolve Native target verification capability for GGUF MTP")?;
-        let trunk_supports_dflash2 =
-            native_session.has_hidden_tap_output() && native_session.has_verify_trace_outputs();
+        let trunk_supports_dflash2 = native_session.supports_dflash2_target()
+            && native_session.batch_verification_is_admitted()?;
         let trunk_tap_layers = if trunk_supports_dflash2 {
             prepared
                 .import()
@@ -2452,25 +2452,19 @@ fn build_sidecar_proposer_pool(
     if let Some(dflash_path) = &config.speculative_pool.dflash_sidecar {
         if !trunk_supports_dflash2 {
             anyhow::bail!(
-                "cannot load --dflash-model '{}': trunk does not export hidden_tap_features and verify trajectories (requires a Plugin/Metal Qwen4Exp GGUF trunk)",
+                "cannot load --dflash-model '{}': target must export the drafter's block-input taps and support prefix-equivalent verification with state rewind or verify trajectories",
                 dflash_path.display()
             );
         }
         let runner = crate::native_speculative::dflash2::DFlash2Runner::load_from_gguf(
             dflash_path,
             trunk_gguf_sources,
+            trunk_tap_layers,
             native_device.clone(),
             &config.gguf_import,
             &config.onnx_load_limits,
             governor,
         )?;
-        anyhow::ensure!(
-            runner.metadata().target_layers == trunk_tap_layers,
-            "cannot load --dflash-model '{}': sidecar expects target_layers {:?}, but loaded trunk exports {:?}",
-            dflash_path.display(),
-            runner.metadata().target_layers,
-            trunk_tap_layers
-        );
         pool.install_dflash2(runner);
     }
     if let Some(eagle3_path) = &config.speculative_pool.eagle3_sidecar {

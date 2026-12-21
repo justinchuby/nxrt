@@ -580,9 +580,13 @@ impl ResolvedDecoder {
         }
     }
 
-    pub fn hybrid_trunk_layers(&self) -> Option<usize> {
+    /// Ordered source blocks whose input/residual taps can be exported.
+    pub fn speculative_trunk_layers(&self, hybrid_verify: bool) -> Option<usize> {
         match &self.model {
-            ResolvedKind::Hybrid { facts, .. } => Some(facts.geometry().trunk_layers),
+            ResolvedKind::Hybrid { facts, .. } if hybrid_verify => {
+                Some(facts.geometry().trunk_layers)
+            }
+            ResolvedKind::Dense(module) => module.speculative_trunk_layers(),
             _ => None,
         }
     }
@@ -788,12 +792,16 @@ impl ResolvedDecoder {
             context_limit: self.context_limit,
         };
         let built = match &self.model {
-            ResolvedKind::Dense(module) => model::CausalLMTask { options: task }.build_with_inputs(
-                module,
-                limits,
-                logits_indices_input,
-                attention_mask_input,
-            ),
+            ResolvedKind::Dense(module) => model::CausalLMTask { options: task }
+                .build_profile_with_taps(
+                    module,
+                    limits,
+                    logits_indices_input,
+                    attention_mask_input,
+                    false,
+                    extras.hidden_tap_layers,
+                )
+                .map(|(model, _)| model),
             ResolvedKind::Gemma4(module) => {
                 module.build_with_inputs(task, limits, logits_indices_input, attention_mask_input)
             }

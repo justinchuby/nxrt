@@ -584,7 +584,7 @@ impl Engine {
         {
             self.native_session
                 .as_ref()
-                .is_some_and(|s| s.has_hidden_tap_output() && s.has_verify_trace_outputs())
+                .is_some_and(|session| session.supports_dflash2_target())
         }
     }
 
@@ -597,6 +597,7 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|s| s.has_verify_trajectories())
                     || self.trunk_supports_gguf_mtp()
+                    || self.trunk_supports_dflash2()
             }
         };
         let trunk_supports_mtp = self.trunk_supports_gguf_mtp();
@@ -955,24 +956,18 @@ impl Engine {
                 crate::SpeculativeSidecarKind::Dflash2 => {
                     if !trunk_supports_dflash2 {
                         anyhow::bail!(
-                            "cannot attach DFlash2 sidecar: loaded trunk does not export hidden_tap_features and verify trajectories (requires a Plugin/Metal Qwen4Exp GGUF trunk)"
+                            "cannot attach DFlash2 sidecar: target must export the drafter's block-input taps and support prefix-equivalent verification with state rewind or verify trajectories; reload the target with the sidecar"
                         );
                     }
                     let runner = crate::native_speculative::dflash2::DFlash2Runner::load_from_gguf(
                         path,
                         &ctx.trunk_gguf_sources,
+                        &ctx.trunk_tap_layers,
                         ctx.device.clone(),
                         &ctx.gguf_import,
                         &ctx.onnx_load_limits,
                         &self.governor,
                     )?;
-                    anyhow::ensure!(
-                        runner.metadata().target_layers == ctx.trunk_tap_layers,
-                        "cannot attach DFlash2 sidecar '{}': sidecar expects target_layers {:?}, but loaded trunk exports {:?}",
-                        path.display(),
-                        runner.metadata().target_layers,
-                        ctx.trunk_tap_layers
-                    );
                     let mut pool = self
                         .proposer_pool
                         .lock()

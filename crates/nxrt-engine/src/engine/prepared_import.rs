@@ -1788,8 +1788,8 @@ impl PreparedImport {
                 || std::env::var_os("NXRT_EXPORT_VERIFY_TRACES").is_some());
         use nxrt_mobius::gguf::speculative;
         let mut union_taps: Vec<usize> = Vec::new();
-        if valid_tokens.is_some()
-            && let Some(trunk_layers) = module.hybrid_trunk_layers()
+        if !policy.fixed_attention
+            && let Some(trunk_layers) = module.speculative_trunk_layers(valid_tokens.is_some())
         {
             let want_taps = config.speculative_pool.needs_layer_taps()
                 || matches!(
@@ -1799,7 +1799,11 @@ impl PreparedImport {
                         | crate::SpeculativeMode::GgufEagle3 { .. }
                 );
             if want_taps {
-                union_taps = speculative::default_taps(trunk_layers);
+                // The hybrid profile has a predeclared hot-switch layout.
+                // Dense imports export only the taps declared by their sidecars.
+                if valid_tokens.is_some() {
+                    union_taps = speculative::default_taps(trunk_layers);
+                }
                 for sidecar_path in [
                     config.speculative_pool.dflash_sidecar.as_deref(),
                     config.speculative_pool.eagle3_sidecar.as_deref(),
@@ -1811,7 +1815,7 @@ impl PreparedImport {
                         && let Ok(file_len) = file.metadata().map(|m| m.len())
                     {
                         use std::io::Read as _;
-                        let cap = policy.header_bytes.get().min(16 * 1024 * 1024);
+                        let cap = policy.header_bytes.get();
                         let mut buf = Vec::new();
                         let _ = file.take(cap as u64).read_to_end(&mut buf);
                         if let Ok(hdr) = nxrt_loader::gguf_index(&buf, file_len) {

@@ -48,6 +48,44 @@ intermediates exceed its 512 MiB feasibility limit. Windowed GGUF admission stil
 refuses this profile: the serving path does not yet bind a request's resolved
 grid to the corresponding graph or use its feature count for admission.
 
+### Muse Glimmer 1.5 DFlash-2
+
+Start with the original trunk GGUF and one matching DFlash-2 companion:
+
+```sh
+nxrt serve UD-Q4_K_XL.gguf --device cpu --model-id muse --ctx-size 1024 \
+  --parallel 1 --no-mmproj \
+  --dflash-model dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf \
+  --spec-type dflash2 --spec-draft-max 8 --speculative-aliases
+```
+
+For hybrid KV, add `--cache-type-k q4_1 --cache-type-v q4_1
+--cache-type-k-swa f16 --cache-type-v-swa f16`. The drafter uses its own
+sliding K/V ring: it does not read or quantize the target's global K/V.
+Compare `muse@dflash2` and `muse@plain` with the same deterministic request
+(`temperature: 0`) and cache flags; `GET /v1/speculative?model=muse` reports
+proposals, accepted tokens, and verification steps. Use separate fresh
+prompts for the comparisons. A trunk without the required taps must be
+reloaded with `--dflash-model` before using that drafter.
+
+Select the exact published companion path rather than relying on a filename
+glob in a repository with multiple variants:
+
+| Published source (pinned revision) | Companion files |
+|---|---|
+| [Unsloth](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/3fd47b689ebdc2e160b537717cae869a85e1811a) | `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`; `dflash/dflash-Muse-Glimmer-1.5-30B-{BF16,NVFP4,Q8_0}.gguf` (choose one suffix) |
+| [Meta](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa) | `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` |
+
+For example, `hf download unsloth/Muse-Glimmer-1.5-30B-GGUF
+dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf --revision
+3fd47b689ebdc2e160b537717cae869a85e1811a` resolves the nested NVFP4 file.
+Use the returned local path for `--dflash-model`. The pair must agree on
+token IDs, required target block inputs, and shared embedding and head
+geometry. Per-file generation, partial rollback, and greedy parity are
+tracked in the [compatibility ledger](LLAMA_CPP_COMPATIBILITY.md#muse-glimmer-15-dflash-2).
+
+### NemoChonk Nano
+
 For NemoChonk Nano, point `nxrt generate` at the first decoder shard and keep
 the other shard in the same directory. The importer keeps the original packed
 expert banks and uses the selected KV precision. Recurrent state stays Float32. Choose a context budget

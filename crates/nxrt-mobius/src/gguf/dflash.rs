@@ -82,6 +82,7 @@ pub struct DFlash2Facts {
     pub selector_predecessor: TensorBinding,
     pub selector_successor: TensorBinding,
     pub layers: Vec<DFlash2LayerRoles>,
+    pub(crate) output_scales: BTreeMap<String, TensorBinding>,
 }
 
 fn to_binding(name: &str, t: &GgufTensorMetadata) -> Result<TensorBinding> {
@@ -108,6 +109,91 @@ fn to_binding(name: &str, t: &GgufTensorMetadata) -> Result<TensorBinding> {
         logical_shape: logical,
         packed_format: t.packed_format.map(str::to_owned),
     })
+}
+
+fn with_role_shape(mut binding: TensorBinding, expected: &[usize]) -> Result<TensorBinding> {
+    // GGUF lists dimensions innermost first; exported outer unit axes become
+    // leading axes here. Keep the original keyed storage declaration.
+    let distinct = binding.logical_shape.len().saturating_sub(expected.len());
+    if binding.logical_shape.get(distinct..) != Some(expected)
+        || binding.logical_shape[..distinct]
+            .iter()
+            .any(|&axis| axis != 1)
+    {
+        return Err(invalid(
+            &binding.name,
+            format!(
+                "logical shape {:?}, expected {expected:?} with optional outer singleton padding",
+                binding.logical_shape
+            ),
+        ));
+    }
+    binding.logical_shape.drain(..distinct);
+    Ok(binding)
+}
+
+fn validate_vocabulary(
+    index: &GgufIndex<'_>,
+    trunk: &GgufIndex<'_>,
+    vocab_size: usize,
+) -> Result<()> {
+    use GgufMetadataValue as M;
+    for (key, required) in [
+        ("tokenizer.ggml.tokens", true),
+        ("tokenizer.ggml.token_type", false),
+        ("tokenizer.ggml.merges", false),
+    ] {
+        let error = || {
+            invalid(
+                key,
+                "DFlash2 and trunk token inventories differ; use a drafter with the trunk's exact token ID mapping",
+            )
+        };
+        let (a, b) = match (index.metadata.get(key), trunk.metadata.get(key)) {
+            (Some(M::Array(a)), Some(M::Array(b))) => (a, b),
+            (None, None) if !required => continue,
+            _ => return Err(error()),
+        };
+        if a.len() != b.len()
+            || a.element_type() != b.element_type()
+            || (required && a.len() != vocab_size)
+        {
+            return Err(error());
+        }
+        for (x, y) in a.iter().zip(b.iter()) {
+            let equal = match (x?, y?) {
+                (M::String(x), M::String(y)) => x == y,
+                (M::Int32(x), M::Int32(y)) => x == y,
+                (M::Uint32(x), M::Uint32(y)) => x == y,
+                _ => false,
+            };
+            if !equal {
+                return Err(error());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn output_scale(index: &GgufIndex<'_>, weight: &str) -> Result<Option<TensorBinding>> {
+    let Some(stem) = weight.strip_suffix(".weight") else {
+        return Ok(None);
+    };
+    let name = format!("{stem}.scale");
+    index
+        .tensors
+        .get(&name)
+        .map(|meta| {
+            let scale = with_role_shape(to_binding(&name, meta)?, &[1])?;
+            if scale.storage_dtype != DataType::Float32 || scale.packed_format.is_some() {
+                return Err(invalid(
+                    name,
+                    "expected a single plain F32 projection multiplier",
+                ));
+            }
+            Ok(scale)
+        })
+        .transpose()
 }
 
 fn meta_usize(index: &GgufIndex<'_>, key: &str) -> Result<usize> {
@@ -337,6 +423,17 @@ impl DFlash2Facts {
             ));
         }
         let vocab_size = token_embd.logical_shape[0];
+        if mask_token_id_usize >= vocab_size {
+            return Err(invalid(
+                "tokenizer.ggml.mask_token_id",
+                format!(
+                    "ID {mask_token_id} is outside the DFlash2 embedding vocabulary ({vocab_size}); use the matching drafter"
+                ),
+            ));
+        }
+        if let Some(trunk) = trunk_index {
+            validate_vocabulary(index, trunk, vocab_size)?;
+        }
 
         let (output_head, shared_output_head, shared_tied_output_head) =
             if let Some(meta) = index.tensors.get("output.weight") {
@@ -381,16 +478,7 @@ impl DFlash2Facts {
                 .tensors
                 .get(name)
                 .ok_or_else(|| invalid(name, "required DFlash2 tensor missing"))?;
-            let b = to_binding(name, meta)?;
-            if b.logical_shape != expected {
-                return Err(invalid(
-                    name,
-                    format!(
-                        "logical shape {:?}, expected {:?}",
-                        b.logical_shape, expected
-                    ),
-                ));
-            }
+            let b = with_role_shape(to_binding(name, meta)?, expected)?;
             used.insert(name.to_owned());
             Ok(b)
         };
@@ -470,22 +558,7 @@ impl DFlash2Facts {
             });
         }
 
-        let unused: Vec<&String> = index
-            .tensors
-            .keys()
-            .filter(|name| !used.contains(name.as_str()))
-            .collect();
-        if !unused.is_empty() {
-            return Err(invalid(
-                "tensors",
-                format!(
-                    "unconsumed DFlash2 GGUF tensor(s): {:?}",
-                    &unused[..unused.len().min(6)]
-                ),
-            ));
-        }
-
-        Ok(Self {
+        let mut facts = Self {
             metadata: DFlash2Metadata {
                 num_layers,
                 hidden_size,
@@ -520,13 +593,66 @@ impl DFlash2Facts {
             selector_predecessor,
             selector_successor,
             layers,
-        })
+            output_scales: BTreeMap::new(),
+        };
+        for weight in facts
+            .inject_bindings()
+            .into_iter()
+            .chain(facts.draft_bindings())
+        {
+            if weight.packed_format.as_deref() != Some("gguf:nvfp4")
+                || weight.logical_shape.len() != 2
+                || weight.name == facts.token_embd.name
+                || facts.output_scales.contains_key(&weight.name)
+            {
+                continue;
+            }
+            let shared = shared_output_head && weight.name == facts.output_head.name;
+            let (source, name) = if shared {
+                (
+                    trunk_index.expect("borrowed head requires its trunk"),
+                    if shared_tied_output_head {
+                        "token_embd.weight"
+                    } else {
+                        weight.name.as_str()
+                    },
+                )
+            } else {
+                (index, weight.name.as_str())
+            };
+            if let Some(scale) = output_scale(source, name)? {
+                if !shared {
+                    used.insert(scale.name.clone());
+                }
+                facts.output_scales.insert(weight.name, scale);
+            }
+        }
+        let unused: Vec<_> = index
+            .tensors
+            .keys()
+            .filter(|name| !used.contains(name.as_str()))
+            .take(6)
+            .collect();
+        if !unused.is_empty() {
+            return Err(invalid(
+                "tensors",
+                format!(
+                    "unconsumed DFlash2 GGUF tensors {unused:?}; supply a drafter with supported tensor roles"
+                ),
+            ));
+        }
+        Ok(facts)
     }
 
     pub fn inject_bindings(&self) -> Vec<TensorBinding> {
         let mut by_name = BTreeMap::new();
         let mut add = |b: &TensorBinding| {
             by_name.entry(b.name.clone()).or_insert_with(|| b.clone());
+            if let Some(scale) = self.output_scales.get(&b.name) {
+                by_name
+                    .entry(scale.name.clone())
+                    .or_insert_with(|| scale.clone());
+            }
         };
         add(&self.fc);
         add(&self.enc_output_norm);
@@ -542,6 +668,11 @@ impl DFlash2Facts {
         let mut by_name = BTreeMap::new();
         let mut add = |b: &TensorBinding| {
             by_name.entry(b.name.clone()).or_insert_with(|| b.clone());
+            if let Some(scale) = self.output_scales.get(&b.name) {
+                by_name
+                    .entry(scale.name.clone())
+                    .or_insert_with(|| scale.clone());
+            }
         };
         add(&self.token_embd);
         add(&self.output_head);
@@ -566,6 +697,27 @@ impl DFlash2Facts {
             if let Some(conv) = &layer.ffn_conv {
                 add(&conv.base);
                 add(&conv.proj);
+            }
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn normalize_outer_padding_without_squeezing_real_role_axes() -> Result<()> {
+                let binding = TensorBinding {
+                    name: "blk.0.attn_conv_base".into(),
+                    storage_dtype: DataType::Float32,
+                    storage_shape: vec![1, 2, 1, 32],
+                    logical_shape: vec![1, 2, 1, 32],
+                    packed_format: None,
+                };
+                let normalized = with_role_shape(binding.clone(), &[2, 1, 32])?;
+                assert_eq!(normalized.storage_shape, [1, 2, 1, 32]);
+                assert_eq!(normalized.logical_shape, [2, 1, 32]);
+                assert!(with_role_shape(binding, &[2, 32]).is_err());
+                Ok(())
             }
         }
         by_name.into_values().collect()
