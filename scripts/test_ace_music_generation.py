@@ -82,7 +82,7 @@ class CodePolicyTest(FloatWorkflowTest):
             root = Path(directory)
             data = root / "fixture.json"
             data.write_text("{}")
-            args = SimpleNamespace(package=root, examples=data, suite=data, output=root, mapped_plugin=None, dspark=False)
+            args = SimpleNamespace(package=root, examples=data, suite=data, output=root, mapped_plugin=None, dspark=False, split_stages=False)
             cases = [dict(id=str(n), caption="piano", lyrics="[Intro]", language=None, seed=n) for n in (1, 2)]
             inputs = {"package.solver_evaluations": {"default": 2},
                       "package.sequence_capacity": {"default": 24576}}
@@ -133,6 +133,23 @@ class CodePolicyTest(FloatWorkflowTest):
                 metrics = audio_quality(path)
                 self.assertEqual(metrics["silent_100ms_blocks"], 1)
                 self.assertAlmostEqual(metrics["energy_fraction_above_12khz"], float(hz > 12000), places=5)
+
+    def test_split_render_uses_local_codes_without_copying_or_accepting_lm_tokens(self):
+        from run_ace_music_planned import render_codes
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "codes" / "music_codes.bin"
+            path.parent.mkdir()
+            manifest = {"music_codes": {"dtype": "int64", "shape": [1, 2]}}
+            np.asarray([0, CODE_COUNT - 1], dtype="<i8").tofile(path)
+            self.assertEqual(render_codes(root, manifest, 2), {
+                "name": "music_codes", "file": "codes/music_codes.bin", "shape": [2], "dtype": "i64",
+            })
+            for values in ([248077, 248078], [-1, 0], [0, CODE_COUNT], [0]):
+                np.asarray(values, dtype="<i8").tofile(path)
+                with self.assertRaisesRegex(ValueError, "music codes"):
+                    render_codes(root, manifest, 2)
 
     def test_planned_audio_has_stereo_layout_and_shared_gain(self):
         from run_ace_music_planned import write_audio
@@ -838,7 +855,12 @@ class PackageTest(FloatWorkflowTest):
             from run_ace_music_planned import request_variates
 
             programs = planned["additional_workflows"]
-            expected = ["plan", "abc", "sample_plan", "sample_abc", "sample_planned"]
+            expected = ["plan", "abc", "sample_plan", "sample_abc", "sample_planned", "sample_codes", "render_audio"]
+            codes, renderer = programs["sample_codes"], programs["render_audio"]
+            self.assertEqual(codes["outputs"]["music_codes"]["contract"]["shape"], [1, "frames"])
+            self.assertEqual(codes["steps"][:-2] + renderer["steps"], programs["sample_planned"]["steps"])
+            self.assertFalse(codes["inputs"].keys() & renderer["inputs"].keys())
+            self.assertFalse(codes["state"].keys() & renderer["state"].keys())
             self.assertEqual(shared["manifest"]["resident_programs"], expected)
             self.assertEqual(list(programs), expected)
             for name in ("plan", "abc", "planned"):

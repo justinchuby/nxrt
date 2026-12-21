@@ -157,6 +157,15 @@ These diagnostics cannot establish perceptual quality. The runner uses the
 package sampling algorithms and random streams, so equal seeds across
 backends need not produce identical scores or durations.
 
+To measure music generation and audio rendering separately, add
+`--split-stages` to the benchmark or `--split-stages --seed 42` to
+`run_ace_music_planned.py`. Both `planned` and `planned_dspark` expose
+`sample_codes` and `render_audio` on the same resident components.
+The runner passes the single row in `codes/music_codes.bin` to the renderer
+as a flat vector of local indices. LM token IDs belong to a different
+vocabulary. Replay `render.json` with the same variant to reuse the codes,
+prompt, lyrics and noise. Split wall time includes the file handoff.
+
 For lyrics with a fixed plan, add `--lyrics-language en` (or another lowercase language
 code) at export. Send the caption in `input` and lyrics in `instructions`
 to the speech endpoint. Both fields are required in this mode. For
