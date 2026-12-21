@@ -2,56 +2,17 @@
 //! Contracts follow ORT CUDA's `gated_delta_net_impl.cu` and
 //! `varlen_causal_conv_with_state_impl.cu`, including compact transition capture.
 
-use std::ffi::{CStr, c_char};
+use std::ffi::CStr;
 
 use crate::engine::{MlxError, NodeDesc, Src, TranslationContext};
-use crate::mlx::Array;
 use crate::registry::{
     ClaimResult, K_ANY_OPSET, NodeView, OpRegistration, OpRegistry, is_mlx_float,
 };
 use crate::sys::{mlx, ort};
 use crate::{deny, require};
 
-unsafe extern "C" {
-    fn ort_mlx_gated_delta_direct(
-        out_output: *mut mlx::mlx_array,
-        out_state: *mut mlx::mlx_array,
-        out_updates: *mut mlx::mlx_array,
-        inputs: *const mlx::mlx_array,
-        hq: i32,
-        cap: i32,
-        has_active: i32,
-        decay: i32,
-        beta: i32,
-        retrieve: i32,
-        softplus: i32,
-        sigmoid: i32,
-        norm: i32,
-        paired: i32,
-        direct_state: i32,
-        direct_updates: i32,
-        scale: f32,
-        stream: mlx::mlx_stream,
-        error: *mut c_char,
-        error_cap: usize,
-    ) -> i32;
-
-    fn ort_mlx_causal_conv_direct(
-        out_output: *mut mlx::mlx_array,
-        out_final: *mut mlx::mlx_array,
-        out_updates: *mut mlx::mlx_array,
-        inputs: *const mlx::mlx_array,
-        dilation: i32,
-        has_bias: i32,
-        cap: i32,
-        silu: i32,
-        direct_final: i32,
-        direct_updates: i32,
-        stream: mlx::mlx_stream,
-        error: *mut c_char,
-        error_cap: usize,
-    ) -> i32;
-}
+mod direct;
+use direct::{Direct, Scan};
 
 const FLOAT: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
 const FLOAT16: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
@@ -65,228 +26,23 @@ fn compatible(actual: &[i64], expected: &[i64]) -> bool {
             .all(|(&a, &b)| a < 0 || b < 0 || a == b)
 }
 
-const CONV: &str = r#"
-    uint c = thread_position_in_grid.x % C;
-    uint b = thread_position_in_grid.x / C;
-    if (b >= B) return;
-    int start = offsets[b], end = offsets[b + 1];
-    if (offsets[0] != 0 || offsets[B] != N ||
-        start < 0 || end < start || end > N) return;
-    // CAPTURE_INIT
-    for (int t = start; t < end; ++t) {
-        // CAPTURE_STEP
-        float sum = BIAS ? float(bias[c]) : 0.0f;
-        for (int j = 0; j < K; ++j) {
-            int local = t - start - (K - 1 - j) * D;
-            float x = local >= 0 ? float(input[(start + local) * C + c])
-                                : float(initial[(b * C + c) * L + L + local]);
-            sum += x * float(weight[c * K + j]);
-        }
-        if (SILU) sum = sum / (1.0f + precise::exp(-sum));
-        output[t * C + c] = T(sum);
-    }
-    for (int j = 0; j < L; ++j) {
-        int local = end - start - L + j;
-        final[(b * C + c) * L + j] = local >= 0
-            ? input[(start + local) * C + c]
-            : initial[(b * C + c) * L + L + local];
-    }
-"#;
+const CONV: &str = include_str!("../metal/paged_ssm/conv.metal");
 
-const CONV_CAPTURE_INIT: &str = r#"
-    int captured = max(0, min(min(counts[b], CAP), end - start));
-    for (int i = 0; i < CAP; ++i) updates[(size_t(b) * CAP + i) * C + c] = T(0);
-"#;
+const CONV_CAPTURE_INIT: &str = include_str!("../metal/paged_ssm/conv_capture_init.metal");
 
-const CONV_CAPTURE_STEP: &str = r#"
-    if (t - start < captured)
-        updates[(size_t(b) * CAP + t - start) * C + c] = input[size_t(t) * C + c];
-"#;
+const CONV_CAPTURE_STEP: &str = include_str!("../metal/paged_ssm/conv_capture_step.metal");
 
-const DELTA_PREPARE: &str = r#"
-    uint lane = thread_position_in_grid.x % 32;
-    uint index = thread_position_in_grid.x / 32;
-    if (index >= size_t(N) * H) return;
-    uint h = index % H, t = index / H;
-    if (h < HQ) {
-        float q[(K + 31) / 32], k[(K + 31) / 32];
-        float nq = 0.0f, nk = 0.0f;
-        for (uint j = 0; j < (K + 31) / 32; ++j) {
-            uint ki = lane + 32 * j;
-            q[j] = ki < K ? float(qkv[size_t(t) * WIDTH + h * K + ki]) : 0.0f;
-            k[j] = ki < K ? float(qkv[size_t(t) * WIDTH + HQ * K + h * K + ki]) : 0.0f;
-            nq += q[j] * q[j];
-            nk += k[j] * k[j];
-        }
-        float rq = NORM ? rsqrt(simd_sum(nq) + 1e-12f) : 1.0f;
-        float rk = NORM ? rsqrt(simd_sum(nk) + 1e-12f) : 1.0f;
-        for (uint j = 0; j < (K + 31) / 32; ++j) {
-            uint ki = lane + 32 * j;
-            if (ki < K) {
-                output[(size_t(t) * HQ + h) * K + ki] = q[j] * rq;
-                output[((size_t(N) + t) * HQ + h) * K + ki] = k[j] * rk;
-            }
-        }
-    }
-    if (lane == 0) {
-        float g = 1.0f;
-        if (DECAY) {
-            float x = decay[t * H + h];
-            if (SOFTPLUS) {
-                x += dt_bias[h];
-                x = -precise::exp(a_log[h]) *
-                    (max(x, 0.0f) + precise::log(1.0f + precise::exp(-abs(x))));
-            }
-            g = precise::exp(x);
-        }
-        final[size_t(t) * H + h] = g;
-        float rate = BETA ? beta[t * H + h] : 1.0f;
-        if (BETA && SIGMOID) rate = 1.0f / (1.0f + precise::exp(-rate));
-        final[(size_t(N) + t) * H + h] = rate;
-    }
-"#;
+const DELTA_PREPARE: &str = include_str!("../metal/paged_ssm/gated_delta_prepare.metal");
 
-const DELTA: &str = r#"
-    size_t column = thread_position_in_grid.x / 32;
-    uint lane = thread_position_in_grid.x % 32;
-    if (column >= size_t(B) * H * V) return;
-    uint vi = column % V, h = (column / V) % H, b = column / (V * H);
-    uint kh = h / (H / HQ);
-    int start = offsets[b], end = offsets[b + 1];
-    if (offsets[0] != 0 || offsets[B] != N ||
-        start < 0 || end < start || end > N) return;
-    float state[(K + 31) / 32];
-    for (uint j = 0; j < (K + 31) / 32; ++j) {
-        uint ki = lane + 32 * j;
-        state[j] = ki < K ? initial[column * K + ki] : 0.0f;
-    }
-    // CAPTURE_INIT
-    for (int t = start; t < end; ++t) {
-        float q[(K + 31) / 32], k[(K + 31) / 32];
-        float rq = 1.0f, rk = 1.0f, g = 1.0f;
-        if (PREPARED) {
-            for (uint j = 0; j < (K + 31) / 32; ++j) {
-                uint ki = lane + 32 * j;
-                q[j] = ki < K ? normalized_qk[(size_t(t) * HQ + kh) * K + ki] : 0.0f;
-                k[j] = ki < K ? normalized_qk[((size_t(N) + t) * HQ + kh) * K + ki] : 0.0f;
-            }
-            g = gates_rates[size_t(t) * H + h];
-        } else {
-            float nq = 0.0f, nk = 0.0f;
-            for (uint j = 0; j < (K + 31) / 32; ++j) {
-                uint ki = lane + 32 * j;
-                q[j] = ki < K ? float(qkv[size_t(t) * WIDTH + kh * K + ki]) : 0.0f;
-                k[j] = ki < K ? float(qkv[size_t(t) * WIDTH + HQ * K + kh * K + ki]) : 0.0f;
-                nq += q[j] * q[j];
-                nk += k[j] * k[j];
-            }
-            rq = NORM ? rsqrt(simd_sum(nq) + 1e-12f) : 1.0f;
-            rk = NORM ? rsqrt(simd_sum(nk) + 1e-12f) : 1.0f;
-            if (DECAY) {
-                float x = decay[t * H + h];
-                if (SOFTPLUS) {
-                    x += dt_bias[h];
-                    x = -precise::exp(a_log[h]) *
-                        (max(x, 0.0f) + precise::log(1.0f + precise::exp(-abs(x))));
-                }
-                g = precise::exp(x);
-            }
-        }
-        float retrieval = 0.0f;
-        for (uint j = 0; j < (K + 31) / 32; ++j) {
-            k[j] *= rk;
-            state[j] *= g;
-            retrieval += k[j] * state[j];
-        }
-        float delta = float(qkv[size_t(t) * WIDTH + 2 * HQ * K + h * V + vi]);
-        if (RETRIEVE) delta -= simd_sum(retrieval);
-        if (BETA) {
-            float rate = PREPARED ? gates_rates[(size_t(N) + t) * H + h] : beta[t * H + h];
-            if (!PREPARED && SIGMOID) rate = 1.0f / (1.0f + precise::exp(-rate));
-            delta *= rate;
-        }
-        // CAPTURE_STEP
-        float readout = 0.0f;
-        for (uint j = 0; j < (K + 31) / 32; ++j) {
-            uint ki = lane + 32 * j;
-            if (ki < K) {
-                state[j] += k[j] * delta;
-                readout += q[j] * rq * state[j];
-            }
-        }
-        float result = simd_sum(readout);
-        if (lane == 0) output[(size_t(t) * H + h) * V + vi] =
-            T(result * as_type<float>(uint(SCALE_BITS)));
-    }
-    for (uint j = 0; j < (K + 31) / 32; ++j) {
-        uint ki = lane + 32 * j;
-        if (ki < K) final[column * K + ki] = state[j];
-    }
-"#;
+const DELTA: &str = include_str!("../metal/paged_ssm/gated_delta.metal");
 
-const DELTA_CAPTURE_INIT: &str = r#"
-    int captured = (ACTIVE && active[0] == 0) ? 0
-        : max(0, min(min(counts[b], CAP), end - start));
-    size_t base = size_t(b) * CAP * (H + HQ * K + H * V);
-    for (int i = 0; i < CAP; ++i) {
-        if (vi == 0 && lane == 0) updates[base + i * H + h] = 0.0f;
-        if (vi == 0 && h == kh * (H / HQ)) {
-            for (uint j = 0; j < (K + 31) / 32; ++j) {
-                uint ki = lane + 32 * j;
-                if (ki < K) updates[base + CAP * H + (i * HQ + kh) * K + ki] = 0.0f;
-            }
-        }
-        if (lane == 0) updates[base + CAP * (H + HQ * K) + (i * H + h) * V + vi] = 0.0f;
-    }
-"#;
+const DELTA_CAPTURE_INIT: &str = include_str!("../metal/paged_ssm/gated_delta_capture_init.metal");
 
-const CHUNK_CAPTURE_INIT: &str = r#"
-    int captured = (ACTIVE && active[0] == 0) ? 0
-        : max(0, min(min(counts[b], CAP), end - start));
-    size_t capsule_base = size_t(b) * CAP * (H + HQ * K + H * V);
-    for (int i = 0; i < CAP; ++i) {
-        if (vb == 0 && lane == 0) updates[capsule_base + i * H + h] = 0.0f;
-        if (vb == 0 && h == kh * (H / HQ)) {
-            for (uint ki = lane; ki < K; ki += 32)
-                updates[capsule_base + CAP * H + (i * HQ + kh) * K + ki] = 0.0f;
-        }
-        if (lane < 8)
-            updates[capsule_base + CAP * (H + HQ * K) + (i * H + h) * V + vb + lane] = 0.0f;
-    }
-"#;
+const CHUNK_CAPTURE_INIT: &str = include_str!("../metal/paged_ssm/chunk_capture_init.metal");
 
-const CHUNK_CAPTURE_STEP: &str = r#"
-    int slot = t - start + fm;
-    if (slot < captured) {
-        if (vb == 0 && fn == 0)
-            updates[capsule_base + slot * H + h] = gates_rates[size_t(t + fm) * H + h];
-        if (vb == 0 && h == kh * (H / HQ)) {
-            for (uint ki = 0; ki < K; ki += 8) {
-                size_t src = ((size_t(N) + t + fm) * HQ + kh) * K + ki + fn;
-                size_t dst = capsule_base + CAP * H + (slot * HQ + kh) * K + ki + fn;
-                updates[dst] = normalized_qk[src];
-                updates[dst + 1] = normalized_qk[src + 1];
-            }
-        }
-        size_t dst = capsule_base + CAP * (H + HQ * K) + (slot * H + h) * V + vb + fn;
-        updates[dst] = delta.thread_elements()[0];
-        updates[dst + 1] = delta.thread_elements()[1];
-    }
-"#;
+const CHUNK_CAPTURE_STEP: &str = include_str!("../metal/paged_ssm/chunk_capture_step.metal");
 
-const DELTA_CAPTURE_STEP: &str = r#"
-    int slot = t - start;
-    if (slot < captured) {
-        if (vi == 0 && lane == 0) updates[base + slot * H + h] = g;
-        if (vi == 0 && h == kh * (H / HQ)) {
-            for (uint j = 0; j < (K + 31) / 32; ++j) {
-                uint ki = lane + 32 * j;
-                if (ki < K) updates[base + CAP * H + (slot * HQ + kh) * K + ki] = k[j];
-            }
-        }
-        if (lane == 0) updates[base + CAP * (H + HQ * K) + (slot * H + h) * V + vi] = delta;
-    }
-"#;
+const DELTA_CAPTURE_STEP: &str = include_str!("../metal/paged_ssm/gated_delta_capture_step.metal");
 
 fn capture_source(source: &str, init: &str, step: &str, capacity: i32) -> String {
     source
@@ -464,41 +220,19 @@ fn conv(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
             dst_final.unwrap_or(state),
             dst_updates.unwrap_or(state),
         ];
-        let mut out_output = unsafe { mlx::mlx_array_new() };
-        let mut out_final = unsafe { mlx::mlx_array_new() };
-        let mut out_updates = unsafe { mlx::mlx_array_new() };
-        let mut err = [0 as c_char; 512];
-        let rc = unsafe {
-            ort_mlx_causal_conv_direct(
-                &mut out_output,
-                &mut out_final,
-                &mut out_updates,
-                raw_inputs.as_ptr(),
+        let results = Direct {
+            scan: Scan::Conv {
                 dilation,
-                i32::from(present(n, 3)),
-                capacity,
-                i32::from(silu),
-                i32::from(dst_final.is_some()),
-                i32::from(dst_updates.is_some()),
-                ctx.stream(),
-                err.as_mut_ptr(),
-                err.len(),
-            )
-        };
-        let out_output = Array::from_raw(out_output);
-        let out_final = Array::from_raw(out_final);
-        let out_updates = Array::from_raw(out_updates);
-        if rc != 0 {
-            let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
-            return Err(format!("VarlenCausalConvWithState direct failed: {msg}"));
+                bias: present(n, 3),
+                silu,
+            },
+            capacity,
+            state: dst_final.is_some(),
+            updates: dst_updates.is_some(),
         }
-        let o0 = ctx.keep(out_output);
-        let o1 = ctx.keep(out_final);
-        ctx.bind(&n.outputs[0], o0);
-        ctx.bind(&n.outputs[1], o1);
-        if capacity > 0 {
-            let o2 = ctx.keep(out_updates);
-            ctx.bind(&n.outputs[2], o2);
+        .run(ctx, raw_inputs.into())?;
+        for (slot, output) in n.outputs.iter().zip(results) {
+            ctx.bind(slot, output);
         }
         ctx.mark_fast("mlx_varlen_causal_conv_direct");
         return Ok(());
@@ -696,50 +430,27 @@ fn delta(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
                 dst_state.unwrap_or(state),
                 dst_updates.unwrap_or(state),
             ];
-            let mut out_output = unsafe { mlx::mlx_array_new() };
-            let mut out_state = unsafe { mlx::mlx_array_new() };
-            let mut out_updates = unsafe { mlx::mlx_array_new() };
-            let mut err = [0 as c_char; 512];
-            let rc = unsafe {
-                ort_mlx_gated_delta_direct(
-                    &mut out_output,
-                    &mut out_state,
-                    &mut out_updates,
-                    raw_inputs.as_ptr(),
+            let results = Direct {
+                scan: Scan::Delta {
                     hq,
-                    capacity,
-                    i32::from(present(n, 10)),
-                    i32::from(decay),
-                    i32::from(beta),
-                    i32::from(retrieve),
-                    i32::from(softplus),
-                    i32::from(sigmoid_flag),
-                    norm_flag,
-                    i32::from(paired),
-                    i32::from(dst_state.is_some()),
-                    i32::from(dst_updates.is_some()),
+                    active: present(n, 10),
+                    decay,
+                    beta,
+                    retrieve,
+                    softplus,
+                    sigmoid: sigmoid_flag,
+                    norm: norm_flag,
                     scale,
-                    ctx.stream(),
-                    err.as_mut_ptr(),
-                    err.len(),
-                )
-            };
-            let out_output = Array::from_raw(out_output);
-            let out_state = Array::from_raw(out_state);
-            let out_updates = Array::from_raw(out_updates);
-            if rc != 0 {
-                let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
-                return Err(format!("GatedDeltaNet direct failed: {msg}"));
+                },
+                capacity,
+                state: dst_state.is_some(),
+                updates: dst_updates.is_some(),
             }
-            let o0 = ctx.keep(out_output);
-            let o1 = ctx.keep(out_state);
-            ctx.bind(&n.outputs[0], o0);
-            if n.outputs.len() > 1 && !n.outputs[1].name.is_empty() {
-                ctx.bind(&n.outputs[1], o1);
-            }
-            if capacity > 0 {
-                let o2 = ctx.keep(out_updates);
-                ctx.bind(&n.outputs[2], o2);
+            .run(ctx, raw_inputs.into())?;
+            for (slot, output) in n.outputs.iter().zip(results) {
+                if !slot.name.is_empty() {
+                    ctx.bind(slot, output);
+                }
             }
             ctx.mark_fast(if use_tg {
                 "mlx_packed_gated_delta_direct_tg"
@@ -818,7 +529,7 @@ fn delta(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         && std::env::var_os("ONNXRUNTIME_EP_MLX_CHUNKED_PREFILL").is_none_or(|value| value == "1");
     let (body, init, step) = if chunked {
         (
-            include_str!("paged_ssm_chunked.metal"),
+            include_str!("../metal/paged_ssm/paged_ssm_chunked.metal"),
             CHUNK_CAPTURE_INIT,
             CHUNK_CAPTURE_STEP,
         )

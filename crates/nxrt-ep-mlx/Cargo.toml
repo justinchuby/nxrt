@@ -11,9 +11,10 @@ publish = false
 crate-type = ["cdylib"]
 
 [features]
-completion-test-probe = []
+completion-test-probe = ["nxrt-mlx-sys/completion-test-probe"]
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+nxrt-mlx-sys = { path = "../nxrt-mlx-sys", version = "=0.1.0-dev.9" }
 nxrt-api.workspace = true
 nxrt-ep-api.workspace = true
 nxrt-ir.workspace = true
@@ -27,7 +28,6 @@ serde_json.workspace = true
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.build-dependencies]
 bindgen = "0.72"
-cc = "1"
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
 nxrt-ep-cpu.workspace = true

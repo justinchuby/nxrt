@@ -1113,16 +1113,12 @@ impl FusedWeight {
         let format = self.format.gpu_id().expect("recognized format");
         write!(
             header,
-            r#"
-template <typename X, typename S, typename Z>
-inline float mlx_weight_x(X x, S, Z, uint row, uint k) {{
-    return float(x[size_t(row) * {k} + k]);
-}}
-template <typename W, typename S, typename Z>
-inline float mlx_weight_w(W w, S, Z, uint expert, uint k, uint col) {{
-    return mlx_packed_value<{format}, {block}, {bytes}>(w, {index});
-}}
-"#
+            include_str!("../../metal/fusion/packed_weight.metal"),
+            block = block,
+            bytes = bytes,
+            format = format,
+            index = index,
+            k = k
         )
         .expect("String writes cannot fail");
         header
@@ -1226,7 +1222,7 @@ fn gather(
         let (block, bytes) = pattern.format.geometry();
         gpu::Kernel {
             name: c"mlx_packed_gather",
-            source: include_str!("gather.metal"),
+            source: include_str!("../../metal/packed/gather.metal"),
             header: &pattern.header(),
             templates: &[
                 (

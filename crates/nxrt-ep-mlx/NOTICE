@@ -1,5 +1,5 @@
 The SIMD matrix layout and blockwise recurrence in
-src/ops/paged_ssm_chunked.metal are adapted from MLX:
+src/metal/paged_ssm/paged_ssm_chunked.metal are adapted from MLX:
 https://github.com/ml-explore/mlx/blob/v0.32.4/mlx/backend/metal/kernels/gated_delta_update.h
 
 Copyright (c) 2023 Apple Inc.

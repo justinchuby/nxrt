@@ -6,7 +6,9 @@
 //! into `plan.cache` (`Class::Weights`) and executed via `mlx::quantized_matmul` so `PackedInt4MatMul`
 //! graphs run with zero per-call repacking on all Apple Silicon Macs.
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+#[cfg(test)]
+use std::ffi::c_int;
+use std::ffi::c_void;
 
 use crate::engine::{MlxError, NodeDesc, TensorRef, TranslationContext};
 use crate::mlx::Array;
@@ -18,35 +20,10 @@ use crate::registry::{
 use crate::sys::mlx;
 use crate::{deny, require};
 
-unsafe extern "C" {
-    fn onnxrt_mlx_supports_nax_matmul(stream: mlx::mlx_stream) -> c_int;
-    fn onnxrt_mlx_nax_std_int4_matmul(
-        result: *mut mlx::mlx_array,
-        a: mlx::mlx_array,
-        w: mlx::mlx_array,
-        s: mlx::mlx_array,
-        n: c_int,
-        k: c_int,
-        stream: mlx::mlx_stream,
-        error: *mut c_char,
-        error_len: usize,
-    ) -> c_int;
-    fn onnxrt_mlx_nax_packed_matmul(
-        result: *mut mlx::mlx_array,
-        a: mlx::mlx_array,
-        w: mlx::mlx_array,
-        s: mlx::mlx_array,
-        n: c_int,
-        k: c_int,
-        is_int3: c_int,
-        stream: mlx::mlx_stream,
-        error: *mut c_char,
-        error_len: usize,
-    ) -> c_int;
-}
-
+use super::nax_matmul::{Layout, Matmul};
+use crate::mlx::primitive;
 pub(crate) fn supports_nax_matmul(ctx: &TranslationContext) -> bool {
-    unsafe { onnxrt_mlx_supports_nax_matmul(ctx.stream()) != 0 }
+    primitive::device_supports_nax(ctx.stream())
 }
 
 pub(crate) fn nax_std_int4_matmul(
@@ -57,14 +34,16 @@ pub(crate) fn nax_std_int4_matmul(
     n: i32,
     k: i32,
 ) -> Result<mlx::mlx_array, MlxError> {
-    let mut error = [0 as c_char; 256];
-    ctx.emit(|res, stream| unsafe {
-        onnxrt_mlx_nax_std_int4_matmul(res, a, w, s, n, k, stream, error.as_mut_ptr(), error.len())
-    })
-    .map_err(|_| {
-        let detail = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
-        format!("MatMulNBits: Metal 4.0 NAX split-K decode failed: {detail}")
-    })
+    let [y] = primitive::apply(
+        Matmul {
+            n,
+            k,
+            layout: Layout::Standard,
+        },
+        ctx.stream(),
+        &[a, w, s],
+    )?;
+    Ok(ctx.keep(y))
 }
 
 fn nax_packed_matmul(
@@ -76,25 +55,16 @@ fn nax_packed_matmul(
     k: i32,
     is_int3: bool,
 ) -> Result<mlx::mlx_array, MlxError> {
-    let mut error = [0 as c_char; 256];
-    ctx.emit(|res, stream| unsafe {
-        onnxrt_mlx_nax_packed_matmul(
-            res,
-            a,
-            w,
-            s,
+    let [y] = primitive::apply(
+        Matmul {
             n,
             k,
-            i32::from(is_int3),
-            stream,
-            error.as_mut_ptr(),
-            error.len(),
-        )
-    })
-    .map_err(|_| {
-        let detail = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
-        format!("PackedInt4MatMul: Metal 4.0 NAX kernel failed: {detail}")
-    })
+            layout: Layout::Packed { int3: is_int3 },
+        },
+        ctx.stream(),
+        &[a, w, s],
+    )?;
+    Ok(ctx.keep(y))
 }
 
 /// Validate lane-packed weight/scale shapes and return `(k, n, is_int3)`.
@@ -889,6 +859,9 @@ mod tests {
             &crate::resources::OperationResources::UNMANAGED,
         );
         if !supports_nax_matmul(&ctx_probe) {
+            eprintln!(
+                "skipping NAX-only kernel assertion: Metal 4 NAX unavailable on the selected device"
+            );
             return;
         }
         drop(ctx_probe);

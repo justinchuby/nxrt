@@ -28,6 +28,7 @@ def _declare(name, spec):
         "nxrt-cpuinfo": [":cpuinfo-build"],
         "nxrt-server": [":server-assets"],
         "nxrt-ep-mlx": [":mlx-build"],
+        "nxrt-mlx-sys": [":mlx-sys-build"],
     }
     deps += scripts.get(name, [])
     external = all_crate_deps(package_name = path, normal = True)
@@ -40,7 +41,7 @@ def _declare(name, spec):
     attrs = dict(
         rustc_flags = _flags(name),
         rustc_env = env,
-        tags = ["manual"] if name == "nxrt-ep-mlx" else [],
+        tags = ["manual"] if name in ["nxrt-ep-mlx", "nxrt-mlx-sys"] else [],
         crate_features = spec["features"],
         proc_macro_deps = all_crate_deps(package_name = path, proc_macro = True),
         aliases = {":nxrt-ane-bindings": "ane"} if name == "nxrt-ep-ane" else aliases(package_name = path),

@@ -1,5 +1,6 @@
 //! Explicit per-Compute resource views; admission stays in the host's cold factory.
 use crate::sys::ort;
+pub(crate) mod arena;
 mod immutable_cache;
 pub(crate) use immutable_cache::ImmutableInputCache;
 use immutable_cache::ImmutableInputKey;
@@ -124,12 +125,7 @@ impl HostApis {
             }
             let mut factory = std::ptr::null();
             let mut error = [0; 1024];
-            let status = ort::nxrt_mlx_get_native_arena_factory(
-                1,
-                &mut factory,
-                error.as_mut_ptr(),
-                error.len(),
-            );
+            let status = arena::factory(1, &mut factory, error.as_mut_ptr(), error.len());
             if status != 0 || factory.is_null() {
                 return Err(native_error("get allocator factory", status, &error));
             }
@@ -394,13 +390,11 @@ impl OperationResources {
             let mut error = [0; 1024];
             // Native consumes the owner on entry on every result. Neither Data
             // nor its origin references this Compute's Step allocator Loan.
-            let status = ort::nxrt_mlx_import_immutable(
-                array.as_raw().ctx,
-                &info,
+            let status = arena::Backing::Source(&info).import(
+                &array,
                 owner,
-                Some(release_source_owner),
-                error.as_mut_ptr(),
-                error.len(),
+                release_source_owner,
+                &mut error,
             );
             match status {
                 0 => {
@@ -670,14 +664,7 @@ impl InputOwner {
         // Native consumes owner on every result; its Data and Metal buffer each
         // keep the same Arc through all actual device use and escaped views.
         let status = unsafe {
-            ort::nxrt_mlx_import_input(
-                array.as_raw().ctx,
-                &self.info,
-                owner,
-                Some(release_input_owner),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            arena::Backing::Input(&self.info).import(&array, owner, release_input_owner, &mut error)
         };
         match status {
             0 => Ok(Some(array)),

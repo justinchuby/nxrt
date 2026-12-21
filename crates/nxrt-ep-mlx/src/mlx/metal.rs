@@ -278,3 +278,85 @@ impl Drop for VectorString {
         unsafe { mlx::mlx_vector_string_free(self.0) };
     }
 }
+
+/// Construct an unevaluated CustomKernel. Only the primitive survives tracing,
+/// so the specialization cache never retains the live weights or KV storage.
+pub(crate) struct Trace<'a> {
+    pub name: &'static CStr,
+    pub source: &'static str,
+    pub contiguous: bool,
+    pub inputs: &'a [(&'static str, mlx::mlx_array)],
+    pub outputs: &'a [(&'static str, &'a [i32], mlx::mlx_dtype)],
+    pub types: &'a [(&'static CStr, mlx::mlx_dtype)],
+    pub ints: &'a [(&'static CStr, i32)],
+    pub grid: [i32; 3],
+    pub threads: i32,
+}
+impl Trace<'_> {
+    pub fn capture(&self, stream: mlx::mlx_stream) -> Result<super::primitive::Captured, MlxError> {
+        let names = self.inputs.iter().map(|arg| arg.0).collect::<Vec<_>>();
+        let results = self.outputs.iter().map(|arg| arg.0).collect::<Vec<_>>();
+        let kernel = cached_fast_metal_kernel(
+            self.name,
+            &names,
+            &results,
+            self.source,
+            "",
+            self.contiguous,
+            false,
+        )?;
+        let cfg = ConfigHandle(unsafe { mlx::mlx_fast_metal_kernel_config_new() });
+        if cfg.0.ctx.is_null() {
+            return Err("cannot allocate MLX Metal trace configuration".into());
+        }
+        let mut args = VectorArray::new();
+        for &(_, a) in self.inputs {
+            args.append(a)
+        }
+        let mut outputs = VectorArray::new();
+        let [x, y, z] = self.grid;
+        // The owning config and both vectors stay live until apply copies the metadata.
+        let mut rc = unsafe { mlx::mlx_fast_metal_kernel_config_set_grid(cfg.0, x, y, z) };
+        rc |= unsafe {
+            mlx::mlx_fast_metal_kernel_config_set_thread_group(cfg.0, self.threads, 1, 1)
+        };
+        for &(key, dtype) in self.types {
+            rc |= unsafe {
+                mlx::mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg.0, key.as_ptr(), dtype)
+            };
+        }
+        for &(key, value) in self.ints {
+            rc |= unsafe {
+                mlx::mlx_fast_metal_kernel_config_add_template_arg_int(cfg.0, key.as_ptr(), value)
+            };
+        }
+        for &(_, shape, dtype) in self.outputs {
+            rc |= unsafe {
+                mlx::mlx_fast_metal_kernel_config_add_output_arg(
+                    cfg.0,
+                    shape.as_ptr(),
+                    shape.len(),
+                    dtype,
+                )
+            };
+        }
+        if rc == 0 {
+            rc = unsafe {
+                mlx::mlx_fast_metal_kernel_apply(
+                    outputs.as_mut_ptr(),
+                    kernel,
+                    args.as_raw(),
+                    cfg.0,
+                    stream,
+                )
+            }
+        }
+        if rc != 0 || outputs.size() != results.len() {
+            return Err(format!(
+                "failed to trace MLX kernel {:?} (status {rc}), check input shapes and Metal support",
+                self.name
+            ));
+        }
+        super::primitive::Captured::new(&outputs.get(0))
+    }
+}

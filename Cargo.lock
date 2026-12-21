@@ -2960,7 +2960,6 @@ version = "0.1.0-dev.9"
 dependencies = [
  "anyhow",
  "bindgen",
- "cc",
  "half",
  "libc",
  "log",
@@ -2969,6 +2968,7 @@ dependencies = [
  "nxrt-ep-cpu",
  "nxrt-ep-ops",
  "nxrt-ir",
+ "nxrt-mlx-sys",
  "nxrt-session",
  "nxrt-tracer",
  "serde_json",
@@ -3272,6 +3272,14 @@ dependencies = [
 [[package]]
 name = "nxrt-mldrift-sys"
 version = "0.1.0-dev.9"
+
+[[package]]
+name = "nxrt-mlx-sys"
+version = "0.1.0-dev.9"
+dependencies = [
+ "bindgen",
+ "cc",
+]
 
 [[package]]
 name = "nxrt-mobius"

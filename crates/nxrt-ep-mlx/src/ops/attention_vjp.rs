@@ -12,7 +12,7 @@ mod native;
 
 const PREFIX: &str = "AttentionVJP_";
 const F32: mlx::mlx_dtype = mlx::mlx_dtype__MLX_FLOAT32;
-const HEADER: &str = include_str!("attention_vjp/common.h");
+const HEADER: &str = include_str!("../metal/attention_vjp/common.h");
 
 #[derive(Debug)]
 struct Config {
@@ -344,7 +344,7 @@ fn translate(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<(), MlxErr
             ctx,
             Kernel {
                 name: "onnax_attention_lse",
-                source: include_str!("attention_vjp/lse.metal"),
+                source: include_str!("../metal/attention_vjp/lse.metal"),
                 inputs: &["Q", "K", "Y", "G", "Mask"],
                 outputs: &["LS", "Delta"],
             },
@@ -358,7 +358,7 @@ fn translate(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<(), MlxErr
             ctx,
             Kernel {
                 name: "onnax_attention_dq",
-                source: include_str!("attention_vjp/dq.metal"),
+                source: include_str!("../metal/attention_vjp/dq.metal"),
                 inputs: &["Q", "K", "V", "G", "Mask", "LS", "Delta"],
                 outputs: &["DQ"],
             },
@@ -372,7 +372,7 @@ fn translate(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<(), MlxErr
             ctx,
             Kernel {
                 name: "onnax_attention_dkv",
-                source: include_str!("attention_vjp/dkv.metal"),
+                source: include_str!("../metal/attention_vjp/dkv.metal"),
                 inputs: &["Q", "K", "V", "G", "Mask", "LS", "Delta"],
                 outputs: &["DK", "DV"],
             },

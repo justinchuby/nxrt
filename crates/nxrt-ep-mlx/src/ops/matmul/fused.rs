@@ -205,7 +205,7 @@ impl Matmul<'_> {
                 [threads, 1, 1],
                 [threads.min(256), 1, 1],
                 c"mlx_weight_matvec",
-                include_str!("weight_matvec.metal"),
+                include_str!("../../metal/matmul/weight_matvec.metal"),
                 KernelKind::Matvec,
             )
         } else {
@@ -238,7 +238,7 @@ impl Matmul<'_> {
                 [grid_x, (batches.maximum - 1) / tile_m + 1, batches.count],
                 [128, 1, 1],
                 c"mlx_weight_tiled_matmul",
-                include_str!("weight_matmul.metal"),
+                include_str!("../../metal/matmul/weight_matmul.metal"),
                 KernelKind::Tiled,
             )
         };

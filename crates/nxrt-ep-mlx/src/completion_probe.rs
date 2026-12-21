@@ -1,31 +1,11 @@
 //! Explicit integration-test fixture; absent from ordinary plugin builds.
-use crate::{
-    mlx::Stream,
-    resources::OperationResources,
-    sys::{mlx, ort},
-};
+use crate::{mlx::Stream, resources::OperationResources, sys::ort};
 use std::{
     ffi::{c_char, c_void},
     sync::{Arc, Mutex},
 };
 
-unsafe extern "C" {
-    fn nxrt_mlx_probe_storage_contract(error: *mut c_char, capacity: usize) -> i32;
-    fn nxrt_mlx_probe_create(mode: i32) -> *mut c_void;
-    fn nxrt_mlx_probe_destroy(raw: *mut c_void);
-    fn nxrt_mlx_probe_open(raw: *mut c_void);
-    fn nxrt_mlx_probe_encoded(raw: *mut c_void) -> i32;
-    fn nxrt_mlx_probe_output_donatable(raw: *mut c_void) -> i32;
-    fn nxrt_mlx_probe_donation_reused(raw: *mut c_void) -> i32;
-    fn nxrt_mlx_probe_result(raw: *mut c_void, value: *mut f32) -> i32;
-    fn nxrt_mlx_probe_submit(
-        raw: *mut c_void,
-        input: mlx::mlx_array,
-        stream: mlx::mlx_stream,
-        error: *mut c_char,
-        capacity: usize,
-    ) -> i32;
-}
+use nxrt_mlx_sys::probe::*;
 struct Probe {
     raw: usize,
     mode: u32,

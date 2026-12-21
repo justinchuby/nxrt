@@ -1,0 +1,18 @@
+[package]
+name = "nxrt-mlx-sys"
+description = "Raw mlx-c bindings and native MLX virtual function bridge for NXRT"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+repository.workspace = true
+publish = false
+
+[features]
+completion-test-probe = []
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.build-dependencies]
+bindgen = "0.72"
+cc = "1"
+
+[lints]
+workspace = true

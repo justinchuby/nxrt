@@ -4,7 +4,7 @@ use crate::registry::NodeView;
 use crate::sys::mlx;
 
 pub(super) use crate::mlx::metal::{Kernel, is_gpu};
-pub(super) const DECODE: &str = include_str!("decode.metal");
+pub(super) const DECODE: &str = include_str!("../../metal/packed/decode.metal");
 
 pub(super) fn has_decoder(node: &NodeView) -> bool {
     node.output_info(0).is_some_and(|output| {
@@ -59,7 +59,7 @@ pub(super) fn dequantize(
     let (block, bytes) = format.geometry();
     let result = Kernel {
         name: c"mlx_packed_dequantize",
-        source: include_str!("dequantize.metal"),
+        source: include_str!("../../metal/packed/dequantize.metal"),
         header: DECODE,
         templates: &[
             ("FORMAT", format_id),
