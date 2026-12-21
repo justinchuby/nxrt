@@ -289,312 +289,319 @@ fn audio_convolution_and_linear_recurrence_match_chronological_oracle() {
             assert_eq!(empty[1].shape, [1, 0, 1, 1, 1]);
             assert_eq!(one[1].to_vec_f32(), expected);
         }
+    }
+}
 
-        #[test]
-        fn recurrent_cells_carry_active_lanes_and_keep_lstm_tuple_atomic() {
-            for cell in [RecurrentCell::Rnn, RecurrentCell::Gru, RecurrentCell::Lstm] {
-                let gru = cell == RecurrentCell::Gru;
-                let lstm = cell == RecurrentCell::Lstm;
-                let mut g = builder();
-                let time = g.symbol("time").unwrap();
-                let layout = if gru {
-                    RecurrentLayout::BatchMajor
-                } else {
-                    RecurrentLayout::TimeMajor
-                };
-                let shape = if gru {
-                    vec![2.into(), time, 1.into()]
-                } else {
-                    vec![time, 2.into(), 1.into()]
-                };
-                let x = g.input("x", DataType::Float32, shape).unwrap();
-                let lens = g.input("lens", DataType::Int32, vec![2.into()]).unwrap();
-                let spec = HiddenStateSpec {
-                    cell,
-                    batch: 2.into(),
-                    width: nz(1),
-                    dtype: DataType::Float32,
-                    layout,
-                };
-                if lstm {
-                    assert!(
-                        g.hidden_state_input(names("state", "h", "next_h"), spec, None)
-                            .unwrap_err()
-                            .to_string()
-                            .contains("both H and C")
-                    );
-                }
-                let h = g
-                    .hidden_state_input(
-                        names("state", "h", "next_h"),
-                        spec,
-                        lstm.then_some(("c", "next_c")),
-                    )
-                    .unwrap();
-                let mut op = g.ops();
-                let gates = if lstm {
-                    4
-                } else if gru {
-                    3
-                } else {
-                    1
-                };
-                let w = constant(
-                    &mut op,
-                    &[1, gates, 1],
-                    &vec![if gates == 1 { 1. } else { 0. }; gates],
-                );
-                let r = constant(&mut op, &[1, gates, 1], &vec![0.; gates]);
-                let inputs = || RecurrentInputs {
-                    sequence: &x,
-                    input_weights: &w,
-                    recurrent_weights: &r,
-                    bias: None,
-                    sequence_lens: Some(&lens),
-                    peepholes: None,
-                };
-                assert!(matches!(
-                    op.recurrent(
-                        inputs(),
-                        &h,
-                        RecurrentOptions {
-                            direction: RecurrentDirection::Reverse,
-                            sequence_output: false,
-                            attributes: &[]
-                        }
-                    ),
-                    Err(MobiusError::UnsupportedStateExport(_))
-                ));
-                let result = op
-                    .recurrent(
-                        inputs(),
-                        &h,
-                        RecurrentOptions {
-                            direction: RecurrentDirection::Forward,
-                            sequence_output: !gru,
-                            attributes: &[],
-                        },
-                    )
-                    .unwrap();
-                assert!(
-                    g.hidden_state_output(&h, &h)
-                        .unwrap_err()
-                        .to_string()
-                        .contains("original input")
-                );
-                if let Some(y) = &result.sequence {
-                    g.output("sequence", y).unwrap();
-                }
-                g.hidden_state_output(&h, &result.next).unwrap();
-                let (graph, groups) = g.finish_component().unwrap().into_parts();
-                assert_eq!(groups[0].ports.len(), if lstm { 2 } else { 1 });
-                assert_eq!(groups[0].aliasing, StateAliasing::Forbidden);
-                let op_type = if lstm {
-                    "LSTM"
-                } else if gru {
-                    "GRU"
-                } else {
-                    "RNN"
-                };
-                let node = graph
-                    .nodes()
-                    .values()
-                    .find(|node| node.op_type == op_type)
-                    .unwrap();
-                assert_eq!(node.outputs()[0].is_none(), gru);
-                let mut session = session(graph);
-                let state_shape = if gru { [2, 1, 1] } else { [1, 2, 1] };
-                let run = |s: &mut InferenceSession,
-                           values: &[f32],
-                           lengths: [i32; 2],
-                           h: &Tensor,
-                           c: Option<&Tensor>| {
-                    let t = values.len() / 2;
-                    let x = float(&if gru { [2, t, 1] } else { [t, 2, 1] }, values);
-                    let lengths = Tensor::from_raw(
-                        DataType::Int32,
-                        vec![2],
-                        &lengths.map(i32::to_le_bytes).concat(),
-                    )
-                    .unwrap();
-                    let mut feeds = vec![("x", &x), ("lens", &lengths), ("h", h)];
-                    if let Some(c) = c {
-                        feeds.push(("c", c));
-                    }
-                    s.run(&feeds).unwrap()
-                };
-                let seed_h = float(&state_shape, &[0.5, 0.25]);
-                let seed_c = float(&state_shape, &[0.5, 0.25]);
-                let first = run(
-                    &mut session,
-                    &[0.125, 3.],
-                    [1, 0],
-                    &seed_h,
-                    lstm.then_some(&seed_c),
-                );
-                let offset = usize::from(!gru);
-                let second = run(
-                    &mut session,
-                    &[0.25, 4.],
-                    [1, 0],
-                    &first[offset],
-                    lstm.then(|| &first[offset + 1]),
-                );
-                let first_h = if lstm {
-                    0.5 * 0.25_f32.tanh()
-                } else if gru {
-                    0.25
-                } else {
-                    0.125_f32.tanh()
-                };
-                let second_h = if lstm {
-                    0.5 * 0.125_f32.tanh()
-                } else if gru {
-                    0.125
-                } else {
-                    0.25_f32.tanh()
-                };
-                for (outputs, expected) in [(&first, first_h), (&second, second_h)] {
-                    let h = outputs[offset].to_vec_f32();
-                    assert!((h[0] - expected).abs() < 1e-6);
-                    assert_eq!(h[1], 0.25);
-                    if !gru {
-                        let seq = outputs[0].to_vec_f32();
-                        assert!((seq[0] - expected).abs() < 1e-6);
-                        assert_eq!(seq[1], 0.);
-                    }
-                }
-                if lstm {
-                    assert_eq!(first[offset + 1].to_vec_f32(), [0.25, 0.25]);
-                    assert_eq!(second[offset + 1].to_vec_f32(), [0.125, 0.25]);
-                }
-                let empty = run(
-                    &mut session,
-                    &[],
-                    [0, 0],
-                    &second[offset],
-                    lstm.then(|| &second[offset + 1]),
-                );
-                assert_eq!(empty[offset].as_bytes(), second[offset].as_bytes());
-                if lstm {
-                    assert_eq!(empty[offset + 1].as_bytes(), second[offset + 1].as_bytes());
-                }
-            }
-        }
-
-        #[test]
-        fn window_replays_chunk_partitions_and_flush_is_distinct_from_empty_push() {
-            for tail in [WindowTail::Drop, WindowTail::ZeroPad] {
-                let mut g = builder();
-                let time = g.symbol("chunk").unwrap();
-                let chunk = g.input("audio", DataType::Float32, vec![time]).unwrap();
-                let end = g.input("end", DataType::Bool, vec![]).unwrap();
-                let ports = names("framing", "state", "next");
-                assert!(
-                    g.window_state_input(
-                        ports,
-                        WindowSpec {
-                            width: nz(4),
-                            hop: nz(5),
-                            tail
-                        }
-                    )
+#[test]
+fn recurrent_cells_carry_active_lanes_and_keep_lstm_tuple_atomic() {
+    for cell in [RecurrentCell::Rnn, RecurrentCell::Gru, RecurrentCell::Lstm] {
+        let gru = cell == RecurrentCell::Gru;
+        let lstm = cell == RecurrentCell::Lstm;
+        let mut g = builder();
+        let time = g.symbol("time").unwrap();
+        let layout = if gru {
+            RecurrentLayout::BatchMajor
+        } else {
+            RecurrentLayout::TimeMajor
+        };
+        let shape = if gru {
+            vec![2.into(), time, 1.into()]
+        } else {
+            vec![time, 2.into(), 1.into()]
+        };
+        let x = g.input("x", DataType::Float32, shape).unwrap();
+        let lens = g.input("lens", DataType::Int32, vec![2.into()]).unwrap();
+        let spec = HiddenStateSpec {
+            cell,
+            batch: 2.into(),
+            width: nz(1),
+            dtype: DataType::Float32,
+            layout,
+        };
+        if lstm {
+            assert!(
+                g.hidden_state_input(names("state", "h", "next_h"), spec, None)
                     .unwrap_err()
                     .to_string()
-                    .contains("hop <= width")
-                );
-                let state = g
-                    .window_state_input(
-                        ports,
-                        WindowSpec {
-                            width: nz(4),
-                            hop: nz(2),
-                            tail,
-                        },
-                    )
-                    .unwrap();
-                let result = g.ops().window_push(&chunk, &state, &end).unwrap();
-                g.output("frames", &result.frames).unwrap();
-                g.output("origins", &result.origins).unwrap();
-                g.output("accepted", &result.accepted).unwrap();
-                g.window_state_output(&state, &result.next).unwrap();
-                let artifact = g.finish_component().unwrap();
-                assert_eq!(artifact.state_groups()[0].ports.len(), 4);
-                let mut session = session(artifact.into_parts().0);
-                let run = |s: &mut InferenceSession, samples: &[f32], flush, state: &[Tensor]| {
-                    s.run(&[
-                        ("audio", &float(&[samples.len()], samples)),
-                        ("end", &boolean(flush)),
-                        ("state.overlap", &state[0]),
-                        ("state.cursor", &state[1]),
-                        ("state.origin", &state[2]),
-                        ("state.ended", &state[3]),
-                    ])
-                    .unwrap()
-                };
-                let seed = [
-                    float(&[3], &[0.; 3]),
-                    int(&[], &[0]),
-                    int(&[], &[0]),
-                    boolean(false),
-                ];
-                let audio = [1., 2., 3., 4., 5., 6., 7., 8., 9.];
-                let first = run(&mut session, &audio[..3], false, &seed);
-                assert!(first[0].to_vec_f32().is_empty());
-                assert_eq!(first[3].to_vec_f32(), [1., 2., 3.]);
-                let empty = run(&mut session, &[], false, &first[3..]);
-                assert!(empty[0].to_vec_f32().is_empty());
-                assert_eq!(empty[6].as_bytes(), [0]);
-                let second = run(&mut session, &audio[3..5], false, &empty[3..]);
-                assert_eq!(second[1].to_vec_i64(), [0]);
-                let third = run(&mut session, &audio[5..], false, &second[3..]);
-                assert_eq!(third[1].to_vec_i64(), [2, 4]);
-                let flush = run(&mut session, &[], true, &third[3..]);
-                let mut expected = audio
-                    .windows(4)
-                    .step_by(2)
-                    .flatten()
-                    .copied()
-                    .collect::<Vec<_>>();
-                let one = run(&mut session, &audio, true, &seed);
-                if matches!(tail, WindowTail::ZeroPad) {
-                    assert_eq!(flush[0].to_vec_f32(), [7., 8., 9., 0.]);
-                    assert_eq!(flush[1].to_vec_i64(), [6]);
-                    expected.extend([7., 8., 9., 0.]);
-                } else {
-                    assert!(flush[0].to_vec_f32().is_empty());
+                    .contains("both H and C")
+            );
+        }
+        let h = g
+            .hidden_state_input(
+                names("state", "h", "next_h"),
+                spec,
+                lstm.then_some(("c", "next_c")),
+            )
+            .unwrap();
+        let mut op = g.ops();
+        let gates = if lstm {
+            4
+        } else if gru {
+            3
+        } else {
+            1
+        };
+        let w = constant(
+            &mut op,
+            &[1, gates, 1],
+            &vec![if gates == 1 { 1. } else { 0. }; gates],
+        );
+        let r = constant(&mut op, &[1, gates, 1], &vec![0.; gates]);
+        let inputs = || RecurrentInputs {
+            sequence: &x,
+            input_weights: &w,
+            recurrent_weights: &r,
+            bias: None,
+            sequence_lens: Some(&lens),
+            peepholes: None,
+        };
+        assert!(matches!(
+            op.recurrent(
+                inputs(),
+                &h,
+                RecurrentOptions {
+                    direction: RecurrentDirection::Reverse,
+                    sequence_output: false,
+                    attributes: &[]
                 }
-                assert_eq!(one[0].to_vec_f32(), expected);
-                assert_eq!(
-                    [&second, &third, &flush]
-                        .into_iter()
-                        .flat_map(|out| out[0].to_vec_f32())
-                        .collect::<Vec<_>>(),
-                    expected
-                );
-                assert_eq!(flush[4].to_vec_i64(), [9]);
-                assert_eq!(flush[5].to_vec_i64(), [9]);
-                assert_eq!(flush[6].as_bytes(), [1]);
-                let repeated = run(&mut session, &[], true, &flush[3..]);
-                let closed = run(&mut session, &[10.], false, &flush[3..]);
-                assert!(repeated[0].to_vec_f32().is_empty());
-                assert_eq!(repeated[2].as_bytes(), [1]);
-                assert_eq!(closed[2].as_bytes(), [0]);
-                for (input, result) in flush[3..].iter().zip(&closed[3..]) {
-                    assert_eq!(input.as_bytes(), result.as_bytes());
-                }
+            ),
+            Err(MobiusError::UnsupportedStateExport(_))
+        ));
+        let result = op
+            .recurrent(
+                inputs(),
+                &h,
+                RecurrentOptions {
+                    direction: RecurrentDirection::Forward,
+                    sequence_output: !gru,
+                    attributes: &[],
+                },
+            )
+            .unwrap();
+        assert!(
+            g.hidden_state_output(&h, &h)
+                .unwrap_err()
+                .to_string()
+                .contains("original input")
+        );
+        if let Some(y) = &result.sequence {
+            g.output("sequence", y).unwrap();
+        }
+        g.hidden_state_output(&h, &result.next).unwrap();
+        let (graph, groups) = g.finish_component().unwrap().into_parts();
+        assert_eq!(groups[0].ports.len(), if lstm { 2 } else { 1 });
+        assert_eq!(groups[0].aliasing, StateAliasing::Forbidden);
+        let op_type = if lstm {
+            "LSTM"
+        } else if gru {
+            "GRU"
+        } else {
+            "RNN"
+        };
+        let node = graph
+            .nodes()
+            .values()
+            .find(|node| node.op_type == op_type)
+            .unwrap();
+        assert_eq!(node.outputs()[0].is_none(), gru);
+        let mut session = session(graph);
+        let state_shape = if gru { [2, 1, 1] } else { [1, 2, 1] };
+        let run = |s: &mut InferenceSession,
+                   values: &[f32],
+                   lengths: [i32; 2],
+                   h: &Tensor,
+                   c: Option<&Tensor>| {
+            let t = values.len() / 2;
+            let x = float(&if gru { [2, t, 1] } else { [t, 2, 1] }, values);
+            let lengths = Tensor::from_raw(
+                DataType::Int32,
+                vec![2],
+                &lengths.map(i32::to_le_bytes).concat(),
+            )
+            .unwrap();
+            let mut feeds = vec![("x", &x), ("lens", &lengths), ("h", h)];
+            if let Some(c) = c {
+                feeds.push(("c", c));
+            }
+            s.run(&feeds).unwrap()
+        };
+        let seed_h = float(&state_shape, &[0.5, 0.25]);
+        let seed_c = float(&state_shape, &[0.5, 0.25]);
+        let first = run(
+            &mut session,
+            &[0.125, 3.],
+            [1, 0],
+            &seed_h,
+            lstm.then_some(&seed_c),
+        );
+        let offset = usize::from(!gru);
+        let second = run(
+            &mut session,
+            &[0.25, 4.],
+            [1, 0],
+            &first[offset],
+            lstm.then(|| &first[offset + 1]),
+        );
+        let first_h = if lstm {
+            0.5 * 0.25_f32.tanh()
+        } else if gru {
+            0.25
+        } else {
+            0.125_f32.tanh()
+        };
+        let second_h = if lstm {
+            0.5 * 0.125_f32.tanh()
+        } else if gru {
+            0.125
+        } else {
+            0.25_f32.tanh()
+        };
+        for (outputs, expected) in [(&first, first_h), (&second, second_h)] {
+            let h = outputs[offset].to_vec_f32();
+            assert!((h[0] - expected).abs() < 1e-6);
+            assert_eq!(h[1], 0.25);
+            if !gru {
+                let seq = outputs[0].to_vec_f32();
+                assert!((seq[0] - expected).abs() < 1e-6);
+                assert_eq!(seq[1], 0.);
             }
         }
+        if lstm {
+            assert_eq!(first[offset + 1].to_vec_f32(), [0.25, 0.25]);
+            assert_eq!(second[offset + 1].to_vec_f32(), [0.125, 0.25]);
+        }
+        let empty = run(
+            &mut session,
+            &[],
+            [0, 0],
+            &second[offset],
+            lstm.then(|| &second[offset + 1]),
+        );
+        assert_eq!(empty[offset].as_bytes(), second[offset].as_bytes());
+        if lstm {
+            assert_eq!(empty[offset + 1].as_bytes(), second[offset + 1].as_bytes());
+        }
+    }
+}
 
-        #[test]
-        fn stochastic_denoising_advances_explicit_stream_and_replays_checkpoint() {
-            let mut g = builder();
-            let latent = g
-                .input("latent", DataType::Float32, vec![4.into()])
-                .unwrap();
-            let rng = g.rng_input("step_noise", "rng", "next_rng").unwrap();
-            let mut op = g.ops();
-            let (bits, next) = op.rng_draw_block(&rng).unwrap();
+#[test]
+fn window_replays_chunk_partitions_and_flush_is_distinct_from_empty_push() {
+    for tail in [WindowTail::Drop, WindowTail::ZeroPad] {
+        let mut g = builder();
+        let time = g.symbol("chunk").unwrap();
+        let chunk = g.input("audio", DataType::Float32, vec![time]).unwrap();
+        let end = g.input("end", DataType::Bool, vec![]).unwrap();
+        let ports = names("framing", "state", "next");
+        assert!(
+            g.window_state_input(
+                ports,
+                WindowSpec {
+                    width: nz(4),
+                    hop: nz(5),
+                    tail
+                }
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("hop <= width")
+        );
+        let state = g
+            .window_state_input(
+                ports,
+                WindowSpec {
+                    width: nz(4),
+                    hop: nz(2),
+                    tail,
+                },
+            )
+            .unwrap();
+        let result = g.ops().window_push(&chunk, &state, &end).unwrap();
+        g.output("frames", &result.frames).unwrap();
+        g.output("origins", &result.origins).unwrap();
+        g.output("accepted", &result.accepted).unwrap();
+        g.window_state_output(&state, &result.next).unwrap();
+        let artifact = g.finish_component().unwrap();
+        assert_eq!(artifact.state_groups()[0].ports.len(), 4);
+        let mut session = session(artifact.into_parts().0);
+        let run = |s: &mut InferenceSession, samples: &[f32], flush, state: &[Tensor]| {
+            s.run(&[
+                ("audio", &float(&[samples.len()], samples)),
+                ("end", &boolean(flush)),
+                ("state.overlap", &state[0]),
+                ("state.cursor", &state[1]),
+                ("state.origin", &state[2]),
+                ("state.ended", &state[3]),
+            ])
+            .unwrap()
+        };
+        let seed = [
+            float(&[3], &[0.; 3]),
+            int(&[], &[0]),
+            int(&[], &[0]),
+            boolean(false),
+        ];
+        let audio = [1., 2., 3., 4., 5., 6., 7., 8., 9.];
+        let first = run(&mut session, &audio[..3], false, &seed);
+        assert!(first[0].to_vec_f32().is_empty());
+        assert_eq!(first[3].to_vec_f32(), [1., 2., 3.]);
+        let empty = run(&mut session, &[], false, &first[3..]);
+        assert!(empty[0].to_vec_f32().is_empty());
+        assert_eq!(empty[6].as_bytes(), [0]);
+        let second = run(&mut session, &audio[3..5], false, &empty[3..]);
+        assert_eq!(second[1].to_vec_i64(), [0]);
+        let third = run(&mut session, &audio[5..], false, &second[3..]);
+        assert_eq!(third[1].to_vec_i64(), [2, 4]);
+        let flush = run(&mut session, &[], true, &third[3..]);
+        let mut expected = audio
+            .windows(4)
+            .step_by(2)
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        let one = run(&mut session, &audio, true, &seed);
+        if matches!(tail, WindowTail::ZeroPad) {
+            assert_eq!(flush[0].to_vec_f32(), [7., 8., 9., 0.]);
+            assert_eq!(flush[1].to_vec_i64(), [6]);
+            expected.extend([7., 8., 9., 0.]);
+        } else {
+            assert!(flush[0].to_vec_f32().is_empty());
+        }
+        assert_eq!(one[0].to_vec_f32(), expected);
+        assert_eq!(
+            [&second, &third, &flush]
+                .into_iter()
+                .flat_map(|out| out[0].to_vec_f32())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(flush[4].to_vec_i64(), [9]);
+        assert_eq!(flush[5].to_vec_i64(), [9]);
+        assert_eq!(flush[6].as_bytes(), [1]);
+        let repeated = run(&mut session, &[], true, &flush[3..]);
+        let closed = run(&mut session, &[10.], false, &flush[3..]);
+        assert!(repeated[0].to_vec_f32().is_empty());
+        assert_eq!(repeated[2].as_bytes(), [1]);
+        assert_eq!(closed[2].as_bytes(), [0]);
+        for (input, result) in flush[3..].iter().zip(&closed[3..]) {
+            assert_eq!(input.as_bytes(), result.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn stochastic_denoising_advances_explicit_stream_and_replays_checkpoint() {
+    let graph = |steps| {
+        let mut g = builder();
+        let mut latent = g
+            .input("latent", DataType::Float32, vec![4.into()])
+            .unwrap();
+        let rng = g.rng_input("step_noise", "rng", "next_rng").unwrap();
+        let mut next = rng.clone();
+        let mut noise = None;
+        let mut op = g.ops();
+        for _ in 0..steps {
+            let (bits, successor) = op.rng_draw_block(&next).unwrap();
+            next = successor;
             let words = op.cast(&bits, DataType::Int64).unwrap();
             let signs = op
                 .onnx("Mod", &[(&words).into(), Input::I64(2)], &[])
@@ -603,43 +610,116 @@ fn audio_convolution_and_linear_recurrence_match_chronological_oracle() {
             let twice = op
                 .onnx("Mul", &[(&signs).into(), Input::F32(2.)], &[])
                 .unwrap();
-            let noise = op
+            let draw = op
                 .onnx("Sub", &[(&twice).into(), Input::F32(1.)], &[])
                 .unwrap();
             let drift = op
                 .onnx("Mul", &[(&latent).into(), Input::F32(0.5)], &[])
                 .unwrap();
-            let denoised = op.add(&drift, &noise).unwrap();
-            g.output("denoised", &denoised).unwrap();
-            g.output("step_noise", &noise).unwrap();
-            g.rng_output(&rng, &next).unwrap();
-            let mut session = session(g.finish_component().unwrap().into_parts().0);
-            let seed = Tensor::from_raw(
-                DataType::Uint32,
-                vec![6],
-                &PhiloxSeed::new(0).root().map(u32::to_le_bytes).concat(),
+            latent = op.add(&drift, &draw).unwrap();
+            noise = Some(draw);
+        }
+        g.output("denoised", &latent).unwrap();
+        g.output("step_noise", &noise.unwrap()).unwrap();
+        g.rng_output(&rng, &next).unwrap();
+        g.finish_component().unwrap().into_parts().0
+    };
+    let mut unrolled = session(graph(2));
+    let mut session = session(graph(1));
+    let seed = Tensor::from_raw(
+        DataType::Uint32,
+        vec![6],
+        &PhiloxSeed::new(0).root().map(u32::to_le_bytes).concat(),
+    )
+    .unwrap();
+    let latent = float(&[4], &[0., 2., 4., 6.]);
+    let first = session.run(&[("latent", &latent), ("rng", &seed)]).unwrap();
+    assert_eq!(first[1].to_vec_f32(), [1., 1., -1., -1.]);
+    assert_eq!(first[0].to_vec_f32(), [1., 2., 1., 2.]);
+    let second = session
+        .run(&[("latent", &first[0]), ("rng", &first[2])])
+        .unwrap();
+    assert_eq!(second[1].to_vec_f32(), [-1., 1., 1., 1.]);
+    assert_eq!(second[0].to_vec_f32(), [-0.5, 2., 1.5, 2.]);
+    let replay = session
+        .run(&[("latent", &first[0]), ("rng", &first[2])])
+        .unwrap();
+    let single_call = unrolled
+        .run(&[("latent", &latent), ("rng", &seed)])
+        .unwrap();
+    for ((a, b), c) in second.iter().zip(&replay).zip(&single_call) {
+        assert_eq!(a.as_bytes(), b.as_bytes());
+        assert_eq!(a.as_bytes(), c.as_bytes());
+    }
+
+    #[test]
+    fn narrow_linear_attention_output_does_not_round_the_recurrence_or_cut() {
+        let mut g = builder();
+        let time = g.symbol("time").unwrap();
+        let qk = g
+            .input("qk", DataType::Float32, vec![1.into(), time, 1.into()])
+            .unwrap();
+        let values = g
+            .input("values", DataType::Float32, vec![1.into(), time, 1.into()])
+            .unwrap();
+        let state = g
+            .recurrent_state_input(
+                names("matrix", "matrix", "next_matrix"),
+                RecurrentStateSpec {
+                    batch: 1.into(),
+                    heads: nz(1),
+                    key_width: nz(1),
+                    value_width: nz(1),
+                    dtype: DataType::Float32,
+                },
             )
             .unwrap();
-            let first = session
-                .run(&[("latent", &float(&[4], &[0., 2., 4., 6.])), ("rng", &seed)])
-                .unwrap();
-            assert_eq!(first[1].to_vec_f32(), [1., 1., -1., -1.]);
-            assert_eq!(first[0].to_vec_f32(), [1., 2., 1., 2.]);
-            let second = session
-                .run(&[("latent", &first[0]), ("rng", &first[2])])
-                .unwrap();
-            assert_eq!(second[1].to_vec_f32(), [-1., 1., 1., 1.]);
-            assert_eq!(second[0].to_vec_f32(), [-0.5, 2., 1.5, 2.]);
-            let replay = session
-                .run(&[("latent", &first[0]), ("rng", &first[2])])
-                .unwrap();
-            for (a, b) in second.iter().zip(&replay) {
-                assert_eq!(a.as_bytes(), b.as_bytes());
-            }
-            assert_eq!(
-                second[2].as_bytes(),
-                &[2_u32, 0, 0, 0, 0, 0].map(u32::to_le_bytes).concat()
-            );
-        }
+        let mut op = g.ops();
+        let qk = op.cast(&qk, DataType::Float16).unwrap();
+        let values = op.cast(&values, DataType::Float16).unwrap();
+        let result = op
+            .linear_attention(
+                LinearAttentionInputs {
+                    query: &qk,
+                    key: &qk,
+                    value: &values,
+                    update: LinearAttentionUpdate::Linear,
+                },
+                &state,
+                LinearAttentionOptions {
+                    query_heads: nz(1),
+                    key_heads: nz(1),
+                    value_heads: None,
+                    scale: 1.,
+                    trajectory: true,
+                },
+            )
+            .unwrap();
+        g.output("readout", &result.output).unwrap();
+        g.output("cut", result.trajectory.as_ref().unwrap())
+            .unwrap();
+        g.recurrent_state_output(&state, &result.next).unwrap();
+        let mut session = session(g.finish_component().unwrap().into_parts().0);
+        let run = |s: &mut InferenceSession, n, past| {
+            s.run(&[
+                ("qk", &float(&[1, n, 1], &vec![1.; n])),
+                ("values", &float(&[1, n, 1], &vec![0.25; n])),
+                ("matrix", past),
+            ])
+            .unwrap()
+        };
+        let initial = float(&[1, 1, 1, 1], &[1024.]);
+        let steps = run(&mut session, 3, &initial);
+        assert_eq!(steps[0].dtype, DataType::Float16);
+        assert_eq!(steps[1].dtype, DataType::Float32);
+        assert_eq!(steps[1].to_vec_f32(), [1024.25, 1024.5, 1024.75]);
+        let cut = float(&[1, 1, 1, 1], &steps[1].to_vec_f32()[..1]);
+        let resumed = run(&mut session, 2, &cut);
+        assert_eq!(resumed[1].to_vec_f32(), [1024.5, 1024.75]);
+        assert_eq!(resumed[2].as_bytes(), steps[2].as_bytes());
     }
+    assert_eq!(
+        second[2].as_bytes(),
+        &[2_u32, 0, 0, 0, 0, 0].map(u32::to_le_bytes).concat()
+    );
 }
