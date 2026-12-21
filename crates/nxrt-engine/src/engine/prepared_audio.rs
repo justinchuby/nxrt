@@ -418,7 +418,7 @@ pub(super) fn attach(
         &encoder,
         &codec,
         &depth,
-        &embedding.graph,
+        embedding.graph(),
         &text_head,
         &semantics,
         super::prepared_audio_workflow::TurnBoundaries {
@@ -436,12 +436,20 @@ pub(super) fn attach(
             decoder.graph.clone(),
             imported.keyed_files.clone(),
         ),
-        ("embedding", embedding.graph, imported.keyed_files.clone()),
+        (
+            "embedding",
+            embedding.into_parts().0,
+            imported.keyed_files.clone(),
+        ),
         ("text_head", text_head, imported.keyed_files.clone()),
-        ("encoder", encoder.artifact.graph, companion.clone()),
-        ("codec", codec.artifact.graph, companion.clone()),
-        ("depthformer", depth.pass.graph, companion.clone()),
-        ("feedback", depth.feedback.graph, companion),
+        (
+            "encoder",
+            encoder.artifact.into_parts().0,
+            companion.clone(),
+        ),
+        ("codec", codec.artifact.into_parts().0, companion.clone()),
+        ("depthformer", depth.pass.into_parts().0, companion.clone()),
+        ("feedback", depth.feedback.into_parts().0, companion),
     ]
     .into_iter()
     .map(|(name, graph, weights)| (name.into(), NativeComponentGraph { graph, weights }))

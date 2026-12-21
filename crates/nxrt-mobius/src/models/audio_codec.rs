@@ -3,11 +3,10 @@ use super::{causal_stack::BoundLayers, lfm3::Layer};
 use crate::{
     Result,
     builder::{GraphBuilder, Input, Limits, Module, Parameter},
-    component::{GraphArtifact, TensorBinding},
+    component::ComponentArtifact,
     nn::{self, Linear, RmsNorm},
 };
 use nxrt_ir::DataType;
-use nxrt_metadata::DecoderStateGroup;
 
 pub struct AudioCodec {
     pub codebooks: usize,
@@ -21,12 +20,10 @@ pub struct AudioCodec {
     pub layers: Vec<Layer>,
     pub final_norm: RmsNorm,
     pub output: Linear,
-    pub sources: Vec<TensorBinding>,
 }
 
 pub struct BuiltAudioCodec {
-    pub artifact: GraphArtifact,
-    pub state_groups: Vec<DecoderStateGroup>,
+    pub artifact: ComponentArtifact,
     pub codebooks: usize,
     /// EOS is not a codec input. The orchestrator removes it before invocation.
     pub vocabulary: usize,
@@ -68,17 +65,10 @@ impl AudioCodec {
         for state in states {
             state.bind(&mut graph)?;
         }
-        let (graph, mut groups) = graph.finish_component()?.into_parts();
-        let names: std::collections::BTreeSet<_> = groups.iter().map(|g| g.name.clone()).collect();
-        for g in &mut groups {
-            g.capabilities.cascade = names.iter().filter(|n| **n != g.name).cloned().collect();
-        }
+        let mut artifact = graph.finish_component()?;
+        artifact.cascade_local_state_groups();
         Ok(BuiltAudioCodec {
-            artifact: GraphArtifact {
-                graph,
-                source_bindings: self.sources.clone(),
-            },
-            state_groups: groups,
+            artifact,
             codebooks: self.codebooks,
             vocabulary: self.vocabulary,
             positions_per_frame: self.frame_stack,

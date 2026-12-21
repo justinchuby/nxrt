@@ -32,6 +32,24 @@ fn bind_linear(path: &Path, bias: bool) -> (Graph, Arc<WeightStore>) {
     .unwrap()
 }
 
+fn external_locations(
+    component: &ModelComponent<WeightStore>,
+    package_location: &str,
+) -> BTreeMap<std::path::PathBuf, String> {
+    component
+        .component()
+        .graph()
+        .initializers()
+        .values()
+        .filter_map(|weight| {
+            component
+                .weights()
+                .external_backing_location(weight)
+                .map(|(original, _, _)| (original, package_location.to_string()))
+        })
+        .collect()
+}
+
 fn materialize(
     component: &ModelComponent<WeightStore>,
     output: &Path,
@@ -78,7 +96,18 @@ fn classifier_matches_in_memory_and_directory_with_original_safetensors() {
         let source = directory.path().join("linear.safetensors");
         let (graph, owner) = bind_linear(&source, bias);
         let weak = Arc::downgrade(&owner);
-        let model = ModelAssembly::new("classifier", ComponentArtifact::from_graph(graph), owner)
+        let authored = stateless_linear::component(bias);
+        let remap = authored
+            .graph()
+            .inputs()
+            .iter()
+            .chain(authored.graph().outputs())
+            .chain(authored.parameters().keys())
+            .map(|&id| (id, id))
+            .collect();
+        let candidate = authored.rebind_graph(graph, &remap).unwrap();
+        assert_eq!(candidate.parameters().len(), if bias { 2 } else { 1 });
+        let model = ModelAssembly::new("classifier", candidate, owner)
             .finish()
             .unwrap();
         assert!(model.metadata().is_none());
@@ -91,8 +120,8 @@ fn classifier_matches_in_memory_and_directory_with_original_safetensors() {
         assert_eq!(actual.to_vec_f32(), stateless_linear::expected(bias));
 
         let model_path = directory.path().join("classifier.onnx");
-        let locations =
-            BTreeMap::from([(source.canonicalize().unwrap(), "linear.safetensors".into())]);
+        let locations = external_locations(component, "linear.safetensors");
+        assert_eq!(locations.len(), 1);
         materialize(component, &model_path, &locations);
         let reopened = nxrt_loader::load_model(&model_path, &Default::default()).unwrap();
         assert!(
@@ -208,10 +237,8 @@ fn three_component_workflow_reopens_without_cache_or_duplicate_weight_files() {
     assert!(model.single().is_none());
     assert_eq!(owner.retained_external_mappings().count(), 1);
     let mut input = Tensor::from_f32(&[2, 3], &stateless_linear::INPUT).unwrap();
-    let locations = BTreeMap::from([(
-        original.canonicalize().unwrap(),
-        "weights.safetensors".into(),
-    )]);
+    let locations = external_locations(model.component("encoder").unwrap(), "weights.safetensors");
+    assert_eq!(locations.len(), 1);
     for name in COMPONENTS {
         let component = model.component(name).unwrap();
         assert!(Arc::ptr_eq(&owner, component.weights()));
@@ -363,4 +390,96 @@ fn graph_scoped_role_rejects_an_identical_value_id_from_another_builder() {
     assert!(component.declare_role(&foreign_input, role).is_err());
     component.declare_role(&input, role).unwrap();
     assert!(component.declare_role(&input, role).is_err());
+}
+
+#[test]
+fn standalone_metadata_checks_tokenizer_assets_without_a_workflow() {
+    let metadata = MetadataBuilder::new()
+        .package(nxrt_metadata::PackageFacts {
+            tokenizer: Some(nxrt_metadata::TokenizerFacts {
+                algorithm: None,
+                vocab_size: None,
+                byte_level: false,
+                artifacts: vec![nxrt_metadata::TokenizerArtifact {
+                    location: "tokenizer.json".into(),
+                    format: nxrt_metadata::TokenizerArtifactFormat::HuggingFaceJson,
+                }],
+                special_tokens: None,
+            }),
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    let build = || {
+        let graph = bias_stage(
+            "Add",
+            WeightRef::Inline(
+                nxrt_ir::TensorData::from_raw(DataType::Float32, vec![4], vec![0; 16]).into(),
+            ),
+            4,
+        );
+        ModelAssembly::new(
+            "one",
+            ComponentArtifact::from_graph(graph),
+            Arc::new(WeightStore::new()),
+        )
+        .metadata(metadata.clone())
+        .unwrap()
+    };
+    assert!(
+        build()
+            .finish()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("tokenizer requires missing asset \"tokenizer.json\"")
+    );
+    let artifact = build()
+        .asset("tokenizer.json", b"{}".to_vec().into())
+        .unwrap()
+        .finish()
+        .unwrap();
+    assert!(artifact.metadata().unwrap().pipeline.is_none());
+    assert!(artifact.single().is_some());
+}
+
+#[test]
+fn explicit_random_state_is_not_given_a_legacy_zero_seed() {
+    let mut builder = GraphBuilder::new(Limits {
+        max_nodes: 512,
+        max_inline_bytes: 4096,
+    });
+    let input = builder
+        .rng_input("random", "rng_input", "rng_next")
+        .unwrap();
+    let (samples, next) = builder.ops().rng_draw_block(&input).unwrap();
+    builder.output("samples", &samples).unwrap();
+    builder.rng_output(&input, &next).unwrap();
+    let component = builder.finish_component().unwrap();
+    let decoder = nxrt_metadata::DecoderAbi {
+        state_groups: component.state_groups().to_vec(),
+        ..Default::default()
+    };
+    let error = nxrt_mobius::metadata::declare_decoder_metadata(
+        decoder,
+        0,
+        &component.graph_info().unwrap(),
+        nxrt_metadata::ComponentImplementation::Graph,
+        InferenceMetadata::default(),
+        &nxrt_metadata::TokenFacts::default(),
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("rng_input"));
+    assert!(
+        error
+            .to_string()
+            .contains("explicit caller or graph initializer")
+    );
+    let model = ModelAssembly::new("random", component, Arc::new(WeightStore::new()))
+        .finish()
+        .unwrap();
+    let port = &model.single().unwrap().component().state_groups()[0].ports[0];
+    assert!(port.initializer.is_none());
+    assert!(model.metadata().is_none());
 }

@@ -447,8 +447,13 @@ impl WindowedImageSession {
             limits,
         )?;
         let weights = decoder.keyed_files();
-        let embeddings = cpu_session(embedding.graph, weights.clone(), &cpu, options.load_limits)
-            .context("load the windowed image embedding splice")?;
+        let embeddings = cpu_session(
+            embedding.into_parts().0,
+            weights.clone(),
+            &cpu,
+            options.load_limits,
+        )
+        .context("load the windowed image embedding splice")?;
         let decoder = cpu_session(built.graph, weights, &cpu, options.load_limits)
             .context("load the windowed image decoder")?;
         Ok(Self {
@@ -1058,9 +1063,13 @@ impl WindowedImagePreparation {
         )?;
         let pixels = Tensor::from_f32(&shape, &pixel_values)?;
         drop(pixel_values);
-        let mut projector =
-            cpu_session(projector.artifact.graph, weights.to_vec(), cpu, load_limits)
-                .context("load the exact-rectangle CPU projector")?;
+        let mut projector = cpu_session(
+            projector.artifact.into_parts().0,
+            weights.to_vec(),
+            cpu,
+            load_limits,
+        )
+        .context("load the exact-rectangle CPU projector")?;
         let features = run_one(
             &mut projector,
             &[("pixel_values", &pixels)],

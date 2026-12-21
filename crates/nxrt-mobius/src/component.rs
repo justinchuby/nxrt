@@ -24,16 +24,6 @@ pub struct LinearWeights {
     pub bias: Option<String>,
 }
 
-pub struct GraphArtifact {
-    pub graph: Graph,
-    pub source_bindings: Vec<TensorBinding>,
-}
-impl GraphArtifact {
-    pub fn graph_info(&self) -> Result<ModelGraphInfo> {
-        crate::io::model_graph_info(&self.graph)
-    }
-}
-
 /// One validated graph and its local feedback contract. A component may have no state.
 pub struct ComponentArtifact {
     graph: Graph,
@@ -66,6 +56,37 @@ impl ComponentArtifact {
 
     pub fn graph(&self) -> &Graph {
         &self.graph
+    }
+
+    pub fn graph_info(&self) -> Result<ModelGraphInfo> {
+        crate::io::model_graph_info(&self.graph)
+    }
+
+    /// Apply a lowering that preserves the public ABI and parameter bindings.
+    /// The candidate is consumed on failure, so no partly rewritten component
+    /// can escape. To change port IDs or names, use `rebind_graph` instead.
+    pub fn lower_preserving_interface<E>(
+        mut self,
+        lower: impl FnOnce(&mut Graph) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Self, E>
+    where
+        E: From<MobiusError>,
+    {
+        let interface = self.graph_info()?;
+        let inputs = self.graph.inputs().to_vec();
+        let outputs = self.graph.outputs().to_vec();
+        lower(&mut self.graph)?;
+        if self.graph.inputs() != inputs
+            || self.graph.outputs() != outputs
+            || self.graph_info()? != interface
+        {
+            return Err(invalid(
+                "lowering changed public port identity; supply an explicit graph remap",
+            )
+            .into());
+        }
+        self.validate_local_contract("lowered component")?;
+        Ok(self)
     }
 
     /// Replace the graph after a rewrite. Every public value and parameter
@@ -158,6 +179,21 @@ impl ComponentArtifact {
 
     pub fn state_groups(&self) -> &[DecoderStateGroup] {
         &self.state_groups
+    }
+
+    pub(crate) fn cascade_local_state_groups(&mut self) {
+        let groups: BTreeSet<_> = self
+            .state_groups
+            .iter()
+            .map(|group| group.name.clone())
+            .collect();
+        for group in &mut self.state_groups {
+            group.capabilities.cascade = groups
+                .iter()
+                .filter(|name| **name != group.name)
+                .cloned()
+                .collect();
+        }
     }
 
     pub fn parameters(&self) -> &BTreeMap<ValueId, TensorBinding> {

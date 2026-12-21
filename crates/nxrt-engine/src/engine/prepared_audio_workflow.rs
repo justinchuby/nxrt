@@ -799,16 +799,16 @@ pub(super) fn build(
         ),
         (
             "encoder",
-            &encoder.artifact.graph,
-            encoder.state_groups.as_slice(),
+            encoder.artifact.graph(),
+            encoder.artifact.state_groups(),
         ),
         (
             "codec",
-            &codec.artifact.graph,
-            codec.state_groups.as_slice(),
+            codec.artifact.graph(),
+            codec.artifact.state_groups(),
         ),
-        ("depthformer", &depth.pass.graph, &[][..]),
-        ("feedback", &depth.feedback.graph, &[][..]),
+        ("depthformer", depth.pass.graph(), &[][..]),
+        ("feedback", depth.feedback.graph(), &[][..]),
         ("embedding", embedding, &[][..]),
         ("text_head", text_head, &[][..]),
     ] {

@@ -196,10 +196,10 @@ fn run_vision_case(
                     && matches!(n.attr("end"), Some(nxrt_ir::Attribute::Int(1))))
         );
     }
-    check_attention_graph(name, &built.model.artifact.graph);
+    check_attention_graph(name, built.model.artifact.graph());
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(
-            built.model.artifact.graph,
+            built.model.artifact.into_parts().0,
             vec![KeyedWeightFile::gguf_source(source)],
         )
         .external_weight_mapping_admission(policy)
@@ -406,7 +406,7 @@ fn check_windowed_vision(b: &MmprojBuilder, patch: usize, projection: usize) {
         assert_eq!(rows, grid.merged_feature_count());
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(
-                built.artifact.graph,
+                built.artifact.into_parts().0,
                 vec![KeyedWeightFile::gguf_source(declared.clone())],
             )
             .external_weight_mapping_admission(policy.clone())
@@ -536,7 +536,7 @@ fn check_windowed_vision(b: &MmprojBuilder, patch: usize, projection: usize) {
             assert_eq!(artifact.patch_rows, grid.merged_feature_count());
             let mut session = InferenceSession::builder()
                 .model_graph_with_keyed_weights(
-                    artifact.artifact.graph,
+                    artifact.artifact.into_parts().0,
                     vec![KeyedWeightFile::gguf_source(source.clone())],
                 )
                 .external_weight_mapping_admission(policy.clone())
@@ -746,7 +746,7 @@ fn windowed_vision_matches_an_asymmetric_scalar_oracle() {
     let image = Tensor::from_f32(&[1, 3, HEIGHT, WIDTH], &pixels).unwrap();
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(
-            built.artifact.graph,
+            built.artifact.into_parts().0,
             vec![KeyedWeightFile::gguf_source(mapped)],
         )
         .external_weight_mapping_admission(policy)
@@ -869,7 +869,7 @@ fn original_omni_weights_project_encoded_rectangles_on_native_cpu() {
         let tensor = Tensor::from_f32(&shape, &pixels).unwrap();
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(
-                built.artifact.graph,
+                built.artifact.into_parts().0,
                 vec![KeyedWeightFile::gguf_source(mapped.clone())],
             )
             .external_weight_mapping_admission(policy.clone())
@@ -1129,7 +1129,7 @@ fn vision_mmproj_families_execute_on_native_cpu() {
         assert!(vision.unpadded.is_some());
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(
-                vision.model.artifact.graph,
+                vision.model.artifact.into_parts().0,
                 vec![KeyedWeightFile::gguf_source(source)],
             )
             .external_weight_mapping_admission(policy)
@@ -1350,7 +1350,7 @@ fn vision_mmproj_families_execute_on_native_cpu() {
         );
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(
-                built.model.artifact.graph,
+                built.model.artifact.into_parts().0,
                 vec![KeyedWeightFile::gguf_source(source)],
             )
             .external_weight_mapping_admission(policy)
@@ -1422,7 +1422,7 @@ fn run_audio_case_for(
     assert_eq!(built.model.projected_width, proj_dim, "{name} proj dim");
 
     if matches!(name, "ultravox" | "meralion") {
-        let nodes = built.model.artifact.graph.nodes();
+        let nodes = built.model.artifact.graph().nodes();
         assert_eq!(nodes.values().filter(|n| n.op_type == "Mod").count(), 1);
         assert!(
             nodes
@@ -1433,10 +1433,10 @@ fn run_audio_case_for(
             && matches!(n.attr("start"), Some(nxrt_ir::Attribute::Int(1)))
             && matches!(n.attr("end"), Some(nxrt_ir::Attribute::Int(2)))));
     }
-    check_attention_graph(name, &built.model.artifact.graph);
+    check_attention_graph(name, built.model.artifact.graph());
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(
-            built.model.artifact.graph,
+            built.model.artifact.into_parts().0,
             vec![KeyedWeightFile::gguf_source(source)],
         )
         .external_weight_mapping_admission(policy)
@@ -1679,7 +1679,7 @@ fn qwen2a_fixed_mel_projector_matches_scalar_oracle_and_counts() {
         assert_eq!(built.projected_frames, expected.len());
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(
-                built.model.artifact.graph,
+                built.model.artifact.into_parts().0,
                 vec![KeyedWeightFile::gguf_source(source.clone())],
             )
             .external_weight_mapping_admission(policy.clone())
@@ -1767,7 +1767,7 @@ fn original_qwen2a_weights_project_fixed_mel_frames_on_native_cpu() {
                 .unwrap();
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(
-                built.model.artifact.graph,
+                built.model.artifact.into_parts().0,
                 vec![KeyedWeightFile::gguf_source(source.clone())],
             )
             .external_weight_mapping_admission(policy.clone())
@@ -1889,7 +1889,7 @@ fn audio_mmproj_families_execute_on_native_cpu() {
         let built = audio_mmproj::build(&idx, opts()).unwrap();
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(
-                built.model.artifact.graph,
+                built.model.artifact.into_parts().0,
                 vec![KeyedWeightFile::gguf_source(source)],
             )
             .external_weight_mapping_admission(policy)
@@ -2165,7 +2165,10 @@ fn dual_modality_dynamic_feature_splice_preserves_order_and_decode_zero_copy() {
         )
         .unwrap();
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf_source(source)])
+        .model_graph_with_keyed_weights(
+            built.into_parts().0,
+            vec![KeyedWeightFile::gguf_source(source)],
+        )
         .external_weight_mapping_admission(policy)
         .device(DevicePreference::Cpu)
         .option("optimization", "none")
@@ -2291,7 +2294,7 @@ fn original_vision_ane_matches_native_cpu() {
         let builder = || {
             InferenceSession::builder()
                 .model_graph_with_keyed_weights(
-                    built.model.artifact.graph.clone(),
+                    built.model.artifact.graph().clone(),
                     vec![KeyedWeightFile::gguf_source(source.clone())],
                 )
                 .external_weight_mapping_admission(policy.clone())

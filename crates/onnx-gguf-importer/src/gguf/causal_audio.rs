@@ -469,7 +469,6 @@ pub fn build_encoder(
         final_norm,
         connector_norm,
         connector,
-        sources: sources.all.into_values().collect(),
     }
     .build(options.limits)
 }

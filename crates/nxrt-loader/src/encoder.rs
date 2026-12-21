@@ -278,6 +278,14 @@ pub fn encode_model_with_external_data(
     model: &Model,
     locations: &std::collections::BTreeMap<PathBuf, String>,
 ) -> Result<Vec<u8>, LoaderError> {
+    let unique = locations
+        .values()
+        .collect::<std::collections::BTreeSet<_>>();
+    if unique.len() != locations.len() {
+        return Err(LoaderError::GraphBuild(
+            "multiple original external files share one package location; choose distinct locations to retain each original byte range".into(),
+        ));
+    }
     let weights = model.weights.ok_or_else(|| LoaderError::GraphBuild(
         "external-data export requires an admitted WeightStore; attach the original backing owner to the model".into()
     ))?;

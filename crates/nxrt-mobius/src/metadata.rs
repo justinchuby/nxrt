@@ -47,6 +47,17 @@ pub fn declare_decoder_metadata(
     metadata: InferenceMetadata,
     special_tokens: &TokenFacts,
 ) -> Result<InferenceMetadata> {
+    if let Some(port) = decoder
+        .state_groups
+        .iter()
+        .flat_map(|group| &group.ports)
+        .find(|port| port.initializer.is_none())
+    {
+        return Err(invalid(format_args!(
+            "authored state input {:?} has no literal initializer; provide the complete workflow with an explicit caller or graph initializer",
+            port.input
+        )));
+    }
     let max_sequence_length = metadata
         .model
         .as_ref()

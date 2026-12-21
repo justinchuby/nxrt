@@ -215,11 +215,44 @@ impl<W: InitializerResolver> ModelAssembly<W> {
 
 fn validate_initializers(id: &str, graph: &Graph, owner: &impl InitializerResolver) -> Result<()> {
     for (&value, weight) in graph.initializers() {
-        let name = graph
-            .try_value(value)
-            .and_then(|value| value.name.as_deref());
+        let declaration = graph.try_value(value).ok_or_else(|| {
+            invalid(format_args!(
+                "component {id:?} has an initializer for absent value {value:?}"
+            ))
+        })?;
+        let name = declaration.name.as_deref();
+        if declaration
+            .tensor_dtype()
+            .is_some_and(|dtype| dtype != weight.dtype())
+            || declaration.tensor_shape().is_some_and(|shape| {
+                shape.len() != weight.dims().len()
+                    || shape.iter().zip(weight.dims()).any(|(axis, size)| {
+                        axis.as_static().is_some_and(|expected| expected != *size)
+                    })
+            })
+        {
+            return Err(invalid(format_args!(
+                "component {id:?} initializer {name:?} ({value:?}) storage {:?} {:?} disagrees with graph dtype {:?}, shape {:?}",
+                weight.dtype(),
+                weight.dims(),
+                declaration.tensor_dtype(),
+                declaration.tensor_shape()
+            )));
+        }
         match weight {
-            WeightRef::Inline(_) => {}
+            WeightRef::Inline(tensor) => {
+                let valid = if tensor.dtype == DataType::String {
+                    tensor.checked_numel() == Some(tensor.strings.len())
+                } else {
+                    tensor.checked_expected_bytes() == Some(tensor.data.len())
+                };
+                if !valid {
+                    return Err(invalid(format_args!(
+                        "component {id:?} inline initializer {name:?} ({value:?}) has incomplete payload for {:?} {:?}",
+                        tensor.dtype, tensor.dims
+                    )));
+                }
+            }
             WeightRef::Unresolved { .. } => {
                 return Err(invalid(format_args!(
                     "component {id:?} initializer {name:?} ({value:?}) has no resolved source; bind the original keyed weight before assembly"
@@ -248,6 +281,9 @@ fn validate_initializers(id: &str, graph: &Graph, owner: &impl InitializerResolv
     }
     for child in graph.subgraphs().values() {
         validate_initializers(id, child, owner)?;
+    }
+    for function in graph.model_functions.values() {
+        validate_initializers(id, &function.body, owner)?;
     }
     for node in graph.nodes().values() {
         for attribute in node.attributes.values() {
@@ -280,6 +316,20 @@ pub fn finalize_metadata<'a>(
             return Err(invalid(format_args!("duplicate component {name:?}")));
         }
     }
+    if let Some(tokenizer) = metadata
+        .package
+        .as_ref()
+        .and_then(|package| package.tokenizer.as_ref())
+    {
+        for asset in &tokenizer.artifacts {
+            if !has_asset(&asset.location) {
+                return Err(invalid(format_args!(
+                    "tokenizer requires missing asset {:?}",
+                    asset.location
+                )));
+            }
+        }
+    }
     if let Some(pipeline) = metadata.pipeline.as_mut() {
         pipeline.workflow.expand_state_groups().map_err(invalid)?;
         for workflow in pipeline.additional_workflows.values_mut() {
@@ -287,21 +337,17 @@ pub fn finalize_metadata<'a>(
                 .expand_state_groups_with_registry(Some(&mut pipeline.workflow.components))
                 .map_err(invalid)?;
         }
-        if let Some(tokenizer) = metadata
-            .package
-            .as_ref()
-            .and_then(|package| package.tokenizer.as_ref())
-        {
-            for asset in &tokenizer.artifacts {
-                if !has_asset(&asset.location) {
-                    return Err(invalid(format_args!(
-                        "tokenizer requires missing asset {:?}",
-                        asset.location
-                    )));
-                }
-            }
-        }
         for (name, component) in pipeline.workflow.components.iter() {
+            if let ComponentImplementation::Adapter {
+                artifact: Some(path),
+                ..
+            } = &component.implementation
+                && !has_asset(path)
+            {
+                return Err(invalid(format_args!(
+                    "adapter component {name:?} requires missing asset {path:?}"
+                )));
+            }
             if matches!(
                 component.implementation,
                 ComponentImplementation::Graph | ComponentImplementation::Onnx { .. }

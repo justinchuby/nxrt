@@ -224,7 +224,7 @@ fn attach_windowed_span(
     let producer = nxrt_metadata::decoder_workflow::EmbeddingProducer {
         name: "embedding".into(),
         component: component(
-            &embedding.graph,
+            embedding.graph(),
             "input_preparation",
             &["token_ids", "inputs_embeds"],
         )?,
@@ -255,7 +255,7 @@ fn attach_windowed_span(
     )?;
     workflow.inputs.remove("application.position_ids");
     let embedding = NativeComponentGraph {
-        graph: embedding.graph,
+        graph: embedding.into_parts().0,
         weights: imported.keyed_files.clone(),
     };
     let component = &workflow.components["embedding"];
@@ -628,7 +628,7 @@ fn attach_multimodal(
     let producer = nxrt_metadata::decoder_workflow::EmbeddingProducer {
         name: "embedding".into(),
         component: component(
-            &embedding.graph,
+            embedding.graph(),
             "input_preparation",
             &["token_ids", "inputs_embeds", "position_ids"],
         )?,
@@ -693,7 +693,7 @@ fn attach_multimodal(
         },
     );
 
-    let mut empty_component = component(&empty_features.graph, "input_preparation", &[])?;
+    let mut empty_component = component(empty_features.graph(), "input_preparation", &[])?;
     empty_component
         .ports
         .outputs
@@ -706,7 +706,7 @@ fn attach_multimodal(
         (
             "empty_features".into(),
             NativeComponentGraph {
-                graph: empty_features.graph,
+                graph: empty_features.into_parts().0,
                 weights: vec![],
             },
         ),
@@ -720,7 +720,7 @@ fn attach_multimodal(
         (
             "embedding".into(),
             NativeComponentGraph {
-                graph: embedding.graph,
+                graph: embedding.into_parts().0,
                 weights: imported.keyed_files.clone(),
             },
         ),
@@ -796,7 +796,7 @@ fn attach_multimodal(
             },
         );
         let mut vision_component = component(
-            &vision.model.artifact.graph,
+            vision.model.artifact.graph(),
             "feature_encoding",
             &["pixel_values"],
         )?;
@@ -814,7 +814,7 @@ fn attach_multimodal(
         graphs.insert(
             "vision".into(),
             NativeComponentGraph {
-                graph: vision.model.artifact.graph,
+                graph: vision.model.artifact.into_parts().0,
                 weights: companion_files.clone(),
             },
         );
@@ -922,7 +922,7 @@ fn attach_multimodal(
             },
         );
         let mut audio_component = component(
-            &audio.model.artifact.graph,
+            audio.model.artifact.graph(),
             "feature_encoding",
             &["input_features"],
         )?;
@@ -940,7 +940,7 @@ fn attach_multimodal(
         graphs.insert(
             "audio".into(),
             NativeComponentGraph {
-                graph: audio.model.artifact.graph,
+                graph: audio.model.artifact.into_parts().0,
                 weights: companion_files,
             },
         );

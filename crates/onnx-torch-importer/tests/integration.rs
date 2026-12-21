@@ -393,6 +393,42 @@ fn dense_linear_opset29_preserves_parameters_and_native_results() {
             assert_eq!(output.dtype, DataType::Float32);
             assert_eq!(output.to_vec_f32(), expected);
         }
+        let always = import_pt2_bytes(
+            &pt2,
+            &ImportOptions {
+                metadata_policy: MetadataPolicy::Always,
+                artifact_name: Some("classifier.onnx".into()),
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+        let metadata = always.inference_metadata.as_ref().unwrap();
+        let workflow = &metadata.pipeline.as_ref().unwrap().workflow;
+        assert!(workflow.state.is_empty());
+        assert_eq!(
+            workflow.components["model"].implementation,
+            nxrt_metadata::ComponentImplementation::Onnx {
+                artifact: "classifier.onnx".into(),
+            },
+        );
+        assert!(
+            workflow.components["model"]
+                .ports
+                .outputs
+                .contains_key("output_0_out")
+        );
+        let embedded = always
+            .to_onnx_model()
+            .metadata
+            .metadata_props
+            .into_iter()
+            .find_map(|(name, value)| (name == "nxrt.inference_metadata").then_some(value))
+            .unwrap();
+        let parsed = parse_metadata(&embedded, Some("json")).unwrap();
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap(),
+            serde_json::to_value(metadata).unwrap()
+        );
     }
 }
 

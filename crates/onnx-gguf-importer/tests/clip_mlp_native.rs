@@ -66,7 +66,7 @@ fn clip_mlp_native_matches_actual_hf_all_saved_blocks_and_original_mapping() {
     );
     assert_eq!(product.image.mean, [0.; 3]);
     assert_eq!(product.image.std, [1.; 3]);
-    let graph = model.artifact.graph;
+    let (graph, _) = model.artifact.into_parts();
     let identity = source.mapping().identity();
     let pointer = source.mapping().bytes().as_ptr();
     let mut session = InferenceSession::builder()

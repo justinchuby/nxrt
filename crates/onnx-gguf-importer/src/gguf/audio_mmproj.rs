@@ -774,7 +774,7 @@ pub fn build(i: &GgufIndex<'_>, options: BuildOptions) -> Result<BuiltAudio> {
         max_nodes: options.max_nodes,
         max_inline_bytes: options.max_inline_bytes,
     })?;
-    package_functions::package_gguf_functions(&mut model.artifact.graph)?;
+    model.artifact = package_functions::package_component(model.artifact)?;
     Ok(BuiltAudio {
         model,
         audio: resolved.audio,
@@ -808,7 +808,7 @@ fn build_resolved_qwen2a(
         },
         Some(mel_frames),
     )?;
-    package_functions::package_gguf_functions(&mut model.artifact.graph)?;
+    model.artifact = package_functions::package_component(model.artifact)?;
     Ok(BuiltQwen2aAudio {
         model,
         projected_frames: qwen2a_projected_frames(mel_frames),
