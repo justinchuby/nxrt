@@ -205,6 +205,12 @@ pub trait OptimizationPass: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Request existing, trusted Reshape shape operands for closed-region
+    /// recognition. This evidence does not authorize removal or storage binding.
+    fn uses_owned_reshape_facts(&self) -> bool {
+        false
+    }
+
     /// Invariants that must hold after this pass. The default requires the
     /// graph to pass full structural validation (`Graph::validate`).
     fn postconditions(&self, graph: &Graph) -> Result<()> {

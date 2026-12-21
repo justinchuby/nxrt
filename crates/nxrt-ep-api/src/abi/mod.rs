@@ -75,8 +75,8 @@ mod weights;
 
 #[doc(hidden)]
 pub use device::{
-    DeviceReplayTurnOwner, OwnedPreparedDeviceReplayTurn, PreparedDeviceReplay,
-    PreparedDeviceReplayTurn,
+    AuthoredRecurrentReplace, DeviceReplayTurnOwner, OwnedPreparedDeviceReplayTurn,
+    PreparedDeviceReplay, PreparedDeviceReplayTurn, RecurrentReplaceRole,
 };
 pub use device::{
     PluginDeviceInput, PluginDeviceOutput, PluginDeviceTensor, PluginHardwareDevice,
