@@ -2,6 +2,17 @@
 #[cfg(any(target_vendor = "apple", test))]
 const MIN_PARALLEL_BYTES: usize = 4 << 20;
 
+#[derive(Clone, Copy)]
+pub(super) enum Tail {
+    Contiguous(*const u8),
+    // BSH source. Each destination row holds one batch/head pair.
+    Packed {
+        data: *const u8,
+        heads: usize,
+        tokens: usize,
+    },
+}
+
 pub(super) struct HostCopy {
     pub(super) src: *const u8,
     pub(super) dst: *mut u8,
@@ -9,13 +20,14 @@ pub(super) struct HostCopy {
     pub(super) bytes: usize,
     pub(super) src_stride: usize,
     pub(super) dst_stride: usize,
-    pub(super) tail: Option<*const u8>,
+    pub(super) tail: Option<Tail>,
 }
 
 impl HostCopy {
     // SAFETY: each source row and optional delta must be readable and
     // disjoint from its exclusively writable destination. The requested
-    // range must be a subset of 0..self.rows.
+    // range must be a subset of 0..self.rows. Packed tails require positive
+    // heads and tokens dividing rows and the per-row tail size respectively.
     unsafe fn run(&self, rows: std::ops::Range<usize>) {
         for i in rows {
             // SAFETY: the caller checked both row layouts and the delta extent.
@@ -24,7 +36,24 @@ impl HostCopy {
                 std::ptr::copy_nonoverlapping(self.src.add(i * self.src_stride), dst, self.bytes);
                 if let Some(tail) = self.tail {
                     let n = self.dst_stride - self.bytes;
-                    std::ptr::copy_nonoverlapping(tail.add(i * n), dst.add(self.bytes), n);
+                    let end = dst.add(self.bytes);
+                    match tail {
+                        Tail::Contiguous(data) => {
+                            std::ptr::copy_nonoverlapping(data.add(i * n), end, n)
+                        }
+                        Tail::Packed {
+                            data,
+                            heads,
+                            tokens,
+                        } => {
+                            let depth = n / tokens;
+                            let first = i / heads * tokens * heads + i % heads;
+                            for t in 0..tokens {
+                                let src = data.add((first + t * heads) * depth);
+                                std::ptr::copy_nonoverlapping(src, end.add(t * depth), depth);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -238,7 +267,7 @@ fn history_transfers_preserve_padding_and_append_per_head() {
                 bytes: width,
                 src_stride: stride,
                 dst_stride: width + 4,
-                tail: Some(delta.as_ptr()),
+                tail: Some(Tail::Contiguous(delta.as_ptr())),
             });
         }
         assert_eq!(independent_transfers(&copies), width >= 1024 * 1024);
@@ -259,4 +288,33 @@ fn history_transfers_preserve_padding_and_append_per_head() {
             assert_eq!(&padded[i * stride + width..(i + 1) * stride], &[0xff; 12]);
         }
     }
+}
+
+#[test]
+fn packed_append_interleaves_tokens_directly_into_each_batch_head() {
+    let history = [1u8, 2, 3, 4];
+    let data: Vec<u8> = (10..34).collect();
+    let mut dst = [0u8; 28];
+    let mut copy = HostCopy {
+        src: history.as_ptr(),
+        dst: dst.as_mut_ptr(),
+        rows: 4,
+        bytes: 1,
+        src_stride: 1,
+        dst_stride: 7,
+        tail: Some(Tail::Packed {
+            data: data.as_ptr(),
+            heads: 2,
+            tokens: 3,
+        }),
+    };
+    // SAFETY: four disjoint rows each hold one history byte and three two-byte tokens.
+    unsafe { copy_host(std::slice::from_mut(&mut copy)) };
+    assert_eq!(
+        dst,
+        [
+            1, 10, 11, 14, 15, 18, 19, 2, 12, 13, 16, 17, 20, 21, 3, 22, 23, 26, 27, 30, 31, 4, 24,
+            25, 28, 29, 32, 33
+        ]
+    );
 }
