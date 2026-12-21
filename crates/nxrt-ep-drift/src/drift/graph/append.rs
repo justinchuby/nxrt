@@ -7,12 +7,16 @@ use super::transfer::{HostCopy, Tail, copy_host};
 
 struct Port {
     input: usize,
-    output: usize,
     rows: usize,
-    depth: usize,
+    row_bytes: usize,
+    input_stride: Vec<i64>,
+    write: Option<Write>,
+}
+
+struct Write {
+    output: usize,
     dst: Vec<f32>,
     packed_heads: Option<usize>,
-    input_stride: Vec<i64>,
     output_stride: Vec<i64>,
 }
 pub(super) struct Bucket {
@@ -60,6 +64,94 @@ pub(super) fn block_geometry(graph: &Graph) -> Option<(usize, usize)> {
     (past > 0 && (2..=32).contains(&width)).then_some((past, width))
 }
 
+// A private Concat along the history axis is equivalent to the past
+// inputs of a read-only Attention. No cache writeback is observable.
+fn split_history(g: &Graph, joined: ValueId) -> Option<(ValueId, ValueId)> {
+    let concat = g.node(g.value(joined).producer()?);
+    let [Some(history), Some(delta)] = concat.inputs() else {
+        return None;
+    };
+    if !concat.is_default_domain()
+        || concat.op_type != "Concat"
+        || concat.attributes.len() != 1
+        || !matches!(concat.attr("axis")?.as_int()?, 2 | -2)
+        || g.uses(joined).len() != 1
+        || g.outputs().contains(&joined)
+        || !g.inputs().contains(history)
+        || g.outputs().contains(history)
+    {
+        return None;
+    }
+    Some((*history, *delta))
+}
+
+pub(super) fn read_geometry(g: &Graph) -> Option<(usize, usize)> {
+    let n = g.nodes().values().find(|n| half_attention::is_half(g, n))?;
+    let (history, delta) = split_history(g, n.inputs().get(1).copied().flatten()?)?;
+    let past = *logical_shape(g, history).ok()?.get(2)?;
+    let width = *logical_shape(g, delta).ok()?.get(2)?;
+    (past > 0 && (1..=32).contains(&width)).then_some((past, width))
+}
+
+// A length read may feed only a fixed-length position range. The
+// scalar conversion can precede the addition or follow it on both arms.
+fn positions_from_length(g: &Graph, shape: &Node, width: Option<usize>) -> Option<ValueId> {
+    let private = |n: &Node, kind: &str, uses: usize| {
+        let [Some(v)] = n.outputs() else { return None };
+        (n.is_default_domain()
+            && n.op_type == kind
+            && !g.outputs().contains(v)
+            && g.uses(*v).len() == uses)
+            .then_some(*v)
+    };
+    if shape.attr("start")?.as_int()? != 2 || shape.attr("end")?.as_int()? != 3 {
+        return None;
+    }
+    let scalar_first = width.is_some();
+    let length = private(shape, "Shape", if scalar_first { 1 } else { 2 })?;
+    let consumer = |v, kind: &str| {
+        g.uses(v).iter().find_map(|&(id, slot)| {
+            let node = g.node(id);
+            (node.op_type == kind && slot == 0).then_some(node)
+        })
+    };
+    let start = private(
+        consumer(length, "Squeeze")?,
+        "Squeeze",
+        if scalar_first { 2 } else { 1 },
+    )?;
+    let add = g.node(
+        g.uses(if scalar_first { start } else { length })
+            .iter()
+            .find(|(id, _)| g.node(*id).op_type == "Add")?
+            .0,
+    );
+    let sum = private(add, "Add", 1)?;
+    let (stop, count) = if let Some(width) = width {
+        (sum, width)
+    } else {
+        let [count] = *constant_i64(g, add, 1).ok()?.as_slice() else {
+            return None;
+        };
+        let count = usize::try_from(count).ok()?;
+        if !(1..=32).contains(&count) || add.inputs()[0] != Some(length) {
+            return None;
+        }
+        (private(consumer(sum, "Squeeze")?, "Squeeze", 1)?, count)
+    };
+    let range = consumer(start, "Range")?;
+    let [Some(positions)] = range.outputs() else {
+        return None;
+    };
+    (range.is_default_domain()
+        && range.inputs().get(1) == Some(&Some(stop))
+        && (count == 1 || constant_i64_tensor(g, range, 2, 0).ok()? == [1])
+        && g.value(*positions).dtype() == DataType::Int64
+        && !g.outputs().contains(positions)
+        && logical_shape(g, *positions).ok()? == [count])
+    .then_some(*positions)
+}
+
 impl Bucket {
     pub(super) fn build(
         parent: &SymbolicGraph,
@@ -84,6 +176,77 @@ impl Bucket {
         let mut result_ids = g.outputs().to_vec();
         for (id, node) in graph.nodes().iter() {
             if node.op_type != "Attention" || !node.is_default_domain() {
+                continue;
+            }
+            if half_attention::is_half(graph, node) {
+                if !half_attention::admits(graph, node)
+                    || !node
+                        .attributes
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "scale" | "softcap" | "softmax_precision"))
+                {
+                    return Ok(None);
+                }
+                let [Some(q), Some(k), Some(v)] = node.inputs() else {
+                    return Ok(None);
+                };
+                let mut args = vec![Some(*q), None, None, Some(mask), None, None];
+                for (slot, joined) in [(1, *k), (2, *v)] {
+                    let Some((x, delta)) = split_history(graph, joined) else {
+                        return Ok(None);
+                    };
+                    let shape = logical_shape(graph, x)?;
+                    let &[b, h, t, d] = shape.as_slice() else {
+                        return Ok(None);
+                    };
+                    if t != past
+                        || shape.contains(&0)
+                        || !d.is_multiple_of(2)
+                        || !matches!(
+                            parent.graph.value(x).shape().get(2),
+                            Some(nxrt_ir::Dim::Symbolic(_))
+                        )
+                        || logical_shape(graph, delta)? != [b, h, width, d]
+                        || logical_shape(graph, joined)? != [b, h, past + width, d]
+                        || graph.value(x).dtype() != graph.value(joined).dtype()
+                        || graph.value(delta).dtype() != graph.value(joined).dtype()
+                        || b.checked_mul(h)
+                            .and_then(|n| n.checked_mul(d))
+                            .and_then(|n| n.checked_mul(total))
+                            .is_none_or(|n| n > 32 * 1024 * 1024)
+                    {
+                        return Ok(None);
+                    }
+                    for (user, index) in graph.uses(x) {
+                        if Some(user) == graph.value(joined).producer() && index == 0 {
+                            continue;
+                        }
+                        let Some(pos) = positions_from_length(graph, graph.node(user), None) else {
+                            return Ok(None);
+                        };
+                        if range.replace(pos).is_some() {
+                            return Ok(None);
+                        }
+                    }
+                    let input = graph
+                        .inputs()
+                        .iter()
+                        .position(|&v| v == x)
+                        .expect("matched graph input");
+                    let xs = [b, h, cap, d];
+                    g.value_mut(x).set_shape(static_shape(xs));
+                    ports.push(Port {
+                        input,
+                        rows: b * h,
+                        row_bytes: d * 2,
+                        write: None,
+                        input_stride: compute_contiguous_strides(&xs)
+                            .map_err(|e| invalid(e.to_string()))?,
+                    });
+                    args[slot] = Some(delta);
+                    args[slot + 3] = Some(x);
+                }
+                g.set_node_inputs(id, args);
                 continue;
             }
             // Padding history to the bucket capacity shifts the local window
@@ -146,62 +309,11 @@ impl Bucket {
                     if user == id && slot as usize == i {
                         continue;
                     }
-                    let s = graph.node(user);
-                    if !s.is_default_domain()
-                        || s.op_type != "Shape"
-                        || s.attr("start").and_then(|a| a.as_int()) != Some(2)
-                        || s.attr("end").and_then(|a| a.as_int()) != Some(3)
-                    {
-                        return Ok(None);
-                    }
-                    let Some(v) = s.outputs()[0] else {
-                        return Ok(None);
-                    };
-                    let [(sq, 0)] = graph.uses(v)[..] else {
-                        return Ok(None);
-                    };
-                    let squeeze = graph.node(sq);
-                    if squeeze.op_type != "Squeeze" || !squeeze.is_default_domain() {
-                        return Ok(None);
-                    }
-                    let Some(p) = squeeze.outputs()[0] else {
-                        return Ok(None);
-                    };
-                    let uses = graph.uses(p);
-                    if uses.len() != 2
-                        || graph.outputs().contains(&p)
-                        || graph.outputs().contains(&v)
-                    {
-                        return Ok(None);
-                    }
-                    let Some(&(r, 0)) =
-                        uses.iter().find(|(n, _)| graph.node(*n).op_type == "Range")
+                    let Some(pos) = positions_from_length(graph, graph.node(user), Some(width))
                     else {
                         return Ok(None);
                     };
-                    let Some(&(a, _)) = uses.iter().find(|(n, _)| graph.node(*n).op_type == "Add")
-                    else {
-                        return Ok(None);
-                    };
-                    let add = graph.node(a);
-                    let rng = graph.node(r);
-                    let Some(end) = add.outputs()[0] else {
-                        return Ok(None);
-                    };
-                    let Some(pos) = rng.outputs()[0] else {
-                        return Ok(None);
-                    };
-                    if !rng.is_default_domain()
-                        || !add.is_default_domain()
-                        || graph.uses(end).as_slice() != [(r, 1)]
-                        || graph.outputs().contains(&end)
-                        || graph.outputs().contains(&pos)
-                        || logical_shape(graph, pos)? != [width]
-                        || (width > 1
-                            && constant_i64_tensor(graph, rng, 2, 0).ok().as_deref() != Some(&[1]))
-                        || graph.value(pos).dtype() != DataType::Int64
-                        || range.replace(pos).is_some()
-                    {
+                    if range.replace(pos).is_some() {
                         return Ok(None);
                     }
                 }
@@ -232,15 +344,17 @@ impl Bucket {
                 };
                 ports.push(Port {
                     input,
-                    output,
                     rows: b * h,
-                    depth: d,
-                    dst: vec![0.; b * h * width * d],
-                    packed_heads: (ys.len() == 3 && width > 1 && h > 1).then_some(h),
+                    row_bytes: d * 4,
                     input_stride: compute_contiguous_strides(&xs)
                         .map_err(|e| invalid(e.to_string()))?,
-                    output_stride: compute_contiguous_strides(&ys)
-                        .map_err(|e| invalid(e.to_string()))?,
+                    write: Some(Write {
+                        output,
+                        dst: vec![0.; b * h * width * d],
+                        packed_heads: (ys.len() == 3 && width > 1 && h > 1).then_some(h),
+                        output_stride: compute_contiguous_strides(&ys)
+                            .map_err(|e| invalid(e.to_string()))?,
+                    }),
                 });
             }
             let mut args = node.inputs().to_vec();
@@ -263,11 +377,12 @@ impl Bucket {
         ));
         let mut positions = Vec::new();
         if let Some(old) = range {
-            let replacement = if width == 1 {
+            let count = logical_shape(graph, old)?[0];
+            let replacement = if count == 1 {
                 pos
             } else {
-                positions.resize(width, 0);
-                let ids = g.create_value(DataType::Int64, static_shape([width]));
+                positions.resize(count, 0);
+                let ids = g.create_value(DataType::Int64, static_shape([count]));
                 ins.push(ids);
                 ids
             };
@@ -311,7 +426,7 @@ impl Bucket {
             .iter()
             .fold(self.kernel.repack_bytes, |sum, port| {
                 // Build checked this extent including the appended block.
-                sum.saturating_add(port.rows * (self.cap + self.width) * port.depth * 4)
+                sum.saturating_add(port.rows * (self.cap + self.width) * port.row_bytes)
             })
     }
 
@@ -345,8 +460,10 @@ impl Bucket {
             .map(|(_, s)| s.clone())
             .collect();
         for p in &self.ports {
-            out[p.output] = self.kernel.input_shapes[p.input].1.clone();
-            out[p.output][2] = past + self.width;
+            if let Some(w) = &p.write {
+                out[w.output] = self.kernel.input_shapes[p.input].1.clone();
+                out[w.output][2] = past + self.width;
+            }
         }
         out
     }
@@ -375,24 +492,38 @@ impl Bucket {
         self.populated = self.cap;
         for p in &mut self.ports {
             let x = &inputs[p.input];
-            let y = &outputs[p.output];
+            let (dtype, shape) = &self.kernel.input_shapes[p.input];
             x.validate()?;
-            y.validate()?;
-            let shape = &shapes[p.output];
-            if x.dtype != DataType::Float32
+            if x.dtype != *dtype
                 || x.is_absent()
-                || x.shape != [shape[0], shape[1], past, p.depth]
+                || x.shape != [shape[0], shape[1], past, shape[3]]
                 || !x.is_contiguous()
                 || !x.device.is_host_accessible()
-                || !y.is_contiguous()
-                || !y.device.is_host_accessible()
-                || y.shape != shapes[p.output]
-                || y.dtype != DataType::Float32
-                || y.is_absent()
             {
                 return Err(invalid(
-                    "Drift KV requires dense host FP32 past and present tensors",
+                    "Drift KV requires a dense host-accessible history matching the compiled dtype and logical length",
                 ));
+            }
+            if let Some(w) = &mut p.write {
+                let y = &outputs[w.output];
+                y.validate()?;
+                if !y.is_contiguous()
+                    || !y.device.is_host_accessible()
+                    || y.shape != shapes[w.output]
+                    || y.dtype != DataType::Float32
+                    || y.is_absent()
+                {
+                    return Err(invalid(
+                        "Drift KV requires a dense host FP32 present tensor matching the appended length",
+                    ));
+                }
+                outs[w.output] = TensorMut::new(
+                    DevicePtrMut(w.dst.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &self.kernel.output_shapes[w.output].1,
+                    &w.output_stride,
+                    host,
+                );
             }
             // Use the device's host-visible allocation directly. Its address
             // stays registered with the Metal backend across decode calls.
@@ -406,7 +537,7 @@ impl Bucket {
                 std::collections::hash_map::Entry::Vacant(v) => {
                     let mut buffer = exec
                         .device
-                        .allocate(p.rows * self.cap * p.depth * 4, true)?;
+                        .allocate(p.rows * self.cap * p.row_bytes, true)?;
                     buffer.host_bytes()?.fill(0);
                     v.insert(buffer)
                 }
@@ -416,8 +547,8 @@ impl Bucket {
                 // Never let a masked value from a longer request poison a new
                 // reduction with NaN, even when it has a zero attention score.
                 if past < populated {
-                    storage[(row * self.cap + past) * p.depth * 4
-                        ..(row * self.cap + populated) * p.depth * 4]
+                    storage[(row * self.cap + past) * p.row_bytes
+                        ..(row * self.cap + populated) * p.row_bytes]
                         .fill(0);
                 }
             }
@@ -426,25 +557,13 @@ impl Bucket {
                 src: x.data_ptr(),
                 dst,
                 rows: p.rows,
-                bytes: past * p.depth * 4,
-                src_stride: past * p.depth * 4,
-                dst_stride: self.cap * p.depth * 4,
+                bytes: past * p.row_bytes,
+                src_stride: past * p.row_bytes,
+                dst_stride: self.cap * p.row_bytes,
                 tail: None,
             });
-            feeds[p.input] = TensorView::new(
-                DevicePtr(dst.cast()),
-                DataType::Float32,
-                &self.kernel.input_shapes[p.input].1,
-                &p.input_stride,
-                host,
-            );
-            outs[p.output] = TensorMut::new(
-                DevicePtrMut(p.dst.as_mut_ptr().cast()),
-                DataType::Float32,
-                &self.kernel.output_shapes[p.output].1,
-                &p.output_stride,
-                host,
-            );
+            feeds[p.input] =
+                TensorView::new(DevicePtr(dst.cast()), *dtype, shape, &p.input_stride, host);
         }
         // SAFETY: validated contiguous inputs and private padded history.
         // Each input has one port and each history allocation stays live.
@@ -471,7 +590,7 @@ impl Bucket {
                 host,
             ));
         }
-        let position_shape = [self.width];
+        let position_shape = [self.positions.len()];
         if !self.positions.is_empty() {
             for (offset, value) in self.positions.iter_mut().enumerate() {
                 *value = (past + offset) as i64;
@@ -488,8 +607,9 @@ impl Bucket {
         self.kernel.execute(&feeds, &mut outs)?;
         let publish_start = graph_timer();
         for p in &self.ports {
-            let data = p.dst.as_ptr().cast();
-            let delta = match p.packed_heads {
+            let Some(w) = &p.write else { continue };
+            let data = w.dst.as_ptr().cast();
+            let delta = match w.packed_heads {
                 Some(heads) => Tail::Packed {
                     data,
                     heads,
@@ -497,7 +617,7 @@ impl Bucket {
                 },
                 None => Tail::Contiguous(data),
             };
-            let y = outputs[p.output].data_ptr_mut::<u8>();
+            let y = outputs[w.output].data_ptr_mut::<u8>();
             let storage = self
                 .kernel
                 .execution
@@ -511,9 +631,9 @@ impl Bucket {
                 src: storage.as_ptr(),
                 dst: y,
                 rows: p.rows,
-                bytes: past * p.depth * 4,
-                src_stride: self.cap * p.depth * 4,
-                dst_stride: (past + self.width) * p.depth * 4,
+                bytes: past * p.row_bytes,
+                src_stride: self.cap * p.row_bytes,
+                dst_stride: (past + self.width) * p.row_bytes,
                 tail: Some(delta),
             });
         }
@@ -523,7 +643,7 @@ impl Bucket {
             let history_bytes = self
                 .ports
                 .iter()
-                .map(|p| p.rows * past * p.depth * 4)
+                .map(|p| p.rows * past * p.row_bytes)
                 .sum::<usize>();
             eprintln!(
                 "drift-append-run past={past} history_bytes={history_bytes} stage_us={} run_us={} publish_us={}",
@@ -780,5 +900,138 @@ fn check_append(width: usize) -> anyhow::Result<()> {
     let next = cache.alternate.take().unwrap();
     cache.activate_bucket(next)?;
     assert!(cache.alternate.is_none());
+    Ok(())
+}
+
+#[cfg(test)]
+fn read_graph(dtype: DataType) -> Graph {
+    use nxrt_ir::{Attribute, Dim};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let t = Dim::Symbolic(g.intern_symbol("past"));
+    let total = Dim::Symbolic(g.intern_symbol("total"));
+    let q = g.create_value(dtype, static_shape([2, 4, 3, 4]));
+    let y = g.create_value(dtype, static_shape([2, 4, 3, 6]));
+    let mut ins = vec![q];
+    let mut args = vec![Some(q)];
+    for depth in [4, 6] {
+        let shape = |s| vec![Dim::Static(2), Dim::Static(2), s, Dim::Static(depth)];
+        let past = g.create_value(dtype, shape(t));
+        let delta = g.create_value(dtype, shape(Dim::Static(1)));
+        let joined = g.create_value(dtype, shape(total));
+        let mut concat = Node::new(
+            NodeId(0),
+            "Concat",
+            vec![Some(past), Some(delta)],
+            vec![joined],
+        );
+        concat.attributes.insert("axis".into(), Attribute::Int(2));
+        g.insert_node(concat);
+        ins.extend([past, delta]);
+        args.push(Some(joined));
+    }
+    g.insert_node(Node::new(NodeId(0), "Attention", args, vec![y]));
+    g.set_inputs(ins);
+    g.set_outputs(vec![y]);
+    g
+}
+
+#[test]
+fn only_private_history_concatenations_can_be_removed() {
+    let mut g = read_graph(DataType::BFloat16);
+    let past = g.inputs()[1];
+    let delta = g.inputs()[2];
+    let joined = g.node(g.uses(past)[0].0).outputs()[0].unwrap();
+    assert_eq!(split_history(&g, joined), Some((past, delta)));
+    g.add_output(joined);
+    assert!(split_history(&g, joined).is_none());
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_read_only_half_history_preserves_heads_and_rewinds() -> anyhow::Result<()> {
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .ok_or_else(|| anyhow::anyhow!("select a Metal backend"))?;
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    for dtype in [DataType::BFloat16, DataType::Float16] {
+        let encode = |v| {
+            if dtype == DataType::Float16 {
+                half::f16::from_f32(v).to_bits()
+            } else {
+                half::bf16::from_f32(v).to_bits()
+            }
+        };
+        let g = read_graph(dtype);
+        let kernel = prepare(backend.primitive_api.clone(), &g)?;
+        let symbolic = kernel
+            .as_ref()
+            .as_any()
+            .downcast_ref::<SymbolicGraph>()
+            .unwrap();
+        let mut executable = None;
+        for past in [3, 15, 1, 7] {
+            let shapes = [
+                [2, 4, 3, 4],
+                [2, 2, past, 4],
+                [2, 2, 1, 4],
+                [2, 2, past, 6],
+                [2, 2, 1, 6],
+            ];
+            let strides = shapes.map(|s| compute_contiguous_strides(&s).unwrap());
+            let data = shapes
+                .iter()
+                .enumerate()
+                .map(|(port, shape)| {
+                    (0..shape.iter().product::<usize>())
+                        .map(|i| {
+                            let head = i / (shape[2] * shape[3]);
+                            encode(match port {
+                                3 => head as f32,
+                                4 => head as f32 + 16.,
+                                _ => 0.,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            let feeds = data
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    TensorView::new(
+                        DevicePtr(v.as_ptr().cast()),
+                        dtype,
+                        &shapes[i],
+                        &strides[i],
+                        DeviceId::cpu(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut out = [0u16; 144];
+            let output = TensorMut::new(
+                DevicePtrMut(out.as_mut_ptr().cast()),
+                dtype,
+                &[2, 4, 3, 6],
+                &[72, 18, 6, 1],
+                DeviceId::cpu(),
+            );
+            kernel.execute(&feeds, &mut [output])?;
+            for (i, v) in out.into_iter().enumerate() {
+                let expected = (i / 36) as f32 + 16. / (past + 1) as f32;
+                assert_eq!(v, encode(expected), "{dtype:?} past {past} index {i}");
+            }
+            let cache = symbolic.specializations.lock().unwrap();
+            let bucket = cache.bucket.as_ref().unwrap();
+            let handle = bucket
+                .kernel
+                .execution
+                .lock()
+                .unwrap()
+                .executable
+                .handle
+                .ptr();
+            assert_eq!(*executable.get_or_insert(handle), handle);
+        }
+    }
     Ok(())
 }
