@@ -45,6 +45,9 @@ pub struct GgufImportPolicy {
     /// Opt in to a Native CPU windowed-image worker with this combined Host KV
     /// payload ceiling. The ordinary GGUF workflows do not select this mode.
     pub windowed_image_max_peak_kv_bytes: Option<NonZeroUsize>,
+    /// Opt in to one encoded audio window on Native CPU with this combined Host KV ceiling.
+    /// Requires the original `hf_config`, `audio_processor` source role and mmproj.
+    pub single_window_audio_max_peak_kv_bytes: Option<NonZeroUsize>,
     /// Opt in, through the Engine API only, to disposable eager Native CUDA
     /// image generation with this logical Device KV payload ceiling. Actual
     /// Device allocations remain charged by the Native CUDA governor.
@@ -66,6 +69,7 @@ impl Default for GgufImportPolicy {
             cache_type_k: None,
             cache_type_v: None,
             windowed_image_max_peak_kv_bytes: None,
+            single_window_audio_max_peak_kv_bytes: None,
             windowed_cuda_image_max_peak_kv_bytes: None,
             graph_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
             header_bytes: DEFAULT_GGUF_HEADER_BYTES,

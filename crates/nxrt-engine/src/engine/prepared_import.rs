@@ -545,6 +545,14 @@ impl PreparedModel {
         config: &EngineConfig,
         provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<()> {
+        let audio_limit = validate_single_window_audio_policy(config)?;
+        ensure!(
+            self.import()
+                .and_then(|imported| imported.windowed_audio.as_ref())
+                .map(|worker| worker.peak_kv_bytes())
+                == audio_limit,
+            "single-window CPU audio policy changed after preparation; prepare the matching source and Host KV limit again"
+        );
         let windowed_peak_kv_bytes = config.gguf_import.windowed_image_peak_kv_bytes()?;
         #[cfg(not(feature = "native-cuda"))]
         ensure!(
@@ -874,6 +882,49 @@ fn validate_configured_cuda_gguf_policy(config: &EngineConfig) -> anyhow::Result
     super::governor::validate_configured_cuda_options(config)
 }
 
+const WINDOWED_AUDIO_PROCESSOR: &str = "audio_processor";
+
+fn validate_single_window_audio_policy(
+    config: &EngineConfig,
+) -> anyhow::Result<Option<std::num::NonZeroUsize>> {
+    let policy = &config.gguf_import;
+    let Some(limit) = policy.single_window_audio_max_peak_kv_bytes else {
+        return Ok(None);
+    };
+    ensure!(
+        config.decode_backend == EngineDecodeBackend::Native
+            && matches!(config.native_device, Some(crate::NativeDecodeDevice::Cpu))
+            && config.mmproj.is_some()
+            && policy.hf_config.is_some()
+            && policy.auxiliary_configs.len() == 1
+            && policy
+                .auxiliary_configs
+                .contains_key(WINDOWED_AUDIO_PROCESSOR),
+        "single-window encoded audio requires explicit Native CPU, the original mmproj, hf_config thinker JSON, and the sole audio_processor source role"
+    );
+    ensure!(
+        policy.windowed_image_peak_kv_bytes()?.is_none()
+            && policy.cache_types()
+                == (
+                    super::ImportedKvStorage::Float32,
+                    super::ImportedKvStorage::Float32
+                )
+            && !policy.fixed_attention
+            && config.native_decode_batch.unwrap_or(1) == 1
+            && config.startup_lora.is_empty()
+            && config.draft_model.is_none()
+            && matches!(config.speculative_mode, crate::SpeculativeMode::None)
+            && config.host_placement.is_none()
+            && config.host_prefill.is_none()
+            && config.fixed_pipeline.is_none()
+            && config.native_shared_kv_axes.is_none()
+            && config.native_state_files == crate::NativeStateFilePolicy::Disabled
+            && matches!(config.kv_connector.backend, crate::KvConnectorBackend::Null),
+        "single-window CPU audio needs one FP32 append-KV decoder without image policy, speculation, adapters, split placement, snapshots or KV connectors"
+    );
+    Ok(Some(limit))
+}
+
 fn validate_prepared_gguf_cuda_request(
     device: &crate::NativeDecodeDevice,
     configured_ordinal: Option<u32>,
@@ -1056,6 +1107,7 @@ pub(crate) struct PreparedImport {
     pub(super) image_geometry: Option<ImageInputContract>,
     pub(super) audio_geometry: Option<PreparedAudioGeometry>,
     pub(super) windowed_image: Option<crate::multimodal::windowed_image::WindowedImageWorker>,
+    pub(super) windowed_audio: Option<crate::multimodal::windowed_audio::WindowedAudioWorker>,
     fixed_attention: bool,
     pub(super) residuals: Vec<nxrt_ir::ValueId>,
     kv_storage: (super::ImportedKvStorage, super::ImportedKvStorage),
@@ -1109,6 +1161,7 @@ impl PreparedImport {
             "bare GGUF source '{}' requires Native graph import with original Host source ownership; ORT is an explicit reference backend and cannot consume this admitted keyed-source capability",
             path.display()
         );
+        let single_window_audio = validate_single_window_audio_policy(config)?;
         let retained_amd = RetainedAmdGgufAdmission::prepare(config)?;
         let explicit_cuda =
             if let Some(crate::NativeDecodeDevice::Cuda { index }) = config.native_device {
@@ -1218,11 +1271,9 @@ impl PreparedImport {
                     format!("index mmproj companion {}", selection.anchor().display())
                 })?;
                 super::gguf_sources::validate_source_order(selection, &group)?;
-                // Explicit windowed input selects only the checked vision
-                // role. The automatic path must still reject unsupported
-                // audio in a legacy combined companion.
-                let frontend = windowed_peak_kv_bytes
-                    .is_none()
+                // Explicit windowed workers resolve their own checked role.
+                // Automatic admission still refuses unsupported legacy audio.
+                let frontend = (windowed_peak_kv_bytes.is_none() && single_window_audio.is_none())
                     .then(|| gguf::mmproj_frontend(&group.index().index))
                     .transpose()
                     .with_context(|| {
@@ -1239,7 +1290,9 @@ impl PreparedImport {
             Some(gguf::MmprojFrontend::RealtimeAudio)
         );
         let selections = config_selections(policy)?;
-        super::prepared_audio::validate_config_roles(&selections, audio_frontend)?;
+        if single_window_audio.is_none() {
+            super::prepared_audio::validate_config_roles(&selections, audio_frontend)?;
+        }
         let mut config_sources = std::collections::BTreeMap::new();
         let mut parsed_configs = std::collections::BTreeMap::new();
         for (role, path) in selections {
@@ -1419,12 +1472,50 @@ impl PreparedImport {
             max_nodes: config.onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: policy.graph_bytes.get(),
         };
-        let decoder_config = if audio_frontend {
+        let windowed_audio_recipe = single_window_audio
+            .map(|limit| {
+                use nxrt_mobius::gguf::audio_mmproj::Qwen2aWindowRecipe;
+                let companion = companion_group
+                    .as_ref()
+                    .context("missing admitted audio projector")?;
+                let processor = parsed_configs
+                    .get(WINDOWED_AUDIO_PROCESSOR)
+                    .context("missing admitted audio processor")?;
+                let thinker = parsed_configs
+                    .get(HF_CONFIG)
+                    .context("missing admitted thinker config")?;
+                let analysis_cap = std::num::NonZeroUsize::new(
+                    config.audio_decode_limits.max_decoded_bytes.get() / size_of::<f32>(),
+                )
+                .context("audio PCM byte budget cannot admit a preprocessing element")?;
+                let recipe = Qwen2aWindowRecipe::resolve(
+                    &companion.0.index().index,
+                    processor,
+                    thinker,
+                    gguf::clip::BuildOptions {
+                        max_layers: options.max_layers,
+                        max_tensors: options.max_tensors,
+                        max_nodes: options.max_nodes,
+                        max_inline_bytes: options.max_inline_bytes,
+                    },
+                    analysis_cap,
+                )
+                .context(
+                    "admit the original projector with its explicit single-window audio sources",
+                )?;
+                Ok::<_, anyhow::Error>((
+                    recipe,
+                    Qwen2aWindowRecipe::audio_token_ids(thinker)?,
+                    limit,
+                ))
+            })
+            .transpose()?;
+        let decoder_config = if audio_frontend || single_window_audio.is_some() {
             None // The selected audio frontend consumes the entire original Omni config.
         } else {
             parsed_configs.get(HF_CONFIG)
         };
-        let module = if windowed_peak_kv_bytes.is_some() {
+        let module = if windowed_peak_kv_bytes.is_some() || single_window_audio.is_some() {
             gguf::resolve_mrope(&group, options)
         } else {
             gguf::resolve(&group, options, decoder_config)
@@ -1525,6 +1616,7 @@ impl PreparedImport {
                 image_geometry: None,
                 audio_geometry: None,
                 windowed_image: None,
+                windowed_audio: None,
                 adapter_product: None,
                 directory,
                 metadata,
@@ -1610,6 +1702,7 @@ impl PreparedImport {
                 image_geometry: None,
                 audio_geometry: None,
                 windowed_image: None,
+                windowed_audio: None,
                 adapter_product: None,
                 directory,
                 metadata,
@@ -1886,6 +1979,7 @@ impl PreparedImport {
             image_geometry: None,
             audio_geometry: None,
             windowed_image: None,
+            windowed_audio: None,
             adapter_product,
             directory,
             metadata,
@@ -1912,7 +2006,24 @@ impl PreparedImport {
         };
         if let Some((group, frontend)) = companion_group {
             let product = paired_product.context("paired task graph was not retained")?;
-            if let Some(max_peak_kv_bytes) = windowed_peak_kv_bytes {
+            if let Some((recipe, tokens, limit)) = windowed_audio_recipe {
+                let worker = crate::multimodal::windowed_audio::WindowedAudioWorker::new(
+                    recipe,
+                    group.keyed_files(),
+                    tokens,
+                    &imported.tokenizer,
+                    &product,
+                    limit,
+                    config,
+                )?;
+                super::prepared_image::attach_windowed_audio(
+                    &mut imported,
+                    product,
+                    metadata_document,
+                    worker,
+                    config,
+                )?;
+            } else if let Some(max_peak_kv_bytes) = windowed_peak_kv_bytes {
                 let worker = crate::multimodal::windowed_image::WindowedImageWorker::new(
                     &group,
                     crate::multimodal::windowed_image::WindowedImageOptions {

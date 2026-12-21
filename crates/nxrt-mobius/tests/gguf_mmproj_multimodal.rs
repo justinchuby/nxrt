@@ -1578,6 +1578,7 @@ fn qwen2a_fixed_mel_projector_matches_scalar_oracle_and_counts() {
         error.to_string().contains("exact feature counts"),
         "{error}"
     );
+    qwen2a_encoded_contract::exercise_synthetic_cpu_recipe(&index, &source, &policy).unwrap();
     for (file, key, shape) in [
         ("extra-norm.gguf", "a.blk.0.norm_out.weight", &[2][..]),
         ("extra-conv.gguf", "a.blk.0.conv_dw.weight", &[2, 1, 3][..]),

@@ -13,10 +13,12 @@ enum NativePipelineCache {
 struct NativePipelineInvocation<'a> {
     request: PipelineGenerateRequest,
     cache: NativePipelineCache,
-    windowed: Option<(
-        usize,
-        crate::multimodal::windowed_image::WindowedTurnFeatures<'a>,
-    )>,
+    windowed: Option<(usize, WindowedInput<'a>)>,
+}
+
+enum WindowedInput<'a> {
+    Image(crate::multimodal::windowed_image::WindowedTurnFeatures<'a>),
+    Audio(crate::multimodal::windowed_audio::AudioTurn<'a>),
 }
 
 impl NativePipelineCache {
@@ -497,6 +499,80 @@ impl Engine {
         )
     }
 
+    /// Run one stateless, pretokenized encoded-audio request on an explicitly
+    /// prepared Native CPU worker. Keep the original opener and closer around
+    /// `insertion` and omit the placeholder; feature and position inputs are
+    /// produced by this invocation, not supplied by the caller.
+    pub fn generate_single_window_audio_cpu(
+        &mut self,
+        mut request: GenerateRequest,
+        encoded: &[u8],
+        insertion: usize,
+        control: Option<crate::GenerationControl>,
+    ) -> anyhow::Result<GenerateResult> {
+        use nxrt_memory_governor::MemoryGovernor;
+
+        self.workflow.require_execution_admitted()?;
+        let prepared = self
+            ._prepared_model
+            .clone()
+            .context("missing prepared Native CPU audio model")?;
+        let imported = prepared
+            .import()
+            .context("single-window CPU audio needs original paired GGUF sources")?;
+        let worker = imported.windowed_audio.as_ref()
+            .context("prepare the source with single_window_audio_max_peak_kv_bytes and its original audio config roles")?;
+        request.options.validate()?;
+        self.validate_adapter_request(&request.options)?;
+        anyhow::ensure!(
+            matches!(
+                request.options.speculative_mode,
+                None | Some(SpeculativeMode::None)
+            ) && request.options.num_speculative_tokens.is_none()
+                && request.options.semantic_prefix_len.is_none(),
+            "single-window CPU audio is stateless and cannot use speculation or a retained semantic prefix"
+        );
+        anyhow::ensure!(
+            self.native_active_session.is_none()
+                || self.native_active_session == self.native_default_session,
+            "single-window CPU audio cannot replace an active named decoder owner"
+        );
+        if let Some(control) = &control {
+            control.check(crate::GenerationBoundary::BeforeWorkflowNode)?;
+        }
+        let native = self
+            .native_session
+            .as_mut()
+            .context("missing Native CPU audio decoder")?;
+        anyhow::ensure!(
+            native.supports_past_snapshots(),
+            "single-window CPU audio needs a restorable Host-owned decoder"
+        );
+        let retained = native.past_snapshot_bytes()?;
+        let (prompt_rows, audio) = worker.plan(
+            &mut request,
+            encoded,
+            insertion,
+            &imported.tokenizer,
+            retained,
+            self.governor
+                .memory()
+                .available(nxrt_memory_api::Tier::Host),
+        )?;
+        self.generate_native_cold_with_callback_with_bound_adapters(
+            request.clone(),
+            ToolCallPolicy::Disabled,
+            control.as_ref(),
+            None,
+            None,
+            Some(NativePipelineInvocation {
+                request: PipelineGenerateRequest::new(request),
+                cache: NativePipelineCache::StatelessMediaHost,
+                windowed: Some((prompt_rows, WindowedInput::Audio(audio))),
+            }),
+        )
+    }
+
     /// Execute a model-bound image on a dedicated strict eager Native CUDA
     /// decoder. The CPU produces embeddings and positions for the existing
     /// eager input bridge; the Device allocator governs KV. No reusable state
@@ -646,7 +722,7 @@ impl Engine {
             Some(NativePipelineInvocation {
                 request,
                 cache,
-                windowed: Some((prompt_rows, features)),
+                windowed: Some((prompt_rows, WindowedInput::Image(features))),
             }),
         )
     }
@@ -902,29 +978,45 @@ impl Engine {
             // Both the scheduler slot and the original owner's undo are held.
             // The projector uses its own session and cannot mutate the decoder.
             let project = (|| {
-                if planned.has_image()
-                    && let Some(control) = control
-                {
-                    control.check(crate::GenerationBoundary::BeforeImageProjection)?;
-                }
                 let request = pipeline_request
                     .as_mut()
                     .context("windowed worker lost its bound workflow request")?;
-                let worker = self
-                    ._prepared_model
-                    .as_ref()
-                    .and_then(|prepared| prepared.import())
-                    .and_then(|imported| imported.windowed_image.as_ref())
-                    .context("windowed CPU worker lost its prepared projector")?;
-                let features = worker.project(planned, || {
+                let cpu = || {
                     let resources = self
                         .governor
                         .managed_cpu_memory_resources(Default::default())?;
                     Ok(Arc::new(
                         nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)?,
                     ))
-                })?;
-                request.inputs.insert("image.features".into(), features);
+                };
+                match planned {
+                    WindowedInput::Image(image) => {
+                        if image.has_image()
+                            && let Some(control) = control
+                        {
+                            control.check(crate::GenerationBoundary::BeforeImageProjection)?;
+                        }
+                        let worker = self
+                            ._prepared_model
+                            .as_ref()
+                            .and_then(|prepared| prepared.import())
+                            .and_then(|imported| imported.windowed_image.as_ref())
+                            .context("windowed CPU worker lost its prepared projector")?;
+                        request
+                            .inputs
+                            .insert("image.features".into(), worker.project(image, cpu)?);
+                    }
+                    WindowedInput::Audio(audio) => {
+                        if let Some(control) = control {
+                            control.check(crate::GenerationBoundary::BeforeAudioProjection)?;
+                        }
+                        let output = audio.project(&cpu()?)?;
+                        if let Some(control) = control {
+                            control.check(crate::GenerationBoundary::AfterAudioProjection)?;
+                        }
+                        audio.bind(output, request)?;
+                    }
+                }
                 Ok::<_, anyhow::Error>(())
             })();
             if let Err(error) = project {
@@ -932,7 +1024,7 @@ impl Engine {
                 return match turn.abort_before_execution() {
                     Ok(()) => Err(error),
                     Err(abort) => Err(error.context(format!(
-                        "discard the unstarted windowed CPU turn: {abort:#}"
+                        "discard the unstarted windowed media turn: {abort:#}"
                     ))),
                 };
             }
@@ -1246,7 +1338,7 @@ impl Engine {
                 }
                 if matches!(cache, NativePipelineCache::StatelessMediaHost) {
                     engine.reset_session(retained).context(
-                        "stateless image generation committed but its non-reusable Native state could not be retired; reload the worker",
+                        "stateless media generation committed but its non-reusable Native state could not be retired; reload the worker",
                     )?;
                 }
                 Ok(())

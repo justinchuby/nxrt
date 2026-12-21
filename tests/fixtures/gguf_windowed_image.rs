@@ -10,6 +10,15 @@ impl Fixture {
         sections: Option<&[u32]>,
         template: Option<&str>,
     ) -> Vec<u8> {
+        self.qwen2vl_container_with_tokenizer(sections, template, |_| {})
+    }
+
+    pub(super) fn qwen2vl_container_with_tokenizer(
+        &self,
+        sections: Option<&[u32]>,
+        template: Option<&str>,
+        edit: impl Fn(&mut serde_json::Value),
+    ) -> Vec<u8> {
         let mut facts = self.bare_facts(64);
         facts.retain(|(name, _, _)| name != "tokenizer.chat_template");
         if let Some(template) = template {
@@ -28,6 +37,7 @@ impl Fixture {
                         "lstrip": false, "rstrip": false, "normalized": false
                     }));
                 }
+                edit(&mut tokenizer);
                 *value = wire::string(&tokenizer.to_string());
             } else if let Some(suffix) = name.strip_prefix("llama.") {
                 *name = format!("qwen2vl.{suffix}");
@@ -49,6 +59,56 @@ pub(super) fn windowed_projector(width: usize) -> Vec<u8> {
 
 pub(super) fn windowed_combined_projector(width: usize) -> Vec<u8> {
     windowed_projector_with_roles(width, true)
+}
+
+pub(super) fn qwen2a_audio_projector(width: usize) -> Vec<u8> {
+    let mut f = Fixture::new(8, vec![]);
+    f.wire.clear();
+    f.weights.clear();
+    // The combined selector must remain refused in the automatic path.
+    let mut facts = vec![
+        ("general.architecture".into(), 8, wire::string("clip")),
+        ("clip.projector_type".into(), 8, wire::string("qwen2.5o")),
+        ("clip.has_vision_encoder".into(), 7, vec![1]),
+        ("clip.has_audio_encoder".into(), 7, vec![1]),
+    ];
+    for (field, value) in [
+        ("num_mel_bins", 1),
+        ("embedding_length", 4),
+        ("attention.head_count", 1),
+        ("block_count", 1),
+        ("projection_dim", width),
+    ] {
+        facts.push((
+            format!("clip.audio.{field}"),
+            4,
+            (value as u32).to_le_bytes().to_vec(),
+        ));
+    }
+    for (name, shape) in [
+        ("a.conv1d.1.weight", &[4, 1, 3][..]),
+        ("a.conv1d.1.bias", &[4, 1][..]),
+        ("a.conv1d.2.weight", &[4, 4, 3][..]),
+        ("a.conv1d.2.bias", &[4, 1][..]),
+        ("a.position_embd.weight", &[4, 4][..]),
+        ("mm.a.fc.weight", &[width, 4][..]),
+        ("mm.a.fc.bias", &[width][..]),
+    ] {
+        f.add(name.into(), shape, false);
+    }
+    for stem in [
+        "ln1", "ln2", "attn_q", "attn_k", "attn_v", "attn_out", "ffn_up", "ffn_down",
+    ] {
+        let norm = matches!(stem, "ln1" | "ln2");
+        let shape = if norm { &[4][..] } else { &[4, 4][..] };
+        f.add(format!("a.blk.0.{stem}.weight"), shape, norm);
+        if stem != "attn_k" {
+            f.add(format!("a.blk.0.{stem}.bias"), &[4], false);
+        }
+    }
+    f.add("a.post_ln.weight".into(), &[4], true);
+    f.add("a.post_ln.bias".into(), &[4], false);
+    wire::container(&facts, &f.wire)
 }
 
 fn windowed_projector_with_roles(width: usize, combined: bool) -> Vec<u8> {
