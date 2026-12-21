@@ -132,6 +132,12 @@ Export with both `--planning` and `--drafter DIR` to include
 `planned_dspark`. Pass `--dspark` to the runner or benchmark to use it.
 Planning and score generation stay autoregressive. The music stage
 verifies draft blocks and commits the accepted prefix of each state.
+The workflow emits `verification_counts`, two int64 values for the number
+of rounds and the total proposals including discarded suffixes.
+The runner reports `music_verification` in `timing.json` and in each
+benchmark sample. Its `acceptance` is the fraction of proposals committed.
+Its `codes_per_round` includes the correction or bonus code and excludes
+the first code sampled during prefill. Undefined ratios are JSON null.
 
 For the ten-song reference workload, export with `--planning --steps 15
 --lm-positions 24576`. Use the published `suite-v2.json` and `examples.json`

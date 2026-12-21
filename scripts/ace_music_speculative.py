@@ -128,6 +128,13 @@ def workflow(directory, root, depth, *, policy="verify_policy"):
     commits = []
     logits, taps = target(body, "verify", proposals["input_ids"], commits)
     uniforms = {name: name for name in ("accept_draws", "redraws") if name in ports(policy)["inputs"]}
+    outputs = {"audio": root["outputs"]["audio"]}
+    if "counts" in ports(policy)["inputs"]:
+        contract = ports(policy)["inputs"]["counts"]
+        initial = literal("package.zero_counts", contract, 0)
+        policy_inputs["counts"] = carry("counts", contract, initial, "decision.updated_counts")
+        outputs["verification_counts"] = {"contract": contract, "role": "tensor", "stage": "pre_adapter"}
+        render.insert(0, {"kind": "emit", "value": "counts", "output": "verification_counts", "mode": "replace"})
     decision = invoke(body, policy, "decision", policy_inputs | proposals | uniforms | {"logits": logits})
     body.extend(commits)
     updated = invoke(body, "draft_extend", "extended", history | taps | decision)
@@ -141,5 +148,5 @@ def workflow(directory, root, depth, *, policy="verify_policy"):
         carry(cell, ports(policy)["outputs"][port], first[initial], decision[port])
     loop = {"kind": "loop", "steps": body, "carried": carried, "continue_when": "active",
             "max_iterations": "request.max_iterations", "termination": "predicate"}
-    return {"inputs": inputs, "outputs": {"audio": root["outputs"]["audio"]},
+    return {"inputs": inputs, "outputs": outputs,
             "components": components, "state": state, "steps": [*setup, loop, *render]}

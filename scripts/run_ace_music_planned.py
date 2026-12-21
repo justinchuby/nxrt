@@ -89,6 +89,24 @@ def song_inputs(chat, plan, score, caption, lyrics, language=None):
     return chat + plan + "\n<abc>\n" + score + "\n\n", prompt, lyric, math.floor(duration * 25)
 
 
+def verification_stats(directory, manifest, count):
+    info = manifest.get("verification_counts")
+    path = directory / "verification_counts.bin"
+    if (not info or info.get("dtype") != "int64" or info.get("shape") != [2]
+            or not path.is_file() or path.stat().st_size != 16):
+        raise ValueError(f"Expected two int64 verification counters at {path}, got {info}")
+    rounds, proposed = np.fromfile(path, dtype="<i8").tolist()
+    # Prefill samples one code. Each subsequent round adds one correction or bonus.
+    accepted = count - 1 - rounds
+    if not (0 <= accepted <= proposed and (rounds > 0 or (count == 1 and rounds == proposed == 0))):
+        raise ValueError(f"Inconsistent verification counts at {path}: {count} codes, {rounds} rounds, {proposed} proposals")
+    return {
+        "rounds": rounds, "proposed": proposed, "accepted": accepted,
+        "acceptance": accepted / proposed if proposed else None,
+        "codes_per_round": (count - 1) / rounds if rounds else None,
+    }
+
+
 def write_audio(directory, manifest, count, path):
     audio = "audio"
     if audio not in manifest:
@@ -195,6 +213,8 @@ def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *
         manifest = json.loads((directory / "outputs.json").read_text())
         timing["stages_ms"][name] = manifest["__timing_ms"]
         if name == "planned":
+            if "verification_counts" in workflow["outputs"]:
+                timing["music_verification"] = verification_stats(directory, manifest, count)
             timing.update(write_audio(directory, manifest, count, root / "song.wav"))
             return
         ids = np.fromfile(directory / "tokens.row.0.bin", dtype="<i8")
