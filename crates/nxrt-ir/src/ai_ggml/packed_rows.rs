@@ -75,7 +75,12 @@ impl PackedRows {
         let (block, bytes) = self.format.block();
         // Keep explicit extents: an empty history cannot infer a `-1` axis.
         let split = body.vector(&[(self.width / block) as i64, bytes as i64]);
-        let split = body.op("Concat", &[lead, split], Int64, [("axis", Attribute::Int(0))]);
+        let split = body.op(
+            "Concat",
+            &[lead, split],
+            Int64,
+            [("axis", Attribute::Int(0))],
+        );
         let blocks = body.binary("Reshape", packed, split, Uint8);
         let half = |body: &mut Body<'_>, start: i64| {
             let low = columns(body, blocks, start, start + 1);
