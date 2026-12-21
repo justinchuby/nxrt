@@ -471,6 +471,10 @@ record what each wave landed and are not a statement about today.
   `pkg.nxrt._private::StorageAttention`. `StorageAttention` reads narrow K/V
   without widening the full cache and preserves Float32 arithmetic. It uses
   logical sequence extents and treats a mask only as a visibility input.
+  Its external-cache FP16 form with contiguous BNSH K/V and a Bool mask
+  reads the existing fixed-capacity allocations directly. `nonpad_kv_seqlen`
+  supplies the valid extent independently of any false bits in the mask.
+  Single-query execution uses `attention_row`, not FlashAttention.
   The rewrite retains original ONNX Attention when graph work observes a
   present cache; a bound output can expose its physical backing extent. It
   does not opt into CUDA graph capture or mask-derived capacity.
