@@ -341,6 +341,7 @@ fn retained_context_preserves_query_geometry_without_reusing_carry_sinks() {
                 vec![DataType::Float32, DataType::Float16, DataType::Float16],
             ),
             entry(2, vec![DataType::Float32]),
+            entry(1, vec![DataType::Float32]),
         ],
         None,
     );
@@ -355,6 +356,7 @@ fn retained_context_preserves_query_geometry_without_reusing_carry_sinks() {
                 NodeInputSource::Ort(4),
             ],
             vec![NodeInputSource::Buffer(2), NodeInputSource::Weight(0)],
+            vec![NodeInputSource::Ort(5)],
         ],
         output_sinks: vec![
             vec![
@@ -363,6 +365,7 @@ fn retained_context_preserves_query_geometry_without_reusing_carry_sinks() {
                 NodeOutputSink::Ort(2),
             ],
             vec![NodeOutputSink::Ort(0)],
+            vec![NodeOutputSink::Ort(3)],
         ],
         num_intermediate_buffers: 3,
     };
@@ -389,6 +392,30 @@ fn retained_context_preserves_query_geometry_without_reusing_carry_sinks() {
         compiled.replay_boundary_source_for_weighted_result(1, &[mask, query, context]),
         Some(context)
     );
+    assert_eq!(
+        compiled.replay_terminal_weighted_result(1, &[mask, query, context]),
+        Some((context, 0))
+    );
+    for bad_route in [
+        {
+            let mut bad = routing.clone();
+            bad.input_sources[2][0] = NodeInputSource::OrtOutput(0);
+            bad
+        },
+        {
+            let mut bad = routing.clone();
+            bad.output_sinks[0][1] = NodeOutputSink::Ort(0);
+            bad
+        },
+    ] {
+        compiled.set_routing(bad_route);
+        assert!(
+            compiled
+                .replay_terminal_weighted_result(1, &[mask, query, context])
+                .is_none()
+        );
+    }
+    compiled.set_routing(routing.clone());
     assert!(
         compiled
             .replay_boundary_source_for_weighted_result(1, &[mask, query])
@@ -437,6 +464,11 @@ fn retained_context_preserves_query_geometry_without_reusing_carry_sinks() {
     assert!(
         compiled
             .replay_boundary_source_for_weighted_result(1, &[mask, query, context])
+            .is_none()
+    );
+    assert!(
+        compiled
+            .replay_terminal_weighted_result(1, &[mask, query, context])
             .is_none()
     );
 }

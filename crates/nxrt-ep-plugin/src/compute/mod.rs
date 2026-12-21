@@ -935,6 +935,28 @@ impl ExportedComputeInfo {
         self.replay_primary_scratch(entry, prior)
     }
 
+    /// Certify that a weighted result has one compiled writer and no Device
+    /// readers. Native separately checks the caller's Host disposition.
+    #[doc(hidden)]
+    pub fn replay_terminal_weighted_result(
+        &self,
+        entry: usize,
+        prior: &[nxrt_ep_api::device_recording::ReplayScratchSpec],
+    ) -> Option<(nxrt_ep_api::device_recording::ReplayScratchSpec, usize)> {
+        let (source, NodeOutputSink::Ort(slot)) = self.replay_weighted_prior(entry, prior)? else {
+            return None;
+        };
+        let routing = self.routing.as_ref()?;
+        (!self.routed_output_slots.contains_key(slot)
+            && !routing.output_sinks.iter().enumerate().any(|(i, sinks)| {
+                i != entry
+                    && sinks
+                        .iter()
+                        .any(|sink| matches!(sink, NodeOutputSink::Ort(index) if index == slot))
+            }))
+        .then_some((*source, *slot))
+    }
+
     /// Resolve this kernel's required sealed index to the original boundary.
     /// Packed rows also require the exact Compile-owned immutable weight slot.
     #[doc(hidden)]

@@ -1220,6 +1220,29 @@ fn replicated_shared_masks<const GROUPS: usize>(
 #[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
 fn symbolic_rocm_retained_logical_gather_feeds_masked_flash()
 -> Result<(), Box<dyn std::error::Error>> {
+    run_retained_logical_gather(false)
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_gather_feeds_host_q8_logits() -> Result<(), Box<dyn std::error::Error>> {
+    run_retained_logical_gather(true)
+}
+
+const LOGITS_FIXTURE_WIDTH: usize = 1025;
+
+fn logits_taps(column: usize) -> [(usize, i8, f32); 4] {
+    let a = (column * 13 + column / 17) % 32;
+    let b = (column * 19 + column / 31 + 3) % 32;
+    [
+        (a, 1 + (column % 7) as i8, 0.125),
+        ((a + 11) % 32, -1 - (column % 11) as i8, 0.125),
+        (32 + b, -1 - (column % 13) as i8, 0.0625),
+        (32 + (b + 17) % 32, 1 + (column % 5) as i8, 0.0625),
+    ]
+}
+
+fn run_retained_logical_gather(project_logits: bool) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ir::gguf_functions::{self, PackedGetRows};
     let (mut graph, [[_, past, present]], mut pairs) = replicated_shared_masks::<1>(true)?;
     let hidden_seq = graph.intern_symbol("hidden_query");
@@ -1307,6 +1330,42 @@ fn symbolic_rocm_retained_logical_gather_feeds_masked_flash()
     );
     select.attributes.insert("axis".into(), Attribute::Int(-2));
     let select = graph.insert_node(select);
+    let logits = if project_logits {
+        let output = graph.create_named_value(
+            "logits",
+            fp32,
+            vec![1.into(), 1.into(), LOGITS_FIXTURE_WIDTH.into()],
+        );
+        let mut bytes = Vec::with_capacity(LOGITS_FIXTURE_WIDTH * 68);
+        for column in 0..LOGITS_FIXTURE_WIDTH {
+            let taps = logits_taps(column);
+            for block in 0..2 {
+                let mut packed = [0; 34];
+                let scale = if block == 0 { 0x3000_u16 } else { 0x2c00 };
+                packed[..2].copy_from_slice(&scale.to_le_bytes());
+                for (lane, quant, _) in taps {
+                    if lane / 32 == block {
+                        packed[2 + lane % 32] = quant as u8;
+                    }
+                }
+                bytes.extend_from_slice(&packed);
+            }
+        }
+        add_fixture_packed_projection(
+            &mut graph,
+            rows,
+            output,
+            64,
+            nxrt_ir::dequantize_packed::Format::Q8_0,
+            "lm_head_weight",
+            bytes,
+        )?;
+        graph.add_output(output);
+        graph.refresh_model_function_specializations();
+        Some(output)
+    } else {
+        None
+    };
     graph.validate().unwrap();
     let build = |g| {
         InferenceSession::builder()
@@ -1351,17 +1410,72 @@ fn symbolic_rocm_retained_logical_gather_feeds_masked_flash()
             "retained Gather must decline a wrong axis, private source, or non-INT64 endpoint"
         );
     }
+    if let Some(logits) = logits {
+        let head = graph.value(logits).producer().unwrap();
+        let weight = graph.node(head).inputs()[1].unwrap();
+        let mut wrong_producer = graph.clone();
+        let foreign = wrong_producer.create_value(fp32, graph.value(rows).shape().to_vec());
+        add_fixture_q5_projection(
+            &mut wrong_producer,
+            rows,
+            foreign,
+            64,
+            "foreign_head_source",
+            |column, lane| if column == lane { 2 } else { 0 },
+        )?;
+        wrong_producer.refresh_model_function_specializations();
+        wrong_producer.replace_input(head, 0, Some(foreign));
+        let mut mutable = graph.clone();
+        mutable.add_input(weight);
+        let mut wrong_width = graph.clone();
+        wrong_width
+            .value_mut(logits)
+            .set_dim(2, (LOGITS_FIXTURE_WIDTH - 1).into());
+        for bad in [wrong_producer, mutable, wrong_width] {
+            assert!(
+                build(bad)
+                    .execution_provider(provider.clone())
+                    .build()
+                    .is_err(),
+                "terminal Q8_0 must reject wrong producer, mutable weights, and wrong logits width"
+            );
+        }
+    }
     let gpu = build(graph.clone())
         .execution_provider(provider.clone())
         .build()?;
     assert!(gpu.execution_provider_fallback_report().is_none());
     assert_eq!(gpu.graph().num_nodes(), 1);
-    let invocation =
-        provider.prepare_resident_invocation(&gpu, &[PluginOutputDisposition::Host; 7])?;
-    let mut replay = invocation.prepare_replay(
-        &HashMap::from([(hidden_seq, 4), (past, 4), (present, 5)]),
-        &pairs,
-    )?;
+    let dispositions = vec![PluginOutputDisposition::Host; 7 + usize::from(project_logits)];
+    let invocation = provider.prepare_resident_invocation(&gpu, &dispositions)?;
+    let ceilings = HashMap::from([(hidden_seq, 4), (past, 4), (present, 5)]);
+    if project_logits {
+        assert_eq!(gpu.outputs()[7].name, "logits");
+        let mut wrong = dispositions;
+        wrong[7] = PluginOutputDisposition::Resident;
+        let wrong = provider.prepare_resident_invocation(&gpu, &wrong)?;
+        let error = wrong
+            .prepare_replay(&ceilings, &pairs)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("Host disposition for every unpaired output"),
+            "{error}"
+        );
+        let mut wrong = pairs.clone();
+        wrong[0].1 = 7;
+        let error = invocation
+            .prepare_replay(&ceilings, &wrong)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("exact compiled past/present ports"),
+            "{error}"
+        );
+    }
+    let mut replay = invocation.prepare_replay(&ceilings, &pairs)?;
     let names = gpu
         .inputs()
         .iter()
@@ -1441,6 +1555,26 @@ fn symbolic_rocm_retained_logical_gather_feeds_masked_flash()
         } else {
             index as usize
         };
+        if project_logits {
+            let logits = actual[7].as_deref().unwrap();
+            assert_eq!(logits.len(), LOGITS_FIXTURE_WIDTH * 4);
+            let selected: Vec<_> = as_f32(hidden).skip(selected * 64).take(64).collect();
+            let cpu_logits = expected[7].to_vec_f32();
+            assert_eq!(cpu_logits.len(), LOGITS_FIXTURE_WIDTH);
+            for (column, (observed, cpu)) in as_f32(logits).zip(cpu_logits).enumerate() {
+                let reference: f64 = logits_taps(column)
+                    .into_iter()
+                    .map(|(lane, quant, scale)| {
+                        f64::from(selected[lane]) * f64::from(quant) * f64::from(scale)
+                    })
+                    .sum();
+                assert!(
+                    (f64::from(observed) - reference).abs() <= 2e-6
+                        && (observed - cpu).abs() <= 4e-6,
+                    "logits lane {column} step {p}: {observed}, scalar {reference}, CPU {cpu}"
+                );
+            }
+        }
         let selected: Vec<_> = as_f32(hidden)
             .skip(selected * 64)
             .take(64)

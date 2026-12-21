@@ -504,13 +504,13 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             )?));
         }
         if self.masked_flash_aggregate && crate::packed_projection::replay_family(request.node) {
-            let (geometry, terminal_flash_host) =
+            let (geometry, terminal) =
                 crate::packed_projection::replay_geometry(request.graph, request.node, opset)?;
             return Ok(Box::new(Projection::retained(
                 geometry,
                 self.packed_projection_kernel(geometry.encoding)?,
                 self.device,
-                terminal_flash_host,
+                terminal,
             )?));
         }
         if self.masked_flash_aggregate && rms_norm::matches(request.node) {
