@@ -12356,6 +12356,29 @@ MAIN_FUNCTION($0) {
     Ok(result[0].clone())
 }
 
+// Each output channel owns one independent kernel footprint per input
+// position. Balance the tiles so the final GEMM is not a tiny remainder.
+fn transpose_patch_channels(positions: i32, taps: i32, channels: i32) -> Option<i32> {
+    let limit = i32::MAX / positions / taps;
+    if limit == 0 {
+        return None;
+    }
+    let tiles = 1 + (channels - 1) / limit;
+    Some(1 + (channels - 1) / tiles)
+}
+
+#[test]
+fn transpose_patch_tiles_keep_whole_channels_and_bound_gemm_indices() {
+    assert_eq!(transpose_patch_channels(2 * 1024 * 512, 12, 256), Some(128));
+    assert_eq!(transpose_patch_channels(2 * 512 * 512, 12, 256), Some(256));
+    assert_eq!(transpose_patch_channels(i32::MAX, 2, 1), None);
+    for channels in [1, 17, 257, i32::MAX] {
+        let tile = transpose_patch_channels(1 << 20, 12, channels).unwrap();
+        assert!((1..=channels).contains(&tile));
+        assert!(tile.checked_mul(12 << 20).is_some());
+    }
+}
+
 /// Form patches using the original filter storage. IOHW multiplies on the
 /// right, OHWI on the left. Both share the filter across all images.
 fn emit_transpose_patches(
@@ -12420,13 +12443,14 @@ fn emit_transpose_patches(
     let (sh, sw) = attr("strides", 1)?;
     let (pt, pl) = attr("pads", 0)?;
     let width = oc * kh * kw;
-    if (batch * ih * iw).checked_mul(width).is_none() {
-        return Err(unsupported(
+    let tile = transpose_patch_channels(batch * ih * iw, kh * kw, oc).ok_or_else(|| {
+        unsupported(
             node,
-            "ConvTranspose patch matrix exceeds i32 indexing",
-        ));
-    }
-    let (patches, read_patch) = if channels_last_filter(graph, node).is_some() {
+            "one ConvTranspose output channel exceeds i32 patch indexing",
+        )
+    })?;
+    let channels_last = channels_last_filter(graph, node).is_some();
+    let (input, filter) = if channels_last {
         // W[O*KH*KW,I] × X[I,B*H*W]. The common single-image case
         // needs only views. For larger batches interchange B and I once.
         let input = builder.reshape(x, [batch, ic, ih, iw])?;
@@ -12437,31 +12461,46 @@ fn emit_transpose_patches(
         };
         let input = builder.reshape(&input, [1, 1, ic, batch * ih * iw])?;
         let filter = builder.reshape(w, [1, 1, width, ic])?;
-        (
-            builder.matmul(&filter, &input)?,
-            format!("args.patches.Read(j,0,((b*{ih}+iy)*{iw}+ix)/4,0)[((b*{ih}+iy)*{iw}+ix)%4]"),
-        )
+        (input, filter)
     } else {
-        let x = patch_input_matrix(builder, x, [batch, ic, ih, iw])?;
-        let w = builder.reshape(w, [1, 1, ic, width])?;
         (
-            builder.matmul(&x, &w)?,
-            format!("args.patches.Read(iy*{iw}+ix,b,j/4,0)[j%4]"),
+            patch_input_matrix(builder, x, [batch, ic, ih, iw])?,
+            builder.reshape(w, [1, 1, ic, width])?,
         )
     };
     let bias = rest
         .first()
         .map(|b| builder.reshape(b, [1, 1, 1, oc]))
         .transpose()?;
-    let mut args = vec![(c"patches", &patches)];
-    let init = if let Some(b) = bias.as_ref() {
-        args.push((c"bias", b));
-        "args.bias.Read(0,0,c/4,0)[c%4]"
-    } else {
-        "0.0f"
-    };
-    let shader = format!(
-        r#"
+    let mut parts = Vec::new();
+    for start in (0..oc).step_by(tile as usize) {
+        let oc = tile.min(oc - start);
+        let lo = start * kh * kw;
+        let hi = (start + oc) * kh * kw;
+        let (patches, read_patch) = if channels_last {
+            let rows = builder.slice(&filter, [0, 0, lo, 0], [1, 1, hi, ic], [1; 4])?;
+            (
+                builder.matmul(&rows, &input)?,
+                format!(
+                    "args.patches.Read(j,0,((b*{ih}+iy)*{iw}+ix)/4,0)[((b*{ih}+iy)*{iw}+ix)%4]"
+                ),
+            )
+        } else {
+            let cols = builder.slice(&filter, [0, 0, 0, lo], [1, 1, ic, hi], [1; 4])?;
+            (
+                builder.matmul(&input, &cols)?,
+                format!("args.patches.Read(iy*{iw}+ix,b,j/4,0)[j%4]"),
+            )
+        };
+        let mut args = vec![(c"patches", &patches)];
+        let init = if let Some(b) = bias.as_ref() {
+            args.push((c"bias", b));
+            format!("args.bias.Read(0,0,(c+{start})/4,0)[(c+{start})%4]")
+        } else {
+            "0.0f".to_owned()
+        };
+        let shader = format!(
+            r#"
 MAIN_FUNCTION($0) {{
  int s=ucl::GetGlobalId<0>(), y=ucl::GetGlobalId<1>(), bc=ucl::GetGlobalId<2>();
  if(s>=args.output.Slices() || y>={oh} || bc>={batch}*{oc}) return;
@@ -12488,22 +12527,25 @@ MAIN_FUNCTION($0) {{
  args.output.Write(v,y,c,s,b);
 }}
 "#
-    );
-    // SAFETY: Each thread writes one unique NCHW vector. Bounds above guard
-    // both spatial coordinates and j is bounded by oc * kh * kw.
-    let out = unsafe {
-        builder.shader(
-            &shader,
-            &args,
-            &[(c"output", Tensor::new([batch, oc, oh, ow], Scalar::F32)?)],
-            Some([(ow as u32).div_ceil(4), oh as u32, (batch * oc) as u32]),
-            None,
-        )
-    }?;
+        );
+        // SAFETY: Each thread writes one unique NCHW vector. Bounds above guard
+        // both spatial coordinates and j is bounded by oc * kh * kw.
+        let out = unsafe {
+            builder.shader(
+                &shader,
+                &args,
+                &[(c"output", Tensor::new([batch, oc, oh, ow], Scalar::F32)?)],
+                Some([(ow as u32).div_ceil(4), oh as u32, (batch * oc) as u32]),
+                None,
+            )
+        }?;
+        parts.push(out[0].clone());
+    }
+    let output = builder.concat(&parts, 1)?;
     if rank == 1 {
-        builder.reshape(&out[0], [1, batch, oc, ow])
+        builder.reshape(&output, [1, batch, oc, ow])
     } else {
-        Ok(out[0].clone())
+        Ok(output)
     }
 }
 
