@@ -680,7 +680,7 @@ fn explicit_cuda_disposable_resident_turns_match_host_control() -> anyhow::Resul
     drop(engine);
     wait_for_bytes(0)
 }
-#[cfg(all(target_os = "linux", feature = "native-cuda"))]
+#[cfg(any(not(feature = "native-cuda"), target_os = "linux"))]
 fn authored_symbolic_resident_package(
     indexed: bool,
     hidden: bool,
@@ -898,19 +898,6 @@ fn check_cuda_symbolic_prefill(indexed: bool, hidden: bool) -> anyhow::Result<()
         let expected = host.embed(&[2, 1, 3])?;
         assert_eq!(expected, [3.]);
         assert_eq!(cuda.embed(&[2, 1, 3])?, expected);
-        let default = EngineConfig {
-            limits: config(crate::NativeDecodeDevice::Cpu).limits,
-            ..Default::default()
-        };
-        let mut automatic = Engine::from_dir(package.path(), default)?;
-        assert!(
-            !automatic
-                .native_session
-                .as_ref()
-                .unwrap()
-                .has_resident_plan()
-        );
-        assert_eq!(automatic.embed(&[2, 1, 3])?, expected);
     }
     let id = cuda.create_session()?;
     let host_id = host.create_session()?;
@@ -1061,6 +1048,20 @@ fn check_cuda_symbolic_prefill(indexed: bool, hidden: bool) -> anyhow::Result<()
             "{error:#}"
         );
     }
+    Ok(())
+}
+
+#[cfg(not(feature = "native-cuda"))]
+#[test]
+fn authored_hidden_embeddings_keep_the_default_host_path() -> anyhow::Result<()> {
+    let package = authored_symbolic_resident_package(true, true)?;
+    let mut engine = Engine::from_dir(package.path(), EngineConfig::default())?;
+    let decoder = engine
+        .native_session
+        .as_ref()
+        .context("expected Native decoder")?;
+    assert!(!decoder.has_resident_plan());
+    assert_eq!(engine.embed(&[2, 1, 3])?, [3.]);
     Ok(())
 }
 
