@@ -175,9 +175,18 @@ rows and derives the rotary tape for those rows.
 The worker rejects recordings outside one encoder window and checks physical
 context and peak Host KV before running the projector. A failed or cancelled
 turn does not commit decoder state; a successful turn does not retain audio
-KV. This is an opt-in Engine API, not an HTTP or CLI route. It does not admit
-mixed media, multi-window audio, or CUDA, and it does not change automatic
-companion detection.
+KV. Automatic companion detection is unchanged.
+
+A server configured programmatically with this same explicit Engine policy
+also accepts one buffered `/v1/chat/completions` request with one `input_audio`
+part (`format: "wav"`, base64 `data`). Its original template must render a
+structural audio slot and preserve the surrounding token IDs when compared
+with the empty slot. If adjoining text retokenizes across the empty join,
+adjust the text boundary; no whitespace is inserted automatically. Usage
+counts the physical rows actually evaluated, including the projected audio.
+This opt-in does not expose a CLI switch, streaming, token counting, other
+endpoints, persistent sessions, slots, tools, multiple choices, mixed media,
+multiple encoder windows, or CUDA.
 
 To reproduce the original Omni acceptance, put the following verified local
 files in `OMNI_AUDIO_ACCEPTANCE_ROOT`. Use `sha256sum` or `Get-FileHash` to
@@ -201,6 +210,22 @@ tokenizer. It checks one projected row, decoder continuation, and audio KV
 retirement. The pinned run observed 15 lexical and 16 physical positions.
 The synthetic regression checks exact rotary coordinates; the original probe
 neither captures the tape nor compares to an upstream numerical reference.
+
+For the buffered HTTP probe, set `OMNI_ORIGINAL_HTTP_ROOT` to the same
+verified local asset directory:
+
+```sh
+cargo test --locked -p nxrt-server --test gguf_single_window_audio_http \
+  -- --ignored --exact original_omni_buffered_chat_http_projects_once_and_reports_physical_usage --nocapture
+```
+
+The probe posts one accepted Chat JSON request to the actual in-process Axum
+router, with the original template and newline-separated audio boundary. It
+checks physical usage and assistant content against the model's typed plan
+and returned token records, with no retained media KV or named session. The
+pinned run observed 25 lexical IDs, 26 physical prompt positions, and two
+generated tokens. It also checks streaming and malformed WAV refusal. The
+probe neither downloads weights nor uses a TCP connection.
 
 To opt into one still image per stateless `/v1/chat/completions` request:
 

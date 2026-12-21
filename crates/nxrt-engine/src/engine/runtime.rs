@@ -505,10 +505,29 @@ impl Engine {
     /// produced by this invocation, not supplied by the caller.
     pub fn generate_single_window_audio_cpu(
         &mut self,
+        request: GenerateRequest,
+        encoded: &[u8],
+        insertion: usize,
+        control: Option<crate::GenerationControl>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.generate_single_window_audio_cpu_inner(
+            request,
+            encoded,
+            insertion,
+            control,
+            false,
+            crate::ServingCallbacks::default(),
+        )
+    }
+
+    pub(crate) fn generate_single_window_audio_cpu_inner(
+        &mut self,
         mut request: GenerateRequest,
         encoded: &[u8],
         insertion: usize,
         control: Option<crate::GenerationControl>,
+        reserve_output: bool,
+        callbacks: crate::ServingCallbacks<'_>,
     ) -> anyhow::Result<GenerateResult> {
         use nxrt_memory_governor::MemoryGovernor;
 
@@ -554,17 +573,21 @@ impl Engine {
             encoded,
             insertion,
             &imported.tokenizer,
-            retained,
-            self.governor
-                .memory()
-                .available(nxrt_memory_api::Tier::Host),
+            crate::multimodal::windowed_audio::AudioRequestLimits {
+                retained_host_bytes: retained,
+                host_headroom: self
+                    .governor
+                    .memory()
+                    .available(nxrt_memory_api::Tier::Host),
+                reserve_output,
+            },
         )?;
         self.generate_native_cold_with_callback_with_bound_adapters(
             request.clone(),
             ToolCallPolicy::Disabled,
             control.as_ref(),
-            None,
-            None,
+            callbacks.admitted,
+            callbacks.token,
             Some(NativePipelineInvocation {
                 request: PipelineGenerateRequest::new(request),
                 cache: NativePipelineCache::StatelessMediaHost,
