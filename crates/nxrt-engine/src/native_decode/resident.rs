@@ -449,10 +449,32 @@ impl NativeDecodeSession {
             .is_some_and(|plan| plan.explicit_fixed_turns)
     }
 
-    pub(crate) fn may_close_resident_owner(&self) -> bool {
-        self.resident_plan
+    pub(crate) fn retire_active_resident_owner(
+        &self,
+        state: &mut ResidentState,
+    ) -> anyhow::Result<bool> {
+        if self.has_retained_amd_plan() {
+            let slot = state.retained.get_mut();
+            let (origin, owner) = slot.as_ref().context(
+                "active retained AMD session has no physical replay owner; reload the model",
+            )?;
+            ensure!(
+                Arc::ptr_eq(origin, self.physical_output_origin()),
+                "active retained AMD replay belongs to a different physical decoder; reload before closing"
+            );
+            // A no-work checkout proves the owner is settled, not borrowed or quarantined.
+            owner.begin()?.rollback()?;
+            drop(slot.take());
+            return Ok(true);
+        }
+        let close = self
+            .resident_plan
             .as_ref()
-            .is_some_and(|plan| plan.explicit_fixed_turns || plan.multi_row)
+            .is_some_and(|plan| plan.explicit_fixed_turns || plan.multi_row);
+        if close {
+            state.clear();
+        }
+        Ok(close)
     }
 
     pub(crate) fn admit_explicit_fixed_cuda_turns(&mut self) -> anyhow::Result<()> {
@@ -838,6 +860,36 @@ pub(crate) fn fixture_decoder(
             "resident-mixed"
         },
     )
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn retained_close_fixture_decoder(
+    governor: &crate::EngineResourceGovernor,
+) -> anyhow::Result<(tempfile::TempDir, NativeDecodeSession)> {
+    let (directory, mut decoder) =
+        fixture_decoder_with_registration(governor, true, "decoder-retained-close")?;
+    let plan = decoder
+        .resident_plan
+        .take()
+        .context("missing fixture plan")?;
+    let ResidentInvocation::Ordinary(invocation) = plan.invocation else {
+        anyhow::bail!("expected an ordinary fixture invocation");
+    };
+    // The CPU-backed fixture bypasses AMD admission, not retained replay or
+    // the public named-turn lifecycle.
+    let growth = plan.growth.as_ref().context("missing fixture extents")?;
+    let ceilings = growth.invocation(4, 5);
+    decoder.resident_plan = Some(ResidentPlan {
+        invocation: ResidentInvocation::RetainedAmd {
+            invocation,
+            ceilings,
+            pairs: vec![(1, 1)],
+            backing_limit: 4096,
+            query_limit: 1,
+        },
+        ..plan
+    });
+    Ok((directory, decoder))
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
