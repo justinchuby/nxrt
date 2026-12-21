@@ -143,6 +143,13 @@ fn aggregate_recording_refuses_mixed_or_ordinary_compute_entries() {
     };
     let mut compiled = ExportedComputeInfo::new(vec![entry(Box::new(Recordable))], None);
     assert!(compiled.configure_device_recording(false).is_err());
+    compiled.set_host_accessible(true);
+    assert!(compiled.configure_device_recording(true).is_err());
+    compiled.set_host_accessible(false);
+    compiled.entries[0].absent_output_slots.insert(0);
+    let error = compiled.configure_device_recording(true).unwrap_err();
+    assert!(error.contains("entry 0 cannot participate"), "{error}");
+    compiled.entries[0].absent_output_slots.clear();
     compiled.entries.push(entry(Box::new(DeviceKernelSizedMock {
         prepares: Arc::new(AtomicUsize::new(0)),
         materializes: Arc::new(AtomicUsize::new(0)),

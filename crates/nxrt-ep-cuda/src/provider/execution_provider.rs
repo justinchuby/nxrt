@@ -973,6 +973,15 @@ impl ExecutionProvider for CudaExecutionProvider {
     }
 
     fn claim_graph(&self, graph: &Graph) -> Result<Vec<NodeId>> {
+        if self.fixed_pair_replay {
+            return Ok(graph
+                .nodes()
+                .iter()
+                .filter_map(|(id, node)| {
+                    crate::fixed_pair_replay::claims(graph, node).then_some(id)
+                })
+                .collect());
+        }
         if matches!(
             self.conv_transpose_contract,
             ConvTransposeContract::OrtPlugin
@@ -1016,6 +1025,20 @@ impl ExecutionProvider for CudaExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if self.fixed_pair_replay && crate::fixed_pair_replay::claims(request.graph, request.node) {
+            if request.inputs != request.node.inputs() || opset != 1 {
+                return Err(EpError::KernelFailed(
+                    "CUDA fixed replay must compile its exact rewritten inputs and private opset"
+                        .into(),
+                ));
+            }
+            return crate::fixed_pair_replay::kernel(
+                request.graph,
+                request.node,
+                Arc::clone(&self.runtime),
+                self.provider_context_identity(),
+            );
+        }
         StandaloneCudaRewrite::validate(request.node)?;
         if !StandaloneCudaRewrite::matches(request.node) {
             return Err(EpError::NoEpForOp {
@@ -1079,6 +1102,9 @@ impl ExecutionProvider for CudaExecutionProvider {
     }
 
     fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
+        if self.fixed_pair_replay {
+            return vec![Box::new(crate::fixed_pair_replay::Fuse)];
+        }
         let caps = self.runtime.capabilities();
         let target = match self.conv_transpose_contract {
             ConvTransposeContract::Standalone => CudaRewriteTarget::Standalone,

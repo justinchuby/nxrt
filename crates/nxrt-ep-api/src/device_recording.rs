@@ -132,6 +132,13 @@ pub trait DeviceRecording: Any + Send {
 /// This kernel can record into a partition graph without an eager execution,
 /// reading device payloads, or requiring per-entry workspace.
 pub trait DeviceRecordingKernel {
+    /// Kernel-relative input requiring an immutable rank-zero INT64 zero in
+    /// the compiled Weight route. The adapter verifies its exact borrowed
+    /// initializer before publishing the recording; no value is exposed here.
+    fn owned_i64_zero_input(&self) -> Option<usize> {
+        None
+    }
+
     /// A positional operand that must be certified by the Native host before
     /// any recording in this partition. `input` is relative to this kernel.
     fn index_seal(&self) -> Option<ReplayIndexSeal> {
