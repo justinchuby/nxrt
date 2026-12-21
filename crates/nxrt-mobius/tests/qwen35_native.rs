@@ -20,6 +20,383 @@ mod fixture {
     ));
 }
 use fixture::{Fixture, SCHEDULE};
+
+#[cfg(target_os = "linux")]
+mod recurrent {
+    use super::*;
+    use nxrt_ep_api::abi::{
+        AuthoredRecurrentReplace, DeviceReplayTurnOwner, NativePluginSpec,
+        OwnedPreparedDeviceReplayTurn, PluginDeviceEnumeration, PluginDeviceFactory,
+        PluginDeviceGeometry, PluginExecutionPlan, PluginLibrary, PluginOutputDisposition,
+        PluginSessionOptions, RecurrentReplaceRole, StrictDevicePluginSpec,
+    };
+    use nxrt_ep_api::device_recording::ReplayStatePair;
+    use nxrt_ir::{Dim, Graph, NodeId, TensorData, ValueId, WeightRef};
+    use std::{collections::HashSet, path::PathBuf};
+
+    fn collect(
+        graph: &Graph,
+        value: ValueId,
+        boundary: &mut Vec<ValueId>,
+        nodes: &mut HashSet<NodeId>,
+    ) {
+        if boundary.contains(&value) {
+            return;
+        }
+        if graph.is_initializer(value) {
+            boundary.push(value);
+            return;
+        }
+        let producer = graph
+            .value(value)
+            .producer()
+            .expect("closed writer operand");
+        if nodes.insert(producer) {
+            for input in graph.node(producer).input_values() {
+                collect(graph, input, boundary, nodes);
+            }
+        }
+    }
+
+    fn seed_shape(port: &nxrt_metadata::DecoderStatePort) -> Vec<usize> {
+        port.initializer
+            .as_ref()
+            .unwrap()
+            .contract
+            .shape
+            .iter()
+            .map(|dim| match dim {
+                nxrt_metadata::TensorDimension::Fixed(size) => *size as usize,
+                _ => panic!("expected a concrete authored seed"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn authored_replacement_only_fixture_is_closed() {
+        check_authored_regions(None);
+    }
+
+    #[test]
+    #[ignore = "requires a trusted real AMD plugin and an idle Linux ROCm device"]
+    fn authored_replacement_only_amdgpu_region() {
+        let plugin = PathBuf::from(
+            std::env::var_os("RECURRENT_REAL_LIBRARY")
+                .expect("set RECURRENT_REAL_LIBRARY to the clean AMD plugin's absolute path"),
+        );
+        assert!(plugin.is_absolute());
+        let options_ep = PluginSessionOptions::new([
+            (
+                "nxrt.pre_factory.amdgpu.masked_flash_graph".into(),
+                "aggregate".into(),
+            ),
+            ("nxrt.pre_factory.amdgpu.device_ordinal".into(), "0".into()),
+        ])
+        .unwrap();
+        // SAFETY: this opt-in test takes an explicitly trusted plugin image.
+        let spec: NativePluginSpec = unsafe {
+            StrictDevicePluginSpec::new(
+                plugin,
+                None,
+                "amdgpu_ep",
+                nxrt_ir::DeviceType::Rocm,
+                options_ep,
+                PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+                PluginDeviceGeometry::Symbolic,
+            )
+        }
+        .unwrap()
+        .into();
+        let library = unsafe { PluginLibrary::open_native(&spec) }.unwrap();
+        check_authored_regions(Some(&library));
+    }
+
+    fn check_authored_regions(library: Option<&PluginLibrary>) {
+        for taps in [3, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let bytes = Fixture::with_kernel(false, true, false, taps).bytes();
+            std::fs::write(dir.path().join("original.gguf"), &bytes).unwrap();
+            let mapping = Arc::new(MappingPolicy::default());
+            let owner =
+                OpenedWeightSource::open_confined(dir.path(), "original.gguf", "original.gguf")
+                    .unwrap()
+                    .admit_and_map(mapping.clone(), || Ok(()))
+                    .unwrap();
+            let weights = nxrt_loader::AdmittedGgufGroup::from_sources(
+                std::slice::from_ref(&owner),
+                1,
+                bytes.len(),
+                || Ok(()),
+            )
+            .unwrap();
+            let model = gguf::build(&weights, options(false)).unwrap();
+            let abi = model.decoder_abi();
+            let mut original = model.graph;
+            let named = |name| {
+                original
+                    .values()
+                    .iter()
+                    .find(|(_, value)| value.name.as_deref() == Some(name))
+                    .unwrap()
+                    .0
+            };
+            let history = named("present_state.0.gdn_conv");
+            let matrix = named("present_state.0.gdn_recurrent");
+            let producer = |value| original.node(original.value(value).producer().unwrap());
+            let conv = producer(history);
+            let core = producer(matrix);
+            let raw = core.outputs()[0].unwrap();
+            let &[(consumer, 0)] = original.uses(raw).as_slice() else {
+                panic!("expected one authored Reshape consumer of LinearAttention");
+            };
+            assert_eq!(original.node(consumer).op_type, "Reshape");
+            let context = original.node(consumer).outputs()[0].unwrap();
+            let outputs = [context, history, matrix];
+            let external = [
+                conv.inputs()[0].unwrap(),
+                conv.inputs()[3].unwrap(),
+                core.inputs()[3].unwrap(),
+                core.inputs()[4].unwrap(),
+                core.inputs()[5].unwrap(),
+            ];
+            let mut filter = conv.inputs()[1].unwrap();
+            while let Some(node) = original.value(filter).producer() {
+                filter = original.node(node).inputs()[0].unwrap();
+            }
+            let mut boundary = external.to_vec();
+            let mut nodes = HashSet::new();
+            for value in outputs {
+                collect(&original, value, &mut boundary, &mut nodes);
+            }
+            let nodes = original
+                .topological_order()
+                .unwrap()
+                .into_iter()
+                .filter(|node| nodes.contains(node))
+                .collect::<Vec<_>>();
+            assert_eq!(nodes.len(), 25);
+            let mut cut = original
+                .isolate_region(&nodes, &boundary, &outputs)
+                .unwrap();
+            cut.set_inputs(external.to_vec());
+
+            let names = |value| original.value(value).name.clone().unwrap();
+            let inputs = external.map(names);
+            let output_names = outputs.map(names);
+            let index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+            let source = &index.tensors[&names(filter)].storage;
+            assert_eq!(
+                (source.dtype, source.shape.as_slice()),
+                (DataType::Float32, &[40, taps][..])
+            );
+            cut.set_initializer(
+                filter,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    source.dtype,
+                    source.shape.clone(),
+                    bytes[source.offset..source.offset + source.bytes].to_vec(),
+                ))),
+            );
+            cut.validate().unwrap();
+            assert!(
+                nxrt_ir::pattern::MatchSession::new(&original)
+                    .unwrap()
+                    .first_escaping_use(&nodes, &outputs)
+                    .is_none()
+            );
+            let shape = [1, 2].map(|slot| {
+                let group = abi.state_groups.iter().find(|group| {
+                    group.ports.iter().any(|port| port.input == inputs[slot])
+                }).unwrap();
+                let port = group.ports.iter().find(|port| port.input == inputs[slot]).unwrap();
+                assert_eq!(group.kind, nxrt_metadata::StateKind::Recurrent);
+                assert_eq!(group.update, Some(nxrt_metadata::StateUpdate::Replace));
+                assert_eq!(group.aliasing, nxrt_metadata::StateAliasing::Forbidden);
+                assert_eq!(port.output, output_names[slot]);
+                assert!(matches!(port.recurrence, nxrt_metadata::ShapeRecurrence::Invariant));
+                let seed = port.initializer.as_ref().unwrap();
+                assert_eq!(seed.contract, port.contract);
+                assert_eq!(seed.contract.dtype, "float32");
+                assert!(matches!(seed.origin, nxrt_metadata::DecoderStateInitializerOrigin::Literal));
+                assert!(matches!(seed.value, nxrt_metadata::LiteralValue::Scalar(nxrt_metadata::ScalarValue::Float(f)) if f.to_bits() == 0));
+                seed_shape(port)
+            });
+            assert_eq!(shape[0], [1, 40, taps - 1]);
+            assert_eq!(shape[1], [1, 6, 4, 4]);
+            let Some(library) = library else { continue };
+            let make_compile = |graph: &Graph| {
+                let host = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
+                // SAFETY: graph bindings and callbacks are used with the same trusted image.
+                unsafe {
+                    PluginExecutionPlan::compile_with_explicit_device_extents(
+                        graph,
+                        None,
+                        library,
+                        None,
+                        "AMD recurrent witness",
+                        host,
+                    )
+                }
+            };
+            let (claim, compiled) = make_compile(&cut).unwrap();
+            assert_eq!(claim.node_ids.len(), cut.num_nodes());
+            let invocation = compiled
+                .prepare_device_invocation(&[
+                    PluginOutputDisposition::Host,
+                    PluginOutputDisposition::Resident,
+                    PluginOutputDisposition::Resident,
+                ])
+                .unwrap();
+            let author = || {
+                [
+                    RecurrentReplaceRole::ConvolutionHistory,
+                    RecurrentReplaceRole::GatedDeltaMatrix,
+                ]
+                .map(|role| {
+                    let index = usize::from(role == RecurrentReplaceRole::GatedDeltaMatrix);
+                    AuthoredRecurrentReplace {
+                        pair: ReplayStatePair {
+                            past: index + 1,
+                            present: index + 1,
+                        },
+                        role,
+                        shape: &shape[index],
+                        dtype: DataType::Float32,
+                        invariant_replace: true,
+                        forbid_aliasing: true,
+                        literal_fp32_seed: Some(0.0),
+                    }
+                })
+            };
+            let Dim::Symbolic(query) = cut.value(external[0]).shape()[2] else {
+                panic!("expected symbolic query");
+            };
+            let extent = |rows| std::collections::HashMap::from([(query, rows)]);
+            for (edit, expected) in [
+                (0, "literal +0 seed"),
+                (1, "forbidden aliasing"),
+                (2, "invariant FP32 Replace"),
+            ] {
+                let mut invalid = author();
+                match edit {
+                    0 => invalid[0].literal_fp32_seed = Some(-0.0),
+                    1 => invalid[1].forbid_aliasing = false,
+                    _ => invalid.swap(0, 1),
+                }
+                let error = invocation
+                    .prepare_recurrent_replace_for_turns(&extent(6), &invalid, 1024 * 1024)
+                    .err()
+                    .unwrap();
+                assert!(error.to_string().contains(expected), "{error}");
+            }
+            let plan = invocation
+                .prepare_recurrent_replace_for_turns(&extent(6), &author(), 1024 * 1024)
+                .unwrap();
+            let turns = DeviceReplayTurnOwner::new(plan).unwrap();
+
+            for value in external.into_iter().chain(outputs) {
+                if !original.outputs().contains(&value) {
+                    original.add_output(value);
+                }
+            }
+            let observed = original
+                .outputs()
+                .iter()
+                .map(|&v| original.value(v).name.clone().unwrap())
+                .collect::<Vec<_>>();
+            let seed = abi
+                .state_groups
+                .iter()
+                .flat_map(|group| &group.ports)
+                .map(|port| {
+                    (
+                        port.input.clone(),
+                        Tensor::zeros(DataType::Float32, seed_shape(port)).unwrap(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            let mut cpu = InferenceSession::builder()
+                .model_graph_with_keyed_weights(original, vec![KeyedWeightFile::gguf_source(owner)])
+                .external_weight_mapping_admission(mapping)
+                .device(DevicePreference::Cpu)
+                .option("optimization", "none")
+                .build()
+                .unwrap();
+            let mut step = |turn: &mut OwnedPreparedDeviceReplayTurn,
+                            prior: &mut BTreeMap<String, Tensor>,
+                            start: usize,
+                            tokens: &[i64]| {
+                let rows = tokens.len();
+                let ids = Tensor::from_i64(&[1, rows], tokens).unwrap();
+                let positions = (start..start + rows).map(|i| i as i64).collect::<Vec<_>>();
+                let pos = Tensor::from_i64(&[1, rows], &positions).unwrap();
+                let payload = prior
+                    .iter()
+                    .map(|(name, tensor)| (name.as_str(), tensor))
+                    .chain([("input_ids", &ids), ("position_ids", &pos)])
+                    .collect::<Vec<_>>();
+                let reference = observed
+                    .iter()
+                    .map(String::as_str)
+                    .zip(cpu.run(&payload).unwrap())
+                    .collect::<BTreeMap<_, _>>();
+                let actual = turn
+                    .run(
+                        &[
+                            Some(reference[inputs[0].as_str()].as_bytes()),
+                            None,
+                            None,
+                            Some(reference[inputs[3].as_str()].as_bytes()),
+                            Some(reference[inputs[4].as_str()].as_bytes()),
+                        ],
+                        &extent(rows),
+                    )
+                    .unwrap();
+                assert!(actual[1].is_none() && actual[2].is_none());
+                let host = actual[0].as_deref().unwrap();
+                let want = &reference[output_names[0].as_str()];
+                assert_eq!(want.shape, [1, rows, 6, 4]);
+                assert_eq!(host.len(), want.as_bytes().len());
+                for (i, (a, e)) in host.chunks_exact(4).zip(want.to_vec_f32()).enumerate() {
+                    let a = f32::from_ne_bytes(a.try_into().unwrap());
+                    assert!(
+                        a.is_finite() && e.is_finite() && (a - e).abs() <= 2e-5 + 2e-5 * e.abs(),
+                        "K={taps} row start={start}, context[{i}]: {a} versus {e}"
+                    );
+                }
+                for port in abi.state_groups.iter().flat_map(|group| &group.ports) {
+                    prior.insert(port.input.clone(), reference[port.output.as_str()].clone());
+                }
+                host.to_vec()
+            };
+            let mut whole = turns.begin().unwrap();
+            let seeded = step(&mut whole, &mut seed.clone(), 0, &[1, 3, 2, 5, 4, 2]);
+            whole.rollback().unwrap();
+            let mut committed = seed;
+            let mut prefix = turns.begin().unwrap();
+            let reseeded = step(&mut prefix, &mut committed, 0, &[1, 3]);
+            assert_eq!(reseeded, seeded[..reseeded.len()]);
+            prefix.commit().unwrap();
+            let mut provisional = committed.clone();
+            let mut cancelled = turns.begin().unwrap();
+            step(&mut cancelled, &mut provisional, 2, &[2, 5, 4]);
+            step(&mut cancelled, &mut provisional, 5, &[2]);
+            cancelled.rollback().unwrap();
+            assert_ne!(
+                provisional[&inputs[2]].as_bytes(),
+                committed[&inputs[2]].as_bytes(),
+                "the cancelled trajectory must differ from the committed state"
+            );
+            for (start, token) in [(2, 5), (3, 4), (4, 1)] {
+                let mut next = turns.begin().unwrap();
+                step(&mut next, &mut committed, start, &[token]);
+                next.commit().unwrap();
+            }
+            eprintln!("K={taps}: seven replacement-only forwards matched the original CPU context");
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct MappingPolicy {
     reserves: AtomicUsize,

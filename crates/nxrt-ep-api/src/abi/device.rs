@@ -472,9 +472,10 @@ pub(super) struct DeviceBuffer {
 }
 
 mod replay;
+pub(super) use replay::prepare_recurrent_replace;
 pub use replay::{
-    DeviceReplayTurnOwner, OwnedPreparedDeviceReplayTurn, PreparedDeviceReplay,
-    PreparedDeviceReplayTurn,
+    AuthoredRecurrentReplace, DeviceReplayTurnOwner, OwnedPreparedDeviceReplayTurn,
+    PreparedDeviceReplay, PreparedDeviceReplayTurn, RecurrentReplaceRole,
 };
 pub(super) use replay::{ReplayMode, prepare_replay};
 
@@ -979,6 +980,15 @@ impl PartitionTemplate {
         extents: &HashMap<SymbolId, usize>,
         allow_empty_inputs: bool,
     ) -> Result<Partition> {
+        self.resolve_boundary(extents, allow_empty_inputs, None)
+    }
+
+    fn resolve_boundary(
+        &self,
+        extents: &HashMap<SymbolId, usize>,
+        allow_empty_inputs: bool,
+        certified_empty_output: Option<usize>,
+    ) -> Result<Partition> {
         Ok(Partition {
             staged_only: false,
             inputs: self
@@ -989,7 +999,8 @@ impl PartitionTemplate {
             outputs: self
                 .outputs
                 .iter()
-                .map(|shape| shape.resolve(extents, false))
+                .enumerate()
+                .map(|(slot, shape)| shape.resolve(extents, certified_empty_output == Some(slot)))
                 .collect::<Result<_>>()?,
         })
     }
