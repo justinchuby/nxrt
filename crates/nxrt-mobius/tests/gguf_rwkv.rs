@@ -144,15 +144,18 @@ fn verify_rwkv_chunk_equivalence(
         "{label}: expected ai.ggml::{expected_ggml_op} node in Mobius graph"
     );
 
+    let count = |op: &str| {
+        built
+            .graph
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == op)
+            .count()
+    };
+    if expected_ggml_op == ai_ggml::RWKV_WKV7 {
+        assert_eq!(count("ReduceL2"), count(expected_ggml_op));
+    }
     if expected_ggml_op == ai_ggml::RWKV_WKV6 {
-        let count = |op: &str| {
-            built
-                .graph
-                .nodes()
-                .values()
-                .filter(|n| n.op_type == op)
-                .count()
-        };
         assert_eq!(count("SwiGLU"), count(expected_ggml_op));
         assert_eq!(count("Swish"), 0);
         assert_eq!(count("MatMul"), count(expected_ggml_op));

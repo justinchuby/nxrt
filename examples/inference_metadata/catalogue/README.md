@@ -159,12 +159,15 @@ backends need not produce identical scores or durations.
 
 To let the LM end a song, export with `--planning --only lm metadata`
 in an existing audio package. Pass `--until-stop --seed 42` to
-`run_ace_music_planned.py` or `--until-stop` to the benchmark. This uses
-the ordinary `planned` variant. DSpark still uses a fixed frame count.
+`run_ace_music_planned.py` or `--until-stop` to the benchmark. For DSpark,
+include `--drafter PATH` when exporting the LM and metadata, then combine
+`--dspark` and `--until-stop`. Fixed and variable lengths share the target
+graphs. Only the target can end the song, during prefill, correction or
+bonus sampling. Verification throughput excludes the terminal token.
 The plan duration conditions the song. The `sample_until_stop` program
 scores both terminal rows alongside the music codebook and stops at the
-first end token, 600 seconds, or the remaining context limit. The token
-trace includes the end token. Only local codes before it go to
+first end token, 600 seconds, or the remaining context limit. Only local
+codes before the end token go to
 `render_audio`. A stop before the first code raises an empty-song error.
 The runner reports the conditioning length, budget, actual length and
 termination reason. Without this option the plan determines the length.

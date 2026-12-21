@@ -86,10 +86,10 @@ def song_inputs(chat, plan, score, caption, lyrics, language=None):
         meta.get("caption") or caption, meta.get("bpm") or "N/A", meta.get("keyscale") or "N/A",
         duration, lyrics=lyrics, language=language, timesignature=meta.get("timesignature") or "N/A",
     )
-    return chat + plan + "\n<abc>\n" + score + "\n\n", prompt, lyric, math.floor(duration * 25)
+    return chat + plan + "\n<abc>\n" + score + "\n\n", prompt, lyric, math.floor(duration * FPS)
 
 
-def verification_stats(directory, manifest, count):
+def verification_stats(directory, manifest, count, *, stopped=False):
     info = manifest.get("verification_counts")
     path = directory / "verification_counts.bin"
     if (not info or info.get("dtype") != "int64" or info.get("shape") != [2]
@@ -97,8 +97,9 @@ def verification_stats(directory, manifest, count):
         raise ValueError(f"Expected two int64 verification counters at {path}, got {info}")
     rounds, proposed = np.fromfile(path, dtype="<i8").tolist()
     # Prefill samples one code. Each subsequent round adds one correction or bonus.
-    accepted = count - 1 - rounds
-    if not (0 <= accepted <= proposed and (rounds > 0 or (count == 1 and rounds == proposed == 0))):
+    # A terminal is counted in the final round but omitted from music_codes.
+    accepted = count + int(stopped) - 1 - rounds
+    if not (0 <= accepted <= proposed and (rounds > 0 or (not stopped and count == 1 and rounds == proposed == 0))):
         raise ValueError(f"Inconsistent verification counts at {path}: {count} codes, {rounds} rounds, {proposed} proposals")
     return {
         "rounds": rounds, "proposed": proposed, "accepted": accepted,
@@ -174,8 +175,6 @@ def session(args):
     if not {"plan", "abc"}.issubset(programs):
         raise ValueError("Re-export --planning --only metadata to include resident plan and abc programs")
 
-    if args.until_stop and args.dspark:
-        raise ValueError("--until-stop requires the planned variant. Omit --dspark for model-selected length")
     if args.until_stop and "sample_until_stop" not in programs:
         raise ValueError("Re-export --planning --only lm metadata to include the music stop rows")
     if (args.split_stages or args.until_stop) and not {"sample_codes", "render_audio"}.issubset(programs):
@@ -233,6 +232,8 @@ def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *
         if seed is not None:
             if name == "planned" and until_stop:
                 values = {"draws": draws_for(seed + 1, count)}
+                if "accept_draws" in programs["sample_until_stop"]["inputs"]:
+                    values["accept_draws"], values["redraws"] = verification_draws(seed + 1, count)
             else:
                 program, values = request_variates(programs, name, seed, count)
             timing["seed"] = seed
@@ -253,8 +254,6 @@ def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *
         else:
             directory, manifest = submit(name, program, ids, inputs, count)
         if name == "planned":
-            if "verification_counts" in workflow["outputs"]:
-                timing["music_verification"] = verification_stats(directory, manifest, count)
             if until_stop:
                 shape = manifest["music_codes"]["shape"]
                 if len(shape) != 2 or not 0 < shape[1] <= count:
@@ -265,6 +264,10 @@ def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *
                 noise = noise_for(seed + 1, count, width)
                 noise.tofile(root / "planned.noise.f32")
                 inputs.append(dict(name="noise", dtype="f32", file="planned.noise.f32", shape=noise.shape))
+            if "verification_counts" in workflow["outputs"]:
+                timing["music_verification"] = verification_stats(
+                    directory, manifest, count, stopped=timing.get("music_end") == "stop"
+                )
             if split:
                 render_inputs = [x for x in inputs if x["name"] in programs["render_audio"]["inputs"]]
                 render_inputs.append(render_codes(root, manifest, count))
