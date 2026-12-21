@@ -198,6 +198,7 @@ pub fn is_stateless_kernel(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
         || kernel.as_any().is::<rms_norm::RmsNorm>()
         || kernel.as_any().is::<group_normalization::GroupNorm>()
         || kernel.as_any().is::<gather::Gather>()
+        || kernel.as_any().is::<gather::RetainedGather>()
         || kernel.as_any().is::<label_encoder::Lookup>()
         || kernel.as_any().is::<ml_one_hot::OneHot>()
         || kernel.as_any().is::<ml_feature_extractor::Extract>()

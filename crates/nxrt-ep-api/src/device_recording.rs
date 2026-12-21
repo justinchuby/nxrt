@@ -34,13 +34,75 @@ pub struct ReplayScratchSpec {
     pub trailing_width: usize,
 }
 
-/// A signed Host input to seal against the compiled immutable table.
+/// A signed Host input and its concrete bound for this submission.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReplayIndexSeal {
     pub input: usize,
     pub onnx_dtype: i32,
     pub rows: i64,
+}
+
+/// Native-private v4 query limit, independent of scratch and carry counts.
+pub const REPLAY_INDEX_LIMIT: usize = 2;
+
+/// A compiled Host index endpoint and the source of its valid range.
+/// Private wire fields are validated before any allocation or staging.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplayIndexSpec {
+    pub input: usize,
+    pub onnx_dtype: i32,
+    bound: u32,
+    rows: i64,
+    output: usize,
+    axis: usize,
+}
+
+impl ReplayIndexSpec {
+    pub fn fixed(seal: ReplayIndexSeal) -> Self {
+        Self {
+            input: seal.input,
+            onnx_dtype: seal.onnx_dtype,
+            bound: 1,
+            rows: seal.rows,
+            ..Self::default()
+        }
+    }
+
+    pub fn logical_output(input: usize, onnx_dtype: i32, output: usize, axis: usize) -> Self {
+        Self {
+            input,
+            onnx_dtype,
+            bound: 2,
+            output,
+            axis,
+            ..Self::default()
+        }
+    }
+
+    pub fn fixed_seal(self) -> Option<ReplayIndexSeal> {
+        (self.bound == 1 && self.rows > 0 && self.output == 0 && self.axis == 0).then_some(
+            ReplayIndexSeal {
+                input: self.input,
+                onnx_dtype: self.onnx_dtype,
+                rows: self.rows,
+            },
+        )
+    }
+
+    pub fn output_axis(self) -> Option<(usize, usize)> {
+        (self.bound == 2 && self.rows == 0).then_some((self.output, self.axis))
+    }
+}
+
+/// Kernel-relative read of a previously produced public Device output.
+#[derive(Clone, Copy, Debug)]
+pub struct ReplayIndexAxis {
+    pub data: usize,
+    pub indices: usize,
+    pub axis: usize,
+    pub onnx_dtype: i32,
 }
 
 /// Unsubmitted or pending recording. Its owner retains the graph, loaded
@@ -73,6 +135,11 @@ pub trait DeviceRecordingKernel {
     /// A positional operand that must be certified by the Native host before
     /// any recording in this partition. `input` is relative to this kernel.
     fn index_seal(&self) -> Option<ReplayIndexSeal> {
+        None
+    }
+
+    /// An alternative to the fixed-table seal for a logical output extent.
+    fn index_output_axis(&self) -> Option<ReplayIndexAxis> {
         None
     }
 

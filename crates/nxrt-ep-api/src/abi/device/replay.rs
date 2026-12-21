@@ -1,6 +1,7 @@
-use super::*;
+use super::{super::device_submission::ActiveIndexSeal, *};
 use crate::device_recording::{
-    ReplayIndexSeal, ReplayScratchSpec, ReplayStatePair, ReplaySubmission,
+    REPLAY_INDEX_LIMIT, ReplayIndexSeal, ReplayIndexSpec, ReplayScratchSpec, ReplayStatePair,
+    ReplaySubmission,
 };
 use std::{
     cell::RefCell,
@@ -14,13 +15,23 @@ static NEXT_SLOT: AtomicU64 = AtomicU64::new(1);
 // prefix is used to size Device backing from the plan's checked shape ceilings.
 const MAX_SCRATCH_DESCRIPTORS: usize = 16 * 1024 / size_of::<ReplayScratchSpec>();
 
-type QueryRetained = unsafe extern "C" fn(
+type QueryRetainedV3 = unsafe extern "C" fn(
     *const ort::OrtNodeComputeInfo,
     *const ReplayStatePair,
     usize,
     *mut ReplayScratchSpec,
     *mut usize,
     *mut ReplayIndexSeal,
+) -> u8;
+
+type QueryRetainedV4 = unsafe extern "C" fn(
+    *const ort::OrtNodeComputeInfo,
+    *const ReplayStatePair,
+    usize,
+    *mut ReplayScratchSpec,
+    *mut usize,
+    *mut ReplayIndexSpec,
+    *mut usize,
 ) -> u8;
 
 fn query_scratch_route(
@@ -251,6 +262,106 @@ struct ReplayOwner {
     last: Option<(usize, Partition)>,
 }
 
+#[derive(Clone, Copy)]
+enum IndexBound {
+    Fixed(i64),
+    LogicalOutput { slot: usize, axis: usize },
+}
+
+#[derive(Clone, Copy)]
+struct IndexPlan {
+    spec: ReplayIndexSpec,
+    bound: IndexBound,
+}
+
+impl IndexPlan {
+    fn compile(spec: ReplayIndexSpec, layout: &ReplayLayout, host_slots: &[usize]) -> Result<Self> {
+        let invalid = || {
+            kernel_error(format!(
+                "invalid retained index descriptor {spec:?}; bind a unique signed Host endpoint and its compiled fixed table or logical output axis"
+            ))
+        };
+        let input = layout
+            .capacity
+            .inputs
+            .get(spec.input)
+            .filter(|input| {
+                layout.carry[spec.input].is_none()
+                    && input.len != 0
+                    && matches!(input.dtype, DataType::Int32 | DataType::Int64)
+                    && spec.onnx_dtype == input.dtype.to_onnx()
+            })
+            .ok_or_else(invalid)?;
+        let bound = if let Some(seal) = spec.fixed_seal() {
+            IndexBound::Fixed(seal.rows)
+        } else if let Some((slot, axis)) = spec.output_axis() {
+            let output = layout.capacity.outputs.get(slot).ok_or_else(invalid)?;
+            if input.dtype != DataType::Int64
+                || input.shape != [1]
+                || !matches!(output.shape.as_slice(), [1, rows, width] if *rows != 0 && *width != 0)
+                || output.dtype != DataType::Float32
+                || axis != 1
+                || !host_slots.contains(&slot)
+                || layout.carry.contains(&Some(slot))
+            {
+                return Err(invalid());
+            }
+            IndexBound::LogicalOutput { slot, axis }
+        } else {
+            return Err(invalid());
+        };
+        Ok(Self { spec, bound })
+    }
+
+    fn compile_route(
+        indices: &[ReplayIndexSpec],
+        layout: &ReplayLayout,
+        host_slots: &[usize],
+    ) -> Result<[Option<IndexPlan>; REPLAY_INDEX_LIMIT]> {
+        let mut plans = [None; REPLAY_INDEX_LIMIT];
+        if indices.len() > plans.len() {
+            return Err(kernel_error(
+                "retained index route exceeds the bounded descriptor limit; use the complete compiled route within Native's supported capacity",
+            ));
+        }
+        for (i, &spec) in indices.iter().enumerate() {
+            if indices[..i].iter().any(|other| other.input == spec.input) {
+                return Err(kernel_error(format!(
+                    "retained index input {} has multiple bound descriptors; certify it exactly once",
+                    spec.input
+                )));
+            }
+            plans[i] = Some(IndexPlan::compile(spec, layout, host_slots)?);
+        }
+        Ok(plans)
+    }
+
+    fn resolve(self, logical: &Partition) -> Result<ActiveIndexSeal> {
+        let rows = match self.bound {
+            IndexBound::Fixed(rows) => rows,
+            IndexBound::LogicalOutput { slot, axis } => logical
+                .outputs
+                .get(slot)
+                .and_then(|output| output.shape.get(axis))
+                .and_then(|&extent| i64::try_from(extent).ok().filter(|&rows| rows > 0))
+                .ok_or_else(|| {
+                    kernel_error(format!(
+                        "retained index input {} needs a positive signed logical extent at output {slot} axis {axis}; bind the current query shape, not its capacity",
+                        self.spec.input
+                    ))
+                })?,
+        };
+        Ok(ActiveIndexSeal {
+            spec: self.spec,
+            resolved: ReplayIndexSeal {
+                input: self.spec.input,
+                onnx_dtype: self.spec.onnx_dtype,
+                rows,
+            },
+        })
+    }
+}
+
 impl Drop for ReplayOwner {
     fn drop(&mut self) {
         // Each graph embeds addresses in both banks. Retire both states
@@ -268,7 +379,7 @@ pub struct PreparedDeviceReplay {
     owner: Option<ReplayOwner>,
     layout: ReplayLayout,
     scratch: Vec<TypedScratch>,
-    index_seal: Option<ReplayIndexSeal>,
+    index_plans: [Option<IndexPlan>; REPLAY_INDEX_LIMIT],
     host_slots: Box<[usize]>,
 }
 
@@ -303,42 +414,68 @@ pub(crate) fn prepare_replay(
             "this compiled Device plan does not authorize retained replay with these state pairs; select a supported aggregate partition and supply its exact compiled past/present ports",
         )
     };
-    // SAFETY: This optional v3 symbol comes from the image pinned by the
-    // exact compiled info it will inspect.
-    let query = unsafe {
-        runtime
-            .lib
-            .library()
-            .get::<QueryRetained>(b"nxrt_query_retained_device_v3\0")
-    }
-    .map_err(|_| unsupported())?;
     let requested = pairs
         .iter()
         .map(|&(past, present)| ReplayStatePair { past, present })
         .collect::<Vec<_>>();
-    let mut seal = ReplayIndexSeal::default();
-    let scratch = query_scratch_route(&requested, |pairs, scratch, count| {
-        // SAFETY: The pair slice and complete writable descriptor array live
-        // across the call; the incoming count is exactly the array capacity.
-        unsafe {
-            query(
-                shared.info,
-                pairs.as_ptr(),
-                pairs.len(),
-                scratch.as_mut_ptr(),
-                count,
-                &mut seal,
-            )
+    let mut indices = [ReplayIndexSpec::default(); REPLAY_INDEX_LIMIT];
+    // SAFETY: Both optional symbols come from the image pinned by this exact
+    // compiled info. A present v4 query is authoritative, even on refusal.
+    let library = runtime.lib.library();
+    let (scratch, index_count) = if let Ok(query) =
+        unsafe { library.get::<QueryRetainedV4>(b"nxrt_query_retained_device_v4\0") }
+    {
+        let mut count = indices.len();
+        let scratch = query_scratch_route(&requested, |pairs, scratch, scratch_count| {
+            // SAFETY: Both independent output capacities describe their complete storage.
+            unsafe {
+                query(
+                    shared.info,
+                    pairs.as_ptr(),
+                    pairs.len(),
+                    scratch.as_mut_ptr(),
+                    scratch_count,
+                    indices.as_mut_ptr(),
+                    &mut count,
+                )
+            }
+        })?
+        .ok_or_else(unsupported)?;
+        if count > indices.len() {
+            return Err(kernel_error(format!(
+                "retained Device query returned {count} index descriptors, exceeding capacity {}; use a matching plugin that reports the complete bounded index route",
+                indices.len()
+            )));
         }
-    })?
-    .ok_or_else(unsupported)?;
+        (scratch, count)
+    } else {
+        let query = unsafe { library.get::<QueryRetainedV3>(b"nxrt_query_retained_device_v3\0") }
+            .map_err(|_| unsupported())?;
+        let mut seal = ReplayIndexSeal::default();
+        let scratch = query_scratch_route(&requested, |pairs, scratch, count| {
+            // SAFETY: The scratch count is its capacity, and v3 returns one fixed seal.
+            unsafe {
+                query(
+                    shared.info,
+                    pairs.as_ptr(),
+                    pairs.len(),
+                    scratch.as_mut_ptr(),
+                    count,
+                    &mut seal,
+                )
+            }
+        })?
+        .ok_or_else(unsupported)?;
+        indices[0] = ReplayIndexSpec::fixed(seal);
+        (scratch, usize::from(seal != ReplayIndexSeal::default()))
+    };
     prepare_authorized(
         shared,
         host_slots,
         maximum_extents,
         pairs,
         &scratch,
-        (seal != ReplayIndexSeal::default()).then_some(seal),
+        &indices[..index_count],
     )
 }
 
@@ -348,7 +485,7 @@ pub(super) fn prepare_authorized(
     maximum_extents: &HashMap<SymbolId, usize>,
     pairs: &[(usize, usize)],
     specs: &[ReplayScratchSpec],
-    index_seal: Option<ReplayIndexSeal>,
+    indices: &[ReplayIndexSpec],
 ) -> Result<PreparedDeviceReplay> {
     let runtime = &shared.runtime;
     let Some((boundary, DeviceContract::Explicit(template))) =
@@ -364,20 +501,7 @@ pub(super) fn prepare_authorized(
         )
     };
     let layout = ReplayLayout::new(template.resolve(maximum_extents, true)?, pairs, host_slots)?;
-    if let Some(seal) = index_seal {
-        let valid = layout.capacity.inputs.get(seal.input).is_some_and(|spec| {
-            layout.carry[seal.input].is_none()
-                && matches!(spec.dtype, DataType::Int32 | DataType::Int64)
-                && seal.onnx_dtype == spec.dtype.to_onnx()
-                && spec.len != 0
-                && seal.rows > 0
-        });
-        if !valid {
-            return Err(kernel_error(
-                "retained index seal must describe an exact non-carried signed Host input and a positive compiled packed table row bound",
-            ));
-        }
-    }
+    let index_plans = IndexPlan::compile_route(indices, &layout, host_slots)?;
     let scratch = specs.iter().enumerate().map(|(order, spec)| {
         let dtype = DataType::from_onnx(spec.onnx_dtype)
             .filter(|dtype| dtype.byte_size() != 0 && !matches!(dtype, DataType::Undefined | DataType::String));
@@ -469,7 +593,7 @@ pub(super) fn prepare_authorized(
         }),
         layout,
         scratch,
-        index_seal,
+        index_plans,
         host_slots: host_slots.into(),
     })
 }
@@ -518,6 +642,10 @@ impl PreparedDeviceReplay {
             owner.last.as_ref().map(|(_, last)| last),
             inputs,
         )?;
+        let mut index_seals = [None; REPLAY_INDEX_LIMIT];
+        for (out, plan) in index_seals.iter_mut().zip(self.index_plans) {
+            *out = plan.map(|plan| plan.resolve(&partition)).transpose()?;
+        }
         let boundary = runtime.device.as_ref().expect("replay Device boundary");
         let mut transaction = available(boundary)?;
         let slot = owner.last.as_ref().map_or(0, |(bank, _)| 1 - *bank);
@@ -532,14 +660,22 @@ impl PreparedDeviceReplay {
                     let SubmissionInput::Staged(Some(staged)) = stage_input(spec, bytes)? else {
                         unreachable!("staging always returns owned bytes")
                     };
-                    if let Some(seal) = self.index_seal.filter(|seal| seal.input == index) {
-                        seal_host_indices(&staged, spec, seal.rows)?;
+                    if let Some(seal) = index_seals
+                        .iter()
+                        .flatten()
+                        .find(|seal| seal.spec.input == index)
+                    {
+                        seal_host_indices(&staged, spec, seal.resolved.rows)?;
                     }
                     uploads.push((index, staged));
-                } else if self.index_seal.is_some_and(|seal| seal.input == index) {
-                    return Err(kernel_error(
-                        "retained packed GetRows requires nonempty sealed Host indices",
-                    ));
+                } else if index_seals
+                    .iter()
+                    .flatten()
+                    .any(|seal| seal.spec.input == index)
+                {
+                    return Err(kernel_error(format!(
+                        "retained index input {index} requires a nonempty signed Host payload on each submission"
+                    )));
                 }
                 (
                     owner.inputs[index].as_ref().expect("uncarried allocation"),
@@ -614,19 +750,20 @@ impl PreparedDeviceReplay {
                     Some(&stream),
                 )?;
             }
-            if let Some(seal) = self.index_seal {
+            for seal in index_seals.iter().flatten() {
                 let Some(HostOrtValue {
                     storage: HostOrtValueStorage::Replay { writable, .. },
                     ..
-                }) = &mut context.device_inputs_mut()[seal.input]
+                }) = &mut context.device_inputs_mut()[seal.spec.input]
                 else {
-                    return Err(kernel_error(
-                        "retained packed indices lost their exact owned upload endpoint",
-                    ));
+                    return Err(kernel_error(format!(
+                        "retained index input {} lost its exact owned upload endpoint; recreate the plan",
+                        seal.spec.input
+                    )));
                 };
                 *writable = false;
-                context.device_index_seal = Some(seal);
             }
+            context.device_index_seals = index_seals;
             Ok(())
         })();
         context.stream = Some(stream);
@@ -692,6 +829,83 @@ impl PreparedDeviceReplay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_index_route_keeps_fixed_and_logical_bounds_independent() {
+        let tensor = |dtype, shape: &[usize]| TensorSpec {
+            dtype,
+            shape: shape.to_vec(),
+            len: checked_expected_bytes(dtype, shape).unwrap(),
+        };
+        let layout = ReplayLayout::new(
+            Partition {
+                inputs: vec![
+                    tensor(DataType::Int32, &[1, 4]),
+                    tensor(DataType::Int64, &[1]),
+                    tensor(DataType::Float16, &[1, 1, 4, 64]),
+                ],
+                outputs: vec![
+                    tensor(DataType::Float32, &[1, 4, 64]),
+                    tensor(DataType::Float16, &[1, 1, 5, 64]),
+                ],
+                staged_only: false,
+            },
+            &[(2, 1)],
+            &[0],
+        )
+        .unwrap();
+        let fixed = ReplayIndexSpec::fixed(ReplayIndexSeal {
+            input: 0,
+            onnx_dtype: DataType::Int32.to_onnx(),
+            rows: 7,
+        });
+        let i64 = DataType::Int64.to_onnx();
+        let dynamic = ReplayIndexSpec::logical_output(1, i64, 0, 1);
+        let [Some(table), Some(query)] =
+            IndexPlan::compile_route(&[fixed, dynamic], &layout, &[0]).unwrap()
+        else {
+            panic!("both compiled seals are required");
+        };
+        let live = |s| Partition {
+            inputs: layout.capacity.inputs.clone(),
+            outputs: vec![
+                tensor(DataType::Float32, &[1, s, 64]),
+                layout.capacity.outputs[1].clone(),
+            ],
+            staged_only: false,
+        };
+        assert_eq!(table.resolve(&live(1)).unwrap().resolved.rows, 7);
+        let old = query.resolve(&live(4)).unwrap();
+        let current = query.resolve(&live(1)).unwrap();
+        assert_eq!(old.resolved.rows, 4);
+        assert_eq!(current.resolved.rows, 1);
+        assert_ne!(old.resolved, current.resolved);
+        assert!(query.resolve(&live(0)).is_err());
+        let input = &layout.capacity.inputs[1];
+        for raw in [0_i64, -1, 1, -2, i64::MIN] {
+            let SubmissionInput::Staged(Some(staged)) =
+                stage_input(input, &raw.to_ne_bytes()).unwrap()
+            else {
+                panic!("expected owned Host bytes");
+            };
+            assert_eq!(
+                seal_host_indices(&staged, input, current.resolved.rows).is_ok(),
+                matches!(raw, -1 | 0)
+            );
+        }
+        for wrong in [
+            ReplayIndexSpec::logical_output(1, i64, 0, 0),
+            ReplayIndexSpec::logical_output(1, i64, 1, 1),
+            ReplayIndexSpec::logical_output(2, i64, 0, 1),
+            ReplayIndexSpec::logical_output(1, DataType::Int32.to_onnx(), 0, 1),
+            ReplayIndexSpec::default(),
+        ] {
+            assert!(IndexPlan::compile_route(&[fixed, wrong], &layout, &[0]).is_err());
+        }
+        assert!(IndexPlan::compile_route(&[dynamic, dynamic], &layout, &[0]).is_err());
+        assert!(IndexPlan::compile_route(&[fixed, dynamic], &layout, &[1]).is_err());
+        assert!(IndexPlan::compile_route(&[fixed, dynamic, fixed], &layout, &[0]).is_err());
+    }
 
     #[test]
     fn query_scratch_route_accepts_more_descriptors_than_carry_pairs() {

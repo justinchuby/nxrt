@@ -953,7 +953,7 @@ fn check_residual_fixture_kv(
 #[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
 fn symbolic_rocm_retained_flash_uses_distinct_typed_scratch_for_two_masks()
 -> Result<(), Box<dyn std::error::Error>> {
-    let (graph, symbols, pairs) = two_independent_shared_masks()?;
+    let (graph, symbols, pairs) = replicated_shared_masks::<2>(false)?;
     let names = graph
         .inputs()
         .iter()
@@ -1086,9 +1086,11 @@ fn symbolic_rocm_retained_flash_uses_distinct_typed_scratch_for_two_masks()
     Ok(())
 }
 
-type MultiMaskFixture = (Graph, [[SymbolId; 3]; 2], Vec<(usize, usize)>);
+type MultiMaskFixture<const GROUPS: usize> = (Graph, [[SymbolId; 3]; GROUPS], Vec<(usize, usize)>);
 
-fn two_independent_shared_masks() -> Result<MultiMaskFixture, Box<dyn std::error::Error>> {
+fn replicated_shared_masks<const GROUPS: usize>(
+    single_query: bool,
+) -> Result<MultiMaskFixture<GROUPS>, Box<dyn std::error::Error>> {
     let (mut branch, branch_symbols, _) = half_cache_graph(64, 64);
     let attn = branch
         .nodes()
@@ -1148,7 +1150,11 @@ fn two_independent_shared_masks() -> Result<MultiMaskFixture, Box<dyn std::error
                             && let Some(index) =
                                 branch_symbols.iter().position(|&item| item == symbol)
                         {
-                            return Dim::Symbolic(group_symbols[index]);
+                            return if single_query && index == 0 {
+                                Dim::Static(1)
+                            } else {
+                                Dim::Symbolic(group_symbols[index])
+                            };
                         }
                         dim
                     })
@@ -1208,6 +1214,259 @@ fn two_independent_shared_masks() -> Result<MultiMaskFixture, Box<dyn std::error
     graph.set_outputs(outputs);
     graph.validate().unwrap();
     Ok((graph, symbols, pairs))
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_logical_gather_feeds_masked_flash()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ir::gguf_functions::{self, PackedGetRows};
+    let (mut graph, [[_, past, present]], mut pairs) = replicated_shared_masks::<1>(true)?;
+    let hidden_seq = graph.intern_symbol("hidden_query");
+    let fp32 = DataType::Float32;
+    let i64 = DataType::Int64;
+    let ids = graph.create_named_value("input_ids", i64, vec![1.into(), hidden_seq.into()]);
+    let indices = graph.create_named_value("logits_indices", i64, vec![1.into()]);
+    let gathered = graph.create_value(fp32, vec![1.into(), hidden_seq.into(), 64.into()]);
+    let hidden = graph.create_named_value(
+        "last_hidden_state",
+        fp32,
+        graph.value(gathered).shape().to_vec(),
+    );
+    let mut inputs = graph.inputs().to_vec();
+    let rows = inputs.remove(2);
+    for (input, _) in &mut pairs {
+        *input -= 1;
+    }
+    inputs.extend([ids, indices]);
+    graph.set_inputs(inputs);
+    graph.add_output(hidden);
+    let mut bytes = Vec::new();
+    for row in 0..7 {
+        for block in 0..2 {
+            append_fixture_q5(&mut bytes, 0x3400, |lane| {
+                ((row * 7 + (block * 32 + lane) as i64) % 19 - 9) as i8
+            });
+        }
+    }
+    let table = graph.create_named_value("packed_rows", DataType::Uint8, vec![bytes.len().into()]);
+    graph.set_initializer(
+        table,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Uint8,
+            vec![bytes.len()],
+            bytes,
+        ))),
+    );
+    let fun = PackedGetRows {
+        format: nxrt_ir::dequantize_packed::Format::Q5_0,
+        shape: vec![7, 64],
+        batch_dims: 0,
+        output_dtype: fp32,
+    }
+    .function()
+    .unwrap();
+    let mut get = Node::new(
+        NodeId(0),
+        &fun.name,
+        vec![Some(table), Some(ids)],
+        vec![gathered],
+    );
+    get.set_domain(&fun.domain);
+    get.overload = fun.overload.clone();
+    get.version = Some(gguf_functions::VERSION);
+    graph.insert_node(get);
+    graph.set_opset_import(gguf_functions::DOMAIN, 1);
+    graph.model_functions.insert(
+        nxrt_ir::ModelFunctionKey::from_function(&fun),
+        nxrt_loader::build_model_function(&fun, Some(12), Arc::from([]))?,
+    );
+    graph.refresh_model_function_specializations();
+    let scale = graph.create_named_value("final_scale", fp32, vec![64.into()]);
+    graph.set_initializer(
+        scale,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            fp32,
+            vec![64],
+            (0..64)
+                .flat_map(|lane| observable_scale(lane).to_le_bytes())
+                .collect(),
+        ))),
+    );
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "RMSNormalization",
+        vec![Some(gathered), Some(scale)],
+        vec![hidden],
+    ));
+    let mut select = Node::new(
+        NodeId(0),
+        "Gather",
+        vec![Some(hidden), Some(indices)],
+        vec![rows],
+    );
+    select.attributes.insert("axis".into(), Attribute::Int(-2));
+    let select = graph.insert_node(select);
+    graph.validate().unwrap();
+    let build = |g| {
+        InferenceSession::builder()
+            .model_graph(g, Default::default())
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+    };
+    // SAFETY: Load only this test's stage-matched trusted strict Device cdylib.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new(
+            discover_amdgpu_plugin_library()?,
+            None,
+            "amdgpu_ep",
+            DeviceType::Rocm,
+            PluginSessionOptions::new([(
+                "nxrt.pre_factory.amdgpu.masked_flash_graph".into(),
+                "aggregate".into(),
+            )])?,
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Symbolic,
+        )?
+    };
+    let provider = Arc::new(PluginExecutionProvider::new(
+        spec,
+        Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?),
+    )?);
+    let mut wrong_axis = graph.clone();
+    wrong_axis
+        .node_mut(select)
+        .attributes_mut()
+        .insert("axis".into(), Attribute::Int(0));
+    let mut foreign = graph.clone();
+    foreign.replace_input(select, 0, Some(gathered));
+    let mut wrong_index = graph.clone();
+    wrong_index.value_mut(indices).set_dtype(DataType::Int32);
+    for bad in [wrong_axis, foreign, wrong_index] {
+        assert!(
+            build(bad)
+                .execution_provider(provider.clone())
+                .build()
+                .is_err(),
+            "retained Gather must decline a wrong axis, private source, or non-INT64 endpoint"
+        );
+    }
+    let gpu = build(graph.clone())
+        .execution_provider(provider.clone())
+        .build()?;
+    assert!(gpu.execution_provider_fallback_report().is_none());
+    assert_eq!(gpu.graph().num_nodes(), 1);
+    let invocation =
+        provider.prepare_resident_invocation(&gpu, &[PluginOutputDisposition::Host; 7])?;
+    let mut replay = invocation.prepare_replay(
+        &HashMap::from([(hidden_seq, 4), (past, 4), (present, 5)]),
+        &pairs,
+    )?;
+    let names = gpu
+        .inputs()
+        .iter()
+        .map(|port| port.name.as_str())
+        .collect::<Vec<_>>();
+    let initial_names = graph
+        .inputs()
+        .iter()
+        .map(|&id| graph.value(id).name.as_deref().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(names, initial_names);
+    let mut cpu = build(graph).device(DevicePreference::Cpu).build()?;
+    let empty = Tensor::zeros(DataType::Float16, vec![1, 1, 0, 64])?;
+    let mut cache = [[empty.clone(), empty.clone()], [empty.clone(), empty]];
+    for (p, (s, index)) in [(3, 0_i64), (1, -1), (2, -2), (4, -1), (2, 1)]
+        .into_iter()
+        .enumerate()
+    {
+        let token_ids: Vec<i64> = (0..s)
+            .map(|row| [-7_i64, 6, 2, -3, 1][(p + row) % 5])
+            .collect();
+        let mut tensors = vec![
+            data([1, 1, 128], 7 + p),
+            data([1, 1, 64], 9 + p),
+            cache[0][0].clone(),
+            cache[0][1].clone(),
+            data([1, 1, 128], 12 + p),
+            data([1, 1, 64], 15 + p),
+            data([1, 1, 64], 17 + p),
+            cache[1][0].clone(),
+            cache[1][1].clone(),
+        ];
+        let mut mask = vec![0_i64; p + 1];
+        mask[p] = -3;
+        tensors.extend([
+            Tensor::from_i64(&[1, p + 1], &mask)?,
+            Tensor::from_i64(&[1, s], &token_ids)?,
+            Tensor::from_i64(&[1], &[index])?,
+        ]);
+        let extents = HashMap::from([(hidden_seq, s), (past, p), (present, p + 1)]);
+        let seeds: Vec<_> = tensors
+            .iter()
+            .enumerate()
+            .map(|(slot, tensor)| {
+                pairs
+                    .iter()
+                    .all(|&(past, _)| past != slot)
+                    .then(|| tensor.as_bytes())
+            })
+            .collect();
+        for bad_index in [s as i64, -(s as i64) - 1, i64::MIN] {
+            let bad_index = bad_index.to_ne_bytes();
+            let mut bad = seeds.clone();
+            bad[tensors.len() - 1] = Some(&bad_index);
+            let error = replay.run(&bad, &extents).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("outside [{}, {s})", -(s as i64))),
+                "{error}"
+            );
+        }
+        let mut bad_tokens = token_ids.clone();
+        bad_tokens[0] = 7;
+        let bad_tokens = Tensor::from_i64(&[1, s], &bad_tokens)?;
+        let mut bad = seeds.clone();
+        bad[tensors.len() - 2] = Some(bad_tokens.as_bytes());
+        let error = replay.run(&bad, &extents).unwrap_err().to_string();
+        assert!(error.contains("outside [-7, 7)"), "{error}");
+        let expected = cpu.run(&names.iter().copied().zip(&tensors).collect::<Vec<_>>())?;
+        let actual = replay.run(&seeds, &extents)?;
+        let hidden = actual[6].as_deref().unwrap();
+        assert_eq!(hidden.len(), s * 64 * 4);
+        for (observed, reference) in as_f32(hidden).zip(expected[6].to_vec_f32()) {
+            assert!((observed - reference).abs() <= 2e-6);
+        }
+        let selected = if index < 0 {
+            (s as i64 + index) as usize
+        } else {
+            index as usize
+        };
+        let selected: Vec<_> = as_f32(hidden)
+            .skip(selected * 64)
+            .take(64)
+            .map(half::f16::from_f32)
+            .collect();
+        let appended = &actual[2].as_deref().unwrap()[p * 128..];
+        assert_eq!(
+            appended,
+            selected
+                .iter()
+                .flat_map(|v| v.to_bits().to_ne_bytes())
+                .collect::<Vec<_>>()
+        );
+        for (lane, value) in as_f32(actual[0].as_deref().unwrap()).enumerate() {
+            assert_eq!(value.to_bits(), selected[lane % 64].to_f32().to_bits());
+        }
+        for (branch, state) in cache.iter_mut().enumerate() {
+            for kind in 0..2 {
+                let slot = 3 * branch + kind + 1;
+                let raw = actual[slot].as_deref().unwrap();
+                assert_eq!(raw, expected[slot].as_bytes());
+                state[kind] = Tensor::from_raw(DataType::Float16, vec![1, 1, p + 1, 64], raw)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_masked_flash_with_growing_cache(
