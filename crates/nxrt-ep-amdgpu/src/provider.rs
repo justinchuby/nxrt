@@ -433,7 +433,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 claims.push(node.id());
                 continue;
             }
-            if self.masked_flash_aggregate && swiglu::matches(node) {
+            if self.masked_flash_aggregate && swiglu::replay_family(node) {
                 swiglu::replay_width(graph, node, opset)
                     .map_err(|why| fp32_pair::unsupported(swiglu::OP, why))?;
                 claims.push(node.id());
@@ -588,8 +588,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 device: self.device,
             }));
         }
-        if swiglu::matches(request.node)
-            && (!self.masked_flash_graph || self.masked_flash_aggregate)
+        if self.masked_flash_aggregate && swiglu::replay_family(request.node)
+            || !self.masked_flash_graph && swiglu::matches(request.node)
         {
             let width = if self.masked_flash_aggregate {
                 Some(
