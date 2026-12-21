@@ -791,6 +791,48 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
     }
 }
 
+/// Bind `$T` to the Rust integer type stored by `$dtype` and evaluate `$body`.
+/// Non-integer dtypes return an actionable unsupported-dtype error for `$op`.
+macro_rules! dispatch_integer {
+    ($dtype:expr, $op:expr, $T:ident => $body:expr) => {{
+        match $dtype {
+            nxrt_ir::DataType::Int8 => {
+                type $T = i8;
+                $body
+            }
+            nxrt_ir::DataType::Int16 => {
+                type $T = i16;
+                $body
+            }
+            nxrt_ir::DataType::Int32 => {
+                type $T = i32;
+                $body
+            }
+            nxrt_ir::DataType::Int64 => {
+                type $T = i64;
+                $body
+            }
+            nxrt_ir::DataType::Uint8 => {
+                type $T = u8;
+                $body
+            }
+            nxrt_ir::DataType::Uint16 => {
+                type $T = u16;
+                $body
+            }
+            nxrt_ir::DataType::Uint32 => {
+                type $T = u32;
+                $body
+            }
+            nxrt_ir::DataType::Uint64 => {
+                type $T = u64;
+                $body
+            }
+            other => Err($crate::dtype::unsupported_dtype($op, other)),
+        }
+    }};
+}
+
 pub mod activations;
 pub mod add;
 pub(crate) mod affine_bank;
@@ -855,6 +897,7 @@ pub mod identity;
 pub mod index_share;
 pub mod indexing;
 pub(crate) mod int4_nibble;
+mod integer_reduce;
 pub mod is_inf;
 pub mod is_nan;
 pub mod layernorm;

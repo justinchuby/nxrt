@@ -215,6 +215,20 @@ impl FloatElem for half::bf16 {
     }
 }
 
+/// Fixed-width integer storage with ONNX/NumPy two's-complement arithmetic:
+/// `Add`/`Mul` wrap at the storage width instead of widening or saturating.
+pub(crate) trait IntElem: NumericElem + Ord + Send + Sync + 'static {
+    const ZERO: Self;
+    const ONE: Self;
+    const MIN: Self;
+    const MAX: Self;
+    fn wrapping_sum(self, rhs: Self) -> Self;
+    fn wrapping_product(self, rhs: Self) -> Self;
+    fn widen(self) -> i128;
+    /// Narrow a value the caller proved lies within `MIN..=MAX`.
+    fn narrow(value: i128) -> Self;
+}
+
 // --- integers (compute in themselves) --------------------------------------
 macro_rules! impl_int_elem {
     ($($t:ty => $dt:expr),* $(,)?) => {$(
@@ -224,6 +238,16 @@ macro_rules! impl_int_elem {
             #[inline] fn to_acc(self) -> $t { self }
             #[inline] fn from_acc(a: $t) -> Self { a }
             #[inline] fn from_f32_scalar(f: f32) -> Self { f as $t }
+        }
+        impl IntElem for $t {
+            const ZERO: Self = 0;
+            const ONE: Self = 1;
+            const MIN: Self = <$t>::MIN;
+            const MAX: Self = <$t>::MAX;
+            #[inline] fn wrapping_sum(self, rhs: Self) -> Self { self.wrapping_add(rhs) }
+            #[inline] fn wrapping_product(self, rhs: Self) -> Self { self.wrapping_mul(rhs) }
+            #[inline] fn widen(self) -> i128 { self as i128 }
+            #[inline] fn narrow(value: i128) -> Self { value as $t }
         }
     )*};
 }

@@ -20,6 +20,8 @@
 //! backend-agnostic; only the inner 2-D tile GEMM changes. The session also
 //! marks graph-initializer inputs so this kernel can safely prepack constants.
 
+#[path = "integer_projection.rs"]
+pub(crate) mod integer;
 #[path = "wide_projection.rs"]
 pub(crate) mod wide;
 
@@ -2666,6 +2668,8 @@ impl Kernel for MatMulKernel {
         check_arity("MatMul", inputs, outputs, 2, 2, 1)?;
         let requirement = if wide::required(inputs, outputs) {
             wide::workspace(inputs, outputs, true)?
+        } else if integer::required(inputs, outputs) {
+            integer::workspace(inputs, outputs)?
         } else {
             let geom = matmul_geometry(&inputs[0], &inputs[1])?;
             self.result_plan(inputs, outputs, &geom, self.backend)?
@@ -2878,6 +2882,8 @@ impl MatMulKernel {
         check_arity("MatMul", inputs, outputs, 2, 2, 1)?;
         let requirement = if wide::required(inputs, outputs) {
             wide::workspace(inputs, outputs, true)?
+        } else if integer::required(inputs, outputs) {
+            integer::workspace(inputs, outputs)?
         } else {
             let geom = matmul_geometry(&inputs[0], &inputs[1])?;
             self.result_plan(inputs, outputs, &geom, backend)?
@@ -2916,6 +2922,9 @@ impl MatMulKernel {
         if super::matmul::wide::required(inputs, outputs) {
             return super::matmul::wide::matmul("MatMul", inputs, outputs, false, workspace)
                 .map(|_| None);
+        }
+        if integer::required(inputs, outputs) {
+            return integer::matmul(inputs, outputs, workspace).map(|_| None);
         }
 
         // F64 consumed the original views above; the resolved backend only
@@ -8099,17 +8108,6 @@ mod tests {
                 upcast_ms / native_ms,
             );
         }
-    }
-
-    #[test]
-    fn matmul_rejects_integer_dtype_with_rule1() {
-        let a = Owned::i32(&[2, 2], &[1, 2, 3, 4]);
-        let b = Owned::i32(&[2, 2], &[1, 0, 0, 1]);
-        let mut out = Owned::zeros(nxrt_ir::DataType::Int32, &[2, 2]);
-        let err = MatMulKernel::default()
-            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
-            .unwrap_err();
-        assert!(format!("{err}").contains("WHAT"));
     }
 
     #[test]

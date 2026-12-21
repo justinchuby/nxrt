@@ -6,13 +6,13 @@ use std::mem::MaybeUninit;
 
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use nxrt_ep_ops::arithmetic::BitwiseOp;
-use nxrt_ir::{DataType, Node};
+use nxrt_ir::Node;
 
 use super::add::{broadcast_apply, require_same_dtype};
 use super::check_arity;
 use crate::dtype::{
     NumericElem, output_direct_write_eligible_typed, slice_byte_range, to_dense_borrowed,
-    unsupported_dtype, validate_host_output, write_dense,
+    validate_host_output, write_dense,
 };
 
 const MIN_PARALLEL_BITWISE_ELEMS: usize = if cfg!(miri) { 64 } else { 32 * 1024 };
@@ -60,46 +60,6 @@ macro_rules! bitwise_factory {
 bitwise_factory!(BitwiseAndFactory, And);
 bitwise_factory!(BitwiseOrFactory, Or);
 bitwise_factory!(BitwiseXorFactory, Xor);
-
-macro_rules! dispatch_integer {
-    ($dtype:expr, $op:expr, $T:ident => $body:expr) => {{
-        match $dtype {
-            DataType::Int8 => {
-                type $T = i8;
-                $body
-            }
-            DataType::Int16 => {
-                type $T = i16;
-                $body
-            }
-            DataType::Int32 => {
-                type $T = i32;
-                $body
-            }
-            DataType::Int64 => {
-                type $T = i64;
-                $body
-            }
-            DataType::Uint8 => {
-                type $T = u8;
-                $body
-            }
-            DataType::Uint16 => {
-                type $T = u16;
-                $body
-            }
-            DataType::Uint32 => {
-                type $T = u32;
-                $body
-            }
-            DataType::Uint64 => {
-                type $T = u64;
-                $body
-            }
-            other => Err(unsupported_dtype($op, other)),
-        }
-    }};
-}
 
 impl Kernel for BitwiseKernel {
     fn uses_workspace(&self) -> bool {
@@ -415,7 +375,7 @@ fn bitwise_not_typed<T: NumericElem + Copy + Send + Sync + Not<Output = T>>(
 mod tests {
     use super::*;
     use crate::kernels::testutil::Owned;
-    use nxrt_ir::compute_contiguous_strides;
+    use nxrt_ir::{DataType, compute_contiguous_strides};
 
     const INTEGER_DTYPES: [DataType; 8] = [
         DataType::Int8,
