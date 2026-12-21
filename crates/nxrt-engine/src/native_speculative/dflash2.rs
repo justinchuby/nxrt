@@ -716,16 +716,6 @@ impl DFlash2Runner {
                 super::kv_rows::write(&mut self.ctx_v[l], &outputs[l * 2 + 1], pos0, chunk)?;
             }
 
-            fn bind_tap_slots(
-                required: &[usize],
-                exported: &[usize],
-            ) -> anyhow::Result<Vec<usize>> {
-                required.iter().map(|layer| {
-                    exported.iter().position(|candidate| candidate == layer).with_context(|| {
-                        format!("DFlash2 requires block-input layer {layer}, but target exports {exported:?}; load the target with the matching sidecar")
-                    })
-                }).collect()
-            }
             offset += chunk;
         }
         self.ctx_len = start_pos + rows;
@@ -939,6 +929,14 @@ impl DFlash2Runner {
         }
         Ok(drafted)
     }
+}
+
+fn bind_tap_slots(required: &[usize], exported: &[usize]) -> anyhow::Result<Vec<usize>> {
+    required.iter().map(|layer| {
+        exported.iter().position(|candidate| candidate == layer).with_context(|| {
+            format!("DFlash2 requires block-input layer {layer}, but target exports {exported:?}; load the target with the matching sidecar")
+        })
+    }).collect()
 }
 
 #[cfg(test)]

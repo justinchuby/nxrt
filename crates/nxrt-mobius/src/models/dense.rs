@@ -4014,7 +4014,6 @@ impl CausalLMTask {
         let mut decoder = head_major_decoder_abi(self.options.sequence_source, &cache_bindings);
         if !tap_layers.is_empty() {
             decoder.auxiliary_outputs.push("hidden_tap_features".into());
-            decoder.target_verification = nxrt_metadata::TargetVerification::PrefixEquivalent;
         }
         if bounded_append {
             decoder.state_groups[0].update = Some(nxrt_metadata::StateUpdate::Append);
@@ -4330,10 +4329,7 @@ mod tests {
         let task = CausalLMTask::default();
         let (built, _) =
             task.build_profile_with_taps(&module, limits, None, None, false, &[1, 2])?;
-        assert_eq!(
-            built.decoder.target_verification,
-            nxrt_metadata::TargetVerification::PrefixEquivalent
-        );
+        assert_eq!(module.speculative_trunk_layers(), Some(3));
         let graph = &built.graph;
         let tap = graph
             .outputs()

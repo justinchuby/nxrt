@@ -586,10 +586,25 @@ impl ResolvedDecoder {
             ResolvedKind::Hybrid { facts, .. } if hybrid_verify => {
                 Some(facts.geometry().trunk_layers)
             }
+
             ResolvedKind::Dense(module) => module.speculative_trunk_layers(),
             _ => None,
         }
     }
+
+    /// Dense graphs prove batch verification structurally, independently of
+    /// whether a particular proposer needs hidden taps.
+    pub fn dense_target_verification(&self) -> Option<nxrt_metadata::TargetVerification> {
+        let ResolvedKind::Dense(module) = &self.model else {
+            return None;
+        };
+        Some(if module.speculative_trunk_layers().is_some() {
+            nxrt_metadata::TargetVerification::PrefixEquivalent
+        } else {
+            nxrt_metadata::TargetVerification::Sequential
+        })
+    }
+
     pub fn build(
         &self,
         sequence_source: nxrt_metadata::SequenceInputKind,

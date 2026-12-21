@@ -1862,6 +1862,7 @@ impl PreparedImport {
         }
         .stamp_model_metadata(&mut product.graph);
         let effective_context = product.max_sequence_length;
+        let target_verification = module.dense_target_verification();
         drop(module); // The task owns its graph/constants; release construction scratch before companion preparation.
         checkpoint(ModelLoadPhase::BuildGraph)?;
         let tokenizer_vocab = tokenizer.inner().get_vocab_size(true);
@@ -1883,6 +1884,16 @@ impl PreparedImport {
                 .map_err(anyhow::Error::msg)?;
         }
         let mut facts = product.metadata_facts();
+        if let Some(verification) = target_verification {
+            facts
+                .get_mut("model")
+                .and_then(serde_json::Value::as_object_mut)
+                .context("constructed dense decoder is missing model capability facts")?
+                .insert(
+                    "target_verification".into(),
+                    serde_json::to_value(verification)?,
+                );
+        }
         // This sealed product already owns the actual header-derived tokenizer.
         // There is no package-relative tokenizer artifact to materialize or
         // reopen: omit artifacts rather than inventing a source.gguf filename.
