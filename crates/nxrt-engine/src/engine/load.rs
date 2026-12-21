@@ -3960,10 +3960,9 @@ mod decode_core_coverage_tests {
         assert!(format!("{aggregate:#}").contains(reason), "{aggregate:#}");
         let ordinary = Engine::from_dir(&package, config("1")?)
             .err()
-            .context("the ordinary profile should still try to load its invalid plugin")?;
+            .context("the ordinary profile should still reach the interpreted state gate")?;
         assert!(
-            format!("{ordinary:#}").contains("inference_metadata.yaml")
-                && !format!("{ordinary:#}").contains(reason),
+            format!("{ordinary:#}").contains("does not support trusted Device retained state"),
             "{ordinary:#}"
         );
         Ok(())
