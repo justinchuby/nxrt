@@ -527,10 +527,15 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 Spec::Readout { .. } => &self.recurrent_delta_module,
             };
             let kernel = self.hip_kernel(cache, SOURCE, spec.entry())?;
+            let rms_kernel = spec
+                .rms()
+                .map(|_| self.hip_kernel(&self.rms_norm_module, rms_norm::SOURCE, c"rms_norm"))
+                .transpose()?;
             return Ok(Box::new(Writer {
                 spec,
                 api: kernel.graph_api()?,
                 kernel,
+                rms_kernel,
                 device: self.device,
                 inputs: request.inputs.len(),
                 shape_operands,

@@ -10,7 +10,10 @@ use nxrt_ep_api::{
 };
 use nxrt_ir::{DataType, DeviceId};
 
-use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
+use crate::{
+    hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg},
+    rms_norm,
+};
 
 mod proof;
 pub(crate) use proof::{Fuse, matches, spec};
@@ -18,6 +21,7 @@ pub(crate) use proof::{Fuse, matches, spec};
 pub(crate) const SOURCE: &str = concat!(include_str!("recurrent_region.hip"), "\0");
 const THREADS: u32 = 128;
 const F32: DataType = DataType::Float32;
+const RMS_SCALE_INPUT: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Spec {
@@ -32,6 +36,7 @@ pub(crate) enum Spec {
         d_k: usize,
         d_v: usize,
         scale: f32,
+        rms: Option<rms_norm::Spec>,
     },
 }
 
@@ -44,6 +49,13 @@ impl Spec {
         match self {
             Self::Conv { .. } => c"recurrent_conv",
             Self::Readout { .. } => c"recurrent_gated_delta",
+        }
+    }
+
+    pub(crate) fn rms(self) -> Option<rms_norm::Spec> {
+        match self {
+            Self::Conv { .. } => None,
+            Self::Readout { rms, .. } => rms,
         }
     }
 
@@ -91,10 +103,22 @@ impl Spec {
                 value_heads,
                 d_k,
                 d_v,
+                rms,
                 ..
             } => {
                 let [x, d, b, prior, qe, ke, metadata @ ..] = inputs else {
                     return Err(bad());
+                };
+                let metadata = if rms.is_some() {
+                    let Some((scale, rest)) = metadata.split_first() else {
+                        return Err(bad());
+                    };
+                    if !valid(scale, &[d_v]) {
+                        return Err(refuse("bind the original immutable FP32 RMS scale"));
+                    }
+                    rest
+                } else {
+                    metadata
                 };
                 let &[1, _, t] = x.shape else {
                     return Err(bad());
@@ -125,7 +149,7 @@ impl Spec {
 }
 
 struct Addresses {
-    operands: [*const c_void; 6],
+    operands: [*const c_void; 7],
     primary: *mut c_void,
     successor: *mut c_void,
 }
@@ -155,7 +179,7 @@ fn bind_addresses(
             "acquire aligned disjoint primary and successor buffers",
         ));
     }
-    let mut operands = [std::ptr::null::<c_void>(); 6];
+    let mut operands = [std::ptr::null::<c_void>(); 7];
     for (slot, input) in inputs.iter().enumerate() {
         if input.is_absent() {
             continue;
@@ -193,6 +217,7 @@ fn bind_addresses(
 pub(crate) struct Writer {
     pub(crate) spec: Spec,
     pub(crate) kernel: Arc<HipKernel>,
+    pub(crate) rms_kernel: Option<Arc<HipKernel>>,
     pub(crate) api: GraphApi,
     pub(crate) device: DeviceId,
     pub(crate) inputs: usize,
@@ -234,6 +259,145 @@ impl Kernel for Writer {
 
     fn device_recording(&self) -> Option<&dyn DeviceRecordingKernel> {
         Some(self)
+    }
+}
+
+impl DeviceRecordingKernel for Writer {
+    fn owned_i64_shape_inputs(&self) -> &[OwnedI64Shape] {
+        &self.shape_operands
+    }
+
+    fn begin_recording(&self, stream: NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
+        InvocationGraph::for_partition(&self.kernel, self.api, stream)
+    }
+
+    unsafe fn record(
+        &self,
+        recording: &mut dyn DeviceRecording,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+    ) -> Result<()> {
+        let recording = InvocationGraph::from_recording(recording)?;
+        if !recording.is_retained() || inputs.len() != self.inputs {
+            return Err(refuse(
+                "bind the exact retained Native stream and compiled operands",
+            ));
+        }
+        let metadata = inputs
+            .iter()
+            .map(|view| TensorMetadata::new(view.dtype, view.shape, !view.is_absent()))
+            .collect::<Vec<_>>();
+        let (rows, work, [primary, successor]) = self.spec.geometry(&metadata)?;
+        let rms = match (self.spec.rms(), &self.rms_kernel) {
+            (Some(spec), Some(kernel)) => {
+                let (width, blocks) = spec.geometry(&primary, inputs[RMS_SCALE_INPUT].shape)?;
+                Some((spec, kernel, width, blocks))
+            }
+            (None, None) => None,
+            _ => {
+                return Err(refuse(
+                    "compile the certified recurrent RMS epilogue and its recording kernel together",
+                ));
+            }
+        };
+        let [y, next] = outputs else {
+            return Err(refuse("acquire both recurrent outputs"));
+        };
+        for (tensor, shape) in [(&*y, primary), (&*next, successor)] {
+            tensor.validate()?;
+            if tensor.is_absent()
+                || tensor.dtype != F32
+                || tensor.device != self.device
+                || tensor.shape != shape
+                || !tensor.is_contiguous()
+            {
+                return Err(refuse(format_args!(
+                    "acquire the dense FP32 output {shape:?} on the compiled Device"
+                )));
+            }
+        }
+        let Addresses {
+            operands,
+            primary: mut y_ptr,
+            successor: mut next_ptr,
+        } = bind_addresses(self.device, inputs, y, next)?;
+        let blocks = work.div_ceil(THREADS as usize).min(65_535) as u32;
+        let mut rows = rows as u64;
+        let [mut x, mut a, mut b, mut past, mut qe, mut ke, rms_scale] = operands;
+        // SAFETY: Dense checked shapes, aligned nonempty addresses and disjoint
+        // destinations match the HIP ABI. The Native graph owns every allocation.
+        unsafe {
+            match self.spec {
+                Spec::Conv { channels, taps, .. } => {
+                    let (mut channels, mut taps, mut dilation) =
+                        (channels as u64, taps as u64, 1_u64);
+                    self.kernel.record_graph_node(
+                        recording,
+                        "recurrent convolution",
+                        blocks,
+                        THREADS,
+                        &mut [
+                            ptr_arg(&mut x),
+                            ptr_arg(&mut a),
+                            ptr_arg(&mut past),
+                            ptr_arg(&mut y_ptr),
+                            ptr_arg(&mut next_ptr),
+                            ptr_arg(&mut rows),
+                            ptr_arg(&mut channels),
+                            ptr_arg(&mut taps),
+                            ptr_arg(&mut dilation),
+                        ],
+                    )
+                }
+                Spec::Readout {
+                    key_heads,
+                    value_heads,
+                    d_k,
+                    d_v,
+                    mut scale,
+                    ..
+                } => {
+                    let (mut key_heads, mut value_heads, mut d_k, mut d_v) =
+                        (key_heads as u64, value_heads as u64, d_k as u64, d_v as u64);
+                    self.kernel.record_graph_node(
+                        recording,
+                        "gated delta readout",
+                        blocks,
+                        THREADS,
+                        &mut [
+                            ptr_arg(&mut x),
+                            ptr_arg(&mut a),
+                            ptr_arg(&mut b),
+                            ptr_arg(&mut past),
+                            ptr_arg(&mut qe),
+                            ptr_arg(&mut ke),
+                            ptr_arg(&mut y_ptr),
+                            ptr_arg(&mut next_ptr),
+                            ptr_arg(&mut rows),
+                            ptr_arg(&mut key_heads),
+                            ptr_arg(&mut value_heads),
+                            ptr_arg(&mut d_k),
+                            ptr_arg(&mut d_v),
+                            ptr_arg(&mut scale),
+                        ],
+                    )?;
+                    if let Some((spec, kernel, width, blocks)) = rms {
+                        // The unpublished context is this node's private input
+                        // until both graph nodes finish; no other reader can see it.
+                        rms_norm::record_rms(
+                            kernel,
+                            recording,
+                            blocks,
+                            width as u64,
+                            spec.epsilon,
+                            [y_ptr.cast_const(), rms_scale],
+                            y_ptr,
+                        )?;
+                    }
+                    Ok(())
+                }
+            }
+        }
     }
 }
 
@@ -307,6 +471,7 @@ mod tests {
             d_k: 4,
             d_v: 5,
             scale: 0.5,
+            rms: None,
         };
         let m = |dims| TensorMetadata::new(F32, dims, true);
         let mut inputs = [
@@ -325,116 +490,47 @@ mod tests {
         inputs[3] = m(&[1, 6, 5, 4]);
         assert!(spec.geometry(&inputs).is_err());
     }
-}
 
-impl DeviceRecordingKernel for Writer {
-    fn owned_i64_shape_inputs(&self) -> &[OwnedI64Shape] {
-        &self.shape_operands
-    }
-
-    fn begin_recording(&self, stream: NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
-        InvocationGraph::for_partition(&self.kernel, self.api, stream)
-    }
-
-    unsafe fn record(
-        &self,
-        recording: &mut dyn DeviceRecording,
-        inputs: &[TensorView<'_>],
-        outputs: &mut [TensorMut<'_>],
-    ) -> Result<()> {
-        let recording = InvocationGraph::from_recording(recording)?;
-        if !recording.is_retained() || inputs.len() != self.inputs {
-            return Err(refuse(
-                "bind the exact retained Native stream and compiled operands",
-            ));
-        }
-        let metadata = inputs
-            .iter()
-            .map(|view| TensorMetadata::new(view.dtype, view.shape, !view.is_absent()))
-            .collect::<Vec<_>>();
-        let (rows, work, [primary, successor]) = self.spec.geometry(&metadata)?;
-        let [y, next] = outputs else {
-            return Err(refuse("acquire both recurrent outputs"));
+    #[test]
+    fn recurrent_rms_requires_exact_fp32_value_width_scale() {
+        let rms = rms_norm::Spec::parse(
+            &nxrt_ir::Node::new(
+                nxrt_ir::NodeId(0),
+                "RMSNormalization",
+                vec![Some(nxrt_ir::ValueId(0)), Some(nxrt_ir::ValueId(1))],
+                vec![nxrt_ir::ValueId(2)],
+            ),
+            29,
+        )
+        .unwrap();
+        let spec = Spec::Readout {
+            key_heads: 2,
+            value_heads: 6,
+            d_k: 4,
+            d_v: 5,
+            scale: 0.5,
+            rms: Some(rms),
         };
-        for (tensor, shape) in [(&*y, primary), (&*next, successor)] {
-            tensor.validate()?;
-            if tensor.is_absent()
-                || tensor.dtype != F32
-                || tensor.device != self.device
-                || tensor.shape != shape
-                || !tensor.is_contiguous()
-            {
-                return Err(refuse(format_args!(
-                    "acquire the dense FP32 output {shape:?} on the compiled Device"
-                )));
-            }
-        }
-        let Addresses {
-            operands,
-            primary: mut y_ptr,
-            successor: mut next_ptr,
-        } = bind_addresses(self.device, inputs, y, next)?;
-        let blocks = work.div_ceil(THREADS as usize).min(65_535) as u32;
-        let mut rows = rows as u64;
-        let [mut x, mut a, mut b, mut past, mut qe, mut ke] = operands;
-        // SAFETY: Dense checked shapes, aligned nonempty addresses and disjoint
-        // destinations match the HIP ABI. The Native graph owns every allocation.
-        unsafe {
-            match self.spec {
-                Spec::Conv { channels, taps, .. } => {
-                    let (mut channels, mut taps, mut dilation) =
-                        (channels as u64, taps as u64, 1_u64);
-                    self.kernel.record_graph_node(
-                        recording,
-                        "recurrent convolution",
-                        blocks,
-                        THREADS,
-                        &mut [
-                            ptr_arg(&mut x),
-                            ptr_arg(&mut a),
-                            ptr_arg(&mut past),
-                            ptr_arg(&mut y_ptr),
-                            ptr_arg(&mut next_ptr),
-                            ptr_arg(&mut rows),
-                            ptr_arg(&mut channels),
-                            ptr_arg(&mut taps),
-                            ptr_arg(&mut dilation),
-                        ],
-                    )
-                }
-                Spec::Readout {
-                    key_heads,
-                    value_heads,
-                    d_k,
-                    d_v,
-                    mut scale,
-                } => {
-                    let (mut key_heads, mut value_heads, mut d_k, mut d_v) =
-                        (key_heads as u64, value_heads as u64, d_k as u64, d_v as u64);
-                    self.kernel.record_graph_node(
-                        recording,
-                        "gated delta readout",
-                        blocks,
-                        THREADS,
-                        &mut [
-                            ptr_arg(&mut x),
-                            ptr_arg(&mut a),
-                            ptr_arg(&mut b),
-                            ptr_arg(&mut past),
-                            ptr_arg(&mut qe),
-                            ptr_arg(&mut ke),
-                            ptr_arg(&mut y_ptr),
-                            ptr_arg(&mut next_ptr),
-                            ptr_arg(&mut rows),
-                            ptr_arg(&mut key_heads),
-                            ptr_arg(&mut value_heads),
-                            ptr_arg(&mut d_k),
-                            ptr_arg(&mut d_v),
-                            ptr_arg(&mut scale),
-                        ],
-                    )
-                }
-            }
+        let m = |dims| TensorMetadata::new(F32, dims, true);
+        let mut inputs = [
+            m(&[1, 46, 3]),
+            m(&[1, 3, 6]),
+            m(&[1, 3, 6]),
+            m(&[1, 6, 4, 5]),
+            m(&[]),
+            m(&[]),
+            m(&[5]),
+            TensorMetadata::new(DataType::Int64, &[4], true),
+        ];
+        let (_, _, outputs) = spec.geometry(&inputs).unwrap();
+        assert_eq!(outputs, [vec![1, 3, 6, 5], vec![1, 6, 4, 5]]);
+        for bad in [
+            m(&[4]),
+            TensorMetadata::new(DataType::Float16, &[5], true),
+            TensorMetadata::new(F32, &[5], false),
+        ] {
+            inputs[RMS_SCALE_INPUT] = bad;
+            assert!(spec.geometry(&inputs).is_err());
         }
     }
 }
