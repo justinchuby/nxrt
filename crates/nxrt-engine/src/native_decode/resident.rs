@@ -17,11 +17,18 @@ pub(super) struct ResidentPlan {
     invocation: PreparedDeviceInvocation,
     inputs: Vec<(String, Option<usize>)>,
     logits_slot: usize,
+    hidden: Option<ResidentHidden>,
     resident_count: usize,
     logits_shape: Vec<usize>,
     growth: Option<Growth>,
     explicit_fixed_turns: bool,
     multi_row: bool,
+}
+
+struct ResidentHidden {
+    slot: usize,
+    width: usize,
+    embedding: PreparedDeviceInvocation,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,7 +92,6 @@ impl NativeDecodeSession {
     ) -> anyhow::Result<()> {
         ensure!(
             !self.kv_inputs.is_empty()
-                && self.hidden_output.is_none()
                 && self.cuda.is_none()
                 && self.compact_gqa.is_empty()
                 && self.prefix_window.is_none()
@@ -93,17 +99,26 @@ impl NativeDecodeSession {
                     binding.source,
                     NativeStepInputSource::InputsEmbeds | NativeStepInputSource::Routed
                 )),
-            "trusted Device decoder requires authored recurrent state, token inputs and logits only; select Host for other decoder contracts"
+            "trusted Device decoder requires authored recurrent state and generated token inputs; select Host for other decoder contracts"
         );
         let outputs = self.session.outputs();
         let logits_slot = outputs.iter().position(|port| port.name == self.logits)
             .context("trusted Device decoder is missing its resolved logits output; check decoder I/O metadata")?;
+        let hidden_slot = self.hidden_output.as_deref().map(|name| {
+            ensure!(multi_row && io.hidden_output.as_deref() == Some(name),
+                "trusted Device hidden output '{name}' requires a declared symbolic CUDA hidden role; select Host for other decoder contracts");
+            let slot = outputs.iter().position(|port| port.name == name)
+                .with_context(|| format!("trusted Device decoder omitted declared hidden output '{name}'; correct the decoder ABI"))?;
+            ensure!(slot != logits_slot, "declare separate hidden and logits outputs instead of reusing '{name}'");
+            Ok(slot)
+        }).transpose()?;
         ensure!(
-            outputs.len() == self.kv_inputs.len() + 1,
-            "trusted Device decoder requires exactly one logits output and one output per recurrent state port"
+            outputs.len() == self.kv_inputs.len() + 1 + usize::from(hidden_slot.is_some()),
+            "trusted Device decoder requires one logits output, one output per recurrent state port and at most one declared symbolic hidden output"
         );
         let logits = &outputs[logits_slot];
         let mut growth = Growth::default();
+        let mut hidden_width = None;
         if multi_row {
             ensure!(
                 explicit_extents,
@@ -124,6 +139,9 @@ impl NativeDecodeSession {
                 anyhow::bail!("symbolic CUDA token port '{token_port}' must be INT64 [1, query]");
             };
             growth.bind(*query, CursorExtent::Query, token_port)?;
+            if let Some(slot) = hidden_slot {
+                hidden_width = Some(query_aligned_hidden_width(&outputs[slot], *query)?);
+            }
             for binding in &self.step_inputs {
                 let input = self
                     .session
@@ -175,8 +193,8 @@ impl NativeDecodeSession {
             }).with_context(|| format!("trusted Device state '{}' requires authored input and successor ports", input.name))?;
             let binding = self.state_bindings.get(&input.name)
                 .with_context(|| format!("missing resolved binding for trusted Device state '{}'", input.name))?;
-            ensure!(slot != logits_slot && input.dtype == output.dtype && port.initializer.is_some(),
-                "trusted Device state '{}' must have an authored seed and a same-dtype successor distinct from logits", input.name);
+            ensure!(slot != logits_slot && Some(slot) != hidden_slot && input.dtype == output.dtype && port.initializer.is_some(),
+                "trusted Device state '{}' must have an authored seed and a same-dtype successor distinct from logits and hidden", input.name);
             match (&binding.update, &port.recurrence) {
                 (StateUpdate::Replace, ShapeRecurrence::Invariant) if !multi_row => ensure!(
                     input.shape == output.shape && nxrt_ir::as_static_shape(&input.shape).is_some(),
@@ -212,13 +230,26 @@ impl NativeDecodeSession {
                 }
                 _ => anyhow::bail!("trusted Device state '{}' requires invariant replacement or explicitly enabled authored append growth; select Host for other recurrence", input.name),
             }
-            Ok(Some(if slot > logits_slot { slot - 1 } else { slot }))
+            Ok(Some(slot - usize::from(slot > logits_slot) - usize::from(hidden_slot.is_some_and(|hidden| slot > hidden))))
         }).collect::<anyhow::Result<Vec<_>>>()?;
         ensure!(
             !explicit_extents || growth.maximum.is_some(),
             "explicit Device geometry requires at least one authored append-growing state port; use the fixed Device profile for invariant replacements"
         );
         let mut dispositions = vec![PluginOutputDisposition::Resident; outputs.len()];
+        let hidden = hidden_slot.zip(hidden_width).map(|(slot, width)| {
+            if let Some(indices) = io.logits_indices_input.as_deref() {
+                let artifact = self.session.graph().nodes().values().next()
+                    .and_then(|node| node.runtime_artifact::<nxrt_ep_api::abi::PluginPartitionArtifact>())
+                    .context("trusted Device hidden output needs its original compiled partition; rebuild the decoder")?;
+                ensure_hidden_independent_of_indices(artifact.shape_graph(), &outputs[slot].name, indices)?;
+            }
+            dispositions[slot] = PluginOutputDisposition::Host;
+            let embedding = provider.prepare_resident_invocation(&self.session, &dispositions)
+                .context("prepare the symbolic CUDA embedding invocation for the declared hidden output")?;
+            dispositions[slot] = PluginOutputDisposition::Resident;
+            Ok::<_, anyhow::Error>(ResidentHidden { slot, width, embedding })
+        }).transpose()?;
         dispositions[logits_slot] = PluginOutputDisposition::Host;
         let invocation = provider
             .prepare_resident_invocation(&self.session, &dispositions)
@@ -233,6 +264,7 @@ impl NativeDecodeSession {
                 .zip(replacements)
                 .collect(),
             logits_slot,
+            hidden,
             resident_count: self.kv_inputs.len(),
             logits_shape,
             growth: explicit_extents.then_some(growth),
@@ -242,8 +274,78 @@ impl NativeDecodeSession {
         Ok(())
     }
 
+    pub(super) fn resident_embedding_hidden_sequence(
+        &mut self,
+        token_ids: &[TokenId],
+        name: String,
+    ) -> anyhow::Result<(Vec<usize>, Vec<f32>, String)> {
+        ensure!(
+            self.hidden_output.as_deref() == Some(name.as_str()),
+            "trusted Device embeddings must request the declared hidden output {:?}, not '{name}'; select Host to view another output",
+            self.hidden_output
+        );
+        let rows = token_ids.len();
+        ensure!(
+            rows > 0,
+            "trusted Device embedding requires at least one token"
+        );
+        self.check_fixed_attention_context(0, rows)?;
+        let plan = self
+            .resident_plan
+            .as_ref()
+            .context("missing trusted Device decoder plan")?;
+        let growth = plan.growth.as_ref().context("trusted Device embeddings require a symbolic decoder plan; select Host for fixed shapes")?;
+        growth.check_limit(rows)?;
+        let extents = growth.invocation(0, rows);
+        let mut tensors = self.prepare_cpu_step_inputs(token_ids, 0, rows, &[], true)?;
+        for name in &self.kv_inputs {
+            tensors.push((name.clone(), self.make_empty_past(name)?));
+        }
+        let plan = self
+            .resident_plan
+            .as_ref()
+            .context("missing trusted Device decoder plan")?;
+        let hidden = plan.hidden.as_ref().context("trusted Device embedding requires a declared query-aligned FP32 hidden output; export the hidden role or select Host")?;
+        let bindings = plan
+            .inputs
+            .iter()
+            .map(|(port, _)| resident_host_input_bytes(&tensors, port).map(PluginDeviceInput::Host))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let execution = crate::execution_metrics::ForwardObservation::new(
+            crate::execution_metrics::ExecutedTokens(rows),
+            crate::execution_metrics::SequenceLength(rows),
+            crate::execution_metrics::ForwardRows(1),
+        );
+        let outputs = hidden
+            .embedding
+            .run(bindings, Some(&extents))
+            .with_context(|| format!("execute trusted Device embedding for '{name}'"))?;
+        execution.completed();
+        let width = hidden.width;
+        let bytes = match outputs.into_iter().nth(hidden.slot) {
+            Some(PluginDeviceOutput::Host(bytes)) => bytes,
+            _ => anyhow::bail!(
+                "trusted Device embedding omitted Host hidden output '{name}'; reload the decoder"
+            ),
+        };
+        self.reclaim_cpu_step_inputs(tensors);
+        let shape = vec![1, rows, width];
+        let tensor = self.session.host_tensor_allocator()?.from_raw(
+            DataType::Float32,
+            shape.clone(),
+            &bytes,
+        )?;
+        Ok((shape, tensor::tensor_to_f32(&tensor)?, name))
+    }
+
     pub(crate) fn has_resident_plan(&self) -> bool {
         self.resident_plan.is_some()
+    }
+
+    pub(super) fn has_resident_hidden(&self) -> bool {
+        self.resident_plan
+            .as_ref()
+            .is_some_and(|plan| plan.hidden.is_some())
     }
 
     pub(crate) fn supports_explicit_fixed_resident_turns(&self) -> bool {
@@ -333,17 +435,24 @@ impl NativeDecodeSession {
                 .growth
                 .as_ref()
                 .map(|growth| growth.invocation(position, next));
-            let bindings = plan.inputs.iter().map(|(port, slot)| {
-                let host = || tensors.iter().find(|(name, _)| name == port)
-                    .with_context(|| format!("trusted Device decoder input '{port}' has no Host value; check decoder I/O metadata"))
-                    .and_then(|(_, tensor)| Ok(tensor.try_as_host_bytes()?));
-                match slot {
-                    None => Ok(ResidentBinding::Host(host()?)),
-                    Some(index) => Ok(ResidentBinding::Replacement {
-                        index: *index, seed: if candidate.current.is_none() { host()? } else { &[] },
-                    }),
-                }
-            }).collect::<anyhow::Result<Vec<_>>>()?;
+            let bindings = plan
+                .inputs
+                .iter()
+                .map(|(port, slot)| {
+                    let host = || resident_host_input_bytes(&tensors, port);
+                    match slot {
+                        None => Ok(ResidentBinding::Host(host()?)),
+                        Some(index) => Ok(ResidentBinding::Replacement {
+                            index: *index,
+                            seed: if candidate.current.is_none() {
+                                host()?
+                            } else {
+                                &[]
+                            },
+                        }),
+                    }
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
             let bytes = candidate.step(plan, &bindings, extents.as_ref())?;
             #[cfg(all(test, target_os = "linux", feature = "native-cuda"))]
             if multi_row {
@@ -366,6 +475,71 @@ impl NativeDecodeSession {
         }
         logits.context("trusted Device decoder requires a nonempty pending token suffix")
     }
+}
+
+fn resident_host_input_bytes<'a>(
+    tensors: &'a [(String, Tensor)],
+    port: &str,
+) -> anyhow::Result<&'a [u8]> {
+    let (_, tensor) = tensors.iter().find(|(name, _)| name == port)
+        .with_context(|| format!("trusted Device decoder input '{port}' has no Host value; check decoder I/O metadata"))?;
+    Ok(tensor.try_as_host_bytes()?)
+}
+
+fn query_aligned_hidden_width(
+    hidden: &nxrt_session::IoMeta,
+    query: SymbolId,
+) -> anyhow::Result<usize> {
+    match (hidden.dtype, hidden.shape.as_slice()) {
+        (DataType::Float32, [Dim::Static(1), Dim::Symbolic(rows), Dim::Static(width)])
+            if *rows == query && *width > 0 =>
+        {
+            Ok(*width)
+        }
+        _ => anyhow::bail!(
+            "trusted Device hidden output '{}' has {:?} {:?}; export FP32 [1, query, features] using the token query symbol and a fixed positive feature width",
+            hidden.name,
+            hidden.dtype,
+            hidden.shape
+        ),
+    }
+}
+
+fn ensure_hidden_independent_of_indices(
+    graph: &nxrt_ir::Graph,
+    hidden: &str,
+    indices: &str,
+) -> anyhow::Result<()> {
+    // The resident plan binds exactly one logits index even for embeddings.
+    // It must not affect the all-query hidden rows consumed by pooling.
+    ensure!(
+        graph.subgraphs().is_empty(),
+        "trusted Device embedding cannot prove hidden output '{hidden}' independent of '{indices}' through nested graphs; export a flat decoder"
+    );
+    let value_named = |ports: &[nxrt_ir::ValueId], name: &str| {
+        ports
+            .iter()
+            .copied()
+            .find(|id| graph.value(*id).name.as_deref() == Some(name))
+            .with_context(|| {
+                format!("compiled partition omitted port '{name}'; rebuild the decoder")
+            })
+    };
+    let indices_id = value_named(graph.inputs(), indices)?;
+    let mut pending = vec![value_named(graph.outputs(), hidden)?];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(value) = pending.pop() {
+        ensure!(
+            value != indices_id,
+            "trusted Device hidden output '{hidden}' depends on logits indices '{indices}'; export the full query hidden sequence independently of the selected logits row"
+        );
+        if seen.insert(value)
+            && let Some(producer) = graph.value(value).producer()
+        {
+            pending.extend(graph.node(producer).input_values());
+        }
+    }
+    Ok(())
 }
 
 type Owners = Rc<Vec<PluginDeviceTensor>>;
@@ -450,7 +624,7 @@ impl ResidentCandidate {
         }
     }
 
-    /// `index` addresses resident successors in Session output order, excluding logits.
+    /// `index` addresses only state successors in Session output order.
     fn step(
         &mut self,
         plan: &ResidentPlan,
@@ -481,6 +655,11 @@ impl ResidentCandidate {
         for (slot, output) in outputs.into_iter().enumerate() {
             match output {
                 PluginDeviceOutput::Host(bytes) if slot == plan.logits_slot => logits = Some(bytes),
+                PluginDeviceOutput::Resident(_)
+                    if plan
+                        .hidden
+                        .as_ref()
+                        .is_some_and(|hidden| slot == hidden.slot) => {}
                 PluginDeviceOutput::Resident(owner) if slot != plan.logits_slot => {
                     successors.push(owner)
                 }
@@ -737,6 +916,35 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn selected_logits_cannot_change_the_embedding_hidden_rows() -> anyhow::Result<()> {
+        let mut graph = nxrt_ir::Graph::new();
+        let tokens = graph.create_named_value("tokens", DataType::Int64, vec![Dim::Static(1)]);
+        let index = graph.create_named_value("indices", DataType::Int64, vec![Dim::Static(1)]);
+        let selected = graph.create_value(DataType::Int64, vec![Dim::Static(1)]);
+        let hidden = graph.create_named_value("hidden", DataType::Float32, vec![Dim::Static(1)]);
+        graph.add_input(tokens);
+        graph.add_input(index);
+        graph.add_output(hidden);
+        graph.insert_node(nxrt_ir::Node::new(
+            nxrt_ir::NodeId(0),
+            "Gather",
+            vec![Some(tokens), Some(index)],
+            vec![selected],
+        ));
+        let cast = graph.insert_node(nxrt_ir::Node::new(
+            nxrt_ir::NodeId(0),
+            "Cast",
+            vec![Some(selected)],
+            vec![hidden],
+        ));
+        let error = ensure_hidden_independent_of_indices(&graph, "hidden", "indices").unwrap_err();
+        assert!(error.to_string().contains("depends on logits indices"));
+        graph.replace_input(cast, 0, Some(tokens));
+        ensure_hidden_independent_of_indices(&graph, "hidden", "indices")?;
+        Ok(())
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn fixture_library() -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> {
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -754,6 +962,103 @@ mod tests {
             "compile the resident Device plugin fixture with cc"
         );
         Ok((directory, library))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn resident_hidden_failed_fence_never_publishes_or_changes_carry() -> anyhow::Result<()> {
+        use nxrt_session::plugin_interop::{
+            PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+        };
+        let (directory, library) = fixture_library()?;
+        let (path, mut io) = write_resident_fixture(directory.path(), true, false)?;
+        io.hidden_output = Some("hidden".into());
+        std::fs::write(
+            &path,
+            r#"
+            ir_version: 10
+            opset_import { domain: "" version: 11 }
+            graph {
+                name: "resident-hidden-fence"
+                node { input: "ids" output: "q" op_type: "Cast" attribute { name: "to" type: INT i: 1 } }
+                node { input: "q" output: "hidden" op_type: "Unsqueeze" attribute { name: "axes" type: INTS ints: 2 } }
+                node { input: "q" output: "logits" op_type: "ReduceSum" attribute { name: "axes" type: INTS ints: 1 } attribute { name: "keepdims" type: INT i: 1 } }
+                node { input: "state" input: "q" output: "next" op_type: "Concat" attribute { name: "axis" type: INT i: 1 } }
+                input { name: "ids" type { tensor_type { elem_type: 7 shape { dim { dim_value: 1 } dim { dim_param: "query" } } } } }
+                input { name: "state" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_param: "past" } } } } }
+                output { name: "logits" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 1 } } } } }
+                output { name: "hidden" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_param: "query" } dim { dim_value: 1 } } } } }
+                output { name: "next" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_param: "present" } } } } }
+            }
+        "#,
+        )?;
+        // SAFETY: the fixture owns and validates the mock invocation buffers.
+        let trusted = unsafe {
+            crate::StrictDevicePluginSpec::new(
+                library,
+                Some("decoder-hidden".into()),
+                "fixture",
+                nxrt_ir::DeviceType::Custom(42),
+                Default::default(),
+                PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+                PluginDeviceGeometry::Symbolic,
+            )?
+        };
+        let governor = crate::EngineResourceGovernor::new(
+            Default::default(),
+            false,
+            nxrt_scheduler::ModelKvConfig::known(1, 1),
+            0,
+        )?;
+        let mut decoder = NativeDecodeSession::load_symbolic_cuda_resident(
+            crate::native_model_source::NativeModelSource::File(path),
+            crate::NativeDecodeDevice::TrustedDevicePlugin(trusted),
+            NativeDecodeLoadOptions {
+                onnx_load_limits: &Default::default(),
+                state_scope: crate::ProcessorAllocationScope::external_host(
+                    Arc::new(governor.memory().clone()),
+                    &governor.process_memory_manager(),
+                )?,
+                parameter_overlay_sources: &[],
+                external_mapping_admission: None,
+                keyed_weight_files: &[],
+                cpu_resources: governor.cpu_memory_resources(Default::default()),
+                #[cfg(feature = "native-cuda")]
+                cuda_offload_policy: None,
+                #[cfg(feature = "native-cuda")]
+                cuda_memory_governor: Arc::new(governor.memory().clone()),
+                #[cfg(feature = "native-cuda")]
+                process_memory_manager: governor.process_memory_manager(),
+                io: Some(&io),
+                metadata_max_len: Some(5),
+                key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,
+                decode_precision: nxrt_session::DecodePrecision::Model,
+                decode_batch: Some(1),
+            },
+        )?;
+        let state = ResidentState::default();
+        let mut first = state.begin(0);
+        decoder.resident_next_logits(&mut first, &[7])?;
+        first.commit();
+        let prior = state
+            .retirement_probe()
+            .context("expected committed owner")?;
+        let error = decoder.embedding_hidden_sequence(&[14], None).unwrap_err();
+        let reason = format!("{error:#}");
+        assert!(
+            reason.contains("quarantined") && reason.contains("Flush"),
+            "{reason}"
+        );
+        assert_eq!(decoder.current_len(), 1);
+        assert!(!prior());
+        let mut next = state.begin(1);
+        let Err(error) = decoder.resident_next_logits(&mut next, &[8]) else {
+            anyhow::bail!("the shared compiled partition accepted generation after a failed fence");
+        };
+        assert!(format!("{error:#}").contains("quarantined"), "{error:#}");
+        assert_eq!(decoder.current_len(), 1);
+        assert!(!prior());
+        Ok(())
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -839,6 +1144,7 @@ mod tests {
             )?,
             inputs: vec![("state".into(), Some(0))],
             logits_slot: 1,
+            hidden: None,
             resident_count: 1,
             logits_shape: vec![1],
             growth: None,

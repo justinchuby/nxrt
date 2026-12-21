@@ -1500,16 +1500,19 @@ impl Engine {
                     && config.fixed_pipeline.is_none()),
             "symbolic explicit CUDA prefill requires a single strict decoder; remove Host prefill, placement or split execution"
         );
-        let declared_indexed_logits = if explicit_geometry == Some(PluginDeviceGeometry::Symbolic)
+        let declared_outputs = if explicit_geometry == Some(PluginDeviceGeometry::Symbolic)
             && let Some(io) = decoder_abi
         {
-            declared_symbolic_cuda_indexed_logits_shape(
+            if let Some(hidden) = io.hidden_output.as_deref() {
+                require_authored_symbolic_cuda_hidden_role(&metadata, hidden)?;
+            }
+            declared_symbolic_cuda_outputs(
                 &model_directory.model_path,
                 &config.onnx_load_limits,
                 io,
             )?
         } else {
-            None
+            Default::default()
         };
         let native_device = match explicit_cuda {
             Some(selection) => crate::NativeDecodeDevice::TrustedDevicePlugin(selection.spec(
@@ -1581,6 +1584,10 @@ impl Engine {
             .flatten();
         let resolved_native_proposer =
             resolve_native_mtp_proposer_config(&metadata, &model_directory, &config)?;
+        anyhow::ensure!(
+            declared_outputs.hidden.is_none() || resolved_native_proposer.is_none(),
+            "symbolic CUDA hidden outputs support embeddings, not MTP conditioning; disable automatic MTP or select Native CPU"
+        );
         let requires_history_replay = resolved_native_proposer
             .as_ref()
             .is_some_and(ResolvedMtpConfig::needs_target_history_replay);
@@ -1702,7 +1709,7 @@ impl Engine {
                 )
             }
             .context("Failed to load native decoder session")?;
-            if let Some(expected) = &declared_indexed_logits {
+            if let Some(expected) = &declared_outputs.indexed_logits {
                 let name = target.logits_output_name();
                 let output = target
                     .inference_session()
@@ -1713,6 +1720,15 @@ impl Engine {
                 anyhow::ensure!(
                     output.shape == *expected,
                     "indexed CUDA logits '{name}' compiled to {:?} instead of the declared single-row shape {expected:?}; export matching batch, row and vocabulary extents",
+                    output.shape
+                );
+            }
+            if let Some((name, width)) = &declared_outputs.hidden {
+                let output = target.inference_session().outputs().iter().find(|port| &port.name == name)
+                    .with_context(|| format!("symbolic CUDA prefill omitted declared hidden output '{name}'; correct the decoder role"))?;
+                anyhow::ensure!(
+                    output.shape.last() == Some(&nxrt_ir::Dim::Static(*width)),
+                    "symbolic CUDA hidden output '{name}' compiled to {:?} instead of a query-aligned output with declared feature width {width}; export matching hidden extents",
                     output.shape
                 );
             }
@@ -2447,31 +2463,74 @@ fn compute_model_artifact_fingerprint(model_path: &Path, vocab_size: u64) -> Vec
     h.finalize().to_vec()
 }
 
-/// Check the declared output before permissive loader inference can replace its
-/// axes (for example, replacing `query` with `logit_rows` after a Gather).
-pub(super) fn declared_symbolic_cuda_indexed_logits_shape(
+#[derive(Debug, Default)]
+pub(super) struct DeclaredSymbolicCudaOutputs {
+    pub(super) indexed_logits: Option<Vec<nxrt_ir::Dim>>,
+    hidden: Option<(String, usize)>,
+}
+
+pub(super) fn require_authored_symbolic_cuda_hidden_role(
+    metadata: &InferenceMetadata,
+    hidden: &str,
+) -> anyhow::Result<()> {
+    let authored = metadata.pipeline.as_ref().and_then(|pipeline| {
+        let workflow = &pipeline.workflow;
+        let decoder = nxrt_metadata::sole_decoder_component(workflow)?;
+        nxrt_metadata::decoder_abi(workflow, decoder)?.hidden_output
+    });
+    anyhow::ensure!(
+        authored.as_deref() == Some(hidden),
+        "symbolic CUDA hidden output '{hidden}' requires a HiddenStates role on the authored decoder workflow; mark the actual output rather than relying on a sidecar reference"
+    );
+    Ok(())
+}
+
+/// Check declared output roles before permissive inference can replace axes.
+pub(super) fn declared_symbolic_cuda_outputs(
     model_path: &std::path::Path,
     limits: &nxrt_loader::OnnxLoadLimits,
     io: &nxrt_metadata::DecoderAbi,
-) -> anyhow::Result<Option<Vec<nxrt_ir::Dim>>> {
+) -> anyhow::Result<DeclaredSymbolicCudaOutputs> {
     use nxrt_metadata::TensorDimension::{Any, Fixed, Symbol};
 
-    let Some(indices) = io.logits_indices_input.as_deref() else {
-        return Ok(None);
-    };
+    if io.logits_indices_input.is_none() && io.hidden_output.is_none() {
+        return Ok(Default::default());
+    }
     let tokens = io.token_input.as_deref().context(
-        "indexed CUDA prefill requires a declared token input; set the decoder token role",
-    )?;
-    let logits = io.logits_output.as_deref().context(
-        "indexed CUDA prefill requires a declared logits output; set the decoder logits role",
+        "symbolic CUDA prefill requires a declared token input; set the decoder token role",
     )?;
     let contracts = crate::graph_port_contracts(model_path, limits)?;
     let shape = |name: &str| {
         contracts
             .get(name)
             .map(|port| port.shape.as_slice())
-            .with_context(|| format!("indexed CUDA prefill requires port '{name}'; correct its decoder role or export the missing port"))
+            .with_context(|| format!("symbolic CUDA prefill requires port '{name}'; correct its decoder role or export the missing port"))
     };
+    let hidden = io.hidden_output.as_deref().map(|name| {
+        let token_shape = shape(tokens)?;
+        let output = shape(name)?;
+        let width = match (token_shape, output) {
+            ([batch, query @ Symbol(_)], [output_batch, rows, Fixed(width)])
+                if batch != query && query == rows
+                    && (matches!(output_batch, Fixed(1)) || matches!(batch, Symbol(_)) && batch == output_batch)
+                    && contracts[name].dtype == "float32" =>
+                        usize::try_from(*width).ok().filter(|width| *width > 0),
+            _ => None,
+        }.with_context(|| format!(
+            "symbolic CUDA hidden output '{name}' has {:?} {output:?}; declare FP32 [1, query, features] with the token query symbol from '{tokens}' and a fixed positive feature width",
+            contracts[name].dtype
+        ))?;
+        Ok::<_, anyhow::Error>((name.to_owned(), width))
+    }).transpose()?;
+    let Some(indices) = io.logits_indices_input.as_deref() else {
+        return Ok(DeclaredSymbolicCudaOutputs {
+            indexed_logits: None,
+            hidden,
+        });
+    };
+    let logits = io.logits_output.as_deref().context(
+        "indexed CUDA prefill requires a declared logits output; set the decoder logits role",
+    )?;
     let fixed_axes = [
         (tokens, shape(tokens)?.first()),
         (indices, shape(indices)?.first()),
@@ -2515,7 +2574,10 @@ pub(super) fn declared_symbolic_cuda_indexed_logits_shape(
     }
     let mut expected = vec![nxrt_ir::Dim::Static(1); unit_axes.len()];
     expected.push(nxrt_ir::Dim::Static(width));
-    Ok(Some(expected))
+    Ok(DeclaredSymbolicCudaOutputs {
+        indexed_logits: Some(expected),
+        hidden,
+    })
 }
 
 /// Fill the resolved decode ABI from the ONNX graph's declared ports when the

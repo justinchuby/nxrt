@@ -80,6 +80,10 @@ stateless generation or committed-batch streaming.
 Authored decoders may declare INT64 position IDs `[1, query]` and a
 one-element INT64 logits index. The Engine binds one sequence, passes absolute
 positions, and requests the final logits row of each chunk.
+An authored symbolic decoder may also declare a query-aligned FP32 hidden
+output `[1, query, features]`, independent of logits selection. Generation
+keeps it on Device outside the KV carry. The existing embedding API reads the
+hidden output on request without changing a named session's KV or cursor.
 Bare GGUF, interpreted workflows, graph replay, weight offload, speculative
 streaming, and legacy per-token streaming callbacks remain unsupported.
 Explicit Native `--device cuda[:N]`, `EngineConfig.native_device =
