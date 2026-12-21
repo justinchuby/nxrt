@@ -212,6 +212,32 @@ enum FlashKey {
     PackedResidualRms,
     PackedResidualSwiGlu,
     PackedResidualSwiGluQ6K,
+    PackedResidualSwiGluQ4K,
+}
+
+#[derive(Clone, Copy)]
+enum FixtureKDown {
+    Q4,
+    Q6,
+}
+
+impl FixtureKDown {
+    fn weight_name(self) -> &'static str {
+        match self {
+            Self::Q4 => "swiglu_down_q4_weight",
+            Self::Q6 => "swiglu_down_q6_weight",
+        }
+    }
+}
+
+impl FlashKey {
+    fn k_down(self) -> Option<FixtureKDown> {
+        match self {
+            Self::PackedResidualSwiGluQ4K => Some(FixtureKDown::Q4),
+            Self::PackedResidualSwiGluQ6K => Some(FixtureKDown::Q6),
+            _ => None,
+        }
+    }
 }
 
 #[test]
@@ -268,6 +294,13 @@ fn symbolic_rocm_retained_packed_swiglu_feeds_masked_flash()
 fn symbolic_rocm_retained_q6_k_down_projection_feeds_masked_flash()
 -> Result<(), Box<dyn std::error::Error>> {
     run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedResidualSwiGluQ6K)
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_q4_k_down_projection_feeds_masked_flash()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedResidualSwiGluQ4K)
 }
 
 fn rotary_frequency(pair: usize) -> f32 {
@@ -451,14 +484,14 @@ fn residual_scale(col: usize) -> f32 {
 }
 
 const SWIGLU_FIXTURE_WIDTH: usize = 96;
-const Q6_FIXTURE_DEPTH: usize = 512;
+const K_FIXTURE_DEPTH: usize = 512;
 
-fn fixture_gate_input(col: usize, q6_down: bool) -> usize {
-    (col + if q6_down { 5 * (col / 64) } else { 0 }) % 64
+fn fixture_gate_input(col: usize, wide: bool) -> usize {
+    (col + if wide { 5 * (col / 64) } else { 0 }) % 64
 }
 
-fn fixture_up_input(col: usize, q6_down: bool) -> usize {
-    (col + 17 + if q6_down { 11 * (col / 64) } else { 0 }) % 64
+fn fixture_up_input(col: usize, wide: bool) -> usize {
+    (col + 17 + if wide { 11 * (col / 64) } else { 0 }) % 64
 }
 
 fn swiglu_down_lanes(col: usize) -> [usize; 2] {
@@ -468,19 +501,66 @@ fn swiglu_down_lanes(col: usize) -> [usize; 2] {
     ]
 }
 
-fn q6_fixture_taps(col: usize) -> [(usize, i8, i8); 4] {
-    [
-        (col, 16, 2),
-        (128 + (col + 7) % 64, -24, -2),
-        (320 + (col + 13) % 64, 24, -1),
-        (448 + (col + 23) % 64, -17, 2),
-    ]
+fn fixture_k_taps(col: usize, format: FixtureKDown) -> [(usize, i8, i8); 4] {
+    let indices = [
+        col,
+        128 + (col + 7) % 64,
+        320 + (col + 13) % 64,
+        448 + (col + 23) % 64,
+    ];
+    let (codes, scales) = match format {
+        FixtureKDown::Q4 => ([0, 3, 0, 4], [21, 23, 27, 29]),
+        FixtureKDown::Q6 => ([16, -24, 24, -17], [2, -2, -1, 2]),
+    };
+    std::array::from_fn(|i| (indices[i], codes[i], scales[i]))
+}
+
+fn fixture_q4_down_weights() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for col in 0..64 {
+        let taps = fixture_k_taps(col, FixtureKDown::Q4);
+        for (number, (delta, minimum_delta)) in [(0x2400_u16, 0x2000_u16), (0x2000, 0x1c00)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut block = [0u8; 144];
+            block[..2].copy_from_slice(&delta.to_le_bytes());
+            block[2..4].copy_from_slice(&minimum_delta.to_le_bytes());
+            let mut scales = [0u8; 8];
+            let mut minima = [0u8; 8];
+            for (index, code, group_scale) in taps {
+                if index / 256 != number {
+                    continue;
+                }
+                let i = index % 256;
+                let group = i / 32;
+                let lane = i % 32;
+                let shift = 4 * (group % 2);
+                let start = 16 + (group / 2) * 32;
+                scales[group] = group_scale as u8;
+                minima[group] = 2 * group_scale as u8;
+                // With minimum delta half of delta, code 1 cancels the group minimum.
+                for packed in &mut block[start..start + 32] {
+                    *packed |= 1 << shift;
+                }
+                block[start + lane] =
+                    (block[start + lane] & !(15 << shift)) | ((code as u8) << shift);
+            }
+            for g in 0..4 {
+                block[4 + g] = scales[g] | ((scales[g + 4] >> 4) << 6);
+                block[8 + g] = minima[g] | ((minima[g + 4] >> 4) << 6);
+                block[12 + g] = (scales[g + 4] & 15) | ((minima[g + 4] & 15) << 4);
+            }
+            bytes.extend_from_slice(&block);
+        }
+    }
+    bytes
 }
 
 fn fixture_q6_down_weights() -> Vec<u8> {
     let mut bytes = Vec::new();
     for col in 0..64 {
-        let taps = q6_fixture_taps(col);
+        let taps = fixture_k_taps(col, FixtureKDown::Q6);
         for (number, scale) in [0x2400_u16, 0x2800].into_iter().enumerate() {
             let mut block = [0u8; 210];
             // Quant code 32 is zero: fill the high planes with binary 10.
@@ -508,11 +588,14 @@ fn fixture_q6_down_weights() -> Vec<u8> {
     bytes
 }
 
-fn fixture_q6_dot(col: usize, gated: impl Fn(usize) -> f32) -> f32 {
+fn fixture_k_dot(col: usize, format: FixtureKDown, gated: impl Fn(usize) -> f32) -> f32 {
     let mut lanes = [0.0_f32; 32];
-    for (index, code, group_scale) in q6_fixture_taps(col) {
-        let delta = if index < 256 { 1.0 / 64.0 } else { 1.0 / 32.0 };
-        let coefficient = delta * f32::from(group_scale) * f32::from(code);
+    for (index, code, group_scale) in fixture_k_taps(col, format) {
+        let (quant, denominator) = match format {
+            FixtureKDown::Q4 => (code - 1, if index < 256 { 64.0 } else { 128.0 }),
+            FixtureKDown::Q6 => (code, if index < 256 { 64.0 } else { 32.0 }),
+        };
+        let coefficient = f32::from(group_scale) * f32::from(quant) / denominator;
         lanes[index % 32] = gated(index).mul_add(coefficient, 0.0);
     }
     for distance in [16, 8, 4, 2, 1] {
@@ -527,11 +610,12 @@ fn consume_fixture_swiglu(
     g: &mut Graph,
     normalized: ValueId,
     downstream: ValueId,
-    q6_down: bool,
+    k_down: Option<FixtureKDown>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut shape = g.value(normalized).shape().to_vec();
-    let width = if q6_down {
-        Q6_FIXTURE_DEPTH
+    let wide = k_down.is_some();
+    let width = if wide {
+        K_FIXTURE_DEPTH
     } else {
         SWIGLU_FIXTURE_WIDTH
     };
@@ -539,14 +623,14 @@ fn consume_fixture_swiglu(
     let [gate, up, activated, product] =
         std::array::from_fn(|_| g.create_value(DataType::Float32, shape.clone()));
     add_fixture_q5_projection(g, normalized, gate, 64, "gate_weight", |col, index| {
-        if index == fixture_gate_input(col, q6_down) {
+        if index == fixture_gate_input(col, wide) {
             2
         } else {
             0
         }
     })?;
     add_fixture_q5_projection(g, normalized, up, 64, "up_weight", |col, index| {
-        if index == fixture_up_input(col, q6_down) {
+        if index == fixture_up_input(col, wide) {
             -1
         } else {
             0
@@ -564,15 +648,20 @@ fn consume_fixture_swiglu(
         vec![Some(up), Some(activated)],
         vec![product],
     ));
-    if q6_down {
+    if let Some(k_down) = k_down {
+        use nxrt_ir::dequantize_packed::Format;
+        let (format, bytes) = match k_down {
+            FixtureKDown::Q4 => (Format::Q4K, fixture_q4_down_weights()),
+            FixtureKDown::Q6 => (Format::Q6K, fixture_q6_down_weights()),
+        };
         return add_fixture_packed_projection(
             g,
             product,
             downstream,
-            Q6_FIXTURE_DEPTH,
-            nxrt_ir::dequantize_packed::Format::Q6K,
-            "swiglu_down_q6_weight",
-            fixture_q6_down_weights(),
+            K_FIXTURE_DEPTH,
+            format,
+            k_down.weight_name(),
+            bytes,
         );
     }
     add_fixture_q5_projection(
@@ -598,7 +687,7 @@ fn consume_fixture_residual(
     g: &mut Graph,
     lhs: ValueId,
     swiglu_path: bool,
-    q6_down: bool,
+    k_down: Option<FixtureKDown>,
 ) -> Result<(NodeId, ValueId, ValueId), Box<dyn std::error::Error>> {
     let rhs = g.outputs()[0];
     let (residual, downstream) = (g.inputs()[6], g.inputs()[7]);
@@ -639,7 +728,7 @@ fn consume_fixture_residual(
         .insert("epsilon".into(), Attribute::Float(1e-5));
     g.insert_node(rms);
     if swiglu_path {
-        consume_fixture_swiglu(g, normalized, downstream, q6_down)?;
+        consume_fixture_swiglu(g, normalized, downstream, k_down)?;
     } else {
         add_fixture_q5_projection(
             g,
@@ -662,8 +751,9 @@ fn check_residual_fixture_kv(
     key_source: FlashKey,
     past_probe: bool,
 ) {
-    let q6_down = key_source == FlashKey::PackedResidualSwiGluQ6K;
-    let swiglu_path = q6_down || key_source == FlashKey::PackedResidualSwiGlu;
+    let k_down = key_source.k_down();
+    let wide = k_down.is_some();
+    let swiglu_path = wide || key_source == FlashKey::PackedResidualSwiGlu;
     let values = current_values.to_vec_f32();
     let cached_rows = ids.len() * 128;
     for (row, ((id, key), value)) in ids
@@ -686,16 +776,16 @@ fn check_residual_fixture_kv(
         let rms = (residual.iter().map(|x| x * x).sum::<f32>() / 64.0 + 1e-5).sqrt();
         let norm = |col| (residual[col] / rms) * residual_scale(col);
         let gated = |col, swap| {
-            let g = norm(fixture_gate_input(col, q6_down)).mul_add(1.0, 0.0);
-            let u = norm(fixture_up_input(col, q6_down)).mul_add(-0.5, 0.0);
+            let g = norm(fixture_gate_input(col, wide)).mul_add(1.0, 0.0);
+            let u = norm(fixture_up_input(col, wide)).mul_add(-0.5, 0.0);
             let (gate, up) = if swap { (u, g) } else { (g, u) };
             let exponent = (-gate.abs()).exp();
             let sigmoid = (if gate >= 0.0 { 1.0 } else { exponent }) / (1.0 + exponent);
             (gate * sigmoid) * up
         };
         let downstream = |col, swap| {
-            if q6_down {
-                return fixture_q6_dot(col, |index| gated(index, swap));
+            if let Some(format) = k_down {
+                return fixture_k_dot(col, format, |index| gated(index, swap));
             }
             let [a, b] = swiglu_down_lanes(col);
             gated(a, swap).mul_add(1.0, 0.0) + gated(b, swap).mul_add(0.5, 0.0)
@@ -709,13 +799,13 @@ fn check_residual_fixture_kv(
                 "asymmetric gate and multiplier must not agree when swapped"
             );
         }
-        if q6_down {
+        if let Some(format) = k_down {
             let aliases: [fn(usize) -> usize; 2] = [|index| index % 256, |index| index ^ 64];
             for alias in aliases {
                 assert!(
                     (0..64).any(|col| {
                         half::f16::from_f32(downstream(col, false))
-                            != half::f16::from_f32(fixture_q6_dot(col, |index| {
+                            != half::f16::from_f32(fixture_k_dot(col, format, |index| {
                                 gated(alias(index), false)
                             }))
                     }),
@@ -1017,8 +1107,8 @@ fn run_masked_flash_with_growing_cache(
     key_source: FlashKey,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let packed = key_source != FlashKey::Host;
-    let q6_down = key_source == FlashKey::PackedResidualSwiGluQ6K;
-    let swiglu_path = q6_down || key_source == FlashKey::PackedResidualSwiGlu;
+    let k_down = key_source.k_down();
+    let swiglu_path = k_down.is_some() || key_source == FlashKey::PackedResidualSwiGlu;
     let residual_path = swiglu_path || key_source == FlashKey::PackedResidualRms;
     let flash_context = residual_path || key_source == FlashKey::PackedFlashContextProjection;
     let rotate = flash_context || key_source == FlashKey::PackedRmsQ8ProjectionRotary;
@@ -1396,7 +1486,7 @@ fn run_masked_flash_with_growing_cache(
                 &mut graph,
                 gathered_rows.ok_or("missing residual fixture rows")?,
                 swiglu_path,
-                q6_down,
+                k_down,
             )?)
         } else {
             None
@@ -1501,19 +1591,19 @@ fn run_masked_flash_with_growing_cache(
                     );
                 }
             }
-            if q6_down {
+            if let Some(format) = k_down {
                 let down = graph
                     .nodes()
                     .values()
                     .find(|node| {
                         node.inputs().get(1).copied().flatten().is_some_and(|id| {
-                            graph.value(id).name.as_deref() == Some("swiglu_down_q6_weight")
+                            graph.value(id).name.as_deref() == Some(format.weight_name())
                         })
                     })
                     .unwrap();
                 let (activation, weight) = (down.inputs()[0].unwrap(), down.inputs()[1].unwrap());
                 let Some(WeightRef::Inline(original)) = graph.initializer(weight) else {
-                    return Err("Q6_K fixture requires immutable inline packed weights".into());
+                    return Err("K-quant fixture requires immutable inline packed weights".into());
                 };
                 let len = original.data.len() - 1;
                 let mut short = graph.clone();
@@ -1537,7 +1627,7 @@ fn run_masked_flash_with_growing_cache(
                             .execution_provider(provider.clone())
                             .build()
                             .is_err(),
-                        "retained Q6_K must reject {description} before submission"
+                        "retained K-quant projection must reject {description} before submission"
                     );
                 }
             }
