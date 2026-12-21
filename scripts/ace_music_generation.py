@@ -560,6 +560,7 @@ def write_package(
     seed=42,
     steps=16,
     stream_first_frames=None,
+    buffered_chunk_frames=None,
     stream_chunk_frames=None,
     stream_denoise_hops=1,
     stream_startup_hops=0,
@@ -605,7 +606,7 @@ def write_package(
         audio.audio_models()
         | audio.audio_helpers(
             out_dir,
-            codec_chunk=decoder.get("chunk_frames", 128),
+            codec_chunk=audio.buffered_window(decoder, buffered_chunk_frames),
             codec_overlap=decoder.get("chunk_overlap", 32),
             samples_per_frame=decoder.get("samples_per_latent", 1920),
             evaluations=steps,
@@ -687,6 +688,7 @@ def write_package(
         program,
         decoder,
         stream_first_frames,
+        buffered_chunk_frames=buffered_chunk_frames,
         stream_chunk_frames=stream_chunk_frames,
         stream_denoise_hops=stream_denoise_hops,
         stream_startup_hops=stream_startup_hops,
@@ -843,6 +845,7 @@ def _publish_variants(
     decoder,
     stream_first_frames=None,
     *,
+    buffered_chunk_frames=None,
     stream_chunk_frames=None,
     stream_denoise_hops=1,
     stream_startup_hops=0,
@@ -950,7 +953,7 @@ def _publish_variants(
     audio.pipeline_windows(
         stream, out_dir, decoder, stream_first_frames,
         stream_chunk=stream_chunk_frames, denoise_hops=stream_denoise_hops,
-        startup=stream_startup_hops,
+        startup=stream_startup_hops, buffered_chunk=buffered_chunk_frames,
     )
     learned = set(audio.audio_models()) | {
         "lm_prelude",
