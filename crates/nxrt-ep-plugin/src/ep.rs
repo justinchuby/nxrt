@@ -540,12 +540,7 @@ fn ep_get_capability_inner(
     let reader = match unsafe {
         if exported.device_initializer_ownership != crate::factory::DeviceInitializerOwnership::None
         {
-            OutboundGraphReader::from_ort_graph_without_initializer_payloads(graph).and_then(
-                |mut reader| {
-                    reader.read_small_constant_metadata(graph)?;
-                    Ok(reader)
-                },
-            )
+            OutboundGraphReader::from_ort_graph_without_initializer_payloads(graph)
         } else {
             OutboundGraphReader::from_ort_graph(graph)
         }
@@ -578,10 +573,10 @@ fn ep_get_capability_inner(
         Vec::new()
     };
     let owned_axes = if !exported.host_accessible && !strict_initializers.is_empty() {
-        match unsafe { reader.owned_unsqueeze_metadata(graph, &strict_initializers) } {
+        match unsafe { reader.owned_shape_operand_metadata(graph, &strict_initializers) } {
             Ok(metadata) => Some(metadata),
             Err(error) => {
-                return fail_status(&format!("GetCapability: owned Unsqueeze axes: {error}"));
+                return fail_status(&format!("GetCapability: owned shape operands: {error}"));
             }
         }
     } else {
@@ -1494,12 +1489,7 @@ fn ep_compile_inner(
             if exported.device_initializer_ownership
                 != crate::factory::DeviceInitializerOwnership::None
             {
-                // Plan with the same bounded constants GetCapability claimed with.
                 OutboundGraphReader::from_ort_graph_without_initializer_payloads(graph_ptr)
-                    .and_then(|mut reader| {
-                        reader.read_small_constant_metadata(graph_ptr)?;
-                        Ok(reader)
-                    })
             } else {
                 OutboundGraphReader::from_ort_graph(graph_ptr)
             }
@@ -1536,21 +1526,22 @@ fn ep_compile_inner(
             Vec::new()
         };
         let owns_initializers = !owned_initializers.is_empty();
-        let owned_axes =
-            if owns_initializers && !exported.host_accessible && !exported.staged_device_partitions
-            {
-                match unsafe { reader.owned_unsqueeze_metadata(graph_ptr, &owned_initializers) } {
-                    Ok(metadata) => Some(metadata),
-                    Err(error) => {
-                        cleanup_partial_infos(out_infos, i);
-                        return fail_status(&format!(
-                            "Compile: subgraph {i} owned Unsqueeze axes: {error}"
-                        ));
-                    }
+        let owned_axes = if owns_initializers
+            && !exported.host_accessible
+            && !exported.staged_device_partitions
+        {
+            match unsafe { reader.owned_shape_operand_metadata(graph_ptr, &owned_initializers) } {
+                Ok(metadata) => Some(metadata),
+                Err(error) => {
+                    cleanup_partial_infos(out_infos, i);
+                    return fail_status(&format!(
+                        "Compile: subgraph {i} owned shape operands: {error}"
+                    ));
                 }
-            } else {
-                None
-            };
+            }
+        } else {
+            None
+        };
         let shape_metadata = owned_axes
             .as_ref()
             .unwrap_or_else(|| reader.initializer_metadata());
@@ -2971,6 +2962,81 @@ mod tests {
                         assert!(result.is_err());
                         assert!(info.is_null());
                     }
+                }).unwrap();
+            }
+        }
+
+        #[test]
+        #[cfg_attr(
+            miri,
+            ignore = "isolates the process-global callback API in a test child"
+        )]
+        fn strict_owned_reshape_shape_reaches_capability_and_compile() {
+            // Other unit tests intentionally reset the process-global API.
+            if std::env::var_os("OWNED_AXES_TEST_CHILD").is_none() {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "ep::tests::owned_axes::strict_owned_reshape_shape_reaches_capability_and_compile", "--nocapture"])
+                    .env("OWNED_AXES_TEST_CHILD", "1")
+                    .output().unwrap();
+                let stdout = String::from_utf8_lossy(&result.stdout);
+                assert!(
+                    result.status.success() && stdout.contains("1 passed"),
+                    "{stdout}\n{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                return;
+            }
+            for (shape, output, runtime, valid) in [
+                (vec![-1_i64, 2], vec![2, 2], false, true),
+                (vec![4], vec![4], false, true),
+                (vec![4], vec![4], true, false),
+            ] {
+                let mut graph = Graph::new();
+                graph.set_opset_import("", 21);
+                let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 4]));
+                let shape_id =
+                    graph.create_named_value("shape", DataType::Int64, static_shape([shape.len()]));
+                let y = graph.create_named_value("y", DataType::Float32, static_shape(output));
+                graph.add_input(x);
+                if runtime {
+                    graph.add_input(shape_id);
+                }
+                graph.set_initializer(
+                    shape_id,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        DataType::Int64,
+                        vec![shape.len()],
+                        shape.iter().flat_map(|dim| dim.to_le_bytes()).collect(),
+                    ))),
+                );
+                graph.add_output(y);
+                let mut node =
+                    Node::new(NodeId(0), "Reshape", vec![Some(x), Some(shape_id)], vec![y]);
+                node.version = Some(21);
+                graph.insert_node(node);
+                nxrt_ep_api::abi::with_ort_graph(&graph, |host, raw| {
+                    let api = Box::leak(Box::new(ort::OrtApi { GetEpApi: Some(get_ep_api), ..*host }));
+                    unsafe { crate::status::set_host_api(api) };
+                    let mut ep = ExportedEp::new(Box::new(DeviceProbe(
+                        nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap(),
+                    )));
+                    ep.device_initializer_ownership = crate::factory::DeviceInitializerOwnership::Provider;
+                    let ep = ptr::from_mut(&mut ep).cast::<ort::OrtEp>();
+                    let mut claim = (0usize, false);
+                    let status = unsafe { ep_get_capability(ep, raw, ptr::from_mut(&mut claim).cast()) };
+                    unsafe { nxrt_ep_api::abi::check_host_status(std::path::Path::new("owned shape"), "GetCapability", status) }.unwrap();
+                    assert_eq!(claim, if valid { (1, true) } else { (0, false) }, "{shape:?} runtime={runtime}");
+                    if !valid {
+                        return;
+                    }
+                    let mut raw = raw;
+                    let mut info = ptr::null_mut();
+                    let status = unsafe { ep_compile(ep, &mut raw, ptr::null_mut(), 1, &mut info, ptr::null_mut()) };
+                    unsafe { nxrt_ep_api::abi::check_host_status(std::path::Path::new("owned shape"), "Compile", status) }.unwrap();
+                    assert!(!info.is_null());
+                    let compiled = unsafe { &*info.cast::<crate::compute::ExportedComputeInfo>() };
+                    assert!(matches!(&compiled.entries[0].shape_inference, crate::compute::ShapeInference::ReshapeConstant { shape: actual, allowzero: false } if *actual == shape));
+                    unsafe { ep_release_node_compute_infos(ep, &mut info, 1) };
                 }).unwrap();
             }
         }

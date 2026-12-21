@@ -829,28 +829,6 @@ impl OutboundGraphReader {
         &self.initializer_metadata
     }
 
-    /// Copy the bounded numeric metadata of small constant initializers
-    /// (`Reshape` shapes, `Unsqueeze` axes, ...). A reader built without
-    /// initializer payloads otherwise cannot plan those nodes' output shapes
-    /// and must decline them. Weights exceed the metadata bound and are not read.
-    ///
-    /// SAFETY: `graph` is the live callback projection used to construct `self`.
-    pub(crate) unsafe fn read_small_constant_metadata(
-        &mut self,
-        graph: *const ort::OrtGraph,
-    ) -> Result<(), String> {
-        let metadata = unsafe {
-            Self::read_initializer_metadata(
-                crate::status::host_api(),
-                graph,
-                &self.constant_initializer_names,
-                |_| true,
-            )
-        }?;
-        self.initializer_metadata.extend(metadata);
-        Ok(())
-    }
-
     /// SAFETY: `graph` is the live callback projection used to construct `self`.
     pub(crate) unsafe fn device_rewrite_metadata(
         &self,
@@ -859,8 +837,12 @@ impl OutboundGraphReader {
         unsafe { self.device_rewrite_metadata_from_api(crate::status::host_api(), graph) }
     }
 
+    /// Bounded metadata for owned immutable rank-1 `Int64` shape operands that
+    /// strict Device planning resolves without a runtime host read: `Reshape`
+    /// shapes and input-based `Squeeze`/`Unsqueeze` axes.
+    ///
     /// SAFETY: `graph` is the live callback projection used to construct `self`.
-    pub(crate) unsafe fn owned_unsqueeze_metadata(
+    pub(crate) unsafe fn owned_shape_operand_metadata(
         &self,
         graph: *const ort::OrtGraph,
         owned: &[ValueId],
@@ -870,9 +852,16 @@ impl OutboundGraphReader {
             .nodes()
             .values()
             .filter(|node| {
+                let opset = node.local_opset().unwrap_or(0);
                 node.is_default_domain()
-                    && node.op_type == "Unsqueeze"
-                    && crate::shared_shapes::native_shape_operands(node) == Some(&[1][..])
+                    && match node.op_type.as_str() {
+                        "Unsqueeze" => {
+                            crate::shared_shapes::native_shape_operands(node) == Some(&[1][..])
+                        }
+                        "Squeeze" => opset >= 13 && node.attr("axes").is_none(),
+                        "Reshape" => opset >= 5,
+                        _ => false,
+                    }
             })
             .filter_map(|node| node.inputs().get(1).copied().flatten())
             .filter(|id| owned.contains(id) && self.graph.is_constant_initializer(*id))
