@@ -15,5 +15,21 @@ keys and have no GGUF field or filename conventions. Original factor banks and
 whole concatenated gate/up matrices retain their source bindings; only selected
 factor roles and actual coefficient consumers become graph initializers.
 
+`state` declares graph-local versions, not runtime storage. Bind a typed input
+and its successor once, then use `finish_component` to retain the feedback
+contract alongside the actual ONNX inputs and outputs. The portable profiles
+include growing and indexed KV, read-only encoder KV, LinearAttention with
+optional per-step matrices, chronological causal convolution history, forward
+RNN/GRU/LSTM carries, raw caller-owned Philox blocks, and single-stream audio
+framing. Fixed KV write offsets control `TensorScatter`, while separately
+declared valid lengths control which keys attention reads. LSTM H and C are
+bound together. No stateful component can export the experimental
+`pkg.nxrt.state` wire profile yet.
+
+Audio framing starts at sample zero with fixed positive width and hop
+(`hop <= width`). End-of-stream is explicit, and the final incomplete frame can
+be dropped or zero padded. Observe the graph's `accepted` flag: malformed
+cursor state or input after EOS does not advance feedback or emit frames.
+
 See the [GGUF importer](../onnx-gguf-importer/README.md) for executable import,
 header-only inspection, and architecture-specific source coverage.

@@ -1,0 +1,391 @@
+use super::{Edge, Port, group, invalid};
+use crate::{
+    Result,
+    builder::{GraphBuilder, Input, OpBuilder, Value},
+    nn::ShortConvActivation,
+};
+use nxrt_ir::{Attribute, DataType, Dim, Shape};
+use nxrt_metadata::{ScalarValue, StateAliasing, StateKind, StateUpdate};
+use std::num::NonZeroUsize;
+
+/// One graph-local feedback pair. Names are chosen by the author, not inferred.
+#[derive(Clone, Copy, Debug)]
+pub struct StateNames<'a> {
+    pub group: &'a str,
+    pub input: &'a str,
+    pub output: &'a str,
+}
+
+pub(super) fn replacement(name: &str) -> nxrt_metadata::DecoderStateGroup {
+    group(
+        name.into(),
+        StateKind::Recurrent,
+        "explicit",
+        StateUpdate::Replace,
+        StateAliasing::Forbidden,
+        None,
+    )
+}
+
+pub(super) fn fixed_port(
+    input: &str,
+    output: &str,
+    dtype: DataType,
+    shape: Shape,
+    batch_axis: Option<usize>,
+    initial: Option<ScalarValue>,
+) -> Port {
+    Port {
+        input: input.into(),
+        output: output.into(),
+        dtype,
+        shape,
+        role: None,
+        layer: None,
+        batch_axis,
+        initial,
+        growth: None,
+    }
+}
+
+fn compute_dtype(dtype: DataType) -> Result<()> {
+    if matches!(
+        dtype,
+        DataType::Float32 | DataType::Float16 | DataType::BFloat16
+    ) {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "sequence state does not support {dtype:?}; choose Float32, Float16 or BFloat16"
+        )))
+    }
+}
+
+/// Float recurrence matrix `[B,Hv,Dk,Dv]`. State storage precision does not
+/// change the Float32 arithmetic inside one LinearAttention invocation.
+#[derive(Clone, Copy, Debug)]
+pub struct RecurrentStateSpec {
+    pub batch: Dim,
+    pub heads: NonZeroUsize,
+    pub key_width: NonZeroUsize,
+    pub value_width: NonZeroUsize,
+    pub dtype: DataType,
+}
+
+#[derive(Clone, Debug)]
+pub struct RecurrentState(Edge<1>);
+
+/// The gate operands are tied to the exact ONNX update equation.
+#[derive(Clone, Copy, Debug)]
+pub enum LinearAttentionUpdate<'a> {
+    Linear,
+    Gated {
+        log_decay: &'a Value,
+    },
+    Delta {
+        beta: &'a Value,
+    },
+    GatedDelta {
+        log_decay: &'a Value,
+        beta: &'a Value,
+    },
+}
+
+pub struct LinearAttentionInputs<'a> {
+    pub query: &'a Value,
+    pub key: &'a Value,
+    pub value: &'a Value,
+    pub update: LinearAttentionUpdate<'a>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LinearAttentionOptions {
+    pub query_heads: NonZeroUsize,
+    pub key_heads: NonZeroUsize,
+    /// Omit for standard grouped-query geometry; specify for grouped value heads.
+    pub value_heads: Option<NonZeroUsize>,
+    pub scale: f32,
+    pub trajectory: bool,
+}
+
+pub struct LinearAttentionOutput {
+    pub output: Value,
+    pub next: RecurrentState,
+    /// State after each step; there is no entry for the initial matrix.
+    pub trajectory: Option<Value>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ConvHistorySpec {
+    pub batch: Dim,
+    pub channels: NonZeroUsize,
+    pub kernel: NonZeroUsize,
+    pub dilation: NonZeroUsize,
+    pub dtype: DataType,
+}
+
+impl ConvHistorySpec {
+    pub fn history_width(self) -> Result<usize> {
+        history_width(self.kernel.get(), self.dilation.get())
+    }
+}
+
+pub(crate) fn history_width(kernel: usize, dilation: usize) -> Result<usize> {
+    kernel.checked_sub(1)
+        .and_then(|k| k.checked_mul(dilation))
+        .filter(|&n| dilation != 0 && i64::try_from(dilation).is_ok() && i64::try_from(n).is_ok_and(|n| n < i64::MAX))
+        .ok_or_else(|| invalid(format!("causal convolution kernel {kernel} and dilation {dilation} must be positive with (kernel-1)*dilation below INT64_MAX")))
+}
+
+/// Chronological raw samples `[B,C,dilation*(K-1)]`, independent of output activation.
+#[derive(Clone, Debug)]
+pub struct ConvHistory {
+    edge: Edge<1>,
+    spec: ConvHistorySpec,
+}
+
+impl ConvHistory {
+    pub(crate) fn check_consumer(
+        &self,
+        op: &OpBuilder<'_>,
+        channels: usize,
+        kernel: usize,
+        dilation: NonZeroUsize,
+        dtype: DataType,
+    ) -> Result<()> {
+        op.builder.check_write(&self.edge)?;
+        if self.spec.channels.get() != channels
+            || self.spec.kernel.get() != kernel
+            || self.spec.dilation != dilation
+            || self.spec.dtype != dtype
+        {
+            return Err(invalid(format!(
+                "history {:?} does not match causal convolution with {channels} channels, kernel {kernel}, dilation {dilation} and dtype {dtype:?}; declare a history from that module",
+                self.spec
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl GraphBuilder {
+    pub fn recurrent_state_input(
+        &mut self,
+        names: StateNames<'_>,
+        spec: RecurrentStateSpec,
+    ) -> Result<RecurrentState> {
+        compute_dtype(spec.dtype)?;
+        let port = fixed_port(
+            names.input,
+            names.output,
+            spec.dtype,
+            vec![
+                spec.batch,
+                spec.heads.get().into(),
+                spec.key_width.get().into(),
+                spec.value_width.get().into(),
+            ],
+            Some(0),
+            Some(ScalarValue::Float(0.)),
+        );
+        self.declare(replacement(names.group), [port])
+            .map(RecurrentState)
+    }
+
+    pub fn recurrent_state_output(
+        &mut self,
+        input: &RecurrentState,
+        next: &RecurrentState,
+    ) -> Result<()> {
+        self.bind(&input.0, &next.0)
+    }
+
+    pub fn conv_history_input(
+        &mut self,
+        names: StateNames<'_>,
+        spec: ConvHistorySpec,
+    ) -> Result<ConvHistory> {
+        self.declare_conv_history(names, spec, None)
+    }
+
+    pub(crate) fn declare_conv_history(
+        &mut self,
+        names: StateNames<'_>,
+        spec: ConvHistorySpec,
+        layer: Option<usize>,
+    ) -> Result<ConvHistory> {
+        compute_dtype(spec.dtype)?;
+        let mut port = fixed_port(
+            names.input,
+            names.output,
+            spec.dtype,
+            vec![
+                spec.batch,
+                spec.channels.get().into(),
+                spec.history_width()?.into(),
+            ],
+            Some(0),
+            Some(ScalarValue::Float(0.)),
+        );
+        port.layer = layer;
+        let edge = self.declare(replacement(names.group), [port])?;
+        Ok(ConvHistory { edge, spec })
+    }
+
+    pub fn conv_history_output(&mut self, input: &ConvHistory, next: &ConvHistory) -> Result<()> {
+        self.bind(&input.edge, &next.edge)
+    }
+}
+
+impl OpBuilder<'_> {
+    /// Emit exact opset-29 LinearAttention with immutable input state and one
+    /// successor. Graph output precision follows the declared ONNX operands.
+    pub fn linear_attention(
+        &mut self,
+        input: LinearAttentionInputs<'_>,
+        state: &RecurrentState,
+        options: LinearAttentionOptions,
+    ) -> Result<LinearAttentionOutput> {
+        self.builder.check_write(&state.0)?;
+        let (output, present, trajectory) =
+            emit_linear_attention(self, input, Some(&state.0.values[0]), options)?;
+        Ok(LinearAttentionOutput {
+            output,
+            next: RecurrentState(state.0.successor([present])),
+            trajectory,
+        })
+    }
+
+    /// Emit depthwise opset-29 causal convolution. Chunk length may be zero;
+    /// that invocation still returns a new edge with the unchanged raw history.
+    pub fn causal_conv(
+        &mut self,
+        input: &Value,
+        history: &ConvHistory,
+        weight: &Value,
+        bias: Option<&Value>,
+        activation: ShortConvActivation,
+    ) -> Result<(Value, ConvHistory)> {
+        self.builder.check_write(&history.edge)?;
+        let (output, present) = emit_causal_conv(
+            self,
+            input,
+            weight,
+            bias,
+            Some(&history.edge.values[0]),
+            history.spec.dilation.get() as i64,
+            activation,
+        )?;
+        Ok((
+            output,
+            ConvHistory {
+                edge: history.edge.successor([present]),
+                spec: history.spec,
+            },
+        ))
+    }
+}
+
+pub(crate) fn emit_linear_attention(
+    op: &mut OpBuilder<'_>,
+    input: LinearAttentionInputs<'_>,
+    past: Option<&Value>,
+    options: LinearAttentionOptions,
+) -> Result<(Value, Value, Option<Value>)> {
+    let (rule, decay, beta) = match input.update {
+        LinearAttentionUpdate::Linear => ("linear", None, None),
+        LinearAttentionUpdate::Gated { log_decay } => ("gated", Some(log_decay), None),
+        LinearAttentionUpdate::Delta { beta } => ("delta", None, Some(beta)),
+        LinearAttentionUpdate::GatedDelta { log_decay, beta } => {
+            ("gated_delta", Some(log_decay), Some(beta))
+        }
+    };
+    if !options.scale.is_finite() || options.scale <= 0. {
+        return Err(invalid("LinearAttention scale must be finite and positive"));
+    }
+    let heads = |n: NonZeroUsize| {
+        i64::try_from(n.get()).map_err(|_| invalid("LinearAttention head count exceeds INT64"))
+    };
+    let mut attrs = vec![
+        ("q_num_heads", Attribute::Int(heads(options.query_heads)?)),
+        ("kv_num_heads", Attribute::Int(heads(options.key_heads)?)),
+        ("scale", Attribute::Float(options.scale)),
+        ("update_rule", Attribute::String(rule.as_bytes().to_vec())),
+    ];
+    if let Some(value_heads) = options.value_heads {
+        attrs.push(("v_num_heads", Attribute::Int(heads(value_heads)?)));
+    }
+    let dtype = op.type_info(input.query)?.map(|ty| ty.dtype);
+    if let Some(dtype) = dtype {
+        compute_dtype(dtype)?;
+    }
+    for operand in [Some(input.key), Some(input.value), decay, beta]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(ty) = op.type_info(operand)?
+            && dtype.is_some_and(|dtype| dtype != ty.dtype)
+        {
+            return Err(invalid(format!(
+                "LinearAttention Q/K/V and gates must share activation dtype {dtype:?}; got {:?}",
+                ty.dtype
+            )));
+        }
+    }
+    let values = op.onnx_multi(
+        "LinearAttention",
+        if options.trajectory { 3 } else { 2 },
+        &[
+            input.query.into(),
+            input.key.into(),
+            input.value.into(),
+            past.map_or(Input::Missing, Input::Value),
+            decay.map_or(Input::Missing, Input::Value),
+            beta.map_or(Input::Missing, Input::Value),
+        ],
+        &attrs,
+    )?;
+    let mut values = values.into_iter();
+    let output = values
+        .next()
+        .ok_or_else(|| invalid("LinearAttention omitted output"))?;
+    let present = values
+        .next()
+        .ok_or_else(|| invalid("LinearAttention omitted present_state"))?;
+    Ok((output, present, values.next()))
+}
+
+pub(crate) fn emit_causal_conv(
+    op: &mut OpBuilder<'_>,
+    input: &Value,
+    weight: &Value,
+    bias: Option<&Value>,
+    past: Option<&Value>,
+    dilation: i64,
+    activation: ShortConvActivation,
+) -> Result<(Value, Value)> {
+    let [output, present]: [Value; 2] = op
+        .onnx_multi(
+            "CausalConvWithState",
+            2,
+            &[
+                input.into(),
+                weight.into(),
+                bias.map_or(Input::Missing, Input::Value),
+                past.map_or(Input::Missing, Input::Value),
+            ],
+            &[
+                ("dilation", Attribute::Int(dilation)),
+                (
+                    "activation",
+                    Attribute::String(match activation {
+                        ShortConvActivation::None => b"none".to_vec(),
+                        ShortConvActivation::Silu => b"silu".to_vec(),
+                    }),
+                ),
+            ],
+        )?
+        .try_into()
+        .map_err(|_| invalid("CausalConvWithState omitted output or present history"))?;
+    Ok((output, present))
+}

@@ -283,6 +283,11 @@ impl GraphBuilder {
     pub fn ops(&mut self) -> OpBuilder<'_> {
         OpBuilder { builder: self }
     }
+
+    pub(crate) fn tensor_type(&self, value: &Value) -> Result<Option<&TypeInfo>> {
+        let id = self.check(value)?;
+        Ok(self.facts.get(&id).and_then(|v| v.type_info.as_ref()))
+    }
     fn auto_value(&mut self) -> ValueId {
         let name = loop {
             let name = format!("_mobius_v{}", self.serial);
@@ -907,12 +912,7 @@ impl OpBuilder<'_> {
         (upstream_id, Some(rewritten), dead_candidate)
     }
     pub fn type_info(&self, value: &Value) -> Result<Option<&TypeInfo>> {
-        let id = self.builder.check(value)?;
-        Ok(self
-            .builder
-            .facts
-            .get(&id)
-            .and_then(|v| v.type_info.as_ref()))
+        self.builder.tensor_type(value)
     }
     pub fn parameter(&mut self, parameter: &Parameter) -> Result<Value> {
         let t = parameter.binding();
@@ -1001,9 +1001,19 @@ impl OpBuilder<'_> {
     }
     pub fn op_multi(
         &mut self,
+        operator: Operator<'_>,
+        inputs: &[Input<'_>],
+        attributes: &[(&str, Attribute)],
+    ) -> Result<Vec<Value>> {
+        self.emit_outputs(operator, inputs, attributes, false)
+    }
+
+    fn emit_outputs(
+        &mut self,
         mut operator: Operator<'_>,
         inputs: &[Input<'_>],
         attributes: &[(&str, Attribute)],
+        omit_first: bool,
     ) -> Result<Vec<Value>> {
         if matches!(operator.domain, "" | AI_ONNX_DOMAIN) {
             if operator.version != ONNX_OPSET {
@@ -1054,7 +1064,8 @@ impl OpBuilder<'_> {
             )));
         }
         let mut reshape_override: Option<(ValueId, Option<Vec<i64>>, Option<NodeId>)> = None;
-        if operator.domain.is_empty()
+        if !omit_first
+            && operator.domain.is_empty()
             && operator.name == "Reshape"
             && operator.outputs == 1
             && inputs.len() == 2
@@ -1105,11 +1116,11 @@ impl OpBuilder<'_> {
             }
         }
         let dead_prev_reshape = reshape_override.as_ref().and_then(|(_, _, dead)| *dead);
-        let mut node = Node::new(
-            NodeId(0),
-            operator.name,
-            vec![],
-            (0..operator.outputs).map(|i| ValueId(i as u32)).collect(),
+        let mut node = Node::new(NodeId(0), operator.name, vec![], Vec::new());
+        node.set_outputs(
+            (0..operator.outputs)
+                .map(|i| (!omit_first || i != 0).then_some(ValueId(i as u32)))
+                .collect(),
         );
         node.set_domain(operator.domain);
         node.version = Some(i64::try_from(operator.version).map_err(|_| {
@@ -1233,7 +1244,11 @@ impl OpBuilder<'_> {
         );
         let mut handles = vec![];
         node.set_outputs(Vec::new());
-        for facts in inferred {
+        for (index, facts) in inferred.into_iter().enumerate() {
+            if omit_first && index == 0 {
+                node.push_output(None);
+                continue;
+            }
             let id = self.builder.auto_value();
             self.builder.facts.insert(id, facts);
             node.push_output(Some(id));
@@ -1276,6 +1291,26 @@ impl OpBuilder<'_> {
             },
             inputs,
             attributes,
+        )
+    }
+
+    pub(crate) fn onnx_without_first_output(
+        &mut self,
+        name: &str,
+        outputs: usize,
+        inputs: &[Input<'_>],
+        attributes: &[(&str, Attribute)],
+    ) -> Result<Vec<Value>> {
+        self.emit_outputs(
+            Operator {
+                domain: "",
+                name,
+                version: ONNX_OPSET,
+                outputs,
+            },
+            inputs,
+            attributes,
+            true,
         )
     }
     pub fn unary(&mut self, name: &str, x: &Value) -> Result<Value> {
