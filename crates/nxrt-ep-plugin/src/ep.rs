@@ -1494,7 +1494,12 @@ fn ep_compile_inner(
             if exported.device_initializer_ownership
                 != crate::factory::DeviceInitializerOwnership::None
             {
+                // Plan with the same bounded constants GetCapability claimed with.
                 OutboundGraphReader::from_ort_graph_without_initializer_payloads(graph_ptr)
+                    .and_then(|mut reader| {
+                        reader.read_small_constant_metadata(graph_ptr)?;
+                        Ok(reader)
+                    })
             } else {
                 OutboundGraphReader::from_ort_graph(graph_ptr)
             }

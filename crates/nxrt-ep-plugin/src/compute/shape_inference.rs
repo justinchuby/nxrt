@@ -2597,55 +2597,6 @@ fn resolve_reshape(
     shape_vals: &[i64],
     allowzero: bool,
 ) -> Result<Vec<usize>, String> {
-    let in_numel: usize = data_shape.iter().product();
-    let mut out: Vec<usize> = Vec::with_capacity(shape_vals.len());
-    let mut infer_idx: Option<usize> = None;
-    let mut known_prod: usize = 1;
-    for (i, &v) in shape_vals.iter().enumerate() {
-        match v {
-            0 if !allowzero => {
-                // Copy from input shape at same index.
-                let d = data_shape.get(i).copied().ok_or_else(|| {
-                    format!(
-                        "Reshape: dim 0 at index {i} but input rank is {}",
-                        data_shape.len()
-                    )
-                })?;
-                out.push(d);
-                known_prod *= d;
-            }
-            0 => {
-                // allowzero == true: preserve literal 0 dimension.
-                out.push(0);
-                known_prod = 0;
-            }
-            -1 => {
-                if infer_idx.is_some() {
-                    return Err("Reshape: only one -1 dimension allowed".into());
-                }
-                infer_idx = Some(i);
-                out.push(0); // placeholder
-            }
-            d if d > 0 => {
-                let d = d as usize;
-                out.push(d);
-                known_prod *= d;
-            }
-            _ => {
-                return Err(format!("Reshape: invalid shape value {v}"));
-            }
-        }
-    }
-    if let Some(idx) = infer_idx {
-        if known_prod == 0 {
-            return Err("Reshape: cannot infer -1 dimension when known product is 0".into());
-        }
-        if !in_numel.is_multiple_of(known_prod) {
-            return Err(format!(
-                "Reshape: cannot infer -1: {in_numel} elements not divisible by {known_prod}"
-            ));
-        }
-        out[idx] = in_numel / known_prod;
-    }
-    Ok(out)
+    nxrt_ir::shape_transform::reshape(data_shape, shape_vals, allowzero)
+        .map_err(|reason| format!("Reshape: {reason}"))
 }
