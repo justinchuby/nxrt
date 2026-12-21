@@ -184,7 +184,7 @@ pub unsafe extern "C" fn nxrt_get_native_arena_factory(
     error: *mut c_char,
     error_capacity: usize,
 ) -> i32 {
-    unsafe { ort::nxrt_mlx_get_native_arena_factory(version, out, error, error_capacity) }
+    unsafe { resources::arena::factory(version, out, error, error_capacity) }
 }
 
 #[cfg(test)]

@@ -107,7 +107,7 @@ pub(super) fn execute(
         ];
         let w = gpu::Kernel {
             name: c"mlx_packed_repack_words",
-            source: include_str!("repack_words.metal"),
+            source: include_str!("../../metal/packed/repack_words.metal"),
             header: gpu::DECODE,
             templates: &templates,
             shape: &[rows, groups * bits],
@@ -118,7 +118,7 @@ pub(super) fn execute(
         .run(ctx, &[("packed", inputs[1])])?;
         let params = gpu::Kernel {
             name: c"mlx_packed_repack_parameters",
-            source: include_str!("repack_parameters.metal"),
+            source: include_str!("../../metal/packed/repack_parameters.metal"),
             header: gpu::DECODE,
             templates: &templates,
             shape: &[2, rows, groups],

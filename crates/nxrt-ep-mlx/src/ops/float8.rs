@@ -6,22 +6,7 @@ use crate::mlx::Array;
 use crate::mlx::metal::Kernel;
 use crate::sys::{mlx, ort};
 
-const ENCODE_E4M3: &str = r#"
-inline uint mlx_e4m3_encode(float x) {
-    uint sign = (as_type<uint>(x) >> 24) & 0x80u;
-    if (isnan(x)) { return sign | 0x7fu; }
-    float a = min(abs(x), 448.0f);
-    uint code;
-    if (a < 0.015625f) {
-        code = uint(rint(a * 512.0f));
-    } else {
-        int e = int((as_type<uint>(a) >> 23) & 255u) - 127;
-        uint mantissa = uint(rint(ldexp(a, 3 - e)));
-        code = uint((e + 7) * 8) + mantissa - 8u;
-    }
-    return sign | min(code, 126u);
-}
-"#;
+const ENCODE_E4M3: &str = include_str!("../metal/float8/encode_e4m3.metal");
 
 pub(super) fn quantize_e4m3(
     ctx: &mut TranslationContext,
@@ -64,10 +49,15 @@ pub(super) fn quantize_e4m3(
     }
     Kernel {
         name: c"mlx_fp8_quantize",
-        source: "uint i = thread_position_in_grid.x; if (i < COUNT) { y[i] = mlx_e4m3_encode(float(x[i])); }",
-        header: ENCODE_E4M3, templates: &[("COUNT", count)], shape: &shape,
-        dtype: mlx::mlx_dtype__MLX_UINT8, grid: [count, 1, 1], group: [256.min(count), 1, 1],
-    }.run(ctx, &[("x", value)])
+        source: include_str!("../metal/float8/quantize.metal"),
+        header: ENCODE_E4M3,
+        templates: &[("COUNT", count)],
+        shape: &shape,
+        dtype: mlx::mlx_dtype__MLX_UINT8,
+        grid: [count, 1, 1],
+        group: [256.min(count), 1, 1],
+    }
+    .run(ctx, &[("x", value)])
 }
 
 /// Exact FLOAT values through a direct GPU decoder (table lookup on CPU).
@@ -85,10 +75,15 @@ pub(crate) fn decode(
         }
         return Kernel {
             name: c"mlx_fp8_decode",
-            source: "uint i = thread_position_in_grid.x; if (i < COUNT) { y[i] = mlx_fp8(uint(bits[i])); }",
-            header: &format.metal(), templates: &[("COUNT", count)], shape: &shape,
-            dtype: mlx::mlx_dtype__MLX_FLOAT32, grid: [count, 1, 1], group: [256.min(count), 1, 1],
-        }.run(ctx, &[("bits", bits)]);
+            source: include_str!("../metal/float8/dequantize.metal"),
+            header: &format.metal(),
+            templates: &[("COUNT", count)],
+            shape: &shape,
+            dtype: mlx::mlx_dtype__MLX_FLOAT32,
+            grid: [count, 1, 1],
+            group: [256.min(count), 1, 1],
+        }
+        .run(ctx, &[("bits", bits)]);
     }
     let table = format.table();
     let table = ctx.keep(Array::from_data(
@@ -167,16 +162,9 @@ impl Format {
             Self::E5M2 => "e == 31u ? (m == 0u ? copysign(INFINITY, v) : NAN) : v",
         };
         format!(
-            r#"
-inline float mlx_fp8(uint b) {{
-    uint e = (b >> {mantissa_bits}) & {exponent_mask}u;
-    uint m = b & {mantissa_mask}u;
-    float v = e == 0u ? float(m) * as_type<float>({subnormal}u)
-                      : as_type<float>(((e + {rebias}u) << 23) | (m << {shift}));
-    v = as_type<float>(as_type<uint>(v) | ((b & 0x80u) << 24));
-    return {special};
-}}
-"#,
+            include_str!("../metal/float8/decode.metal"),
+            mantissa_bits = mantissa_bits,
+            special = special,
             exponent_mask = (1u32 << (7 - mantissa_bits)) - 1,
             mantissa_mask = (1u32 << mantissa_bits) - 1,
             subnormal = (128 - bias - mantissa_bits) << 23,
@@ -190,14 +178,8 @@ inline float mlx_fp8(uint b) {{
     fn metal_x4(self) -> String {
         let pair = |body: &str, finish: &str| {
             format!(
-                r#"
-inline float4 mlx_fp8x4(uint raw) {{
-    uint lo = raw & 0x00ff00ffu, hi = (raw >> 8) & 0x00ff00ffu;
-    float2 a = float2(as_type<half2>({lo})), c = float2(as_type<half2>({hi}));
-    float4 v = float4(a.x, c.x, a.y, c.y);
-    return {finish};
-}}
-"#,
+                include_str!("../metal/float8/decode_pair.metal"),
+                finish = finish,
                 lo = body.replace('#', "lo"),
                 hi = body.replace('#', "hi"),
             )
@@ -213,13 +195,7 @@ inline float4 mlx_fp8x4(uint raw) {{
             ),
             Self::E5M2 => pair("# << 8", "v"),
             // FNUZ exponent 31 is finite, so fp16 reinterpretation does not apply.
-            Self::E5M2FnUz => r#"
-inline float4 mlx_fp8x4(uint raw) {
-    return float4(mlx_fp8(raw & 0xffu), mlx_fp8((raw >> 8) & 0xffu),
-                  mlx_fp8((raw >> 16) & 0xffu), mlx_fp8(raw >> 24));
-}
-"#
-            .to_string(),
+            Self::E5M2FnUz => include_str!("../metal/float8/decode_fnuz.metal").to_string(),
         }
     }
 }

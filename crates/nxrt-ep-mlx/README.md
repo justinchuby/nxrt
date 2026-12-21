@@ -36,6 +36,21 @@ malformed input, control flow, semantic state and registered input mutation.
 Use `ONNXRUNTIME_EP_MLX_TRACE` with a fresh JSON path to inspect a separate run.
 An `mlx.eval` span measures host wall time including GPU completion.
 
+## Implementation
+
+* [nxrt-mlx-sys](../nxrt-mlx-sys) generates the mlx-c bindings and bridges
+  MLX virtual methods. Its native code adapts Primitive, CommandEncoder,
+  ScopedAllocator and Metal object lifetimes. The completion probes are
+  built only for the explicit test feature.
+* [Rust MLX wrappers](src/mlx.rs) own array, stream and closure handles.
+  [Primitive callbacks](src/mlx/primitive.rs) borrow views only during
+  inference or encoding. Rust owns the specialization and library caches.
+* [Operators](src/ops) choose kernels, infer live output shapes, validate
+  layouts and encode the dispatch sequence. [Metal sources](src/metal)
+  include both MLX kernel templates and ahead-of-time shader libraries.
+* [Arena management](src/resources/arena.rs) implements the NXRT factory,
+  admission, buffer reuse and page-span checks for borrowed storage.
+
 ## Execution and scope
 
 * MLX claims source nodes and runs the shared ONNX version converter, constant
@@ -60,7 +75,7 @@ An `mlx.eval` span measures host wall time including GPU completion.
 ## Source
 
 Imported from [onnxruntime/onnxruntime-ep-mlx at f9845fb](https://github.com/onnxruntime/onnxruntime-ep-mlx/tree/f9845fbc88c2189d2242dd2eef7cc45000322b67/rust).
-This crate retains the Rust implementation and its unit tests, native MLX
-primitives, Metal kernels and SDK setup. NXRT supplies the host bindings,
+The import includes the original unit tests, Metal kernels and SDK setup.
+The custom primitives now use Rust with a shared native adapter. NXRT supplies the host bindings,
 resource headers and session tests. Upstream packaging stays upstream.
 See [LICENSE](LICENSE), [NOTICE](NOTICE) and [MLX license](patches/LICENSE.MLX).

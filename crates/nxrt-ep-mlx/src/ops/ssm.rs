@@ -578,80 +578,8 @@ fn repeat_axis(
 
 // Each SIMD group owns one state column. Time remains sequential, avoiding the unstable WY
 // inversion, but state lives in registers and independent columns/heads run in parallel.
-const LINEAR_ATTENTION_SCAN_SRC: &str = r#"
-    size_t column = thread_position_in_grid.x / 32;
-    if (column >= size_t(B) * H * DV) { return; }
-    uint lane = thread_position_in_grid.x % 32;
-    uint vi = column % DV;
-    size_t bh = column / DV;
-    uint bi = bh / H;
-    uint hi = bh % H;
-    S state[(DK + 31) / 32];
-    for (uint j = 0; j < (DK + 31) / 32; ++j) {
-        uint ki = lane + j * 32;
-        if (ki < DK) {
-            state[j] = initial[(bh * DK + ki) * DV + vi];
-            for (int w = 0; w < WINDOW - TIME; ++w) {
-                present[((size_t(w) * B * H + bh) * DK + ki) * DV + vi] = S(0);
-            }
-        }
-    }
-    for (uint t = 0; t < TIME; ++t) {
-        size_t kt = (bh * TIME + t) * DK;
-        float retrieval = 0.0f;
-        for (uint j = 0; j < (DK + 31) / 32; ++j) {
-            uint ki = lane + j * 32;
-            if (ki < DK) {
-                if (DECAY) {
-                    size_t gi = SCALAR_DECAY ? bh * TIME + t : kt + ki;
-                    S gate = S(precise::exp(float(decay[gi])));
-                    state[j] = S(float(state[j]) * float(gate));
-                }
-                retrieval += float(key[kt + ki]) * float(state[j]);
-            }
-        }
-        S delta = value[(bh * TIME + t) * DV + vi];
-        if (BETA) {
-            S retrieved = S(simd_sum(retrieval));
-            S difference = S(float(delta) - float(retrieved));
-            delta = S(float(beta[bh * TIME + t]) * float(difference));
-        }
-        for (uint j = 0; j < (DK + 31) / 32; ++j) {
-            uint ki = lane + j * 32;
-            if (ki < DK) {
-                S outer = S(float(key[kt + ki]) * float(delta));
-                state[j] = S(float(state[j]) + float(outer));
-                int w = int(t) - (TIME - WINDOW);
-                if (WINDOW > 0 && w >= 0) {
-                    present[((size_t(w) * B * H + bh) * DK + ki) * DV + vi] = state[j];
-                }
-            }
-        }
-        for (uint q = 0; q < HQ / H; ++q) {
-            uint qh = hi * (HQ / H) + q;
-            size_t qt = ((size_t(bi) * HQ + qh) * TIME + t) * DK;
-            float readout = 0.0f;
-            for (uint j = 0; j < (DK + 31) / 32; ++j) {
-                uint ki = lane + j * 32;
-                if (ki < DK) {
-                    readout += float(query[qt + ki]) * float(state[j]);
-                }
-            }
-            S result = S(simd_sum(readout));
-            if (lane == 0) {
-                output[((size_t(bi) * TIME + t) * HQ + qh) * DV + vi] = result;
-            }
-        }
-    }
-    if (WINDOW == 0) {
-        for (uint j = 0; j < (DK + 31) / 32; ++j) {
-            uint ki = lane + j * 32;
-            if (ki < DK) {
-                present[(bh * DK + ki) * DV + vi] = state[j];
-            }
-        }
-    }
-"#;
+const LINEAR_ATTENTION_SCAN_SRC: &str =
+    include_str!("../metal/ssm/linear_attention_scan_src.metal");
 
 #[allow(clippy::too_many_arguments)]
 fn linear_attention_scan(
@@ -796,78 +724,8 @@ fn linear_attention_scan(
 }
 
 // The wide scan rounds only IO stores, not intermediate updates or inter-token working state.
-const LINEAR_ATTENTION_SCAN_WIDE_SRC: &str = r#"
-    size_t column = thread_position_in_grid.x / 32;
-    if (column >= size_t(B) * H * DV) { return; }
-    uint lane = thread_position_in_grid.x % 32;
-    uint vi = column % DV;
-    size_t bh = column / DV;
-    uint bi = bh / H;
-    uint hi = bh % H;
-    float state[(DK + 31) / 32];
-    for (uint j = 0; j < (DK + 31) / 32; ++j) {
-        uint ki = lane + j * 32;
-        if (ki < DK) {
-            state[j] = float(initial[(bh * DK + ki) * DV + vi]);
-            for (int w = 0; w < WINDOW - TIME; ++w) {
-                present[((size_t(w) * B * H + bh) * DK + ki) * DV + vi] = S(0);
-            }
-        }
-    }
-    for (uint t = 0; t < TIME; ++t) {
-        size_t kt = (bh * TIME + t) * DK;
-        float retrieval = 0.0f;
-        for (uint j = 0; j < (DK + 31) / 32; ++j) {
-            uint ki = lane + j * 32;
-            if (ki < DK) {
-                if (DECAY) {
-                    size_t gi = SCALAR_DECAY ? bh * TIME + t : kt + ki;
-                    float gate = precise::exp(float(decay[gi]));
-                    state[j] *= gate;
-                }
-                retrieval += key[kt + ki] * state[j];
-            }
-        }
-        float delta = value[(bh * TIME + t) * DV + vi];
-        if (BETA) {
-            delta = beta[bh * TIME + t] * (delta - simd_sum(retrieval));
-        }
-        for (uint j = 0; j < (DK + 31) / 32; ++j) {
-            uint ki = lane + j * 32;
-            if (ki < DK) {
-                float outer = key[kt + ki] * delta;
-                state[j] += outer;
-                int w = int(t) - (TIME - WINDOW);
-                if (WINDOW > 0 && w >= 0) {
-                    present[((size_t(w) * B * H + bh) * DK + ki) * DV + vi] = S(state[j]);
-                }
-            }
-        }
-        for (uint q = 0; q < HQ / H; ++q) {
-            uint qh = hi * (HQ / H) + q;
-            size_t qt = ((size_t(bi) * HQ + qh) * TIME + t) * DK;
-            float readout = 0.0f;
-            for (uint j = 0; j < (DK + 31) / 32; ++j) {
-                uint ki = lane + j * 32;
-                if (ki < DK) {
-                    readout += query[qt + ki] * state[j];
-                }
-            }
-            O result = O(simd_sum(readout) * scale);
-            if (lane == 0) {
-                output[((size_t(bi) * TIME + t) * HQ + qh) * DV + vi] = result;
-            }
-        }
-    }
-    if (WINDOW == 0) {
-        for (uint j = 0; j < (DK + 31) / 32; ++j) {
-            uint ki = lane + j * 32;
-            if (ki < DK) {
-                present[(bh * DK + ki) * DV + vi] = S(state[j]);
-            }
-        }
-    }
-"#;
+const LINEAR_ATTENTION_SCAN_WIDE_SRC: &str =
+    include_str!("../metal/ssm/linear_attention_scan_wide_src.metal");
 
 fn linear_attention_scan_wide(
     ctx: &mut TranslationContext,

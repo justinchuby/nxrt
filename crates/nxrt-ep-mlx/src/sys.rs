@@ -12,13 +12,4 @@ pub mod ort {
     include!(concat!(env!("OUT_DIR"), "/resources.rs"));
 }
 
-#[allow(
-    non_upper_case_globals,
-    non_camel_case_types,
-    non_snake_case,
-    dead_code,
-    clippy::all
-)]
-pub mod mlx {
-    include!(concat!(env!("OUT_DIR"), "/mlx.rs"));
-}
+pub use nxrt_mlx_sys as mlx;

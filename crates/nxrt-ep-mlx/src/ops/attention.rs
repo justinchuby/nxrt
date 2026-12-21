@@ -281,23 +281,8 @@ fn sdpa(
     }
 }
 
-unsafe extern "C" {
-    fn onnxruntime_mlx_decode_attention(
-        res: *mut mlx::mlx_array,
-        q: mlx::mlx_array,
-        k: mlx::mlx_array,
-        v: mlx::mlx_array,
-        kn: mlx::mlx_array,
-        vn: mlx::mlx_array,
-        scale: f32,
-        stream: mlx::mlx_stream,
-        error: *mut c_char,
-        error_len: usize,
-    ) -> i32;
-}
-
 /// Whether single-query attention over `past ++ new row` can run as the fused kernel in
-/// src/decode_attention.cpp instead of concatenating the whole past prefix every token.
+/// shapeless.rs instead of concatenating the whole past prefix every token.
 fn decode_attention_eligible(
     ctx: &TranslationContext,
     q: mlx::mlx_array,
@@ -338,29 +323,9 @@ fn decode_attention(
     v: mlx::mlx_array,
     scale: f32,
 ) -> Result<mlx::mlx_array, MlxError> {
-    let mut error = [0 as c_char; 256];
     ctx.mark_fast("onnxruntime_mlx_decode_attention");
-    ctx.emit(|res, stream| unsafe {
-        onnxruntime_mlx_decode_attention(
-            res,
-            q,
-            past_k,
-            past_v,
-            k,
-            v,
-            scale,
-            stream,
-            error.as_mut_ptr(),
-            error.len(),
-        )
-    })
-    .map_err(|_| {
-        let detail = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
-        format!(
-            "GroupQueryAttention: fused decode attention failed ({detail}); set \
-             ONNXRUNTIME_EP_MLX_NO_DECODE_ATTENTION=1 to concatenate K/V and use MLX SDPA instead"
-        )
-    })
+    super::shapeless::attention(ctx,[q,past_k,past_v,k,v],scale)
+        .map_err(|e|format!("GroupQueryAttention: fused decode attention failed ({e}); set ONNXRUNTIME_EP_MLX_NO_DECODE_ATTENTION=1 to concatenate K/V and use MLX SDPA instead"))
 }
 
 /// Dispatch SDPA over the (mutually exclusive) causal / array-mask / no-mask cases.

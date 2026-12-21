@@ -8,6 +8,7 @@
 use crate::sys::mlx;
 
 pub(crate) mod metal;
+pub(crate) mod primitive;
 
 /// Owning wrapper over an `mlx_stream` (freed once on drop).
 pub struct Stream {

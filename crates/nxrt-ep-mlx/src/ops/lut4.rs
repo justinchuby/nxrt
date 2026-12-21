@@ -478,54 +478,7 @@ pub(crate) fn partition_regions(views: &[NodeView], supported: &[bool]) -> Vec<V
     selected
 }
 
-const SOURCE: &str = r#"
-uint tid = thread_index_in_threadgroup;
-uint sg = tid / 32;
-uint row0 = threadgroup_position_in_grid.y * 16;
-uint col0 = threadgroup_position_in_grid.x * 16;
-threadgroup float a[256];
-threadgroup float b[256];
-threadgroup float c[256];
-metal::simdgroup_float8x8 acc = metal::make_filled_simdgroup_matrix<float,8>(0.0f);
-metal::simdgroup_float8x8 correction = metal::make_filled_simdgroup_matrix<float,8>(0.0f);
-for (uint kk=0; kk<K; kk+=16) {
-    metal::simdgroup_float8x8 partial = metal::make_filled_simdgroup_matrix<float,8>(0.0f);
-    for (uint i=tid; i<256; i+=128) {
-        uint row=row0+i/16, inner=kk+i%16;
-        a[i]=(row<M && inner<K) ? x[row*K+inner] : 0.0f;
-        uint k=kk+i/16, col=col0+i%16;
-        float value=0.0f;
-        if (k<K && col<N) {
-            uint flat=TRANSPOSE ? col*COLS+k : k*COLS+col;
-            uint code=packed[flat/2];
-            code=(flat%2==0) ? code>>4 : code&15;
-            value=book[code]*scales[flat/BLOCK];
-        }
-        b[i]=value;
-    }
-    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    for (uint offset=0; offset<16; offset+=8) {
-        metal::simdgroup_float8x8 aa,bb;
-        metal::simdgroup_load(aa,a+(sg/2)*128+offset,16);
-        metal::simdgroup_load(bb,b+offset*16+(sg%2)*8,16);
-        metal::simdgroup_multiply_accumulate(partial,aa,bb,partial);
-    }
-    for (uint lane=0; lane<2; ++lane) {
-        float value=partial.thread_elements()[lane]-correction.thread_elements()[lane];
-        float added=acc.thread_elements()[lane]+value;
-        correction.thread_elements()[lane]=metal::isfinite(added)
-            ? (added-acc.thread_elements()[lane])-value : 0.0f;
-        acc.thread_elements()[lane]=added;
-    }
-    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-}
-metal::simdgroup_store(acc,c+(sg/2)*128+(sg%2)*8,16);
-metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-for (uint i=tid; i<256; i+=128) {
-    uint row=row0+i/16,col=col0+i%16;
-    if (row<M && col<N) y[row*N+col]=c[i];
-}
-"#;
+const SOURCE: &str = include_str!("../metal/lut4/source.metal");
 
 fn compute_dtype(pattern: &LookupMatMul) -> mlx::mlx_dtype {
     match pattern.output_type {
@@ -585,39 +538,7 @@ fn decoded_gemm(
             Ok(Array::from_data(pattern.book.as_ptr().cast(), &[16], F32))
         })?
     };
-    let names = super::selective_scan::VecString::new(&["packed", "scales", "book"])?;
-    let outputs = super::selective_scan::VecString::new(&["weight"])?;
-    let source = c"uint i=thread_position_in_grid.x; if(i<COUNT){uint byte=packed[i/2];uint code=(i%2==0)?byte>>4:byte&15;weight[i]=OUT(book[code]*scales[i/BLOCK]);}";
-    let kernel = unsafe {
-        mlx::mlx_fast_metal_kernel_new(
-            c"mlx_lookup4_decode".as_ptr(),
-            names.as_raw(),
-            outputs.as_raw(),
-            source.as_ptr(),
-            c"".as_ptr(),
-            true,
-            false,
-        )
-    };
-    if kernel.ctx.is_null() {
-        return Err("lookup4 GEMM: cannot create decode kernel".into());
-    }
-    let config = unsafe { mlx::mlx_fast_metal_kernel_config_new() };
-    if config.ctx.is_null() {
-        unsafe { mlx::mlx_fast_metal_kernel_free(kernel) };
-        return Err("lookup4 GEMM: cannot create decode config".into());
-    }
     let count = pattern.rows * pattern.cols;
-    let mut rc = unsafe {
-        mlx::mlx_fast_metal_kernel_config_add_template_arg_int(config, c"COUNT".as_ptr(), count)
-    };
-    rc |= unsafe {
-        mlx::mlx_fast_metal_kernel_config_add_template_arg_int(
-            config,
-            c"BLOCK".as_ptr(),
-            pattern.block,
-        )
-    };
     let decoded_dtype = if pattern.rounding == 0 {
         F32
     } else if pattern.rounding == HALF as i64 {
@@ -625,48 +546,20 @@ fn decoded_gemm(
     } else {
         mlx::mlx_dtype__MLX_BFLOAT16
     };
-    rc |= unsafe {
-        mlx::mlx_fast_metal_kernel_config_add_template_arg_dtype(
-            config,
-            c"OUT".as_ptr(),
-            decoded_dtype,
-        )
-    };
-    let shape = [pattern.rows, pattern.cols];
-    rc |= unsafe {
-        mlx::mlx_fast_metal_kernel_config_add_output_arg(
-            config,
-            shape.as_ptr(),
-            shape.len(),
-            decoded_dtype,
-        )
-    };
-    rc |= unsafe { mlx::mlx_fast_metal_kernel_config_set_grid(config, count, 1, 1) };
-    rc |= unsafe { mlx::mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1) };
-    let mut inputs = VectorArray::new();
-    for value in [packed, scales, book] {
-        inputs.append(value);
+    let weight = crate::mlx::metal::Kernel {
+        name: c"mlx_lookup4_decode",
+        source: include_str!("../metal/lut4/decode.metal"),
+        header: "",
+        templates: &[("COUNT", count), ("BLOCK", pattern.block)],
+        shape: &[pattern.rows, pattern.cols],
+        dtype: decoded_dtype,
+        grid: [count, 1, 1],
+        group: [count.min(256), 1, 1],
     }
-    let mut output = VectorArray::new();
-    if rc == 0 {
-        rc = unsafe {
-            mlx::mlx_fast_metal_kernel_apply(
-                output.as_mut_ptr(),
-                kernel,
-                inputs.as_raw(),
-                config,
-                ctx.stream(),
-            )
-        };
-    }
-    unsafe {
-        mlx::mlx_fast_metal_kernel_config_free(config);
-        mlx::mlx_fast_metal_kernel_free(kernel);
-    }
-    if rc != 0 || output.size() != 1 {
-        return Err("lookup4 GEMM: decode dispatch failed".into());
-    }
-    let weight = ctx.keep(output.get(0));
+    .run(
+        ctx,
+        &[("packed", packed), ("scales", scales), ("book", book)],
+    )?;
     ctx.temporary_put(decode_key, weight);
     ctx.mark_fast("lookup4 decode + MLX GEMM");
     decoded_weight_gemm(ctx, pattern, x, weight)

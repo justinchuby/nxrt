@@ -13,6 +13,7 @@ mod kv_cache;
 pub(crate) mod lut4;
 pub mod math;
 pub mod matmul;
+mod nax_matmul;
 pub mod nonzero;
 pub mod norm;
 pub mod onnx_ml_linear;
@@ -25,6 +26,7 @@ pub(crate) mod qdq;
 pub mod quant;
 pub mod reduction;
 pub mod shape;
+mod shapeless;
 // signal/random/recurrent/ssm/misc/controlflow
 pub mod controlflow;
 pub mod gated_delta_scan;
