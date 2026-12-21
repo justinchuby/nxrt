@@ -27,6 +27,13 @@ macro_rules! packed_rows_source {
 }
 pub(crate) const SOURCE: &str = packed_rows_source!("");
 pub(crate) const SEALED_SOURCE: &str = packed_rows_source!("#define NXRT_PACKED_ROWS_SEALED\n");
+pub(crate) const Q4_K_SEALED_SOURCE: &str = concat!(
+    "#define NXRT_PACKED_ROWS_SEALED\n#define NXRT_PACKED_ROWS_Q4_K\n",
+    include_str!("packed_block32.hip"),
+    include_str!("packed_k_block.hip"),
+    include_str!("packed_get_rows.hip"),
+    "\0"
+);
 
 pub(crate) fn replay_geometry(
     graph: &Graph,
@@ -52,7 +59,12 @@ pub(crate) fn replay_geometry(
             "bind an immutable compiled table and direct signed Host index input, not a Device producer",
         ));
     }
-    let geometry = Geometry::from_spec(spec)?;
+    let geometry = Geometry::from_retained_spec(spec)?;
+    if geometry.is_q4_k() && !graph.is_constant_initializer(*table) {
+        return Err(invalid(
+            "bind the original immutable Q4_K table as a Compile-owned initializer",
+        ));
+    }
     let (table, indices, output) = (
         graph.value(*table),
         graph.value(*indices),
@@ -85,13 +97,27 @@ pub(crate) struct Geometry(Metadata);
 
 impl Geometry {
     pub(crate) fn from_spec(spec: PackedGetRows) -> Result<Self> {
-        if !matches!(spec.format, Format::Q8_0 | Format::Q5_0)
+        Self::from_spec_with_q4_k(spec, false)
+    }
+
+    pub(crate) fn from_retained_spec(spec: PackedGetRows) -> Result<Self> {
+        Self::from_spec_with_q4_k(spec, true)
+    }
+
+    fn from_spec_with_q4_k(spec: PackedGetRows, allow_q4_k: bool) -> Result<Self> {
+        if !(matches!(spec.format, Format::Q8_0 | Format::Q5_0)
+            || allow_q4_k && spec.format == Format::Q4K)
             || spec.batch_dims != 0
             || spec.output_dtype != DataType::Float32
             || spec.shape.len() != 2
         {
+            let formats = if allow_q4_k {
+                "Q8_0, Q5_0 or Q4_K"
+            } else {
+                "Q8_0 or Q5_0"
+            };
             return Err(invalid(format!(
-                "got format {}, table shape {:?}, batch_dims={} and result {:?}; bind a rank-2 Q8_0 or Q5_0 table with batch_dims=0 and FP32 result, or select a provider supporting this layout",
+                "got format {}, table shape {:?}, batch_dims={} and result {:?}; bind a rank-2 {formats} table with batch_dims=0 and FP32 result, or select a provider supporting this layout",
                 spec.format.name(),
                 spec.shape,
                 spec.batch_dims,
@@ -108,6 +134,10 @@ impl Geometry {
             Metadata::from_parts(spec.format, shape, spec.output_dtype).map_err(invalid)?;
         dequantize_packed_gather::row_geometry(&metadata).map_err(invalid)?;
         Ok(Self(metadata))
+    }
+
+    pub(crate) fn is_q4_k(&self) -> bool {
+        self.0.format() == Format::Q4K
     }
 
     pub(crate) fn check_inputs(
@@ -503,5 +533,72 @@ mod tests {
         assert!(Geometry::from_spec(spec(Format::Q5_0, 897)).is_err());
         assert!(Geometry::from_spec(spec(Format::Q4K, 1024)).is_err());
         assert!(Geometry::from_spec(spec(Format::Q5_1, 896)).is_err());
+    }
+
+    #[test]
+    fn retained_q4_k_rows_prove_original_packed_span_and_immutable_table() {
+        use nxrt_ir::{Dim, NodeId, WeightRef, gguf_functions};
+
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        graph.set_opset_import(gguf_functions::DOMAIN, 1);
+        let query = Dim::Symbolic(graph.intern_symbol("query"));
+        let table = graph.create_value(DataType::Uint8, vec![21_711_024.into()]);
+        let ids = graph.create_value(DataType::Int64, vec![1.into(), query]);
+        let result = graph.create_value(DataType::Float32, vec![1.into(), query, 768.into()]);
+        graph.add_input(ids);
+        graph.add_output(result);
+        let spec = PackedGetRows {
+            format: Format::Q4K,
+            shape: vec![50_257, 768],
+            batch_dims: 0,
+            output_dtype: DataType::Float32,
+        };
+        assert!(Geometry::from_spec(spec.clone()).is_err());
+        let function = spec.function().unwrap();
+        let mut call = Node::new(
+            NodeId(0),
+            &function.name,
+            vec![Some(table), Some(ids)],
+            vec![result],
+        );
+        call.set_domain(&function.domain);
+        call.overload = function.overload.clone();
+        let call = graph.insert_node(call);
+        let tag = gguf_functions::verify_tag(&function).and_then(std::num::NonZeroU8::new);
+        graph
+            .node_mut(call)
+            .set_verified_function_specialization(tag);
+        assert!(replay_geometry(&graph, graph.node(call), 1).is_err());
+        graph.set_initializer(
+            table,
+            WeightRef::Unresolved {
+                dtype: DataType::Uint8,
+                dims: vec![21_711_024],
+            },
+        );
+        let (geometry, dtype) = replay_geometry(&graph, graph.node(call), 1).unwrap();
+        assert_eq!(geometry.0.shape(), [50_257, 768]);
+        assert_eq!(geometry.0.packed_bytes(), 21_711_024);
+        assert_eq!(dtype, DataType::Int64);
+        for bad in [
+            {
+                let mut live = graph.clone();
+                live.add_input(table);
+                live
+            },
+            {
+                let mut truncated = graph.clone();
+                truncated.value_mut(table).set_dim(0, 21_711_023.into());
+                truncated
+            },
+            {
+                let mut wrong_width = graph.clone();
+                wrong_width.value_mut(result).set_dim(2, 767.into());
+                wrong_width
+            },
+        ] {
+            assert!(replay_geometry(&bad, bad.node(call), 1).is_err());
+        }
     }
 }

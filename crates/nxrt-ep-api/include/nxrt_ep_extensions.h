@@ -38,7 +38,8 @@ extern "C" {
 #define NXRT_EP_EXT_CAP_DEVICE_GRAPH_V1 (1ULL << 10)
 #define NXRT_EP_EXT_CAP_CREATE_CONFIGURED_FACTORY_V1 (1ULL << 11)
 #define NXRT_EP_EXT_CAP_DEVICE_RUNTIME_V1 (1ULL << 12)
-#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 13) - 1ULL)
+#define NXRT_EP_EXT_CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1 (1ULL << 13)
+#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 14) - 1ULL)
 
 struct OrtApiBase;
 struct OrtEpFactory;
@@ -182,6 +183,19 @@ typedef struct NxrtEpExtensionsV1 {
 
   /* CAP_DEVICE_RUNTIME_V1: factory-scoped device allocation/transfer/sync table. */
   int32_t (*query_device_runtime_api)(NxrtDeviceRuntimeApiV1 *out);
+
+  /* Keeps the new callback outside the previous struct's trailing padding. */
+  uint32_t reserved_configured_model_function;
+
+  /* Standard strict-symbolic configured factory only. Borrows an encoded
+   * FunctionProto and the canonical pre-factory pairs for this call. Zero
+   * declines without falling back to retain_model_function. */
+  uint8_t (*retain_configured_model_function)(const uint8_t *function,
+                                               size_t function_len,
+                                               uint64_t opset,
+                                               const char *const *keys,
+                                               const char *const *values,
+                                               size_t count);
 } NxrtEpExtensionsV1;
 
 /* Populate *out and return 0 on success, or non-zero with a NUL-terminated

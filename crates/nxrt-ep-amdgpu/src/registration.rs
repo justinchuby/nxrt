@@ -6,8 +6,8 @@ use crate::AmdGpuExecutionProvider;
 use nxrt_ep_api::ExecutionProvider;
 use nxrt_ep_api::abi::GovernedDeviceV1;
 use nxrt_ep_api::abi::extensions::{
-    CAP_CREATE_CONFIGURED_FACTORY_V1, CAP_RETAIN_MODEL_FUNCTION_V1, NxrtEpExtensionsV1,
-    respond_extensions_v1,
+    CAP_CREATE_CONFIGURED_FACTORY_V1, CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1,
+    CAP_RETAIN_MODEL_FUNCTION_V1, NxrtEpExtensionsV1, respond_extensions_v1,
 };
 use nxrt_ep_plugin::device::DeviceSupport;
 use nxrt_ep_plugin::factory::{self, ExportedFactory};
@@ -194,57 +194,12 @@ unsafe extern "C" fn create_configured(
                 "AMD GPU plugin does not implement governed device allocations; select the standard device factory",
             );
         }
-        let mut ordinal = None;
-        let mut masked_flash_graph = None;
-        if count > 2 || (count != 0 && (keys.is_null() || values.is_null())) {
-            return status(
-                api_base,
-                "AMD GPU configured factory accepts amdgpu.device_ordinal and amdgpu.masked_flash_graph=1 or aggregate",
-            );
-        }
-        for i in 0..count {
-            let (key, value) = (*keys.add(i), *values.add(i));
-            if key.is_null() || value.is_null() {
-                return status(
-                    api_base,
-                    "AMD GPU configured factory needs a nonnull option name and value",
-                );
+        match parse_factory_options(keys, values, count) {
+            Ok((ordinal, masked_flash_graph)) => {
+                create_factory(api_base, out, ordinal, masked_flash_graph)
             }
-            match CStr::from_ptr(key).to_bytes() {
-                key if key == AMDGPU_ORDINAL_OPTION.as_bytes() && ordinal.is_none() => {
-                    let Some(n) = CStr::from_ptr(value)
-                        .to_str()
-                        .ok()
-                        .and_then(|s| s.parse::<u32>().ok())
-                    else {
-                        return status(
-                            api_base,
-                            "amdgpu.device_ordinal must be a nonnegative visible HIP GPU ordinal",
-                        );
-                    };
-                    ordinal = Some(n);
-                }
-                MASKED_FLASH_GRAPH if masked_flash_graph.is_none() => {
-                    match CStr::from_ptr(value).to_bytes() {
-                        b"1" => masked_flash_graph = Some(false),
-                        b"aggregate" => masked_flash_graph = Some(true),
-                        _ => {
-                            return status(
-                                api_base,
-                                "amdgpu.masked_flash_graph requires 1 for region graphs or aggregate for a shared-mask partition",
-                            );
-                        }
-                    }
-                }
-                _ => {
-                    return status(
-                        api_base,
-                        "AMD GPU configured factory accepts amdgpu.device_ordinal and amdgpu.masked_flash_graph (1 or aggregate) once each",
-                    );
-                }
-            }
+            Err(reason) => status(api_base, reason),
         }
-        create_factory(api_base, out, ordinal.unwrap_or(0), masked_flash_graph)
     });
     result.unwrap_or_else(|_| unsafe {
         status(
@@ -252,6 +207,61 @@ unsafe extern "C" fn create_configured(
             "AMD GPU configured factory creation panicked; no factory registered",
         )
     })
+}
+
+/// # Safety
+/// Nonnull arrays must have `count` live pointers to NUL-terminated strings.
+unsafe fn parse_factory_options(
+    keys: *const *const c_char,
+    values: *const *const c_char,
+    count: usize,
+) -> Result<(u32, Option<bool>), &'static str> {
+    let mut ordinal = None;
+    let mut masked_flash_graph = None;
+    if count > 2 || (count != 0 && (keys.is_null() || values.is_null())) {
+        return Err(
+            "AMD GPU configured factory accepts amdgpu.device_ordinal and amdgpu.masked_flash_graph=1 or aggregate",
+        );
+    }
+    for i in 0..count {
+        // SAFETY: the configured-call ABI owns and borrows these arrays.
+        let (key, value) = unsafe { (*keys.add(i), *values.add(i)) };
+        if key.is_null() || value.is_null() {
+            return Err("AMD GPU configured factory needs a nonnull option name and value");
+        }
+        // SAFETY: each nonnull caller string is live and terminated during this call.
+        let (key, value) = unsafe { (CStr::from_ptr(key), CStr::from_ptr(value)) };
+        match key.to_bytes() {
+            key if key == AMDGPU_ORDINAL_OPTION.as_bytes() && ordinal.is_none() => {
+                ordinal = Some(
+                    value
+                        .to_str()
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .ok_or(
+                            "amdgpu.device_ordinal must be a nonnegative visible HIP GPU ordinal",
+                        )?,
+                );
+            }
+            MASKED_FLASH_GRAPH if masked_flash_graph.is_none() => {
+                masked_flash_graph = Some(match value.to_bytes() {
+                    b"1" => false,
+                    b"aggregate" => true,
+                    _ => {
+                        return Err(
+                            "amdgpu.masked_flash_graph requires 1 for region graphs or aggregate for a shared-mask partition",
+                        );
+                    }
+                });
+            }
+            _ => {
+                return Err(
+                    "AMD GPU configured factory accepts amdgpu.device_ordinal and amdgpu.masked_flash_graph (1 or aggregate) once each",
+                );
+            }
+        }
+    }
+    Ok((ordinal.unwrap_or(0), masked_flash_graph))
 }
 
 unsafe extern "C" fn retain_model_function(function: *const u8, len: usize, opset: u64) -> u8 {
@@ -262,6 +272,29 @@ unsafe extern "C" fn retain_model_function(function: *const u8, len: usize, opse
         // SAFETY: Host supplies exactly `len` readable bytes for this call.
         let bytes = unsafe { std::slice::from_raw_parts(function, len) };
         crate::classify_packed_function(bytes, opset)
+    })
+    .unwrap_or(0)
+}
+
+unsafe extern "C" fn retain_configured_model_function(
+    function: *const u8,
+    len: usize,
+    opset: u64,
+    keys: *const *const c_char,
+    values: *const *const c_char,
+    count: usize,
+) -> u8 {
+    if function.is_null() || len == 0 || len > 16 * 1024 {
+        return 0;
+    }
+    std::panic::catch_unwind(|| {
+        // SAFETY: borrow only the canonical pre-factory pairs and function bytes.
+        let Ok((_, masked_flash_graph)) = (unsafe { parse_factory_options(keys, values, count) })
+        else {
+            return 0;
+        };
+        let bytes = unsafe { std::slice::from_raw_parts(function, len) };
+        crate::classify_packed_function_for_factory(bytes, opset, masked_flash_graph == Some(true))
     })
     .unwrap_or(0)
 }
@@ -279,9 +312,12 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
             error,
             capacity,
             NxrtEpExtensionsV1 {
-                capabilities: CAP_CREATE_CONFIGURED_FACTORY_V1 | CAP_RETAIN_MODEL_FUNCTION_V1,
+                capabilities: CAP_CREATE_CONFIGURED_FACTORY_V1
+                    | CAP_RETAIN_MODEL_FUNCTION_V1
+                    | CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1,
                 create_configured_factory: Some(create_configured),
                 retain_model_function: Some(retain_model_function),
+                retain_configured_model_function: Some(retain_configured_model_function),
                 ..NxrtEpExtensionsV1::default()
             },
         )

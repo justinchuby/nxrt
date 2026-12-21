@@ -1218,6 +1218,245 @@ fn replicated_shared_masks<const GROUPS: usize>(
 
 #[test]
 #[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_q4_k_token_rows_feed_masked_flash()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ir::{
+        dequantize_packed::Format,
+        gguf_functions::{self, PackedGetRows},
+    };
+
+    const ROWS: usize = 7;
+    const WIDTH: usize = 768;
+    let tap = |column| (column * 137 + 17) % WIDTH;
+    let (mut graph, [[seq, past, present]], pairs) = replicated_shared_masks::<1>(false)?;
+    let (packed, decoded) = q4_k_token_fixture(ROWS);
+    assert_eq!(packed.len(), ROWS * 3 * 144);
+    let table =
+        graph.create_named_value("q4_token_table", DataType::Uint8, vec![packed.len().into()]);
+    graph.set_initializer(
+        table,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Uint8,
+            vec![packed.len()],
+            packed,
+        ))),
+    );
+    let ids = graph.create_named_value("ids", DataType::Int64, vec![1.into(), Dim::Symbolic(seq)]);
+    let selected = graph.create_value(
+        DataType::Float32,
+        vec![1.into(), Dim::Symbolic(seq), WIDTH.into()],
+    );
+    let function = PackedGetRows {
+        format: Format::Q4K,
+        shape: vec![ROWS as i64, WIDTH as i64],
+        batch_dims: 0,
+        output_dtype: DataType::Float32,
+    }
+    .function()
+    .ok_or("invalid Q4_K token table")?;
+    let mut call = Node::new(
+        NodeId(0),
+        &function.name,
+        vec![Some(table), Some(ids)],
+        vec![selected],
+    );
+    call.set_domain(&function.domain);
+    call.overload = function.overload.clone();
+    call.version = Some(gguf_functions::VERSION);
+    graph.insert_node(call);
+    graph.set_opset_import(gguf_functions::DOMAIN, 1);
+    graph.model_functions.insert(
+        nxrt_ir::ModelFunctionKey::from_function(&function),
+        nxrt_loader::build_model_function(&function, Some(12), Arc::from([]))?,
+    );
+    let mut inputs = graph.inputs().to_vec();
+    let projected = std::mem::replace(&mut inputs[1], ids);
+    graph.set_inputs(inputs);
+    add_fixture_q5_projection(
+        &mut graph,
+        selected,
+        projected,
+        WIDTH,
+        "q4_row_tap_weight",
+        |column, lane| if tap(column) == lane { 2 } else { 0 },
+    )?;
+    graph.refresh_model_function_specializations();
+    graph.validate().unwrap();
+
+    // SAFETY: this test trusts only the local, stage-matched first-party plugin.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new(
+            discover_amdgpu_plugin_library()?,
+            None,
+            "amdgpu_ep",
+            DeviceType::Rocm,
+            PluginSessionOptions::new([(
+                "nxrt.pre_factory.amdgpu.masked_flash_graph".into(),
+                "aggregate".into(),
+            )])?,
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Symbolic,
+        )?
+    };
+    let provider = Arc::new(PluginExecutionProvider::new(
+        spec,
+        Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?),
+    )?);
+    let build = |g| {
+        InferenceSession::builder()
+            .model_graph(g, Default::default())
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+    };
+    let gpu = build(graph.clone())
+        .execution_provider(provider.clone())
+        .build()?;
+    assert_eq!(gpu.graph().num_nodes(), 1);
+    assert!(gpu.execution_provider_fallback_report().is_none());
+    let invocation =
+        provider.prepare_resident_invocation(&gpu, &[PluginOutputDisposition::Host; 6])?;
+    let mut replay =
+        invocation.prepare_replay(&HashMap::from([(seq, 4), (past, 7), (present, 11)]), &pairs)?;
+    let names = gpu
+        .inputs()
+        .iter()
+        .map(|port| port.name.as_str())
+        .collect::<Vec<_>>();
+    let mut cpu = build(graph).device(DevicePreference::Cpu).build()?;
+    let empty = Tensor::zeros(DataType::Float16, vec![1, 1, 0, 64])?;
+    let mut state = [empty.clone(), empty.clone(), empty.clone(), empty];
+    let mut p = 0;
+    for (step, raw) in [
+        &[-7, 6, 2][..],
+        &[-1][..],
+        &[5, -4][..],
+        &[-2, 0, 1, -3][..],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let s = raw.len();
+        let total = p + s;
+        let mask: Vec<i64> = (0..total)
+            .map(|row| if row % 3 == 1 { 0 } else { -3 })
+            .collect();
+        let tensors = [
+            data([1, s, 128], 7 + step),
+            Tensor::from_i64(&[1, s], raw)?,
+            data([1, s, 64], 9 + step),
+            state[0].clone(),
+            state[1].clone(),
+            data([1, s, 128], 11 + step),
+            data([1, s, 64], 12 + step),
+            data([1, s, 64], 14 + step),
+            state[2].clone(),
+            state[3].clone(),
+            Tensor::from_i64(&[1, total], &mask)?,
+        ];
+        let extents = HashMap::from([(seq, s), (past, p), (present, total)]);
+        let seeds: Vec<_> = tensors
+            .iter()
+            .enumerate()
+            .map(|(slot, tensor)| {
+                pairs
+                    .iter()
+                    .all(|&(past, _)| past != slot)
+                    .then(|| tensor.as_bytes())
+            })
+            .collect();
+        if step == 1 {
+            for bad in [-8_i64, 7, i64::MIN, i64::MAX] {
+                let bytes = bad.to_ne_bytes();
+                let mut malformed = seeds.clone();
+                malformed[1] = Some(&bytes);
+                let error = replay.run(&malformed, &extents).unwrap_err().to_string();
+                assert!(error.contains("outside [-7, 7)"), "{error}");
+            }
+        }
+        let expected = cpu.run(&names.iter().copied().zip(&tensors).collect::<Vec<_>>())?;
+        let actual = replay.run(&seeds, &extents)?;
+        for out in [0, 3] {
+            let actual = actual[out].as_deref().unwrap();
+            let expected = expected[out].to_vec_f32();
+            assert_eq!(actual.len(), expected.len() * 4);
+            for (a, b) in as_f32(actual).zip(expected) {
+                assert!(
+                    (a - b).abs() <= 3e-5,
+                    "Flash result {a} differs from CPU {b}"
+                );
+            }
+        }
+        let carried = actual[1].as_deref().unwrap();
+        let prefix = state[0].as_bytes();
+        assert_eq!(&carried[..prefix.len()], prefix);
+        assert_eq!(carried.len(), total * 64 * 2);
+        for (row, &raw) in raw.iter().enumerate() {
+            let index = raw.rem_euclid(ROWS as i64) as usize;
+            for col in 0..64 {
+                let offset = ((p + row) * 64 + col) * 2;
+                let value = half::f16::from_f32(decoded[index][tap(col)]).to_bits();
+                assert_eq!(
+                    u16::from_ne_bytes(carried[offset..offset + 2].try_into().unwrap()),
+                    value,
+                    "Q4_K row {index}, source lane {}",
+                    tap(col),
+                );
+            }
+        }
+        for (index, output) in [1, 2, 4, 5].into_iter().enumerate() {
+            let bytes = actual[output].as_ref().unwrap();
+            assert_eq!(bytes, expected[output].as_bytes());
+            state[index] = Tensor::from_raw(DataType::Float16, vec![1, 1, total, 64], bytes)?;
+        }
+        p = total;
+    }
+    println!(
+        "Q4_K retained token rows matched independent FP16 taps and CPU Flash across four forwards"
+    );
+    Ok(())
+}
+
+fn q4_k_token_fixture(rows: usize) -> (Vec<u8>, Vec<Vec<f32>>) {
+    let mut packed = Vec::new();
+    let mut decoded = Vec::new();
+    for row in 0..rows {
+        let mut reference = Vec::new();
+        for block_index in 0..3 {
+            let mut block = [0_u8; 144];
+            let d = [0x1800_u16, 0x1c00, 0x2000][block_index];
+            let dm = [0x1c00_u16, 0x1800, 0x2000][(row + block_index) % 3];
+            block[..2].copy_from_slice(&d.to_le_bytes());
+            block[2..4].copy_from_slice(&dm.to_le_bytes());
+            for group in 0..8 {
+                let scale = (row * 13 + block_index * 11 + group * 7 + 3) as u8 & 63;
+                let min = (row * 17 + block_index * 19 + group * 5 + 9) as u8 & 63;
+                if group < 4 {
+                    block[4 + group] = scale;
+                    block[8 + group] = min;
+                } else {
+                    block[group] |= (scale >> 4) << 6;
+                    block[group + 4] |= (min >> 4) << 6;
+                    block[group + 8] = (scale & 15) | ((min & 15) << 4);
+                }
+                for lane in 0..32 {
+                    let q =
+                        ((row * 3 + block_index * 5 + group * 7 + lane * 11 + lane / 3) & 15) as u8;
+                    block[16 + (group / 2) * 32 + lane] |= q << (4 * (group % 2));
+                    reference.push(
+                        half::f16::from_bits(d).to_f32() * f32::from(scale) * f32::from(q)
+                            - half::f16::from_bits(dm).to_f32() * f32::from(min),
+                    );
+                }
+            }
+            packed.extend(block);
+        }
+        decoded.push(reference);
+    }
+    (packed, decoded)
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
 fn symbolic_rocm_retained_logical_gather_feeds_masked_flash()
 -> Result<(), Box<dyn std::error::Error>> {
     run_retained_logical_gather(false)

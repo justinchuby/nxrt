@@ -61,6 +61,7 @@ pub struct AmdGpuExecutionProvider {
     q6_four_rows_module: OnceLock<Option<Arc<HipKernel>>>,
     q6_retained_tiles_module: OnceLock<Option<Arc<HipKernel>>>,
     packed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
+    q4_k_sealed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     cache_attention_module: OnceLock<Result<Arc<HipKernel>>>,
     masked_flash_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -131,6 +132,7 @@ impl AmdGpuExecutionProvider {
             q6_four_rows_module: OnceLock::new(),
             q6_retained_tiles_module: OnceLock::new(),
             packed_rows_module: OnceLock::new(),
+            q4_k_sealed_rows_module: OnceLock::new(),
             attention_module: OnceLock::new(),
             cache_attention_module: OnceLock::new(),
             masked_flash_module: OnceLock::new(),
@@ -510,13 +512,20 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             && let Ok((geometry, index_dtype)) =
                 crate::packed_get_rows::replay_geometry(request.graph, request.node, opset)
         {
-            return Ok(Box::new(GetRows::sealed(
-                geometry,
-                self.hip_kernel(
+            let (module, source) = if geometry.is_q4_k() {
+                (
+                    &self.q4_k_sealed_rows_module,
+                    crate::packed_get_rows::Q4_K_SEALED_SOURCE,
+                )
+            } else {
+                (
                     &self.packed_rows_module,
                     crate::packed_get_rows::SEALED_SOURCE,
-                    c"packed_get_rows",
-                )?,
+                )
+            };
+            return Ok(Box::new(GetRows::sealed(
+                geometry,
+                self.hip_kernel(module, source, c"packed_get_rows")?,
                 self.device,
                 index_dtype,
             )?));

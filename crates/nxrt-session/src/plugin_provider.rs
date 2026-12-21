@@ -38,18 +38,38 @@ pub struct PluginExecutionProvider {
 }
 
 struct PluginFunctionMatcher {
-    callback: nxrt_ep_api::abi::RetainModelFunction,
-    _library: PluginLibrary,
+    callback: ModelFunctionCallback,
+    library: PluginLibrary,
+}
+
+enum ModelFunctionCallback {
+    Image(nxrt_ep_api::abi::RetainModelFunction),
+    Configured,
 }
 
 impl PluginFunctionMatcher {
-    fn load(library: &PluginLibrary) -> Option<Self> {
-        // SAFETY: this matcher retains the configured plugin image and calls
-        // the function only with a live encoded FunctionProto.
-        let callback = unsafe { library.retain_model_function()? };
+    fn load(library: &PluginLibrary, spec: &NativePluginSpec) -> Option<Self> {
+        use nxrt_ep_api::abi::{
+            PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+        };
+        let callback = if matches!(
+            spec.profile(),
+            NativePluginProfile::StrictDevice {
+                factory: PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+                geometry: PluginDeviceGeometry::Symbolic,
+            }
+        ) && spec.options().pre_factory_iter().next().is_some()
+            && library.has_configured_model_function_matcher()
+        {
+            ModelFunctionCallback::Configured
+        } else {
+            // SAFETY: this matcher retains the image and calls the function
+            // only with a live encoded FunctionProto.
+            ModelFunctionCallback::Image(unsafe { library.retain_model_function()? })
+        };
         Some(Self {
             callback,
-            _library: library.clone(),
+            library: library.clone(),
         })
     }
 
@@ -64,9 +84,22 @@ impl PluginFunctionMatcher {
             return 0;
         }
         let bytes = function.encode_to_vec();
-        // SAFETY: the configured plugin stays loaded and the encoded bytes
-        // remain valid for the synchronous optional callback.
-        unsafe { (self.callback)(bytes.as_ptr(), bytes.len(), opset) }
+        match self.callback {
+            ModelFunctionCallback::Configured => {
+                // SAFETY: this variant is acquired only for the pinned
+                // plugin-enumerated standard strict symbolic Device profile.
+                unsafe {
+                    self.library
+                        .classify_configured_model_function(&bytes, opset)
+                }
+                .unwrap_or(0)
+            }
+            ModelFunctionCallback::Image(callback) => {
+                // SAFETY: the plugin stays loaded and these bytes remain live
+                // for this synchronous call.
+                unsafe { callback(bytes.as_ptr(), bytes.len(), opset) }
+            }
+        }
     }
 }
 
@@ -88,7 +121,7 @@ impl PluginIdentity {
     }
 
     fn function_matcher(&self) -> Option<PluginFunctionMatcher> {
-        self.library().ok().and_then(PluginFunctionMatcher::load)
+        PluginFunctionMatcher::load(self.library().ok()?, &self.spec)
     }
 }
 /// Immutable execution authority for a one-input, one-output trusted Device session.
@@ -2447,3 +2480,7 @@ mod domain_tests {
 #[cfg(test)]
 #[path = "plugin_provider/fallback_tests.rs"]
 mod fallback_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "plugin_provider/configured_matcher_tests.rs"]
+mod configured_matcher_tests;

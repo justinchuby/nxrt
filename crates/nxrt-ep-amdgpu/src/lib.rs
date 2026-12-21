@@ -227,6 +227,7 @@ impl PackedGeometry {
         node: &nxrt_ir::Node,
         opset: u64,
         verified: Option<nxrt_ir::gguf_functions::VerifiedGgufOp>,
+        retained_rows: bool,
     ) -> nxrt_ep_api::Result<Self> {
         use nxrt_ir::gguf_functions::{PACKED_GET_ROWS, VERSION, VerifiedGgufOp};
         if node.op_type == PACKED_GET_ROWS {
@@ -235,7 +236,12 @@ impl PackedGeometry {
                 && matches!(node.outputs(), [Some(_)])
                 && let Some(VerifiedGgufOp::PackedGetRows(spec)) = verified
             {
-                return packed_get_rows::Geometry::from_spec(spec).map(Self::GetRows);
+                let geometry = if retained_rows {
+                    packed_get_rows::Geometry::from_retained_spec(spec)?
+                } else {
+                    packed_get_rows::Geometry::from_spec(spec)?
+                };
+                return Ok(Self::GetRows(geometry));
             }
             return Err(nxrt_ep_api::EpError::KernelFailed(format!(
                 "AMD GPU node '{}' requires a verified canonical opset-1 pkg.gguf GetRows call with packed table, IDs, and one result on an opset-29 model",
@@ -246,7 +252,12 @@ impl PackedGeometry {
     }
 
     fn from_node(node: &nxrt_ir::Node, opset: u64) -> nxrt_ep_api::Result<Self> {
-        Self::classify(node, opset, nxrt_ir::gguf_functions::parse_verified(node))
+        Self::classify(
+            node,
+            opset,
+            nxrt_ir::gguf_functions::parse_verified(node),
+            false,
+        )
     }
 }
 
@@ -254,6 +265,11 @@ impl PackedGeometry {
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub fn classify_packed_function(bytes: &[u8], opset: u64) -> u8 {
+    classify_packed_function_for_factory(bytes, opset, false)
+}
+
+#[cfg(target_os = "linux")]
+fn classify_packed_function_for_factory(bytes: &[u8], opset: u64, retained_rows: bool) -> u8 {
     use nxrt_ir::{Node, NodeId, ValueId, gguf_functions};
     use prost::Message;
 
@@ -272,7 +288,7 @@ pub fn classify_packed_function(bytes: &[u8], opset: u64) -> u8 {
     node.set_domain(&function.domain);
     node.overload.clone_from(&function.overload);
     let verified = gguf_functions::parse_for_function(&node, &function);
-    match PackedGeometry::classify(&node, opset, verified) {
+    match PackedGeometry::classify(&node, opset, verified, retained_rows) {
         Ok(PackedGeometry::Projection(_)) => gguf_functions::PACKED_MUL_MAT_TAG,
         Ok(PackedGeometry::GetRows(_)) => gguf_functions::PACKED_GET_ROWS_TAG,
         Err(_) => 0,

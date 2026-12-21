@@ -40,6 +40,16 @@ Device plugins either register their own hardware or receive an explicit
 `PluginHardwareDevice` selected by the caller. Versioned C wire slots retain
 their names and layout, including optional vendor interoperability callbacks.
 
+For standard plugin-enumerated strict symbolic Device profiles, a plugin with
+configured factory creation may advertise the optional
+`CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1` tail slot. The pre-factory callback
+receives the same pinned `nxrt.pre_factory.*` key/value pairs as factory
+creation, with the prefix removed, and no unrelated session settings. It
+classifies the declaration and executable body independently without creating
+a factory or opening a device. A scoped zero declines the call; it is not
+retried with the image-wide `retain_model_function` callback. Existing
+profiles and images without the new slot keep the image-wide behavior.
+
 ### Runtime Discovery for First-Party CUDA Plugin (`NXRT_CUDA_EP_LIB`)
 
 `nxrt_session::plugin_interop::cuda::discover_cuda_plugin_library()` locates `libnxrt_ep_cuda.so` / `nxrt_ep_cuda.dll` in deterministic order:
