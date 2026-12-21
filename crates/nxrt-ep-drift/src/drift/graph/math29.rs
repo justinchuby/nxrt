@@ -25,6 +25,82 @@ impl Operation {
     }
 }
 
+// Packed GLU kernels widen both operands in registers, evaluate in FP32 and
+// round only the product. Drop explicit casts only for that exact boundary.
+pub(super) fn fuse_gated_casts(g: &mut Graph) {
+    if !g
+        .nodes()
+        .values()
+        .any(|n| matches!(n.op_type.as_str(), "SwiGLU" | "GeGLU"))
+    {
+        return;
+    }
+    let captures = g
+        .captured_inputs_by_node()
+        .into_values()
+        .flatten()
+        .collect::<std::collections::HashSet<_>>();
+    let private = |v| !g.outputs().contains(&v) && !captures.contains(&v) && g.uses(v).len() == 1;
+    let groups: Vec<_> = g
+        .nodes()
+        .values()
+        .filter_map(|gate| {
+            if !matches!(gate.op_type.as_str(), "SwiGLU" | "GeGLU") {
+                return None;
+            }
+            let (_, DataType::Float32) = checked_math(g, gate, g.effective_opset(gate)?)? else {
+                return None;
+            };
+            let [Some(product)] = gate.outputs() else {
+                return None;
+            };
+            if !private(*product) {
+                return None;
+            }
+            let narrow = g.node(g.uses(*product)[0].0);
+            let cast = |n: &Node| {
+                if n.has_runtime_artifact() || !n.overload.is_empty() {
+                    return None;
+                }
+                crate::cast::cast_target(n, g.effective_opset(n)?)
+            };
+            let dtype = cast(narrow)?;
+            let [Some(output)] = narrow.outputs() else {
+                return None;
+            };
+            let shape = logical_shape(g, *product).ok()?;
+            if !matches!(dtype, DataType::Float16 | DataType::BFloat16)
+                || g.value(*output).dtype() != dtype
+                || logical_shape(g, *output).ok()? != shape
+            {
+                return None;
+            }
+            let mut ids = vec![gate.id(), narrow.id()];
+            let mut inputs = Vec::new();
+            for v in gate.input_values() {
+                let widen = g.node(g.value(v).producer()?);
+                if !private(v) || cast(widen)? != DataType::Float32 {
+                    return None;
+                }
+                let raw = widen.input_values().next()?;
+                if g.value(raw).dtype() != dtype || logical_shape(g, raw).ok()? != shape {
+                    return None;
+                }
+                ids.push(widen.id());
+                inputs.push(Some(raw));
+            }
+            let fused = gate
+                .clone()
+                .with_inputs(inputs)
+                .with_outputs(vec![Some(*output)]);
+            Some((ids, fused))
+        })
+        .collect();
+    if !groups.is_empty() {
+        g.replace_node_groups(groups, &g.outputs().iter().copied().collect());
+    }
+}
+
 pub(super) fn parse(g: &Graph, node: &Node, version: u64) -> Option<Operation> {
     let (math, dtype) = checked_math(g, node, version)?;
     // The vector FP32 GLU shaders and projection fusions are handled separately.
@@ -332,6 +408,61 @@ mod tests {
         graph
     }
 
+    fn wrapped_gate(name: &str, dt: DataType) -> Graph {
+        let mut g = graph(name, DataType::Float32, None);
+        let mut ports = Vec::new();
+        let cast = |input, output, dtype: DataType| {
+            let mut n = Node::new(NodeId(0), "Cast", vec![Some(input)], vec![output]);
+            n.attributes
+                .insert("to".into(), Attribute::Int(i64::from(dtype.to_onnx())));
+            n
+        };
+        for v in g.inputs().to_vec() {
+            let raw = g.create_value(dt, static_shape([3, 3, 5]));
+            ports.push(raw);
+            g.insert_node(cast(raw, v, DataType::Float32));
+        }
+        g.set_inputs(ports);
+        let out = g.create_value(dt, static_shape([3, 3, 5]));
+        g.insert_node(cast(g.outputs()[0], out, dt));
+        g.set_outputs(vec![out]);
+        g
+    }
+
+    #[test]
+    fn gated_casts_require_private_matching_precision() {
+        for name in ["SwiGLU", "GeGLU"] {
+            for dt in [DataType::Float16, DataType::BFloat16] {
+                let original = wrapped_gate(name, dt);
+                let mut fused = original.clone();
+                fuse_gated_casts(&mut fused);
+                assert_eq!(fused.nodes().len(), 1);
+                let op = fused.nodes().values().next().unwrap();
+                assert_eq!(op.op_type, name);
+                assert!(op.input_values().eq(fused.inputs().iter().copied()));
+                assert!(op.output_values().eq(fused.outputs().iter().copied()));
+                #[cfg(target_os = "macos")]
+                crate::drift::tests::assert_single_shader(&original).unwrap();
+                for value in original
+                    .node(NodeId(0))
+                    .input_values()
+                    .chain(original.node(NodeId(0)).output_values())
+                {
+                    let mut exposed = original.clone();
+                    exposed.set_outputs(vec![original.outputs()[0], value]);
+                    fuse_gated_casts(&mut exposed);
+                    assert_eq!(exposed.nodes().len(), 4);
+                }
+                let mut mixed = original.clone();
+                let input = mixed.create_value(DataType::Float32, static_shape([3, 3, 5]));
+                let first = mixed.node(NodeId(0)).inputs()[0].unwrap();
+                mixed.replace_input(mixed.value(first).producer().unwrap(), 0, Some(input));
+                fuse_gated_casts(&mut mixed);
+                assert_eq!(mixed.nodes().len(), 4);
+            }
+        }
+    }
+
     #[test]
     fn scan_covers_each_logical_prefix_in_order() {
         for shape in [
@@ -511,6 +642,12 @@ mod tests {
                         .insert("approximate".into(), Attribute::String(b"tanh".to_vec()));
                 }
                 let out = run_typed_metal(&g, &inputs, dt, bits(f32::NAN))?;
+                if inputs.len() == 2 {
+                    let mut wrapped = wrapped_gate(&g.node(NodeId(0)).op_type, dt);
+                    *wrapped.node_mut(NodeId(0)).attributes_mut() =
+                        g.node(NodeId(0)).attributes.clone();
+                    assert_eq!(run_typed_metal(&wrapped, &inputs, dt, bits(f32::NAN))?, out);
+                }
                 for (i, &v) in out.iter().enumerate() {
                     let x = decode(data[i]);
                     let y = decode(up[i]);

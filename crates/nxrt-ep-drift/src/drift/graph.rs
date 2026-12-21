@@ -2912,6 +2912,7 @@ fn compile_graph(
             }
         }
         if fuse_packed {
+            math29::fuse_gated_casts(&mut candidate);
             PackedMatMulFusion::selecting(crate::packed_matmul::accepts_graph)
                 .run(&mut candidate, &context)
                 .map_err(|error| invalid(format!("rewriting packed Drift projections: {error}")))?;
