@@ -46,6 +46,8 @@ pub struct VideoDecodeLimits {
     pub max_source_frames: u32,
     pub max_frame_pixels: u64,
     pub max_sampled_frames: usize,
+    /// Total packed RGB24 bytes of all sampled frames held at once.
+    pub max_sampled_bytes: u64,
     pub timeout: Duration,
 }
 
@@ -56,6 +58,7 @@ impl Default for VideoDecodeLimits {
             max_source_frames: 216_000,
             max_frame_pixels: 3840 * 2160,
             max_sampled_frames: 600,
+            max_sampled_bytes: 1 << 30,
             timeout: Duration::from_secs(120),
         }
     }
@@ -137,6 +140,7 @@ impl FfmpegVideoDecoder {
                 && limits.max_source_frames > 0
                 && limits.max_frame_pixels > 0
                 && limits.max_sampled_frames > 0
+                && limits.max_sampled_bytes > 0
                 && !limits.timeout.is_zero(),
             "video decode limits must all be positive, got {limits:?}"
         );
@@ -183,8 +187,10 @@ impl FfmpegVideoDecoder {
             "-i",
             "cache:pipe:0",
         ]);
-        let output = run_bounded(command, encoded, 64 * 1024, self.limits.timeout, |_| Ok(()))
-            .context("probe the encoded video stream with ffprobe")?;
+        let output = run_bounded(command, encoded, 64 * 1024, self.limits.timeout, |_| {
+            Ok(Flow::Continue)
+        })
+        .context("probe the encoded video stream with ffprobe")?;
         let info = parse_probe(&String::from_utf8_lossy(&output.stdout))?;
         self.check_info(info)?;
         Ok(info)
@@ -264,44 +270,16 @@ impl FfmpegVideoDecoder {
             "rgb24",
             "pipe:1",
         ]);
-        let wanted = indices.clone();
-        let mut frames = Vec::with_capacity(indices.len());
-        let mut next = 0usize;
-        let mut current = 0u32;
-        let mut partial = Vec::with_capacity(frame_bytes);
-        let limit = u64::from(info.frame_count)
-            .saturating_add(1)
-            .saturating_mul(frame_bytes as u64);
+        let mut collector =
+            FrameCollector::new(&indices, frame_bytes, self.limits.max_sampled_bytes)?;
+        // Decoding stops after the last wanted frame, so this only guards
+        // against streams far longer than the source-frame limit.
+        let limit = u64::from(self.limits.max_source_frames).saturating_mul(frame_bytes as u64);
         run_bounded(command, encoded, limit, self.limits.timeout, |chunk| {
-            let mut chunk = chunk;
-            while !chunk.is_empty() {
-                let take = (frame_bytes - partial.len()).min(chunk.len());
-                partial.extend_from_slice(&chunk[..take]);
-                chunk = &chunk[take..];
-                if partial.len() == frame_bytes {
-                    if wanted.get(next) == Some(&current) {
-                        frames.push(std::mem::replace(
-                            &mut partial,
-                            Vec::with_capacity(frame_bytes),
-                        ));
-                        next += 1;
-                    } else {
-                        partial.clear();
-                    }
-                    current = current
-                        .checked_add(1)
-                        .context("video frame counter overflowed")?;
-                }
-            }
-            Ok(())
+            collector.push(chunk)
         })
         .context("decode the encoded video stream with ffmpeg")?;
-        ensure!(
-            partial.is_empty() && frames.len() == indices.len(),
-            "ffmpeg produced {current} whole frames but the video declared {}; frame {} of the sampled set is missing; re-encode the video with an accurate frame count",
-            info.frame_count,
-            indices.get(frames.len()).copied().unwrap_or(current),
-        );
+        let frames = collector.finish(info.frame_count)?;
         Ok(SampledVideo {
             info,
             indices,
@@ -396,6 +374,80 @@ struct BoundedOutput {
     stdout: Vec<u8>,
 }
 
+/// Whether a stdout consumer needs more output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flow {
+    Continue,
+    Done,
+}
+
+/// Splits packed RGB24 output into frames and keeps the wanted indices.
+struct FrameCollector<'a> {
+    wanted: &'a [u32],
+    frame_bytes: usize,
+    frames: Vec<Vec<u8>>,
+    partial: Vec<u8>,
+    current: u32,
+}
+
+impl<'a> FrameCollector<'a> {
+    fn new(wanted: &'a [u32], frame_bytes: usize, max_bytes: u64) -> anyhow::Result<Self> {
+        ensure!(
+            frame_bytes > 0,
+            "video frames must have a positive byte size"
+        );
+        let total = (wanted.len() as u64).saturating_mul(frame_bytes as u64);
+        ensure!(
+            total <= max_bytes,
+            "{} sampled video frames of {frame_bytes} RGB bytes need {total} bytes, above the {max_bytes}-byte sampled-frame budget; downscale or shorten the video, or raise the budget",
+            wanted.len()
+        );
+        Ok(Self {
+            wanted,
+            frame_bytes,
+            frames: Vec::with_capacity(wanted.len()),
+            partial: Vec::with_capacity(frame_bytes),
+            current: 0,
+        })
+    }
+
+    fn push(&mut self, mut chunk: &[u8]) -> anyhow::Result<Flow> {
+        while !chunk.is_empty() && self.frames.len() < self.wanted.len() {
+            let take = (self.frame_bytes - self.partial.len()).min(chunk.len());
+            self.partial.extend_from_slice(&chunk[..take]);
+            chunk = &chunk[take..];
+            if self.partial.len() == self.frame_bytes {
+                if self.wanted.get(self.frames.len()) == Some(&self.current) {
+                    let frame =
+                        std::mem::replace(&mut self.partial, Vec::with_capacity(self.frame_bytes));
+                    self.frames.push(frame);
+                } else {
+                    self.partial.clear();
+                }
+                self.current = self
+                    .current
+                    .checked_add(1)
+                    .context("video frame counter overflowed")?;
+            }
+        }
+        Ok(if self.frames.len() == self.wanted.len() {
+            Flow::Done
+        } else {
+            Flow::Continue
+        })
+    }
+
+    fn finish(self, declared: u32) -> anyhow::Result<Vec<Vec<u8>>> {
+        ensure!(
+            self.frames.len() == self.wanted.len(),
+            "ffmpeg produced {} whole frames but the video declared {declared}; sampled frame {} is missing; re-encode the video with an accurate frame count",
+            self.current,
+            self.wanted[self.frames.len()],
+        );
+        Ok(self.frames)
+    }
+}
+
 /// Run `command`, stream `input` to stdin, and hand stdout chunks to `sink`
 /// (or collect them when the sink is a no-op probe). Kills the child on
 /// timeout, output overflow or sink error.
@@ -404,7 +456,7 @@ fn run_bounded(
     input: &[u8],
     max_stdout: u64,
     timeout: Duration,
-    mut sink: impl FnMut(&[u8]) -> anyhow::Result<()>,
+    mut sink: impl FnMut(&[u8]) -> anyhow::Result<Flow>,
 ) -> anyhow::Result<BoundedOutput> {
     command
         .stdin(Stdio::piped())
@@ -415,11 +467,19 @@ fn run_bounded(
         .spawn()
         .with_context(|| format!("start {program}; check that the configured FFmpeg directory contains a runnable executable"))?;
     let result = drive(&mut child, input, max_stdout, timeout, &mut sink, &program);
-    if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+    match result {
+        Ok((output, false)) => Ok(output),
+        Ok((output, true)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Ok(output)
+        }
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(error)
+        }
     }
-    result
 }
 
 fn drive(
@@ -427,9 +487,9 @@ fn drive(
     input: &[u8],
     max_stdout: u64,
     timeout: Duration,
-    sink: &mut impl FnMut(&[u8]) -> anyhow::Result<()>,
+    sink: &mut impl FnMut(&[u8]) -> anyhow::Result<Flow>,
     program: &str,
-) -> anyhow::Result<BoundedOutput> {
+) -> anyhow::Result<(BoundedOutput, bool)> {
     let deadline = Instant::now() + timeout;
     let mut stdin = child.stdin.take().context("child stdin was not piped")?;
     let mut stdout = child.stdout.take().context("child stdout was not piped")?;
@@ -479,9 +539,14 @@ fn drive(
                     total <= max_stdout,
                     "{program} produced more than its {max_stdout}-byte output budget; the video has more frames than it declares, re-encode it"
                 );
-                sink(&chunk)?;
+                let flow = sink(&chunk)?;
                 if collected.len() < 64 * 1024 {
                     collected.extend_from_slice(&chunk);
+                }
+                if flow == Flow::Done {
+                    // Dropping the receiver unblocks the reader once the child is killed.
+                    drop(receiver);
+                    return Ok((BoundedOutput { stdout: collected }, true));
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -510,7 +575,7 @@ fn drive(
         "{program} failed with {status}: {}; supply a complete video in a format the configured FFmpeg build decodes",
         errors.trim()
     );
-    Ok(BoundedOutput { stdout: collected })
+    Ok((BoundedOutput { stdout: collected }, false))
 }
 
 /// Muse Glimmer pair prefix for the pair starting at sampled frame `pair * 2`:
@@ -588,6 +653,48 @@ mod tests {
             "<|sep|>Time: 0.5s"
         );
         assert_eq!(muse_pair_timestamp(299, 29.97, false, "|"), "|Time: 10.0s");
+    }
+
+    #[test]
+    fn frame_collector_stops_after_last_wanted_frame() {
+        let wanted = [1, 3];
+        let mut collector = FrameCollector::new(&wanted, 2, 4).unwrap();
+        // Frames 0..=2 arrive split across chunks; frame 3 completes the set.
+        assert_eq!(collector.push(&[0, 0, 1]).unwrap(), Flow::Continue);
+        assert_eq!(collector.push(&[1, 2, 2, 3]).unwrap(), Flow::Continue);
+        // Extra frames beyond the declared count are ignored once done.
+        assert_eq!(collector.push(&[3, 4, 4, 5, 5]).unwrap(), Flow::Done);
+        assert_eq!(collector.finish(4).unwrap(), [vec![1, 1], vec![3, 3]]);
+    }
+
+    #[test]
+    fn frame_collector_reports_short_streams_and_byte_budget() {
+        let wanted = [0, 5];
+        let mut collector = FrameCollector::new(&wanted, 3, 6).unwrap();
+        assert_eq!(collector.push(&[9; 9]).unwrap(), Flow::Continue);
+        let error = collector.finish(6).unwrap_err().to_string();
+        assert!(
+            error.contains("produced 3 whole frames") && error.contains("frame 5"),
+            "{error}"
+        );
+        let error = FrameCollector::new(&wanted, 3, 5)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("6 bytes") && error.contains("5-byte"),
+            "{error}"
+        );
+        // The defaults cap 600 4K frames far below their ~15 GB raw size.
+        let frame = 3840 * 2160 * 3;
+        assert!(
+            FrameCollector::new(
+                &[0; 600],
+                frame,
+                VideoDecodeLimits::default().max_sampled_bytes
+            )
+            .is_err()
+        );
     }
 
     #[test]
