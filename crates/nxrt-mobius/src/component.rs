@@ -356,6 +356,14 @@ impl ComponentArtifact {
                     authored.name
                 ))
             })?;
+            if aliases.len() != authored.ports.len() {
+                return Err(invalid(format_args!(
+                    "{name:?} state group {:?} declares {} local ports but the workflow publishes {} aliases",
+                    authored.name,
+                    authored.ports.len(),
+                    aliases.len()
+                )));
+            }
             for port in &authored.ports {
                 let mut matches = aliases
                     .iter()
@@ -376,17 +384,31 @@ impl ComponentArtifact {
                         port.input
                     )));
                 }
-                if port.initializer.is_none()
-                    && workflow
-                        .state
-                        .get(cell)
-                        .and_then(|state| workflow.inputs.get(&state.initializer))
-                        .is_some_and(|input| input.default.is_some())
-                {
-                    return Err(invalid(format_args!(
-                        "{name:?} state input {:?} requires explicit initialization; workflow must not add an implicit default",
-                        port.input
-                    )));
+                let initializer = workflow
+                    .state
+                    .get(cell)
+                    .and_then(|state| workflow.inputs.get(&state.initializer));
+                match &port.initializer {
+                    None if initializer.is_some_and(|input| input.default.is_some()) => {
+                        return Err(invalid(format_args!(
+                            "{name:?} state input {:?} requires explicit initialization; workflow must not add an implicit default",
+                            port.input
+                        )));
+                    }
+                    Some(seed)
+                        if seed.origin == nxrt_metadata::DecoderStateInitializerOrigin::Literal
+                            && !initializer.is_some_and(|input| {
+                                matches!(input.source, nxrt_metadata::WorkflowInputSource::Literal)
+                                    && input.contract == seed.contract
+                                    && input.default.as_ref() == Some(&seed.value)
+                            }) =>
+                    {
+                        return Err(invalid(format_args!(
+                            "{name:?} state input {:?} has an authored initializer that the workflow replaced or omitted",
+                            port.input
+                        )));
+                    }
+                    _ => {}
                 }
             }
         }

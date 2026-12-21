@@ -1,12 +1,15 @@
 //! Validate portable model products after graph construction and source admission.
 //! Owners are supplied by the caller; assembly never opens a file or runs a graph.
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use nxrt_ir::graph_rewrite::InitializerResolver;
 use nxrt_ir::{Attribute, DataType, Dim, Graph, TensorBytes, ValueId, WeightRef};
 use nxrt_metadata::{
     BatchLayout, ComponentImplementation, InferenceMetadata, TensorContract, TensorDimension,
-    WorkflowInputSource, WorkflowSpec,
+    WorkflowInputSource, WorkflowSpec, WorkflowStep,
 };
 
 use crate::{MobiusError, Result, component::ComponentArtifact, io::dtype_name};
@@ -337,6 +340,7 @@ pub fn finalize_metadata<'a>(
                 .expand_state_groups_with_registry(Some(&mut pipeline.workflow.components))
                 .map_err(invalid)?;
         }
+        let mut used = BTreeSet::new();
         for (name, component) in pipeline.workflow.components.iter() {
             if let ComponentImplementation::Adapter {
                 artifact: Some(path),
@@ -352,11 +356,12 @@ pub fn finalize_metadata<'a>(
                 component.implementation,
                 ComponentImplementation::Graph | ComponentImplementation::Onnx { .. }
             ) {
-                let graph = graphs_by_component.remove(name.as_str()).ok_or_else(|| {
+                let graph = graphs_by_component.get(name.as_str()).ok_or_else(|| {
                     invalid(format_args!(
                         "workflow component {name:?} has no supplied graph"
                     ))
                 })?;
+                used.insert(name.as_str());
                 check_ports(
                     graph,
                     name,
@@ -373,7 +378,10 @@ pub fn finalize_metadata<'a>(
                 )?;
             }
         }
-        if let Some(name) = graphs_by_component.keys().next() {
+        if let Some(name) = graphs_by_component
+            .keys()
+            .find(|name| !used.contains(*name))
+        {
             return Err(invalid(format_args!(
                 "graph component {name:?} is absent from the workflow"
             )));
@@ -384,7 +392,123 @@ pub fn finalize_metadata<'a>(
         }
     }
     nxrt_metadata::validate_metadata(&metadata).map_err(|errors| invalid(errors.join("; ")))?;
+    if let Some(pipeline) = &metadata.pipeline {
+        for workflow in
+            std::iter::once(&pipeline.workflow).chain(pipeline.additional_workflows.values())
+        {
+            check_direct_links(&workflow.steps, &graphs_by_component, &mut BTreeMap::new())?;
+        }
+    }
     Ok(metadata)
+}
+
+#[derive(Clone, Copy)]
+struct ProducedPort<'workflow, 'graph> {
+    component: &'workflow str,
+    port: &'workflow str,
+    graph: &'graph Graph,
+    id: ValueId,
+}
+
+/// Metadata describes portable shapes and can intentionally leave dimensions
+/// open. A direct SSA edge can still be impossible on the actual graphs.
+/// Check only graph-to-graph facts here: branch joins and loop-carried shape
+/// relationships retain their canonical workflow semantics.
+fn check_direct_links<'workflow, 'graph>(
+    steps: &'workflow [WorkflowStep],
+    graphs: &BTreeMap<&str, &'graph Graph>,
+    producers: &mut BTreeMap<&'workflow str, ProducedPort<'workflow, 'graph>>,
+) -> Result<()> {
+    for step in steps {
+        match step {
+            WorkflowStep::Sequence { steps } => check_direct_links(steps, graphs, producers)?,
+            WorkflowStep::Invoke {
+                component,
+                inputs,
+                outputs,
+                ..
+            } => {
+                let Some(&graph) = graphs.get(component.as_str()) else {
+                    continue;
+                };
+                let port_id = |ports: &[ValueId], name: &str| {
+                    ports
+                        .iter()
+                        .copied()
+                        .find(|&id| graph.value(id).name.as_deref() == Some(name))
+                };
+                for (port, binding) in inputs {
+                    if let (Some(producer), Some(target)) = (
+                        producers.get(binding.as_str()),
+                        port_id(graph.inputs(), port),
+                    ) {
+                        let input = graph.value(target);
+                        let output = producer.graph.value(producer.id);
+                        if let (Some(input_shape), Some(output_shape)) =
+                            (input.tensor_shape(), output.tensor_shape())
+                        {
+                            for (axis, (&out, &inp)) in
+                                output_shape.iter().zip(input_shape).enumerate()
+                            {
+                                let fixed = |graph: &Graph, dim| match dim {
+                                    Dim::Static(size) => Some(size),
+                                    Dim::Symbolic(id) => {
+                                        graph.symbol_constraints.get(&id).and_then(|constraint| {
+                                            constraint
+                                                .min
+                                                .filter(|min| Some(*min) == constraint.max)
+                                        })
+                                    }
+                                };
+                                if let (Some(out), Some(inp)) =
+                                    (fixed(producer.graph, out), fixed(graph, inp))
+                                    && out != inp
+                                {
+                                    return Err(invalid(format_args!(
+                                        "workflow value {binding:?} links {}.{} to {component}.{port} with incompatible dimensions at axis {axis}: {out} -> {inp}",
+                                        producer.component, producer.port
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+                for (port, binding) in outputs {
+                    if let Some(id) = port_id(graph.outputs(), port) {
+                        producers.insert(
+                            binding,
+                            ProducedPort {
+                                component,
+                                port,
+                                graph,
+                                id,
+                            },
+                        );
+                    }
+                }
+            }
+            WorkflowStep::Loop {
+                setup,
+                steps,
+                carried,
+                ..
+            } => {
+                let mut local = producers.clone();
+                check_direct_links(setup, graphs, &mut local)?;
+                for carry in carried {
+                    local.remove(carry.cell.as_str());
+                }
+                check_direct_links(steps, graphs, &mut local)?;
+            }
+            WorkflowStep::Branch { cases, default, .. } => {
+                for arm in cases.values().chain(default.as_deref()) {
+                    check_direct_links(std::slice::from_ref(arm), graphs, &mut producers.clone())?;
+                }
+            }
+            WorkflowStep::Emit { .. } => {}
+        }
+    }
+    Ok(())
 }
 
 fn check_assets(workflow: &WorkflowSpec, has_asset: &impl Fn(&str) -> bool) -> Result<()> {

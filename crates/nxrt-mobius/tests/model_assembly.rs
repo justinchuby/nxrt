@@ -123,6 +123,10 @@ fn classifier_matches_in_memory_and_directory_with_original_safetensors() {
         let model_path = directory.path().join("classifier.onnx");
         let locations = external_locations(component, "linear.safetensors");
         assert_eq!(locations.len(), 1);
+        let unsafe_location = external_locations(component, "../linear.safetensors");
+        let export = Model::new(component.component().graph()).with_weights(component.weights());
+        assert!(encode_model_with_external_data(&export, &unsafe_location).is_err());
+        assert!(encode_model_with_external_data(&export, &BTreeMap::new()).is_err());
         materialize(component, &model_path, &locations);
         let reopened = nxrt_loader::load_model(&model_path, &Default::default()).unwrap();
         assert!(
@@ -142,17 +146,29 @@ fn classifier_matches_in_memory_and_directory_with_original_safetensors() {
     }
 }
 
-fn bias_stage(op: &str, bias: WeightRef, width: usize) -> Graph {
+fn bias_stage(op: &str, bias: WeightRef) -> Graph {
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), nxrt_ir::TARGET_ONNX_OPSET);
-    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, width]));
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 4]));
     graph.add_input(x);
     let b = graph.create_named_value("shared_bias", DataType::Float32, static_shape([4]));
     graph.set_initializer(b, bias);
-    let y = graph.create_named_value("out", DataType::Float32, static_shape([2, width]));
+    let y = graph.create_named_value("out", DataType::Float32, static_shape([2, 4]));
     graph.insert_node(Node::new(NodeId(0), op, vec![Some(x), Some(b)], vec![y]));
     graph.add_output(y);
     graph
+}
+
+fn passthrough(width: usize) -> Graph {
+    let mut builder = GraphBuilder::new(Limits {
+        max_nodes: 1,
+        max_inline_bytes: 0,
+    });
+    let input = builder
+        .input("x", DataType::Float32, static_shape([2, width]))
+        .unwrap();
+    builder.output("out", &input).unwrap();
+    builder.finish().unwrap()
 }
 
 fn workflow(graphs: [&Graph; 3]) -> InferenceMetadata {
@@ -231,8 +247,8 @@ fn three_component_workflow_reopens_without_cache_or_duplicate_weight_files() {
     let original = directory.path().join("weights.safetensors");
     let (encoder, owner) = bind_linear(&original, true);
     let bias = owner.named_initializer("bias").unwrap();
-    let denoiser = bias_stage("Add", bias.weight().clone(), 4);
-    let vae = bias_stage("Sub", bias.weight().clone(), 4);
+    let denoiser = bias_stage("Add", bias.weight().clone());
+    let vae = bias_stage("Sub", bias.weight().clone());
     let metadata = workflow([&encoder, &denoiser, &vae]);
     let model = assemble([encoder, denoiser, vae], &owner, metadata).unwrap();
     assert!(model.single().is_none());
@@ -290,8 +306,8 @@ fn rejects_stale_ports_missing_owners_duplicate_components_and_bad_links() {
     let directory = tempfile::tempdir().unwrap();
     let (encoder, owner) = bind_linear(&directory.path().join("weights.safetensors"), true);
     let bias = owner.named_initializer("bias").unwrap();
-    let good = || bias_stage("Add", bias.weight().clone(), 4);
-    let bad = bias_stage("Add", bias.weight().clone(), 5);
+    let good = || bias_stage("Add", bias.weight().clone());
+    let bad = passthrough(5);
     let metadata = workflow([&encoder, &bad, &good()]);
     assert!(
         assemble([encoder.clone(), bad, good()], &owner, metadata)
@@ -299,6 +315,31 @@ fn rejects_stale_ports_missing_owners_duplicate_components_and_bad_links() {
             .unwrap()
             .to_string()
             .contains("incompatible dimensions at axis 1")
+    );
+
+    let bad = passthrough(5);
+    let mut metadata = workflow([&encoder, &bad, &good()]);
+    let components = &mut metadata.pipeline.as_mut().unwrap().workflow.components;
+    for (component, direction, port) in [
+        ("encoder", false, "out"),
+        ("denoiser", true, "x"),
+        ("denoiser", false, "out"),
+        ("vae", true, "x"),
+    ] {
+        let ports = &mut components.get_mut(component).unwrap().ports;
+        let ports = if direction {
+            &mut ports.inputs
+        } else {
+            &mut ports.outputs
+        };
+        ports.get_mut(port).unwrap().shape[1] = nxrt_metadata::TensorDimension::Any;
+    }
+    let error = assemble([encoder.clone(), bad, good()], &owner, metadata)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("encoder.out to denoiser.x with incompatible dimensions at axis 1: 4 -> 5")
     );
 
     let mut metadata = workflow([&encoder, &good(), &good()]);
@@ -337,6 +378,18 @@ fn rejects_stale_ports_missing_owners_duplicate_components_and_bad_links() {
             .unwrap()
             .to_string()
             .contains("exact immutable window")
+    );
+    assert!(
+        ModelAssembly::new(
+            "encoder",
+            ComponentArtifact::from_graph(stateless_linear::graph(true)),
+            Arc::clone(&owner),
+        )
+        .finish()
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("has no resolved source")
     );
 
     let mut renamed = encoder.clone();
@@ -417,7 +470,6 @@ fn standalone_metadata_checks_tokenizer_assets_without_a_workflow() {
             WeightRef::Inline(
                 nxrt_ir::TensorData::from_raw(DataType::Float32, vec![4], vec![0; 16]).into(),
             ),
-            4,
         );
         ModelAssembly::new(
             "one",
