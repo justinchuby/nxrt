@@ -1957,6 +1957,53 @@ fn std_attention_stage_bytes(elements: usize, element_bytes: usize) -> Result<us
         .ok_or_else(|| EpError::KernelFailed("Attention: staged KV byte count overflow".into()))
 }
 
+fn reads_external_fp16_cache(
+    query_dtype: DataType,
+    key: TensorMetadata<'_>,
+    value: TensorMetadata<'_>,
+    mask: Option<TensorMetadata<'_>>,
+    has_past: bool,
+    has_nonpad: bool,
+    outputs: [bool; 4],
+) -> bool {
+    !has_past
+        && has_nonpad
+        && outputs == [true, false, false, false]
+        && query_dtype == DataType::Float32
+        && key.dtype == DataType::Float16
+        && value.dtype == DataType::Float16
+        && key.shape.len() == 4
+        && value.shape.len() == 4
+        && mask.is_some_and(|m| m.present && m.dtype == DataType::Bool)
+}
+
+fn check_external_fp16_mask(
+    mask: &[usize],
+    [batch, heads, rows, capacity]: [usize; 4],
+) -> Result<()> {
+    let fail = || {
+        EpError::KernelFailed(format!(
+            "CUDA StorageAttention: Bool mask {mask:?} cannot address [{batch}, {heads}, {rows}, {capacity}]; use broadcast-compatible axes and a nonempty key mask within the physical KV capacity"
+        ))
+    };
+    if mask.len() > 4 {
+        return Err(fail());
+    }
+    let mut dims = [1; 4];
+    dims[4 - mask.len()..].copy_from_slice(mask);
+    if capacity == 0
+        || dims[3] == 0
+        || dims[3] > capacity
+        || dims[..3]
+            .iter()
+            .zip([batch, heads, rows])
+            .any(|(&actual, expected)| actual != 1 && actual != expected)
+    {
+        return Err(fail());
+    }
+    Ok(())
+}
+
 /// Shared layout for the default-domain `Attention` governed composite:
 /// always-materialized fp32 scores followed by only the dense aliased K/V
 /// staging regions this route can use. Planning and execution both call this
@@ -2184,6 +2231,18 @@ fn std_attention_workspace_requirement(
         return Ok(WorkspaceRequirement::NONE);
     }
     validate_std_attention_outputs(output_slots, outputs, (q.dtype, k.dtype))?;
+    let read_external = reads_external_fp16_cache(
+        q.dtype,
+        *k,
+        *v,
+        inputs.get(3).copied(),
+        past_key.is_some(),
+        inputs.get(6).is_some_and(|length| length.present),
+        output_slots,
+    );
+    if read_external {
+        check_external_fp16_mask(inputs[3].shape, [batch, q_heads, q_seq, total_seq])?;
+    }
     let output_capacity = |index: usize| match outputs.get(index) {
         Some(OutputMetadata::Tensor { shape, .. }) if shape.len() == 4 => Some(shape[2]),
         _ => None,
@@ -2251,8 +2310,8 @@ fn std_attention_workspace_requirement(
         })
         .transpose()?
         .unwrap_or(0);
-    let present_key_scratch = !output_slots[1];
-    let present_value_scratch = !output_slots[2];
+    let present_key_scratch = !output_slots[1] && !read_external;
+    let present_value_scratch = !output_slots[2] && !read_external;
     let stage_scores = !use_flash_prefill(
         batch,
         q_heads,
@@ -3037,6 +3096,28 @@ impl StandardAttentionKernel {
         let want_present_key = self.output_slots[1];
         let want_present_value = self.output_slots[2];
         let want_qk = self.output_slots[3];
+        let meta = |slot: usize| {
+            let view = &inputs[slot];
+            TensorMetadata::new(view.dtype, view.shape, !view.is_absent())
+        };
+        let read_external = reads_external_fp16_cache(
+            dtype,
+            meta(1),
+            meta(2),
+            inputs.get(3).map(|_| meta(3)),
+            has_past_key,
+            has_nonpad,
+            self.output_slots,
+        );
+        if read_external {
+            check_external_fp16_mask(inputs[3].shape, [batch, q_heads, q_seq, total_seq])?;
+            if v_cur.heads != kv_heads {
+                return Err(EpError::KernelFailed(format!(
+                    "CUDA StorageAttention: external K/V head counts differ ({kv_heads}/{}); bind the matching fixed-capacity owners",
+                    v_cur.heads
+                )));
+            }
+        }
         // Physical per-head seq capacity of the bound present K/V slots (their
         // stride when exposed at fixed capacity). Zero for dense/unbound slots.
         let present_key_phys = if want_present_key && outputs[1].shape.len() == 4 {
@@ -3290,8 +3371,8 @@ impl StandardAttentionKernel {
             !flash_prefill,
             stage_key,
             stage_value,
-            present_key_out.is_none(),
-            present_value_out.is_none(),
+            present_key_out.is_none() && !read_external,
+            present_value_out.is_none() && !read_external,
             batch,
             dev_length_eligible,
             split_bytes,
@@ -3335,12 +3416,16 @@ impl StandardAttentionKernel {
         let split_base_ptr = (split_region.bytes() != 0).then(|| pointer(split_region));
         let present_key_ptr = present_key_out.unwrap_or_else(|| pointer(present_key_region));
         let present_value_ptr = present_value_out.unwrap_or_else(|| pointer(present_value_region));
-        let key_kv_ptr = if stage_key {
+        let key_kv_ptr = if read_external {
+            k_cur_ptr
+        } else if stage_key {
             pointer(stage_key_region)
         } else {
             present_key_ptr
         };
-        let value_kv_ptr = if stage_value {
+        let value_kv_ptr = if read_external {
+            v_cur_ptr
+        } else if stage_value {
             pointer(stage_value_region)
         } else {
             present_value_ptr
@@ -3426,7 +3511,9 @@ impl StandardAttentionKernel {
                 dev_len_ptr,
             )?;
         }
-        // Build present_key / present_value on the device. In capacity mode
+        // External BNSH K/V already has the attention read stride and has no
+        // successor output. Do not create an unowned duplicate of that cache.
+        // Other routes build present_key / present_value on the device. In capacity mode
         // the append writes only the new rows [past_seq, total_seq) into
         // their fixed slot; the dense path rebuilds all rows.
         let key_write_start = if capacity_key && alias_key {
@@ -3451,44 +3538,46 @@ impl StandardAttentionKernel {
         } else {
             value_past_seq
         };
-        self.launch_build_kv(
-            past_key_ptr,
-            k_cur_ptr,
-            key_kv_ptr,
-            has_past_key,
-            k_cur.is_3d,
-            past_key.as_ref().map(|p| p.is_3d).unwrap_or(false),
-            kv_dtype_code,
-            batch,
-            kv_heads,
-            key_past_seq,
-            k_cur.seq,
-            total_seq,
-            head_size,
-            key_cap,
-            key_past_cap,
-            key_write_start,
-            dev_len_ptr,
-        )?;
-        self.launch_build_kv(
-            past_value_ptr,
-            v_cur_ptr,
-            value_kv_ptr,
-            has_past_value,
-            v_cur.is_3d,
-            past_value.as_ref().map(|p| p.is_3d).unwrap_or(false),
-            kv_dtype_code,
-            batch,
-            kv_heads,
-            value_past_seq,
-            v_cur.seq,
-            value_total_seq,
-            v_head_size,
-            value_cap,
-            value_past_cap,
-            value_write_start,
-            dev_len_ptr,
-        )?;
+        if !read_external {
+            self.launch_build_kv(
+                past_key_ptr,
+                k_cur_ptr,
+                key_kv_ptr,
+                has_past_key,
+                k_cur.is_3d,
+                past_key.as_ref().map(|p| p.is_3d).unwrap_or(false),
+                kv_dtype_code,
+                batch,
+                kv_heads,
+                key_past_seq,
+                k_cur.seq,
+                total_seq,
+                head_size,
+                key_cap,
+                key_past_cap,
+                key_write_start,
+                dev_len_ptr,
+            )?;
+            self.launch_build_kv(
+                past_value_ptr,
+                v_cur_ptr,
+                value_kv_ptr,
+                has_past_value,
+                v_cur.is_3d,
+                past_value.as_ref().map(|p| p.is_3d).unwrap_or(false),
+                kv_dtype_code,
+                batch,
+                kv_heads,
+                value_past_seq,
+                v_cur.seq,
+                value_total_seq,
+                v_head_size,
+                value_cap,
+                value_past_cap,
+                value_write_start,
+                dev_len_ptr,
+            )?;
+        }
 
         // When staged, publish the freshly-built dense cache back into the
         // aliased present/past buffer for the next step. Source and
@@ -3926,6 +4015,167 @@ mod alias_tests {
                 ((s >> 11) as f32 / (1u64 << 53) as f32) * 2.0 - 1.0
             })
             .collect()
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "requires CUDA device; enable gpu-tests"
+    )]
+    fn masked_external_fp16_cache_reads_stable_capacity_without_rebuilding_kv() {
+        use crate::runtime::NativeDeviceAllocation;
+        use nxrt_memory_api::MemoryRole;
+
+        let (_provider, rt) =
+            maybe_runtime().expect("masked FP16 cache test requires CUDA device 0");
+        let device = DeviceId::cuda(0);
+        let allocate = |bytes| {
+            NativeDeviceAllocation::allocate_shared(
+                &rt,
+                bytes,
+                MemoryRole::Workspace { step_scoped: false },
+            )
+            .unwrap()
+        };
+        let kernel = StandardAttentionKernel {
+            window: AttentionWindow::default(),
+            runtime: rt.clone(),
+            narrow_kv_storage: true,
+            scale: None,
+            is_causal: true,
+            q_num_heads: None,
+            kv_num_heads: None,
+            qk_matmul_output_mode: 0,
+            softcap: 0.,
+            output_slots: [true, false, false, false],
+            since_version: 25,
+            warm_state: Mutex::new(None),
+        };
+        let encode = |values: &[f32]| {
+            values
+                .iter()
+                .flat_map(|&x| half::f16::from_f32(x).to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let capacity = 6;
+        let q = allocate(16);
+        let k = allocate(2 * 6 * 2);
+        let v = allocate(2 * 6 * 2);
+        let mask = allocate(capacity);
+        let live = allocate(8);
+        let y = allocate(16);
+        let keys = encode(&[0., 0., 0., 1., 9., 9., 0., 2., 0., 0., 9., 9.]);
+        let values = encode(&[
+            2., 4., 8., 16., 1000., 1000., 10., 20., 40., 80., 1000., 1000.,
+        ]);
+        // SAFETY: each upload fits the owner and completes before changing Host bytes.
+        unsafe {
+            rt.htod(&f32_bytes(&[1.; 4]), q.ptr()).unwrap();
+            rt.htod(&keys, k.ptr()).unwrap();
+            rt.htod(&values, v.ptr()).unwrap();
+        }
+        let read = |ptr, len| {
+            let mut bytes = vec![0; len];
+            // SAFETY: callers use a live allocation and its valid byte range.
+            unsafe { rt.dtoh(&mut bytes, ptr).unwrap() };
+            bytes
+        };
+        let kv_shape = [1, 2, capacity, 1];
+        let kv_strides = compute_contiguous_strides(&kv_shape).unwrap();
+        assert_eq!(kv_strides, [12, 6, 1, 1]);
+        let dp = |ptr: CUdeviceptr| DevicePtr(ptr as *const c_void);
+        let dpm = |ptr: CUdeviceptr| DevicePtrMut(ptr as *mut c_void);
+        let run = |rows, length: i64, visibility: [u8; 6], mask_shape: &[usize]| {
+            let q_shape = [1, 2, rows, 1];
+            let strides = compute_contiguous_strides(&q_shape).unwrap();
+            let mask_strides = compute_contiguous_strides(mask_shape).unwrap();
+            let inputs = [
+                TensorView::new(dp(q.ptr()), DataType::Float32, &q_shape, &strides, device),
+                TensorView::new(
+                    dp(k.ptr()),
+                    DataType::Float16,
+                    &kv_shape,
+                    &kv_strides,
+                    device,
+                ),
+                TensorView::new(
+                    dp(v.ptr()),
+                    DataType::Float16,
+                    &kv_shape,
+                    &kv_strides,
+                    device,
+                ),
+                TensorView::new(
+                    dp(mask.ptr()),
+                    DataType::Bool,
+                    mask_shape,
+                    &mask_strides,
+                    device,
+                ),
+                TensorView::absent(DataType::Float16),
+                TensorView::absent(DataType::Float16),
+                TensorView::new(dp(live.ptr()), DataType::Int64, &[1], &[1], device),
+            ];
+            let mut outputs = [TensorMut::new(
+                dpm(y.ptr()),
+                DataType::Float32,
+                &q_shape,
+                &strides,
+                device,
+            )];
+            // SAFETY: the buffers remain owned and every upload matches its allocation.
+            unsafe {
+                rt.htod(&visibility, mask.ptr()).unwrap();
+                rt.htod(&length.to_le_bytes(), live.ptr()).unwrap();
+                rt.htod(&[0xff; 16], y.ptr()).unwrap();
+            }
+            if mask_shape == [1, 3, 1, 2] {
+                kernel.run(&inputs, &mut outputs, None)?;
+            } else {
+                execute_prepared(&kernel, &inputs, &mut outputs)?;
+            }
+            Ok::<_, EpError>(bytes_f32(&read(y.ptr(), 8 * rows)))
+        };
+        let actual = run(2, 4, [0, 1, 0, 1, 1, 1], &[1, 1, 1, 6]).unwrap();
+        let (e, e2) = (1_f32.exp(), 2_f32.exp());
+        for (actual, expected) in actual.into_iter().zip([
+            4.,
+            (4. + 16. * e) / (1. + e),
+            20.,
+            (20. * e2 + 80.) / (1. + e2),
+        ]) {
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "CUDA {actual} vs masked expected {expected}"
+            );
+        }
+        assert_eq!(
+            run(1, 2, [0, 1, 0, 1, 1, 1], &[1, 1, 1, 6]).unwrap(),
+            [4., 20.]
+        );
+        assert_eq!(run(1, 4, [0; 6], &[1, 1, 1, 6]).unwrap(), [0., 0.]);
+        assert_eq!(
+            run(1, 4, [0, 1, 1, 1, 1, 1], &[1, 1, 1, 2]).unwrap(),
+            [4., 20.],
+            "a short mask must still hide later valid cache positions"
+        );
+        assert!(
+            run(1, 4, [0; 6], &[1, 3, 1, 2])
+                .unwrap_err()
+                .to_string()
+                .contains("cannot address")
+        );
+        assert_eq!(
+            read(y.ptr(), 16),
+            [0xff; 16],
+            "invalid mask cannot publish Y"
+        );
+        assert_eq!(read(k.ptr(), keys.len()), keys, "reader cannot mutate K");
+        assert_eq!(
+            read(v.ptr(), values.len()),
+            values,
+            "reader cannot mutate V"
+        );
     }
 
     /// Reproduces the DeepSeek MLA decode step: multi-head KV cache grown by one
@@ -4728,6 +4978,48 @@ mod workspace_governance_tests {
     use super::*;
     use nxrt_ep_api::TensorMetadata;
     use nxrt_memory_api::MemoryRole;
+
+    #[test]
+    fn masked_external_fp16_workspace_does_not_stash_full_cache() {
+        let q_shape = [1, 2, 2, 4];
+        let k_shape = [1, 2, 2048, 4];
+        let v_shape = [1, 2, 2048, 3];
+        let mask_shape = [1, 1, 2, 2048];
+        let inputs = [
+            TensorMetadata::new(DataType::Float32, &q_shape, true),
+            TensorMetadata::new(DataType::Float16, &k_shape, true),
+            TensorMetadata::new(DataType::Float16, &v_shape, true),
+            TensorMetadata::new(DataType::Bool, &mask_shape, true),
+            TensorMetadata::new(DataType::Float16, &[], false),
+            TensorMetadata::new(DataType::Float16, &[], false),
+            TensorMetadata::new(DataType::Int64, &[1], true),
+        ];
+        let capacity = requirement(&inputs, None, None, false, 1)
+            .unwrap()
+            .capacity
+            .minimum();
+        let control = std_attention_workspace_layout(
+            1, 2, 2, 2048, 2, 2048, 4, 2048, 3, 2, false, false, false, false, false, 1, false, 0,
+        )
+        .unwrap();
+        assert_eq!(capacity, control.bytes() as u64);
+        let mut standard = inputs;
+        standard[0].dtype = DataType::Float16;
+        assert!(
+            requirement(&standard, None, None, false, 1)
+                .unwrap()
+                .capacity
+                .minimum()
+                > capacity,
+            "standard same-dtype Attention keeps its existing workspace policy"
+        );
+        for invalid in [&[1, 3, 2, 2048][..], &[1, 1, 2, 2049], &[1, 1, 2, 0]] {
+            let mut malformed = inputs;
+            malformed[3] = TensorMetadata::new(DataType::Bool, invalid, true);
+            let error = requirement(&malformed, None, None, false, 1).unwrap_err();
+            assert!(error.to_string().contains("cannot address"), "{error}");
+        }
+    }
 
     fn meta(dtype: DataType, shape: &[usize]) -> TensorMetadata<'_> {
         TensorMetadata::new(dtype, shape, true)
