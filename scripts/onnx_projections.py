@@ -7,6 +7,31 @@ import onnx_ir as ir
 OPSET = 29
 
 
+def _keep_layout_precision(graph, node, types):
+    """Bypass a lossless FP32 round trip around private data rearrangements."""
+    result = node.outputs[0]
+    dtype = types.get(result)
+    if result.is_graph_output() or dtype not in (ir.DataType.FLOAT16, ir.DataType.BFLOAT16):
+        return
+    value = node.inputs[0]
+    layouts = []
+    while (layout := _standard(value, "Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze", "Slice")):
+        if layout.graph is not graph or value.is_graph_output() or len(value.uses()) != 1:
+            return
+        layouts.append(layout)
+        value = layout.inputs[0]
+    widen = _standard(value, "Cast")
+    if (not layouts or widen is None or widen.graph is not graph or types.get(value) != ir.DataType.FLOAT
+            or types.get(widen.inputs[0]) != dtype):
+        return
+    layouts[-1].replace_input_with(0, widen.inputs[0])
+    for layout in layouts:
+        types[layout.outputs[0]] = dtype
+        layout.outputs[0].dtype = dtype
+    if not value.uses() and not value.is_graph_output():
+        graph.remove(widen, safe=True)
+
+
 def remove_identity_casts(graph: ir.Graph) -> None:
     """Follow ONNX type variables after inserting checkpoint precision boundaries."""
     if graph.opset_imports.get("") != OPSET:
@@ -39,6 +64,7 @@ def remove_identity_casts(graph: ir.Graph) -> None:
             if target.is_ref():
                 continue
             types[result] = ir.DataType(target.as_int())
+            _keep_layout_precision(graph, node, types)
         if (not result.is_graph_output() and source in types
                 and types[source] in (ir.DataType.FLOAT, ir.DataType.FLOAT16, ir.DataType.BFLOAT16)
                 and types[source] == types.get(result)):
