@@ -683,6 +683,87 @@ fn gguf_mtp_target_requires_prefix_equivalence_in_addition_to_hidden_rows() -> a
     Ok(())
 }
 
+#[test]
+fn dflash_accepted_prefix_rewind_keeps_packed_and_half_append_rows() -> anyhow::Result<()> {
+    use nxrt_mobius::builder::{GraphBuilder, Input, Limits};
+
+    let open = || -> anyhow::Result<NativeDecodeSession> {
+        let mut graph = GraphBuilder::new(Limits {
+            max_nodes: 128,
+            max_inline_bytes: 4096,
+        });
+        let seq = graph.symbol("tokens")?;
+        let past = graph.symbol("past_tokens")?;
+        let ids = graph.input("input_ids", DataType::Int64, vec![1.into(), seq])?;
+        let mut op = graph.ops();
+        let x = op.cast(&ids, DataType::Float32)?;
+        let logits = op.onnx("Unsqueeze", &[(&x).into(), Input::Ints(&[2])], &[])?;
+        let row = op.onnx("Unsqueeze", &[(&x).into(), Input::Ints(&[1, 3])], &[])?;
+        graph.output("logits", &logits)?;
+        graph.output("hidden_tap_features", &logits)?;
+        for (layer, dtype, width) in [(0, DataType::Uint8, 20), (1, DataType::Float16, 32)] {
+            let mut op = graph.ops();
+            let rows = op.onnx(
+                "Tile",
+                &[(&row).into(), Input::Ints(&[1, 2, 1, width])],
+                &[],
+            )?;
+            let rows = op.cast(&rows, dtype)?;
+            for role in ["key", "value"] {
+                let old = graph.input(
+                    &format!("past_key_values.{layer}.{role}"),
+                    dtype,
+                    vec![1.into(), 2.into(), past, (width as usize).into()],
+                )?;
+                let present = graph.ops().onnx(
+                    "Concat",
+                    &[(&old).into(), (&rows).into()],
+                    &[("axis", Attribute::Int(2))],
+                )?;
+                graph.output(&format!("present.{layer}.{role}"), &present)?;
+            }
+        }
+        let mut io = tiny_decoder_io();
+        io.attention_mask_input = None;
+        io.position_ids_input = None;
+        io.kv_inputs.as_mut().unwrap().extend([
+            "past_key_values.1.key".into(),
+            "past_key_values.1.value".into(),
+        ]);
+        io.kv_outputs
+            .as_mut()
+            .unwrap()
+            .extend(["present.1.key".into(), "present.1.value".into()]);
+        let mut session = NativeDecodeSession::from_session_with_io(
+            InferenceSession::from_graph(graph.finish()?)?,
+            &io,
+        )?;
+        assert!(!session.supports_dflash2_target());
+        session.declare_target_verification(nxrt_metadata::TargetVerification::PrefixEquivalent)?;
+        assert!(session.supports_dflash2_target());
+        Ok(session)
+    };
+
+    let mut verified = open()?;
+    let mut sequential = open()?;
+    verified.decode(&[7], 0)?;
+    verified.decode(&[8, 9, 201], 1)?;
+    verified.rewind(3)?;
+    for (past, token) in [7, 8, 9].into_iter().enumerate() {
+        sequential.decode(&[token], past)?;
+    }
+    let expected = sequential.snapshot_past()?.host_contents();
+    assert_eq!(expected.len(), 4);
+    assert_eq!(verified.snapshot_past()?.host_contents(), expected);
+    verified.decode(&[12], 3)?;
+    sequential.decode(&[12], 3)?;
+    assert_eq!(
+        verified.snapshot_past()?.host_contents(),
+        sequential.snapshot_past()?.host_contents()
+    );
+    Ok(())
+}
+
 /// A tiny hybrid decoder mirroring `tiny_decoder` but adding a recurrent
 /// linear-attention layer: layer 0 carries `conv_state`/`recurrent_state`
 /// (fixed loop-carried state, threaded past→present by `Identity`), layer 1 is
