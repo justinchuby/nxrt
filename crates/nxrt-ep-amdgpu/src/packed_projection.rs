@@ -210,7 +210,13 @@ pub(crate) struct Projection {
     four_rows: Option<Arc<HipKernel>>,
     device: DeviceId,
     graph_api: Option<GraphApi>,
-    terminal_flash_host: bool,
+    terminal: Option<TerminalSource>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TerminalSource {
+    FlashContext,
+    SealedGather,
 }
 
 fn unavailable(reason: impl std::fmt::Display) -> EpError {
@@ -227,7 +233,11 @@ pub(crate) fn replay_q5_family(node: &Node) -> bool {
         if spec.format == Format::Q5_0)
 }
 
-pub(crate) fn replay_geometry(graph: &Graph, node: &Node, opset: u64) -> Result<(Geometry, bool)> {
+pub(crate) fn replay_geometry(
+    graph: &Graph,
+    node: &Node,
+    opset: u64,
+) -> Result<(Geometry, Option<TerminalSource>)> {
     let geometry = Geometry::from_spec(node, opset, gguf_functions::parse_verified(node))?;
     let ([Some(x), Some(weight)], [Some(y)]) = (node.inputs(), node.outputs()) else {
         return Err(unavailable("bind activation, immutable weight and output"));
@@ -244,8 +254,7 @@ pub(crate) fn replay_geometry(graph: &Graph, node: &Node, opset: u64) -> Result<
             "bind internal activation scratch with immutable Compile-owned packed weight",
         ));
     }
-    let terminal_flash_host = graph.outputs().contains(y);
-    if terminal_flash_host {
+    let terminal = if graph.outputs().contains(y) {
         let producer = graph.node(
             graph
                 .value(*x)
@@ -253,23 +262,44 @@ pub(crate) fn replay_geometry(graph: &Graph, node: &Node, opset: u64) -> Result<
                 .expect("checked activation producer"),
         );
         let opset = graph.effective_opset(producer).unwrap_or(0);
-        if !matches!(geometry.encoding, Encoding::Q5)
-            || !graph.uses(*y).is_empty()
-            || crate::cache_attention::mask_binding(producer)
-                != Some(crate::attention::MaskBinding::Converted)
-        {
+        if !graph.uses(*y).is_empty() {
             return Err(unavailable(
-                "a retained public Q5_0 projection must terminate a proved shared-mask Flash context route",
+                "bind an unconsumed public result for a terminal retained packed projection",
             ));
         }
-        crate::cache_attention::check_node(graph, producer, opset)?;
-        if crate::cache_attention::retained_context_width(graph, producer)? != Some(geometry.depth)
-        {
-            return Err(unavailable(
-                "bind the verified internal Flash context at the compiled projection depth",
-            ));
+        match geometry.encoding {
+            Encoding::Q5
+                if crate::cache_attention::mask_binding(producer)
+                    == Some(crate::attention::MaskBinding::Converted) =>
+            {
+                crate::cache_attention::check_node(graph, producer, opset)?;
+                if crate::cache_attention::retained_context_width(graph, producer)?
+                    != Some(geometry.depth)
+                {
+                    return Err(unavailable(
+                        "bind the verified internal Flash context at the compiled projection depth",
+                    ));
+                }
+                Some(TerminalSource::FlashContext)
+            }
+            Encoding::Q8 if crate::gather::matches(producer) => {
+                let (_, width) = crate::gather::replay_spec(graph, producer, opset)?;
+                if producer.outputs() != [Some(*x)] || width != geometry.depth {
+                    return Err(unavailable(
+                        "bind the exact private result of a sealed Gather at the compiled projection depth",
+                    ));
+                }
+                Some(TerminalSource::SealedGather)
+            }
+            _ => {
+                return Err(unavailable(
+                    "a retained public packed projection requires a proved Flash context for Q5_0 or a sealed Gather result for Q8_0",
+                ));
+            }
         }
-    }
+    } else {
+        None
+    };
     let [x, weight, y] = [x, weight, y].map(|id| graph.value(*id));
     geometry.check_inputs(
         &[x.shape().to_vec(), weight.shape().to_vec()],
@@ -288,7 +318,7 @@ pub(crate) fn replay_geometry(graph: &Graph, node: &Node, opset: u64) -> Result<
             geometry.width
         )));
     }
-    Ok((geometry, terminal_flash_host))
+    Ok((geometry, terminal))
 }
 
 impl Projection {
@@ -320,7 +350,7 @@ impl Projection {
             four_rows,
             device,
             graph_api: None,
-            terminal_flash_host: false,
+            terminal: None,
         })
     }
 
@@ -328,7 +358,7 @@ impl Projection {
         geometry: Geometry,
         module: Arc<HipKernel>,
         device: DeviceId,
-        terminal_flash_host: bool,
+        terminal: Option<TerminalSource>,
     ) -> Result<Self> {
         Ok(Self {
             geometry,
@@ -336,18 +366,20 @@ impl Projection {
             module,
             four_rows: None,
             device,
-            terminal_flash_host,
+            terminal,
         })
     }
 
     pub(crate) fn retained_widths(&self) -> Option<(usize, usize)> {
-        (!self.terminal_flash_host && self.graph_api.is_some() && self.module.replay_supported())
+        (self.terminal.is_none() && self.graph_api.is_some() && self.module.replay_supported())
             .then_some((self.geometry.depth, self.geometry.width))
     }
 
-    pub(crate) fn retained_flash_host_depth(&self) -> Option<usize> {
-        (self.terminal_flash_host && self.graph_api.is_some() && self.module.replay_supported())
-            .then_some(self.geometry.depth)
+    pub(crate) fn retained_terminal(&self) -> Option<(TerminalSource, usize)> {
+        if self.graph_api.is_none() || !self.module.replay_supported() {
+            return None;
+        }
+        Some((self.terminal?, self.geometry.depth))
     }
 }
 
@@ -576,7 +608,7 @@ mod tests {
         graph.node_mut(id).set_verified_function_specialization(tag);
         let (geometry, terminal) = replay_geometry(&graph, graph.node(id), 1).unwrap();
         assert_eq!((geometry.depth, geometry.width), (depth, 64));
-        assert!(!terminal);
+        assert!(terminal.is_none());
         let mut mutable_weight = graph.clone();
         mutable_weight.add_input(w);
         assert!(replay_geometry(&mutable_weight, mutable_weight.node(id), 1).is_err());

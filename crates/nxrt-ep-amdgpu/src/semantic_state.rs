@@ -115,6 +115,7 @@ unsafe fn query_retained(
         let mut flash_contexts = std::collections::HashSet::new();
         let mut sealed = Vec::<ReplayIndexSpec>::new();
         let mut observable_rms = std::collections::HashSet::new();
+        let mut gathered = None;
         for (index, entry) in compiled.entries.iter().enumerate() {
             if let Some(dtype) = crate::retained_mask_dtype(entry.kernel.as_ref()) {
                 let Some(spec) = compiled.replay_scratch_source(index) else {
@@ -172,6 +173,7 @@ unsafe fn query_retained(
                     return 0;
                 }
                 sealed.push(seal);
+                gathered = Some(spec.slot);
                 scratch_specs.push(spec);
                 continue;
             }
@@ -194,14 +196,23 @@ unsafe fn query_retained(
                 continue;
             }
             let widths = crate::retained_projection_widths(entry.kernel.as_ref());
-            if let Some(depth) = crate::retained_flash_host_projection_depth(entry.kernel.as_ref())
+            if let Some((terminal, depth)) =
+                crate::retained_terminal_projection(entry.kernel.as_ref())
             {
-                let Some(source) =
-                    compiled.replay_boundary_source_for_weighted_result(index, &scratch_specs)
-                else {
-                    return 0;
+                use crate::packed_projection::TerminalSource;
+                let source = match terminal {
+                    TerminalSource::FlashContext => compiled
+                        .replay_boundary_source_for_weighted_result(index, &scratch_specs)
+                        .filter(|source| flash_contexts.contains(&source.slot)),
+                    TerminalSource::SealedGather => compiled
+                        .replay_terminal_weighted_result(index, &scratch_specs)
+                        .filter(|(source, output)| {
+                            gathered == Some(source.slot)
+                                && !requested_pairs.iter().any(|pair| pair.present == *output)
+                        })
+                        .map(|(source, _)| source),
                 };
-                if source.trailing_width != depth || !flash_contexts.contains(&source.slot) {
+                if source.is_none_or(|source| source.trailing_width != depth) {
                     return 0;
                 }
                 continue;

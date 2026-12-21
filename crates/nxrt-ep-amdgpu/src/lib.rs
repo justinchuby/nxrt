@@ -77,12 +77,13 @@ pub fn retained_projection_widths(kernel: &dyn nxrt_ep_api::Kernel) -> Option<(u
 }
 
 #[cfg(target_os = "linux")]
-#[doc(hidden)]
-pub fn retained_flash_host_projection_depth(kernel: &dyn nxrt_ep_api::Kernel) -> Option<usize> {
+pub(crate) fn retained_terminal_projection(
+    kernel: &dyn nxrt_ep_api::Kernel,
+) -> Option<(packed_projection::TerminalSource, usize)> {
     kernel
         .as_any()
         .downcast_ref::<packed_projection::Projection>()?
-        .retained_flash_host_depth()
+        .retained_terminal()
 }
 
 #[cfg(target_os = "linux")]
