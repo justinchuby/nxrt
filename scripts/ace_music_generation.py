@@ -29,6 +29,8 @@ FPS = 25
 TOP_K = 100
 REPETITION_WINDOW = 50
 REPETITION_PENALTY = 1.2
+ABC_WINDOW = 100
+ABC_PENALTY = 1.005
 
 
 FIELD_SEPARATOR = "<|im_end|>"
@@ -171,6 +173,19 @@ def _speech_processor(capacity, tokenizer, bpm, key, lyrics_language, score):
     }
 
 
+def _repetition_factors(
+    op, recent, shape, *, offsets=None, penalty=REPETITION_PENALTY, window=REPETITION_WINDOW,
+):
+    """Count occurrences exactly and round each penalty power to FP32 once."""
+    table = np.array([penalty ** i for i in range(window + 1)], np.float32)
+    updates = (op.Expand([1], op.Shape(recent)) if offsets is None
+               else op.Where(op.Less(offsets, [0]), [0], [1]))
+    counts = op.ScatterElements(
+        op.Expand([0], shape), recent, updates, axis=-1, reduction="add",
+    )
+    return op.Gather(op.Constant(value=ir.tensor(table)), counts)
+
+
 def _nucleus(op, scores, factors, *, block=False, k=TOP_K, p=0.95, temperature=1.0):
     """Shared single-row and block sampling, with the codebook on the last axis."""
     adjusted = scores if factors is None else op.Where(
@@ -220,10 +235,7 @@ def write_verify_policy(out_dir, first_music, *, seed=42, request_draws=False):
         history = op.Concat(op.Slice(codes, [0], index, [0]), draft, axis=0)
         offsets = op.Add(op.Unsqueeze(positions, [1]), list(range(-REPETITION_WINDOW, 0)))
         recent = op.Gather(history, op.Max(offsets, [0]))
-        factors = op.ScatterElements(
-            op.Expand([1.0], op.Shape(scores)), recent,
-            op.Where(op.Less(offsets, [0]), 1.0, REPETITION_PENALTY), axis=1, reduction="mul",
-        )
+        factors = _repetition_factors(op, recent, op.Shape(scores), offsets=offsets)
         ids, probs, _, cutoff, limit = _nucleus(op, scores, factors, block=True)
         sources = (accept_draws, redraws) if request_draws else tuple(
             op.Constant(value=ir.tensor(stream)) for stream in streams
@@ -274,13 +286,7 @@ def proposal_sampler(first_music, width, *, distribution=True):
         if width != CODE_COUNT:
             scores = op.Slice(scores, [first_music], [first_music + CODE_COUNT], [0])
         recent = op.Slice(codes, op.Max([0], op.Sub(index, [REPETITION_WINDOW])), index, [0])
-        # One factor per occurrence, including duplicates in the last 50 codes.
-        factors = op.ScatterElements(
-            op.Expand([1.0], [CODE_COUNT]),
-            recent,
-            op.Expand([REPETITION_PENALTY], op.Shape(recent)),
-            reduction="mul",
-        )
+        factors = _repetition_factors(op, recent, [CODE_COUNT])
         ids, probs, cumulative, cutoff, limit = _nucleus(op, scores, factors)
         selected = _draw_token(op, ids, cumulative, limit, draws, index)
         result = (
@@ -351,11 +357,8 @@ def _text_sampler(width, stop, eos, *, score):
     def build(op, logits, codes, index, draws):
         factors = None
         if score:
-            recent = op.Slice(codes, op.Max([0], op.Sub(index, [100])), index, [0])
-            factors = op.ScatterElements(
-                op.Expand([1.0], [width]), recent,
-                op.Expand([1.005], op.Shape(recent)), reduction="mul",
-            )
+            recent = op.Slice(codes, op.Max([0], op.Sub(index, [ABC_WINDOW])), index, [0])
+            factors = _repetition_factors(op, recent, [width], penalty=ABC_PENALTY, window=ABC_WINDOW)
         ids, _, cumulative, _, limit = _nucleus(
             op, op.Reshape(logits, [-1]), factors, k=30, p=0.9,
             temperature=0.7 if score else 1.0,
