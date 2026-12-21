@@ -31,7 +31,7 @@ mod recurrent {
         PluginSessionOptions, RecurrentReplaceRole, StrictDevicePluginSpec,
     };
     use nxrt_ep_api::device_recording::ReplayStatePair;
-    use nxrt_ir::{Dim, Graph, NodeId, TensorData, ValueId, WeightRef};
+    use nxrt_ir::{Attribute, Dim, Graph, NodeId, TensorData, ValueId, WeightRef};
     use std::{collections::HashSet, path::PathBuf};
 
     fn collect(
@@ -74,12 +74,27 @@ mod recurrent {
 
     #[test]
     fn authored_replacement_only_fixture_is_closed() {
-        check_authored_regions(None);
+        check_authored_regions(None, false);
+    }
+
+    #[test]
+    fn authored_terminal_rms_fixture_is_closed() {
+        check_authored_regions(None, true);
     }
 
     #[test]
     #[ignore = "requires a trusted real AMD plugin and an idle Linux ROCm device"]
     fn authored_replacement_only_amdgpu_region() {
+        check_authored_regions(Some(&open_amd_plugin()), false);
+    }
+
+    #[test]
+    #[ignore = "requires a trusted real AMD plugin and an idle Linux ROCm device"]
+    fn authored_replacement_only_amdgpu_rms_epilogue() {
+        check_authored_regions(Some(&open_amd_plugin()), true);
+    }
+
+    fn open_amd_plugin() -> PluginLibrary {
         let plugin = PathBuf::from(
             std::env::var_os("RECURRENT_REAL_LIBRARY")
                 .expect("set RECURRENT_REAL_LIBRARY to the clean AMD plugin's absolute path"),
@@ -107,11 +122,10 @@ mod recurrent {
         }
         .unwrap()
         .into();
-        let library = unsafe { PluginLibrary::open_native(&spec) }.unwrap();
-        check_authored_regions(Some(&library));
+        unsafe { PluginLibrary::open_native(&spec) }.unwrap()
     }
 
-    fn check_authored_regions(library: Option<&PluginLibrary>) {
+    fn check_authored_regions(library: Option<&PluginLibrary>, terminal_rms: bool) {
         for taps in [3, 1] {
             let dir = tempfile::tempdir().unwrap();
             let bytes = Fixture::with_kernel(false, true, false, taps).bytes();
@@ -150,7 +164,23 @@ mod recurrent {
                 panic!("expected one authored Reshape consumer of LinearAttention");
             };
             assert_eq!(original.node(consumer).op_type, "Reshape");
-            let context = original.node(consumer).outputs()[0].unwrap();
+            let raw_context = original.node(consumer).outputs()[0].unwrap();
+            let (context, rms_scale) = if terminal_rms {
+                let &[(norm, 0)] = original.uses(raw_context).as_slice() else {
+                    panic!("expected one authored RMSNormalization consumer of the context");
+                };
+                let norm = original.node(norm);
+                assert!(norm.is_default_domain() && norm.op_type == "RMSNormalization");
+                assert_eq!(original.effective_opset(norm), Some(29));
+                assert_eq!(norm.attr("axis").and_then(Attribute::as_int), Some(-1));
+                assert_eq!(
+                    norm.attr("epsilon").and_then(Attribute::as_float),
+                    Some(1e-6)
+                );
+                (norm.outputs()[0].unwrap(), Some(norm.inputs()[1].unwrap()))
+            } else {
+                (raw_context, None)
+            };
             let outputs = [context, history, matrix];
             let external = [
                 conv.inputs()[0].unwrap(),
@@ -174,7 +204,7 @@ mod recurrent {
                 .into_iter()
                 .filter(|node| nodes.contains(node))
                 .collect::<Vec<_>>();
-            assert_eq!(nodes.len(), 25);
+            assert_eq!(nodes.len(), 25 + usize::from(terminal_rms));
             let mut cut = original
                 .isolate_region(&nodes, &boundary, &outputs)
                 .unwrap();
@@ -184,19 +214,28 @@ mod recurrent {
             let inputs = external.map(names);
             let output_names = outputs.map(names);
             let index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
-            let source = &index.tensors[&names(filter)].storage;
-            assert_eq!(
-                (source.dtype, source.shape.as_slice()),
-                (DataType::Float32, &[40, taps][..])
-            );
-            cut.set_initializer(
-                filter,
-                WeightRef::Inline(Arc::new(TensorData::from_raw(
-                    source.dtype,
-                    source.shape.clone(),
-                    bytes[source.offset..source.offset + source.bytes].to_vec(),
-                ))),
-            );
+            let mut bind_original = |id, shape: &[usize]| {
+                assert!(original.is_constant_initializer(id));
+                let source = &index.tensors[&names(id)].storage;
+                assert_eq!(
+                    (source.dtype, source.shape.as_slice()),
+                    (DataType::Float32, shape)
+                );
+                cut.set_initializer(
+                    id,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        source.dtype,
+                        source.shape.clone(),
+                        bytes[source.offset..source.offset + source.bytes].to_vec(),
+                    ))),
+                );
+            };
+            bind_original(filter, &[40, taps]);
+            if let Some(scale) = rms_scale {
+                bind_original(scale, &[4]);
+                assert!(!cut.outputs().contains(&raw_context));
+                assert_eq!(cut.uses(raw_context).len(), 1);
+            }
             cut.validate().unwrap();
             assert!(
                 nxrt_ir::pattern::MatchSession::new(&original)

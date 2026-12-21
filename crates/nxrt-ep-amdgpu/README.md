@@ -97,7 +97,13 @@ the exact two writers and their one private convolution buffer. This
 requires authored invariant FP32 state with literal `+0` seeds and forbidden
 aliasing. It does not enable Engine serving or mix this state with KV append.
 
-To reproduce the authored K=1 and K=3 regional context check with a trusted AMD
+The same route can record a terminal final-axis FP32 RMSNormalization as an
+epilogue of the readout writer. The raw context must have exactly that one
+consumer and must not escape. The epilogue uses the original immutable scale
+and FP32 reduction, and publishes only the normalized context after fencing.
+Other downstream operations are not part of this certificate.
+
+To reproduce the authored K=1 and K=3 terminal RMS check with a trusted AMD
 plugin on a shared ROCm host, run from the workspace root with a single visible
 GPU. This needs no full checkpoint:
 
@@ -109,19 +115,21 @@ tq run scripts/hostlock.sh run --owner your-name --reason "AMD recurrent region"
     export RECURRENT_REAL_LIBRARY="$CARGO_TARGET_DIR/debug/libnxrt_ep_amdgpu.so"
     export HIP_VISIBLE_DEVICES=0 ORT_DYLIB_PATH="$PWD/no-reference-ort.so"
     cargo test --locked -p nxrt-mobius --test qwen35_native -- \
-      --ignored --exact recurrent::authored_replacement_only_amdgpu_region --nocapture
+      --ignored --exact recurrent::authored_replacement_only_amdgpu_rms_epilogue --nocapture
   '
 ```
 
-The test leaves both private successor states on device; each continuation
-checks the resulting context against the original Native CPU graph, including
-rollback and shorter retry. The MI300X qualification also compared both
-successors using a separate test-only readback. That readback is not a
-production interface or part of the command above. The HIP trace associates
-both writer dispatches with each graph launch and shows replay updates and
-completion fences. The recorder's graph construction defines the dependency
-and binds the same HIP stream used for completion; dispatch timestamps do not
-independently prove the graph edge. GPU fault injection was not used.
+The test leaves both private successor states on device. It checks the
+normalized context against the original Native CPU graph, including rollback
+and shorter retry. The plain readout control is
+`recurrent::authored_replacement_only_amdgpu_region`.
+
+The MI300X terminal RMS qualification also compared both successors using a
+separate diagnostic readback. That readback is not a production interface or
+part of the command above. The trace ties convolution, readout and RMS
+dispatches to each retained graph launch, including replay updates and completion
+fences. Graph construction supplies the dependency and same-stream binding;
+dispatch timestamps alone do not prove the graph edge.
 
 For a complete strict Device partition, immutable graph initializers are
 uploaded into provider-owned storage at compilation and are not invocation

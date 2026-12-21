@@ -10,7 +10,8 @@ use nxrt_ir::{
     pattern::{BoundaryPolicy, Match, MatchBudgetScope, MatchOptions, MatchSession, Pattern},
 };
 
-use super::{F32, Spec, refuse};
+use super::{F32, RMS_SCALE_INPUT, Spec, refuse};
+use crate::rms_norm;
 
 const DOMAIN: &str = "pkg.nxrt._private.amdgpu";
 const CONV: &str = "RecurrentDepthwiseConv";
@@ -96,9 +97,14 @@ impl OptimizationPass for Fuse {
             if matched.nodes().iter().any(|id| claimed.contains(id)) {
                 continue;
             }
-            if let Some(pair) = prove(graph, &matched) {
-                claimed.extend(matched.nodes().iter().copied());
-                replacements.extend(pair);
+            if let Some(pair) = prove(graph, &matched, &session) {
+                let source = pair
+                    .iter()
+                    .flat_map(|replacement| &replacement.source_nodes);
+                if !source.clone().any(|id| claimed.contains(id)) {
+                    claimed.extend(source.copied());
+                    replacements.extend(pair);
+                }
             }
         }
         Ok(replacements)
@@ -159,7 +165,11 @@ fn static_i64(n: usize) -> Option<i64> {
     i64::try_from(n).ok()
 }
 
-fn prove(graph: &Graph, matched: &Match<'_>) -> Option<[ClosedReplacement; 2]> {
+fn prove(
+    graph: &Graph,
+    matched: &Match<'_>,
+    session: &MatchSession<'_>,
+) -> Option<[ClosedReplacement; 2]> {
     let get = |name| matched.value(name).ok().flatten().map(|value| value.id());
     let node = |name| producer(graph, get(name)?);
     let conv = node("filtered")?;
@@ -350,12 +360,32 @@ fn prove(graph: &Graph, matched: &Match<'_>) -> Option<[ClosedReplacement; 2]> {
         return None;
     }
     let conv_nodes = vec![w.id(), conv.id()];
-    let readout_nodes = matched
+    let mut readout_nodes = matched
         .nodes()
         .iter()
         .copied()
         .filter(|id| !conv_nodes.contains(id))
-        .collect();
+        .collect::<Vec<_>>();
+    let mut readout_inputs = [filtered, get("decay")?, get("beta")?, matrix_in, qe, ke]
+        .map(Some)
+        .to_vec();
+    let mut readout_output = context;
+    let mut readout_id = final_reshape.id();
+    let epilogue = terminal_rms(
+        graph,
+        session,
+        matched.nodes(),
+        context,
+        history_out,
+        matrix_out,
+    )
+    .map(|(node, output, scale, spec)| {
+        readout_nodes.push(node);
+        readout_inputs.push(Some(scale));
+        readout_output = output;
+        readout_id = node;
+        spec
+    });
     Some([
         replacement(
             graph,
@@ -373,7 +403,7 @@ fn prove(graph: &Graph, matched: &Match<'_>) -> Option<[ClosedReplacement; 2]> {
         )?,
         replacement(
             graph,
-            final_reshape.id(),
+            readout_id,
             READOUT,
             readout_nodes,
             Spec::Readout {
@@ -382,14 +412,48 @@ fn prove(graph: &Graph, matched: &Match<'_>) -> Option<[ClosedReplacement; 2]> {
                 d_k,
                 d_v,
                 scale,
+                rms: epilogue,
             },
-            [filtered, get("decay")?, get("beta")?, matrix_in, qe, ke]
-                .map(Some)
-                .to_vec(),
-            [context, matrix_out],
+            readout_inputs,
+            [readout_output, matrix_out],
             readout_constants,
         )?,
     ])
+}
+
+fn terminal_rms(
+    graph: &Graph,
+    session: &MatchSession<'_>,
+    region: &[NodeId],
+    context: ValueId,
+    history: ValueId,
+    matrix: ValueId,
+) -> Option<(NodeId, ValueId, ValueId, rms_norm::Spec)> {
+    let uses = graph.uses(context);
+    let &[(consumer, 0)] = uses.as_slice() else {
+        return None;
+    };
+    let rms = graph.node(consumer);
+    let ([Some(_), Some(scale)], [Some(output)]) = (rms.inputs(), rms.outputs()) else {
+        return None;
+    };
+    if graph.outputs().contains(&context)
+        || !graph.outputs().contains(output)
+        || !graph.uses(*output).is_empty()
+        || !owns(graph, *scale)
+    {
+        return None;
+    }
+    let spec = rms_norm::replay_spec(graph, rms, graph.effective_opset(rms)?).ok()?;
+    let mut combined = region.to_vec();
+    combined.push(consumer);
+    if session
+        .first_escaping_use(&combined, &[*output, history, matrix])
+        .is_some()
+    {
+        return None;
+    }
+    Some((consumer, *output, *scale, spec))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -483,6 +547,14 @@ pub(crate) fn spec(graph: &Graph, node: &Node, opset: u64) -> Result<(Spec, Vec<
     }
     let payloads = match proof.implementation {
         Spec::Conv { .. } => &[1][..],
+        Spec::Readout { rms: Some(_), .. } => {
+            if !graph.outputs().contains(&proof.outputs[0]) || !links.is_empty() {
+                return Err(refuse(
+                    "bind the certified normalized context as the terminal readout output",
+                ));
+            }
+            &[4, 5, RMS_SCALE_INPUT]
+        }
         Spec::Readout { .. } => &[4, 5][..],
     };
     if !payloads
@@ -490,7 +562,7 @@ pub(crate) fn spec(graph: &Graph, node: &Node, opset: u64) -> Result<(Spec, Vec<
         .all(|&slot| proof.inputs[slot].is_some_and(|v| owns(graph, v)))
     {
         return Err(refuse(
-            "preserve the immutable filter and normalization epsilon owners",
+            "preserve the original immutable filter, normalization epsilons or RMS scale",
         ));
     }
     Ok((proof.implementation, proof.shape_operands.clone()))
