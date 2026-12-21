@@ -324,6 +324,19 @@ class CheckpointPrecisionTest(unittest.TestCase):
                         self.assertEqual(head["location"], table["location"])
                         self.assertEqual(int(head["offset"]), int(table["offset"]) + 8 * 32 * 2)
                         self.assertEqual(int(head["length"]), 24 * 32 * 2)
+                        stop = base / "stop_coda.onnx"
+                        ace._build_lm_stage(
+                            "stop_coda", arch, range(2), weights, loop, 1e-6, stop,
+                            projection_rows=slice(8, 32), stop_rows=(2, 6), stage="coda", max_pos=16,
+                        )
+                        stopped = onnx.load(stop, load_external_data=False).graph
+                        self.assertEqual(stopped.output[0].type.tensor_type.shape.dim[-1].dim_value, 26)
+                        for i, row in enumerate((2, 6)):
+                            param = next(t for t in stopped.initializer if t.name == f"stop_{i}.weight")
+                            span = {item.key: item.value for item in param.external_data}
+                            self.assertEqual(span["location"], table["location"])
+                            self.assertEqual(int(span["offset"]), int(table["offset"]) + row * 32 * 2)
+                            self.assertEqual(int(span["length"]), 32 * 2)
                         text = base / "text_coda.onnx"
                         ace._build_lm_stage(
                             "text_coda", arch, range(2), weights, loop, 1e-6, text,

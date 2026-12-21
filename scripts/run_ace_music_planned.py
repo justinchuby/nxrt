@@ -16,7 +16,7 @@ import numpy as np
 from tokenizers import Tokenizer
 import yaml
 
-from ace_music_sampling import CODE_COUNT, draws_for, noise_for, verification_draws
+from ace_music_sampling import CODE_COUNT, FPS, MAX_PLAN_SECONDS, draws_for, noise_for, verification_draws
 from prepare_ace_music_v1_flash import RESERVED, dit_conditions, lm_chat
 
 
@@ -64,7 +64,7 @@ def song_inputs(chat, plan, score, caption, lyrics, language=None):
     meta = parse_plan(plan)
     if not score.endswith("</abc>") or not score.removesuffix("</abc>").strip():
         raise ValueError("Incomplete ABC score. Increase --lm-positions or try a different seed")
-    duration = min(600, max(30, meta["duration"]))
+    duration = min(MAX_PLAN_SECONDS, max(30, meta["duration"]))
     for key, value in dict(score_fields(score), duration=duration).items():
         if str(meta.get(key)) == str(value):
             continue
@@ -174,17 +174,21 @@ def session(args):
     if not {"plan", "abc"}.issubset(programs):
         raise ValueError("Re-export --planning --only metadata to include resident plan and abc programs")
 
-    if args.split_stages and not {"sample_codes", "render_audio"}.issubset(programs):
+    if args.until_stop and args.dspark:
+        raise ValueError("--until-stop requires the planned variant. Omit --dspark for model-selected length")
+    if args.until_stop and "sample_until_stop" not in programs:
+        raise ValueError("Re-export --planning --only lm metadata to include the music stop rows")
+    if (args.split_stages or args.until_stop) and not {"sample_codes", "render_audio"}.issubset(programs):
         raise ValueError("Re-export --planning --only metadata for separate code and render stages")
     plugin = ["--mapped-plugin", *args.mapped_plugin] if args.mapped_plugin else []
     command = [args.runner, "--variant", variant, *plugin, package, "-"]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as worker:
-        yield partial(generate, worker, lm, dit, pipeline, split_stages=args.split_stages)
+        yield partial(generate, worker, lm, dit, pipeline, split_stages=args.split_stages, until_stop=args.until_stop)
     if worker.returncode:
         raise subprocess.CalledProcessError(worker.returncode, command)
 
 
-def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *, started=None, split_stages=False):
+def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *, started=None, split_stages=False, until_stop=False):
     if started is None:
         started = time.monotonic()
     root = root.resolve()
@@ -193,8 +197,9 @@ def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *
     programs = pipeline["additional_workflows"]
     timing = {"stages_ms": {}, "tokens": {}}
 
+    split_stages = split_stages or until_stop
     if split_stages and seed is None:
-        raise ValueError("Supply --seed with --split-stages for reproducible noise and sampling")
+        raise ValueError("Supply --seed with --split-stages or --until-stop for reproducible noise and sampling")
 
     def submit(name, program, ids, inputs, count):
         spec = root / f"{name}.json"
@@ -216,13 +221,20 @@ def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *
         capacity = workflow["inputs"]["package.sequence_capacity"]["default"]
         ids = lm.encode(prefix, add_special_tokens=False).ids
         remaining = capacity - len(ids)
+        if name == "planned" and until_stop:
+            timing["condition_frames"] = count
+            count = max(1, min(MAX_PLAN_SECONDS * FPS, remaining))
+            timing["music_budget"] = count
         if remaining <= 0 or (name == "planned" and count > remaining):
             raise ValueError(f"{name} needs {len(ids) + count} positions. Re-export with more --lm-positions")
         count = min(count, remaining)
         inputs = []
         program = None if name == "planned" else name
         if seed is not None:
-            program, values = request_variates(programs, name, seed, count)
+            if name == "planned" and until_stop:
+                values = {"draws": draws_for(seed + 1, count)}
+            else:
+                program, values = request_variates(programs, name, seed, count)
             timing["seed"] = seed
             for port, data in values.items():
                 filename = f"{name}.{port}.f32"
@@ -235,7 +247,7 @@ def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *
             inputs.append(dict(name=port, dtype="i64", file=filename, shape=[1, len(row)]))
         split = name == "planned" and split_stages
         if split:
-            program = "sample_codes"
+            program = "sample_until_stop" if until_stop else "sample_codes"
             code_inputs = [x for x in inputs if x["name"] in programs[program]["inputs"]]
             directory, manifest = submit("codes", program, ids, code_inputs, count)
         else:
@@ -243,12 +255,22 @@ def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *
         if name == "planned":
             if "verification_counts" in workflow["outputs"]:
                 timing["music_verification"] = verification_stats(directory, manifest, count)
+            if until_stop:
+                shape = manifest["music_codes"]["shape"]
+                if len(shape) != 2 or not 0 < shape[1] <= count:
+                    raise ValueError(f"Expected at least one music code within the {count} frame budget, got {shape}")
+                timing["music_end"] = "stop" if shape[1] < count else "budget"
+                count = shape[1]
+                width = programs["render_audio"]["inputs"]["noise"]["contract"]["shape"][1]
+                noise = noise_for(seed + 1, count, width)
+                noise.tofile(root / "planned.noise.f32")
+                inputs.append(dict(name="noise", dtype="f32", file="planned.noise.f32", shape=noise.shape))
             if split:
                 render_inputs = [x for x in inputs if x["name"] in programs["render_audio"]["inputs"]]
                 render_inputs.append(render_codes(root, manifest, count))
                 directory, manifest = submit("render", "render_audio", [], render_inputs, count)
             timing.update(write_audio(directory, manifest, count, root / "song.wav"))
-            return
+            return count
         ids = np.fromfile(directory / "tokens.row.0.bin", dtype="<i8")
         timing["tokens"][name] = int(ids.size)
         result = lm.decode(ids.tolist(), skip_special_tokens=False)
@@ -259,10 +281,10 @@ def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *
     parse_plan(plan)
     score = invoke("abc", chat + plan + "\n<abc>\n", 8192)
     prefix, prompt, words, frames = song_inputs(chat, plan, score, caption, lyrics, language)
-    invoke("planned", prefix, frames, prompt_ids=prompt, lyric_ids=words)
+    frames = invoke("planned", prefix, frames, prompt_ids=prompt, lyric_ids=words)
     timing["wall_seconds"] = time.monotonic() - started
     timing["tokens"]["music"] = frames
-    timing["audio_seconds"] = frames / 25
+    timing["audio_seconds"] = frames / FPS
     (root / "timing.json").write_text(json.dumps(timing, indent=2))
     return timing
 
@@ -283,6 +305,7 @@ if __name__ == "__main__":
     parser.add_argument("--lyrics", type=Path)
     parser.add_argument("--lyrics-language")
     parser.add_argument("--mapped-plugin", nargs=2, metavar=("PROVIDER", "LIBRARY"))
+    parser.add_argument("--until-stop", action="store_true", help="Sample through the first music stop or context budget, then render the actual codes")
     parser.add_argument("--split-stages", action="store_true", help="Time music codes and rendering separately using a request seed")
     parser.add_argument("--dspark", action="store_true", help="Verify draft blocks during music-code generation")
     parser.add_argument("--runner", default="target/release/examples/run_workflow_package")

@@ -157,6 +157,18 @@ These diagnostics cannot establish perceptual quality. The runner uses the
 package sampling algorithms and random streams, so equal seeds across
 backends need not produce identical scores or durations.
 
+To let the LM end a song, export with `--planning --only lm metadata`
+in an existing audio package. Pass `--until-stop --seed 42` to
+`run_ace_music_planned.py` or `--until-stop` to the benchmark. This uses
+the ordinary `planned` variant. DSpark still uses a fixed frame count.
+The plan duration conditions the song. The `sample_until_stop` program
+scores both terminal rows alongside the music codebook and stops at the
+first end token, 600 seconds, or the remaining context limit. The token
+trace includes the end token. Only local codes before it go to
+`render_audio`. A stop before the first code raises an empty-song error.
+The runner reports the conditioning length, budget, actual length and
+termination reason. Without this option the plan determines the length.
+
 For buffered rendering, `--buffered-chunk-frames 256` at metadata export
 keeps the checkpoint overlap and reduces repeated codec work at the cost
 of larger activations. The default follows the decoder configuration.

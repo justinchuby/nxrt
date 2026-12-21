@@ -3,6 +3,8 @@
 import numpy as np
 
 CODE_COUNT = 32768
+MAX_PLAN_SECONDS = 600
+FPS = 25
 
 
 def _draws(seed, count):

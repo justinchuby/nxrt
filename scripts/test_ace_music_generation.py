@@ -16,6 +16,37 @@ class FloatWorkflowTest(unittest.TestCase):
 
 
 class CodePolicyTest(FloatWorkflowTest):
+    def test_stop_rows_are_scored_but_never_rendered(self):
+        import ace_music_audio_workflow as audio
+        from ace_music_generation import _finished_row, _policy_graph, _until_stop
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stops = (3, 8)
+            width = CODE_COUNT + len(stops)
+            _policy_graph(root, "stop", width, _until_stop(20, stops))
+            audio._save_helper(root, "trim", _finished_row, {"codes": audio.IDS},
+                               {"row": (audio.I, [1, "music_length"])})
+            policy = ReferenceEvaluator(str(root / "stop.onnx"))
+            trim = ReferenceEvaluator(str(root / "trim.onnx"))
+            for column, expected in [(0, 3), (1, 8), (2, 20), (width - 1, 20 + CODE_COUNT - 1)]:
+                logits = np.full((1, 1, width), -100, np.float32)
+                logits[0, 0, column] = 100
+                for index in (0, 2, 3):
+                    codes = np.array([4, 7, 0, 0], np.int64)
+                    token, updated, active, done, accepted = policy.run(None, {
+                        "logits": logits, "codes": codes, "index": np.array([index], np.int64),
+                        "draws": np.full(4, 0.25, np.float32),
+                    })
+                    self.assertEqual(token.item(), expected)
+                    self.assertEqual(accepted.item(), 1)
+                    self.assertEqual(done.item(), column < 2 or index == 3)
+                    self.assertNotEqual(active.item(), done.item())
+                    if done.item():
+                        row, = trim.run(None, {"codes": updated})
+                        expected_row = codes[:index] if column < 2 else np.array([4, 7, 0, column - 2])
+                        np.testing.assert_array_equal(row, expected_row[None])
+
     def test_text_sampling_stops_on_complete_marker_eos_or_budget(self):
         from ace_music_generation import _policy_graph, _text_sampler
 
@@ -82,7 +113,7 @@ class CodePolicyTest(FloatWorkflowTest):
             root = Path(directory)
             data = root / "fixture.json"
             data.write_text("{}")
-            args = SimpleNamespace(package=root, examples=data, suite=data, output=root, mapped_plugin=None, dspark=False, split_stages=False)
+            args = SimpleNamespace(package=root, examples=data, suite=data, output=root, mapped_plugin=None, dspark=False, split_stages=False, until_stop=False)
             cases = [dict(id=str(n), caption="piano", lyrics="[Intro]", language=None, seed=n) for n in (1, 2)]
             inputs = {"package.solver_evaluations": {"default": 2},
                       "package.sequence_capacity": {"default": 24576}}
@@ -172,6 +203,48 @@ class CodePolicyTest(FloatWorkflowTest):
             with wave.open(str(path)) as wav:
                 self.assertEqual((wav.getnchannels(), wav.getframerate(), wav.getnframes()), (2, 48000, 1920))
                 self.assertEqual(np.frombuffer(wav.readframes(1), dtype="<i2").tolist(), [32767, -16384])
+
+    def test_until_stop_derives_noise_and_pcm_length_from_returned_codes(self):
+        import io
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import run_ace_music_planned as runner
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            programs = {key: {"inputs": {"package.sequence_capacity": {"default": 32}}}
+                        for key in ("plan", "abc", "sample_plan", "sample_abc", "sample_until_stop")}
+            programs["sample_until_stop"]["inputs"]["draws"] = {}
+            programs["render_audio"] = {"inputs": {"noise": {"contract": {"shape": ["frames", 128]}},
+                                                    "prompt_ids": {}, "lyric_ids": {}}}
+            workflow = {"inputs": programs["plan"]["inputs"], "outputs": {}}
+            pipeline = {"workflow": workflow, "additional_workflows": programs}
+            worker = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO("ok\n" * 4))
+            tokenizer = SimpleNamespace(encode=lambda *a, **kw: SimpleNamespace(ids=[1, 2]),
+                                        decode=lambda *a, **kw: "<think>duration: 30</think>")
+            for stage in ("plan", "abc", "codes", "render"):
+                folder = root / stage
+                folder.mkdir()
+                manifest = {"__timing_ms": {}}
+                if stage == "codes":
+                    manifest["music_codes"] = {"dtype": "int64", "shape": [1, 3]}
+                    np.asarray([4, 5, 6], "<i8").tofile(folder / "music_codes.bin")
+                elif stage == "render":
+                    manifest["audio"] = {"dtype": "float32", "shape": [1, 2, 5760]}
+                    np.full((2, 5760), 0.25, "<f4").tofile(folder / "audio.bin")
+                else:
+                    np.asarray([1], "<i8").tofile(folder / "tokens.row.0.bin")
+                (folder / "outputs.json").write_text(json.dumps(manifest))
+            with patch.object(runner, "song_inputs", return_value=("prefix", "p", "l", 750)):
+                result = runner.generate(worker, tokenizer, tokenizer, pipeline, root, "piano",
+                                         "[Instrumental]", None, 42, until_stop=True)
+            self.assertEqual(result["music_budget"], 30)
+            self.assertEqual(result["condition_frames"], 750)
+            self.assertEqual(result["music_end"], "stop")
+            self.assertEqual(result["audio_seconds"], 3 / 25)
+            self.assertEqual(json.loads((root / "codes.json").read_text())["program"], "sample_until_stop")
+            self.assertEqual((root / "planned.noise.f32").stat().st_size, 3 * 128 * 4)
 
     def test_score_header_controls_both_text_towers(self):
         from run_ace_music_planned import chat_prompt, song_inputs
@@ -954,6 +1027,22 @@ class PackageTest(FloatWorkflowTest):
                 groups = program["serving"]["state_service"]["groups"]
                 for key in ("coda_kv", "coda_ssm", "coda_conv"):
                     self.assertEqual(set(groups[key]["port_templates"]), {"text_coda"})
+
+            onnx.save(onnx.helper.make_model(graph), root / "stop_coda.onnx")
+            with self.assertRaisesRegex(ValueError, "terminal and music rows"):
+                self.publish(root, text_variants=settings)
+            logits = onnx.helper.make_tensor_value_info("logits", onnx.TensorProto.FLOAT, [1, 1, CODE_COUNT + 2])
+            onnx.save(onnx.helper.make_model(onnx.helper.make_graph([], "stop", [], [logits])), root / "stop_coda.onnx")
+            self.publish(root, text_variants=settings)
+            pipeline = json.loads((root / "planned.yaml").read_text())["pipeline"]
+            dynamic = pipeline["additional_workflows"]["sample_until_stop"]
+            groups = dynamic["serving"]["state_service"]["groups"]
+            for key in ("coda_kv", "coda_ssm", "coda_conv"):
+                self.assertEqual(set(groups[key]["port_templates"]), {"stop_coda"})
+            self.assertEqual(dynamic["steps"][-2]["component"], "finished_row")
+            self.assertEqual(dynamic["outputs"]["music_codes"]["contract"]["shape"], [1, "music_length"])
+            fixed = pipeline["additional_workflows"]["sample_codes"]
+            self.assertEqual(fixed["outputs"]["music_codes"]["contract"]["shape"], [1, "frames"])
 
     def test_variants_use_the_same_graphs_and_transfer_code_rows(self):
         import json

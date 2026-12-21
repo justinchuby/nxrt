@@ -993,6 +993,7 @@ def _build_lm_stage(
     out_path: Path,
     *,
     projection_rows: slice,
+    stop_rows: tuple[int, ...] = (),
     stage: str,  # "prelude" | "recurrent" | "coda"
     tap_ports: set[str] | None = None,
     verify: bool = False,
@@ -1138,10 +1139,19 @@ def _build_lm_stage(
                 op.Constant(value_ints=[1]),
             )
             h_norm = final_norm(op, h_last)
-            logits = _linear(gb, h_norm, "lm_head", lm_tensors["model.language_model.embed_tokens.weight"][projection_rows])
+            embedding = lm_tensors["model.language_model.embed_tokens.weight"]
+            logits = _linear(gb, h_norm, "lm_head", embedding[projection_rows])
+            if stop_rows:
+                # Keep token-id order for TopK ties. Each nonadjacent stop
+                # row is a view of the tied table, including packed weights.
+                stops = [
+                    _linear(gb, h_norm, f"stop_{i}", embedding[token:token + 1])
+                    for i, token in enumerate(stop_rows)
+                ]
+                logits = op.Concat(*stops, logits, axis=-1)
             logits.name = "logits"
             logits.type = ir.TensorType(ir.DataType.FLOAT)
-            logits.shape = ir.Shape(["batch", "sequence" if verify else 1, projection_rows.stop - projection_rows.start])
+            logits.shape = ir.Shape(["batch", "sequence" if verify else 1, projection_rows.stop - projection_rows.start + len(stop_rows)])
             primary_outputs = [logits]
 
         model = _finish_model(gb, primary_outputs + present_outputs + tapped)
@@ -1171,7 +1181,8 @@ def export_lm(
     lm_dir = snapshot / "lm"
     # The fixed-duration instrumental workflow can only select music codes.
     # Restrict the tied output vocabulary before transposing it.
-    music_ids = ace_music_generation.codebook(Tokenizer.from_file(str(lm_dir / "tokenizer.json")))
+    tokenizer = Tokenizer.from_file(str(lm_dir / "tokenizer.json"))
+    music_ids = ace_music_generation.codebook(tokenizer)
     raw_cfg = json.loads((lm_dir / "config.json").read_text())
     text_cfg = raw_cfg.get("text_config") or raw_cfg
     loop_cfg = json.loads((lm_dir / "loop" / "config.json").read_text())
@@ -1231,6 +1242,11 @@ def export_lm(
                 max_pos=max_pos, tap_ports=ports, verify=prefix == "verify",
             )
         if planning and stage == "coda":
+            _build_lm_stage(
+                "stop_coda", arch, range(start, start + size), lm_tensors, loop_tensors, ortho_eps,
+                out_dir / "stop_coda.onnx", projection_rows=music_ids, stage=stage, max_pos=max_pos,
+                stop_rows=ace_music_generation.music_stops(tokenizer, music_ids.start),
+            )
             # Text and music partition the tied embedding. Neither task needs
             # the other vocabulary projected at each decode position.
             _build_lm_stage(
