@@ -1,18 +1,21 @@
-//! Muse Glimmer 1.5 images and encoded videos for the paired 1D-position
-//! InputsEmbeds decoder.
+//! Images and encoded videos for a paired 1D-position InputsEmbeds decoder
+//! whose projector declares a [`ProjectedMediaProfile`].
 //!
 //! Each image and each ordered video frame pair is projected by a graph
-//! compiled for its planned rectangle, following llama.cpp b13581. The first
-//! media row through the last media row form one contiguous embedding block;
-//! timestamps, separators and delimiters inside that block are embedded with
-//! the decoder's own token table, so the ordinary splice and sequential
-//! positions reproduce the expanded prompt exactly.
+//! compiled for its planned rectangle. The first media row through the last
+//! media row form one contiguous embedding block; the declared delimiters and
+//! frame-pair labels inside that block are embedded with the decoder's own
+//! token table, so the ordinary splice and sequential positions reproduce the
+//! expanded prompt exactly.
 use super::windowed_image::{cpu_session, run_one};
 use anyhow::{Context, ensure};
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::DataType;
 use nxrt_loader::{KeyedWeightFile, OnnxLoadLimits};
-use nxrt_mobius::gguf::{BuiltModel, clip::ResolvedMuseGlimmerVision};
+use nxrt_mobius::gguf::{
+    BuiltModel,
+    clip::{FramePairLabel, ResolvedMediaProjector},
+};
 use nxrt_model_io::{
     ChatMessage, ChatRole, ChatTemplate, TemplateContent, TemplateContentPart, TemplateLimits,
     TokenizationOptions, Tokenizer, Value,
@@ -20,30 +23,33 @@ use nxrt_model_io::{
 use nxrt_preprocess::{
     image::{ImageGridPlan, Interpolation, Normalization, PlannedEncodedImage},
     video_input::{
-        EvenLinspaceSampling, FfmpegVideoDecoder, VideoDecodeLimits, muse_pair_timestamp,
+        EvenLinspaceSampling, FfmpegVideoDecoder, VideoDecodeLimits, elapsed_seconds_pair_label,
     },
 };
 use nxrt_session::Tensor;
 use std::{borrow::Cow, num::NonZeroUsize, sync::Arc};
 
 /// Scores and softmax workspace budget for one projector graph. Dense global
-/// layers over the default 1024-token (4096-patch) image need about 1 GiB of
-/// Float32 scores per tensor; this admits the default with headroom and
-/// rejects larger requested grids before compiling.
-pub const MUSE_ATTENTION_BYTES: usize = 4 << 30;
+/// layers over a 1024-token (4096-patch) image need about 1 GiB of Float32
+/// scores per tensor; this admits that grid with headroom and rejects larger
+/// requested grids before compiling.
+pub const PROJECTOR_ATTENTION_BYTES: usize = 4 << 30;
 
-const IMAGE_MARKER: &str = "<|patch|>";
-const VIDEO_MARKER: &str = "<|video|>";
-const FRAME_SEPARATOR: &str = "<|vid_frame_separator|>";
+/// Media kinds the loaded projector declares it accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaInputCapabilities {
+    pub image: bool,
+    pub video: bool,
+}
 
 /// One encoded media attachment, in prompt order.
 #[derive(Clone, Debug)]
-pub enum MuseMediaInput {
+pub enum EncodedMedia {
     Image(Vec<u8>),
     Video(Vec<u8>),
 }
 
-impl MuseMediaInput {
+impl EncodedMedia {
     fn kind(&self) -> &'static str {
         match self {
             Self::Image(_) => "image",
@@ -52,17 +58,17 @@ impl MuseMediaInput {
     }
 }
 
-/// Rendered Muse chat prompt bound to its exact prepared model. Typed media
-/// slots remain as the template's `<|patch|>`/`<|video|>` markers until the
-/// Engine expands them.
-pub struct PreparedMuseChatPrompt {
+/// Rendered media chat prompt bound to its exact prepared model. Typed media
+/// slots remain as the profile's image and video markers until the Engine
+/// expands them.
+pub struct PreparedMediaChatPrompt {
     pub(crate) model: Arc<crate::PreparedModel>,
     pub(crate) tokens: Vec<crate::TokenId>,
     pub(crate) slots: Vec<&'static str>,
     pub(crate) rendered: String,
 }
 
-impl PreparedMuseChatPrompt {
+impl PreparedMediaChatPrompt {
     pub fn token_ids(&self) -> &[crate::TokenId] {
         &self.tokens
     }
@@ -77,20 +83,20 @@ impl PreparedMuseChatPrompt {
     }
 }
 
-/// Media bytes or prompt geometry outside the Muse request contract.
+/// Media bytes or prompt geometry outside the projector's request contract.
 #[derive(Debug, thiserror::Error)]
 #[error("{source:#}")]
-pub struct InvalidMuseMedia {
+pub struct InvalidMediaInput {
     #[source]
     source: anyhow::Error,
 }
 
 fn invalid(source: anyhow::Error) -> anyhow::Error {
-    InvalidMuseMedia { source }.into()
+    InvalidMediaInput { source }.into()
 }
 
 #[derive(Clone, Copy, Debug)]
-struct MuseTokens {
+struct MediaTokenIds {
     image_marker: u32,
     video_marker: u32,
     image_start: u32,
@@ -99,12 +105,12 @@ struct MuseTokens {
     video_end: u32,
 }
 
-pub(crate) struct MuseMediaWorker {
-    vision: ResolvedMuseGlimmerVision,
+pub(crate) struct ProjectedMediaWorker {
+    vision: ResolvedMediaProjector,
     weights: Vec<KeyedWeightFile>,
     text_embedding: nxrt_ir::Graph,
     decoder_weights: Vec<KeyedWeightFile>,
-    tokens: MuseTokens,
+    tokens: MediaTokenIds,
     width: usize,
     input_vocab: usize,
     context: NonZeroUsize,
@@ -140,55 +146,62 @@ impl PlannedMedia {
     }
 }
 
-/// One admitted Muse turn: planned pixels and the interior of the feature block.
-pub(crate) struct MuseTurn<'a> {
-    worker: &'a MuseMediaWorker,
+/// One admitted media turn: planned pixels and the interior of the feature block.
+pub(crate) struct ProjectedMediaTurn<'a> {
+    worker: &'a ProjectedMediaWorker,
     media: Vec<PlannedMedia>,
     interior: Vec<Segment>,
     insertion: usize,
     block_rows: usize,
 }
 
-impl MuseMediaWorker {
-    pub(crate) fn new(
+impl ProjectedMediaWorker {
+    /// The worker for the companion's declared per-input media projector, or
+    /// `None` when its selector uses the fixed square image contract.
+    pub(crate) fn for_declared_projector(
         group: &nxrt_loader::AdmittedGgufGroup<'_>,
         tokenizer: &Tokenizer,
         built: &BuiltModel,
-        decoder_weights: Vec<KeyedWeightFile>,
+        decoder_weights: &[KeyedWeightFile],
         config: &crate::EngineConfig,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<Option<Self>> {
         let options = nxrt_mobius::gguf::clip::BuildOptions {
             max_layers: config.onnx_load_limits.expanded_nodes.get(),
             max_tensors: config.gguf_import.max_fact_values.get(),
             max_nodes: config.onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: config.gguf_import.graph_bytes.get(),
         };
-        let vision = nxrt_mobius::gguf::clip::resolve_muse_glimmer(&group.index().index, options)?;
+        let Some(vision) =
+            nxrt_mobius::gguf::clip::resolve_media_projector(&group.index().index, options)?
+        else {
+            return Ok(None);
+        };
         ensure!(
             built.decoder.sequence_source == Some(nxrt_metadata::SequenceInputKind::InputsEmbeds),
-            "Muse Glimmer media requires the paired InputsEmbeds decoder; load the decoder together with its mmproj"
+            "per-input media projection requires the paired InputsEmbeds decoder; load the decoder together with its mmproj"
         );
+        let prompt = vision.profile.prompt;
         let width = built.input_embedding.logical_shape[1];
         let token = |name: &str| {
             let id = tokenizer.inner().token_to_id(name).with_context(|| {
-                format!("Muse Glimmer media requires decoder token {name:?}; select the matching 1.5 decoder GGUF")
+                format!("the mmproj's media prompt requires decoder token {name:?}; select the decoder GGUF that matches this mmproj")
             })?;
             ensure!(
                 (id as usize) < built.input_vocab,
-                "Muse Glimmer token {name:?} has ID {id} outside the {}-row embedding table; select the matching decoder",
+                "media prompt token {name:?} has ID {id} outside the {}-row embedding table; select the decoder that matches this mmproj",
                 built.input_vocab
             );
             Ok(id)
         };
-        let tokens = MuseTokens {
-            image_marker: token(IMAGE_MARKER)?,
-            video_marker: token(VIDEO_MARKER)?,
-            image_start: token("<|image_start|>")?,
-            image_end: token("<|image_end|>")?,
-            video_start: token("<|vid_start|>")?,
-            video_end: token("<|vid_end|>")?,
+        let tokens = MediaTokenIds {
+            image_marker: token(prompt.image_marker)?,
+            video_marker: token(prompt.video_marker)?,
+            image_start: token(prompt.image_start)?,
+            image_end: token(prompt.image_end)?,
+            video_start: token(prompt.video_start)?,
+            video_end: token(prompt.video_end)?,
         };
-        token(FRAME_SEPARATOR)?;
+        token(prompt.frame_separator)?;
         let text_embedding = build_text_embedding(
             built.input_embedding.clone(),
             nxrt_mobius::builder::Limits {
@@ -201,23 +214,31 @@ impl MuseMediaWorker {
             .as_deref()
             .map(|dir| {
                 let mut limits = VideoDecodeLimits::default();
-                limits.max_sampled_frames = vision.contract.video_max_frames;
+                limits.max_sampled_frames = vision.profile.contract.video_max_frames;
                 FfmpegVideoDecoder::from_directory(dir, limits)
             })
             .transpose()?;
-        Ok(Self {
+        Ok(Some(Self {
             vision,
             weights: group.keyed_files(),
             text_embedding,
-            decoder_weights,
+            decoder_weights: decoder_weights.to_vec(),
             tokens,
             width,
             input_vocab: built.input_vocab,
             context: NonZeroUsize::new(built.max_sequence_length)
-                .context("Muse Glimmer decoder requires a positive physical context")?,
+                .context("media decoder requires a positive physical context")?,
             load_limits: config.onnx_load_limits,
             video,
-        })
+        }))
+    }
+
+    pub(crate) fn capabilities(&self) -> MediaInputCapabilities {
+        let contract = self.vision.profile.contract;
+        MediaInputCapabilities {
+            image: contract.image_max_tokens > 0,
+            video: contract.video_max_frames > 0 && contract.video_max_pair_tokens > 0,
+        }
     }
 
     /// Render the original template and verify each typed slot produced
@@ -236,7 +257,7 @@ impl MuseMediaWorker {
                     message.role,
                     ChatRole::System | ChatRole::User | ChatRole::Assistant
                 ),
-                "Muse Glimmer media chat accepts system, user and assistant messages; remove tool messages"
+                "media chat accepts system, user and assistant messages; remove tool messages"
             );
             if let TemplateContent::Parts(parts) = &message.content {
                 for part in parts {
@@ -245,19 +266,19 @@ impl MuseMediaWorker {
                         TemplateContentPart::Image => {
                             ensure!(
                                 message.role == ChatRole::User,
-                                "Muse Glimmer media must be attached to user messages"
+                                "media must be attached to user messages"
                             );
                             slots.push("image");
                         }
                         TemplateContentPart::Video {} => {
                             ensure!(
                                 message.role == ChatRole::User,
-                                "Muse Glimmer media must be attached to user messages"
+                                "media must be attached to user messages"
                             );
                             slots.push("video");
                         }
                         _ => anyhow::bail!(
-                            "Muse Glimmer media chat accepts text, image and video parts; remove audio, tool or raw marker parts"
+                            "media chat accepts text, image and video parts; remove audio, tool or raw marker parts"
                         ),
                     }
                 }
@@ -284,7 +305,7 @@ impl MuseMediaWorker {
             .collect::<Vec<_>>();
         ensure!(
             markers == slots,
-            "the original Muse template emitted media markers {markers:?} for typed slots {slots:?}; remove literal markers from text and use the original template"
+            "the original template emitted media markers {markers:?} for typed slots {slots:?}; remove literal markers from text and use the original template"
         );
         Ok((tokens, slots, rendered))
     }
@@ -300,7 +321,7 @@ impl MuseMediaWorker {
     }
 
     fn image_budget(&self) -> usize {
-        self.vision.contract.image_max_tokens
+        self.vision.profile.contract.image_max_tokens
     }
 
     fn plan_image(&self, bytes: &[u8]) -> anyhow::Result<PlannedMedia> {
@@ -340,8 +361,8 @@ impl MuseMediaWorker {
             "video input needs FFmpeg; start the server or CLI with --video-codec-dir pointing at a directory containing ffmpeg and ffprobe (FFmpeg 5.1 or newer)",
         )?;
         let sampling = EvenLinspaceSampling {
-            sample_fps: self.vision.contract.video_sample_fps,
-            max_frames: u32::try_from(self.vision.contract.video_max_frames)?,
+            sample_fps: self.vision.profile.contract.video_sample_fps,
+            max_frames: u32::try_from(self.vision.profile.contract.video_max_frames)?,
         };
         let sampled =
             decoder.decode_sampled(bytes, |info| sampling.indices(info.frame_count, info.fps))?;
@@ -350,7 +371,7 @@ impl MuseMediaWorker {
             (info.width, info.height),
             self.vision.patch_size(),
             self.vision.spatial_merge() * self.vision.video_pool(),
-            self.vision.contract.video_max_pair_tokens,
+            self.vision.profile.contract.video_max_pair_tokens,
         )?;
         let (w, h) = grid.pixel_dimensions();
         let norm = self.normalization();
@@ -369,19 +390,21 @@ impl MuseMediaWorker {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         if frames.len() % 2 == 1 {
-            // A lone last frame is paired with itself, as llama.cpp b13581 does.
+            // A lone last frame is paired with itself (llama.cpp b13581).
             let last = frames.last().cloned().context("video produced no frames")?;
             frames.push(last);
         }
         let mut labels = Vec::new();
         let mut pairs = Vec::new();
         for (pair, chunk) in frames.chunks_exact(2).enumerate() {
-            let label = muse_pair_timestamp(
-                sampled.indices[pair * 2],
-                info.fps,
-                pair == 0,
-                FRAME_SEPARATOR,
-            );
+            let label = match self.vision.profile.pair_label {
+                FramePairLabel::ElapsedSeconds => elapsed_seconds_pair_label(
+                    sampled.indices[pair * 2],
+                    info.fps,
+                    pair == 0,
+                    self.vision.profile.prompt.frame_separator,
+                ),
+            };
             labels.push(tokenizer.encode_with_options(
                 &label,
                 TokenizationOptions {
@@ -406,13 +429,13 @@ impl MuseMediaWorker {
     pub(crate) fn plan<'a>(
         &'a self,
         request: &mut crate::GenerateRequest,
-        media: &[MuseMediaInput],
+        media: &[EncodedMedia],
         tokenizer: &Tokenizer,
         reserve_output: bool,
-    ) -> anyhow::Result<(usize, MuseTurn<'a>)> {
+    ) -> anyhow::Result<(usize, ProjectedMediaTurn<'a>)> {
         let crate::GeneratePrompt::TokenIds(tokens) = &request.prompt else {
             anyhow::bail!(
-                "Muse Glimmer media requires the pretokenized prompt rendered by its original template"
+                "media generation requires the pretokenized prompt rendered by the original template"
             );
         };
         let markers = tokens
@@ -421,7 +444,7 @@ impl MuseMediaWorker {
             .filter_map(|(i, &id)| self.marker_kind(id).map(|kind| (i, kind)))
             .collect::<Vec<_>>();
         let kinds = markers.iter().map(|&(_, kind)| kind).collect::<Vec<_>>();
-        let supplied = media.iter().map(MuseMediaInput::kind).collect::<Vec<_>>();
+        let supplied = media.iter().map(EncodedMedia::kind).collect::<Vec<_>>();
         ensure!(
             kinds == supplied,
             "prompt media markers {kinds:?} do not match the supplied media {supplied:?}; supply one attachment per typed slot in order"
@@ -441,7 +464,7 @@ impl MuseMediaWorker {
             text.extend_from_slice(&tokens[cursor..at]);
             cursor = at + 1;
             match input {
-                MuseMediaInput::Image(bytes) => {
+                EncodedMedia::Image(bytes) => {
                     let image = self
                         .plan_image(bytes)
                         .with_context(|| format!("plan image attachment {item}"))
@@ -452,7 +475,7 @@ impl MuseMediaWorker {
                     text.push(self.tokens.image_end);
                     planned.push(image);
                 }
-                MuseMediaInput::Video(bytes) => {
+                EncodedMedia::Video(bytes) => {
                     let (video, labels) = self
                         .plan_video(bytes, tokenizer)
                         .with_context(|| format!("decode and plan video attachment {item}"))
@@ -491,21 +514,21 @@ impl MuseMediaWorker {
                     Segment::Text(ids) => ids.len(),
                     Segment::Rows { item, .. } => planned[*item].rows(),
                 })
-                .context("Muse media block rows overflow")?;
+                .context("media block rows overflow")?;
         }
         let insertion = prefix.len();
         let rows = insertion
             .checked_add(suffix.len())
             .and_then(|n| n.checked_add(block_rows))
-            .context("Muse media prompt rows overflow")?;
+            .context("media prompt rows overflow")?;
         ensure!(
             !suffix.is_empty() || block_rows > 0 || insertion > 0,
-            "Muse prompt is empty; add text"
+            "media prompt is empty; add text"
         );
         let context = request
             .options
             .effective_context_limit(None, Some(self.context.get()))
-            .context("Muse decoder has no physical context limit")?;
+            .context("media decoder has no physical context limit")?;
         let remaining = context.checked_sub(rows).filter(|&n| n > 0).ok_or(
             crate::ContextLimitError::ExceededPrompt {
                 maximum: context,
@@ -514,7 +537,7 @@ impl MuseMediaWorker {
         )?;
         if reserve_output && request.options.max_new_tokens > remaining {
             return Err(invalid(anyhow::anyhow!(
-                "Muse media prompt has {rows} positions, leaving {remaining} of {context} for generation; lower the requested {} output tokens, shorten the video or use fewer attachments",
+                "media prompt has {rows} positions, leaving {remaining} of {context} for generation; lower the requested {} output tokens, shorten the video or use fewer attachments",
                 request.options.max_new_tokens
             )));
         }
@@ -523,7 +546,7 @@ impl MuseMediaWorker {
         request.prompt = crate::GeneratePrompt::TokenIds([prefix, suffix].concat());
         Ok((
             rows,
-            MuseTurn {
+            ProjectedMediaTurn {
                 worker: self,
                 media: planned,
                 interior,
@@ -534,7 +557,7 @@ impl MuseMediaWorker {
     }
 }
 
-impl MuseTurn<'_> {
+impl ProjectedMediaTurn<'_> {
     pub(crate) fn has_media(&self) -> bool {
         !self.media.is_empty()
     }
@@ -556,7 +579,9 @@ impl MuseTurn<'_> {
                     shape,
                     values,
                 } => {
-                    let built = worker.vision.build_image(*pixels, MUSE_ATTENTION_BYTES)?;
+                    let built = worker
+                        .vision
+                        .build_image(*pixels, PROJECTOR_ATTENTION_BYTES)?;
                     let mut session = self.load(built, *rows, cpu)?;
                     let input = Tensor::from_f32(shape, values)?;
                     vec![self.run(&mut session, &input, *rows)?]
@@ -568,7 +593,7 @@ impl MuseTurn<'_> {
                 } => {
                     let built = worker
                         .vision
-                        .build_video_pair(*pixels, MUSE_ATTENTION_BYTES)?;
+                        .build_video_pair(*pixels, PROJECTOR_ATTENTION_BYTES)?;
                     let mut session = self.load(built, *rows, cpu)?;
                     let shape = [2, 3, pixels.1, pixels.0];
                     pairs
@@ -600,7 +625,7 @@ impl MuseTurn<'_> {
                 cpu,
                 worker.load_limits,
             )
-            .context("load the decoder token table for in-block Muse text")?;
+            .context("load the decoder token table for in-block media text")?;
             let ids = Tensor::from_i64(&[1, text.len()], &text)?;
             let output = run_one(&mut session, &[("token_ids", &ids)], "inputs_embeds")?;
             ensure!(
@@ -629,7 +654,7 @@ impl MuseTurn<'_> {
         }
         ensure!(
             block.len() == self.block_rows * width,
-            "assembled Muse feature block has {} values, expected {} rows of width {width}",
+            "assembled media feature block has {} values, expected {} rows of width {width}",
             block.len(),
             self.block_rows
         );
@@ -639,7 +664,7 @@ impl MuseTurn<'_> {
             Tensor::from_f32(&[self.block_rows, width], &block)?
         };
         let features =
-            crate::pipeline::native_tensor_to_value("muse_media", "image_features", features)?;
+            crate::pipeline::native_tensor_to_value("projected_media", "image_features", features)?;
         request.inputs.extend([
             ("image.features".into(), features),
             (
@@ -658,7 +683,7 @@ impl MuseTurn<'_> {
     ) -> anyhow::Result<nxrt_session::InferenceSession> {
         ensure!(
             built.patch_rows == rows && built.projected_width == self.worker.width,
-            "Muse projector emits [{}, {}] but the planned grid and decoder need [{rows}, {}]; use the matching 1.5 companion",
+            "media projector emits [{}, {}] but the planned grid and decoder need [{rows}, {}]; use the mmproj that matches this decoder",
             built.patch_rows,
             built.projected_width,
             self.worker.width
@@ -669,7 +694,7 @@ impl MuseTurn<'_> {
             cpu,
             self.worker.load_limits,
         )
-        .context("load the exact-rectangle Muse CPU projector")
+        .context("load the exact-rectangle CPU media projector")
     }
 
     fn run(
@@ -682,16 +707,16 @@ impl MuseTurn<'_> {
         let width = self.worker.width;
         ensure!(
             output.dtype == DataType::Float32 && output.shape == [rows, width],
-            "Muse projector returned {:?} {:?}; the planned grid requires Float32 [{rows}, {width}]",
+            "media projector returned {:?} {:?}; the planned grid requires Float32 [{rows}, {width}]",
             output.dtype,
             output.shape
         );
         let values = output
             .try_as_slice_f32()
-            .context("Muse projector must return Host Float32 features")?;
+            .context("media projector must return Host Float32 features")?;
         ensure!(
             values.iter().all(|v| v.is_finite()),
-            "Muse projector returned nonfinite features; use a valid attachment and the matching projector"
+            "media projector returned nonfinite features; use a valid attachment and the matching projector"
         );
         Ok(values.to_vec())
     }

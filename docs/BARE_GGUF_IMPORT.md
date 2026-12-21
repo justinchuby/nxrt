@@ -209,8 +209,11 @@ the stored size; they are scaled only for a non-square pixel aspect ratio,
 with the same filter as llama.cpp.
 
 Loading a decoder with a `muse-glimmer-1.5` `mmproj` prepares an explicit
-Native CPU media worker. Each image or video is compiled for its exact
-rectangle and projected on the CPU. The interior delimiters and timestamps are
+Native CPU projected-media worker. The projector declares its capability as a
+`ProjectedMediaProfile` (limits, prompt tokens, video pooling and frame-pair
+label); the Engine, CLI and HTTP APIs read that profile and name no model.
+Each image or video is compiled for its exact rectangle and projected on the
+CPU. The interior delimiters and timestamps are
 embedded with the decoder's own token table, and the whole run is spliced as one
 contiguous feature block with sequential positions. Media turns are buffered
 and stateless. They reject sessions, streaming, tools, speculation (including
@@ -218,10 +221,12 @@ DFlash) and retained prefixes. A model loaded this way accepts only these
 entry points, including for text-only turns; ordinary generation is refused
 with an error that names them.
 
-- **Library:** render with `PreparedModel::prepare_muse_chat_prompt` using
-  typed `TemplateContentPart::Image` and `TemplateContentPart::Video {}` parts.
-  Then call `Engine::generate_muse_media_cpu` with
-  `MuseMediaInput::{Image, Video}` bytes in `media_kinds()` order.
+- **Library:** `PreparedModel::projected_media_capabilities()` reports the
+  declared image/video support. Render with
+  `PreparedModel::prepare_media_chat_prompt` using typed
+  `TemplateContentPart::Image` and `TemplateContentPart::Video {}` parts. Then
+  call `Engine::generate_projected_media_cpu` with
+  `EncodedMedia::{Image, Video}` bytes in `media_kinds()` order.
 - **CLI:**
   `nxrt generate model.gguf "describe" --mmproj mmproj.gguf --image a.png --video clip.mp4 --video-codec-dir <ffmpeg-bin>`.
   The prompt lists all `--image` files, then all `--video` files, then the
@@ -235,7 +240,8 @@ with an error that names them.
   Each value is an HTTP(S) URL, a `data:image/…;base64,` or
   `data:video/…;base64,` URI, or raw base64. All attachments share the
   20 MB encoded budget. Requests must use `stream=false` and no session.
-  Video parts on any other model are rejected.
+  Video parts are rejected unless the loaded mmproj declares video
+  projection.
 
 Without `--video-codec-dir`, images and text still work, and video requests
 fail with an error naming the flag.
@@ -243,9 +249,8 @@ fail with an error naming the flag.
 **Status:** the projector graph is exercised by a synthetic scalar oracle
 (`crates/nxrt-mobius/tests/gguf_muse_glimmer_vision.rs`). Preprocessing is
 covered by Pillow 13 Lanczos reference values and the sampling, grid and
-FFmpeg frame-accounting unit tests. The Engine, CLI and HTTP binding has
-compiled only through formatting checks, and has not yet run against real
-weights. Real-weight image and video acceptance on the four published
+FFmpeg frame-accounting unit tests. The Engine, CLI and HTTP binding has not
+yet been compiled or run against real weights. Real-weight image and video acceptance on the four published
 projectors (Unsloth BF16/Q4_K_M/Q8_0 and Meta INT4) against `llama-mtmd-cli`
 b13581 is still pending.
 

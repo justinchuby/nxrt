@@ -6,7 +6,7 @@ use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{
     MmprojFrontend,
-    clip::{self, BuildOptions, MUSE_GLIMMER_1_5, MuseGlimmerMediaContract},
+    clip::{self, BuildOptions, MUSE_GLIMMER_1_5},
     mmproj_frontend,
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
@@ -404,8 +404,23 @@ fn image_and_ordered_video_pair_match_scalar_oracle() {
     let mapped = map(weights.container(MUSE_GLIMMER_1_5, &[]));
     let index = mapped.source.gguf_index().unwrap();
     assert_eq!(mmproj_frontend(&index).unwrap(), MmprojFrontend::Vision);
-    let vision = clip::resolve_muse_glimmer(&index, opts()).unwrap();
-    assert_eq!(vision.contract, MuseGlimmerMediaContract::V1_5);
+    let vision = clip::resolve_media_projector(&index, opts())
+        .unwrap()
+        .expect("muse-glimmer-1.5 declares a per-input media projector");
+    let profile = vision.profile;
+    assert_eq!(
+        (
+            profile.contract.image_max_tokens,
+            profile.contract.video_max_pair_tokens,
+            profile.contract.video_max_frames,
+            profile.video_pool,
+        ),
+        (1024, 256, 600, 2)
+    );
+    assert_eq!(
+        (profile.prompt.image_marker, profile.prompt.video_marker),
+        ("<|patch|>", "<|video|>")
+    );
     assert_eq!(
         (vision.image_unit_pixels(), vision.video_unit_pixels()),
         (2, 4)
@@ -463,7 +478,7 @@ fn muse_glimmer_geometry_and_selector_errors_are_actionable() {
         Err(e) => e.to_string(),
     };
     let fixed = clip::build(&index, opts()).err().unwrap().to_string();
-    assert!(fixed.contains("resolve_muse_glimmer"), "{fixed}");
+    assert!(fixed.contains("resolve_media_projector"), "{fixed}");
 
     let vision = clip::resolve_muse_glimmer(&index, opts()).unwrap();
     let odd = error(vision.build_image((5, 4), BUDGET));
@@ -478,6 +493,12 @@ fn muse_glimmer_geometry_and_selector_errors_are_actionable() {
 
     let legacy = map(weights.container("muse-glimmer", &[]));
     let legacy_index = legacy.source.gguf_index().unwrap();
+    assert!(
+        clip::resolve_media_projector(&legacy_index, opts())
+            .unwrap()
+            .is_none(),
+        "legacy muse-glimmer is not a selector alias"
+    );
     let selector = clip::resolve_muse_glimmer(&legacy_index, opts())
         .err()
         .unwrap()

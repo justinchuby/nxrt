@@ -19,7 +19,7 @@ struct NativePipelineInvocation<'a> {
 enum WindowedInput<'a> {
     Image(crate::multimodal::windowed_image::WindowedTurnFeatures<'a>),
     Audio(crate::multimodal::windowed_audio::AudioTurn<'a>),
-    Muse(crate::multimodal::muse_media::MuseTurn<'a>),
+    ProjectedMedia(crate::multimodal::projected_media::ProjectedMediaTurn<'a>),
 }
 
 impl NativePipelineCache {
@@ -597,17 +597,17 @@ impl Engine {
         )
     }
 
-    /// Run one stateless Muse Glimmer 1.5 request whose prompt came from
-    /// [`crate::PreparedModel::prepare_muse_chat_prompt`]. `media` supplies
-    /// encoded images and videos in the prompt's typed-slot order; the CPU
-    /// projector expands each slot to its exact feature rows.
-    pub fn generate_muse_media_cpu(
+    /// Run one stateless request whose prompt came from
+    /// [`crate::PreparedModel::prepare_media_chat_prompt`]. `media` supplies
+    /// encoded images and videos in the prompt's typed-slot order; the
+    /// declared CPU projector expands each slot to its exact feature rows.
+    pub fn generate_projected_media_cpu(
         &mut self,
         request: GenerateRequest,
-        media: &[crate::multimodal::muse_media::MuseMediaInput],
+        media: &[crate::multimodal::projected_media::EncodedMedia],
         control: Option<crate::GenerationControl>,
     ) -> anyhow::Result<GenerateResult> {
-        self.generate_muse_media_cpu_inner(
+        self.generate_projected_media_cpu_inner(
             request,
             media,
             control,
@@ -616,14 +616,14 @@ impl Engine {
         )
     }
 
-    /// [`Self::generate_muse_media_cpu`] with token streaming.
-    pub fn generate_muse_media_cpu_with_callback(
+    /// [`Self::generate_projected_media_cpu`] with token streaming.
+    pub fn generate_projected_media_cpu_with_callback(
         &mut self,
         request: GenerateRequest,
-        media: &[crate::multimodal::muse_media::MuseMediaInput],
+        media: &[crate::multimodal::projected_media::EncodedMedia],
         callback: &mut GenerateTokenCallback<'_>,
     ) -> anyhow::Result<GenerateResult> {
-        self.generate_muse_media_cpu_inner(
+        self.generate_projected_media_cpu_inner(
             request,
             media,
             None,
@@ -636,24 +636,23 @@ impl Engine {
         )
     }
 
-    pub(crate) fn generate_muse_media_cpu_inner(
+    pub(crate) fn generate_projected_media_cpu_inner(
         &mut self,
         mut request: GenerateRequest,
-        media: &[crate::multimodal::muse_media::MuseMediaInput],
+        media: &[crate::multimodal::projected_media::EncodedMedia],
         control: Option<crate::GenerationControl>,
         reserve_output: bool,
         callbacks: crate::ServingCallbacks<'_>,
     ) -> anyhow::Result<GenerateResult> {
         self.workflow.require_execution_admitted()?;
-        let prepared = self
-            ._prepared_model
-            .clone()
-            .context("missing prepared Muse Glimmer model")?;
+        let prepared = self._prepared_model.clone().context(
+            "projected media generation has no prepared model; load the decoder with its mmproj",
+        )?;
         let imported = prepared
             .import()
-            .context("Muse Glimmer media needs the original paired GGUF sources")?;
-        let worker = imported.muse_media.as_ref().context(
-            "Muse Glimmer media requires a decoder loaded with its muse-glimmer-1.5 mmproj",
+            .context("projected media needs the original paired GGUF sources")?;
+        let worker = imported.projected_media.as_ref().context(
+            "projected media requires a decoder loaded with an mmproj that declares per-input image and video projection",
         )?;
         request.options.validate()?;
         self.validate_adapter_request(&request.options)?;
@@ -663,12 +662,12 @@ impl Engine {
                 None | Some(SpeculativeMode::None)
             ) && request.options.num_speculative_tokens.is_none()
                 && request.options.semantic_prefix_len.is_none(),
-            "Muse Glimmer media turns are stateless and cannot use speculation or a retained semantic prefix"
+            "projected media turns are stateless and cannot use speculation or a retained semantic prefix; disable speculative_mode and omit semantic_prefix_len"
         );
         anyhow::ensure!(
             self.native_active_session.is_none()
                 || self.native_active_session == self.native_default_session,
-            "Muse Glimmer media cannot replace an active named decoder owner"
+            "projected media cannot replace an active named decoder owner; close the named session first"
         );
         if let Some(control) = &control {
             control.check(crate::GenerationBoundary::BeforeWorkflowNode)?;
@@ -684,7 +683,7 @@ impl Engine {
             Some(NativePipelineInvocation {
                 request: PipelineGenerateRequest::new(request),
                 cache: NativePipelineCache::StatelessMediaHost,
-                windowed: Some((prompt_rows, WindowedInput::Muse(turn))),
+                windowed: Some((prompt_rows, WindowedInput::ProjectedMedia(turn))),
             }),
         )
     }
@@ -1122,13 +1121,13 @@ impl Engine {
                             .inputs
                             .insert("image.features".into(), worker.project(image, cpu)?);
                     }
-                    WindowedInput::Muse(muse) => {
-                        if muse.has_media()
+                    WindowedInput::ProjectedMedia(turn) => {
+                        if turn.has_media()
                             && let Some(control) = control
                         {
                             control.check(crate::GenerationBoundary::BeforeImageProjection)?;
                         }
-                        muse.project(&cpu()?, request)?;
+                        turn.project(&cpu()?, request)?;
                     }
                     WindowedInput::Audio(audio) => {
                         if let Some(control) = control {

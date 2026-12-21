@@ -358,18 +358,19 @@ fn attach_windowed_span(
     )
 }
 
-/// Muse Glimmer 1.5: the worker supplies one contiguous Float32 feature block
-/// and its insertion row; the ordinary splice keeps sequential 1D positions.
-pub(super) fn attach_muse_media(
+/// Per-input media projection: the worker supplies one contiguous Float32
+/// feature block and its insertion row; the ordinary splice keeps sequential
+/// 1D positions.
+pub(super) fn attach_projected_media(
     imported: &mut PreparedImport,
     decoder: nxrt_mobius::gguf::BuiltModel,
     metadata_document: serde_json::Value,
-    worker: crate::multimodal::muse_media::MuseMediaWorker,
+    worker: crate::multimodal::projected_media::ProjectedMediaWorker,
     config: &EngineConfig,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         decoder.decoder.sequence_source == Some(SequenceInputKind::InputsEmbeds),
-        "Muse Glimmer media requires the already built InputsEmbeds task; load the decoder with its mmproj"
+        "per-input media projection requires the already built InputsEmbeds task; load the decoder with its mmproj"
     );
     let hidden = decoder.input_embedding.logical_shape[1];
     let limits = nxrt_mobius::builder::Limits {
@@ -481,7 +482,7 @@ pub(super) fn attach_muse_media(
             WorkflowStep::Loop { carried, .. } => Some(carried),
             _ => None,
         })
-        .context("Muse decoder lost its declared generation loop")?;
+        .context("media decoder lost its declared generation loop")?;
     carried.push(WorkflowCarry {
         cell: "image.position".into(),
         initial: None,
@@ -513,7 +514,7 @@ pub(super) fn attach_muse_media(
         serde_json::Map::new(),
         config,
     )?;
-    imported.muse_media = Some(worker);
+    imported.projected_media = Some(worker);
     Ok(())
 }
 

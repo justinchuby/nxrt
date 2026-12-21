@@ -149,8 +149,8 @@ impl Engine {
             "windowed CPU worker does not accept application workflow inputs or ordinary generation; use generate_windowed_cpu for an Engine-bound request"
         );
         anyhow::ensure!(
-            imported.is_none_or(|imported| imported.muse_media.is_none()),
-            "Muse Glimmer media model does not accept application workflow inputs or ordinary generation; render with prepare_muse_chat_prompt and use generate_muse_media_cpu"
+            imported.is_none_or(|imported| imported.projected_media.is_none()),
+            "a model loaded with a per-input media projector does not accept application workflow inputs or ordinary generation; render with prepare_media_chat_prompt and use generate_projected_media_cpu"
         );
         Ok(())
     }

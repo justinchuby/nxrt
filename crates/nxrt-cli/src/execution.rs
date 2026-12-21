@@ -104,8 +104,12 @@ pub(super) struct Backend {
     multimodal: Option<MultimodalSpecs>,
     generation_defaults: Option<GenerationDefaults>,
     prompt_template_source: PromptTemplateSource,
-    /// A GGUF decoder paired with a Muse Glimmer 1.5 image/video projector.
-    muse: Option<std::sync::Arc<nxrt_engine::PreparedModel>>,
+    /// A GGUF decoder paired with a per-input image/video projector, and the
+    /// media kinds that projector declares.
+    projected_media: Option<(
+        std::sync::Arc<nxrt_engine::PreparedModel>,
+        nxrt_engine::multimodal::projected_media::MediaInputCapabilities,
+    )>,
 }
 
 impl Backend {
@@ -120,9 +124,9 @@ impl Backend {
                 nxrt_engine::ModelLoadControl::uncancelled(),
             )?;
             let template = prepared.chat_template().cloned();
-            let muse = prepared
-                .has_muse_media_worker()
-                .then(|| std::sync::Arc::clone(&prepared));
+            let projected_media = prepared
+                .projected_media_capabilities()
+                .map(|capabilities| (std::sync::Arc::clone(&prepared), capabilities));
             let engine = Engine::from_prepared(prepared, config)?;
             return Ok(Self {
                 engine,
@@ -131,7 +135,7 @@ impl Backend {
                 multimodal: None,
                 generation_defaults: None,
                 prompt_template_source: PromptTemplateSource::Prepared(template),
-                muse,
+                projected_media,
             });
         }
         let audio_decode_limits = config.audio_decode_limits;
@@ -153,7 +157,7 @@ impl Backend {
                     multimodal: Some(setup.multimodal),
                     generation_defaults: setup.generation_defaults,
                     prompt_template_source: PromptTemplateSource::Package,
-                    muse: None,
+                    projected_media: None,
                 })
             }
             None => Ok(Self {
@@ -163,7 +167,7 @@ impl Backend {
                 multimodal: None,
                 generation_defaults: None,
                 prompt_template_source: PromptTemplateSource::Package,
-                muse: None,
+                projected_media: None,
             }),
         }
     }
@@ -335,14 +339,18 @@ impl Backend {
         turn: TurnInput,
         callback: &mut GenerateTokenCallback<'_>,
     ) -> anyhow::Result<GenerateResult> {
-        if let Some(model) = self.muse.clone() {
-            return self.generate_muse(&model, turn, callback);
-        }
         anyhow::ensure!(
-            turn.videos.is_empty(),
-            "What: --video was given, but the loaded model has no video projector. \
-             How: load a GGUF decoder with a video-capable --mmproj (Muse Glimmer 1.5) and --video-codec-dir, or remove --video."
+            turn.videos.is_empty()
+                || self
+                    .projected_media
+                    .as_ref()
+                    .is_some_and(|(_, capabilities)| capabilities.video),
+            "What: --video was given, but the loaded model's mmproj does not declare video projection. \
+             How: load a GGUF decoder with a video-capable --mmproj and --video-codec-dir, or remove --video."
         );
+        if let Some((model, _)) = self.projected_media.clone() {
+            return self.generate_projected_media(&model, turn, callback);
+        }
         multimodal::admit_attachments(
             self.multimodal(),
             "the loaded model",
@@ -382,40 +390,41 @@ impl Backend {
 }
 
 impl Backend {
-    /// Muse Glimmer 1.5: render one user message with typed image and video
-    /// parts through the original template; the Engine expands each slot.
-    fn generate_muse(
+    /// Per-input media projector: render one user message with typed image
+    /// and video parts through the original template; the Engine expands each
+    /// slot.
+    fn generate_projected_media(
         &mut self,
         model: &std::sync::Arc<nxrt_engine::PreparedModel>,
         turn: TurnInput,
         callback: &mut GenerateTokenCallback<'_>,
     ) -> anyhow::Result<GenerateResult> {
-        use nxrt_engine::multimodal::muse_media::MuseMediaInput;
+        use nxrt_engine::multimodal::projected_media::EncodedMedia;
         use nxrt_model_io::{ChatMessage, TemplateContent, TemplateContentPart};
         anyhow::ensure!(
             turn.audio.is_empty(),
-            "What: --audio was given, but Muse Glimmer 1.5 has no audio projector. How: remove --audio."
+            "What: --audio was given, but the loaded image/video projector has no audio input. How: remove --audio."
         );
         let mut parts = Vec::new();
         let mut media = Vec::new();
         for path in &turn.images {
             parts.push(TemplateContentPart::Image);
-            media.push(MuseMediaInput::Image(read_attachment(path, "image")?));
+            media.push(EncodedMedia::Image(read_attachment(path, "image")?));
         }
         for path in &turn.videos {
             parts.push(TemplateContentPart::Video {});
-            media.push(MuseMediaInput::Video(read_attachment(path, "video")?));
+            media.push(EncodedMedia::Video(read_attachment(path, "video")?));
         }
         parts.push(TemplateContentPart::Text {
             text: turn.user_text,
         });
         let mut message = ChatMessage::user(String::new());
         message.content = TemplateContent::Parts(parts);
-        let prompt = model.prepare_muse_chat_prompt(
+        let prompt = model.prepare_media_chat_prompt(
             &[message],
             nxrt_engine::transcription::generative::PromptLimits::default().template,
         )?;
-        self.engine.generate_muse_media_cpu_with_callback(
+        self.engine.generate_projected_media_cpu_with_callback(
             GenerateRequest {
                 prompt: GeneratePrompt::TokenIds(prompt.token_ids().to_vec()),
                 options: turn.options,

@@ -549,39 +549,47 @@ impl PreparedModel {
         )
     }
 
-    /// Whether this model was paired with a Muse Glimmer 1.5 image/video projector.
-    pub fn has_muse_media_worker(&self) -> bool {
+    /// Media kinds this model's per-input media projector declares, or `None`
+    /// when no such projector was paired with the decoder.
+    pub fn projected_media_capabilities(
+        &self,
+    ) -> Option<crate::multimodal::projected_media::MediaInputCapabilities> {
         self.import()
-            .is_some_and(|imported| imported.muse_media.is_some())
+            .and_then(|imported| imported.projected_media.as_ref())
+            .map(crate::multimodal::projected_media::ProjectedMediaWorker::capabilities)
     }
 
-    /// Render typed text, image and video parts with the original Muse
-    /// template. Supply the encoded attachments in
-    /// [`PreparedMuseChatPrompt::media_kinds`] order when generating.
-    pub fn prepare_muse_chat_prompt(
+    /// Render typed text, image and video parts with the original template.
+    /// Supply the encoded attachments in
+    /// [`PreparedMediaChatPrompt::media_kinds`] order when generating.
+    ///
+    /// [`PreparedMediaChatPrompt::media_kinds`]: crate::multimodal::projected_media::PreparedMediaChatPrompt::media_kinds
+    pub fn prepare_media_chat_prompt(
         self: &Arc<Self>,
         messages: &[nxrt_model_io::ChatMessage],
         limits: nxrt_model_io::TemplateLimits,
-    ) -> anyhow::Result<crate::multimodal::muse_media::PreparedMuseChatPrompt> {
+    ) -> anyhow::Result<crate::multimodal::projected_media::PreparedMediaChatPrompt> {
         let imported = self
             .import()
-            .context("Muse media chat requires the original GGUF decoder and its mmproj")?;
+            .context("media chat requires the original GGUF decoder and its mmproj")?;
         let worker = imported
-            .muse_media
+            .projected_media
             .as_ref()
-            .context("Muse media chat requires a decoder paired with a muse-glimmer-1.5 mmproj")?;
+            .context("media chat requires a decoder paired with an mmproj that declares per-input image and video projection")?;
         let template = imported
             .chat_template
             .as_ref()
-            .context("Muse media chat requires the original decoder-owned chat template")?;
+            .context("media chat requires the original decoder-owned chat template")?;
         let (tokens, slots, rendered) =
             worker.prepare_chat_prompt(template, &imported.tokenizer, messages, limits)?;
-        Ok(crate::multimodal::muse_media::PreparedMuseChatPrompt {
-            model: Arc::clone(self),
-            tokens,
-            slots,
-            rendered,
-        })
+        Ok(
+            crate::multimodal::projected_media::PreparedMediaChatPrompt {
+                model: Arc::clone(self),
+                tokens,
+                slots,
+                rendered,
+            },
+        )
     }
 
     pub fn model_directory(&self) -> &ModelDirectory {
@@ -1183,7 +1191,7 @@ pub(crate) struct PreparedImport {
     pub(super) audio_geometry: Option<PreparedAudioGeometry>,
     pub(super) windowed_image: Option<crate::multimodal::windowed_image::WindowedImageWorker>,
     pub(super) windowed_audio: Option<crate::multimodal::windowed_audio::WindowedAudioWorker>,
-    pub(super) muse_media: Option<crate::multimodal::muse_media::MuseMediaWorker>,
+    pub(super) projected_media: Option<crate::multimodal::projected_media::ProjectedMediaWorker>,
     fixed_attention: bool,
     pub(super) residuals: Vec<nxrt_ir::ValueId>,
     kv_storage: super::KvStoragePlan,
@@ -1690,7 +1698,7 @@ impl PreparedImport {
                 audio_geometry: None,
                 windowed_image: None,
                 windowed_audio: None,
-                muse_media: None,
+                projected_media: None,
                 adapter_product: None,
                 directory,
                 metadata,
@@ -1774,7 +1782,7 @@ impl PreparedImport {
                 audio_geometry: None,
                 windowed_image: None,
                 windowed_audio: None,
-                muse_media: None,
+                projected_media: None,
                 adapter_product: None,
                 directory,
                 metadata,
@@ -2048,7 +2056,7 @@ impl PreparedImport {
             audio_geometry: None,
             windowed_image: None,
             windowed_audio: None,
-            muse_media: None,
+            projected_media: None,
             adapter_product,
             directory,
             metadata,
@@ -2124,32 +2132,31 @@ impl PreparedImport {
                 match frontend
                     .context("ordinary paired GGUF load lost its admitted mmproj frontend")?
                 {
-                    gguf::MmprojFrontend::Vision
-                        if gguf::clip::is_muse_glimmer_1_5(&group.index().index) =>
-                    {
-                        let worker = crate::multimodal::muse_media::MuseMediaWorker::new(
+                    gguf::MmprojFrontend::Vision => {
+                        match crate::multimodal::projected_media::ProjectedMediaWorker::for_declared_projector(
                             &group,
                             &imported.tokenizer,
                             &product,
-                            imported.keyed_files.clone(),
+                            &imported.keyed_files,
                             config,
-                        )?;
-                        super::prepared_image::attach_muse_media(
-                            &mut imported,
-                            product,
-                            metadata_document,
-                            worker,
-                            config,
-                        )?
+                        )? {
+                            Some(worker) => super::prepared_image::attach_projected_media(
+                                &mut imported,
+                                product,
+                                metadata_document,
+                                worker,
+                                config,
+                            )?,
+                            None => super::prepared_image::attach(
+                                &mut imported,
+                                product,
+                                metadata_document,
+                                &group,
+                                config,
+                                control,
+                            )?,
+                        }
                     }
-                    gguf::MmprojFrontend::Vision => super::prepared_image::attach(
-                        &mut imported,
-                        product,
-                        metadata_document,
-                        &group,
-                        config,
-                        control,
-                    )?,
                     gguf::MmprojFrontend::Audio => super::prepared_image::attach_audio(
                         &mut imported,
                         product,

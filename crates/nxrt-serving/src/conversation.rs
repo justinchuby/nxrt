@@ -409,8 +409,8 @@ pub struct SubmittedChat {
     pub placement: Option<SessionPlacement>,
 }
 
-/// Ordinary Chat usage is known before dispatch. The explicit audio and Muse
-/// media workers supply their physical count only from the completed
+/// Ordinary Chat usage is known before dispatch. The explicit audio and
+/// projected media workers supply their physical count only from the completed
 /// stateless turn.
 #[derive(Clone, Copy)]
 pub enum ChatPromptUsage {
@@ -477,33 +477,37 @@ pub async fn submit_chat(
             "single-window CPU audio chat is buffered and stateless; set stream=false and omit session and slot selection"
         ).into());
     }
-    let muse_model = handle
-        .prepared_model
-        .as_ref()
-        .filter(|model| model.has_muse_media_worker());
-    if muse_model.is_none() && !request.video_urls().is_empty() {
+    let media_model = handle.prepared_model.as_ref().and_then(|model| {
+        model
+            .projected_media_capabilities()
+            .map(|capabilities| (model, capabilities))
+    });
+    if !request.video_urls().is_empty()
+        && !media_model.is_some_and(|(_, capabilities)| capabilities.video)
+    {
         return Err(InputError::invalid_request(
-            "video input requires a model with a video projector (Muse Glimmer 1.5 with its mmproj); remove the video parts or load a video-capable model"
+            "video input requires a model whose mmproj declares video projection; remove the input_video/video_url parts or load a decoder with a video-capable --mmproj"
         ).into());
     }
-    if muse_model.is_some()
+    let media_model = media_model.map(|(model, _)| model);
+    if media_model.is_some()
         && (request.stream
             || delivery != GenerationDelivery::Buffered
             || client_session_id.is_some()
             || worker.is_some())
     {
         return Err(InputError::invalid_request(
-            "Muse Glimmer media chat is buffered and stateless; set stream=false and omit session and slot selection"
+            "projected image/video chat is buffered and stateless; set stream=false and omit session and slot selection"
         ).into());
     }
-    let stateless_media = audio_model.is_some() || muse_model.is_some();
+    let stateless_media = audio_model.is_some() || media_model.is_some();
     let PreparedChatInput {
         prepared,
         pipeline_input,
     } = if let Some(model) = audio_model {
         prompt::prepare_windowed_audio_chat_input(request, handle, config, model, budget)?
-    } else if let Some(model) = muse_model {
-        prompt::prepare_muse_chat_input(request, handle, config, model, budget).await?
+    } else if let Some(model) = media_model {
+        prompt::prepare_projected_media_chat_input(request, handle, config, model, budget).await?
     } else {
         prompt::prepare_chat_input(
             request,

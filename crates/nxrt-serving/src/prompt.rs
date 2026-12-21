@@ -514,11 +514,11 @@ pub(crate) fn prepare_windowed_audio_chat_input(
     })
 }
 
-/// Muse Glimmer 1.5: render typed image and video parts with the original
-/// template, then fetch each attachment in slot order. The Engine decodes,
-/// projects and expands the slots; the physical prompt count is reported by
-/// the completed turn.
-pub(crate) async fn prepare_muse_chat_input(
+/// Per-input media projector: render typed image and video parts with the
+/// original template, then fetch each attachment in slot order. The Engine
+/// decodes, projects and expands the slots; the physical prompt count is
+/// reported by the completed turn.
+pub(crate) async fn prepare_projected_media_chat_input(
     request: &ChatCompletionRequest,
     handle: &ModelHandle,
     config: &RuntimeConfig,
@@ -526,7 +526,7 @@ pub(crate) async fn prepare_muse_chat_input(
     output_budget: usize,
 ) -> Result<PreparedChatInput, InputError> {
     use crate::types::{ChatMessageContent, ChatMessageContentPart};
-    use nxrt_engine::multimodal::muse_media::MuseMediaInput;
+    use nxrt_engine::multimodal::projected_media::EncodedMedia;
     use nxrt_model_io::{TemplateContent, TemplateContentPart, TemplateLimits};
     if !request.input_audio().is_empty()
         || request.tools.is_some()
@@ -539,11 +539,11 @@ pub(crate) async fn prepare_muse_chat_input(
         || request.reasoning_effort.is_some()
     {
         return Err(InputError::invalid_request(
-            "Muse Glimmer media chat accepts text, image_url and input_video/video_url parts with the original default-generation template; omit audio, tools, speculation, continuation, reasoning_effort and template overrides",
+            "projected image/video chat accepts text, image_url and input_video/video_url parts with the original default-generation template; omit audio, tools, speculation, continuation, reasoning_effort and template overrides",
         ));
     }
     let invalid =
-        |error| InputError::invalid_request(format!("prepare Muse Glimmer media chat: {error:#}"));
+        |error| InputError::invalid_request(format!("prepare image/video chat: {error:#}"));
     let mut sources = Vec::new();
     let messages = request
         .messages
@@ -568,7 +568,7 @@ pub(crate) async fn prepare_muse_chat_input(
                             }
                             ChatMessageContentPart::InputAudio { .. }
                             | ChatMessageContentPart::ToolReference { .. } => Err(anyhow::anyhow!(
-                                "Muse Glimmer media chat has no audio or tool_reference contract; remove those parts"
+                                "projected image/video chat has no audio or tool_reference contract; remove those parts"
                             )),
                         })
                         .collect::<anyhow::Result<Vec<_>>>()?,
@@ -579,7 +579,7 @@ pub(crate) async fn prepare_muse_chat_input(
         .collect::<anyhow::Result<Vec<_>>>()
         .map_err(invalid)?;
     let prompt = model
-        .prepare_muse_chat_prompt(
+        .prepare_media_chat_prompt(
             &messages,
             TemplateLimits {
                 max_output_bytes: config.max_transcription_prompt_bytes,
@@ -626,14 +626,14 @@ pub(crate) async fn prepare_muse_chat_input(
         .map_err(invalid)?;
         remaining -= bytes.len();
         media.push(if video {
-            MuseMediaInput::Video(bytes)
+            EncodedMedia::Video(bytes)
         } else {
-            MuseMediaInput::Image(bytes)
+            EncodedMedia::Image(bytes)
         });
     }
     Ok(PreparedChatInput {
         prepared,
-        pipeline_input: Some(nxrt_engine::GenerationMedia::MuseCpu {
+        pipeline_input: Some(nxrt_engine::GenerationMedia::ProjectedCpu {
             prompt: Box::new(prompt),
             media,
             reserve_output: request.requested_output_budget().is_some(),
