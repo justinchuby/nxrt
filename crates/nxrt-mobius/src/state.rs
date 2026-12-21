@@ -10,11 +10,11 @@ pub use hidden::{
     RecurrentLayout, RecurrentOptions, RecurrentOutput,
 };
 pub use rng::{PhiloxSeed, RngState};
-pub(crate) use sequence::ModelReplacement;
 pub use sequence::{
     ConvHistory, ConvHistorySpec, LinearAttentionInputs, LinearAttentionOptions,
     LinearAttentionOutput, LinearAttentionUpdate, RecurrentState, RecurrentStateSpec, StateNames,
 };
+pub(crate) use sequence::{ModelReplacement, ModelSlot};
 pub(crate) use sequence::{emit_causal_conv, emit_linear_attention, history_width};
 pub use window::{WindowOutput, WindowSpec, WindowState, WindowTail};
 

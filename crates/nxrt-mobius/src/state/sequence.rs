@@ -50,7 +50,34 @@ pub(super) fn fixed_port(
 
 /// Model-local replacement not represented by KV, convolution or a matrix
 /// recurrence, e.g. a coordinate history or a strided audio filter overlap.
-pub(crate) struct ModelReplacement(Edge<1>);
+pub(crate) struct ModelReplacement<const N: usize = 1>(Edge<N>);
+
+pub(crate) struct ModelSlot(Port);
+
+impl ModelSlot {
+    pub(crate) fn float(layer: usize, role: &str, shape: Shape) -> Self {
+        Self::new(
+            layer,
+            role,
+            shape,
+            DataType::Float32,
+            ScalarValue::Float(0.),
+        )
+    }
+
+    fn new(layer: usize, role: &str, shape: Shape, dtype: DataType, seed: ScalarValue) -> Self {
+        let mut port = fixed_port(
+            &format!("past_state.{layer}.{role}"),
+            &format!("present_state.{layer}.{role}"),
+            dtype,
+            shape,
+            Some(0),
+            Some(seed),
+        );
+        port.layer = Some(layer);
+        Self(port)
+    }
+}
 
 impl ModelReplacement {
     pub(crate) fn value(&self) -> &Value {
@@ -58,7 +85,30 @@ impl ModelReplacement {
     }
 }
 
+impl<const N: usize> ModelReplacement<N> {
+    pub(crate) fn values(&self) -> &[Value; N] {
+        &self.0.values
+    }
+}
+
 impl GraphBuilder {
+    pub(crate) fn declare_model_tuple<const N: usize>(
+        &mut self,
+        name: &str,
+        slots: [ModelSlot; N],
+    ) -> Result<ModelReplacement<N>> {
+        self.declare(replacement(name), slots.map(|slot| slot.0))
+            .map(ModelReplacement)
+    }
+
+    pub(crate) fn replace_model_tuple<const N: usize>(
+        &mut self,
+        input: &ModelReplacement<N>,
+        present: [Value; N],
+    ) -> Result<()> {
+        self.bind(&input.0, &input.0.successor(present))
+    }
+
     pub(crate) fn fixed_model_state(
         &mut self,
         names: StateNames<'_>,
@@ -132,7 +182,7 @@ impl GraphBuilder {
         input: &ModelReplacement,
         present: Value,
     ) -> Result<()> {
-        self.bind(&input.0, &input.0.successor([present]))
+        self.replace_model_tuple(input, [present])
     }
 }
 
