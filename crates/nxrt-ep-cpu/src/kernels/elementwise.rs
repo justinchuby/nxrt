@@ -1950,6 +1950,9 @@ pub(super) fn add_dense_fast_path(inputs: &[TensorView], output: &mut TensorMut)
 /// different numeric storage type, while the result always uses this base type.
 trait PowBase: NumericElem {
     fn pow_exponent(self, exponent: f64) -> Self;
+    fn pow_integer(self, exponent: i128) -> Self {
+        self.pow_exponent(exponent as f64)
+    }
 }
 
 // Implement explicitly so f16/bf16 retain their normal f32 compute-and-round path.
@@ -1973,47 +1976,70 @@ impl PowBase for half::bf16 {
         half::bf16::from_f32(self.to_f32().powf(exponent as f32))
     }
 }
+// Integer powers with non-negative integer exponents are computed exactly and
+// wrap at the storage width, like NumPy. Negative and fractional exponents
+// keep the truncated floating-point result.
 macro_rules! impl_pow_int {
     ($($t:ty),* $(,)?) => {$(
         impl PowBase for $t {
             fn pow_exponent(self, exponent: f64) -> Self { (self as f64).powf(exponent) as Self }
+            fn pow_integer(self, exponent: i128) -> Self {
+                let Ok(mut exponent) = u64::try_from(exponent) else {
+                    return self.pow_exponent(exponent as f64);
+                };
+                let mut base = self;
+                let mut result: $t = 1;
+                while exponent != 0 {
+                    if exponent & 1 == 1 {
+                        result = result.wrapping_mul(base);
+                    }
+                    exponent >>= 1;
+                    if exponent != 0 {
+                        base = base.wrapping_mul(base);
+                    }
+                }
+                result
+            }
         }
     )*};
 }
 impl_pow_int!(i8, i16, i32, i64, u8, u16, u32, u64);
 
-fn exponents_as_f64(input: &TensorView) -> Result<Vec<f64>> {
-    macro_rules! dense {
-        ($t:ty) => {
-            to_dense::<$t>(input)?
-                .into_iter()
-                .map(|v| v as f64)
-                .collect()
+enum PowExponents {
+    Float(Vec<f64>),
+    Integer(Vec<i128>),
+}
+
+fn read_pow_exponents(input: &TensorView) -> Result<PowExponents> {
+    macro_rules! float {
+        ($t:ty, $widen:expr) => {
+            PowExponents::Float(to_dense::<$t>(input)?.into_iter().map($widen).collect())
         };
     }
-    match input.dtype {
-        DataType::Float32 => Ok(dense!(f32)),
-        DataType::Float64 => Ok(dense!(f64)),
-        DataType::Float16 => Ok(to_dense::<half::f16>(input)?
-            .into_iter()
-            .map(|v| v.to_f32() as f64)
-            .collect()),
-        DataType::BFloat16 => Ok(to_dense::<half::bf16>(input)?
-            .into_iter()
-            .map(|v| v.to_f32() as f64)
-            .collect()),
-        DataType::Int8 => Ok(dense!(i8)),
-        DataType::Int16 => Ok(dense!(i16)),
-        DataType::Int32 => Ok(dense!(i32)),
-        DataType::Int64 => Ok(dense!(i64)),
-        DataType::Uint8 => Ok(dense!(u8)),
-        DataType::Uint16 => Ok(dense!(u16)),
-        DataType::Uint32 => Ok(dense!(u32)),
-        DataType::Uint64 => Ok(dense!(u64)),
-        dtype => Err(EpError::KernelFailed(format!(
-            "Pow: unsupported exponent dtype {dtype:?}"
-        ))),
+    macro_rules! integer {
+        ($t:ty) => {
+            PowExponents::Integer(to_dense::<$t>(input)?.into_iter().map(i128::from).collect())
+        };
     }
+    Ok(match input.dtype {
+        DataType::Float32 => float!(f32, f64::from),
+        DataType::Float64 => float!(f64, |v| v),
+        DataType::Float16 => float!(half::f16, |v: half::f16| f64::from(v.to_f32())),
+        DataType::BFloat16 => float!(half::bf16, |v: half::bf16| f64::from(v.to_f32())),
+        DataType::Int8 => integer!(i8),
+        DataType::Int16 => integer!(i16),
+        DataType::Int32 => integer!(i32),
+        DataType::Int64 => integer!(i64),
+        DataType::Uint8 => integer!(u8),
+        DataType::Uint16 => integer!(u16),
+        DataType::Uint32 => integer!(u32),
+        DataType::Uint64 => integer!(u64),
+        dtype => {
+            return Err(EpError::KernelFailed(format!(
+                "Pow: unsupported exponent dtype {dtype:?}; use a float or integer exponent"
+            )));
+        }
+    })
 }
 
 fn pow_typed<T: PowBase>(inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
@@ -2023,15 +2049,24 @@ fn pow_typed<T: PowBase>(inputs: &[TensorView], outputs: &mut [TensorMut]) -> Re
         ));
     }
     let base = to_dense::<T>(&inputs[0])?;
-    let exponent = exponents_as_f64(&inputs[1])?;
+    let exponent = read_pow_exponents(&inputs[1])?;
     let out_shape = outputs[0].shape.to_vec();
     let mut values = vec![T::from_f32_scalar(0.0); numel(&out_shape)];
     broadcast_apply(&base, inputs[0].shape, &out_shape, |i, value| {
         values[i] = value
     })?;
-    broadcast_apply(&exponent, inputs[1].shape, &out_shape, |i, value| {
-        values[i] = values[i].pow_exponent(value)
-    })?;
+    match exponent {
+        PowExponents::Float(exponent) => {
+            broadcast_apply(&exponent, inputs[1].shape, &out_shape, |i, value| {
+                values[i] = values[i].pow_exponent(value)
+            })?
+        }
+        PowExponents::Integer(exponent) => {
+            broadcast_apply(&exponent, inputs[1].shape, &out_shape, |i, value| {
+                values[i] = values[i].pow_integer(value)
+            })?
+        }
+    }
     write_dense::<T>(&mut outputs[0], &values)
 }
 
@@ -2806,6 +2841,70 @@ mod tests {
         .execute(&[base.view(), exponent.view()], &mut [out.view_mut()])
         .unwrap();
         assert_eq!(out.to_i64(), vec![8, 9]);
+    }
+
+    #[test]
+    fn pow_integer_exponents_are_exact_and_wrap_at_storage_width() {
+        fn pow(base: &Owned, exponent: &Owned, dtype: DataType) -> Owned {
+            let mut out = Owned::zeros(dtype, base.shape.as_slice());
+            BinaryKernel {
+                op: BinOp::Pow,
+                flops: None,
+            }
+            .execute(&[base.view(), exponent.view()], &mut [out.view_mut()])
+            .unwrap();
+            out
+        }
+        // 3^39 needs 62 bits, which an f64 round trip cannot represent.
+        let base = Owned::i64(&[5], &[3, 2, -3, 2, -1]);
+        let exponent = Owned::i64(&[5], &[39, 64, 3, -1, -3]);
+        assert_eq!(
+            pow(&base, &exponent, DataType::Int64).to_i64(),
+            [3_i64.pow(39), 0, -27, 0, -1]
+        );
+        let base = Owned::i32(&[2], &[2, 46_341]);
+        assert_eq!(
+            pow(&base, &Owned::i32(&[1], &[31]), DataType::Int32).to_i32(),
+            [i32::MIN, 46_341_i32.wrapping_pow(31)]
+        );
+
+        let u64_tensor = |values: &[u64]| Owned {
+            bytes: values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            shape: vec![values.len()],
+            strides: vec![1],
+            dtype: DataType::Uint64,
+        };
+        let large_odd = (1_u64 << 32) + 1;
+        let base = Owned::i64(&[3], &[-1, 1, 0]);
+        assert_eq!(
+            pow(&base, &u64_tensor(&[large_odd; 3]), DataType::Int64).to_i64(),
+            [-1, 1, 0]
+        );
+        let base = Owned::u8(&[3], &[3, 2, 255]);
+        assert_eq!(
+            pow(&base, &Owned::u8(&[3], &[5, 8, 2]), DataType::Uint8).to_u8(),
+            [243, 0, 1]
+        );
+    }
+
+    #[test]
+    fn pow_integer_runs_natively_at_opset_29() {
+        use crate::CpuExecutionProvider;
+        use nxrt_ep_api::ExecutionProvider;
+
+        let ep = CpuExecutionProvider::new().unwrap();
+        let node = Node::new(nxrt_ir::NodeId(0), "Pow", vec![], vec![]);
+        let shapes = [nxrt_ir::static_shape([1]), nxrt_ir::static_shape([1])];
+        let claim = ep.supports_op(&node, 29, &shapes, &[DataType::Int64; 2], &[]);
+        assert!(claim.is_supported(), "{claim:?}");
+        let kernel = ep.get_kernel(&node, &[vec![1], vec![1]], 29).unwrap();
+        let base = Owned::i64(&[1], &[3]);
+        let exponent = Owned::i64(&[1], &[39]);
+        let mut out = Owned::zeros(DataType::Int64, &[1]);
+        kernel
+            .execute(&[base.view(), exponent.view()], &mut [out.view_mut()])
+            .unwrap();
+        assert_eq!(out.to_i64(), [3_i64.pow(39)]);
     }
 
     #[test]
