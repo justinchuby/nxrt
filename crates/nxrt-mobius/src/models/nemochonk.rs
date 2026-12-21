@@ -13,7 +13,7 @@ use crate::{
     state::{
         ConvHistory, ConvHistorySpec, KvCache, KvSpec, LinearAttentionInputs,
         LinearAttentionUpdate, ModelReplacement, RecurrentState, RecurrentStateSpec, StateNames,
-        coalesce_group,
+        coalesce_named_groups,
     },
 };
 use nxrt_ir::{Attribute, DataType, ai_ggml};
@@ -183,18 +183,17 @@ struct MqaState {
 
 enum LayerNext {
     Gdp(ConvHistory, RecurrentState),
-    Mqa(Value, Value, Option<Value>),
+    Mqa(KvCache, Option<Value>),
 }
 
 impl MqaState {
     fn bind(
         &self,
         graph: &mut GraphBuilder,
-        key: Value,
-        value: Value,
+        cache: &KvCache,
         indexer: Option<Value>,
     ) -> Result<()> {
-        graph.bind_causal_kv(&self.cache, key, value)?;
+        graph.kv_output(&self.cache, cache)?;
         match (&self.indexer, indexer) {
             (Some(past), Some(next)) => graph.replace_model_state(past, next),
             (None, None) => Ok(()),
@@ -335,10 +334,8 @@ impl NemoChonk {
         op: &mut OpBuilder<'_>,
         m: &Mqa,
         x: &Value,
-        past_k: &Value,
-        past_v: &Value,
-        past_idx: Option<&Value>,
-    ) -> Result<(Value, Value, Value, Option<Value>)> {
+        state: &MqaState,
+    ) -> Result<(Value, KvCache, Option<Value>)> {
         let h = self.def.attn_heads as i64;
         let d = self.def.attn_dim as i64;
         let split = |op: &mut OpBuilder<'_>, w: &LinearWeights, heads: i64| -> Result<Value> {
@@ -349,11 +346,12 @@ impl NemoChonk {
         let q = split(op, &m.q, h)?;
         let k = split(op, &m.k, 1)?;
         let v = split(op, &m.v, 1)?;
-        let present_k = super::state_ports::append_kv(op, past_k, &k)?;
-        let present_v = super::state_ports::append_kv(op, past_v, &v)?;
-        let causal = nn::sparse_mask::causal(op, past_k, &present_k)?;
-        let (mask, idx) = if let Some(past_idx) = past_idx {
-            let (mask, idx) = self.sparse(op, m, x, past_idx, &causal)?;
+        let next = op.kv_append(&state.cache, &k, &v)?;
+        let [keys, values] = next.operands();
+        let [past_k, _] = state.cache.operands();
+        let causal = nn::sparse_mask::causal(op, past_k, keys)?;
+        let (mask, idx) = if let Some(past_idx) = &state.indexer {
+            let (mask, idx) = self.sparse(op, m, x, past_idx.value(), &causal)?;
             (mask, Some(idx))
         } else {
             (
@@ -361,14 +359,12 @@ impl NemoChonk {
                 None,
             )
         };
-        let keys = present_k.clone();
-        let values = present_v.clone();
         let ctx = op.onnx(
             "Attention",
             &[
                 Input::Value(&q),
-                Input::Value(&keys),
-                Input::Value(&values),
+                Input::Value(keys),
+                Input::Value(values),
                 Input::Value(&mask),
             ],
             &[
@@ -379,7 +375,7 @@ impl NemoChonk {
         let ctx = op.transpose(&ctx, &[0, 2, 1, 3])?;
         let ctx = op.reshape_to(&ctx, &[1, -1, h * d])?;
         let out = self.linear(&m.output)?.forward(op, ctx)?;
-        Ok((out, present_k, present_v, idx))
+        Ok((out, next, idx))
     }
 
     fn gdp(
@@ -760,16 +756,8 @@ impl NemoChonk {
                                 Ok((y, LayerNext::Gdp(nc, ns)))
                             }
                             (Mixer::Mqa(m), LayerPast::Mqa(state)) => {
-                                let [key, value] = state.cache.operands();
-                                let (y, nk, nv, ni) = self.mqa(
-                                    op,
-                                    m,
-                                    &attn,
-                                    key,
-                                    value,
-                                    state.indexer.as_ref().map(ModelReplacement::value),
-                                )?;
-                                Ok((y, LayerNext::Mqa(nk, nv, ni)))
+                                let (y, cache, indexer) = self.mqa(op, m, &attn, state)?;
+                                Ok((y, LayerNext::Mqa(cache, indexer)))
                             }
                             _ => Err(bad(format!("layer {i} mixer and state ports disagree"))),
                         }
@@ -814,8 +802,8 @@ impl NemoChonk {
                     graph.conv_history_output(&conv, &next_conv)?;
                     graph.recurrent_state_output(&delta, &next_delta)?;
                 }
-                (LayerPast::Mqa(mqa), LayerNext::Mqa(key, value, indexer)) => {
-                    mqa.bind(&mut graph, key, value, indexer)?;
+                (LayerPast::Mqa(mqa), LayerNext::Mqa(cache, indexer)) => {
+                    mqa.bind(&mut graph, &cache, indexer)?;
                 }
                 _ => {
                     return Err(bad(
@@ -889,8 +877,7 @@ impl NemoChonk {
             })
             .transpose()?;
         let mqa = self.mqa_ports(&mut graph, 0, context)?;
-        let [key, value] = mqa.cache.operands();
-        let (final_hidden, nk, nv, ni) = graph.ops().with_scope("nemochonk/mtp", |op| {
+        let (final_hidden, cache, indexer) = graph.ops().with_scope("nemochonk/mtp", |op| {
             let x = nn::read_parameter_rows(
                 op,
                 &self.param(&self.def.embedding)?,
@@ -906,29 +893,21 @@ impl NemoChonk {
             )?;
             let x = self.linear(&block.projection)?.forward(op, xh)?;
             let a = self.norm(op, &block.attn_norm, x.clone(), self.def.epsilon)?;
-            let (a, nk, nv, ni) = self.mqa(
-                op,
-                &block.mixer,
-                &a,
-                key,
-                value,
-                mqa.indexer.as_ref().map(ModelReplacement::value),
-            )?;
+            let (a, cache, indexer) = self.mqa(op, &block.mixer, &a, &mqa)?;
             let residual = op.add(&x, &a)?;
             let f = self.norm(op, &block.ffn_norm, residual.clone(), self.def.epsilon)?;
             let f = self.moe(op, &block.moe, f, x)?;
             let x = op.add(&residual, &f)?;
             Ok((
                 self.norm(op, &block.output_norm, x, self.def.epsilon)?,
-                nk,
-                nv,
-                ni,
+                cache,
+                indexer,
             ))
         })?;
         let logits = self.project_logits(&mut graph, &final_hidden, logits_rows.as_ref())?;
         graph.output("logits", &logits)?;
         graph.output("mtp_hidden_state", &final_hidden)?;
-        mqa.bind(&mut graph, nk, nv, ni)?;
+        mqa.bind(&mut graph, &cache, indexer)?;
         let decoder = DecoderAbi {
             sequence_source: Some(SequenceInputKind::TokenIds),
             token_input: Some("input_ids".into()),
@@ -949,25 +928,8 @@ impl NemoChonk {
         context: usize,
     ) -> Result<BuiltModel> {
         let (graph, declarations) = graph.finish_component()?.into_parts();
-        let names = ["kv_cache", "dsa_indexer", "recurrent"];
-        let mut buckets = [Vec::new(), Vec::new(), Vec::new()];
-        for declaration in declarations {
-            let family = declaration.name.split_once('.').map(|(family, _)| family);
-            let index = names
-                .iter()
-                .position(|name| Some(*name) == family)
-                .ok_or_else(|| {
-                    bad(format!(
-                        "unexpected state declaration {:?}",
-                        declaration.name
-                    ))
-                })?;
-            buckets[index].push(declaration);
-        }
-        let mut groups = Vec::new();
-        for (name, ports) in names.into_iter().zip(buckets) {
-            groups.extend(coalesce_group(name, ports.into_iter())?);
-        }
+        let groups =
+            coalesce_named_groups(declarations, &["kv_cache", "dsa_indexer", "recurrent"])?;
         let mut kv_inputs = Vec::new();
         let mut kv_outputs = Vec::new();
         let mut pairs = Vec::new();

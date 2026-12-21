@@ -102,7 +102,7 @@ impl CausalAudio {
                         spatial.stride, spatial.kernel[1]
                     ))
                 })?;
-            let state = graph.fixed_audio_overlap(
+            let state = graph.fixed_model_state(
                 StateNames {
                     group: &format!("audio.downsample.{i}"),
                     input: &format!("past_state.{i}.downsample"),

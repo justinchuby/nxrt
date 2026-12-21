@@ -143,6 +143,31 @@ pub(crate) fn coalesce_group(
     Ok(Some(group))
 }
 
+pub(crate) fn coalesce_named_groups(
+    declarations: Vec<DecoderStateGroup>,
+    service_names: &[&str],
+) -> Result<Vec<DecoderStateGroup>> {
+    let mut buckets = vec![Vec::new(); service_names.len()];
+    for declaration in declarations {
+        let family = declaration.name.split_once('.').map(|(family, _)| family);
+        let index = service_names
+            .iter()
+            .position(|name| Some(*name) == family)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "state declaration {:?} is not in a declared service group",
+                    declaration.name
+                ))
+            })?;
+        buckets[index].push(declaration);
+    }
+    let mut groups = Vec::new();
+    for (name, ports) in service_names.iter().zip(buckets) {
+        groups.extend(coalesce_group(name, ports.into_iter())?);
+    }
+    Ok(groups)
+}
+
 impl GraphBuilder {
     fn declare<const N: usize>(
         &mut self,
@@ -832,11 +857,7 @@ impl OpBuilder<'_> {
     }
 }
 
-pub(crate) fn append_component(
-    op: &mut OpBuilder<'_>,
-    past: &Value,
-    current: &Value,
-) -> Result<Value> {
+fn append_component(op: &mut OpBuilder<'_>, past: &Value, current: &Value) -> Result<Value> {
     op.onnx(
         "Concat",
         &[past.into(), current.into()],

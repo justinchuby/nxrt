@@ -59,7 +59,7 @@ impl ModelReplacement {
 }
 
 impl GraphBuilder {
-    pub(crate) fn fixed_audio_overlap(
+    pub(crate) fn fixed_model_state(
         &mut self,
         names: StateNames<'_>,
         layer: usize,

@@ -13,15 +13,6 @@ use std::collections::BTreeSet;
 fn invalid(s: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("causal state port: {s}"))
 }
-/// Append an attention component along the logical BNSH sequence axis.
-pub(crate) fn append_kv(
-    op: &mut crate::builder::OpBuilder<'_>,
-    past: &Value,
-    current: &Value,
-) -> Result<Value> {
-    crate::state::append_component(op, past, current)
-}
-
 pub(crate) enum PortMode {
     Fixed(i64),
     Bounded {
