@@ -56,6 +56,7 @@ fn weight(stem: &str) -> LinearWeights {
     LinearWeights {
         weight: format!("{stem}.weight"),
         bias: None,
+        scale: None,
     }
 }
 

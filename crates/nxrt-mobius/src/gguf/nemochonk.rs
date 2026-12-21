@@ -55,6 +55,7 @@ fn linear(t: &BTreeMap<String, TensorBinding>, stem: &str) -> Result<LinearWeigh
     Ok(LinearWeights {
         weight,
         bias: t.contains_key(&bias).then_some(bias),
+        scale: None,
     })
 }
 

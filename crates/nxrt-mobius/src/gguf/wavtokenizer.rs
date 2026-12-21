@@ -143,10 +143,12 @@ pub(crate) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Wa
             pw1: LinearWeights {
                 weight: format!("{s}.pw1.weight"),
                 bias: Some(format!("{s}.pw1.bias")),
+                scale: None,
             },
             pw2: LinearWeights {
                 weight: format!("{s}.pw2.weight"),
                 bias: Some(format!("{s}.pw2.bias")),
+                scale: None,
             },
             gamma: format!("{s}.gamma.weight"),
         });
@@ -175,6 +177,7 @@ pub(crate) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Wa
             bias: tensors
                 .contains_key("output.bias")
                 .then(|| "output.bias".into()),
+            scale: None,
         },
         tensors,
     })

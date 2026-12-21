@@ -219,6 +219,7 @@ pub(super) fn projection(tensors: &BTreeMap<String, TensorBinding>, stem: &str) 
     LinearWeights {
         weight,
         bias: tensors.contains_key(&bias).then_some(bias),
+        scale: None,
     }
 }
 pub(super) fn bindings(index: &GgufIndex<'_>) -> BTreeMap<String, TensorBinding> {
@@ -463,6 +464,7 @@ pub(super) fn resolve_dense(
             LinearWeights {
                 weight: "token_embd.weight".into(),
                 bias: None,
+                scale: None,
             }
         },
     };

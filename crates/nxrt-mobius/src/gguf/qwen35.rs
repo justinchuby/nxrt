@@ -690,6 +690,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
             bias: tensors
                 .contains_key("output.bias")
                 .then(|| "output.bias".into()),
+            scale: None,
         }
     };
     let definition = Definition {

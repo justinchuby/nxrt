@@ -420,6 +420,7 @@ fn legacy_public_sequential_constructors_and_exhaustive_matches_remain_valid() {
     let affine = |name: &str| LinearWeights {
         weight: name.into(),
         bias: None,
+        scale: None,
     };
     let definition = Definition {
         hidden: 2,

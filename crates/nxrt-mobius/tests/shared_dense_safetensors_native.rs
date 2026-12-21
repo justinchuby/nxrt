@@ -53,6 +53,7 @@ fn projection(roles: &BTreeMap<String, String>, original: &str) -> LinearWeights
             .strip_suffix(".weight")
             .and_then(|stem| roles.get(&format!("{stem}.bias")))
             .cloned(),
+        scale: None,
     }
 }
 fn source_tensors(

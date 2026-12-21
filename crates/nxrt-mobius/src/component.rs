@@ -38,6 +38,9 @@ impl TensorBinding {
 pub struct LinearWeights {
     pub weight: String,
     pub bias: Option<String>,
+    /// Single-element Float32 multiplier applied to the projection output
+    /// before the bias (for example a GGUF NVFP4 `*.scale` companion).
+    pub scale: Option<String>,
 }
 
 pub struct GraphArtifact {

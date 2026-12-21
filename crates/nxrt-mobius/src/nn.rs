@@ -176,6 +176,7 @@ pub(crate) fn read_flattened_parameter_rows(
 #[derive(Clone)]
 pub struct Linear {
     bounds: Option<Box<[Parameter; 4]>>,
+    output_scale: Option<Parameter>,
     weight: Parameter,
     bias: Option<Parameter>,
     dtype: DataType,
@@ -207,10 +208,25 @@ impl Linear {
         }
         Ok(Self {
             bounds: None,
+            output_scale: None,
             weight,
             bias,
             dtype,
         })
+    }
+    /// Multiply the projection output by a single-element tensor before the bias.
+    pub(crate) fn with_output_scale(mut self, scale: Parameter) -> Result<Self> {
+        scale.validate_geometry()?;
+        let shape = &scale.binding().logical_shape;
+        if shape.iter().product::<usize>() != 1 {
+            return Err(invalid(format!(
+                "linear weight {:?} has output scale {:?} with actual logical shape {shape:?}; expected a single Float32 value; supply the original per-tensor scale",
+                self.weight.binding().name,
+                scale.binding().name
+            )));
+        }
+        self.output_scale = Some(scale);
+        Ok(self)
     }
     /// Apply scalar bounds before and after a projection in compute dtype.
     pub(crate) fn with_bounds(mut self, bounds: [Parameter; 4]) -> Self {
@@ -250,6 +266,10 @@ impl Module for Linear {
         };
         let weight = read_parameter(op, &self.weight, self.dtype)?;
         let mut output = op.matmul_transposed_rhs(&input, &weight)?;
+        if let Some(scale) = &self.output_scale {
+            let scale = read_parameter(op, scale, self.dtype)?;
+            output = op.mul(&output, &scale)?;
+        }
         if let Some(bias) = &self.bias {
             let bias = read_parameter(op, bias, self.dtype)?;
             output = op.add(&output, &bias)?;
