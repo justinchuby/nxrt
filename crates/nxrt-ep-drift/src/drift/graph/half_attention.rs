@@ -1,4 +1,4 @@
-//! Mask-free sequence-first and head-first attention over flat pairs of FP16 or BF16 elements.
+//! Sequence-first and head-first attention over flat pairs of FP16 or BF16 elements.
 //! Each group owns a tile of one query row and streams the KV head with online softmax.
 use super::*;
 use crate::attention::AttentionSpec;
@@ -44,10 +44,14 @@ pub(super) fn emit(
             "expected matching dense [B,H,S,D] or [B,S,H*D] half-precision Q/K/V with grouped heads and compatible output",
         )
     };
-    let ([query, key, value], [Some(output)]) = (inputs, node.outputs()) else {
+    let ([query, key, value, extra @ ..], [Some(output)]) = (inputs, node.outputs()) else {
         return Err(fail());
     };
-    if !admits(g, node) {
+    let cache = matches!(node.inputs(), [Some(q),Some(k),Some(v),Some(mask),Some(pk),Some(pv)]
+        if g.value(*mask).dtype() == DataType::Bool
+            && [q,k,v,pk,pv,output].iter().all(|&&id|g.value(id).dtype()==g.value(*output).dtype())
+            && matches!(g.value(*output).dtype(),DataType::Float16|DataType::BFloat16));
+    if !(cache || admits(g, node)) {
         return Err(fail());
     }
     let (geometry, expected) = spec.packed_geometry(shapes).ok_or_else(fail)?;
@@ -57,7 +61,7 @@ pub(super) fn emit(
         kv_heads,
         queries,
         keys,
-        _,
+        past,
         width,
         vd,
         flags,
@@ -73,7 +77,11 @@ pub(super) fn emit(
         || inputs
             .iter()
             .zip(shapes)
-            .any(|(v, s)| v.shape() != [1, 1, 1, s.iter().product::<usize>().div_ceil(2) as i32])
+            .enumerate()
+            .filter(|(index, _)| *index != 3)
+            .any(|(_, (v, s))| {
+                v.shape() != [1, 1, 1, s.iter().product::<usize>().div_ceil(2) as i32]
+            })
     {
         return Err(fail());
     }
@@ -142,6 +150,45 @@ pub(super) fn emit(
             1,
         )
     };
+    let mut bindings = vec![(c"query", query), (c"key", key), (c"value", value)];
+    // Private read-only cache specialization. Only the valid prefix and
+    // the newly projected rows participate in the online softmax.
+    let (history, select, end) = match extra {
+        [] => (
+            String::new(),
+            format!(
+                "int index = base + i * {stride}; device const {elem}* key_data = k; device const {elem}* value_data = v;"
+            ),
+            end,
+        ),
+        [mask, pk, pv]
+            if flags == 0
+                && window <= 0
+                && past > 0
+                && shapes[3] == [1, (past + keys) as usize]
+                && mask.shape() == [1, 1, 1, past + keys] =>
+        {
+            bindings.extend([(c"valid", mask), (c"pk", pk), (c"pv", pv)]);
+            let history = format!(
+                r#"
+  device const {elem}* pk = reinterpret_cast<device const {elem}*>(args.pk.GetHandle());
+  device const {elem}* pv = reinterpret_cast<device const {elem}*>(args.pv.GetHandle());
+  int head = row / {queries} / {group};
+"#,
+                group = heads / kv_heads
+            );
+            let select = format!(
+                r#"
+    if (args.valid.Read(0, 0, i >> 2, 0)[i & 3] == 0) continue;
+    int index = i < {past} ? head * {past} + i : base + i - {past};
+    device const {elem}* key_data = i < {past} ? pk : k;
+    device const {elem}* value_data = i < {past} ? pv : v;
+"#
+            );
+            (history, select, (past + keys).to_string())
+        }
+        _ => return Err(fail()),
+    };
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -154,12 +201,14 @@ MAIN_FUNCTION($0) {{
   int first = ucl::GetGroupId<2>() * {tile};
   int pos = {position};
   int base = {base};
+  {history}
   float acc[{chunks}] = {{0}};
   float peak = -INFINITY, norm = 0.0f;
   for (int i = {begin}; i < {end}; ++i) {{
+    {select}
     float score = 0.0f;
     for (int d = lane; d < {width}; d += {lanes})
-      score = fma(float(q[row * {width} + d]), float(k[(base + i * {stride}) * {width} + d]), score);
+      score = fma(float(q[row * {width} + d]), float(key_data[index * {width} + d]), score);
     {sum}
     score *= {scale:e}f;
     {clip}
@@ -170,7 +219,7 @@ MAIN_FUNCTION($0) {{
     peak = next;
     for (int j = 0; j < {chunks}; ++j) {{
       int d = first + lane + j * {lanes};
-      if (d < {vd}) acc[j] = fma(weight, float(v[(base + i * {stride}) * {vd} + d]), acc[j] * decay);
+      if (d < {vd}) acc[j] = fma(weight, float(value_data[index * {vd} + d]), acc[j] * decay);
     }}
   }}
   for (int j = 0; j < {chunks}; ++j) {{
@@ -186,7 +235,7 @@ MAIN_FUNCTION($0) {{
     let results = unsafe {
         builder.shader(
             &source,
-            &[(c"query", query), (c"key", key), (c"value", value)],
+            &bindings,
             &[(c"output", tensor(g, *output)?)],
             Some([lanes as u32, rows as u32, tiles as u32]),
             Some([lanes as u32, 1, 1]),
