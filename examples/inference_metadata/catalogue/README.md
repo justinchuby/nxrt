@@ -157,6 +157,11 @@ These diagnostics cannot establish perceptual quality. The runner uses the
 package sampling algorithms and random streams, so equal seeds across
 backends need not produce identical scores or durations.
 
+For buffered rendering, `--buffered-chunk-frames 256` at metadata export
+keeps the checkpoint overlap and reduces repeated codec work at the cost
+of larger activations. The default follows the decoder configuration.
+Streaming retains its own first window and chunk size.
+
 To measure music generation and audio rendering separately, add
 `--split-stages` to the benchmark or `--split-stages --seed 42` to
 `run_ace_music_planned.py`. Both `planned` and `planned_dspark` expose

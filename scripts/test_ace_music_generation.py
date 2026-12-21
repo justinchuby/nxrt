@@ -549,7 +549,7 @@ class PackageTest(FloatWorkflowTest):
                 _speech_processor(64, ByteTokenizer(), 104, "C major", "en", score)
 
     def publish(
-        self, root, first=None, *, chunk=None, hops=1, startup=0, cache_encoders=False, protect=False, text_variants=None
+        self, root, first=None, *, chunk=None, buffered=None, hops=1, startup=0, cache_encoders=False, protect=False, text_variants=None
     ):
         import yaml
         from ace_music_generation import _publish_variants
@@ -563,7 +563,7 @@ class PackageTest(FloatWorkflowTest):
         )
         import ace_music_audio_workflow as audio
 
-        audio.audio_helpers(root)
+        audio.audio_helpers(root, codec_chunk=audio.buffered_window({}, buffered))
         for key in set(audio.audio_models()) | {
             "lm_prelude",
             "lm_recurrent_block",
@@ -580,6 +580,7 @@ class PackageTest(FloatWorkflowTest):
             package["pipeline"]["additional_workflows"]["render_audio"],
             {},
             first,
+            buffered_chunk_frames=buffered,
             stream_chunk_frames=chunk,
             stream_denoise_hops=hops,
             stream_startup_hops=startup,
@@ -761,6 +762,25 @@ class PackageTest(FloatWorkflowTest):
                             latent[0, start.item() // 1920 : end.item() // 1920, 0]
                         )
                     np.testing.assert_array_equal(played, ids)
+
+    def test_buffered_codec_window_leaves_streaming_schedule_independent(self):
+        import ace_music_audio_workflow as audio
+
+        with self.assertRaisesRegex(ValueError, "samples_per_latent"):
+            audio.buffered_window({"samples_per_latent": 0}, 256)
+        for invalid in (0, 32, 2**63):
+            with self.assertRaisesRegex(ValueError, "buffered-chunk-frames"):
+                audio.buffered_window({}, invalid)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.publish(root, first=128, buffered=256)
+            song = np.zeros((4450, audio.LATENT_WIDTH), np.float32)
+            for prefix, frames, calls in [("", 256, 20), ("stream_", 128, 47)]:
+                plan = ReferenceEvaluator(str(root / f"{prefix}audio_plan.onnx"))
+                self.assertEqual(plan.run(None, {"noise": song})[-1].item(), calls)
+                window = ReferenceEvaluator(str(root / f"{prefix}open_codec_window.onnx"))
+                latent, _, _ = window.run(None, {"song": song, "index": np.array([0], np.int64)})
+                self.assertEqual(latent.shape[1], frames)
 
     def test_first_window_must_leave_room_for_overlap(self):
         import ace_music_audio_workflow as audio

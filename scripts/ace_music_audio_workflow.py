@@ -594,6 +594,19 @@ def audio_models(*, textproto=False):
     }
 
 
+def buffered_window(decoder, requested):
+    chunk = decoder.get("chunk_frames", 128) if requested is None else requested
+    overlap = decoder.get("chunk_overlap", 32)
+    samples = decoder.get("samples_per_latent", 1920)
+    if samples <= 0 or overlap < 0:
+        raise ValueError("Decoder requires positive samples_per_latent and nonnegative chunk_overlap")
+    if not overlap < chunk <= (2**63 - 1) // samples:
+        raise ValueError(
+            f"--buffered-chunk-frames must exceed overlap {overlap} and fit INT64 sample offsets, got {chunk}"
+        )
+    return chunk
+
+
 def stream_geometry(decoder, first_chunk, stream_chunk=None, denoise_hops=1, startup=0):
     capacity = decoder.get("chunk_frames", 128)
     overlap = decoder.get("chunk_overlap", 32)
@@ -631,7 +644,8 @@ def stream_geometry(decoder, first_chunk, stream_chunk=None, denoise_hops=1, sta
 
 
 def pipeline_windows(
-    stream, out_dir, decoder, first_chunk=None, *, stream_chunk=None, denoise_hops=1, startup=0
+    stream, out_dir, decoder, first_chunk=None, *, stream_chunk=None, denoise_hops=1, startup=0,
+    buffered_chunk=None,
 ):
     """Keep a short first release, then publish whole codec hops from each pass."""
     import copy
@@ -655,8 +669,8 @@ def pipeline_windows(
             lambda op, *args: _open_window(op, *args, window, denoise_hop, first + REDO, startup, hop),
         ),
     ]
-    # Buffered rendering still uses the original decoder geometry.
-    if first != chunk or chunk != decoder.get("chunk_frames", 128):
+    # Only identical schedules can reuse the buffered slicing helper.
+    if first != chunk or chunk != buffered_window(decoder, buffered_chunk):
         helpers.append(
             (
                 codec["steps"][0],
