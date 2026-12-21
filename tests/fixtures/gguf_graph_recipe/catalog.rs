@@ -199,10 +199,7 @@ pub fn select_graph_recipe(index: &GgufIndex<'_>) -> Result<SelectedGraphRecipe>
 mod tests {
     use super::*;
     mod wire {
-        include!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/support/build_gguf_lora.rs"
-        ));
+        include!("../../../crates/onnx-gguf-importer/tests/support/build_gguf_lora.rs");
     }
     fn source(architecture: &str, eos: bool, future_semantics: bool) -> Vec<u8> {
         let mut metadata = vec![

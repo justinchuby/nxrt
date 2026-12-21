@@ -325,12 +325,12 @@ fn original_qwen2a_encoded_frontend_validates_lengths_and_graph_geometry() -> Te
     // 2.15.0+cpu) with the hash-pinned sidecar and the same deterministic PCM.
     for (bin, frame, expected) in [
         (0, 0, 0.272_508_32_f32),
-        (0, 4, 0.381_738_19),
+        (0, 4, 0.381_738_2),
         (1, 3, -0.096_641_66),
         (20, 1, 0.575_147_03),
         (57, 2, 0.540_411_53),
-        (90, 4, 0.558_559_42),
-        (127, 0, 0.560_291_17),
+        (90, 4, 0.558_559_4),
+        (127, 0, 0.560_291_2),
         (127, 4, 0.585_789_1),
     ] {
         let actual = input.values()[bin * 5 + frame];
