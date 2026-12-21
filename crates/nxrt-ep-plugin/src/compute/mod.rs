@@ -793,21 +793,11 @@ impl ExportedComputeInfo {
         prior: &[nxrt_ep_api::device_recording::ReplayScratchSpec],
         replacement_widths: Option<(usize, usize)>,
     ) -> Option<nxrt_ep_api::device_recording::ReplayScratchSpec> {
-        let routing = self.routing.as_ref()?;
-        let (
-            [NodeInputSource::Buffer(input), NodeInputSource::Weight(_)],
-            [NodeOutputSink::Buffer(slot)],
-            [dtype],
-        ) = (
-            routing.input_sources.get(entry)?.as_slice(),
-            routing.output_sinks.get(entry)?.as_slice(),
-            self.entries.get(entry)?.output_dtypes.as_slice(),
-        )
+        let (source, NodeOutputSink::Buffer(slot)) = self.replay_weighted_prior(entry, prior)?
         else {
             return None;
         };
-        let source = prior.get(*input)?;
-        if source.slot != *input || *slot != prior.len() || source.onnx_dtype != dtype.to_onnx() {
+        if *slot != prior.len() {
             return None;
         }
         let trailing_width = match replacement_widths {
@@ -822,6 +812,62 @@ impl ExportedComputeInfo {
             trailing_width,
             ..*source
         })
+    }
+
+    fn replay_weighted_prior<'a>(
+        &'a self,
+        entry: usize,
+        prior: &'a [nxrt_ep_api::device_recording::ReplayScratchSpec],
+    ) -> Option<(
+        &'a nxrt_ep_api::device_recording::ReplayScratchSpec,
+        &'a NodeOutputSink,
+    )> {
+        let routing = self.routing.as_ref()?;
+        let ([NodeInputSource::Buffer(input), NodeInputSource::Weight(_)], [sink], [dtype]) = (
+            routing.input_sources.get(entry)?.as_slice(),
+            routing.output_sinks.get(entry)?.as_slice(),
+            self.entries.get(entry)?.output_dtypes.as_slice(),
+        ) else {
+            return None;
+        };
+        let source = prior.get(*input)?;
+        (source.slot == *input && source.onnx_dtype == dtype.to_onnx()).then_some((source, sink))
+    }
+
+    /// Certify the unique boundary sink of a weighted operation that preserves
+    /// the provider-proved shape. Later operands must read that same Device
+    /// output, rather than a scratch copy. The provider checks carry ownership.
+    #[doc(hidden)]
+    pub fn replay_observable_result_from_prior(
+        &self,
+        entry: usize,
+        prior: &[nxrt_ep_api::device_recording::ReplayScratchSpec],
+    ) -> Option<usize> {
+        let (source, NodeOutputSink::Ort(slot)) = self.replay_weighted_prior(entry, prior)? else {
+            return None;
+        };
+        let routing = self.routing.as_ref()?;
+        let reads_slot = |source: &NodeInputSource| matches!(source, NodeInputSource::OrtOutput(index) if index == slot);
+        (source.trailing_width != 0
+            && !routing
+                .input_sources
+                .get(..=entry)?
+                .iter()
+                .flatten()
+                .any(reads_slot)
+            && routing
+                .input_sources
+                .get(entry + 1..)?
+                .iter()
+                .flatten()
+                .any(reads_slot)
+            && !routing.output_sinks.iter().enumerate().any(|(i, sinks)| {
+                i != entry
+                    && sinks
+                        .iter()
+                        .any(|sink| matches!(sink, NodeOutputSink::Ort(index) if index == slot))
+            }))
+        .then_some(*slot)
     }
 
     fn replay_primary_scratch(

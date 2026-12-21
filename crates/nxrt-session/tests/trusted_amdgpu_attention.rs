@@ -214,6 +214,7 @@ enum FlashKey {
     PackedResidualSwiGluQ6K,
     PackedResidualSwiGluQ4K,
     PackedResidualDenseAdd,
+    PackedResidualObservableRms,
 }
 
 #[derive(Clone, Copy)]
@@ -234,10 +235,19 @@ impl FixtureKDown {
 impl FlashKey {
     fn k_down(self) -> Option<FixtureKDown> {
         match self {
-            Self::PackedResidualSwiGluQ4K | Self::PackedResidualDenseAdd => Some(FixtureKDown::Q4),
+            Self::PackedResidualSwiGluQ4K
+            | Self::PackedResidualDenseAdd
+            | Self::PackedResidualObservableRms => Some(FixtureKDown::Q4),
             Self::PackedResidualSwiGluQ6K => Some(FixtureKDown::Q6),
             _ => None,
         }
+    }
+
+    fn dense_add(self) -> bool {
+        matches!(
+            self,
+            Self::PackedResidualDenseAdd | Self::PackedResidualObservableRms
+        )
     }
 }
 
@@ -309,6 +319,13 @@ fn symbolic_rocm_retained_q4_k_down_projection_feeds_masked_flash()
 fn symbolic_rocm_retained_dense_add_of_two_live_producers_feeds_masked_flash()
 -> Result<(), Box<dyn std::error::Error>> {
     run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedResidualDenseAdd)
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_observable_rms_feeds_masked_flash()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedResidualObservableRms)
 }
 
 fn rotary_frequency(pair: usize) -> f32 {
@@ -696,7 +713,7 @@ fn consume_fixture_residual(
     lhs: ValueId,
     swiglu_path: bool,
     k_down: Option<FixtureKDown>,
-    dense_add: bool,
+    key_source: FlashKey,
 ) -> Result<(NodeId, ValueId, ValueId), Box<dyn std::error::Error>> {
     let rhs = g.outputs()[0];
     let (residual, downstream) = (g.inputs()[6], g.inputs()[7]);
@@ -737,6 +754,7 @@ fn consume_fixture_residual(
         .insert("epsilon".into(), Attribute::Float(1e-5));
     g.insert_node(rms);
     if swiglu_path {
+        let dense_add = key_source.dense_add();
         let projected = if dense_add {
             g.create_value(fp32, g.value(downstream).shape().to_vec())
         } else {
@@ -744,12 +762,44 @@ fn consume_fixture_residual(
         };
         consume_fixture_swiglu(g, normalized, projected, k_down)?;
         if dense_add {
+            let result = if key_source == FlashKey::PackedResidualObservableRms {
+                g.create_named_value(
+                    "dense_residual_sum",
+                    fp32,
+                    g.value(downstream).shape().to_vec(),
+                )
+            } else {
+                downstream
+            };
             g.insert_node(Node::new(
                 NodeId(0),
                 "Add",
                 vec![Some(residual), Some(projected)],
-                vec![downstream],
+                vec![result],
             ));
+            if result != downstream {
+                let final_scale = g.create_named_value("final_scale", fp32, vec![64.into()]);
+                g.set_initializer(
+                    final_scale,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        fp32,
+                        vec![64],
+                        (0..64)
+                            .flat_map(|col| observable_scale(col).to_le_bytes())
+                            .collect(),
+                    ))),
+                );
+                let mut rms = Node::new(
+                    NodeId(0),
+                    "RMSNormalization",
+                    vec![Some(result), Some(final_scale)],
+                    vec![downstream],
+                );
+                rms.attributes
+                    .insert("epsilon".into(), Attribute::Float(1e-5));
+                g.insert_node(rms);
+                g.add_output(downstream);
+            }
         }
     } else {
         add_fixture_q5_projection(
@@ -764,17 +814,20 @@ fn consume_fixture_residual(
     Ok((add, scale, residual))
 }
 
+fn observable_scale(col: usize) -> f32 {
+    (5 + col % 5) as f32 * 0.125
+}
+
 fn check_residual_fixture_kv(
     ids: &[i64],
     current_values: &Tensor,
-    key: &[u8],
-    value: &[u8],
+    (key, value, hidden): (&[u8], &[u8], Option<&[u8]>),
     all_false: bool,
     key_source: FlashKey,
     past_probe: bool,
 ) {
     let k_down = key_source.k_down();
-    let dense_add = key_source == FlashKey::PackedResidualDenseAdd;
+    let dense_add = key_source.dense_add();
     let wide = k_down.is_some();
     let swiglu_path = wide || key_source == FlashKey::PackedResidualSwiGlu;
     let values = current_values.to_vec_f32();
@@ -849,6 +902,11 @@ fn check_residual_fixture_kv(
                 );
             }
         }
+        let final_rms = hidden.map(|_| {
+            let sum: [f32; 64] = std::array::from_fn(|col| residual[col] + downstream(col, false));
+            let rms = (sum.iter().map(|x| x * x).sum::<f32>() / 64.0 + 1e-5).sqrt();
+            (sum, rms)
+        });
         for (col, (r, n)) in key.chunks_exact(2).zip(value.chunks_exact(2)).enumerate() {
             let exact = half::f16::from_f32(residual[col]);
             assert_eq!(
@@ -866,11 +924,22 @@ fn check_residual_fixture_kv(
             } else {
                 norm(col).mul_add(1.0, 0.0)
             };
-            let normalized = half::f16::from_f32(if dense_add {
-                residual[col] + projected
-            } else {
-                projected
-            });
+            let normalized = half::f16::from_f32(
+                if let (Some(hidden), Some((sum, rms))) = (hidden, &final_rms) {
+                    let at = (row * 64 + col) * 4;
+                    let observed = f32::from_ne_bytes(hidden[at..at + 4].try_into().unwrap());
+                    let reference = sum[col] / rms * observable_scale(col);
+                    assert!(
+                        (observed - reference).abs() <= 2e-6,
+                        "independent public RMS row {row} lane {col}: {observed} versus {reference}"
+                    );
+                    observed
+                } else if dense_add {
+                    residual[col] + projected
+                } else {
+                    projected
+                },
+            );
             assert_eq!(
                 n,
                 normalized.to_bits().to_ne_bytes(),
@@ -1149,7 +1218,8 @@ fn run_masked_flash_with_growing_cache(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let packed = key_source != FlashKey::Host;
     let k_down = key_source.k_down();
-    let dense_add = key_source == FlashKey::PackedResidualDenseAdd;
+    let dense_add = key_source.dense_add();
+    let observable_rms = key_source == FlashKey::PackedResidualObservableRms;
     let swiglu_path = k_down.is_some() || key_source == FlashKey::PackedResidualSwiGlu;
     let residual_path = swiglu_path || key_source == FlashKey::PackedResidualRms;
     let flash_context = residual_path || key_source == FlashKey::PackedFlashContextProjection;
@@ -1218,7 +1288,12 @@ fn run_masked_flash_with_growing_cache(
             let mut mapping = HashMap::new();
             for &input in &inputs {
                 let value = graph.value(input);
-                let name = format!("second_{}", value.name.as_deref().unwrap());
+                let port = value.name.as_deref().unwrap();
+                let name = if observable_rms && port == "v" {
+                    "last_hidden_state".into()
+                } else {
+                    format!("second_{port}")
+                };
                 let copy = graph.create_named_value(name, value.dtype(), value.shape().to_vec());
                 mapping.insert(input, copy);
             }
@@ -1529,7 +1604,7 @@ fn run_masked_flash_with_growing_cache(
                 gathered_rows.ok_or("missing residual fixture rows")?,
                 swiglu_path,
                 k_down,
-                dense_add,
+                key_source,
             )?)
         } else {
             None
@@ -1675,6 +1750,11 @@ fn run_masked_flash_with_growing_cache(
                 }
             }
             if dense_add {
+                let dense_result = if observable_rms {
+                    "dense_residual_sum"
+                } else {
+                    "second_v"
+                };
                 let add = graph
                     .nodes()
                     .values()
@@ -1682,7 +1762,7 @@ fn run_masked_flash_with_growing_cache(
                         node.op_type == "Add"
                             && node
                                 .output_values()
-                                .any(|id| graph.value(id).name.as_deref() == Some("second_v"))
+                                .any(|id| graph.value(id).name.as_deref() == Some(dense_result))
                     })
                     .unwrap();
                 let (lhs, rhs) = (add.inputs()[0].unwrap(), add.inputs()[1].unwrap());
@@ -1890,7 +1970,7 @@ fn run_masked_flash_with_growing_cache(
             "the entire source is one strict Device partition"
         );
         let branches = if shared { 2 } else { 1 };
-        let output_count = 3 * branches - usize::from(residual_path);
+        let output_count = 3 * branches - usize::from(residual_path) + usize::from(observable_rms);
         let carry_pairs = if residual_path {
             [(3, 0), (4, 1), (6, 3), (7, 4)]
         } else {
@@ -1910,6 +1990,93 @@ fn run_masked_flash_with_growing_cache(
         let mut replay = if retained {
             let ceilings =
                 HashMap::from([(seq, s), (past, (steps - 1) * s), (present, steps * s + 1)]);
+            if observable_rms {
+                let hidden = *graph.outputs().last().unwrap();
+                assert_eq!(
+                    graph.value(hidden).name.as_deref(),
+                    Some("last_hidden_state")
+                );
+                let rms = graph.node(graph.value(hidden).producer().unwrap());
+                let [Some(dense), Some(scale)] = rms.inputs() else {
+                    panic!("observable RMS must consume the dense Add and bound scale");
+                };
+                let add = graph.node(graph.value(*dense).producer().unwrap());
+                let projected = add.inputs()[1].expect("dense Add's private Q4 projection");
+                let mut replaceable = graph.clone();
+                replaceable.add_input(*scale);
+                let mut wrong_extent = graph.clone();
+                wrong_extent.value_mut(hidden).set_dim(1, past.into());
+                for bad in [replaceable, wrong_extent] {
+                    assert!(
+                        build(bad)
+                            .execution_provider(provider.clone())
+                            .build()
+                            .is_err(),
+                        "observable RMS must reject mutable scale or a different result extent"
+                    );
+                }
+
+                let mut terminal = graph.clone();
+                let readers: Vec<_> = graph
+                    .nodes()
+                    .values()
+                    .flat_map(|node| {
+                        node.inputs()
+                            .iter()
+                            .enumerate()
+                            .filter_map(move |(slot, input)| {
+                                (*input == Some(hidden)).then_some((node.id(), slot))
+                            })
+                    })
+                    .collect();
+                let [(consumer, slot)] = readers.as_slice() else {
+                    panic!(
+                        "the actual masked Flash V path must read the hidden result exactly once"
+                    );
+                };
+                terminal.replace_input(*consumer, *slot, Some(projected));
+                let terminal = build(terminal)
+                    .execution_provider(provider.clone())
+                    .build()?;
+                let terminal = provider.prepare_resident_invocation(
+                    &terminal,
+                    &vec![PluginOutputDisposition::Host; output_count],
+                )?;
+                let error = terminal
+                    .prepare_replay(&ceilings, &carry_pairs)
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(
+                    error.contains("exact compiled past/present ports"),
+                    "{error}"
+                );
+
+                let hidden_slot = output_count - 1;
+                let mut outputs = vec![PluginOutputDisposition::Host; output_count];
+                outputs[hidden_slot] = PluginOutputDisposition::Resident;
+                let resident = provider.prepare_resident_invocation(&gpu, &outputs)?;
+                let error = resident
+                    .prepare_replay(&ceilings, &carry_pairs)
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(
+                    error.contains("Host disposition for every unpaired output"),
+                    "{error}"
+                );
+                let mut wrong = carry_pairs;
+                wrong[3].1 = hidden_slot;
+                let error = invoke
+                    .prepare_replay(&ceilings, &wrong)
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(
+                    error.contains("exact compiled past/present ports"),
+                    "{error}"
+                );
+            }
             if flash_context && !residual_path {
                 let mut outputs = vec![PluginOutputDisposition::Host; output_count];
                 outputs[0] = PluginOutputDisposition::Resident;
@@ -1959,7 +2126,9 @@ fn run_masked_flash_with_growing_cache(
         let mut cpu = build(graph).device(DevicePreference::Cpu).build()?;
         let empty = Tensor::zeros(DataType::Float16, vec![1, 1, 0, 64])?;
         let mut state = vec![[empty.clone(), empty]; branches];
-        for p in (0..steps).map(|step| step * s) {
+        let mut p = 0;
+        for step in 0..steps {
+            let s = if observable_rms && step == 2 { 1 } else { s };
             let input = |salt| {
                 let mut values = data([1, s, 64], salt).to_vec_f32();
                 for value in &mut values {
@@ -1975,7 +2144,7 @@ fn run_masked_flash_with_growing_cache(
             let ids = (0..s)
                 .map(|row| sequence_ids[(p + row) % sequence_ids.len()])
                 .collect::<Vec<_>>();
-            if project {
+            if project && s > 1 {
                 assert_ne!(ids[0].rem_euclid(7), ids[1].rem_euclid(7));
             }
             let q = if flash_context {
@@ -1996,9 +2165,9 @@ fn run_masked_flash_with_growing_cache(
             let q_second = data([1, s, 128], 11);
             let k_second = input(12 + p)?;
             let v_second = input(16 + p)?;
-            let all_false = p == 2 * s;
-            let context_mixed = flash_context && !residual_path && p == 3 * s;
-            let past_probe = swiglu_path && p == 4 * s;
+            let all_false = step == if observable_rms { 1 } else { 2 };
+            let context_mixed = flash_context && !residual_path && step == 3;
+            let past_probe = swiglu_path && step == 4;
             let bits: Vec<i64> = (0..p + s)
                 .map(|i| {
                     let enabled = if past_probe {
@@ -2130,6 +2299,23 @@ fn run_masked_flash_with_growing_cache(
             };
             assert_eq!(actual.len(), output_count);
             assert_eq!(expected.len(), output_count);
+            let hidden = if observable_rms {
+                let index = output_count - 1;
+                let PluginDeviceOutput::Host(hidden) = &actual[index] else {
+                    panic!("expected fenced Host hidden result");
+                };
+                assert_eq!(hidden.len(), s * 64 * 4);
+                assert_eq!(hidden.len(), expected[index].as_bytes().len());
+                for (lane, (a, b)) in as_f32(hidden).zip(expected[index].to_vec_f32()).enumerate() {
+                    assert!(
+                        (a - b).abs() <= 2e-6,
+                        "public RMS lane {lane} diverges at S={s}, P={p}: {a} versus {b}"
+                    );
+                }
+                Some(hidden.as_slice())
+            } else {
+                None
+            };
             for (branch, state) in state.iter_mut().enumerate() {
                 let offset = branch * 3 - usize::from(residual_path && branch > 0);
                 let has_y = !residual_path || branch > 0;
@@ -2183,8 +2369,7 @@ fn run_masked_flash_with_growing_cache(
                     check_residual_fixture_kv(
                         &ids,
                         previous_context.as_ref().unwrap_or(&v),
-                        key,
-                        value,
+                        (key, value, hidden),
                         all_false,
                         key_source,
                         past_probe,
@@ -2287,6 +2472,7 @@ fn run_masked_flash_with_growing_cache(
                     Tensor::from_raw(DataType::Float16, vec![1, 1, p + s, 64], value)?,
                 ];
             }
+            p += s;
         }
     }
     Ok(())
