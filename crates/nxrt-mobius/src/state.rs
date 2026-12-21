@@ -347,6 +347,7 @@ enum KvUpdate {
     Append,
     UnboundedAppend,
     Indexed,
+    Local { roles: bool },
 }
 
 /// A persistent version of a graph-local key/value pair. Reads never mutate it.
@@ -440,6 +441,25 @@ impl GraphBuilder {
         )
     }
 
+    pub(crate) fn local_kv_input(
+        &mut self,
+        name: &str,
+        layer: usize,
+        spec: KvSpec,
+        past: Dim,
+        roles: bool,
+    ) -> Result<KvCache> {
+        self.declare_kv(
+            name,
+            layer,
+            spec,
+            past,
+            KvUpdate::Local { roles },
+            StateAliasing::Forbidden,
+            "",
+        )
+    }
+
     fn declare_kv(
         &mut self,
         name: &str,
@@ -456,8 +476,8 @@ impl GraphBuilder {
                 spec.batch, spec.capacity
             )));
         }
-        let append = update != KvUpdate::Indexed;
-        let bounded = update == KvUpdate::Append;
+        let append = matches!(update, KvUpdate::Append | KvUpdate::UnboundedAppend);
+        let bounded = matches!(update, KvUpdate::Append | KvUpdate::Local { .. });
         let (input, output) = if append {
             ("past_key_values", "present")
         } else {
@@ -473,7 +493,7 @@ impl GraphBuilder {
                 width.get().into(),
             ],
             dtype: DataType::Float32,
-            role: Some(role),
+            role: (!matches!(update, KvUpdate::Local { roles: false })).then_some(role),
             layer: Some(layer),
             batch_axis: Some(0),
             initial: (update != KvUpdate::UnboundedAppend).then_some(ScalarValue::Float(0.)),
@@ -481,8 +501,16 @@ impl GraphBuilder {
         };
         let mut declaration = group(
             name.into(),
-            StateKind::FullAttention,
-            "head_major_bnsh",
+            if matches!(update, KvUpdate::Local { .. }) {
+                StateKind::Recurrent
+            } else {
+                StateKind::FullAttention
+            },
+            if matches!(update, KvUpdate::Local { .. }) {
+                "explicit"
+            } else {
+                "head_major_bnsh"
+            },
             if append {
                 StateUpdate::Append
             } else {
@@ -623,9 +651,9 @@ impl OpBuilder<'_> {
         state: &KvCache,
         mask: Option<&Value>,
     ) -> Result<Value> {
-        if state.update == KvUpdate::Indexed {
+        if !matches!(state.update, KvUpdate::Append | KvUpdate::UnboundedAppend) {
             return Err(invalid(
-                "indexed KV read requires per-lane valid lengths; call kv_indexed_attention",
+                "kv_attention reads append storage; indexed KV requires valid lengths via kv_indexed_attention and local KV requires its window mask",
             ));
         }
         self.kv_masked_attention(query, state, mask)

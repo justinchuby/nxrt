@@ -1,10 +1,9 @@
 //! Dense, contiguous causal LFM3 text: gated short convolution and gated
 //! full/local attention. Local KV retains only its declared attention window.
 use super::{
-    decoder::{BuiltModel, TaskOptions, head_major_decoder_abi},
+    decoder::{BuiltModel, TaskOptions, head_major_decoder_io},
     dense::{self, CausalAttentionMask, CausalAttentionOptions, KvValues, Rotary},
     embedding::TokenEmbedding,
-    state_ports::{PortMode, group, port},
 };
 use crate::{
     Result,
@@ -14,10 +13,10 @@ use crate::{
         CausalDepthwiseConv, GatedMlp, Linear, Projection3, ProjectionValues, RmsNorm,
         SlidingWindowMask, split_last,
     },
-    state::{ConvHistory, StateNames},
+    state::{ConvHistory, KvCache, StateNames},
 };
 use nxrt_ir::DataType;
-use nxrt_metadata::{LoopStatePair, SequenceInputKind, StatePortRole};
+use nxrt_metadata::{LoopStatePair, SequenceInputKind};
 use std::collections::BTreeSet;
 
 pub struct Attention {
@@ -34,6 +33,23 @@ pub struct Attention {
 }
 
 impl Attention {
+    pub(crate) fn cache_spec(&self, capacity: usize) -> Result<crate::state::KvSpec> {
+        let positive = |size, role| {
+            std::num::NonZeroUsize::new(size).ok_or_else(|| {
+                crate::MobiusError::InvalidArgument(format!(
+                    "causal attention requires positive {role}; got {size}"
+                ))
+            })
+        };
+        Ok(crate::state::KvSpec {
+            batch: 1.into(),
+            heads: positive(self.kv_heads, "KV head count")?,
+            key_width: positive(self.head_width, "head width")?,
+            value_width: positive(self.head_width, "head width")?,
+            capacity: positive(capacity, "KV capacity")?,
+        })
+    }
+
     fn project(
         &self,
         op: &mut OpBuilder<'_>,
@@ -202,21 +218,24 @@ pub struct Lfm3Definition {
 pub struct Lfm3(Lfm3Definition);
 
 enum BoundMixer<'a> {
-    Attention(&'a Attention, KvValues),
-    IndexedAttention(&'a Attention, crate::state::KvCache),
+    Attention(&'a Attention, KvCache),
+    IndexedAttention(&'a Attention, KvCache),
     ShortConv(&'a ShortConv, ConvHistory),
 }
 
 enum LayerState {
     Indexed {
-        input: crate::state::KvCache,
-        next: crate::state::KvCache,
+        input: KvCache,
+        next: KvCache,
     },
     Conv {
         input: ConvHistory,
         next: ConvHistory,
     },
-    Legacy(Vec<Value>),
+    Kv {
+        input: KvCache,
+        next: KvValues,
+    },
 }
 
 enum CacheProfile {
@@ -349,66 +368,37 @@ impl Lfm3 {
         } else {
             None
         };
-        let mut groups = Vec::new();
         let mut mixers = Vec::new();
         for (i, layer) in self.0.layers.iter().enumerate() {
-            let (mixer, state_group) = match &layer.mixer {
+            let mixer = match &layer.mixer {
                 Mixer::Attention(m) if fixed_kv => {
-                    use std::num::NonZeroUsize;
-                    let nonzero = |n, role| {
-                        NonZeroUsize::new(n).ok_or_else(|| {
-                            crate::MobiusError::InvalidArgument(format!(
-                                "LFM3 layer {i} fixed KV requires positive {role}; got {n}"
-                            ))
-                        })
-                    };
                     let cache = graph.indexed_kv_input(
                         &format!("lfm3.{i}.kv"),
                         i,
-                        crate::state::KvSpec {
-                            batch: 1.into(),
-                            heads: nonzero(m.kv_heads, "KV heads")?,
-                            key_width: nonzero(m.head_width, "head width")?,
-                            value_width: nonzero(m.head_width, "head width")?,
-                            capacity: nonzero(context, "context capacity")?,
-                        },
+                        m.cache_spec(context)?,
                         nxrt_metadata::StateAliasing::Permitted,
                     )?;
-                    (BoundMixer::IndexedAttention(m, cache), None)
+                    BoundMixer::IndexedAttention(m, cache)
                 }
                 Mixer::Attention(m) => {
-                    let shape = [1, m.kv_heads as i64, 0, m.head_width as i64];
-                    let mode = |role| match &m.window {
-                        Some(window) => PortMode::LocalKv {
-                            role,
-                            max: window.width().min(context),
-                        },
-                        None => PortMode::Append { max: context, role },
+                    let name = format!("lfm3.{i}.kv");
+                    let cache = match &m.window {
+                        Some(window) => {
+                            let past = graph.symbol("local_past_tokens")?;
+                            graph.local_kv_input(
+                                &name,
+                                i,
+                                m.cache_spec(window.width().min(context))?,
+                                past,
+                                true,
+                            )?
+                        }
+                        None => {
+                            let past = graph.symbol("past_tokens")?;
+                            graph.kv_input(&name, i, m.cache_spec(context)?, past)?
+                        }
                     };
-                    let (key, k) = port(
-                        &mut graph,
-                        i,
-                        "key",
-                        &shape,
-                        DataType::Float32,
-                        mode(StatePortRole::Key),
-                    )?;
-                    let (value, v) = port(
-                        &mut graph,
-                        i,
-                        "value",
-                        &shape,
-                        DataType::Float32,
-                        mode(StatePortRole::Value),
-                    )?;
-                    (
-                        BoundMixer::Attention(m, KvValues { key, value }),
-                        Some(group(
-                            format!("lfm3.{i}.kv"),
-                            vec![k, v],
-                            m.window.is_none(),
-                        )),
-                    )
+                    BoundMixer::Attention(m, cache)
                 }
                 Mixer::ShortConv(m) => {
                     let past = m.conv.declare_history(
@@ -421,10 +411,9 @@ impl Lfm3 {
                         1.into(),
                         Some(i),
                     )?;
-                    (BoundMixer::ShortConv(m, past), None)
+                    BoundMixer::ShortConv(m, past)
                 }
             };
-            groups.push(state_group);
             mixers.push(mixer);
         }
         let mut op = graph.ops();
@@ -473,8 +462,9 @@ impl Lfm3 {
                     })?;
                     let (mut y, states) = match mixer {
                         BoundMixer::Attention(m, past) => {
-                            let (y, cache) = op.with_scope("self_attn", |op| m.forward(op, x, &positions, past))?;
-                            (y, LayerState::Legacy(vec![cache.key, cache.value]))
+                            let [key, value] = past.operands().clone();
+                            let (y, next) = op.with_scope("self_attn", |op| m.forward(op, x, &positions, KvValues { key, value }))?;
+                            (y, LayerState::Kv { input: past, next })
                         }
                         BoundMixer::IndexedAttention(m, past) => {
                             let (write_start, causal_mask, window_masks) = fixed_kv_ctx.as_ref()
@@ -533,31 +523,16 @@ impl Lfm3 {
             .collect::<Result<Vec<_>>>()?;
         graph.output("logits", &logits)?;
         graph.output("last_hidden_state", &hidden)?;
-        for (layer, (legacy, present)) in groups.iter().zip(presents).enumerate() {
-            match (legacy, present) {
-                (Some(group), LayerState::Legacy(presents))
-                    if group.ports.len() == presents.len() =>
-                {
-                    for (port, present) in group.ports.iter().zip(presents) {
-                        graph.output(&port.output, &present)?;
-                    }
+        for present in presents {
+            match present {
+                LayerState::Kv { input, next } => {
+                    graph.bind_causal_kv(&input, next.key, next.value)?
                 }
-                (None, LayerState::Indexed { input, next }) => graph.kv_output(&input, &next)?,
-                (None, LayerState::Conv { input, next }) => {
-                    graph.conv_history_output(&input, &next)?
-                }
-                _ => {
-                    return Err(crate::MobiusError::InvalidArgument(format!(
-                        "LFM3 layer {layer} state outputs do not match its declarations; keep the cache profile consistent with the mixer"
-                    )));
-                }
+                LayerState::Indexed { input, next } => graph.kv_output(&input, &next)?,
+                LayerState::Conv { input, next } => graph.conv_history_output(&input, &next)?,
             }
         }
-        let (graph, authored) = graph.finish_component()?.into_parts();
-        let mut authored = authored.into_iter();
-        let mut groups = groups.into_iter().enumerate().map(|(layer, legacy)| legacy.or_else(|| authored.next())
-            .ok_or_else(|| crate::MobiusError::InvalidArgument(format!("LFM3 layer {layer} is missing its authored state declaration; finalize the matching component"))))
-            .collect::<Result<Vec<_>>>()?;
+        let (graph, mut groups) = graph.finish_component()?.into_parts();
         let names: BTreeSet<_> = groups.iter().map(|g| g.name.clone()).collect();
         for group in &mut groups {
             group.capabilities.cascade = names
@@ -571,7 +546,7 @@ impl Lfm3 {
             .flat_map(|g| &g.ports)
             .cloned()
             .partition(|p| p.role.is_some());
-        let mut decoder = head_major_decoder_abi(task.sequence_source, &kv);
+        let mut decoder = head_major_decoder_io(task.sequence_source, &kv);
         decoder.logits_indices_input = logits_indices_input.map(str::to_owned);
         decoder.state_groups = groups;
         decoder.state_pairs = Some(

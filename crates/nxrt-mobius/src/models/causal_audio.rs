@@ -156,10 +156,8 @@ impl CausalAudio {
         x = op.reshape_to(&x, &[1, features, -1])?;
         x = op.transpose(&x, &[0, 2, 1])?;
         x = self.downsample_output.forward(&mut op, x)?;
-        let (encoded, present, layer_groups) = layers.forward(&mut op, x, &positions)?;
+        let (encoded, layer_states) = layers.forward(&mut op, x, &positions)?;
         x = encoded;
-        outputs.extend(present);
-        groups.extend(layer_groups);
         x = self.final_norm.forward(&mut op, x)?;
         x = self.connector_norm.forward(&mut op, x)?;
         x = self.connector.forward(&mut op, x)?;
@@ -167,13 +165,18 @@ impl CausalAudio {
         for (name, value) in outputs {
             graph.output(&name, &value)?;
         }
+        for state in layer_states {
+            state.bind(&mut graph)?;
+        }
+        let (graph, layer_groups) = graph.finish_component()?.into_parts();
+        groups.extend(layer_groups);
         let names: std::collections::BTreeSet<_> = groups.iter().map(|g| g.name.clone()).collect();
         for g in &mut groups {
             g.capabilities.cascade = names.iter().filter(|n| **n != g.name).cloned().collect();
         }
         Ok(BuiltCausalAudio {
             artifact: GraphArtifact {
-                graph: graph.finish()?,
+                graph,
                 source_bindings: self.sources.clone(),
             },
             state_groups: groups,
