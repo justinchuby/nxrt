@@ -182,6 +182,16 @@ impl GraphBuilder {
         }
         let mut names = std::collections::BTreeSet::new();
         for port in &ports {
+            if port.batch_axis.is_some_and(|axis| axis >= port.shape.len())
+                || port.growth.is_some_and(|(axis, maximum, _)| {
+                    axis >= port.shape.len() || i64::try_from(maximum.get()).is_err()
+                })
+            {
+                return Err(invalid(format!(
+                    "state port {:?} needs in-rank batch and growth axes and an INT64 bound",
+                    port.input
+                )));
+            }
             for name in [&port.input, &port.output] {
                 self.vacant(name)?;
                 if !names.insert(name)
@@ -393,12 +403,44 @@ pub struct KvSpec {
     pub capacity: NonZeroUsize,
 }
 
+/// Fixed-cache geometry and its existing port naming convention.
+#[derive(Clone, Copy, Debug)]
+pub struct IndexedKvSpec {
+    geometry: KvSpec,
+    slot_prefix: &'static str,
+}
+
+impl From<KvSpec> for IndexedKvSpec {
+    fn from(geometry: KvSpec) -> Self {
+        Self {
+            geometry,
+            slot_prefix: "",
+        }
+    }
+}
+
+impl KvSpec {
+    pub(crate) fn fixed_slots(self) -> IndexedKvSpec {
+        IndexedKvSpec {
+            geometry: self,
+            slot_prefix: "fixed_",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KvUpdate {
     Append,
     UnboundedAppend,
     Indexed,
     Local { roles: bool },
+}
+
+struct KvDeclaration {
+    update: KvUpdate,
+    aliasing: StateAliasing,
+    maximum_name: &'static str,
+    slot_prefix: &'static str,
 }
 
 /// A persistent version of a graph-local key/value pair. Reads never mutate it.
@@ -443,9 +485,12 @@ impl GraphBuilder {
             layer,
             spec,
             past,
-            KvUpdate::Append,
-            StateAliasing::Forbidden,
-            "",
+            KvDeclaration {
+                update: KvUpdate::Append,
+                aliasing: StateAliasing::Forbidden,
+                maximum_name: "",
+                slot_prefix: "",
+            },
         )
     }
 
@@ -455,17 +500,24 @@ impl GraphBuilder {
         &mut self,
         name: &str,
         layer: usize,
-        spec: KvSpec,
+        spec: impl Into<IndexedKvSpec>,
         aliasing: StateAliasing,
     ) -> Result<KvCache> {
+        let IndexedKvSpec {
+            geometry: spec,
+            slot_prefix,
+        } = spec.into();
         self.declare_kv(
             name,
             layer,
             spec,
             spec.capacity.get().into(),
-            KvUpdate::Indexed,
-            aliasing,
-            "",
+            KvDeclaration {
+                update: KvUpdate::Indexed,
+                aliasing,
+                maximum_name: "",
+                slot_prefix,
+            },
         )
     }
 
@@ -482,13 +534,16 @@ impl GraphBuilder {
             layer,
             spec,
             past,
-            if bounded {
-                KvUpdate::Append
-            } else {
-                KvUpdate::UnboundedAppend
+            KvDeclaration {
+                update: if bounded {
+                    KvUpdate::Append
+                } else {
+                    KvUpdate::UnboundedAppend
+                },
+                aliasing: StateAliasing::Forbidden,
+                maximum_name: "package.decoder_kv.maximum",
+                slot_prefix: "",
             },
-            StateAliasing::Forbidden,
-            "package.decoder_kv.maximum",
         )
     }
 
@@ -505,9 +560,12 @@ impl GraphBuilder {
             layer,
             spec,
             past,
-            KvUpdate::Local { roles },
-            StateAliasing::Forbidden,
-            "",
+            KvDeclaration {
+                update: KvUpdate::Local { roles },
+                aliasing: StateAliasing::Forbidden,
+                maximum_name: "",
+                slot_prefix: "",
+            },
         )
     }
 
@@ -517,10 +575,14 @@ impl GraphBuilder {
         layer: usize,
         spec: KvSpec,
         past: Dim,
-        update: KvUpdate,
-        aliasing: StateAliasing,
-        maximum_name: &'static str,
+        declaration: KvDeclaration,
     ) -> Result<KvCache> {
+        let KvDeclaration {
+            update,
+            aliasing,
+            maximum_name,
+            slot_prefix,
+        } = declaration;
         if spec.batch == Dim::Static(0) || i64::try_from(spec.capacity.get()).is_err() {
             return Err(invalid(format!(
                 "KV group {name:?} requires positive batch and int64 capacity; got {:?} / {}",
@@ -535,8 +597,8 @@ impl GraphBuilder {
             ("past_state", "present_state")
         };
         let port = |suffix, role, width: NonZeroUsize| Port {
-            input: format!("{input}.{layer}.{suffix}"),
-            output: format!("{output}.{layer}.{suffix}"),
+            input: format!("{input}.{layer}.{slot_prefix}{suffix}"),
+            output: format!("{output}.{layer}.{slot_prefix}{suffix}"),
             shape: vec![
                 spec.batch,
                 spec.heads.get().into(),
@@ -592,9 +654,9 @@ impl GraphBuilder {
         self.bind(&input.edge, &next.edge)
     }
 
-    /// The standard causal Attention operator produces the full K/V pair in
-    /// its own output slots. Bind those actual values without emitting another
-    /// append or reconstructing the state declaration from graph syntax.
+    /// Bind a K/V pair already produced by the model's causal attention.
+    /// The model may emit a single Attention or explicit cache updates; neither
+    /// path needs another append or a graph-pattern recognition pass.
     pub(crate) fn bind_causal_kv(
         &mut self,
         input: &KvCache,
@@ -807,6 +869,16 @@ impl OpBuilder<'_> {
         self.kv_read(query, &bank.key, &bank.value, mask)
     }
 
+    pub(crate) fn kv_cross_attention_scaled(
+        &mut self,
+        query: &Value,
+        bank: &KvBank,
+        scale: f32,
+    ) -> Result<Value> {
+        self.validate_kv_query(query, &bank.key)?;
+        read_components_scaled(self, query, &bank.key, &bank.value, None, Some(scale))
+    }
+
     fn kv_read(
         &mut self,
         query: &Value,
@@ -888,6 +960,21 @@ pub(crate) fn read_components(
     value: &Value,
     mask: Option<&Value>,
 ) -> Result<Value> {
+    read_components_scaled(op, query, key, value, mask, None)
+}
+
+fn read_components_scaled(
+    op: &mut OpBuilder<'_>,
+    query: &Value,
+    key: &Value,
+    value: &Value,
+    mask: Option<&Value>,
+    scale: Option<f32>,
+) -> Result<Value> {
+    let mut attrs = vec![("is_causal", Attribute::Int(0))];
+    if let Some(scale) = scale {
+        attrs.push(("scale", Attribute::Float(scale)));
+    }
     op.onnx(
         "Attention",
         &[
@@ -896,6 +983,6 @@ pub(crate) fn read_components(
             value.into(),
             mask.map_or(Input::Missing, Input::Value),
         ],
-        &[("is_causal", Attribute::Int(0))],
+        &attrs,
     )
 }

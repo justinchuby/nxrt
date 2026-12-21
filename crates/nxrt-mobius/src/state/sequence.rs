@@ -65,6 +65,21 @@ impl ModelSlot {
         )
     }
 
+    pub(crate) fn integer(layer: usize, role: &str, shape: Shape, seed: i64) -> Self {
+        Self::new(
+            layer,
+            role,
+            shape,
+            DataType::Int64,
+            ScalarValue::Integer(seed),
+        )
+    }
+
+    pub(crate) fn bounded(mut self, axis: usize, capacity: NonZeroUsize) -> Self {
+        self.0.growth = Some((axis, capacity, ""));
+        self
+    }
+
     fn new(layer: usize, role: &str, shape: Shape, dtype: DataType, seed: ScalarValue) -> Self {
         let mut port = fixed_port(
             &format!("past_state.{layer}.{role}"),

@@ -54,24 +54,6 @@ impl BuiltModel {
     }
 }
 
-pub(crate) fn head_major_decoder_abi(
-    sequence_source: nxrt_metadata::SequenceInputKind,
-    cache_bindings: &[nxrt_metadata::DecoderStatePort],
-) -> nxrt_metadata::DecoderAbi {
-    let mut abi = head_major_decoder_io(sequence_source, cache_bindings);
-    if !cache_bindings.is_empty() {
-        let mut group =
-            super::state_ports::group("decoder_kv".into(), cache_bindings.to_vec(), true);
-        group.update = None;
-        group.reuse = nxrt_metadata::StateReuse {
-            prefix_reusable: true,
-            evictable_prefix: true,
-        };
-        abi.state_groups.push(group);
-    }
-    abi
-}
-
 pub(crate) fn head_major_decoder_io(
     sequence_source: nxrt_metadata::SequenceInputKind,
     cache_bindings: &[nxrt_metadata::DecoderStatePort],

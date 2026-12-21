@@ -6,17 +6,121 @@ use crate::{
     component::TensorBinding,
     models::{decoder::BuiltModel, hybrid::*},
     nn::Linear,
+    state::{KvCache, KvSpec, ModelReplacement, ModelSlot},
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
 use nxrt_metadata::{
-    DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing, StatePortRole,
-    StateUpdate,
+    DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing, StateUpdate,
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, num::NonZeroUsize};
 fn invalid(s: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("hybrid causal task: {s}"))
 }
-use super::state_ports::{PortMode, group, port};
+#[derive(Clone, Copy)]
+pub(super) enum IndexedCacheProfile {
+    Append,
+    FixedSparse,
+    FixedDense,
+}
+
+pub(super) struct IndexedBinding {
+    cache: KvCache,
+    index: Option<(ModelReplacement, ModelReplacement)>,
+}
+
+impl IndexedBinding {
+    pub(super) fn declare(
+        graph: &mut GraphBuilder,
+        prefix: &str,
+        layer: usize,
+        g: &HybridTaskGeometry,
+        context: usize,
+        profile: IndexedCacheProfile,
+    ) -> Result<Self> {
+        let positive = |size, role| {
+            NonZeroUsize::new(size)
+                .ok_or_else(|| invalid(format!("indexed state {role} must be positive")))
+        };
+        let spec = KvSpec {
+            batch: 1.into(),
+            heads: positive(g.kv_heads, "head count")?,
+            key_width: positive(g.key_width, "key width")?,
+            value_width: positive(g.value_width, "value width")?,
+            capacity: positive(context, "context capacity")?,
+        };
+        let cache = if matches!(profile, IndexedCacheProfile::Append) {
+            let past = graph.symbol("past_tokens")?;
+            graph.kv_input(&format!("{prefix}.kv"), layer, spec, past)?
+        } else {
+            graph.indexed_kv_input(
+                &format!("{prefix}.fixed_kv"),
+                layer,
+                spec.fixed_slots(),
+                StateAliasing::Permitted,
+            )?
+        };
+        let index = if matches!(profile, IndexedCacheProfile::FixedDense) {
+            None
+        } else {
+            let groups = positive(context.div_ceil(g.compression), "pooled capacity")?;
+            let pool = if matches!(profile, IndexedCacheProfile::Append) {
+                let past = graph.symbol("pooled_groups")?;
+                ModelSlot::float(layer, "pooled", vec![1.into(), past, g.index_width.into()])
+                    .bounded(1, groups)
+            } else {
+                ModelSlot::float(
+                    layer,
+                    "pooled",
+                    vec![1.into(), groups.get().into(), g.index_width.into()],
+                )
+            };
+            let tail_width = g
+                .rope_width
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(g.index_width))
+                .ok_or_else(|| invalid("indexer tail width overflow"))?;
+            Some((
+                graph.declare_model_tuple(&format!("{prefix}.pooled"), [pool])?,
+                graph.declare_model_tuple(
+                    &format!("{prefix}.tail"),
+                    [ModelSlot::float(
+                        layer,
+                        "tail",
+                        vec![1.into(), g.compression.into(), tail_width.into()],
+                    )],
+                )?,
+            ))
+        };
+        Ok(Self { cache, index })
+    }
+
+    pub(super) fn operands(
+        &self,
+        unused_index: impl FnOnce() -> Result<(Value, Value)>,
+    ) -> Result<IndexedState> {
+        let [key, value] = self.cache.operands().clone();
+        let (pooled_keys, tail) = if let Some((pool, tail)) = &self.index {
+            (pool.value().clone(), tail.value().clone())
+        } else {
+            unused_index()?
+        };
+        Ok(IndexedState {
+            key,
+            value,
+            pooled_keys,
+            tail,
+        })
+    }
+
+    pub(super) fn bind(self, graph: &mut GraphBuilder, state: IndexedState) -> Result<()> {
+        graph.bind_causal_kv(&self.cache, state.key, state.value)?;
+        if let Some((pool, tail)) = self.index {
+            graph.replace_model_state(&pool, state.pooled_keys)?;
+            graph.replace_model_state(&tail, state.tail)?;
+        }
+        Ok(())
+    }
+}
 
 /// Maximum sequence length for which bounded speculative verify step-state
 /// trajectories are materialized (`2 <= S <= MAX_VERIFY_TRAJECTORY_STEPS`).
@@ -194,103 +298,64 @@ impl HybridCausalLMTask {
         } else {
             None
         };
+        enum MixerBinding {
+            Delta(ModelReplacement<2>),
+            Indexed(Box<IndexedBinding>),
+        }
+        let profile = if fixed_sparse_qsa {
+            IndexedCacheProfile::FixedSparse
+        } else if fixed_kv {
+            IndexedCacheProfile::FixedDense
+        } else {
+            IndexedCacheProfile::Append
+        };
         let mut states = Vec::new();
-        let mut groups = Vec::new();
+        let mut bindings = Vec::new();
         let mut first_key = None;
         for (i, (indexed, ple)) in module.layers().enumerate() {
-            let mixer = match indexed {
+            let (mixer, binding) = match indexed {
                 false => {
                     let channels = 2 * g.linear_key_heads * g.linear_key_width
                         + g.linear_value_heads * g.linear_value_width;
-                    let (convolution, c) = port(
-                        &mut graph,
-                        i,
-                        "gdn_conv",
-                        &[1, channels as i64, (g.convolution_kernel - 1) as i64],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
-                    )?;
-                    let (recurrent, r) = port(
-                        &mut graph,
-                        i,
-                        "gdn_recurrent",
-                        &[
-                            1,
-                            g.linear_value_heads as i64,
-                            g.linear_key_width as i64,
-                            g.linear_value_width as i64,
+                    let state = graph.declare_model_tuple(
+                        &format!("hybrid.{i}.gdn"),
+                        [
+                            ModelSlot::float(
+                                i,
+                                "gdn_conv",
+                                vec![1.into(), channels.into(), (g.convolution_kernel - 1).into()],
+                            ),
+                            ModelSlot::float(
+                                i,
+                                "gdn_recurrent",
+                                vec![
+                                    1.into(),
+                                    g.linear_value_heads.into(),
+                                    g.linear_key_width.into(),
+                                    g.linear_value_width.into(),
+                                ],
+                            ),
                         ],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
                     )?;
-                    groups.push(group(format!("hybrid.{i}.gdn"), vec![c, r], false));
-                    MixerState::GatedDelta(GatedDeltaState {
-                        convolution,
-                        recurrent,
-                    })
+                    let [convolution, recurrent] = state.values().clone();
+                    (
+                        MixerState::GatedDelta(GatedDeltaState {
+                            convolution,
+                            recurrent,
+                        }),
+                        MixerBinding::Delta(state),
+                    )
                 }
-                true if fixed_kv => {
-                    let capacity = i64::try_from(context)
-                        .map_err(|_| invalid("fixed KV capacity exceeds INT64"))?;
-                    let (key, mut k) = port(
+                true => {
+                    let binding = IndexedBinding::declare(
                         &mut graph,
+                        &format!("hybrid.{i}"),
                         i,
-                        "fixed_key",
-                        &[1, g.kv_heads as i64, capacity, g.key_width as i64],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
+                        g,
+                        context,
+                        profile,
                     )?;
-                    let (value, mut v) = port(
-                        &mut graph,
-                        i,
-                        "fixed_value",
-                        &[1, g.kv_heads as i64, capacity, g.value_width as i64],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
-                    )?;
-                    k.role = Some(StatePortRole::Key);
-                    v.role = Some(StatePortRole::Value);
-                    let mut cache = group(format!("hybrid.{i}.fixed_kv"), vec![k, v], false);
-                    cache.kind = nxrt_metadata::StateKind::FullAttention;
-                    cache.layout = "head_major_bnsh".into();
-                    // The fixed graph scatters at the supplied positions and
-                    // attention consumes the updated tables. Runtimes may bind
-                    // each pair together when they own the backing exclusively.
-                    cache.aliasing = StateAliasing::Permitted;
-                    groups.push(cache);
-                    let (pooled_keys, tail) = if fixed_sparse_qsa {
-                        let (pooled_keys, pooled_port) = port(
-                            &mut graph,
-                            i,
-                            "pooled",
-                            &[
-                                1,
-                                context.div_ceil(g.compression) as i64,
-                                g.index_width as i64,
-                            ],
-                            DataType::Float32,
-                            PortMode::Fixed(0),
-                        )?;
-                        let (tail, tail_port) = port(
-                            &mut graph,
-                            i,
-                            "tail",
-                            &[
-                                1,
-                                g.compression as i64,
-                                (g.index_width + 2 * g.rope_width) as i64,
-                            ],
-                            DataType::Float32,
-                            PortMode::Fixed(0),
-                        )?;
-                        groups.push(group(
-                            format!("hybrid.{i}.pooled"),
-                            vec![pooled_port],
-                            false,
-                        ));
-                        groups.push(group(format!("hybrid.{i}.tail"), vec![tail_port], false));
-                        (pooled_keys, tail)
-                    } else {
+                    let state = binding.operands(|| {
                         // The all-visible profile has no live indexer state.
                         // These shape witnesses are pruned from the executable.
                         let pooled_keys = graph.ops().constant(&TensorData::from_raw(
@@ -304,101 +369,51 @@ impl HybridCausalLMTask {
                             vec![1, g.compression, tail_width],
                             vec![0; g.compression * tail_width * 4],
                         ))?;
-                        (pooled_keys, tail)
-                    };
-                    MixerState::Indexed(IndexedState {
-                        key,
-                        value,
-                        pooled_keys,
-                        tail,
-                    })
-                }
-                true => {
-                    let (key, k) = port(
-                        &mut graph,
-                        i,
-                        "key",
-                        &[1, g.kv_heads as i64, 0, g.key_width as i64],
-                        DataType::Float32,
-                        PortMode::Append {
-                            max: context,
-                            role: StatePortRole::Key,
-                        },
-                    )?;
-                    let (value, v) = port(
-                        &mut graph,
-                        i,
-                        "value",
-                        &[1, g.kv_heads as i64, 0, g.value_width as i64],
-                        DataType::Float32,
-                        PortMode::Append {
-                            max: context,
-                            role: StatePortRole::Value,
-                        },
-                    )?;
-                    first_key.get_or_insert_with(|| key.clone());
-                    groups.push(group(format!("hybrid.{i}.kv"), vec![k, v], true));
-                    let (pooled_keys, p) = port(
-                        &mut graph,
-                        i,
-                        "pooled",
-                        &[1, 0, g.index_width as i64],
-                        DataType::Float32,
-                        PortMode::Bounded {
-                            axis: 1,
-                            name: "pooled_groups",
-                            max: context.div_ceil(g.compression),
-                        },
-                    )?;
-                    groups.push(group(format!("hybrid.{i}.pooled"), vec![p], false));
-                    let (tail, t) = port(
-                        &mut graph,
-                        i,
-                        "tail",
-                        &[
-                            1,
-                            g.compression as i64,
-                            (g.index_width + 2 * g.rope_width) as i64,
-                        ],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
-                    )?;
-                    groups.push(group(format!("hybrid.{i}.tail"), vec![t], false));
-                    MixerState::Indexed(IndexedState {
-                        key,
-                        value,
-                        pooled_keys,
-                        tail,
-                    })
+                        Ok((pooled_keys, tail))
+                    })?;
+                    if !fixed_kv {
+                        first_key.get_or_insert_with(|| state.key.clone());
+                    }
+                    (
+                        MixerState::Indexed(state),
+                        MixerBinding::Indexed(Box::new(binding)),
+                    )
                 }
             };
-            let ple = if let Some(p) = ple {
-                let (token_history, t) = port(
-                    &mut graph,
-                    i,
-                    "ple_tokens",
-                    &[1, p.token_history_width() as i64],
-                    DataType::Int64,
-                    PortMode::Fixed(p.boundary_token_id()),
+            let (ple, ple_binding) = if let Some(p) = ple {
+                let state = graph.declare_model_tuple(
+                    &format!("hybrid.{i}.ple"),
+                    [
+                        ModelSlot::integer(
+                            i,
+                            "ple_tokens",
+                            vec![1.into(), p.token_history_width().into()],
+                            p.boundary_token_id(),
+                        ),
+                        ModelSlot::float(
+                            i,
+                            "ple_conv",
+                            vec![
+                                1.into(),
+                                (g.streams * g.hidden).into(),
+                                p.convolution_history_width().into(),
+                            ],
+                        ),
+                    ],
                 )?;
-                let history = p.convolution_history_width();
-                let (convolution, c) = port(
-                    &mut graph,
-                    i,
-                    "ple_conv",
-                    &[1, (g.streams * g.hidden) as i64, history as i64],
-                    DataType::Float32,
-                    PortMode::Fixed(0),
-                )?;
-                groups.push(group(format!("hybrid.{i}.ple"), vec![t, c], false));
-                Some(PleState {
-                    token_history,
-                    convolution,
-                })
+                let [token_history, convolution] = state.values().clone();
+                (
+                    Some(PleState {
+                        token_history,
+                        convolution,
+                    }),
+                    Some(state),
+                )
             } else {
-                None
+                (None, None)
             };
             states.push(HybridLayerState { mixer, ple });
+            bindings.push((binding, ple_binding));
         }
         let mut op = graph.ops();
         let positions32 = op.cast(&positions, DataType::Float32)?;
@@ -678,40 +693,38 @@ impl HybridCausalLMTask {
             graph.output(&name, &value)?;
             auxiliary_outputs.push(name);
         }
-        for (i, state) in result.states.into_iter().enumerate() {
-            let mut outputs = Vec::new();
-            match state.mixer {
-                MixerState::GatedDelta(s) => outputs.extend([
-                    (format!("present_state.{i}.gdn_conv"), s.convolution),
-                    (format!("present_state.{i}.gdn_recurrent"), s.recurrent),
-                ]),
-                MixerState::Indexed(s) if fixed_sparse_qsa => outputs.extend([
-                    (format!("present_state.{i}.fixed_key"), s.key),
-                    (format!("present_state.{i}.fixed_value"), s.value),
-                    (format!("present_state.{i}.pooled"), s.pooled_keys),
-                    (format!("present_state.{i}.tail"), s.tail),
-                ]),
-                MixerState::Indexed(s) if fixed_qsa => outputs.extend([
-                    (format!("present_state.{i}.fixed_key"), s.key),
-                    (format!("present_state.{i}.fixed_value"), s.value),
-                ]),
-                MixerState::Indexed(s) => outputs.extend([
-                    (format!("present.{i}.key"), s.key),
-                    (format!("present.{i}.value"), s.value),
-                    (format!("present_state.{i}.pooled"), s.pooled_keys),
-                    (format!("present_state.{i}.tail"), s.tail),
-                ]),
+        if result.states.len() != bindings.len() {
+            return Err(invalid(
+                "forward returned a different number of states than declared layers",
+            ));
+        }
+        for (i, ((mixer, ple), state)) in bindings.into_iter().zip(result.states).enumerate() {
+            match (mixer, state.mixer) {
+                (MixerBinding::Delta(input), MixerState::GatedDelta(next)) => {
+                    graph.replace_model_tuple(&input, [next.convolution, next.recurrent])?;
+                }
+                (MixerBinding::Indexed(input), MixerState::Indexed(next)) => {
+                    input.bind(&mut graph, next)?;
+                }
+                _ => {
+                    return Err(invalid(format!(
+                        "layer {i} returned a mixer state different from its declaration"
+                    )));
+                }
             }
-            if let Some(s) = state.ple {
-                outputs.extend([
-                    (format!("present_state.{i}.ple_tokens"), s.token_history),
-                    (format!("present_state.{i}.ple_conv"), s.convolution),
-                ]);
-            }
-            for (name, value) in outputs {
-                graph.output(&name, &value)?;
+            match (ple, state.ple) {
+                (Some(input), Some(next)) => {
+                    graph.replace_model_tuple(&input, [next.token_history, next.convolution])?
+                }
+                (None, None) => {}
+                _ => {
+                    return Err(invalid(format!(
+                        "layer {i} returned a PLE state different from its declaration"
+                    )));
+                }
             }
         }
+        let (graph, mut groups) = graph.finish_component()?.into_parts();
         // Every state participant belongs to this single graph turn; declare
         // coupled snapshot/fork semantics rather than pretending pooled rows
         // are independently reusable token KV.
@@ -763,7 +776,7 @@ impl HybridCausalLMTask {
         Ok(BuiltModel {
             input_embedding: module.embedding().binding().clone(),
             decoder,
-            graph: graph.finish()?,
+            graph,
             source_bindings,
             input_vocab: module.embedding().binding().logical_shape[0],
             output_vocab: output.output_width(),
