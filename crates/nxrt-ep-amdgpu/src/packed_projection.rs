@@ -63,10 +63,6 @@ impl Encoding {
             _ => return None,
         })
     }
-
-    fn supports_retained(self) -> bool {
-        matches!(self, Self::Q5 | Self::Q8 | Self::Q6K)
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -223,7 +219,7 @@ fn unavailable(reason: impl std::fmt::Display) -> EpError {
 
 pub(crate) fn replay_family(node: &Node) -> bool {
     matches!(gguf_functions::parse_verified(node), Some(VerifiedGgufOp::PackedMulMat(spec))
-        if Encoding::from_format(spec.format).is_some_and(Encoding::supports_retained))
+        if Encoding::from_format(spec.format).is_some())
 }
 
 pub(crate) fn replay_q5_family(node: &Node) -> bool {
@@ -233,9 +229,6 @@ pub(crate) fn replay_q5_family(node: &Node) -> bool {
 
 pub(crate) fn replay_geometry(graph: &Graph, node: &Node, opset: u64) -> Result<(Geometry, bool)> {
     let geometry = Geometry::from_spec(node, opset, gguf_functions::parse_verified(node))?;
-    if !geometry.encoding.supports_retained() {
-        return Err(unavailable("use a verified Q5_0, Q8_0 or Q6_K MulMat call"));
-    }
     let ([Some(x), Some(weight)], [Some(y)]) = (node.inputs(), node.outputs()) else {
         return Err(unavailable("bind activation, immutable weight and output"));
     };
@@ -337,11 +330,6 @@ impl Projection {
         device: DeviceId,
         terminal_flash_host: bool,
     ) -> Result<Self> {
-        if !geometry.encoding.supports_retained() {
-            return Err(unavailable(
-                "record only the original per-row Q5_0, Q8_0 or Q6_K kernel",
-            ));
-        }
         Ok(Self {
             geometry,
             graph_api: Some(module.graph_api()?),
@@ -551,6 +539,7 @@ mod tests {
         for (format, depth, packed_bytes) in [
             (Format::Q5_0, 32, 64 * 22),
             (Format::Q8_0, 32, 64 * 34),
+            (Format::Q4K, 512, 64 * 2 * 144),
             (Format::Q6K, 512, 64 * 2 * 210),
         ] {
             check_retained_projection(format, depth, packed_bytes);
@@ -610,10 +599,10 @@ mod tests {
     }
 
     #[test]
-    fn retained_projection_does_not_claim_q4_k_calls() {
+    fn retained_projection_does_not_claim_unsupported_q2_k_calls() {
         use nxrt_ir::{NodeId, ValueId, dequantize_packed::Format};
 
-        let fun = gguf_functions::packed_mul_mat(Format::Q4K, 64, 256).unwrap();
+        let fun = gguf_functions::packed_mul_mat(Format::Q2K, 64, 256).unwrap();
         let mut call = Node::new(
             NodeId(0),
             &fun.name,
