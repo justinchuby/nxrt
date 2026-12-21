@@ -13,7 +13,8 @@ use nxrt_ep_api::{
     device_recording::{DeviceRecording, DeviceRecordingKernel, ReplaySubmission},
 };
 use nxrt_ir::{
-    Attribute, DataType, DeviceId, Graph, Node, ValueId, WeightRef, compute_contiguous_strides,
+    Attribute, DataType, DeviceId, Dim, Graph, Node, ValueId, WeightRef,
+    compute_contiguous_strides,
     graph_rewrite::{self, ClosedReplacement, OptimizationPass, PassContext},
     pattern::{BoundaryPolicy, MatchBudgetScope, MatchOptions, MatchSession, Pattern},
 };
@@ -36,6 +37,7 @@ const ZERO: usize = 6;
 pub(crate) enum Profile {
     ByQueryShape,
     SingletonFlash,
+    TransitionFlash,
 }
 
 /// Native compile-only dtype admission for this graph-owned replacement.
@@ -205,10 +207,21 @@ impl OptimizationPass for Fuse {
             else {
                 continue;
             };
-            let Some([1, query_heads, query_rows, q_width]) =
-                static_shape(q).and_then(|s| <[_; 4]>::try_from(s).ok())
+            let Some(
+                &[
+                    Dim::Static(1),
+                    Dim::Static(query_heads),
+                    query_dim,
+                    Dim::Static(q_width),
+                ],
+            ) = graph.value(q).tensor_shape().map(Vec::as_slice)
             else {
                 continue;
+            };
+            let query_rows = match (self.0, query_dim) {
+                (Profile::TransitionFlash, Dim::Symbolic(_)) => 2,
+                (Profile::ByQueryShape | Profile::SingletonFlash, Dim::Static(rows)) => rows,
+                _ => continue,
             };
             if heads == 0
                 || query_heads == 0
@@ -228,6 +241,10 @@ impl OptimizationPass for Fuse {
                         query_rows == 1
                             && supports_recorded_external_singleton_flash(query_heads, width)
                     }
+                    Profile::TransitionFlash => {
+                        supports_recorded_external_prefill(query_heads, 2, width)
+                            && supports_recorded_external_singleton_flash(query_heads, width)
+                    }
                 }
             {
                 continue;
@@ -245,6 +262,26 @@ impl OptimizationPass for Fuse {
                     && static_shape(id).as_deref() == Some(shape)
                     && value.layout.is_contiguous(shape)
             };
+            let query_shape = |id, dtype, shape: &[usize], axis| {
+                if matches!(query_dim, Dim::Static(_)) {
+                    return exact(id, dtype, shape);
+                }
+                let value = graph.value(id);
+                value.dtype() == dtype
+                    && value.layout.strides.is_none()
+                    && value.tensor_shape().is_some_and(|actual| {
+                        actual
+                            .iter()
+                            .copied()
+                            .eq(shape.iter().enumerate().map(|(i, &extent)| {
+                                if i == axis {
+                                    query_dim
+                                } else {
+                                    Dim::Static(extent)
+                                }
+                            }))
+                    })
+            };
             let f16 = DataType::Float16;
             let f32 = DataType::Float32;
             if [pk, pv, output[0], output[1]]
@@ -252,11 +289,11 @@ impl OptimizationPass for Fuse {
                 .any(|id| !exact(id, f16, &geometry.cache()))
                 || [uk, uv]
                     .into_iter()
-                    .any(|id| !exact(id, f16, &geometry.update()))
+                    .any(|id| !query_shape(id, f16, &geometry.update(), 2))
                 || [q, output[2]]
                     .into_iter()
-                    .any(|id| !exact(id, f32, &geometry.query()))
-                || !exact(pos, DataType::Int64, &geometry.positions())
+                    .any(|id| !query_shape(id, f32, &geometry.query(), 2))
+                || !query_shape(pos, DataType::Int64, &geometry.positions(), 1)
                 || !exact(zero, DataType::Int64, &[])
             {
                 continue;
@@ -277,8 +314,8 @@ impl OptimizationPass for Fuse {
             let mask = val("mask")?;
             if !exact(start, DataType::Int64, &[1])
                 || !exact(cols, DataType::Int64, &[capacity])
-                || !exact(rows, DataType::Int64, &[1, 1, query_rows, 1])
-                || !exact(mask, DataType::Bool, &geometry.mask())
+                || !query_shape(rows, DataType::Int64, &[1, 1, query_rows, 1], 2)
+                || !query_shape(mask, DataType::Bool, &geometry.mask(), 2)
                 || !attrs(producer(start), &[("axis", 1)])
                 || (!y.attributes.is_empty() && !attrs(y, &[("is_causal", 0)]))
                 || !producer(mask).attributes.is_empty()
@@ -353,6 +390,8 @@ pub(crate) fn kernel(
             runtime.clone(),
             profile == Profile::SingletonFlash,
         ),
+        transition_singleton: (profile == Profile::TransitionFlash)
+            .then(|| StandardAttentionKernel::new_recorded_external(runtime.clone(), true)),
         runtime,
         context,
         geometry,
@@ -368,6 +407,51 @@ struct FixedKernel {
     context: ProviderContextIdentity,
     geometry: Geometry,
     attention: StandardAttentionKernel,
+    transition_singleton: Option<StandardAttentionKernel>,
+}
+
+fn transition_geometry(ceiling: Geometry, inputs: &[TensorMetadata<'_>]) -> Result<Geometry> {
+    let rows = match inputs.get(5) {
+        Some(positions) if positions.present && positions.dtype == DataType::Int64 => {
+            match positions.shape {
+                &[1, rows @ (1 | 2)] => rows,
+                _ => {
+                    return Err(refuse(format!(
+                        "transition positions must bind one or two rows, got {:?}; use a supported Q=1 or Q=2 width",
+                        positions.shape
+                    )));
+                }
+            }
+        }
+        _ => {
+            return Err(refuse(
+                "transition requires the compiled INT64 positions operand",
+            ));
+        }
+    };
+    let g = Geometry {
+        query_rows: rows,
+        ..ceiling
+    };
+    for (slot, dtype, shape) in [
+        (2, DataType::Float16, g.update()),
+        (3, DataType::Float16, g.update()),
+        (4, DataType::Float32, g.query()),
+    ] {
+        if !inputs
+            .get(slot)
+            .is_some_and(|input| input.present && input.dtype == dtype && input.shape == shape)
+        {
+            return Err(refuse(format!(
+                "transition input {slot} does not match the compiled {rows}-row geometry {shape:?}"
+            )));
+        }
+    }
+    Ok(g)
+}
+
+fn output_shapes(g: Geometry) -> Vec<Vec<usize>> {
+    vec![g.cache().to_vec(), g.cache().to_vec(), g.query().to_vec()]
 }
 
 impl Kernel for FixedKernel {
@@ -385,13 +469,16 @@ impl Kernel for FixedKernel {
         true
     }
 
-    fn resolve_output_shapes(&self, _: &[TensorMetadata<'_>]) -> Result<Option<Vec<Vec<usize>>>> {
-        let g = self.geometry;
-        Ok(Some(vec![
-            g.cache().to_vec(),
-            g.cache().to_vec(),
-            g.query().to_vec(),
-        ]))
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        let g = if self.transition_singleton.is_some() {
+            transition_geometry(self.geometry, inputs)?
+        } else {
+            self.geometry
+        };
+        Ok(Some(output_shapes(g)))
     }
 }
 
@@ -406,20 +493,22 @@ impl DeviceRecordingKernel for FixedKernel {
                 "recording stream is not the selected CUDA factory stream",
             ));
         }
-        Ok(Box::new(Recording {
-            runtime: self.runtime.clone(),
-            owner: DeviceGraphOwner::new(),
-            stream,
-            binding: None,
-            token: None,
-            endpoints: None,
-            resources: None,
-            ready: false,
-            #[cfg(all(feature = "cuda", feature = "gpu-tests"))]
-            audit_owner: Arc::new(()),
-            #[cfg(all(feature = "cuda", feature = "gpu-tests"))]
-            audit_geometry: self.geometry,
-        }))
+        let make = |geometry| Recording::new(self.runtime.clone(), stream, geometry);
+        if self.transition_singleton.is_some() {
+            return Ok(Box::new(TransitionRecording {
+                stream,
+                binding: None,
+                ready: None,
+                lanes: [
+                    make(Geometry {
+                        query_rows: 1,
+                        ..self.geometry
+                    }),
+                    make(self.geometry),
+                ],
+            }));
+        }
+        Ok(Box::new(make(self.geometry)))
     }
 
     unsafe fn record(
@@ -429,10 +518,67 @@ impl DeviceRecordingKernel for FixedKernel {
         outputs: &mut [TensorMut<'_>],
     ) -> Result<()> {
         use std::any::Any;
-        let recorder = (recording as &mut dyn Any)
+        let recorder = recording as &mut dyn Any;
+        if let Some(singleton) = &self.transition_singleton {
+            let recorder = recorder
+                .downcast_mut::<TransitionRecording>()
+                .ok_or_else(|| refuse("foreign fixed pair transition recording"))?;
+            let inputs: &[TensorView<'_>; INPUTS] = inputs
+                .try_into()
+                .map_err(|_| refuse("transition needs its seven exact compiled operands"))?;
+            let metadata = inputs
+                .each_ref()
+                .map(|input| TensorMetadata::new(input.dtype, input.shape, !input.is_absent()));
+            let g = transition_geometry(self.geometry, &metadata)?;
+            let lane = g.query_rows - 1;
+            let attention = if lane == 0 {
+                singleton
+            } else {
+                &self.attention
+            };
+            let binding = recorder
+                .binding
+                .filter(|_| recorder.ready.is_none())
+                .ok_or_else(|| refuse("each retained width transition needs a fresh submission"))?;
+            let prior_endpoints = recorder.lanes[1 - lane].endpoints;
+            // SAFETY: this is the exact current aggregate submission, forwarded
+            // to its width-specific recorder on the same Native stream and bank.
+            unsafe { recorder.lanes[lane].begin_replay(binding) }?;
+            recorder.lanes[lane].record(self, g, attention, prior_endpoints, inputs, outputs)?;
+            recorder.ready = Some(lane);
+            return Ok(());
+        }
+        let recorder = recorder
             .downcast_mut::<Recording>()
             .ok_or_else(|| refuse("foreign fixed pair recording"))?;
-        recorder.record(self, inputs, outputs)
+        recorder.record(self, self.geometry, &self.attention, None, inputs, outputs)
+    }
+}
+
+/// Native retains this state for one exact predecessor and destination bank.
+/// Each admitted width owns its executable and pinned controls until retirement.
+struct TransitionRecording {
+    stream: NonZeroUsize,
+    binding: Option<ReplaySubmission>,
+    ready: Option<usize>,
+    lanes: [Recording; 2],
+}
+
+impl DeviceRecording for TransitionRecording {
+    unsafe fn begin_replay(&mut self, binding: ReplaySubmission) -> Result<()> {
+        validate_replay_binding(self.stream, self.binding, binding)?;
+        self.binding = Some(binding);
+        self.ready = None;
+        Ok(())
+    }
+
+    unsafe fn enqueue(&mut self) -> Result<()> {
+        let lane = self
+            .ready
+            .take()
+            .ok_or_else(|| refuse("no validated transition recording to enqueue"))?;
+        // SAFETY: record selected this exact lane for the live submission.
+        unsafe { self.lanes[lane].enqueue() }
     }
 }
 
@@ -500,16 +646,35 @@ extern "C" __global__ void fixed_pair_append(
 "#;
 
 impl Recording {
+    fn new(runtime: Arc<CudaRuntime>, stream: NonZeroUsize, _geometry: Geometry) -> Self {
+        Self {
+            runtime,
+            owner: DeviceGraphOwner::new(),
+            stream,
+            binding: None,
+            token: None,
+            endpoints: None,
+            resources: None,
+            ready: false,
+            #[cfg(all(feature = "cuda", feature = "gpu-tests"))]
+            audit_owner: Arc::new(()),
+            #[cfg(all(feature = "cuda", feature = "gpu-tests"))]
+            audit_geometry: _geometry,
+        }
+    }
+
     fn record(
         &mut self,
         kernel: &FixedKernel,
+        g: Geometry,
+        attention: &StandardAttentionKernel,
+        sibling_endpoints: Option<[CUdeviceptr; 10]>,
         inputs: &[TensorView<'_>],
         outputs: &mut [TensorMut<'_>],
     ) -> Result<()> {
         if self.binding.is_none() || self.ready || !Arc::ptr_eq(&self.runtime, &kernel.runtime) {
             return Err(refuse("each exact retained generation must record once"));
         }
-        let g = kernel.geometry;
         let [_, _, _, _, q, _, _] = inputs else {
             return Err(refuse("expected seven exact compiled inputs"));
         };
@@ -575,6 +740,11 @@ impl Recording {
         {
             return Err(refuse("retained endpoints must be present and disjoint"));
         }
+        if sibling_endpoints.is_some_and(|prior| prior != endpoints) {
+            return Err(refuse(
+                "transition widths must share one fixed set of retained physical endpoints",
+            ));
+        }
         if let Some(prior) = self.endpoints {
             if prior != endpoints || self.token.is_none() {
                 return Err(refuse(
@@ -634,8 +804,7 @@ impl Recording {
             ),
         ];
         let output = &mut outputs[2..];
-        let workspace_bytes = kernel
-            .attention
+        let workspace_bytes = attention
             .composite_workspace_requirement(
                 &attention_inputs
                     .each_ref()
@@ -649,9 +818,7 @@ impl Recording {
             DevicePtrMut(workspace.ptr() as *mut c_void),
             workspace_bytes,
         );
-        kernel
-            .attention
-            .prepare_recorded_external(&attention_inputs, output, work)?;
+        attention.prepare_recorded_external(&attention_inputs, output, work)?;
         let function = self
             .runtime
             .nvrtc_function(MODULE, SOURCE, "fixed_pair_append")?;
@@ -711,7 +878,7 @@ impl Recording {
                 })
             }
             .map_err(|error| driver_err("record fixed paired cache append", error))?;
-            kernel.attention.run(&attention_inputs, output, Some(work))
+            attention.run(&attention_inputs, output, Some(work))
         })();
         if let Err(error) = result {
             return match self.runtime.abort_owned_graph_capture(token) {
@@ -726,19 +893,28 @@ impl Recording {
     }
 }
 
+fn validate_replay_binding(
+    stream: NonZeroUsize,
+    prior: Option<ReplaySubmission>,
+    binding: ReplaySubmission,
+) -> Result<()> {
+    if binding.stream != stream.get()
+        || prior.is_some_and(|prior| {
+            prior.plan != binding.plan
+                || prior.slot != binding.slot
+                || prior.generation >= binding.generation
+        })
+    {
+        return Err(refuse(
+            "retained plan, stream, slot or generation does not match the fixed recorder",
+        ));
+    }
+    Ok(())
+}
+
 impl DeviceRecording for Recording {
     unsafe fn begin_replay(&mut self, binding: ReplaySubmission) -> Result<()> {
-        if binding.stream != self.stream.get()
-            || self.binding.is_some_and(|prior| {
-                prior.plan != binding.plan
-                    || prior.slot != binding.slot
-                    || prior.generation >= binding.generation
-            })
-        {
-            return Err(refuse(
-                "retained plan, stream, slot or generation does not match the fixed recorder",
-            ));
-        }
+        validate_replay_binding(self.stream, self.binding, binding)?;
         self.binding = Some(binding);
         self.ready = false;
         Ok(())
@@ -772,6 +948,9 @@ impl DeviceRecording for Recording {
                 owner: Arc::downgrade(&self.audit_owner),
                 runtime: Arc::downgrade(&self.runtime),
                 geometry: self.audit_geometry,
+                binding: self
+                    .binding
+                    .expect("successful replay has a Native submission"),
                 endpoints: self
                     .endpoints
                     .expect("successful replay has fixed endpoints"),
@@ -787,6 +966,7 @@ struct FixedPairAudit {
     owner: std::sync::Weak<()>,
     runtime: std::sync::Weak<CudaRuntime>,
     geometry: Geometry,
+    binding: ReplaySubmission,
     endpoints: [CUdeviceptr; 10],
     length: CUdeviceptr,
 }
@@ -794,6 +974,42 @@ struct FixedPairAudit {
 #[cfg(all(feature = "cuda", feature = "gpu-tests"))]
 thread_local! {
     static LAST_AUDIT: std::cell::RefCell<Option<FixedPairAudit>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only identity of the last fenced successor on the submitting thread.
+#[cfg(all(feature = "cuda", feature = "gpu-tests"))]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nxrt_cuda_test_audit_fixed_pair_binding(output: *mut [u64; 9]) -> u8 {
+    if output.is_null() {
+        return 0;
+    }
+    let result = std::panic::catch_unwind(|| {
+        LAST_AUDIT.with_borrow(|audit| {
+            let audit = audit.as_ref()?;
+            let _owner = audit.owner.upgrade()?;
+            let ReplaySubmission {
+                plan,
+                stream,
+                slot,
+                generation,
+            } = audit.binding;
+            let ids = [
+                plan as u64,
+                stream as u64,
+                slot,
+                generation,
+                audit.geometry.query_rows as u64,
+                audit.endpoints[0],
+                audit.endpoints[1],
+                audit.endpoints[7],
+                audit.endpoints[8],
+            ];
+            // SAFETY: the hardware fixture lends one writable identity array.
+            unsafe { output.write(ids) };
+            Some(())
+        })
+    });
+    u8::from(result.is_ok_and(|value| value.is_some()))
 }
 
 /// Test-only inspection of initialized prefixes outside the recorded graph.
@@ -1023,5 +1239,14 @@ mod tests {
                 .len(),
             1
         );
+
+        let transition = Fuse(Profile::TransitionFlash);
+        let mut graph = source::authored_transition(0, false);
+        assert_eq!(transition.closed_replacements(&graph).unwrap().len(), 1);
+        let q = graph.inputs()[4];
+        let mut shape = graph.value(q).shape().to_vec();
+        shape[2] = Dim::Symbolic(graph.intern_symbol("unrelated_width"));
+        graph.value_mut(q).set_shape(shape);
+        assert!(transition.closed_replacements(&graph).unwrap().is_empty());
     }
 }

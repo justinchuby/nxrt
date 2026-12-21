@@ -1016,9 +1016,10 @@ unsafe fn parse_cuda_plugin_kv_pairs(
             parsed.fixed_pair_replay = match (parsed.fixed_pair_replay, value_str) {
                 (None, "1") => Some(Profile::ByQueryShape),
                 (None, "singleton-flash") => Some(Profile::SingletonFlash),
+                (None, "transition-flash") => Some(Profile::TransitionFlash),
                 _ => {
                     return Err(format!(
-                        "{caller}: private cuda.fixed_pair_replay requires exactly one value: 1 or singleton-flash"
+                        "{caller}: private cuda.fixed_pair_replay requires exactly one value: 1, singleton-flash, or transition-flash"
                     ));
                 }
             };
@@ -3065,6 +3066,7 @@ mod tests {
             for (value, expected) in [
                 (c"1", Profile::ByQueryShape),
                 (c"singleton-flash", Profile::SingletonFlash),
+                (c"transition-flash", Profile::TransitionFlash),
             ] {
                 let value = value.as_ptr();
                 assert_eq!(super::nxrt_ep_configure_v1(&key, &value, 1), 1);

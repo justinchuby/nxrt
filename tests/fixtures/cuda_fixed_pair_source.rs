@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use nxrt_ir::{
-    Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape,
+    Attribute, DataType, Dim, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape,
 };
 
 const CAP: usize = 6;
@@ -11,9 +11,34 @@ pub(super) const PREFILL_ROWS: usize = 2;
 pub(super) const PREFILL_CACHE: [usize; 4] = [1, 2, 8, 2];
 // Cross the d128 kernel's 16-key tile boundary before filling capacity.
 pub(super) const SINGLETON_FLASH_CAPACITY: usize = 18;
+pub(super) const TRANSITION_CAPACITY: usize = 16;
 
 pub(super) fn authored(index: i64, escape: bool) -> Graph {
     authored_fixed(index, escape, ROW[2], CACHE[2])
+}
+
+pub(super) fn authored_transition(index: i64, escape: bool) -> Graph {
+    let mut graph = authored_fixed(index, escape, PREFILL_ROWS, TRANSITION_CAPACITY);
+    let width = Dim::Symbolic(graph.intern_symbol("fixed_pair_query_rows"));
+    for (name, axis) in [
+        ("uk", 2),
+        ("uv", 2),
+        ("q", 2),
+        ("position_ids", 1),
+        ("rows", 2),
+        ("mask", 2),
+        ("y", 2),
+    ] {
+        let (id, value) = graph
+            .values()
+            .iter()
+            .find(|(_, value)| value.name.as_deref() == Some(name))
+            .expect("authored fixed-pair port");
+        let mut shape = value.shape().to_vec();
+        shape[axis] = width;
+        graph.value_mut(id).set_shape(shape);
+    }
+    graph
 }
 
 pub(super) fn authored_fixed(index: i64, escape: bool, query: usize, capacity: usize) -> Graph {

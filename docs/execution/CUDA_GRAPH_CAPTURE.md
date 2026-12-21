@@ -65,10 +65,19 @@ queries and requires warp-tiled masked Flash for a fixed multi-row plan. The
 separate private value `singleton-flash` requires one query row and the
 warp-tiled Flash kernel on the same canonical mask and external FP16 binding,
 with no row or eager fallback. Neither Flash mode needs opt-in dynamic shared
-memory. The physical query shape is fixed for the plan, while its live K/V
-extent advances independently of the per-row mask. There is no prefill-to-decode
-plan transition, production Qwen enablement, or change to default or external
-ORT behavior.
+memory. Those two profiles fix the query shape for the plan, while the live
+K/V extent advances independently of the per-row mask. Neither changes
+default or external ORT behavior or enables production Qwen.
+
+The private `transition-flash` value admits one shared symbolic query width
+on the exact same closed region. It can start with two-row masked Flash and
+continue with the IEEE-preserving singleton Flash entry on the same Native
+plan, stream, and two K/V banks. Each destination retains at most one graph
+per width, with the exact predecessor and physical bindings; width selection
+does not migrate the state or change the cursor or fence. The fixture prepares
+with a width ceiling of 2. The V1 role query does not certify that caller
+ceiling; even an over-reserved caller is refused at Q>2 before GPU graph work
+or publication. This does not enable a production prefill-to-decode route.
 
 To reproduce on Linux with CUDA 13 and an idle NVIDIA GPU, build the trusted
 cdylib and the fixture separately. The `gpu-tests` feature enables the fixture's
@@ -125,6 +134,12 @@ shortcut. The separate `configured_cuda_fixed_pair_row_nonfinite_oracle` uses
 the same inputs on the row profile for the equivalent cases. The original
 `configured_cuda_fixed_pair_replays_closed_mixed_attention` fixture covers the
 original singleton row plan.
+
+Select `configured_cuda_fixed_pair_replays_flash_width_transition` to check
+the private transition separately. It verifies both widths on one committed
+state, reuses all four bank/width graph slots, and rejects invalid positions and
+over-reserved width 3 without publishing. Look for actual multi-row and
+singleton Flash nodes, not row or eager fallback.
 
 ## Replay lifetime
 
