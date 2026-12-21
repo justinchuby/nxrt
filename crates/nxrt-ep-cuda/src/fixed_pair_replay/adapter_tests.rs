@@ -27,7 +27,7 @@ use nxrt_ir::{DeviceType, NodeId, Shape, TensorLayout};
 use nxrt_memory_api::AllocationIdentity;
 
 struct Probe {
-    profile: bool,
+    profile: Option<Profile>,
     fixture: Fixture,
     capacity: usize,
     uploads: Arc<Mutex<Vec<usize>>>,
@@ -115,8 +115,8 @@ impl ExecutionProvider for Probe {
         Some(self.copier.clone())
     }
     fn custom_passes(&self) -> Vec<Box<dyn OptimizationPass>> {
-        if self.profile {
-            vec![Box::new(Fuse)]
+        if let Some(profile) = self.profile {
+            vec![Box::new(Fuse(profile))]
         } else {
             vec![]
         }
@@ -125,7 +125,11 @@ impl ExecutionProvider for Probe {
         Ok(graph
             .nodes()
             .iter()
-            .filter_map(|(id, node)| (self.profile && claims(graph, node)).then_some(id))
+            .filter_map(|(id, node)| {
+                self.profile
+                    .is_some_and(|profile| claims(graph, node, profile))
+                    .then_some(id)
+            })
             .collect())
     }
     fn get_graph_kernel(
@@ -134,12 +138,18 @@ impl ExecutionProvider for Probe {
         _: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
-        assert!(self.profile && opset == 1 && request.inputs == request.node.inputs());
-        Ok(Box::new(ProbeKernel::Fixed(
-            Proof::for_node(request.graph, request.node)
-                .unwrap()
-                .geometry,
-        )))
+        assert!(opset == 1 && request.inputs == request.node.inputs());
+        let proof = Proof::for_node(request.graph, request.node).unwrap();
+        assert_eq!(Some(proof.profile), self.profile);
+        let other_profile = match proof.profile {
+            Profile::ByQueryShape => Profile::SingletonFlash,
+            Profile::SingletonFlash => Profile::ByQueryShape,
+        };
+        assert!(
+            !claims(request.graph, request.node, other_profile),
+            "an owned fixed-pair proof must not cross factory profiles"
+        );
+        Ok(Box::new(ProbeKernel::Fixed(proof.geometry)))
     }
     fn upload_sealed_constant_parts(
         &self,
@@ -292,7 +302,7 @@ fn check(operation: &str, status: ort::OrtStatusPtr) -> nxrt_ep_api::Result<()> 
 struct Case {
     fixture: Fixture,
     query_rows: usize,
-    profile: bool,
+    profile: Option<Profile>,
     staged: bool,
     entry: Option<KernelRegistryEntry>,
     index: i64,
@@ -313,6 +323,8 @@ fn run_case(case: Case) {
     use nxrt_ep_plugin::{device::DeviceSupport, factory};
     let cache = if case.query_rows == source::PREFILL_ROWS {
         source::PREFILL_CACHE
+    } else if case.profile == Some(Profile::SingletonFlash) {
+        [1, 2, source::SINGLETON_FLASH_CAPACITY, 2]
     } else {
         source::CACHE
     };
@@ -396,7 +408,7 @@ fn run_case(case: Case) {
             assert_eq!(count, 1);
             let exported = &mut *factory.cast::<ExportedFactory>();
             exported.device_initializer_ownership = DeviceInitializerOwnership::Governed;
-            exported.device_initializer_rewrites = case.profile;
+            exported.device_initializer_rewrites = case.profile.is_some();
             factory::exclude_operators(factory, nxrt_ep_plugin::ep::SHIPPED_ORT_EXCLUSIONS);
 
             let api = native;
@@ -632,7 +644,7 @@ fn configured_fixed_pair_capability_and_compile_driverless() {
     let positive = || Case {
         fixture: Fixture::Fixed,
         query_rows: source::ROW[2],
-        profile: true,
+        profile: Some(Profile::ByQueryShape),
         staged: false,
         entry: profile_descriptor(true, true),
         index: 0,
@@ -641,6 +653,16 @@ fn configured_fixed_pair_capability_and_compile_driverless() {
         claimed: true,
     };
     run_case(positive());
+    run_case(Case {
+        profile: Some(Profile::SingletonFlash),
+        ..positive()
+    });
+    run_case(Case {
+        profile: Some(Profile::SingletonFlash),
+        query_rows: source::PREFILL_ROWS,
+        claimed: false,
+        ..positive()
+    });
     run_case(Case {
         query_rows: source::PREFILL_ROWS,
         ..positive()
@@ -697,13 +719,13 @@ fn configured_fixed_pair_capability_and_compile_driverless() {
         ..positive()
     });
     run_case(Case {
-        profile: false,
+        profile: None,
         entry: None,
         claimed: false,
         ..positive()
     });
     run_case(Case {
-        profile: false,
+        profile: None,
         claimed: false,
         ..positive()
     });

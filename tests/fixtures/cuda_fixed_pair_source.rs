@@ -9,6 +9,8 @@ pub(super) const CACHE: [usize; 4] = [1, 2, CAP, 2];
 pub(super) const ROW: [usize; 4] = [1, 2, 1, 2];
 pub(super) const PREFILL_ROWS: usize = 2;
 pub(super) const PREFILL_CACHE: [usize; 4] = [1, 2, 8, 2];
+// Cross the d128 kernel's 16-key tile boundary before filling capacity.
+pub(super) const SINGLETON_FLASH_CAPACITY: usize = 18;
 
 pub(super) fn authored(index: i64, escape: bool) -> Graph {
     authored_fixed(index, escape, ROW[2], CACHE[2])

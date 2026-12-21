@@ -21,13 +21,22 @@ use nxrt_memory_api::{MemoryRole, ProviderContextIdentity, QuarantineReason};
 
 use crate::{
     error::driver_err,
-    kernels::standard_attention::{StandardAttentionKernel, supports_recorded_external_prefill},
+    kernels::standard_attention::{
+        StandardAttentionKernel, supports_recorded_external_prefill,
+        supports_recorded_external_singleton_flash,
+    },
     runtime::{CudaRuntime, NativeDeviceAllocation, cuptr},
 };
 
 const OP: &str = "FixedPairRecordedAttention";
 const INPUTS: usize = 7;
 const ZERO: usize = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Profile {
+    ByQueryShape,
+    SingletonFlash,
+}
 
 /// Native compile-only dtype admission for this graph-owned replacement.
 /// The descriptor does not grant graph ownership or install a kernel factory.
@@ -105,6 +114,7 @@ impl Geometry {
 }
 
 struct Proof {
+    profile: Profile,
     input: [ValueId; INPUTS],
     output: [ValueId; 3],
     geometry: Geometry,
@@ -122,7 +132,7 @@ impl Proof {
     }
 }
 
-pub(crate) struct Fuse;
+pub(crate) struct Fuse(pub(crate) Profile);
 
 impl OptimizationPass for Fuse {
     fn name(&self) -> &str {
@@ -209,8 +219,16 @@ impl OptimizationPass for Fuse {
                 || query_rows.checked_mul(capacity).is_none()
                 || width == 0
                 || width != q_width
-                || (query_rows > 1
-                    && !supports_recorded_external_prefill(query_heads, query_rows, width))
+                || !match self.0 {
+                    Profile::ByQueryShape => {
+                        query_rows == 1
+                            || supports_recorded_external_prefill(query_heads, query_rows, width)
+                    }
+                    Profile::SingletonFlash => {
+                        query_rows == 1
+                            && supports_recorded_external_singleton_flash(query_heads, width)
+                    }
+                }
             {
                 continue;
             }
@@ -301,6 +319,7 @@ impl OptimizationPass for Fuse {
             replacement.set_domain(crate::CUDA_DOMAIN);
             replacement.version = Some(1);
             replacement.set_required_runtime_artifact(Arc::new(Proof {
+                profile: self.0,
                 input,
                 output,
                 geometry,
@@ -314,21 +333,26 @@ impl OptimizationPass for Fuse {
     }
 }
 
-pub(crate) fn claims(graph: &Graph, node: &Node) -> bool {
-    Proof::for_node(graph, node).is_some()
+pub(crate) fn claims(graph: &Graph, node: &Node, profile: Profile) -> bool {
+    Proof::for_node(graph, node).is_some_and(|proof| proof.profile == profile)
 }
 
 pub(crate) fn kernel(
     graph: &Graph,
     node: &Node,
+    profile: Profile,
     runtime: Arc<CudaRuntime>,
     context: ProviderContextIdentity,
 ) -> Result<Box<dyn Kernel>> {
     let geometry = Proof::for_node(graph, node)
+        .filter(|proof| proof.profile == profile)
         .ok_or_else(|| refuse("missing exact graph-owned fixed pair proof"))?
         .geometry;
     Ok(Box::new(FixedKernel {
-        attention: StandardAttentionKernel::new_recorded_external(runtime.clone()),
+        attention: StandardAttentionKernel::new_recorded_external(
+            runtime.clone(),
+            profile == Profile::SingletonFlash,
+        ),
         runtime,
         context,
         geometry,
@@ -946,8 +970,9 @@ mod tests {
 
     #[test]
     fn fixed_pair_only_nominates_closed_widened_store_and_canonical_mask() {
+        let fuse = Fuse(Profile::ByQueryShape);
         let g = source::authored(0, false);
-        let proposals = Fuse.closed_replacements(&g).unwrap();
+        let proposals = fuse.closed_replacements(&g).unwrap();
         let [proposal] = proposals.as_slice() else {
             panic!("expected one closed candidate");
         };
@@ -965,7 +990,7 @@ mod tests {
             g.outputs()
         );
         let escapes = source::authored(0, true);
-        assert!(Fuse.closed_replacements(&escapes).unwrap().is_empty());
+        assert!(fuse.closed_replacements(&escapes).unwrap().is_empty());
         let range = g
             .nodes()
             .values()
@@ -981,12 +1006,22 @@ mod tests {
                 5i64.to_le_bytes().to_vec(),
             ))),
         );
-        assert!(Fuse.closed_replacements(&wrong_range).unwrap().is_empty());
+        assert!(fuse.closed_replacements(&wrong_range).unwrap().is_empty());
 
         let prefill =
             source::authored_fixed(0, false, source::PREFILL_ROWS, source::PREFILL_CACHE[2]);
-        assert_eq!(Fuse.closed_replacements(&prefill).unwrap().len(), 1);
+        assert_eq!(fuse.closed_replacements(&prefill).unwrap().len(), 1);
         let opt_in_tiled = source::authored_fixed(0, false, 32, 64);
-        assert!(Fuse.closed_replacements(&opt_in_tiled).unwrap().is_empty());
+        assert!(fuse.closed_replacements(&opt_in_tiled).unwrap().is_empty());
+
+        let singleton =
+            source::authored_fixed(0, false, source::ROW[2], source::SINGLETON_FLASH_CAPACITY);
+        assert_eq!(
+            Fuse(Profile::SingletonFlash)
+                .closed_replacements(&singleton)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
