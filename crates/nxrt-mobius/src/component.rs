@@ -120,6 +120,23 @@ impl ComponentArtifact {
         };
         mapped_ports(self.graph.inputs(), graph.inputs())?;
         mapped_ports(self.graph.outputs(), graph.outputs())?;
+        let ports: BTreeSet<_> = self
+            .graph
+            .inputs()
+            .iter()
+            .chain(self.graph.outputs())
+            .collect();
+        if ports
+            .iter()
+            .map(|old| remap[*old])
+            .collect::<BTreeSet<_>>()
+            .len()
+            != ports.len()
+        {
+            return Err(invalid(
+                "rewrite merged distinct public values across the input and output boundaries",
+            ));
+        }
         let renamed = |name: &str, old: &[ValueId]| -> Result<String> {
             let id = self.named_port(name, old)?;
             graph

@@ -415,6 +415,19 @@ fn rejects_stale_ports_missing_owners_duplicate_components_and_bad_links() {
         Some("scores")
     );
 
+    let mut collapsed = encoder.clone();
+    let input = encoder.inputs()[0];
+    collapsed.set_outputs(vec![input]);
+    let remap = BTreeMap::from([(input, input), (output, input)]);
+    assert!(
+        component()
+            .rebind_graph(collapsed, &remap)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("merged distinct public values")
+    );
+
     let stale = workflow([&encoder, &good(), &good()]);
     assert!(
         assemble([rebound.into_parts().0, good(), good()], &owner, stale)
