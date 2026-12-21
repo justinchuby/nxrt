@@ -29,6 +29,16 @@ pub(super) fn admits(g: &Graph, node: &Node) -> bool {
     })
 }
 
+// Short queries leave only a handful of SIMD groups busy. Partition
+// long key axes until each group has at least 32 positions or the grid
+// already supplies 2048 groups. Cap scratch at 2048 * (256 + 2) floats.
+fn key_splits(rows: i32, keys: i32, vd: i32) -> i32 {
+    if keys < 256 || vd > 256 {
+        return 1;
+    }
+    (2048 / rows).clamp(1, 128).min(keys / 32)
+}
+
 pub(super) fn emit(
     g: &Graph,
     node: &Node,
@@ -189,16 +199,72 @@ pub(super) fn emit(
         }
         _ => return Err(fail()),
     };
+    let splits = if parallel && flags & 1 == 0 && window <= 0 {
+        key_splits(rows, past + keys, vd)
+    } else {
+        1
+    };
+    let (out_type, group, store, target) = if splits == 1 {
+        (
+            elem,
+            format!("int first = ucl::GetGroupId<2>() * {tile};"),
+            format!(
+                r#"
+  for (int j = 0; j < {chunks}; ++j) {{
+    int d = first + lane + j * {lanes};
+    if (d < {vd}) out[row * {vd} + d] = {elem}(acc[j] / norm);
+  }}
+  {padding}
+"#
+            ),
+            tensor(g, *output)?,
+        )
+    } else {
+        let stride = vd + 2;
+        let span = (past + keys - 1) / splits + 1;
+        let group = format!(
+            r#"
+  int first = 0;
+  int split = ucl::GetGroupId<2>();
+  int offset = (row * {splits} + split) * {stride};
+  int lo = split * {span};
+  int hi = lo + min({span}, {end} - lo);
+"#
+        );
+        let store = format!(
+            r#"
+  if (lane == 0) {{
+    out[offset] = peak;
+    out[offset + 1] = norm;
+  }}
+  for (int j = 0; j < {chunks}; ++j) {{
+    int d = lane + j * {lanes};
+    if (d < {vd}) out[offset + 2 + d] = acc[j];
+  }}
+"#
+        );
+        (
+            "float",
+            group,
+            store,
+            Tensor::new([1, 1, 1, rows * splits * stride], Scalar::F32)?,
+        )
+    };
+    let (begin, end) = if splits > 1 {
+        ("lo".to_string(), "hi".to_string())
+    } else {
+        (begin, end)
+    };
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
   device const {elem}* q = reinterpret_cast<device const {elem}*>(args.query.GetHandle());
   device const {elem}* k = reinterpret_cast<device const {elem}*>(args.key.GetHandle());
   device const {elem}* v = reinterpret_cast<device const {elem}*>(args.value.GetHandle());
-  device {elem}* out = reinterpret_cast<device {elem}*>(args.output.GetHandle());
+  device {out_type}* out = reinterpret_cast<device {out_type}*>(args.output.GetHandle());
   int row = ucl::GetGroupId<1>();
   int lane = ucl::GetLocalId<0>();
-  int first = ucl::GetGroupId<2>() * {tile};
+  {group}
   int pos = {position};
   int base = {base};
   {history}
@@ -222,26 +288,69 @@ MAIN_FUNCTION($0) {{
       if (d < {vd}) acc[j] = fma(weight, float(value_data[index * {vd} + d]), acc[j] * decay);
     }}
   }}
+  {store}
+}}
+"#
+    );
+    // SAFETY: Each group owns one output tile or one FP32 partial.
+    // Splitting requires a single value tile and bounds rows * splits
+    // to 2048. Each partial stores two scalars plus vd accumulators.
+    let results = unsafe {
+        builder.shader(
+            &source,
+            &bindings,
+            &[(c"output", target)],
+            Some([lanes as u32, rows as u32, (tiles * splits) as u32]),
+            Some([lanes as u32, 1, 1]),
+        )
+    }?;
+    if splits == 1 {
+        return Ok(results[0].clone());
+    }
+    // Rescale unnormalized partials to the global maximum. An entirely
+    // masked split contributes zero, including when its peak is -infinity.
+    let stride = vd + 2;
+    let merge = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int row = ucl::GetGroupId<1>();
+  int lane = ucl::GetLocalId<0>();
+  int first = 0;
+  device const float* parts = reinterpret_cast<device const float*>(args.parts.GetHandle()) + row * {splits} * {stride};
+  device {elem}* out = reinterpret_cast<device {elem}*>(args.output.GetHandle());
+  float peak = -INFINITY;
+  for (int i = 0; i < {splits}; ++i) peak = max(peak, parts[i * {stride}]);
+  float acc[{chunks}] = {{0}};
+  float norm = 0.0f;
+  for (int i = 0; i < {splits}; ++i) {{
+    int offset = i * {stride};
+    if (parts[offset + 1] == 0.0f) continue;
+    float weight = exp(parts[offset] - peak);
+    norm = fma(weight, parts[offset + 1], norm);
+    for (int j = 0; j < {chunks}; ++j) {{
+      int d = lane + j * {lanes};
+      if (d < {vd}) acc[j] = fma(weight, parts[offset + 2 + d], acc[j]);
+    }}
+  }}
   for (int j = 0; j < {chunks}; ++j) {{
-    int d = first + lane + j * {lanes};
+    int d = lane + j * {lanes};
     if (d < {vd}) out[row * {vd} + d] = {elem}(acc[j] / norm);
   }}
   {padding}
 }}
 "#
     );
-    // SAFETY: Checked geometry bounds every flattened index. One group
-    // writes each output tile, including the last half of an odd output word.
-    let results = unsafe {
+    // SAFETY: each group reads its own splits and writes exactly one output row.
+    let merged = unsafe {
         builder.shader(
-            &source,
-            &bindings,
+            &merge,
+            &[(c"parts", &results[0])],
             &[(c"output", tensor(g, *output)?)],
-            Some([lanes as u32, rows as u32, tiles as u32]),
+            Some([lanes as u32, rows as u32, 1]),
             Some([lanes as u32, 1, 1]),
         )
     }?;
-    Ok(results[0].clone())
+    Ok(merged[0].clone())
 }
 
 #[cfg(test)]
@@ -283,6 +392,20 @@ mod tests {
         g.set_outputs(vec![out]);
         g.insert_node(node);
         g
+    }
+
+    #[test]
+    fn split_keys_bound_work_and_scratch() {
+        assert_eq!(key_splits(16, 4096, 256), 128);
+        assert_eq!(key_splits(16, 255, 256), 1);
+        assert_eq!(key_splits(16, 4096, 257), 1);
+        assert_eq!(key_splits(2048, 4096, 256), 1);
+        for rows in [1, 7, 128, 512, 1025, 2048] {
+            for keys in [256, 257, 513, 4096, 24576] {
+                let chunks = key_splits(rows, keys, 128);
+                assert!(rows * chunks <= 2048 && keys / chunks >= 32);
+            }
+        }
     }
 
     #[test]
@@ -350,6 +473,9 @@ mod tests {
             };
             for (dims, causal, sequence_first) in [
                 ([1, 8, 2, 8, 33, 256, 256], false),
+                ([1, 4, 2, 3, 513, 16, 65], false),
+                ([1, 8, 2, 2, 4096, 256, 256], false),
+                ([1, 1, 1, 1, 257, 7, 3], false),
                 ([2, 4, 2, 5, 5, 7, 9], true),
                 ([1, 3, 1, 3, 7, 5, 3], false),
                 ([1, 1, 1, 1, 3, 8, 259], false),
