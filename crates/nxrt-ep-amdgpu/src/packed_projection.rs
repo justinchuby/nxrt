@@ -19,6 +19,7 @@ const ROW_TILE: usize = 4;
 // Keep the initial route near the measured large prefill regime. The work per
 // tile must amortize four accumulators without selecting it for short prompts.
 const TILED_MIN_ROWS: usize = 512;
+const RETAINED_Q5_TILED_ROWS: usize = 128;
 const Q5_TILED_MIN_WIDTH: usize = 4096;
 const Q5_TILED_MIN_DEPTH: usize = 512;
 const Q6_TILED_WIDTH: std::ops::RangeInclusive<usize> = 768..=1024;
@@ -187,6 +188,10 @@ impl Geometry {
     }
 
     fn validate_geometry(&self, x: &[usize], w: &[usize]) -> Result<Launch> {
+        self.validate_geometry_for(x, w, false)
+    }
+
+    fn validate_geometry_for(&self, x: &[usize], w: &[usize], retained: bool) -> Result<Launch> {
         if x.last() != Some(&self.depth) || w != [self.packed_bytes] {
             return Err(EpError::KernelFailed(format!(
                 "AMD GPU packed projection expects activation depth {} and packed weight shape [{}], got {x:?} and {w:?}; bind the canonical dense input views",
@@ -208,8 +213,12 @@ impl Geometry {
             .ok_or_else(|| EpError::KernelFailed(format!(
                 "AMD GPU packed projection needs too many blocks for {outputs} outputs; split the activation batch"
             )))?;
+        // The extra measured chunk applies only to a private Q5 retained node;
+        // smaller tails and the ordinary packed launch keep their existing grid.
+        let measured_chunk =
+            retained && matches!(self.encoding, Encoding::Q5) && rows == RETAINED_Q5_TILED_ROWS;
         let four_row_blocks = (self.supports_four_row_weights()
-            && rows >= TILED_MIN_ROWS
+            && (rows >= TILED_MIN_ROWS || measured_chunk)
             && rows.is_multiple_of(ROW_TILE))
         .then(|| blocks.div_ceil(ROW_TILE as u32));
         Ok(Launch {
@@ -517,7 +526,11 @@ impl Projection {
                     .into(),
             ));
         };
-        let launch = self.geometry.validate_geometry(x.shape, w.shape)?;
+        let launch = self.geometry.validate_geometry_for(
+            x.shape,
+            w.shape,
+            recording.is_some() && self.retained_tiles,
+        )?;
         let x_leading = &x.shape[..x.shape.len() - 1];
         if y.shape.split_last() != Some((&self.geometry.width, x_leading)) {
             return Err(EpError::KernelFailed(format!(
@@ -800,22 +813,75 @@ mod tests {
     }
 
     #[test]
+    fn retained_q5_tiles_only_the_extra_complete_128_row_chunk() {
+        for (format, width, depth, admitted) in [
+            (Format::Q5_0, 4864, 896, true),
+            (Format::Q5_0, 4097, 512, true),
+            (Format::Q5_0, 4095, 896, false),
+            (Format::Q5_0, 4864, 480, false),
+            (Format::Q6K, 896, 4864, false),
+            (Format::Q4K, 4864, 1024, false),
+        ] {
+            let geometry = packed_geometry(format, width, depth);
+            for rows in [1, 124, 127, 128, 129, 132, 508, 512, 513, 516] {
+                let launch = geometry
+                    .validate_geometry(&[1, rows, depth], &[geometry.packed_bytes])
+                    .unwrap();
+                let tiled = geometry
+                    .validate_geometry_for(&[1, rows, depth], &[geometry.packed_bytes], true)
+                    .unwrap()
+                    .four_row_blocks;
+                let expected = if rows == 128 && admitted {
+                    Some((rows * width).div_ceil(32) as u32)
+                } else {
+                    launch.four_row_blocks
+                };
+                assert_eq!(tiled, expected, "{format:?} {width} {depth} {rows}");
+                if rows == 128 {
+                    assert_eq!(launch.four_row_blocks, None);
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires a gfx942 wave64 ROCm GPU and HIPRTC under /opt/rocm"]
     fn four_row_q5_matches_stock_and_refuses_invalid_bindings() -> Result<()> {
-        four_row_matches_stock_and_refuses_invalid_bindings(Format::Q5_0, 4097, 512, false)
+        four_row_matches_stock_and_refuses_invalid_bindings(
+            Format::Q5_0,
+            4097,
+            512,
+            false,
+            &[512, 1, 508, 513, 516, 1],
+        )
     }
 
     #[test]
     #[ignore = "requires a gfx942 wave64 ROCm GPU and HIPRTC under /opt/rocm"]
     fn four_row_q6_matches_stock_and_refuses_invalid_bindings() -> Result<()> {
-        four_row_matches_stock_and_refuses_invalid_bindings(Format::Q6K, 895, 4864, false)
+        four_row_matches_stock_and_refuses_invalid_bindings(
+            Format::Q6K,
+            895,
+            4864,
+            false,
+            &[512, 1, 508, 513, 516, 1],
+        )
     }
 
     #[test]
     #[ignore = "requires a gfx942 wave64 ROCm GPU and HIPRTC under /opt/rocm"]
     fn retained_tiles_update_grid_and_mode_without_changing_function() -> Result<()> {
-        four_row_matches_stock_and_refuses_invalid_bindings(Format::Q5_0, 4097, 512, true)?;
-        four_row_matches_stock_and_refuses_invalid_bindings(Format::Q6K, 895, 4864, true)
+        let rows = &[512, 1, 508, 513, 516, 1];
+        four_row_matches_stock_and_refuses_invalid_bindings(Format::Q5_0, 4097, 512, true, rows)?;
+        four_row_matches_stock_and_refuses_invalid_bindings(Format::Q6K, 895, 4864, true, rows)
+    }
+
+    #[test]
+    #[ignore = "requires a gfx942 wave64 ROCm GPU and HIPRTC under /opt/rocm"]
+    fn retained_q5_128_updates_in_place_and_preserves_partial_rows() -> Result<()> {
+        let rows = &[128, 127, 1, 128, 124, 128, 1, 129];
+        four_row_matches_stock_and_refuses_invalid_bindings(Format::Q5_0, 4864, 896, true, rows)?;
+        four_row_matches_stock_and_refuses_invalid_bindings(Format::Q5_0, 4097, 512, true, rows)
     }
 
     fn four_row_matches_stock_and_refuses_invalid_bindings(
@@ -823,6 +889,7 @@ mod tests {
         width: usize,
         depth: usize,
         retained: bool,
+        lengths: &[usize],
     ) -> Result<()> {
         use crate::hip::{CopyKind, HipDevice, ImmutableAllocation};
         use crate::hiprtc::HipRtc;
@@ -936,12 +1003,19 @@ mod tests {
         };
         assert_eq!(candidate.four_rows.is_some(), !retained);
         assert_eq!(candidate.retained_tiles, retained);
-        let max_rows = 516;
+        let max_rows = *lengths.iter().max().unwrap();
         let mut input = (0..max_rows * depth)
             .map(|i| ((i * 13 + i / depth * 7) % 509) as f32 / 113. - 2.)
             .collect::<Vec<_>>();
-        let last = (max_rows - 1) * depth;
-        input[last..last + 4].copy_from_slice(&[f32::INFINITY, f32::NAN, -0.0, f32::from_bits(1)]);
+        for row in [lengths[0] - 1, max_rows - 1] {
+            let offset = row * depth;
+            input[offset..offset + 4].copy_from_slice(&[
+                f32::INFINITY,
+                f32::NAN,
+                -0.0,
+                f32::from_bits(1),
+            ]);
+        }
         let x_bytes = input
             .iter()
             .flat_map(|x| x.to_ne_bytes())
@@ -957,14 +1031,14 @@ mod tests {
         } else {
             [None, None]
         };
-        for (generation, rows) in [512, 1, 508, 513, 516, 1].into_iter().enumerate() {
+        for (generation, &rows) in lengths.iter().enumerate() {
             let x_shape = [rows, depth];
             assert_eq!(
                 geometry
-                    .validate_geometry(&x_shape, &w_shape)?
+                    .validate_geometry_for(&x_shape, &w_shape, retained)?
                     .four_row_blocks
                     .is_some(),
-                matches!(rows, 512 | 516)
+                matches!(rows, 512 | 516) || (retained && format == Format::Q5_0 && rows == 128)
             );
             let y_shape = [rows, width];
             let x_strides = [depth as i64, 1];
@@ -1051,7 +1125,7 @@ mod tests {
                     }?;
                 }
             }
-            if rows == 512 {
+            if generation == 0 {
                 fill()?;
                 let err = execute(
                     &candidate,
@@ -1103,16 +1177,16 @@ mod tests {
             let actual = read()?;
             assert!(actual == expected, "different output bits at {rows} rows");
             assert_eq!(&actual[size..], &[0xff; 8]);
-            assert!(
-                actual[..if rows == max_rows {
-                    size - width * 4
-                } else {
-                    size
-                }]
-                    .chunks_exact(4)
-                    .all(|v| f32::from_ne_bytes(v.try_into().unwrap()).is_finite()),
-                "non-finite or unwritten output at {rows} rows"
-            );
+            for (row, bytes) in actual[..size].chunks_exact(width * 4).enumerate() {
+                if row != lengths[0] - 1 && row != max_rows - 1 {
+                    assert!(
+                        bytes
+                            .chunks_exact(4)
+                            .all(|v| f32::from_ne_bytes(v.try_into().unwrap()).is_finite()),
+                        "non-finite or unwritten output at row {row} of {rows}"
+                    );
+                }
+            }
         }
         Ok(())
     }
