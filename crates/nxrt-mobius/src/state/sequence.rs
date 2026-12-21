@@ -140,28 +140,6 @@ impl GraphBuilder {
             )));
         }
 
-        pub(crate) fn indexer_history(
-            &mut self,
-            names: StateNames<'_>,
-            layer: usize,
-            batch: Dim,
-            past: Dim,
-            width: NonZeroUsize,
-            capacity: NonZeroUsize,
-        ) -> Result<ModelReplacement> {
-            let mut port = fixed_port(
-                names.input,
-                names.output,
-                DataType::Float32,
-                vec![batch, past, width.get().into()],
-                Some(0),
-                Some(ScalarValue::Float(0.)),
-            );
-            port.layer = Some(layer);
-            port.growth = Some((1, capacity, ""));
-            self.declare(replacement(names.group), [port])
-                .map(ModelReplacement)
-        }
         let name = "position_history";
         let mut port = fixed_port(
             "past_position_history",
@@ -174,6 +152,29 @@ impl GraphBuilder {
         port.initial = Some(LiteralValue::Elements(Vec::new()));
         port.growth = Some((1, capacity, ""));
         self.declare(replacement(name), [port])
+            .map(ModelReplacement)
+    }
+
+    pub(crate) fn indexer_history(
+        &mut self,
+        names: StateNames<'_>,
+        layer: usize,
+        batch: Dim,
+        past: Dim,
+        width: NonZeroUsize,
+        capacity: NonZeroUsize,
+    ) -> Result<ModelReplacement> {
+        let mut port = fixed_port(
+            names.input,
+            names.output,
+            DataType::Float32,
+            vec![batch, past, width.get().into()],
+            Some(0),
+            Some(ScalarValue::Float(0.)),
+        );
+        port.layer = Some(layer);
+        port.growth = Some((1, capacity, ""));
+        self.declare(replacement(names.group), [port])
             .map(ModelReplacement)
     }
 

@@ -651,75 +651,75 @@ fn stochastic_denoising_advances_explicit_stream_and_replays_checkpoint() {
         assert_eq!(a.as_bytes(), b.as_bytes());
         assert_eq!(a.as_bytes(), c.as_bytes());
     }
-
-    #[test]
-    fn narrow_linear_attention_output_does_not_round_the_recurrence_or_cut() {
-        let mut g = builder();
-        let time = g.symbol("time").unwrap();
-        let qk = g
-            .input("qk", DataType::Float32, vec![1.into(), time, 1.into()])
-            .unwrap();
-        let values = g
-            .input("values", DataType::Float32, vec![1.into(), time, 1.into()])
-            .unwrap();
-        let state = g
-            .recurrent_state_input(
-                names("matrix", "matrix", "next_matrix"),
-                RecurrentStateSpec {
-                    batch: 1.into(),
-                    heads: nz(1),
-                    key_width: nz(1),
-                    value_width: nz(1),
-                    dtype: DataType::Float32,
-                },
-            )
-            .unwrap();
-        let mut op = g.ops();
-        let qk = op.cast(&qk, DataType::Float16).unwrap();
-        let values = op.cast(&values, DataType::Float16).unwrap();
-        let result = op
-            .linear_attention(
-                LinearAttentionInputs {
-                    query: &qk,
-                    key: &qk,
-                    value: &values,
-                    update: LinearAttentionUpdate::Linear,
-                },
-                &state,
-                LinearAttentionOptions {
-                    query_heads: nz(1),
-                    key_heads: nz(1),
-                    value_heads: None,
-                    scale: 1.,
-                    trajectory: true,
-                },
-            )
-            .unwrap();
-        g.output("readout", &result.output).unwrap();
-        g.output("cut", result.trajectory.as_ref().unwrap())
-            .unwrap();
-        g.recurrent_state_output(&state, &result.next).unwrap();
-        let mut session = session(g.finish_component().unwrap().into_parts().0);
-        let run = |s: &mut InferenceSession, n, past| {
-            s.run(&[
-                ("qk", &float(&[1, n, 1], &vec![1.; n])),
-                ("values", &float(&[1, n, 1], &vec![0.25; n])),
-                ("matrix", past),
-            ])
-            .unwrap()
-        };
-        let initial = float(&[1, 1, 1, 1], &[1024.]);
-        let steps = run(&mut session, 3, &initial);
-        assert_eq!(steps[0].dtype, DataType::Float16);
-        assert_eq!(steps[1].dtype, DataType::Float32);
-        assert_eq!(steps[1].to_vec_f32(), [1024.25, 1024.5, 1024.75]);
-        let cut = float(&[1, 1, 1, 1], &steps[1].to_vec_f32()[..1]);
-        let resumed = run(&mut session, 2, &cut);
-        assert_eq!(resumed[1].to_vec_f32(), [1024.5, 1024.75]);
-        assert_eq!(resumed[2].as_bytes(), steps[2].as_bytes());
-    }
     assert_eq!(
         second[2].as_bytes(),
         &[2_u32, 0, 0, 0, 0, 0].map(u32::to_le_bytes).concat()
     );
+}
+
+#[test]
+fn narrow_linear_attention_output_does_not_round_the_recurrence_or_cut() {
+    let mut g = builder();
+    let time = g.symbol("time").unwrap();
+    let qk = g
+        .input("qk", DataType::Float32, vec![1.into(), time, 1.into()])
+        .unwrap();
+    let values = g
+        .input("values", DataType::Float32, vec![1.into(), time, 1.into()])
+        .unwrap();
+    let state = g
+        .recurrent_state_input(
+            names("matrix", "matrix", "next_matrix"),
+            RecurrentStateSpec {
+                batch: 1.into(),
+                heads: nz(1),
+                key_width: nz(1),
+                value_width: nz(1),
+                dtype: DataType::Float32,
+            },
+        )
+        .unwrap();
+    let mut op = g.ops();
+    let qk = op.cast(&qk, DataType::Float16).unwrap();
+    let values = op.cast(&values, DataType::Float16).unwrap();
+    let result = op
+        .linear_attention(
+            LinearAttentionInputs {
+                query: &qk,
+                key: &qk,
+                value: &values,
+                update: LinearAttentionUpdate::Linear,
+            },
+            &state,
+            LinearAttentionOptions {
+                query_heads: nz(1),
+                key_heads: nz(1),
+                value_heads: None,
+                scale: 1.,
+                trajectory: true,
+            },
+        )
+        .unwrap();
+    g.output("readout", &result.output).unwrap();
+    g.output("cut", result.trajectory.as_ref().unwrap())
+        .unwrap();
+    g.recurrent_state_output(&state, &result.next).unwrap();
+    let mut session = session(g.finish_component().unwrap().into_parts().0);
+    let run = |s: &mut InferenceSession, n, past: &Tensor| {
+        s.run(&[
+            ("qk", &float(&[1, n, 1], &vec![1.; n])),
+            ("values", &float(&[1, n, 1], &vec![0.25; n])),
+            ("matrix", past),
+        ])
+        .unwrap()
+    };
+    let initial = float(&[1, 1, 1, 1], &[1024.]);
+    let steps = run(&mut session, 3, &initial);
+    assert_eq!(steps[0].dtype, DataType::Float16);
+    assert_eq!(steps[1].dtype, DataType::Float32);
+    assert_eq!(steps[1].to_vec_f32(), [1024.25, 1024.5, 1024.75]);
+    let cut = float(&[1, 1, 1, 1], &steps[1].to_vec_f32()[..1]);
+    let resumed = run(&mut session, 2, &cut);
+    assert_eq!(resumed[1].to_vec_f32(), [1024.5, 1024.75]);
+    assert_eq!(resumed[2].as_bytes(), steps[2].as_bytes());
 }
