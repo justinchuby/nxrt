@@ -1734,6 +1734,7 @@ fn ep_compile_inner(
         let captures = ir_graph.captured_inputs_by_node();
         // Collect kernels for all nodes in the subgraph.
         let mut entries: Vec<crate::compute::CompiledKernelEntry> = Vec::new();
+        let mut zero_operands = Vec::new();
         for node_idx in view.nodes() {
             let node = view.node(node_idx);
             if !plugin_bitshift_is_admissible(node, ir_graph, &exported.registry_entries) {
@@ -1825,6 +1826,29 @@ fn ep_compile_inner(
             });
             match compiled {
                 Ok(mut kernel) => {
+                    if let Some(slot) = kernel
+                        .device_recording()
+                        .and_then(|recording| recording.owned_i64_zero_input())
+                    {
+                        if !owns_initializers || !device_graph_kernels.contains(&node.id()) {
+                            cleanup_partial_infos(out_infos, i);
+                            return fail_status(
+                                "Compile: an owned recording scalar requires a rewritten strict Device partition; use the matching native recorder",
+                            );
+                        }
+                        match OwnedZeroOperand::new(
+                            entries.len(),
+                            slot,
+                            &kernel_inputs,
+                            &owned_initializers,
+                        ) {
+                            Ok(operand) => zero_operands.push(operand),
+                            Err(reason) => {
+                                cleanup_partial_infos(out_infos, i);
+                                return fail_status(&format!("Compile: subgraph {i}: {reason}"));
+                            }
+                        }
+                    }
                     // Tell the kernel which of its inputs are session-lifetime
                     // constants. Without this every kernel sees all inputs as
                     // runtime tensors and re-does its one-time weight work on
@@ -2015,20 +2039,19 @@ fn ep_compile_inner(
 
         let mut info = exported.wrap_compiled_kernels(entries);
 
-        // Attach device staging so an interspersed CPU→device partition can
-        // upload host-resident boundary inputs before launching (#982).
-        if let Some((ref copier, ref alloc_name, mem_dev_type, vendor_id)) = device_staging {
-            info.set_device_staging(Arc::clone(copier), alloc_name, mem_dev_type, vendor_id);
-        }
-
         // Resolve every partition from the same authoritative ORT boundary.
         // A single kernel can keep its fast path when only its inputs are
         // permuted/repeated; reordered outputs require the routed path too.
         let mut bound_initializers = crate::weights::BoundWeights::default();
         let mut initializer_slots = std::collections::HashMap::new();
+        let mut proved_weights = Vec::new();
         if owns_initializers {
             let result = unsafe {
                 reader.with_weight_bytes(graph_ptr, &owned_initializers, |weights| {
+                    proved_weights = zero_operands
+                        .iter()
+                        .map(|operand| operand.verify(&weights))
+                        .collect::<Result<Vec<_>, _>>()?;
                     bound_initializers = crate::weights::BoundWeights::bind_partition_initializers(
                         &exported.ep,
                         weights,
@@ -2056,11 +2079,24 @@ fn ep_compile_inner(
                  the compiled boundary, or use standalone nxrt"
             ));
         };
+        for (operand, weight) in zero_operands.iter().zip(proved_weights) {
+            if let Err(reason) = operand.verify_route(&routing, weight) {
+                cleanup_partial_infos(out_infos, i);
+                return fail_status(&format!("Compile: subgraph {i}: {reason}"));
+            }
+        }
         if let Err(reason) = info.configure_device_recording(
             owns_initializers && device_graph_kernels.len() == info.entries.len(),
         ) {
             cleanup_partial_infos(out_infos, i);
             return fail_status(&format!("Compile: subgraph {i} Device recording: {reason}"));
+        }
+        // Only ordinary partitions use the adapter's Host-to-Device staging
+        // bridge (#982). An admitted recording has preplaced boundary inputs.
+        if !info.device_recording
+            && let Some((ref copier, ref alloc_name, mem_dev_type, vendor_id)) = device_staging
+        {
+            info.set_device_staging(Arc::clone(copier), alloc_name, mem_dev_type, vendor_id);
         }
         if !info.device_recording
             && let Some(slots) = routing.single_kernel_input_slots()
@@ -2101,6 +2137,78 @@ fn ep_compile_inner(
     }
 
     ok_status()
+}
+
+struct OwnedZeroOperand {
+    entry: usize,
+    input: usize,
+    value: nxrt_ir::ValueId,
+}
+
+impl OwnedZeroOperand {
+    fn new(
+        entry: usize,
+        input: usize,
+        routed_inputs: &[Option<nxrt_ir::ValueId>],
+        owned: &[nxrt_ir::ValueId],
+    ) -> Result<Self, String> {
+        let value = routed_inputs
+            .get(input)
+            .copied()
+            .flatten()
+            .filter(|value| owned.contains(value))
+            .ok_or_else(|| {
+                format!(
+                    "recording entry {entry} input {input} must be its exact non-overridable initializer; bind the compiled Weight operand"
+                )
+            })?;
+        Ok(Self {
+            entry,
+            input,
+            value,
+        })
+    }
+
+    fn verify(&self, weights: &[crate::graph_reader::BorrowedWeight<'_>]) -> Result<usize, String> {
+        // The adapter binds Weight slots in this exact borrowed order.
+        let (slot, weight) = weights
+            .iter()
+            .enumerate()
+            .find(|(_, weight)| weight.id == self.value)
+            .ok_or_else(|| {
+                format!(
+                    "recording entry {} input {} is missing its exact immutable Host scalar; expose the original initializer storage",
+                    self.entry, self.input
+                )
+            })?;
+        if weight.dtype != DataType::Int64
+            || !weight.dims.is_empty()
+            || weight.bytes != [0; size_of::<i64>()]
+        {
+            return Err(format!(
+                "recording entry {} input {} requires a rank-zero INT64 zero; use the canonical scalar initializer",
+                self.entry, self.input
+            ));
+        }
+        Ok(slot)
+    }
+
+    fn verify_route(
+        &self,
+        routing: &crate::compute::SubgraphRouting,
+        weight: usize,
+    ) -> Result<(), String> {
+        if !matches!(
+            routing.input_sources.get(self.entry).and_then(|ports| ports.get(self.input)),
+            Some(crate::compute::NodeInputSource::Weight(slot)) if *slot == weight
+        ) {
+            return Err(format!(
+                "recording entry {} input {} is not routed to its verified immutable Weight slot; recompile the exact region",
+                self.entry, self.input
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Which inputs of `node` are session-lifetime constants.
@@ -2744,6 +2852,154 @@ fn dtype_to_onnx_tensor_elem(dtype: DataType) -> ort::ONNXTensorElementDataType 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recording_zero_operand_proves_the_exact_owned_value_and_weight_slot() {
+        use super::OwnedZeroOperand;
+        use crate::compute::{NodeInputSource, NodeOutputSink, SubgraphRouting};
+        use crate::graph_reader::BorrowedWeight;
+        use nxrt_ir::{DataType, ValueId};
+
+        let positions = ValueId(0);
+        let zero = ValueId(1);
+        let one = ValueId(2);
+        let owned = [one, zero];
+        let inputs = [Some(positions), Some(zero), Some(one)];
+        let operand = OwnedZeroOperand::new(0, 1, &inputs, &owned).unwrap();
+        let zero_bytes = 0i64.to_ne_bytes();
+        let one_bytes = 1i64.to_ne_bytes();
+        let weights = [
+            BorrowedWeight {
+                id: one,
+                dtype: DataType::Int64,
+                dims: vec![],
+                bytes: &one_bytes,
+            },
+            BorrowedWeight {
+                id: zero,
+                dtype: DataType::Int64,
+                dims: vec![],
+                bytes: &zero_bytes,
+            },
+        ];
+        let slot = operand.verify(&weights).unwrap();
+        assert_eq!(slot, 1, "same shape/dtype does not identify an initializer");
+        let mut routing = SubgraphRouting {
+            input_sources: vec![vec![
+                NodeInputSource::Ort(0),
+                NodeInputSource::Weight(1),
+                NodeInputSource::Weight(0),
+            ]],
+            output_sinks: vec![vec![NodeOutputSink::Ort(0)]],
+            num_intermediate_buffers: 0,
+        };
+        operand.verify_route(&routing, slot).unwrap();
+        for wrong in [NodeInputSource::Weight(0), NodeInputSource::Ort(1)] {
+            routing.input_sources[0][1] = wrong;
+            assert!(operand.verify_route(&routing, slot).is_err());
+        }
+        let wrong_operand = OwnedZeroOperand::new(0, 2, &inputs, &owned).unwrap();
+        assert!(
+            wrong_operand.verify(&weights).is_err(),
+            "nonzero must refuse"
+        );
+        assert!(OwnedZeroOperand::new(0, 0, &inputs, &owned).is_err());
+        assert!(
+            OwnedZeroOperand::new(0, 1, &inputs, &[one]).is_err(),
+            "overridable is not owned"
+        );
+        assert!(OwnedZeroOperand::new(0, 3, &inputs, &owned).is_err());
+        assert!(
+            operand.verify(&weights[..1]).is_err(),
+            "missing bytes must refuse"
+        );
+        for (dtype, dims, bytes) in [
+            (DataType::Int64, vec![1], &zero_bytes[..]),
+            (DataType::Float64, vec![], &zero_bytes[..]),
+            (DataType::Int64, vec![], &zero_bytes[..7]),
+            (DataType::Int64, vec![], &[]),
+        ] {
+            assert!(
+                operand
+                    .verify(&[BorrowedWeight {
+                        id: zero,
+                        dtype,
+                        dims,
+                        bytes
+                    }])
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_gather_compile_keeps_an_owned_nonzero_index() {
+        use super::*;
+        use nxrt_ir::{Graph, Node, NodeId, TensorData, WeightRef, static_shape};
+
+        let mut graph = Graph::new();
+        graph.ensure_opset_import("", 13);
+        let positions =
+            graph.create_named_value("positions", DataType::Int64, static_shape([1, 2]));
+        let index = graph.create_named_value("index", DataType::Int64, static_shape([]));
+        let start = graph.create_named_value("start", DataType::Int64, static_shape([1]));
+        graph.add_input(positions);
+        graph.add_output(start);
+        graph.set_initializer(
+            index,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![],
+                1i64.to_le_bytes().to_vec(),
+            ))),
+        );
+        let mut gather = Node::new(
+            NodeId(0),
+            "Gather",
+            vec![Some(positions), Some(index)],
+            vec![start],
+        );
+        gather.version = Some(13);
+        gather
+            .attributes
+            .insert("axis".into(), nxrt_ir::Attribute::Int(1));
+        graph.insert_node(gather);
+        nxrt_ep_api::abi::with_ort_graph(&graph, |api, mut projected| {
+            // SAFETY: this Native host API is process-static and the graph is live
+            // throughout Compile. Release only this invocation's returned info.
+            unsafe {
+                crate::status::set_host_api(api);
+                let mut ep = ExportedEp::new(Box::new(
+                    nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap(),
+                ));
+                ep.device_initializer_ownership =
+                    crate::factory::DeviceInitializerOwnership::Provider;
+                let raw = ptr::from_mut(&mut ep).cast::<ort::OrtEp>();
+                let mut info = ptr::null_mut();
+                let status = ep_compile(
+                    raw,
+                    &mut projected,
+                    ptr::null_mut(),
+                    1,
+                    &mut info,
+                    ptr::null_mut(),
+                );
+                nxrt_ep_api::abi::check_host_status(
+                    std::path::Path::new("ordinary Gather"),
+                    "Compile",
+                    status,
+                )
+                .unwrap();
+                let compiled = ExportedComputeInfo::from_callback(info).unwrap();
+                assert!(!compiled.device_recording);
+                assert_eq!(compiled.entries.len(), 1);
+                let constant = compiled.weights.view(0).unwrap();
+                assert_eq!(*constant.data_ptr::<i64>(), 1);
+                ep_release_node_compute_infos(raw, &mut info, 1);
+            }
+        })
+        .unwrap();
+    }
+
     mod owned_axes {
         use super::super::*;
         use nxrt_ep_api::{DeviceBuffer, DeviceId, EpConfig, Fence, Kernel, KernelMatch, Result};

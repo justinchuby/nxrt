@@ -72,6 +72,302 @@ fn cuda_plugin_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
         .canonicalize()?)
 }
 
+#[path = "../../../tests/fixtures/cuda_fixed_pair_source.rs"]
+mod fixed_pair_source;
+
+#[test]
+fn fixed_pair_mixed_source_preserves_visible_prefix_and_physical_fp16_tails()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{CACHE, ROW, authored};
+    let mut source = InferenceSession::from_graph(authored(0, false))?;
+    let half = |bits: &[u16]| {
+        bits.iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    // At a cold start, a finite poisoned tail must remain physically intact
+    // in the source graph but not change its sole observable attention result.
+    let pk = Tensor::from_raw(DataType::Float16, CACHE.to_vec(), &half(&[0x4800; 24]))?;
+    let pv = Tensor::from_raw(DataType::Float16, CACHE.to_vec(), &half(&[0x4c00; 24]))?;
+    let uk = Tensor::from_raw(DataType::Float16, ROW.to_vec(), &half(&[0x3c00; 4]))?;
+    let uv = Tensor::from_raw(DataType::Float16, ROW.to_vec(), &half(&[0x4000; 4]))?;
+    let q = Tensor::from_f32(&ROW, &[1.; 4])?;
+    let pos = Tensor::from_i64(&[1, 1], &[0])?;
+    let out = source.run(&[
+        ("pk", &pk),
+        ("pv", &pv),
+        ("uk", &uk),
+        ("uv", &uv),
+        ("q", &q),
+        ("position_ids", &pos),
+    ])?;
+    for (state, (prefix, tail)) in out[..2].iter().zip([(0x3c00, 0x4800), (0x4000, 0x4c00)]) {
+        let expected = [prefix; 2]
+            .into_iter()
+            .chain([tail; 10])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            state.as_bytes(),
+            [half(&expected), half(&expected)].concat()
+        );
+    }
+    assert_eq!(out[2].as_bytes(), [2_f32.to_le_bytes(); 4].concat());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn configured_cuda_fixed_pair_replays_closed_mixed_attention()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{CACHE, ROW, authored};
+    use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginOutputDisposition, PluginSessionOptions};
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use std::collections::HashMap;
+
+    let path = cuda_plugin_path()?;
+    #[cfg(feature = "gpu-tests")]
+    // SAFETY: this is the same trusted fixture image used by this Native session.
+    let audit_image = unsafe { libloading::Library::new(&path)? };
+    #[cfg(feature = "gpu-tests")]
+    let audit: libloading::Symbol<'_, unsafe extern "C" fn(usize, *mut u8, usize, u8) -> u8> =
+        unsafe { audit_image.get(b"nxrt_cuda_test_audit_fixed_pair\0")? };
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    let build = |g, retained| -> SessionResult {
+        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::device(0),
+            64 << 20,
+            0,
+            0,
+        )));
+        let cfg = if retained {
+            PluginSessionOptions::new([(
+                "nxrt.pre_factory.cuda.fixed_pair_replay".into(),
+                "1".into(),
+            )])?
+        } else {
+            PluginSessionOptions::default()
+        };
+        // SAFETY: this test deliberately loads the stage-matched first-party CUDA
+        // plugin; the Native host owns its Device allocations and stream fence.
+        let spec = unsafe {
+            StrictDevicePluginSpec::new_configured(
+                path.clone(),
+                None,
+                "cuda_ep",
+                DeviceType::Cuda,
+                cfg,
+                GovernedDeviceMemory::new(0, governor)?,
+                PluginDeviceGeometry::Symbolic,
+            )
+        }?;
+        Ok(InferenceSession::builder()
+            .model_graph(g, Default::default())
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+            .execution_provider(Arc::new(PluginExecutionProvider::new(spec, cpu.clone())?))
+            .build()?)
+    };
+
+    let source = authored(0, false);
+    let gpu = build(source.clone(), true)?;
+    assert!(gpu.execution_provider_fallback_report().is_none());
+    assert_eq!(gpu.graph().num_nodes(), 1);
+    let artifact = gpu
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("one exact configured CUDA partition");
+    let in_slot = |name| {
+        gpu.inputs()
+            .iter()
+            .position(|port| port.name == name)
+            .unwrap()
+    };
+    let out_slot = |name| {
+        gpu.outputs()
+            .iter()
+            .position(|port| port.name == name)
+            .unwrap()
+    };
+    let pairs = [
+        (in_slot("pk"), out_slot("nk")),
+        (in_slot("pv"), out_slot("nv")),
+    ];
+    let mut dispositions = [PluginOutputDisposition::Resident; 3];
+    dispositions[out_slot("y")] = PluginOutputDisposition::Host;
+    let invocation = artifact.kernel().prepare_device_invocation(&dispositions)?;
+    let mut replay = invocation.prepare_fixed_pair_replay(&HashMap::new(), &pairs)?;
+    let mut reference = InferenceSession::from_graph(source)?;
+    let f16 = |data: &[f32]| {
+        data.iter()
+            .flat_map(|x| half::f16::from_f32(*x).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let mut pk = Tensor::from_raw(DataType::Float16, CACHE.to_vec(), &f16(&[0.; 24]))?;
+    let mut pv = Tensor::from_raw(DataType::Float16, CACHE.to_vec(), &f16(&[0.; 24]))?;
+    for past in 0..5_i64 {
+        let k = f16(&[0.5 * (past + 1) as f32, -0.5, 0.25, 0.75 * past as f32]);
+        let v = f16(&[1. + past as f32, 2., -2., 3. - past as f32]);
+        let q_bytes = [
+            1_f32 + 0.125 * past as f32,
+            0.5,
+            -0.75,
+            0.25 - 0.125 * past as f32,
+        ]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect::<Vec<_>>();
+        let pos = past.to_le_bytes();
+        let invalid = 3_i64.to_le_bytes();
+        let mut inputs = vec![None; 6];
+        for (port, data) in [
+            ("uk", k.as_slice()),
+            ("uv", v.as_slice()),
+            ("q", q_bytes.as_slice()),
+            ("position_ids", &pos),
+        ] {
+            inputs[in_slot(port)] = Some(data);
+        }
+        if past == 2 {
+            inputs[in_slot("position_ids")] = Some(&invalid);
+            assert!(
+                replay
+                    .run(&inputs, &HashMap::new())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("contiguous")
+            );
+            inputs[in_slot("position_ids")] = Some(&pos);
+        }
+        let got = replay.run(&inputs, &HashMap::new())?;
+        assert!(got[out_slot("nk")].is_none() && got[out_slot("nv")].is_none());
+        let uk = Tensor::from_raw(DataType::Float16, ROW.to_vec(), &k)?;
+        let uv = Tensor::from_raw(DataType::Float16, ROW.to_vec(), &v)?;
+        let q = Tensor::from_raw(DataType::Float32, ROW.to_vec(), &q_bytes)?;
+        let position = Tensor::from_i64(&[1, 1], &[past])?;
+        let mut want = reference.run(&[
+            ("pk", &pk),
+            ("pv", &pv),
+            ("uk", &uk),
+            ("uv", &uv),
+            ("q", &q),
+            ("position_ids", &position),
+        ])?;
+        let values = got[out_slot("y")].as_deref().unwrap();
+        assert_eq!(values.len(), want[2].as_bytes().len());
+        for (actual, expected) in values
+            .chunks_exact(4)
+            .zip(want[2].as_bytes().chunks_exact(4))
+        {
+            let a = f32::from_ne_bytes(actual.try_into().unwrap());
+            let b = f32::from_ne_bytes(expected.try_into().unwrap());
+            assert!(
+                (a - b).abs() < 1e-5,
+                "prefix {past}: CUDA {a}, authored {b}"
+            );
+        }
+        #[cfg(feature = "gpu-tests")]
+        {
+            let live = past as usize + 1;
+            let prefix = live * CACHE[3] * 2;
+            let capacity = CACHE[2] * CACHE[3] * 2;
+            let expected: Vec<_> = want[..2]
+                .iter()
+                .flat_map(|out| {
+                    out.as_bytes()
+                        .chunks_exact(capacity)
+                        .flat_map(|head| &head[..prefix])
+                })
+                .copied()
+                .collect();
+            let mut observed = vec![0; expected.len()];
+            // SAFETY: `replay` still owns both Device banks; this same-thread
+            // audit reads initialized prefixes and poisons only the unused tail.
+            assert_eq!(
+                unsafe {
+                    audit(
+                        live,
+                        observed.as_mut_ptr(),
+                        observed.len(),
+                        u8::from(past != 0),
+                    )
+                },
+                1,
+                "raw fixed K/V and inactive-tail diagnostic"
+            );
+            assert_eq!(observed, expected, "both compiled FP16 carry prefixes");
+        }
+        pk = want.remove(0);
+        pv = want.remove(0);
+    }
+    let error = build(authored(1, false), true)
+        .err()
+        .expect("nonzero Gather must refuse Compile");
+    assert!(
+        format!("{error:#}").contains("rank-zero INT64 zero"),
+        "{error:#}"
+    );
+    for (graph, retained) in [(authored(0, true), true), (authored(0, false), false)] {
+        let ordinary = match build(graph, retained) {
+            Ok(ordinary) => ordinary,
+            Err(error) => {
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains("Device initializers require one complete claim with drop_constant_initializers"),
+                    "expected an ordinary strict placement refusal, got: {message}"
+                );
+                continue;
+            }
+        };
+        assert_eq!(ordinary.graph().num_nodes(), 1);
+        let artifact = ordinary
+            .graph()
+            .nodes()
+            .values()
+            .next()
+            .unwrap()
+            .runtime_artifact::<PluginPartitionArtifact>()
+            .expect("strict CUDA partition");
+        let input = |name| {
+            ordinary
+                .inputs()
+                .iter()
+                .position(|port| port.name == name)
+                .unwrap()
+        };
+        let output = |name| {
+            ordinary
+                .outputs()
+                .iter()
+                .position(|port| port.name == name)
+                .unwrap()
+        };
+        let pairs = [(input("pk"), output("nk")), (input("pv"), output("nv"))];
+        let mut dispositions = vec![PluginOutputDisposition::Host; ordinary.outputs().len()];
+        for (_, carry) in pairs {
+            dispositions[carry] = PluginOutputDisposition::Resident;
+        }
+        let invocation = artifact.kernel().prepare_device_invocation(&dispositions)?;
+        let error = invocation
+            .prepare_fixed_pair_replay(&HashMap::new(), &pairs)
+            .err()
+            .expect("ordinary compilation must not authorize the private fixed pair");
+        assert!(
+            error
+                .to_string()
+                .contains("does not authorize fixed-pair replay"),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn configured_cuda_standard_attention_preserves_mask_semantics()

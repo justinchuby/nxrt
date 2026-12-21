@@ -2836,11 +2836,47 @@ impl StandardAttentionKernel {
         Ok(())
     }
 
-    fn run(
+    pub(crate) fn new_recorded_external(runtime: Arc<CudaRuntime>) -> Self {
+        Self {
+            runtime,
+            narrow_kv_storage: true,
+            scale: None,
+            is_causal: false,
+            window: AttentionWindow::default(),
+            q_num_heads: None,
+            kv_num_heads: None,
+            qk_matmul_output_mode: 0,
+            softcap: 0.,
+            output_slots: [true, false, false, false],
+            since_version: 25,
+            warm_state: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn prepare_recorded_external(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        prepared: WorkspaceView,
+    ) -> Result<()> {
+        self.run_inner(inputs, outputs, Some(prepared), true)
+    }
+
+    pub(crate) fn run(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
         prepared: Option<WorkspaceView>,
+    ) -> Result<()> {
+        self.run_inner(inputs, outputs, prepared, false)
+    }
+
+    fn run_inner(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        prepared: Option<WorkspaceView>,
+        prepare_recording: bool,
     ) -> Result<()> {
         let mut warm_state = self.warm_state.lock().map_err(|_| {
             EpError::KernelFailed(
@@ -3411,6 +3447,19 @@ impl StandardAttentionKernel {
             signature.workspace_bytes = prepared.bytes();
             signature.split = split_cfg;
         }
+        if prepare_recording {
+            if capturing || !read_external || q_seq != 1 || capture_signature.is_none() {
+                return Err(EpError::KernelFailed(
+                    "CUDA recorded StorageAttention requires an eager metadata preparation of the exact singleton external FP16 binding".into(),
+                ));
+            }
+            for entry in ["prepare_nonpad_controls", "attention_row"] {
+                self.runtime
+                    .nvrtc_function(ATTENTION_MODULE, ATTENTION_SOURCE, entry)?;
+            }
+            *warm_state = capture_signature;
+            return Ok(());
+        }
         if capturing {
             Self::validate_capture_signature(&prior_signature, capture_signature.as_ref().ok_or_else(|| EpError::KernelFailed("Attention: route is not capture eligible; warm an eligible decode before capture".into()))?)?;
             self.runtime
@@ -3857,7 +3906,7 @@ impl StandardAttentionKernel {
     /// Report the exact score + route-required staged-K/V composite this
     /// dispatch can materialize (#736). The free helper is covered by CPU-only
     /// tests so planning and execution remain aligned without a GPU.
-    fn composite_workspace_requirement(
+    pub(crate) fn composite_workspace_requirement(
         &self,
         inputs: &[TensorMetadata<'_>],
         outputs: &[OutputMetadata<'_>],

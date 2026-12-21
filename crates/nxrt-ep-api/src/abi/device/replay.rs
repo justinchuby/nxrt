@@ -34,6 +34,37 @@ type QueryRetainedV4 = unsafe extern "C" fn(
     *mut usize,
 ) -> u8;
 
+// Successful certification means a closed paired append and its prefix-bounded
+// reader, with no adapter scratch. K/V carries are supplied in kernel order.
+// The provider never writes the sealed positions or reads either uninitialized
+// tail. It must not publish the K/V as anything other than these private carries.
+type QueryFixedPairV1 = unsafe extern "C" fn(
+    *const ort::OrtNodeComputeInfo,
+    *const ReplayStatePair,
+    usize,
+    *mut FixedPairRoute,
+) -> u8;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct FixedPairRoute {
+    pub(super) key_update: usize,
+    pub(super) value_update: usize,
+    pub(super) query: usize,
+    pub(super) positions: usize,
+    pub(super) output: usize,
+}
+
+impl FixedPairRoute {
+    const UNSET: Self = Self {
+        key_update: usize::MAX,
+        value_update: usize::MAX,
+        query: usize::MAX,
+        positions: usize::MAX,
+        output: usize::MAX,
+    };
+}
+
 fn query_scratch_route(
     pairs: &[ReplayStatePair],
     query: impl FnOnce(&[ReplayStatePair], &mut [ReplayScratchSpec], &mut usize) -> u8,
@@ -147,6 +178,51 @@ impl ScratchLoans {
 struct ReplayLayout {
     capacity: Partition,
     carry: Vec<Option<usize>>,
+    fixed: Option<FixedPairLayout>,
+}
+
+struct FixedPairLayout {
+    pairs: [(usize, usize); 2],
+    route: FixedPairRoute,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AppendSpan {
+    start: usize,
+    end: usize,
+}
+
+impl AppendSpan {
+    fn seal(self, staging: &HostOrtValue) -> Result<()> {
+        let geometry_error =
+            || kernel_error("fixed retained append needs the exact owned INT64 position staging");
+        let HostOrtValueStorage::Staging(storage) = &staging.storage else {
+            return Err(geometry_error());
+        };
+        let rows = self
+            .end
+            .checked_sub(self.start)
+            .ok_or_else(geometry_error)?;
+        if rows == 0 || rows.checked_mul(size_of::<i64>()) != Some(storage.len()) {
+            return Err(geometry_error());
+        }
+        let start = i64::try_from(self.start).map_err(|_| geometry_error())?;
+        let end = i64::try_from(self.end).map_err(|_| geometry_error())?;
+        // SAFETY: stage_input filled this owned Host allocation. This is the
+        // same allocation the invocation uploads, not the caller's slice.
+        let bytes = unsafe { std::slice::from_raw_parts(storage.ptr(), storage.len()) };
+        for (row, (raw, expected)) in bytes.chunks_exact(8).zip(start..end).enumerate() {
+            let actual = i64::from_ne_bytes(raw.try_into().expect("eight-byte position"));
+            if actual != expected {
+                return Err(EpError::InvalidTensorData {
+                    reason: format!(
+                        "position_ids row {row} is {actual}, expected {expected}; submit the contiguous committed span [{start}, {end})"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 impl ReplayLayout {
@@ -179,15 +255,126 @@ impl ReplayLayout {
                 "retained Device replay requires state pairs and Host disposition for every unpaired output; successor buffers cannot escape",
             ));
         }
-        Ok(Self { capacity, carry })
+        Ok(Self {
+            capacity,
+            carry,
+            fixed: None,
+        })
+    }
+
+    fn new_fixed(
+        capacity: Partition,
+        pairs: &[(usize, usize)],
+        host_slots: &[usize],
+        route: FixedPairRoute,
+    ) -> Result<Self> {
+        let mut layout = Self::new(capacity, pairs, host_slots)?;
+        let invalid = || {
+            kernel_error(
+                "fixed retained replay requires two disjoint FP16 BNSH carries, distinct positions/query/K/V updates and only one unpaired Host attention output; recompile the closed fixed-cache route",
+            )
+        };
+        let &[key, value] = pairs else {
+            return Err(invalid());
+        };
+        let &[host_output] = host_slots else {
+            return Err(invalid());
+        };
+        let inputs = [
+            key.0,
+            value.0,
+            route.key_update,
+            route.value_update,
+            route.query,
+            route.positions,
+        ];
+        if layout.capacity.inputs.len() != inputs.len()
+            || layout.capacity.outputs.len() != 3
+            || host_output >= 3
+            || host_output != route.output
+            || [key.1, value.1].contains(&host_output)
+            || inputs
+                .iter()
+                .enumerate()
+                .any(|(i, slot)| *slot >= inputs.len() || inputs[..i].contains(slot))
+        {
+            return Err(invalid());
+        }
+        layout.fixed = Some(FixedPairLayout {
+            pairs: [key, value],
+            route,
+        });
+        layout.fixed_span(&layout.capacity, 0)?;
+        Ok(layout)
+    }
+
+    fn fixed_span(&self, next: &Partition, past: usize) -> Result<AppendSpan> {
+        let fixed = self.fixed.as_ref().expect("fixed retained pair");
+        let inputs = &next.inputs;
+        let outputs = &next.outputs;
+        let cache = &self.capacity.inputs[fixed.pairs[0].0];
+        let [1, heads, capacity, width] = cache.shape.as_slice() else {
+            return Err(kernel_error(
+                "fixed retained K/V must declare rank-four [1, heads, capacity, width]; compile the single-sequence fixed-cache route",
+            ));
+        };
+        let matches_cache = |spec: &TensorSpec| {
+            spec.dtype == DataType::Float16 && spec.shape == cache.shape && spec.len == cache.len
+        };
+        if cache.len == 0
+            || i64::try_from(*capacity).is_err()
+            || fixed.pairs.iter().any(|&(input, output)| {
+                !matches_cache(&self.capacity.inputs[input])
+                    || !matches_cache(&self.capacity.outputs[output])
+                    || !matches_cache(&inputs[input])
+                    || !matches_cache(&outputs[output])
+            })
+        {
+            return Err(kernel_error(
+                "fixed retained past and present must keep the same nonempty FP16 BNSH capacity; bind the exact compiled cache shapes",
+            ));
+        }
+        let positions = &inputs[fixed.route.positions];
+        let [1, query] = positions.shape.as_slice() else {
+            return Err(kernel_error(
+                "fixed retained position_ids must be INT64 [1, query]; bind one contiguous sequence",
+            ));
+        };
+        let q = &inputs[fixed.route.query];
+        let y = &outputs[fixed.route.output];
+        let supported = positions.dtype == DataType::Int64
+            && positions.len != 0
+            && q.dtype == DataType::Float32
+            && y.dtype == q.dtype
+            && y.shape == q.shape
+            && matches!(q.shape.as_slice(), [1, q_heads, q_rows, q_width]
+                if *q_heads > 0 && q_heads.is_multiple_of(*heads)
+                    && q_rows == query && q_width == width)
+            && [fixed.route.key_update, fixed.route.value_update]
+                .into_iter()
+                .all(|index| {
+                    let spec = &inputs[index];
+                    spec.dtype == DataType::Float16 && spec.shape == [1, *heads, *query, *width]
+                });
+        if !supported {
+            return Err(kernel_error(
+                "fixed retained positions, projected FP16 K/V and FP32 query/result must share the same nonempty query extent; bind the compiled single-sequence attention ports",
+            ));
+        }
+        let end = past.checked_add(*query).filter(|end| end <= capacity).ok_or_else(|| {
+            kernel_error(format!(
+                "fixed retained append starts at {past} with {query} rows but capacity is {capacity}; reduce the query or recreate a larger plan"
+            ))
+        })?;
+        Ok(AppendSpan { start: past, end })
     }
 
     fn validate(
         &self,
         next: &Partition,
-        committed: Option<&Partition>,
+        committed: Option<&ReplayPosition>,
         inputs: &[Option<&[u8]>],
-    ) -> Result<()> {
+    ) -> Result<Option<AppendSpan>> {
         if inputs.len() != self.capacity.inputs.len() {
             return Err(kernel_error(format!(
                 "retained plan expects {} Host input slots, got {}; pass None only for carried state",
@@ -218,7 +405,15 @@ impl ReplayLayout {
         }
         for (index, (spec, host)) in next.inputs.iter().zip(inputs).enumerate() {
             if let Some(output) = self.carry[index] {
-                let prior = committed.map(|prior| &prior.outputs[output]);
+                if self.fixed.is_some() {
+                    if host.is_some() {
+                        return Err(kernel_error(
+                            "fixed retained cache is a private carry; omit Host past payloads",
+                        ));
+                    }
+                    continue;
+                }
+                let prior = committed.map(|prior| &prior.partition.outputs[output]);
                 if host.is_some()
                     || prior.map_or(spec.len != 0, |prior| {
                         prior.shape != spec.shape
@@ -242,7 +437,10 @@ impl ReplayLayout {
                 )));
             }
         }
-        Ok(())
+        self.fixed
+            .as_ref()
+            .map(|_| self.fixed_span(next, committed.map_or(0, |prior| prior.live_prefix)))
+            .transpose()
     }
 }
 
@@ -257,6 +455,7 @@ struct ReplayBank {
 struct ReplayOwner {
     banks: Vec<ReplayBank>,
     inputs: Vec<Option<Rc<DeviceBuffer>>>,
+    allocator: Rc<DeviceAllocator>,
     transfer: Transfer,
     stream: Option<InvocationStream>,
     generation: u64,
@@ -267,6 +466,7 @@ struct ReplayOwner {
 struct ReplayPosition {
     bank: usize,
     partition: Partition,
+    live_prefix: usize,
 }
 
 enum ReplayCursor<'a> {
@@ -280,13 +480,14 @@ enum ReplayCursor<'a> {
 #[derive(Clone, Copy)]
 pub(in crate::abi) enum ReplayMode {
     Step,
+    FixedStep,
     Turn { backing_limit: usize },
 }
 
 impl ReplayMode {
     fn banks(self) -> usize {
         match self {
-            Self::Step => 2,
+            Self::Step | Self::FixedStep => 2,
             Self::Turn { .. } => 3,
         }
     }
@@ -315,6 +516,24 @@ fn replay_backing_bytes(
         .map(bytes)
         .try_fold(0usize, usize::checked_add)?;
     bank.checked_mul(banks)?.checked_add(input)
+}
+
+fn check_fixed_backing(ports: impl IntoIterator<Item = (usize, usize)>) -> Result<()> {
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for (start, bytes) in ports {
+        let end = start.checked_add(bytes).filter(|_| start != 0 && bytes != 0)
+            .ok_or_else(|| kernel_error("fixed retained Device backing has an invalid address or extent; use a compatible allocator"))?;
+        if ranges
+            .iter()
+            .any(|range| start < range.end && range.start < end)
+        {
+            return Err(kernel_error(
+                "fixed retained Device backing overlaps a live port; allocate disjoint ingress and both complete banks",
+            ));
+        }
+        ranges.push(start..end);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -475,10 +694,33 @@ pub(crate) fn prepare_replay(
         .iter()
         .map(|&(past, present)| ReplayStatePair { past, present })
         .collect::<Vec<_>>();
+    let library = runtime.lib.library();
+    if matches!(mode, ReplayMode::FixedStep) {
+        let unsupported = || {
+            kernel_error(
+                "this compiled Device plan does not authorize fixed-pair replay; select a closed compiled FP16 append and prefix-bounded attention region",
+            )
+        };
+        if requested.len() != 2 {
+            return Err(unsupported());
+        }
+        // SAFETY: the provider image is pinned by this exact compiled info.
+        let query = unsafe {
+            library.get::<QueryFixedPairV1>(b"nxrt_query_retained_fixed_pair_device_v1\0")
+        }
+        .map_err(|_| unsupported())?;
+        let mut input = FixedPairRoute::UNSET;
+        // SAFETY: the inputs are two initialized ordered pairs and the output
+        // is the versioned structure. A refusal never falls back to compact.
+        if unsafe { query(shared.info, requested.as_ptr(), requested.len(), &mut input) } != 1 {
+            return Err(unsupported());
+        }
+        return prepare_fixed_authorized(shared, host_slots, maximum_extents, pairs, input);
+    }
+
     let mut indices = [ReplayIndexSpec::default(); REPLAY_INDEX_LIMIT];
     // SAFETY: Both optional symbols come from the image pinned by this exact
     // compiled info. A present v4 query is authoritative, even on refusal.
-    let library = runtime.lib.library();
     let (scratch, index_count) = if let Ok(query) =
         unsafe { library.get::<QueryRetainedV4>(b"nxrt_query_retained_device_v4\0") }
     {
@@ -546,20 +788,7 @@ pub(super) fn prepare_authorized(
     indices: &[ReplayIndexSpec],
     mode: ReplayMode,
 ) -> Result<PreparedDeviceReplay> {
-    let runtime = &shared.runtime;
-    let Some((boundary, DeviceContract::Explicit(template))) =
-        runtime.device.as_ref().zip(shared.device_contract.as_ref())
-    else {
-        return Err(kernel_error(
-            "retained replay requires an exact symbolic strict Device partition",
-        ));
-    };
-    let unsupported = || {
-        kernel_error(
-            "this compiled Device plan does not authorize retained replay; select a supported aggregate partition and matching plugin",
-        )
-    };
-    let layout = ReplayLayout::new(template.resolve(maximum_extents, true)?, pairs, host_slots)?;
+    let layout = ReplayLayout::new(replay_capacity(shared, maximum_extents)?, pairs, host_slots)?;
     let index_plans = IndexPlan::compile_route(indices, &layout, host_slots)?;
     let scratch = specs.iter().enumerate().map(|(order, spec)| {
         let dtype = DataType::from_onnx(spec.onnx_dtype)
@@ -572,9 +801,67 @@ pub(super) fn prepare_authorized(
             ))),
         }
     }).collect::<Result<Vec<_>>>()?;
-    if scratch.is_empty() {
-        return Err(unsupported());
+    if scratch.is_empty() || matches!(mode, ReplayMode::FixedStep) {
+        return Err(kernel_error(
+            "compact retained replay requires an exact nonempty typed scratch route; use the matching compiled plugin",
+        ));
     }
+    prepare_layout(shared, host_slots, layout, scratch, index_plans, mode)
+}
+
+fn replay_capacity(
+    shared: &PluginKernelShared,
+    maximum_extents: &HashMap<SymbolId, usize>,
+) -> Result<Partition> {
+    let Some((_, DeviceContract::Explicit(template))) = shared
+        .runtime
+        .device
+        .as_ref()
+        .zip(shared.device_contract.as_ref())
+    else {
+        return Err(kernel_error(
+            "retained replay requires an exact symbolic strict Device partition",
+        ));
+    };
+    template.resolve(maximum_extents, true)
+}
+
+pub(super) fn prepare_fixed_authorized(
+    shared: &Arc<PluginKernelShared>,
+    host_slots: &[usize],
+    maximum_extents: &HashMap<SymbolId, usize>,
+    pairs: &[(usize, usize)],
+    inputs: FixedPairRoute,
+) -> Result<PreparedDeviceReplay> {
+    let layout = ReplayLayout::new_fixed(
+        replay_capacity(shared, maximum_extents)?,
+        pairs,
+        host_slots,
+        inputs,
+    )?;
+    prepare_layout(
+        shared,
+        host_slots,
+        layout,
+        Vec::new(),
+        [None; REPLAY_INDEX_LIMIT],
+        ReplayMode::FixedStep,
+    )
+}
+
+fn prepare_layout(
+    shared: &Arc<PluginKernelShared>,
+    host_slots: &[usize],
+    layout: ReplayLayout,
+    scratch: Vec<TypedScratch>,
+    index_plans: [Option<IndexPlan>; REPLAY_INDEX_LIMIT],
+    mode: ReplayMode,
+) -> Result<PreparedDeviceReplay> {
+    let runtime = &shared.runtime;
+    let boundary = runtime
+        .device
+        .as_ref()
+        .expect("checked retained Device boundary");
     let capacity = scratch
         .iter()
         .map(|item| item.resolve(&layout.capacity.inputs))
@@ -611,7 +898,11 @@ pub(super) fn prepare_authorized(
         }
     }
     let _transaction = available(boundary)?;
-    let stream = InvocationStream::create(runtime, boundary)?.ok_or_else(unsupported)?;
+    let stream = InvocationStream::create(runtime, boundary)?.ok_or_else(|| {
+        kernel_error(
+            "retained replay requires the exact Device stream and Flush; use a compatible plugin",
+        )
+    })?;
     let allocator = DeviceAllocator::create(runtime, boundary.info)?;
     let transfer = Transfer::create(runtime)?;
     let host = memory_info::host_cpu_memory_info().cast();
@@ -635,7 +926,7 @@ pub(super) fn prepare_authorized(
     let inputs = inputs
         .into_iter()
         .map(|spec| spec.map(&mut allocate).transpose())
-        .collect::<Result<_>>()?;
+        .collect::<Result<Vec<_>>>()?;
     let mut bank = |slot| -> Result<ReplayBank> {
         let outputs = outputs
             .iter()
@@ -653,12 +944,22 @@ pub(super) fn prepare_authorized(
     };
     let banks = (0..mode.banks())
         .map(|offset| bank(slot + offset as u64))
-        .collect::<Result<_>>()?;
+        .collect::<Result<Vec<_>>>()?;
+    if layout.fixed.is_some() {
+        check_fixed_backing(
+            inputs
+                .iter()
+                .flatten()
+                .chain(banks.iter().flat_map(|bank| &bank.outputs))
+                .map(|buffer| (buffer.token.addr(), buffer.len)),
+        )?;
+    }
     Ok(PreparedDeviceReplay {
         shared: shared.clone(),
         owner: Some(ReplayOwner {
             banks,
             inputs,
+            allocator,
             transfer,
             stream: Some(stream),
             generation: 0,
@@ -770,8 +1071,12 @@ impl PreparedDeviceReplay {
             ReplayCursor::Committed => (owner.last.as_ref(), None),
             ReplayCursor::Provisional { current, pinned } => (current, pinned),
         };
-        self.layout
-            .validate(&partition, last.map(|last| &last.partition), inputs)?;
+        let append = self.layout.validate(&partition, last, inputs)?;
+        let positions = self
+            .layout
+            .fixed
+            .as_ref()
+            .map(|fixed| fixed.route.positions);
         let mut index_seals = [None; REPLAY_INDEX_LIMIT];
         for (out, plan) in index_seals.iter_mut().zip(self.index_plans) {
             *out = plan.map(|plan| plan.resolve(&partition)).transpose()?;
@@ -801,6 +1106,9 @@ impl PreparedDeviceReplay {
                         .find(|seal| seal.spec.input == index)
                     {
                         seal_host_indices(&staged, spec, seal.resolved.rows)?;
+                    }
+                    if let Some(span) = append.filter(|_| positions == Some(index)) {
+                        span.seal(&staged)?;
                     }
                     uploads.push((index, staged));
                 } else if index_seals
@@ -861,7 +1169,7 @@ impl PreparedDeviceReplay {
         let state = bank.state.as_ref().expect("retained state");
         let mut context = HostKernelContext::device(bound, outputs);
         context.device_scratch = Some(RefCell::new(DeviceScratch {
-            allocator: bank.scratch[0].allocator.clone(),
+            allocator: owner.allocator.clone(),
             info: boundary.info,
             live,
             buffers: Vec::new(),
@@ -891,15 +1199,19 @@ impl PreparedDeviceReplay {
                     Some(&stream),
                 )?;
             }
-            for seal in index_seals.iter().flatten() {
+            for input in index_seals
+                .iter()
+                .flatten()
+                .map(|seal| seal.spec.input)
+                .chain(positions)
+            {
                 let Some(HostOrtValue {
                     storage: HostOrtValueStorage::Replay { writable, .. },
                     ..
-                }) = &mut context.device_inputs_mut()[seal.spec.input]
+                }) = &mut context.device_inputs_mut()[input]
                 else {
                     return Err(kernel_error(format!(
-                        "retained index input {} lost its exact owned upload endpoint; recreate the plan",
-                        seal.spec.input
+                        "retained sealed input {input} lost its exact owned upload endpoint; recreate the plan"
                     )));
                 };
                 *writable = false;
@@ -931,8 +1243,8 @@ impl PreparedDeviceReplay {
                 .map_err(|error| ComputeFailure {
                     error,
                     // This is descriptor validation after a proven fence, not a
-                    // transfer failure. Preserve the existing Step policy.
-                    completed: self.mode.is_turn(),
+                    // transfer failure. Preserve the existing compact Step policy.
+                    completed: self.mode.is_turn() || append.is_some(),
                 })?;
             for (index, host) in &mut readbacks {
                 owner.transfer.copy(
@@ -974,6 +1286,7 @@ impl PreparedDeviceReplay {
             ReplayPosition {
                 bank: slot,
                 partition,
+                live_prefix: append.map_or(0, |span| span.end),
             },
         ))
     }
@@ -1166,6 +1479,153 @@ impl Drop for OwnedPreparedDeviceReplayTurn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixed_partition(query: usize) -> Partition {
+        let tensor = |dtype, shape: &[usize]| TensorSpec {
+            dtype,
+            shape: shape.to_vec(),
+            len: checked_expected_bytes(dtype, shape).unwrap(),
+        };
+        let cache = tensor(DataType::Float16, &[1, 2, 6, 8]);
+        let update = tensor(DataType::Float16, &[1, 2, query, 8]);
+        let value = tensor(DataType::Float32, &[1, 4, query, 8]);
+        let positions = tensor(DataType::Int64, &[1, query]);
+        Partition {
+            inputs: vec![
+                cache.clone(),
+                cache.clone(),
+                update.clone(),
+                update,
+                value.clone(),
+                positions,
+            ],
+            outputs: vec![cache.clone(), cache, value],
+            staged_only: false,
+        }
+    }
+
+    #[test]
+    fn fixed_replay_admits_only_private_disjoint_pairs_and_certified_y() {
+        let route = FixedPairRoute {
+            key_update: 2,
+            value_update: 3,
+            query: 4,
+            positions: 5,
+            output: 2,
+        };
+        let pairs = [(0, 0), (1, 1)];
+        assert!(ReplayLayout::new_fixed(fixed_partition(4), &pairs, &[2], route).is_ok());
+        for bad in [
+            FixedPairRoute {
+                positions: 2,
+                ..route
+            },
+            FixedPairRoute {
+                value_update: 0,
+                ..route
+            },
+            FixedPairRoute { query: 5, ..route },
+            FixedPairRoute { output: 1, ..route },
+            FixedPairRoute::UNSET,
+        ] {
+            assert!(ReplayLayout::new_fixed(fixed_partition(4), &pairs, &[2], bad).is_err());
+        }
+        assert!(
+            ReplayLayout::new_fixed(fixed_partition(4), &[(0, 0), (0, 1)], &[2], route).is_err()
+        );
+        assert!(ReplayLayout::new_fixed(fixed_partition(4), &pairs, &[0, 2], route).is_err());
+        let mut bad = fixed_partition(4);
+        bad.outputs[1].shape = vec![1, 2, 3, 16];
+        assert!(ReplayLayout::new_fixed(bad, &pairs, &[2], route).is_err());
+    }
+
+    #[test]
+    fn fixed_layout_uses_a_separate_live_cursor_and_one_query_extent() {
+        let route = FixedPairRoute {
+            key_update: 2,
+            value_update: 3,
+            query: 4,
+            positions: 5,
+            output: 2,
+        };
+        let pairs = [(0, 0), (1, 1)];
+        let layout = ReplayLayout::new_fixed(fixed_partition(4), &pairs, &[2], route).unwrap();
+        let next = fixed_partition(2);
+        let bytes = [0; 256];
+        let inputs = [
+            None,
+            None,
+            Some(&bytes[..next.inputs[2].len]),
+            Some(&bytes[..next.inputs[3].len]),
+            Some(&bytes[..next.inputs[4].len]),
+            Some(&bytes[..next.inputs[5].len]),
+        ];
+        let compact = ReplayLayout::new(fixed_partition(4), &pairs, &[2]).unwrap();
+        assert!(compact.validate(&next, None, &inputs).is_err());
+        assert_eq!(
+            layout.validate(&next, None, &inputs).unwrap(),
+            Some(AppendSpan { start: 0, end: 2 })
+        );
+        let mut old = ReplayPosition {
+            bank: 0,
+            partition: fixed_partition(4),
+            live_prefix: 4,
+        };
+        assert_eq!(
+            layout.validate(&next, Some(&old), &inputs).unwrap(),
+            Some(AppendSpan { start: 4, end: 6 })
+        );
+        for past in [5, usize::MAX] {
+            old.live_prefix = past;
+            assert!(layout.validate(&next, Some(&old), &inputs).is_err());
+        }
+        for slot in [2, 3, 4, 5] {
+            let mut bad = next.clone();
+            bad.inputs[slot] = fixed_partition(1).inputs[slot].clone();
+            let mut truncated = inputs;
+            truncated[slot] = Some(&bytes[..bad.inputs[slot].len]);
+            assert!(layout.validate(&bad, None, &truncated).is_err());
+        }
+        let mut raw_past = inputs;
+        raw_past[0] = Some(&[]);
+        assert!(layout.validate(&next, None, &raw_past).is_err());
+        let zero = [
+            None,
+            None,
+            Some(&[][..]),
+            Some(&[][..]),
+            Some(&[][..]),
+            Some(&[][..]),
+        ];
+        assert!(layout.validate(&fixed_partition(0), None, &zero).is_err());
+    }
+
+    #[test]
+    fn fixed_position_seal_checks_owned_bytes_against_the_current_span() {
+        let spec = &fixed_partition(2).inputs[5];
+        let span = AppendSpan { start: 2, end: 4 };
+        for (positions, valid) in [
+            ([2_i64, 3], true),
+            ([0, 1], false),
+            ([2, 2], false),
+            ([2, 4], false),
+            ([2, -1], false),
+        ] {
+            let mut caller: Vec<_> = positions.into_iter().flat_map(i64::to_ne_bytes).collect();
+            let SubmissionInput::Staged(Some(owned)) = stage_input(spec, &caller).unwrap() else {
+                panic!("expected owned position staging");
+            };
+            caller.fill(0);
+            assert_eq!(span.seal(&owned).is_ok(), valid, "{positions:?}");
+        }
+    }
+
+    #[test]
+    fn fixed_backing_rejects_shifted_aliases_and_overflow() {
+        assert!(check_fixed_backing([(1024, 48), (1072, 48), (1120, 16)]).is_ok());
+        assert!(check_fixed_backing([(1024, 48), (1070, 48), (1120, 16)]).is_err());
+        assert!(check_fixed_backing([(1024, 48), (usize::MAX - 7, 16)]).is_err());
+    }
 
     #[test]
     fn replay_turn_backing_budget_includes_empty_ingress_and_checks_total_overflow() {

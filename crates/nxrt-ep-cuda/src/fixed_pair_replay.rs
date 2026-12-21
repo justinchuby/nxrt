@@ -1,0 +1,948 @@
+//! Configured Native singleton replay for a closed FP16 TensorScatter pair.
+
+use std::{
+    ffi::c_void,
+    num::NonZeroUsize,
+    sync::{Arc, LazyLock},
+};
+
+use cudarc::driver::{LaunchConfig, PushKernelArg, sys::CUdeviceptr};
+use nxrt_ep_api::{
+    DeviceGraphOwner, DeviceGraphToken, DevicePtr, DevicePtrMut, EpError, Kernel, OutputMetadata,
+    Result, TensorMetadata, TensorMut, TensorView, WorkspaceView,
+    device_recording::{DeviceRecording, DeviceRecordingKernel, ReplaySubmission},
+};
+use nxrt_ir::{
+    Attribute, DataType, DeviceId, Graph, Node, ValueId, WeightRef, compute_contiguous_strides,
+    graph_rewrite::{self, ClosedReplacement, OptimizationPass, PassContext},
+    pattern::{BoundaryPolicy, MatchBudgetScope, MatchOptions, MatchSession, Pattern},
+};
+use nxrt_memory_api::{MemoryRole, ProviderContextIdentity, QuarantineReason};
+
+use crate::{
+    error::driver_err,
+    kernels::standard_attention::StandardAttentionKernel,
+    runtime::{CudaRuntime, NativeDeviceAllocation, cuptr},
+};
+
+const OP: &str = "FixedPairRecordedAttention";
+const INPUTS: usize = 7;
+const ZERO: usize = 6;
+
+/// Native compile-only dtype admission for this graph-owned replacement.
+/// The descriptor does not grant graph ownership or install a kernel factory.
+#[cfg(feature = "cuda")]
+pub(crate) fn profile_descriptor(
+    configured_native: bool,
+    fixed_pair_replay: bool,
+) -> Option<nxrt_ep_plugin::ep::KernelRegistryEntry> {
+    if !configured_native || !fixed_pair_replay {
+        return None;
+    }
+    use DataType::{Float16, Float32, Int64};
+    Some(nxrt_ep_plugin::ep::KernelRegistryEntry {
+        op_type: OP,
+        domain: crate::CUDA_DOMAIN,
+        since_version: 1,
+        end_version: 1,
+        supported_dtypes: &[],
+        input_dtype_constraints: &[
+            (0, &[Float16]),
+            (1, &[Float16]),
+            (2, &[Float16]),
+            (3, &[Float16]),
+            (4, &[Float32]),
+            (5, &[Int64]),
+            (6, &[Int64]),
+        ],
+        output_dtype_constraints: &[(0, &[Float16]), (1, &[Float16]), (2, &[Float32])],
+    })
+}
+
+static PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
+    Pattern::parse_ort(
+        "(pk, pv, uk, uv, q, positions, zero, first, limit, step, axes) => {
+        start = Gather(positions, zero)
+        nk = TensorScatter(pk, uk, start)
+        nv = TensorScatter(pv, uv, start)
+        k = Cast(nk)
+        v = Cast(nv)
+        cols = Range(first, limit, step)
+        rows = Unsqueeze(positions, axes)
+        mask = LessOrEqual(cols, rows)
+        y = Attention(q, k, v, mask)
+        return nk, nv, y
+    }",
+    )
+    .expect("fixed CUDA retained pattern is valid")
+});
+
+#[derive(Clone, Copy)]
+struct Geometry {
+    heads: usize,
+    query_heads: usize,
+    capacity: usize,
+    width: usize,
+}
+
+impl Geometry {
+    fn cache(self) -> [usize; 4] {
+        [1, self.heads, self.capacity, self.width]
+    }
+    fn update(self) -> [usize; 4] {
+        [1, self.heads, 1, self.width]
+    }
+    fn query(self) -> [usize; 4] {
+        [1, self.query_heads, 1, self.width]
+    }
+}
+
+struct Proof {
+    input: [ValueId; INPUTS],
+    output: [ValueId; 3],
+    geometry: Geometry,
+}
+
+impl Proof {
+    fn for_node<'a>(graph: &Graph, node: &'a Node) -> Option<&'a Self> {
+        let proof = node.runtime_artifact::<Self>()?;
+        (node.domain() == crate::CUDA_DOMAIN
+            && node.op_type == OP
+            && graph.owns_required_runtime_artifact(node)
+            && node.inputs().iter().copied().eq(proof.input.map(Some))
+            && node.outputs().iter().copied().eq(proof.output.map(Some)))
+        .then_some(proof)
+    }
+}
+
+pub(crate) struct Fuse;
+
+impl OptimizationPass for Fuse {
+    fn name(&self) -> &str {
+        "CudaFixedPairRecordedAttention"
+    }
+    fn run(&self, _: &mut Graph, _: &PassContext) -> graph_rewrite::Result<()> {
+        Ok(())
+    }
+
+    fn closed_replacements(&self, graph: &Graph) -> graph_rewrite::Result<Vec<ClosedReplacement>> {
+        // This profile records one closed partition, not regions of a larger
+        // model. In particular neither widened cache may escape the partition.
+        if graph.num_nodes() != 9 || graph.inputs().len() != 6 || graph.outputs().len() != 3 {
+            return Ok(vec![]);
+        }
+        let matcher = MatchSession::new(graph)?;
+        let options = MatchOptions {
+            boundary: BoundaryPolicy::OrtBoundary,
+            budget_scope: MatchBudgetScope::Root,
+            ..Default::default()
+        };
+        for matched in matcher.find_matches(&PATTERN, options)? {
+            if matched.nodes().len() != graph.num_nodes()
+                || matched.nodes().iter().any(|id| {
+                    let node = graph.node(*id);
+                    node.has_runtime_artifact()
+                        || !node.overload.is_empty()
+                        || graph.effective_opset(node) != Some(29)
+                })
+            {
+                continue;
+            }
+            let val = |name| {
+                matched
+                    .value(name)
+                    .map(|v| v.expect("fixed named operand").id())
+            };
+            let [pk, pv, uk, uv, q, pos, zero] = [
+                val("pk")?,
+                val("pv")?,
+                val("uk")?,
+                val("uv")?,
+                val("q")?,
+                val("positions")?,
+                val("zero")?,
+            ];
+            let output = [val("nk")?, val("nv")?, val("y")?];
+            let input = [pk, pv, uk, uv, q, pos, zero];
+            if input[..6].iter().any(|id| !graph.inputs().contains(id))
+                || input
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != INPUTS
+                || output.iter().any(|id| !graph.outputs().contains(id))
+                || graph.inputs().contains(&zero)
+                || !graph.is_constant_initializer(zero)
+            {
+                continue;
+            }
+            let static_shape = |id| {
+                graph
+                    .value(id)
+                    .tensor_shape()
+                    .and_then(|shape| nxrt_ir::as_static_shape(shape))
+            };
+            let Some([1, heads, capacity, width]) =
+                static_shape(pk).and_then(|s| <[_; 4]>::try_from(s).ok())
+            else {
+                continue;
+            };
+            let Some([1, query_heads, 1, q_width]) =
+                static_shape(q).and_then(|s| <[_; 4]>::try_from(s).ok())
+            else {
+                continue;
+            };
+            if heads == 0
+                || query_heads == 0
+                || !query_heads.is_multiple_of(heads)
+                || capacity == 0
+                || width == 0
+                || width != q_width
+            {
+                continue;
+            }
+            let geometry = Geometry {
+                heads,
+                query_heads,
+                capacity,
+                width,
+            };
+            let exact = |id, dtype, shape: &[usize]| {
+                let value = graph.value(id);
+                value.dtype() == dtype
+                    && static_shape(id).as_deref() == Some(shape)
+                    && value.layout.is_contiguous(shape)
+            };
+            let f16 = DataType::Float16;
+            let f32 = DataType::Float32;
+            if [pk, pv, output[0], output[1]]
+                .into_iter()
+                .any(|id| !exact(id, f16, &geometry.cache()))
+                || [uk, uv]
+                    .into_iter()
+                    .any(|id| !exact(id, f16, &geometry.update()))
+                || [q, output[2]]
+                    .into_iter()
+                    .any(|id| !exact(id, f32, &geometry.query()))
+                || !exact(pos, DataType::Int64, &[1, 1])
+                || !exact(zero, DataType::Int64, &[])
+            {
+                continue;
+            }
+            let producer = |id| graph.node(graph.value(id).producer().expect("matched operator"));
+            let attrs = |node: &Node, list: &[(&str, i64)]| {
+                node.attributes.len() == list.len()
+                    && list
+                        .iter()
+                        .all(|&(key, v)| node.attr(key).and_then(Attribute::as_int) == Some(v))
+            };
+            let y = producer(output[2]);
+            let k = val("k")?;
+            let v = val("v")?;
+            let start = val("start")?;
+            let cols = val("cols")?;
+            let rows = val("rows")?;
+            let mask = val("mask")?;
+            if !exact(start, DataType::Int64, &[1])
+                || !exact(cols, DataType::Int64, &[capacity])
+                || !exact(rows, DataType::Int64, &[1, 1, 1, 1])
+                || !exact(mask, DataType::Bool, &[1, 1, 1, capacity])
+                || !attrs(producer(start), &[("axis", 1)])
+                || (!y.attributes.is_empty() && !attrs(y, &[("is_causal", 0)]))
+                || !producer(mask).attributes.is_empty()
+                || !producer(rows).attributes.is_empty()
+                || !producer(cols).attributes.is_empty()
+                || [k, v].into_iter().any(|id| {
+                    !attrs(producer(id), &[("to", i64::from(f32.to_onnx()))])
+                        || !exact(id, f32, &geometry.cache())
+                })
+                || output[..2].iter().any(|&id| {
+                    let node = producer(id);
+                    node.attributes.len() != 2
+                        || node.attr("axis").and_then(Attribute::as_int) != Some(2)
+                        || node.attr("mode").and_then(Attribute::as_str) != Some("linear")
+                })
+                || graph.uses(output[0]) != [(producer(k).id(), 0)]
+                || graph.uses(output[1]) != [(producer(v).id(), 0)]
+            {
+                continue;
+            }
+            let literal = |id, shape: &[usize], expected: &[i64]| {
+                graph.is_constant_initializer(id)
+                    && matches!(graph.initializer(id), Some(WeightRef::Inline(t))
+                        if t.dtype == DataType::Int64 && t.dims == shape
+                            && nxrt_ir::read_vec_le::<i64>(t.data.as_slice()).is_ok_and(|v| v == expected))
+            };
+            let Ok(cap) = i64::try_from(capacity) else {
+                continue;
+            };
+            if !literal(val("first")?, &[], &[0])
+                || !literal(val("limit")?, &[], &[cap])
+                || !literal(val("step")?, &[], &[1])
+                || !literal(val("axes")?, &[2], &[1, 3])
+            {
+                continue;
+            }
+            let mut replacement = Node::new(y.id(), OP, input.map(Some).to_vec(), output.to_vec());
+            replacement.set_domain(crate::CUDA_DOMAIN);
+            replacement.version = Some(1);
+            replacement.set_required_runtime_artifact(Arc::new(Proof {
+                input,
+                output,
+                geometry,
+            }));
+            return Ok(vec![ClosedReplacement {
+                source_nodes: matched.nodes().to_vec(),
+                replacement,
+            }]);
+        }
+        Ok(vec![])
+    }
+}
+
+pub(crate) fn claims(graph: &Graph, node: &Node) -> bool {
+    Proof::for_node(graph, node).is_some()
+}
+
+pub(crate) fn kernel(
+    graph: &Graph,
+    node: &Node,
+    runtime: Arc<CudaRuntime>,
+    context: ProviderContextIdentity,
+) -> Result<Box<dyn Kernel>> {
+    let geometry = Proof::for_node(graph, node)
+        .ok_or_else(|| refuse("missing exact graph-owned fixed pair proof"))?
+        .geometry;
+    Ok(Box::new(FixedKernel {
+        attention: StandardAttentionKernel::new_recorded_external(runtime.clone()),
+        runtime,
+        context,
+        geometry,
+    }))
+}
+
+fn refuse(s: impl std::fmt::Display) -> EpError {
+    EpError::KernelFailed(format!("CUDA fixed pair recording: {s}"))
+}
+
+struct FixedKernel {
+    runtime: Arc<CudaRuntime>,
+    context: ProviderContextIdentity,
+    geometry: Geometry,
+    attention: StandardAttentionKernel,
+}
+
+impl Kernel for FixedKernel {
+    fn execute(&self, _: &[TensorView<'_>], _: &mut [TensorMut<'_>]) -> Result<()> {
+        Err(refuse(
+            "requires a certified retained Device submission; use ordinary CUDA for eager execution",
+        ))
+    }
+
+    fn device_recording(&self) -> Option<&dyn DeviceRecordingKernel> {
+        Some(self)
+    }
+
+    fn supports_metadata_output_shapes(&self) -> bool {
+        true
+    }
+
+    fn resolve_output_shapes(&self, _: &[TensorMetadata<'_>]) -> Result<Option<Vec<Vec<usize>>>> {
+        let g = self.geometry;
+        Ok(Some(vec![
+            g.cache().to_vec(),
+            g.cache().to_vec(),
+            g.query().to_vec(),
+        ]))
+    }
+}
+
+impl DeviceRecordingKernel for FixedKernel {
+    fn owned_i64_zero_input(&self) -> Option<usize> {
+        Some(ZERO)
+    }
+
+    fn begin_recording(&self, stream: NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
+        if stream.get() != self.runtime.stream_ptr() as usize {
+            return Err(refuse(
+                "recording stream is not the selected CUDA factory stream",
+            ));
+        }
+        Ok(Box::new(Recording {
+            runtime: self.runtime.clone(),
+            owner: DeviceGraphOwner::new(),
+            stream,
+            binding: None,
+            token: None,
+            endpoints: None,
+            resources: None,
+            ready: false,
+            #[cfg(all(feature = "cuda", feature = "gpu-tests"))]
+            audit_owner: Arc::new(()),
+            #[cfg(all(feature = "cuda", feature = "gpu-tests"))]
+            audit_geometry: self.geometry,
+        }))
+    }
+
+    unsafe fn record(
+        &self,
+        recording: &mut dyn DeviceRecording,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+    ) -> Result<()> {
+        use std::any::Any;
+        let recorder = (recording as &mut dyn Any)
+            .downcast_mut::<Recording>()
+            .ok_or_else(|| refuse("foreign fixed pair recording"))?;
+        recorder.record(self, inputs, outputs)
+    }
+}
+
+struct RetainedResources {
+    latch: Arc<NativeDeviceAllocation>,
+    mask: Arc<NativeDeviceAllocation>,
+    length: Arc<NativeDeviceAllocation>,
+    workspace: Arc<NativeDeviceAllocation>,
+}
+
+struct Recording {
+    runtime: Arc<CudaRuntime>,
+    owner: DeviceGraphOwner,
+    stream: NonZeroUsize,
+    binding: Option<ReplaySubmission>,
+    token: Option<DeviceGraphToken>,
+    endpoints: Option<[CUdeviceptr; 10]>,
+    resources: Option<RetainedResources>,
+    ready: bool,
+    #[cfg(all(feature = "cuda", feature = "gpu-tests"))]
+    audit_owner: Arc<()>,
+    #[cfg(all(feature = "cuda", feature = "gpu-tests"))]
+    audit_geometry: Geometry,
+}
+
+const MODULE: &str = "fixed_pair_recorded_attention";
+const SOURCE: &str = r#"
+extern "C" __global__ void fixed_pair_append(
+    const unsigned short *pk, const unsigned short *pv,
+    const unsigned short *uk, const unsigned short *uv, const long long *positions,
+    unsigned short *nk, unsigned short *nv, unsigned char *mask, long long *length,
+    unsigned int *latch, unsigned long long heads, unsigned long long cap,
+    unsigned long long width) {
+  const long long pos = positions[0];
+  if (pos < 0 || (unsigned long long)pos >= cap) {
+    if (threadIdx.x == 0) { *length = 0; atomicOr(latch, 1u); }
+    return;
+  }
+  const unsigned long long past = (unsigned long long)pos;
+  const unsigned long long end = past + 1;
+  const unsigned long long live_words = end * width;
+  if (threadIdx.x == 0) *length = (long long)end;
+  for (unsigned long long j = threadIdx.x; j < cap; j += blockDim.x)
+    mask[j] = j < end;
+  for (unsigned long long i = threadIdx.x; i < heads * live_words; i += blockDim.x) {
+    const unsigned long long h = i / live_words, j = i % live_words;
+    const unsigned long long dst = h * cap * width + j;
+    if (j < past * width) {
+      nk[dst] = pk[dst];
+      nv[dst] = pv[dst];
+    } else {
+      const unsigned long long src = h * width + j - past * width;
+      nk[dst] = uk[src];
+      nv[dst] = uv[src];
+    }
+  }
+}
+"#;
+
+impl Recording {
+    fn record(
+        &mut self,
+        kernel: &FixedKernel,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+    ) -> Result<()> {
+        if self.binding.is_none() || self.ready || !Arc::ptr_eq(&self.runtime, &kernel.runtime) {
+            return Err(refuse("each exact retained generation must record once"));
+        }
+        let g = kernel.geometry;
+        let [_, _, _, _, q, _, _] = inputs else {
+            return Err(refuse("expected seven exact compiled inputs"));
+        };
+        let [nk, nv, y] = outputs else {
+            return Err(refuse("expected two cache outputs and Y"));
+        };
+        let f16 = DataType::Float16;
+        let f32 = DataType::Float32;
+        let device = q.device;
+        if device != DeviceId::cuda(self.runtime.ordinal()) {
+            return Err(refuse("query is not on the retained CUDA factory device"));
+        }
+        let cache = g.cache();
+        let update = g.update();
+        let query = g.query();
+        let expected = [
+            (f16, &cache[..]),
+            (f16, &cache[..]),
+            (f16, &update[..]),
+            (f16, &update[..]),
+            (f32, &query[..]),
+            (DataType::Int64, &[1, 1][..]),
+            (DataType::Int64, &[][..]),
+        ];
+        let mut endpoints = [0; 10];
+        for (i, (view, (dtype, shape))) in inputs.iter().zip(expected).enumerate() {
+            view.validate()?;
+            if view.dtype != dtype
+                || view.shape != shape
+                || !view.is_contiguous()
+                || view.device != device
+                || view.is_absent()
+            {
+                return Err(refuse(format!(
+                    "input {i} must use its exact dense compiled type, shape and CUDA device"
+                )));
+            }
+            endpoints[i] = cuptr(view.data_ptr::<c_void>());
+        }
+        for (i, (view, (dtype, shape))) in [nk, nv, y]
+            .into_iter()
+            .zip([(f16, &cache[..]), (f16, &cache[..]), (f32, &query[..])])
+            .enumerate()
+        {
+            view.validate()?;
+            if view.dtype != dtype
+                || view.shape != shape
+                || !view.is_contiguous()
+                || view.device != device
+                || view.is_absent()
+            {
+                return Err(refuse(format!(
+                    "output {i} must use its exact dense compiled type, shape and CUDA device"
+                )));
+            }
+            endpoints[i + INPUTS] = cuptr(view.data_ptr_mut::<c_void>().cast_const());
+        }
+        if endpoints
+            .iter()
+            .enumerate()
+            .any(|(i, &addr)| addr == 0 || endpoints[..i].contains(&addr))
+        {
+            return Err(refuse("retained endpoints must be present and disjoint"));
+        }
+        if let Some(prior) = self.endpoints {
+            if prior != endpoints || self.token.is_none() {
+                return Err(refuse(
+                    "compiled physical endpoints changed within a retained slot",
+                ));
+            }
+            self.ready = true;
+            return Ok(());
+        }
+        let role = MemoryRole::Workspace { step_scoped: false };
+        let alloc = |bytes| NativeDeviceAllocation::allocate_shared(&self.runtime, bytes, role);
+        let latch = alloc(size_of::<u32>())?;
+        let mask = alloc(g.capacity)?;
+        let length = alloc(size_of::<i64>())?;
+        let cache_strides = compute_contiguous_strides(&cache)?;
+        let bool_shape = [g.capacity];
+        let attention_inputs = [
+            *q,
+            TensorView::new(
+                DevicePtr(endpoints[7] as *const c_void),
+                f16,
+                &cache,
+                &cache_strides,
+                device,
+            ),
+            TensorView::new(
+                DevicePtr(endpoints[8] as *const c_void),
+                f16,
+                &cache,
+                &cache_strides,
+                device,
+            ),
+            TensorView::new(
+                DevicePtr(mask.ptr() as *const c_void),
+                DataType::Bool,
+                &bool_shape,
+                &[1],
+                device,
+            ),
+            TensorView::absent(f16),
+            TensorView::absent(f16),
+            TensorView::new(
+                DevicePtr(length.ptr() as *const c_void),
+                DataType::Int64,
+                &[1],
+                &[1],
+                device,
+            ),
+        ];
+        let output = &mut outputs[2..];
+        let workspace_bytes = kernel
+            .attention
+            .composite_workspace_requirement(
+                &attention_inputs
+                    .each_ref()
+                    .map(|view| TensorMetadata::new(view.dtype, view.shape, !view.is_absent())),
+                &[OutputMetadata::from_view(&output[0])],
+            )?
+            .capacity
+            .minimum() as usize;
+        let workspace = alloc(workspace_bytes)?;
+        let work = WorkspaceView::new(
+            DevicePtrMut(workspace.ptr() as *mut c_void),
+            workspace_bytes,
+        );
+        kernel
+            .attention
+            .prepare_recorded_external(&attention_inputs, output, work)?;
+        let function = self
+            .runtime
+            .nvrtc_function(MODULE, SOURCE, "fixed_pair_append")?;
+        let pins = vec![
+            NativeDeviceAllocation::device_graph_resource(&mask),
+            NativeDeviceAllocation::device_graph_resource(&length),
+            workspace.workspace_graph_resource()?,
+        ];
+        let token =
+            self.runtime
+                .begin_fixed_pair_capture(self.owner, &latch, pins, kernel.context)?;
+        self.token = Some(token);
+        let (latch_ptr, mask_ptr, length_ptr) = (latch.ptr(), mask.ptr(), length.ptr());
+        self.resources = Some(RetainedResources {
+            latch,
+            mask,
+            length,
+            workspace,
+        });
+        let result = (|| {
+            // SAFETY: the capture pins the exact writable four-byte latch and all
+            // private allocations; Native retains the compiled boundary to the fence.
+            unsafe {
+                cudarc::driver::result::memset_d8_async(
+                    latch_ptr,
+                    0,
+                    size_of::<u32>(),
+                    self.runtime.stream().cu_stream(),
+                )
+            }
+            .map_err(|error| driver_err("record fixed append latch reset", error))?;
+            let (h, c, w) = (g.heads as u64, g.capacity as u64, g.width as u64);
+            let mut launch = self.runtime.stream().launch_builder(&function);
+            for slot in [0, 1, 2, 3, 5, 7, 8] {
+                launch.arg(&endpoints[slot]);
+            }
+            launch
+                .arg(&mask_ptr)
+                .arg(&length_ptr)
+                .arg(&latch_ptr)
+                .arg(&h)
+                .arg(&c)
+                .arg(&w);
+            // SAFETY: endpoint views and types were checked before capture, and
+            // the kernel bounds every load/store by the validated live span.
+            unsafe {
+                launch.launch(LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(|error| driver_err("record fixed paired cache append", error))?;
+            kernel.attention.run(&attention_inputs, output, Some(work))
+        })();
+        if let Err(error) = result {
+            return match self.runtime.abort_owned_graph_capture(token) {
+                Ok(()) => Err(error),
+                Err(abort) => Err(refuse(format!("{error}; capture abort failed: {abort}"))),
+            };
+        }
+        self.runtime.end_owned_graph_capture(token)?;
+        self.endpoints = Some(endpoints);
+        self.ready = true;
+        Ok(())
+    }
+}
+
+impl DeviceRecording for Recording {
+    unsafe fn begin_replay(&mut self, binding: ReplaySubmission) -> Result<()> {
+        if binding.stream != self.stream.get()
+            || self.binding.is_some_and(|prior| {
+                prior.plan != binding.plan
+                    || prior.slot != binding.slot
+                    || prior.generation >= binding.generation
+            })
+        {
+            return Err(refuse(
+                "retained plan, stream, slot or generation does not match the fixed recorder",
+            ));
+        }
+        self.binding = Some(binding);
+        self.ready = false;
+        Ok(())
+    }
+
+    unsafe fn enqueue(&mut self) -> Result<()> {
+        let token = self.token.filter(|_| self.ready).ok_or_else(|| {
+            refuse("fixed pair must validate one complete recording before enqueue")
+        })?;
+        self.ready = false;
+        let submitted = self.runtime.replay_owned_graph(token);
+        self.runtime.drain_for_unmap()?;
+        submitted?;
+        let latch = &self
+            .resources
+            .as_ref()
+            .expect("recorded graph owns its latch")
+            .latch;
+        let mut flags = [0; size_of::<u32>()];
+        // SAFETY: the recording just proved completion on its exact issuing
+        // stream and the original latch allocation is still pinned.
+        unsafe { self.runtime.dtoh(&mut flags, latch.ptr()) }?;
+        if u32::from_ne_bytes(flags) != 0 {
+            return Err(refuse(
+                "device latch rejected the append; both successors are invalid",
+            ));
+        }
+        #[cfg(all(feature = "cuda", feature = "gpu-tests"))]
+        LAST_AUDIT.with_borrow_mut(|audit| {
+            *audit = Some(FixedPairAudit {
+                owner: Arc::downgrade(&self.audit_owner),
+                runtime: Arc::downgrade(&self.runtime),
+                geometry: self.audit_geometry,
+                endpoints: self
+                    .endpoints
+                    .expect("successful replay has fixed endpoints"),
+                length: self.resources.as_ref().unwrap().length.ptr(),
+            });
+        });
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "cuda", feature = "gpu-tests"))]
+struct FixedPairAudit {
+    owner: std::sync::Weak<()>,
+    runtime: std::sync::Weak<CudaRuntime>,
+    geometry: Geometry,
+    endpoints: [CUdeviceptr; 10],
+    length: CUdeviceptr,
+}
+
+#[cfg(all(feature = "cuda", feature = "gpu-tests"))]
+thread_local! {
+    static LAST_AUDIT: std::cell::RefCell<Option<FixedPairAudit>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only inspection of initialized prefixes outside the recorded graph.
+/// The test holds its live Native replay and calls on the submitting thread.
+#[cfg(all(feature = "cuda", feature = "gpu-tests"))]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nxrt_cuda_test_audit_fixed_pair(
+    live: usize,
+    output: *mut u8,
+    bytes: usize,
+    check_tail: u8,
+) -> u8 {
+    if output.is_null() || live == 0 {
+        return 0;
+    }
+    let result = std::panic::catch_unwind(|| {
+        LAST_AUDIT.with_borrow(|audit| -> Option<()> {
+            let audit = audit.as_ref()?;
+            let _owner = audit.owner.upgrade()?;
+            let runtime = audit.runtime.upgrade()?;
+            let g = audit.geometry;
+            if live >= g.capacity || bytes != 2 * g.heads * live * g.width * 2 {
+                return None;
+            }
+            // SAFETY: the test lends `bytes` writable bytes and retains the replay
+            // owning all six boundary endpoints until the inspection returns.
+            let dst = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
+            let mut length = [0; 8];
+            unsafe { runtime.dtoh(&mut length, audit.length) }.ok()?;
+            if i64::from_ne_bytes(length) != live as i64 {
+                return None;
+            }
+            let poison = [0x00, 0x7e].repeat(g.width);
+            let mut tail = vec![0; poison.len()];
+            for side in 0..2 {
+                for h in 0..g.heads {
+                    let begin = (side * g.heads + h) * live * g.width * 2;
+                    let base = (h * g.capacity * g.width * 2) as u64;
+                    let last = base + ((g.capacity - 1) * g.width * 2) as u64;
+                    unsafe {
+                        runtime
+                            .dtoh(
+                                &mut dst[begin..begin + live * g.width * 2],
+                                audit.endpoints[7 + side] + base,
+                            )
+                            .ok()?;
+                        if check_tail != 0 {
+                            runtime
+                                .dtoh(&mut tail, audit.endpoints[7 + side] + last)
+                                .ok()?;
+                            if tail != poison {
+                                return None;
+                            }
+                        }
+                        // This is the inactive predecessor, and its last row is
+                        // outside both the current and next checked live spans.
+                        runtime.htod(&poison, audit.endpoints[side] + last).ok()?;
+                    }
+                }
+            }
+            Some(())
+        })
+    });
+    u8::from(result.is_ok_and(|result| result.is_some()))
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take()
+            && let Err(error) = self.runtime.reset_owned_graph(token)
+        {
+            eprintln!("CUDA fixed pair graph retirement failed: {error}");
+            if let Some(resources) = self.resources.take() {
+                for owner in [
+                    resources.latch,
+                    resources.mask,
+                    resources.length,
+                    resources.workspace,
+                ] {
+                    match Arc::try_unwrap(owner) {
+                        Ok(mut owner) => {
+                            if let Err(error) =
+                                owner.quarantine(QuarantineReason::CompletionUnknown)
+                            {
+                                eprintln!("CUDA fixed pair allocation quarantine failed: {error}");
+                            }
+                        }
+                        Err(owner) => std::mem::forget(owner),
+                    }
+                }
+            }
+        }
+        if let Err(error) = self.runtime.retire_owned_graphs(self.owner) {
+            eprintln!("CUDA fixed pair graph owner retirement failed: {error}");
+        }
+    }
+}
+
+#[repr(C)]
+#[cfg(feature = "cuda")]
+pub(crate) struct FixedRoute {
+    key_update: usize,
+    value_update: usize,
+    query: usize,
+    positions: usize,
+    output: usize,
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn query_fixed_route(
+    compiled: &nxrt_ep_plugin::compute::ExportedComputeInfo,
+    requested: &[nxrt_ep_api::device_recording::ReplayStatePair],
+) -> Option<FixedRoute> {
+    let [entry] = compiled.entries.as_slice() else {
+        return None;
+    };
+    if !entry.kernel.as_any().is::<FixedKernel>() {
+        return None;
+    }
+    fixed_route_from_compiled(compiled, requested)
+}
+
+#[cfg(feature = "cuda")]
+fn fixed_route_from_compiled(
+    compiled: &nxrt_ep_plugin::compute::ExportedComputeInfo,
+    requested: &[nxrt_ep_api::device_recording::ReplayStatePair],
+) -> Option<FixedRoute> {
+    use nxrt_ep_api::device_recording::ReplayStatePair;
+    if compiled.replay_scratch_count() != Some(0) {
+        return None;
+    }
+    let (pk, nk) = compiled.replay_boundary_pair(0, 0, 0)?;
+    let (pv, nv) = compiled.replay_boundary_pair(0, 1, 1)?;
+    if requested
+        != [
+            ReplayStatePair {
+                past: pk,
+                present: nk,
+            },
+            ReplayStatePair {
+                past: pv,
+                present: nv,
+            },
+        ]
+    {
+        return None;
+    }
+    let (key_update, output) = compiled.replay_boundary_pair(0, 2, 2)?;
+    let (value_update, _) = compiled.replay_boundary_pair(0, 3, 2)?;
+    let (query, _) = compiled.replay_boundary_pair(0, 4, 2)?;
+    let (positions, _) = compiled.replay_boundary_pair(0, 5, 2)?;
+    Some(FixedRoute {
+        key_update,
+        value_update,
+        query,
+        positions,
+        output,
+    })
+}
+
+#[cfg(test)]
+#[path = "../../../tests/fixtures/cuda_fixed_pair_source.rs"]
+mod source;
+
+#[cfg(all(test, feature = "cuda"))]
+mod adapter_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ir::TensorData;
+
+    #[test]
+    fn fixed_pair_only_nominates_closed_widened_store_and_canonical_mask() {
+        let g = source::authored(0, false);
+        let proposals = Fuse.closed_replacements(&g).unwrap();
+        let [proposal] = proposals.as_slice() else {
+            panic!("expected one closed candidate");
+        };
+        assert_eq!(proposal.source_nodes.len(), 9);
+        assert_eq!(
+            proposal
+                .replacement
+                .input_values()
+                .take(6)
+                .collect::<Vec<_>>(),
+            g.inputs()
+        );
+        assert_eq!(
+            proposal.replacement.output_values().collect::<Vec<_>>(),
+            g.outputs()
+        );
+        let escapes = source::authored(0, true);
+        assert!(Fuse.closed_replacements(&escapes).unwrap().is_empty());
+        let range = g
+            .nodes()
+            .values()
+            .find(|node| node.op_type == "Range")
+            .unwrap();
+        let limit = range.inputs()[1].unwrap();
+        let mut wrong_range = g.clone();
+        wrong_range.set_initializer(
+            limit,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![],
+                5i64.to_le_bytes().to_vec(),
+            ))),
+        );
+        assert!(Fuse.closed_replacements(&wrong_range).unwrap().is_empty());
+    }
+}

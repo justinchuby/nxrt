@@ -48,6 +48,61 @@ limitation. See the [fixed-capacity capture change](https://github.com/justinchu
 and the [FP16 KV capture fix](https://github.com/justinchuby/nxrt/pull/4034)
 for the hardware validation.
 
+## Private Native Device fixed-pair replay
+
+The configured, governed CUDA plugin can record a closed ONNX opset-29 region:
+two linear `TensorScatter` updates to fixed contiguous FP16 K/V banks, widening
+casts into standard attention, and a canonical prefix mask from the singleton
+position. Q and Y are FP32. Compile checks the exact immutable Gather index
+and binds the two ordered carry pairs. The Native invocation checks the staged
+position against a separate live cursor; it uses no adapter scratch and exposes
+only Y to the Host. The Native invocation publishes the next K/V pair only
+after Device completion, leaving the inactive tail outside the valid prefix.
+
+This opt-in path is distinct from decoder-wide capture. It records singleton
+**row attention**, not Flash Attention or multi-row prefill, and does not
+enable replay for production Qwen or change default or external ORT behavior.
+The hardware fixture rejects a noncontiguous position before submission and
+verifies that a valid retry uses the prior pair. It does not inject a hardware
+or completion failure.
+
+To reproduce on Linux with CUDA 13 and an idle NVIDIA GPU, build the trusted
+cdylib and the fixture separately. The `gpu-tests` feature enables the fixture's
+physical K/V and live-length audit. Select the idle device before running, put
+`nsys` on `PATH`, and keep the whole-box lock around the GPU command.
+
+```sh
+set -eu
+cargo build --locked -p nxrt-ep-cuda --features gpu-tests --lib
+manifest=$(mktemp)
+trap 'rm -f -- "$manifest"' EXIT
+cargo test --locked -p nxrt-session --features gpu-tests,cuda-13000 \
+    --test trusted_cuda_plugin --no-run --message-format=json > "$manifest"
+exe=$(python3 - "$manifest" <<'PY'
+import json, sys
+with open(sys.argv[1]) as manifest:
+    rows = (json.loads(line) for line in manifest)
+    paths = [r["executable"] for r in rows if r.get("reason") == "compiler-artifact"
+             and r["target"]["name"] == "trusted_cuda_plugin" and r.get("executable")]
+assert len(paths) == 1, paths
+print(paths[0])
+PY
+)
+test_name=configured_cuda_fixed_pair_replays_closed_mixed_attention
+"$exe" "$test_name" --exact --ignored --list | grep -Fx "$test_name: test"
+scripts/hostlock.sh run --owner cuda-fixed-pair-fixture --reason retained-replay -- \
+    env NXRT_CUDA_PLUGIN_PATH="${CARGO_TARGET_DIR:-$PWD/target}/debug/libnxrt_ep_cuda.so" \
+    nsys profile --trace=cuda --cuda-graph-trace=node --output=fixed-pair \
+    "$exe" "$test_name" --exact --ignored --nocapture
+```
+
+The test checks five live lengths (1–5), both exact FP16 K/V prefixes, poisoned
+tails, and Y against the portable graph on CPU. In a passing node trace, two
+graph executables alternate over five launches. Each runs the paired append,
+control preparation, then row attention; the issuing stream fences before
+Host readback. The fixture should show no eager math kernels or device-to-device
+copies. This is a correctness and replay check, not a throughput benchmark.
+
 ## Replay lifetime
 
 Each installed executable is named by an immutable executor owner, graph slot,
