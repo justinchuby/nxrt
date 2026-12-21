@@ -157,6 +157,15 @@ impl ExternalMappingAdmission for Admission {
     }
 }
 
+#[derive(Debug)]
+struct Revoked;
+
+impl ExternalMappingAdmission for Revoked {
+    fn reserve(&self, _: &Path, _: u64) -> Result<Box<dyn ExternalMappingLease>, AdapterError> {
+        Err("checkpoint mapping permission was revoked; re-admit the original source".into())
+    }
+}
+
 struct ToyConvention {
     checkpoint: PathBuf,
     owner: Arc<Admission>,
@@ -352,4 +361,14 @@ fn resolver_refuses_wrong_revision_and_releases_bad_bindings() {
     .unwrap();
     assert!(format!("{error:#}").contains("disagrees with original SafeTensors"));
     assert_eq!(owner.0.load(Ordering::SeqCst), 0);
+
+    let error = import_checkpoint_with_resolvers(
+        root.path(),
+        Arc::new(Revoked),
+        Default::default(),
+        &resolvers,
+    )
+    .err()
+    .unwrap();
+    assert!(format!("{error:#}").contains("checkpoint mapping permission was revoked"));
 }

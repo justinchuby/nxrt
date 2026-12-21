@@ -13,9 +13,11 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import threading
 import tomllib
+import urllib.parse
 import zipfile
 from pathlib import Path
 
@@ -153,6 +155,25 @@ def verify_resolution(metadata: dict, directory: Path, cargo_home: Path, index: 
             raise ValueError(f"{name} did not resolve from the exact checksummed conformance archive")
 
 
+def registry_config(local_index: str, external_index: str | None) -> str:
+    config = f"[registries.mobius-conformance]\nindex = {json.dumps(local_index)}\n"
+    if external_index is not None:
+        config += (
+            '[source.crates-io]\nreplace-with = "mobius-external"\n'
+            f"[source.mobius-external]\nregistry = {json.dumps('sparse+' + external_index)}\n"
+        )
+    return config
+
+
+def external_index_url(value: str) -> str:
+    url = urllib.parse.urlsplit(value)
+    if (url.scheme != "https" or not url.hostname or url.username is not None
+            or url.password is not None or url.query or url.fragment or not url.path.endswith("/")
+            or any(ch.isspace() or ord(ch) < 32 for ch in value)):
+        raise argparse.ArgumentTypeError("use an approved HTTPS sparse index URL ending in /, without credentials, query, or fragment")
+    return value
+
+
 def run(args: argparse.Namespace) -> None:
     version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
     output = args.output.resolve()
@@ -168,14 +189,23 @@ def run(args: argparse.Namespace) -> None:
     index = f"sparse+{base}/index/"
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
-    report = {"version": version, "status": "failed", "archives": {}, "tests": {}}
+    report = {
+        "version": version, "status": "failed", "archives": {}, "tests": {},
+        "workspace_index": index, "external_index": args.external_index or "crates.io",
+        "rust_toolchain": tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"],
+        "platform": sys.platform,
+    }
     try:
         report["archives"] = receipts = populate_index(registry, base, args.packages.resolve(), version)
         artifacts = output / "artifacts"
         artifacts.mkdir()
         write_pt2(artifacts / "tensor-gate.pt2")
-        environment = dict(os.environ, CARGO_HOME=str(output / "cargo-home"),
-                           CARGO_TARGET_DIR=str(output / "target"), MOBIUS_CONFORMANCE_ARTIFACTS=str(artifacts))
+        environment = {
+            key: value for key, value in os.environ.items()
+            if not key.upper().startswith(("CARGO_SOURCE_", "CARGO_REGISTRIES_CRATES_IO_", "CARGO_REGISTRIES_MOBIUS_CONFORMANCE_"))
+        }
+        environment.update(CARGO_HOME=str(output / "cargo-home"), CARGO_TARGET_DIR=str(output / "target"),
+                           MOBIUS_CONFORMANCE_ARTIFACTS=str(artifacts))
         cargo_home = Path(environment["CARGO_HOME"])
         shutil.copyfile(ROOT / "rust-toolchain.toml", output / "rust-toolchain.toml")
         for name, (target, expected) in SUITES.items():
@@ -185,14 +215,14 @@ def run(args: argparse.Namespace) -> None:
             shutil.copytree(ROOT / "examples" / "mobius-authoring" / name, directory)
             (directory / ".cargo").mkdir()
             (directory / ".cargo" / "config.toml").write_text(
-                f"[registries.mobius-conformance]\nindex = {json.dumps(index)}\n",
+                registry_config(index, args.external_index),
             )
 
             def cargo(phase: str, *argv: str) -> str:
                 log = directory / f"{phase}.log"
                 with log.open("w", encoding="utf-8") as stderr:
                     result = subprocess.run(
-                        ["cargo", *argv], cwd=directory, env=environment, timeout=args.timeout,
+                        ["cargo", *argv], cwd=directory, env=environment,
                         stdout=subprocess.PIPE, stderr=stderr, text=True, encoding="utf-8",
                     )
                 (directory / f"{phase}.stdout").write_text(result.stdout, encoding="utf-8")
@@ -230,11 +260,12 @@ def main() -> None:
     parser.add_argument("--packages", type=Path, required=True, help="directory of reviewed cargo package archives")
     parser.add_argument("--output", type=Path, required=True, help="new directory outside the checkout")
     parser.add_argument("--jobs", type=int, default=2)
-    parser.add_argument("--timeout", type=int, default=600, help="seconds per Cargo phase")
+    parser.add_argument("--external-index", type=external_index_url,
+                        help="approved HTTPS sparse mirror for third-party crates.io dependencies only")
     parser.add_argument("--construction-only", action="store_true")
     args = parser.parse_args()
-    if args.jobs <= 0 or args.timeout <= 0:
-        parser.error("jobs and timeout must be positive")
+    if args.jobs <= 0:
+        parser.error("jobs must be positive")
     try:
         run(args)
     except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError) as error:

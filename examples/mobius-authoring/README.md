@@ -25,8 +25,8 @@ Native CPU results to scalar formulas.
    is not yet on crates.io. The dependency-first release list is
    [`scripts/crates-io-order.txt`](../../scripts/crates-io-order.txt). Do not
    use a stale `target/package` directory from another revision.
-2. Queue the following command using your shared workload queue. Use a short
-   new output directory outside the checkout.
+2. Queue the following command using your shared workload queue with a finite
+   process-tree timeout. Use a short new output directory outside the checkout.
 
    ```text
    python scripts/verify_mobius_registry.py --packages PATH_TO_PACKAGE_DIR --output NEW_OUTPUT_DIR --jobs 2
@@ -34,12 +34,18 @@ Native CPU results to scalar formulas.
 
 The harness serves supplied archives with exact checksums over a temporary
 loopback sparse registry. Each example is copied to a fresh standalone Cargo
-workspace with its own lockfile. It rejects path/git/source replacements,
-runtime/EP dependencies in the authoring examples, and importer/ORT
+workspace with its own lockfile. It rejects path/git and replacement sources
+for workspace packages, runtime/EP dependencies in the authoring examples, and importer/ORT
 dependencies in the execution-only example. Cargo tests run locked and offline
 after resolution. A success receipt requires exactly **5 authoring**, **2
 checkpoint**, and **2 Native** tests with zero ignored. `--construction-only`
 skips the separate Native reader; it is not evidence of runtime execution.
+
+If direct crates.io downloads are unavailable, pass `--external-index
+https://approved-mirror.example/index/` with your approved HTTPS sparse index.
+Only third-party crates.io dependencies use that mirror. Workspace packages
+still require exact registry archives and lockfile checksums from localhost;
+the receipt records both registry identities and the Rust toolchain.
 
 This is a source compatibility example for `0.1.0-dev.9`; internal packages
 should be kept at the same prerelease revision. There is no binary plugin
