@@ -234,6 +234,39 @@ class CodePolicyTest(FloatWorkflowTest):
             self.assertEqual(accepted, 12)
             np.testing.assert_array_equal(counts[[4, 7, 9]], [6, 12, 6])
 
+    def test_repetition_powers_round_once_and_exclude_padded_history(self):
+        import ace_music_audio_workflow as audio
+        from ace_music_generation import REPETITION_WINDOW, _repetition_factors
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            width = REPETITION_WINDOW
+            audio._save_helper(root, "penalty", lambda op, recent, offsets: (
+                _repetition_factors(op, recent, [width + 1, 2], offsets=offsets),
+            ), {"recent": (audio.I, [width + 1, width]), "offsets": (audio.I, [width + 1, width])},
+                {"factors": (audio.F, [width + 1, 2])})
+            counts = np.arange(width + 1, dtype=np.int64)
+            offsets = counts[:, None] - np.arange(width, 0, -1, dtype=np.int64)
+            factors, = ReferenceEvaluator(str(root / "penalty.onnx")).run(None, {
+                "recent": np.ones_like(offsets), "offsets": offsets,
+            })
+            np.testing.assert_array_equal(factors[:, 0], np.ones(width + 1, np.float32))
+            np.testing.assert_array_equal(factors[:, 1], np.array([1.2 ** int(i) for i in counts], np.float32))
+
+    def test_abc_repetition_factor_uses_the_full_score_window(self):
+        import ace_music_audio_workflow as audio
+        from ace_music_generation import ABC_PENALTY, ABC_WINDOW, _repetition_factors
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio._save_helper(root, "abc_factors", lambda op, recent: (
+                _repetition_factors(op, recent, [2], penalty=ABC_PENALTY, window=ABC_WINDOW),
+            ), {"recent": audio.IDS}, {"factors": (audio.F, [2])})
+            sampler = ReferenceEvaluator(str(root / "abc_factors.onnx"))
+            for count in (0, 1, 50, 100):
+                factors, = sampler.run(None, {"recent": np.zeros(count, np.int64)})
+                np.testing.assert_array_equal(factors, np.array([1.005 ** count, 1.0], np.float32))
+
     def test_draft_reports_the_penalized_truncated_distribution_it_samples(self):
         import ace_music_audio_workflow as audio
         from ace_music_generation import TOP_K, proposal_sampler
