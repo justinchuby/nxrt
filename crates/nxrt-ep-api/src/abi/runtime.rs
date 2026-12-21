@@ -536,6 +536,28 @@ impl PreparedDeviceInvocation {
             &self.host_slots,
             maximum_extents,
             state_pairs,
+            super::device::ReplayMode::Step,
+        )
+    }
+
+    /// Prepare a private retained plan for atomic multi-forward turns. The
+    /// committed predecessor stays read-only while two other banks are used
+    /// provisionally. The byte limit covers all Native Device backing owned by
+    /// the three banks and shared ingress, excluding weights, driver overhead
+    /// and Host readbacks. No plugin wire or output ownership policy changes.
+    #[doc(hidden)]
+    pub fn prepare_replay_for_turns(
+        &self,
+        maximum_extents: &HashMap<nxrt_ir::SymbolId, usize>,
+        state_pairs: &[(usize, usize)],
+        backing_limit: usize,
+    ) -> Result<super::PreparedDeviceReplay> {
+        super::device::prepare_replay(
+            &self.kernel.shared,
+            &self.host_slots,
+            maximum_extents,
+            state_pairs,
+            super::device::ReplayMode::Turn { backing_limit },
         )
     }
 

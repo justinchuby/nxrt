@@ -472,8 +472,8 @@ pub(super) struct DeviceBuffer {
 }
 
 mod replay;
-pub use replay::PreparedDeviceReplay;
-pub(super) use replay::prepare_replay;
+pub use replay::{PreparedDeviceReplay, PreparedDeviceReplayTurn};
+pub(super) use replay::{ReplayMode, prepare_replay};
 
 /// An opaque, completed allocation from a Native plugin invocation.
 /// It is thread-local and can only be rebound to its originating runtime.
@@ -2017,18 +2017,24 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "requires the OS dynamic loader")]
     fn resident_handoff_and_legacy_readback_use_distinct_transfer_modes() {
+        type MockAllocation = [u32; 4];
+
         #[repr(C)]
         struct Allocator {
             api: ort::OrtAllocator,
             info: *const ort::OrtMemoryInfo,
         }
-        unsafe extern "C" fn alloc(_: *mut ort::OrtAllocator, _: usize) -> *mut c_void {
-            Box::into_raw(Box::new(0_u32)).cast()
+        unsafe extern "C" fn alloc(_: *mut ort::OrtAllocator, bytes: usize) -> *mut c_void {
+            if bytes > size_of::<MockAllocation>() {
+                return ptr::null_mut();
+            }
+            DEVICE_ALLOCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::into_raw(Box::<MockAllocation>::default()).cast()
         }
         unsafe extern "C" fn free(_: *mut ort::OrtAllocator, data: *mut c_void) {
-            let value = unsafe { Box::from_raw(data.cast::<u32>()) };
+            let value = unsafe { Box::from_raw(data.cast::<MockAllocation>()) };
             DEVICE_FREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if *value == SCRATCH_MARKER {
+            if value[0] == SCRATCH_MARKER {
                 SCRATCH_FREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
@@ -2146,6 +2152,8 @@ mod tests {
             std::sync::atomic::AtomicUsize::new(0);
         static DEVICE_FREES: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
+        static DEVICE_ALLOCS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
         static FLUSHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         static FAIL_FLUSH: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
@@ -2194,9 +2202,11 @@ mod tests {
                 }
                 let source = super::super::ffi_helpers::ort_value_from_ptr(*src);
                 let destination = super::super::ffi_helpers::ort_value_from_ptr(*dst);
-                if source.byte_len() != destination.byte_len() || source.byte_len() > 4 {
+                if source.byte_len() != destination.byte_len()
+                    || source.byte_len() > size_of::<MockAllocation>()
+                {
                     return status_error(
-                        "fake transfer needs a checked logical view of at most four bytes",
+                        "fake transfer needs equal logical views within the mock allocation",
                     );
                 }
                 ptr::copy_nonoverlapping(
@@ -2457,6 +2467,10 @@ mod tests {
                         Ok(_) => return status_error("mock typed scratch ports alias"),
                         Err(error) => return status_error(&error),
                     }
+                }
+                if token == 98 {
+                    // Report success and fence normally, but never acquire a successor.
+                    return ptr::null_mut();
                 }
                 let len = super::super::ffi_helpers::ort_value_from_ptr(prior).byte_len();
                 let status = api.KernelContext_GetOutput.unwrap()(
@@ -2871,8 +2885,6 @@ mod tests {
         drop(first);
         assert_eq!(weak.strong_count(), 1, "quarantine retains the allocation");
         drop((multi, kernel, other, owner));
-        let replay_runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
-        let mut compiled = shared(replay_runtime, 1);
         let past = SymbolId(0);
         let present = SymbolId(1);
         let shape = |name, dtype, dims| TensorShape {
@@ -2881,9 +2893,7 @@ mod tests {
             dims,
         };
         let scalar = shape("token".into(), DataType::Int32, vec![1.into()]);
-        let inner = Arc::get_mut(&mut compiled).unwrap();
-        inner.compute = compute_replay;
-        inner.device_contract = Some(DeviceContract::Explicit(PartitionTemplate {
+        let replay_contract = DeviceContract::Explicit(PartitionTemplate {
             inputs: vec![
                 scalar.clone(),
                 shape("past".into(), DataType::Uint8, vec![Dim::Symbolic(past)]),
@@ -2897,10 +2907,18 @@ mod tests {
                     vec![Dim::Symbolic(present)],
                 ),
             ],
-        }));
+        });
+        let make_replay = |runtime| {
+            let mut compiled = shared(runtime, 1);
+            let inner = Arc::get_mut(&mut compiled).unwrap();
+            inner.compute = compute_replay;
+            inner.device_contract = Some(replay_contract.clone());
+            compiled
+        };
+        let compiled = make_replay(Arc::new(runtime(&mut factory, &mut ep, boundary())));
         let bindings = |p, t| HashMap::from([(past, p), (present, t)]);
         let capacity = bindings(3, 4);
-        let error = prepare_replay(&compiled, &[0, 1], &capacity, &[(1, 1)])
+        let error = prepare_replay(&compiled, &[0, 1], &capacity, &[(1, 1)], ReplayMode::Step)
             .err()
             .unwrap();
         assert!(
@@ -2923,21 +2941,27 @@ mod tests {
                 trailing_width: 0,
             },
         ];
+        let indices = [crate::device_recording::ReplayIndexSpec::fixed(
+            crate::device_recording::ReplayIndexSeal {
+                input: 0,
+                onnx_dtype: DataType::Int32.to_onnx(),
+                rows: 128,
+            },
+        )];
         let mut replay = replay::prepare_authorized(
             &compiled,
             &[0, 1],
             &capacity,
             &[(1, 1)],
             &scratch,
-            &[crate::device_recording::ReplayIndexSpec::fixed(
-                crate::device_recording::ReplayIndexSeal {
-                    input: 0,
-                    onnx_dtype: DataType::Int32.to_onnx(),
-                    rows: 128,
-                },
-            )],
+            &indices,
+            ReplayMode::Step,
         )
         .unwrap();
+        assert!(
+            replay.begin_turn().is_err(),
+            "two-bank replay cannot pin a turn baseline"
+        );
         let input = |value: u32| value.to_ne_bytes();
         let mask = Some(&[1u8, 2, 3][..]);
         assert!(
@@ -3042,6 +3066,164 @@ mod tests {
             DEVICE_FREES.load(std::sync::atomic::Ordering::Relaxed),
             device_frees,
             "none of the two-bank backing is freed without a fence"
+        );
+
+        REPLAY_CALLS.with_borrow_mut(Vec::clear);
+        let compiled = make_replay(Arc::new(runtime(&mut factory, &mut ep, boundary())));
+        let prepare_turns = |backing_limit| {
+            replay::prepare_authorized(
+                &compiled,
+                &[0, 1],
+                &bindings(10, 11),
+                &[(1, 1)],
+                &scratch,
+                &indices,
+                ReplayMode::Turn { backing_limit },
+            )
+        };
+        let allocations = DEVICE_ALLOCS.load(std::sync::atomic::Ordering::Relaxed);
+        // Shared scalar and mask (7), three banks of scalar, present and
+        // two typed scratch slots (4 + 11 + 4 + 1 each).
+        let error = prepare_turns(66).err().unwrap().to_string();
+        assert!(error.contains("needs 67 Device backing bytes"), "{error}");
+        assert_eq!(
+            DEVICE_ALLOCS.load(std::sync::atomic::Ordering::Relaxed),
+            allocations
+        );
+        let mut replay = prepare_turns(67).unwrap();
+        assert_eq!(
+            DEVICE_ALLOCS.load(std::sync::atomic::Ordering::Relaxed),
+            allocations + 14
+        );
+        assert!(
+            replay
+                .run(&[Some(&input(1)), None, mask], &bindings(0, 1))
+                .is_err()
+        );
+        assert!(replay.begin_turn().unwrap().commit().is_err());
+        let run = |turn: &mut PreparedDeviceReplayTurn<'_>, token, p| {
+            turn.run(&[Some(&input(token)), None, mask], &bindings(p, p + 1))
+                .map(|outputs| outputs[1].clone().unwrap())
+        };
+        let mut seed = replay.begin_turn().unwrap();
+        assert_eq!(run(&mut seed, 1, 0).unwrap(), [1]);
+        assert_eq!(run(&mut seed, 2, 1).unwrap(), [1, 2]);
+        seed.commit().unwrap();
+
+        let mut candidate = replay.begin_turn().unwrap();
+        assert_eq!(run(&mut candidate, 31, 2).unwrap(), [1, 2, 31]);
+        assert_eq!(run(&mut candidate, 32, 3).unwrap(), [1, 2, 31, 32]);
+        let uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
+        let copies = SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed);
+        candidate.rollback().unwrap();
+        assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), uploads);
+        assert_eq!(
+            SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
+            copies
+        );
+        let mut stale = replay.begin_turn().unwrap();
+        assert!(
+            run(&mut stale, 3, 4)
+                .unwrap_err()
+                .to_string()
+                .contains("last completed output")
+        );
+        assert!(stale.commit().is_err());
+        let mut retry = replay.begin_turn().unwrap();
+        assert_eq!(run(&mut retry, 3, 2).unwrap(), [1, 2, 3]);
+        assert_eq!(run(&mut retry, 4, 3).unwrap(), [1, 2, 3, 4]);
+        retry.commit().unwrap();
+        REPLAY_CALLS.with_borrow(|calls| {
+            assert_eq!(calls.len(), 6);
+            for (discarded, retried) in [(2, 4), (3, 5)] {
+                let (d, past, present, state) = calls[discarded];
+                let (r, other_past, other_present, other_state) = calls[retried];
+                assert_eq!(
+                    (d.slot, past, present, state),
+                    (r.slot, other_past, other_present, other_state)
+                );
+                assert!(d.generation < r.generation);
+            }
+            assert_ne!(calls[2].2, calls[2].1);
+            assert_ne!(
+                calls[3].2, calls[2].1,
+                "second forward must not replace the pinned baseline"
+            );
+        });
+
+        {
+            let mut known_failure = replay.begin_turn().unwrap();
+            let releases = STATE_RELEASES.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(run(&mut known_failure, 5, 4).unwrap(), [1, 2, 3, 4, 5]);
+            assert_eq!(
+                STATE_RELEASES.load(std::sync::atomic::Ordering::Relaxed),
+                releases + 1,
+                "changing predecessor must retire the old executable for this destination"
+            );
+            let rejected = run(&mut known_failure, 99, 5).unwrap_err().to_string();
+            assert!(
+                rejected.contains("fake retained Compute failed"),
+                "{rejected}"
+            );
+            assert!(run(&mut known_failure, 6, 5).is_err());
+            assert!(
+                known_failure.commit().is_err(),
+                "a progressed turn cannot commit after a fenced error"
+            );
+        }
+        let mut incomplete = replay.begin_turn().unwrap();
+        assert_eq!(run(&mut incomplete, 5, 4).unwrap(), [1, 2, 3, 4, 5]);
+        let rejected = run(&mut incomplete, 98, 5).unwrap_err().to_string();
+        assert!(
+            rejected.contains("did not acquire output 1") && !rejected.contains("quarantined"),
+            "{rejected}"
+        );
+        assert!(incomplete.commit().is_err());
+        let mut continued = replay.begin_turn().unwrap();
+        assert_eq!(run(&mut continued, 6, 4).unwrap(), [1, 2, 3, 4, 6]);
+        assert_eq!(run(&mut continued, 7, 5).unwrap(), [1, 2, 3, 4, 6, 7]);
+        continued.commit().unwrap();
+
+        let mut unknown = replay.begin_turn().unwrap();
+        for (p, token) in (6..9).zip([8, 9, 10]) {
+            let output = run(&mut unknown, token, p).unwrap();
+            assert_eq!(&output[..6], &[1, 2, 3, 4, 6, 7]);
+        }
+        let released = STATE_RELEASES.load(std::sync::atomic::Ordering::Relaxed);
+        let freed = DEVICE_FREES.load(std::sync::atomic::Ordering::Relaxed);
+        let completed = compiled.calls.load(std::sync::atomic::Ordering::Relaxed);
+        FAIL_FLUSH.store(true, std::sync::atomic::Ordering::Relaxed);
+        let failure = run(&mut unknown, 99, 9);
+        FAIL_FLUSH.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(failure.unwrap_err().to_string().contains("quarantined"));
+        assert!(
+            unknown
+                .commit()
+                .unwrap_err()
+                .to_string()
+                .contains("quarantined")
+        );
+        assert!(
+            replay
+                .begin_turn()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("quarantined")
+        );
+        assert_eq!(
+            compiled.calls.load(std::sync::atomic::Ordering::Relaxed),
+            completed
+        );
+        drop(replay);
+        assert_eq!(
+            STATE_RELEASES.load(std::sync::atomic::Ordering::Relaxed),
+            released
+        );
+        assert_eq!(
+            DEVICE_FREES.load(std::sync::atomic::Ordering::Relaxed),
+            freed,
+            "unknown fence quarantines all reachable owners, including the pinned baseline"
         );
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {

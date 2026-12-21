@@ -306,6 +306,16 @@ fn original_qwen_has_the_unedited_masked_indexed_session_boundary() -> Result<()
 #[test]
 #[ignore = "requires pinned QWEN_AMD_GGUF, gfx942, HIPRTC and matching strict AMD plugin"]
 fn original_qwen_q4_k_m_runs_through_strict_amdgpu_retained_session() -> Result<()> {
+    run_original_qwen(false)
+}
+
+#[test]
+#[ignore = "requires pinned QWEN_AMD_GGUF, gfx942, HIPRTC and matching strict AMD plugin"]
+fn original_qwen_q4_k_m_turn_rolls_back_retained_amdgpu_cache() -> Result<()> {
+    run_original_qwen(true)
+}
+
+fn run_original_qwen(transactional: bool) -> Result<()> {
     let (graph, weights, abi) = original_graph()?;
     println!(
         "original Qwen graph: 635 nodes, 52 inputs, 50 outputs, 24 Attention and SwiGLU layers"
@@ -428,9 +438,13 @@ fn original_qwen_q4_k_m_runs_through_strict_amdgpu_retained_session() -> Result<
     // The following Device call still consumes only the retained Device banks.
     let invocation =
         provider.prepare_resident_invocation(&gpu, &[PluginOutputDisposition::Host; 50])?;
-    let mut replay = invocation
-        .prepare_replay(&role_extents(roles, [32, CONTEXT - 1, CONTEXT])?, &pairs)
-        .map_err(|error| format!("original Qwen retained prepare_replay: {error:#}"))?;
+    let ceilings = role_extents(roles, [32, CONTEXT - 1, CONTEXT])?;
+    let mut replay = if transactional {
+        invocation.prepare_replay_for_turns(&ceilings, &pairs, 512 * 1024 * 1024)
+    } else {
+        invocation.prepare_replay(&ceilings, &pairs)
+    }
+    .map_err(|error| format!("original Qwen retained prepare_replay: {error:#}"))?;
     println!("retained plan prepared");
     let mut cpu = build().device(DevicePreference::Cpu).build()?;
     assert!(
@@ -452,6 +466,7 @@ fn original_qwen_q4_k_m_runs_through_strict_amdgpu_retained_session() -> Result<
         &[151644, 77091],
     ];
     let mut past = 0;
+    let mut discarded = None;
     for (step, (&tokens, selection)) in parts.iter().zip([-1_i64, 0, -3, -1, 1]).enumerate() {
         let query = tokens.len();
         let total = past + query;
@@ -483,22 +498,67 @@ fn original_qwen_q4_k_m_runs_through_strict_amdgpu_retained_session() -> Result<
         for (number, &(a, _)) in pairs.iter().enumerate() {
             bindings.push((gpu.inputs()[a].name.as_str(), &cpu_state[number]));
         }
+        if transactional && step == 1 {
+            let mut turn = replay.begin_turn()?;
+            let mut prior = gpu_state.clone();
+            for (p, alternative) in (past..past + 2).zip([42_i64, 12]) {
+                let alternate = Tensor::from_i64(&[1, 1], &[alternative])?;
+                let alternate_position = Tensor::from_i64(&[1, 1], &[p as i64])?;
+                let alternate_mask = Tensor::from_i64(&[1, p + 1], &vec![1; p + 1])?;
+                let mut seeds = seeds.clone();
+                seeds[token] = Some(alternate.as_bytes());
+                seeds[position] = Some(alternate_position.as_bytes());
+                seeds[mask] = Some(alternate_mask.as_bytes());
+                let alternate_outputs = turn.run(&seeds, &role_extents(roles, [1, p, p + 1])?)?;
+                for (number, &(_, b)) in pairs.iter().enumerate() {
+                    let got = alternate_outputs[b].as_deref().unwrap();
+                    continued_kv(&new[number], got, &prior[number], p, p + 1);
+                    prior[number] = got.to_vec();
+                }
+                if p == past {
+                    discarded = Some(prior.clone());
+                }
+                println!("provisional Qwen turn S=1 P={p} total={}", p + 1);
+            }
+            turn.rollback()?;
+            println!("rolled back two fenced forwards to committed P={past}");
+        }
         if step == 2 {
             for bad in [query as i64, -(query as i64) - 1] {
                 let raw = bad.to_ne_bytes();
                 let mut invalid = seeds.clone();
                 invalid[index] = Some(&raw);
-                let error = replay.run(&invalid, &extents).unwrap_err().to_string();
+                let error = if transactional {
+                    replay.begin_turn()?.run(&invalid, &extents)
+                } else {
+                    replay.run(&invalid, &extents)
+                }
+                .unwrap_err()
+                .to_string();
                 assert!(error.contains("outside [-3, 3)"), "{error}");
             }
             let stale = role_extents(roles, [query, past - 1, total])?;
-            let error = replay.run(&seeds, &stale).unwrap_err().to_string();
+            let error = if transactional {
+                replay.begin_turn()?.run(&seeds, &stale)
+            } else {
+                replay.run(&seeds, &stale)
+            }
+            .unwrap_err()
+            .to_string();
             assert!(
                 error.contains("exactly the last completed output"),
                 "{error}"
             );
         }
-        let result = replay.run(&seeds, &extents).map_err(|error| {
+        let result = (if transactional {
+            let mut turn = replay.begin_turn()?;
+            let output = turn.run(&seeds, &extents)?;
+            turn.commit()?;
+            Ok(output)
+        } else {
+            replay.run(&seeds, &extents)
+        })
+        .map_err(|error| {
             format!("original Qwen replay step {step}, S={query}, P={past}: {error:#}")
         })?;
         let reference = cpu.run(&bindings)?;
@@ -516,6 +576,12 @@ fn original_qwen_q4_k_m_runs_through_strict_amdgpu_retained_session() -> Result<
             continued_kv(&new[number], got, &gpu_state[number], past, total);
             gpu_state[number] = got.to_vec();
             cpu_state[number] = reference[b].clone();
+        }
+        if let Some(discarded) = discarded.take() {
+            assert_ne!(
+                gpu_state, discarded,
+                "the replacement turn must not publish the discarded token's successor buffers"
+            );
         }
         println!(
             "retained Qwen step={step} S={query} P={past} total={total} index={selection} logits_max_abs={logits_max:.7} hidden_max_abs={hidden_max:.7}"
