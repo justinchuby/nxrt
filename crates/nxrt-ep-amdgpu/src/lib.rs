@@ -209,6 +209,9 @@ pub fn is_stateless_kernel(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
         || kernel.as_any().is::<ml_linear::Linear>()
         || kernel.as_any().is::<residual_rms::ResidualRms>()
         || kernel.as_any().is::<recurrent_region::Writer>()
+        || kernel
+            .as_any()
+            .is::<recurrent_region::paired_q8::Compiled>()
         || kernel.as_any().is::<rotary_embedding::RotaryEmbedding>()
         || kernel.as_any().is::<rotary_phase::RotaryPhase>()
         || kernel.as_any().is::<tree_ensemble::Traversal>()

@@ -183,6 +183,23 @@ pub struct ClosedReplacement {
     pub replacement: Node,
 }
 
+/// Exact source and replacement operands for consuming a canonical packed call
+/// in a strict Device rewrite. The adapter verifies the source declaration and
+/// initializer binding independently; this declaration is not authorization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedRewriteMember {
+    pub node: NodeId,
+    pub function: crate::ModelFunctionKey,
+    pub operands: [crate::ValueId; 2],
+    pub result: crate::ValueId,
+    pub replacement_weight_input: usize,
+}
+
+pub struct DeviceClosedReplacement {
+    pub region: ClosedReplacement,
+    pub packed_members: Vec<PackedRewriteMember>,
+}
+
 /// Advisory predicate for optional fusions. Given the unmodified graph, a
 /// source node and the proposed replacement, return true to keep the source
 /// available for later optimization. The replacement has no graph ID yet.
@@ -203,6 +220,19 @@ pub trait OptimizationPass: Send + Sync {
     /// Regions this pass can recognize before capability partitioning.
     fn closed_replacements(&self, _: &Graph) -> Result<Vec<ClosedReplacement>> {
         Ok(Vec::new())
+    }
+
+    /// Strict Device proposals may additionally declare exactly which verified
+    /// packed calls they consume. Ordinary proposals declare none.
+    fn closed_device_replacements(&self, graph: &Graph) -> Result<Vec<DeviceClosedReplacement>> {
+        Ok(self
+            .closed_replacements(graph)?
+            .into_iter()
+            .map(|region| DeviceClosedReplacement {
+                region,
+                packed_members: Vec::new(),
+            })
+            .collect())
     }
 
     /// Request existing, trusted Reshape shape operands for closed-region

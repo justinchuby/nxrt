@@ -82,6 +82,7 @@ pub struct AmdGpuExecutionProvider {
     residual_rms_module: OnceLock<Result<Arc<HipKernel>>>,
     recurrent_conv_module: OnceLock<Result<Arc<HipKernel>>>,
     recurrent_delta_module: OnceLock<Result<Arc<HipKernel>>>,
+    paired_recurrent_materialize_module: OnceLock<Result<Arc<HipKernel>>>,
     rotary_embedding_module: OnceLock<Result<Arc<HipKernel>>>,
     rotary_phase_module: OnceLock<Result<Arc<HipKernel>>>,
     tree_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -155,6 +156,7 @@ impl AmdGpuExecutionProvider {
             residual_rms_module: OnceLock::new(),
             recurrent_conv_module: OnceLock::new(),
             recurrent_delta_module: OnceLock::new(),
+            paired_recurrent_materialize_module: OnceLock::new(),
             rotary_embedding_module: OnceLock::new(),
             rotary_phase_module: OnceLock::new(),
             tree_module: OnceLock::new(),
@@ -403,6 +405,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 Box::new(cache_attention::MaskedFuse),
                 Box::new(residual_rms::Fuse),
                 Box::new(swiglu::Fuse),
+                Box::new(crate::recurrent_region::paired_q8::Fuse),
                 Box::new(crate::recurrent_region::Fuse),
             ]
         } else if self.masked_flash_graph {
@@ -423,6 +426,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         let mut claims = Vec::new();
         for node in graph.nodes().values() {
             let opset = graph.effective_opset(node).unwrap_or(0);
+            if self.masked_flash_aggregate && crate::recurrent_region::paired_q8::matches(node) {
+                crate::recurrent_region::paired_q8::check(graph, node, opset)?;
+                claims.push(node.id());
+                continue;
+            }
             if self.masked_flash_aggregate && crate::recurrent_region::matches(node) {
                 crate::recurrent_region::spec(graph, node, opset)?;
                 claims.push(node.id());
@@ -517,6 +525,70 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             return Err(EpError::KernelFailed(
                 "AMD GPU closed rewrite requires the ordered operands certified by its proof; recompile the original ONNX region".into(),
             ));
+        }
+        if self.masked_flash_aggregate && crate::recurrent_region::paired_q8::matches(request.node)
+        {
+            return Ok(Box::new(crate::recurrent_region::paired_q8::Compiled::new(
+                request.graph,
+                request.node,
+                opset,
+                |geometries, [conv, readout], conv_shape, route| {
+                    use crate::recurrent_region::{SOURCE, Spec, Writer, paired_recording};
+                    let writer = |spec: Spec, inputs| -> Result<Writer> {
+                        let cache = match spec {
+                            Spec::Conv { .. } => &self.recurrent_conv_module,
+                            Spec::Readout { .. } => &self.recurrent_delta_module,
+                        };
+                        let kernel = self.hip_kernel(cache, SOURCE, spec.entry())?;
+                        let rms_kernel = spec
+                            .rms()
+                            .map(|_| {
+                                self.hip_kernel(
+                                    &self.rms_norm_module,
+                                    rms_norm::SOURCE,
+                                    c"rms_norm",
+                                )
+                            })
+                            .transpose()?;
+                        Ok(Writer {
+                            spec,
+                            api: kernel.graph_api()?,
+                            kernel,
+                            rms_kernel,
+                            device: self.device,
+                            inputs,
+                            shape_operands: Vec::new(),
+                        })
+                    };
+                    let q8 = self.packed_projection_kernel(Encoding::Q8)?;
+                    let [qkvz, ba, output] = geometries.map(|geometry| {
+                        crate::packed_projection::Projection::retained(
+                            geometry,
+                            q8.clone(),
+                            self.device,
+                            None,
+                            || None,
+                        )
+                    });
+                    Ok(paired_recording::Recorder {
+                        projections: [qkvz?, ba?, output?],
+                        conv: writer(conv, 5)?,
+                        readout: writer(readout, 7)?,
+                        materialize: self.hip_kernel(
+                            &self.paired_recurrent_materialize_module,
+                            paired_recording::SOURCE,
+                            c"paired_materialize",
+                        )?,
+                        gate: self.hip_kernel(
+                            &self.swish_mul_module,
+                            swiglu::SOURCE,
+                            c"swish_mul",
+                        )?,
+                        conv_shape,
+                        route,
+                    })
+                },
+            )?));
         }
         if self.masked_flash_aggregate && crate::recurrent_region::matches(request.node) {
             use crate::recurrent_region::{SOURCE, Spec, Writer};
