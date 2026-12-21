@@ -213,6 +213,131 @@ fn source_file(env: &str) -> TestResult<Vec<u8>> {
 }
 
 #[test]
+#[ignore = "requires pinned processor/thinker JSON and the full original F16 projector; use the fixture runner with --projector-weights"]
+fn original_qwen2a_encoded_single_window_runs_projector_on_native_cpu() -> TestResult<()> {
+    use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+    use nxrt_preprocess::audio::decode_audio;
+    use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+    use std::sync::Arc;
+
+    let contract = Contract::parse(
+        &source_file("QWEN2A_PREPROCESSOR_CONFIG")?,
+        &source_file("QWEN2A_THINKER_CONFIG")?,
+    )?;
+    let path = std::env::var_os("QWEN2A_OMNI_MMPROJ")
+        .ok_or("set QWEN2A_OMNI_MMPROJ to the verified original weights")?;
+    let path = Path::new(&path);
+    let mapping = Arc::new(super::Mapping);
+    let source = OpenedWeightSource::open_confined(
+        path.parent().ok_or("projector has no parent directory")?,
+        path.file_name().ok_or("projector has no filename")?,
+        "original-qwen2a.gguf",
+    )?
+    .admit_and_map(mapping.clone(), || Ok(()))?;
+    let index = source.gguf_index()?;
+    contract.validate_projector(&index)?;
+    let program = contract.audio_program()?;
+    let limits = AudioDecodeLimits::APPLICATION_POLICY;
+    let prepare = |wav: &[u8]| -> TestResult<_> {
+        let decoded = decode_audio(wav, limits)?;
+        if decoded.sample_rate != contract.frontend.sampling_rate {
+            return Err("this fixture requires PCM at the pinned processor rate".into());
+        }
+        let count = decoded.samples.len();
+        contract.rows_for_samples(count)?;
+        drop(decoded);
+        let result = program.run(&[wav], limits)?;
+        let [features, length, mask] = result.as_slice() else {
+            return Err("expected features, length and attention mask".into());
+        };
+        let (
+            AudioTensorData::Fp32(mel),
+            AudioTensorData::Int64(length),
+            AudioTensorData::Int64(mask),
+        ) = (&features.data, &length.data, &mask.data)
+        else {
+            return Err("unexpected frontend output dtypes".into());
+        };
+        let bins = contract.frontend.feature_size;
+        let padded = contract.frontend.nb_max_frames;
+        let (valid, projected) = contract.verify_mask(mask, count)?;
+        assert_eq!(length.as_slice(), [valid as i64]);
+        assert_eq!(features.shape, [1, bins as i64, padded as i64]);
+        assert_eq!(mel.len(), bins * padded);
+
+        // A mask of the right-padded tape selects a prefix in each mel bin,
+        // not a contiguous prefix of the flattened tensor.
+        let mel = mel
+            .chunks_exact(padded)
+            .flat_map(|bin| &bin[..valid])
+            .copied()
+            .collect::<Vec<_>>();
+        assert!(mel.iter().all(|v| v.is_finite()));
+        Ok((
+            count,
+            valid,
+            projected,
+            Tensor::from_f32(&[1, bins, valid], &mel)?,
+        ))
+    };
+    let wav = |count| {
+        let pcm = (0..count)
+            .map(|i| (((i * 37) % 127) as f32 - 63.0) / 128.0)
+            .collect::<Vec<_>>();
+        encode_wav_f32(&pcm, contract.frontend.sampling_rate, 1)
+    };
+    let hop = contract.frontend.hop_length;
+    assert!(prepare(b"not a WAV").is_err());
+    for (count, reason) in [
+        (2 * hop, "complete pooled row"),
+        (
+            contract.single_window_frames * hop + 1,
+            "outside this single-window fixture",
+        ),
+    ] {
+        let error = prepare(&wav(count)?)
+            .err()
+            .ok_or("invalid waveform reached projector input")?;
+        assert!(error.to_string().contains(reason), "{error}");
+        eprintln!("QWEN2A_CPU_REFUSAL samples={count} reason={error}");
+    }
+
+    for (count, expected) in [(4 * hop + 1, (5, 1)), (6 * hop + 1, (7, 2))] {
+        let (samples, valid, rows, input) = prepare(&wav(count)?)?;
+        assert_eq!((samples, valid, rows), (count, expected.0, expected.1));
+        let built = build_qwen2a_for_mel_frames(&index, super::original_qwen2a_opts(), valid)?;
+        assert_eq!(built.projected_frames, rows);
+        let mut session = InferenceSession::builder()
+            .model_graph_with_keyed_weights(
+                built.model.artifact.graph,
+                vec![KeyedWeightFile::gguf_source(source.clone())],
+            )
+            .external_weight_mapping_admission(mapping.clone())
+            .device(DevicePreference::Cpu)
+            .build()?;
+        assert_eq!(session.device_id(), nxrt_ir::DeviceId::cpu());
+        assert!(session.heterogeneous_placement_report().is_none());
+        let result = session.run(&[("input_features", &input)])?;
+        let [output] = result.as_slice() else {
+            return Err("expected exactly one completed projector output".into());
+        };
+        assert_eq!(output.dtype, nxrt_ir::DataType::Float32);
+        assert_eq!(output.shape, [rows, contract.encoder.output_dim]);
+        let values = output.to_vec_f32();
+        assert_eq!(values.len(), rows * contract.encoder.output_dim);
+        for row in values.chunks_exact(contract.encoder.output_dim) {
+            assert!(row.iter().all(|v| v.is_finite()));
+            assert!(row.iter().any(|&v| v != 0.0));
+        }
+        eprintln!(
+            "QWEN2A_CPU_FORWARD samples={samples} valid_mel={valid} output={:?} all_finite=true",
+            output.shape
+        );
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires hash-verified processor/thinker JSON and original projector header; see the fixture runner"]
 fn original_qwen2a_encoded_frontend_validates_lengths_and_graph_geometry() -> TestResult<()> {
     let preprocessor = source_file("QWEN2A_PREPROCESSOR_CONFIG")?;
