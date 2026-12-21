@@ -3314,6 +3314,20 @@ impl Module for DenseForward<'_> {
 }
 
 impl DenseDecoder {
+    pub(crate) fn is_dense_causal(&self) -> bool {
+        !self.blocks.is_empty()
+            && self.blocks.iter().all(|block| {
+                matches!(block.attention, AttentionModule::Causal(_))
+                    && !matches!(
+                        block.finish,
+                        FinishModule::FeedForward {
+                            mlp: FeedForwardModule::Routed(_) | FeedForwardModule::RoutedShared(_),
+                            ..
+                        }
+                    )
+            })
+    }
+
     /// True when every causal attention layer uses append-order attention
     /// (full or sliding-window) without position history, so an optional
     /// standard ONNX `attention_mask` (`Int64 [batch, total_tokens]`) can be

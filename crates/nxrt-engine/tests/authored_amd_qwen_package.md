@@ -45,3 +45,17 @@ cp "$CARGO_TARGET_DIR/release/libnxrt_ep_amdgpu.so" "$(dirname "$probe")/"
 "$probe" --ignored --exact --nocapture \
   engine::runtime::tests::authored_amd_buffered_turn_chunks_continues_and_rolls_back
 ```
+
+The bare-GGUF qualification uses the same original checkpoint and plugin
+but calls `Engine::prepare_gguf_source` and `Engine::from_prepared` directly.
+It does not use or export an authored ONNX package:
+
+```sh
+"$probe" --ignored --exact --nocapture \
+  engine::runtime::tests::bare_gguf_retained_amd_named_turn_chunks_continues_and_rolls_back
+```
+
+For programmatic bare-GGUF preparation, use the canonical absolute path in
+the trusted plugin spec, symbolic geometry with the standard plugin factory,
+FP16 K/V, and an explicit positive device byte ceiling. The Engine load may
+inherit the prepared device or request the same spec and ceiling explicitly.

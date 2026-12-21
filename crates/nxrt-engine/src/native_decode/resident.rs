@@ -14,6 +14,7 @@ use nxrt_session::{
 use super::*;
 
 mod amd;
+pub(crate) use amd::{retained_amd_dimension_overrides, validate_retained_amd_gguf_graph};
 
 pub(super) struct ResidentPlan {
     invocation: ResidentInvocation,

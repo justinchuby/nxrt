@@ -1,4 +1,4 @@
-//! Explicit retained AMD scheduling for an authored, single-sequence decoder.
+//! Explicit retained AMD scheduling for a single-sequence decoder.
 
 use nxrt_ep_api::abi::PluginPartitionArtifact;
 use nxrt_metadata::{
@@ -11,6 +11,59 @@ use super::*;
 /// Bound the activation and scratch geometry of each forward, independently
 /// of the authored logical context ceiling.
 const QUERY_LIMIT: usize = 32;
+
+pub(crate) fn retained_amd_dimension_overrides(
+    io: &DecoderAbi,
+) -> anyhow::Result<[(String, usize, usize); 2]> {
+    let tokens = io
+        .token_input
+        .clone()
+        .context("retained AMD generation requires a declared token port")?;
+    let indices = io
+        .logits_indices_input
+        .clone()
+        .context("retained AMD generation requires a declared logits index port")?;
+    Ok([(tokens, 0, 1), (indices, 0, 1)])
+}
+
+pub(crate) fn validate_retained_amd_gguf_graph(
+    graph: &nxrt_ir::Graph,
+    io: &DecoderAbi,
+    maximum: usize,
+) -> anyhow::Result<()> {
+    let graph = {
+        let mut graph = graph.clone();
+        nxrt_session::apply_dimension_overrides(
+            &mut graph,
+            &retained_amd_dimension_overrides(io)?,
+        )?;
+        graph
+    };
+    let ports = |ids: &[nxrt_ir::ValueId]| {
+        ids.iter()
+            .map(|&id| {
+                let value = graph.value(id);
+                Ok(IoMeta {
+                    name: value
+                        .name
+                        .clone()
+                        .context("retained AMD GGUF boundary has an unnamed port")?,
+                    dtype: value.dtype(),
+                    shape: value.shape().to_vec(),
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()
+    };
+    let inputs = ports(graph.inputs())?;
+    let outputs = ports(graph.outputs())?;
+    let proven = contract(&inputs, &outputs, io, Some(maximum))?;
+    ensure_hidden_independent_of_indices(
+        &graph,
+        &outputs[proven.hidden].name,
+        &inputs[proven.host_inputs[3]].name,
+    )?;
+    Ok(())
+}
 
 struct Contract {
     growth: Growth,

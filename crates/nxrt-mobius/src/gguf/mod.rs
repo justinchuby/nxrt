@@ -466,6 +466,13 @@ impl ResolvedDecoder {
         matches!(&self.model, ResolvedKind::Encoder(_))
     }
 
+    /// True for a Dense decoder built entirely from causal attention blocks
+    /// with no routed experts. Does not imply any particular provider can
+    /// execute the graph, or that its cache and input roles are supported.
+    pub fn is_dense_causal_decoder(&self) -> bool {
+        matches!(&self.model, ResolvedKind::Dense(model) if model.is_dense_causal())
+    }
+
     pub fn is_masked_diffusion(&self) -> bool {
         matches!(&self.model, ResolvedKind::Encoder(enc) if enc.is_diffusion())
     }

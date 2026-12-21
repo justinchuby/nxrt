@@ -1218,6 +1218,151 @@ fn bare_gguf_explicit_cuda_prepared_authority_requires_the_pinned_route() -> any
 }
 
 #[test]
+fn bare_gguf_retained_amd_preparation_pins_roles_factory_and_budget() -> anyhow::Result<()> {
+    use nxrt_ep_api::abi::{
+        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, PluginSessionOptions,
+    };
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("retained.gguf");
+    let library = root.path().join("inert-amd-image.txt");
+    std::fs::write(
+        &path,
+        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
+    )?;
+    std::fs::write(&library, "not a loadable image")?;
+    let library = library.canonicalize()?;
+    let source = GgufSourceSelection::exact(vec![path.clone()])?;
+    let device = |library: &std::path::Path, ordinal: &str, geometry| -> anyhow::Result<_> {
+        let options = PluginSessionOptions::new([
+            (
+                "nxrt.pre_factory.amdgpu.masked_flash_graph".into(),
+                "aggregate".into(),
+            ),
+            (
+                "nxrt.pre_factory.amdgpu.device_ordinal".into(),
+                ordinal.into(),
+            ),
+        ])?;
+        // SAFETY: preparation validates the spec without opening the test image.
+        let spec = unsafe {
+            crate::StrictDevicePluginSpec::new(
+                library.to_path_buf(),
+                None,
+                "amdgpu_ep",
+                nxrt_ir::DeviceType::Rocm,
+                options,
+                PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+                geometry,
+            )?
+        };
+        Ok(crate::NativeDecodeDevice::TrustedDevicePlugin(spec))
+    };
+    let mut config = EngineConfig {
+        native_device: Some(device(&library, "0", PluginDeviceGeometry::Symbolic)?),
+        context_limit: std::num::NonZeroUsize::new(12),
+        ..Default::default()
+    };
+    config.limits.vram_limit = ResourceLimit::Bytes(1 << 20);
+    let prepared =
+        Engine::prepare_gguf_source(&source, &config, None, ModelLoadControl::uncancelled())?;
+    assert_eq!(prepared.retained_amd_gguf_budget(), Some(1 << 20));
+    let original = prepared.import().context("missing admitted GGUF source")?;
+    assert_eq!(original.sources[0].source().path(), path.canonicalize()?);
+    assert!(original.sources[0].mapping().admission().is_some());
+    let abi = prepared
+        .inference_metadata()
+        .and_then(InferenceMetadata::decoder_io)
+        .context("missing specialized decoder roles")?;
+    assert!(
+        abi.state_groups
+            .iter()
+            .flat_map(|group| &group.ports)
+            .all(|port| port.contract.dtype == "float16"
+                && port
+                    .initializer
+                    .as_ref()
+                    .is_some_and(|seed| seed.contract.dtype == "float16"))
+    );
+    prepared.validate_authority(&config, None)?;
+    let mut changed = config.clone();
+    changed.native_device = None;
+    prepared.validate_authority(&changed, None)?;
+    changed.limits.vram_limit = ResourceLimit::Bytes(2 << 20);
+    assert!(
+        prepared
+            .validate_authority(&changed, None)
+            .unwrap_err()
+            .to_string()
+            .contains("pins a")
+    );
+    changed = config.clone();
+    changed.native_device = Some(device(&library, "1", PluginDeviceGeometry::Symbolic)?);
+    assert!(
+        prepared
+            .validate_authority(&changed, None)
+            .unwrap_err()
+            .to_string()
+            .contains("admitted Native placement")
+    );
+
+    let absent = GgufSourceSelection::exact(vec![root.path().join("never-open.gguf")])?;
+    changed.native_device = Some(device(&library, "0", PluginDeviceGeometry::Static)?);
+    let refuse = |config: &EngineConfig| {
+        Engine::prepare_gguf_source(&absent, config, None, ModelLoadControl::uncancelled())
+            .err()
+            .context("unsupported retained AMD config must be rejected")
+    };
+    assert!(
+        refuse(&changed)?
+            .to_string()
+            .contains("symbolic Device profile")
+    );
+    #[cfg(unix)]
+    {
+        let alias = root.path().join("untrusted-alias.so");
+        std::os::unix::fs::symlink(&library, &alias)?;
+        changed.native_device = Some(device(&alias, "0", PluginDeviceGeometry::Symbolic)?);
+        assert!(
+            refuse(&changed)?
+                .to_string()
+                .contains("canonical plugin path")
+        );
+    }
+    changed = config.clone();
+    changed.gguf_import.cache_type_k = Some(ImportedKvStorage::Float32);
+    assert!(refuse(&changed)?.to_string().contains("FP16 K/V"));
+    changed = config.clone();
+    changed.native_decode_batch = Some(2);
+    assert!(
+        refuse(&changed)?
+            .to_string()
+            .contains("one indexed token sequence")
+    );
+    changed = config.clone();
+    changed.speculative_mode = crate::SpeculativeMode::PromptLookup {
+        ngram: 2,
+        max_tokens: 2,
+    };
+    assert!(refuse(&changed)?.to_string().contains("speculation"));
+    changed = config.clone();
+    changed.mmproj = Some(absent.clone());
+    assert!(refuse(&changed)?.to_string().contains("companion"));
+    changed.native_device = Some(crate::NativeDecodeDevice::Cpu);
+    let cpu = Engine::prepare_gguf_source(
+        &source,
+        &EngineConfig {
+            native_device: changed.native_device,
+            ..Default::default()
+        },
+        None,
+        ModelLoadControl::uncancelled(),
+    )?;
+    assert_eq!(cpu.retained_amd_gguf_budget(), None);
+    assert!(cpu.validate_authority(&config, None).is_err());
+    Ok(())
+}
+
+#[test]
 fn bare_gguf_explicit_cuda_fp16_contract_checks_real_lowered_roles() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("typed-ports.gguf");
