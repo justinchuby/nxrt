@@ -557,6 +557,13 @@ impl Engine {
         provider: Option<Arc<dyn MemoryAuthorityProvider>>,
     ) -> anyhow::Result<Box<Self>> {
         anyhow::ensure!(
+            !config
+                .native_device
+                .as_ref()
+                .is_some_and(crate::native_decode::NativeDecodeSession::requests_retained_amd),
+            "trusted AMD aggregate replay requires an authored single-sequence Dense decoder with named buffered text; choose a different plugin profile for interpreted workflows"
+        );
+        anyhow::ensure!(
             config.native_shared_kv_axes.is_none(),
             "shared KV package load requires a workflow with a hosted native decoder step"
         );
@@ -3903,6 +3910,64 @@ pipeline:
 #[cfg(test)]
 mod decode_core_coverage_tests {
     use super::*;
+
+    #[test]
+    fn authored_amd_admission_refuses_interpreted_workflow_before_loading_plugin()
+    -> anyhow::Result<()> {
+        use nxrt_ep_api::abi::{
+            PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+            PluginSessionOptions,
+        };
+        let package = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/static_cache");
+        let cpu = hosted_pcm_config();
+        assert!(!Engine::decode_core_covers_declared_workflow(
+            &package,
+            &onnx_model_package::SelectionRequest::default(),
+            &cpu.onnx_load_limits,
+        )?);
+        let engine = Engine::from_dir(&package, cpu)?;
+        assert!(engine.native_session.is_none());
+
+        let library = package.join("inference_metadata.yaml");
+        assert!(library.is_file());
+        let config = |value: &str| {
+            let options = PluginSessionOptions::new([(
+                "nxrt.pre_factory.amdgpu.masked_flash_graph".into(),
+                value.into(),
+            )])?;
+            // SAFETY: the checked-in YAML passes the path check but cannot load as code.
+            let spec = unsafe {
+                crate::StrictDevicePluginSpec::new(
+                    library.clone(),
+                    None,
+                    "amdgpu_ep",
+                    nxrt_ir::DeviceType::Rocm,
+                    options,
+                    PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+                    PluginDeviceGeometry::Static,
+                )?
+            };
+            Ok::<_, anyhow::Error>(EngineConfig {
+                native_device: Some(crate::NativeDecodeDevice::TrustedDevicePlugin(spec)),
+                ..hosted_pcm_config()
+            })
+        };
+        let reason = "choose a different plugin profile for interpreted workflows";
+        let aggregate = Engine::from_dir(&package, config("aggregate")?)
+            .err()
+            .context("interpreted AMD aggregate replay must fail before loading a plugin")?;
+        assert!(format!("{aggregate:#}").contains(reason), "{aggregate:#}");
+        let ordinary = Engine::from_dir(&package, config("1")?)
+            .err()
+            .context("the ordinary profile should still try to load its invalid plugin")?;
+        assert!(
+            format!("{ordinary:#}").contains("inference_metadata.yaml")
+                && !format!("{ordinary:#}").contains(reason),
+            "{ordinary:#}"
+        );
+        Ok(())
+    }
 
     /// Every workflow this repository maintains, read from disk.
     ///

@@ -611,7 +611,7 @@ pub(super) fn authored_fixed_resident_engines()
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires an authored Qwen AMD package in QWEN_AMD_AUTHORED_PACKAGE and the stage-matched AMD plugin"]
+#[ignore = "requires the pinned package built by authored_amd_qwen_package and the stage-matched AMD plugin"]
 fn authored_amd_buffered_turn_chunks_continues_and_rolls_back() -> anyhow::Result<()> {
     use crate::pipeline::{GenerationBoundary, GenerationControl};
     use nxrt_ep_api::abi::{
