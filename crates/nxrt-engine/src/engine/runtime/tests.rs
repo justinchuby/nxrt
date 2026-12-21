@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "tests/amd_dense_coverage.rs"]
+mod amd_dense_coverage;
+
 #[test]
 fn native_zero_count_rewind_does_not_touch_materialized_state() {
     let mut tokens = (0..10).collect::<Vec<_>>();

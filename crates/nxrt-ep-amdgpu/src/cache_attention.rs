@@ -745,11 +745,22 @@ pub(crate) fn retained_context_width(graph: &Graph, node: &Node) -> Result<Optio
         || query.producer().is_none()
         || *width == 0
         || context.tensor_shape() != query.tensor_shape()
-        || !matches!(uses.as_slice(), [(consumer, 0)]
-            if crate::packed_projection::replay_q5_family(graph.node(*consumer)))
     {
         return Err(unsupported(
-            "retained internal context must preserve the exact certified query shape and feed one verified Q5_0 projection activation",
+            "retained internal context must preserve the exact certified private query shape",
+        ));
+    }
+    let [(consumer, 0)] = uses.as_slice() else {
+        return Err(unsupported(
+            "retained internal context must feed exactly one packed projection activation",
+        ));
+    };
+    let consumer = graph.node(*consumer);
+    if !crate::packed_projection::replay_q5_family(consumer)
+        && !crate::packed_projection::is_retained_private_q8_projection(graph, consumer)
+    {
+        return Err(unsupported(
+            "retained internal context requires a verified Q5_0 projection or an exact private Q8_0 projection; no other packed format or public Q8_0 result is admitted here",
         ));
     }
     Ok(Some(*width))
@@ -1012,6 +1023,85 @@ mod tests {
         graph.remove_node(order[2]);
         assert!(check_conversion(&graph, graph.node(order[0]), 1).is_err());
         assert!(check_node(&graph, graph.node(order[1]), 1).is_err());
+    }
+
+    #[test]
+    fn retained_masked_flash_context_binds_only_an_exact_private_q8_projection() {
+        use nxrt_ir::{WeightRef, dequantize_packed::Format, gguf_functions};
+
+        let (mut graph, _, _, _, _, _) = masked_region(true);
+        let context = graph.outputs()[0];
+        let flash = graph.value(context).producer().unwrap();
+        let public_query = graph.node(flash).inputs()[0].unwrap();
+        let shape = graph.value(public_query).shape().to_vec();
+        let query = graph.create_value(DataType::Float32, shape.clone());
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(public_query)],
+            vec![query],
+        ));
+        graph.replace_input(flash, 0, Some(query));
+        let mut state = graph.outputs().to_vec();
+        state.remove(0);
+        graph.set_outputs(state);
+        let bytes = 192 / 32 * 34 * 64;
+        let weight = graph.create_value(DataType::Uint8, vec![bytes.into()]);
+        graph.set_initializer(
+            weight,
+            WeightRef::Unresolved {
+                dtype: DataType::Uint8,
+                dims: vec![bytes],
+            },
+        );
+        let mut projected = shape;
+        projected[2] = 64.into();
+        let result = graph.create_value(DataType::Float32, projected);
+        let function = gguf_functions::packed_mul_mat(Format::Q8_0, 64, 192).unwrap();
+        graph.set_opset_import(gguf_functions::DOMAIN, 1);
+        let mut call = Node::new(
+            NodeId(0),
+            &function.name,
+            vec![Some(context), Some(weight)],
+            vec![result],
+        );
+        call.set_domain(&function.domain);
+        call.overload = function.overload.clone();
+        let call = graph.insert_node(call);
+        let tag = gguf_functions::verify_tag(&function).and_then(std::num::NonZeroU8::new);
+        graph
+            .node_mut(call)
+            .set_verified_function_specialization(tag);
+        graph.set_opset_import(DOMAIN, 1);
+        for replacement in MaskedFuse.closed_replacements(&graph).unwrap() {
+            let root = replacement.replacement.id();
+            graph.replace_node(root, replacement.replacement);
+            for id in replacement
+                .source_nodes
+                .into_iter()
+                .filter(|&id| id != root)
+            {
+                graph.remove_node(id);
+            }
+        }
+        graph.validate().unwrap();
+        check_node(&graph, graph.node(flash), 1).unwrap();
+        assert_eq!(
+            retained_context_width(&graph, graph.node(flash)).unwrap(),
+            Some(192)
+        );
+        let mut escaped = graph.clone();
+        escaped.add_output(result);
+        assert!(retained_context_width(&escaped, escaped.node(flash)).is_err());
+        let mut routed = graph.clone();
+        routed.replace_input(call, 0, Some(weight));
+        routed.replace_input(call, 1, Some(context));
+        assert!(retained_context_width(&routed, routed.node(flash)).is_err());
+        let mut wrong_extent = graph;
+        wrong_extent
+            .value_mut(weight)
+            .set_dim(0, (bytes - 1).into());
+        assert!(retained_context_width(&wrong_extent, wrong_extent.node(flash)).is_err());
     }
 
     #[test]
