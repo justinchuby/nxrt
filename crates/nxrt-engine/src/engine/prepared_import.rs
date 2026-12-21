@@ -70,14 +70,14 @@ pub struct ImageInputContract {
 #[derive(Debug, Clone, Copy)]
 enum ImageFeatureGeometry {
     Fixed(usize),
-    Unpadded(nxrt_mobius::gguf::clip::UnpaddedImageContract),
+    Unpadded(onnx_gguf_importer::clip::UnpaddedImageContract),
 }
 
 impl ImageInputContract {
     pub(super) fn paired(
         feature_positions: usize,
         context_limit: usize,
-        unpadded: Option<nxrt_mobius::gguf::clip::UnpaddedImageContract>,
+        unpadded: Option<onnx_gguf_importer::clip::UnpaddedImageContract>,
     ) -> Self {
         Self {
             encoded_input: "image.encoded",
@@ -1159,7 +1159,7 @@ pub(crate) struct PreparedImport {
     pub(super) effective_context: usize,
     /// Ordered trunk layer indices actually exported in `hidden_tap_features`.
     pub(crate) exported_tap_layers: Vec<usize>,
-    build_options: nxrt_mobius::gguf::BuildOptions,
+    build_options: onnx_gguf_importer::BuildOptions,
     pub(super) onnx_load_limits: nxrt_loader::OnnxLoadLimits,
     // Placement is resolved once against the actual preparation options. A
     // later worker must not re-probe a changed environment or accelerator.
@@ -1197,7 +1197,7 @@ impl PreparedImport {
     ) -> anyhow::Result<Self> {
         let path = selection.anchor();
         use nxrt_metadata::TokenizerArtifactFormat;
-        use nxrt_mobius::gguf;
+        use onnx_gguf_importer as gguf;
         use sha2::{Digest, Sha256};
         ensure!(
             config.decode_backend == EngineDecodeBackend::Native,
@@ -1517,7 +1517,7 @@ impl PreparedImport {
         };
         let windowed_audio_recipe = single_window_audio
             .map(|limit| {
-                use nxrt_mobius::gguf::audio_mmproj::Qwen2aWindowRecipe;
+                use onnx_gguf_importer::audio_mmproj::Qwen2aWindowRecipe;
                 let companion = companion_group
                     .as_ref()
                     .context("missing admitted audio projector")?;
@@ -1795,7 +1795,7 @@ impl PreparedImport {
                 || config.draft_model.is_some()
                 || config.speculative_pool.needs_verify_traces()
                 || std::env::var_os("NXRT_EXPORT_VERIFY_TRACES").is_some());
-        use nxrt_mobius::gguf::speculative;
+        use onnx_gguf_importer::speculative;
         let mut union_taps: Vec<usize> = Vec::new();
         if valid_tokens.is_some()
             && let Some(trunk_layers) = module.hybrid_trunk_layers()
@@ -1849,7 +1849,7 @@ impl PreparedImport {
                     valid_tokens,
                     fixed_qsa,
                     fixed_sparse_qsa,
-                    gguf::HybridExportExtras {
+                    nxrt_mobius::models::hybrid_causal::HybridExportExtras {
                         export_mtp_hidden,
                         hidden_tap_layers,
                         export_verify_trajectories,

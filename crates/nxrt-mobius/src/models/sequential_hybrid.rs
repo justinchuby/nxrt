@@ -136,7 +136,7 @@ pub struct Definition {
 }
 
 // Normalize public definitions and frontend-specific sources before binding weights.
-pub(crate) struct DecoderSources {
+pub struct DecoderSources {
     pub hidden: usize,
     pub context: usize,
     pub input_vocab: Option<usize>,
@@ -153,14 +153,14 @@ pub(crate) struct DecoderSources {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct AttentionExtras {
+pub struct AttentionExtras {
     pub window: Option<usize>,
     pub scale: Option<f32>,
     pub softcap: Option<f32>,
     pub sinks: Option<String>,
 }
 
-pub(crate) enum MlaQuerySources {
+pub enum MlaQuerySources {
     Direct(LinearWeights),
     LowRank {
         a: LinearWeights,
@@ -169,12 +169,12 @@ pub(crate) enum MlaQuerySources {
     },
 }
 
-pub(crate) enum MlaKvBSources {
+pub enum MlaKvBSources {
     Fused(LinearWeights),
     Split { k_b: String, v_b: String },
 }
 
-pub(crate) struct MlaSources {
+pub struct MlaSources {
     pub query: MlaQuerySources,
     pub kv_a_mqa: LinearWeights,
     pub kv_a_norm: String,
@@ -193,14 +193,14 @@ pub(crate) struct MlaSources {
     pub attention_scale: Option<f32>,
 }
 
-pub(crate) struct ShortConvSources {
+pub struct ShortConvSources {
     pub in_proj: LinearWeights,
     pub conv: String,
     pub conv_bias: Option<String>,
     pub out_proj: LinearWeights,
 }
 
-pub(crate) struct Mamba1Sources {
+pub struct Mamba1Sources {
     pub config: Mamba1MixerConfig,
     pub in_proj: LinearWeights,
     pub conv: String,
@@ -215,7 +215,7 @@ pub(crate) struct Mamba1Sources {
     pub out_proj: LinearWeights,
 }
 
-pub(crate) struct Mamba2Sources {
+pub struct Mamba2Sources {
     pub config: Mamba2MixerConfig,
     pub in_proj: LinearWeights,
     pub conv: String,
@@ -227,7 +227,7 @@ pub(crate) struct Mamba2Sources {
     pub out_proj: LinearWeights,
 }
 
-pub(crate) struct LayerSources {
+pub struct LayerSources {
     pub mixer_norm: Option<String>,
     pub mixer_post_norm: Option<String>,
     pub ffn_norm: Option<String>,
@@ -237,7 +237,7 @@ pub(crate) struct LayerSources {
     pub declared_ffn: Option<usize>,
 }
 
-pub(crate) enum MixerSources {
+pub enum MixerSources {
     Attention {
         definition: AttentionDefinition,
         output_gate: Option<LinearWeights>,
@@ -261,7 +261,7 @@ pub(crate) enum MixerSources {
     },
 }
 
-pub(crate) struct SharedSources {
+pub struct SharedSources {
     pub up: LinearWeights,
     pub down: LinearWeights,
     pub gate: LinearWeights,
@@ -269,7 +269,7 @@ pub(crate) struct SharedSources {
     pub declared_width: Option<usize>,
 }
 
-pub(crate) enum FfnSources {
+pub enum FfnSources {
     Dense(FeedForwardWeights),
     Routed {
         routed: RoutedDefinition,
@@ -841,7 +841,7 @@ impl SequentialHybrid {
         )
     }
 
-    pub(crate) fn resolve_sources(
+    pub fn resolve_sources(
         def: DecoderSources,
         source_layers: Vec<impl Into<LayerSources>>,
         max_layers: usize,

@@ -1,14 +1,11 @@
-//! Shared typed graph construction and model contracts with explicit input frontends.
+//! Shared typed graph construction and model contracts.
 //!
 //! Runtime source mapping and execution stay with the caller's admitted weight
-//! owner. `graph_recipe` preserves the existing rendering implementation as a
-//! transitional regression oracle, not the final production lowering API.
+//! owner. Frontends interpret their source formats before calling Mobius.
 #![forbid(unsafe_code)]
 pub mod builder;
 pub mod component;
 pub mod functional;
-pub mod gguf;
-pub mod graph_recipe;
 pub mod io;
 pub mod metadata;
 pub mod models;
@@ -23,8 +20,6 @@ pub enum MobiusError {
     InvalidArgument(String),
     #[error("unsupported model state export: {0}")]
     UnsupportedStateExport(&'static str),
-    #[error("inspect model/graph source: {0}")]
-    Loader(#[from] nxrt_loader::LoaderError),
     #[error("construct model graph IR: {0}")]
     Ir(#[from] nxrt_ir::IrError),
     #[error("validate model graph topology: {0}")]

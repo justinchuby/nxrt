@@ -2138,8 +2138,9 @@ impl<'a> NativeSpeculativeDriver<'a> {
             .max_context
             .map(|limit| limit.saturating_sub(context_len))
             .unwrap_or(remaining_tokens);
-        let max_verify_draft =
-            (nxrt_mobius::gguf::MAX_VERIFY_TRAJECTORY_STEPS as usize).saturating_sub(1);
+        let max_verify_draft = (nxrt_mobius::models::hybrid_causal::MAX_VERIFY_TRAJECTORY_STEPS
+            as usize)
+            .saturating_sub(1);
         let hard_cap = self
             .execution
             .draft_width

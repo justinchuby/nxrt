@@ -46,7 +46,7 @@ def check(root):
     def internal(name):
         k = key(name)
         return (k in names or k in {"nxrt", "onnx-genai", "onnx-std", "onnx-model-package",
-                                     "onnx-std-python", "onnx-torch-importer"}
+                                     "onnx-std-python", "onnx-gguf-importer", "onnx-torch-importer"}
                 or k.startswith(("nxrt-", "onnx-runtime-", "onnx-genai-")))
 
     errors = []

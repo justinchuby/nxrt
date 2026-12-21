@@ -9,7 +9,7 @@ use crate::{
 use nxrt_ir::DataType;
 use nxrt_metadata::DecoderStateGroup;
 
-pub(crate) struct AudioCodec {
+pub struct AudioCodec {
     pub codebooks: usize,
     pub vocabulary: usize,
     pub levels: usize,
@@ -35,7 +35,7 @@ pub struct BuiltAudioCodec {
 }
 
 impl AudioCodec {
-    pub(crate) fn build(&self, limits: Limits) -> Result<BuiltAudioCodec> {
+    pub fn build(&self, limits: Limits) -> Result<BuiltAudioCodec> {
         let mut graph = GraphBuilder::new(limits);
         let frames = graph.symbol("audio_frames")?;
         let positions = graph.symbol("codec_positions")?;

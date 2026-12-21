@@ -7,9 +7,9 @@ use super::prepared_import::hash_gguf_program;
 use crate::pipeline::{NativeComponentGraph, PreparedWorkflow};
 use anyhow::{Context, ensure};
 use nxrt_metadata::InferenceMetadata;
-use nxrt_mobius::gguf::ResolvedDecoder;
 use nxrt_mobius::models::encoder::EncoderPooling;
 use nxrt_model_io::Tokenizer;
+use onnx_gguf_importer::ResolvedDecoder;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
 

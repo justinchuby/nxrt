@@ -383,9 +383,11 @@ def run_source_scan(root: Path = REPO_ROOT) -> list[str]:
         )
     )
 
-    mobius_models = root / "crates/nxrt-mobius/src/models"
-    if mobius_models.is_dir():
-        for rs in sorted(mobius_models.rglob("*.rs")):
+    for relative in ("crates/nxrt-mobius/src/models", "crates/onnx-gguf-importer/src"):
+        builders = root / relative
+        if not builders.is_dir():
+            return [f"missing expected graph construction sources: {builders}"]
+        for rs in sorted(builders.rglob("*.rs")):
             text = rs.read_text(encoding="utf-8")
             errors.extend(check_fixed_kv_aliasing_explicit(text, str(rs.relative_to(root))))
 

@@ -20,8 +20,8 @@ use anyhow::{Context, bail};
 use half::f16;
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::AdmittedWeightSource;
-use nxrt_mobius::gguf as mobius_gguf;
 use nxrt_session::{DevicePreference, InferenceSession, KeyedWeightFile, Tensor};
+use onnx_gguf_importer as gguf;
 
 use crate::TokenId;
 use crate::engine::{EngineResourceGovernor, GgufImportPolicy};
@@ -366,7 +366,7 @@ impl DFlash2Runner {
         // DFlash2 SWA KV cache uses F16 (10 MiB total) or F32 (20 MiB total).
         let (k, v) = policy.cache_types();
         let (key_dtype, value_dtype) = (k.data_type(), v.data_type());
-        let options = mobius_gguf::BuildOptions {
+        let options = gguf::BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit: None,
             max_layers: onnx_load_limits.expanded_nodes.get(),
@@ -375,7 +375,7 @@ impl DFlash2Runner {
             max_inline_bytes: policy.graph_bytes.get(),
         };
         let (mut built, aliases) =
-            mobius_gguf::build_dflash2_sidecar(&dflash_group, trunk_group.as_ref(), options)
+            gguf::build_dflash2_sidecar(&dflash_group, trunk_group.as_ref(), options)
                 .with_context(|| format!("build DFlash2 graphs from '{}'", path.display()))?;
         for graph in [&mut built.inject_graph, &mut built.draft_graph] {
             policy

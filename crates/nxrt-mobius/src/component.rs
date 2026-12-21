@@ -16,17 +16,6 @@ pub struct TensorBinding {
     pub packed_format: Option<String>,
 }
 
-impl TensorBinding {
-    pub(crate) fn has_redundant_storage_axes(&self) -> bool {
-        let n = self.storage_shape.len();
-        let m = self.logical_shape.len();
-        self.packed_format.is_none()
-            && n > m
-            && self.storage_shape[..n - m].iter().all(|&d| d == 1)
-            && self.storage_shape[n - m..] == self.logical_shape
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct LinearWeights {
     pub weight: String,

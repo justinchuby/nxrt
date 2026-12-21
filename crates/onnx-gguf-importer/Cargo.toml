@@ -1,0 +1,38 @@
+[package]
+name = "onnx-gguf-importer"
+description = "GGUF frontend for typed ONNX model construction"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["gguf", "inference", "onnx", "genai"]
+categories = ["science", "parser-implementations"]
+
+[dependencies]
+nxrt-ir = { workspace = true }
+nxrt-loader = { workspace = true }
+nxrt-metadata = { workspace = true }
+nxrt-mobius = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[features]
+opset-e2e-cuda = ["nxrt-session/cuda"]
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
+nxrt-ep-ane = { path = "../nxrt-ep-ane" }
+
+[dev-dependencies]
+onnx-std = { workspace = true }
+nxrt-ep-api = { workspace = true }
+nxrt-preprocess = { workspace = true }
+nxrt-ep-cpu = { workspace = true }
+nxrt-ep-qnn = { workspace = true }
+nxrt-optimizer = { workspace = true }
+nxrt-memory-api = { workspace = true }
+nxrt-session = { workspace = true }
+half = { workspace = true }
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -3,14 +3,12 @@
 use anyhow::{Context, Result};
 use nxrt_ir::Graph;
 use nxrt_metadata::*;
-use nxrt_mobius::{
-    gguf::{
-        BuiltModel,
-        omni::{MaskGitReveal, OmniSemantics},
-    },
-    models::{
-        audio_codec::BuiltAudioCodec, causal_audio::BuiltCausalAudio, depthformer::BuiltDepthformer,
-    },
+use nxrt_mobius::models::{
+    audio_codec::BuiltAudioCodec, causal_audio::BuiltCausalAudio, depthformer::BuiltDepthformer,
+};
+use onnx_gguf_importer::{
+    BuiltModel,
+    omni::{MaskGitReveal, OmniSemantics},
 };
 use std::collections::{BTreeMap, BTreeSet};
 

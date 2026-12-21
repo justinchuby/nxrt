@@ -53,6 +53,7 @@ nxrt-session
 nxrt-ep-qnn
 nxrt-capi
 nxrt-mobius
+onnx-gguf-importer
 onnx-torch-importer
 nxrt-decode
 nxrt-ort

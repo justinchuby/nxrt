@@ -1,6 +1,6 @@
 //! Shared non-causal bidirectional encoder, T5 encoder-decoder, and masked
 //! diffusion Transformer builders. All weights and geometry arrive as explicit
-//! typed definitions; container frontends live in `crate::gguf::encoder`.
+//! typed definitions; container frontends supply already interpreted roles.
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},

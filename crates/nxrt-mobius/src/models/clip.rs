@@ -2703,7 +2703,7 @@ impl ClipModel {
         )
     }
 
-    pub(crate) fn mlp_spatial_merge(&self) -> Option<usize> {
+    pub fn mlp_spatial_merge(&self) -> Option<usize> {
         match &self.projector {
             ProjectorModule::Mlp { spatial_merge, .. } => Some(*spatial_merge),
             _ => None,

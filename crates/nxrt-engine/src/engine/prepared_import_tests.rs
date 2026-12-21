@@ -7,11 +7,11 @@ use serde_json::Value;
 mod oracle {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/gemma2_source.rs"
+        "/../onnx-gguf-importer/tests/support/gemma2_source.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/gguf_decoder_oracle.rs"
+        "/../onnx-gguf-importer/tests/support/gguf_decoder_oracle.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -23,7 +23,7 @@ mod oracle {
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/gguf_decoder_q4_source.rs"
+        "/../onnx-gguf-importer/tests/support/gguf_decoder_q4_source.rs"
     ));
     #[allow(dead_code)]
     mod encoding_wire {
@@ -1749,7 +1749,7 @@ fn paired_gguf_identity_binds_each_components_admitted_weights() -> anyhow::Resu
     std::fs::write(&path, oracle::Fixture::new(4, vec![4, 4]).bare_container())?;
     std::fs::write(
         &clip,
-        include_bytes!("../../../nxrt-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf"),
+        include_bytes!("../../../onnx-gguf-importer/tests/fixtures/clip_mlp_legacy_f32.gguf"),
     )?;
     let mut policy = config();
     policy.mmproj = Some(GgufSourceSelection::Discover(clip));
@@ -1795,7 +1795,7 @@ fn paired_gguf_interpreted_worker_admits_without_portable_files() -> anyhow::Res
     std::fs::write(&path, oracle::Fixture::new(4, vec![4, 4]).bare_container())?;
     std::fs::write(
         &clip,
-        include_bytes!("../../../nxrt-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf"),
+        include_bytes!("../../../onnx-gguf-importer/tests/fixtures/clip_mlp_legacy_f32.gguf"),
     )?;
     let provider: Arc<dyn crate::MemoryAuthorityProvider> = SharedImportAuthority::new();
     let mut policy = config();
@@ -1958,7 +1958,7 @@ fn paired_gguf_factory_components_retain_both_original_mappings_until_last_backi
     std::fs::write(&path, oracle::Fixture::new(4, vec![4, 4]).bare_container()).unwrap();
     std::fs::write(
         &clip,
-        include_bytes!("../../../nxrt-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf"),
+        include_bytes!("../../../onnx-gguf-importer/tests/fixtures/clip_mlp_legacy_f32.gguf"),
     )
     .unwrap();
     let provider: Arc<dyn crate::MemoryAuthorityProvider> = SharedImportAuthority::new();
@@ -2306,7 +2306,7 @@ fn unpadded_image_admission_counts_only_real_features_and_row_separators() {
     let contract = super::prepared_import::ImageInputContract::paired(
         19,
         64,
-        Some(nxrt_mobius::gguf::clip::UnpaddedImageContract {
+        Some(onnx_gguf_importer::clip::UnpaddedImageContract {
             max_edge: 8,
             patch_size: 2,
             merge_size: 1,
@@ -2337,7 +2337,7 @@ fn unpadded_image_admission_counts_only_real_features_and_row_separators() {
 mod windowed_source {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/gguf_decoder_oracle.rs"
+        "/../onnx-gguf-importer/tests/support/gguf_decoder_oracle.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -3490,7 +3490,7 @@ fn paired_native_context_uses_model_authority_and_real_media_positions_at_length
         )?;
         std::fs::write(
             &clip,
-            include_bytes!("../../../nxrt-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf"),
+            include_bytes!("../../../onnx-gguf-importer/tests/fixtures/clip_mlp_legacy_f32.gguf"),
         )?;
         let mut policy = config();
         policy.mmproj = Some(GgufSourceSelection::Discover(clip));
@@ -3588,7 +3588,7 @@ fn paired_host_admits_full_preprocessing_but_bare_core_still_refuses_its_extensi
     .unwrap();
     std::fs::write(
         &vision,
-        include_bytes!("../../../nxrt-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf"),
+        include_bytes!("../../../onnx-gguf-importer/tests/fixtures/clip_mlp_legacy_f32.gguf"),
     )
     .unwrap();
     let mut policy = config();
@@ -3690,7 +3690,7 @@ fn paired_native_auxiliary_graphs_execute_generically_without_extra_logical_deco
     .unwrap();
     std::fs::write(
         &vision,
-        include_bytes!("../../../nxrt-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf"),
+        include_bytes!("../../../onnx-gguf-importer/tests/fixtures/clip_mlp_legacy_f32.gguf"),
     )
     .unwrap();
     let mut policy = config();
@@ -3732,7 +3732,7 @@ fn paired_native_auxiliary_graphs_execute_generically_without_extra_logical_deco
 mod qwen4_fixture {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/qwen4exp_fixture.rs"
+        "/../onnx-gguf-importer/tests/support/qwen4exp_fixture.rs"
     ));
 }
 
@@ -4185,7 +4185,8 @@ fn paired_split_decoder_and_companion_are_separate_original_groups_and_image_pat
 {
     let root = tempfile::tempdir().unwrap();
     let decoder = oracle::Fixture::new(4, vec![4, 4]).bare_container();
-    let vision = include_bytes!("../../../nxrt-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf");
+    let vision =
+        include_bytes!("../../../onnx-gguf-importer/tests/fixtures/clip_mlp_legacy_f32.gguf");
     let decoder_file = root.path().join("decoder");
     let vision_file = root.path().join("vision");
     std::fs::write(&decoder_file, &decoder).unwrap();
@@ -4294,7 +4295,7 @@ fn paired_split_decoder_and_companion_are_separate_original_groups_and_image_pat
 mod split_wire {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/build_gguf_lora.rs"
+        "/../onnx-gguf-importer/tests/support/build_gguf_lora.rs"
     ));
 }
 
@@ -4302,7 +4303,7 @@ mod split_wire {
 mod context_mixed_fixture {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/qwen4exp_mixed_fixture.rs"
+        "/../onnx-gguf-importer/tests/support/qwen4exp_mixed_fixture.rs"
     ));
 }
 
@@ -4313,7 +4314,7 @@ fn gguf_load_context_cap_changes_identity_and_real_bounds_with_small_host_retry(
     let original = context_mixed_fixture::MixedQwen4Fixture::with_context(1_048_576).single_file();
     std::fs::write(&path, &original).unwrap();
     let mut policy = config();
-    use nxrt_mobius::gguf::qwen4exp_facts::{FactLimits, MixerRoles, Qwen4ExpDefinition};
+    use onnx_gguf_importer::qwen4exp_facts::{FactLimits, MixerRoles, Qwen4ExpDefinition};
     let index = nxrt_loader::gguf_index(&original, original.len() as u64).unwrap();
     let facts = Qwen4ExpDefinition::from_index(
         &index,
@@ -4436,7 +4437,7 @@ fn explicit_context_ceiling_counts_actual_image_features_before_native_forward_a
     )?;
     std::fs::write(
         &clip,
-        include_bytes!("../../../nxrt-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf"),
+        include_bytes!("../../../onnx-gguf-importer/tests/fixtures/clip_mlp_legacy_f32.gguf"),
     )?;
     let mut policy = config();
     policy.context_limit = std::num::NonZeroUsize::new(7);
@@ -4631,11 +4632,11 @@ fn gguf_companion_config_binds_raw_identity_cold_selection_original_context_and_
 mod hybrid_engine_source {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/qwen35_fixture.rs"
+        "/../onnx-gguf-importer/tests/support/qwen35_fixture.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/qwen3next_source.rs"
+        "/../onnx-gguf-importer/tests/support/qwen3next_source.rs"
     ));
 }
 

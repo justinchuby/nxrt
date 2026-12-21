@@ -3,88 +3,88 @@
 mod dense_frontend_engine_source {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/mpt_source.rs"
+        "/../onnx-gguf-importer/tests/support/mpt_source.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/command_r_conditioning.rs"
+        "/../onnx-gguf-importer/tests/support/command_r_conditioning.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/command_r_source.rs"
+        "/../onnx-gguf-importer/tests/support/command_r_source.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/olmo1_source.rs"
+        "/../onnx-gguf-importer/tests/support/olmo1_source.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/starcoder_source.rs"
+        "/../onnx-gguf-importer/tests/support/starcoder_source.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/deci_source.rs"
+        "/../onnx-gguf-importer/tests/support/deci_source.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/gguf_decoder_oracle.rs"
+        "/../onnx-gguf-importer/tests/support/gguf_decoder_oracle.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/gptneox_fixture.rs"
+        "/../onnx-gguf-importer/tests/support/gptneox_fixture.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/stablelm_source.rs"
+        "/../onnx-gguf-importer/tests/support/stablelm_source.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/olmo2_source.rs"
+        "/../onnx-gguf-importer/tests/support/olmo2_source.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/internlm2_source.rs"
+        "/../onnx-gguf-importer/tests/support/internlm2_source.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/phi3_source.rs"
+        "/../onnx-gguf-importer/tests/support/phi3_source.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/orion_source.rs"
+        "/../onnx-gguf-importer/tests/support/orion_source.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/qwen_source.rs"
+        "/../onnx-gguf-importer/tests/support/qwen_source.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/exaone_source.rs"
+        "/../onnx-gguf-importer/tests/support/exaone_source.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/arcee_source.rs"
+        "/../onnx-gguf-importer/tests/support/arcee_source.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/jais2_source.rs"
+        "/../onnx-gguf-importer/tests/support/jais2_source.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/scaled_dense_source.rs"
+        "/../onnx-gguf-importer/tests/support/scaled_dense_source.rs"
     ));
 }
 #[allow(dead_code)]
 mod routed_frontend_engine_source {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/qwen2moe_fixture.rs"
+        "/../onnx-gguf-importer/tests/support/qwen2moe_fixture.rs"
     ));
 }
 mod olmoe_frontend_engine_source {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/olmoe_fixture.rs"
+        "/../onnx-gguf-importer/tests/support/olmoe_fixture.rs"
     ));
 }
 struct DenseFrontendEngineCase<F> {

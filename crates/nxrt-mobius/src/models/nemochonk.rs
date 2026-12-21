@@ -26,18 +26,18 @@ fn bad(detail: impl std::fmt::Display) -> MobiusError {
 const RELU_TANH_LIMIT: f32 = 16.0;
 
 #[derive(Clone, Debug)]
-pub(crate) struct Norm {
+pub struct Norm {
     pub scale: String,
     pub bias: Option<String>,
 }
 #[derive(Clone, Debug)]
-pub(crate) struct Stream {
+pub struct Stream {
     pub read: String,
     pub write: String,
     pub mix: String,
 }
 #[derive(Clone, Debug)]
-pub(crate) struct Gdp {
+pub struct Gdp {
     pub steps: usize,
     pub conv_channels: usize,
     pub q: LinearWeights,
@@ -53,7 +53,7 @@ pub(crate) struct Gdp {
     pub norm: String,
 }
 #[derive(Clone, Debug)]
-pub(crate) struct Mqa {
+pub struct Mqa {
     pub q: LinearWeights,
     pub k: LinearWeights,
     pub v: LinearWeights,
@@ -65,12 +65,12 @@ pub(crate) struct Mqa {
     pub k_norm: Norm,
 }
 #[derive(Clone, Debug)]
-pub(crate) enum Mixer {
+pub enum Mixer {
     Gdp(Gdp),
     Mqa(Mqa),
 }
 #[derive(Clone, Debug)]
-pub(crate) enum FfnKind {
+pub enum FfnKind {
     Dense {
         up: LinearWeights,
         down: LinearWeights,
@@ -81,7 +81,7 @@ pub(crate) enum FfnKind {
     },
 }
 #[derive(Clone, Debug)]
-pub(crate) struct MoeFfn {
+pub struct MoeFfn {
     pub pre: Norm,
     pub routed: Norm,
     pub router: LinearWeights,
@@ -94,20 +94,20 @@ pub(crate) struct MoeFfn {
     pub shared_down: LinearWeights,
 }
 #[derive(Clone, Debug)]
-pub(crate) struct Ffn {
+pub struct Ffn {
     pub norm: Norm,
     pub stream: Stream,
     pub kind: FfnKind,
 }
 #[derive(Clone, Debug)]
-pub(crate) struct Layer {
+pub struct Layer {
     pub attn_norm: Norm,
     pub attn_stream: Stream,
     pub mixer: Mixer,
     pub ffn: Option<Ffn>,
 }
 #[derive(Clone, Debug)]
-pub(crate) struct MtpBlock {
+pub struct MtpBlock {
     pub embed_norm: Norm,
     pub hidden_norm: Norm,
     pub projection: LinearWeights,
@@ -119,7 +119,7 @@ pub(crate) struct MtpBlock {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum Topology {
+pub enum Topology {
     Trunk {
         output_norm: Norm,
         head: String,
@@ -129,7 +129,7 @@ pub(crate) enum Topology {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Definition {
+pub struct Definition {
     pub hidden: usize,
     pub context: usize,
     pub input_vocab: usize,
@@ -157,7 +157,7 @@ pub(crate) struct Definition {
     pub tensors: BTreeMap<String, TensorBinding>,
 }
 
-pub(crate) struct NemoChonk {
+pub struct NemoChonk {
     def: Definition,
 }
 
@@ -174,7 +174,7 @@ enum LayerPast {
 }
 
 impl NemoChonk {
-    pub(crate) fn new(def: Definition) -> Result<Self> {
+    pub fn new(def: Definition) -> Result<Self> {
         if def.hidden == 0
             || def.context == 0
             || matches!(&def.topology, Topology::Trunk { layers, .. } if layers.is_empty())
@@ -186,7 +186,7 @@ impl NemoChonk {
         Ok(Self { def })
     }
 
-    pub(crate) fn source_context(&self) -> usize {
+    pub fn source_context(&self) -> usize {
         self.def.context
     }
 
@@ -611,7 +611,7 @@ impl NemoChonk {
         })
     }
 
-    pub(crate) fn build(
+    pub fn build(
         &self,
         task: TaskOptions,
         limits: Limits,
@@ -831,7 +831,7 @@ impl NemoChonk {
         })
     }
 
-    pub(crate) fn build_mtp(
+    pub fn build_mtp(
         &self,
         task: TaskOptions,
         limits: Limits,

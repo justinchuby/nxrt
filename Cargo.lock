@@ -2757,6 +2757,8 @@ dependencies = [
  "nxrt-memory-api",
  "nxrt-memory-governor",
  "nxrt-metadata",
+ "nxrt-minijinja",
+ "nxrt-minijinja-contrib",
  "nxrt-mobius",
  "nxrt-model-io",
  "nxrt-ort",
@@ -2768,6 +2770,7 @@ dependencies = [
  "nxrt-toktrie-hf-tokenizers",
  "nxrt-tracer",
  "nxrt-virtual-memory",
+ "onnx-gguf-importer",
  "onnx-model-package",
  "onnx-std",
  "proptest",
@@ -3286,23 +3289,15 @@ name = "nxrt-mobius"
 version = "0.1.0-dev.9"
 dependencies = [
  "half",
- "nxrt-ep-ane",
  "nxrt-ep-api",
  "nxrt-ep-cpu",
- "nxrt-ep-qnn",
  "nxrt-ir",
  "nxrt-loader",
  "nxrt-memory-api",
  "nxrt-memory-governor",
  "nxrt-metadata",
- "nxrt-minijinja",
- "nxrt-minijinja-contrib",
- "nxrt-optimizer",
- "nxrt-preprocess",
  "nxrt-session",
  "nxrt-shape-inference",
- "onnx-std",
- "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -3830,6 +3825,29 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "onnx-gguf-importer"
+version = "0.1.0-dev.9"
+dependencies = [
+ "half",
+ "nxrt-ep-ane",
+ "nxrt-ep-api",
+ "nxrt-ep-cpu",
+ "nxrt-ep-qnn",
+ "nxrt-ir",
+ "nxrt-loader",
+ "nxrt-memory-api",
+ "nxrt-metadata",
+ "nxrt-mobius",
+ "nxrt-optimizer",
+ "nxrt-preprocess",
+ "nxrt-session",
+ "onnx-std",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "onnx-model-package"

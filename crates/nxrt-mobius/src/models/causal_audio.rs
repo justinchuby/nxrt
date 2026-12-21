@@ -14,15 +14,15 @@ use crate::{
 use nxrt_ir::{Attribute, DataType};
 use nxrt_metadata::DecoderStateGroup;
 
-pub(crate) struct SpatialConv {
-    pub(crate) weight: Parameter,
-    pub(crate) bias: Parameter,
-    pub(crate) channels: usize,
-    pub(crate) input_channels: usize,
-    pub(crate) frequency: usize,
-    pub(crate) kernel: [usize; 2],
-    pub(crate) stride: usize,
-    pub(crate) groups: usize,
+pub struct SpatialConv {
+    pub weight: Parameter,
+    pub bias: Parameter,
+    pub channels: usize,
+    pub input_channels: usize,
+    pub frequency: usize,
+    pub kernel: [usize; 2],
+    pub stride: usize,
+    pub groups: usize,
 }
 
 impl SpatialConv {
@@ -54,22 +54,22 @@ impl SpatialConv {
     }
 }
 
-pub(crate) struct Downsample {
-    pub(crate) spatial: SpatialConv,
-    pub(crate) pointwise: Option<SpatialConv>,
+pub struct Downsample {
+    pub spatial: SpatialConv,
+    pub pointwise: Option<SpatialConv>,
 }
 
-pub(crate) struct CausalAudio {
-    pub(crate) mel_bins: usize,
-    pub(crate) hidden: usize,
-    pub(crate) projected: usize,
-    pub(crate) downsample: Vec<Downsample>,
-    pub(crate) downsample_output: Linear,
-    pub(crate) layers: Vec<Layer>,
-    pub(crate) final_norm: RmsNorm,
-    pub(crate) connector_norm: LayerNorm,
-    pub(crate) connector: Mlp,
-    pub(crate) sources: Vec<crate::component::TensorBinding>,
+pub struct CausalAudio {
+    pub mel_bins: usize,
+    pub hidden: usize,
+    pub projected: usize,
+    pub downsample: Vec<Downsample>,
+    pub downsample_output: Linear,
+    pub layers: Vec<Layer>,
+    pub final_norm: RmsNorm,
+    pub connector_norm: LayerNorm,
+    pub connector: Mlp,
+    pub sources: Vec<crate::component::TensorBinding>,
 }
 
 /// Complete executable component and its session-state ports, not a decoder ABI.
@@ -84,7 +84,7 @@ pub struct BuiltCausalAudio {
 }
 
 impl CausalAudio {
-    pub(crate) fn build(&self, limits: Limits) -> Result<BuiltCausalAudio> {
+    pub fn build(&self, limits: Limits) -> Result<BuiltCausalAudio> {
         let mut graph = GraphBuilder::new(limits);
         let frames = graph.symbol("mel_frames")?;
         let tokens = graph.symbol("audio_tokens")?;

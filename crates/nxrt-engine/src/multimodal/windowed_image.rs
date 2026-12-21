@@ -14,10 +14,6 @@ use nxrt_loader::{AdmittedGgufGroup, GgufMetadataValue, KeyedWeightFile, OnnxLoa
 use nxrt_metadata::{SequenceInputKind, TokenizerArtifactFormat};
 use nxrt_mobius::{
     builder::{Limits, Parameter},
-    gguf::{
-        self, BuildOptions,
-        clip::{self, ImageInterpolation, ResolvedWindowedVision},
-    },
     models::embedding::{EmbeddingAssembler, EmbeddingTask, SequenceAssembly},
 };
 use nxrt_model_io::{
@@ -26,6 +22,11 @@ use nxrt_model_io::{
 };
 use nxrt_preprocess::image::{Interpolation, MAX_IMAGE_PIXELS, Normalization, PlannedEncodedImage};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use onnx_gguf_importer as gguf;
+use onnx_gguf_importer::{
+    BuildOptions,
+    clip::{self, ImageInterpolation, ResolvedWindowedVision},
+};
 use std::{
     borrow::Cow,
     num::{NonZeroU64, NonZeroUsize},

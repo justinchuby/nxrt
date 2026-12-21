@@ -8,9 +8,10 @@ use nxrt_metadata::{
 };
 use nxrt_mobius::{
     builder::{Limits, Parameter},
-    gguf::{self, CompanionModelConfig, omni},
     models::embedding::{EmbeddingAssembler, EmbeddingTask, SequenceAssembly},
 };
+use onnx_gguf_importer as gguf;
+use onnx_gguf_importer::{CompanionModelConfig, omni};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 const PROCESSOR: &str = "processor";

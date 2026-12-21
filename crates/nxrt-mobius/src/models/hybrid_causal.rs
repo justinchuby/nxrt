@@ -2,8 +2,8 @@
 //! Ports and canonical state contracts are authored here, not in nn modules.
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Input, Limits, Module, Parameter, Value},
-    gguf::qwen4exp_facts::{MixerRoles, Qwen4ExpDefinition},
+    builder::{GraphBuilder, Input, Limits, Module, Value},
+    component::TensorBinding,
     models::{decoder::BuiltModel, hybrid::*},
     nn::Linear,
 };
@@ -24,6 +24,91 @@ use super::state_ports::{PortMode, group, port};
 /// and bucket prefill (`S >= 16`) collapse every verify output to a 4-byte
 /// constant and elide `LinearAttention` trajectory writes completely.
 pub const MAX_VERIFY_TRAJECTORY_STEPS: i64 = 12;
+
+/// Logical port and rotary geometry shared by the hybrid trunk and its draft.
+pub struct HybridTaskGeometry {
+    pub context: usize,
+    pub hidden: usize,
+    pub streams: usize,
+    pub rope_base: f64,
+    pub rope_width: usize,
+    pub kv_heads: usize,
+    pub key_width: usize,
+    pub value_width: usize,
+    pub linear_key_heads: usize,
+    pub linear_value_heads: usize,
+    pub linear_key_width: usize,
+    pub linear_value_width: usize,
+    pub convolution_kernel: usize,
+    pub index_width: usize,
+    pub compression: usize,
+}
+
+impl HybridTaskGeometry {
+    pub(super) fn validate(&self) -> Result<()> {
+        let Self {
+            context,
+            hidden,
+            streams,
+            rope_base,
+            rope_width,
+            kv_heads,
+            key_width,
+            value_width,
+            linear_key_heads,
+            linear_value_heads,
+            linear_key_width,
+            linear_value_width,
+            convolution_kernel,
+            index_width,
+            compression,
+        } = *self;
+        if [
+            context,
+            hidden,
+            streams,
+            rope_width,
+            kv_heads,
+            key_width,
+            value_width,
+            convolution_kernel,
+            index_width,
+            compression,
+        ]
+        .into_iter()
+        .any(|size| size == 0 || i64::try_from(size).is_err())
+            || !rope_base.is_finite()
+            || rope_base <= 0.0
+            || !rope_width.is_multiple_of(2)
+        {
+            return Err(invalid(
+                "declare positive INT64 port dimensions, a finite positive rotary base and an even rotary width",
+            ));
+        }
+        let gdn_channels = linear_key_heads
+            .checked_mul(linear_key_width)
+            .and_then(|n| n.checked_mul(2))
+            .zip(linear_value_heads.checked_mul(linear_value_width))
+            .and_then(|(k, v)| k.checked_add(v));
+        let tail = rope_width
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(index_width));
+        if [
+            hidden.checked_mul(streams),
+            gdn_channels,
+            tail.and_then(|n| n.checked_mul(compression))
+                .and_then(|n| n.checked_mul(4)),
+        ]
+        .into_iter()
+        .any(|size| size.is_none_or(|n| i64::try_from(n).is_err()))
+        {
+            return Err(invalid(
+                "hybrid stream, mixer, or index tail extent overflows; reduce the declared geometry",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Optional speculative-decoding outputs exported by [`HybridCausalLMTask`].
 /// Defaults to all disabled so plain hybrid graphs remain byte-identical.
@@ -47,10 +132,12 @@ impl HybridCausalLMTask {
     /// No padding/packed validity or embedding-only lexical-ID inference is
     /// implied. Rank2 text positions share the same coordinate on all mRoPE axes.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build_with_extras(
+    pub fn build_with_extras(
         self,
-        facts: &Qwen4ExpDefinition,
+        g: &HybridTaskGeometry,
         module: &HybridBackbone,
+        output: &Linear,
+        source_bindings: Vec<TensorBinding>,
         task: crate::models::decoder::TaskOptions,
         limits: Limits,
         logits_indices_input: Option<&str>,
@@ -64,7 +151,13 @@ impl HybridCausalLMTask {
                 "hybrid text task requires true token IDs; declare lexical IDs before selecting InputsEmbeds",
             ));
         }
-        let g = facts.geometry();
+        g.validate()?;
+        module.validate_task_geometry(g)?;
+        if output.input_width() != g.hidden {
+            return Err(invalid(
+                "logits projection input width must match the residual stream width",
+            ));
+        }
         let context = task.effective_context(g.context);
         let fixed_qsa = prefer_fixed_qsa
             && module.fixed_qsa_eligible(context)
@@ -75,11 +168,6 @@ impl HybridCausalLMTask {
         if valid_tokens_input.is_some() && !fixed_kv {
             return Err(invalid(
                 "valid_tokens prefix masking requires fixed-capacity QSA",
-            ));
-        }
-        if g.context == 0 || i64::try_from(g.context).is_err() {
-            return Err(invalid(
-                "declared maximum context must be positive and fit INT64 state bounds",
             ));
         }
         let frequency_bytes = (g.rope_width / 2)
@@ -109,9 +197,9 @@ impl HybridCausalLMTask {
         let mut states = Vec::new();
         let mut groups = Vec::new();
         let mut first_key = None;
-        for (i, layer) in facts.layers().iter().filter(|l| !l.mtp).enumerate() {
-            let mixer = match &layer.mixer {
-                MixerRoles::GatedDelta { .. } => {
+        for (i, (indexed, ple)) in module.layers().enumerate() {
+            let mixer = match indexed {
+                false => {
                     let channels = 2 * g.linear_key_heads * g.linear_key_width
                         + g.linear_value_heads * g.linear_value_width;
                     let (convolution, c) = port(
@@ -141,7 +229,7 @@ impl HybridCausalLMTask {
                         recurrent,
                     })
                 }
-                MixerRoles::Qsa { .. } if fixed_kv => {
+                true if fixed_kv => {
                     let capacity = i64::try_from(context)
                         .map_err(|_| invalid("fixed KV capacity exceeds INT64"))?;
                     let (key, mut k) = port(
@@ -225,7 +313,7 @@ impl HybridCausalLMTask {
                         tail,
                     })
                 }
-                MixerRoles::Qsa { .. } => {
+                true => {
                     let (key, k) = port(
                         &mut graph,
                         i,
@@ -284,25 +372,16 @@ impl HybridCausalLMTask {
                     })
                 }
             };
-            let ple = if let Some(p) = &layer.ple {
+            let ple = if let Some(p) = ple {
                 let (token_history, t) = port(
                     &mut graph,
                     i,
                     "ple_tokens",
-                    &[1, (p.size - 1) as i64],
+                    &[1, p.token_history_width() as i64],
                     DataType::Int64,
-                    PortMode::Fixed(p.eos),
+                    PortMode::Fixed(p.boundary_token_id()),
                 )?;
-                let kernel = *p
-                    .conv
-                    .source()
-                    .binding()
-                    .logical_shape
-                    .last()
-                    .ok_or_else(|| invalid("PLE convolution requires original kernel geometry"))?;
-                let history = (kernel - 1)
-                    .checked_mul(p.size)
-                    .ok_or_else(|| invalid("PLE dilated history overflow"))?;
+                let history = p.convolution_history_width();
                 let (convolution, c) = port(
                     &mut graph,
                     i,
@@ -416,7 +495,7 @@ impl HybridCausalLMTask {
         let valid_prefix = valid_prefix_values
             .as_ref()
             .map(|(mask, conv_indices)| crate::nn::GatedDeltaValidPrefix { mask, conv_indices });
-        let trunk_layer_count = facts.layers().iter().filter(|l| !l.mtp).count();
+        let trunk_layer_count = module.layers().len();
         for &tap_idx in extras.hidden_tap_layers {
             if tap_idx >= trunk_layer_count {
                 return Err(invalid(format!(
@@ -439,11 +518,6 @@ impl HybridCausalLMTask {
             valid_prefix,
             extras.hidden_tap_layers,
             extras.export_verify_trajectories,
-        )?;
-        let output = Linear::new(
-            Parameter::new(facts.output().source().binding().clone()),
-            None,
-            DataType::Float32,
         )?;
         let logits_hidden = if let Some(indices) = &logits_indices {
             op.onnx(
@@ -687,16 +761,12 @@ impl HybridCausalLMTask {
             ..DecoderAbi::default()
         };
         Ok(BuiltModel {
-            input_embedding: facts.embedding().source().binding().clone(),
+            input_embedding: module.embedding().binding().clone(),
             decoder,
             graph: graph.finish()?,
-            source_bindings: facts
-                .sources()
-                .values()
-                .map(|s| s.binding().clone())
-                .collect(),
-            input_vocab: g.vocab,
-            output_vocab: g.vocab,
+            source_bindings,
+            input_vocab: module.embedding().binding().logical_shape[0],
+            output_vocab: output.output_width(),
             max_sequence_length: context,
         })
     }

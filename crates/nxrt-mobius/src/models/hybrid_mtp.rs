@@ -11,10 +11,11 @@
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, Parameter, Value},
-    gguf::qwen4exp_facts::Qwen4ExpDefinition,
+    component::TensorBinding,
     models::{
         decoder::{BuiltModel, TaskOptions},
         hybrid::{HybridLayer, IndexedState},
+        hybrid_causal::HybridTaskGeometry,
         state_ports::{PortMode, group, port},
     },
     nn::{GroupedRmsNorm, Linear, StreamMixer, read_parameter_rows},
@@ -51,7 +52,19 @@ impl HybridMtpBlock {
         output: Linear,
     ) -> Result<Self> {
         let g = layer.geometry();
-        if eh_proj.input_width() != 2 * g.hidden() || eh_proj.output_width() != g.hidden() {
+        if !layer.is_indexed() {
+            return Err(invalid("MTP requires an indexed-attention layer"));
+        }
+        embedding.validate_geometry()?;
+        if !matches!(embedding.binding().logical_shape.as_slice(), [vocab, hidden] if *vocab > 0 && *hidden == g.hidden())
+        {
+            return Err(invalid(
+                "MTP embedding must be a nonempty [vocabulary, hidden] table matching the layer",
+            ));
+        }
+        if g.hidden().checked_mul(2) != Some(eh_proj.input_width())
+            || eh_proj.output_width() != g.hidden()
+        {
             return Err(invalid(
                 "MTP eh_proj must map [2*hidden] -> [hidden] per stream",
             ));
@@ -81,17 +94,19 @@ pub struct HybridMtpTask;
 
 impl HybridMtpTask {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build(
+    pub fn build(
         self,
-        facts: &Qwen4ExpDefinition,
+        g: &HybridTaskGeometry,
         block: &HybridMtpBlock,
+        source_bindings: Vec<TensorBinding>,
         task: TaskOptions,
         limits: Limits,
         logits_indices_input: Option<&str>,
         prefer_fixed_qsa: bool,
         prefer_fixed_sparse_qsa: bool,
     ) -> Result<BuiltModel> {
-        let g = facts.geometry();
+        g.validate()?;
+        block.layer.validate_task_geometry(g)?;
         let context = task.effective_context(g.context);
         let fixed_qsa = prefer_fixed_qsa
             && block.fixed_qsa_eligible(context)
@@ -456,16 +471,12 @@ impl HybridMtpTask {
             ..DecoderAbi::default()
         };
         Ok(BuiltModel {
-            input_embedding: facts.embedding().source().binding().clone(),
+            input_embedding: block.embedding.binding().clone(),
             decoder,
             graph: graph.finish()?,
-            source_bindings: facts
-                .sources()
-                .values()
-                .map(|s| s.binding().clone())
-                .collect(),
-            input_vocab: g.vocab,
-            output_vocab: g.vocab,
+            source_bindings,
+            input_vocab: block.embedding.binding().logical_shape[0],
+            output_vocab: block.output.output_width(),
             max_sequence_length: context,
         })
     }
