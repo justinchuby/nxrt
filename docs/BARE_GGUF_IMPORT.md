@@ -169,7 +169,8 @@ The published Muse Glimmer 1.5 `mmproj` files declare
 legacy `muse-glimmer` projector; neither name aliases the other. The ordinary
 paired-image path (`clip::build`/`clip::resolve`) refuses it, because its
 images and videos need per-rectangle graphs. Use
-`nxrt_mobius::gguf::clip::resolve_muse_glimmer` instead. It follows llama.cpp
+`nxrt_mobius::gguf::clip::resolve_media_projector` instead; it returns `None`
+for fixed-square selectors. It follows llama.cpp
 b13581 (`models/muse-glimmer.cpp`, `mtmd-image.cpp`, `mtmd-helper.cpp`):
 
 - **Temporal patch convolution:** two slices, `v.patch_embd.weight` and
@@ -249,8 +250,10 @@ fail with an error naming the flag.
 **Status:** the projector graph is exercised by a synthetic scalar oracle
 (`crates/nxrt-mobius/tests/gguf_muse_glimmer_vision.rs`). Preprocessing is
 covered by Pillow 13 Lanczos reference values and the sampling, grid and
-FFmpeg frame-accounting unit tests. The Engine, CLI and HTTP binding has not
-yet been compiled or run against real weights. Real-weight image and video acceptance on the four published
+FFmpeg frame-accounting unit tests. The Engine, CLI and HTTP binding builds
+under Bazel (`//:nxrt`, `//:nxrt-server-bin`), and the wired
+`//:nxrt-cli-prompt` and `//:nxrt-engine-speculative` tests pass. It has not
+yet run against real weights. Real-weight image and video acceptance on the four published
 projectors (Unsloth BF16/Q4_K_M/Q8_0 and Meta INT4) against `llama-mtmd-cli`
 b13581 is still pending.
 

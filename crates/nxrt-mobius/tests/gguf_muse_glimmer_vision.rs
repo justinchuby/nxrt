@@ -43,9 +43,12 @@ fn opts() -> BuildOptions {
     }
 }
 
+/// Deterministic values that vary between neighbouring elements. The 0.91 rad
+/// step is far from a multiple of 2π, so channels and pixels differ and
+/// LayerNorm cannot cancel an order-dependent temporal term.
 fn values(seed: usize, count: usize, scale: f32) -> Vec<f32> {
     (0..count)
-        .map(|i| ((seed * 131 + i * 17) as f32 * 0.37).sin() * scale)
+        .map(|i| ((seed * 131) as f32 * 0.37 + i as f32 * 0.91).sin() * scale)
         .collect()
 }
 
