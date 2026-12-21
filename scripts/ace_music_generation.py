@@ -14,18 +14,16 @@ from tokenizers import Tokenizer
 if __package__:
     from . import ace_music_audio_workflow as audio, onnx_verify
     from .prepare_ace_music_v1_flash import RESERVED, conditions
-    from .ace_music_sampling import CODE_COUNT, draws_for, noise_for, verification_draws
+    from .ace_music_sampling import CODE_COUNT, FPS, MAX_PLAN_SECONDS, draws_for, noise_for, verification_draws
 else:
     import ace_music_audio_workflow as audio
     import onnx_verify
     from prepare_ace_music_v1_flash import RESERVED, conditions
-    from ace_music_sampling import CODE_COUNT, draws_for, noise_for, verification_draws
+    from ace_music_sampling import CODE_COUNT, FPS, MAX_PLAN_SECONDS, draws_for, noise_for, verification_draws
 
 TEXT_POSITIONS = 2048
 LM_POSITIONS = 8192
 INITIAL_STATE_ROWS = 24576
-MAX_PLAN_SECONDS = 600
-FPS = 25
 TOP_K = 100
 REPETITION_WINDOW = 50
 REPETITION_PENALTY = 1.2
@@ -325,6 +323,38 @@ def codebook(tokenizer):
     return slice(first, first + CODE_COUNT)
 
 
+def music_stops(tokenizer, first):
+    ids = [tokenizer.token_to_id(marker) for marker in ("<|endoftext|>", "<|im_end|>")]
+    if any(i is None or not 0 <= i < first for i in ids):
+        raise ValueError("Expected endoftext and im_end token IDs before the music codebook")
+    return tuple(sorted(set(ids)))
+
+
+def _until_stop(first, stops):
+    """Score terminal rows too, recording a sentinel outside the local codebook."""
+    def sample(op, logits, codes, index, draws):
+        recent = op.Slice(codes, op.Max([0], op.Sub(index, [REPETITION_WINDOW])), index, [0])
+        width = CODE_COUNT + len(stops)
+        factors = _repetition_factors(op, op.Add(recent, [len(stops)]), [width])
+        ids, _, cumulative, _, limit = _nucleus(op, op.Reshape(logits, [-1]), factors)
+        selected = _draw_token(op, ids, cumulative, limit, draws, index)
+        code = op.Sub(selected, [len(stops)])
+        terminal = op.Less(code, [0])
+        token = op.Where(terminal, op.Gather(list(stops), op.Min(selected, [len(stops) - 1])), op.Add(code, [first]))
+        updated = op.ScatterElements(codes, index, code)
+        done = op.Or(terminal, op.Equal(op.Add(index, [1]), op.Shape(codes)))
+        return op.Unsqueeze(token, [0]), updated, op.Not(done), done, op.Identity([1])
+
+    return sample
+
+
+def _finished_row(op, codes):
+    # A full budget has no negative entry. Append a terminal for that case.
+    end = op.ArgMax(op.Cast(op.Less(op.Concat(codes, [-1], axis=0), [0]), to=ir.DataType.FLOAT),
+                    axis=0, keepdims=1)
+    return (op.Unsqueeze(op.Slice(codes, [0], end, [0]), [0]),)
+
+
 def _write_policy(out_dir, first, width):
     return _policy_graph(out_dir, "token_policy", width, _sample(first, width))
 
@@ -433,7 +463,7 @@ def _text_workflows(out_dir, codes, tokenizer, seed):
         yield name, workflow, "lm_prelude"
 
 
-def _resident_text_program(root, workflow):
+def _resident_program(root, workflow):
     """Share sessions by component identity, keeping independent state per program."""
     program = copy.deepcopy(workflow)
     registry = root["components"]
@@ -501,6 +531,29 @@ def _sample_codes(song, renderer, codes, publish_codes):
         },
         "steps": [*song["steps"][:boundary], *publish_codes],
     }
+
+
+def _until_stop_program(out_dir, workflow, codes, tokenizer):
+    first = codebook(tokenizer).start
+    stops = music_stops(tokenizer, first)
+    width = CODE_COUNT + len(stops)
+    path = out_dir / "stop_coda.onnx"
+    graph = onnx.load(path, load_external_data=False).graph
+    if not any(v.name == "logits" and v.type.tensor_type.shape.dim[-1].dim_value == width
+               for v in graph.output):
+        raise ValueError(f"{path} must score {width} terminal and music rows. Re-export --planning --only lm metadata")
+    _policy_graph(out_dir, "stop_policy", width, _until_stop(first, stops))
+    audio._save_helper(out_dir, "finished_row", _finished_row,
+                       {"codes": audio.IDS}, {"row": (audio.I, [1, "music_length"])})
+    program = copy.deepcopy(codes)
+    components = program["components"] = copy.deepcopy(workflow["components"])
+    for key, name in [("lm_coda", "stop_coda"), ("token_policy", "stop_policy"), ("code_row", "finished_row")]:
+        components[key]["implementation"]["artifact"] = name + ".onnx"
+    components["lm_coda"]["ports"]["outputs"]["logits"]["shape"][-1] = width
+    components["token_policy"]["ports"]["inputs"]["logits"]["shape"][-1] = width
+    for contract in (components["code_row"]["ports"]["outputs"]["row"], program["outputs"]["music_codes"]["contract"]):
+        contract["shape"] = [1, "music_length"]
+    return _resident_program(workflow, program)
 
 
 def _planned_song(out_dir, root, seed, *, speculative=False):
@@ -999,12 +1052,17 @@ def _publish_variants(
 
         def add_planned(name, workflow, entry):
             programs = {
-                key: _resident_text_program(workflow, spec) for key, spec, _ in text_entries
+                key: _resident_program(workflow, spec) for key, spec, _ in text_entries
             }
             programs.update(_request_sampling_programs(out_dir, workflow, programs))
             workflow["components"]["code_row"] = pack
             programs["sample_codes"] = _sample_codes(programs["sample_planned"], program, codes, publish_codes)
             programs["render_audio"] = program
+            if name == "planned" and (out_dir / "stop_coda.onnx").is_file():
+                programs["sample_until_stop"] = _until_stop_program(
+                    out_dir, workflow, programs["sample_codes"], text_variants[0]
+                )
+                learned.add("stop_coda")
             workflow.setdefault("manifest", {})["resident_programs"] = list(programs)
             planning_programs[name] = programs
             entries.append((name, workflow, entry))
