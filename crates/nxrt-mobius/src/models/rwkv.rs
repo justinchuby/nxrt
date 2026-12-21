@@ -797,13 +797,11 @@ impl RwkvDecoder {
         let k_k = self.read_1d(op, &v7.k_k)?;
         let k_kk = op.mul(&k, &k_k)?;
         let kk_raw = op.reshape_to(&k_kk, &[0, 0, heads as i64, v7.head_size as i64])?;
-        let kk_sq = op.mul(&kk_raw, &kk_raw)?;
-        let kk_sum = op.onnx(
-            "ReduceSum",
-            &[(&kk_sq).into(), Input::Ints(&[-1])],
+        let kk_sqrt = op.onnx(
+            "ReduceL2",
+            &[(&kk_raw).into(), Input::Ints(&[-1])],
             &[("keepdims", Attribute::Int(1))],
         )?;
-        let kk_sqrt = op.unary("Sqrt", &kk_sum)?;
         let kk_norm = op.onnx("Max", &[(&kk_sqrt).into(), Input::F32(1e-12)], &[])?;
         let kk4 = op.div(&kk_raw, &kk_norm)?;
 

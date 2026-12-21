@@ -1638,20 +1638,47 @@ fn flatten_uses_one_node_for_matrix_and_vector_results() {
 
 #[test]
 fn boolean_selection_flattens_only_full_masks_and_expands_only_for_broadcast() {
-    for (index, xs, ms, expands, expected) in [
-        (true, vec![2, 2], vec![2, 2], 0, vec![1., 4.]),
-        (true, vec![2, 2, 2], vec![2, 2], 0, vec![1., 2., 7., 8.]),
-        (true, vec![2, 2, 1, 2], vec![2, 2], 0, vec![1., 2., 7., 8.]),
-        (true, vec![2, 2], vec![2, 2], 0, vec![]),
-        (false, vec![2], vec![2], 0, vec![1.]),
-        (false, vec![2, 2], vec![2], 1, vec![1., 3.]),
-        (false, vec![2, 1], vec![1, 2], 2, vec![1., 2.]),
+    for (index, axis, xs, ms, expands, expected) in [
+        (true, 0, vec![2, 2], vec![2, 2], 0, vec![1., 4.]),
+        (true, 0, vec![2, 2, 2], vec![2, 2], 0, vec![1., 2., 7., 8.]),
+        (
+            true,
+            0,
+            vec![2, 2, 1, 2],
+            vec![2, 2],
+            0,
+            vec![1., 2., 7., 8.],
+        ),
+        (true, 0, vec![2, 2], vec![2, 2], 0, vec![]),
+        (true, 1, vec![2, 2, 2], vec![2, 2], 0, vec![1., 4., 5., 8.]),
+        (
+            true,
+            1,
+            vec![2, 2, 2, 1],
+            vec![2, 2],
+            0,
+            vec![1., 4., 5., 8.],
+        ),
+        (
+            true,
+            2,
+            vec![1, 2, 2, 2],
+            vec![2, 2],
+            0,
+            vec![1., 4., 5., 8.],
+        ),
+        (true, 1, vec![0, 2, 2, 1], vec![2, 2], 0, vec![]),
+        (false, 0, vec![2], vec![2], 0, vec![1.]),
+        (false, 0, vec![2, 2], vec![2], 1, vec![1., 3.]),
+        (false, 0, vec![2, 1], vec![1, 2], 2, vec![1., 2.]),
     ] {
         let tensor = |name: &str| json!({"as_tensor":{"name":name}});
         let (target, mask_arg) = if index {
+            let mut indices = vec![json!({"as_none":true}); axis];
+            indices.push(tensor("mask"));
             (
                 "torch.ops.aten.index.Tensor",
-                json!({"name":"indices","arg":{"as_optional_tensors":[tensor("mask")]},"kind":1}),
+                json!({"name":"indices","arg":{"as_optional_tensors":indices},"kind":1}),
             )
         } else {
             (
@@ -1661,7 +1688,7 @@ fn boolean_selection_flattens_only_full_masks_and_expands_only_for_broadcast() {
         };
         let partial = index && xs.len() > ms.len();
         let output = if partial {
-            [&[2][..], &xs[ms.len()..]].concat()
+            [&xs[..axis], &[2][..], &xs[axis + ms.len()..]].concat()
         } else {
             vec![expected.len() as i64]
         };
@@ -1690,9 +1717,17 @@ fn boolean_selection_flattens_only_full_masks_and_expands_only_for_broadcast() {
             expands
         );
         if partial {
-            assert_eq!(nodes.len(), 3);
+            if xs.contains(&0) {
+                assert!(
+                    !nodes
+                        .values()
+                        .any(|n| matches!(n.op_type.as_str(), "NonZero" | "GatherND"))
+                );
+            } else {
+                assert_eq!(nodes.len(), 3);
+            }
             assert!(nodes.values().any(|n| n.op_type == "Compress"
-                && matches!(n.attr("axis"), Some(nxrt_ir::Attribute::Int(0)))));
+                && matches!(n.attr("axis"), Some(nxrt_ir::Attribute::Int(n)) if *n == axis as i64)));
         } else {
             assert!(
                 nodes
@@ -1715,7 +1750,7 @@ fn boolean_selection_flattens_only_full_masks_and_expands_only_for_broadcast() {
         let mask = Tensor::from_raw(
             DataType::Bool,
             ms.iter().map(|&n| n as usize).collect(),
-            if expected.is_empty() {
+            if expected.is_empty() && !partial {
                 &[0; 4]
             } else if index {
                 &[1, 0, 0, 1]
