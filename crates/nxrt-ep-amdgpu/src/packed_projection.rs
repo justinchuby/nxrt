@@ -45,6 +45,22 @@ pub(crate) const Q6_FOUR_ROWS_SOURCE: &str = concat!(
     "\0"
 );
 
+macro_rules! retained_source {
+    ($encoding:literal) => {
+        concat!(
+            "#define NXRT_PACKED_RETAINED\n",
+            $encoding,
+            include_str!("packed_block32.hip"),
+            include_str!("packed_k_block.hip"),
+            include_str!("packed_projection.hip"),
+            include_str!("packed_projection_four_rows.hip"),
+            "\0"
+        )
+    };
+}
+pub(crate) const Q5_RETAINED_SOURCE: &str = retained_source!("#define NXRT_PACKED_Q5_0\n");
+pub(crate) const Q6_RETAINED_SOURCE: &str = retained_source!("#define NXRT_PACKED_Q6_K\n");
+
 #[derive(Clone, Copy)]
 pub(crate) enum Encoding {
     Q8,
@@ -208,6 +224,7 @@ pub(crate) struct Projection {
     geometry: Geometry,
     module: Arc<HipKernel>,
     four_rows: Option<Arc<HipKernel>>,
+    retained_tiles: bool,
     device: DeviceId,
     graph_api: Option<GraphApi>,
     terminal: Option<TerminalSource>,
@@ -348,6 +365,7 @@ impl Projection {
             geometry,
             module,
             four_rows,
+            retained_tiles: false,
             device,
             graph_api: None,
             terminal: None,
@@ -359,12 +377,21 @@ impl Projection {
         module: Arc<HipKernel>,
         device: DeviceId,
         terminal: Option<TerminalSource>,
+        load_retained_tiles: impl FnOnce() -> Option<Arc<HipKernel>>,
     ) -> Result<Self> {
+        let tiled = if terminal.is_none() && geometry.supports_four_row_weights() {
+            load_retained_tiles()
+        } else {
+            None
+        };
+        let retained_tiles = tiled.is_some();
+        let module = tiled.unwrap_or(module);
         Ok(Self {
             geometry,
             graph_api: Some(module.graph_api()?),
             module,
             four_rows: None,
+            retained_tiles,
             device,
             terminal,
         })
@@ -539,6 +566,29 @@ impl Projection {
             ptr_arg(&mut count),
         ];
         if let Some(recording) = recording {
+            if self.retained_tiles {
+                let mut use_tiles = u32::from(launch.four_row_blocks.is_some());
+                let mut args = [
+                    args[0],
+                    args[1],
+                    args[2],
+                    args[3],
+                    args[4],
+                    args[5],
+                    ptr_arg(&mut use_tiles),
+                ];
+                // SAFETY: Both launch geometries use this same retained HIP
+                // function and ABI. The slot pins the checked buffers.
+                return unsafe {
+                    self.module.record_graph_node(
+                        recording,
+                        "retained tiled-capable packed projection",
+                        launch.four_row_blocks.unwrap_or(launch.blocks),
+                        THREADS,
+                        &mut args,
+                    )
+                };
+            }
             // SAFETY: The retained slot pins these checked operands, compiled
             // weights and the same stock function through completion.
             return unsafe {
@@ -733,25 +783,33 @@ mod tests {
     #[test]
     #[ignore = "requires a gfx942 wave64 ROCm GPU and HIPRTC under /opt/rocm"]
     fn four_row_q5_matches_stock_and_refuses_invalid_bindings() -> Result<()> {
-        four_row_matches_stock_and_refuses_invalid_bindings(Format::Q5_0, 4097, 512)
+        four_row_matches_stock_and_refuses_invalid_bindings(Format::Q5_0, 4097, 512, false)
     }
 
     #[test]
     #[ignore = "requires a gfx942 wave64 ROCm GPU and HIPRTC under /opt/rocm"]
     fn four_row_q6_matches_stock_and_refuses_invalid_bindings() -> Result<()> {
-        four_row_matches_stock_and_refuses_invalid_bindings(Format::Q6K, 895, 4864)
+        four_row_matches_stock_and_refuses_invalid_bindings(Format::Q6K, 895, 4864, false)
+    }
+
+    #[test]
+    #[ignore = "requires a gfx942 wave64 ROCm GPU and HIPRTC under /opt/rocm"]
+    fn retained_tiles_update_grid_and_mode_without_changing_function() -> Result<()> {
+        four_row_matches_stock_and_refuses_invalid_bindings(Format::Q5_0, 4097, 512, true)?;
+        four_row_matches_stock_and_refuses_invalid_bindings(Format::Q6K, 895, 4864, true)
     }
 
     fn four_row_matches_stock_and_refuses_invalid_bindings(
         format: Format,
         width: usize,
         depth: usize,
+        retained: bool,
     ) -> Result<()> {
         use crate::hip::{CopyKind, HipDevice, ImmutableAllocation};
         use crate::hiprtc::HipRtc;
-        use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+        use nxrt_ep_api::{DevicePtr, DevicePtrMut, device_recording::ReplaySubmission};
         use nxrt_ir::DeviceType;
-        use std::{ffi::CStr, path::Path, ptr::NonNull};
+        use std::{ffi::CStr, num::NonZeroUsize, path::Path, ptr::NonNull};
 
         struct Output<'a>(&'a HipDevice, NonNull<c_void>);
 
@@ -772,8 +830,13 @@ mod tests {
             let code = rtc.compile_for_selected_device(source, name)?;
             Ok(Arc::new(HipKernel::load(hip.clone(), &code, name)?))
         };
-        let (stock_source, tiled_source, tiled_name) = match format {
-            Format::Q5_0 => (
+        let (stock_source, tiled_source, tiled_name) = match (format, retained) {
+            (Format::Q5_0, true) => (
+                Q5_SOURCE,
+                Q5_RETAINED_SOURCE,
+                c"retained_packed_projection_q5",
+            ),
+            (Format::Q5_0, false) => (
                 concat!(
                     "#define NXRT_PACKED_Q5_0\n",
                     include_str!("packed_block32.hip"),
@@ -784,7 +847,7 @@ mod tests {
                 Q5_FOUR_ROWS_SOURCE,
                 c"packed_projection_four_rows",
             ),
-            Format::Q6K => (
+            (Format::Q6K, _) => (
                 concat!(
                     "#define NXRT_PACKED_Q6_K\n",
                     include_str!("packed_block32.hip"),
@@ -792,8 +855,16 @@ mod tests {
                     include_str!("packed_projection.hip"),
                     "\0"
                 ),
-                Q6_FOUR_ROWS_SOURCE,
-                c"packed_projection_four_rows_q6",
+                if retained {
+                    Q6_RETAINED_SOURCE
+                } else {
+                    Q6_FOUR_ROWS_SOURCE
+                },
+                if retained {
+                    c"retained_packed_projection_q6"
+                } else {
+                    c"packed_projection_four_rows_q6"
+                },
             ),
             _ => panic!("missing four-row fixture for {format:?}"),
         };
@@ -833,22 +904,49 @@ mod tests {
             )
         };
         let shapes = [vec![0, depth], w_shape.to_vec()];
-        let baseline = Projection::new(geometry, stock.clone(), device, &shapes, || None)?;
-        let candidate = Projection::new(geometry, stock, device, &shapes, || Some(tiled))?;
-        assert!(candidate.four_rows.is_some());
-        for rows in [1, 508, 512, 513, 516] {
-            let mut input = (0..rows * depth)
-                .map(|i| ((i * 13 + i / depth * 7) % 509) as f32 / 113. - 2.)
-                .collect::<Vec<_>>();
-            if rows == 516 {
-                input[..4].copy_from_slice(&[f32::INFINITY, f32::NAN, -0.0, f32::from_bits(1)]);
-            }
-            let x_bytes = input
-                .iter()
-                .flat_map(|x| x.to_ne_bytes())
-                .collect::<Vec<_>>();
-            let x_storage = ImmutableAllocation::upload(hip.clone(), &x_bytes)?;
+        let (baseline, candidate) = if retained {
+            (
+                Projection::retained(geometry, stock.clone(), device, None, || None)?,
+                Projection::retained(geometry, stock, device, None, || Some(tiled))?,
+            )
+        } else {
+            (
+                Projection::new(geometry, stock.clone(), device, &shapes, || None)?,
+                Projection::new(geometry, stock, device, &shapes, || Some(tiled))?,
+            )
+        };
+        assert_eq!(candidate.four_rows.is_some(), !retained);
+        assert_eq!(candidate.retained_tiles, retained);
+        let max_rows = 516;
+        let mut input = (0..max_rows * depth)
+            .map(|i| ((i * 13 + i / depth * 7) % 509) as f32 / 113. - 2.)
+            .collect::<Vec<_>>();
+        let last = (max_rows - 1) * depth;
+        input[last..last + 4].copy_from_slice(&[f32::INFINITY, f32::NAN, -0.0, f32::from_bits(1)]);
+        let x_bytes = input
+            .iter()
+            .flat_map(|x| x.to_ne_bytes())
+            .collect::<Vec<_>>();
+        let x_storage = ImmutableAllocation::upload(hip.clone(), &x_bytes)?;
+        let out = Output(&hip, hip.allocate(max_rows * width * size_of::<f32>() + 8)?);
+        let stream = NonZeroUsize::new(hip.stream().addr()).unwrap();
+        let [mut stock_graph, mut tiled_graph] = if retained {
+            [
+                Some(baseline.begin_recording(stream)?),
+                Some(candidate.begin_recording(stream)?),
+            ]
+        } else {
+            [None, None]
+        };
+        for (generation, rows) in [512, 1, 508, 513, 516, 1].into_iter().enumerate() {
             let x_shape = [rows, depth];
+            assert_eq!(
+                geometry
+                    .validate_geometry(&x_shape, &w_shape)?
+                    .four_row_blocks
+                    .is_some(),
+                matches!(rows, 512 | 516)
+            );
             let y_shape = [rows, width];
             let x_strides = [depth as i64, 1];
             let y_strides = [width as i64, 1];
@@ -863,7 +961,6 @@ mod tests {
             };
             let size = rows * width * size_of::<f32>();
             let poison = vec![0xff_u8; size + 8];
-            let out = Output(&hip, hip.allocate(poison.len())?);
             let fill = || {
                 // SAFETY: the live Host input and Device allocation are disjoint and sized alike.
                 unsafe {
@@ -888,25 +985,77 @@ mod tests {
                 }?;
                 Ok(bytes)
             };
-            let execute =
-                |kernel: &Projection, x: TensorView<'_>, shape: [usize; 2], strides: [i64; 2]| {
-                    let output = TensorMut::new(
-                        DevicePtrMut(out.1.as_ptr()),
-                        DataType::Float32,
-                        &shape,
-                        &strides,
-                        device,
-                    );
+            let execute = |kernel: &Projection,
+                           graph: &mut Option<Box<dyn DeviceRecording>>,
+                           x: TensorView<'_>,
+                           shape: [usize; 2],
+                           strides: [i64; 2]| {
+                let output = TensorMut::new(
+                    DevicePtrMut(out.1.as_ptr()),
+                    DataType::Float32,
+                    &shape,
+                    &strides,
+                    device,
+                );
+                if let Some(graph) = graph {
+                    // SAFETY: Both graphs are test-owned, use the same fixed
+                    // disjoint addresses, and every launch is fenced below.
+                    unsafe { kernel.record(graph.as_mut(), &[x, w()], &mut [output]) }
+                } else {
                     kernel.execute(&[x, w()], &mut [output])
-                };
+                }
+            };
+            let submit = |graph: &mut Option<Box<dyn DeviceRecording>>| -> Result<()> {
+                if let Some(graph) = graph {
+                    let _guard = hip.select()?;
+                    // SAFETY: All bindings/modules are held across submission.
+                    let result = unsafe { graph.enqueue() };
+                    if let Err(error) = hip.synchronize_selected() {
+                        eprintln!("retained packed test could not fence GPU work: {error}");
+                        std::process::abort();
+                    }
+                    result?;
+                }
+                Ok(())
+            };
+            for (slot, graph) in [&mut stock_graph, &mut tiled_graph].into_iter().enumerate() {
+                if let Some(graph) = graph {
+                    // SAFETY: The previous generation is complete, and this
+                    // fixture retains the stream and both addressed buffers.
+                    unsafe {
+                        graph.begin_replay(ReplaySubmission {
+                            stream: stream.get(),
+                            plan: 1,
+                            slot: slot as u64,
+                            generation: generation as u64 + 1,
+                        })
+                    }?;
+                }
+            }
             if rows == 512 {
                 fill()?;
-                let err = execute(&candidate, x(), [width, rows], [rows as i64, 1]).unwrap_err();
+                let err = execute(
+                    &candidate,
+                    &mut tiled_graph,
+                    x(),
+                    [width, rows],
+                    [rows as i64, 1],
+                )
+                .unwrap_err();
                 assert!(
                     err.to_string()
                         .contains("does not match activation leading axes")
                 );
-                assert!(execute(&candidate, x(), y_shape, [width as i64 - 1, 1]).is_err());
+                assert!(
+                    execute(
+                        &candidate,
+                        &mut tiled_graph,
+                        x(),
+                        y_shape,
+                        [width as i64 - 1, 1]
+                    )
+                    .is_err()
+                );
                 let x_strided = [depth as i64 - 1, 1];
                 let strided = TensorView::new(
                     DevicePtr(x_storage.as_ptr()),
@@ -915,23 +1064,32 @@ mod tests {
                     &x_strided,
                     device,
                 );
-                assert!(execute(&candidate, strided, y_shape, y_strides).is_err());
+                assert!(
+                    execute(&candidate, &mut tiled_graph, strided, y_shape, y_strides).is_err()
+                );
                 let mut half = x();
                 half.dtype = DataType::Float16;
-                let err = execute(&candidate, half, y_shape, y_strides).unwrap_err();
+                let err =
+                    execute(&candidate, &mut tiled_graph, half, y_shape, y_strides).unwrap_err();
                 assert!(err.to_string().contains("contiguous FP32/UINT8 inputs"));
                 assert_eq!(read()?, poison);
             }
             fill()?;
-            execute(&baseline, x(), y_shape, y_strides)?;
+            execute(&baseline, &mut stock_graph, x(), y_shape, y_strides)?;
+            submit(&mut stock_graph)?;
             let expected = read()?;
             fill()?;
-            execute(&candidate, x(), y_shape, y_strides)?;
+            execute(&candidate, &mut tiled_graph, x(), y_shape, y_strides)?;
+            submit(&mut tiled_graph)?;
             let actual = read()?;
             assert!(actual == expected, "different output bits at {rows} rows");
             assert_eq!(&actual[size..], &[0xff; 8]);
             assert!(
-                actual[if rows == 516 { width * 4 } else { 0 }..size]
+                actual[..if rows == max_rows {
+                    size - width * 4
+                } else {
+                    size
+                }]
                     .chunks_exact(4)
                     .all(|v| f32::from_ne_bytes(v.try_into().unwrap()).is_finite()),
                 "non-finite or unwritten output at {rows} rows"
