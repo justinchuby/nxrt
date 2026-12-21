@@ -610,6 +610,14 @@ impl Engine {
         let session_id = target.id();
         let disposable = matches!(target, NativeSessionTarget::DisposableResident(_));
         request.options.validate()?;
+        anyhow::ensure!(
+            self.retained_amd_context_limit().is_none()
+                || (matches!(
+                    request.options.speculative_mode,
+                    None | Some(SpeculativeMode::None)
+                ) && request.options.num_speculative_tokens.is_none()),
+            "retained AMD buffered generation does not admit speculative requests; remove the mode and width"
+        );
         let mut options = request.options;
         if custom_sampler.is_some() {
             // Foreign callbacks can have side effects. Proposals and rejected
@@ -1040,6 +1048,7 @@ impl Engine {
             control,
             result,
             |engine, turn, prepared| {
+                let retained_position = turn.retained_commit_position();
                 let committed = turn.commit()?;
                 if disposable {
                     let (result, _, _) = prepared.complete(committed)?;
@@ -1047,6 +1056,13 @@ impl Engine {
                 }
                 if resident_dispatch {
                     engine.native_active_session = Some(session_id);
+                }
+                if let Some(position) = retained_position {
+                    engine
+                        .native_session
+                        .as_mut()
+                        .expect("exclusive retained turn retains its decoder")
+                        .current_len = position;
                 }
                 engine
                     .native_sessions

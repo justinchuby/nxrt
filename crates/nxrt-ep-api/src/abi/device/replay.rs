@@ -4,7 +4,7 @@ use crate::device_recording::{
     ReplaySubmission,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -724,6 +724,14 @@ impl PreparedDeviceReplay {
     /// ```
     #[doc(hidden)]
     pub fn begin_turn(&mut self) -> Result<PreparedDeviceReplayTurn<'_>> {
+        let progress = self.start_turn()?;
+        Ok(PreparedDeviceReplayTurn {
+            plan: self,
+            progress,
+        })
+    }
+
+    fn start_turn(&self) -> Result<TurnProgress> {
         if !self.mode.is_turn() {
             return Err(kernel_error(
                 "two-bank Device replay cannot preserve a turn baseline; prepare the opt-in three-bank turn plan",
@@ -735,8 +743,7 @@ impl PreparedDeviceReplay {
             .ok_or_else(quarantined_replay)?
             .last
             .clone();
-        Ok(PreparedDeviceReplayTurn {
-            plan: self,
+        Ok(TurnProgress {
             pinned: current.as_ref().map(|last| last.bank),
             current,
             progressed: false,
@@ -984,22 +991,25 @@ fn quarantined_replay() -> EpError {
 #[must_use = "commit the retained Device turn to publish its candidate state, or drop it to roll back"]
 pub struct PreparedDeviceReplayTurn<'a> {
     plan: &'a mut PreparedDeviceReplay,
+    progress: TurnProgress,
+}
+
+struct TurnProgress {
     pinned: Option<usize>,
     current: Option<ReplayPosition>,
     progressed: bool,
     failed: bool,
 }
 
-impl PreparedDeviceReplayTurn<'_> {
-    /// Return fenced Host outputs for use inside this provisional turn.
-    /// Do not publish external responses until the whole turn commits.
-    pub fn run(
+impl TurnProgress {
+    fn run(
         &mut self,
+        plan: &mut PreparedDeviceReplay,
         inputs: &[Option<&[u8]>],
         extents: &HashMap<SymbolId, usize>,
     ) -> Result<Vec<Option<Vec<u8>>>> {
         if self.failed {
-            return Err(if self.plan.owner.is_none() {
+            return Err(if plan.owner.is_none() {
                 quarantined_replay()
             } else {
                 kernel_error(
@@ -1011,7 +1021,7 @@ impl PreparedDeviceReplayTurn<'_> {
             current: self.current.as_ref(),
             pinned: self.pinned,
         };
-        match self.plan.run_forward(inputs, extents, cursor) {
+        match plan.run_forward(inputs, extents, cursor) {
             Ok((outputs, successor)) => {
                 self.current = Some(successor);
                 self.progressed = true;
@@ -1024,9 +1034,8 @@ impl PreparedDeviceReplayTurn<'_> {
         }
     }
 
-    /// Publish the final already-fenced successor logically, without a Device copy.
-    pub fn commit(mut self) -> Result<()> {
-        let owner = self.plan.owner.as_mut().ok_or_else(quarantined_replay)?;
+    fn commit(&mut self, plan: &mut PreparedDeviceReplay) -> Result<()> {
+        let owner = plan.owner.as_mut().ok_or_else(quarantined_replay)?;
         if self.failed || !self.progressed {
             return Err(kernel_error(
                 "cannot commit a failed or empty retained Device turn; begin a fresh turn and complete at least one forward",
@@ -1035,6 +1044,23 @@ impl PreparedDeviceReplayTurn<'_> {
         owner.last = self.current.take();
         Ok(())
     }
+}
+
+impl PreparedDeviceReplayTurn<'_> {
+    /// Return fenced Host outputs for use inside this provisional turn.
+    /// Do not publish external responses until the whole turn commits.
+    pub fn run(
+        &mut self,
+        inputs: &[Option<&[u8]>],
+        extents: &HashMap<SymbolId, usize>,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        self.progress.run(self.plan, inputs, extents)
+    }
+
+    /// Publish the final already-fenced successor logically, without a Device copy.
+    pub fn commit(mut self) -> Result<()> {
+        self.progress.commit(self.plan)
+    }
 
     /// Explicitly discard this turn while keeping the last committed owner.
     pub fn rollback(self) -> Result<()> {
@@ -1042,6 +1068,98 @@ impl PreparedDeviceReplayTurn<'_> {
             return Err(quarantined_replay());
         }
         Ok(())
+    }
+}
+
+enum TurnSlot {
+    Ready(Box<PreparedDeviceReplay>),
+    Borrowed,
+    Quarantined,
+}
+
+/// Thread-affine checkout for callers that must own their turn across other
+/// mutable state operations. Exactly one turn can take the prepared plan.
+#[doc(hidden)]
+pub struct DeviceReplayTurnOwner(Rc<Cell<TurnSlot>>);
+
+impl DeviceReplayTurnOwner {
+    pub fn new(plan: PreparedDeviceReplay) -> Result<Self> {
+        plan.start_turn()?;
+        Ok(Self(Rc::new(Cell::new(TurnSlot::Ready(Box::new(plan))))))
+    }
+
+    pub fn begin(&self) -> Result<OwnedPreparedDeviceReplayTurn> {
+        match self.0.replace(TurnSlot::Borrowed) {
+            TurnSlot::Ready(plan) => match plan.start_turn() {
+                Ok(progress) => Ok(OwnedPreparedDeviceReplayTurn {
+                    owner: Rc::clone(&self.0),
+                    plan: Some(plan),
+                    progress,
+                }),
+                Err(error) => {
+                    self.0.set(TurnSlot::Ready(plan));
+                    Err(error)
+                }
+            },
+            TurnSlot::Borrowed => Err(kernel_error(
+                "a retained Device turn already owns this plan; finish that turn before beginning another",
+            )),
+            TurnSlot::Quarantined => {
+                self.0.set(TurnSlot::Quarantined);
+                Err(quarantined_replay())
+            }
+        }
+    }
+}
+
+/// A checked-out turn returns its plan on commit, rollback, or drop.
+/// Unknown completion permanently poisons the checkout slot.
+#[doc(hidden)]
+#[must_use = "commit the retained Device turn, or drop it to return its committed plan unchanged"]
+pub struct OwnedPreparedDeviceReplayTurn {
+    owner: Rc<Cell<TurnSlot>>,
+    plan: Option<Box<PreparedDeviceReplay>>,
+    progress: TurnProgress,
+}
+
+impl OwnedPreparedDeviceReplayTurn {
+    pub fn run(
+        &mut self,
+        inputs: &[Option<&[u8]>],
+        extents: &HashMap<SymbolId, usize>,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        self.progress.run(
+            self.plan.as_deref_mut().expect("checked-out plan"),
+            inputs,
+            extents,
+        )
+    }
+
+    pub fn commit(mut self) -> Result<()> {
+        self.progress
+            .commit(self.plan.as_deref_mut().expect("checked-out plan"))
+    }
+
+    pub fn rollback(self) -> Result<()> {
+        if self.plan.as_ref().is_none_or(|plan| plan.owner.is_none()) {
+            return Err(quarantined_replay());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OwnedPreparedDeviceReplayTurn {
+    fn drop(&mut self) {
+        if let Some(plan) = self.plan.take() {
+            // Only a successful checkout can own this guard. `begin` leaves a
+            // borrowed slot unchanged on re-entry. No RefCell borrow or callback
+            // is needed to return the plan, even when unwinding.
+            self.owner.set(if plan.owner.is_some() {
+                TurnSlot::Ready(plan)
+            } else {
+                TurnSlot::Quarantined
+            });
+        }
     }
 }
 

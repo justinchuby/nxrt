@@ -609,6 +609,196 @@ pub(super) fn authored_fixed_resident_engines()
     Ok((directory, engine, host))
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the pinned package built by authored_amd_qwen_package and the stage-matched AMD plugin"]
+fn authored_amd_buffered_turn_chunks_continues_and_rolls_back() -> anyhow::Result<()> {
+    use crate::pipeline::{GenerationBoundary, GenerationControl};
+    use nxrt_ep_api::abi::{
+        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, PluginSessionOptions,
+    };
+    let package = std::path::PathBuf::from(
+        std::env::var_os("QWEN_AMD_AUTHORED_PACKAGE")
+            .context("set QWEN_AMD_AUTHORED_PACKAGE to the authored FP16-KV Qwen package")?,
+    );
+    // SAFETY: manually enabled test uses a matching, trusted first-party image.
+    let plugin = unsafe {
+        crate::StrictDevicePluginSpec::new(
+            nxrt_session::plugin_interop::amdgpu::discover_amdgpu_plugin_library()?,
+            None,
+            "amdgpu_ep",
+            nxrt_ir::DeviceType::Rocm,
+            PluginSessionOptions::new([(
+                "nxrt.pre_factory.amdgpu.masked_flash_graph".into(),
+                "aggregate".into(),
+            )])?,
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Symbolic,
+        )?
+    };
+    let config = |device| {
+        let mut config = EngineConfig {
+            native_device: Some(device),
+            context_limit: std::num::NonZeroUsize::new(128),
+            auto_enable_mtp: false,
+            ..Default::default()
+        };
+        config.limits.vram_limit = nxrt_scheduler::ResourceLimit::Bytes(1024 << 20);
+        config
+    };
+    let mut amd = Engine::from_dir(
+        &package,
+        config(crate::NativeDecodeDevice::TrustedDevicePlugin(plugin)),
+    )?;
+    let mut cpu = Engine::from_dir(&package, config(crate::NativeDecodeDevice::Cpu))?;
+    let native = amd.native_session.as_ref().unwrap();
+    assert!(native.has_retained_amd_plan());
+    assert!(
+        native
+            .inference_session()
+            .execution_provider_fallback_report()
+            .is_none()
+    );
+    assert_eq!(native.inference_session().graph().num_nodes(), 1);
+    let retained_limit = native.retained_amd_context_limit().unwrap();
+    assert_eq!(retained_limit, 128);
+    let configured_limit = amd.context_limit;
+    for engine_limit in [None, std::num::NonZeroUsize::new(retained_limit * 2)] {
+        amd.context_limit = engine_limit;
+        let mut options = GenerateOptions {
+            max_new_tokens: 8,
+            ..Default::default()
+        };
+        assert_eq!(amd.effective_max_context(&options), Some(retained_limit));
+        amd.apply_generation_context_limit(retained_limit - 1, &mut options)?;
+        assert_eq!(options.max_new_tokens, 1);
+        assert_eq!(options.max_context, Some(retained_limit));
+        assert!(
+            amd.apply_generation_context_limit(retained_limit, &mut options)
+                .unwrap_err()
+                .is::<crate::ContextLimitError>()
+        );
+    }
+    amd.context_limit = configured_limit;
+    let error = amd
+        .set_active_speculative_mode(SpeculativeMode::PromptLookup {
+            ngram: 4,
+            max_tokens: 2,
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("does not support speculation"));
+    assert!(matches!(
+        amd.resolved_speculative_mode(),
+        SpeculativeMode::None
+    ));
+    let request = |tokens| {
+        let mut request = disposable_request(tokens, false);
+        request.options.session_prompt_mode = crate::SessionPromptMode::Append;
+        request.options.max_new_tokens = 1;
+        request.options.top_logprobs = Some(3);
+        request
+    };
+    let before = amd.native_sessions.len();
+    let error = amd
+        .generate_with_sampler(request(vec![198]), Box::new(crate::GreedySampler))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("requires a named buffered session"),
+        "{error:#}"
+    );
+    assert_eq!(
+        amd.native_sessions.len(),
+        before,
+        "stateless sampler must not create even a temporary session"
+    );
+    let native = amd.native_session.as_mut().unwrap();
+    let error = native.embedding_hidden_sequence(&[198], None).unwrap_err();
+    assert!(
+        error.to_string().contains("named buffered text only"),
+        "{error:#}"
+    );
+    assert_eq!(native.current_len(), 0);
+    let (session, reference) = (amd.create_session()?, cpu.create_session()?);
+    let mut speculative = request(vec![198]);
+    speculative.options.num_speculative_tokens = Some(2);
+    let error = amd.generate_in_session(session, speculative).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not admit speculative requests"),
+        "{error:#}"
+    );
+    assert_eq!(amd.session_token_count(session)?, 0);
+    let compare = |actual: &GenerateResult, expected: &GenerateResult| {
+        assert_eq!(actual.token_ids, expected.token_ids);
+        let score =
+            |result: &GenerateResult| result.logprobs.as_ref().unwrap().get(0).unwrap().logprob();
+        let (a, b) = (score(actual), score(expected));
+        assert!(
+            a.is_finite() && b.is_finite() && (a - b).abs() <= 0.08,
+            "AMD selected logprob {a} differs from Native CPU {b}"
+        );
+    };
+    let prompt = [
+        151644, 8948, 198, 9707, 11, 1268, 525, 264, 10950, 17847, 13, 151645, 198, 151644, 77091,
+        198,
+    ];
+    let initial: Vec<_> = prompt.into_iter().cycle().take(40).collect();
+    let first = amd.generate_in_session(session, request(initial.clone()))?;
+    let expected = cpu.generate_in_session(reference, request(initial.clone()))?;
+    compare(&first, &expected);
+    assert_eq!(first.retained_cache_tokens, 40);
+    assert_eq!(amd.session_token_count(session)?, 41);
+    let mut replace_pending = initial;
+    replace_pending.push(if first.token_ids[0] == 198 { 13 } else { 198 });
+    let mut replacement = request(replace_pending);
+    replacement.options.session_prompt_mode = crate::SessionPromptMode::Full;
+    let error = amd.generate_in_session(session, replacement).unwrap_err();
+    assert!(
+        error.to_string().contains("complete named history"),
+        "{error:#}"
+    );
+    println!("AMD named prefill committed P=40");
+    let discarded: Vec<_> = prompt.into_iter().cycle().skip(3).take(36).collect();
+    let control = GenerationControl::new();
+    let cancel = control.clone();
+    let cancelled = amd
+        .generate_in_session_with_control_callbacks(
+            session,
+            request(discarded),
+            control.with_checkpoint(move |boundary| {
+                if boundary == GenerationBoundary::BeforeSemanticCommit {
+                    assert!(cancel.cancel());
+                }
+                Ok(())
+            }),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        cancelled.is::<crate::pipeline::GenerationCancelled>(),
+        "{cancelled:#}"
+    );
+    assert_eq!(amd.native_session.as_ref().unwrap().current_len(), 40);
+    assert_eq!(amd.session_token_count(session)?, 41);
+    println!("AMD named attempt cancelled after chunked forwards, P=40 remains committed");
+    let suffix: Vec<_> = prompt.into_iter().cycle().skip(6).take(36).collect();
+    let continued = amd.generate_in_session(session, request(suffix.clone()))?;
+    let expected = cpu.generate_in_session(reference, request(suffix))?;
+    compare(&continued, &expected);
+    assert_eq!(continued.retained_cache_tokens, 77);
+    assert_eq!(amd.session_token_count(session)?, 78);
+    let next = amd.generate_in_session(session, request(vec![]))?;
+    let expected = cpu.generate_in_session(reference, request(vec![]))?;
+    compare(&next, &expected);
+    assert_eq!(next.retained_cache_tokens, 78);
+    println!("AMD named continuation committed P=77 then P=78");
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", feature = "native-cuda"))]
 #[test]
 #[ignore = "requires device 0 and the configured CUDA cdylib discoverable by ordinary Engine selection"]

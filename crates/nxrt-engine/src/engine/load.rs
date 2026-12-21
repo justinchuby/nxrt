@@ -16,6 +16,7 @@ pub(crate) fn session_options_with_load_limits(limits: nxrt_loader::OnnxLoadLimi
 
 struct NativeLoadAuthority<'a> {
     explicit_cuda: Option<super::governor::ExplicitCudaSelection>,
+    operator_vram_limit: nxrt_scheduler::ResourceLimit,
     provider: Option<&'a SharedMemoryAuthorityProvider>,
     domain: &'a DeviceCompatibilityDomain,
     shared_cpu_derived_weights: Option<&'a nxrt_ep_cpu::CpuMemoryResources>,
@@ -556,6 +557,13 @@ impl Engine {
         provider: Option<Arc<dyn MemoryAuthorityProvider>>,
     ) -> anyhow::Result<Box<Self>> {
         anyhow::ensure!(
+            !config
+                .native_device
+                .as_ref()
+                .is_some_and(crate::native_decode::NativeDecodeSession::requests_retained_amd),
+            "trusted AMD aggregate replay requires an authored single-sequence Dense decoder with named buffered text; choose a different plugin profile for interpreted workflows"
+        );
+        anyhow::ensure!(
             config.native_shared_kv_axes.is_none(),
             "shared KV package load requires a workflow with a hosted native decoder step"
         );
@@ -988,6 +996,7 @@ impl Engine {
             native_device,
             NativeLoadAuthority {
                 explicit_cuda,
+                operator_vram_limit,
                 provider: authority_provider.as_ref(),
                 domain: &domain,
                 shared_cpu_derived_weights,
@@ -1025,6 +1034,7 @@ impl Engine {
         }
         let NativeLoadAuthority {
             explicit_cuda,
+            operator_vram_limit,
             provider: authority_provider,
             domain: authority_domain,
             shared_cpu_derived_weights,
@@ -1529,6 +1539,45 @@ impl Engine {
             )?),
             None => native_device,
         };
+        use crate::native_decode::NativeDecodeSession;
+        let retained_amd_budget = if NativeDecodeSession::requests_retained_amd(&native_device) {
+            anyhow::ensure!(
+                config
+                    .native_device
+                    .as_ref()
+                    .is_some_and(NativeDecodeSession::requests_retained_amd)
+                    && !prepared.is_imported()
+                    && config.mmproj.is_none()
+                    && config.host_placement.is_none()
+                    && config.host_prefill.is_none()
+                    && config.fixed_pipeline.is_none()
+                    && config.native_shared_kv_axes.is_none()
+                    && config.native_state_files == crate::NativeStateFilePolicy::Disabled
+                    && config.startup_lora.is_empty()
+                    && config.draft_model.is_none()
+                    && matches!(config.speculative_mode, SpeculativeMode::None)
+                    && matches!(config.kv_connector.backend, crate::KvConnectorBackend::Null)
+                    && metadata
+                        .pipeline
+                        .as_ref()
+                        .is_some_and(|pipeline| pipeline.additional_workflows.is_empty()),
+                "retained AMD generation requires an explicit trusted plugin and one authored buffered-text decoder without split placement, snapshots, connectors, adapters or speculative sidecars"
+            );
+            let nxrt_scheduler::ResourceLimit::Bytes(bytes) = operator_vram_limit else {
+                anyhow::bail!(
+                    "retained AMD generation requires a finite Device backing ceiling; set limits.vram_limit to explicit bytes"
+                )
+            };
+            let limit = usize::try_from(bytes)
+                .context("retained AMD Device ceiling exceeds the platform byte range")?;
+            anyhow::ensure!(
+                limit > 0,
+                "retained AMD Device backing ceiling must be positive"
+            );
+            Some(limit)
+        } else {
+            None
+        };
         let startup_sources = if config.startup_lora.is_empty() {
             None
         } else {
@@ -1592,6 +1641,10 @@ impl Engine {
             .flatten();
         let resolved_native_proposer =
             resolve_native_mtp_proposer_config(&metadata, &model_directory, &config)?;
+        anyhow::ensure!(
+            retained_amd_budget.is_none() || resolved_native_proposer.is_none(),
+            "retained AMD generation does not admit a proposer; disable automatic MTP and use ordinary buffered text"
+        );
         anyhow::ensure!(
             declared_outputs.hidden.is_none() || resolved_native_proposer.is_none(),
             "symbolic CUDA hidden outputs support embeddings, not MTP conditioning; disable automatic MTP or select Native CPU"
@@ -1696,7 +1749,15 @@ impl Engine {
                     )
                 })
                 .transpose()?;
-            let target = if windowed_cuda {
+            let target = if let Some(backing_limit) = retained_amd_budget {
+                NativeDecodeSession::load_retained_amd(
+                    decoder_source,
+                    native_device.clone(),
+                    options,
+                    config.context_limit.map(std::num::NonZeroUsize::get),
+                    backing_limit,
+                )
+            } else if windowed_cuda {
                 crate::native_decode::NativeDecodeSession::load_strict_eager_cuda(
                     decoder_source,
                     native_device.clone(),
@@ -3849,6 +3910,63 @@ pipeline:
 #[cfg(test)]
 mod decode_core_coverage_tests {
     use super::*;
+
+    #[test]
+    fn authored_amd_admission_refuses_interpreted_workflow_before_loading_plugin()
+    -> anyhow::Result<()> {
+        use nxrt_ep_api::abi::{
+            PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+            PluginSessionOptions,
+        };
+        let package = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/static_cache");
+        let cpu = hosted_pcm_config();
+        assert!(!Engine::decode_core_covers_declared_workflow(
+            &package,
+            &onnx_model_package::SelectionRequest::default(),
+            &cpu.onnx_load_limits,
+        )?);
+        let engine = Engine::from_dir(&package, cpu)?;
+        assert!(engine.native_session.is_none());
+
+        let library = package.join("inference_metadata.yaml");
+        assert!(library.is_file());
+        let config = |value: &str| {
+            let options = PluginSessionOptions::new([(
+                "nxrt.pre_factory.amdgpu.masked_flash_graph".into(),
+                value.into(),
+            )])?;
+            // SAFETY: the checked-in YAML passes the path check but cannot load as code.
+            let spec = unsafe {
+                crate::StrictDevicePluginSpec::new(
+                    library.clone(),
+                    None,
+                    "amdgpu_ep",
+                    nxrt_ir::DeviceType::Rocm,
+                    options,
+                    PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+                    PluginDeviceGeometry::Static,
+                )?
+            };
+            Ok::<_, anyhow::Error>(EngineConfig {
+                native_device: Some(crate::NativeDecodeDevice::TrustedDevicePlugin(spec)),
+                ..hosted_pcm_config()
+            })
+        };
+        let reason = "choose a different plugin profile for interpreted workflows";
+        let aggregate = Engine::from_dir(&package, config("aggregate")?)
+            .err()
+            .context("interpreted AMD aggregate replay must fail before loading a plugin")?;
+        assert!(format!("{aggregate:#}").contains(reason), "{aggregate:#}");
+        let ordinary = Engine::from_dir(&package, config("1")?)
+            .err()
+            .context("the ordinary profile should still reach the interpreted state gate")?;
+        assert!(
+            format!("{ordinary:#}").contains("does not support trusted Device retained state"),
+            "{ordinary:#}"
+        );
+        Ok(())
+    }
 
     /// Every workflow this repository maintains, read from disk.
     ///

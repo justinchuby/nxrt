@@ -472,7 +472,10 @@ pub(super) struct DeviceBuffer {
 }
 
 mod replay;
-pub use replay::{PreparedDeviceReplay, PreparedDeviceReplayTurn};
+pub use replay::{
+    DeviceReplayTurnOwner, OwnedPreparedDeviceReplayTurn, PreparedDeviceReplay,
+    PreparedDeviceReplayTurn,
+};
 pub(super) use replay::{ReplayMode, prepare_replay};
 
 /// An opaque, completed allocation from a Native plugin invocation.
@@ -3101,27 +3104,36 @@ mod tests {
                 .is_err()
         );
         assert!(replay.begin_turn().unwrap().commit().is_err());
-        let run = |turn: &mut PreparedDeviceReplayTurn<'_>, token, p| {
+        let turns = DeviceReplayTurnOwner::new(replay).unwrap();
+        let run = |turn: &mut OwnedPreparedDeviceReplayTurn, token, p| {
             turn.run(&[Some(&input(token)), None, mask], &bindings(p, p + 1))
                 .map(|outputs| outputs[1].clone().unwrap())
         };
-        let mut seed = replay.begin_turn().unwrap();
+        let mut seed = turns.begin().unwrap();
+        assert!(
+            turns
+                .begin()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("already owns this plan")
+        );
         assert_eq!(run(&mut seed, 1, 0).unwrap(), [1]);
         assert_eq!(run(&mut seed, 2, 1).unwrap(), [1, 2]);
         seed.commit().unwrap();
 
-        let mut candidate = replay.begin_turn().unwrap();
+        let mut candidate = turns.begin().unwrap();
         assert_eq!(run(&mut candidate, 31, 2).unwrap(), [1, 2, 31]);
         assert_eq!(run(&mut candidate, 32, 3).unwrap(), [1, 2, 31, 32]);
         let uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
         let copies = SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed);
-        candidate.rollback().unwrap();
+        drop(candidate);
         assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), uploads);
         assert_eq!(
             SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
             copies
         );
-        let mut stale = replay.begin_turn().unwrap();
+        let mut stale = turns.begin().unwrap();
         assert!(
             run(&mut stale, 3, 4)
                 .unwrap_err()
@@ -3129,7 +3141,7 @@ mod tests {
                 .contains("last completed output")
         );
         assert!(stale.commit().is_err());
-        let mut retry = replay.begin_turn().unwrap();
+        let mut retry = turns.begin().unwrap();
         assert_eq!(run(&mut retry, 3, 2).unwrap(), [1, 2, 3]);
         assert_eq!(run(&mut retry, 4, 3).unwrap(), [1, 2, 3, 4]);
         retry.commit().unwrap();
@@ -3152,7 +3164,7 @@ mod tests {
         });
 
         {
-            let mut known_failure = replay.begin_turn().unwrap();
+            let mut known_failure = turns.begin().unwrap();
             let releases = STATE_RELEASES.load(std::sync::atomic::Ordering::Relaxed);
             assert_eq!(run(&mut known_failure, 5, 4).unwrap(), [1, 2, 3, 4, 5]);
             assert_eq!(
@@ -3171,7 +3183,7 @@ mod tests {
                 "a progressed turn cannot commit after a fenced error"
             );
         }
-        let mut incomplete = replay.begin_turn().unwrap();
+        let mut incomplete = turns.begin().unwrap();
         assert_eq!(run(&mut incomplete, 5, 4).unwrap(), [1, 2, 3, 4, 5]);
         let rejected = run(&mut incomplete, 98, 5).unwrap_err().to_string();
         assert!(
@@ -3179,12 +3191,12 @@ mod tests {
             "{rejected}"
         );
         assert!(incomplete.commit().is_err());
-        let mut continued = replay.begin_turn().unwrap();
+        let mut continued = turns.begin().unwrap();
         assert_eq!(run(&mut continued, 6, 4).unwrap(), [1, 2, 3, 4, 6]);
         assert_eq!(run(&mut continued, 7, 5).unwrap(), [1, 2, 3, 4, 6, 7]);
         continued.commit().unwrap();
 
-        let mut unknown = replay.begin_turn().unwrap();
+        let mut unknown = turns.begin().unwrap();
         for (p, token) in (6..9).zip([8, 9, 10]) {
             let output = run(&mut unknown, token, p).unwrap();
             assert_eq!(&output[..6], &[1, 2, 3, 4, 6, 7]);
@@ -3204,8 +3216,8 @@ mod tests {
                 .contains("quarantined")
         );
         assert!(
-            replay
-                .begin_turn()
+            turns
+                .begin()
                 .err()
                 .unwrap()
                 .to_string()
@@ -3215,7 +3227,7 @@ mod tests {
             compiled.calls.load(std::sync::atomic::Ordering::Relaxed),
             completed
         );
-        drop(replay);
+        drop(turns);
         assert_eq!(
             STATE_RELEASES.load(std::sync::atomic::Ordering::Relaxed),
             released

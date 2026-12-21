@@ -823,6 +823,10 @@ impl Engine {
         mode: SpeculativeMode,
     ) -> anyhow::Result<crate::SpeculativePoolStatus> {
         anyhow::ensure!(
+            self.retained_amd_context_limit().is_none() || matches!(mode, SpeculativeMode::None),
+            "retained AMD buffered generation does not support speculation; keep the active mode disabled"
+        );
+        anyhow::ensure!(
             !self.uses_configured_cuda_gguf() || matches!(mode, SpeculativeMode::None),
             "explicit Native CUDA bare GGUF does not support speculative modes; keep speculation disabled or prepare the source on Native CPU"
         );
@@ -857,6 +861,10 @@ impl Engine {
         path: &std::path::Path,
         activate: Option<SpeculativeMode>,
     ) -> anyhow::Result<crate::SpeculativePoolStatus> {
+        anyhow::ensure!(
+            self.retained_amd_context_limit().is_none(),
+            "retained AMD buffered generation does not support speculative sidecars; use a different decoder to attach one"
+        );
         anyhow::ensure!(
             !self.uses_configured_cuda_gguf(),
             "explicit Native CUDA bare GGUF does not support speculative sidecars; prepare the source on Native CPU to attach one"
