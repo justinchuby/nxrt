@@ -146,6 +146,12 @@ pub(crate) unsafe fn get_capability(
                 if in_cf_body {
                     return false;
                 }
+                let metadata = &snapshot.nodes[&node_id];
+                if metadata.domain.is_empty()
+                    && metadata.since_version != nxrt_ir::TARGET_ONNX_OPSET as i32
+                {
+                    return false;
+                }
                 let view = NodeView::new(ort_api, raw_nodes_by_id[&node_id]);
                 if let Some(decision) =
                     native_candidate_claim(native_q8_attention_graph, &view.op_type(), || {
@@ -803,17 +809,12 @@ mod tests {
     use crate::registry::{ClaimResult, SlotInfo};
     use crate::sys::ort::*;
 
-    fn candidate_tile_claim(
-        input: Option<SlotInfo>,
-        output: Option<SlotInfo>,
-        since_version: i32,
-    ) -> ClaimResult {
+    fn candidate_tile_claim(input: Option<SlotInfo>, output: Option<SlotInfo>) -> ClaimResult {
         native_candidate_claim(true, "Tile", || {
             validate_tile_payload(
                 input
                     .zip(output)
                     .map(|(input, output)| (input.dtype, output.dtype)),
-                since_version,
             )
             .map(|_| ())
         })
@@ -848,7 +849,7 @@ mod tests {
             // unknown-rank tensor metadata in SlotInfo, not absent metadata.
             for shape in [&[][..], &[2, 3], &[-1, 3], &[0, 3], &[i64::MAX, 0]] {
                 assert_eq!(
-                    candidate_tile_claim(slot(dtype, shape), slot(dtype, shape), 13),
+                    candidate_tile_claim(slot(dtype, shape), slot(dtype, shape)),
                     Ok(()),
                     "dtype {dtype}, shape {shape:?}"
                 );
@@ -868,7 +869,7 @@ mod tests {
             (None, slot(string, &[])),
         ] {
             assert_eq!(
-                candidate_tile_claim(input, output, 13).unwrap_err(),
+                candidate_tile_claim(input, output).unwrap_err(),
                 "missing tensor type/shape info on the data input or output"
             );
         }
@@ -879,7 +880,7 @@ mod tests {
         ] {
             for output in [dtype, f32] {
                 assert_eq!(
-                    candidate_tile_claim(slot(dtype, &[2]), slot(output, &[2]), 13).unwrap_err(),
+                    candidate_tile_claim(slot(dtype, &[2]), slot(output, &[2])).unwrap_err(),
                     format!(
                         "data dtype {} is not a movable dtype supported on GPU",
                         crate::registry::ort_dtype_name(dtype)
@@ -893,16 +894,15 @@ mod tests {
     fn native_tile_override_preserves_mismatch_and_bfloat16_diagnostic_order() {
         let bf16 = ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
         let f32 = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-        for (input, output, version) in [
-            (bf16, f32, 6),
-            (bf16, f32, 13),
-            (f32, bf16, 13),
-            (f32, ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING, 13),
-            (f32, ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64, 13),
-            (f32, ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128, 13),
+        for (input, output) in [
+            (bf16, f32),
+            (f32, bf16),
+            (f32, ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING),
+            (f32, ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64),
+            (f32, ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128),
         ] {
             assert_eq!(
-                candidate_tile_claim(slot(input, &[]), slot(output, &[]), version).unwrap_err(),
+                candidate_tile_claim(slot(input, &[]), slot(output, &[])).unwrap_err(),
                 format!(
                     "output dtype {} must match data dtype {}",
                     crate::registry::ort_dtype_name(output),
@@ -911,11 +911,7 @@ mod tests {
             );
         }
         assert_eq!(
-            candidate_tile_claim(slot(bf16, &[]), slot(bf16, &[]), 6).unwrap_err(),
-            "Tile: bfloat16 requires opset 13"
-        );
-        assert_eq!(
-            candidate_tile_claim(slot(bf16, &[]), slot(bf16, &[]), 13),
+            candidate_tile_claim(slot(bf16, &[]), slot(bf16, &[])),
             Ok(())
         );
     }
@@ -943,7 +939,7 @@ mod tests {
         let dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
         assert_eq!(
             native_candidate_claim(true, "Tile", || {
-                validate_tile_payload(Some((dtype, dtype)), 13).map(|_| ())
+                validate_tile_payload(Some((dtype, dtype))).map(|_| ())
             })
             .unwrap_or_else(normal_claim),
             Ok(())

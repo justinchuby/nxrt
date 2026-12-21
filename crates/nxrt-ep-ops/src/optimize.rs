@@ -6,6 +6,15 @@ use nxrt_ir::{
 };
 use onnx_std::{OpsetDomain, VersionConverter, pipeline::has_opset_domain_nodes};
 
+pub fn require_current_opset(graph: &mut Graph) -> nxrt_ep_api::Result<()> {
+    onnx_std::pipeline::require_current_opset(graph).map_err(|source| {
+        nxrt_ep_api::EpError::Backend {
+            operation: "convert graph to the required ONNX opset before kernel selection",
+            source: Box::new(source),
+        }
+    })
+}
+
 /// Run the shared native pipeline. Providers with different matching needs
 /// can call `upgrade` alone or work directly on the original graph.
 pub fn standard(graph: &mut Graph, ctx: &PassContext, ep: &dyn ExecutionProvider) -> Result<()> {
@@ -21,9 +30,7 @@ pub fn standard(graph: &mut Graph, ctx: &PassContext, ep: &dyn ExecutionProvider
     fold_and_fuse(graph, ctx)
 }
 
-/// Lower a private partition only after conversion, folding and fusion.
-/// Adapters can introduce temporary Constant nodes that the plugin cannot
-/// execute but folding can eliminate. The plugin must admit the complete
+/// Fold and fuse a partition after the provider has normalized its opsets. The plugin must admit the complete
 /// final plan, including its boundary. A decline discards every rewrite.
 pub fn standard_for_partition<T>(
     mut graph: Graph,
@@ -32,9 +39,6 @@ pub fn standard_for_partition<T>(
 ) -> Result<Option<T>> {
     if graph.validate().is_err() {
         return Ok(None);
-    }
-    if !ctx.preserves_opsets() {
-        upgrade_with(&mut graph, "partition", |_, _| true);
     }
     if nxrt_loader::validate_native_operators(&graph).is_err() {
         return Ok(None);

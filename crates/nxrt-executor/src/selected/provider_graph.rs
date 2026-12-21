@@ -14,6 +14,14 @@ fn optimize_candidate(
     ep: &dyn ExecutionProvider,
     options: &SelectedBuildOptions,
 ) -> Result<()> {
+    if let Err(error) = ep.prepare_required_graph(graph) {
+        if options.ordered_probe {
+            return Err(RuntimeError::OrderedProviderDeclined {
+                reason: format!("{}: {error}", ep.name()),
+            });
+        }
+        return Err(error.into());
+    }
     let Some(ctx) = &options.pass_context else {
         return Ok(());
     };

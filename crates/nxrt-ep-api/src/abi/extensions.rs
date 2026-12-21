@@ -5,7 +5,7 @@
 //! Plugins that opt into nxrt capabilities export a single discovery symbol,
 //! [`EP_EXTENSIONS_SYMBOL`] (`nxrt_ep_query_extensions_v1`), which populates a
 //! size- and version-negotiated [`NxrtEpExtensionsV1`] table with an explicit
-//! capability bitmask. Unknown capability bits and advertised bits with null
+//! capability bitmask. Unknown capability bits and advertised callback bits with null
 //! pointers fail closed at load time.
 
 use std::ffi::{c_char, c_void};
@@ -52,6 +52,8 @@ pub const CAP_CREATE_CONFIGURED_FACTORY_V1: u64 = 1 << 11;
 /// Plugin provides factory-scoped device memory allocation, H2D/D2H/D2D
 /// transfers, stream sync, and residency-budget control callbacks.
 pub const CAP_DEVICE_RUNTIME_V1: u64 = 1 << 12;
+/// Declarative (no callback). Native must normalize standard ONNX to 29 before discovery.
+pub const CAP_REQUIRES_ONNX_29: u64 = 1 << 13;
 
 /// Mask of the initial 7 V1 capabilities present in the base prefix of
 /// [`NxrtEpExtensionsV1`] (up to `query_unload_readiness`).
@@ -77,7 +79,8 @@ pub const CAP_KNOWN_MASK: u64 = CAP_V1_BASE_MASK
     | CAP_DEVICE_ARGMAX_V1
     | CAP_DEVICE_GRAPH_V1
     | CAP_CREATE_CONFIGURED_FACTORY_V1
-    | CAP_DEVICE_RUNTIME_V1;
+    | CAP_DEVICE_RUNTIME_V1
+    | CAP_REQUIRES_ONNX_29;
 
 /// Return the largest complete V1 prefix byte size (`<= struct_size`) that ends
 /// cleanly on a whole callback-slot boundary (never splitting a function pointer).
@@ -113,7 +116,7 @@ pub const fn allowed_v1_capabilities_for_size(struct_size: u32) -> u64 {
         return 0;
     }
     let ptr_size = std::mem::size_of::<Option<ConfigureV1>>() as u32;
-    let mut mask = CAP_V1_BASE_MASK;
+    let mut mask = CAP_V1_BASE_MASK | CAP_REQUIRES_ONNX_29;
     if struct_size
         >= std::mem::offset_of!(NxrtEpExtensionsV1, probe_device_available) as u32 + ptr_size
     {

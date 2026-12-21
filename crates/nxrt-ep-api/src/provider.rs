@@ -1630,6 +1630,12 @@ impl WorkspaceUpgradeAttempts {
 
 /// The core EP interface. Every backend crate implements this (§4.1).
 pub trait ExecutionProvider: Send + Sync {
+    /// Establish mandatory execution semantics on a private candidate, even
+    /// when optional rewrites are disabled. Return an error on incompatibility.
+    fn prepare_required_graph(&self, _graph: &mut Graph) -> Result<()> {
+        Ok(())
+    }
+
     /// Rewrite this private native candidate before kernel selection. The
     /// default preserves the source. Providers run their own passes here,
     /// respecting the source boundary and the caller's constraints. When

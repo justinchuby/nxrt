@@ -2335,6 +2335,10 @@ impl Kernel for Projection {
 }
 
 impl ExecutionProvider for MixedPrecisionProvider {
+    fn prepare_required_graph(&self, graph: &mut nxrt_ir::Graph) -> Result<()> {
+        nxrt_ep_ops::optimize::require_current_opset(graph)
+    }
+
     fn name(&self) -> &str {
         "ane-mixed"
     }

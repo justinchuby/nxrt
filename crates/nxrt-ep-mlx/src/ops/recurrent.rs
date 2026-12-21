@@ -13,8 +13,8 @@
 
 use crate::engine::{MlxError, NodeDesc, Src, TranslationContext};
 use crate::registry::{
-    ClaimPredicate, ClaimResult, K_ANY_OPSET, NodeView, OpHandler, OpRegistration, OpRegistry,
-    is_float64, is_mlx_cpu_float,
+    ClaimPredicate, ClaimResult, NodeView, OpHandler, OpRegistration, OpRegistry, is_float64,
+    is_mlx_cpu_float,
 };
 use crate::sys::mlx;
 use crate::{deny, require};
@@ -978,10 +978,8 @@ fn shape_keyed(
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type,
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler,
             claim,
         },

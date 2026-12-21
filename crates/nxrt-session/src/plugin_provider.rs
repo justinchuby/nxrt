@@ -422,6 +422,17 @@ impl nxrt_ep_api::Kernel for TensorBodyKernel {
 }
 
 impl ExecutionProvider for PluginExecutionProvider {
+    fn prepare_required_graph(&self, graph: &mut Graph) -> nxrt_ep_api::Result<()> {
+        let capabilities = self.identity.library()?.extension_capabilities();
+        if capabilities & nxrt_ep_api::abi::extensions::CAP_REQUIRES_ONNX_29 == 0 {
+            return Ok(());
+        }
+        onnx_std::pipeline::require_current_opset(graph).map_err(|source| EpError::Backend {
+            operation: "convert graph to the plugin's required ONNX opset before placement",
+            source: Box::new(source),
+        })
+    }
+
     fn weight_delivery(&self, node: &Node, opset: u64) -> nxrt_ep_api::NodeWeightDelivery {
         if is_plugin_fused(node) {
             nxrt_ep_api::NodeWeightDelivery::Resident

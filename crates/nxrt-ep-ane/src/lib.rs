@@ -42,6 +42,10 @@ pub fn engine_count() -> Result<std::num::NonZeroUsize> {
 const HOST_ONLY: &str = "ANE graph kernels require caller-provided host tensors; use the host allocator for partition I/O";
 
 impl ExecutionProvider for AneExecutionProvider {
+    fn prepare_required_graph(&self, graph: &mut nxrt_ir::Graph) -> Result<()> {
+        nxrt_ep_ops::optimize::require_current_opset(graph)
+    }
+
     fn name(&self) -> &str {
         "ane"
     }
@@ -356,3 +360,24 @@ impl Partition {
     }
 }
 pub mod prefill;
+
+/// Native normalizes the standard domain before passing us a graph.
+///
+/// # Safety
+/// The caller provides a writable extension table and error buffer per the V1 ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
+    out: *mut nxrt_ep_api::abi::extensions::NxrtEpExtensionsV1,
+    error_buf: *mut std::ffi::c_char,
+    error_capacity: usize,
+) -> i32 {
+    use nxrt_ep_api::abi::extensions::{
+        CAP_REQUIRES_ONNX_29, NxrtEpExtensionsV1, respond_extensions_v1,
+    };
+    let table = NxrtEpExtensionsV1 {
+        capabilities: CAP_REQUIRES_ONNX_29,
+        ..Default::default()
+    };
+    // SAFETY: the caller supplies both buffers under the negotiated V1 contract.
+    unsafe { respond_extensions_v1(out, error_buf, error_capacity, table) }
+}

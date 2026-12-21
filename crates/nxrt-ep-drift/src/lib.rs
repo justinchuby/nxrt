@@ -1052,6 +1052,10 @@ fn region_defaults() -> onnx_std::canonical::Canonicalization {
 }
 
 impl ExecutionProvider for DriftProvider {
+    fn prepare_required_graph(&self, graph: &mut nxrt_ir::Graph) -> Result<()> {
+        nxrt_ep_ops::optimize::require_current_opset(graph)
+    }
+
     fn name(&self) -> &str {
         "ml_drift"
     }
@@ -2944,7 +2948,9 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
         respond_extensions_v1,
     };
     let table = NxrtEpExtensionsV1 {
-        capabilities: CAP_RETAIN_MODEL_FUNCTION_V1 | CAP_SHARED_TENSOR_ALLOCATOR_V1,
+        capabilities: CAP_RETAIN_MODEL_FUNCTION_V1
+            | CAP_SHARED_TENSOR_ALLOCATOR_V1
+            | nxrt_ep_api::abi::extensions::CAP_REQUIRES_ONNX_29,
         retain_model_function: Some(nxrt_plugin_retain_model_function),
         get_shared_tensor_allocator: Some(shared_tensor::nxrt_get_shared_tensor_allocator),
         ..NxrtEpExtensionsV1::default()

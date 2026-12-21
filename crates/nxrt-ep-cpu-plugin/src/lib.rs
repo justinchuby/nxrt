@@ -243,7 +243,10 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
             out,
             error_buf,
             error_capacity,
-            NxrtEpExtensionsV1::default(),
+            NxrtEpExtensionsV1 {
+                capabilities: nxrt_ep_api::abi::extensions::CAP_REQUIRES_ONNX_29,
+                ..Default::default()
+            },
         )
     }
 }

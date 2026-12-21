@@ -18,7 +18,7 @@ extern "C" {
  *
  * Fail-closed rules:
  *  - Unknown capability bits outside NXRT_EP_EXT_CAP_KNOWN_MASK are rejected.
- *  - Every advertised capability bit MUST have a non-NULL callback pointer.
+ *  - Every advertised callback capability bit MUST have a non-NULL callback pointer.
  *  - Future minor extensions append trailing fields gated by struct_size.
  */
 
@@ -38,7 +38,9 @@ extern "C" {
 #define NXRT_EP_EXT_CAP_DEVICE_GRAPH_V1 (1ULL << 10)
 #define NXRT_EP_EXT_CAP_CREATE_CONFIGURED_FACTORY_V1 (1ULL << 11)
 #define NXRT_EP_EXT_CAP_DEVICE_RUNTIME_V1 (1ULL << 12)
-#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 13) - 1ULL)
+/* Declarative. Native converts the standard ONNX domain to opset 29 before discovery. */
+#define NXRT_EP_EXT_CAP_REQUIRES_ONNX_29 (1ULL << 13)
+#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 14) - 1ULL)
 
 struct OrtApiBase;
 struct OrtEpFactory;

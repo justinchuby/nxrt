@@ -441,6 +441,15 @@ fn build_graph(
     let mut nodes = Vec::with_capacity(order.len());
     for id in order {
         let metadata = &snapshot.nodes[&id];
+        if metadata.domain.is_empty() && metadata.since_version != nxrt_ir::TARGET_ONNX_OPSET as i32
+        {
+            return Err(format!(
+                "MLX cannot lower {}-{} before required ONNX conversion. Prepare this graph and nested bodies at opset {}",
+                metadata.op_type,
+                metadata.since_version,
+                nxrt_ir::TARGET_ONNX_OPSET
+            ));
+        }
         let raw = sidecars.nodes[&id];
         let view = NodeView::new(api, raw);
         let mut node = NodeDesc::new(
@@ -1165,7 +1174,7 @@ mod tests {
         let mut node = NodeDesc::new(
             op_type.to_string(),
             String::new(),
-            13,
+            29,
             crate::registry::CompileShapeSafety::Shapeless,
         );
         node.inputs = inputs;

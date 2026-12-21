@@ -691,6 +691,10 @@ fn specialized_gguf_node(op: &Node) -> Option<(Node, u64)> {
 }
 
 impl ExecutionProvider for CpuExecutionProvider {
+    fn prepare_required_graph(&self, graph: &mut nxrt_ir::Graph) -> Result<()> {
+        nxrt_ep_ops::optimize::require_current_opset(graph)
+    }
+
     fn optimize_graph(
         &self,
         graph: &mut nxrt_ir::Graph,

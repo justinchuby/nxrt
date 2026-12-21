@@ -33,6 +33,32 @@ pub enum PreparationError {
 use PreparationError::Incompatible;
 type Result<T> = std::result::Result<T, PreparationError>;
 
+/// Normalize a provider's private standard ONNX graph, including nested
+/// control flow, local overrides and function bodies. This is independent
+/// of optional optimization. Never publish a partially converted candidate.
+pub fn require_current_opset(graph: &mut Graph) -> std::result::Result<(), ConvertError> {
+    let domain = OpsetDomain::Standard;
+    if !has_opset_domain_nodes(graph, domain) {
+        return Ok(());
+    }
+    static CONVERTER: std::sync::LazyLock<VersionConverter> = std::sync::LazyLock::new(|| {
+        let mut converter = VersionConverter::for_runtime();
+        converter.inline_adapter_literals = true;
+        converter
+    });
+    let (candidate, report) =
+        CONVERTER.convert_domain_graph_candidate(graph, domain, domain.latest())?;
+    if !report.is_success() {
+        return Err(ConvertError::Rejected {
+            diagnostics: report.diagnostics(),
+        });
+    }
+    if let Some(candidate) = candidate {
+        *graph = candidate;
+    }
+    Ok(())
+}
+
 /// The full source region and its stable SSA boundary in this scope.
 /// Immutable initializer data is internal to the compiler.
 #[derive(Debug, PartialEq, Eq)]

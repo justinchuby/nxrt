@@ -14,9 +14,7 @@
 use std::os::raw::{c_char, c_void};
 
 use crate::engine::{MlxError, NodeDesc, Src, TranslationContext};
-use crate::registry::{
-    ClaimResult, K_ANY_OPSET, NodeView, OpRegistration, OpRegistry, is_mlx_float,
-};
+use crate::registry::{ClaimResult, NodeView, OpRegistration, OpRegistry, is_mlx_float};
 use crate::sys::mlx;
 use crate::{deny, require};
 
@@ -1284,11 +1282,7 @@ fn pool_op(ctx: &mut TranslationContext, n: &NodeDesc, average: bool) -> Result<
     let padded = pad_spatial(ctx, x, &geometry.materialized_pads(), pv)?;
     let windows = sliding_windows(ctx, padded, &geometry)?;
     let out = if lp {
-        let p = if n.since_version == 1 {
-            n.floats.get("p").copied().unwrap_or(2.0)
-        } else {
-            n.ints.get("p").copied().unwrap_or(2) as f32
-        };
+        let p = { n.ints.get("p").copied().unwrap_or(2) as f32 };
         let a = abs_(ctx, windows)?;
         let ps = ctx.scalar_f32(p);
         let mut powered = power(ctx, a, ps)?;
@@ -1977,11 +1971,6 @@ fn pool_claim(node: &NodeView, average: bool) -> ClaimResult {
         crate::registry::ort_dtype_name(out.dtype)
     );
     require!(
-        (x.dtype != 16 || node.since_version() >= 22)
-            && (!matches!(x.dtype, 2 | 3) || node.since_version() >= 12),
-        "input dtype is unavailable in this Pool schema version"
-    );
-    require!(
         (3..=5).contains(&x.shape.len()),
         "Pool requires 1-3 spatial dimensions (got input rank {})",
         x.shape.len()
@@ -2069,11 +2058,6 @@ fn pool_claim(node: &NodeView, average: bool) -> ClaimResult {
                     .is_some(),
                 "MaxPool flattened indices exceed int64"
             );
-        }
-    } else {
-        if node.since_version() == 1 {
-            let p = node.float_attr("p", 2.0);
-            require!(p.is_finite(), "LpPool p must be finite");
         }
     }
     let mut expected = x.shape[..2].to_vec();
@@ -2196,10 +2180,8 @@ fn shapeless(
 ) {
     registry.register_shapeless(OpRegistration {
         semantic_state: crate::registry::SemanticState::Stateless,
-        domain: "",
+        domain: crate::registry::OpDomain::Onnx,
         op_type,
-        min_opset: K_ANY_OPSET,
-        max_opset: K_ANY_OPSET,
         handler,
         claim,
     });
@@ -2215,10 +2197,8 @@ fn shape_keyed(
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type,
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler,
             claim,
         },
@@ -2230,10 +2210,8 @@ pub fn register_conv(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "Conv",
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler: conv_op,
             claim: conv_claim,
         },
@@ -2252,10 +2230,8 @@ pub fn register_conv(registry: &mut OpRegistry) {
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "DeformConv",
-            min_opset: 19,
-            max_opset: K_ANY_OPSET,
             handler: deform_conv_op,
             claim: deform_conv_claim,
         },

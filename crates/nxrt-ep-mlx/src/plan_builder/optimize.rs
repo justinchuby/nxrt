@@ -82,7 +82,7 @@ fn candidate(
             .any(|v| v.type_kind != ValueTypeKind::Tensor)
         || source.nodes.values().any(|node| {
             !node.domain.is_empty()
-                || node.since_version <= 0
+                || node.since_version != nxrt_ir::TARGET_ONNX_OPSET as i32
                 || matches!(
                     node.op_type.as_str(),
                     "RandomNormal"
@@ -118,11 +118,7 @@ fn candidate(
         if node_uses_float64(&view) {
             return None;
         }
-        let imported = graph.opset_import(&metadata.domain)?;
         let mut node = graph.node_mut(id);
-        if imported != metadata.since_version as u64 {
-            node.set_version(Some(metadata.since_version.into()));
-        }
         let count = view.num_attributes()?;
         if count != 0 {
             let mut desc = NodeDesc::new(
@@ -225,8 +221,18 @@ mod tests {
     }
 
     #[test]
-    fn declined_plan_retains_source_revision_attributes_and_slots() {
-        with_ort_graph(&fixture(), |api, raw| {
+    fn declined_fusion_keeps_converted_slots_and_never_lowers_old_axes() {
+        let mut graph = fixture();
+        with_ort_graph(&graph, |api, raw| {
+            // SAFETY: both captures stay within the projection lifetime.
+            let source = unsafe { OrtGraphSnapshot::from_ort(api, raw) }.unwrap();
+            let bindings =
+                unsafe { GraphSidecars::capture(api, raw, &source, &HashMap::new()) }.unwrap();
+            assert!(candidate(api, &source, &bindings).is_none());
+        })
+        .unwrap();
+        nxrt_ep_ops::optimize::require_current_opset(&mut graph).unwrap();
+        with_ort_graph(&graph, |api, raw| {
             // SAFETY: both reads are scoped to the local projection.
             let source = unsafe { OrtGraphSnapshot::from_ort(api, raw) }.unwrap();
             let bindings =
@@ -246,10 +252,10 @@ mod tests {
             assert!(attempted && result.is_none());
             let original = candidate(api, &source, &bindings).unwrap();
             let expand = original.nodes().values().next().unwrap();
-            assert_eq!(original.effective_opset(expand), Some(11));
-            assert_eq!(expand.attr("axes").unwrap().as_ints().unwrap(), &[0]);
-            assert_eq!(source.nodes.values().next().unwrap().input_slots.len(), 1);
-            assert!(bindings.initializers.is_empty());
+            assert_eq!(original.effective_opset(expand), Some(29));
+            assert!(expand.attr("axes").is_none());
+            assert_eq!(source.nodes.values().next().unwrap().input_slots.len(), 2);
+            assert_eq!(bindings.initializers.len(), 1);
         })
         .unwrap();
     }
