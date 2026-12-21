@@ -1,3 +1,5 @@
+use nxrt_metadata::ShapeRecurrence;
+
 // Authored finite matrices make the optional-stage residual formula independent
 // and explicit. This tests stage/ABI semantics, not a replacement attention oracle.
 fn set(f: &mut oracle::Fixture, name: String, shape: &[usize], values: Vec<f32>) {
@@ -290,7 +292,7 @@ fn canonical_seed_contracts(
     assert_eq!(actual.sequence_axis, previous.sequence_axis);
     assert_eq!(actual.layout, previous.layout);
     assert_eq!(actual.aliasing, previous.aliasing);
-    use nxrt_metadata::{ShapeRecurrence, StateReuse, StateUpdate, state_plan::resolve_state_plan};
+    use nxrt_metadata::{StateReuse, StateUpdate, state_plan::resolve_state_plan};
     assert_eq!(actual.update, Some(StateUpdate::Append));
     assert!(previous.update.is_none());
     let typed_plan = resolve_state_plan(&typed_workflow);
