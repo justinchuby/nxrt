@@ -169,7 +169,7 @@ pub(super) fn emit(
     let src = format!(
         r#"
 MAIN_FUNCTION($0) {{
-  device const {elem}* x = reinterpret_cast<device const {elem}*>(args.x.GetHandle());
+  device const packed_ushort4* x = reinterpret_cast<device const packed_ushort4*>(args.x.GetHandle());
   device const uint* w = reinterpret_cast<device const uint*>(args.words.GetHandle());
   device const {elem}* scales = reinterpret_cast<device const {elem}*>(args.scales.GetHandle());
   device const {elem}* offsets = reinterpret_cast<device const {elem}*>(args.offsets.GetHandle());
@@ -182,13 +182,23 @@ MAIN_FUNCTION($0) {{
     uint word_bits = w[col * {words}u + j];
     uint group = (col * {words}u + j) / {group_words}u;
     float scale = float(scales[group]), offset = float(offsets[group]);
+    // Packed vectors require only scalar alignment. Each complete word
+    // consumes 4, 8 or 16 contiguous activations per live row.
+    {elem}4 block[{tile}][{per_word} / 4];
+    for (uint r = 0; r < {tile}u; ++r) {{
+      if (first + r < {rows}u) {{
+        uint start = ((first+r)*{k}u + j*{per_word}u) / 4u;
+        for (uint v = 0; v < {per_word}u / 4u; ++v)
+          block[r][v] = as_type<{elem}4>(ushort4(x[start+v]));
+      }}
+    }}
     for (uint d = 0; d < {per_word}u; ++d) {{
       float code = float((word_bits >> (d * {bits}u)) & {mask}u);
       {multiply}
       float weight = float({elem}(float(scaled) + offset));
       for (uint r = 0; r < {tile}u; ++r) {{
         if (first + r < {rows}u)
-          acc[r] = fma(float(x[(first+r)*{k}u+j*{per_word}u+d]), weight, acc[r]);
+          acc[r] = fma(float(block[r][d/4u][d%4u]), weight, acc[r]);
       }}
     }}
   }}
@@ -305,9 +315,8 @@ fn rounded_product(elem: &str) -> &'static str {
     // Metal fast math can contract the low-precision product and offset.
     // Materialize the round-to-nearest-even boundary before applying Add.
     if elem == "bfloat" {
-        r#"uint raw = as_type<uint>(code * scale);
-           uint rounded = (raw + 0x7fffu + ((raw >> 16) & 1u)) & 0xffff0000u;
-           float scaled = as_type<float>((raw & 0x7fffffffu) > 0x7f800000u ? 0x7fc00000u : rounded);"#
+        r#"ushort raw = as_type<ushort>(bfloat(code * scale));
+           bfloat scaled = as_type<bfloat>(ushort((raw & 0x7fffu) > 0x7f80u ? 0x7fc0u : raw));"#
     } else {
         r#"ushort raw = as_type<ushort>(half(code * scale));
            half scaled = as_type<half>(ushort((raw & 0x7fffu) > 0x7c00u ? 0x7e00u : raw));"#
@@ -611,13 +620,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn one_shader_consumes_packed_words_for_decode_and_prefill() -> anyhow::Result<()> {
-        for (rows, cols) in [(1, 5), (7, 5), (33, 37)] {
-            crate::drift::tests::assert_single_shader(&projection(
-                DataType::BFloat16,
-                rows,
-                cols,
-                4,
-            ))?;
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            for bits in [2, 4, 8] {
+                for (rows, cols) in [(1, 5), (3, 7), (7, 5), (33, 37)] {
+                    crate::drift::tests::assert_single_shader(&projection(
+                        dtype, rows, cols, bits,
+                    ))?;
+                }
+            }
         }
         Ok(())
     }
@@ -741,7 +751,13 @@ mod tests {
             for bits in [2, 4, 8] {
                 // The non-dyadic scale cases distinguish ONNX Mul then Add
                 // from a contracted multiply-add on both execution paths.
-                for (m, n, denominator) in [(1, 5, 64.), (7, 5, 61.), (33, 37, 64.), (9, 17, 61.)] {
+                for (m, n, denominator) in [
+                    (1, 5, 64.),
+                    (3, 7, 61.),
+                    (7, 5, 61.),
+                    (33, 37, 64.),
+                    (9, 17, 61.),
+                ] {
                     let g = projection(dtype, m, n, bits);
                     let mut kernel = prepare_graph_kernel(
                         Device::open_device(backend.primitive_api.clone(), 0)?,
