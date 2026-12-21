@@ -1,0 +1,505 @@
+//! Validate portable model products after graph construction and source admission.
+//! Owners are supplied by the caller; assembly never opens a file or runs a graph.
+use std::{collections::BTreeMap, sync::Arc};
+
+use nxrt_ir::graph_rewrite::InitializerResolver;
+use nxrt_ir::{Attribute, DataType, Dim, Graph, TensorBytes, ValueId, WeightRef};
+use nxrt_metadata::{
+    BatchLayout, ComponentImplementation, InferenceMetadata, TensorContract, TensorDimension,
+    WorkflowInputSource, WorkflowSpec,
+};
+
+use crate::{MobiusError, Result, component::ComponentArtifact, io::dtype_name};
+
+fn invalid(detail: impl std::fmt::Display) -> MobiusError {
+    MobiusError::InvalidArgument(format!(
+        "assemble portable model: {detail}; reconcile the final graphs, declarations and admitted owners"
+    ))
+}
+
+/// One component with the original immutable initializer owner retained.
+pub struct ModelComponent<W> {
+    component: ComponentArtifact,
+    weights: Arc<W>,
+}
+
+impl<W> ModelComponent<W> {
+    pub fn component(&self) -> &ComponentArtifact {
+        &self.component
+    }
+
+    pub fn weights(&self) -> &Arc<W> {
+        &self.weights
+    }
+
+    pub fn into_parts(self) -> (ComponentArtifact, Arc<W>) {
+        (self.component, self.weights)
+    }
+}
+
+enum Components<W> {
+    Single(String, Box<ModelComponent<W>>),
+    Multiple(BTreeMap<String, ModelComponent<W>>),
+}
+
+/// A final graph (or a named set of components), admitted backing and one
+/// canonical metadata contract. Materializers consume or borrow this product.
+pub struct ModelArtifact<W> {
+    components: Components<W>,
+    metadata: Option<InferenceMetadata>,
+    assets: BTreeMap<String, TensorBytes>,
+}
+
+impl<W> ModelArtifact<W> {
+    pub fn single(&self) -> Option<&ModelComponent<W>> {
+        match &self.components {
+            Components::Single(_, component) => Some(component),
+            Components::Multiple(_) => None,
+        }
+    }
+
+    pub fn component(&self, id: &str) -> Option<&ModelComponent<W>> {
+        match &self.components {
+            Components::Single(name, component) => (name == id).then_some(component),
+            Components::Multiple(components) => components.get(id),
+        }
+    }
+
+    pub fn components(&self) -> impl Iterator<Item = (&str, &ModelComponent<W>)> {
+        let (single, multiple) = match &self.components {
+            Components::Single(name, component) => {
+                (Some((name.as_str(), component.as_ref())), None)
+            }
+            Components::Multiple(components) => (None, Some(components.iter())),
+        };
+        single.into_iter().chain(
+            multiple
+                .into_iter()
+                .flatten()
+                .map(|(name, component)| (name.as_str(), component)),
+        )
+    }
+
+    pub fn metadata(&self) -> Option<&InferenceMetadata> {
+        self.metadata.as_ref()
+    }
+
+    pub fn assets(&self) -> &BTreeMap<String, TensorBytes> {
+        &self.assets
+    }
+
+    /// Consume the natural single-graph representation without cloning any graph.
+    pub fn into_single(self) -> Result<(ModelComponent<W>, Option<InferenceMetadata>)> {
+        match self.components {
+            Components::Single(_, component) if self.assets.is_empty() => {
+                Ok((*component, self.metadata))
+            }
+            _ => Err(invalid(
+                "cannot extract a single graph from a composite product or discard its assets",
+            )),
+        }
+    }
+}
+
+/// Construction-time declarations. Call `finish` after the last graph rewrite.
+pub struct ModelAssembly<W> {
+    components: Components<W>,
+    metadata: Option<InferenceMetadata>,
+    assets: BTreeMap<String, TensorBytes>,
+}
+
+impl<W: InitializerResolver> ModelAssembly<W> {
+    pub fn new(name: impl Into<String>, component: ComponentArtifact, weights: Arc<W>) -> Self {
+        Self {
+            components: Components::Single(
+                name.into(),
+                Box::new(ModelComponent { component, weights }),
+            ),
+            metadata: None,
+            assets: BTreeMap::new(),
+        }
+    }
+
+    pub fn component(
+        mut self,
+        name: impl Into<String>,
+        component: ComponentArtifact,
+        weights: Arc<W>,
+    ) -> Result<Self> {
+        let name = name.into();
+        let entry = ModelComponent { component, weights };
+        self.components = match self.components {
+            Components::Single(first, original) if first != name => {
+                Components::Multiple(BTreeMap::from([(first, *original), (name, entry)]))
+            }
+            Components::Multiple(mut components) if !components.contains_key(&name) => {
+                components.insert(name, entry);
+                Components::Multiple(components)
+            }
+            _ => return Err(invalid(format_args!("duplicate component {name:?}"))),
+        };
+        Ok(self)
+    }
+
+    pub fn asset(mut self, name: impl Into<String>, bytes: TensorBytes) -> Result<Self> {
+        let name = name.into();
+        if name.is_empty() || self.assets.insert(name.clone(), bytes).is_some() {
+            return Err(invalid(format_args!(
+                "empty or duplicate asset identifier {name:?}"
+            )));
+        }
+        Ok(self)
+    }
+
+    pub fn metadata(mut self, metadata: InferenceMetadata) -> Result<Self> {
+        if self.metadata.replace(metadata).is_some() {
+            return Err(invalid(
+                "multiple metadata declarations; supply one canonical contract",
+            ));
+        }
+        Ok(self)
+    }
+
+    pub fn finish(self) -> Result<ModelArtifact<W>> {
+        let Self {
+            components,
+            metadata,
+            assets,
+        } = self;
+        let finish = |entries: &[(&str, &ModelComponent<W>)]| -> Result<_> {
+            for &(id, entry) in entries {
+                if id.is_empty() {
+                    return Err(invalid("empty component identifier"));
+                }
+                validate_initializers(id, entry.component.graph(), entry.weights.as_ref())?;
+                entry.component.validate_local_contract(id)?;
+            }
+            let metadata = metadata
+                .map(|metadata| {
+                    finalize_metadata(
+                        metadata,
+                        entries
+                            .iter()
+                            .map(|(id, entry)| (*id, entry.component.graph())),
+                        |asset| assets.contains_key(asset),
+                    )
+                })
+                .transpose()?;
+            if let Some(pipeline) = metadata.as_ref().and_then(|meta| meta.pipeline.as_ref()) {
+                for (id, entry) in entries {
+                    entry.component.reconcile_workflow(id, &pipeline.workflow)?;
+                }
+            } else if entries.len() > 1 {
+                return Err(invalid(
+                    "multiple components require an explicit workflow connecting their roles",
+                ));
+            }
+            Ok(metadata)
+        };
+        let metadata = match &components {
+            Components::Single(name, component) => finish(&[(name, component)])?,
+            Components::Multiple(components) => finish(
+                &components
+                    .iter()
+                    .map(|(id, c)| (id.as_str(), c))
+                    .collect::<Vec<_>>(),
+            )?,
+        };
+        Ok(ModelArtifact {
+            components,
+            metadata,
+            assets,
+        })
+    }
+}
+
+fn validate_initializers(id: &str, graph: &Graph, owner: &impl InitializerResolver) -> Result<()> {
+    for (&value, weight) in graph.initializers() {
+        let name = graph
+            .try_value(value)
+            .and_then(|value| value.name.as_deref());
+        match weight {
+            WeightRef::Inline(_) => {}
+            WeightRef::Unresolved { .. } => {
+                return Err(invalid(format_args!(
+                    "component {id:?} initializer {name:?} ({value:?}) has no resolved source; bind the original keyed weight before assembly"
+                )));
+            }
+            WeightRef::External {
+                dtype,
+                dims,
+                path,
+                offset,
+                length,
+            } => {
+                let expected = nxrt_ir::checked_expected_bytes(*dtype, dims);
+                if expected != Some(*length)
+                    || !owner
+                        .retained_bytes(weight)
+                        .is_some_and(|bytes| bytes.len() == *length)
+                {
+                    return Err(invalid(format_args!(
+                        "component {id:?} initializer {name:?} ({value:?}) lacks its exact immutable window in {} at offset {offset}, length {length}, dtype {dtype:?}, shape {dims:?}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+    for child in graph.subgraphs().values() {
+        validate_initializers(id, child, owner)?;
+    }
+    for node in graph.nodes().values() {
+        for attribute in node.attributes.values() {
+            match attribute {
+                Attribute::Graph(child) => validate_initializers(id, child, owner)?,
+                Attribute::Graphs(children) => {
+                    for child in children {
+                        validate_initializers(id, child, owner)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Finalize the canonical schema against actual graph interfaces. Ingress
+/// adapters can call this on borrowed graphs while carrying their own source
+/// admission capabilities; only `ModelAssembly::finish` produces a model with
+/// checked initializer ownership.
+pub fn finalize_metadata<'a>(
+    mut metadata: InferenceMetadata,
+    graphs: impl IntoIterator<Item = (&'a str, &'a Graph)>,
+    has_asset: impl Fn(&str) -> bool,
+) -> Result<InferenceMetadata> {
+    let mut graphs_by_component = BTreeMap::new();
+    for (name, graph) in graphs {
+        if graphs_by_component.insert(name, graph).is_some() {
+            return Err(invalid(format_args!("duplicate component {name:?}")));
+        }
+    }
+    if let Some(pipeline) = metadata.pipeline.as_mut() {
+        pipeline.workflow.expand_state_groups().map_err(invalid)?;
+        for workflow in pipeline.additional_workflows.values_mut() {
+            workflow
+                .expand_state_groups_with_registry(Some(&mut pipeline.workflow.components))
+                .map_err(invalid)?;
+        }
+        if let Some(tokenizer) = metadata
+            .package
+            .as_ref()
+            .and_then(|package| package.tokenizer.as_ref())
+        {
+            for asset in &tokenizer.artifacts {
+                if !has_asset(&asset.location) {
+                    return Err(invalid(format_args!(
+                        "tokenizer requires missing asset {:?}",
+                        asset.location
+                    )));
+                }
+            }
+        }
+        for (name, component) in pipeline.workflow.components.iter() {
+            if matches!(
+                component.implementation,
+                ComponentImplementation::Graph | ComponentImplementation::Onnx { .. }
+            ) {
+                let graph = graphs_by_component.remove(name.as_str()).ok_or_else(|| {
+                    invalid(format_args!(
+                        "workflow component {name:?} has no supplied graph"
+                    ))
+                })?;
+                check_ports(
+                    graph,
+                    name,
+                    graph.inputs(),
+                    &component.ports.inputs,
+                    "input",
+                )?;
+                check_ports(
+                    graph,
+                    name,
+                    graph.outputs(),
+                    &component.ports.outputs,
+                    "output",
+                )?;
+            }
+        }
+        if let Some(name) = graphs_by_component.keys().next() {
+            return Err(invalid(format_args!(
+                "graph component {name:?} is absent from the workflow"
+            )));
+        }
+        check_assets(&pipeline.workflow, &has_asset)?;
+        for workflow in pipeline.additional_workflows.values() {
+            check_assets(workflow, &has_asset)?;
+        }
+    }
+    nxrt_metadata::validate_metadata(&metadata).map_err(|errors| invalid(errors.join("; ")))?;
+    Ok(metadata)
+}
+
+fn check_assets(workflow: &WorkflowSpec, has_asset: &impl Fn(&str) -> bool) -> Result<()> {
+    for (name, input) in &workflow.inputs {
+        if let WorkflowInputSource::Artifact { path } = &input.source
+            && !has_asset(path)
+        {
+            return Err(invalid(format_args!(
+                "workflow input {name:?} requires missing asset {path:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_ports(
+    graph: &Graph,
+    name: &str,
+    ports: &[ValueId],
+    declared: &BTreeMap<String, TensorContract>,
+    direction: &str,
+) -> Result<()> {
+    let mut actual = BTreeMap::new();
+    for &id in ports {
+        let port = graph
+            .try_value(id)
+            .and_then(|v| v.name.as_deref())
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| {
+                invalid(format_args!(
+                    "component {name:?} has an unnamed or absent {direction} {id:?}"
+                ))
+            })?;
+        if actual.insert(port, id).is_some() {
+            return Err(invalid(format_args!(
+                "component {name:?} repeats {direction} port {port:?}"
+            )));
+        }
+    }
+    if !actual
+        .keys()
+        .copied()
+        .eq(declared.keys().map(String::as_str))
+    {
+        return Err(invalid(format_args!(
+            "component {name:?} {direction} inventory disagrees: graph {:?}, declared {:?}",
+            actual.keys(),
+            declared.keys()
+        )));
+    }
+    for (port, id) in actual {
+        check_tensor(
+            graph,
+            id,
+            &declared[port],
+            &format!("{name}.{port} {direction}"),
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_tensor(
+    graph: &Graph,
+    id: ValueId,
+    declared: &TensorContract,
+    label: &str,
+    changing_axis: Option<usize>,
+) -> Result<()> {
+    let value = graph.value(id);
+    let shape = value
+        .tensor_shape()
+        .ok_or_else(|| invalid(format_args!("{label} has no known tensor rank")))?;
+    let dtype = value.tensor_dtype().map(dtype_name);
+    if dtype != Some(declared.dtype.as_str()) || shape.len() != declared.shape.len() {
+        return Err(invalid(format_args!(
+            "{label} graph dtype/rank {dtype:?}/{} disagrees with {} / {}",
+            shape.len(),
+            declared.dtype,
+            declared.shape.len()
+        )));
+    }
+    for (axis, (&actual, expected)) in shape.iter().zip(&declared.shape).enumerate() {
+        if Some(axis) == changing_axis {
+            continue;
+        }
+        if let TensorDimension::Fixed(expected) = *expected {
+            let extent = usize::try_from(expected).ok();
+            let accepts = match actual {
+                Dim::Static(size) => extent == Some(size),
+                Dim::Symbolic(symbol) => extent.is_some_and(|size| {
+                    graph
+                        .symbol_constraints
+                        .get(&symbol)
+                        .is_none_or(|constraint| {
+                            constraint.min.is_none_or(|min| size >= min)
+                                && constraint.max.is_none_or(|max| size <= max)
+                                && constraint
+                                    .divisible_by
+                                    .is_none_or(|n| n != 0 && size % n == 0)
+                        })
+                }),
+            };
+            if !accepts {
+                return Err(invalid(format_args!(
+                    "{label} axis {axis} graph dimension {actual:?} cannot satisfy the declared extent {expected}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Project a graph-scoped tensor port into the canonical schema. Symbol names
+/// live within a graph; callers may declare their cross-component relationships.
+pub fn tensor_contract(
+    graph: &Graph,
+    id: ValueId,
+    batch_layout: BatchLayout,
+) -> Result<TensorContract> {
+    let value = graph
+        .try_value(id)
+        .ok_or_else(|| invalid(format_args!("stale graph tensor {id:?}")))?;
+    let dtype = value
+        .tensor_dtype()
+        .filter(|t| *t != DataType::Undefined)
+        .ok_or_else(|| {
+            invalid(format_args!(
+                "tensor {:?} ({id:?}) has no known dtype",
+                value.name
+            ))
+        })?;
+    let dims = value.tensor_shape().ok_or_else(|| {
+        invalid(format_args!(
+            "tensor {:?} ({id:?}) has no known rank",
+            value.name
+        ))
+    })?;
+    let shape = dims
+        .iter()
+        .map(|dim| match *dim {
+            Dim::Static(size) => i64::try_from(size)
+                .map(TensorDimension::Fixed)
+                .map_err(|_| {
+                    invalid(format_args!(
+                        "tensor {:?} dimension {size} exceeds the metadata range",
+                        value.name
+                    ))
+                }),
+            Dim::Symbolic(symbol) => Ok(graph
+                .symbol_constraints
+                .get(&symbol)
+                .and_then(|constraint| constraint.name.clone())
+                .map_or(TensorDimension::Any, TensorDimension::Symbol)),
+        })
+        .collect::<Result<_>>()?;
+    Ok(TensorContract {
+        dtype: dtype_name(dtype).into(),
+        shape,
+        batch_layout,
+        optional: false,
+        padding: Vec::new(),
+    })
+}

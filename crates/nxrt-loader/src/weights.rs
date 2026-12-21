@@ -236,6 +236,16 @@ fn map_file(
 
 static NEXT_MAPPING_ID: AtomicUsize = AtomicUsize::new(1);
 
+impl nxrt_ir::graph_rewrite::InitializerResolver for WeightStore {
+    fn bytes<'a>(&'a self, weight: &'a WeightRef) -> Option<&'a [u8]> {
+        self.bytes(weight)
+    }
+
+    fn retained_bytes(&self, weight: &WeightRef) -> Option<TensorBytes> {
+        self.retained_bytes(weight)
+    }
+}
+
 impl WeightStore {
     /// Borrow one checked expert range from this store's original live mapping.
     pub fn expert_region_bytes(

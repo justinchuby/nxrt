@@ -1402,6 +1402,50 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
         .state_service
         .groups["recurrent_carry"];
     assert_eq!(h_group.aliasing, StateAliasing::Permitted);
+
+    let disabled = import_pt2_bytes(
+        &bytes,
+        &ImportOptions {
+            metadata_policy: MetadataPolicy::Never,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(disabled.inference_metadata.is_none());
+    assert!(disabled.metadata_json.is_none());
+    assert_eq!(disabled.stateful_io[0].output_name, "state_out_acc");
+    assert!(disabled.initial_state_tensors()[0].1.is_some());
+
+    let conflict = import_pt2_bytes(
+        &bytes,
+        &ImportOptions {
+            state_hints: [
+                (
+                    "acc".into(),
+                    StateHint {
+                        aliasing: Some(StateAliasing::Forbidden),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "state_in_acc".into(),
+                    StateHint {
+                        aliasing: Some(StateAliasing::Permitted),
+                        ..Default::default()
+                    },
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        },
+    );
+    assert!(
+        conflict
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("conflicting hints")
+    );
 }
 
 #[test]

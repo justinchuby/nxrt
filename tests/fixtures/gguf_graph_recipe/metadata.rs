@@ -13,7 +13,7 @@ struct Product {
     decoder: DecoderAbi,
     /// Explicit alignment from the recipe, never guessed from a tensor rank.
     batch_axis: usize,
-    metadata: serde_json::Map<String, serde_json::Value>,
+    metadata: InferenceMetadata,
 }
 
 fn invalid(detail: impl std::fmt::Display) -> MobiusError {
@@ -62,7 +62,7 @@ pub fn render_decoder_metadata_into(
     let written = render_graph_recipe_into(source, facts, max_operations, recipe_scratch)?;
     let product: Product = serde_json::from_slice(&recipe_scratch[..written])
         .map_err(|error| invalid(format_args!("decode companion JSON: {error}")))?;
-    let metadata = nxrt_mobius::metadata::decoder_metadata(
+    let metadata = nxrt_mobius::metadata::declare_decoder_metadata(
         product.decoder,
         product.batch_axis,
         graph,
@@ -76,14 +76,12 @@ pub fn render_decoder_metadata_into(
         storage: output,
         written: 0,
     };
-    serde_json::to_writer(&mut sink, metadata.document()).map_err(|error| {
+    nxrt_metadata::validate_metadata(&metadata).map_err(|errors| invalid(errors.join("; ")))?;
+    serde_json::to_writer(&mut sink, &metadata).map_err(|error| {
         invalid(format_args!(
             "serialize into admitted metadata output: {error}"
         ))
     })?;
     let written = sink.written;
-    let metadata: InferenceMetadata = serde_json::from_slice(&output[..written])
-        .map_err(|error| invalid(format_args!("decode normal inference metadata: {error}")))?;
-    nxrt_metadata::validate_metadata(&metadata).map_err(|errors| invalid(errors.join("; ")))?;
     Ok((metadata, written))
 }

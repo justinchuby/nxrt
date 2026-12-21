@@ -10,73 +10,47 @@ fn invalid(detail: impl std::fmt::Display) -> MobiusError {
         "declared graph metadata product: {detail}; repair its typed decoder contract or source facts"
     ))
 }
-/// A canonical generated document and its validated typed interpretation.
-/// Both are immutable until the caller consumes the product.
-pub struct MetadataProduct {
-    document: serde_json::Value,
-    metadata: InferenceMetadata,
-}
-impl MetadataProduct {
-    pub fn document(&self) -> &serde_json::Value {
-        &self.document
+/// Stop serialization at the configured document bound without allocating
+/// a second JSON buffer. This is an expansion guard, not memory accounting.
+pub fn check_json_size(metadata: &InferenceMetadata, maximum: usize) -> Result<()> {
+    struct LimitedSize {
+        written: usize,
+        maximum: usize,
     }
-    /// Stop serialization at the configured document bound without allocating
-    /// a second JSON buffer. This is an expansion guard, not memory accounting.
-    pub fn check_json_size(&self, maximum: usize) -> Result<()> {
-        struct LimitedSize {
-            written: usize,
-            maximum: usize,
-        }
-        impl std::io::Write for LimitedSize {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                if bytes.len() > self.maximum.saturating_sub(self.written) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::WriteZero,
-                        "constructed metadata exceeds the configured JSON output size",
-                    ));
-                }
-                self.written += bytes.len();
-                Ok(bytes.len())
+    impl std::io::Write for LimitedSize {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.maximum.saturating_sub(self.written) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "constructed metadata exceeds the configured JSON output size",
+                ));
             }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
+            self.written += bytes.len();
+            Ok(bytes.len())
         }
-        serde_json::to_writer(&mut LimitedSize { written: 0, maximum }, &self.document)
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(&mut LimitedSize { written: 0, maximum }, metadata)
             .map_err(|error| invalid(format!(
                 "constructed metadata exceeds metadata_bytes={maximum} or cannot be serialized: {error}; raise the explicit metadata output limit or repair its document"
             )))
-    }
-    pub fn into_metadata(self) -> InferenceMetadata {
-        self.metadata
-    }
 }
-/// Build ordinary executable metadata from the real graph I/O and authored ABI.
-/// This function neither renders templates nor opens a model/weight file.
-/// The caller retains allocation/source authority for construction and execution.
-pub fn decoder_metadata(
+/// Author the canonical decoder workflow from source facts and the actual
+/// graph interface. Finalize it with the graphs and assets before publication.
+pub fn declare_decoder_metadata(
     decoder: DecoderAbi,
     batch_axis: usize,
     graph: &ModelGraphInfo,
     implementation: nxrt_metadata::ComponentImplementation,
-    metadata: serde_json::Map<String, serde_json::Value>,
+    metadata: InferenceMetadata,
     special_tokens: &TokenFacts,
-) -> Result<MetadataProduct> {
-    if special_tokens.eos_token_id.is_empty() {
-        return Err(invalid(
-            "policy.special_tokens.eos_token_id must contain the actual resolved end-of-generation inventory",
-        ));
-    }
-    if metadata.contains_key("pipeline") {
-        return Err(invalid(
-            "decoder contract and pipeline are both present; supply one authoritative ABI",
-        ));
-    }
+) -> Result<InferenceMetadata> {
     let max_sequence_length = metadata
-        .get("model")
-        .and_then(|model| model.get("max_sequence_length"))
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
+        .model
+        .as_ref()
+        .and_then(|model| model.max_sequence_length)
         .filter(|value| *value > 0)
         .ok_or_else(|| {
             invalid("model.max_sequence_length requires a positive platform-sized integer")
@@ -132,24 +106,21 @@ pub fn decoder_metadata(
         },
     )
     .map_err(invalid)?;
-    workflow_metadata(
-        workflow,
+    check_decoder_inventory(
+        &workflow,
         graph,
         nxrt_metadata::decoder_workflow::DECODER_COMPONENT,
-        metadata,
-        special_tokens,
-    )
+    )?;
+    declare_workflow_metadata(workflow, metadata, special_tokens)
 }
-/// Publish a complete authored multi-component workflow against the actual
-/// decoder graph ports. No ONNX path, template graph or fabricated input port.
-pub fn workflow_metadata(
-    mut workflow: nxrt_metadata::WorkflowSpec,
-    graph: &ModelGraphInfo,
-    decoder_component: &str,
-    mut metadata: serde_json::Map<String, serde_json::Value>,
+/// Add a producer's complete workflow and tokenizer facts without making a
+/// second (serialized) source of truth.
+pub fn declare_workflow_metadata(
+    workflow: nxrt_metadata::WorkflowSpec,
+    mut metadata: InferenceMetadata,
     special_tokens: &TokenFacts,
-) -> Result<MetadataProduct> {
-    if special_tokens.eos_token_id.is_empty() || metadata.contains_key("pipeline") {
+) -> Result<InferenceMetadata> {
+    if special_tokens.eos_token_id.is_empty() || metadata.pipeline.is_some() {
         return Err(invalid(
             "complete workflow metadata needs actual EOS facts and no competing pipeline document",
         ));
@@ -157,34 +128,36 @@ pub fn workflow_metadata(
     // The resolved tokenizer facts are the authority for termination. Publish
     // them even when the caller only supplied graph/model facts, and reject a
     // competing inventory rather than silently replacing package declarations.
-    let package = metadata
-        .entry("package")
-        .or_insert_with(|| serde_json::json!({}))
-        .as_object_mut()
-        .ok_or_else(|| invalid("package must be an object containing tokenizer facts"))?;
+    let package = metadata.package.get_or_insert_with(Default::default);
     let tokenizer = package
-        .entry("tokenizer")
-        .or_insert_with(|| serde_json::json!({}))
-        .as_object_mut()
-        .ok_or_else(|| invalid("package.tokenizer must be an object"))?;
-    if let Some(existing) = tokenizer.get("special_tokens") {
-        let declared: TokenFacts = serde_json::from_value(existing.clone()).map_err(|error| {
-            invalid(format!("decode package.tokenizer.special_tokens: {error}"))
-        })?;
-        if declared != *special_tokens {
-            return Err(invalid(format!(
-                "package.tokenizer.special_tokens {declared:?} conflicts with resolved tokenizer facts {special_tokens:?}; retain one actual tokenizer inventory"
-            )));
-        }
-    } else {
-        tokenizer.insert(
-            "special_tokens".into(),
-            serde_json::to_value(special_tokens).map_err(invalid)?,
-        );
+        .tokenizer
+        .get_or_insert_with(|| nxrt_metadata::TokenizerFacts {
+            algorithm: None,
+            vocab_size: None,
+            byte_level: false,
+            artifacts: Vec::new(),
+            special_tokens: None,
+        });
+    if let Some(declared) = &tokenizer.special_tokens
+        && declared != special_tokens
+    {
+        return Err(invalid(format!(
+            "package.tokenizer.special_tokens {declared:?} conflicts with resolved tokenizer facts {special_tokens:?}; retain one actual tokenizer inventory"
+        )));
     }
-    // This renderer authors a new current-schema product, rather than an
-    // offline migration that may retain pre-publication-protocol defaults.
-    let _ = &mut workflow;
+    tokenizer.special_tokens = Some(special_tokens.clone());
+    metadata.pipeline = Some(nxrt_metadata::PipelineSpec {
+        workflow,
+        additional_workflows: BTreeMap::new(),
+    });
+    Ok(metadata)
+}
+
+fn check_decoder_inventory(
+    workflow: &nxrt_metadata::WorkflowSpec,
+    graph: &ModelGraphInfo,
+    decoder_component: &str,
+) -> Result<()> {
     // The canonical builder accepts a partial fact set for offline migration.
     // An executable import has the actual graph and must not invent a missing
     // input or silently omit a graph port from its companion product.
@@ -227,12 +200,7 @@ pub fn workflow_metadata(
             )));
         }
     }
-    metadata.insert("pipeline".into(), serde_json::json!({"workflow": workflow}));
-    let document = serde_json::Value::Object(metadata);
-    let metadata: InferenceMetadata = serde_json::from_value(document.clone())
-        .map_err(|error| invalid(format_args!("decode normal inference metadata: {error}")))?;
-    nxrt_metadata::validate_metadata(&metadata).map_err(|errors| invalid(errors.join("; ")))?;
-    Ok(MetadataProduct { document, metadata })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -276,15 +244,13 @@ mod tests {
             eos_token_id: vec![2],
             ..Default::default()
         };
-        let model = serde_json::json!({
+        let model: InferenceMetadata = serde_json::from_value(serde_json::json!({
             "schema_version": nxrt_metadata::SUPPORTED_SCHEMA_VERSION.to_string(),
             "model": {"max_sequence_length":16}
-        })
-        .as_object()
-        .unwrap()
-        .clone();
+        }))
+        .unwrap();
         let build = |facts| {
-            decoder_metadata(
+            declare_decoder_metadata(
                 abi.clone(),
                 0,
                 &graph,
@@ -295,13 +261,21 @@ mod tests {
         };
         let product = build(model.clone()).unwrap();
         assert_eq!(
-            product.document()["package"]["tokenizer"]["special_tokens"]["eos_token_id"],
-            serde_json::json!([2])
+            product
+                .package
+                .unwrap()
+                .tokenizer
+                .unwrap()
+                .special_tokens
+                .unwrap(),
+            tokens,
         );
         let mut competing = model;
-        competing.insert(
-            "package".into(),
-            serde_json::json!({"tokenizer":{"special_tokens":{"eos_token_id":[3]}}}),
+        competing.package = Some(
+            serde_json::from_value(
+                serde_json::json!({"tokenizer":{"special_tokens":{"eos_token_id":[3]}}}),
+            )
+            .unwrap(),
         );
         let Err(error) = build(competing) else {
             panic!("competing tokenizer inventory was accepted")

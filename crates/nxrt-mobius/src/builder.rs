@@ -394,6 +394,13 @@ impl GraphBuilder {
         self.finish_graph()
     }
 
+    pub(crate) fn parameter_requirements(&self) -> BTreeMap<ValueId, TensorBinding> {
+        self.parameters
+            .values()
+            .map(|(binding, id)| (*id, binding.clone()))
+            .collect()
+    }
+
     pub(crate) fn finish_graph(mut self) -> Result<Graph> {
         if self.graph.outputs().is_empty() {
             return Err(invalid(

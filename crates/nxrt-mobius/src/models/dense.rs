@@ -4169,7 +4169,7 @@ mod tests {
             )
         };
         let model = build(definition())?;
-        let metadata = crate::metadata::decoder_metadata(
+        let metadata = crate::metadata::declare_decoder_metadata(
             model.decoder_abi(),
             0,
             &model.graph_info()?,
@@ -4179,8 +4179,7 @@ mod tests {
                 eos_token_id: vec![2],
                 ..Default::default()
             },
-        )?
-        .into_metadata();
+        )?;
         let group = &metadata
             .decoder_io()
             .expect("authored decoder workflow")

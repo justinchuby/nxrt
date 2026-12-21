@@ -3,6 +3,7 @@
 //! Runtime source mapping and execution stay with the caller's admitted weight
 //! owner. Frontends interpret their source formats before calling Mobius.
 #![forbid(unsafe_code)]
+pub mod assembly;
 pub mod builder;
 pub mod component;
 pub mod functional;

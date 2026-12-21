@@ -411,7 +411,7 @@ fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weigh
                 assert_eq!(port.initializer.as_ref().unwrap().contract.dtype, dtype);
             }
         }
-        let metadata = nxrt_mobius::metadata::decoder_metadata(
+        let metadata = nxrt_mobius::metadata::declare_decoder_metadata(
             built.decoder.clone(),
             0,
             &built.graph_info().unwrap(),
@@ -423,7 +423,6 @@ fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weigh
             },
         )
         .unwrap();
-        let metadata = metadata.into_metadata();
         nxrt_metadata::validate_metadata(&metadata).unwrap();
         let local = &built.decoder.state_groups[2];
         assert_eq!(local.update, Some(nxrt_metadata::StateUpdate::Replace));
