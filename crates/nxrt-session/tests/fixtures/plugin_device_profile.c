@@ -32,7 +32,7 @@ static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
     *pending += 1;
     return NULL;
 }
-static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9; }
+static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10; }
 static OrtStatus *create_stream(OrtEpFactory *factory, const OrtMemoryDevice *device,
                                 const OrtKeyValuePairs *options, OrtSyncStreamImpl **out) {
     struct ResidentStream *stream = calloc(1, sizeof(*stream));
@@ -48,13 +48,13 @@ static OrtStatus *create_stream(OrtEpFactory *factory, const OrtMemoryDevice *de
 }
 
 static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupportInfo *support) {
-    const OrtNode *nodes[2];
+    const OrtNode *nodes[4];
     size_t count;
     OrtStatus *status = api->Graph_GetNumNodes(graph, &count);
     if (status)
         return status;
-    if (count != 2)
-        return api->CreateStatus(ORT_FAIL, "fixture expected two graph nodes");
+    if (count != (mode == 10 ? 4 : 2))
+        return api->CreateStatus(ORT_FAIL, "fixture received the wrong graph node count");
     status = api->Graph_GetNodes(graph, nodes, count);
     if (status)
         return status;
@@ -76,6 +76,44 @@ static OrtStatus *create_state(OrtNodeComputeInfo *info, OrtNodeComputeContext *
 }
 
 static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContext *context) {
+    if (mode == 10) {
+        const OrtValue *input;
+        const void *token, *past;
+        OrtValue *output;
+        void *logits, *hidden, *present, *stream;
+        size_t token_bytes, past_bytes;
+        CHECK(api->KernelContext_GetInput(context, 0, &input));
+        CHECK(api->GetTensorData(input, &token));
+        CHECK(api->GetTensorSizeInBytes(input, &token_bytes));
+        CHECK(api->KernelContext_GetInput(context, 1, &input));
+        CHECK(api->GetTensorData(input, &past));
+        CHECK(api->GetTensorSizeInBytes(input, &past_bytes));
+        CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
+        size_t rows = token_bytes / sizeof(int64_t);
+        size_t prefix = past_bytes / sizeof(float);
+        int64_t id = *(const int64_t *)token;
+        if (!stream || !rows || resident_readbacks != (id == 7 ? 0 : 1) ||
+            (id == 8 ? prefix != 1 || *(const float *)past != 7.f : prefix != 0))
+            return api->CreateStatus(ORT_FAIL, "hidden fixture received incorrect prefix or readback count");
+        const int64_t logits_shape[] = {1, 1};
+        const int64_t hidden_shape[] = {1, (int64_t)rows, 1};
+        const int64_t state_shape[] = {1, (int64_t)(prefix + rows)};
+        CHECK(api->KernelContext_GetOutput(context, 0, logits_shape, 2, &output));
+        CHECK(api->GetTensorMutableData(output, &logits));
+        CHECK(api->KernelContext_GetOutput(context, 1, hidden_shape, 3, &output));
+        CHECK(api->GetTensorMutableData(output, &hidden));
+        CHECK(api->KernelContext_GetOutput(context, 2, state_shape, 2, &output));
+        CHECK(api->GetTensorMutableData(output, &present));
+        memcpy(present, past, past_bytes);
+        for (size_t row = 0; row < rows; ++row) {
+            float value = (float)((const int64_t *)token)[row];
+            ((float *)present)[prefix + row] = value;
+            ((float *)hidden)[row] = value;
+        }
+        *(float *)logits = (float)id;
+        ((struct ResidentStream *)stream)->pending = id == 14 ? NULL : logits;
+        return NULL;
+    }
     if (mode == 8) {
         const OrtValue *input;
         const void *token, *past;
@@ -267,7 +305,7 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
     OrtStatus *status = api->Graph_GetNumNodes(graphs[0], &nodes);
     if (status)
         return status;
-    if (nodes != (mode == 6 ? 1 : 2))
+    if (nodes != (mode == 10 ? 4 : mode == 6 ? 1 : 2))
         return api->CreateStatus(ORT_FAIL, "fixture compiled region had the wrong node count");
     if (mode == 3 || mode == 6) {
         size_t n;
@@ -303,7 +341,7 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
         CHECK(api->GetTensorData(value, &data));
         memcpy(&compiled_weight, data, sizeof(compiled_weight));
     }
-    if (mode == 3 || mode == 4 || mode == 5 || mode == 7 || mode == 8) {
+    if (mode == 3 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 10) {
         copies = 0;
         resident_calls = 0;
         resident_uploads = 0;
@@ -412,9 +450,9 @@ static bool can_copy(const OrtDataTransferImpl *transfer, const OrtMemoryDevice 
                      const OrtMemoryDevice *dst) { return true; }
 static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtValue **dst,
                        OrtSyncStream **streams, size_t count) {
-    if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && mode != 8 && mode != 9 && streams != NULL))
+    if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && mode != 8 && mode != 9 && mode != 10 && streams != NULL))
         return api->CreateStatus(ORT_FAIL, "expected one synchronous boundary copy");
-    if (mode == 5 || mode == 7 || mode == 8 || mode == 9) {
+    if (mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10) {
         if (streams && *streams)
             ++resident_uploads;
         else
@@ -425,7 +463,7 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
     CHECK(api->GetTensorData(src[0], &from));
     CHECK(api->GetTensorMutableData(dst[0], &to));
     size_t bytes = sizeof(float) * (mode == 1 ? 2 : 1);
-    if (mode == 5 || mode == 6 || mode == 7 || mode == 8 || mode == 9)
+    if (mode == 5 || mode == 6 || mode == 7 || mode == 8 || mode == 9 || mode == 10)
         CHECK(api->GetTensorSizeInBytes(src[0], &bytes));
     memcpy(to, from, bytes);
     ++copies;
@@ -490,7 +528,8 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
            name && !strcmp(name, "decoder-disposable") ? 9 :
            name && !strcmp(name, "staged") ? 6 :
            name && !strcmp(name, "explicit-extents") ? 7 :
-           name && !strcmp(name, "decoder-growing") ? 8 : 0;
+           name && !strcmp(name, "decoder-growing") ? 8 :
+           name && !strcmp(name, "decoder-hidden") ? 10 : 0;
     copies = 0;
     *count = capacity ? 1 : 0;
     if (capacity)

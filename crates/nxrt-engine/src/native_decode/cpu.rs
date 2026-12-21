@@ -2411,6 +2411,9 @@ impl NativeDecodeSession {
             "model does not expose a usable per-token hidden-state output; declare hidden_output or EmbeddingOptions::hidden_state_output (available outputs: {:?})",
             self.session.outputs().iter().map(|output| &output.name).collect::<Vec<_>>()
         ))?.to_owned();
+        if self.has_resident_hidden() {
+            return self.resident_embedding_hidden_sequence(token_ids, name);
+        }
         let index = self
             .session
             .outputs()

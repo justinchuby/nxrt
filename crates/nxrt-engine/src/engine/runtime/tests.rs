@@ -680,8 +680,11 @@ fn explicit_cuda_disposable_resident_turns_match_host_control() -> anyhow::Resul
     drop(engine);
     wait_for_bytes(0)
 }
-#[cfg(all(target_os = "linux", feature = "native-cuda"))]
-fn authored_symbolic_resident_package(indexed: bool) -> anyhow::Result<tempfile::TempDir> {
+#[cfg(any(not(feature = "native-cuda"), target_os = "linux"))]
+fn authored_symbolic_resident_package(
+    indexed: bool,
+    hidden: bool,
+) -> anyhow::Result<tempfile::TempDir> {
     use nxrt_metadata::decoder_workflow::{DecoderFacts, decoder_workflow};
     use nxrt_metadata::*;
     let directory = tempfile::tempdir()?;
@@ -699,6 +702,7 @@ fn authored_symbolic_resident_package(indexed: bool) -> anyhow::Result<tempfile:
           node { input: "past_value" input: "rows" output: "next_value" op_type: "Concat" attribute { name: "axis" type: INT i: 2 } }
           node { input: "next_key" output: "total" op_type: "ReduceSum" attribute { name: "axes" type: INTS ints: 1 ints: 2 ints: 3 } attribute { name: "keepdims" type: INT i: 0 } }
           node { input: "total" output: "total_column" op_type: "Unsqueeze" attribute { name: "axes" type: INTS ints: 1 } }
+          HIDDEN_NODES
           LOGITS_NODES
           input { name: "ids" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } dim { dim_param: "query" } } } } }
           INDEXED_INPUTS
@@ -706,9 +710,23 @@ fn authored_symbolic_resident_package(indexed: bool) -> anyhow::Result<tempfile:
           input { name: "past_value" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: 1 } dim { dim_param: "past" } dim { dim_value: 1 } } } } }
           output { name: "logits" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } LOGIT_ROWS dim { dim_value: 2 } } } } }
           output { name: "next_key" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: 1 } dim { dim_param: "present" } dim { dim_value: 1 } } } } }
+          HIDDEN_OUTPUT
           output { name: "next_value" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: 1 } dim { dim_param: "present" } dim { dim_value: 1 } } } } }
         }
     "#;
+    let graph = if hidden {
+        graph.replace("HIDDEN_NODES", r#"
+          node { input: "q" output: "q_sum" op_type: "ReduceSum" attribute { name: "axes" type: INTS ints: 1 } attribute { name: "keepdims" type: INT i: 1 } }
+          node { input: "total_column" input: "q_sum" output: "prior_sum" op_type: "Sub" }
+          node { input: "q" input: "prior_sum" output: "hidden_rows" op_type: "Add" }
+          node { input: "hidden_rows" output: "hidden" op_type: "Unsqueeze" attribute { name: "axes" type: INTS ints: 2 } }
+        "#)
+            .replace("HIDDEN_OUTPUT", r#"output { name: "hidden" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_param: "query" } dim { dim_value: 1 } } } } }"#)
+    } else {
+        graph
+            .replace("HIDDEN_NODES", "")
+            .replace("HIDDEN_OUTPUT", "")
+    };
     let graph = if indexed {
         graph
             .replace("TOKEN_NODES", r#"
@@ -759,6 +777,7 @@ fn authored_symbolic_resident_package(indexed: bool) -> anyhow::Result<tempfile:
         position_ids_input: indexed.then(|| "position_ids".into()),
         logits_indices_input: indexed.then(|| "logits_indices".into()),
         logits_output: Some("logits".into()),
+        hidden_output: hidden.then(|| "hidden".into()),
         state_groups: vec![DecoderStateGroup {
             name: "kv".into(),
             kind: StateKind::FullAttention,
@@ -803,6 +822,22 @@ fn authored_symbolic_resident_package(indexed: bool) -> anyhow::Result<tempfile:
     let mut metadata: InferenceMetadata = serde_yaml::from_reader(std::fs::File::open(
         template.join("inference_metadata.yaml"),
     )?)?;
+    let mut port_contracts = [(
+        "logits".into(),
+        contract(if indexed {
+            vec![fixed(1), TensorDimension::Any, fixed(2)]
+        } else {
+            vec![fixed(1), fixed(2)]
+        }),
+    )]
+    .into_iter()
+    .collect::<std::collections::BTreeMap<_, _>>();
+    if hidden {
+        port_contracts.insert(
+            "hidden".into(),
+            contract(vec![fixed(1), TensorDimension::Any, fixed(1)]),
+        );
+    }
     metadata.pipeline = Some(PipelineSpec {
         workflow: decoder_workflow(
             &io,
@@ -811,15 +846,7 @@ fn authored_symbolic_resident_package(indexed: bool) -> anyhow::Result<tempfile:
             },
             &DecoderFacts {
                 max_sequence_length: Some(16),
-                port_contracts: [(
-                    "logits".into(),
-                    contract(if indexed {
-                        vec![fixed(1), TensorDimension::Any, fixed(2)]
-                    } else {
-                        vec![fixed(1), fixed(2)]
-                    }),
-                )]
-                .into(),
+                port_contracts,
             },
         )?,
         additional_workflows: Default::default(),
@@ -835,18 +862,19 @@ fn authored_symbolic_resident_package(indexed: bool) -> anyhow::Result<tempfile:
 #[test]
 #[ignore = "requires device 0 and the configured CUDA cdylib discoverable by ordinary Engine selection"]
 fn explicit_cuda_symbolic_prefill_commits_chunks_and_restores_prior_owner() -> anyhow::Result<()> {
-    for indexed in [false, true] {
-        check_cuda_symbolic_prefill(indexed)
-            .with_context(|| format!("symbolic prefill with indexed roles = {indexed}"))?;
+    for (indexed, hidden) in [(false, false), (true, false), (true, true)] {
+        check_cuda_symbolic_prefill(indexed, hidden).with_context(|| {
+            format!("symbolic prefill with indexed roles={indexed}, hidden={hidden}")
+        })?;
     }
     Ok(())
 }
 
 #[cfg(all(target_os = "linux", feature = "native-cuda"))]
-fn check_cuda_symbolic_prefill(indexed: bool) -> anyhow::Result<()> {
+fn check_cuda_symbolic_prefill(indexed: bool, hidden: bool) -> anyhow::Result<()> {
     use crate::native_decode::resident::take_prefill_rows;
     use crate::pipeline::{GenerationBoundary, GenerationControl};
-    let package = authored_symbolic_resident_package(indexed)?;
+    let package = authored_symbolic_resident_package(indexed, hidden)?;
     let config = |device| {
         let mut config = EngineConfig {
             native_device: Some(device),
@@ -866,6 +894,11 @@ fn check_cuda_symbolic_prefill(indexed: bool) -> anyhow::Result<()> {
         compiled.graph().nodes().values().next().unwrap().op_type,
         "NativePluginFused"
     );
+    if hidden {
+        let expected = host.embed(&[2, 1, 3])?;
+        assert_eq!(expected, [3.]);
+        assert_eq!(cuda.embed(&[2, 1, 3])?, expected);
+    }
     let id = cuda.create_session()?;
     let host_id = host.create_session()?;
     cuda.native_session
@@ -895,6 +928,27 @@ fn check_cuda_symbolic_prefill(indexed: bool) -> anyhow::Result<()> {
         .resident_decoder_state
         .retirement_probe()
         .context("expected committed append state")?;
+    if hidden {
+        assert_eq!(cuda.embed(&[2])?, [2.]);
+        assert_eq!(cuda.native_session.as_ref().unwrap().current_len(), 5);
+        assert_eq!(cuda.session_token_count(id)?, 6);
+        assert!(!prior());
+        let error = cuda
+            .embed_with_options(
+                &[2],
+                crate::EmbeddingOptions {
+                    hidden_state_output: Some("logits".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("must request the declared hidden output"),
+            "{error:#}"
+        );
+    }
     cuda.native_session
         .as_mut()
         .unwrap()
@@ -946,7 +1000,29 @@ fn check_cuda_symbolic_prefill(indexed: bool) -> anyhow::Result<()> {
         .context("expected committed continuation state")?;
     cuda.close_session(id)?;
     assert!(last());
-    if indexed {
+    if hidden {
+        drop(cuda);
+        drop(host);
+        let path = package.path().join("model.onnx.textproto");
+        let source = std::fs::read_to_string(&path)?;
+        let declared = r#"output { name: "hidden" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_param: "query" } dim { dim_value: 1 } } } } }"#;
+        assert!(source.contains(declared));
+        std::fs::write(
+            &path,
+            source.replace(declared, &declared.replace("dim_value: 1", "dim_value: 2")),
+        )?;
+        let result = Engine::from_dir(
+            package.path(),
+            config(crate::NativeDecodeDevice::Cuda { index: Some(0) }),
+        );
+        let Err(error) = result else {
+            anyhow::bail!("symbolic CUDA admitted hidden width 2 for a width-1 computation");
+        };
+        assert!(
+            format!("{error:#}").contains("declared feature width 2"),
+            "{error:#}"
+        );
+    } else if indexed {
         drop(cuda);
         drop(host);
         let model = package.path().join("model.onnx.textproto");
@@ -975,10 +1051,24 @@ fn check_cuda_symbolic_prefill(indexed: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "native-cuda"))]
+#[test]
+fn authored_hidden_embeddings_keep_the_default_host_path() -> anyhow::Result<()> {
+    let package = authored_symbolic_resident_package(true, true)?;
+    let mut engine = Engine::from_dir(package.path(), EngineConfig::default())?;
+    let decoder = engine
+        .native_session
+        .as_ref()
+        .context("expected Native decoder")?;
+    assert!(!decoder.has_resident_plan());
+    assert_eq!(engine.embed(&[2, 1, 3])?, [3.]);
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", feature = "native-cuda"))]
 #[test]
 fn symbolic_cuda_prefill_authored_package_metadata() -> anyhow::Result<()> {
-    let package = authored_symbolic_resident_package(true)?;
+    let package = authored_symbolic_resident_package(true, false)?;
     let metadata = nxrt_metadata::load_metadata(&package.path().join("inference_metadata.yaml"))?;
     let io = metadata
         .decoder_io()
@@ -1002,9 +1092,9 @@ fn symbolic_cuda_prefill_authored_package_metadata() -> anyhow::Result<()> {
 #[cfg(all(target_os = "linux", feature = "native-cuda"))]
 #[test]
 fn indexed_cuda_prefill_rejects_conflicting_declared_logits_axis() -> anyhow::Result<()> {
-    use crate::engine::load::declared_symbolic_cuda_indexed_logits_shape;
+    use crate::engine::load::declared_symbolic_cuda_outputs;
 
-    let package = authored_symbolic_resident_package(true)?;
+    let package = authored_symbolic_resident_package(true, false)?;
     let metadata = nxrt_metadata::load_metadata(&package.path().join("inference_metadata.yaml"))?;
     let io = metadata
         .decoder_io()
@@ -1012,7 +1102,7 @@ fn indexed_cuda_prefill_rejects_conflicting_declared_logits_axis() -> anyhow::Re
     let model = package.path().join("model.onnx.textproto");
     let source = std::fs::read_to_string(&model)?;
     assert_eq!(
-        declared_symbolic_cuda_indexed_logits_shape(&model, &Default::default(), io)?,
+        declared_symbolic_cuda_outputs(&model, &Default::default(), io)?.indexed_logits,
         Some(vec![
             nxrt_ir::Dim::Static(1),
             nxrt_ir::Dim::Static(1),
@@ -1029,7 +1119,7 @@ fn indexed_cuda_prefill_rejects_conflicting_declared_logits_axis() -> anyhow::Re
                 &format!("dim {{ {incompatible} }} dim {{ dim_value: 2 }}"),
             ),
         )?;
-        let error = declared_symbolic_cuda_indexed_logits_shape(&model, &Default::default(), io)
+        let error = declared_symbolic_cuda_outputs(&model, &Default::default(), io)
             .unwrap_err()
             .to_string();
         assert!(error.contains("logits 'logits' axis 1"), "{error}");
@@ -1038,7 +1128,7 @@ fn indexed_cuda_prefill_rejects_conflicting_declared_logits_axis() -> anyhow::Re
         &model,
         source.replace(r#"dim_param: "present""#, r#"dim_param: "logit_rows""#),
     )?;
-    let error = declared_symbolic_cuda_indexed_logits_shape(&model, &Default::default(), io)
+    let error = declared_symbolic_cuda_outputs(&model, &Default::default(), io)
         .unwrap_err()
         .to_string();
     assert!(
@@ -1053,13 +1143,55 @@ fn indexed_cuda_prefill_rejects_conflicting_declared_logits_axis() -> anyhow::Re
             r#"dim { dim_param: "logit_rows" } dim { dim_param: "logit_rows" }"#,
         ),
     )?;
-    let error = declared_symbolic_cuda_indexed_logits_shape(&model, &Default::default(), io)
+    let error = declared_symbolic_cuda_outputs(&model, &Default::default(), io)
         .unwrap_err()
         .to_string();
     assert!(
         error.contains("fixed positive vocabulary extent"),
         "{error}"
     );
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "native-cuda"))]
+#[test]
+fn symbolic_cuda_declared_hidden_requires_query_aligned_fp32() -> anyhow::Result<()> {
+    use crate::engine::load::{
+        declared_symbolic_cuda_outputs, require_authored_symbolic_cuda_hidden_role,
+    };
+    let package = authored_symbolic_resident_package(true, true)?;
+    let metadata = nxrt_metadata::load_metadata(&package.path().join("inference_metadata.yaml"))?;
+    let io = metadata
+        .decoder_io()
+        .context("expected hidden decoder ABI")?;
+    let model = package.path().join("model.onnx.textproto");
+    let source = std::fs::read_to_string(&model)?;
+    declared_symbolic_cuda_outputs(&model, &Default::default(), io)?;
+    require_authored_symbolic_cuda_hidden_role(&metadata, "hidden")?;
+    let unmarked = authored_symbolic_resident_package(true, false)?;
+    let mut unmarked =
+        nxrt_metadata::load_metadata(&unmarked.path().join("inference_metadata.yaml"))?;
+    unmarked.set_derived_decoder_io(io.clone());
+    let error = require_authored_symbolic_cuda_hidden_role(&unmarked, "hidden").unwrap_err();
+    assert!(
+        error.to_string().contains("requires a HiddenStates role"),
+        "{error:#}"
+    );
+    let hidden = r#"output { name: "hidden" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_param: "query" } dim { dim_value: 1 } } } } }"#;
+    assert!(source.contains(hidden));
+    for invalid in [
+        hidden.replace("elem_type: 1", "elem_type: 10"),
+        hidden.replace(r#"dim_param: "query""#, r#"dim_param: "present""#),
+    ] {
+        std::fs::write(&model, source.replace(hidden, &invalid))?;
+        let error = declared_symbolic_cuda_outputs(&model, &Default::default(), io).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("declare FP32 [1, query, features]"),
+            "{error:#}"
+        );
+    }
     Ok(())
 }
 
