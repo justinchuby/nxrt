@@ -1,5 +1,5 @@
-//! Decode unsigned groupwise affine weights in registers. No floating weight
-//! matrix or per-request staging buffer is needed for the projection.
+//! Decode unsigned groupwise affine weights in registers or threadgroup tiles.
+//! The projection never materializes a full floating-point weight matrix.
 use super::*;
 use nxrt_ir::{
     affine_projection::{self, AffineEmbedding, AffineProjection},
@@ -121,6 +121,29 @@ pub(super) fn emit(
     } else {
         "bfloat"
     };
+    let ports = [c"x", c"words", c"scales", c"offsets"]
+        .into_iter()
+        .zip(&inputs)
+        .collect::<Vec<_>>();
+    let use_matrix = matrix_eligible(rows, n, k, p.group_width)
+        && builder.supports_tensor_ops()?
+        && builder.supports_x_workgroup(128)?
+        && builder.max_workgroup_bytes()? >= 4096;
+    if use_matrix {
+        let source = matrix_shader(geo, p, elem);
+        // SAFETY: one workgroup owns each 32x32 output tile. Bounds mask
+        // both tails and the full depth tiles fit the validated input spans.
+        let result = unsafe {
+            builder.shader(
+                &source,
+                &ports,
+                &[(c"output", tensor(g, p.output)?)],
+                Some([128, rows.div_ceil(32) as u32, n.div_ceil(32) as u32]),
+                Some([128, 1, 1]),
+            )?
+        };
+        return Ok(result[0].clone());
+    }
     let lanes = if subgroup && builder.supports_x_workgroup(32)? {
         32
     } else {
@@ -181,10 +204,6 @@ MAIN_FUNCTION($0) {{
 }}
 "#
     );
-    let ports = [c"x", c"words", c"scales", c"offsets"]
-        .into_iter()
-        .zip(&inputs)
-        .collect::<Vec<_>>();
     // SAFETY: validated full words and group sizes bound every load. A single
     // lane owns each output and initializes the last padding half when needed.
     let result = unsafe {
@@ -199,15 +218,99 @@ MAIN_FUNCTION($0) {{
     Ok(result[0].clone())
 }
 
+fn matrix_eligible(rows: usize, cols: usize, depth: usize, group: usize) -> bool {
+    // Each thread decodes eight consecutive values using one scale/offset.
+    rows >= 8 && cols >= 8 && depth.is_multiple_of(32) && group.is_multiple_of(8)
+}
+
+// Unpack a K tile once for 32 activation rows. The two 16-bit operand
+// tiles and the final FP32 accumulator store reuse the same 4 KiB slab.
+fn matrix_shader(geo: GemmGeometry, p: AffineProjection, elem: &str) -> String {
+    let GemmGeometry {
+        rows,
+        n,
+        k,
+        elements,
+        ..
+    } = geo;
+    let bits = p.bits;
+    let per_word = 32 / bits;
+    let mask = (1 << bits) - 1;
+    let group_width = p.group_width;
+    let multiply = rounded_product(elem);
+    let pad = if elements % 2 == 1 {
+        format!("if (index == {}) y[{elements}] = {elem}(0);", elements - 1)
+    } else {
+        String::new()
+    };
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  device const {elem}* x = reinterpret_cast<device const {elem}*>(args.x.GetHandle());
+  device const uint* w = reinterpret_cast<device const uint*>(args.words.GetHandle());
+  device const {elem}* scales = reinterpret_cast<device const {elem}*>(args.scales.GetHandle());
+  device const {elem}* offsets = reinterpret_cast<device const {elem}*>(args.offsets.GetHandle());
+  device {elem}* y = reinterpret_cast<device {elem}*>(args.output.GetHandle());
+  threadgroup float slab[1024];
+  threadgroup {elem}* a = reinterpret_cast<threadgroup {elem}*>(slab);
+  threadgroup {elem}* b = a + 1024;
+  uint tid = ucl::GetLocalId<0>();
+  uint row0 = ucl::GetGroupId<1>() * 32u, col0 = ucl::GetGroupId<2>() * 32u;
+  uint row = row0 + tid / 4u, col = col0 + tid / 4u;
+  auto lhs = tensor<threadgroup {elem}, dextents<int32_t, 2>, tensor_inline>(a, dextents<int32_t, 2>(32, 32));
+  auto rhs = tensor<threadgroup {elem}, dextents<int32_t, 2>, tensor_inline>(b, dextents<int32_t, 2>(32, 32));
+  mpp::tensor_ops::matmul2d<
+      mpp::tensor_ops::matmul2d_descriptor(32, 32, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+      execution_simdgroups<4>> mm;
+  auto acc = mm.get_destination_cooperative_tensor<decltype(lhs), decltype(rhs), float>();
+  for (int i = 0; i < acc.get_capacity(); ++i) {{
+    if (acc.is_valid_element(i)) acc[i] = 0.0f;
+  }}
+  for (uint base = 0; base < {k}u; base += 32u) {{
+    uint j = base + (tid % 4u) * 8u;
+    uint start = col * {k}u + j;
+    uint group = start / {group_width}u;
+    float scale = col < {n}u ? float(scales[group]) : 0.0f;
+    float offset = col < {n}u ? float(offsets[group]) : 0.0f;
+    #pragma unroll
+    for (uint d = 0; d < 8; ++d) {{
+      uint pos = start + d;
+      uint packed = col < {n}u ? w[pos / {per_word}u] : 0u;
+      float code = float((packed >> ((pos % {per_word}u) * {bits}u)) & {mask}u);
+      {multiply}
+      b[tid * 8u + d] = {elem}(float(scaled) + offset);
+      a[tid * 8u + d] = row < {rows}u ? x[row * {k}u + j + d] : {elem}(0);
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();
+    mm.run(lhs, rhs, acc);
+    ucl::SyncThreads<WorkGroup, Local>();
+  }}
+  auto dst = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(slab, dextents<int32_t, 2>(32, 32));
+  acc.store(dst);
+  ucl::SyncThreads<WorkGroup, Local>();
+  for (uint i = tid; i < 1024; i += 128) {{
+    uint r = row0 + i / 32u, c = col0 + i % 32u;
+    if (r < {rows}u && c < {n}u) {{
+      uint index = r * {n}u + c;
+      y[index] = {elem}(slab[i]);
+      {pad}
+    }}
+  }}
+}}
+"#
+    )
+}
+
 fn rounded_product(elem: &str) -> &'static str {
-    // Metal fast math can contract float(bfloat(code * scale)) + offset.
+    // Metal fast math can contract the low-precision product and offset.
     // Materialize the round-to-nearest-even boundary before applying Add.
     if elem == "bfloat" {
         r#"uint raw = as_type<uint>(code * scale);
            uint rounded = (raw + 0x7fffu + ((raw >> 16) & 1u)) & 0xffff0000u;
            float scaled = as_type<float>((raw & 0x7fffffffu) > 0x7f800000u ? 0x7fc00000u : rounded);"#
     } else {
-        "half scaled = half(code * scale);"
+        r#"ushort raw = as_type<ushort>(half(code * scale));
+           half scaled = as_type<half>(ushort((raw & 0x7fffu) > 0x7c00u ? 0x7e00u : raw));"#
     }
 }
 
@@ -309,12 +412,16 @@ mod tests {
     use nxrt_ir::{Attribute, TensorData, static_shape};
 
     fn graph(dt: DataType, m: usize, bits: usize) -> Graph {
+        projection(dt, m, 5, bits)
+    }
+
+    fn projection(dt: DataType, m: usize, n: usize, bits: usize) -> Graph {
         let mut g = Graph::new();
         g.set_opset_import("", 29);
         let x = g.create_value(dt, static_shape([1, m, 192]));
-        let words = g.create_value(DataType::Uint32, static_shape([5, 3, 64 * bits / 32]));
-        let scales = g.create_value(dt, static_shape([5, 3, 1]));
-        let offsets = g.create_value(dt, static_shape([5, 3, 1]));
+        let words = g.create_value(DataType::Uint32, static_shape([n, 3, 64 * bits / 32]));
+        let scales = g.create_value(dt, static_shape([n, 3, 1]));
+        let offsets = g.create_value(dt, static_shape([n, 3, 1]));
         let count = g.create_value(DataType::Int64, vec![]);
         g.set_initializer(
             count,
@@ -322,10 +429,10 @@ mod tests {
                 TensorData::from_raw(DataType::Int64, vec![], 64i64.to_le_bytes().to_vec()).into(),
             ),
         );
-        let raw = g.create_value(DataType::Uint8, static_shape([5, 3, 64]));
-        let [cast, scaled, sum] = [(); 3].map(|_| g.create_value(dt, static_shape([5, 3, 64])));
-        let flat = g.create_value(dt, static_shape([5, 192]));
-        let out = g.create_value(dt, static_shape([1, m, 5]));
+        let raw = g.create_value(DataType::Uint8, static_shape([n, 3, 64]));
+        let [cast, scaled, sum] = [(); 3].map(|_| g.create_value(dt, static_shape([n, 3, 64])));
+        let flat = g.create_value(dt, static_shape([n, 192]));
+        let out = g.create_value(dt, static_shape([1, m, n]));
         g.set_inputs(vec![x, words, scales, offsets]);
         g.set_outputs(vec![out]);
         for (op, args, value, attr) in [
@@ -490,11 +597,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn matrix_tiles_require_complete_depth_and_aligned_scale_groups() {
+        assert!(!matrix_eligible(1, 128, 192, 64));
+        assert!(!matrix_eligible(7, 128, 192, 64));
+        assert!(!matrix_eligible(32, 7, 192, 64));
+        assert!(!matrix_eligible(32, 128, 176, 16));
+        assert!(!matrix_eligible(32, 128, 192, 12));
+        assert!(matrix_eligible(8, 8, 192, 24));
+        assert!(matrix_eligible(33, 37, 192, 64));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn one_shader_consumes_packed_words_for_decode_and_prefill() -> anyhow::Result<()> {
-        for rows in [1, 7] {
-            crate::drift::tests::assert_single_shader(&graph(DataType::BFloat16, rows, 4))?;
+        for (rows, cols) in [(1, 5), (7, 5), (33, 37)] {
+            crate::drift::tests::assert_single_shader(&projection(
+                DataType::BFloat16,
+                rows,
+                cols,
+                4,
+            ))?;
         }
         Ok(())
     }
@@ -616,8 +739,10 @@ mod tests {
                 }
             };
             for bits in [2, 4, 8] {
-                for m in [1, 7] {
-                    let g = graph(dtype, m, bits);
+                // The non-dyadic scale cases distinguish ONNX Mul then Add
+                // from a contracted multiply-add on both execution paths.
+                for (m, n, denominator) in [(1, 5, 64.), (7, 5, 61.), (33, 37, 64.), (9, 17, 61.)] {
+                    let g = projection(dtype, m, n, bits);
                     let mut kernel = prepare_graph_kernel(
                         Device::open_device(backend.primitive_api.clone(), 0)?,
                         &g,
@@ -630,15 +755,15 @@ mod tests {
                     assert!(kernel.constants[1], "unaligned words must remain resident");
                     let input = |i: usize| ((i * 7 % 11) as f32 - 5.) / 8.;
                     let code = |i: usize| ((i * 3 + i / 7) & ((1 << bits) - 1)) as u32;
-                    let scale = |i: usize| (i % 4 + 1) as f32 / 64.;
+                    let scale = |i: usize| round((i % 4 + 1) as f32 / denominator);
                     let offset = |i: usize| ((i % 7) as f32 - 3.) / 8.;
                     let x = (0..m * 192).map(|i| encode(input(i))).collect::<Vec<_>>();
-                    let mut w = vec![0u32; 5 * 192 * bits / 32];
-                    for i in 0..5 * 192 {
+                    let mut w = vec![0u32; n * 192 * bits / 32];
+                    for i in 0..n * 192 {
                         w[i * bits / 32] |= code(i) << (i * bits % 32);
                     }
-                    let scales = (0..15).map(|i| encode(scale(i))).collect::<Vec<_>>();
-                    let offsets = (0..15).map(|i| encode(offset(i))).collect::<Vec<_>>();
+                    let scales = (0..n * 3).map(|i| encode(scale(i))).collect::<Vec<_>>();
+                    let offsets = (0..n * 3).map(|i| encode(offset(i))).collect::<Vec<_>>();
                     let ptrs = [
                         x.as_ptr().cast(),
                         w.as_ptr().cast(),
@@ -662,25 +787,25 @@ mod tests {
                         })
                         .collect::<Vec<_>>();
                     for _ in 0..2 {
-                        let mut out = vec![0xdead_u16; 5 * m + 1];
+                        let mut out = vec![0xdead_u16; n * m + 1];
                         kernel.execute(
                             &feeds,
                             &mut [TensorMut::new(
                                 DevicePtrMut(out.as_mut_ptr().cast()),
                                 dtype,
-                                &[1, m, 5],
-                                &[(m * 5) as i64, 5, 1],
+                                &[1, m, n],
+                                &[(m * n) as i64, n as i64, 1],
                                 DeviceId::cpu(),
                             )],
                         )?;
-                        for (i, &actual) in out[..m * 5].iter().enumerate() {
+                        for (i, &actual) in out[..m * n].iter().enumerate() {
                             let expected = (0..192)
                                 .map(|k| {
-                                    let j = i % 5 * 192 + k;
+                                    let j = i % n * 192 + k;
                                     let weight = round(
                                         round(code(j) as f32 * scale(j / 64)) + offset(j / 64),
                                     );
-                                    input(i / 5 * 192 + k) * weight
+                                    input(i / n * 192 + k) * weight
                                 })
                                 .sum::<f32>();
                             assert_eq!(
@@ -689,7 +814,7 @@ mod tests {
                                 "{dtype:?} {bits} bits m={m} output {i}"
                             );
                         }
-                        assert_eq!(out[m * 5], 0xdead);
+                        assert_eq!(out[m * n], 0xdead);
                     }
                 }
             }
