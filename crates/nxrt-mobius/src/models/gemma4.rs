@@ -334,6 +334,7 @@ impl Gemma4 {
 
         let mut op = graph.ops();
         let has_shared_kv = self
+            .0
             .layers
             .iter()
             .any(|l| matches!(l.attn.kv, Gemma4KvSource::Shared { .. }));
@@ -410,6 +411,7 @@ impl Gemma4 {
         // output rows (`gemma4.cpp` selects `inp_out_ids` at the same point),
         // so they run on the output-row suffix instead of the whole chunk.
         let prune_after = self
+            .0
             .layers
             .iter()
             .rposition(|l| matches!(l.attn.kv, Gemma4KvSource::Own { .. }))

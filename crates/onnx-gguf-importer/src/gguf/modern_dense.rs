@@ -1035,7 +1035,7 @@ pub(super) fn mrope_sections(index: &GgufIndex<'_>) -> Result<[usize; 3]> {
     }
     let mut sections = [0; 3];
     for (axis, value) in array.iter().enumerate() {
-        let pairs = integer(value?, key)?;
+        let pairs = integer(super::metadata_entry(key, value)?, key)?;
         if let Some(section) = sections.get_mut(axis) {
             *section = pairs;
         } else if pairs != 0 {

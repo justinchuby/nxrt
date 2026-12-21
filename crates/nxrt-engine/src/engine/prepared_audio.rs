@@ -6,6 +6,7 @@ use nxrt_loader::AdmittedGgufGroup;
 use nxrt_metadata::{
     ProfileRequirement, RealtimeInputs, RealtimeMode, RealtimeSelections, RealtimeSpec, TaskProfile,
 };
+use nxrt_mobius::models::decoder::BuiltModel;
 use nxrt_mobius::{
     builder::{Limits, Parameter},
     models::embedding::{EmbeddingAssembler, EmbeddingTask, SequenceAssembly},
@@ -288,7 +289,7 @@ fn projection_region(
 
 pub(super) fn attach(
     imported: &mut PreparedImport,
-    mut decoder: gguf::BuiltModel,
+    mut decoder: BuiltModel,
     metadata_document: serde_json::Value,
     group: &AdmittedGgufGroup<'_>,
     configs: &BTreeMap<String, CompanionModelConfig>,

@@ -322,6 +322,7 @@ impl Lfm3 {
         let fixed_kv = !matches!(profile, CacheProfile::Standard)
             && (1..=131_072).contains(&context)
             && self
+                .0
                 .layers
                 .iter()
                 .any(|l| matches!(&l.mixer, Mixer::Attention(_)));

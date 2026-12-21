@@ -197,7 +197,9 @@ pub(super) fn validate_mtp_pair(target: &GgufIndex<'_>, draft: &GgufIndex<'_>) -
         ));
     }
     for (x, y) in a.iter().zip(b.iter()) {
-        if !matches!((x?, y?), (M::String(x), M::String(y)) if x == y) {
+        let target = super::metadata_entry(key, x)?;
+        let draft = super::metadata_entry(key, y)?;
+        if !matches!((target, draft), (M::String(x), M::String(y)) if x == y) {
             return Err(incompatible(key));
         }
     }

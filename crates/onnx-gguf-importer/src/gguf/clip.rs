@@ -213,7 +213,7 @@ fn rgb(i: &GgufIndex<'_>, key: &str, default: [f32; 3]) -> Result<[f32; 3]> {
         if count == 3 {
             return Err(bad(key, "expected exactly three channels"));
         }
-        values[count] = number(v?, key)?;
+        values[count] = number(super::metadata_entry(key, v)?, key)?;
         count += 1;
     }
     if count == 3 {
@@ -764,7 +764,8 @@ fn resolve_vision(
         None => {}
         Some(M::Array(a)) => {
             for value in a.iter() {
-                feature_layers.push(integer(value?, "clip.vision.feature_layer")?);
+                let key = "clip.vision.feature_layer";
+                feature_layers.push(integer(super::metadata_entry(key, value)?, key)?);
             }
             if feature_layers.is_empty() {
                 return Err(bad(

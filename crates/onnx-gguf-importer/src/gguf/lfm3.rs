@@ -76,7 +76,10 @@ fn dim(n: usize, field: &str) -> Result<usize> {
 
 fn layer_values(index: &GgufIndex<'_>, key: &str, layers: usize) -> Result<Vec<usize>> {
     match index.metadata.get(key) {
-        Some(M::Array(a)) if a.len() == layers => a.iter().map(|v| integer(v?, key)).collect(),
+        Some(M::Array(a)) if a.len() == layers => a
+            .iter()
+            .map(|v| integer(super::metadata_entry(key, v)?, key))
+            .collect(),
         Some(M::Array(a)) => Err(bad(
             key,
             format!(
@@ -184,13 +187,15 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Lf
         Some(M::Array(a)) if a.len() == layers => a
             .iter()
             .enumerate()
-            .map(|(i, entry)| match entry? {
-                M::Bool(local) => Ok(local),
-                _ => Err(bad(
-                    window_key,
-                    format!("layer {i} must be an actual boolean"),
-                )),
-            })
+            .map(
+                |(i, entry)| match super::metadata_entry(window_key, entry)? {
+                    M::Bool(local) => Ok(local),
+                    _ => Err(bad(
+                        window_key,
+                        format!("layer {i} must be an actual boolean"),
+                    )),
+                },
+            )
             .collect::<Result<Vec<_>>>()?,
         _ => return Err(bad(window_key, "supply one boolean per declared block")),
     };

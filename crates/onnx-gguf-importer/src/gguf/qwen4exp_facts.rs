@@ -77,9 +77,10 @@ impl<'i, 'a> Facts<'i, 'a> {
     fn ints(&mut self, key: &str) -> Result<Option<Vec<i64>>> {
         self.take(key)
             .map(|v| match v {
-                M::Array(a) if a.len() <= self.max_array_values => {
-                    a.iter().map(|v| integer(v?, key)).collect()
-                }
+                M::Array(a) if a.len() <= self.max_array_values => a
+                    .iter()
+                    .map(|v| integer(super::metadata_entry(key, v)?, key))
+                    .collect(),
                 M::Array(_) => Err(invalid(
                     key,
                     "array exceeds configured fact-value admission limit",
@@ -100,7 +101,7 @@ impl<'i, 'a> Facts<'i, 'a> {
                 let v = a
                     .iter()
                     .map(|v| {
-                        usize::try_from(integer(v?, key)?)
+                        usize::try_from(integer(super::metadata_entry(key, v)?, key)?)
                             .map_err(|_| invalid(key, "negative layer geometry"))
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -727,13 +728,15 @@ impl Qwen4ExpDefinition {
                 .collect::<Vec<_>>(),
             Some(M::Array(a)) if a.len() == stored && a.len() <= limits.max_array_values => a
                 .iter()
-                .map(|v| match v? {
-                    M::Bool(b) => Ok(b),
-                    _ => Err(invalid(
-                        "attention.recurrent_layers",
-                        "expected actual bool array",
-                    )),
-                })
+                .map(
+                    |v| match super::metadata_entry("qwen4exp.attention.recurrent_layers", v)? {
+                        M::Bool(b) => Ok(b),
+                        _ => Err(invalid(
+                            "attention.recurrent_layers",
+                            "expected actual bool array",
+                        )),
+                    },
+                )
                 .collect::<Result<Vec<_>>>()?,
             Some(M::Array(_)) => {
                 return Err(invalid(

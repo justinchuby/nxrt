@@ -77,7 +77,7 @@ fn schedule(index: &GgufIndex<'_>, prefix: &str, count: usize) -> Result<Vec<boo
         Some(M::Array(a)) if a.len() == count => a
             .iter()
             .enumerate()
-            .map(|(i, v)| match v? {
+            .map(|(i, v)| match super::metadata_entry(&field, v)? {
                 M::Bool(value) => Ok(value),
                 _ => Err(bad(
                     &field,
@@ -355,7 +355,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
         let sections = match index.metadata.get(sections_key.as_str()) {
             Some(M::Array(a)) if matches!(a.len(), 3 | 4) => a
                 .iter()
-                .map(|v| integer(v?, &sections_key))
+                .map(|v| integer(super::metadata_entry(&sections_key, v)?, &sections_key))
                 .collect::<Result<Vec<_>>>()?,
             _ => {
                 return Err(bad(

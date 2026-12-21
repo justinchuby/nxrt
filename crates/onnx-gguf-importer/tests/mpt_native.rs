@@ -86,7 +86,11 @@ fn values_i32(t: &Tensor) -> Vec<i32> {
         .map(|v| i32::from_le_bytes(v.try_into().unwrap()))
         .collect()
 }
-fn cold(source: &AdmittedWeightSource, authored: &MptSource, embeds: bool) -> gguf::BuiltModel {
+fn cold(
+    source: &AdmittedWeightSource,
+    authored: &MptSource,
+    embeds: bool,
+) -> nxrt_mobius::models::decoder::BuiltModel {
     let group = AdmittedGgufGroup::from_sources(
         std::slice::from_ref(source),
         1,

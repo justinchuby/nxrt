@@ -7,16 +7,14 @@ use super::{
 use anyhow::{Context, ensure};
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_loader::{KeyedWeightFile, OnnxLoadLimits};
+use nxrt_mobius::models::decoder::BuiltModel;
 use nxrt_model_io::{
     ChatMessage, ChatRole, ChatTemplate, TemplateContent, TemplateContentPart, TemplateLimits,
     TokenizationOptions, Tokenizer, Value,
 };
 use nxrt_preprocess::audio::{AudioDecodeLimits, AudioProgram, AudioTensorData};
 use nxrt_session::Tensor;
-use onnx_gguf_importer::{
-    BuiltModel,
-    audio_mmproj::{Qwen2aWindowInput, Qwen2aWindowRecipe},
-};
+use onnx_gguf_importer::audio_mmproj::{Qwen2aWindowInput, Qwen2aWindowRecipe};
 use std::{num::NonZeroUsize, sync::Arc};
 
 pub(crate) struct WindowedAudioWorker {

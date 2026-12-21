@@ -73,7 +73,7 @@ pub(super) fn layer_integer(
             let mut selected = None;
             let mut actual = 0;
             for value in array.iter() {
-                let value = integer(value?, key)?;
+                let value = integer(super::metadata_entry(key, value)?, key)?;
                 if actual == layer {
                     selected = Some(value);
                 }

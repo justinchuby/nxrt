@@ -156,7 +156,7 @@ fn qwen2vl_mrope_prefill_logits_and_kv_continuation_match_scalar_reference() {
         |group, weights, policy| {
             let built = gguf::build_mrope(group, opts()).unwrap();
             let ordinary = gguf::build(group, opts()).unwrap();
-            let position_shape = |model: &gguf::BuiltModel| {
+            let position_shape = |model: &nxrt_mobius::models::decoder::BuiltModel| {
                 model
                     .graph_info()
                     .unwrap()

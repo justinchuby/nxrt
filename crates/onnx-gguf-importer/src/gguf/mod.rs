@@ -65,6 +65,17 @@ use crate::{MobiusError, Result};
 use nxrt_ir::DataType;
 use nxrt_loader::{AdmittedGgufGroup, GgufIndex, GgufMetadataValue};
 
+fn metadata_entry<'a>(
+    key: &str,
+    entry: std::result::Result<GgufMetadataValue<'a>, nxrt_loader::LoaderError>,
+) -> Result<GgufMetadataValue<'a>> {
+    entry.map_err(|error| {
+        MobiusError::InvalidArgument(format!(
+            "read GGUF metadata {key:?}: {error}; restore a complete original header"
+        ))
+    })
+}
+
 /// Coarse construction guards. No per-node credit or mutable budget owner.
 #[derive(Clone, Copy, Debug)]
 pub struct BuildOptions {
