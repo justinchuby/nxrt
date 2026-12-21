@@ -376,6 +376,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 Box::new(rotary_phase::Fuse),
                 Box::new(cache_attention::MaskedFuse),
                 Box::new(residual_rms::Fuse),
+                Box::new(swiglu::Fuse),
             ]
         } else if self.masked_flash_graph {
             vec![Box::new(cache_attention::MaskedFuse)]
@@ -422,6 +423,12 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             }
             if self.masked_flash_aggregate && residual_rms::matches(node) {
                 residual_rms::replay_spec(graph, node, opset)?;
+                claims.push(node.id());
+                continue;
+            }
+            if self.masked_flash_aggregate && swiglu::matches(node) {
+                swiglu::replay_width(graph, node, opset)
+                    .map_err(|why| fp32_pair::unsupported(swiglu::OP, why))?;
                 claims.push(node.id());
                 continue;
             }
@@ -559,6 +566,31 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 device: self.device,
             }));
         }
+        if swiglu::matches(request.node)
+            && (!self.masked_flash_graph || self.masked_flash_aggregate)
+        {
+            let width = if self.masked_flash_aggregate {
+                Some(
+                    swiglu::replay_width(request.graph, request.node, opset)
+                        .map_err(|why| fp32_pair::unsupported(swiglu::OP, why))?,
+                )
+            } else {
+                swiglu::check_node(request.graph, request.node, opset)
+                    .map_err(|why| fp32_pair::unsupported(swiglu::OP, why))?;
+                None
+            };
+            let kernel = self.hip_kernel(&self.swish_mul_module, swiglu::SOURCE, c"swish_mul")?;
+            let retained = match width {
+                Some(width) => Some((kernel.graph_api()?, width)),
+                None => None,
+            };
+            return Ok(Box::new(Fp32Pair {
+                op: swiglu::OP,
+                kernel,
+                device: self.device,
+                retained,
+            }));
+        }
         if self.masked_flash_graph != cache_attention::is_masked(request.node) {
             return Err(EpError::KernelFailed(
                 "AMD masked Flash requires its graph-only Device factory; other operators cannot run eagerly in that factory".into(),
@@ -577,19 +609,6 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 graph_api,
                 device: self.device,
                 aggregate: self.masked_flash_aggregate,
-            }));
-        }
-        if swiglu::matches(request.node) {
-            swiglu::check_node(request.graph, request.node, opset)
-                .map_err(|why| fp32_pair::unsupported(swiglu::OP, why))?;
-            return Ok(Box::new(Fp32Pair {
-                op: swiglu::OP,
-                kernel: self.hip_kernel(
-                    &self.swish_mul_module,
-                    concat!(include_str!("swiglu.hip"), "\0"),
-                    c"swish_mul",
-                )?,
-                device: self.device,
             }));
         }
         if residual_rms::matches(request.node) {

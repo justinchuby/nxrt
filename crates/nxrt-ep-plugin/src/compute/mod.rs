@@ -676,26 +676,66 @@ impl ExportedComputeInfo {
         else {
             return None;
         };
-        let (a, b) = (prior.get(*lhs)?, prior.get(*rhs)?);
-        if lhs == rhs
-            || a.slot != *lhs
-            || b.slot != *rhs
-            || a.source_input != b.source_input
-            || trailing_width == 0
-            || a.trailing_width != trailing_width
-            || b.trailing_width != trailing_width
-            || a.onnx_dtype != first_dtype.to_onnx()
-            || b.onnx_dtype != first_dtype.to_onnx()
-            || first_dtype != second_dtype
+        if first_dtype != second_dtype
             || *first != prior.len()
             || first.checked_add(1) != Some(*second)
         {
             return None;
         }
+        let source =
+            Self::replay_equal_prior_pair(prior, [*lhs, *rhs], trailing_width, *first_dtype)?;
         Some(
             [*first, *second]
-                .map(|slot| nxrt_ep_api::device_recording::ReplayScratchSpec { slot, ..*a }),
+                .map(|slot| nxrt_ep_api::device_recording::ReplayScratchSpec { slot, ..source }),
         )
+    }
+
+    fn replay_equal_prior_pair(
+        prior: &[nxrt_ep_api::device_recording::ReplayScratchSpec],
+        [lhs, rhs]: [usize; 2],
+        trailing_width: usize,
+        dtype: DataType,
+    ) -> Option<nxrt_ep_api::device_recording::ReplayScratchSpec> {
+        let (a, b) = (prior.get(lhs)?, prior.get(rhs)?);
+        (lhs != rhs
+            && a.slot == lhs
+            && b == &nxrt_ep_api::device_recording::ReplayScratchSpec { slot: rhs, ..*a }
+            && trailing_width != 0
+            && a.trailing_width == trailing_width
+            && a.onnx_dtype == dtype.to_onnx())
+        .then_some(*a)
+    }
+
+    /// Certify disjoint equal prior operands and a shape-preserving scratch
+    /// result. Operator-specific operand roles are proved by the provider.
+    #[doc(hidden)]
+    pub fn replay_scratch_from_equal_prior_pair(
+        &self,
+        entry: usize,
+        prior: &[nxrt_ep_api::device_recording::ReplayScratchSpec],
+        trailing_width: usize,
+    ) -> Option<nxrt_ep_api::device_recording::ReplayScratchSpec> {
+        let routing = self.routing.as_ref()?;
+        let (
+            [NodeInputSource::Buffer(lhs), NodeInputSource::Buffer(rhs)],
+            [NodeOutputSink::Buffer(slot)],
+            [dtype],
+        ) = (
+            routing.input_sources.get(entry)?.as_slice(),
+            routing.output_sinks.get(entry)?.as_slice(),
+            self.entries.get(entry)?.output_dtypes.as_slice(),
+        )
+        else {
+            return None;
+        };
+        if *slot != prior.len() {
+            return None;
+        }
+        let source = Self::replay_equal_prior_pair(prior, [*lhs, *rhs], trailing_width, *dtype)?;
+        Some(nxrt_ep_api::device_recording::ReplayScratchSpec {
+            slot: *slot,
+            ..source
+        })
     }
 
     /// Return the exact three certified source slots in compiled operand

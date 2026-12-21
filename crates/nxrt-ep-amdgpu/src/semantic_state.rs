@@ -113,6 +113,15 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                 scratch_specs.extend(pair);
                 continue;
             }
+            if let Some(width) = crate::retained_swiglu_width(entry.kernel.as_ref()) {
+                let Some(spec) =
+                    compiled.replay_scratch_from_equal_prior_pair(index, &scratch_specs, width)
+                else {
+                    return 0;
+                };
+                scratch_specs.push(spec);
+                continue;
+            }
             if let Some((dtype, width)) = crate::retained_rotary_phase_spec(entry.kernel.as_ref()) {
                 let Some([cosine, sine]) =
                     compiled.replay_scratch_pair_from_weighted_input(index, width)

@@ -1,9 +1,12 @@
 use std::{ffi::c_void, sync::Arc};
 
-use nxrt_ep_api::{EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView};
+use nxrt_ep_api::{
+    EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView,
+    device_recording::{DeviceRecording, DeviceRecordingKernel},
+};
 use nxrt_ir::{DataType, DeviceId, Shape, TensorLayout, Value};
 
-use crate::hip::{HipKernel, overlaps, ptr_arg};
+use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
 
 const THREADS: u32 = 256;
 
@@ -87,6 +90,29 @@ pub(crate) struct Fp32Pair {
     pub(crate) op: &'static str,
     pub(crate) kernel: Arc<HipKernel>,
     pub(crate) device: DeviceId,
+    pub(crate) retained: Option<(GraphApi, usize)>,
+}
+
+impl Fp32Pair {
+    pub(crate) fn replay_width(&self) -> Option<usize> {
+        self.retained
+            .filter(|_| self.kernel.replay_supported())
+            .map(|(_, width)| width)
+    }
+
+    fn check_replay_geometry(&self, shape: &[usize], elements: u64) -> Result<()> {
+        if let Some((_, width)) = self.retained
+            && (shape.last() != Some(&width) || elements == 0)
+        {
+            return Err(unsupported(
+                self.op,
+                format!(
+                    "bind nonempty retained FP32 rows with compiled width {width}, got {shape:?}"
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Kernel for Fp32Pair {
@@ -113,11 +139,58 @@ impl Kernel for Fp32Pair {
                 format!("bind equal non-scalar FP32 inputs; got {lhs:?} and {rhs:?}"),
             ));
         }
-        geometry(self.op, lhs.shape)?;
+        let (elements, _) = geometry(self.op, lhs.shape)?;
+        self.check_replay_geometry(lhs.shape, elements)?;
         Ok(Some(vec![lhs.shape.to_vec()]))
     }
 
+    fn device_recording(&self) -> Option<&dyn DeviceRecordingKernel> {
+        self.retained.map(|_| self as &dyn DeviceRecordingKernel)
+    }
+
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        if self.retained.is_some() {
+            return Err(unsupported(
+                self.op,
+                "direct execution is disabled for this retained kernel",
+            ));
+        }
+        self.execute_bound(inputs, outputs, None)
+    }
+}
+
+impl DeviceRecordingKernel for Fp32Pair {
+    fn begin_recording(&self, stream: std::num::NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
+        let (api, _) = self
+            .retained
+            .ok_or_else(|| unsupported(self.op, "ordinary execution cannot record"))?;
+        InvocationGraph::for_partition(&self.kernel, api, stream)
+    }
+
+    unsafe fn record(
+        &self,
+        recording: &mut dyn DeviceRecording,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+    ) -> Result<()> {
+        let recording = InvocationGraph::from_recording(recording)?;
+        if self.retained.is_none() || !recording.is_retained() {
+            return Err(unsupported(
+                self.op,
+                "use the certified Native retained operand route",
+            ));
+        }
+        self.execute_bound(inputs, outputs, Some(recording))
+    }
+}
+
+impl Fp32Pair {
+    fn execute_bound(
+        &self,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+        recording: Option<&mut InvocationGraph>,
+    ) -> Result<()> {
         let ([lhs, rhs], [out]) = (inputs, outputs) else {
             return Err(unsupported(self.op, "bind two inputs and one output"));
         };
@@ -131,6 +204,7 @@ impl Kernel for Fp32Pair {
             ));
         }
         let (mut elements, blocks) = geometry(self.op, out.shape)?;
+        self.check_replay_geometry(out.shape, elements)?;
         lhs.validate()?;
         rhs.validate()?;
         out.validate()?;
@@ -182,6 +256,14 @@ impl Kernel for Fp32Pair {
             ptr_arg(&mut y),
             ptr_arg(&mut elements),
         ];
+        if let Some(recording) = recording {
+            // SAFETY: The stock kernel ABI is unchanged. Native owns both
+            // operands and the disjoint output through fence or quarantine.
+            return unsafe {
+                self.kernel
+                    .record_graph_node(recording, self.op, blocks, THREADS, &mut args)
+            };
+        }
         // SAFETY: Tensor geometry, device, and disjointness were checked above;
         // these borrows last through the synchronized launch.
         unsafe { self.kernel.launch(blocks, THREADS, &mut args) }

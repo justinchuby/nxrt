@@ -156,6 +156,79 @@ fn aggregate_recording_refuses_mixed_or_ordinary_compute_entries() {
 }
 
 #[test]
+fn retained_pair_result_requires_distinct_equal_prior_geometry() {
+    use nxrt_ep_api::device_recording::ReplayScratchSpec;
+    let mut compiled = ExportedComputeInfo::new(
+        vec![CompiledKernelEntry {
+            kernel: Box::new(DeviceKernelSizedMock {
+                prepares: Arc::new(AtomicUsize::new(0)),
+                materializes: Arc::new(AtomicUsize::new(0)),
+            }),
+            num_inputs: 2,
+            num_outputs: 1,
+            output_dtypes: vec![DataType::Float32],
+            absent_output_slots: Default::default(),
+            shape_inference: ShapeInference::StaticOutputs(Vec::new()),
+            input_slots: Vec::new(),
+        }],
+        None,
+    );
+    let routing = |rhs, output| SubgraphRouting {
+        input_sources: vec![vec![NodeInputSource::Buffer(0), rhs]],
+        output_sinks: vec![vec![output]],
+        num_intermediate_buffers: 3,
+    };
+    compiled.set_routing(routing(
+        NodeInputSource::Buffer(1),
+        NodeOutputSink::Buffer(2),
+    ));
+    let gate = ReplayScratchSpec {
+        slot: 0,
+        source_input: 4,
+        onnx_dtype: DataType::Float32.to_onnx(),
+        trailing_width: 96,
+    };
+    let up = ReplayScratchSpec { slot: 1, ..gate };
+    assert_eq!(
+        compiled.replay_scratch_from_equal_prior_pair(0, &[gate, up], 96),
+        Some(ReplayScratchSpec { slot: 2, ..gate })
+    );
+    for bad in [
+        ReplayScratchSpec {
+            source_input: 5,
+            ..up
+        },
+        ReplayScratchSpec {
+            trailing_width: 64,
+            ..up
+        },
+        ReplayScratchSpec {
+            onnx_dtype: DataType::Bool.to_onnx(),
+            ..up
+        },
+    ] {
+        assert!(
+            compiled
+                .replay_scratch_from_equal_prior_pair(0, &[gate, bad], 96)
+                .is_none()
+        );
+    }
+    for (rhs, output) in [
+        (NodeInputSource::Buffer(0), NodeOutputSink::Buffer(2)),
+        (NodeInputSource::Ort(1), NodeOutputSink::Buffer(2)),
+        (NodeInputSource::Buffer(1), NodeOutputSink::Buffer(1)),
+        (NodeInputSource::Buffer(1), NodeOutputSink::Ort(0)),
+    ] {
+        compiled.set_routing(routing(rhs, output));
+        assert!(
+            compiled
+                .replay_scratch_from_equal_prior_pair(0, &[gate, up], 96)
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn retained_residual_pair_rejects_foreign_shapes_weights_and_output_aliases() {
     use nxrt_ep_api::device_recording::ReplayScratchSpec;
     let mut compiled = ExportedComputeInfo::new(
