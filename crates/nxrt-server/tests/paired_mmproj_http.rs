@@ -45,6 +45,186 @@ async fn post_path(router: axum::Router, uri: &str, body: Value) -> (StatusCode,
 async fn post(router: axum::Router, body: Value) -> (StatusCode, String) {
     post_path(router, "/v1/chat/completions", body).await
 }
+
+fn windowed_audio_app(pcm_limit: usize) -> (tempfile::TempDir, axum::Router) {
+    use std::num::NonZeroUsize;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("decoder.gguf");
+    let projector = root.path().join("mmproj.gguf");
+    let processor = root.path().join("preprocessor.json");
+    let thinker = root.path().join("config.json");
+    let mut fixture = oracle::Fixture::with_vocab(24, vec![12, 12], 8);
+    fixture.rotary_split_half = true;
+    let template = "{% for part in messages[0].content %}{% if part.type == 'audio' %}c<image>d{% else %}{{ part.text }}{% endif %}{% endfor %}";
+    std::fs::write(
+        &path,
+        fixture.qwen2vl_container_with_template(Some(&[2, 1, 3, 0]), Some(template)),
+    )
+    .unwrap();
+    std::fs::write(&projector, oracle::qwen2a_audio_projector(fixture.hidden)).unwrap();
+    std::fs::write(&processor, br#"{"feature_extractor_type":"WhisperFeatureExtractor","sampling_rate":32,"feature_size":1,"n_fft":8,"hop_length":2,"chunk_length":1,"n_samples":32,"nb_max_frames":16,"padding_side":"right","padding_value":0,"dither":0,"return_attention_mask":true}"#).unwrap();
+    std::fs::write(&thinker, serde_json::to_vec(&json!({"thinker_config":{
+        "audio_start_token_id":3,"audio_token_index":7,"audio_end_token_id":4,
+        "audio_config":{"num_mel_bins":1,"d_model":4,"encoder_layers":1,"encoder_attention_heads":1,
+        "max_source_positions":4,"n_window":4,"output_dim":fixture.hidden}
+    }})).unwrap()).unwrap();
+    let router = app(AppState::load_with_config(
+        &path,
+        Some("paired".into()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            max_decoded_audio_bytes: NonZeroUsize::new(pcm_limit).unwrap(),
+            engine_config: EngineConfig {
+                mmproj: Some(GgufSourceSelection::Discover(projector)),
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(NativeDecodeDevice::Cpu),
+                context_limit: NonZeroUsize::new(8),
+                gguf_import: nxrt_engine::GgufImportPolicy {
+                    kv_storage: nxrt_engine::ImportedKvStorage::Float32,
+                    single_window_audio_max_peak_kv_bytes: NonZeroUsize::new(13 * 192),
+                    hf_config: Some(thinker),
+                    auxiliary_configs: [("audio_processor".into(), processor)].into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap());
+    (root, router)
+}
+
+fn windowed_audio_body() -> Value {
+    let pcm = (0..13).map(|i| (i as f32 * 0.3).sin()).collect::<Vec<_>>();
+    let wav = nxrt_preprocess::audio::encode_wav_f32(&pcm, 32, 1).unwrap();
+    let wav = base64::engine::general_purpose::STANDARD.encode(wav);
+    json!({"model":"paired","messages":[{"role":"user","content":[
+        {"type":"text","text":"a "},
+        {"type":"input_audio","input_audio":{"data":wav,"format":"wav"}},
+        {"type":"text","text":" b"}
+    ]}],"max_tokens":2,"temperature":0,"ignore_eos":true,"logit_bias":{"2":1000}})
+}
+
+#[tokio::test]
+async fn native_windowed_audio_http_reports_completed_physical_usage_and_refuses_other_modes() {
+    let (_root, router) = windowed_audio_app(65536);
+    let (status, wire) = post(router.clone(), windowed_audio_body()).await;
+    assert_eq!(status, StatusCode::OK, "{wire}");
+    let expected: Value = serde_json::from_str(&wire).unwrap();
+    assert_eq!(
+        expected["usage"],
+        json!({"prompt_tokens":6,"completion_tokens":2,"total_tokens":8})
+    );
+    assert_eq!(expected["choices"][0]["message"]["content"], "b b");
+    assert!(expected["session_id"].is_null());
+
+    for (key, value, message) in [
+        ("stream", json!(true), "buffered and stateless"),
+        ("n", json!(2), "supports one completion"),
+        ("tools", json!([]), "omit images, tools"),
+        ("max_tokens", json!(3), "6 physical positions"),
+    ] {
+        let mut request = windowed_audio_body();
+        request[key] = value;
+        if key != "max_tokens" {
+            request["messages"][0]["content"][1]["input_audio"]["data"] = json!("!");
+        }
+        let (status, wire) = post(router.clone(), request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{key}: {wire}");
+        assert!(wire.contains(message), "{key}: {wire}");
+    }
+
+    let mut collision = windowed_audio_body();
+    collision["messages"][0]["content"][0]["text"] = json!("a");
+    collision["messages"][0]["content"][2]["text"] = json!("b");
+    collision["messages"][0]["content"][1]["input_audio"]["data"] = json!("!");
+    let (status, wire) = post(router.clone(), collision).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{wire}");
+    assert!(wire.contains("changed tokens outside"), "{wire}");
+
+    let mut codec = windowed_audio_body();
+    codec["messages"][0]["content"][1]["input_audio"]["format"] = json!("mp3");
+    let (status, wire) = post(router.clone(), codec).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{wire}");
+    assert!(wire.contains("accepts WAV only"), "{wire}");
+
+    let mut extra = windowed_audio_body();
+    let parts = extra["messages"][0]["content"].as_array_mut().unwrap();
+    parts.push(parts[1].clone());
+    let (status, wire) = post(router.clone(), extra).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{wire}");
+    assert!(wire.contains("exactly one input_audio clip"), "{wire}");
+
+    let mut mixed = windowed_audio_body();
+    mixed["messages"][0]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"image_url","image_url":{"url":"unsupported://must-not-fetch"}}));
+    let (status, wire) = post(router.clone(), mixed).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{wire}");
+    assert!(wire.contains("omit images"), "{wire}");
+
+    let mut count_request = windowed_audio_body();
+    count_request["messages"][0]["content"][1]["input_audio"]["data"] = json!("!");
+    let (status, wire) = post_path(
+        router.clone(),
+        "/v1/chat/completions/input_tokens",
+        count_request.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{wire}");
+    assert!(wire.contains("no token-count-only mode"), "{wire}");
+    let response_request = json!({"model":"paired","input":[{"role":"user","content":[
+        {"type":"input_audio","input_audio":{"data":"!","format":"wav"}}
+    ]}]});
+    for uri in ["/v1/responses", "/v1/responses/input_tokens"] {
+        let (status, wire) = post_path(router.clone(), uri, response_request.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {wire}");
+        assert!(
+            wire.contains("only by buffered /v1/chat/completions"),
+            "{uri}: {wire}"
+        );
+    }
+
+    let session = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-session-id", "no-audio-session")
+                .body(Body::from(windowed_audio_body().to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(session.status(), StatusCode::BAD_REQUEST);
+    let wire = to_bytes(session.into_body(), 1 << 20).await.unwrap();
+    assert!(
+        std::str::from_utf8(&wire)
+            .unwrap()
+            .contains("buffered and stateless")
+    );
+
+    let (status, wire) = post(router.clone(), windowed_audio_body()).await;
+    assert_eq!(status, StatusCode::OK, "{wire}");
+    let retry: Value = serde_json::from_str(&wire).unwrap();
+    // The tight cap admits precisely the empty-owner turn; retaining audio
+    // state from the first request would make retry exceed it.
+    assert_eq!(retry["usage"], expected["usage"]);
+
+    let (_limited_root, limited) = windowed_audio_app(128);
+    let mut over_pcm = windowed_audio_body();
+    let oversized = nxrt_preprocess::audio::encode_wav_f32(&[0.5; 64], 32, 1).unwrap();
+    over_pcm["messages"][0]["content"][1]["input_audio"]["data"] =
+        json!(base64::engine::general_purpose::STANDARD.encode(oversized));
+    let (status, wire) = post(limited, over_pcm).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{wire}");
+    assert!(wire.contains("max_decoded_bytes"), "{wire}");
+}
+
 fn body(png: &[u8], stream: bool) -> Value {
     let image = format!(
         "data:image/png;base64,{}",

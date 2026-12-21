@@ -2353,10 +2353,17 @@ mod windowed_source {
 fn prepared_single_window_cpu_audio_splices_mask_rows_and_retires_each_turn() -> anyhow::Result<()>
 {
     use crate::{GenerationBoundary, GenerationCancelled, GenerationControl, NativeDecodeDevice};
-    use std::{
-        num::NonZeroUsize,
-        sync::atomic::{AtomicUsize, Ordering},
+    use nxrt_model_io::{
+        ChatMessage, ChatTemplate, TemplateContent, TemplateContentPart, TemplateLimits,
     };
+    use std::{
+        num::{NonZeroU64, NonZeroUsize},
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+    const TEMPLATE: &str = "{% for part in messages[0].content %}{% if part.type == 'audio' %}c<image>d{% else %}{{ part.text }}{% endif %}{% endfor %}";
     let root = tempfile::tempdir()?;
     let decoder_path = root.path().join("decoder.gguf");
     let projector = root.path().join("mmproj.gguf");
@@ -2366,7 +2373,7 @@ fn prepared_single_window_cpu_audio_splices_mask_rows_and_retires_each_turn() ->
     fixture.rotary_split_half = true;
     std::fs::write(
         &decoder_path,
-        fixture.qwen2vl_container_with_template(Some(&[2, 1, 3, 0]), None),
+        fixture.qwen2vl_container_with_template(Some(&[2, 1, 3, 0]), Some(TEMPLATE)),
     )?;
     std::fs::write(
         &projector,
@@ -2444,9 +2451,104 @@ fn prepared_single_window_cpu_audio_splices_mask_rows_and_retires_each_turn() ->
     );
     std::fs::write(&thinker, serde_json::to_vec(&config_json(7))?)?;
     let prepared = prepare(&policy)?;
+    let limits = TemplateLimits {
+        max_output_bytes: NonZeroUsize::new(4096).unwrap(),
+        max_operations: NonZeroU64::new(100_000).unwrap(),
+    };
+    let message = |middle| {
+        ChatMessage::user("").with_content_parts(vec![
+            TemplateContentPart::Text { text: "a ".into() },
+            middle,
+            TemplateContentPart::Text { text: " b".into() },
+        ])
+    };
+    let audio = message(TemplateContentPart::Audio {});
+    let prepared_prompt =
+        prepared.prepare_single_window_audio_chat_prompt(std::slice::from_ref(&audio), limits)?;
+    let prompt_ids = prepared_prompt.token_ids().to_vec();
+    let insertion = prepared_prompt.insertion;
+    assert_eq!((prompt_ids.as_slice(), insertion), (&[1, 3, 4, 2][..], 2));
+    let mut literal = audio.clone();
+    let TemplateContent::Parts(parts) = &mut literal.content else {
+        unreachable!()
+    };
+    parts.push(TemplateContentPart::Text {
+        text: " c<image>d".into(),
+    });
+    for (messages, message_fragment) in [
+        (
+            vec![audio.clone(), audio.clone()],
+            "exactly one typed audio slot",
+        ),
+        (
+            vec![literal],
+            "empty audio control contains reserved audio tokens",
+        ),
+        (vec![message(TemplateContentPart::Image)], "remove image"),
+        (
+            vec![audio.clone().with_tool_calls(serde_json::json!([]))],
+            "without tools",
+        ),
+        (
+            vec![
+                ChatMessage::assistant("").with_content_parts(vec![TemplateContentPart::Audio {}]),
+            ],
+            "typed audio slot in a user message",
+        ),
+    ] {
+        let error = prepared
+            .prepare_single_window_audio_chat_prompt(&messages, limits)
+            .err()
+            .context("unsupported audio TemplateContent was admitted")?;
+        assert!(format!("{error:#}").contains(message_fragment), "{error:#}");
+    }
+    let imported = prepared.import().unwrap();
+    let worker = imported.windowed_audio.as_ref().unwrap();
+    let facts = imported
+        .metadata
+        .package
+        .as_ref()
+        .unwrap()
+        .tokenizer
+        .as_ref()
+        .unwrap()
+        .special_tokens
+        .as_ref()
+        .unwrap();
+    let mut colliding = facts.clone();
+    colliding.bos_token_id = Some(3);
+    for (template, facts, message_fragment) in [
+        (
+            TEMPLATE.replace("c<image>d", "e c<image>d"),
+            facts,
+            "changed tokens outside",
+        ),
+        (TEMPLATE.replace("c<image>d", ""), facts, "did not emit"),
+        (
+            TEMPLATE.replace("c<image>d", "c<image>dc<image>d"),
+            facts,
+            "exactly one contiguous",
+        ),
+        (
+            TEMPLATE.to_owned(),
+            &colliding,
+            "collides with another decoder tokenizer role",
+        ),
+    ] {
+        let error = worker
+            .prepare_chat_prompt(
+                &ChatTemplate::from_source(template),
+                &imported.tokenizer,
+                facts,
+                std::slice::from_ref(&audio),
+                limits,
+            )
+            .unwrap_err();
+        assert!(format!("{error:#}").contains(message_fragment), "{error:#}");
+    }
     let mut engine = Engine::from_prepared(Arc::clone(&prepared), policy)?;
     let request = || GenerateRequest {
-        prompt: crate::GeneratePrompt::TokenIds(vec![1, 3, 4, 2]),
+        prompt: crate::GeneratePrompt::TokenIds(prompt_ids.clone()),
         options: GenerateOptions {
             max_new_tokens: 2,
             greedy: true,
@@ -2464,15 +2566,17 @@ fn prepared_single_window_cpu_audio_splices_mask_rows_and_retires_each_turn() ->
         )
     };
     let clip = wav(9)?;
-    let worker = prepared.import().unwrap().windowed_audio.as_ref().unwrap();
     let mut probe = request();
     let (rows, turn) = worker.plan(
         &mut probe,
         &clip,
-        2,
+        insertion,
         &prepared.import().unwrap().tokenizer,
-        0,
-        u64::MAX,
+        crate::multimodal::windowed_audio::AudioRequestLimits {
+            retained_host_bytes: 0,
+            host_headroom: u64::MAX,
+            reserve_output: false,
+        },
     )?;
     assert_eq!(rows, 5);
     let mut bound = crate::PipelineGenerateRequest::new(probe);
@@ -2610,16 +2714,68 @@ fn prepared_single_window_cpu_audio_splices_mask_rows_and_retires_each_turn() ->
         }
         assert_empty(&engine);
     }
-    let turn = engine.generate_single_window_audio_cpu(request(), &clip, 2, None)?;
+    let turn = engine.generate_single_window_audio_cpu(request(), &clip, insertion, None)?;
     assert_eq!(turn.timings.as_ref().unwrap().prompt_tokens, 5);
     assert_eq!(turn.token_ids.len(), 2);
     assert_eq!(turn.retained_cache_tokens, 0);
     assert_eq!(turn.prefix_cache_hit_len, 0);
     assert!(engine.workflow.native_component_run_count().unwrap() > baseline);
     assert_empty(&engine);
-    let retry = engine.generate_single_window_audio_cpu(request(), &clip, 2, None)?;
+    let retry = engine.generate_single_window_audio_cpu(request(), &clip, insertion, None)?;
     assert_eq!(retry.token_ids, turn.token_ids);
     assert_eq!(retry.prefix_cache_hit_len, 0);
+    assert_empty(&engine);
+
+    let serving = |control| -> anyhow::Result<crate::ServingRequest> {
+        let prompt = prepared
+            .prepare_single_window_audio_chat_prompt(std::slice::from_ref(&audio), limits)?;
+        Ok(crate::ServingRequest {
+            request: request(),
+            media: Some(crate::GenerationMedia::WindowedCpuAudio {
+                prompt: Box::new(prompt),
+                encoded: clip.clone(),
+                reserve_output: true,
+            }),
+            control,
+            ..request().into()
+        })
+    };
+    let (events, receiver) = tokio::sync::mpsc::channel::<()>(1);
+    let receiver = Mutex::new(Some(receiver));
+    let control = GenerationControl::from_cancellation_probe(move || events.is_closed())
+        .with_checkpoint(move |boundary| {
+            if boundary == GenerationBoundary::AfterDecoderForward {
+                drop(receiver.lock().unwrap().take());
+            }
+            Ok(())
+        });
+    let mut admitted = false;
+    let mut published = 0;
+    let error = engine
+        .serve(
+            serving(control)?,
+            crate::ServingCallbacks {
+                admitted: Some(&mut || admitted = true),
+                token: Some(&mut |_| {
+                    published += 1;
+                    Ok(())
+                }),
+                stream: None,
+            },
+        )
+        .unwrap_err();
+    assert!(admitted);
+    assert_eq!(
+        published, 0,
+        "a cancelled buffered turn must not publish a token"
+    );
+    assert!(error.is::<GenerationCancelled>(), "{error:#}");
+    assert_empty(&engine);
+    let retry = engine.serve(
+        serving(GenerationControl::new())?,
+        crate::ServingCallbacks::default(),
+    )?;
+    assert_eq!(retry.token_ids, turn.token_ids);
     assert_empty(&engine);
     Ok(())
 }

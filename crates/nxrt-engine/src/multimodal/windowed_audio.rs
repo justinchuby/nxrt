@@ -11,7 +11,10 @@ use nxrt_mobius::gguf::{
     BuiltModel,
     audio_mmproj::{Qwen2aWindowInput, Qwen2aWindowRecipe},
 };
-use nxrt_model_io::{Tokenizer, Value};
+use nxrt_model_io::{
+    ChatMessage, ChatRole, ChatTemplate, TemplateContent, TemplateContentPart, TemplateLimits,
+    TokenizationOptions, Tokenizer, Value,
+};
 use nxrt_preprocess::audio::{AudioDecodeLimits, AudioProgram, AudioTensorData};
 use nxrt_session::Tensor;
 use std::{num::NonZeroUsize, sync::Arc};
@@ -33,6 +36,38 @@ pub(crate) struct AudioTurn<'a> {
     worker: &'a WindowedAudioWorker,
     input: Qwen2aWindowInput<'a>,
     insertion: usize,
+}
+
+pub(crate) struct AudioRequestLimits {
+    pub(crate) retained_host_bytes: u64,
+    pub(crate) host_headroom: u64,
+    pub(crate) reserve_output: bool,
+}
+
+/// Audio bytes or prompt size outside the explicit one-window request contract.
+#[derive(Debug, thiserror::Error)]
+#[error("{source:#}")]
+pub struct InvalidWindowedAudio {
+    #[source]
+    source: anyhow::Error,
+}
+
+/// Rendered one-window audio prompt bound to its exact prepared model.
+pub struct PreparedWindowedChatAudio {
+    pub(crate) model: Arc<crate::PreparedModel>,
+    pub(crate) tokens: Vec<crate::TokenId>,
+    pub(crate) insertion: usize,
+    pub(crate) rendered: String,
+}
+
+impl PreparedWindowedChatAudio {
+    pub fn token_ids(&self) -> &[crate::TokenId] {
+        &self.tokens
+    }
+
+    pub fn rendered(&self) -> &str {
+        &self.rendered
+    }
 }
 
 impl WindowedAudioWorker {
@@ -85,15 +120,30 @@ impl WindowedAudioWorker {
         self.peak_kv_bytes
     }
 
+    pub(crate) fn prepare_chat_prompt(
+        &self,
+        template: &ChatTemplate,
+        tokenizer: &Tokenizer,
+        facts: &nxrt_metadata::TokenFacts,
+        messages: &[ChatMessage],
+        limits: TemplateLimits,
+    ) -> anyhow::Result<(Vec<crate::TokenId>, usize, String)> {
+        prepare_chat_prompt(self.tokens, template, tokenizer, facts, messages, limits)
+    }
+
     pub(crate) fn plan<'a>(
         &'a self,
         request: &mut crate::GenerateRequest,
         encoded: &[u8],
         insertion: usize,
         tokenizer: &Tokenizer,
-        retained_host_bytes: u64,
-        host_headroom: u64,
+        limits: AudioRequestLimits,
     ) -> anyhow::Result<(usize, AudioTurn<'a>)> {
+        let AudioRequestLimits {
+            retained_host_bytes,
+            host_headroom,
+            reserve_output,
+        } = limits;
         let crate::GeneratePrompt::TokenIds(tokens) = &request.prompt else {
             anyhow::bail!(
                 "single-window audio requires pretokenized text and its original audio delimiters"
@@ -119,10 +169,12 @@ impl WindowedAudioWorker {
             "single-window audio needs 1..={MAX_ENCODED_MEDIA_BYTES} encoded bytes, got {}; shorten the recording",
             encoded.len()
         );
+        let limits = self.decode_limits.within_host(host_headroom)?;
         let results = self
             .program
-            .run(&[encoded], self.decode_limits.within_host(host_headroom)?)
-            .context("decode and preprocess the bounded original single-window audio input")?;
+            .run(&[encoded], limits)
+            .context("decode and preprocess the bounded original single-window audio input")
+            .map_err(|source| InvalidWindowedAudio { source })?;
         let [mel, samples, length, mask] = results.as_slice() else {
             anyhow::bail!(
                 "single-window audio preprocessing must return mel, sample count, valid length and mask"
@@ -142,14 +194,19 @@ impl WindowedAudioWorker {
                 "single-window audio preprocessing needs exactly one sample and frame length"
             );
         };
-        let input = self.recipe.bind_input(
-            &mel.shape,
-            values,
-            *samples,
-            *length,
-            &mask.shape,
-            mask_values,
-        )?;
+        let input = self
+            .recipe
+            .bind_input(
+                &mel.shape,
+                values,
+                *samples,
+                *length,
+                &mask.shape,
+                mask_values,
+            )
+            .map_err(|source| InvalidWindowedAudio {
+                source: source.into(),
+            })?;
         let rows = tokens
             .len()
             .checked_add(input.projected_frames())
@@ -164,6 +221,15 @@ impl WindowedAudioWorker {
                 prompt_tokens: rows,
             },
         )?;
+        if reserve_output && request.options.max_new_tokens > remaining {
+            return Err(InvalidWindowedAudio {
+                source: anyhow::anyhow!(
+                    "single-window audio prompt has {rows} physical positions, leaving {remaining} of {context} for generation; lower the requested {} output tokens or shorten the prompt",
+                    request.options.max_new_tokens
+                ),
+            }
+            .into());
+        }
         request.options.max_context = Some(context);
         request.options.max_new_tokens = request.options.max_new_tokens.min(remaining);
         let requested = windowed_kv_peak(
@@ -172,11 +238,15 @@ impl WindowedAudioWorker {
             self.kv_bytes_per_row,
             retained_host_bytes,
         )?;
-        ensure!(
-            requested <= self.peak_kv_bytes.get() as u64,
-            "single-window audio needs {requested} bytes including {retained_host_bytes} retained rollback bytes, above its {}-byte Host KV limit; shorten the prompt or output",
-            self.peak_kv_bytes
-        );
+        if requested > self.peak_kv_bytes.get() as u64 {
+            return Err(InvalidWindowedAudio {
+                source: anyhow::anyhow!(
+                    "single-window audio needs {requested} bytes including {retained_host_bytes} retained rollback bytes, above its {}-byte Host KV limit; shorten the prompt or output",
+                    self.peak_kv_bytes
+                ),
+            }
+            .into());
+        }
         Ok((
             rows,
             AudioTurn {
@@ -186,6 +256,138 @@ impl WindowedAudioWorker {
             },
         ))
     }
+}
+
+fn prepare_chat_prompt(
+    roles: [crate::TokenId; 3],
+    template: &ChatTemplate,
+    tokenizer: &Tokenizer,
+    facts: &nxrt_metadata::TokenFacts,
+    messages: &[ChatMessage],
+    limits: TemplateLimits,
+) -> anyhow::Result<(Vec<crate::TokenId>, usize, String)> {
+    let [open, placeholder, close] = roles;
+    ensure!(
+        facts
+            .audio_token_id
+            .is_none_or(|declared| declared == placeholder),
+        "audio placeholder {placeholder} conflicts with the decoder tokenizer's declared audio token {:?}; select matching original sources",
+        facts.audio_token_id
+    );
+    for role in roles {
+        ensure!(
+            !facts.eos_token_id.contains(&role)
+                && ![
+                    facts.bos_token_id,
+                    facts.eot_token_id,
+                    facts.pad_token_id,
+                    facts.sep_token_id,
+                    facts.decoder_start_token_id,
+                    facts.image_token_id,
+                    facts.vision_start_token_id,
+                    facts.video_token_id,
+                ]
+                .contains(&Some(role)),
+            "audio token ID {role} collides with another decoder tokenizer role; select matching original sources"
+        );
+    }
+    let mut slot = None;
+    for (message_index, message) in messages.iter().enumerate() {
+        ensure!(
+            matches!(
+                message.role,
+                ChatRole::System | ChatRole::User | ChatRole::Assistant
+            ) && message.tool_calls.is_none()
+                && message.tool_call_id.is_none(),
+            "single-window audio chat only accepts system, user and assistant messages without tools; remove tool or unsupported messages"
+        );
+        match &message.content {
+            TemplateContent::Text(_) => {}
+            TemplateContent::Parts(parts) => {
+                for (part_index, part) in parts.iter().enumerate() {
+                    match part {
+                        TemplateContentPart::Text { .. } => {}
+                        TemplateContentPart::Audio {} => {
+                            ensure!(
+                                message.role == ChatRole::User && slot.is_none(),
+                                "single-window audio chat requires exactly one typed audio slot in a user message; remove extra or misplaced audio parts"
+                            );
+                            slot = Some((message_index, part_index));
+                        }
+                        _ => anyhow::bail!(
+                            "single-window audio chat accepts only text and one typed audio slot; remove image, tool, or injected media-marker parts"
+                        ),
+                    }
+                }
+            }
+            TemplateContent::Blocks(_) => anyhow::bail!(
+                "single-window audio chat does not accept structured assistant blocks; supply plain assistant text"
+            ),
+        }
+    }
+    let (message, part) = slot.context(
+        "single-window audio chat needs one typed audio slot in a user message; add the audio attachment",
+    )?;
+    let mut control = messages.to_vec();
+    let TemplateContent::Parts(parts) = &mut control[message].content else {
+        unreachable!("validated audio slot belongs to typed content parts");
+    };
+    parts[part] = TemplateContentPart::Text {
+        text: String::new(),
+    };
+    let render_tokens =
+        |messages: &[ChatMessage]| -> anyhow::Result<(String, Vec<crate::TokenId>)> {
+            let rendered = template.render_with_limited_kwargs(
+                messages,
+                None,
+                true,
+                None,
+                &Default::default(),
+                limits,
+            )?;
+            let tokens = tokenizer.encode_with_options(
+                &rendered,
+                TokenizationOptions {
+                    add_special: false,
+                    parse_special: true,
+                },
+            )?;
+            Ok((rendered, tokens))
+        };
+    let (_, control) =
+        render_tokens(&control).context("render and tokenize the empty audio control")?;
+    ensure!(
+        !control.iter().any(|id| roles.contains(id)),
+        "empty audio control contains reserved audio tokens; remove literal audio markers or use an original template that emits them only for the typed slot"
+    );
+    let (rendered, mut tokens) =
+        render_tokens(messages).context("render and tokenize the typed audio prompt")?;
+    let mut reserved = tokens
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, id)| roles.contains(id));
+    let Some((start, _)) = reserved.next().filter(|&(_, id)| id == open) else {
+        anyhow::bail!(
+            "the original chat template did not emit the prepared audio opener for the typed slot; select a template that renders audio"
+        );
+    };
+    let insertion = start + 1;
+    ensure!(
+        reserved.next() == Some((insertion, placeholder))
+            && reserved.next() == Some((insertion + 1, close))
+            && reserved.next().is_none(),
+        "the original chat template must emit exactly one contiguous prepared audio opener, placeholder and closer; remove literal markers and select the matching original template"
+    );
+    ensure!(
+        tokens[..start]
+            .iter()
+            .chain(&tokens[insertion + 2..])
+            .eq(&control),
+        "the typed audio slot changed tokens outside its span; use an original chat template that differs from the empty control only at the audio slot"
+    );
+    tokens.remove(insertion);
+    Ok((tokens, insertion, rendered))
 }
 
 impl AudioTurn<'_> {
@@ -284,3 +486,6 @@ impl AudioTurn<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

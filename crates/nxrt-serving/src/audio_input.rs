@@ -13,6 +13,44 @@ pub fn decode_chat_audio(input: &InputAudio) -> anyhow::Result<Vec<u8>> {
         .context("input_audio.data must contain valid base64 encoded audio")
 }
 
+pub(crate) fn decode_windowed_chat_wav(input: &InputAudio) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        input.format.eq_ignore_ascii_case("wav"),
+        "single-window CPU audio chat accepts WAV only; send input_audio.format as wav with a WAV recording"
+    );
+    let data = input.data.as_bytes();
+    let max = nxrt_engine::multimodal::MAX_ENCODED_MEDIA_BYTES;
+    let padding = if data.ends_with(b"==") {
+        2
+    } else {
+        usize::from(data.ends_with(b"="))
+    };
+    anyhow::ensure!(
+        data.len().is_multiple_of(4),
+        "input_audio.data must be properly padded base64 WAV data"
+    );
+    let len = (data.len() / 4 * 3)
+        .checked_sub(padding)
+        .context("invalid base64 padding")?;
+    anyhow::ensure!(
+        (1..=max).contains(&len),
+        "input_audio.data represents {len} bytes, outside 1..={max}; shorten the WAV before encoding"
+    );
+    let mut bytes = vec![0; len];
+    let written = STANDARD
+        .decode_slice(data, &mut bytes)
+        .context("input_audio.data must contain valid base64 WAV data")?;
+    anyhow::ensure!(
+        written == len,
+        "input_audio.data has inconsistent base64 padding"
+    );
+    anyhow::ensure!(
+        bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE"),
+        "input_audio is not a RIFF WAV recording; convert it to WAV instead of changing only the format label"
+    );
+    Ok(bytes)
+}
+
 /// Resolve an explicit audio policy against the engine's current host headroom.
 pub async fn decode_limits(
     handle: &crate::registry::ModelHandle,

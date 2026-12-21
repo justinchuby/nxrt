@@ -163,6 +163,8 @@ pub enum TemplateContentPart {
     },
     /// One structural image slot. No bytes or fetchable locator enter the template.
     Image,
+    /// One structural audio slot. No waveform or fetchable locator enters the template.
+    Audio {},
     MediaMarker {
         text: String,
     },
@@ -171,7 +173,7 @@ pub enum TemplateContentPart {
     },
 }
 impl TemplateContent {
-    /// Plain prompt paths cannot interpret model-authored tool references.
+    /// Plain prompt paths cannot interpret structural media or tool references.
     pub fn plain_text(&self) -> Result<Cow<'_, str>> {
         match self {
             Self::Text(text) => Ok(Cow::Borrowed(text)),
@@ -182,6 +184,7 @@ impl TemplateContent {
                     match part {
                         TemplateContentPart::Text { text: value } | TemplateContentPart::MediaMarker { text: value } => text.push_str(value),
                         TemplateContentPart::Image => return Err(ModelIoError::InvalidArgument("a typed image slot requires a model-authored image template; do not flatten it into text".into())),
+                        TemplateContentPart::Audio {} => return Err(ModelIoError::InvalidArgument("a typed audio slot requires a model-authored audio template; do not flatten it into text".into())),
                         TemplateContentPart::ToolReference { .. } => return Err(ModelIoError::InvalidArgument("tool_reference content requires a chat template that renders typed references; provide a model-authored template instead of a plain prompt".into())),
                     }
                 }
@@ -189,6 +192,21 @@ impl TemplateContent {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn structural_audio_part_exposes_only_its_type_and_cannot_be_flattened() {
+    let part = TemplateContentPart::Audio {};
+    assert_eq!(
+        serde_json::to_value(&part).unwrap(),
+        serde_json::json!({"type": "audio"})
+    );
+    assert!(
+        serde_json::from_str::<TemplateContentPart>(r#"{"type":"audio","data":"AA=="}"#).is_err()
+    );
+    let error = TemplateContent::Parts(vec![part]).plain_text().unwrap_err();
+    assert!(error.to_string().contains("typed audio slot"));
 }
 
 /// A single chat message passed to a Hugging Face chat template.
