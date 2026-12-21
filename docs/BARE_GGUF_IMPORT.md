@@ -22,6 +22,16 @@ unsupported or unavailable device does not silently select CPU. ONNX Runtime
 reference execution uses a compatible model package or exported graph rather
 than the admitted bare GGUF source.
 
+For named, buffered text only, an Engine caller can explicitly select a
+trusted AMD aggregate plugin with symbolic geometry and its standard factory.
+`Engine::prepare_gguf_source` requires the canonical plugin path, a positive
+explicit device byte ceiling, and a single Dense causal token decoder with
+indexed logits, a generated mask, and FP16 append K/V. Loading inherits the
+prepared factory and source mappings or requires an exact matching selection;
+it never falls back to ordinary execution. The EP owns replay and physical
+K/V; cancellation leaves the prior named turn committed. This opt-in does
+not admit companion inputs, speculation, or automatic AMD selection.
+
 For legacy GGUF companions declaring `clip.has_llava_projector`, the
 `clip.vision.projection_dim` field describes CLIP's own head. The separate
 media projector gets its output width from its tensors; that width must match

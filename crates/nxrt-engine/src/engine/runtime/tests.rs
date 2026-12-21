@@ -613,18 +613,31 @@ pub(super) fn authored_fixed_resident_engines()
 #[test]
 #[ignore = "requires the pinned package built by authored_amd_qwen_package and the stage-matched AMD plugin"]
 fn authored_amd_buffered_turn_chunks_continues_and_rolls_back() -> anyhow::Result<()> {
-    use crate::pipeline::{GenerationBoundary, GenerationControl};
-    use nxrt_ep_api::abi::{
-        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, PluginSessionOptions,
-    };
     let package = std::path::PathBuf::from(
         std::env::var_os("QWEN_AMD_AUTHORED_PACKAGE")
             .context("set QWEN_AMD_AUTHORED_PACKAGE to the authored FP16-KV Qwen package")?,
     );
+    let amd = Engine::from_dir(
+        &package,
+        retained_amd_test_config(retained_amd_test_device()?),
+    )?;
+    let cpu = Engine::from_dir(
+        &package,
+        retained_amd_test_config(crate::NativeDecodeDevice::Cpu),
+    )?;
+    assert_retained_amd_named_turns(amd, cpu)
+}
+
+#[cfg(target_os = "linux")]
+fn retained_amd_test_device() -> anyhow::Result<crate::NativeDecodeDevice> {
+    use nxrt_ep_api::abi::{
+        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, PluginSessionOptions,
+    };
     // SAFETY: manually enabled test uses a matching, trusted first-party image.
     let plugin = unsafe {
         crate::StrictDevicePluginSpec::new(
-            nxrt_session::plugin_interop::amdgpu::discover_amdgpu_plugin_library()?,
+            nxrt_session::plugin_interop::amdgpu::discover_amdgpu_plugin_library()?
+                .canonicalize()?,
             None,
             "amdgpu_ep",
             nxrt_ir::DeviceType::Rocm,
@@ -636,21 +649,75 @@ fn authored_amd_buffered_turn_chunks_continues_and_rolls_back() -> anyhow::Resul
             PluginDeviceGeometry::Symbolic,
         )?
     };
-    let config = |device| {
-        let mut config = EngineConfig {
-            native_device: Some(device),
-            context_limit: std::num::NonZeroUsize::new(128),
-            auto_enable_mtp: false,
-            ..Default::default()
-        };
-        config.limits.vram_limit = nxrt_scheduler::ResourceLimit::Bytes(1024 << 20);
-        config
+    Ok(crate::NativeDecodeDevice::TrustedDevicePlugin(plugin))
+}
+
+#[cfg(target_os = "linux")]
+fn retained_amd_test_config(device: crate::NativeDecodeDevice) -> EngineConfig {
+    let mut config = EngineConfig {
+        native_device: Some(device),
+        context_limit: std::num::NonZeroUsize::new(128),
+        auto_enable_mtp: false,
+        ..Default::default()
     };
-    let mut amd = Engine::from_dir(
-        &package,
-        config(crate::NativeDecodeDevice::TrustedDevicePlugin(plugin)),
+    config.limits.vram_limit = nxrt_scheduler::ResourceLimit::Bytes(1024 << 20);
+    config
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned QWEN_AMD_GGUF and the matching strict AMD plugin on gfx942"]
+fn bare_gguf_retained_amd_named_turn_chunks_continues_and_rolls_back() -> anyhow::Result<()> {
+    let model = std::path::PathBuf::from(
+        std::env::var_os("QWEN_AMD_GGUF")
+            .context("set QWEN_AMD_GGUF to the pinned original Qwen2.5-0.5B Q4_K_M checkpoint")?,
+    );
+    let source = nxrt_model_io::gguf_source::GgufSourceSelection::exact(vec![model])?;
+    let mut amd_config = retained_amd_test_config(retained_amd_test_device()?);
+    let prepared = Engine::prepare_gguf_source(
+        &source,
+        &amd_config,
+        None,
+        crate::ModelLoadControl::uncancelled(),
     )?;
-    let mut cpu = Engine::from_dir(&package, config(crate::NativeDecodeDevice::Cpu))?;
+    let imported = prepared
+        .import()
+        .context("missing original AMD GGUF source")?;
+    let [mapped] = imported.sources.as_slice() else {
+        anyhow::bail!("the pinned original Qwen checkpoint must be a single mapped GGUF");
+    };
+    let expected = "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db";
+    let digest: [u8; 32] =
+        std::array::from_fn(|i| u8::from_str_radix(&expected[2 * i..2 * i + 2], 16).unwrap());
+    assert_eq!(mapped.digest(), digest);
+    assert_eq!(prepared.retained_amd_gguf_budget(), Some(1024 << 20));
+    let graph = prepared.execution_graph(imported);
+    assert_eq!(
+        (
+            graph.num_nodes(),
+            graph.inputs().len(),
+            graph.outputs().len()
+        ),
+        (635, 52, 50)
+    );
+    amd_config.native_device = None;
+    let amd = Engine::from_prepared(prepared, amd_config)?;
+    let cpu_config = retained_amd_test_config(crate::NativeDecodeDevice::Cpu);
+    let cpu = Engine::from_prepared(
+        Engine::prepare_gguf_source(
+            &source,
+            &cpu_config,
+            None,
+            crate::ModelLoadControl::uncancelled(),
+        )?,
+        cpu_config,
+    )?;
+    assert_retained_amd_named_turns(amd, cpu)
+}
+
+#[cfg(target_os = "linux")]
+fn assert_retained_amd_named_turns(mut amd: Engine, mut cpu: Engine) -> anyhow::Result<()> {
+    use crate::pipeline::{GenerationBoundary, GenerationControl};
     let native = amd.native_session.as_ref().unwrap();
     assert!(native.has_retained_amd_plan());
     assert!(

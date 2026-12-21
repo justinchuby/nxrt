@@ -608,6 +608,9 @@ impl PreparedModel {
                         .map(super::governor::ExplicitCudaSelection::ordinal),
                     config,
                 )?;
+                if let Some(admission) = &imported.retained_amd {
+                    admission.validate_load(&imported.device, config)?;
+                }
                 if !config.startup_lora.is_empty() {
                     imported.adapter_product.as_ref().context("prepared GGUF has no complete original GGUF linear adapter source product; prepare a fresh model with the actual startup sources before enabling LoRA")?.validate_capacity(config.startup_lora.len())?;
                 }
@@ -797,7 +800,7 @@ impl PreparedModel {
                 provider,
                 &control,
             )?);
-            let configured_cuda = imported.explicit_cuda.is_some();
+            let specialize = imported.explicit_cuda.is_some() || imported.retained_amd.is_some();
             let model = Arc::new(Self {
                 directory: imported.directory.clone(),
                 original_source: imported.directory.model_path.clone(),
@@ -808,7 +811,7 @@ impl PreparedModel {
                 execution: None,
                 gguf_metadata_cache: std::sync::OnceLock::new(),
             });
-            if configured_cuda {
+            if specialize {
                 model.for_execution(&config.gguf_import)
             } else {
                 Ok(model)
@@ -898,6 +901,140 @@ fn validate_prepared_gguf_cuda_request(
     }
 }
 
+pub(super) fn retained_amd_backing_limit(
+    limit: nxrt_scheduler::ResourceLimit,
+) -> anyhow::Result<usize> {
+    let nxrt_scheduler::ResourceLimit::Bytes(bytes) = limit else {
+        anyhow::bail!(
+            "retained AMD generation requires a finite Device backing ceiling; set limits.vram_limit to explicit bytes"
+        );
+    };
+    let limit = usize::try_from(bytes)
+        .context("retained AMD Device ceiling exceeds the platform byte range")?;
+    ensure!(
+        limit > 0,
+        "retained AMD Device backing ceiling must be positive"
+    );
+    Ok(limit)
+}
+
+fn validate_retained_amd_gguf_policy(config: &EngineConfig) -> anyhow::Result<usize> {
+    use super::ImportedKvStorage::Float16;
+    let policy = &config.gguf_import;
+    ensure!(
+        config.decode_backend == EngineDecodeBackend::Native
+            && policy.cache_types() == (Float16, Float16)
+            && policy.packed_activation_arithmetic
+                == nxrt_ir::packed_arithmetic::ArithmeticPreference::Q8
+            && !policy.fixed_attention
+            && config.decode_precision == nxrt_session::DecodePrecision::Model
+            && crate::config::resolve_native_decode_batch(config.native_decode_batch)? == 1,
+        "explicit retained AMD bare GGUF requires one indexed token sequence, FP16 K/V, default packed arithmetic and the model precision; remove batch, fixed attention or precision overrides"
+    );
+    ensure!(
+        config.mmproj.is_none()
+            && config.package_variant.is_none()
+            && !policy.has_source_configs()
+            && policy.windowed_image_peak_kv_bytes()?.is_none()
+            && config.native_shared_kv_axes.is_none()
+            && config.host_placement.is_none()
+            && config.host_prefill.is_none()
+            && config.fixed_pipeline.is_none()
+            && matches!(config.device_policy, crate::config::DevicePolicy::Auto)
+            && config.native_state_files == crate::NativeStateFilePolicy::Disabled
+            && config.kv_cache_dir.is_none()
+            && config.startup_lora.is_empty()
+            && config.draft_model.is_none()
+            && matches!(config.speculative_mode, crate::SpeculativeMode::None)
+            && !config.speculative_pool.needs_verify_traces()
+            && matches!(config.kv_connector.backend, crate::KvConnectorBackend::Null)
+            && !config.allow_runtime_override,
+        "explicit retained AMD bare GGUF supports named buffered text only; remove companion/source configs, placement overrides, snapshots, connectors, adapters, speculation and runtime budget overrides"
+    );
+    retained_amd_backing_limit(config.limits.vram_limit)
+}
+
+struct RetainedAmdGgufAdmission {
+    library: std::path::PathBuf,
+    backing_limit: usize,
+}
+
+impl RetainedAmdGgufAdmission {
+    fn prepare(config: &EngineConfig) -> anyhow::Result<Option<Self>> {
+        use crate::{NativeDecodeDevice, native_decode::NativeDecodeSession};
+        use nxrt_ep_api::abi::{
+            NativePluginProfile, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+        };
+        let Some(device @ NativeDecodeDevice::TrustedDevicePlugin(plugin)) = &config.native_device
+        else {
+            return Ok(None);
+        };
+        if !NativeDecodeSession::requests_retained_amd(device) {
+            return Ok(None);
+        }
+        let backing_limit = validate_retained_amd_gguf_policy(config)?;
+        let spec = plugin.spec();
+        ensure!(
+            matches!(
+                spec.profile(),
+                NativePluginProfile::StrictDevice {
+                    factory: PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+                    geometry: PluginDeviceGeometry::Symbolic,
+                }
+            ),
+            "retained AMD bare GGUF requires the trusted symbolic Device profile with the standard plugin factory"
+        );
+        ensure!(
+            spec.library().is_absolute(),
+            "retained AMD bare GGUF requires an absolute trusted plugin path, received '{}'; select the exact AMD plugin image",
+            spec.library().display()
+        );
+        let library = spec.library().canonicalize().with_context(|| format!(
+            "resolve trusted AMD plugin '{}' before admitting GGUF weights; install the matching image",
+            spec.library().display()
+        ))?;
+        ensure!(
+            spec.library() == library,
+            "retained AMD bare GGUF must open the admitted canonical plugin path '{}', not '{}'; use the resolved image path in the trusted spec",
+            library.display(),
+            spec.library().display()
+        );
+        Ok(Some(Self {
+            library,
+            backing_limit,
+        }))
+    }
+
+    fn validate_load(
+        &self,
+        device: &crate::NativeDecodeDevice,
+        config: &EngineConfig,
+    ) -> anyhow::Result<()> {
+        let crate::NativeDecodeDevice::TrustedDevicePlugin(plugin) = device else {
+            anyhow::bail!(
+                "prepared retained AMD GGUF lost its trusted plugin; prepare the source again"
+            );
+        };
+        let backing_limit = validate_retained_amd_gguf_policy(config)?;
+        ensure!(
+            self.backing_limit == backing_limit,
+            "prepared retained AMD GGUF pins a {}-byte Device ceiling, received {backing_limit}; prepare the source again for the new budget",
+            self.backing_limit
+        );
+        let requested = plugin.spec().library().canonicalize().with_context(|| format!(
+            "verify prepared AMD plugin image '{}'; restore the trusted image or prepare the source again",
+            plugin.spec().library().display()
+        ))?;
+        ensure!(
+            requested == self.library,
+            "prepared retained AMD GGUF pins plugin image '{}', not '{}'; prepare the source again for the new image",
+            self.library.display(),
+            requested.display()
+        );
+        Ok(())
+    }
+}
+
 pub(crate) struct PreparedImport {
     pub(super) directory: ModelDirectory,
     pub(super) metadata: InferenceMetadata,
@@ -933,6 +1070,7 @@ pub(crate) struct PreparedImport {
     // later worker must not re-probe a changed environment or accelerator.
     pub(super) device: crate::NativeDecodeDevice,
     pub(super) explicit_cuda: Option<super::governor::ExplicitCudaSelection>,
+    retained_amd: Option<RetainedAmdGgufAdmission>,
     /// Source-preserving executable IR. Clones share constant payloads; the
     /// admitted GGUF capability supplies external initializers at session load.
     pub(super) graph: nxrt_ir::Graph,
@@ -971,6 +1109,7 @@ impl PreparedImport {
             "bare GGUF source '{}' requires Native graph import with original Host source ownership; ORT is an explicit reference backend and cannot consume this admitted keyed-source capability",
             path.display()
         );
+        let retained_amd = RetainedAmdGgufAdmission::prepare(config)?;
         let explicit_cuda =
             if let Some(crate::NativeDecodeDevice::Cuda { index }) = config.native_device {
                 validate_configured_cuda_gguf_policy(config)?;
@@ -997,7 +1136,7 @@ impl PreparedImport {
             device
         };
         ensure!(
-            device.supports_bare_gguf_import(),
+            device.supports_bare_gguf_import() || retained_amd.is_some(),
             "bare GGUF graph import has no original keyed source admission for {device:?}; select Native CPU, CUDA, HybridExperts, or Plugin, or use a package supporting that device; no CPU fallback was performed"
         );
         ensure!(
@@ -1317,6 +1456,14 @@ impl PreparedImport {
                     && attention_mask.is_some()),
             "explicit Native CUDA bare GGUF requires a causal indexed token decoder with its generated attention mask; select Native CPU for this source"
         );
+        ensure!(
+            retained_amd.is_none()
+                || (module.is_dense_causal_decoder()
+                    && module.decision_config().is_none()
+                    && logits_indices.is_some()
+                    && attention_mask.is_some()),
+            "retained AMD bare GGUF requires a Dense causal indexed token decoder with a generated attention mask and no routed experts; select Native CPU for this source"
+        );
         if let Some(decision_cfg) = module.decision_config().cloned() {
             ensure!(
                 config.mmproj.is_none() && config.startup_lora.is_empty(),
@@ -1399,6 +1546,7 @@ impl PreparedImport {
                 exported_tap_layers: Vec::new(),
                 device,
                 explicit_cuda: None,
+                retained_amd: None,
                 graph,
             });
         }
@@ -1483,6 +1631,7 @@ impl PreparedImport {
                 exported_tap_layers: Vec::new(),
                 device,
                 explicit_cuda: None,
+                retained_amd: None,
                 graph,
             });
         }
@@ -1758,6 +1907,7 @@ impl PreparedImport {
             exported_tap_layers: union_taps,
             device,
             explicit_cuda,
+            retained_amd,
             graph,
         };
         if let Some((group, frontend)) = companion_group {
@@ -1888,6 +2038,10 @@ impl PreparedModel {
                 source.explicit_cuda.is_none(),
                 "explicit Native CUDA bare GGUF requires an authored decoder ABI; select Native CPU for this source"
             );
+            ensure!(
+                source.retained_amd.is_none(),
+                "retained AMD bare GGUF requires a typed decoder ABI; select Native CPU for this source"
+            );
             return Ok(self.clone());
         };
         let (k, v) = policy.cache_types();
@@ -1908,6 +2062,22 @@ impl PreparedModel {
             source.build_options.max_nodes
         );
         let mut metadata = source.metadata.clone();
+        if source.retained_amd.is_some() {
+            ensure!(
+                metadata.speculative.is_none()
+                    && metadata
+                        .pipeline
+                        .as_ref()
+                        .is_some_and(|pipeline| pipeline.additional_workflows.is_empty()),
+                "retained AMD bare GGUF requires a single Dense decoder without speculative or auxiliary workflows; select Native CPU for this source"
+            );
+            crate::native_decode::resident::validate_retained_amd_gguf_graph(
+                &graph,
+                &abi,
+                source.effective_context,
+            )
+            .context("prove bounded FP16 append roles of the lowered retained AMD GGUF decoder")?;
+        }
         let configured_cuda_outputs = if source.explicit_cuda.is_some() {
             ensure!(
                 metadata.speculative.is_none(),
@@ -1941,6 +2111,10 @@ impl PreparedModel {
     }
     pub(crate) fn is_configured_cuda_gguf(&self) -> bool {
         self.configured_cuda_gguf_outputs().is_some()
+    }
+    pub(super) fn retained_amd_gguf_budget(&self) -> Option<usize> {
+        self.execution.as_ref()?;
+        Some(self.import()?.retained_amd.as_ref()?.backing_limit)
     }
     pub(super) fn execution_identity(&self) -> Option<[u8; 32]> {
         self.execution

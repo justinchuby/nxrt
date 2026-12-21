@@ -602,20 +602,13 @@ impl NativeDecodeSession {
         if retained_amd {
             let io = options
                 .io
-                .context("retained AMD generation requires authored decoder I/O")?;
-            let token = io
-                .token_input
-                .as_deref()
-                .context("retained AMD generation requires a declared token port")?;
-            let indices = io
-                .logits_indices_input
-                .as_deref()
-                .context("retained AMD generation requires a declared logits index port")?;
+                .context("retained AMD generation requires typed decoder I/O")?;
             builder = builder
                 .option("optimization", "none")
-                .option("opset_conversion", "none")
-                .dimension_override(token, 0, 1)
-                .dimension_override(indices, 0, 1);
+                .option("opset_conversion", "none");
+            for (port, axis, extent) in super::resident::retained_amd_dimension_overrides(io)? {
+                builder = builder.dimension_override(port, axis, extent);
+            }
         } else if policy == DecoderLoadPolicy::SymbolicCudaResident {
             let io = options
                 .io

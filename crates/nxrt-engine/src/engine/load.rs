@@ -900,7 +900,7 @@ impl Engine {
         // advise placement inside that policy, but must never establish or
         // lower the device ceiling (especially when the operator selected
         // Auto). Standalone engines keep the historical metadata behavior.
-        if authority_provider.is_some() {
+        if authority_provider.is_some() || prepared.retained_amd_gguf_budget().is_some() {
             config.limits.vram_limit = operator_vram_limit;
         }
         apply_model_placement_hints(
@@ -1541,12 +1541,20 @@ impl Engine {
         };
         use crate::native_decode::NativeDecodeSession;
         let retained_amd_budget = if NativeDecodeSession::requests_retained_amd(&native_device) {
+            let backing_limit =
+                super::prepared_import::retained_amd_backing_limit(operator_vram_limit)?;
+            if prepared.is_imported() {
+                anyhow::ensure!(
+                    prepared.retained_amd_gguf_budget() == Some(backing_limit)
+                        && shared_decoder_source.is_none(),
+                    "retained AMD bare GGUF requires the prepared FP16 decoder, original keyed weights and its pinned Device ceiling; prepare the original source again instead of supplying a replacement decoder"
+                );
+            }
             anyhow::ensure!(
                 config
                     .native_device
                     .as_ref()
                     .is_some_and(NativeDecodeSession::requests_retained_amd)
-                    && !prepared.is_imported()
                     && config.mmproj.is_none()
                     && config.host_placement.is_none()
                     && config.host_prefill.is_none()
@@ -1561,20 +1569,9 @@ impl Engine {
                         .pipeline
                         .as_ref()
                         .is_some_and(|pipeline| pipeline.additional_workflows.is_empty()),
-                "retained AMD generation requires an explicit trusted plugin and one authored buffered-text decoder without split placement, snapshots, connectors, adapters or speculative sidecars"
+                "retained AMD generation requires an explicit trusted plugin and one buffered-text decoder without split placement, snapshots, connectors, adapters or speculative sidecars"
             );
-            let nxrt_scheduler::ResourceLimit::Bytes(bytes) = operator_vram_limit else {
-                anyhow::bail!(
-                    "retained AMD generation requires a finite Device backing ceiling; set limits.vram_limit to explicit bytes"
-                )
-            };
-            let limit = usize::try_from(bytes)
-                .context("retained AMD Device ceiling exceeds the platform byte range")?;
-            anyhow::ensure!(
-                limit > 0,
-                "retained AMD Device backing ceiling must be positive"
-            );
-            Some(limit)
+            Some(backing_limit)
         } else {
             None
         };
@@ -1719,7 +1716,11 @@ impl Engine {
                     .and_then(|model| model.max_sequence_length),
                 key_sequence_lengths_policy: crate::decode::key_sequence_lengths_policy(&metadata),
                 decode_precision: config.decode_precision,
-                decode_batch: config.native_decode_batch,
+                decode_batch: if prepared.retained_amd_gguf_budget().is_some() {
+                    Some(1)
+                } else {
+                    config.native_decode_batch
+                },
             };
             let prefill = if let Some(policy) = config.host_prefill.as_ref() {
                 let mut prefill_options = options.clone();
