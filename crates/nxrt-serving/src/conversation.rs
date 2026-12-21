@@ -409,12 +409,13 @@ pub struct SubmittedChat {
     pub placement: Option<SessionPlacement>,
 }
 
-/// Ordinary Chat usage is known before dispatch. The explicit audio worker
-/// supplies its physical count only from the completed stateless turn.
+/// Ordinary Chat usage is known before dispatch. The explicit audio and
+/// projected media workers supply their physical count only from the completed
+/// stateless turn.
 #[derive(Clone, Copy)]
 pub enum ChatPromptUsage {
     Prepared { attended: usize, prefilled: usize },
-    WindowedAudio,
+    StatelessMedia,
 }
 
 impl ChatPromptUsage {
@@ -424,7 +425,7 @@ impl ChatPromptUsage {
                 attended,
                 prefilled,
             } => Some((attended, prefilled)),
-            Self::WindowedAudio => None,
+            Self::StatelessMedia => None,
         }
     }
 
@@ -435,11 +436,11 @@ impl ChatPromptUsage {
             return Ok(counts);
         }
         let timings = result.timings.as_ref().context(
-            "completed CPU audio turn did not report its physical prompt count; inspect the Native audio worker"
+            "completed stateless media turn did not report its physical prompt count; inspect the Native media worker"
         )?;
         anyhow::ensure!(
             timings.cached_prompt_tokens == 0 && result.retained_cache_tokens == 0,
-            "stateless CPU audio unexpectedly published cached positions; inspect the Native audio worker"
+            "stateless media turn unexpectedly published cached positions; inspect the Native media worker"
         );
         Ok((timings.prompt_tokens, timings.prompt_tokens))
     }
@@ -476,11 +477,37 @@ pub async fn submit_chat(
             "single-window CPU audio chat is buffered and stateless; set stream=false and omit session and slot selection"
         ).into());
     }
+    let media_model = handle.prepared_model.as_ref().and_then(|model| {
+        model
+            .projected_media_capabilities()
+            .map(|capabilities| (model, capabilities))
+    });
+    if !request.video_urls().is_empty()
+        && !media_model.is_some_and(|(_, capabilities)| capabilities.video)
+    {
+        return Err(InputError::invalid_request(
+            "video input requires a model whose mmproj declares video projection; remove the input_video/video_url parts or load a decoder with a video-capable --mmproj"
+        ).into());
+    }
+    let media_model = media_model.map(|(model, _)| model);
+    if media_model.is_some()
+        && (request.stream
+            || delivery != GenerationDelivery::Buffered
+            || client_session_id.is_some()
+            || worker.is_some())
+    {
+        return Err(InputError::invalid_request(
+            "projected image/video chat is buffered and stateless; set stream=false and omit session and slot selection"
+        ).into());
+    }
+    let stateless_media = audio_model.is_some() || media_model.is_some();
     let PreparedChatInput {
         prepared,
         pipeline_input,
     } = if let Some(model) = audio_model {
         prompt::prepare_windowed_audio_chat_input(request, handle, config, model, budget)?
+    } else if let Some(model) = media_model {
+        prompt::prepare_projected_media_chat_input(request, handle, config, model, budget).await?
     } else {
         prompt::prepare_chat_input(
             request,
@@ -500,8 +527,8 @@ pub async fn submit_chat(
         history.checked_add(prepared.prompt_tokens)
         .ok_or_else(|| Error::Invalid("prompt plus carried session tokens overflowed, shorten the input or start a fresh session".into()))
     };
-    let (usage, budget) = if audio_model.is_some() {
-        (ChatPromptUsage::WindowedAudio, budget)
+    let (usage, budget) = if stateless_media {
+        (ChatPromptUsage::StatelessMedia, budget)
     } else {
         let attended = count(carry.attended)?;
         let prefilled = count(carry.reprefilled)?;

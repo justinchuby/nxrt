@@ -362,7 +362,7 @@ fn resolve_projector(
     if proj_type == MUSE_GLIMMER_1_5 {
         return Ok(VisionProjector::ShuffleMlp {
             spatial_merge,
-            video_pool: MUSE_GLIMMER_1_5_VIDEO_POOL,
+            video_pool: MUSE_GLIMMER_1_5_PROFILE.video_pool,
             linears: vec![
                 req_linear(tensors, "mm.0")?,
                 req_linear(tensors, "mm.1")?,
@@ -600,10 +600,12 @@ fn infer_spatial_merge(declared: usize, trunk_width: usize, proj_in: usize) -> u
 }
 
 pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedVision> {
-    if ProjectorRole::Vision.require(i).ok() == Some(MUSE_GLIMMER_1_5) {
+    if let Some(selector) = declared_media_projector(i) {
         return Err(bad(
             "clip.vision.projector_type",
-            "muse-glimmer-1.5 plans an aspect-preserving grid per image or video frame pair with sparse window attention; use clip::resolve_muse_glimmer instead of a fixed square image graph",
+            &format!(
+                "{selector} plans an aspect-preserving grid per image or video frame pair; use clip::resolve_media_projector instead of a fixed square image graph"
+            ),
         ));
     }
     resolve_vision(i, options, false)
@@ -1132,12 +1134,11 @@ pub fn build(i: &GgufIndex<'_>, options: BuildOptions) -> Result<BuiltVision> {
 /// `muse-glimmer` selector has different pooling, position-axis and frame
 /// limits and is not an alias.
 pub const MUSE_GLIMMER_1_5: &str = "muse-glimmer-1.5";
-const MUSE_GLIMMER_1_5_VIDEO_POOL: usize = 2;
 
-/// Selector-owned Muse Glimmer 1.5 media limits (the source container records
-/// only the vision geometry). Token counts are projected embedding rows.
+/// Media limits a projector declares for per-input rectangle projection.
+/// Token counts are projected embedding rows.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MuseGlimmerMediaContract {
+pub struct ProjectedMediaContract {
     pub image_min_tokens: usize,
     /// Default per-image budget; callers may lower it, or raise it up to
     /// `image_max_tokens_limit` together with the attention budget.
@@ -1149,31 +1150,77 @@ pub struct MuseGlimmerMediaContract {
     pub video_sample_fps: f32,
 }
 
-impl MuseGlimmerMediaContract {
-    pub const V1_5: Self = Self {
+/// Decoder tokens a projector's prompt contract uses. Each typed slot renders
+/// as its marker; the runtime replaces the marker with the start delimiter,
+/// the projected rows (one labeled run per video frame pair) and the end
+/// delimiter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaPromptTokens {
+    pub image_marker: &'static str,
+    pub image_start: &'static str,
+    pub image_end: &'static str,
+    pub video_marker: &'static str,
+    pub video_start: &'static str,
+    pub video_end: &'static str,
+    /// Precedes every frame-pair label but the first.
+    pub frame_separator: &'static str,
+}
+
+/// Text placed before each ordered video frame pair's projected rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FramePairLabel {
+    /// `Time: {seconds:.1}s` for the pair's first sampled source frame.
+    ElapsedSeconds,
+}
+
+/// Capability a projector declares: each image and each ordered video frame
+/// pair is projected on its own planned rectangle, and the templated
+/// delimiters and pair labels join them into one contiguous feature block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProjectedMediaProfile {
+    pub contract: ProjectedMediaContract,
+    pub prompt: MediaPromptTokens,
+    /// Spatial pooling factor applied to video features before projection.
+    pub video_pool: usize,
+    pub pair_label: FramePairLabel,
+}
+
+const MUSE_GLIMMER_1_5_PROFILE: ProjectedMediaProfile = ProjectedMediaProfile {
+    contract: ProjectedMediaContract {
         image_min_tokens: 1,
         image_max_tokens: 32 * 32,
         image_max_tokens_limit: 4096,
         video_max_pair_tokens: 256,
         video_max_frames: 600,
         video_sample_fps: 2.0,
-    };
-}
+    },
+    prompt: MediaPromptTokens {
+        image_marker: "<|patch|>",
+        image_start: "<|image_start|>",
+        image_end: "<|image_end|>",
+        video_marker: "<|video|>",
+        video_start: "<|vid_start|>",
+        video_end: "<|vid_end|>",
+        frame_separator: "<|vid_frame_separator|>",
+    },
+    video_pool: 2,
+    pair_label: FramePairLabel::ElapsedSeconds,
+};
 
-/// Muse Glimmer 1.5 projector resolved without a graph. Each image or ordered
-/// video frame pair is compiled for its planned rectangle.
-pub struct ResolvedMuseGlimmerVision {
+/// Projector resolved without a graph. Each image or ordered video frame pair
+/// is compiled for its planned rectangle.
+pub struct ResolvedMediaProjector {
     module: clip::ClipModel,
     limits: Limits,
     patch_size: usize,
     spatial_merge: usize,
     window_patches: usize,
-    pub contract: MuseGlimmerMediaContract,
+    pub profile: ProjectedMediaProfile,
     pub mean: [f32; 3],
     pub std: [f32; 3],
 }
 
-impl ResolvedMuseGlimmerVision {
+impl ResolvedMediaProjector {
     pub fn patch_size(&self) -> usize {
         self.patch_size
     }
@@ -1183,7 +1230,7 @@ impl ResolvedMuseGlimmerVision {
     }
 
     pub fn video_pool(&self) -> usize {
-        MUSE_GLIMMER_1_5_VIDEO_POOL
+        self.profile.video_pool
     }
 
     /// Pixel edge of one projected image row's square footprint.
@@ -1193,7 +1240,7 @@ impl ResolvedMuseGlimmerVision {
 
     /// Pixel edge of one projected video row's square footprint.
     pub fn video_unit_pixels(&self) -> usize {
-        self.image_unit_pixels() * MUSE_GLIMMER_1_5_VIDEO_POOL
+        self.image_unit_pixels() * self.profile.video_pool
     }
 
     /// Compile one still image at its planned `(width, height)`.
@@ -1236,6 +1283,26 @@ impl ResolvedMuseGlimmerVision {
     }
 }
 
+/// The declared vision selector when it names a per-input media projector.
+fn declared_media_projector(i: &GgufIndex<'_>) -> Option<&'static str> {
+    match ProjectorRole::Vision.require(i).ok()? {
+        MUSE_GLIMMER_1_5 => Some(MUSE_GLIMMER_1_5),
+        _ => None,
+    }
+}
+
+/// Resolve the companion's per-input media projector, or `None` when its
+/// declared selector uses the fixed square [`build`] contract instead.
+pub fn resolve_media_projector(
+    i: &GgufIndex<'_>,
+    options: BuildOptions,
+) -> Result<Option<ResolvedMediaProjector>> {
+    match declared_media_projector(i) {
+        Some(MUSE_GLIMMER_1_5) => resolve_muse_glimmer(i, options).map(Some),
+        _ => Ok(None),
+    }
+}
+
 /// Resolve the declared Muse Glimmer 1.5 projector: two-slice temporal patch
 /// convolution, bilinear learned positions, split 2D rotary, sparse window
 /// attention (every fourth and the final block global), video 2x2 pooling,
@@ -1243,7 +1310,7 @@ impl ResolvedMuseGlimmerVision {
 pub fn resolve_muse_glimmer(
     i: &GgufIndex<'_>,
     options: BuildOptions,
-) -> Result<ResolvedMuseGlimmerVision> {
+) -> Result<ResolvedMediaProjector> {
     let declared = ProjectorRole::Vision.require(i)?;
     if declared != MUSE_GLIMMER_1_5 {
         return Err(bad(
@@ -1279,7 +1346,7 @@ pub fn resolve_muse_glimmer(
             "learned position grid must be a nonempty square table",
         ));
     }
-    Ok(ResolvedMuseGlimmerVision {
+    Ok(ResolvedMediaProjector {
         module: resolved.module,
         limits: Limits {
             max_nodes: options.max_nodes,
@@ -1288,7 +1355,7 @@ pub fn resolve_muse_glimmer(
         patch_size: resolved.image.patch_size,
         spatial_merge,
         window_patches,
-        contract: MuseGlimmerMediaContract::V1_5,
+        profile: MUSE_GLIMMER_1_5_PROFILE,
         mean: resolved.image.mean,
         std: resolved.image.std,
     })

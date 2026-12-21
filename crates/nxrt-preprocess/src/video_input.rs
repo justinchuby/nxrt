@@ -578,9 +578,14 @@ fn drive(
     Ok((BoundedOutput { stdout: collected }, false))
 }
 
-/// Muse Glimmer pair prefix for the pair starting at sampled frame `pair * 2`:
+/// Elapsed-time label for the ordered frame pair starting at `source_index`:
 /// `Time: %.1fs`, preceded by the frame separator for every pair but the first.
-pub fn muse_pair_timestamp(source_index: u32, fps: f32, first: bool, separator: &str) -> String {
+pub fn elapsed_seconds_pair_label(
+    source_index: u32,
+    fps: f32,
+    first: bool,
+    separator: &str,
+) -> String {
     let seconds = f64::from(source_index) / f64::from(fps);
     if first {
         format!("Time: {seconds:.1}s")
@@ -647,12 +652,18 @@ mod tests {
 
     #[test]
     fn timestamps_match_oracle_format() {
-        assert_eq!(muse_pair_timestamp(0, 4., true, "<|sep|>"), "Time: 0.0s");
         assert_eq!(
-            muse_pair_timestamp(15, 30., false, "<|sep|>"),
+            elapsed_seconds_pair_label(0, 4., true, "<|sep|>"),
+            "Time: 0.0s"
+        );
+        assert_eq!(
+            elapsed_seconds_pair_label(15, 30., false, "<|sep|>"),
             "<|sep|>Time: 0.5s"
         );
-        assert_eq!(muse_pair_timestamp(299, 29.97, false, "|"), "|Time: 10.0s");
+        assert_eq!(
+            elapsed_seconds_pair_label(299, 29.97, false, "|"),
+            "|Time: 10.0s"
+        );
     }
 
     #[test]

@@ -22,20 +22,38 @@ pub async fn fetch_images(urls: &[String]) -> anyhow::Result<Vec<Vec<u8>>> {
 }
 
 pub async fn fetch_image(url: &str, max_bytes: std::num::NonZeroUsize) -> anyhow::Result<Vec<u8>> {
+    fetch_encoded(url, max_bytes, "image").await
+}
+
+/// Fetch one encoded video from an HTTP(S) URL, a `data:video/...;base64,`
+/// URI or raw base64, bounded like images.
+pub async fn fetch_video(url: &str, max_bytes: std::num::NonZeroUsize) -> anyhow::Result<Vec<u8>> {
+    fetch_encoded(url, max_bytes, "video").await
+}
+
+async fn fetch_encoded(
+    url: &str,
+    max_bytes: std::num::NonZeroUsize,
+    label: &str,
+) -> anyhow::Result<Vec<u8>> {
     let max_bytes = max_bytes.get().min(MAX_ENCODED_MEDIA_BYTES);
-    if let Some(data) = url.strip_prefix("data:image/") {
+    if let Some(data) = url
+        .strip_prefix("data:")
+        .and_then(|data| data.strip_prefix(label))
+        .and_then(|data| data.strip_prefix('/'))
+    {
         let (_, encoded) = data
             .split_once(";base64,")
-            .context("image data URI must contain ';base64,'")?;
-        return decode_base64_image(encoded, max_bytes);
+            .with_context(|| format!("{label} data URI must contain ';base64,'"))?;
+        return decode_base64(encoded, max_bytes, label);
     }
     if url.starts_with("http://") || url.starts_with("https://") {
-        let parsed = reqwest::Url::parse(url).context("invalid image URL")?;
+        let parsed = reqwest::Url::parse(url).with_context(|| format!("invalid {label} URL"))?;
         if parsed.host_str().is_none()
             || !parsed.username().is_empty()
             || parsed.password().is_some()
         {
-            anyhow::bail!("image URL must have a host and must not contain credentials");
+            anyhow::bail!("{label} URL must have a host and must not contain credentials");
         }
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
@@ -46,32 +64,32 @@ pub async fn fetch_image(url: &str, max_bytes: std::num::NonZeroUsize) -> anyhow
             .content_length()
             .is_some_and(|length| length > max_bytes as u64)
         {
-            anyhow::bail!("remote image exceeds the {max_bytes}-byte input limit");
+            anyhow::bail!("remote {label} exceeds the {max_bytes}-byte input limit");
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             if bytes.len().saturating_add(chunk.len()) > max_bytes {
-                anyhow::bail!("remote image exceeds the {max_bytes}-byte input limit");
+                anyhow::bail!("remote {label} exceeds the {max_bytes}-byte input limit");
             }
             bytes.extend_from_slice(&chunk);
         }
         return Ok(bytes);
     }
     if url.contains("://") || url.starts_with("data:") {
-        anyhow::bail!("image input must be an HTTP(S) URL, image data URI or raw base64");
+        anyhow::bail!("{label} input must be an HTTP(S) URL, {label} data URI or raw base64");
     }
-    decode_base64_image(url, max_bytes)
+    decode_base64(url, max_bytes, label)
 }
 
-fn decode_base64_image(encoded: &str, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
+fn decode_base64(encoded: &str, max_bytes: usize, label: &str) -> anyhow::Result<Vec<u8>> {
     if encoded.len() > max_bytes.div_ceil(3) * 4 {
-        anyhow::bail!("encoded image exceeds the {max_bytes}-byte input limit");
+        anyhow::bail!("encoded {label} exceeds the {max_bytes}-byte input limit");
     }
-    let bytes = STANDARD
-        .decode(encoded)
-        .context("image input must be an HTTP(S) URL, image data URI or valid raw base64")?;
+    let bytes = STANDARD.decode(encoded).with_context(|| {
+        format!("{label} input must be an HTTP(S) URL, {label} data URI or valid raw base64")
+    })?;
     if bytes.len() > max_bytes {
-        anyhow::bail!("decoded image exceeds the {max_bytes}-byte input limit");
+        anyhow::bail!("decoded {label} exceeds the {max_bytes}-byte input limit");
     }
     Ok(bytes)
 }

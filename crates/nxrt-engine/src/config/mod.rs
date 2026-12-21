@@ -907,6 +907,9 @@ pub struct EngineConfig {
     pub limits: ResourceLimits,
     /// Finite raw/resident PCM policy, intersected with live host headroom before audio decoding.
     pub audio_decode_limits: nxrt_preprocess::audio::AudioDecodeLimits,
+    /// Directory containing `ffmpeg` and `ffprobe` for encoded video input.
+    /// `None` refuses video with an actionable error; `PATH` is never searched.
+    pub video_codec_dir: Option<std::path::PathBuf>,
     /// Permit programmatic resource-limit changes after engine initialization.
     pub allow_runtime_override: bool,
     /// Static device/host weight placement policy.
@@ -1116,6 +1119,7 @@ impl Default for EngineConfig {
             kv_connector: KvConnectorConfig::default(),
             limits: ResourceLimits::default(),
             audio_decode_limits: nxrt_preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY,
+            video_codec_dir: None,
             allow_runtime_override: false,
             device_policy: DevicePolicy::Auto,
             // One encoder output for a handful of attachments. Big enough that
