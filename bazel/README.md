@@ -72,6 +72,9 @@ bazelisk $root test --lockfile_mode=error //...
 The Windows CI job exercises the x64 MSVC host. OS-specific providers
 still require their supported hosts. The Rust test launcher copies the CLI
 and model fixtures into each test directory without invoking a shell.
+The [rules_rust patch](rules_rust_msvc_ldflags.patch) preserves MSVC library
+paths with spaces when passing `LDFLAGS` to build scripts such as cpuinfo's
+CMake build. Remove it once the pinned rules_rust release handles that quoting.
 
 ## Disk use across worktrees
 

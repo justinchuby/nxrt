@@ -34,8 +34,9 @@ use PreparationError::Incompatible;
 type Result<T> = std::result::Result<T, PreparationError>;
 
 /// Normalize a provider's private standard ONNX graph, including nested
-/// control flow, local overrides and function bodies. This is independent
-/// of optional optimization. Never publish a partially converted candidate.
+/// control flow, local overrides and the functions its nodes call. This is
+/// independent of optional optimization. Never publish a partially converted
+/// candidate.
 pub fn require_current_opset(graph: &mut Graph) -> std::result::Result<(), ConvertError> {
     let domain = OpsetDomain::Standard;
     if !has_opset_domain_nodes(graph, domain) {
@@ -46,17 +47,93 @@ pub fn require_current_opset(graph: &mut Graph) -> std::result::Result<(), Conve
         converter.inline_adapter_literals = true;
         converter
     });
-    let (candidate, report) =
-        CONVERTER.convert_domain_graph_candidate(graph, domain, domain.latest())?;
-    if !report.is_success() {
-        return Err(ConvertError::Rejected {
+    // Declarations that no executable node reaches, such as the catalog the
+    // loader keeps after inlining, are retained as authored for export.
+    let parked = park_unreachable_functions(graph);
+    let converted = CONVERTER.convert_domain_graph_candidate(graph, domain, domain.latest());
+    let outcome = match converted {
+        Ok((candidate, report)) if report.is_success() => Ok(candidate),
+        Ok((_, report)) => Err(ConvertError::Rejected {
             diagnostics: report.diagnostics(),
-        });
+        }),
+        Err(error) => Err(error),
+    };
+    match outcome {
+        Ok(Some(mut candidate)) => {
+            candidate.model_functions.extend(parked);
+            *graph = candidate;
+            Ok(())
+        }
+        Ok(None) => {
+            graph.model_functions.extend(parked);
+            Ok(())
+        }
+        Err(error) => {
+            graph.model_functions.extend(parked);
+            Err(error)
+        }
     }
-    if let Some(candidate) = candidate {
-        *graph = candidate;
+}
+
+/// Remove and return the model functions that no node of the executable
+/// graph, including its nested bodies and reachable functions, calls.
+fn park_unreachable_functions(
+    graph: &mut Graph,
+) -> std::collections::HashMap<nxrt_ir::ModelFunctionKey, nxrt_ir::ModelFunction> {
+    fn visit(
+        scope: &Graph,
+        catalog: &std::collections::HashMap<nxrt_ir::ModelFunctionKey, nxrt_ir::ModelFunction>,
+        reached: &mut BTreeSet<nxrt_ir::ModelFunctionKey>,
+        pending: &mut Vec<nxrt_ir::ModelFunctionKey>,
+    ) {
+        for node in scope.nodes().values() {
+            let key = nxrt_ir::ModelFunctionKey::from_node(node);
+            if catalog.contains_key(&key) && reached.insert(key.clone()) {
+                pending.push(key);
+            }
+            for attribute in node.attributes.values() {
+                match attribute {
+                    Attribute::Graph(body) => visit(body, catalog, reached, pending),
+                    Attribute::Graphs(bodies) => {
+                        for body in bodies {
+                            visit(body, catalog, reached, pending);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for body in scope.subgraphs().values() {
+            visit(body, catalog, reached, pending);
+        }
     }
-    Ok(())
+
+    if graph.model_functions.is_empty() {
+        return Default::default();
+    }
+    let mut reached = BTreeSet::new();
+    let mut pending = Vec::new();
+    visit(graph, &graph.model_functions, &mut reached, &mut pending);
+    while let Some(key) = pending.pop() {
+        if let Some(function) = graph.model_functions.get(&key) {
+            visit(
+                &function.body,
+                &graph.model_functions,
+                &mut reached,
+                &mut pending,
+            );
+        }
+    }
+    let unreachable: Vec<_> = graph
+        .model_functions
+        .keys()
+        .filter(|key| !reached.contains(*key))
+        .cloned()
+        .collect();
+    unreachable
+        .into_iter()
+        .filter_map(|key| graph.model_functions.remove_entry(&key))
+        .collect()
 }
 
 /// The full source region and its stable SSA boundary in this scope.
@@ -415,15 +492,21 @@ pub fn has_opset_domain_nodes(graph: &nxrt_ir::Graph, domain: OpsetDomain) -> bo
             .any(|function| has_opset_domain_nodes(&function.body, domain))
 }
 
-/// Refresh inferred facts after a folding pass. Return whether another
-/// iteration can now evaluate a Shape node with fully known geometry.
-pub fn refresh_after_folding(graph: &mut Graph, nodes_before: usize) -> bool {
+/// Recompute inferred facts on a private candidate. A failed refresh keeps the
+/// graph as it was, because data-dependent errors belong to execution.
+pub fn refresh_shapes(graph: &mut Graph) {
     if let Ok(refreshed) = GraphPipeline::new(graph)
         .infer_shapes()
         .and_then(|pipeline| pipeline.finish())
     {
         *graph = refreshed.into_graph();
     }
+}
+
+/// Refresh inferred facts after a folding pass. Return whether another
+/// iteration can now evaluate a Shape node with fully known geometry.
+pub fn refresh_after_folding(graph: &mut Graph, nodes_before: usize) -> bool {
+    refresh_shapes(graph);
     // Shape inference can resolve a runtime tensor's geometry after its
     // shape arguments were folded. Revisit Shape consumers of those facts.
     graph.num_nodes() < nodes_before

@@ -916,7 +916,8 @@ pub type DefaultHostProvider = fn() -> Result<Arc<dyn ExecutionProvider>>;
 
 pub struct SelectedBuildOptions {
     /// Cold initializer access and caller constraints for the selected EP.
-    pub pass_context: Option<nxrt_ir::graph_rewrite::PassContext>,
+    /// The EP's `optimize_graph` always runs with it.
+    pub pass_context: nxrt_ir::graph_rewrite::PassContext,
     /// Allow the extra accelerator weight pass only when the host and EP both opt in.
     pub allow_weight_precomputation: bool,
     pub require_cuda: bool,
@@ -1048,7 +1049,7 @@ impl Executor {
             },
             SelectedBuildOptions {
                 allow_weight_precomputation: true,
-                pass_context: None,
+                pass_context: nxrt_ir::graph_rewrite::PassContext::new().with_required_only(),
                 require_cuda: false,
                 log_growing_symbols: false,
                 ordered_probe: false,

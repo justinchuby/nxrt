@@ -300,19 +300,30 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
         || Ok(()),
     )
     .unwrap();
+    let options = BuildOptions {
+        sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
+        context_limit: None,
+        max_layers: 16,
+        max_tensors: 1000,
+        max_nodes: 2000,
+        max_inline_bytes: 65536,
+    };
+    let decoder = gguf::resolve(&admitted_group, options, None).unwrap();
+    assert!(decoder.supports_attention_mask());
+    assert!(
+        !decoder.is_dense_causal_decoder(),
+        "append attention does not exclude routed FFN"
+    );
     let model = runtime_cache::apply(
-        gguf::build(
-            &admitted_group,
-            BuildOptions {
-                sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
-                context_limit: None,
-                max_layers: 16,
-                max_tensors: 1000,
-                max_nodes: 2000,
-                max_inline_bytes: 65536,
-            },
-        )
-        .unwrap(),
+        decoder
+            .build(
+                options.sequence_source,
+                nxrt_mobius::builder::Limits {
+                    max_nodes: options.max_nodes,
+                    max_inline_bytes: options.max_inline_bytes,
+                },
+            )
+            .unwrap(),
         dtype,
     );
     assert_eq!(model.input_vocab, fixture.vocab);

@@ -1089,8 +1089,14 @@ impl NativeStateBindings {
                         .sequence_axis
                         .with_context(|| format!("append state '{name}' has no sequence axis"))?;
                     shape[axis] = max_context;
-                }
-                if let Some((axis, max)) = binding.bounded {
+                    if let Some((bound_axis, max)) = binding.bounded {
+                        shape[bound_axis] = if bound_axis == axis {
+                            max_context.min(max)
+                        } else {
+                            max
+                        };
+                    }
+                } else if let Some((axis, max)) = binding.bounded {
                     shape[axis] = max;
                 }
                 let count = shape

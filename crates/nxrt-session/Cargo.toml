@@ -31,6 +31,7 @@ nxrt-shape-inference = { workspace = true }
 nxrt-optimizer = { workspace = true }
 onnx-std = { workspace = true }
 nxrt-ep-api = { workspace = true }
+nxrt-ep-ops = { workspace = true, features = ["onnx-passes"] }
 nxrt-api = { workspace = true }
 nxrt-ep-cpu = { workspace = true }
 nxrt-tensor = { workspace = true }
@@ -54,7 +55,6 @@ sha2 = { workspace = true }
 [dev-dependencies]
 # Direct kernel fixtures only. Hosts discover the provider at runtime.
 nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.9", default-features = false }
-nxrt-ep-ops = { workspace = true, features = ["onnx-passes"] }
 # Cold benchmark bank provenance only; never part of timed Session.run.
 libc = "0.2"
 nxrt-hostmon = { workspace = true }

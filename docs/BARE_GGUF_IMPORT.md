@@ -22,6 +22,16 @@ unsupported or unavailable device does not silently select CPU. ONNX Runtime
 reference execution uses a compatible model package or exported graph rather
 than the admitted bare GGUF source.
 
+For named, buffered text only, an Engine caller can explicitly select a
+trusted AMD aggregate plugin with symbolic geometry and its standard factory.
+`Engine::prepare_gguf_source` requires the canonical plugin path, a positive
+explicit device byte ceiling, and a single Dense causal token decoder with
+indexed logits, a generated mask, and FP16 append K/V. Loading inherits the
+prepared factory and source mappings or requires an exact matching selection;
+it never falls back to ordinary execution. The EP owns replay and physical
+K/V; cancellation leaves the prior named turn committed. This opt-in does
+not admit companion inputs, speculation, or automatic AMD selection.
+
 For legacy GGUF companions declaring `clip.has_llava_projector`, the
 `clip.vision.projection_dim` field describes CLIP's own head. The separate
 media projector gets its output width from its tensors; that width must match
@@ -102,6 +112,13 @@ audio projector weights through `mm.a.*`; unscoped `mm.*` belongs to vision.
 Audio-only companions may use scoped and legacy unscoped names for distinct
 projector slots, but duplicate aliases for the same slot are rejected.
 
+To reproduce the opt-in CPU frontend fixture, run
+`python crates/nxrt-mobius/tests/fixtures/run_qwen2a_encoded_contract.py`.
+It verifies two pinned upstream JSON files and a 512 KiB projector header
+range, then tests an encoded WAV through mel preprocessing and checks the
+original projector's graph geometry. It does not run projector weights,
+splice embeddings, or enable encoded-audio serving. Normal tests stay offline.
+
 For standalone decoder verification, `nxrt_mobius::gguf::build_mrope` lowers
 declared `qwen2vl.rope.dimension_sections` into an explicit INT64
 `[3, batch, tokens]` position input ordered as temporal, height, width. The
@@ -144,6 +161,71 @@ the prior decoder is not reset.
 The supplied byte slice is bounded before preprocessing;
 this cap is not process RSS accounting. Raw workflow inputs cannot enter this
 route.
+
+For one encoded audio span, prepare a separate explicit Native CPU Engine with
+`GgufImportPolicy::single_window_audio_max_peak_kv_bytes`, the original Qwen2A
+`mmproj`, the matching thinker JSON as `hf_config`, and the matching preprocessor
+JSON under the `audio_processor` auxiliary role. The decoder must support
+MRoPE and FP32 append KV. Pass encoded audio and a pretokenized prompt to
+`Engine::generate_single_window_audio_cpu`, with the insertion index immediately
+after the original audio opener and before the original closer. Omit the audio
+placeholder ID; the Engine inserts the exact number of completed projector
+rows and derives the rotary tape for those rows.
+
+The worker rejects recordings outside one encoder window and checks physical
+context and peak Host KV before running the projector. A failed or cancelled
+turn does not commit decoder state; a successful turn does not retain audio
+KV. Automatic companion detection is unchanged.
+
+A server configured programmatically with this same explicit Engine policy
+also accepts one buffered `/v1/chat/completions` request with one `input_audio`
+part (`format: "wav"`, base64 `data`). Its original template must render a
+structural audio slot and preserve the surrounding token IDs when compared
+with the empty slot. If adjoining text retokenizes across the empty join,
+adjust the text boundary; no whitespace is inserted automatically. Usage
+counts the physical rows actually evaluated, including the projected audio.
+This opt-in does not expose a CLI switch, streaming, token counting, other
+endpoints, persistent sessions, slots, tools, multiple choices, mixed media,
+multiple encoder windows, or CUDA.
+
+To reproduce the original Omni acceptance, put the following verified local
+files in `OMNI_AUDIO_ACCEPTANCE_ROOT`. Use `sha256sum` or `Get-FileHash` to
+check each file before running the probe. The probe never downloads assets.
+
+| Local file | Source | SHA-256 |
+|---|---|---|
+| `Qwen2.5-Omni-3B-Q4_K_M.gguf` | [Pinned GGUF release](https://huggingface.co/ggml-org/Qwen2.5-Omni-3B-GGUF/tree/75f1b73b657a50f5092502799457ccb4a4a1f9df) | `4b0bd358c1e9ec55dd3055ef6d71c958c821533d85916a10cfa89c4552a86e29` |
+| `mmproj-Qwen2.5-Omni-3B-f16.gguf` | Same GGUF release | `f6d9276e9fa4f060c7abdbe886786cf31a8911b62770f8a54b7581b7b99fa27e` |
+| `config.json` | [Pinned thinker config](https://huggingface.co/Qwen/Qwen2.5-Omni-3B/blob/f75b40e3da2003cdd6e1829b1f420ca70797c34e/config.json) | `20790f362c37a1718a3e764f597ae33dfc20177399762018dffaabf8321d4dd1` |
+| `preprocessor.json` | [Pinned `preprocessor_config.json`](https://huggingface.co/Qwen/Qwen2.5-Omni-3B/blob/f75b40e3da2003cdd6e1829b1f420ca70797c34e/preprocessor_config.json) | `b47055ce61463ce143e9aab741d55c0aa520801a0a5d63be73c5b17cecb6bc69` |
+
+```sh
+cargo test --locked -p nxrt-engine --test gguf_single_window_audio_native \
+  -- --ignored --exact original_omni_cpu_audio_prepare_project_splice_continue_and_retire --nocapture
+```
+
+The ignored probe runs the actual `prepare_model_source` → `from_prepared` →
+`generate_single_window_audio_cpu` path with a 641-sample WAV and the original
+tokenizer. It checks one projected row, decoder continuation, and audio KV
+retirement. The pinned run observed 15 lexical and 16 physical positions.
+The synthetic regression checks exact rotary coordinates; the original probe
+neither captures the tape nor compares to an upstream numerical reference.
+
+For the buffered HTTP probe, set `OMNI_ORIGINAL_HTTP_ROOT` to the same
+verified local asset directory:
+
+```sh
+cargo test --locked -p nxrt-server --test gguf_single_window_audio_http \
+  -- --ignored --exact original_omni_buffered_chat_http_projects_once_and_reports_physical_usage --nocapture
+```
+
+The probe posts one accepted Chat JSON request to the actual in-process Axum
+router, with the original template and newline-separated audio boundary. It
+checks physical usage and assistant content against the model's typed plan
+and returned token records, with no retained media KV or named session. The
+pinned run observed 25 lexical IDs, 26 physical prompt positions, and two
+generated tokens. It also checks streaming and malformed WAV refusal. The
+probe neither downloads weights nor uses a TCP connection.
 
 To opt into one still image per stateless `/v1/chat/completions` request:
 

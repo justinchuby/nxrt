@@ -137,6 +137,8 @@ const GENERATION_COMMITTED: u8 = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenerationBoundary {
     BeforeImageProjection,
+    BeforeAudioProjection,
+    AfterAudioProjection,
     BeforeWorkflowNode,
     AfterDecoderForward,
     AfterLoopSetup,
@@ -154,6 +156,8 @@ impl std::fmt::Display for GenerationBoundary {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::BeforeImageProjection => "before image projection",
+            Self::BeforeAudioProjection => "before audio projection",
+            Self::AfterAudioProjection => "after audio projection",
             Self::BeforeWorkflowNode => "before workflow node execution",
             Self::AfterDecoderForward => "after decoder forward execution",
             Self::AfterLoopSetup => "after loop setup",

@@ -126,7 +126,7 @@ class CodePolicyTest(FloatWorkflowTest):
                 self.assertEqual(path.name, str(seed))
                 if seed == 2:
                     raise ValueError("bad second score")
-                return {"seed": seed}
+                return {"seed": seed, "generation_seconds": 2, "audio_seconds": 3, "stages_ms": {}}
 
             with patch.object(bench, "load_cases", return_value=cases), \
                  patch.object(bench, "session", return_value=nullcontext(render)) as opened, \
@@ -142,7 +142,31 @@ class CodePolicyTest(FloatWorkflowTest):
                 opened.assert_called_once()
             report = json.loads((root / "results.json").read_text())
             self.assertEqual(report["status"], "failed")
-            self.assertEqual(report["samples"], [{"id": "1", "seed": 1, "silent_100ms_blocks": 0}])
+            self.assertEqual(len(report["samples"]), 1)
+            self.assertEqual(report["samples"][0]["id"], "1")
+            self.assertEqual(report["samples"][0]["silent_100ms_blocks"], 0)
+            self.assertEqual(report["summary"]["realtime"], 1.5)
+
+    def test_reference_clock_uses_model_duration_and_aggregate_pcm_time(self):
+        from benchmark_ace_music import parse_args, summarize
+
+        args = ["model", "suite", "examples", "out"]
+        self.assertTrue(parse_args(args).until_stop)
+        self.assertTrue(parse_args(args + ["--dspark", "--until-stop"]).until_stop)
+        self.assertFalse(parse_args(args + ["--fixed-duration"]).until_stop)
+        self.assertIsNone(summarize([])["rtf"])
+        rows = [
+            {"generation_seconds": duration, "wall_seconds": duration + 10, "audio_seconds": audio,
+             "tokens": {"music": codes}, "stages_ms": {"codes": {"run": ms}}}
+            for duration, audio, codes, ms in [(2, 6, 150, 1000), (6, 4, 100, 3000)]
+        ]
+        result = summarize(rows)
+        self.assertEqual(result["realtime"], 1.25)
+        self.assertEqual(result["rtf"], 0.8)
+        self.assertEqual(result["median_seconds"], 4)
+        self.assertEqual(result["stages"]["music"]["tok_s"], 62.5)
+        rows[0]["stages_ms"] = {"planned": {"run": 1500}}
+        self.assertNotIn("music", summarize(rows)["stages"])
 
     def test_audio_quality_distinguishes_treble_and_silent_blocks(self):
         from benchmark_ace_music import audio_quality
@@ -254,6 +278,7 @@ class CodePolicyTest(FloatWorkflowTest):
                 self.assertEqual(result["music_verification"]["accepted"], 1)
                 for stream in ("accept_draws", "redraws"):
                     self.assertEqual((root / f"planned.{stream}.f32").stat().st_size, 30 * 4)
+            self.assertLessEqual(result["generation_seconds"], result["wall_seconds"])
             self.assertEqual(result["music_budget"], 30)
             self.assertEqual(result["condition_frames"], 750)
             self.assertEqual(result["music_end"], "stop")

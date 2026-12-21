@@ -2335,8 +2335,12 @@ impl Kernel for Projection {
 }
 
 impl ExecutionProvider for MixedPrecisionProvider {
-    fn prepare_required_graph(&self, graph: &mut nxrt_ir::Graph) -> Result<()> {
-        nxrt_ep_ops::optimize::require_current_opset(graph)
+    fn optimize_graph(
+        &self,
+        graph: &mut nxrt_ir::Graph,
+        _: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        nxrt_ep_ops::optimize::require_current_opset(graph, self.name())
     }
 
     fn name(&self) -> &str {

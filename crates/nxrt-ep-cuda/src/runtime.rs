@@ -203,6 +203,19 @@ impl NativeDeviceAllocation {
         DeviceGraphResource::new(Self::identity(owner), Arc::clone(owner))
     }
 
+    pub(crate) fn workspace_graph_resource(&self) -> Result<DeviceGraphResource> {
+        let owner = self
+            .allocation
+            .as_ref()
+            .and_then(nxrt_ep_api::DeviceBuffer::bound_owner)
+            .ok_or_else(|| {
+                EpError::KernelFailed(
+                    "CUDA recorded workspace needs its registered allocation owner".into(),
+                )
+            })?;
+        DeviceGraphResource::for_workspace(owner)
+    }
+
     pub(crate) fn release(&mut self) -> Result<()> {
         let Some(buffer) = self.take_buffer() else {
             return Ok(());
@@ -2411,6 +2424,53 @@ impl CudaRuntime {
         context: nxrt_memory_api::ProviderContextIdentity,
     ) -> Result<DeviceGraphToken> {
         self.require_capture_latch()?;
+        self.begin_owned_graph_capture_pinned(
+            owner,
+            slot,
+            continuation,
+            kernels,
+            resources,
+            context,
+        )
+    }
+
+    pub(crate) fn begin_fixed_pair_capture(
+        &self,
+        owner: DeviceGraphOwner,
+        latch: &Arc<NativeDeviceAllocation>,
+        mut resources: Vec<DeviceGraphResource>,
+        context: nxrt_memory_api::ProviderContextIdentity,
+    ) -> Result<DeviceGraphToken> {
+        if self.capture_error_ptr() != 0
+            || latch.bytes() != size_of::<u32>()
+            || latch.ptr() == 0
+            || !Arc::ptr_eq(&latch.domain, &self.allocation_domain()?)
+            || !std::ptr::eq(latch.runtime.as_ptr(), self)
+        {
+            return Err(EpError::KernelFailed(
+                "CUDA fixed replay capture requires a live four-byte latch from its exact governed runtime".into(),
+            ));
+        }
+        resources.push(NativeDeviceAllocation::device_graph_resource(latch));
+        self.begin_owned_graph_capture_pinned(
+            owner,
+            DeviceGraphSlot::Primary,
+            None,
+            &[],
+            resources,
+            context,
+        )
+    }
+
+    fn begin_owned_graph_capture_pinned(
+        &self,
+        owner: DeviceGraphOwner,
+        slot: DeviceGraphSlot,
+        continuation: Option<DeviceGraphToken>,
+        kernels: &[&dyn Kernel],
+        resources: Vec<DeviceGraphResource>,
+        context: nxrt_memory_api::ProviderContextIdentity,
+    ) -> Result<DeviceGraphToken> {
         crate::capture::require_subgraph_graph_capturable(kernels)?;
         let resources = collect_owned_capture_resources(kernels, resources, context)?;
         let capture_resources = Arc::new(resources.clone());

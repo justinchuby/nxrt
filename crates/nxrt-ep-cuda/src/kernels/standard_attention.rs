@@ -524,7 +524,7 @@ extern "C" __global__ void attention_row(
     int mask_kind, int mask_rank,
     unsigned long long md0, unsigned long long md1,
     unsigned long long md2, unsigned long long md3,
-    int qk_mode, int want_qk, const int* dev_len,
+    int qk_mode, int want_qk, const int* dev_len, int external_kv,
     long long window_left, long long window_right) {
   const unsigned long long row = blockIdx.x;
   const unsigned long long total_rows = batch * q_heads * q_seq;
@@ -558,8 +558,13 @@ extern "C" __global__ void attention_row(
   const long long pad_limit = pad_limits != nullptr ? pad_limits[b] : -1LL;
   const long long position = (long long)i + offset;
   unsigned long long begin = 0, end = total_seq;
-  if (window_left >= 0 || window_right >= 0) {
-    if (pad_limit >= 0) end = min(end, (unsigned long long)pad_limit);
+  const bool windowed = window_left >= 0 || window_right >= 0;
+  // The direct reader does not own the bytes after the live prefix. Bound
+  // both QK and P*V before loading, even when every mask bit is false.
+  if ((external_kv || windowed) && pad_limit >= 0) {
+    end = min(end, (unsigned long long)pad_limit);
+  }
+  if (windowed) {
     if (window_left >= 0 && position > window_left) {
       begin = min(end, (unsigned long long)(position - window_left));
     }
@@ -1028,7 +1033,7 @@ extern "C" __global__ void attention_combine(
 // 32-lane row accesses into bank-conflict-free shared memory (stride MAX_D+4).
 // Supports f32/f16/bf16, 3D/4D Q/K/V/Y, GQA, causal/window tile skipping,
 // softcap, pad_limits, offsets, dev_len, and all ONNX mask kinds/ranks.
-template <int MAX_D>
+template <int MAX_D, bool PRESERVE_LIVE_NONFINITE>
 __device__ __forceinline__ void attention_flash_prefill_impl(
     const void* q, const void* key, const void* value,
     const void* mask, void* y,
@@ -1139,6 +1144,8 @@ __device__ __forceinline__ void attention_flash_prefill_impl(
       : ((b * q_heads + qh) * q_seq + qi) * head_size;
   float q_reg[PER_LANE];
   float o_reg[PER_LANE];
+  unsigned int exceptional[PER_LANE];
+  float min_inf_logit[PER_LANE];
   #pragma unroll
   for (int r = 0; r < PER_LANE; ++r) {
     const unsigned long long p = (unsigned long long)lane + (unsigned long long)r * 32ULL;
@@ -1146,6 +1153,10 @@ __device__ __forceinline__ void attention_flash_prefill_impl(
         ? (load_float(q, qoff + p, dtype) * sqrt_scale)
         : 0.0f;
     o_reg[r] = 0.0f;
+    if (PRESERVE_LIVE_NONFINITE) {
+      exceptional[r] = 0;
+      min_inf_logit[r] = -NEG_INF;
+    }
   }
   float m_i = NEG_INF;
   float l_i = 0.0f;
@@ -1166,15 +1177,20 @@ __device__ __forceinline__ void attention_flash_prefill_impl(
       const int kj = warp + pass * 8;
       if (kj < tile_len) {
         const unsigned long long j = tile_j + (unsigned long long)kj;
+        // The special profile has exactly one query row. Only load its
+        // visible tile keys; the CTA range already excludes the inactive tail.
+        const bool visible = !PRESERVE_LIVE_NONFINITE ||
+            mask_bias(mask, mask_kind, mask_rank, md0, md1, md2, md3,
+                      b, qh, 0, j, total_seq) != NEG_INF;
         const unsigned long long koff = kv_base + j * head_size;
         const unsigned long long voff = v_base + j * v_head_size;
         #pragma unroll
         for (int r = 0; r < PER_LANE; ++r) {
           const unsigned long long p = (unsigned long long)lane + (unsigned long long)r * 32ULL;
-          k_sh[kj][p] = (p < head_size)
+          k_sh[kj][p] = (visible && p < head_size)
               ? (load_float(key, koff + p, kv_dtype) * sqrt_scale)
               : 0.0f;
-          v_sh[kj][p] = (p < v_head_size)
+          v_sh[kj][p] = (visible && p < v_head_size)
               ? load_float(value, voff + p, kv_dtype)
               : 0.0f;
         }
@@ -1202,6 +1218,7 @@ __device__ __forceinline__ void attention_flash_prefill_impl(
       }
 
       // 16-lane parallel softcap + causal/window/pad + attention mask.
+      bool visible = false;
       if (lane < tile_len) {
         const unsigned long long j = tile_j + (unsigned long long)lane;
         if (j < row_begin || j >= row_end) {
@@ -1210,8 +1227,28 @@ __device__ __forceinline__ void attention_flash_prefill_impl(
           if (softcap != 0.0f) {
             my_s = softcap * tanhf(my_s / softcap);
           }
-          my_s += mask_bias(mask, mask_kind, mask_rank, md0, md1, md2, md3,
-                            b, qh, qi, j, total_seq);
+          const float bias = mask_bias(mask, mask_kind, mask_rank, md0, md1, md2, md3,
+                                       b, qh, qi, j, total_seq);
+          visible = bias != NEG_INF;
+          my_s = PRESERVE_LIVE_NONFINITE && !visible ? NEG_INF : my_s + bias;
+        }
+      }
+
+      if (PRESERVE_LIVE_NONFINITE) {
+        const unsigned int visible_keys = __ballot_sync(0xffffffffu, visible);
+        for (int kj = 0; kj < tile_len; ++kj) {
+          if ((visible_keys & (1u << kj)) == 0) continue;
+          const float logit = __shfl_sync(0xffffffffu, my_s, kj);
+          #pragma unroll
+          for (int r = 0; r < PER_LANE; ++r) {
+            const float vv = v_sh[kj][lane + r * 32];
+            if (isnan(vv)) {
+              exceptional[r] |= 1u;
+            } else if (isinf(vv)) {
+              exceptional[r] |= vv > 0.0f ? 2u : 4u;
+              min_inf_logit[r] = fminf(min_inf_logit[r], logit);
+            }
+          }
         }
       }
 
@@ -1259,7 +1296,10 @@ __device__ __forceinline__ void attention_flash_prefill_impl(
           if (p_kj != 0.0f) {
             #pragma unroll
             for (int r = 0; r < PER_LANE; ++r) {
-              o_reg[r] = fmaf(p_kj, v_sh[kj][lane + r * 32], o_reg[r]);
+              const float vv = v_sh[kj][lane + r * 32];
+              if (!PRESERVE_LIVE_NONFINITE || isfinite(vv)) {
+                o_reg[r] = fmaf(p_kj, vv, o_reg[r]);
+              }
             }
           }
         }
@@ -1279,8 +1319,21 @@ __device__ __forceinline__ void attention_flash_prefill_impl(
       const unsigned long long c = (unsigned long long)lane + (unsigned long long)r * 32ULL;
       if (c < v_head_size) {
         float out_v;
-        if (row_has_nan) {
+        if (row_has_nan || (PRESERVE_LIVE_NONFINITE && isnan(l_i))) {
           out_v = nan_val;
+        } else if (PRESERVE_LIVE_NONFINITE && exceptional[r] != 0u) {
+          // Defer infinities until the final normalization. A later tile can
+          // drive a previously nonzero weight to zero, and the half-scaled
+          // online accumulator is not the final probability. The smallest
+          // visible infinite-value logit suffices to detect any zero weight.
+          const float p = l_i > 0.0f
+              ? expf(min_inf_logit[r] - m_i) * (1.0f / l_i)
+              : 0.0f;
+          if ((exceptional[r] & 1u) || exceptional[r] == 6u || !(p > 0.0f)) {
+            out_v = nan_val;
+          } else {
+            out_v = exceptional[r] == 2u ? -NEG_INF : NEG_INF;
+          }
         } else if (isfinite(o_reg[r]) && fabsf(o_reg[r]) > half_flt_max) {
           out_v = copysignf(3.4028234663852886e38f, o_reg[r]);
         } else {
@@ -1292,53 +1345,32 @@ __device__ __forceinline__ void attention_flash_prefill_impl(
   }
 }
 
-extern "C" __global__ void attention_flash_prefill_d128(
-    const void* q, const void* key, const void* value,
-    const void* mask, void* y,
-    const long long* offsets, const long long* pad_limits, long long default_offset,
-    unsigned long long batch, unsigned long long q_heads, unsigned long long q_seq,
-    unsigned long long kv_heads, unsigned long long total_seq_arg,
-    unsigned long long cap,
-    unsigned long long head_size, unsigned long long v_head_size,
-    unsigned long long group,
-    int dtype, int kv_dtype, int q_is_3d, int out_is_3d, int is_causal,
-    float sqrt_scale, float softcap,
-    int mask_kind, int mask_rank,
-    unsigned long long md0, unsigned long long md1,
-    unsigned long long md2, unsigned long long md3,
-    const int* dev_len,
-    long long window_left, long long window_right) {
-  attention_flash_prefill_impl<128>(
-      q, key, value, mask, y, offsets, pad_limits, default_offset,
-      batch, q_heads, q_seq, kv_heads, total_seq_arg, cap,
-      head_size, v_head_size, group, dtype, kv_dtype, q_is_3d, out_is_3d, is_causal,
-      sqrt_scale, softcap, mask_kind, mask_rank, md0, md1, md2, md3,
-      dev_len, window_left, window_right);
+#define WARP_FLASH_ENTRY(name, max_d, preserve_live_nonfinite)                       \
+extern "C" __global__ void name(                                                    \
+    const void* q, const void* key, const void* value, const void* mask, void* y,     \
+    const long long* offsets, const long long* pad_limits, long long default_offset,  \
+    unsigned long long batch, unsigned long long q_heads, unsigned long long q_seq,  \
+    unsigned long long kv_heads, unsigned long long total_seq_arg,                    \
+    unsigned long long cap, unsigned long long head_size,                            \
+    unsigned long long v_head_size, unsigned long long group,                        \
+    int dtype, int kv_dtype, int q_is_3d, int out_is_3d, int is_causal,                 \
+    float sqrt_scale, float softcap, int mask_kind, int mask_rank,                    \
+    unsigned long long md0, unsigned long long md1,                                   \
+    unsigned long long md2, unsigned long long md3,                                   \
+    const int* dev_len, long long window_left, long long window_right) {              \
+  attention_flash_prefill_impl<max_d, preserve_live_nonfinite>(                      \
+      q, key, value, mask, y, offsets, pad_limits, default_offset,                     \
+      batch, q_heads, q_seq, kv_heads, total_seq_arg, cap,                             \
+      head_size, v_head_size, group, dtype, kv_dtype, q_is_3d, out_is_3d, is_causal,    \
+      sqrt_scale, softcap, mask_kind, mask_rank, md0, md1, md2, md3,                   \
+      dev_len, window_left, window_right);                                            \
 }
 
-extern "C" __global__ void attention_flash_prefill_d256(
-    const void* q, const void* key, const void* value,
-    const void* mask, void* y,
-    const long long* offsets, const long long* pad_limits, long long default_offset,
-    unsigned long long batch, unsigned long long q_heads, unsigned long long q_seq,
-    unsigned long long kv_heads, unsigned long long total_seq_arg,
-    unsigned long long cap,
-    unsigned long long head_size, unsigned long long v_head_size,
-    unsigned long long group,
-    int dtype, int kv_dtype, int q_is_3d, int out_is_3d, int is_causal,
-    float sqrt_scale, float softcap,
-    int mask_kind, int mask_rank,
-    unsigned long long md0, unsigned long long md1,
-    unsigned long long md2, unsigned long long md3,
-    const int* dev_len,
-    long long window_left, long long window_right) {
-  attention_flash_prefill_impl<256>(
-      q, key, value, mask, y, offsets, pad_limits, default_offset,
-      batch, q_heads, q_seq, kv_heads, total_seq_arg, cap,
-      head_size, v_head_size, group, dtype, kv_dtype, q_is_3d, out_is_3d, is_causal,
-      sqrt_scale, softcap, mask_kind, mask_rank, md0, md1, md2, md3,
-      dev_len, window_left, window_right);
-}
+WARP_FLASH_ENTRY(attention_flash_prefill_d128, 128, false)
+WARP_FLASH_ENTRY(attention_flash_prefill_d256, 256, false)
+WARP_FLASH_ENTRY(attention_flash_singleton_d128, 128, true)
+WARP_FLASH_ENTRY(attention_flash_singleton_d256, 256, true)
+#undef WARP_FLASH_ENTRY
 
 // Register-tiled FlashAttention-2 prefill. One CTA covers NCOLS = 8*CPW
 // queries of one (batch, head). While scoring, each lane owns two keys of a
@@ -1852,6 +1884,7 @@ pub(crate) fn unsupported_reason(
 pub struct StandardAttentionKernel {
     runtime: Arc<CudaRuntime>,
     narrow_kv_storage: bool,
+    recorded_singleton_flash: bool,
     /// Explicit score scale; `None` → default `1/sqrt(head_size)`.
     scale: Option<f32>,
     is_causal: bool,
@@ -1957,6 +1990,53 @@ fn std_attention_stage_bytes(elements: usize, element_bytes: usize) -> Result<us
         .ok_or_else(|| EpError::KernelFailed("Attention: staged KV byte count overflow".into()))
 }
 
+fn reads_external_fp16_cache(
+    query_dtype: DataType,
+    key: TensorMetadata<'_>,
+    value: TensorMetadata<'_>,
+    mask: Option<TensorMetadata<'_>>,
+    has_past: bool,
+    has_nonpad: bool,
+    outputs: [bool; 4],
+) -> bool {
+    !has_past
+        && has_nonpad
+        && outputs == [true, false, false, false]
+        && query_dtype == DataType::Float32
+        && key.dtype == DataType::Float16
+        && value.dtype == DataType::Float16
+        && key.shape.len() == 4
+        && value.shape.len() == 4
+        && mask.is_some_and(|m| m.present && m.dtype == DataType::Bool)
+}
+
+fn check_external_fp16_mask(
+    mask: &[usize],
+    [batch, heads, rows, capacity]: [usize; 4],
+) -> Result<()> {
+    let fail = || {
+        EpError::KernelFailed(format!(
+            "CUDA StorageAttention: Bool mask {mask:?} cannot address [{batch}, {heads}, {rows}, {capacity}]; use broadcast-compatible axes and a nonempty key mask within the physical KV capacity"
+        ))
+    };
+    if mask.len() > 4 {
+        return Err(fail());
+    }
+    let mut dims = [1; 4];
+    dims[4 - mask.len()..].copy_from_slice(mask);
+    if capacity == 0
+        || dims[3] == 0
+        || dims[3] > capacity
+        || dims[..3]
+            .iter()
+            .zip([batch, heads, rows])
+            .any(|(&actual, expected)| actual != 1 && actual != expected)
+    {
+        return Err(fail());
+    }
+    Ok(())
+}
+
 /// Shared layout for the default-domain `Attention` governed composite:
 /// always-materialized fp32 scores followed by only the dense aliased K/V
 /// staging regions this route can use. Planning and execution both call this
@@ -2034,6 +2114,90 @@ fn select_tiled_prefill(
         .filter(|tiled| head_size > 256 || v_head_size > 256 || 2 * q_seq >= tiled.queries)
 }
 
+fn flash_prefill_entry(
+    tiled: Option<TiledPrefill>,
+    head_size: usize,
+    v_head_size: usize,
+) -> &'static str {
+    match tiled {
+        Some(tiled) => tiled.entry,
+        None if head_size <= 128 && v_head_size <= 128 => "attention_flash_prefill_d128",
+        None => "attention_flash_prefill_d256",
+    }
+}
+
+/// This retained profile records only the warp-tiled prefill variants. The
+/// selection must not depend on device opt-in dynamic shared memory.
+pub(crate) fn supports_recorded_external_prefill(
+    q_heads: usize,
+    q_rows: usize,
+    width: usize,
+) -> bool {
+    use_flash_prefill(1, q_heads, q_rows, width, width, false, 0)
+        && select_tiled_prefill(q_rows, width, width, u32::MAX).is_none()
+}
+
+pub(crate) fn supports_recorded_external_singleton_flash(q_heads: usize, width: usize) -> bool {
+    (1..=u16::MAX as usize).contains(&q_heads) && (1..=256).contains(&width)
+}
+
+#[derive(Clone, Copy)]
+struct FlashLaunch {
+    entry: &'static str,
+    tiled: Option<TiledPrefill>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_flash_launch(
+    batch: usize,
+    q_heads: usize,
+    q_seq: usize,
+    head_size: usize,
+    v_head_size: usize,
+    want_qk: bool,
+    tiled_budget: u32,
+    read_external: bool,
+    recorded_singleton_flash: bool,
+) -> Result<Option<FlashLaunch>> {
+    let tiled = if recorded_singleton_flash {
+        if !read_external
+            || batch != 1
+            || q_seq != 1
+            || head_size != v_head_size
+            || want_qk
+            || !supports_recorded_external_singleton_flash(q_heads, head_size)
+        {
+            return Err(EpError::KernelFailed(
+                "CUDA retained singleton Flash requires one masked FP32 query over an external FP16 K/V pair with equal head widths at most 256 and only Y; compile the supported fixed-pair geometry".into(),
+            ));
+        }
+        return Ok(Some(FlashLaunch {
+            entry: if head_size <= 128 {
+                "attention_flash_singleton_d128"
+            } else {
+                "attention_flash_singleton_d256"
+            },
+            tiled: None,
+        }));
+    } else if use_flash_prefill(
+        batch,
+        q_heads,
+        q_seq,
+        head_size,
+        v_head_size,
+        want_qk,
+        tiled_budget,
+    ) {
+        select_tiled_prefill(q_seq, head_size, v_head_size, tiled_budget)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(FlashLaunch {
+        entry: flash_prefill_entry(tiled, head_size, v_head_size),
+        tiled,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn std_attention_workspace_layout(
     batch: usize,
@@ -2103,7 +2267,7 @@ fn std_attention_workspace_layout(
 
 /// Report the exact governed composite scratch a default-domain `Attention`
 /// dispatch can materialize (#736), for prepare-only planning. When
-/// `use_flash_prefill` is true, tiled online-softmax prefill stages zero
+/// Flash is selected, tiled online softmax stages zero
 /// global score bytes; otherwise `attention_row` stages the
 /// `batch·q_heads·q_seq·total_seq` fp32 scores in device memory. Dense aliased
 /// K/V growth adds disjoint `present_*_expected·element_bytes` regions;
@@ -2123,6 +2287,7 @@ fn std_attention_workspace_requirement(
     output_slots: [bool; 4],
     outputs: &[OutputMetadata<'_>],
     tiled_budget: u32,
+    recorded_singleton_flash: bool,
 ) -> Result<WorkspaceRequirement> {
     let (Some(q), Some(k), Some(v)) = (inputs.first(), inputs.get(1), inputs.get(2)) else {
         return Ok(WorkspaceRequirement::NONE);
@@ -2184,6 +2349,18 @@ fn std_attention_workspace_requirement(
         return Ok(WorkspaceRequirement::NONE);
     }
     validate_std_attention_outputs(output_slots, outputs, (q.dtype, k.dtype))?;
+    let read_external = reads_external_fp16_cache(
+        q.dtype,
+        *k,
+        *v,
+        inputs.get(3).copied(),
+        past_key.is_some(),
+        inputs.get(6).is_some_and(|length| length.present),
+        output_slots,
+    );
+    if read_external {
+        check_external_fp16_mask(inputs[3].shape, [batch, q_heads, q_seq, total_seq])?;
+    }
     let output_capacity = |index: usize| match outputs.get(index) {
         Some(OutputMetadata::Tensor { shape, .. }) if shape.len() == 4 => Some(shape[2]),
         _ => None,
@@ -2251,9 +2428,9 @@ fn std_attention_workspace_requirement(
         })
         .transpose()?
         .unwrap_or(0);
-    let present_key_scratch = !output_slots[1];
-    let present_value_scratch = !output_slots[2];
-    let stage_scores = !use_flash_prefill(
+    let present_key_scratch = !output_slots[1] && !read_external;
+    let present_value_scratch = !output_slots[2] && !read_external;
+    let stage_scores = select_flash_launch(
         batch,
         q_heads,
         q_seq,
@@ -2261,7 +2438,10 @@ fn std_attention_workspace_requirement(
         value_head_size,
         output_slots[3],
         tiled_budget,
-    );
+        read_external,
+        recorded_singleton_flash,
+    )?
+    .is_none();
     let layout = std_attention_workspace_layout(
         batch,
         q_heads,
@@ -2470,6 +2650,7 @@ impl StandardAttentionFactory {
         Ok(Box::new(StandardAttentionKernel {
             runtime: self.runtime.clone(),
             narrow_kv_storage,
+            recorded_singleton_flash: false,
             scale,
             is_causal,
             window: AttentionWindow::from_node(node, u64::from(self.since_version))?,
@@ -2772,11 +2953,51 @@ impl StandardAttentionKernel {
         Ok(())
     }
 
-    fn run(
+    pub(crate) fn new_recorded_external(
+        runtime: Arc<CudaRuntime>,
+        recorded_singleton_flash: bool,
+    ) -> Self {
+        Self {
+            runtime,
+            narrow_kv_storage: true,
+            recorded_singleton_flash,
+            scale: None,
+            is_causal: false,
+            window: AttentionWindow::default(),
+            q_num_heads: None,
+            kv_num_heads: None,
+            qk_matmul_output_mode: 0,
+            softcap: 0.,
+            output_slots: [true, false, false, false],
+            since_version: 25,
+            warm_state: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn prepare_recorded_external(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        prepared: WorkspaceView,
+    ) -> Result<()> {
+        self.run_inner(inputs, outputs, Some(prepared), true)
+    }
+
+    pub(crate) fn run(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
         prepared: Option<WorkspaceView>,
+    ) -> Result<()> {
+        self.run_inner(inputs, outputs, prepared, false)
+    }
+
+    fn run_inner(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        prepared: Option<WorkspaceView>,
+        prepare_recording: bool,
     ) -> Result<()> {
         let mut warm_state = self.warm_state.lock().map_err(|_| {
             EpError::KernelFailed(
@@ -2787,6 +3008,11 @@ impl StandardAttentionKernel {
         // invocation republishes readiness; errors cannot retain stale proof.
         let prior_signature = warm_state.take();
         let capturing = self.runtime.is_capturing()?;
+        if self.recorded_singleton_flash && !prepare_recording && !capturing {
+            return Err(EpError::KernelFailed(
+                "CUDA singleton Flash is available only in the retained fixed-pair recorder; use the configured Native Device replay plan".into(),
+            ));
+        }
         check_arity("Attention", inputs, outputs, 3, 7, 1)?;
         if outputs.len() > 4 {
             return Err(EpError::KernelFailed(format!(
@@ -3037,6 +3263,28 @@ impl StandardAttentionKernel {
         let want_present_key = self.output_slots[1];
         let want_present_value = self.output_slots[2];
         let want_qk = self.output_slots[3];
+        let meta = |slot: usize| {
+            let view = &inputs[slot];
+            TensorMetadata::new(view.dtype, view.shape, !view.is_absent())
+        };
+        let read_external = reads_external_fp16_cache(
+            dtype,
+            meta(1),
+            meta(2),
+            inputs.get(3).map(|_| meta(3)),
+            has_past_key,
+            has_nonpad,
+            self.output_slots,
+        );
+        if read_external {
+            check_external_fp16_mask(inputs[3].shape, [batch, q_heads, q_seq, total_seq])?;
+            if v_cur.heads != kv_heads {
+                return Err(EpError::KernelFailed(format!(
+                    "CUDA StorageAttention: external K/V head counts differ ({kv_heads}/{}); bind the matching fixed-capacity owners",
+                    v_cur.heads
+                )));
+            }
+        }
         // Physical per-head seq capacity of the bound present K/V slots (their
         // stride when exposed at fixed capacity). Zero for dense/unbound slots.
         let present_key_phys = if want_present_key && outputs[1].shape.len() == 4 {
@@ -3267,7 +3515,7 @@ impl StandardAttentionKernel {
             .runtime
             .capabilities()
             .max_shared_memory_per_block_optin();
-        let flash_prefill = use_flash_prefill(
+        let flash = select_flash_launch(
             batch,
             q_heads,
             q_seq,
@@ -3275,7 +3523,9 @@ impl StandardAttentionKernel {
             v_head_size,
             want_qk,
             tiled_budget,
-        );
+            read_external,
+            self.recorded_singleton_flash,
+        )?;
         let workspace_layout = std_attention_workspace_layout(
             batch,
             q_heads,
@@ -3287,11 +3537,11 @@ impl StandardAttentionKernel {
             value_cap,
             v_head_size,
             element_bytes,
-            !flash_prefill,
+            flash.is_none(),
             stage_key,
             stage_value,
-            present_key_out.is_none(),
-            present_value_out.is_none(),
+            present_key_out.is_none() && !read_external,
+            present_value_out.is_none() && !read_external,
             batch,
             dev_length_eligible,
             split_bytes,
@@ -3325,6 +3575,26 @@ impl StandardAttentionKernel {
             signature.workspace_bytes = prepared.bytes();
             signature.split = split_cfg;
         }
+        if prepare_recording {
+            if capturing || !read_external || capture_signature.is_none() {
+                return Err(EpError::KernelFailed(
+                    "CUDA recorded StorageAttention requires metadata preparation outside capture for the exact external FP16 binding".into(),
+                ));
+            }
+            let entry = match flash {
+                Some(FlashLaunch { entry, tiled: None }) => entry,
+                None if q_seq == 1 => "attention_row",
+                _ => return Err(EpError::KernelFailed(
+                    "CUDA recorded StorageAttention prefill requires warp-tiled Flash without dynamic shared-memory configuration; use a supported fixed query geometry".into(),
+                )),
+            };
+            for entry in ["prepare_nonpad_controls", entry] {
+                self.runtime
+                    .nvrtc_function(ATTENTION_MODULE, ATTENTION_SOURCE, entry)?;
+            }
+            *warm_state = capture_signature;
+            return Ok(());
+        }
         if capturing {
             Self::validate_capture_signature(&prior_signature, capture_signature.as_ref().ok_or_else(|| EpError::KernelFailed("Attention: route is not capture eligible; warm an eligible decode before capture".into()))?)?;
             self.runtime
@@ -3335,12 +3605,16 @@ impl StandardAttentionKernel {
         let split_base_ptr = (split_region.bytes() != 0).then(|| pointer(split_region));
         let present_key_ptr = present_key_out.unwrap_or_else(|| pointer(present_key_region));
         let present_value_ptr = present_value_out.unwrap_or_else(|| pointer(present_value_region));
-        let key_kv_ptr = if stage_key {
+        let key_kv_ptr = if read_external {
+            k_cur_ptr
+        } else if stage_key {
             pointer(stage_key_region)
         } else {
             present_key_ptr
         };
-        let value_kv_ptr = if stage_value {
+        let value_kv_ptr = if read_external {
+            v_cur_ptr
+        } else if stage_value {
             pointer(stage_value_region)
         } else {
             present_value_ptr
@@ -3426,7 +3700,9 @@ impl StandardAttentionKernel {
                 dev_len_ptr,
             )?;
         }
-        // Build present_key / present_value on the device. In capacity mode
+        // External BNSH K/V already has the attention read stride and has no
+        // successor output. Do not create an unowned duplicate of that cache.
+        // Other routes build present_key / present_value on the device. In capacity mode
         // the append writes only the new rows [past_seq, total_seq) into
         // their fixed slot; the dense path rebuilds all rows.
         let key_write_start = if capacity_key && alias_key {
@@ -3451,44 +3727,46 @@ impl StandardAttentionKernel {
         } else {
             value_past_seq
         };
-        self.launch_build_kv(
-            past_key_ptr,
-            k_cur_ptr,
-            key_kv_ptr,
-            has_past_key,
-            k_cur.is_3d,
-            past_key.as_ref().map(|p| p.is_3d).unwrap_or(false),
-            kv_dtype_code,
-            batch,
-            kv_heads,
-            key_past_seq,
-            k_cur.seq,
-            total_seq,
-            head_size,
-            key_cap,
-            key_past_cap,
-            key_write_start,
-            dev_len_ptr,
-        )?;
-        self.launch_build_kv(
-            past_value_ptr,
-            v_cur_ptr,
-            value_kv_ptr,
-            has_past_value,
-            v_cur.is_3d,
-            past_value.as_ref().map(|p| p.is_3d).unwrap_or(false),
-            kv_dtype_code,
-            batch,
-            kv_heads,
-            value_past_seq,
-            v_cur.seq,
-            value_total_seq,
-            v_head_size,
-            value_cap,
-            value_past_cap,
-            value_write_start,
-            dev_len_ptr,
-        )?;
+        if !read_external {
+            self.launch_build_kv(
+                past_key_ptr,
+                k_cur_ptr,
+                key_kv_ptr,
+                has_past_key,
+                k_cur.is_3d,
+                past_key.as_ref().map(|p| p.is_3d).unwrap_or(false),
+                kv_dtype_code,
+                batch,
+                kv_heads,
+                key_past_seq,
+                k_cur.seq,
+                total_seq,
+                head_size,
+                key_cap,
+                key_past_cap,
+                key_write_start,
+                dev_len_ptr,
+            )?;
+            self.launch_build_kv(
+                past_value_ptr,
+                v_cur_ptr,
+                value_kv_ptr,
+                has_past_value,
+                v_cur.is_3d,
+                past_value.as_ref().map(|p| p.is_3d).unwrap_or(false),
+                kv_dtype_code,
+                batch,
+                kv_heads,
+                value_past_seq,
+                v_cur.seq,
+                value_total_seq,
+                v_head_size,
+                value_cap,
+                value_past_cap,
+                value_write_start,
+                dev_len_ptr,
+            )?;
+        }
 
         // When staged, publish the freshly-built dense cache back into the
         // aliased present/past buffer for the next step. Source and
@@ -3517,10 +3795,7 @@ impl StandardAttentionKernel {
             }
         }
 
-        // Launch the attention kernel. Decode with a fixed-capacity cache
-        // takes the FlashDecoding split-KV path (fills the machine at wide
-        // context); every other shape takes the monolithic one-block-per-row
-        // `attention_row`.
+        // Launch split-KV decode, Flash prefill, or the remaining row path.
         let total_rows = total_rows_u;
         if total_rows > 0 {
             let batch_u = batch as u64;
@@ -3630,15 +3905,7 @@ impl StandardAttentionKernel {
                     })
                 }
                 .map_err(|error| driver_err("launch attention_combine", error))?;
-            } else if flash_prefill {
-                let tiled = select_tiled_prefill(q_seq, head_size, v_head_size, tiled_budget);
-                let entry = match tiled {
-                    Some(tiled) => tiled.entry,
-                    None if head_size <= 128 && v_head_size <= 128 => {
-                        "attention_flash_prefill_d128"
-                    }
-                    None => "attention_flash_prefill_d256",
-                };
+            } else if let Some(FlashLaunch { entry, tiled }) = flash {
                 let func =
                     self.runtime
                         .nvrtc_function(ATTENTION_MODULE, ATTENTION_SOURCE, entry)?;
@@ -3706,6 +3973,7 @@ impl StandardAttentionKernel {
                     "attention_row",
                 )?;
                 let mut builder = self.runtime.stream().launch_builder(&func);
+                let external_kv = i32::from(read_external);
                 builder
                     .arg(&q_ptr)
                     .arg(&key_kv_ptr)
@@ -3742,6 +4010,7 @@ impl StandardAttentionKernel {
                     .arg(&qk_mode)
                     .arg(&want_qk_i)
                     .arg(&dev_len_ptr)
+                    .arg(&external_kv)
                     .arg(&window_left)
                     .arg(&window_right);
                 unsafe {
@@ -3761,7 +4030,7 @@ impl StandardAttentionKernel {
     /// Report the exact score + route-required staged-K/V composite this
     /// dispatch can materialize (#736). The free helper is covered by CPU-only
     /// tests so planning and execution remain aligned without a GPU.
-    fn composite_workspace_requirement(
+    pub(crate) fn composite_workspace_requirement(
         &self,
         inputs: &[TensorMetadata<'_>],
         outputs: &[OutputMetadata<'_>],
@@ -3777,6 +4046,7 @@ impl StandardAttentionKernel {
             self.runtime
                 .capabilities()
                 .max_shared_memory_per_block_optin(),
+            self.recorded_singleton_flash,
         )
     }
 }
@@ -3928,6 +4198,220 @@ mod alias_tests {
             .collect()
     }
 
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "requires CUDA device; enable gpu-tests"
+    )]
+    fn masked_external_fp16_cache_reads_stable_capacity_without_rebuilding_kv() {
+        use crate::runtime::NativeDeviceAllocation;
+        use nxrt_memory_api::MemoryRole;
+
+        let (_provider, rt) =
+            maybe_runtime().expect("masked FP16 cache test requires CUDA device 0");
+        let device = DeviceId::cuda(0);
+        let allocate = |bytes| {
+            NativeDeviceAllocation::allocate_shared(
+                &rt,
+                bytes,
+                MemoryRole::Workspace { step_scoped: false },
+            )
+            .unwrap()
+        };
+        let kernel = StandardAttentionKernel {
+            window: AttentionWindow::default(),
+            runtime: rt.clone(),
+            narrow_kv_storage: true,
+            recorded_singleton_flash: false,
+            scale: None,
+            is_causal: true,
+            q_num_heads: None,
+            kv_num_heads: None,
+            qk_matmul_output_mode: 0,
+            softcap: 0.,
+            output_slots: [true, false, false, false],
+            since_version: 25,
+            warm_state: Mutex::new(None),
+        };
+        let encode = |values: &[f32]| {
+            values
+                .iter()
+                .flat_map(|&x| half::f16::from_f32(x).to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let capacity = 6;
+        let q = allocate(16);
+        let k = allocate(2 * 6 * 2);
+        let v = allocate(2 * 6 * 2);
+        let mask = allocate(capacity);
+        let live = allocate(8);
+        let y = allocate(16);
+        let keys = encode(&[0., 0., 0., 1., 9., 9., 0., 2., 0., 0., 9., 9.]);
+        let values = encode(&[
+            2., 4., 8., 16., 1000., 1000., 10., 20., 40., 80., 1000., 1000.,
+        ]);
+        // SAFETY: each upload fits the owner and completes before changing Host bytes.
+        unsafe {
+            rt.htod(&f32_bytes(&[1.; 4]), q.ptr()).unwrap();
+            rt.htod(&keys, k.ptr()).unwrap();
+            rt.htod(&values, v.ptr()).unwrap();
+        }
+        let read = |ptr, len| {
+            let mut bytes = vec![0; len];
+            // SAFETY: callers use a live allocation and its valid byte range.
+            unsafe { rt.dtoh(&mut bytes, ptr).unwrap() };
+            bytes
+        };
+        let kv_shape = [1, 2, capacity, 1];
+        let kv_strides = compute_contiguous_strides(&kv_shape).unwrap();
+        assert_eq!(kv_strides, [12, 6, 1, 1]);
+        let dp = |ptr: CUdeviceptr| DevicePtr(ptr as *const c_void);
+        let dpm = |ptr: CUdeviceptr| DevicePtrMut(ptr as *mut c_void);
+        let run = |rows, length: i64, visibility: [u8; 6], mask_shape: &[usize]| {
+            let q_shape = [1, 2, rows, 1];
+            let strides = compute_contiguous_strides(&q_shape).unwrap();
+            let mask_strides = compute_contiguous_strides(mask_shape).unwrap();
+            let inputs = [
+                TensorView::new(dp(q.ptr()), DataType::Float32, &q_shape, &strides, device),
+                TensorView::new(
+                    dp(k.ptr()),
+                    DataType::Float16,
+                    &kv_shape,
+                    &kv_strides,
+                    device,
+                ),
+                TensorView::new(
+                    dp(v.ptr()),
+                    DataType::Float16,
+                    &kv_shape,
+                    &kv_strides,
+                    device,
+                ),
+                TensorView::new(
+                    dp(mask.ptr()),
+                    DataType::Bool,
+                    mask_shape,
+                    &mask_strides,
+                    device,
+                ),
+                TensorView::absent(DataType::Float16),
+                TensorView::absent(DataType::Float16),
+                TensorView::new(dp(live.ptr()), DataType::Int64, &[1], &[1], device),
+            ];
+            let mut outputs = [TensorMut::new(
+                dpm(y.ptr()),
+                DataType::Float32,
+                &q_shape,
+                &strides,
+                device,
+            )];
+            // SAFETY: the buffers remain owned and every upload matches its allocation.
+            unsafe {
+                rt.htod(&visibility, mask.ptr()).unwrap();
+                rt.htod(&length.to_le_bytes(), live.ptr()).unwrap();
+                rt.htod(&[0xff; 16], y.ptr()).unwrap();
+            }
+            if mask_shape == [1, 3, 1, 2] {
+                kernel.run(&inputs, &mut outputs, None)?;
+            } else {
+                execute_prepared(&kernel, &inputs, &mut outputs)?;
+            }
+            Ok::<_, EpError>(bytes_f32(&read(y.ptr(), 8 * rows)))
+        };
+        let actual = run(2, 4, [0, 1, 0, 1, 1, 1], &[1, 1, 1, 6]).unwrap();
+        let (e, e2) = (1_f32.exp(), 2_f32.exp());
+        for (actual, expected) in actual.into_iter().zip([
+            4.,
+            (4. + 16. * e) / (1. + e),
+            20.,
+            (20. * e2 + 80.) / (1. + e2),
+        ]) {
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "CUDA {actual} vs masked expected {expected}"
+            );
+        }
+        assert_eq!(
+            run(1, 2, [0, 1, 0, 1, 1, 1], &[1, 1, 1, 6]).unwrap(),
+            [4., 20.]
+        );
+        assert_eq!(run(1, 4, [0; 6], &[1, 1, 1, 6]).unwrap(), [0., 0.]);
+        assert_eq!(
+            run(1, 4, [0, 1, 1, 1, 1, 1], &[1, 1, 1, 2]).unwrap(),
+            [4., 20.],
+            "a short mask must still hide later valid cache positions"
+        );
+        let dirty_keys = encode(&[
+            0.,
+            0.,
+            f32::NAN,
+            f32::INFINITY,
+            9.,
+            9.,
+            0.,
+            2.,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            9.,
+            9.,
+        ]);
+        let dirty_values = encode(&[
+            2.,
+            4.,
+            f32::NAN,
+            f32::INFINITY,
+            1000.,
+            1000.,
+            10.,
+            20.,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            1000.,
+            1000.,
+        ]);
+        // Model the inactive bank bytes left by a longer, fenced but refused
+        // attempt. Keep the owners and strides, and only certify two rows on retry.
+        // SAFETY: the fixed owners cover the complete fixtures.
+        unsafe {
+            rt.htod(&dirty_keys, k.ptr()).unwrap();
+            rt.htod(&dirty_values, v.ptr()).unwrap();
+        }
+        assert!(
+            run(2, 4, [0; 6], &[1, 3, 1, 2])
+                .unwrap_err()
+                .to_string()
+                .contains("cannot address")
+        );
+        assert_eq!(
+            read(y.ptr(), 16),
+            [0xff; 16],
+            "invalid mask cannot publish Y"
+        );
+        let sparse = [0, 1, 0, 1, 1, 1];
+        assert_eq!(
+            run(2, 2, sparse, &[1, 1, 1, 6]).unwrap(),
+            [0., 4., 0., 20.],
+            "Flash prefill must exclude the dirty tail, including an all-masked causal row"
+        );
+        assert_eq!(
+            run(1, 2, sparse, &[1, 1, 1, 6]).unwrap(),
+            [4., 20.],
+            "singleton must not multiply a masked probability by nonfinite tail V"
+        );
+        assert_eq!(run(1, 2, [0; 6], &[1, 1, 1, 6]).unwrap(), [0., 0.]);
+        assert_eq!(run(1, 0, [1; 6], &[1, 1, 1, 6]).unwrap(), [0., 0.]);
+        assert_eq!(
+            read(k.ptr(), dirty_keys.len()),
+            dirty_keys,
+            "reader cannot mutate K"
+        );
+        assert_eq!(
+            read(v.ptr(), dirty_values.len()),
+            dirty_values,
+            "reader cannot mutate V"
+        );
+    }
+
     /// Reproduces the DeepSeek MLA decode step: multi-head KV cache grown by one
     /// token, with `present` optionally aliasing `past` in one device buffer.
     #[test]
@@ -3961,6 +4445,7 @@ mod alias_tests {
             window: AttentionWindow::default(),
             runtime: rt.clone(),
             narrow_kv_storage: false,
+            recorded_singleton_flash: false,
             scale: None,
             is_causal: true,
             q_num_heads: Some(heads),
@@ -4141,6 +4626,7 @@ mod alias_tests {
             window: AttentionWindow::default(),
             runtime: rt.clone(),
             narrow_kv_storage: kv != DataType::Float32,
+            recorded_singleton_flash: false,
             scale: None,
             is_causal: true,
             q_num_heads: Some(heads),
@@ -4335,6 +4821,7 @@ mod alias_tests {
             window: AttentionWindow::default(),
             runtime: rt.clone(),
             narrow_kv_storage: false,
+            recorded_singleton_flash: false,
             scale: None,
             is_causal: false,
             q_num_heads: Some(1),
@@ -4469,6 +4956,7 @@ mod alias_tests {
             window: AttentionWindow::default(),
             runtime: rt.clone(),
             narrow_kv_storage: false,
+            recorded_singleton_flash: false,
             scale: None,
             is_causal: false,
             q_num_heads: Some(1),
@@ -4526,6 +5014,7 @@ mod alias_tests {
         let make_kernel = || StandardAttentionKernel {
             runtime: rt.clone(),
             narrow_kv_storage: false,
+            recorded_singleton_flash: false,
             scale: None,
             is_causal: true,
             window: AttentionWindow::default(),
@@ -4720,6 +5209,7 @@ mod workspace_governance_tests {
             slots(count),
             &outputs,
             0,
+            false,
         )
     }
     // CPU-only unit tests (no GPU needed) for the governed default-domain
@@ -4728,6 +5218,99 @@ mod workspace_governance_tests {
     use super::*;
     use nxrt_ep_api::TensorMetadata;
     use nxrt_memory_api::MemoryRole;
+
+    #[test]
+    fn fixed_pair_recorded_singleton_flash_has_no_row_or_other_geometry_fallback() {
+        let select = |q_rows, width, external, singleton| {
+            select_flash_launch(1, 2, q_rows, width, width, false, 0, external, singleton)
+        };
+        assert!(select(1, 128, true, false).unwrap().is_none());
+        let launch = select(1, 128, true, true).unwrap().unwrap();
+        assert_eq!(launch.entry, "attention_flash_singleton_d128");
+        assert!(launch.tiled.is_none());
+        let launch = select(1, 256, true, true).unwrap().unwrap();
+        assert_eq!(launch.entry, "attention_flash_singleton_d256");
+        assert!(launch.tiled.is_none());
+        for (q_rows, width, external) in [(2, 128, true), (1, 257, true), (1, 128, false)] {
+            assert!(select(q_rows, width, external, true).is_err());
+        }
+
+        let q = [1, 2, 1, 2];
+        let cache = [1, 2, 128, 2];
+        let inputs = [
+            meta(DataType::Float32, &q),
+            meta(DataType::Float16, &cache),
+            meta(DataType::Float16, &cache),
+            meta(DataType::Bool, &[128]),
+            TensorMetadata::new(DataType::Float16, &[], false),
+            TensorMetadata::new(DataType::Float16, &[], false),
+            meta(DataType::Int64, &[1]),
+        ];
+        let outputs = [OutputMetadata::tensor(DataType::Float32, &q)];
+        let work = |singleton| {
+            std_attention_workspace_requirement(
+                &inputs,
+                None,
+                None,
+                false,
+                false,
+                [true, false, false, false],
+                &outputs,
+                0,
+                singleton,
+            )
+            .unwrap()
+            .capacity
+            .minimum()
+        };
+        assert_eq!(
+            work(false) - work(true),
+            2 * 128 * 4,
+            "only the ordinary row allocates scores"
+        );
+    }
+
+    #[test]
+    fn masked_external_fp16_workspace_does_not_stash_full_cache() {
+        let q_shape = [1, 2, 2, 4];
+        let k_shape = [1, 2, 2048, 4];
+        let v_shape = [1, 2, 2048, 3];
+        let mask_shape = [1, 1, 2, 2048];
+        let inputs = [
+            TensorMetadata::new(DataType::Float32, &q_shape, true),
+            TensorMetadata::new(DataType::Float16, &k_shape, true),
+            TensorMetadata::new(DataType::Float16, &v_shape, true),
+            TensorMetadata::new(DataType::Bool, &mask_shape, true),
+            TensorMetadata::new(DataType::Float16, &[], false),
+            TensorMetadata::new(DataType::Float16, &[], false),
+            TensorMetadata::new(DataType::Int64, &[1], true),
+        ];
+        let capacity = requirement(&inputs, None, None, false, 1)
+            .unwrap()
+            .capacity
+            .minimum();
+        let control = std_attention_workspace_layout(
+            1, 2, 2, 2048, 2, 2048, 4, 2048, 3, 2, false, false, false, false, false, 1, false, 0,
+        )
+        .unwrap();
+        assert_eq!(capacity, control.bytes() as u64);
+        let mut standard = inputs;
+        standard[0].dtype = DataType::Float16;
+        assert!(
+            requirement(&standard, None, None, false, 1)
+                .unwrap()
+                .capacity
+                .minimum()
+                > capacity,
+            "standard same-dtype Attention keeps its existing workspace policy"
+        );
+        for invalid in [&[1, 3, 2, 2048][..], &[1, 1, 2, 2049], &[1, 1, 2, 0]] {
+            let mut malformed = inputs;
+            malformed[3] = TensorMetadata::new(DataType::Bool, invalid, true);
+            let error = requirement(&malformed, None, None, false, 1).unwrap_err();
+            assert!(error.to_string().contains("cannot address"), "{error}");
+        }
+    }
 
     fn meta(dtype: DataType, shape: &[usize]) -> TensorMetadata<'_> {
         TensorMetadata::new(dtype, shape, true)
@@ -4848,7 +5431,7 @@ mod workspace_governance_tests {
             OutputMetadata::tensor(DataType::Float32, &[1, 1, 2, 5]),
         ];
         let req = std_attention_workspace_requirement(
-            &inputs, None, None, true, false, slots, &outputs, 0,
+            &inputs, None, None, true, false, slots, &outputs, 0, false,
         )
         .unwrap();
         let expected = std_attention_workspace_layout(
@@ -4912,6 +5495,7 @@ mod workspace_governance_tests {
             [true, true, true, false],
             &outputs,
             0,
+            false,
         )
         .unwrap();
         assert_eq!(req.capacity.minimum(), expected.bytes() as u64);
@@ -5106,6 +5690,7 @@ mod workspace_governance_tests {
                 [true, true, true, false],
                 outputs,
                 0,
+                false,
             )
             .unwrap()
         };
@@ -5150,6 +5735,7 @@ mod workspace_governance_tests {
                 [true, true, true, false],
                 outputs,
                 0,
+                false,
             )
         };
         let known = requirement(&outputs).unwrap();

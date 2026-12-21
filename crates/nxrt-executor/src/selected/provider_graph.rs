@@ -14,19 +14,20 @@ fn optimize_candidate(
     ep: &dyn ExecutionProvider,
     options: &SelectedBuildOptions,
 ) -> Result<()> {
-    if let Err(error) = ep.prepare_required_graph(graph) {
-        if options.ordered_probe {
+    // The provider always runs on its private candidate, even when optional
+    // rewrites are disabled, so it can establish the versions it executes.
+    match ep.optimize_graph(graph, &options.pass_context) {
+        Ok(()) => {}
+        // A later provider may accept this graph when this one cannot prepare it.
+        Err(error @ nxrt_ir::graph_rewrite::OptimizerError::RequiredRewrite { .. })
+            if options.ordered_probe =>
+        {
             return Err(RuntimeError::OrderedProviderDeclined {
                 reason: format!("{}: {error}", ep.name()),
             });
         }
-        return Err(error.into());
+        Err(error) => return Err(crate::PreparationError::from(error).into()),
     }
-    let Some(ctx) = &options.pass_context else {
-        return Ok(());
-    };
-    ep.optimize_graph(graph, ctx)
-        .map_err(crate::PreparationError::from)?;
     if let Err(error) = nxrt_loader::validate_native_operators(graph) {
         // A later provider may support a newer schema for these operands.
         // Shared structural errors were already rejected before placement.

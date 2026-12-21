@@ -1,1 +1,4 @@
-exports_files(["model_test.rs"])
+exports_files([
+    "model_test.rs",
+    "rules_rust_msvc_ldflags.patch",
+])

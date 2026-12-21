@@ -633,8 +633,7 @@ async fn run_chat_completion(
         generation,
         projection,
         registration,
-        prompt_tokens,
-        prefilled_tokens,
+        usage,
         placement: session_for_count,
         ..
     } = nxrt_serving::conversation::submit_chat(
@@ -650,7 +649,9 @@ async fn run_chat_completion(
         .await
         .map_err(generation_failure);
     drop(registration);
-    crate::metrics::add_prompt_tokens(prefilled_tokens);
+    if let Some((_, prefilled)) = usage.prepared() {
+        crate::metrics::add_prompt_tokens(prefilled);
+    }
 
     let session_token_count = if let Some(session) = session_for_count {
         Some(
@@ -667,6 +668,12 @@ async fn run_chat_completion(
     let collected = result?;
     let workflow_outputs = collected.publications;
     let result = collected.result;
+    let (prompt_tokens, prefilled_tokens) = usage
+        .completed(&result)
+        .map_err(|error| ApiError::internal(format!("{error:#}")))?;
+    if usage.prepared().is_none() {
+        crate::metrics::add_prompt_tokens(prefilled_tokens);
+    }
     let stop_sequence = if let FinishReason::StopSequence { index } = &result.finish_reason {
         request
             .stop
@@ -746,8 +753,7 @@ async fn stream_chat_completion(
         generation,
         projection,
         registration,
-        prompt_tokens,
-        prefilled_tokens,
+        usage,
         initial_gate,
         ..
     } = nxrt_serving::conversation::submit_chat(
@@ -759,6 +765,9 @@ async fn stream_chat_completion(
         crate::driver::GenerationDelivery::Streaming,
     )
     .await?;
+    let (prompt_tokens, prefilled_tokens) = usage.prepared().ok_or_else(|| {
+        ApiError::internal("streaming Chat needs pre-admitted prompt usage; use buffered Chat for one-window audio")
+    })?;
     let (tx, rx) = mpsc::channel(16);
     await_driver_admission(generation.admission).await?;
     let mut driver_rx = generation.events;

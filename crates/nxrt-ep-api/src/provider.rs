@@ -1630,16 +1630,18 @@ impl WorkspaceUpgradeAttempts {
 
 /// The core EP interface. Every backend crate implements this (§4.1).
 pub trait ExecutionProvider: Send + Sync {
-    /// Establish mandatory execution semantics on a private candidate, even
-    /// when optional rewrites are disabled. Return an error on incompatibility.
-    fn prepare_required_graph(&self, _graph: &mut Graph) -> Result<()> {
-        Ok(())
-    }
-
     /// Rewrite this private native candidate before kernel selection. The
-    /// default preserves the source. Providers run their own passes here,
-    /// respecting the source boundary and the caller's constraints. When
-    /// `ctx.folding_only()` holds, only fold constants and remove dead nodes.
+    /// default preserves the source. The host always calls this with the
+    /// provider's own private graph, even when optional optimization is
+    /// disabled. Providers run their own passes here, respecting the source
+    /// boundary, and upgrade whatever they need in order to execute, so the
+    /// host never learns which operator versions they understand.
+    /// `ctx` limits only optional rewrites such as fusion, folding and
+    /// opportunistic upgrades, never a rewrite the provider requires. When
+    /// `ctx.folding_only()` holds, optional work is limited to folding
+    /// constants and removing dead nodes; when `ctx.required_only()` holds,
+    /// no optional work is allowed. Report an unsatisfiable requirement with
+    /// `OptimizerError::RequiredRewrite`; the host then rejects this candidate.
     fn optimize_graph(
         &self,
         _graph: &mut Graph,

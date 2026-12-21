@@ -16,6 +16,7 @@ pub(crate) fn session_options_with_load_limits(limits: nxrt_loader::OnnxLoadLimi
 
 struct NativeLoadAuthority<'a> {
     explicit_cuda: Option<super::governor::ExplicitCudaSelection>,
+    operator_vram_limit: nxrt_scheduler::ResourceLimit,
     provider: Option<&'a SharedMemoryAuthorityProvider>,
     domain: &'a DeviceCompatibilityDomain,
     shared_cpu_derived_weights: Option<&'a nxrt_ep_cpu::CpuMemoryResources>,
@@ -556,6 +557,13 @@ impl Engine {
         provider: Option<Arc<dyn MemoryAuthorityProvider>>,
     ) -> anyhow::Result<Box<Self>> {
         anyhow::ensure!(
+            !config
+                .native_device
+                .as_ref()
+                .is_some_and(crate::native_decode::NativeDecodeSession::requests_retained_amd),
+            "trusted AMD aggregate replay requires an authored single-sequence Dense decoder with named buffered text; choose a different plugin profile for interpreted workflows"
+        );
+        anyhow::ensure!(
             config.native_shared_kv_axes.is_none(),
             "shared KV package load requires a workflow with a hosted native decoder step"
         );
@@ -892,7 +900,7 @@ impl Engine {
         // advise placement inside that policy, but must never establish or
         // lower the device ceiling (especially when the operator selected
         // Auto). Standalone engines keep the historical metadata behavior.
-        if authority_provider.is_some() {
+        if authority_provider.is_some() || prepared.retained_amd_gguf_budget().is_some() {
             config.limits.vram_limit = operator_vram_limit;
         }
         apply_model_placement_hints(
@@ -958,8 +966,8 @@ impl Engine {
             decode_backend == EngineDecodeBackend::Native,
             "ORT decoder execution is available through nxrt-ort reference sessions only"
         );
-        let explicit_cuda = if prepared.is_imported() {
-            None
+        let explicit_cuda = if let Some(imported) = prepared.import() {
+            imported.explicit_cuda.clone()
         } else {
             super::governor::explicit_cuda_selection(&config)?
         };
@@ -988,6 +996,7 @@ impl Engine {
             native_device,
             NativeLoadAuthority {
                 explicit_cuda,
+                operator_vram_limit,
                 provider: authority_provider.as_ref(),
                 domain: &domain,
                 shared_cpu_derived_weights,
@@ -1025,6 +1034,7 @@ impl Engine {
         }
         let NativeLoadAuthority {
             explicit_cuda,
+            operator_vram_limit,
             provider: authority_provider,
             domain: authority_domain,
             shared_cpu_derived_weights,
@@ -1483,11 +1493,13 @@ impl Engine {
         });
         use nxrt_ep_api::abi::PluginDeviceGeometry;
         let explicit_geometry = explicit_cuda.as_ref().map(|_| {
-            if decoder_abi.is_some_and(|io| {
-                io.state_groups
-                    .iter()
-                    .any(|group| group.update == Some(nxrt_metadata::StateUpdate::Append))
-            }) {
+            if prepared.is_imported()
+                || decoder_abi.is_some_and(|io| {
+                    io.state_groups
+                        .iter()
+                        .any(|group| group.update == Some(nxrt_metadata::StateUpdate::Append))
+                })
+            {
                 PluginDeviceGeometry::Symbolic
             } else {
                 PluginDeviceGeometry::Static
@@ -1506,11 +1518,17 @@ impl Engine {
             if let Some(hidden) = io.hidden_output.as_deref() {
                 require_authored_symbolic_cuda_hidden_role(&metadata, hidden)?;
             }
-            declared_symbolic_cuda_outputs(
-                &model_directory.model_path,
-                &config.onnx_load_limits,
-                io,
-            )?
+            if prepared.is_imported() {
+                prepared.configured_cuda_gguf_outputs().context(
+                    "configured Native CUDA bare GGUF requires its admitted FP16 graph proof; prepare the source again",
+                )?.clone()
+            } else {
+                declared_symbolic_cuda_outputs(
+                    &model_directory.model_path,
+                    &config.onnx_load_limits,
+                    io,
+                )?
+            }
         } else {
             Default::default()
         };
@@ -1520,6 +1538,42 @@ impl Engine {
                 explicit_geometry.expect("explicit CUDA owns its geometry"),
             )?),
             None => native_device,
+        };
+        use crate::native_decode::NativeDecodeSession;
+        let retained_amd_budget = if NativeDecodeSession::requests_retained_amd(&native_device) {
+            let backing_limit =
+                super::prepared_import::retained_amd_backing_limit(operator_vram_limit)?;
+            if prepared.is_imported() {
+                anyhow::ensure!(
+                    prepared.retained_amd_gguf_budget() == Some(backing_limit)
+                        && shared_decoder_source.is_none(),
+                    "retained AMD bare GGUF requires the prepared FP16 decoder, original keyed weights and its pinned Device ceiling; prepare the original source again instead of supplying a replacement decoder"
+                );
+            }
+            anyhow::ensure!(
+                config
+                    .native_device
+                    .as_ref()
+                    .is_some_and(NativeDecodeSession::requests_retained_amd)
+                    && config.mmproj.is_none()
+                    && config.host_placement.is_none()
+                    && config.host_prefill.is_none()
+                    && config.fixed_pipeline.is_none()
+                    && config.native_shared_kv_axes.is_none()
+                    && config.native_state_files == crate::NativeStateFilePolicy::Disabled
+                    && config.startup_lora.is_empty()
+                    && config.draft_model.is_none()
+                    && matches!(config.speculative_mode, SpeculativeMode::None)
+                    && matches!(config.kv_connector.backend, crate::KvConnectorBackend::Null)
+                    && metadata
+                        .pipeline
+                        .as_ref()
+                        .is_some_and(|pipeline| pipeline.additional_workflows.is_empty()),
+                "retained AMD generation requires an explicit trusted plugin and one buffered-text decoder without split placement, snapshots, connectors, adapters or speculative sidecars"
+            );
+            Some(backing_limit)
+        } else {
+            None
         };
         let startup_sources = if config.startup_lora.is_empty() {
             None
@@ -1584,6 +1638,10 @@ impl Engine {
             .flatten();
         let resolved_native_proposer =
             resolve_native_mtp_proposer_config(&metadata, &model_directory, &config)?;
+        anyhow::ensure!(
+            retained_amd_budget.is_none() || resolved_native_proposer.is_none(),
+            "retained AMD generation does not admit a proposer; disable automatic MTP and use ordinary buffered text"
+        );
         anyhow::ensure!(
             declared_outputs.hidden.is_none() || resolved_native_proposer.is_none(),
             "symbolic CUDA hidden outputs support embeddings, not MTP conditioning; disable automatic MTP or select Native CPU"
@@ -1658,7 +1716,11 @@ impl Engine {
                     .and_then(|model| model.max_sequence_length),
                 key_sequence_lengths_policy: crate::decode::key_sequence_lengths_policy(&metadata),
                 decode_precision: config.decode_precision,
-                decode_batch: config.native_decode_batch,
+                decode_batch: if prepared.retained_amd_gguf_budget().is_some() {
+                    Some(1)
+                } else {
+                    config.native_decode_batch
+                },
             };
             let prefill = if let Some(policy) = config.host_prefill.as_ref() {
                 let mut prefill_options = options.clone();
@@ -1688,7 +1750,15 @@ impl Engine {
                     )
                 })
                 .transpose()?;
-            let target = if windowed_cuda {
+            let target = if let Some(backing_limit) = retained_amd_budget {
+                NativeDecodeSession::load_retained_amd(
+                    decoder_source,
+                    native_device.clone(),
+                    options,
+                    config.context_limit.map(std::num::NonZeroUsize::get),
+                    backing_limit,
+                )
+            } else if windowed_cuda {
                 crate::native_decode::NativeDecodeSession::load_strict_eager_cuda(
                     decoder_source,
                     native_device.clone(),
@@ -2275,14 +2345,18 @@ impl Engine {
             &governor,
         )?;
         let tiered_prefix_store = config.open_tiered_prefix_store()?;
-        let mut tiered_prefix_model_hint = compute_model_artifact_fingerprint(
-            &model_directory.model_path,
-            metadata
-                .model
-                .as_ref()
-                .and_then(|m| m.vocab_size)
-                .unwrap_or(0) as u64,
-        );
+        let mut tiered_prefix_model_hint = if prepared.is_configured_cuda_gguf() {
+            b"nxrt.configured-cuda-gguf.v1".to_vec()
+        } else {
+            compute_model_artifact_fingerprint(
+                &model_directory.model_path,
+                metadata
+                    .model
+                    .as_ref()
+                    .and_then(|m| m.vocab_size)
+                    .unwrap_or(0) as u64,
+            )
+        };
         // Include packed arithmetic and both physical cache types. A logical
         // source can back multiple incompatible tiered prefix stores.
         if let Some(identity) = prepared.execution_identity() {
@@ -2463,7 +2537,7 @@ fn compute_model_artifact_fingerprint(model_path: &Path, vocab_size: u64) -> Vec
     h.finalize().to_vec()
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct DeclaredSymbolicCudaOutputs {
     pub(super) indexed_logits: Option<Vec<nxrt_ir::Dim>>,
     hidden: Option<(String, usize)>,
@@ -2491,18 +2565,25 @@ pub(super) fn declared_symbolic_cuda_outputs(
     limits: &nxrt_loader::OnnxLoadLimits,
     io: &nxrt_metadata::DecoderAbi,
 ) -> anyhow::Result<DeclaredSymbolicCudaOutputs> {
-    use nxrt_metadata::TensorDimension::{Any, Fixed, Symbol};
-
     if io.logits_indices_input.is_none()
         && io.hidden_output.is_none()
         && io.attention_mask_input.is_none()
     {
         return Ok(Default::default());
     }
+    let contracts = crate::graph_port_contracts(model_path, limits)?;
+    check_symbolic_cuda_outputs(&contracts, io)
+}
+
+pub(super) fn check_symbolic_cuda_outputs(
+    contracts: &std::collections::BTreeMap<String, nxrt_metadata::TensorContract>,
+    io: &nxrt_metadata::DecoderAbi,
+) -> anyhow::Result<DeclaredSymbolicCudaOutputs> {
+    use nxrt_metadata::TensorDimension::{Any, Fixed, Symbol};
+
     let tokens = io.token_input.as_deref().context(
         "symbolic CUDA prefill requires a declared token input; set the decoder token role",
     )?;
-    let contracts = crate::graph_port_contracts(model_path, limits)?;
     let shape = |name: &str| {
         contracts
             .get(name)
@@ -3830,6 +3911,63 @@ pipeline:
 #[cfg(test)]
 mod decode_core_coverage_tests {
     use super::*;
+
+    #[test]
+    fn authored_amd_admission_refuses_interpreted_workflow_before_loading_plugin()
+    -> anyhow::Result<()> {
+        use nxrt_ep_api::abi::{
+            PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+            PluginSessionOptions,
+        };
+        let package = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/static_cache");
+        let cpu = hosted_pcm_config();
+        assert!(!Engine::decode_core_covers_declared_workflow(
+            &package,
+            &onnx_model_package::SelectionRequest::default(),
+            &cpu.onnx_load_limits,
+        )?);
+        let engine = Engine::from_dir(&package, cpu)?;
+        assert!(engine.native_session.is_none());
+
+        let library = package.join("inference_metadata.yaml");
+        assert!(library.is_file());
+        let config = |value: &str| {
+            let options = PluginSessionOptions::new([(
+                "nxrt.pre_factory.amdgpu.masked_flash_graph".into(),
+                value.into(),
+            )])?;
+            // SAFETY: the checked-in YAML passes the path check but cannot load as code.
+            let spec = unsafe {
+                crate::StrictDevicePluginSpec::new(
+                    library.clone(),
+                    None,
+                    "amdgpu_ep",
+                    nxrt_ir::DeviceType::Rocm,
+                    options,
+                    PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+                    PluginDeviceGeometry::Static,
+                )?
+            };
+            Ok::<_, anyhow::Error>(EngineConfig {
+                native_device: Some(crate::NativeDecodeDevice::TrustedDevicePlugin(spec)),
+                ..hosted_pcm_config()
+            })
+        };
+        let reason = "choose a different plugin profile for interpreted workflows";
+        let aggregate = Engine::from_dir(&package, config("aggregate")?)
+            .err()
+            .context("interpreted AMD aggregate replay must fail before loading a plugin")?;
+        assert!(format!("{aggregate:#}").contains(reason), "{aggregate:#}");
+        let ordinary = Engine::from_dir(&package, config("1")?)
+            .err()
+            .context("the ordinary profile should still reach the interpreted state gate")?;
+        assert!(
+            format!("{ordinary:#}").contains("does not support trusted Device retained state"),
+            "{ordinary:#}"
+        );
+        Ok(())
+    }
 
     /// Every workflow this repository maintains, read from disk.
     ///

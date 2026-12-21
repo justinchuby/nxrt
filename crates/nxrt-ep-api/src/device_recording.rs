@@ -22,6 +22,19 @@ pub struct ReplayStatePair {
     pub present: usize,
 }
 
+/// Exact two-writer route returned only by the optional recurrent Replace v1 query.
+#[doc(hidden)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecurrentReplaceRouteV1 {
+    pub convolution: ReplayStatePair,
+    pub recurrent: ReplayStatePair,
+    pub context_output: usize,
+    pub convolution_scratch: ReplayScratchSpec,
+    pub convolution_geometry: [usize; 2],
+    pub recurrent_geometry: [usize; 3],
+}
+
 /// Physical capacity derives from a compiled boundary input's element count
 /// and the actual typed intermediate. The slot is the compiled buffer sink.
 #[repr(C)]
@@ -34,13 +47,75 @@ pub struct ReplayScratchSpec {
     pub trailing_width: usize,
 }
 
-/// A signed Host input to seal against the compiled immutable table.
+/// A signed Host input and its concrete bound for this submission.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReplayIndexSeal {
     pub input: usize,
     pub onnx_dtype: i32,
     pub rows: i64,
+}
+
+/// Native-private v4 query limit, independent of scratch and carry counts.
+pub const REPLAY_INDEX_LIMIT: usize = 2;
+
+/// A compiled Host index endpoint and the source of its valid range.
+/// Private wire fields are validated before any allocation or staging.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplayIndexSpec {
+    pub input: usize,
+    pub onnx_dtype: i32,
+    bound: u32,
+    rows: i64,
+    output: usize,
+    axis: usize,
+}
+
+impl ReplayIndexSpec {
+    pub fn fixed(seal: ReplayIndexSeal) -> Self {
+        Self {
+            input: seal.input,
+            onnx_dtype: seal.onnx_dtype,
+            bound: 1,
+            rows: seal.rows,
+            ..Self::default()
+        }
+    }
+
+    pub fn logical_output(input: usize, onnx_dtype: i32, output: usize, axis: usize) -> Self {
+        Self {
+            input,
+            onnx_dtype,
+            bound: 2,
+            output,
+            axis,
+            ..Self::default()
+        }
+    }
+
+    pub fn fixed_seal(self) -> Option<ReplayIndexSeal> {
+        (self.bound == 1 && self.rows > 0 && self.output == 0 && self.axis == 0).then_some(
+            ReplayIndexSeal {
+                input: self.input,
+                onnx_dtype: self.onnx_dtype,
+                rows: self.rows,
+            },
+        )
+    }
+
+    pub fn output_axis(self) -> Option<(usize, usize)> {
+        (self.bound == 2 && self.rows == 0).then_some((self.output, self.axis))
+    }
+}
+
+/// Kernel-relative read of a previously produced public Device output.
+#[derive(Clone, Copy, Debug)]
+pub struct ReplayIndexAxis {
+    pub data: usize,
+    pub indices: usize,
+    pub axis: usize,
+    pub onnx_dtype: i32,
 }
 
 /// Unsubmitted or pending recording. Its owner retains the graph, loaded
@@ -67,12 +142,43 @@ pub trait DeviceRecording: Any + Send {
     unsafe fn enqueue(&mut self) -> Result<()>;
 }
 
+/// One graph-local recording requirement, not a Device wire descriptor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedI64Shape {
+    pub input: usize,
+    pub value: nxrt_ir::ValueId,
+    pub expected: Vec<i64>,
+}
+
+/// Bound the number and length of rank-one expectations at Compile.
+pub const OWNED_I64_SHAPE_OPERAND_LIMIT: usize = 16;
+pub const OWNED_I64_SHAPE_ELEMENT_LIMIT: usize = 5;
+
 /// This kernel can record into a partition graph without an eager execution,
 /// reading device payloads, or requiring per-entry workspace.
 pub trait DeviceRecordingKernel {
+    /// Kernel-relative input requiring an immutable rank-zero INT64 zero in
+    /// the compiled Weight route. The adapter verifies its exact borrowed
+    /// initializer before publishing the recording; no value is exposed here.
+    fn owned_i64_zero_input(&self) -> Option<usize> {
+        None
+    }
+
+    /// Exact bounded shape operands required by a structurally nominated
+    /// strict Device rewrite. The adapter verifies the recorded value ID,
+    /// rank-one INT64 payload and compiled Weight slot before publication.
+    fn owned_i64_shape_inputs(&self) -> &[OwnedI64Shape] {
+        &[]
+    }
+
     /// A positional operand that must be certified by the Native host before
     /// any recording in this partition. `input` is relative to this kernel.
     fn index_seal(&self) -> Option<ReplayIndexSeal> {
+        None
+    }
+
+    /// An alternative to the fixed-table seal for a logical output extent.
+    fn index_output_axis(&self) -> Option<ReplayIndexAxis> {
         None
     }
 

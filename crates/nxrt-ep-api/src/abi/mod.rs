@@ -74,7 +74,10 @@ pub mod shared_tensor;
 mod weights;
 
 #[doc(hidden)]
-pub use device::PreparedDeviceReplay;
+pub use device::{
+    AuthoredRecurrentReplace, DeviceReplayTurnOwner, OwnedPreparedDeviceReplayTurn,
+    PreparedDeviceReplay, PreparedDeviceReplayTurn, RecurrentReplaceRole,
+};
 pub use device::{
     PluginDeviceInput, PluginDeviceOutput, PluginDeviceTensor, PluginHardwareDevice,
     PluginOutputDisposition,
@@ -648,6 +651,46 @@ impl PluginLibrary {
     /// while a clone of this library remains live.
     pub unsafe fn retain_model_function(&self) -> Option<RetainModelFunction> {
         self.image.extensions().retain_model_function
+    }
+
+    /// Resolve classification bound to this library's exact pinned factory options.
+    ///
+    /// # Safety
+    /// The caller must have selected the plugin-enumerated standard strict
+    /// symbolic Device profile when opening this library.
+    #[doc(hidden)]
+    pub unsafe fn classify_configured_model_function(
+        &self,
+        function: &[u8],
+        opset: u64,
+    ) -> Option<u8> {
+        let callback = self.image.extensions().retain_configured_model_function?;
+        let (keys, values): (Vec<_>, Vec<_>) = self
+            .session_options
+            .pre_factory
+            .iter()
+            .map(|(key, value)| (key.as_ptr(), value.as_ptr()))
+            .unzip();
+        // SAFETY: the image stays loaded and receives live borrowed bytes and
+        // canonical C strings for the duration of this synchronous call.
+        Some(unsafe {
+            callback(
+                function.as_ptr(),
+                function.len(),
+                opset,
+                keys.as_ptr(),
+                values.as_ptr(),
+                keys.len(),
+            )
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn has_configured_model_function_matcher(&self) -> bool {
+        self.image
+            .extensions()
+            .retain_configured_model_function
+            .is_some()
     }
 
     /// Discover the optional allocator from this already loaded plugin image.

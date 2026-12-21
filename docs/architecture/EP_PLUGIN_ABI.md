@@ -40,6 +40,41 @@ Device plugins either register their own hardware or receive an explicit
 `PluginHardwareDevice` selected by the caller. Versioned C wire slots retain
 their names and layout, including optional vendor interoperability callbacks.
 
+For standard plugin-enumerated strict symbolic Device profiles, a plugin with
+configured factory creation may advertise the optional
+`CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1` tail slot. The pre-factory callback
+receives the same pinned `nxrt.pre_factory.*` key/value pairs as factory
+creation, with the prefix removed, and no unrelated session settings. It
+classifies the declaration and executable body independently without creating
+a factory or opening a device. A scoped zero declines the call; it is not
+retried with the image-wide `retain_model_function` callback. Existing
+profiles and images without the new slot keep the image-wide behavior.
+
+To reproduce the AMD retained Q4_K token-row check, build the AMD plugin from
+the same checkout and stage it beside the `trusted_amdgpu_attention` test
+executable. The fixture contains its own packed table; no model download is
+needed. Use ROCm/HIPRTC and a gfx942 device, and hold the shared host queue and
+lock when applicable.
+
+```sh
+export CARGO_TARGET_DIR="$(mktemp -d)"
+cargo build --locked --release -p nxrt-ep-amdgpu
+cargo test --locked --release -p nxrt-session --test trusted_amdgpu_attention \
+  --no-run --message-format=json > "$CARGO_TARGET_DIR/regional-build.json"
+probe=$(python3 -c 'import json,sys
+with open(sys.argv[1]) as f:
+    probe, = [r["executable"] for r in map(json.loads,f)
+              if r.get("executable") and r["target"]["name"] == "trusted_amdgpu_attention"]
+print(probe)' "$CARGO_TARGET_DIR/regional-build.json")
+cp "$CARGO_TARGET_DIR/release/libnxrt_ep_amdgpu.so" "$(dirname "$probe")/"
+"$probe" --ignored --exact --nocapture \
+  symbolic_rocm_retained_q4_k_token_rows_feed_masked_flash
+```
+
+The test checks signed index boundaries, packed row samples across all three
+blocks, retained state after a rejected submission, and actual masked Flash
+against CPU. It is a regional check, not a GPT-2 acceptance test.
+
 ### Runtime Discovery for First-Party CUDA Plugin (`NXRT_CUDA_EP_LIB`)
 
 `nxrt_session::plugin_interop::cuda::discover_cuda_plugin_library()` locates `libnxrt_ep_cuda.so` / `nxrt_ep_cuda.dll` in deterministic order:
@@ -87,7 +122,7 @@ An authored symbolic decoder may also declare a query-aligned FP32 hidden
 output `[1, query, features]`, independent of logits selection. Generation
 keeps it on Device outside the KV carry. The existing embedding API reads the
 hidden output on request without changing a named session's KV or cursor.
-Bare GGUF, interpreted workflows, graph replay, weight offload, speculative
+Interpreted workflows, graph replay, weight offload, speculative
 streaming, and legacy per-token streaming callbacks remain unsupported.
 Explicit Native `--device cuda[:N]`, `EngineConfig.native_device =
 Some(NativeDecodeDevice::Cuda { .. })`, and Session
@@ -103,8 +138,15 @@ projections and unbatched `pkg.gguf::GetRows` embeddings over owned immutable
 packed initializers rather than expanding their portable bodies into dense
 weights. `GetRows` takes INT32 or INT64 indices. Native checks the verified body,
 ordered operands, types and packed extent before claim and again before
-compilation. This is packed operator support for authored graphs, not bare
-GGUF support or a change to external ORT admission.
+compilation. External ORT admission is unchanged.
+
+Explicit Native CUDA can also prepare a bare GGUF for **named buffered text
+generation** when its imported graph proves the indexed token decoder
+contract, including absolute positions, a full-prefix mask, query-aligned
+hidden output, and bounded, separate-owner FP16 append K/V. The prepared
+source pins the configured CUDA plugin and device ordinal; leaving the device
+unset when loading that source inherits the pinned route. Incompatible
+graphs or policies fail without fallback. Automatic GGUF placement is unchanged.
 
 Configured Native CUDA accepts a Bool mask produced inside the partition, or
 a supported floating-point mask, at standard ONNX `Attention` input 3. Q, K,

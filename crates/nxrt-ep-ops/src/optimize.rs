@@ -2,14 +2,28 @@
 use nxrt_ep_api::{ExecutionProvider, capability};
 use nxrt_ir::{
     Graph,
-    graph_rewrite::{PassContext, Result},
+    graph_rewrite::{OptimizerError, PassContext, Result},
 };
 use onnx_std::{OpsetDomain, VersionConverter, pipeline::has_opset_domain_nodes};
 
-pub fn require_current_opset(graph: &mut Graph) -> nxrt_ep_api::Result<()> {
+/// Convert a provider's private candidate to the standard ONNX version it
+/// implements, including control-flow bodies, local overrides and the
+/// functions its nodes call. A provider calls this from `optimize_graph` when
+/// it implements only the current revision. It ignores the caller's limits on
+/// optional rewrites and never leaves a partially converted candidate. A
+/// structurally invalid graph stays untouched so the host reports its original
+/// diagnostic.
+pub fn require_current_opset(graph: &mut Graph, provider: &str) -> Result<()> {
+    if graph.validate().is_err() {
+        return Ok(());
+    }
     onnx_std::pipeline::require_current_opset(graph).map_err(|source| {
-        nxrt_ep_api::EpError::Backend {
-            operation: "convert graph to the required ONNX opset before kernel selection",
+        OptimizerError::RequiredRewrite {
+            provider: provider.to_owned(),
+            requirement: format!(
+                "the standard ONNX domain at opset {}",
+                OpsetDomain::Standard.latest()
+            ),
             source: Box::new(source),
         }
     })
@@ -18,7 +32,7 @@ pub fn require_current_opset(graph: &mut Graph) -> nxrt_ep_api::Result<()> {
 /// Run the shared native pipeline. Providers with different matching needs
 /// can call `upgrade` alone or work directly on the original graph.
 pub fn standard(graph: &mut Graph, ctx: &PassContext, ep: &dyn ExecutionProvider) -> Result<()> {
-    if graph.validate().is_err() {
+    if ctx.required_only() || graph.validate().is_err() {
         return Ok(());
     }
     upgrade(graph, ctx, ep);
@@ -30,7 +44,8 @@ pub fn standard(graph: &mut Graph, ctx: &PassContext, ep: &dyn ExecutionProvider
     fold_and_fuse(graph, ctx)
 }
 
-/// Fold and fuse a partition after the provider has normalized its opsets. The plugin must admit the complete
+/// Fold and fuse a partition whose standard-domain nodes already execute at
+/// the provider's version. The plugin must admit the complete
 /// final plan, including its boundary. A decline discards every rewrite.
 pub fn standard_for_partition<T>(
     mut graph: Graph,
@@ -70,7 +85,7 @@ pub fn upgrade(graph: &mut Graph, ctx: &PassContext, ep: &dyn ExecutionProvider)
     if ctx.preserves_opsets() {
         return;
     }
-    upgrade_with(graph, ep.name(), |candidate, report| {
+    upgrade_with(graph, ep.name(), |_, candidate, report| {
         let mut claims = std::collections::HashMap::new();
         report.changed_nodes.iter().all(|change| {
             let Some(scope) = change.resolve_scope(candidate) else {
@@ -107,10 +122,39 @@ pub fn upgrade(graph: &mut Graph, ctx: &PassContext, ep: &dyn ExecutionProvider)
     });
 }
 
+/// Adopt the current version only when it lets `ep` claim more of the source
+/// graph. A plugin that reads every version keeps its claims and the source
+/// form, while one that implements only the current revision gains the nodes it
+/// could not read before. Fallback support never justifies a conversion, and a
+/// conversion that loses a claim is rejected. The probe is the provider's own
+/// requirement, so it ignores the caller's limits on optional rewrites.
+pub fn upgrade_when_claims_grow(graph: &mut Graph, ctx: &PassContext, ep: &dyn ExecutionProvider) {
+    let Some(initializers) = ctx.initializer_resolver() else {
+        return;
+    };
+    upgrade_with(graph, ep.name(), |source, candidate, _| {
+        // Conversion adds helper values without facts, so a rank-sensitive
+        // plugin would decline them; refresh before asking it to claim.
+        onnx_std::pipeline::refresh_shapes(candidate);
+        let claim = |scope: &Graph| {
+            ep.claim_source_graph(scope, initializers)
+                .map(|ids| ids.into_iter().collect::<std::collections::HashSet<_>>())
+        };
+        let (Ok(before), Ok(after)) = (claim(source), claim(candidate)) else {
+            return false;
+        };
+        // Conversion keeps the identity of each source node and may add helpers.
+        before.is_subset(&after)
+            && after
+                .iter()
+                .any(|id| source.try_node(*id).is_some() && !before.contains(id))
+    });
+}
+
 fn upgrade_with(
     graph: &mut Graph,
     provider: &str,
-    accepts: impl Fn(&Graph, &onnx_std::ConvertReport) -> bool,
+    accepts: impl Fn(&Graph, &mut Graph, &onnx_std::ConvertReport) -> bool,
 ) {
     let mut converter = None;
     for domain in [OpsetDomain::Standard, OpsetDomain::Ml] {
@@ -131,8 +175,10 @@ fn upgrade_with(
             tracing::warn!(diagnostics = %report.diagnostics(), "retaining source ONNX opset");
             continue;
         }
-        let Some(candidate) = candidate else { continue };
-        if accepts(&candidate, &report) {
+        let Some(mut candidate) = candidate else {
+            continue;
+        };
+        if accepts(graph, &mut candidate, &report) {
             if !report.messages.is_empty() {
                 tracing::warn!(domain = domain.name(), diagnostics = %report.diagnostics(), "ONNX opset conversion succeeded with diagnostics");
             }

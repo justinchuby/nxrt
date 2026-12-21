@@ -55,6 +55,34 @@ class ProjectionTest(unittest.TestCase):
             np.testing.assert_array_equal(selected, dense[indices])
             np.testing.assert_array_equal(projected, a @ dense.T)
 
+    def test_private_layout_stays_native_without_retyping_shared_edges(self):
+        for dtype in (ir.DataType.FLOAT16, ir.DataType.BFLOAT16):
+            other = ir.DataType.BFLOAT16 if dtype == ir.DataType.FLOAT16 else ir.DataType.FLOAT16
+            for shared, target in [(False, dtype), (True, dtype), (False, other)]:
+                x = ir.val("x", dtype, shape=(2, 3))
+                wide = ir.node("Cast", [x], {"to": int(ir.DataType.FLOAT)})
+                transpose = ir.node("Transpose", [wide.outputs[0]], {"perm": [1, 0]})
+                flat = ir.node("Flatten", [transpose.outputs[0]])
+                narrow = ir.node("Cast", [flat.outputs[0]], {"to": int(target)})
+                y = ir.val("y", target, shape=(3, 2))
+                out = ir.node("Identity", [narrow.outputs[0]], outputs=[y])
+                outputs = [y]
+                if shared:
+                    transpose.outputs[0].type = ir.TensorType(ir.DataType.FLOAT)
+                    transpose.outputs[0].shape = ir.Shape([3, 2])
+                    outputs.append(transpose.outputs[0])
+                graph = ir.Graph([x], outputs, nodes=[wide, transpose, flat, narrow, out],
+                                 opset_imports={"": 29}, name="layout")
+                remove_identity_casts(graph)
+                if shared or target != dtype:
+                    self.assertIs(out.inputs[0], narrow.outputs[0])
+                    self.assertIs(transpose.inputs[0], wide.outputs[0])
+                else:
+                    self.assertEqual(list(graph), [transpose, flat, out])
+                    self.assertIs(transpose.inputs[0], x)
+                    self.assertEqual(flat.outputs[0].dtype, dtype)
+                onnx.checker.check_model(ir.to_proto(ir.Model(graph, ir_version=14)), full_check=True)
+
     def test_identity_casts_follow_schema_types_and_keep_rounding(self):
         for dtype in (ir.DataType.FLOAT16, ir.DataType.BFLOAT16):
             with self.subTest(dtype=dtype):

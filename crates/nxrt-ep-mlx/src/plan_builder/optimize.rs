@@ -231,7 +231,7 @@ mod tests {
             assert!(candidate(api, &source, &bindings).is_none());
         })
         .unwrap();
-        nxrt_ep_ops::optimize::require_current_opset(&mut graph).unwrap();
+        nxrt_ep_ops::optimize::require_current_opset(&mut graph, "mlx").unwrap();
         with_ort_graph(&graph, |api, raw| {
             // SAFETY: both reads are scoped to the local projection.
             let source = unsafe { OrtGraphSnapshot::from_ort(api, raw) }.unwrap();

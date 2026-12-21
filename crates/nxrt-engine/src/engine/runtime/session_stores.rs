@@ -267,8 +267,13 @@ impl SessionStore for NativeSessions<'_> {
                 .native_session
                 .as_mut()
                 .context("native decoder session is unavailable")?;
-            if was_active && native.may_close_resident_owner() {
-                engine.resident_decoder_state.clear();
+            if was_active
+                && native
+                    .retire_active_resident_owner(&mut engine.resident_decoder_state)
+                    .with_context(|| {
+                        format!("retire physical state for closing native session {id}")
+                    })?
+            {
                 native.current_len = 0;
             } else {
                 native.ensure_logical_state_owner(identity)?;

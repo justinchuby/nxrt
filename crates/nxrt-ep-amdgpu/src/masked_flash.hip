@@ -76,6 +76,236 @@ __device__ static float nxrt_flash_subwave_sum(float value, unsigned int lane) {
     return value;
 }
 
+struct NxrtFlashTile {
+    float max_score;
+    float denominator;
+    float lane_weight;
+    unsigned int flags;
+};
+
+__device__ static NxrtFlashTile nxrt_flash_tile(float score, unsigned int lane) {
+    const float neg_inf = -__builtin_inff();
+    const unsigned int local = lane % 16;
+    const bool finite = __builtin_isfinite(score);
+    float local_max = finite ? score : neg_inf;
+    unsigned int flags = (__builtin_isnan(score) ? 1u : 0u)
+        | (score == __builtin_inff() ? 2u : 0u);
+    for (unsigned int step = 8; step != 0; step /= 2) {
+        const unsigned int source = lane + (local < step ? step : 0);
+        const float peer_max = nxrt_flash_wave_read(local_max, source);
+        const unsigned int peer_flags = nxrt_flash_wave_read_u(flags, source);
+        if (local < step) {
+            local_max = __builtin_fmaxf(local_max, peer_max);
+            flags |= peer_flags;
+        }
+    }
+    const float maximum = nxrt_flash_wave_read(local_max, 0);
+    const float weight = finite ? __builtin_expf(score - maximum) : 0.0f;
+    return {maximum, nxrt_flash_wave_read(nxrt_flash_subwave_sum(weight, lane), 0),
+            weight, nxrt_flash_wave_read_u(flags, 0)};
+}
+
+__device__ static float nxrt_flash_single_kv(const NxrtFlashHalf* prior, const float* current,
+                                          NxrtFlashU64 past, NxrtFlashU64 token, unsigned int d) {
+    return token < past ? static_cast<float>(prior[token * 64 + d])
+                        : static_cast<float>(static_cast<NxrtFlashHalf>(current[d]));
+}
+
+__device__ static void nxrt_flash_single_query(
+    const float* query, const float* key, const float* value,
+    const NxrtFlashHalf* past_key, const NxrtFlashHalf* past_value, float* output,
+    NxrtFlashU64 past, NxrtFlashU64 q_heads, NxrtFlashU64 kv_heads, NxrtFlashU64 row,
+    unsigned int lane, float root_scale, const unsigned char* bool_mask) {
+    using U = NxrtFlashU64;
+    const U batch = row / q_heads;
+    const U group = batch * kv_heads + (row % q_heads) / (q_heads / kv_heads);
+    const U total = past + 1;
+    const unsigned int subgroup = lane / 16;
+    const unsigned int d = lane % 16;
+    query += row * 64;
+    key += group * 64;
+    value += group * 64;
+    // At P=0 no past pointer is dereferenced (or offset).
+    if (past) {
+        past_key += group * past * 64;
+        past_value += group * past * 64;
+    }
+    bool_mask += batch * total;
+    float q[4];
+#pragma unroll
+    for (unsigned int j = 0; j < 4; ++j) q[j] = query[d + j * 16] * root_scale;
+    const float neg_inf = -__builtin_inff();
+    NxrtFlashRow state{neg_inf, 0.0f, 0.0f, 0.0f, 0u};
+    for (U start = 0; start < total; start += 16) {
+        const unsigned int count = total - start < 16 ? static_cast<unsigned int>(total - start) : 16;
+        float score = neg_inf;
+#pragma unroll
+        for (unsigned int first = 0; first < 16; first += 4) {
+            const unsigned int token_in_tile = first + subgroup;
+            float dot = 0.0f;
+            if (token_in_tile < count) {
+                float p[4];
+#pragma unroll
+                for (unsigned int j = 0; j < 4; ++j) {
+                    const float k = nxrt_flash_single_kv(past_key, key, past, start + token_in_tile, d + j * 16);
+                    p[j] = nxrt_flash_product(q[j], k * root_scale);
+                }
+                dot = (p[0] + p[2]) + (p[1] + p[3]);
+            }
+            dot = nxrt_flash_subwave_sum(dot, lane);
+            // Each subgroup's leader owns its dot. Gather into lanes 0..15
+            // while all 64 lanes are still active for the permutation.
+            const float selected = nxrt_flash_wave_read(dot, (lane % 4) * 16);
+            if (lane / 4 == first / 4 && lane < count)
+                score = selected + (bool_mask[start + lane] ? 0.0f : neg_inf);
+        }
+        const auto tile = nxrt_flash_tile(score, lane);
+        state.flags |= tile.flags;
+        if (tile.max_score == neg_inf) continue;
+
+        float tile_pv = 0.0f;
+        bool exceptional = !__builtin_isfinite(state.special_pv);
+        for (unsigned int t = 0; t < count; ++t) {
+            const float w = nxrt_flash_wave_read(tile.lane_weight, t);
+            const float v = nxrt_flash_single_kv(past_value, value, past, start + t, lane);
+            const bool finite = __builtin_isfinite(v);
+            tile_pv = __builtin_fmaf(w, finite ? v : 0.0f, tile_pv);
+            exceptional |= !finite;
+        }
+        // The entire wave enters this slow path together: any lane may be
+        // the source of a score even if its own V and accumulator are finite.
+        if (__builtin_amdgcn_ballot_w64(exceptional)) {
+            float legacy_max = state.max_score;
+            for (unsigned int t = 0; t < count; ++t) {
+                const float source = nxrt_flash_wave_read(score, t);
+                const float v = nxrt_flash_single_kv(past_value, value, past, start + t, lane);
+                nxrt_flash_exception(source, v, legacy_max, state.special_pv);
+            }
+        }
+        state.merge(tile.max_score, tile.denominator, tile_pv);
+    }
+    output[row * 64 + lane] = state.finish();
+}
+
+// Scratch-only replacement for the S1 branch. The stock prefill is unchanged.
+struct NxrtOrderedTile {
+    float pv[64];
+    float scores[16];
+    float maximum;
+    float denominator;
+    unsigned int flags;
+    unsigned int exceptional;
+};
+static_assert(sizeof(NxrtOrderedTile) == 336);
+
+__device__ static float nxrt_ordered_scores(
+    const float (&q)[4], const NxrtFlashHalf* prior, const float* current,
+    NxrtFlashU64 past, NxrtFlashU64 start, unsigned int count, unsigned int lane,
+    float root_scale, const unsigned char* mask) {
+    const unsigned int subgroup = lane / 16;
+    const unsigned int d = lane % 16;
+    const float neg_inf = -__builtin_inff();
+    float score = neg_inf;
+#pragma unroll
+    for (unsigned int first = 0; first < 16; first += 4) {
+        const unsigned int token_in_tile = first + subgroup;
+        float dot = 0.0f;
+        if (token_in_tile < count) {
+            float p[4];
+#pragma unroll
+            for (unsigned int j = 0; j < 4; ++j) {
+                const float k = nxrt_flash_single_kv(prior, current, past, start + token_in_tile, d + j * 16);
+                p[j] = nxrt_flash_product(q[j], k * root_scale);
+            }
+            dot = (p[0] + p[2]) + (p[1] + p[3]);
+        }
+        dot = nxrt_flash_subwave_sum(dot, lane);
+        const float selected = nxrt_flash_wave_read(dot, (lane % 4) * 16);
+        if (lane / 4 == first / 4 && lane < count)
+            score = selected + (mask[start + lane] ? 0.0f : neg_inf);
+    }
+    return score;
+}
+
+__device__ static void nxrt_flash_ordered_cta(
+    const float* query, const float* key, const float* value,
+    const NxrtFlashHalf* past_key, const NxrtFlashHalf* past_value, float* output,
+    NxrtFlashU64 past, NxrtFlashU64 q_heads, NxrtFlashU64 kv_heads, NxrtFlashU64 row,
+    unsigned int thread, float root_scale, const unsigned char* bool_mask) {
+    using U = NxrtFlashU64;
+    __shared__ NxrtOrderedTile packets[4];
+    const U batch = row / q_heads;
+    const U group = batch * kv_heads + (row % q_heads) / (q_heads / kv_heads);
+    const U total = past + 1;
+    const unsigned int wave = thread / 64;
+    const unsigned int lane = thread % 64;
+    const unsigned int d = lane % 16;
+    query += row * 64;
+    key += group * 64;
+    value += group * 64;
+    if (past) {
+        past_key += group * past * 64;
+        past_value += group * past * 64;
+    }
+    bool_mask += batch * total;
+    float q[4];
+#pragma unroll
+    for (unsigned int j = 0; j < 4; ++j) q[j] = query[d + j * 16] * root_scale;
+    const float neg_inf = -__builtin_inff();
+    NxrtFlashRow state{neg_inf, 0.0f, 0.0f, 0.0f, 0u};
+    for (U base = 0; base < total; base += 64) {
+        const U start = base + wave * 16;
+        if (start < total) {
+            const unsigned int count = total - start < 16 ? static_cast<unsigned int>(total - start) : 16;
+            const float score = nxrt_ordered_scores(q, past_key, key, past, start, count, lane, root_scale, bool_mask);
+            const auto tile = nxrt_flash_tile(score, lane);
+            float pv = 0.0f;
+            bool exceptional = false;
+            if (tile.max_score != neg_inf) {
+                for (unsigned int t = 0; t < count; ++t) {
+                    const float w = nxrt_flash_wave_read(tile.lane_weight, t);
+                    const float v = nxrt_flash_single_kv(past_value, value, past, start + t, lane);
+                    const bool finite = __builtin_isfinite(v);
+                    pv = __builtin_fmaf(w, finite ? v : 0.0f, pv);
+                    exceptional |= !finite;
+                }
+            }
+            const bool any_exception = __builtin_amdgcn_ballot_w64(exceptional) != 0;
+            auto& out = packets[wave];
+            out.pv[lane] = pv;
+            if (lane < 16) out.scores[lane] = score;
+            if (lane == 0) {
+                out.maximum = tile.max_score;
+                out.denominator = tile.denominator;
+                out.flags = tile.flags;
+                out.exceptional = any_exception;
+            }
+        }
+        __syncthreads();
+        if (wave == 0) {
+            for (unsigned int pos = 0; pos < 4 && base + pos * 16 < total; ++pos) {
+                const auto& in = packets[pos];
+                state.flags |= in.flags;
+                const float maximum = in.maximum;
+                if (maximum == neg_inf) continue;
+                const bool inherited = __builtin_amdgcn_ballot_w64(!__builtin_isfinite(state.special_pv)) != 0;
+                if (in.exceptional || inherited) {
+                    const U first = base + pos * 16;
+                    const unsigned int count = total - first < 16 ? static_cast<unsigned int>(total - first) : 16;
+                    float legacy_max = state.max_score;
+                    for (unsigned int t = 0; t < count; ++t) {
+                        const float v = nxrt_flash_single_kv(past_value, value, past, first + t, lane);
+                        nxrt_flash_exception(in.scores[t], v, legacy_max, state.special_pv);
+                    }
+                }
+                state.merge(maximum, in.denominator, in.pv[lane]);
+            }
+        }
+        __syncthreads();
+    }
+    if (wave == 0) output[row * 64 + lane] = state.finish();
+}
+
 // The replay owner validates the FP16-cache ABI, 64-element K/V heads, all
 // logical extents and disjoint resident buffers before adding this graph node.
 extern "C" __global__ void nxrt_flash_f16_cache_tile16_gqa64_bool(
@@ -113,6 +343,20 @@ extern "C" __global__ void nxrt_flash_f16_cache_tile16_gqa64_bool(
             h = static_cast<Half>(widened);
         }
         present[i] = h;
+        return;
+    }
+    if (seq == 1 && blockDim.x == 256) {
+        nxrt_flash_ordered_cta(query, key, value, past_key, past_value, output,
+                              past, q_heads, kv_heads, blockIdx.x - copy_blocks,
+                              thread, root_scale, bool_mask);
+        return;
+    }
+    if (seq == 1) {
+        // With one wave per CTA and one query token, the existing grouped
+        // dispatch enumerates one CTA per (batch, query head) in row order.
+        nxrt_flash_single_query(query, key, value, past_key, past_value, output,
+                                past, q_heads, kv_heads, blockIdx.x - copy_blocks,
+                                thread, root_scale, bool_mask);
         return;
     }
 
@@ -196,24 +440,11 @@ extern "C" __global__ void nxrt_flash_f16_cache_tile16_gqa64_bool(
         float tile_den = 0.0f;
         if (active) {
             const float score = lane < keys_per_tile ? scores[wave][lane] : neg_inf;
-            const bool finite = __builtin_isfinite(score);
-            float local_max = finite ? score : neg_inf;
-            unsigned int flags = (__builtin_isnan(score) ? 1u : 0u)
-                | (score == __builtin_inff() ? 2u : 0u);
-            for (unsigned int step = 8; step != 0; step /= 2) {
-                const unsigned int source = lane + (base_d < step ? step : 0);
-                const float peer_max = nxrt_flash_wave_read(local_max, source);
-                const unsigned int peer_flags = nxrt_flash_wave_read_u(flags, source);
-                if (base_d < step) {
-                    local_max = __builtin_fmaxf(local_max, peer_max);
-                    flags |= peer_flags;
-                }
-            }
-            tile_max = nxrt_flash_wave_read(local_max, 0);
-            state.flags |= nxrt_flash_wave_read_u(flags, 0);
-            const float weight = finite ? __builtin_expf(score - tile_max) : 0.0f;
-            if (lane < keys_per_tile) weights[wave][lane] = weight;
-            tile_den = nxrt_flash_wave_read(nxrt_flash_subwave_sum(weight, lane), 0);
+            const auto tile = nxrt_flash_tile(score, lane);
+            tile_max = tile.max_score;
+            state.flags |= tile.flags;
+            if (lane < keys_per_tile) weights[wave][lane] = tile.lane_weight;
+            tile_den = tile.denominator;
         }
         __syncthreads();
 

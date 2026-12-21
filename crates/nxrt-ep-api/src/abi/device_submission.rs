@@ -5,12 +5,13 @@ use std::{ffi::c_void, num::NonZeroUsize, ptr};
 use nxrt_api as ort;
 
 use super::host::{HostKernelContext, status_error};
-use crate::device_recording::{ReplayIndexSeal, ReplaySubmission};
+use crate::device_recording::{ReplayIndexSeal, ReplayIndexSpec, ReplaySubmission};
 
 pub(super) const API_NAME: &[u8] = b"nxrt.device_submission";
 pub(super) const API_VERSION: u32 = 1;
 pub(super) const REPLAY_VERSION: u32 = 2;
 pub(super) const SCRATCH_VERSION: u32 = 3;
+pub(super) const LOGICAL_INDEX_VERSION: u32 = 4;
 
 #[repr(C)]
 struct DeviceSubmissionApi {
@@ -52,6 +53,45 @@ type ScratchCallback = unsafe extern "C" fn(
 ) -> ort::OrtStatusPtr;
 type IndexCallback =
     unsafe extern "C" fn(*const ort::OrtKernelContext, ReplayIndexSeal, usize) -> u8;
+type LogicalIndexCallback =
+    unsafe extern "C" fn(*const ort::OrtKernelContext, ReplayIndexSpec, i64, usize, usize) -> u8;
+
+#[derive(Clone, Copy)]
+pub(super) struct ActiveIndexSeal {
+    pub spec: ReplayIndexSpec,
+    pub resolved: ReplayIndexSeal,
+}
+
+impl ActiveIndexSeal {
+    fn matches_logical(self, spec: ReplayIndexSpec, extent: i64) -> bool {
+        spec.output_axis().is_some() && self.spec == spec && self.resolved.rows == extent
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn logical_index_proof_rejects_stale_rows_and_equal_extent_foreign_sources() {
+    let dtype = nxrt_ir::DataType::Int64.to_onnx();
+    let current = ReplayIndexSpec::logical_output(3, dtype, 5, 1);
+    let seal = ActiveIndexSeal {
+        spec: current,
+        resolved: ReplayIndexSeal {
+            input: 3,
+            onnx_dtype: dtype,
+            rows: 2,
+        },
+    };
+    assert!(seal.matches_logical(current, 2));
+    assert!(!seal.matches_logical(current, 4));
+    for wrong in [
+        ReplayIndexSpec::fixed(seal.resolved),
+        ReplayIndexSpec::logical_output(3, dtype, 4, 1),
+        ReplayIndexSpec::logical_output(3, dtype, 5, 2),
+        ReplayIndexSpec::logical_output(4, dtype, 5, 1),
+    ] {
+        assert!(!seal.matches_logical(wrong, 2));
+    }
+}
 
 #[repr(C)]
 struct DeviceReplayScratchApi {
@@ -68,6 +108,19 @@ static SCRATCH_API: DeviceReplayScratchApi = DeviceReplayScratchApi {
     verify_index,
 };
 
+#[repr(C)]
+struct DeviceLogicalIndexApi {
+    size: u32,
+    version: u32,
+    verify: LogicalIndexCallback,
+}
+
+static LOGICAL_INDEX_API: DeviceLogicalIndexApi = DeviceLogicalIndexApi {
+    size: size_of::<DeviceLogicalIndexApi>() as u32,
+    version: LOGICAL_INDEX_VERSION,
+    verify: verify_logical_index,
+};
+
 unsafe extern "C" fn verify_index(
     context: *const ort::OrtKernelContext,
     seal: ReplayIndexSeal,
@@ -81,8 +134,40 @@ unsafe extern "C" fn verify_index(
     u8::from(
         host.device_submission_active
             && host.device_replay.is_some()
-            && host.device_index_seal == Some(seal)
+            && host
+                .device_index_seals
+                .iter()
+                .flatten()
+                .any(|entry| entry.spec.fixed_seal() == Some(seal))
             && host.matches_sealed_index(seal.input, address),
+    )
+}
+
+unsafe extern "C" fn verify_logical_index(
+    context: *const ort::OrtKernelContext,
+    spec: ReplayIndexSpec,
+    extent: i64,
+    indices: usize,
+    data: usize,
+) -> u8 {
+    let Some((output, axis)) = spec.output_axis() else {
+        return 0;
+    };
+    if context.is_null() || extent <= 0 || indices == 0 || data == 0 {
+        return 0;
+    }
+    // SAFETY: Only the Native host services this call for its live context.
+    let host = unsafe { &*context.cast::<HostKernelContext<'_>>() };
+    u8::from(
+        host.device_submission_active
+            && host.device_replay.is_some()
+            && host
+                .device_index_seals
+                .iter()
+                .flatten()
+                .any(|seal| seal.matches_logical(spec, extent))
+            && host.matches_sealed_index(spec.input, indices)
+            && host.matches_sealed_output(output, axis, extent, data),
     )
 }
 
@@ -96,6 +181,10 @@ pub(super) fn replay_api_ptr() -> *const c_void {
 
 pub(super) fn scratch_api_ptr() -> *const c_void {
     ptr::from_ref(&SCRATCH_API).cast()
+}
+
+pub(super) fn logical_index_api_ptr() -> *const c_void {
+    ptr::from_ref(&LOGICAL_INDEX_API).cast()
 }
 
 unsafe extern "C" fn allocate_scratch(
@@ -198,10 +287,51 @@ impl<'a> ReplayScratchAllocator<'a> {
 
     /// # Safety
     /// The context must still be active, and the address must come from the
-    /// exact routed GetRows operand, before any recording touches it.
+    /// exact routed index operand, before any recording uses it.
     pub unsafe fn verify_index(&self, seal: ReplayIndexSeal, address: usize) -> bool {
         self.verify_index
             .is_some_and(|verify| unsafe { verify(self.context, seal, address) == 1 })
+    }
+
+    /// # Safety
+    /// Both addresses come from the same live Compute's exact routed operands.
+    /// The data output has already been acquired in this recording.
+    pub unsafe fn verify_logical_index(
+        &self,
+        spec: ReplayIndexSpec,
+        extent: i64,
+        indices: usize,
+        data: usize,
+    ) -> bool {
+        let (Some(query), Some(release)) =
+            (self.api.GetExecutionProviderApi, self.api.ReleaseStatus)
+        else {
+            return false;
+        };
+        let mut table = ptr::null();
+        let status = unsafe {
+            query(
+                c"nxrt.device_submission".as_ptr(),
+                LOGICAL_INDEX_VERSION,
+                &mut table,
+            )
+        };
+        if !status.is_null() {
+            unsafe { release(status) };
+            return false;
+        }
+        if table.is_null() {
+            return false;
+        }
+        let table = table.cast::<DeviceLogicalIndexApi>();
+        if (unsafe { ptr::addr_of!((*table).size).read() } as usize)
+            < size_of::<DeviceLogicalIndexApi>()
+            || unsafe { ptr::addr_of!((*table).version).read() } != LOGICAL_INDEX_VERSION
+        {
+            return false;
+        }
+        let verify = unsafe { ptr::addr_of!((*table).verify).read() };
+        unsafe { verify(self.context, spec, extent, indices, data) == 1 }
     }
 
     /// # Safety

@@ -55,10 +55,13 @@ pub struct AmdGpuExecutionProvider {
     q8_module: OnceLock<Result<Arc<HipKernel>>>,
     q5_module: OnceLock<Result<Arc<HipKernel>>>,
     q5_four_rows_module: OnceLock<Option<Arc<HipKernel>>>,
+    q5_retained_tiles_module: OnceLock<Option<Arc<HipKernel>>>,
     q4_k_module: OnceLock<Result<Arc<HipKernel>>>,
     q6_k_module: OnceLock<Result<Arc<HipKernel>>>,
     q6_four_rows_module: OnceLock<Option<Arc<HipKernel>>>,
+    q6_retained_tiles_module: OnceLock<Option<Arc<HipKernel>>>,
     packed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
+    q4_k_sealed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     cache_attention_module: OnceLock<Result<Arc<HipKernel>>>,
     masked_flash_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -69,6 +72,7 @@ pub struct AmdGpuExecutionProvider {
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
     group_normalization_module: OnceLock<Result<Arc<HipKernel>>>,
     gather_module: OnceLock<Result<Arc<HipKernel>>>,
+    retained_gather_module: OnceLock<Result<Arc<HipKernel>>>,
     label_lookup_module: OnceLock<Result<Arc<HipKernel>>>,
     one_hot_module: OnceLock<Result<Arc<HipKernel>>>,
     feature_extractor_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -76,6 +80,8 @@ pub struct AmdGpuExecutionProvider {
     ml_linear_module: OnceLock<Result<Arc<HipKernel>>>,
     ml_preprocess_module: OnceLock<Result<Arc<HipKernel>>>,
     residual_rms_module: OnceLock<Result<Arc<HipKernel>>>,
+    recurrent_conv_module: OnceLock<Result<Arc<HipKernel>>>,
+    recurrent_delta_module: OnceLock<Result<Arc<HipKernel>>>,
     rotary_embedding_module: OnceLock<Result<Arc<HipKernel>>>,
     rotary_phase_module: OnceLock<Result<Arc<HipKernel>>>,
     tree_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -122,10 +128,13 @@ impl AmdGpuExecutionProvider {
             q8_module: OnceLock::new(),
             q5_module: OnceLock::new(),
             q5_four_rows_module: OnceLock::new(),
+            q5_retained_tiles_module: OnceLock::new(),
             q4_k_module: OnceLock::new(),
             q6_k_module: OnceLock::new(),
             q6_four_rows_module: OnceLock::new(),
+            q6_retained_tiles_module: OnceLock::new(),
             packed_rows_module: OnceLock::new(),
+            q4_k_sealed_rows_module: OnceLock::new(),
             attention_module: OnceLock::new(),
             cache_attention_module: OnceLock::new(),
             masked_flash_module: OnceLock::new(),
@@ -136,6 +145,7 @@ impl AmdGpuExecutionProvider {
             rms_norm_module: OnceLock::new(),
             group_normalization_module: OnceLock::new(),
             gather_module: OnceLock::new(),
+            retained_gather_module: OnceLock::new(),
             label_lookup_module: OnceLock::new(),
             one_hot_module: OnceLock::new(),
             feature_extractor_module: OnceLock::new(),
@@ -143,6 +153,8 @@ impl AmdGpuExecutionProvider {
             ml_linear_module: OnceLock::new(),
             ml_preprocess_module: OnceLock::new(),
             residual_rms_module: OnceLock::new(),
+            recurrent_conv_module: OnceLock::new(),
+            recurrent_delta_module: OnceLock::new(),
             rotary_embedding_module: OnceLock::new(),
             rotary_phase_module: OnceLock::new(),
             tree_module: OnceLock::new(),
@@ -234,19 +246,33 @@ impl AmdGpuExecutionProvider {
         self.hip_kernel(module, source, c"packed_projection")
     }
 
-    fn packed_four_rows_kernel(&self, encoding: Encoding) -> Option<Arc<HipKernel>> {
-        let (module, source, entry) = match encoding {
-            Encoding::Q5 => (
+    fn packed_four_rows_kernel(
+        &self,
+        encoding: Encoding,
+        retained: bool,
+    ) -> Option<Arc<HipKernel>> {
+        let (module, source, entry) = match (encoding, retained) {
+            (Encoding::Q5, false) => (
                 &self.q5_four_rows_module,
                 crate::packed_projection::Q5_FOUR_ROWS_SOURCE,
                 c"packed_projection_four_rows",
             ),
-            Encoding::Q6K => (
+            (Encoding::Q6K, false) => (
                 &self.q6_four_rows_module,
                 crate::packed_projection::Q6_FOUR_ROWS_SOURCE,
                 c"packed_projection_four_rows_q6",
             ),
-            Encoding::Q8 | Encoding::Q4K => return None,
+            (Encoding::Q5, true) => (
+                &self.q5_retained_tiles_module,
+                crate::packed_projection::Q5_RETAINED_SOURCE,
+                c"retained_packed_projection_q5",
+            ),
+            (Encoding::Q6K, true) => (
+                &self.q6_retained_tiles_module,
+                crate::packed_projection::Q6_RETAINED_SOURCE,
+                c"retained_packed_projection_q6",
+            ),
+            (Encoding::Q8 | Encoding::Q4K, _) => return None,
         };
         module
             .get_or_init(|| {
@@ -377,6 +403,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 Box::new(cache_attention::MaskedFuse),
                 Box::new(residual_rms::Fuse),
                 Box::new(swiglu::Fuse),
+                Box::new(crate::recurrent_region::Fuse),
             ]
         } else if self.masked_flash_graph {
             vec![Box::new(cache_attention::MaskedFuse)]
@@ -396,6 +423,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         let mut claims = Vec::new();
         for node in graph.nodes().values() {
             let opset = graph.effective_opset(node).unwrap_or(0);
+            if self.masked_flash_aggregate && crate::recurrent_region::matches(node) {
+                crate::recurrent_region::spec(graph, node, opset)?;
+                claims.push(node.id());
+                continue;
+            }
             if self.masked_flash_aggregate && crate::packed_projection::replay_family(node) {
                 crate::packed_projection::replay_geometry(graph, node, opset)?;
                 claims.push(node.id());
@@ -406,8 +438,13 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 claims.push(node.id());
                 continue;
             }
-            if self.masked_flash_aggregate && pointwise::is_bias_add_family(node) {
-                pointwise::replay_bias_width(graph, node, opset)?;
+            if self.masked_flash_aggregate && gather::matches(node) {
+                gather::replay_spec(graph, node, opset)?;
+                claims.push(node.id());
+                continue;
+            }
+            if self.masked_flash_aggregate && pointwise::is_retained_add_family(node) {
+                pointwise::replay_add(graph, node, opset)?;
                 claims.push(node.id());
                 continue;
             }
@@ -426,7 +463,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 claims.push(node.id());
                 continue;
             }
-            if self.masked_flash_aggregate && swiglu::matches(node) {
+            if self.masked_flash_aggregate && swiglu::replay_family(node) {
                 swiglu::replay_width(graph, node, opset)
                     .map_err(|why| fp32_pair::unsupported(swiglu::OP, why))?;
                 claims.push(node.id());
@@ -481,29 +518,60 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 "AMD GPU closed rewrite requires the ordered operands certified by its proof; recompile the original ONNX region".into(),
             ));
         }
+        if self.masked_flash_aggregate && crate::recurrent_region::matches(request.node) {
+            use crate::recurrent_region::{SOURCE, Spec, Writer};
+            let (spec, shape_operands) =
+                crate::recurrent_region::spec(request.graph, request.node, opset)?;
+            let cache = match spec {
+                Spec::Conv { .. } => &self.recurrent_conv_module,
+                Spec::Readout { .. } => &self.recurrent_delta_module,
+            };
+            let kernel = self.hip_kernel(cache, SOURCE, spec.entry())?;
+            let rms_kernel = spec
+                .rms()
+                .map(|_| self.hip_kernel(&self.rms_norm_module, rms_norm::SOURCE, c"rms_norm"))
+                .transpose()?;
+            return Ok(Box::new(Writer {
+                spec,
+                api: kernel.graph_api()?,
+                kernel,
+                rms_kernel,
+                device: self.device,
+                inputs: request.inputs.len(),
+                shape_operands,
+            }));
+        }
         if self.masked_flash_aggregate
             && let Ok((geometry, index_dtype)) =
                 crate::packed_get_rows::replay_geometry(request.graph, request.node, opset)
         {
-            return Ok(Box::new(GetRows::sealed(
-                geometry,
-                self.hip_kernel(
+            let (module, source) = if geometry.is_q4_k() {
+                (
+                    &self.q4_k_sealed_rows_module,
+                    crate::packed_get_rows::Q4_K_SEALED_SOURCE,
+                )
+            } else {
+                (
                     &self.packed_rows_module,
                     crate::packed_get_rows::SEALED_SOURCE,
-                    c"packed_get_rows",
-                )?,
+                )
+            };
+            return Ok(Box::new(GetRows::sealed(
+                geometry,
+                self.hip_kernel(module, source, c"packed_get_rows")?,
                 self.device,
                 index_dtype,
             )?));
         }
         if self.masked_flash_aggregate && crate::packed_projection::replay_family(request.node) {
-            let (geometry, terminal_flash_host) =
+            let (geometry, terminal) =
                 crate::packed_projection::replay_geometry(request.graph, request.node, opset)?;
             return Ok(Box::new(Projection::retained(
                 geometry,
                 self.packed_projection_kernel(geometry.encoding)?,
                 self.device,
-                terminal_flash_host,
+                terminal,
+                || self.packed_four_rows_kernel(geometry.encoding, true),
             )?));
         }
         if self.masked_flash_aggregate && rms_norm::matches(request.node) {
@@ -516,11 +584,26 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 device: self.device,
             }));
         }
-        if self.masked_flash_aggregate && pointwise::is_bias_add_family(request.node) {
-            let width = pointwise::replay_bias_width(request.graph, request.node, opset)?;
-            let module = pointwise::Module::Arithmetic;
-            return Ok(Box::new(pointwise::Pointwise::retained_bias(
+        if self.masked_flash_aggregate && gather::matches(request.node) {
+            let (spec, width) = gather::replay_spec(request.graph, request.node, opset)?;
+            let kernel = self.hip_kernel(
+                &self.retained_gather_module,
+                &gather::RETAINED_SOURCE,
+                c"gather_sealed_axis1",
+            )?;
+            return Ok(Box::new(gather::RetainedGather {
+                spec,
                 width,
+                graph_api: kernel.graph_api()?,
+                kernel,
+                device: self.device,
+            }));
+        }
+        if self.masked_flash_aggregate && pointwise::is_retained_add_family(request.node) {
+            let spec = pointwise::replay_add(request.graph, request.node, opset)?;
+            let module = pointwise::Module::Arithmetic;
+            return Ok(Box::new(pointwise::Pointwise::retained_add(
+                spec,
                 self.hip_kernel(&self.pointwise_module, module.source(), module.entrypoint())?,
                 self.device,
             )?));
@@ -566,8 +649,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 device: self.device,
             }));
         }
-        if swiglu::matches(request.node)
-            && (!self.masked_flash_graph || self.masked_flash_aggregate)
+        if self.masked_flash_aggregate && swiglu::replay_family(request.node)
+            || !self.masked_flash_graph && swiglu::matches(request.node)
         {
             let width = if self.masked_flash_aggregate {
                 Some(
@@ -1219,7 +1302,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     self.packed_projection_kernel(geometry.encoding)?,
                     self.device,
                     shapes,
-                    || self.packed_four_rows_kernel(geometry.encoding),
+                    || self.packed_four_rows_kernel(geometry.encoding, false),
                 )?)),
                 PackedGeometry::GetRows(geometry) => Ok(Box::new(GetRows::new(
                     geometry,

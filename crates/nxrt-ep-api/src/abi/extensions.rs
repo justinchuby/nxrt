@@ -5,10 +5,11 @@
 //! Plugins that opt into nxrt capabilities export a single discovery symbol,
 //! [`EP_EXTENSIONS_SYMBOL`] (`nxrt_ep_query_extensions_v1`), which populates a
 //! size- and version-negotiated [`NxrtEpExtensionsV1`] table with an explicit
-//! capability bitmask. Unknown capability bits and advertised callback bits with null
+//! capability bitmask. Unknown capability bits and advertised bits with null
 //! pointers fail closed at load time.
 
 use std::ffi::{c_char, c_void};
+use std::mem::MaybeUninit;
 use std::path::Path;
 
 use nxrt_api as ort;
@@ -52,8 +53,8 @@ pub const CAP_CREATE_CONFIGURED_FACTORY_V1: u64 = 1 << 11;
 /// Plugin provides factory-scoped device memory allocation, H2D/D2H/D2D
 /// transfers, stream sync, and residency-budget control callbacks.
 pub const CAP_DEVICE_RUNTIME_V1: u64 = 1 << 12;
-/// Declarative (no callback). Native must normalize standard ONNX to 29 before discovery.
-pub const CAP_REQUIRES_ONNX_29: u64 = 1 << 13;
+/// Classify model functions for an exact standard strict-symbolic factory configuration.
+pub const CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1: u64 = 1 << 13;
 
 /// Mask of the initial 7 V1 capabilities present in the base prefix of
 /// [`NxrtEpExtensionsV1`] (up to `query_unload_readiness`).
@@ -80,7 +81,7 @@ pub const CAP_KNOWN_MASK: u64 = CAP_V1_BASE_MASK
     | CAP_DEVICE_GRAPH_V1
     | CAP_CREATE_CONFIGURED_FACTORY_V1
     | CAP_DEVICE_RUNTIME_V1
-    | CAP_REQUIRES_ONNX_29;
+    | CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1;
 
 /// Return the largest complete V1 prefix byte size (`<= struct_size`) that ends
 /// cleanly on a whole callback-slot boundary (never splitting a function pointer).
@@ -98,6 +99,8 @@ pub const fn negotiated_v1_size(struct_size: u32) -> u32 {
         std::mem::offset_of!(NxrtEpExtensionsV1, query_device_graph_api) as u32 + ptr_size,
         std::mem::offset_of!(NxrtEpExtensionsV1, create_configured_factory) as u32 + ptr_size,
         std::mem::offset_of!(NxrtEpExtensionsV1, query_device_runtime_api) as u32 + ptr_size,
+        std::mem::offset_of!(NxrtEpExtensionsV1, retain_configured_model_function) as u32
+            + ptr_size,
     ];
     let mut best = EP_EXTENSIONS_V1_BASE_SIZE;
     let mut i = 0;
@@ -116,7 +119,7 @@ pub const fn allowed_v1_capabilities_for_size(struct_size: u32) -> u64 {
         return 0;
     }
     let ptr_size = std::mem::size_of::<Option<ConfigureV1>>() as u32;
-    let mut mask = CAP_V1_BASE_MASK | CAP_REQUIRES_ONNX_29;
+    let mut mask = CAP_V1_BASE_MASK;
     if struct_size
         >= std::mem::offset_of!(NxrtEpExtensionsV1, probe_device_available) as u32 + ptr_size
     {
@@ -145,8 +148,28 @@ pub const fn allowed_v1_capabilities_for_size(struct_size: u32) -> u64 {
     {
         mask |= CAP_DEVICE_RUNTIME_V1;
     }
+    if struct_size
+        >= std::mem::offset_of!(NxrtEpExtensionsV1, retain_configured_model_function) as u32
+            + ptr_size
+    {
+        mask |= CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1;
+    }
     mask
 }
+
+/// Pure pre-factory classification under the immutable canonical pre-factory
+/// key/value pairs of a standard, plugin-enumerated strict symbolic Device
+/// profile. All arguments are borrowed for the synchronous call. Return zero
+/// to decline, including for mismatched configuration; the host must not
+/// retry that decision through the image-only classifier.
+pub type RetainConfiguredModelFunctionV1 = unsafe extern "C" fn(
+    function: *const u8,
+    len: usize,
+    opset: u64,
+    keys: *const *const c_char,
+    values: *const *const c_char,
+    count: usize,
+) -> u8;
 
 /// Pre-factory option configuration hook (`0` = accepted, non-zero = rejected).
 pub type ConfigureV1 = unsafe extern "C" fn(
@@ -481,6 +504,11 @@ pub struct NxrtEpExtensionsV1 {
     pub query_device_graph_api: Option<QueryDeviceGraphApiV1>,
     pub create_configured_factory: Option<CreateConfiguredFactoryV1>,
     pub query_device_runtime_api: Option<QueryDeviceRuntimeApiV1>,
+    /// Keep the optional callback beyond the old table's trailing padding,
+    /// including on C ABIs with 4-byte pointers and 8-byte table alignment.
+    /// An older plugin may overwrite this field with uninitialized padding.
+    pub reserved_configured_model_function: MaybeUninit<u32>,
+    pub retain_configured_model_function: Option<RetainConfiguredModelFunctionV1>,
 }
 
 impl Default for NxrtEpExtensionsV1 {
@@ -502,6 +530,8 @@ impl Default for NxrtEpExtensionsV1 {
             query_device_graph_api: None,
             create_configured_factory: None,
             query_device_runtime_api: None,
+            reserved_configured_model_function: MaybeUninit::new(0),
+            retain_configured_model_function: None,
         }
     }
 }
@@ -523,6 +553,7 @@ pub struct ResolvedPluginExtensions {
     pub query_device_graph_api: Option<QueryDeviceGraphApiV1>,
     pub create_configured_factory: Option<CreateConfiguredFactoryV1>,
     pub query_device_runtime_api: Option<QueryDeviceRuntimeApiV1>,
+    pub retain_configured_model_function: Option<RetainConfiguredModelFunctionV1>,
 }
 
 /// Write a NUL-terminated UTF-8 diagnostic into a caller-supplied C buffer.
@@ -670,6 +701,13 @@ pub fn validate_extensions_table(
     }
 
     let caps = table.capabilities;
+    if caps & CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1 != 0
+        && caps & CAP_CREATE_CONFIGURED_FACTORY_V1 == 0
+    {
+        return Err(load_err(
+            "configured model-function classification requires a configured factory callback for the same options; advertise both capabilities or clear the classifier bit".into(),
+        ));
+    }
     Ok(ResolvedPluginExtensions {
         capabilities: caps,
         configure: require_slot(path, caps, CAP_CONFIGURE_V1, "configure", table.configure)?,
@@ -756,6 +794,13 @@ pub fn validate_extensions_table(
             CAP_DEVICE_RUNTIME_V1,
             "query_device_runtime_api",
             table.query_device_runtime_api,
+        )?,
+        retain_configured_model_function: require_slot(
+            path,
+            caps,
+            CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1,
+            "retain_configured_model_function",
+            table.retain_configured_model_function,
         )?,
     })
 }
@@ -953,6 +998,16 @@ mod tests {
     unsafe extern "C" fn dummy_device_runtime(_: *mut NxrtDeviceRuntimeApiV1) -> i32 {
         0
     }
+    unsafe extern "C" fn dummy_configured_retain(
+        _: *const u8,
+        _: usize,
+        _: u64,
+        _: *const *const c_char,
+        _: *const *const c_char,
+        _: usize,
+    ) -> u8 {
+        0
+    }
 
     #[test]
     fn empty_table_is_valid_for_pure_ort_plugin() {
@@ -980,6 +1035,7 @@ mod tests {
             query_device_graph_api: Some(dummy_device_graph),
             create_configured_factory: Some(dummy_configured_factory),
             query_device_runtime_api: Some(dummy_device_runtime),
+            retain_configured_model_function: Some(dummy_configured_retain),
             ..NxrtEpExtensionsV1::default()
         };
         let resolved = validate_extensions_table(Path::new("full.so"), &table).unwrap();
@@ -996,8 +1052,82 @@ mod tests {
         assert!(resolved.query_device_graph_api.is_some());
         assert!(resolved.create_configured_factory.is_some());
         assert!(resolved.query_device_runtime_api.is_some());
+        assert!(resolved.retain_configured_model_function.is_some());
         let live = unsafe { resolved.query_unload_readiness(Path::new("full.so")) }.unwrap();
         assert_eq!(live, Some(3));
+    }
+
+    #[test]
+    fn configured_matcher_requires_factory_and_a_complete_tail_slot() {
+        #[repr(C)]
+        struct PreviousV1 {
+            struct_size: u32,
+            version: u32,
+            capabilities: u64,
+            slots: [usize; 13],
+        }
+        let path = Path::new("configured.so");
+        let mut table = NxrtEpExtensionsV1 {
+            capabilities: CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1,
+            retain_configured_model_function: Some(dummy_configured_retain),
+            ..NxrtEpExtensionsV1::default()
+        };
+        assert!(validate_extensions_table(path, &table).is_err());
+        table.capabilities |= CAP_CREATE_CONFIGURED_FACTORY_V1;
+        table.create_configured_factory = Some(dummy_configured_factory);
+        let short = std::mem::size_of::<PreviousV1>() as u32;
+        assert_eq!(
+            allowed_v1_capabilities_for_size(short) & CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1,
+            0
+        );
+        let mut previous_host = PreviousV1 {
+            struct_size: short,
+            version: EP_EXTENSIONS_VERSION,
+            capabilities: 0,
+            slots: [0; 13],
+        };
+        let response = unsafe {
+            respond_extensions_v1(
+                std::ptr::addr_of_mut!(previous_host).cast(),
+                std::ptr::null_mut(),
+                0,
+                table,
+            )
+        };
+        assert_eq!(response, 0);
+        assert_eq!(previous_host.capabilities, CAP_CREATE_CONFIGURED_FACTORY_V1);
+
+        // A legacy plugin may copy sizeof(PreviousV1), including its
+        // uninitialized trailing padding, over the host's initialized prefix.
+        let mut previous_plugin = MaybeUninit::<PreviousV1>::uninit();
+        let previous = previous_plugin.as_mut_ptr();
+        let mut current = NxrtEpExtensionsV1 {
+            reserved_configured_model_function: MaybeUninit::uninit(),
+            ..NxrtEpExtensionsV1::default()
+        };
+        // SAFETY: initialize each legacy field without reading its padding.
+        // The untyped byte copy leaves any overlapping reserved field
+        // uninitialized. Null callback words represent absent capabilities.
+        unsafe {
+            std::ptr::addr_of_mut!((*previous).struct_size).write(short);
+            std::ptr::addr_of_mut!((*previous).version).write(EP_EXTENSIONS_VERSION);
+            std::ptr::addr_of_mut!((*previous).capabilities).write(0);
+            std::ptr::addr_of_mut!((*previous).slots).write([0; 13]);
+            std::ptr::copy_nonoverlapping(
+                previous.cast::<MaybeUninit<u8>>(),
+                std::ptr::addr_of_mut!(current).cast::<MaybeUninit<u8>>(),
+                short as usize,
+            );
+        }
+        let legacy = validate_extensions_table(path, &current).unwrap();
+        assert_eq!(legacy.capabilities, 0);
+        assert!(legacy.retain_configured_model_function.is_none());
+
+        table.struct_size = short;
+        assert!(validate_extensions_table(path, &table).is_err());
+        table.capabilities &= !CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1;
+        let legacy = validate_extensions_table(path, &table).unwrap();
+        assert!(legacy.retain_configured_model_function.is_none());
     }
 
     #[test]

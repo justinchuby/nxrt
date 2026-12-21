@@ -225,7 +225,7 @@ mod cuda_impl {
         configured_native: bool,
     ) -> Vec<KernelRegistryEntry> {
         let descriptors = crate::build_cuda_registry_descriptors(ep.registry());
-        descriptors
+        let mut entries: Vec<_> = descriptors
             .iter()
             .enumerate()
             .map(|(index, d)| KernelRegistryEntry {
@@ -247,7 +247,12 @@ mod cuda_impl {
                     &[]
                 },
             })
-            .collect()
+            .collect();
+        entries.extend(crate::fixed_pair_replay::profile_descriptor(
+            configured_native,
+            ep.fixed_pair_replay.is_some(),
+        ));
+        entries
     }
 
     fn input_dtype_constraints(
@@ -336,7 +341,7 @@ mod cuda_impl {
         };
         let configured_ordinal = cfg.ordinal.unwrap_or(0);
         let configured_policy = cfg.offload_policy;
-        let ep = match governed {
+        let mut ep = match governed {
             Some(governor) => CudaExecutionProvider::new_for_governed_plugin_with_policy(
                 governor.ordinal(),
                 configured_policy,
@@ -353,6 +358,7 @@ mod cuda_impl {
                 )
             }),
         }?;
+        ep.fixed_pair_replay = cfg.fixed_pair_replay;
         let stream_handle = ep.runtime().stream_ptr() as *mut std::os::raw::c_void;
         let entries = build_kernel_registry_entries(&ep, configured_native);
         let runtime = ep.runtime().clone();
@@ -604,6 +610,9 @@ unsafe fn create_factories(
         #[cfg(feature = "cuda")]
         {
             let is_governed = governed.is_some();
+            let fixed_pair_replay = per_factory_config
+                .as_ref()
+                .is_some_and(|cfg| cfg.fixed_pair_replay.is_some());
             // Attempt to construct the CUDA EP. If no GPU is available, fail
             // closed with an actionable error.
             let (ep, stream_handle, entries, preflight, owned_capture_active) =
@@ -685,6 +694,7 @@ unsafe fn create_factories(
                         exported.device_initializer_ownership =
                             nxrt_ep_plugin::factory::DeviceInitializerOwnership::Governed;
                     }
+                    exported.device_initializer_rewrites = fixed_pair_replay;
                 }
                 // SAFETY: the live factory has its registry and has not yet been exposed to ORT.
                 unsafe {
@@ -829,6 +839,7 @@ static WHEEL_SEARCH: std::sync::Mutex<WheelSearch> =
 pub(crate) struct PluginPreFactoryConfig {
     ordinal: Option<u32>,
     offload_policy: Option<nxrt_ep_api::offload::DeviceOffloadPolicy>,
+    fixed_pair_replay: Option<crate::fixed_pair_replay::Profile>,
 }
 
 #[cfg(feature = "cuda")]
@@ -836,6 +847,7 @@ static PLUGIN_CONFIG: std::sync::Mutex<PluginPreFactoryConfig> =
     std::sync::Mutex::new(PluginPreFactoryConfig {
         ordinal: None,
         offload_policy: None,
+        fixed_pair_replay: None,
     });
 
 #[cfg(feature = "cuda")]
@@ -955,6 +967,7 @@ struct ParsedPreFactoryOptions {
     wheel_roots: Option<Vec<std::path::PathBuf>>,
     ordinal: Option<u32>,
     offload_pairs: Vec<(String, String)>,
+    fixed_pair_replay: Option<crate::fixed_pair_replay::Profile>,
 }
 
 /// Parse and eagerly validate `cuda.wheel_search_paths`, `cuda.device_ordinal`,
@@ -998,6 +1011,18 @@ unsafe fn parse_cuda_plugin_kv_pairs(
                 .parse::<u32>()
                 .map_err(|_| format!("{caller}: invalid cuda.device_ordinal '{value_str}'"))?;
             parsed.ordinal = Some(ordinal);
+        } else if key_str == "cuda.fixed_pair_replay" {
+            use crate::fixed_pair_replay::Profile;
+            parsed.fixed_pair_replay = match (parsed.fixed_pair_replay, value_str) {
+                (None, "1") => Some(Profile::ByQueryShape),
+                (None, "singleton-flash") => Some(Profile::SingletonFlash),
+                (None, "transition-flash") => Some(Profile::TransitionFlash),
+                _ => {
+                    return Err(format!(
+                        "{caller}: private cuda.fixed_pair_replay requires exactly one value: 1, singleton-flash, or transition-flash"
+                    ));
+                }
+            };
         } else if key_str.starts_with("cuda.offload.") {
             let applied = probe
                 .apply_configure_pair(key_str, value_str)
@@ -1055,6 +1080,9 @@ pub unsafe extern "C" fn nxrt_ep_configure_v1(
         else {
             return 1;
         };
+        if parsed.fixed_pair_replay.is_some() {
+            return 1; // Never enable the retained profile on the shared image.
+        }
 
         #[cfg(feature = "cuda")]
         {
@@ -1456,6 +1484,14 @@ pub unsafe extern "C" fn nxrt_ep_create_configured_factory_v1(
             );
         }
     };
+    if parsed.fixed_pair_replay.is_some()
+        && (governed.is_null() || !unsafe { native_replay_host(api_base) })
+    {
+        return create_status_for_api_base(
+            api_base,
+            "CUDA fixed-pair replay is private to the Native configured factory with a Device governor and retained submission support",
+        );
+    }
 
     #[cfg(feature = "cuda")]
     if let Some(paths) = parsed.wheel_roots {
@@ -1473,6 +1509,7 @@ pub unsafe extern "C" fn nxrt_ep_create_configured_factory_v1(
     let mut per_factory_cfg = PluginPreFactoryConfig {
         ordinal: parsed.ordinal,
         offload_policy: None,
+        fixed_pair_replay: parsed.fixed_pair_replay,
     };
     if !parsed.offload_pairs.is_empty() {
         let policy = per_factory_cfg
@@ -1512,6 +1549,53 @@ pub unsafe extern "C" fn nxrt_ep_create_configured_factory_v1(
 
 const _: nxrt_ep_api::abi::extensions::CreateConfiguredFactoryV1 =
     nxrt_ep_create_configured_factory_v1;
+
+unsafe fn native_replay_host(api_base: *const nxrt_ep_plugin::nxrt_api::OrtApiBase) -> bool {
+    let Some(get_api) = (unsafe { api_base.as_ref() }).and_then(|base| base.GetApi) else {
+        return false;
+    };
+    let Some(api) = (unsafe { get_api(nxrt_ep_plugin::nxrt_api::ORT_API_VERSION).as_ref() }) else {
+        return false;
+    };
+    let (Some(query), Some(release)) = (api.GetExecutionProviderApi, api.ReleaseStatus) else {
+        return false;
+    };
+    let mut table = std::ptr::null();
+    let status = unsafe { query(c"nxrt.device_submission".as_ptr(), 2, &mut table) };
+    if !status.is_null() {
+        unsafe { release(status) };
+        return false;
+    }
+    !table.is_null()
+}
+
+#[cfg(feature = "cuda")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nxrt_query_retained_fixed_pair_device_v1(
+    info: *const nxrt_ep_plugin::nxrt_api::OrtNodeComputeInfo,
+    requested: *const nxrt_ep_api::device_recording::ReplayStatePair,
+    count: usize,
+    out: *mut crate::fixed_pair_replay::FixedRoute,
+) -> u8 {
+    if requested.is_null() || out.is_null() || count != 2 {
+        return 0;
+    }
+    std::panic::catch_unwind(|| {
+        // SAFETY: Native owns the live Compile record and the two ordered pairs.
+        let Some(info) =
+            (unsafe { nxrt_ep_plugin::compute::ExportedComputeInfo::from_callback(info) })
+        else {
+            return 0;
+        };
+        let requested = unsafe { std::slice::from_raw_parts(requested, count) };
+        let Some(route) = crate::fixed_pair_replay::query_fixed_route(info, requested) else {
+            return 0;
+        };
+        unsafe { out.write(route) };
+        1
+    })
+    .unwrap_or(0)
+}
 
 /// Lightweight CUDA device availability probe without creating a factory.
 /// Returns `1` if CUDA device `ordinal` is available, `0` if unavailable or
@@ -2968,6 +3052,69 @@ pub extern "C" fn nxrt_cuda_reset_dsa_launch_stats() {
 #[cfg(test)]
 mod tests {
     use std::panic::AssertUnwindSafe;
+
+    #[test]
+    fn fixed_pair_selector_is_private_to_the_governed_native_factory() {
+        use crate::fixed_pair_replay::Profile;
+        let key = c"cuda.fixed_pair_replay".as_ptr();
+        let api = nxrt_ep_api::abi::host_ort_api_base();
+        let mut out = std::ptr::null_mut();
+        // SAFETY: the Native API is process-static and the strings/output
+        // remain live. Rejected configurations return before GPU setup.
+        unsafe {
+            assert!(super::native_replay_host(api));
+            for (value, expected) in [
+                (c"1", Profile::ByQueryShape),
+                (c"singleton-flash", Profile::SingletonFlash),
+                (c"transition-flash", Profile::TransitionFlash),
+            ] {
+                let value = value.as_ptr();
+                assert_eq!(super::nxrt_ep_configure_v1(&key, &value, 1), 1);
+                let status = super::nxrt_ep_create_configured_factory_v1(
+                    std::ptr::null(),
+                    c"cuda_ep".as_ptr(),
+                    api,
+                    &key,
+                    &value,
+                    1,
+                    &mut out,
+                );
+                let error = nxrt_ep_api::abi::check_host_status(
+                    std::path::Path::new("fixed pair selector"),
+                    "configured factory",
+                    status,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(error.contains("Device governor"), "{error}");
+                assert!(out.is_null());
+                assert_eq!(
+                    super::parse_cuda_plugin_kv_pairs(&key, &value, 1, "configured factory")
+                        .unwrap()
+                        .fixed_pair_replay,
+                    Some(expected),
+                );
+            }
+            assert!(
+                super::parse_cuda_plugin_kv_pairs(
+                    &key,
+                    &c"flash".as_ptr(),
+                    1,
+                    "configured factory"
+                )
+                .is_err()
+            );
+            assert!(
+                super::parse_cuda_plugin_kv_pairs(
+                    [key, key].as_ptr(),
+                    [c"1".as_ptr(), c"singleton-flash".as_ptr()].as_ptr(),
+                    2,
+                    "configured factory",
+                )
+                .is_err()
+            );
+        }
+    }
 
     #[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]
     #[test]

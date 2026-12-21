@@ -360,6 +360,31 @@ fn sequence_state_dense_attention_families_require_a_complete_retained_interval(
     }
     Ok(())
 }
+#[test]
+fn bounded_append_prices_requested_context_without_changing_replacement_reservation()
+-> anyhow::Result<()> {
+    let mut bounded = io();
+    let port = &mut bounded.state_groups[0].ports[0];
+    port.recurrence = ShapeRecurrence::Bounded {
+        axis: 2,
+        max: "context.maximum".into(),
+    };
+    port.maximum_extent = Some(16);
+    let baseline = native()?;
+    let native = native_from_io(bounded)?;
+    assert_eq!(
+        native.state_bindings.payload_bytes(true, 8)?,
+        baseline.state_bindings.payload_bytes(true, 8)?
+    );
+    assert_eq!(native.state_bindings.payload_bytes(true, 8)?, 8 * 4);
+    assert_eq!(native.state_bindings.payload_bytes(true, 20)?, 16 * 4);
+    assert_eq!(
+        native.state_bindings.payload_bytes(false, 8)?,
+        baseline.state_bindings.payload_bytes(false, 8)?
+    );
+    Ok(())
+}
+
 fn content(native: &NativeDecodeSession) -> Vec<(String, Vec<usize>, Vec<u8>)> {
     let mut result = native
         .past

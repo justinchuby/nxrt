@@ -3,7 +3,7 @@
 Follow the repository [rules](../../RULES.md) and the [Metal verification instructions](README.md).
 
 ## Owns
-- Apple Silicon MLX capability checks, private partition conversion and optimization, regional lowering, compilation, Metal kernels and execution.
+- Apple Silicon MLX capability checks, private partition conversion and optimization, regional lowering, compilation, Metal kernels and execution. Implement only standard-domain opset 29 operators; the host hands MLX a 29 graph when it claims more of it than the source.
 - The MLX side of Native arena, backing, synchronization and semantic-state contracts. Keep each claim valid for every execution path that can serve it.
 
 ## Dependency boundary

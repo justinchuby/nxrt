@@ -92,6 +92,7 @@ pub mod cufft;
 mod device_metadata;
 mod dynamic_library;
 pub mod error;
+mod fixed_pair_replay;
 mod graph;
 pub(crate) mod interleave_cache;
 pub mod kernel_cache;

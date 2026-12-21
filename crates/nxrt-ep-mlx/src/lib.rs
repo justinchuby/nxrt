@@ -187,27 +187,6 @@ pub unsafe extern "C" fn nxrt_get_native_arena_factory(
     unsafe { resources::arena::factory(version, out, error, error_capacity) }
 }
 
-/// Native normalizes the standard domain before passing us a graph.
-///
-/// # Safety
-/// The caller provides a writable extension table and error buffer per the V1 ABI.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
-    out: *mut nxrt_ep_api::abi::extensions::NxrtEpExtensionsV1,
-    error_buf: *mut std::ffi::c_char,
-    error_capacity: usize,
-) -> i32 {
-    use nxrt_ep_api::abi::extensions::{
-        CAP_REQUIRES_ONNX_29, NxrtEpExtensionsV1, respond_extensions_v1,
-    };
-    let table = NxrtEpExtensionsV1 {
-        capabilities: CAP_REQUIRES_ONNX_29,
-        ..Default::default()
-    };
-    // SAFETY: the caller supplies both buffers under the negotiated V1 contract.
-    unsafe { respond_extensions_v1(out, error_buf, error_capacity, table) }
-}
-
 #[cfg(test)]
 mod ffi_tests {
     use std::ffi::c_char;

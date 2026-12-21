@@ -72,6 +72,792 @@ fn cuda_plugin_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
         .canonicalize()?)
 }
 
+#[path = "../../../tests/fixtures/cuda_fixed_pair_source.rs"]
+mod fixed_pair_source;
+
+#[test]
+fn fixed_pair_mixed_source_preserves_visible_prefix_and_physical_fp16_tails()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{CACHE, ROW, authored};
+    let mut source = InferenceSession::from_graph(authored(0, false))?;
+    let half = |bits: &[u16]| {
+        bits.iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    // At a cold start, a finite poisoned tail must remain physically intact
+    // in the source graph but not change its sole observable attention result.
+    let pk = Tensor::from_raw(DataType::Float16, CACHE.to_vec(), &half(&[0x4800; 24]))?;
+    let pv = Tensor::from_raw(DataType::Float16, CACHE.to_vec(), &half(&[0x4c00; 24]))?;
+    let uk = Tensor::from_raw(DataType::Float16, ROW.to_vec(), &half(&[0x3c00; 4]))?;
+    let uv = Tensor::from_raw(DataType::Float16, ROW.to_vec(), &half(&[0x4000; 4]))?;
+    let q = Tensor::from_f32(&ROW, &[1.; 4])?;
+    let pos = Tensor::from_i64(&[1, 1], &[0])?;
+    let out = source.run(&[
+        ("pk", &pk),
+        ("pv", &pv),
+        ("uk", &uk),
+        ("uv", &uv),
+        ("q", &q),
+        ("position_ids", &pos),
+    ])?;
+    for (state, (prefix, tail)) in out[..2].iter().zip([(0x3c00, 0x4800), (0x4000, 0x4c00)]) {
+        let expected = [prefix; 2]
+            .into_iter()
+            .chain([tail; 10])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            state.as_bytes(),
+            [half(&expected), half(&expected)].concat()
+        );
+    }
+    assert_eq!(out[2].as_bytes(), [2_f32.to_le_bytes(); 4].concat());
+    Ok(())
+}
+
+#[test]
+fn fixed_pair_prefill_source_uses_distinct_prefixes_per_query()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{PREFILL_CACHE, PREFILL_ROWS, authored_fixed};
+    let rows = [1, 2, PREFILL_ROWS, 2];
+    let bytes = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let mut source =
+        InferenceSession::from_graph(authored_fixed(0, false, PREFILL_ROWS, PREFILL_CACHE[2]))?;
+    let past = Tensor::from_raw(
+        DataType::Float16,
+        PREFILL_CACHE.to_vec(),
+        &bytes(&vec![999.; PREFILL_CACHE.iter().product()]),
+    )?;
+    let key = Tensor::from_raw(DataType::Float16, rows.to_vec(), &bytes(&[0.; 8]))?;
+    let value = Tensor::from_raw(
+        DataType::Float16,
+        rows.to_vec(),
+        &bytes(&[2., 4., 6., 8., 10., 20., 30., 40.]),
+    )?;
+    let q = Tensor::from_f32(&rows, &[0.; 8])?;
+    let positions = Tensor::from_i64(&[1, PREFILL_ROWS], &[0, 1])?;
+    let outputs = source.run(&[
+        ("pk", &past),
+        ("pv", &past),
+        ("uk", &key),
+        ("uv", &value),
+        ("q", &q),
+        ("position_ids", &positions),
+    ])?;
+    assert_eq!(
+        outputs[2].as_bytes(),
+        [2_f32, 4., 4., 6., 10., 20., 20., 30.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[test]
+fn fixed_pair_transition_source_keeps_one_cursor_across_widths()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{TRANSITION_CAPACITY, authored_transition};
+    let cache = [1, 2, TRANSITION_CAPACITY, 2];
+    let mut source = InferenceSession::from_graph(authored_transition(0, false))?;
+    let tail = fixed_pair_f16(&vec![4096.; cache.iter().product()]);
+    let mut pk = Tensor::from_raw(DataType::Float16, cache.to_vec(), &tail)?;
+    let mut pv = pk.clone();
+    let mut past = 0;
+    for width in [2, 1, 2] {
+        let live = past + width;
+        let row = [1, 2, width, 2];
+        let uk = Tensor::from_raw(
+            DataType::Float16,
+            row.to_vec(),
+            &fixed_pair_f16(&vec![0.; width * 4]),
+        )?;
+        let values = |value: fn(usize, usize) -> f32| {
+            (0..2)
+                .flat_map(|head| (past..live).flat_map(move |pos| [value(head, pos); 2]))
+                .collect::<Vec<_>>()
+        };
+        let uv = Tensor::from_raw(
+            DataType::Float16,
+            row.to_vec(),
+            &fixed_pair_f16(&values(|h, p| (10 * h + p + 1) as f32)),
+        )?;
+        let q = Tensor::from_f32(&row, &vec![0.; width * 4])?;
+        let pos = Tensor::from_i64(
+            &[1, width],
+            &(past..live).map(|p| p as i64).collect::<Vec<_>>(),
+        )?;
+        let mut out = source.run(&[
+            ("pk", &pk),
+            ("pv", &pv),
+            ("uk", &uk),
+            ("uv", &uv),
+            ("q", &q),
+            ("position_ids", &pos),
+        ])?;
+        let actual: Vec<_> = out[2]
+            .as_bytes()
+            .chunks_exact(4)
+            .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()))
+            .collect();
+        assert_fixed_pair_values(
+            &actual,
+            &values(|h, p| (10 * h) as f32 + (p + 2) as f32 / 2.),
+            live,
+            "symbolic authored CPU Y",
+        );
+        pk = out.remove(0);
+        pv = out.remove(0);
+        past = live;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn configured_cuda_fixed_pair_replays_closed_mixed_attention()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{CACHE, ROW};
+    check_configured_fixed_pair_replay("1", CACHE[2], &[ROW[2]; 5], false)
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn configured_cuda_fixed_pair_replays_masked_flash_prefill()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{PREFILL_CACHE, PREFILL_ROWS};
+    check_configured_fixed_pair_replay(
+        "1",
+        PREFILL_CACHE[2],
+        &[PREFILL_ROWS; PREFILL_CACHE[2] / PREFILL_ROWS],
+        false,
+    )
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn configured_cuda_fixed_pair_replays_singleton_masked_flash()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{ROW, SINGLETON_FLASH_CAPACITY};
+    check_configured_fixed_pair_replay(
+        "singleton-flash",
+        SINGLETON_FLASH_CAPACITY,
+        &[ROW[2]; SINGLETON_FLASH_CAPACITY],
+        false,
+    )
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn configured_cuda_fixed_pair_replays_singleton_masked_flash_nonfinite()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_fixed_pair_exceptional_values("singleton-flash")
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn configured_cuda_fixed_pair_row_nonfinite_oracle() -> Result<(), Box<dyn std::error::Error>> {
+    check_fixed_pair_exceptional_values("1")
+}
+
+fn check_fixed_pair_exceptional_values(profile: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{ROW, SINGLETON_FLASH_CAPACITY};
+    check_configured_fixed_pair_replay(
+        profile,
+        SINGLETON_FLASH_CAPACITY,
+        &[ROW[2]; SINGLETON_FLASH_CAPACITY],
+        true,
+    )
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn configured_cuda_fixed_pair_replays_flash_width_transition()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_configured_fixed_pair_replay(
+        "transition-flash",
+        fixed_pair_source::TRANSITION_CAPACITY,
+        &[2, 2, 2, 2, 1, 1, 1, 1, 2, 1, 1],
+        false,
+    )
+}
+
+fn fixed_pair_exceptional_data(pos: i64) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    const P: f32 = f32::INFINITY;
+    const N: f32 = f32::NAN;
+    const M: f32 = f32::NEG_INFINITY;
+    match pos {
+        0 => ([0.; 4], [N, 1., P, M], [0., 0., 0., 1.]),
+        // Head 1 has two live infinities of the same sign in each channel;
+        // only the lower-logit weight rounds to zero.
+        1 => ([400., 0., 400., 0.], [3., 5., P, M], [1., 0., 1., 0.]),
+        // Head 0's logit gap is about 103.38: the final weight is the least
+        // positive FP32 subnormal, but half of it rounds to zero.
+        2 => ([0.; 4], [7., P, 3., -3.], [0.3655, 0., 0., 1.]),
+        3 => ([0.; 4], [0., M, 4., -4.], [0., 0., 0., 1.]),
+        16 => ([0., 0., 0., 20.], [1.; 4], [0., 0., 0., 1.]),
+        17 => ([0., 0., 0., 400.], [2.; 4], [0., 0., 0., 1.]),
+        _ => ([0.; 4], [1.; 4], [0., 0., 0., 1.]),
+    }
+}
+
+fn fixed_pair_scalar_y(carries: &[Tensor], q: &[f32], live: usize, capacity: usize) -> [f32; 4] {
+    use nxrt_ep_cpu::kernels::sdpa::{
+        NoBias, NoMask, ScaleMode, SdpaConfig, SdpaTensors, sdpa_f32_scalar,
+    };
+    // The authored CPU TensorScatters supply the physical carries. The
+    // canonical mask admits [0, live) in each head. Run the independent
+    // scalar P*V on that region, not the CPU SIMD zero-weight shortcut.
+    let prefix = |tensor: &Tensor| {
+        tensor
+            .as_bytes()
+            .chunks_exact(capacity * 4)
+            .flat_map(|head| head[..live * 4].chunks_exact(2))
+            .map(|pair| half::f16::from_le_bytes(pair.try_into().unwrap()).to_f32())
+            .collect::<Vec<_>>()
+    };
+    let k = prefix(&carries[0]);
+    let v = prefix(&carries[1]);
+    let mut y = [0.; 4];
+    sdpa_f32_scalar(
+        &SdpaTensors {
+            q,
+            k: &k,
+            v: &v,
+            batch: 1,
+            num_heads: 2,
+            num_kv_heads: 2,
+            q_seq: 1,
+            kv_seq: live,
+            head_size: 2,
+            v_head_size: 2,
+        },
+        &SdpaConfig {
+            scale: ScaleMode::SplitSqrt(2_f32.sqrt().recip()),
+            softcap: None,
+            causal: false,
+            past_seq: 0,
+            causal_fill: f32::NEG_INFINITY,
+        },
+        &NoBias,
+        &NoMask,
+        &mut y,
+        None,
+    );
+    y
+}
+
+fn assert_fixed_pair_values(actual: &[f32], expected: &[f32], live: usize, source: &str) {
+    assert_eq!(actual.len(), expected.len());
+    for (channel, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+        assert!(
+            if b.is_nan() {
+                a.is_nan()
+            } else if b.is_infinite() {
+                a == b
+            } else {
+                (a - b).abs() < 1e-5
+            },
+            "{source}: live={live}, channel={channel}: actual={a}, expected={b}"
+        );
+    }
+}
+
+fn fixed_pair_exceptional_expected(live: usize) -> [f32; 4] {
+    const P: f32 = f32::INFINITY;
+    const N: f32 = f32::NAN;
+    const M: f32 = f32::NEG_INFINITY;
+    match live {
+        1 => [N, 1., P, M],
+        2 => [N, 5., N, N], // Same-tile underflow for visible NaN and both infinity signs.
+        3 => [N, P, P, M],
+        4..=17 => [N, N, P, M], // Mixed signs in head 0; head 1 survives the first rescale.
+        18 => [N, N, N, N],     // The later tile pushes head 1's infinite values to zero weight.
+        _ => unreachable!("expected classes only cover the capacity-18 singleton fixture"),
+    }
+}
+
+fn fixed_pair_f16(data: &[f32]) -> Vec<u8> {
+    data.iter()
+        .flat_map(|x| half::f16::from_f32(*x).to_le_bytes())
+        .collect()
+}
+
+#[test]
+fn fixed_pair_singleton_nonfinite_scalar_oracle_uses_authored_carries()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{ROW, SINGLETON_FLASH_CAPACITY as CAP, authored_fixed};
+    let cache = [1, 2, CAP, 2];
+    let zero = vec![0; cache.iter().product::<usize>() * 2];
+    let mut pk = Tensor::from_raw(DataType::Float16, cache.to_vec(), &zero)?;
+    let mut pv = Tensor::from_raw(DataType::Float16, cache.to_vec(), &zero)?;
+    let mut reference = InferenceSession::from_graph(authored_fixed(0, false, 1, CAP))?;
+    for past in 0..CAP {
+        let pos = i64::try_from(past)?;
+        let (key, val, query) = fixed_pair_exceptional_data(pos);
+        let uk = Tensor::from_raw(DataType::Float16, ROW.to_vec(), &fixed_pair_f16(&key))?;
+        let uv = Tensor::from_raw(DataType::Float16, ROW.to_vec(), &fixed_pair_f16(&val))?;
+        let q = Tensor::from_f32(&ROW, &query)?;
+        let positions = Tensor::from_i64(&[1, 1], &[pos])?;
+        let mut want = reference.run(&[
+            ("pk", &pk),
+            ("pv", &pv),
+            ("uk", &uk),
+            ("uv", &uv),
+            ("q", &q),
+            ("position_ids", &positions),
+        ])?;
+        let live = past + 1;
+        assert_fixed_pair_values(
+            &fixed_pair_scalar_y(&want[..2], &query, live, CAP),
+            &fixed_pair_exceptional_expected(live),
+            live,
+            "authored scalar oracle vs IEEE classes",
+        );
+        pk = want.remove(0);
+        pv = want.remove(0);
+    }
+    Ok(())
+}
+
+fn check_configured_fixed_pair_replay(
+    profile: &str,
+    capacity: usize,
+    widths: &[usize],
+    exceptional: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{authored_fixed, authored_transition};
+    use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginOutputDisposition, PluginSessionOptions};
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use std::collections::HashMap;
+
+    let transition = profile == "transition-flash";
+    let path = cuda_plugin_path()?;
+    #[cfg(feature = "gpu-tests")]
+    // SAFETY: this is the same trusted fixture image used by this Native session.
+    let audit_image = unsafe { libloading::Library::new(&path)? };
+    #[cfg(feature = "gpu-tests")]
+    let audit: libloading::Symbol<'_, unsafe extern "C" fn(usize, *mut u8, usize, u8) -> u8> =
+        unsafe { audit_image.get(b"nxrt_cuda_test_audit_fixed_pair\0")? };
+    #[cfg(feature = "gpu-tests")]
+    let binding_audit = if transition {
+        // SAFETY: this test-only export is from the exact selected CUDA plugin.
+        Some(unsafe {
+            audit_image.get::<unsafe extern "C" fn(*mut [u64; 9]) -> u8>(
+                b"nxrt_cuda_test_audit_fixed_pair_binding\0",
+            )?
+        })
+    } else {
+        None
+    };
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    let build = |g, retained| -> SessionResult {
+        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::device(0),
+            64 << 20,
+            0,
+            0,
+        )));
+        let cfg = if retained {
+            PluginSessionOptions::new([(
+                "nxrt.pre_factory.cuda.fixed_pair_replay".into(),
+                profile.into(),
+            )])?
+        } else {
+            PluginSessionOptions::default()
+        };
+        // SAFETY: this test deliberately loads the stage-matched first-party CUDA
+        // plugin; the Native host owns its Device allocations and stream fence.
+        let spec = unsafe {
+            StrictDevicePluginSpec::new_configured(
+                path.clone(),
+                None,
+                "cuda_ep",
+                DeviceType::Cuda,
+                cfg,
+                GovernedDeviceMemory::new(0, governor)?,
+                PluginDeviceGeometry::Symbolic,
+            )
+        }?;
+        Ok(InferenceSession::builder()
+            .model_graph(g, Default::default())
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+            .execution_provider(Arc::new(PluginExecutionProvider::new(spec, cpu.clone())?))
+            .build()?)
+    };
+
+    let authored = |index, escape| {
+        if transition {
+            authored_transition(index, escape)
+        } else {
+            authored_fixed(index, escape, widths[0], capacity)
+        }
+    };
+    let source = authored(0, false);
+    let gpu = build(source.clone(), true)?;
+    assert!(gpu.execution_provider_fallback_report().is_none());
+    assert_eq!(gpu.graph().num_nodes(), 1);
+    let artifact = gpu
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("one exact configured CUDA partition");
+    let in_slot = |name| {
+        gpu.inputs()
+            .iter()
+            .position(|port| port.name == name)
+            .unwrap()
+    };
+    let out_slot = |name| {
+        gpu.outputs()
+            .iter()
+            .position(|port| port.name == name)
+            .unwrap()
+    };
+    let pairs = [
+        (in_slot("pk"), out_slot("nk")),
+        (in_slot("pv"), out_slot("nv")),
+    ];
+    let mut dispositions = [PluginOutputDisposition::Resident; 3];
+    dispositions[out_slot("y")] = PluginOutputDisposition::Host;
+    let invocation = artifact.kernel().prepare_device_invocation(&dispositions)?;
+    let query_symbol = if transition {
+        let [_, nxrt_ir::Dim::Symbolic(symbol)] = source.value(source.inputs()[5]).shape() else {
+            panic!("transition positions must share the declared width symbol");
+        };
+        Some(*symbol)
+    } else {
+        None
+    };
+    let extents = |rows| {
+        query_symbol
+            .map(|symbol| (symbol, rows))
+            .into_iter()
+            .collect::<HashMap<_, _>>()
+    };
+    let mut replay = invocation.prepare_fixed_pair_replay(&extents(2), &pairs)?;
+    let mut reference = InferenceSession::from_graph(source)?;
+    let f16 = fixed_pair_f16;
+    let cache = [1, 2, capacity, 2];
+    let zero = f16(&vec![0.; cache.iter().product()]);
+    let mut pk = Tensor::from_raw(DataType::Float16, cache.to_vec(), &zero)?;
+    let mut pv = Tensor::from_raw(DataType::Float16, cache.to_vec(), &zero)?;
+    let encode_positions = |positions: &[i64]| {
+        positions
+            .iter()
+            .flat_map(|pos| pos.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    #[cfg(feature = "gpu-tests")]
+    let mut prior_binding = None;
+    let mut past = 0;
+    for (step, &query_rows) in widths.iter().enumerate() {
+        let row = [1, 2, query_rows, 2];
+        let live = past + query_rows;
+        let positions = (past..live)
+            .map(i64::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        let values = |head_values: fn(usize, f32) -> [f32; 2]| {
+            (0..row[1])
+                .flat_map(|head| {
+                    positions
+                        .iter()
+                        .flat_map(move |&pos| head_values(head, pos as f32))
+                })
+                .collect::<Vec<_>>()
+        };
+        let transition_exceptional = transition && query_rows == 1 && live == capacity;
+        let (k, v, query) = if transition_exceptional {
+            // The final append has a visible NaN V at a score far below the
+            // prior keys. It must still be NaN after singleton Flash transition.
+            (
+                f16(&[-400., 0., -400., 0.]),
+                f16(&[f32::NAN, 1., 2., 3.]),
+                vec![1., 0., 1., 0.],
+            )
+        } else if exceptional {
+            let (k, v, q) = fixed_pair_exceptional_data(positions[0]);
+            (f16(&k), f16(&v), q.to_vec())
+        } else {
+            (
+                f16(&values(|head, pos| {
+                    if head == 0 {
+                        [0.5 * (pos + 1.), -0.5]
+                    } else {
+                        [0.25, 0.75 * pos]
+                    }
+                })),
+                f16(&values(|head, pos| {
+                    if head == 0 {
+                        [1. + pos, 2. + pos]
+                    } else {
+                        [-2. - pos, 3. - pos]
+                    }
+                })),
+                values(|head, pos| {
+                    if head == 0 {
+                        [1. + 0.125 * pos, 0.5]
+                    } else {
+                        [-0.75, 0.25 - 0.125 * pos]
+                    }
+                }),
+            )
+        };
+        let q_bytes = query
+            .iter()
+            .flat_map(|p| p.to_le_bytes())
+            .collect::<Vec<_>>();
+        let pos = encode_positions(&positions);
+        let mut inputs = vec![None; 6];
+        for (port, data) in [
+            ("uk", k.as_slice()),
+            ("uv", v.as_slice()),
+            ("q", q_bytes.as_slice()),
+            ("position_ids", pos.as_slice()),
+        ] {
+            inputs[in_slot(port)] = Some(data);
+        }
+        let switched_to_singleton =
+            transition && query_rows == 1 && step > 0 && widths[step - 1] == 2;
+        if past == 2 || switched_to_singleton {
+            let mut invalid = positions.clone();
+            *invalid.last_mut().unwrap() += if switched_to_singleton { -1 } else { 1 };
+            let invalid = encode_positions(&invalid);
+            let mut rejected = inputs.clone();
+            rejected[in_slot("position_ids")] = Some(&invalid);
+            let error = replay
+                .run(&rejected, &extents(query_rows))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("position_ids row {}", query_rows - 1)),
+                "{error}"
+            );
+        }
+        let got = replay.run(&inputs, &extents(query_rows))?;
+        assert!(got[out_slot("nk")].is_none() && got[out_slot("nv")].is_none());
+        let uk = Tensor::from_raw(DataType::Float16, row.to_vec(), &k)?;
+        let uv = Tensor::from_raw(DataType::Float16, row.to_vec(), &v)?;
+        let q = Tensor::from_raw(DataType::Float32, row.to_vec(), &q_bytes)?;
+        let position = Tensor::from_i64(&[1, query_rows], &positions)?;
+        let mut want = reference.run(&[
+            ("pk", &pk),
+            ("pv", &pv),
+            ("uk", &uk),
+            ("uv", &uv),
+            ("q", &q),
+            ("position_ids", &position),
+        ])?;
+        let values = got[out_slot("y")].as_deref().unwrap();
+        assert_eq!(values.len(), want[2].as_bytes().len());
+        let decode = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(4)
+                .map(|p| f32::from_ne_bytes(p.try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let actual = decode(values);
+        if exceptional {
+            let expected = fixed_pair_scalar_y(&want[..2], &query, live, capacity);
+            assert_fixed_pair_values(
+                &expected,
+                &fixed_pair_exceptional_expected(live),
+                live,
+                "scalar oracle vs IEEE classes",
+            );
+            assert_fixed_pair_values(&actual, &expected, live, "CUDA exceptional vs scalar");
+        } else if transition_exceptional {
+            let expected = fixed_pair_scalar_y(&want[..2], &query, live, capacity);
+            assert!(
+                expected[0].is_nan(),
+                "the authored live NaN must underflow visibly"
+            );
+            assert_fixed_pair_values(
+                &actual,
+                &expected,
+                live,
+                "transition singleton IEEE vs scalar",
+            );
+        } else {
+            assert_fixed_pair_values(
+                &actual,
+                &decode(want[2].as_bytes()),
+                live,
+                "CUDA vs authored CPU Y",
+            );
+        }
+        #[cfg(feature = "gpu-tests")]
+        {
+            let prefix = live * cache[3] * 2;
+            let head_bytes = capacity * cache[3] * 2;
+            let expected: Vec<_> = want[..2]
+                .iter()
+                .flat_map(|out| {
+                    out.as_bytes()
+                        .chunks_exact(head_bytes)
+                        .flat_map(|head| &head[..prefix])
+                })
+                .copied()
+                .collect();
+            let mut observed = vec![0; expected.len()];
+            // SAFETY: `replay` still owns both Device banks; this same-thread
+            // audit reads initialized prefixes and poisons only the unused tail.
+            assert_eq!(
+                unsafe {
+                    audit(
+                        live,
+                        observed.as_mut_ptr(),
+                        observed.len(),
+                        u8::from(past != 0),
+                    )
+                },
+                1,
+                "raw fixed K/V and inactive-tail diagnostic"
+            );
+            assert_eq!(observed, expected, "both compiled FP16 carry prefixes");
+            if let Some(binding_audit) = &binding_audit {
+                let mut ids = [0; 9];
+                // SAFETY: the live replay owns the just-fenced bank and the
+                // test lends the complete output array on the issuing thread.
+                assert_eq!(unsafe { binding_audit(&mut ids) }, 1);
+                assert_eq!(ids[4], query_rows as u64);
+                if let Some(prior) = prior_binding {
+                    let [plan, stream, slot, generation, _, pk, pv, nk, nv] = prior;
+                    assert_eq!(&ids[..2], &[plan, stream]);
+                    assert_ne!(ids[2], slot);
+                    assert_eq!(ids[3], generation + 1);
+                    assert_eq!(
+                        &ids[5..],
+                        &[nk, nv, pk, pv],
+                        "the exact predecessor and successor swap even across widths"
+                    );
+                }
+                prior_binding = Some(ids);
+            }
+        }
+        pk = want.remove(0);
+        pv = want.remove(0);
+        if live == capacity {
+            let exhausted = (capacity..capacity + query_rows)
+                .map(i64::try_from)
+                .collect::<Result<Vec<_>, _>>()?;
+            let exhausted = encode_positions(&exhausted);
+            inputs[in_slot("position_ids")] = Some(&exhausted);
+            let error = replay
+                .run(&inputs, &extents(query_rows))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("capacity is {capacity}")),
+                "{error}"
+            );
+        }
+        past = live;
+    }
+    if transition {
+        drop(replay);
+        // V1 certifies operand roles, not a caller's requested capacity. Even
+        // with a larger ceiling, metadata admission must reject Q=3 before
+        // recording or replaying a graph or exposing output.
+        let mut over_reserved = invocation.prepare_fixed_pair_replay(&extents(3), &pairs)?;
+        let positions = encode_positions(&[0, 1, 2]);
+        let updates = [0; 24];
+        let q = [0; 48];
+        let mut inputs = [None; 6];
+        inputs[in_slot("position_ids")] = Some(positions.as_slice());
+        inputs[in_slot("uk")] = Some(updates.as_slice());
+        inputs[in_slot("uv")] = Some(updates.as_slice());
+        inputs[in_slot("q")] = Some(q.as_slice());
+        let error = over_reserved
+            .run(&inputs, &extents(3))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("transition positions must bind one or two rows"),
+            "{error}"
+        );
+        #[cfg(feature = "gpu-tests")]
+        {
+            let mut ids = [0; 9];
+            // SAFETY: output array is live; a rejected call must not install a
+            // new fenced bank identity in the test-only snapshot.
+            assert_eq!(unsafe { binding_audit.as_ref().unwrap()(&mut ids) }, 0);
+        }
+    }
+    let error = build(authored(1, false), true)
+        .err()
+        .expect("nonzero Gather must refuse Compile");
+    assert!(
+        format!("{error:#}").contains("rank-zero INT64 zero"),
+        "{error:#}"
+    );
+    for (graph, retained) in [(authored(0, true), true), (authored(0, false), false)] {
+        let ordinary = match build(graph, retained) {
+            Ok(ordinary) => ordinary,
+            Err(error) => {
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains("Device initializers require one complete claim with drop_constant_initializers"),
+                    "expected an ordinary strict placement refusal, got: {message}"
+                );
+                continue;
+            }
+        };
+        assert_eq!(ordinary.graph().num_nodes(), 1);
+        let artifact = ordinary
+            .graph()
+            .nodes()
+            .values()
+            .next()
+            .unwrap()
+            .runtime_artifact::<PluginPartitionArtifact>()
+            .expect("strict CUDA partition");
+        let input = |name| {
+            ordinary
+                .inputs()
+                .iter()
+                .position(|port| port.name == name)
+                .unwrap()
+        };
+        let output = |name| {
+            ordinary
+                .outputs()
+                .iter()
+                .position(|port| port.name == name)
+                .unwrap()
+        };
+        let pairs = [(input("pk"), output("nk")), (input("pv"), output("nv"))];
+        let mut dispositions = vec![PluginOutputDisposition::Host; ordinary.outputs().len()];
+        for (_, carry) in pairs {
+            dispositions[carry] = PluginOutputDisposition::Resident;
+        }
+        let invocation = artifact.kernel().prepare_device_invocation(&dispositions)?;
+        let error = invocation
+            .prepare_fixed_pair_replay(&HashMap::new(), &pairs)
+            .err()
+            .expect("ordinary compilation must not authorize the private fixed pair");
+        assert!(
+            error
+                .to_string()
+                .contains("does not authorize fixed-pair replay"),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn configured_cuda_standard_attention_preserves_mask_semantics()

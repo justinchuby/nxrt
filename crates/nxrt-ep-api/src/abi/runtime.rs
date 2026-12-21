@@ -520,6 +520,25 @@ pub struct PreparedDeviceInvocation {
 }
 
 impl PreparedDeviceInvocation {
+    /// Prepare the explicitly authorized replacement-only recurrent cut.
+    /// Authored declarations must originate from the trusted decoder metadata,
+    /// not from a guessed shape or from plugin route descriptors.
+    #[doc(hidden)]
+    pub fn prepare_recurrent_replace_for_turns(
+        &self,
+        maximum_extents: &HashMap<nxrt_ir::SymbolId, usize>,
+        authored: &[super::AuthoredRecurrentReplace<'_>; 2],
+        backing_limit: usize,
+    ) -> Result<super::PreparedDeviceReplay> {
+        super::device::prepare_recurrent_replace(
+            &self.kernel.shared,
+            &self.host_slots,
+            maximum_extents,
+            authored,
+            backing_limit,
+        )
+    }
+
     /// Prepare a private two-bank replay for this exact compiled partition.
     /// `maximum_extents` are ceilings on logical ONNX symbols, not physical
     /// shapes. Each `(past_input, present_output)` pair is in compiled port order.
@@ -536,6 +555,68 @@ impl PreparedDeviceInvocation {
             &self.host_slots,
             maximum_extents,
             state_pairs,
+            super::device::ReplayMode::Step,
+        )
+    }
+
+    /// Prepare a private two-bank plan for the exact compiled fixed-capacity
+    /// pair and its prefix-bounded reader. The plugin must authorize this
+    /// route explicitly; it never falls back to compact replay. The first
+    /// logical prefix is empty even though both physical K/V banks are full
+    /// capacity. Device bytes beyond the checked prefix are unspecified. Only
+    /// the certified attention result may have Host disposition.
+    #[doc(hidden)]
+    pub fn prepare_fixed_pair_replay(
+        &self,
+        maximum_extents: &HashMap<nxrt_ir::SymbolId, usize>,
+        state_pairs: &[(usize, usize); 2],
+    ) -> Result<super::PreparedDeviceReplay> {
+        super::device::prepare_replay(
+            &self.kernel.shared,
+            &self.host_slots,
+            maximum_extents,
+            state_pairs,
+            super::device::ReplayMode::FixedStep,
+        )
+    }
+
+    /// Price the exact retained Turn route without allocating Device backing.
+    /// Only a valid over-budget plan returns false. Preparing the turn repeats
+    /// authorization and all capacity checks on this same compiled invocation.
+    #[doc(hidden)]
+    pub fn replay_turn_backing_fits(
+        &self,
+        maximum_extents: &HashMap<nxrt_ir::SymbolId, usize>,
+        state_pairs: &[(usize, usize)],
+        backing_limit: usize,
+    ) -> Result<bool> {
+        super::PreparedDeviceReplay::turn_backing_fits(
+            &self.kernel.shared,
+            &self.host_slots,
+            maximum_extents,
+            state_pairs,
+            backing_limit,
+        )
+    }
+
+    /// Prepare a private retained plan for atomic multi-forward turns. The
+    /// committed predecessor stays read-only while two other banks are used
+    /// provisionally. The byte limit covers all Native Device backing owned by
+    /// the three banks and shared ingress, excluding weights, driver overhead
+    /// and Host readbacks. No plugin wire or output ownership policy changes.
+    #[doc(hidden)]
+    pub fn prepare_replay_for_turns(
+        &self,
+        maximum_extents: &HashMap<nxrt_ir::SymbolId, usize>,
+        state_pairs: &[(usize, usize)],
+        backing_limit: usize,
+    ) -> Result<super::PreparedDeviceReplay> {
+        super::device::prepare_replay(
+            &self.kernel.shared,
+            &self.host_slots,
+            maximum_extents,
+            state_pairs,
+            super::device::ReplayMode::Turn { backing_limit },
         )
     }
 

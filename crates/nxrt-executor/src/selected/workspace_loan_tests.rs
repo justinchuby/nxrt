@@ -28,7 +28,7 @@ fn nested_workspace_graph() -> Graph {
             .set_subgraph(NodeId(0), "else_branch", graph);
         graph = enclosing;
     }
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let condition = graph
         .values()
         .iter()

@@ -272,6 +272,9 @@ def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *
                 render_inputs = [x for x in inputs if x["name"] in programs["render_audio"]["inputs"]]
                 render_inputs.append(render_codes(root, manifest, count))
                 directory, manifest = submit("render", "render_audio", [], render_inputs, count)
+            # Buffered requests publish all PCM together. The runner has closed
+            # the output file, but WAV conversion and quality checks have not run.
+            timing["generation_seconds"] = time.monotonic() - started
             timing.update(write_audio(directory, manifest, count, root / "song.wav"))
             return count
         ids = np.fromfile(directory / "tokens.row.0.bin", dtype="<i8")

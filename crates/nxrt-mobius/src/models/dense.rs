@@ -3314,6 +3314,20 @@ impl Module for DenseForward<'_> {
 }
 
 impl DenseDecoder {
+    pub(crate) fn is_dense_causal(&self) -> bool {
+        !self.blocks.is_empty()
+            && self.blocks.iter().all(|block| {
+                matches!(block.attention, AttentionModule::Causal(_))
+                    && !matches!(
+                        block.finish,
+                        FinishModule::FeedForward {
+                            mlp: FeedForwardModule::Routed(_) | FeedForwardModule::RoutedShared(_),
+                            ..
+                        }
+                    )
+            })
+    }
+
     /// True when every causal attention layer uses append-order attention
     /// (full or sliding-window) without position history, so an optional
     /// standard ONNX `attention_mask` (`Int64 [batch, total_tokens]`) can be
@@ -3607,6 +3621,24 @@ impl CausalLMTask {
         let capacity =
             std::num::NonZeroUsize::new(self.options.effective_context(module.max_sequence_length))
                 .ok_or_else(|| invalid("task context", "effective capacity must be positive"))?;
+        let bounded_append = !fixed
+            && !module.cache_layers.is_empty()
+            && !module.position_history
+            && self.options.sequence_source == nxrt_metadata::SequenceInputKind::TokenIds
+            && module.cache_layers.iter().all(|&layer| {
+                matches!(
+                    &module.blocks[layer].attention,
+                    AttentionModule::Causal(layer)
+                        if matches!(layer.mask, ResolvedCausalMask::AppendOrder { window: None })
+                )
+            });
+        if bounded_append {
+            require(
+                "task context",
+                i64::try_from(capacity.get()).is_ok(),
+                "bounded append context must fit an INT64 extent; reduce the configured context",
+            )?;
+        }
         let lowered = module.lower(capacity)?;
         let mut graph = GraphBuilder::new(limits);
         let batch = if fixed {
@@ -3726,30 +3758,48 @@ impl CausalLMTask {
                     layer.value_width,
                 ),
             ] {
-                let dtype = "float32";
+                use nxrt_metadata::{
+                    DecoderStateInitializer, DecoderStateInitializerOrigin, LiteralValue,
+                    ScalarValue, ShapeRecurrence, TensorContract, TensorDimension,
+                };
+                let contract = TensorContract {
+                    dtype: "float32".into(),
+                    shape: vec![
+                        TensorDimension::Symbol("batch".into()),
+                        TensorDimension::Fixed(layer.kv_heads as i64),
+                        TensorDimension::Symbol("past_tokens".into()),
+                        TensorDimension::Fixed(width as i64),
+                    ],
+                    optional: false,
+                    batch_layout: nxrt_metadata::BatchLayout::RequestAligned { axis: 0 },
+                    padding: Vec::new(),
+                };
+                let initializer = bounded_append.then(|| {
+                    let mut seed = contract.clone();
+                    seed.shape[2] = TensorDimension::Fixed(0);
+                    DecoderStateInitializer {
+                        origin: DecoderStateInitializerOrigin::Literal,
+                        contract: seed,
+                        value: LiteralValue::Scalar(ScalarValue::Float(0.)),
+                    }
+                });
                 cache_bindings.push(nxrt_metadata::DecoderStatePort {
                     input,
                     output,
                     role: Some(role),
                     layer: Some(i),
                     batch_axis: Some(0),
-                    contract: nxrt_metadata::TensorContract {
-                        dtype: dtype.into(),
-                        shape: vec![
-                            nxrt_metadata::TensorDimension::Symbol("batch".into()),
-                            nxrt_metadata::TensorDimension::Fixed(layer.kv_heads as i64),
-                            nxrt_metadata::TensorDimension::Symbol("past_tokens".into()),
-                            nxrt_metadata::TensorDimension::Fixed(width as i64),
-                        ],
-                        optional: false,
-                        batch_layout: nxrt_metadata::BatchLayout::RequestAligned { axis: 0 },
-                        padding: Vec::new(),
+                    contract,
+                    initializer,
+                    recurrence: if bounded_append {
+                        ShapeRecurrence::Bounded {
+                            axis: 2,
+                            max: "package.decoder_kv.maximum".into(),
+                        }
+                    } else {
+                        ShapeRecurrence::Invariant
                     },
-                    // Preserve the canonical workflow's existing typed seed source
-                    // and recurrence; only original participant identity is explicit.
-                    initializer: None,
-                    recurrence: nxrt_metadata::ShapeRecurrence::Invariant,
-                    maximum_extent: None,
+                    maximum_extent: bounded_append.then_some(capacity.get()),
                 });
             }
         }
@@ -3778,6 +3828,9 @@ impl CausalLMTask {
             graph.output(&ports[1].output, &cache.value)?;
         }
         let mut decoder = head_major_decoder_abi(self.options.sequence_source, &cache_bindings);
+        if bounded_append {
+            decoder.state_groups[0].update = Some(nxrt_metadata::StateUpdate::Append);
+        }
         if fixed {
             let mut group = super::state_ports::group("decoder_kv".into(), cache_bindings, false);
             group.kind = nxrt_metadata::StateKind::FullAttention;
@@ -4127,6 +4180,102 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn dense_full_attention_declares_only_its_actual_bounded_append_ports() -> Result<()> {
+        use nxrt_metadata::{ShapeRecurrence, StatePortRole, StateUpdate, TensorDimension};
+
+        let build = |definition: DenseDefinition| {
+            let module = DenseDecoder::new(resolve(definition, 4, 64)?, 4096)?;
+            CausalLMTask {
+                options: crate::models::decoder::TaskOptions {
+                    context_limit: std::num::NonZeroUsize::new(17),
+                    ..Default::default()
+                },
+            }
+            .build_with_inputs(
+                &module,
+                Limits {
+                    max_nodes: 1024,
+                    max_inline_bytes: 4096,
+                },
+                Some("indices"),
+                Some("visible"),
+            )
+        };
+        let model = build(definition())?;
+        let metadata = crate::metadata::decoder_metadata(
+            model.decoder_abi(),
+            0,
+            &model.graph_info()?,
+            nxrt_metadata::ComponentImplementation::Graph,
+            model.metadata_facts(),
+            &nxrt_metadata::TokenFacts {
+                eos_token_id: vec![2],
+                ..Default::default()
+            },
+        )?
+        .into_metadata();
+        let group = &metadata
+            .decoder_io()
+            .expect("authored decoder workflow")
+            .state_groups[0];
+        assert_eq!(group.update, Some(StateUpdate::Append));
+        assert_eq!(group.sequence_axis, Some(2));
+        assert_eq!(group.ports.len(), 2);
+        for (port, role, input_slot, output_slot) in [
+            (&group.ports[0], StatePortRole::Key, 4, 1),
+            (&group.ports[1], StatePortRole::Value, 5, 2),
+        ] {
+            assert_eq!(port.role, Some(role));
+            assert!(matches!(
+                port.recurrence,
+                ShapeRecurrence::Bounded { axis: 2, .. }
+            ));
+            assert_eq!(port.maximum_extent, Some(17));
+            let seed = port
+                .initializer
+                .as_ref()
+                .expect("authored zero-history seed");
+            assert_eq!(seed.contract.dtype, "float32");
+            assert_eq!(
+                seed.contract.shape,
+                [
+                    TensorDimension::Symbol("batch".into()),
+                    TensorDimension::Fixed(2),
+                    TensorDimension::Fixed(0),
+                    TensorDimension::Fixed(4),
+                ]
+            );
+            let graph = &model.graph;
+            let present = graph
+                .outputs()
+                .iter()
+                .copied()
+                .find(|&id| graph.value(id).name.as_deref() == Some(port.output.as_str()))
+                .expect("present port");
+            let attention = graph.node(graph.value(present).producer().expect("cache producer"));
+            assert_eq!(attention.op_type, "Attention");
+            assert_eq!(attention.outputs()[output_slot], Some(present));
+            let past = graph.value(attention.inputs()[input_slot].expect("corresponding past"));
+            assert_eq!(past.name.as_deref(), Some(port.input.as_str()));
+            assert_eq!(past.dtype(), DataType::Float32);
+        }
+        let mut windowed = definition();
+        causal(&mut windowed.layers[0]).mask = CausalMaskPolicy::AppendOrder { window: Some(8) };
+        let windowed = build(windowed)?;
+        let group = &windowed.decoder.state_groups[0];
+        assert!(group.update.is_none());
+        assert!(
+            group
+                .ports
+                .iter()
+                .all(|port| port.recurrence == ShapeRecurrence::Invariant
+                    && port.maximum_extent.is_none()
+                    && port.initializer.is_none())
+        );
+        Ok(())
+    }
+
     #[test]
     fn shared_dense_semantic_roles_build_without_container_naming() -> Result<()> {
         let model = resolve(definition(), 4, 64)?;

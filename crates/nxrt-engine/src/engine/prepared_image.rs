@@ -210,6 +210,31 @@ pub(super) fn attach_windowed_image(
     worker: crate::multimodal::windowed_image::WindowedImageWorker,
     config: &EngineConfig,
 ) -> anyhow::Result<()> {
+    attach_windowed_span(imported, decoder, metadata_document, "image", config)?;
+    imported.windowed_image = Some(worker);
+    Ok(())
+}
+
+pub(super) fn attach_windowed_audio(
+    imported: &mut PreparedImport,
+    decoder: nxrt_mobius::gguf::BuiltModel,
+    metadata_document: serde_json::Value,
+    worker: crate::multimodal::windowed_audio::WindowedAudioWorker,
+    config: &EngineConfig,
+) -> anyhow::Result<()> {
+    attach_windowed_span(imported, decoder, metadata_document, "audio", config)?;
+    imported.windowed_audio = Some(worker);
+    Ok(())
+}
+
+fn attach_windowed_span(
+    imported: &mut PreparedImport,
+    decoder: nxrt_mobius::gguf::BuiltModel,
+    metadata_document: serde_json::Value,
+    span: &str,
+    config: &EngineConfig,
+) -> anyhow::Result<()> {
+    let port = |name| format!("{span}.{name}");
     let graph_info = decoder.graph_info()?;
     let graph_contracts = graph_info
         .inputs
@@ -240,15 +265,15 @@ pub(super) fn attach_windowed_image(
         iteration_input: Some("iteration".into()),
         embeddings_output: "inputs_embeds".into(),
         inputs: BTreeMap::from([
-            ("features".into(), "image.features".into()),
-            ("insert_at".into(), "image.insert_at".into()),
-            ("prefill_position_ids".into(), "image.positions".into()),
-            ("position_offset".into(), "image.rotary".into()),
+            ("features".into(), port("features")),
+            ("insert_at".into(), port("insert_at")),
+            ("prefill_position_ids".into(), port("positions")),
+            ("position_offset".into(), port("rotary")),
         ]),
         outputs: BTreeMap::from([
-            ("inputs_embeds".into(), "image.embeddings".into()),
-            ("position_ids".into(), "image.step_positions".into()),
-            ("next_position".into(), "image.next_rotary".into()),
+            ("inputs_embeds".into(), port("embeddings")),
+            ("position_ids".into(), port("step_positions")),
+            ("next_position".into(), port("next_rotary")),
         ]),
         decoder_inputs: BTreeMap::from([("position_ids".into(), "position_ids".into())]),
     };
@@ -269,28 +294,28 @@ pub(super) fn attach_windowed_image(
     let component = &workflow.components["embedding"];
     let scalar = component.ports.inputs["position_offset"].clone();
     for (input, contract) in [
-        ("image.features", component.ports.inputs["features"].clone()),
+        (port("features"), component.ports.inputs["features"].clone()),
         (
-            "image.insert_at",
+            port("insert_at"),
             component.ports.inputs["insert_at"].clone(),
         ),
         (
-            "image.positions",
+            port("positions"),
             component.ports.inputs["prefill_position_ids"].clone(),
         ),
-        ("image.initial_rotary", scalar.clone()),
+        (port("initial_rotary"), scalar.clone()),
     ] {
         workflow
             .inputs
-            .insert(input.into(), application(input, contract, false));
+            .insert(input.clone(), application(&input, contract, false));
     }
     workflow.state.insert(
-        "image.rotary".into(),
+        port("rotary"),
         WorkflowStateCell {
             contract: scalar,
             class: WorkflowStateClass::Semantic,
             scope: WorkflowStateScope::Invocation,
-            initializer: "image.initial_rotary".into(),
+            initializer: port("initial_rotary"),
             recurrence: ShapeRecurrence::Invariant,
             management: StateManagement::Workflow,
             release_boundary: None,
@@ -307,9 +332,9 @@ pub(super) fn attach_windowed_image(
         })
         .context("windowed worker decoder lost its declared generation loop")?;
     carried.push(WorkflowCarry {
-        cell: "image.rotary".into(),
+        cell: port("rotary"),
         initial: None,
-        next: "image.next_rotary".into(),
+        next: port("next_rotary"),
     });
     let graphs = BTreeMap::from([
         ("embedding".into(), embedding),
@@ -330,9 +355,7 @@ pub(super) fn attach_windowed_image(
         graphs,
         serde_json::Map::new(),
         config,
-    )?;
-    imported.windowed_image = Some(worker);
-    Ok(())
+    )
 }
 
 fn build_audio_preprocessing(

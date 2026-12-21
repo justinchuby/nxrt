@@ -6,6 +6,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Keep nxrt-ort exclusively in dev-dependencies. Load Native placement through nxrt-runtime-config. In differential fixtures keep the ORT environment alive through the final shared session drop.
 - Invoke declared workflow components directly and reserve source weights once. Leave graph fusion to EPs and ahead-of-time tooling.
 - Keep one Native decoder owner per engine. Use complete committed boundaries for named forks and checkpoint restore. Keep ORT page mirroring and reference state under cfg(test).
+- Explicit trusted AMD aggregate replay is named buffered text only. Bare GGUF preparation pins the same trusted factory, original keyed sources, and operator byte ceiling, and proves FP16 append roles before loading. Keep the compiled allocation recipe Send and the authorized turn owner thread-affine; publish the logical cursor only when the owning buffered turn commits.
 - Bind indexed static-cache writes to the committed cursor and pass the valid post-write length separately. Never count these complete replacement tensors as paged KV.
 - Compare model outputs through tests/common/reference.rs with a real nxrt-ort reference session. Keep sampling and benchmark loops out of the ORT adapter.
 - Suspend Native priority work only at committed token boundaries. Keep RNG, processors and the pending token with the cursor. Scheduler decisions belong in nxrt-scheduler.

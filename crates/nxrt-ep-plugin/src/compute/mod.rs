@@ -793,21 +793,11 @@ impl ExportedComputeInfo {
         prior: &[nxrt_ep_api::device_recording::ReplayScratchSpec],
         replacement_widths: Option<(usize, usize)>,
     ) -> Option<nxrt_ep_api::device_recording::ReplayScratchSpec> {
-        let routing = self.routing.as_ref()?;
-        let (
-            [NodeInputSource::Buffer(input), NodeInputSource::Weight(_)],
-            [NodeOutputSink::Buffer(slot)],
-            [dtype],
-        ) = (
-            routing.input_sources.get(entry)?.as_slice(),
-            routing.output_sinks.get(entry)?.as_slice(),
-            self.entries.get(entry)?.output_dtypes.as_slice(),
-        )
+        let (source, NodeOutputSink::Buffer(slot)) = self.replay_weighted_prior(entry, prior)?
         else {
             return None;
         };
-        let source = prior.get(*input)?;
-        if source.slot != *input || *slot != prior.len() || source.onnx_dtype != dtype.to_onnx() {
+        if *slot != prior.len() {
             return None;
         }
         let trailing_width = match replacement_widths {
@@ -822,6 +812,62 @@ impl ExportedComputeInfo {
             trailing_width,
             ..*source
         })
+    }
+
+    fn replay_weighted_prior<'a>(
+        &'a self,
+        entry: usize,
+        prior: &'a [nxrt_ep_api::device_recording::ReplayScratchSpec],
+    ) -> Option<(
+        &'a nxrt_ep_api::device_recording::ReplayScratchSpec,
+        &'a NodeOutputSink,
+    )> {
+        let routing = self.routing.as_ref()?;
+        let ([NodeInputSource::Buffer(input), NodeInputSource::Weight(_)], [sink], [dtype]) = (
+            routing.input_sources.get(entry)?.as_slice(),
+            routing.output_sinks.get(entry)?.as_slice(),
+            self.entries.get(entry)?.output_dtypes.as_slice(),
+        ) else {
+            return None;
+        };
+        let source = prior.get(*input)?;
+        (source.slot == *input && source.onnx_dtype == dtype.to_onnx()).then_some((source, sink))
+    }
+
+    /// Certify the unique boundary sink of a weighted operation that preserves
+    /// the provider-proved shape. Later operands must read that same Device
+    /// output, rather than a scratch copy. The provider checks carry ownership.
+    #[doc(hidden)]
+    pub fn replay_observable_result_from_prior(
+        &self,
+        entry: usize,
+        prior: &[nxrt_ep_api::device_recording::ReplayScratchSpec],
+    ) -> Option<usize> {
+        let (source, NodeOutputSink::Ort(slot)) = self.replay_weighted_prior(entry, prior)? else {
+            return None;
+        };
+        let routing = self.routing.as_ref()?;
+        let reads_slot = |source: &NodeInputSource| matches!(source, NodeInputSource::OrtOutput(index) if index == slot);
+        (source.trailing_width != 0
+            && !routing
+                .input_sources
+                .get(..=entry)?
+                .iter()
+                .flatten()
+                .any(reads_slot)
+            && routing
+                .input_sources
+                .get(entry + 1..)?
+                .iter()
+                .flatten()
+                .any(reads_slot)
+            && !routing.output_sinks.iter().enumerate().any(|(i, sinks)| {
+                i != entry
+                    && sinks
+                        .iter()
+                        .any(|sink| matches!(sink, NodeOutputSink::Ort(index) if index == slot))
+            }))
+        .then_some(*slot)
     }
 
     fn replay_primary_scratch(
@@ -889,6 +935,28 @@ impl ExportedComputeInfo {
         self.replay_primary_scratch(entry, prior)
     }
 
+    /// Certify that a weighted result has one compiled writer and no Device
+    /// readers. Native separately checks the caller's Host disposition.
+    #[doc(hidden)]
+    pub fn replay_terminal_weighted_result(
+        &self,
+        entry: usize,
+        prior: &[nxrt_ep_api::device_recording::ReplayScratchSpec],
+    ) -> Option<(nxrt_ep_api::device_recording::ReplayScratchSpec, usize)> {
+        let (source, NodeOutputSink::Ort(slot)) = self.replay_weighted_prior(entry, prior)? else {
+            return None;
+        };
+        let routing = self.routing.as_ref()?;
+        (!self.routed_output_slots.contains_key(slot)
+            && !routing.output_sinks.iter().enumerate().any(|(i, sinks)| {
+                i != entry
+                    && sinks
+                        .iter()
+                        .any(|sink| matches!(sink, NodeOutputSink::Ort(index) if index == slot))
+            }))
+        .then_some((*source, *slot))
+    }
+
     /// Resolve this kernel's required sealed index to the original boundary.
     /// Packed rows also require the exact Compile-owned immutable weight slot.
     #[doc(hidden)]
@@ -914,6 +982,64 @@ impl ExportedComputeInfo {
         Some(seal)
     }
 
+    fn replay_output_axis_index(
+        &self,
+        entry: usize,
+    ) -> Option<nxrt_ep_api::device_recording::ReplayIndexSpec> {
+        let recording = self.entries.get(entry)?.kernel.device_recording()?;
+        let axis = recording.index_output_axis()?;
+        if recording.index_seal().is_some() {
+            return None;
+        }
+        let operands = self.routing.as_ref()?.input_sources.get(entry)?;
+        let (NodeInputSource::OrtOutput(output), NodeInputSource::Ort(indices)) =
+            (operands.get(axis.data)?, operands.get(axis.indices)?)
+        else {
+            return None;
+        };
+        Some(
+            nxrt_ep_api::device_recording::ReplayIndexSpec::logical_output(
+                *indices,
+                axis.onnx_dtype,
+                *output,
+                axis.axis,
+            ),
+        )
+    }
+
+    /// Certify the scratch result of selecting one row from a public output.
+    /// The provider proves `[1,S,W]` data and `[1]` indices, so the exact
+    /// result's `W` elements are sized from the one index, not `S` or capacity.
+    #[doc(hidden)]
+    pub fn replay_scratch_from_observable_index(
+        &self,
+        entry: usize,
+        next: usize,
+        width: usize,
+    ) -> Option<(
+        nxrt_ep_api::device_recording::ReplayIndexSpec,
+        nxrt_ep_api::device_recording::ReplayScratchSpec,
+    )> {
+        let seal = self.replay_output_axis_index(entry)?;
+        let [NodeOutputSink::Buffer(slot)] =
+            self.routing.as_ref()?.output_sinks.get(entry)?.as_slice()
+        else {
+            return None;
+        };
+        let [dtype] = self.entries.get(entry)?.output_dtypes.as_slice() else {
+            return None;
+        };
+        (*slot == next && width != 0 && *dtype == DataType::Float32).then_some((
+            seal,
+            nxrt_ep_api::device_recording::ReplayScratchSpec {
+                slot: *slot,
+                source_input: seal.input,
+                onnx_dtype: dtype.to_onnx(),
+                trailing_width: width,
+            },
+        ))
+    }
+
     /// Resolve provider-certified recurrent operand/result positions to
     /// original compiled boundary ports without interpreting operator names.
     #[doc(hidden)]
@@ -931,6 +1057,101 @@ impl ExportedComputeInfo {
             (NodeInputSource::Ort(past), NodeOutputSink::Ort(present)) => Some((*past, *present)),
             _ => None,
         }
+    }
+
+    /// Certify the fixed two-writer replacement route, not an arbitrary sink list.
+    #[doc(hidden)]
+    pub fn replay_recurrent_replace_ports(
+        &self,
+    ) -> Option<(
+        nxrt_ep_api::device_recording::ReplayStatePair,
+        nxrt_ep_api::device_recording::ReplayStatePair,
+        usize,
+        nxrt_ep_api::device_recording::ReplayScratchSpec,
+    )> {
+        use nxrt_ep_api::device_recording::{ReplayScratchSpec, ReplayStatePair};
+        let routing = self.routing.as_ref()?;
+        if self.replay_scratch_count()? != 1 {
+            return None;
+        }
+        let [conv, readout] = self.entries.as_slice() else {
+            return None;
+        };
+        let [conv_inputs, readout_inputs] = routing.input_sources.as_slice() else {
+            return None;
+        };
+        let [conv_outputs, readout_outputs] = routing.output_sinks.as_slice() else {
+            return None;
+        };
+        let (
+            [
+                NodeInputSource::Ort(x),
+                NodeInputSource::Weight(_),
+                NodeInputSource::Absent,
+                NodeInputSource::Ort(history),
+                conv_shape @ ..,
+            ],
+            [
+                NodeInputSource::Buffer(0),
+                NodeInputSource::Ort(decay),
+                NodeInputSource::Ort(beta),
+                NodeInputSource::Ort(matrix),
+                readout_weights @ ..,
+            ],
+            [NodeOutputSink::Buffer(0), NodeOutputSink::Ort(new_history)],
+            [
+                NodeOutputSink::Ort(context),
+                NodeOutputSink::Ort(new_matrix),
+            ],
+        ) = (
+            conv_inputs.as_slice(),
+            readout_inputs.as_slice(),
+            conv_outputs.as_slice(),
+            readout_outputs.as_slice(),
+        )
+        else {
+            return None;
+        };
+        if conv.output_dtypes != [DataType::Float32; 2]
+            || readout.output_dtypes != [DataType::Float32; 2]
+            || !matches!(conv_shape, [NodeInputSource::Weight(_)])
+            || !matches!(
+                readout_weights,
+                [NodeInputSource::Weight(_), NodeInputSource::Weight(_), ..]
+            )
+            || readout_weights
+                .iter()
+                .any(|source| !matches!(source, NodeInputSource::Weight(_)))
+            || [x, decay, beta, history, matrix]
+                .into_iter()
+                .collect::<HashSet<_>>()
+                .len()
+                != 5
+            || [context, new_history, new_matrix]
+                .into_iter()
+                .collect::<HashSet<_>>()
+                .len()
+                != 3
+        {
+            return None;
+        }
+        Some((
+            ReplayStatePair {
+                past: *history,
+                present: *new_history,
+            },
+            ReplayStatePair {
+                past: *matrix,
+                present: *new_matrix,
+            },
+            *context,
+            ReplayScratchSpec {
+                slot: 0,
+                source_input: *x,
+                onnx_dtype: DataType::Float32.to_onnx(),
+                trailing_width: 0,
+            },
+        ))
     }
 
     pub fn new(entries: Vec<CompiledKernelEntry>, provider: Option<crate::ep::EpHandle>) -> Self {
@@ -2606,6 +2827,49 @@ unsafe extern "C" fn compute_execute(
                                 // via `view.is_absent()`.
                                 kernel_inputs.push(TensorView::absent(DataType::Undefined));
                             }
+                        }
+                    }
+
+                    if exported.device_recording
+                        && let Some(axis) = entry
+                            .kernel
+                            .device_recording()
+                            .and_then(|recorder| recorder.index_output_axis())
+                    {
+                        let (Some(seal), Some(verifier), Some(data), Some(indices)) = (
+                            exported.replay_output_axis_index(node_idx),
+                            &replay_scratch,
+                            kernel_inputs.get(axis.data),
+                            kernel_inputs.get(axis.indices),
+                        ) else {
+                            return fail_status(
+                                "Compute: logical Gather requires the exact public Device data operand and sealed Host index slot",
+                            );
+                        };
+                        let Some(rows) = data
+                            .shape
+                            .get(axis.axis)
+                            .and_then(|&extent| i64::try_from(extent).ok().filter(|&n| n > 0))
+                        else {
+                            return fail_status(
+                                "Compute: logical Gather requires a positive signed extent on the actual routed Device axis",
+                            );
+                        };
+                        // SAFETY: the routed view and active Native verifier are for
+                        // this Compute. Do not read the uploaded index on the host.
+                        if indices.dtype.to_onnx() != seal.onnx_dtype
+                            || !unsafe {
+                                verifier.verify_logical_index(
+                                    seal,
+                                    rows,
+                                    indices.data_ptr::<c_void>().addr(),
+                                    data.data_ptr::<c_void>().addr(),
+                                )
+                            }
+                        {
+                            return fail_status(
+                                "Compute: logical Gather has no active sealed upload matching its exact index slot and current Device extent; bind current signed Host indices",
+                            );
                         }
                     }
 

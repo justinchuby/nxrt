@@ -765,7 +765,8 @@ pub(super) struct HostKernelContext<'a> {
     pub(super) stream: Option<super::device::InvocationStream>,
     pub(super) device_submission_active: bool,
     pub(super) device_replay: Option<crate::device_recording::ReplaySubmission>,
-    pub(super) device_index_seal: Option<crate::device_recording::ReplayIndexSeal>,
+    pub(super) device_index_seals: [Option<super::device_submission::ActiveIndexSeal>;
+        crate::device_recording::REPLAY_INDEX_LIMIT],
 }
 
 pub(super) unsafe extern "C" fn bound_output_extent(
@@ -841,7 +842,7 @@ impl<'a> HostKernelContext<'a> {
             device_scratch: None,
             device_submission_active: false,
             device_replay: None,
-            device_index_seal: None,
+            device_index_seals: [None; crate::device_recording::REPLAY_INDEX_LIMIT],
             resources: None,
             native_code: None,
             stream: None,
@@ -857,6 +858,24 @@ impl<'a> HostKernelContext<'a> {
             matches!(&value.storage, HostOrtValueStorage::Replay { buffer, len, writable: false }
                 if buffer.token.addr() == address && *len != 0)
         })
+    }
+
+    pub(super) fn matches_sealed_output(
+        &self,
+        slot: usize,
+        axis: usize,
+        extent: i64,
+        address: usize,
+    ) -> bool {
+        self.acquired_bound_outputs
+            .as_ref()
+            .and_then(|acquired| acquired.get(slot))
+            .is_some_and(|&acquired| acquired)
+            && self.outputs.get(slot).is_some_and(|output| {
+                matches!(&output.storage, HostOrtValueStorage::Replay { buffer, len, writable: true }
+                    if buffer.token.addr() == address && *len != 0)
+                    && output.tensor.dims.as_ref().and_then(|dims| dims.get(axis)) == Some(&extent)
+            })
     }
 
     pub(super) fn acquired_device_outputs(&self) -> Result<&[HostOrtValue]> {
@@ -1048,7 +1067,7 @@ impl<'a> HostKernelContext<'a> {
             device_scratch: None,
             device_submission_active: false,
             device_replay: None,
-            device_index_seal: None,
+            device_index_seals: [None; crate::device_recording::REPLAY_INDEX_LIMIT],
             stream: None,
             resources: None,
             native_code: None,

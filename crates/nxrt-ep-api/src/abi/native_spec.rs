@@ -383,6 +383,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn configured_governed_symbolic_spec_selects_native_compile_only() {
+        use nxrt_memory_api::DeviceKey;
+        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+        use std::sync::Arc;
+
+        let path = std::env::current_exe().unwrap();
+        let key = "nxrt.pre_factory.cuda.fixed_pair_replay";
+        let options = PluginSessionOptions::new([(key.into(), "1".into())]).unwrap();
+        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::device(0),
+            64 << 20,
+            0,
+            0,
+        )));
+        let memory = GovernedDeviceMemory::new(0, governor).unwrap();
+        // SAFETY: this test validates the declaration only and never opens
+        // the executable as a plugin.
+        let spec = unsafe {
+            StrictDevicePluginSpec::new_configured(
+                path,
+                None,
+                "cuda_ep",
+                DeviceType::Cuda,
+                options,
+                memory,
+                PluginDeviceGeometry::Symbolic,
+            )
+        }
+        .unwrap();
+        assert!(spec.spec().require_configured_factory);
+        assert!(matches!(
+            spec.spec().profile(),
+            NativePluginProfile::StrictDevice {
+                factory: PluginDeviceFactory::Governed(_),
+                geometry: PluginDeviceGeometry::Symbolic,
+            }
+        ));
+        assert_eq!(
+            spec.spec().options().pre_factory_iter().collect::<Vec<_>>(),
+            [("cuda.fixed_pair_replay", "1")]
+        );
+        assert_eq!(spec.spec().options().get(key), None);
+    }
+
+    #[test]
     fn malformed_registration_is_rejected_without_opening_the_image() {
         let error = NativePluginSpec::host(
             "not-a-library".into(),
