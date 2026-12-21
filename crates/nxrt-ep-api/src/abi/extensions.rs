@@ -9,6 +9,7 @@
 //! pointers fail closed at load time.
 
 use std::ffi::{c_char, c_void};
+use std::mem::MaybeUninit;
 use std::path::Path;
 
 use nxrt_api as ort;
@@ -505,7 +506,8 @@ pub struct NxrtEpExtensionsV1 {
     pub query_device_runtime_api: Option<QueryDeviceRuntimeApiV1>,
     /// Keep the optional callback beyond the old table's trailing padding,
     /// including on C ABIs with 4-byte pointers and 8-byte table alignment.
-    pub reserved_configured_model_function: u32,
+    /// An older plugin may overwrite this field with uninitialized padding.
+    pub reserved_configured_model_function: MaybeUninit<u32>,
     pub retain_configured_model_function: Option<RetainConfiguredModelFunctionV1>,
 }
 
@@ -528,7 +530,7 @@ impl Default for NxrtEpExtensionsV1 {
             query_device_graph_api: None,
             create_configured_factory: None,
             query_device_runtime_api: None,
-            reserved_configured_model_function: 0,
+            reserved_configured_model_function: MaybeUninit::new(0),
             retain_configured_model_function: None,
         }
     }
@@ -1094,6 +1096,33 @@ mod tests {
         };
         assert_eq!(response, 0);
         assert_eq!(previous_host.capabilities, CAP_CREATE_CONFIGURED_FACTORY_V1);
+
+        // A legacy plugin may copy sizeof(PreviousV1), including its
+        // uninitialized trailing padding, over the host's initialized prefix.
+        let mut previous_plugin = MaybeUninit::<PreviousV1>::uninit();
+        let previous = previous_plugin.as_mut_ptr();
+        let mut current = NxrtEpExtensionsV1 {
+            reserved_configured_model_function: MaybeUninit::uninit(),
+            ..NxrtEpExtensionsV1::default()
+        };
+        // SAFETY: initialize each legacy field without reading its padding.
+        // The untyped byte copy leaves any overlapping reserved field
+        // uninitialized. Null callback words represent absent capabilities.
+        unsafe {
+            std::ptr::addr_of_mut!((*previous).struct_size).write(short);
+            std::ptr::addr_of_mut!((*previous).version).write(EP_EXTENSIONS_VERSION);
+            std::ptr::addr_of_mut!((*previous).capabilities).write(0);
+            std::ptr::addr_of_mut!((*previous).slots).write([0; 13]);
+            std::ptr::copy_nonoverlapping(
+                previous.cast::<MaybeUninit<u8>>(),
+                std::ptr::addr_of_mut!(current).cast::<MaybeUninit<u8>>(),
+                short as usize,
+            );
+        }
+        let legacy = validate_extensions_table(path, &current).unwrap();
+        assert_eq!(legacy.capabilities, 0);
+        assert!(legacy.retain_configured_model_function.is_none());
+
         table.struct_size = short;
         assert!(validate_extensions_table(path, &table).is_err());
         table.capabilities &= !CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1;
