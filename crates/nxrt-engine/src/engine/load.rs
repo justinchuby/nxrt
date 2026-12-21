@@ -2493,7 +2493,10 @@ pub(super) fn declared_symbolic_cuda_outputs(
 ) -> anyhow::Result<DeclaredSymbolicCudaOutputs> {
     use nxrt_metadata::TensorDimension::{Any, Fixed, Symbol};
 
-    if io.logits_indices_input.is_none() && io.hidden_output.is_none() {
+    if io.logits_indices_input.is_none()
+        && io.hidden_output.is_none()
+        && io.attention_mask_input.is_none()
+    {
         return Ok(Default::default());
     }
     let tokens = io.token_input.as_deref().context(
@@ -2506,6 +2509,18 @@ pub(super) fn declared_symbolic_cuda_outputs(
             .map(|port| port.shape.as_slice())
             .with_context(|| format!("symbolic CUDA prefill requires port '{name}'; correct its decoder role or export the missing port"))
     };
+    if let Some(mask) = io.attention_mask_input.as_deref() {
+        let token_shape = shape(tokens)?;
+        let mask_shape = shape(mask)?;
+        anyhow::ensure!(
+            matches!((token_shape, mask_shape), ([batch, _], [mask_batch, Symbol(total)])
+                if !total.is_empty()
+                    && (matches!(mask_batch, Fixed(1)) || matches!(batch, Symbol(_)) && batch == mask_batch))
+                && contracts[mask].dtype == "int64",
+            "symbolic CUDA mask '{mask}' has {:?} {mask_shape:?}; declare INT64 [1, past+query] with an explicit symbolic total axis and the token batch dimension",
+            contracts[mask].dtype
+        );
+    }
     let hidden = io.hidden_output.as_deref().map(|name| {
         let token_shape = shape(tokens)?;
         let output = shape(name)?;
@@ -2535,7 +2550,11 @@ pub(super) fn declared_symbolic_cuda_outputs(
         (tokens, shape(tokens)?.first()),
         (indices, shape(indices)?.first()),
     ];
-    let position_axes = io.position_ids_input.iter().map(|name| (name.as_str(), 1));
+    let varying_step_axes = io
+        .position_ids_input
+        .iter()
+        .chain(&io.attention_mask_input)
+        .map(|name| (name.as_str(), 1));
     let state_axes = io.state_groups.iter().flat_map(|group| {
         group.sequence_axis.into_iter().flat_map(move |axis| {
             group
@@ -2546,7 +2565,7 @@ pub(super) fn declared_symbolic_cuda_outputs(
     });
     for (port, axis) in [(tokens, 1)]
         .into_iter()
-        .chain(position_axes)
+        .chain(varying_step_axes)
         .chain(state_axes)
     {
         if let Some(dim @ Symbol(symbol)) = shape(port)?.get(axis)

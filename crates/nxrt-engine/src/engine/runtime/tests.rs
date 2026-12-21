@@ -684,6 +684,7 @@ fn explicit_cuda_disposable_resident_turns_match_host_control() -> anyhow::Resul
 fn authored_symbolic_resident_package(
     indexed: bool,
     hidden: bool,
+    masked: bool,
 ) -> anyhow::Result<tempfile::TempDir> {
     use nxrt_metadata::decoder_workflow::{DecoderFacts, decoder_workflow};
     use nxrt_metadata::*;
@@ -703,9 +704,11 @@ fn authored_symbolic_resident_package(
           node { input: "next_key" output: "total" op_type: "ReduceSum" attribute { name: "axes" type: INTS ints: 1 ints: 2 ints: 3 } attribute { name: "keepdims" type: INT i: 0 } }
           node { input: "total" output: "total_column" op_type: "Unsqueeze" attribute { name: "axes" type: INTS ints: 1 } }
           HIDDEN_NODES
+          MASK_NODES
           LOGITS_NODES
           input { name: "ids" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } dim { dim_param: "query" } } } } }
           INDEXED_INPUTS
+          MASK_INPUT
           input { name: "past_key" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: 1 } dim { dim_param: "past" } dim { dim_value: 1 } } } } }
           input { name: "past_value" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: 1 } dim { dim_param: "past" } dim { dim_value: 1 } } } } }
           output { name: "logits" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } LOGIT_ROWS dim { dim_value: 2 } } } } }
@@ -726,6 +729,19 @@ fn authored_symbolic_resident_package(
         graph
             .replace("HIDDEN_NODES", "")
             .replace("HIDDEN_OUTPUT", "")
+    };
+    let graph = if masked {
+        graph
+            .replace("MASK_INPUT", r#"input { name: "visible" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } dim { dim_param: "total" } } } } }"#)
+            .replace("MASK_NODES", r#"
+          node { input: "visible" output: "visible_f32" op_type: "Cast" attribute { name: "to" type: INT i: 1 } }
+          node { input: "visible_f32" output: "visible_count" op_type: "ReduceSum" attribute { name: "axes" type: INTS ints: 1 } attribute { name: "keepdims" type: INT i: 1 } }
+          node { input: "hidden_rows" input: "visible_count" output: "visible_hidden" op_type: "Add" }
+          node { input: "q" input: "visible_count" output: "visible_scores" op_type: "Add" }
+        "#)
+            .replace(r#"input: "hidden_rows" output: "hidden""#, r#"input: "visible_hidden" output: "hidden""#)
+    } else {
+        graph.replace("MASK_INPUT", "").replace("MASK_NODES", "")
     };
     let graph = if indexed {
         graph
@@ -761,6 +777,14 @@ fn authored_symbolic_resident_package(
             .replace("LOGIT_ROWS", "")
             .replace(r#"dim_param: "batch""#, "dim_value: 1")
     };
+    let graph = if masked {
+        graph.replace(
+            r#"input: "total_column" input: "q" output: "per_query""#,
+            r#"input: "total_column" input: "visible_scores" output: "per_query""#,
+        )
+    } else {
+        graph
+    };
     std::fs::write(path.join(artifact), graph)?;
     let contract = |shape| TensorContract {
         dtype: "float32".into(),
@@ -776,6 +800,7 @@ fn authored_symbolic_resident_package(
         token_input: Some("ids".into()),
         position_ids_input: indexed.then(|| "position_ids".into()),
         logits_indices_input: indexed.then(|| "logits_indices".into()),
+        attention_mask_input: masked.then(|| "visible".into()),
         logits_output: Some("logits".into()),
         hidden_output: hidden.then(|| "hidden".into()),
         state_groups: vec![DecoderStateGroup {
@@ -862,19 +887,26 @@ fn authored_symbolic_resident_package(
 #[test]
 #[ignore = "requires device 0 and the configured CUDA cdylib discoverable by ordinary Engine selection"]
 fn explicit_cuda_symbolic_prefill_commits_chunks_and_restores_prior_owner() -> anyhow::Result<()> {
-    for (indexed, hidden) in [(false, false), (true, false), (true, true)] {
-        check_cuda_symbolic_prefill(indexed, hidden).with_context(|| {
-            format!("symbolic prefill with indexed roles={indexed}, hidden={hidden}")
+    for (indexed, hidden, masked) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        check_cuda_symbolic_prefill(indexed, hidden, masked).with_context(|| {
+            format!(
+                "symbolic prefill with indexed roles={indexed}, hidden={hidden}, masked={masked}"
+            )
         })?;
     }
     Ok(())
 }
 
 #[cfg(all(target_os = "linux", feature = "native-cuda"))]
-fn check_cuda_symbolic_prefill(indexed: bool, hidden: bool) -> anyhow::Result<()> {
+fn check_cuda_symbolic_prefill(indexed: bool, hidden: bool, masked: bool) -> anyhow::Result<()> {
     use crate::native_decode::resident::take_prefill_rows;
     use crate::pipeline::{GenerationBoundary, GenerationControl};
-    let package = authored_symbolic_resident_package(indexed, hidden)?;
+    let package = authored_symbolic_resident_package(indexed, hidden, masked)?;
     let config = |device| {
         let mut config = EngineConfig {
             native_device: Some(device),
@@ -896,7 +928,7 @@ fn check_cuda_symbolic_prefill(indexed: bool, hidden: bool) -> anyhow::Result<()
     );
     if hidden {
         let expected = host.embed(&[2, 1, 3])?;
-        assert_eq!(expected, [3.]);
+        assert_eq!(expected, [if masked { 6. } else { 3. }]);
         assert_eq!(cuda.embed(&[2, 1, 3])?, expected);
     }
     let id = cuda.create_session()?;
@@ -929,10 +961,21 @@ fn check_cuda_symbolic_prefill(indexed: bool, hidden: bool) -> anyhow::Result<()
         .retirement_probe()
         .context("expected committed append state")?;
     if hidden {
-        assert_eq!(cuda.embed(&[2])?, [2.]);
+        assert_eq!(cuda.embed(&[2])?, [if masked { 3. } else { 2. }]);
         assert_eq!(cuda.native_session.as_ref().unwrap().current_len(), 5);
         assert_eq!(cuda.session_token_count(id)?, 6);
         assert!(!prior());
+        if masked {
+            let mask = nxrt_session::Tensor::from_i64(&[1, 5], &[1, 0, 1, 0, 1])?;
+            let values =
+                crate::native_decode::NativeRequestInputValues::new(vec![("visible".into(), mask)]);
+            let control = cuda.with_native_request_inputs(&values, |_| {
+                anyhow::bail!("the generated mask was unexpectedly overridden")
+            });
+            assert!(
+                matches!(control, Err::<(), _>(error) if error.to_string().contains("generated token/position/mask"))
+            );
+        }
         let error = cuda
             .embed_with_options(
                 &[2],
@@ -1000,7 +1043,7 @@ fn check_cuda_symbolic_prefill(indexed: bool, hidden: bool) -> anyhow::Result<()
         .context("expected committed continuation state")?;
     cuda.close_session(id)?;
     assert!(last());
-    if hidden {
+    if hidden && !masked {
         drop(cuda);
         drop(host);
         let path = package.path().join("model.onnx.textproto");
@@ -1054,7 +1097,7 @@ fn check_cuda_symbolic_prefill(indexed: bool, hidden: bool) -> anyhow::Result<()
 #[cfg(not(feature = "native-cuda"))]
 #[test]
 fn authored_hidden_embeddings_keep_the_default_host_path() -> anyhow::Result<()> {
-    let package = authored_symbolic_resident_package(true, true)?;
+    let package = authored_symbolic_resident_package(true, true, false)?;
     let mut engine = Engine::from_dir(package.path(), EngineConfig::default())?;
     let decoder = engine
         .native_session
@@ -1065,10 +1108,71 @@ fn authored_hidden_embeddings_keep_the_default_host_path() -> anyhow::Result<()>
     Ok(())
 }
 
+#[cfg(any(not(feature = "native-cuda"), target_os = "linux"))]
+#[test]
+fn authored_mask_changes_hidden_rows_without_removing_positions() -> anyhow::Result<()> {
+    use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+    let package = authored_symbolic_resident_package(true, true, true)?;
+    let mut session = InferenceSession::builder()
+        .model(package.path().join("model.onnx.textproto"))
+        .dimension_override("ids", 0, 1)
+        .dimension_override("logits_indices", 0, 1)
+        .device(DevicePreference::Cpu)
+        .build()?;
+    let hidden = session
+        .outputs()
+        .iter()
+        .position(|port| port.name == "hidden")
+        .context("the authored mask fixture must retain its hidden output")?;
+    let ids = Tensor::from_i64(&[1, 2], &[2, 1])?;
+    let positions = Tensor::from_i64(&[1, 2], &[1, 2])?;
+    let index = Tensor::from_i64(&[1], &[-1])?;
+    let past = Tensor::from_f32(&[1, 1, 1, 1], &[4.])?;
+    for (mask, expected) in [([1, 1, 1], [10., 10.]), ([0, 1, 1], [9., 9.])] {
+        let mask = Tensor::from_i64(&[1, 3], &mask)?;
+        let outputs = session.run(&[
+            ("ids", &ids),
+            ("position_ids", &positions),
+            ("logits_indices", &index),
+            ("visible", &mask),
+            ("past_key", &past),
+            ("past_value", &past),
+        ])?;
+        assert_eq!(outputs[hidden].shape, [1, 2, 1]);
+        assert_eq!(outputs[hidden].to_vec_f32(), expected);
+    }
+    Ok(())
+}
+
+#[cfg(any(not(feature = "native-cuda"), target_os = "linux"))]
+#[test]
+fn symbolic_cuda_requires_an_authored_total_mask_symbol() -> anyhow::Result<()> {
+    use crate::engine::load::declared_symbolic_cuda_outputs;
+    let package = authored_symbolic_resident_package(true, true, true)?;
+    let metadata = nxrt_metadata::load_metadata(&package.path().join("inference_metadata.yaml"))?;
+    let io = metadata
+        .decoder_io()
+        .context("expected authored mask role")?;
+    let path = package.path().join("model.onnx.textproto");
+    declared_symbolic_cuda_outputs(&path, &Default::default(), io)?;
+    let source = std::fs::read_to_string(&path)?;
+    assert!(source.contains(r#"dim { dim_param: "total" }"#));
+    std::fs::write(
+        &path,
+        source.replace(r#"dim { dim_param: "total" }"#, "dim {}"),
+    )?;
+    let error = declared_symbolic_cuda_outputs(&path, &Default::default(), io).unwrap_err();
+    assert!(
+        error.to_string().contains("explicit symbolic total axis"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", feature = "native-cuda"))]
 #[test]
 fn symbolic_cuda_prefill_authored_package_metadata() -> anyhow::Result<()> {
-    let package = authored_symbolic_resident_package(true, false)?;
+    let package = authored_symbolic_resident_package(true, false, false)?;
     let metadata = nxrt_metadata::load_metadata(&package.path().join("inference_metadata.yaml"))?;
     let io = metadata
         .decoder_io()
@@ -1094,7 +1198,7 @@ fn symbolic_cuda_prefill_authored_package_metadata() -> anyhow::Result<()> {
 fn indexed_cuda_prefill_rejects_conflicting_declared_logits_axis() -> anyhow::Result<()> {
     use crate::engine::load::declared_symbolic_cuda_outputs;
 
-    let package = authored_symbolic_resident_package(true, false)?;
+    let package = authored_symbolic_resident_package(true, false, false)?;
     let metadata = nxrt_metadata::load_metadata(&package.path().join("inference_metadata.yaml"))?;
     let io = metadata
         .decoder_io()
@@ -1159,7 +1263,7 @@ fn symbolic_cuda_declared_hidden_requires_query_aligned_fp32() -> anyhow::Result
     use crate::engine::load::{
         declared_symbolic_cuda_outputs, require_authored_symbolic_cuda_hidden_role,
     };
-    let package = authored_symbolic_resident_package(true, true)?;
+    let package = authored_symbolic_resident_package(true, true, false)?;
     let metadata = nxrt_metadata::load_metadata(&package.path().join("inference_metadata.yaml"))?;
     let io = metadata
         .decoder_io()
@@ -1168,7 +1272,7 @@ fn symbolic_cuda_declared_hidden_requires_query_aligned_fp32() -> anyhow::Result
     let source = std::fs::read_to_string(&model)?;
     declared_symbolic_cuda_outputs(&model, &Default::default(), io)?;
     require_authored_symbolic_cuda_hidden_role(&metadata, "hidden")?;
-    let unmarked = authored_symbolic_resident_package(true, false)?;
+    let unmarked = authored_symbolic_resident_package(true, false, false)?;
     let mut unmarked =
         nxrt_metadata::load_metadata(&unmarked.path().join("inference_metadata.yaml"))?;
     unmarked.set_derived_decoder_io(io.clone());
