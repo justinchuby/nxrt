@@ -1,4 +1,8 @@
+#ifdef NXRT_PACKED_RETAINED
+__device__ __forceinline__ void packed_projection_row_body(
+#else
 extern "C" __global__ void packed_projection(
+#endif
     const float* activation, const unsigned char* weights, float* output,
     unsigned long long depth, unsigned long long width, unsigned long long outputs) {
 #if defined(NXRT_PACKED_Q4_K)

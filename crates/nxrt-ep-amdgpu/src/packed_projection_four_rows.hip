@@ -8,7 +8,11 @@
 #define NXRT_FOUR_ROWS_ENTRY packed_projection_four_rows
 #endif
 
+#ifdef NXRT_PACKED_RETAINED
+__device__ __forceinline__ void packed_projection_four_row_body(
+#else
 extern "C" __global__ void NXRT_FOUR_ROWS_ENTRY(
+#endif
     const float* activation, const unsigned char* weights, float* output,
     unsigned long long depth, unsigned long long width, unsigned long long outputs) {
     constexpr unsigned int rows_per_tile = 4;
@@ -54,3 +58,24 @@ extern "C" __global__ void NXRT_FOUR_ROWS_ENTRY(
         if (lane == 0) output[(first_row + row) * width + column] = sum;
     }
 }
+
+#ifdef NXRT_PACKED_RETAINED
+#ifdef NXRT_PACKED_Q6_K
+#define NXRT_RETAINED_ENTRY retained_packed_projection_q6
+#else
+#define NXRT_RETAINED_ENTRY retained_packed_projection_q5
+#endif
+
+// A retained node keeps its function address as the logical row count changes.
+// The host supplies the matching grid and a uniform tiling flag per replay.
+extern "C" __global__ void NXRT_RETAINED_ENTRY(
+    const float* activation, const unsigned char* weights, float* output,
+    unsigned long long depth, unsigned long long width, unsigned long long outputs,
+    unsigned int four_rows) {
+    if (four_rows) {
+        packed_projection_four_row_body(activation, weights, output, depth, width, outputs);
+    } else {
+        packed_projection_row_body(activation, weights, output, depth, width, outputs);
+    }
+}
+#endif

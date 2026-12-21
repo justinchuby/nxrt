@@ -55,9 +55,11 @@ pub struct AmdGpuExecutionProvider {
     q8_module: OnceLock<Result<Arc<HipKernel>>>,
     q5_module: OnceLock<Result<Arc<HipKernel>>>,
     q5_four_rows_module: OnceLock<Option<Arc<HipKernel>>>,
+    q5_retained_tiles_module: OnceLock<Option<Arc<HipKernel>>>,
     q4_k_module: OnceLock<Result<Arc<HipKernel>>>,
     q6_k_module: OnceLock<Result<Arc<HipKernel>>>,
     q6_four_rows_module: OnceLock<Option<Arc<HipKernel>>>,
+    q6_retained_tiles_module: OnceLock<Option<Arc<HipKernel>>>,
     packed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     cache_attention_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -123,9 +125,11 @@ impl AmdGpuExecutionProvider {
             q8_module: OnceLock::new(),
             q5_module: OnceLock::new(),
             q5_four_rows_module: OnceLock::new(),
+            q5_retained_tiles_module: OnceLock::new(),
             q4_k_module: OnceLock::new(),
             q6_k_module: OnceLock::new(),
             q6_four_rows_module: OnceLock::new(),
+            q6_retained_tiles_module: OnceLock::new(),
             packed_rows_module: OnceLock::new(),
             attention_module: OnceLock::new(),
             cache_attention_module: OnceLock::new(),
@@ -236,19 +240,33 @@ impl AmdGpuExecutionProvider {
         self.hip_kernel(module, source, c"packed_projection")
     }
 
-    fn packed_four_rows_kernel(&self, encoding: Encoding) -> Option<Arc<HipKernel>> {
-        let (module, source, entry) = match encoding {
-            Encoding::Q5 => (
+    fn packed_four_rows_kernel(
+        &self,
+        encoding: Encoding,
+        retained: bool,
+    ) -> Option<Arc<HipKernel>> {
+        let (module, source, entry) = match (encoding, retained) {
+            (Encoding::Q5, false) => (
                 &self.q5_four_rows_module,
                 crate::packed_projection::Q5_FOUR_ROWS_SOURCE,
                 c"packed_projection_four_rows",
             ),
-            Encoding::Q6K => (
+            (Encoding::Q6K, false) => (
                 &self.q6_four_rows_module,
                 crate::packed_projection::Q6_FOUR_ROWS_SOURCE,
                 c"packed_projection_four_rows_q6",
             ),
-            Encoding::Q8 | Encoding::Q4K => return None,
+            (Encoding::Q5, true) => (
+                &self.q5_retained_tiles_module,
+                crate::packed_projection::Q5_RETAINED_SOURCE,
+                c"retained_packed_projection_q5",
+            ),
+            (Encoding::Q6K, true) => (
+                &self.q6_retained_tiles_module,
+                crate::packed_projection::Q6_RETAINED_SOURCE,
+                c"retained_packed_projection_q6",
+            ),
+            (Encoding::Q8 | Encoding::Q4K, _) => return None,
         };
         module
             .get_or_init(|| {
@@ -511,6 +529,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 self.packed_projection_kernel(geometry.encoding)?,
                 self.device,
                 terminal,
+                || self.packed_four_rows_kernel(geometry.encoding, true),
             )?));
         }
         if self.masked_flash_aggregate && rms_norm::matches(request.node) {
@@ -1241,7 +1260,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     self.packed_projection_kernel(geometry.encoding)?,
                     self.device,
                     shapes,
-                    || self.packed_four_rows_kernel(geometry.encoding),
+                    || self.packed_four_rows_kernel(geometry.encoding, false),
                 )?)),
                 PackedGeometry::GetRows(geometry) => Ok(Box::new(GetRows::new(
                     geometry,
