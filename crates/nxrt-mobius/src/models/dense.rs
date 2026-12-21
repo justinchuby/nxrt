@@ -2724,6 +2724,67 @@ enum AttentionModule {
     },
     Absent,
 }
+
+/// Declare local-window caches as sliding-attention state so runtimes can bind
+/// storage by attention role. Ports, their order and the graph are unchanged;
+/// the groups roll back, snapshot and fork together.
+fn declare_sliding_groups(decoder: &mut nxrt_metadata::DecoderAbi, module: &DenseDecoder) {
+    let window = |layer: Option<usize>| match layer.and_then(|i| module.blocks.get(i)) {
+        Some(DenseBlock {
+            attention: AttentionModule::Causal(block),
+            ..
+        }) => match &block.mask {
+            ResolvedCausalMask::AppendOrder {
+                window: Some(window),
+            } => std::num::NonZeroUsize::new(window.width()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let [group] = decoder.state_groups.as_slice() else {
+        return;
+    };
+    if group.kind != nxrt_metadata::StateKind::FullAttention
+        || !group.ports.iter().any(|port| window(port.layer).is_some())
+    {
+        return;
+    }
+    let mut base = decoder.state_groups.pop().expect("one state group");
+    let ports = std::mem::take(&mut base.ports);
+    let mut groups = std::collections::BTreeMap::new();
+    for port in ports {
+        let width = window(port.layer);
+        groups
+            .entry(width)
+            .or_insert_with(|| {
+                let mut group = base.clone();
+                if let Some(window_size) = width {
+                    group.name = format!("{}.sliding_{window_size}", base.name);
+                    group.kind = nxrt_metadata::StateKind::SlidingAttention;
+                    group.properties =
+                        Some(nxrt_metadata::StateGroupProperties::SlidingAttention {
+                            window_size,
+                            sink_tokens: 0,
+                        });
+                }
+                group
+            })
+            .ports
+            .push(port);
+    }
+    let names: std::collections::BTreeSet<_> = groups.values().map(|g| g.name.clone()).collect();
+    decoder.state_groups = groups
+        .into_values()
+        .map(|mut group| {
+            group.capabilities.cascade = names
+                .iter()
+                .filter(|n| **n != group.name)
+                .cloned()
+                .collect();
+            group
+        })
+        .collect();
+}
 #[derive(Clone)]
 enum FinishModule {
     FeedForward {
@@ -3907,6 +3968,9 @@ impl CausalLMTask {
             group.layout = "head_major_bnsh".into();
             group.aliasing = nxrt_metadata::StateAliasing::Permitted;
             decoder.state_groups = vec![group];
+        }
+        if !fixed && history_group.is_none() {
+            declare_sliding_groups(&mut decoder, module);
         }
         decoder.logits_indices_input = logits_indices_input.map(str::to_owned);
         decoder.attention_mask_input = attention_mask_input.map(str::to_owned);

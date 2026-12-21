@@ -2,7 +2,7 @@
 use nxrt_ir::DataType;
 use nxrt_metadata::StatePortRole;
 use nxrt_mobius::gguf::BuiltModel;
-use nxrt_session::kv_storage::{CachePort, specialize};
+use nxrt_session::kv_storage::{CachePort, CacheStorage, specialize};
 pub fn apply(mut model: BuiltModel, dtype: DataType) -> BuiltModel {
     graph(&mut model.graph, &mut model.decoder, dtype);
     model
@@ -27,7 +27,7 @@ pub fn graph(graph: &mut nxrt_ir::Graph, decoder: &mut nxrt_metadata::DecoderAbi
         ports.push(CachePort {
             input: Some(&port.input),
             output: Some(&port.output),
-            dtype,
+            storage: CacheStorage::Scalar(dtype),
         });
     }
     specialize(graph, ports).unwrap();

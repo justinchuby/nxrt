@@ -364,8 +364,9 @@ impl DFlash2Runner {
         };
 
         // DFlash2 SWA KV cache uses F16 (10 MiB total) or F32 (20 MiB total).
-        let (k, v) = policy.cache_types();
-        let (key_dtype, value_dtype) = (k.data_type(), v.data_type());
+        let (key_dtype, value_dtype) = policy
+            .kv_storage_plan()
+            .uniform_scalar("the DFlash2 sidecar")?;
         let options = mobius_gguf::BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit: None,
@@ -385,7 +386,7 @@ impl DFlash2Runner {
 
         // Validate total SWA KV ring footprint against a strict hard bound
         // before building sessions or allocating buffers.
-        use nxrt_session::kv_storage::{CachePort, specialize};
+        use nxrt_session::kv_storage::{CachePort, CacheStorage, specialize};
         let names = (0..built.metadata.num_layers)
             .flat_map(|i| {
                 [("k", key_dtype), ("v", value_dtype)].map(move |(role, dtype)| {
@@ -402,7 +403,7 @@ impl DFlash2Runner {
             names.iter().map(|(_, out, dtype)| CachePort {
                 input: None,
                 output: Some(out),
-                dtype: *dtype,
+                storage: CacheStorage::Scalar(*dtype),
             }),
         )
         .map_err(anyhow::Error::msg)?;
@@ -411,7 +412,7 @@ impl DFlash2Runner {
             names.iter().map(|(input, _, dtype)| CachePort {
                 input: Some(input),
                 output: None,
-                dtype: *dtype,
+                storage: CacheStorage::Scalar(*dtype),
             }),
         )
         .map_err(anyhow::Error::msg)?;

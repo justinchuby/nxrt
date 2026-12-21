@@ -60,7 +60,7 @@ mod ids;
 mod import_policy;
 mod load;
 pub(crate) use import_policy::WorkflowPackageConfig;
-pub use import_policy::{GgufImportPolicy, ImportedKvStorage};
+pub use import_policy::{GgufImportPolicy, ImportedKvStorage, KvStoragePlan};
 mod gguf_adapters;
 pub(crate) mod gguf_sources;
 mod prepared_audio;

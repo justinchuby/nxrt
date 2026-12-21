@@ -935,7 +935,7 @@ mod tests {
                 page_size: 2,
                 dtype: KvDType::BF16,
             },
-            policy.page_storage(1),
+            policy.page_storage(1).unwrap(),
             4,
         )
         .unwrap();

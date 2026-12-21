@@ -5207,7 +5207,7 @@ fn bare_gguf_mixed_kv_replays_native_and_connector_snapshots() {
             "CPU must consume typed KV directly"
         );
         let payload = session.connector_chunk(&model, 0, 2).unwrap();
-        let bytes = |dtype: ImportedKvStorage| dtype.data_type().byte_size();
+        let bytes = |dtype: ImportedKvStorage| dtype.scalar().unwrap().byte_size();
         assert_eq!(payload.dtype.key.bytes(), bytes(key));
         assert_eq!(payload.dtype.value.bytes(), bytes(value));
         let next = |session: &mut crate::native_decode::NativeDecodeSession| {

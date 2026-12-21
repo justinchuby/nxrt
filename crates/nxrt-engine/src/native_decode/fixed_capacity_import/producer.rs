@@ -152,7 +152,7 @@ impl CapacityPair {
                 max_nodes: 16384,
                 max_inline_bytes: 1024 * 1024,
             },
-            (DataType::Float16, DataType::Float16),
+            crate::KvStoragePlan::uniform(DataType::Float16, DataType::Float16),
             old,
             new,
         )
@@ -161,7 +161,7 @@ impl CapacityPair {
     pub(super) fn build_sources(
         sources: &[AdmittedWeightSource],
         options: BuildOptions,
-        types: (DataType, DataType),
+        types: crate::KvStoragePlan,
         old: usize,
         new: usize,
     ) -> Result<Self, String> {
