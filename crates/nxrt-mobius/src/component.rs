@@ -120,7 +120,7 @@ impl ComponentArtifact {
         };
         mapped_ports(self.graph.inputs(), graph.inputs())?;
         mapped_ports(self.graph.outputs(), graph.outputs())?;
-        let renamed = |name, old: &[ValueId]| -> Result<String> {
+        let renamed = |name: &str, old: &[ValueId]| -> Result<String> {
             let id = self.named_port(name, old)?;
             graph
                 .try_value(remap[&id])

@@ -118,6 +118,7 @@ fn classifier_matches_in_memory_and_directory_with_original_safetensors() {
         let actual = evaluate(&mut memory_session(component), &input);
         assert_eq!(actual.shape, [2, 4]);
         assert_eq!(actual.to_vec_f32(), stateless_linear::expected(bias));
+        drop(actual);
 
         let model_path = directory.path().join("classifier.onnx");
         let locations = external_locations(component, "linear.safetensors");
