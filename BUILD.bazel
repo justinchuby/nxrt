@@ -32,13 +32,27 @@ config_setting(
 
 workspace_crates()
 
+# Keep cc-rs, CMake and Metal in sync with --macos_minimum_os in .bazelrc.
+MACOS_DEPLOYMENT_TARGET = "14.0"
+
+MLX_BUILD_ENV = {
+    "MACOSX_DEPLOYMENT_TARGET": MACOS_DEPLOYMENT_TARGET,
+    "CXXFLAGS_aarch64_apple_darwin": "-std=c++20",
+}
+
 cargo_build_script(
     name = "cpuinfo-build",
     srcs = [
         "crates/nxrt-cpuinfo/build.rs",
         "crates/nxrt-cpuinfo/build_support.rs",
     ],
-    build_script_env = {"CARGO_MANIFEST_DIR": "crates/nxrt-cpuinfo"},
+    build_script_env = select({
+        ":macos": {
+            "CARGO_MANIFEST_DIR": "crates/nxrt-cpuinfo",
+            "MACOSX_DEPLOYMENT_TARGET": MACOS_DEPLOYMENT_TARGET,
+        },
+        "//conditions:default": {"CARGO_MANIFEST_DIR": "crates/nxrt-cpuinfo"},
+    }),
     build_script_env_files = ["@cmake_tool//:cmake.env"],
     crate_root = "crates/nxrt-cpuinfo/build.rs",
     data = ["@cmake_tool//:tool"] + glob(
@@ -63,10 +77,7 @@ cargo_build_script(
     srcs = [
         "crates/nxrt-mlx-sys/build.rs",
     ],
-    build_script_env = {
-        "MACOSX_DEPLOYMENT_TARGET": "14.0",
-        "CXXFLAGS_aarch64_apple_darwin": "-std=c++20",
-    },
+    build_script_env = MLX_BUILD_ENV,
     build_script_env_files = ["@mlx_sdk//:prefix.env"],
     crate_root = "crates/nxrt-mlx-sys/build.rs",
     data = ["@mlx_sdk//:sdk"] + glob([
@@ -88,10 +99,7 @@ cargo_build_script(
         "crates/nxrt-ep-mlx/build.rs",
         "crates/nxrt-ep-mlx/build_metal.rs",
     ],
-    build_script_env = {
-        "MACOSX_DEPLOYMENT_TARGET": "14.0",
-        "CXXFLAGS_aarch64_apple_darwin": "-std=c++20",
-    },
+    build_script_env = MLX_BUILD_ENV,
     build_script_env_files = ["@mlx_sdk//:prefix.env"],
     crate_root = "crates/nxrt-ep-mlx/build.rs",
     data = ["@mlx_sdk//:sdk"] + glob([
