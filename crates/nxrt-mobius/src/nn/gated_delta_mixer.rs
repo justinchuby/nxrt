@@ -10,7 +10,7 @@ use crate::{
     builder::{GraphBuilder, Input, Module, OpBuilder, Parameter, Value},
     state::{GatedDeltaState, LinearAttentionInputs, LinearAttentionUpdate, RecurrentStateSpec},
 };
-use nxrt_ir::{Attribute, DataType, Dim};
+use nxrt_ir::{DataType, Dim};
 use std::num::NonZeroUsize;
 
 /// Explicit output-gate semantics, independent of convolution activation.
