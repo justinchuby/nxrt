@@ -269,8 +269,9 @@ buffer before any internal consumer runs. After checking the complete source
 offer, the selected compiler may retain immutable initializer operands that
 are private to the region and borrow the caller's exact admitted bytes.
 The parent omits those runtime slots and removes the now-unreferenced
-declarations. Public or shared weights, overridable defaults and mixed Host
-inputs stay runtime-bound.
+declarations. Public or shared weights and mixed Host inputs stay runtime-bound.
+The enclosing selected session supplies overridable initializers on every run,
+using the model default only when the caller omits the input.
 Selected kernel-owned Host bodies can use the native control-flow runner for
 `If`, `Loop`, and `Scan` with byte-addressable tensor ports and captures.
 The compiler rejects nested managed values, runtime artifacts, and stateful
