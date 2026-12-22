@@ -132,7 +132,10 @@ unsafe fn create_factory(
         unsafe {
             let factory = &mut *(*out).cast::<ExportedFactory>();
             factory.bound_hardware_vendor = Some(c"AMD");
-            if !is_governed {
+            if is_governed {
+                factory.device_initializer_ownership =
+                    factory::DeviceInitializerOwnership::Governed;
+            } else {
                 factory.device_initializer_ownership =
                     factory::DeviceInitializerOwnership::Provider;
                 factory.device_initializer_rewrites = true;

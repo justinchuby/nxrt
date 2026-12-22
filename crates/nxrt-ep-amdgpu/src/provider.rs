@@ -1530,6 +1530,22 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             .map(crate::memory::GovernedMemory::context)
     }
 
+    fn upload_sealed_constant_parts(
+        &self,
+        size: usize,
+        alignment: usize,
+        parts: &[(usize, &[u8])],
+    ) -> Result<Arc<dyn nxrt_ep_api::SealedDeviceAllocation>> {
+        self.governed
+            .as_ref()
+            .ok_or_else(|| {
+                EpError::KernelFailed(
+                    "AMD GPU sealed initializers require the host-governed Device profile".into(),
+                )
+            })?
+            .seal(size, alignment, parts)
+    }
+
     fn allocate_workspace(
         &self,
         capacity: nxrt_ep_api::CapacityRange,

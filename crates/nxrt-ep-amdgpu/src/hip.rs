@@ -384,6 +384,11 @@ pub(crate) enum CopyKind {
     DeviceToDevice = 3,
 }
 
+pub(crate) enum CopyFailure {
+    Settled(EpError),
+    CompletionUnknown(EpError),
+}
+
 struct HipApi {
     library: Library,
     get_device_count: unsafe extern "C" fn(*mut c_int) -> c_int,
@@ -608,14 +613,37 @@ impl HipDevice {
         bytes: usize,
         kind: CopyKind,
     ) -> Result<()> {
+        // SAFETY: this wrapper has the same buffer requirements.
+        unsafe { self.copy_with_completion(src, dst, bytes, kind) }
+            .map_err(|failure| match failure {
+                CopyFailure::Settled(error) | CopyFailure::CompletionUnknown(error) => error,
+            })
+    }
+
+    /// Same ranges as `copy`. On unknown completion, both backing owners must
+    /// remain live because HIP may still be accessing them.
+    pub(crate) unsafe fn copy_with_completion(
+        &self,
+        src: *const c_void,
+        dst: Handle,
+        bytes: usize,
+        kind: CopyKind,
+    ) -> std::result::Result<(), CopyFailure> {
         if bytes == 0 {
             return Ok(());
         }
-        let _guard = self.select()?;
+        let _guard = self.select().map_err(CopyFailure::Settled)?;
         let status = unsafe { (self.api.memcpy_async)(dst, src, bytes, kind, self.stream()) };
         let enqueue = self.api.check(status, "hipMemcpyAsync", self.ordinal);
-        let completion = self.synchronize_selected();
-        enqueue.and(completion)
+        match self.synchronize_selected() {
+            Ok(()) => enqueue.map_err(CopyFailure::Settled),
+            Err(error) => Err(CopyFailure::CompletionUnknown(match enqueue {
+                Ok(()) => error,
+                Err(enqueue) => {
+                    EpError::KernelFailed(format!("{enqueue}; completion unconfirmed: {error}"))
+                }
+            })),
+        }
     }
 
     pub(crate) fn synchronize_selected(&self) -> Result<()> {
