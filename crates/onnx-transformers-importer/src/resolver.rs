@@ -8,7 +8,7 @@ use serde::{Deserialize, de::IgnoredAny};
 use crate::{
     DecoderDefinition,
     config::{Config, Geometry},
-    registry::built_in,
+    registry::{built_in, encoder},
 };
 
 type ResolveDense = dyn Fn(&[u8], CheckpointTensors<'_>) -> Result<DenseDefinition> + Send + Sync;
@@ -49,6 +49,7 @@ impl ArchitectureResolvers {
     ) -> Result<()> {
         ensure!(
             built_in(model_type).is_none()
+                && encoder(model_type).is_none()
                 && !model_type.is_empty()
                 && model_type
                     .bytes()
@@ -67,8 +68,8 @@ impl ArchitectureResolvers {
 }
 
 #[derive(Deserialize)]
-struct Identity {
-    model_type: String,
+pub(super) struct Identity {
+    pub model_type: String,
     nxrt_config_revision: Option<NonZeroU32>,
     #[serde(default, deserialize_with = "present")]
     auto_map: bool,
@@ -88,16 +89,21 @@ enum Choice<'a> {
     },
 }
 
-pub(super) fn select<'a>(
-    bytes: &[u8],
-    resolvers: Option<&'a ArchitectureResolvers>,
-) -> Result<Selected<'a>> {
+pub(super) fn checkpoint_identity(bytes: &[u8]) -> Result<Identity> {
     let identity: Identity = serde_json::from_slice(bytes)
         .context("read model_type and nxrt_config_revision from the original config.json")?;
     ensure!(
         !identity.auto_map,
         "config.json contains auto_map; supply a data-only checkpoint without custom code discovery"
     );
+    Ok(identity)
+}
+
+pub(super) fn select<'a>(
+    bytes: &[u8],
+    resolvers: Option<&'a ArchitectureResolvers>,
+) -> Result<Selected<'a>> {
+    let identity = checkpoint_identity(bytes)?;
     if let Some(profile) = built_in(&identity.model_type) {
         let class = profile.class;
         let config: Config = serde_json::from_slice(bytes).with_context(|| {
@@ -111,6 +117,11 @@ pub(super) fn select<'a>(
             .with_context(|| format!("resolve {class} config.json precision"))?;
         return Ok(Selected(Choice::BuiltIn(Box::new(config), geometry, dtype)));
     }
+    ensure!(
+        encoder(&identity.model_type).is_none(),
+        "model_type {:?} is a feature encoder, not a causal decoder; use import_encoder_checkpoint",
+        identity.model_type
+    );
     let handlers = resolvers
         .and_then(|registry| registry.handlers.get(&identity.model_type))
         .with_context(|| format!(

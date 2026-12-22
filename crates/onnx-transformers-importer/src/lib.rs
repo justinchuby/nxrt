@@ -1,5 +1,6 @@
 //! A local, data-only Transformers frontend for supported causal decoders.
 mod config;
+mod encoder;
 mod registry;
 mod resolver;
 
@@ -34,6 +35,7 @@ use serde::{
 };
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
+pub use encoder::{ImportedEncoderCheckpoint, import_encoder_checkpoint};
 pub use resolver::{ArchitectureResolvers, CheckpointTensors};
 
 const CONFIG: &str = "config.json";
@@ -102,58 +104,14 @@ fn import_checkpoint_impl(
     options: ImportOptions,
     resolvers: Option<&ArchitectureResolvers>,
 ) -> Result<ImportedCheckpoint> {
-    let read = |member, limit| -> Result<Vec<u8>> {
-        Ok(OpenedWeightSource::open_confined(directory, member, member)?.read_metadata(limit)?)
-    };
-    let bytes = read(CONFIG, 1024 * 1024)?;
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let resolve = resolver::select(&bytes, resolvers).with_context(|| {
         format!(
             "select architecture from {CONFIG} in {}",
             directory.display()
         )
     })?;
-    let present = |name| match directory.join(name).symlink_metadata() {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error).with_context(|| {
-            format!(
-                "inspect {name} in {}; check checkpoint directory access",
-                directory.display()
-            )
-        }),
-    };
-    let single = present(SINGLE)?;
-    let indexed = present(INDEX)?;
-    ensure!(
-        single != indexed,
-        "checkpoint {} must contain exactly one of {SINGLE} or {INDEX}; select a single complete SafeTensors layout",
-        directory.display()
-    );
-    let index = if indexed {
-        Some(
-            serde_json::from_slice::<ShardIndex>(&read(INDEX, 64 * 1024 * 1024)?).with_context(
-                || {
-                    format!(
-                        "read {INDEX} in {}; supply a unique, complete weight_map",
-                        directory.display()
-                    )
-                },
-            )?,
-        )
-    } else {
-        None
-    };
-    let layout = match &index {
-        Some(index) => SafeTensorsLayout::Indexed(&index.weight_map),
-        None => SafeTensorsLayout::Single(SINGLE),
-    };
-    let source = AdmittedSafeTensors::open(directory, layout, 1024, admission.clone())
-        .with_context(|| {
-            format!(
-                "admit SafeTensors in {}; restore the original files and shard index",
-                directory.display()
-            )
-        })?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
     let definition = resolve.definition(&bytes, &source)?;
     let resolved = dense::resolve_with_model_extensions(
         definition.model,
@@ -186,6 +144,60 @@ fn import_checkpoint_impl(
     .context("bind decoder initializers to the original SafeTensors mappings")?;
     model.graph = graph;
     Ok(ImportedCheckpoint { model, weights })
+}
+
+fn read_checkpoint_metadata(directory: &Path, member: &str, limit: usize) -> Result<Vec<u8>> {
+    Ok(OpenedWeightSource::open_confined(directory, member, member)?.read_metadata(limit)?)
+}
+
+fn open_checkpoint_weights(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<AdmittedSafeTensors> {
+    let present = |name| match directory.join(name).symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "inspect {name} in {}; check checkpoint directory access",
+                directory.display()
+            )
+        }),
+    };
+    let single = present(SINGLE)?;
+    let indexed = present(INDEX)?;
+    ensure!(
+        single != indexed,
+        "checkpoint {} must contain exactly one of {SINGLE} or {INDEX}; select a single complete SafeTensors layout",
+        directory.display()
+    );
+    let index = if indexed {
+        Some(
+            serde_json::from_slice::<ShardIndex>(&read_checkpoint_metadata(
+                directory,
+                INDEX,
+                64 * 1024 * 1024,
+            )?)
+            .with_context(|| {
+                format!(
+                    "read {INDEX} in {}; supply a unique, complete weight_map",
+                    directory.display()
+                )
+            })?,
+        )
+    } else {
+        None
+    };
+    let layout = match &index {
+        Some(index) => SafeTensorsLayout::Indexed(&index.weight_map),
+        None => SafeTensorsLayout::Single(SINGLE),
+    };
+    AdmittedSafeTensors::open(directory, layout, 1024, admission).with_context(|| {
+        format!(
+            "admit SafeTensors in {}; restore the original files and shard index",
+            directory.display()
+        )
+    })
 }
 
 #[derive(Deserialize)]
@@ -226,6 +238,37 @@ struct Roles<'a> {
     source: BTreeMap<&'a str, &'a KeyedTensorMetadata>,
     bindings: BTreeMap<String, TensorBinding>,
     dtype: DataType,
+}
+
+impl<'a> Roles<'a> {
+    fn new(
+        set: &'a AdmittedSafeTensors,
+        embedding: &str,
+        declared_dtype: Option<DataType>,
+    ) -> Result<Self> {
+        let source = set.tensors().collect::<BTreeMap<_, _>>();
+        let dtype = source
+            .get(embedding)
+            .with_context(|| {
+                format!(
+                    "missing checkpoint tensor {embedding:?}; restore the original token embedding"
+                )
+            })?
+            .dtype;
+        ensure!(
+            matches!(
+                dtype,
+                DataType::Float32 | DataType::Float16 | DataType::BFloat16
+            ) && declared_dtype.is_none_or(|declared| declared == dtype)
+                && (dtype != DataType::Float32 || declared_dtype == Some(dtype)),
+            "{embedding} storage {dtype:?} disagrees with or is unsupported by config dtype {declared_dtype:?}; supply original homogeneous float16, bfloat16 or explicitly declared float32 SafeTensors"
+        );
+        Ok(Self {
+            source,
+            bindings: BTreeMap::new(),
+            dtype,
+        })
+    }
 }
 
 impl Roles<'_> {
@@ -305,26 +348,7 @@ fn definition(
     declared_dtype: Option<DataType>,
     set: &AdmittedSafeTensors,
 ) -> Result<DecoderDefinition> {
-    let source = set.tensors().collect::<BTreeMap<_, _>>();
-    let dtype = source
-        .get(EMBEDDING)
-        .with_context(|| {
-            format!("missing checkpoint tensor {EMBEDDING:?}; restore the original token embedding")
-        })?
-        .dtype;
-    ensure!(
-        matches!(
-            dtype,
-            DataType::Float32 | DataType::Float16 | DataType::BFloat16
-        ) && declared_dtype.is_none_or(|declared| declared == dtype)
-            && (dtype != DataType::Float32 || declared_dtype == Some(dtype)),
-        "{EMBEDDING} storage {dtype:?} disagrees with or is unsupported by config dtype {declared_dtype:?}; supply original homogeneous float16, bfloat16 or explicitly declared float32 SafeTensors"
-    );
-    let mut roles = Roles {
-        source,
-        bindings: BTreeMap::new(),
-        dtype,
-    };
+    let mut roles = Roles::new(set, EMBEDDING, declared_dtype)?;
     let hidden = config.hidden_size;
     let vocab = config.vocab_size;
     let intermediate = config.intermediate_size;
