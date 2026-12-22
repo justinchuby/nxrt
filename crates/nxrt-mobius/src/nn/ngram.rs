@@ -136,6 +136,16 @@ impl Module for NGramLookup {
     type Inputs = NGramInputs;
     type Outputs = NGramOutputs;
     fn forward(&self, op: &mut OpBuilder<'_>, input: NGramInputs) -> Result<NGramOutputs> {
+        self.forward_with_prefix(op, input, None)
+    }
+}
+impl NGramLookup {
+    pub(crate) fn forward_with_prefix(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: NGramInputs,
+        valid_tokens: Option<&Value>,
+    ) -> Result<NGramOutputs> {
         // Both origins and layouts precede literals, parameter registration and
         // Shape/Slice mutation, so a foreign/invalid entry cannot poison reuse.
         let tokens = op
@@ -250,6 +260,23 @@ impl Module for NGramLookup {
             }
         };
         let embeddings = op.reshape_to(&rows, &[0, 0, -1])?;
+        let present_tokens = if let Some(valid) = valid_tokens {
+            let combined = op.onnx(
+                "Concat",
+                &[(&input.past_tokens).into(), (&input.token_ids).into()],
+                &[("axis", Attribute::Int(1))],
+            )?;
+            let offsets: Vec<i64> = (0..context).collect();
+            let indices = op.onnx("Add", &[valid.into(), Input::Ints(&offsets)], &[])?;
+            let indices = op.onnx("Unsqueeze", &[(&indices).into(), Input::Ints(&[0])], &[])?;
+            op.onnx(
+                "GatherElements",
+                &[(&combined).into(), (&indices).into()],
+                &[("axis", Attribute::Int(1))],
+            )?
+        } else {
+            present_tokens
+        };
         Ok(NGramOutputs {
             embeddings,
             indices,

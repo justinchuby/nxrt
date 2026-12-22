@@ -559,7 +559,7 @@ fn qwen4exp_fixed_qsa_matches_growing_cache_across_prefill_and_decode() {
 }
 
 #[test]
-fn qwen4exp_padded_prefix_preserves_gated_delta_feedback_and_verify_trace() {
+fn qwen4exp_padded_prefix_preserves_gated_delta_and_ple_feedback_and_verify_traces() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("actual.gguf");
     std::fs::write(&path, SyntheticQwen4Fixture::new().single_file()).unwrap();
@@ -665,9 +665,11 @@ fn qwen4exp_padded_prefix_preserves_gated_delta_feedback_and_verify_trace() {
     }
     let trajectory = "verify_gdn_trajectory.0";
     let raw = "verify_gdn_conv_in.0";
+    let ple_raw = "verify_ple_conv_in.0";
     assert_eq!(short[trajectory].shape, [1, ACCEPTED, 4, 2, 2]);
     assert_eq!(short[raw].shape, [1, ACCEPTED, 16]);
-    for name in ["logits", "last_hidden_state", trajectory, raw] {
+    assert_eq!(short[ple_raw].shape, [1, ACCEPTED, 8]);
+    for name in ["logits", "last_hidden_state", trajectory, raw, ple_raw] {
         let mut shape = short[name].shape.clone();
         assert_eq!(shape[1], ACCEPTED, "{name}");
         shape[1] = BUCKET;
@@ -699,6 +701,36 @@ fn qwen4exp_padded_prefix_preserves_gated_delta_feedback_and_verify_trace() {
     let channels = history.len();
     assert_eq!(history, raw[(ACCEPTED - 1) * channels..ACCEPTED * channels]);
     assert_ne!(history, raw[(BUCKET - 1) * channels..]);
+
+    let tokens = "present_state.0.ple_tokens";
+    assert_eq!(short[tokens].shape, [1, 2]);
+    assert_eq!(padded[tokens].shape, short[tokens].shape);
+    assert_eq!(short[tokens].to_vec_i64(), TOKENS[1..1 + ACCEPTED]);
+    assert_eq!(padded[tokens].to_vec_i64(), TOKENS[1..1 + ACCEPTED]);
+    assert_ne!(padded[tokens].to_vec_i64(), TOKENS[BUCKET - 1..1 + BUCKET]);
+
+    let conv = "present_state.0.ple_conv";
+    let channels = padded[ple_raw].shape[2];
+    assert_eq!(padded[conv].shape, [1, channels, 3]);
+    assert_eq!(padded[conv].shape, short[conv].shape);
+    let past_conv = carried["past_state.0.ple_conv"].to_vec_f32();
+    let padded_raw = padded[ple_raw].to_vec_f32();
+    let padded_conv = padded[conv].to_vec_f32();
+    assert_close(conv, &padded_conv, &short[conv].to_vec_f32());
+    for c in 0..channels {
+        let history = &padded_conv[3 * c..3 * c + 3];
+        assert_eq!(
+            history,
+            [
+                past_conv[3 * c + 2],
+                padded_raw[c],
+                padded_raw[channels + c],
+            ]
+        );
+    }
+    assert!(
+        (0..channels).any(|c| padded_conv[3 * c + 2] != padded_raw[(BUCKET - 1) * channels + c])
+    );
 }
 
 #[test]
