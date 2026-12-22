@@ -32,6 +32,7 @@ enum PreparedGraph {
 struct BodyOutputContract {
     storage: TensorBodyOutputStorage,
     selected_host_region: bool,
+    root_program: bool,
     owns_random: bool,
 }
 
@@ -48,6 +49,7 @@ pub(super) enum TensorProgramPolicy {
     PrivateContainers,
     ControlFlow,
     OwnedRandom,
+    Root,
 }
 
 impl BodyOutputContract {
@@ -68,6 +70,7 @@ impl BodyOutputContract {
         Self {
             storage: request.output_storage,
             selected_host_region,
+            root_program: search == HostRegionSearch::CompleteGraph,
             owns_random,
         }
     }
@@ -347,6 +350,13 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         scope: GraphKernelScope,
         search: HostRegionSearch,
     ) -> nxrt_ep_api::Result<Vec<SourceRegionClaim>> {
+        if search == HostRegionSearch::CompleteGraph
+            && (scope != GraphKernelScope::Unscoped
+                || output_storage != TensorBodyOutputStorage::KernelOwned
+                || !retained.is_empty())
+        {
+            return Ok(Vec::new());
+        }
         let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
             EpError::KernelFailed(format!(
                 "cannot discover native Host regions: {error}; provide a valid source graph"
@@ -503,6 +513,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
                 output: BodyOutputContract {
                     storage: TensorBodyOutputStorage::KernelOwned,
                     selected_host_region: false,
+                    root_program: false,
                     owns_random: false,
                 },
                 label: &format!("native graph node #{}", request.node.id().0),
@@ -783,7 +794,7 @@ impl NativeGraphCompiler {
                 }
                 graph = lowered;
             }
-            if output.is_selected_owned() {
+            if output.is_selected_owned() && !output.root_program {
                 check_owned_shapes = match Self::needs_owned_shape_validation(request, &graph) {
                     Ok(needed) => needed,
                     Err(reason) => return Ok(PreparedGraph::Declined(reason.into())),
@@ -936,7 +947,9 @@ impl NativeGraphCompiler {
                 "the compiled body is not a straight-line tensor program".into(),
             ));
         }
-        let policy = if output.owns_random {
+        let policy = if output.root_program {
+            TensorProgramPolicy::Root
+        } else if output.owns_random {
             if !graph.subgraphs().is_empty() {
                 return Err(decline(
                     "executor-local random streams require a straight-line tensor region; separate nested control flow at tensor ports".into(),
@@ -1009,7 +1022,10 @@ impl NativeGraphCompiler {
         graph: &Graph,
         policy: TensorProgramPolicy,
     ) -> std::result::Result<(), String> {
-        let nested_contract = policy == TensorProgramPolicy::ControlFlow;
+        let nested_contract = matches!(
+            policy,
+            TensorProgramPolicy::ControlFlow | TensorProgramPolicy::Root
+        );
         let private_containers = policy == TensorProgramPolicy::PrivateContainers;
         if nested_contract && crate::contains_model_function_calls(graph) {
             return Err(
@@ -1082,8 +1098,10 @@ impl NativeGraphCompiler {
                         ));
                     }
                 }
-                if policy != TensorProgramPolicy::OwnedRandom
-                    && nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
+                if !matches!(
+                    policy,
+                    TensorProgramPolicy::OwnedRandom | TensorProgramPolicy::Root
+                ) && nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
                 {
                     return Err(format!(
                         "node #{} '{}' has a stateful random stream; use a session path that owns its run state",

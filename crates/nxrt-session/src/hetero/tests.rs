@@ -1221,6 +1221,114 @@ fn automatic_file_cpu_preserves_portable_random_state() {
 }
 
 #[test]
+fn automatic_file_cpu_preserves_nested_portable_state() {
+    struct ModelFile(std::path::PathBuf);
+    impl Drop for ModelFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let path = ModelFile(std::env::temp_dir().join(format!(
+        "nxrt-default-host-nested-{}-{}.onnx",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )));
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 22);
+    let rows = graph.intern_symbol("rows");
+    let x = graph.create_named_value("x", DataType::Float32, vec![rows.into()]);
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    let sample = graph.create_named_value("sample", DataType::Float32, vec![rows.into()]);
+    graph.set_inputs(vec![x, condition]);
+    graph.add_output(sample);
+    let branch = graph.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![sample],
+    ));
+    for (name, seed) in [("then_branch", 42.), ("else_branch", 7.)] {
+        let mut body = Graph::new();
+        let rows = body.intern_symbol("rows");
+        let x = body.create_named_value("x", DataType::Float32, vec![rows.into()]);
+        let result = body.create_named_value("result", DataType::Float32, vec![rows.into()]);
+        let mut random = Node::new(NodeId(0), "RandomUniformLike", vec![Some(x)], vec![result]);
+        random
+            .attributes
+            .insert("seed".into(), nxrt_ir::Attribute::Float(seed));
+        body.insert_node(random);
+        body.add_output(result);
+        graph.set_subgraph(branch, name, body);
+    }
+    nxrt_loader::write_model(&nxrt_loader::Model::new(&graph), &path.0).unwrap();
+    let mut adopted = crate::InferenceSession::builder()
+        .model(&path.0)
+        .build()
+        .unwrap();
+    let mut ordinary = crate::InferenceSession::builder()
+        .model(&path.0)
+        .execution_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
+        .build()
+        .unwrap();
+    assert!(adopted.exec.core().adopted_native_host_program());
+    assert!(!ordinary.exec.core().adopted_native_host_program());
+
+    let snapshot = |session: &mut crate::InferenceSession| {
+        let mut states = Vec::new();
+        session
+            .visit_node_execution_states(|path, state| {
+                let mut payload = vec![0; state.portable_len()];
+                state.write_portable(&mut payload)?;
+                states.push((path.clone(), state.portable_schema(), payload));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(states.len(), 2);
+        states
+    };
+    let run = |session: &mut crate::InferenceSession, choice, len| {
+        let x = Tensor::from_f32(&[len], &vec![0.; len]).unwrap();
+        let condition = Tensor::from_raw(DataType::Bool, vec![], &[u8::from(choice)]).unwrap();
+        session
+            .run(&[("x", &x), ("condition", &condition)])
+            .unwrap()
+    };
+    assert_eq!(snapshot(&mut adopted), snapshot(&mut ordinary));
+    assert_byte_identical(&run(&mut adopted, true, 2), &run(&mut ordinary, true, 2));
+    let saved = snapshot(&mut ordinary);
+    assert_eq!(snapshot(&mut adopted), saved);
+    let turns = [(true, 5), (false, 7), (true, 2)];
+    let expected: Vec<_> = turns
+        .into_iter()
+        .map(|(choice, len)| {
+            let expected = run(&mut ordinary, choice, len);
+            assert_byte_identical(&run(&mut adopted, choice, len), &expected);
+            assert_eq!(snapshot(&mut adopted), snapshot(&mut ordinary));
+            expected
+        })
+        .collect();
+    adopted
+        .visit_node_execution_states(|path, state| {
+            let (_, schema, bytes) = saved
+                .iter()
+                .find(|(saved_path, _, _)| saved_path == path)
+                .unwrap();
+            assert_eq!(state.portable_schema(), *schema);
+            state.restore_portable(bytes)?;
+            Ok(())
+        })
+        .unwrap();
+    for ((choice, len), expected) in turns.into_iter().zip(&expected) {
+        assert_byte_identical(&run(&mut adopted, choice, len), expected);
+    }
+    assert_eq!(snapshot(&mut adopted), snapshot(&mut ordinary));
+}
+
+#[test]
 fn compile_only_cpu_rejects_malformed_artifacts_before_declining_the_owner() {
     let weights = weights();
     let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
