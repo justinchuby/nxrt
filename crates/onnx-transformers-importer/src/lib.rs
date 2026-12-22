@@ -28,7 +28,7 @@ use nxrt_mobius::{
             DenseDefinition, DenseLayerDefinition, DenseModelExtensions, DenseWeights,
             FeedForwardWeights, FinishDefinition, GateUpWeights, LayerAttentionExtensions,
             LayerRotary, NormalizationKind, NormalizationWeights, PositionEncoding, QkvWeights,
-            QueryKeyNorm, ResidualKind, RotaryLayout, RoutedCustomWeights,
+            QueryKeyNorm, ResidualKind, RoutedCustomWeights,
         },
     },
     nn::{
@@ -440,6 +440,17 @@ fn definition(
                 key: roles.take(&key("self_attn.k_norm"), &[kv])?,
                 epsilon: geometry.epsilon,
             },
+            config::QkNorm::PerHeadLayer => QueryKeyNorm::PerHeadLayer {
+                query: roles.take(
+                    &key("self_attn.q_norm"),
+                    &[config.num_attention_heads, geometry.head_dim],
+                )?,
+                key: roles.take(
+                    &key("self_attn.k_norm"),
+                    &[geometry.kv_heads, geometry.head_dim],
+                )?,
+                epsilon: geometry.epsilon,
+            },
         };
         let (attention_norm, attention_post_norm, ffn_norm, ffn_post_norm) = match geometry
             .normalization
@@ -488,6 +499,16 @@ fn definition(
                 Some(roles.offset_layer_norm(&path("input_layernorm"), hidden, offset)?),
                 None,
                 Some(roles.offset_layer_norm(&path("post_attention_layernorm"), hidden, offset)?),
+                None,
+            ),
+            config::Normalization::PreScaleLayer(_) => (
+                Some(roles.norm(&key("input_layernorm"), hidden)?),
+                None,
+                if geometry.parallel_residual {
+                    None
+                } else {
+                    Some(roles.norm(&key("post_attention_layernorm"), hidden)?)
+                },
                 None,
             ),
         };
@@ -625,6 +646,7 @@ fn definition(
         normalization: match geometry.normalization {
             config::Normalization::PreLayerWithoutAffine
             | config::Normalization::PreAffineLayer(_)
+            | config::Normalization::PreScaleLayer(_)
             | config::Normalization::PreOffsetLayer { .. } => NormalizationKind::Layer,
             _ => NormalizationKind::Rms,
         },
@@ -639,7 +661,7 @@ fn definition(
         position: PositionEncoding::Rotary {
             base: geometry.rope_theta,
             scale: geometry.rope_scale,
-            layout: RotaryLayout::SplitHalves,
+            layout: geometry.rotary_layout,
             factors: geometry.rotary_factors,
             cos_sin_scale: 1.,
         },

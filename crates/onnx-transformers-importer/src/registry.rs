@@ -9,6 +9,7 @@ use crate::{
     t5::{self, PreparedEncoderDecoder},
 };
 use anyhow::Result;
+use nxrt_mobius::models::dense::RotaryLayout;
 use std::num::NonZeroUsize;
 
 /// Source-side policies for one built-in checkpoint class. Lowering remains in Mobius.
@@ -22,15 +23,19 @@ pub(crate) struct ModelProfile {
     pub scores: ScorePolicy,
     pub experts: ExpertPolicy,
     pub rope: RopePolicy,
+    pub rotary_layout: RotaryLayout,
+    pub default_rope_base: f64,
     pub rope_layers: RopeLayers,
     pub default_kv_heads: Option<usize>,
     pub default_head_dim: Option<usize>,
     pub require_head_dim: bool,
     pub clip_qkv: bool,
     pub granite_gains: bool,
+    pub default_logit_scale: Option<f32>,
     pub storage_embedding_scale: bool,
     pub mlp_bias: MlpBias,
     pub feed_forward: FeedForwardPolicy,
+    pub default_hidden_act: bool,
     pub residual: ResidualPolicy,
     pub admits_qk_layernorm_flag: bool,
     pub tensor_roles: TensorRoles,
@@ -57,15 +62,19 @@ impl ModelProfile {
             scores: ScorePolicy::Default,
             experts: ExpertPolicy::None,
             rope: RopePolicy::Default,
+            rotary_layout: RotaryLayout::SplitHalves,
+            default_rope_base: 10_000.,
             rope_layers: RopeLayers::All,
             default_kv_heads: None,
             default_head_dim: None,
             require_head_dim: false,
             clip_qkv: false,
             granite_gains: false,
+            default_logit_scale: None,
             storage_embedding_scale: false,
             mlp_bias: MlpBias::Forbidden,
             feed_forward: FeedForwardPolicy::GatedSilu,
+            default_hidden_act: false,
             residual: ResidualPolicy::Sequential,
             admits_qk_layernorm_flag: false,
             tensor_roles: TensorRoles {
@@ -80,6 +89,18 @@ impl ModelProfile {
 }
 
 static BUILT_INS: &[ModelProfile] = &[
+    ModelProfile {
+        qk_norm: QkNorm::PerHeadLayer,
+        normalization: Normalization::PreScaleLayer(AffineEpsilon::LayerNormEps),
+        attention_bias: AttentionBias::DeclaredAll,
+        rotary_layout: RotaryLayout::AdjacentPairs,
+        default_rope_base: 500_000.,
+        default_logit_scale: Some(0.0625),
+        residual: ResidualPolicy::ParallelShared,
+        tied_head_by_default: true,
+        default_hidden_act: true,
+        ..ModelProfile::dense("cohere", "CohereForCausalLM")
+    },
     ModelProfile {
         qk_norm: QkNorm::PerHead,
         normalization: Normalization::PostRms,
@@ -165,6 +186,7 @@ static BUILT_INS: &[ModelProfile] = &[
         rope: RopePolicy::Partial { default: 0.5 },
         mlp_bias: MlpBias::Declared,
         feed_forward: FeedForwardPolicy::PlainReluSquared,
+        default_hidden_act: true,
         ..ModelProfile::dense("nemotron", "NemotronForCausalLM")
     },
     ModelProfile {

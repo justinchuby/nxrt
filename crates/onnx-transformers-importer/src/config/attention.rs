@@ -19,6 +19,7 @@ pub(crate) enum QkNorm {
     PerHead,
     PerHeadOffset(f32),
     FullProjection,
+    PerHeadLayer,
 }
 
 #[derive(Clone, Copy)]

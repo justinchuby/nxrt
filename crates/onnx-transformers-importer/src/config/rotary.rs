@@ -168,7 +168,9 @@ impl Config {
                 self.rope_theta
             );
         }
-        let theta = nested_theta.or(self.rope_theta).unwrap_or(10000.);
+        let theta = nested_theta
+            .or(self.rope_theta)
+            .unwrap_or(profile.default_rope_base);
         ensure!(
             theta.is_finite() && theta >= 1.,
             "rope_theta={theta} must be finite and at least 1 for RoPE; restore the checkpoint's original base"

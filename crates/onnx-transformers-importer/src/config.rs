@@ -7,7 +7,7 @@ use crate::registry::{ModelProfile, TensorRoles};
 use anyhow::{Result, ensure};
 use attention::WindowPattern;
 use nxrt_ir::DataType;
-use nxrt_mobius::models::dense::RotaryFactors;
+use nxrt_mobius::models::dense::{RotaryFactors, RotaryLayout};
 use rotary::{RopeConfig, RopeParameters};
 use serde::{Deserialize, Deserializer, de::IgnoredAny};
 
@@ -29,6 +29,9 @@ pub(crate) struct Config {
     pub num_hidden_layers: usize,
     pub num_attention_heads: usize,
     num_key_value_heads: Option<usize>,
+    use_qk_norm: Option<bool>,
+    #[serde(default, deserialize_with = "present_nullable")]
+    logit_scale: Option<Option<f32>>,
     head_dim: Option<usize>,
     pub vocab_size: usize,
     pub max_position_embeddings: usize,
@@ -129,6 +132,7 @@ pub(crate) struct Geometry {
     pub local_rope: Option<(f64, f32)>,
     pub rotary_width: usize,
     pub rotary_factors: RotaryFactors,
+    pub rotary_layout: RotaryLayout,
     pub qkv_bias: bool,
     pub output_bias: bool,
     pub qk_norm: QkNorm,
@@ -208,6 +212,22 @@ impl FeedForwardPolicy {
 impl Config {
     pub fn geometry(&self, profile: &ModelProfile) -> Result<Geometry> {
         let class = profile.class;
+        let qk_norm = match profile.qk_norm {
+            QkNorm::PerHeadLayer => {
+                if self.use_qk_norm.unwrap_or(false) {
+                    QkNorm::PerHeadLayer
+                } else {
+                    QkNorm::None
+                }
+            }
+            kind => {
+                ensure!(
+                    self.use_qk_norm.is_none(),
+                    "use_qk_norm is not part of {class}; restore its original attention normalization declaration"
+                );
+                kind
+            }
+        };
         ensure!(
             self.architectures
                 .as_ref()
@@ -217,8 +237,7 @@ impl Config {
         );
         let activation = profile.feed_forward.activation_name();
         let legacy_tanh = matches!(profile.feed_forward, FeedForwardPolicy::GatedGeluTanh);
-        let default_activation =
-            legacy_tanh || matches!(profile.feed_forward, FeedForwardPolicy::PlainReluSquared);
+        let default_activation = legacy_tanh || profile.default_hidden_act;
         ensure!(
             self.hidden_act
                 .as_deref()
@@ -306,6 +325,7 @@ impl Config {
             matches!(
                 profile.normalization,
                 Normalization::PreAffineLayer(AffineEpsilon::LayerNormEps)
+                    | Normalization::PreScaleLayer(AffineEpsilon::LayerNormEps)
             ) || self.layer_norm_eps.is_none(),
             "layer_norm_eps is not part of {class}; restore the original normalization config"
         );
@@ -431,7 +451,8 @@ impl Config {
             rotary_factors: rotary.factors,
             qkv_bias,
             output_bias,
-            qk_norm: profile.qk_norm,
+            qk_norm,
+            rotary_layout: profile.rotary_layout,
             normalization: profile.normalization,
             epsilon: self.epsilon(profile)?,
             qkv_clip: self.clip_qkv,

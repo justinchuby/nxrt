@@ -1,6 +1,7 @@
 # onnx-transformers-importer
 
 Build a portable ONNX opset-29 decoder from a **local** Transformers
+`CohereForCausalLM`,
 `Exaone4ForCausalLM`, `FalconForCausalLM`, `GemmaForCausalLM`, `Gemma2ForCausalLM`, `Gemma3ForCausalLM`,
 `GPT2LMHeadModel`, `GPTBigCodeForCausalLM`, `GPTJForCausalLM`, `GPTNeoForCausalLM`,
 `GPTNeoXForCausalLM` (including Pythia),
@@ -67,7 +68,7 @@ pre-norm and post-residual norm layouts. When embedding and hidden widths
 differ (as in OPT-350M), the graph binds the original input/output projections
 and returns the projected `last_hidden_state` used by the language head.
 
-The remaining decoder profiles use causal attention (including GQA) and split-half RoPE,
+Most remaining decoder profiles use causal attention (including GQA) and split-half RoPE,
 with a SiLU-gated MLP except where noted. Llama and Mistral
 attention are bias-free. Qwen2 retains its Q/K/V biases; Qwen3 requires an explicit `head_dim`,
 retains the declared attention biases, and normalizes Q and K per head before RoPE.
@@ -110,6 +111,10 @@ when the head shares embedding weights. Optional Q/K LayerNorm is not admitted.
 Dense Nemotron uses partial split-half RoPE and an ungated ReLU-squared MLP.
 The graph adds one to the original LayerNorm scale in storage precision
 before Float32 normalization, without rewriting the checkpoint.
+Cohere Command R uses adjacent-pair RoPE, scale-only centered LayerNorm shared
+by parallel attention and MLP, and a direct `logit_scale` (default `0.0625`).
+`use_qk_norm: true` retains the original `[heads, head_width]` Q/K scales,
+with separate query and KV head counts.
 Gemma uses a tanh-approximated gated GELU (including the original legacy `gelu`
 config spelling). The graph adds one to its stored RMS scales and rounds the
 embedding multiplier to the original embedding dtype before Float32 compute.
@@ -120,10 +125,11 @@ Text-only Gemma 3 additionally applies offset RMSNorm to each Q/K head and
 supports independent default or linear RoPE for full and sliding layers.
 Multimodal Gemma 3 checkpoints are not admitted by this text profile.
 Outside GPT-2, projections retain Transformers' `[output, input]` rows even
-for square matrices; GGUF's adjacent-pair Q/K basis is not used. The model uses the same Mobius dense
-decoder as GGUF. It has `input_ids`, `position_ids` and append-only logical K/V
-ports, and returns `logits`, `last_hidden_state`, and the next K/V. Raw K tensors
-from the two frontends use different rotary bases; do not exchange them.
+for square matrices. The model uses the same Mobius dense decoder as GGUF,
+but each importer keeps the checkpoint's own rotary basis. The graph has
+`input_ids`, `position_ids`, and append-only K/V ports, and returns `logits`,
+`last_hidden_state`, and the next K/V. Do not exchange raw caches across
+graphs unless their cache contracts and rotary bases match.
 
 Original storage must be homogeneous Float16, BFloat16, or Float32.
 Float32 storage requires explicit `dtype` or `torch_dtype` in `config.json`:

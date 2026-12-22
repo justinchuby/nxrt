@@ -45,6 +45,9 @@ mod opt_projected;
 #[path = "support/nemotron_native.rs"]
 mod nemotron;
 
+#[path = "support/cohere_native.rs"]
+mod cohere;
+
 mod oracle {
     #![allow(
         dead_code,
@@ -53,6 +56,8 @@ mod oracle {
     include!("../../onnx-gguf-importer/tests/support/gguf_decoder_oracle.rs");
     include!("../../onnx-gguf-importer/tests/support/stablelm_source.rs");
     include!("../../onnx-gguf-importer/tests/support/gptneox_fixture.rs");
+    include!("../../onnx-gguf-importer/tests/support/command_r_source.rs");
+    include!("../../onnx-gguf-importer/tests/support/command_r_conditioning.rs");
 
     pub fn gguf(fixture: &Fixture) -> Vec<u8> {
         let u32_fact = |name: &str, value: usize| {
@@ -273,6 +278,29 @@ mod oracle {
                 f.weights["token_embd.weight"].clone(),
             );
         }
+        f
+    }
+
+    pub fn cohere(qk_norm: bool, logit_scale: f32, base: f32) -> Fixture {
+        let mut f = CommandRSource::new(CommandRSpec {
+            hidden: 32,
+            kv: 2,
+            ff: 23,
+            layers: super::LAYERS,
+            rotary: 8,
+            bias: qk_norm,
+            qk_norm,
+            defaults: false,
+            logit_scale: Some(logit_scale),
+        })
+        .canonical;
+        if qk_norm {
+            let hidden = f.hidden;
+            for i in 0..super::LAYERS {
+                f.add(format!("blk.{i}.attn_output.bias"), &[hidden], false);
+            }
+        }
+        f.rotary_layer_parameters = Some(vec![(base, 1.); super::LAYERS]);
         f
     }
 
