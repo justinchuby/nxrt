@@ -203,7 +203,7 @@ impl NativeDeviceAllocation {
         DeviceGraphResource::new(Self::identity(owner), Arc::clone(owner))
     }
 
-    pub(crate) fn workspace_graph_resource(&self) -> Result<DeviceGraphResource> {
+    pub(crate) fn workspace_graph_resource(self: &Arc<Self>) -> Result<DeviceGraphResource> {
         let owner = self
             .allocation
             .as_ref()
@@ -213,7 +213,7 @@ impl NativeDeviceAllocation {
                     "CUDA recorded workspace needs its registered allocation owner".into(),
                 )
             })?;
-        DeviceGraphResource::for_workspace(owner)
+        Ok(DeviceGraphResource::for_workspace(owner)?.with_backing_owner(Arc::clone(self)))
     }
 
     pub(crate) fn release(&mut self) -> Result<()> {
