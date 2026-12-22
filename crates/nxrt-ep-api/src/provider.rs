@@ -1320,6 +1320,64 @@ pub struct SourceRegionClaim {
 }
 
 impl SourceRegionClaim {
+    /// Discover region offers and check that each names live source members
+    /// and well-formed ports. Offers may overlap; only selected claims must be
+    /// disjoint. The caller must still check boundary coverage and scheduling
+    /// for the selected cover.
+    pub fn query(
+        provider: &dyn ExecutionProvider,
+        graph: &Graph,
+        initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+    ) -> Result<Vec<Self>> {
+        let claims = provider.claim_source_regions(graph, initializers)?;
+        for (index, claim) in claims.iter().enumerate() {
+            claim.validate_source_ids(graph).map_err(|reason| {
+                EpError::KernelFailed(format!(
+                    "provider '{}' offered invalid source region #{index}: {reason}; return unique live members and ports from the supplied source graph",
+                    provider.name(),
+                ))
+            })?;
+        }
+        Ok(claims)
+    }
+
+    fn validate_source_ids(&self, graph: &Graph) -> std::result::Result<(), String> {
+        if self.node_ids.is_empty() {
+            return Err("region has no source nodes".into());
+        }
+        let mut members = HashSet::with_capacity(self.node_ids.len());
+        for &node in &self.node_ids {
+            if graph.try_node(node).is_none() {
+                return Err(format!("source node #{} does not exist", node.0));
+            }
+            if !members.insert(node) {
+                return Err(format!("source node #{} is repeated", node.0));
+            }
+        }
+        for (ports, is_output) in [(&self.input_values, false), (&self.output_values, true)] {
+            let kind = if is_output { "output" } else { "input" };
+            let mut seen = HashSet::with_capacity(ports.len());
+            for &id in ports {
+                let value = graph.try_value(id).ok_or_else(|| {
+                    format!("{kind} value #{} does not exist in the source graph", id.0)
+                })?;
+                if !seen.insert(id) {
+                    return Err(format!("{kind} value #{} is repeated", id.0));
+                }
+                let produced_inside = value.producer().is_some_and(|node| members.contains(&node));
+                if produced_inside != is_output {
+                    let expected = if is_output {
+                        "must be produced by a region member"
+                    } else {
+                        "must be supplied from outside the region"
+                    };
+                    return Err(format!("{kind} value #{} {expected}", id.0));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn from_membership(
         view: &GraphView<'_>,
         nodes: &[NodeIndex],
@@ -3198,6 +3256,7 @@ pub trait ExecutionProvider: Send + Sync {
     /// compiled initializers need not be runtime ports.
     /// Discovering a region must not compile it or publish executor artifacts.
     /// The default treats graph-backed node kernels as singleton regions.
+    /// Query consumers use [`SourceRegionClaim::query`] to check source IDs.
     fn claim_source_regions(
         &self,
         graph: &Graph,
@@ -3388,6 +3447,66 @@ fn is_control_flow_or_sequence(node: &Node) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_region_checks_members_and_ports_without_reordering_them() {
+        let mut graph = Graph::new();
+        let input = graph.create_value(DataType::Float32, vec![]);
+        let midpoint = graph.create_value(DataType::Float32, vec![]);
+        let output = graph.create_value(DataType::Float32, vec![]);
+        graph.add_input(input);
+        graph.set_outputs(vec![midpoint, output]);
+        let first = graph.insert_node(Node::new(
+            NodeId(0),
+            "Relu",
+            vec![Some(input)],
+            vec![midpoint],
+        ));
+        let second = graph.insert_node(Node::new(
+            NodeId(0),
+            "Neg",
+            vec![Some(midpoint)],
+            vec![output],
+        ));
+        let claim = SourceRegionClaim {
+            node_ids: vec![first, second],
+            input_values: vec![input],
+            output_values: vec![output, midpoint],
+        };
+        assert!(claim.validate_source_ids(&graph).is_ok());
+        assert_eq!(claim.output_values, [output, midpoint]);
+
+        let duplicate = SourceRegionClaim {
+            node_ids: vec![first, first],
+            ..claim.clone()
+        };
+        assert!(
+            duplicate
+                .validate_source_ids(&graph)
+                .unwrap_err()
+                .contains("repeated")
+        );
+        let foreign_output = SourceRegionClaim {
+            node_ids: vec![first],
+            ..claim.clone()
+        };
+        assert!(
+            foreign_output
+                .validate_source_ids(&graph)
+                .unwrap_err()
+                .contains("output")
+        );
+        let stale = SourceRegionClaim {
+            input_values: vec![ValueId(u32::MAX)],
+            ..claim
+        };
+        assert!(
+            stale
+                .validate_source_ids(&graph)
+                .unwrap_err()
+                .contains("does not exist")
+        );
+    }
 
     #[test]
     fn host_buffer_copy_rejects_unwritable_or_foreign_storage_without_writing() {
