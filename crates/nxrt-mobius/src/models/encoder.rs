@@ -252,7 +252,7 @@ pub struct EncoderDefinition {
     pub input_vocab: usize,
     pub embedding: String,
     pub embedding_scale: f32,
-    /// Optional small-width embedding slice + linear projection (`kokoro` ALBERT).
+    /// Optional small-width embedding view and post-embedding linear projection.
     pub token_embd_proj: Option<(usize, LinearWeights)>,
     pub token_types: Option<String>,
     pub position_embedding: Option<String>,
@@ -628,12 +628,8 @@ impl NonCausalEncoder {
             emb
         } else {
             graph.ops().with_scope("encoder/embed", |scope| {
-                let emb = read_parameter_rows(
-                    scope,
-                    &self.param(&self.def.embedding)?,
-                    &seq_port,
-                    DataType::Float32,
-                )?;
+                let table = self.param(&self.def.embedding)?;
+                let emb = read_parameter_rows(scope, &table, &seq_port, DataType::Float32)?;
                 let mut emb = if (self.def.embedding_scale - 1.0).abs() > 1e-7 {
                     scope.onnx(
                         "Mul",
@@ -643,7 +639,9 @@ impl NonCausalEncoder {
                 } else {
                     emb
                 };
-                if let Some((tok_w, _)) = &self.def.token_embd_proj {
+                if let Some((tok_w, _)) = &self.def.token_embd_proj
+                    && table.binding().logical_shape.last().copied() != Some(*tok_w)
+                {
                     emb = scope.onnx(
                         "Slice",
                         &[
@@ -673,7 +671,7 @@ impl NonCausalEncoder {
                             )],
                         )?;
                         let row0 = read_parameter_rows(scope, &tt_param, &zero, DataType::Float32)?;
-                        scope.reshape_to(&row0, &[1, 1, self.def.hidden as i64])?
+                        scope.onnx("Unsqueeze", &[(&row0).into(), Input::Ints(&[0])], &[])?
                     };
                     emb = scope.add(&emb, &type_emb)?;
                 }

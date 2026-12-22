@@ -2,7 +2,7 @@ use crate::config::{
     AffineEpsilon, AttentionBias, ClipQkv, ExpertPolicy, FeedForwardPolicy, MlpBias, Normalization,
     QkNorm, ResidualPolicy, RopeLayers, RopePolicy, ScorePolicy, WindowPolicy,
 };
-use crate::encoder::{EncoderTask, PreparedEncoder, bert, distilbert, roberta};
+use crate::encoder::{EncoderTask, PreparedEncoder, albert, bert, distilbert, roberta};
 use crate::{
     bloom, falcon, gpt, gpt_neo, gpt_neox, mpt, opt,
     resolver::PreparedDecoder,
@@ -460,6 +460,12 @@ pub(crate) struct EncoderProfile {
 }
 
 static ENCODERS: &[EncoderProfile] = &[
+    EncoderProfile {
+        model_type: "albert",
+        prepare: albert::prepare,
+        attention_mask: true,
+        token_type_ids: true,
+    },
     EncoderProfile {
         model_type: "bert",
         prepare: bert::prepare,

@@ -175,6 +175,8 @@ fn prepare_profile(
         let hidden = config.hidden_size;
         let vocab = config.vocab_size;
         let encoder = AbsoluteEncoder {
+            embedding_projection: None,
+            shared_groups: None,
             namespace,
             weight_prefix: "roberta",
             hidden,

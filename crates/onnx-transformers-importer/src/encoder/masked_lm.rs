@@ -20,16 +20,16 @@ pub(super) struct MaskedLmRoles {
 
 impl MaskedLmRoles {
     pub(super) fn omit(&self, roles: &mut Roles<'_>, encoder: &AbsoluteEncoder) -> Result<()> {
-        let hidden = encoder.hidden;
+        let width = encoder.embedding_width();
         omit(
             roles,
             &format!("{}.weight", self.transform),
-            &[hidden, hidden],
+            &[width, encoder.hidden],
         )?;
-        omit(roles, &format!("{}.bias", self.transform), &[hidden])?;
-        omit(roles, &format!("{}.weight", self.norm), &[hidden])?;
-        omit(roles, &format!("{}.bias", self.norm), &[hidden])?;
-        omit(roles, self.decoder_weight, &[encoder.vocab, hidden])?;
+        omit(roles, &format!("{}.bias", self.transform), &[width])?;
+        omit(roles, &format!("{}.weight", self.norm), &[width])?;
+        omit(roles, &format!("{}.bias", self.norm), &[width])?;
+        omit(roles, self.decoder_weight, &[encoder.vocab, width])?;
         for &name in self.decoder_biases {
             omit(roles, name, &[encoder.vocab])?;
         }
@@ -45,18 +45,18 @@ impl MaskedLmRoles {
         tied: bool,
         activation: Activation,
     ) -> Result<EncoderHead> {
-        let hidden = encoder.hidden;
+        let width = encoder.embedding_width();
         let vocab = encoder.vocab;
-        let transform = roles.linear(self.transform, hidden, hidden, true)?;
+        let transform = roles.linear(self.transform, width, encoder.hidden, true)?;
         let norm = NormSpec {
             kind: NormalizationKind::Layer,
-            weight: roles.take(&format!("{}.weight", self.norm), &[hidden])?,
-            bias: Some(roles.take(&format!("{}.bias", self.norm), &[hidden])?),
+            weight: roles.take(&format!("{}.weight", self.norm), &[width])?,
+            bias: Some(roles.take(&format!("{}.bias", self.norm), &[width])?),
             epsilon: encoder.epsilon,
         };
         let weight = if tied {
             if roles.source.contains_key(self.decoder_weight) {
-                roles.take(self.decoder_weight, &[vocab, hidden])?;
+                roles.take(self.decoder_weight, &[vocab, width])?;
                 ensure!(
                     source.tensor_bytes(self.decoder_weight) == source.tensor_bytes(embedding),
                     "tie_word_embeddings=true but explicit {:?} differs from {embedding:?}; restore the original tied checkpoint",
@@ -66,7 +66,7 @@ impl MaskedLmRoles {
             }
             embedding.to_owned()
         } else {
-            roles.take(self.decoder_weight, &[vocab, hidden])?
+            roles.take(self.decoder_weight, &[vocab, width])?
         };
         let mut bias = None::<String>;
         for &name in self.decoder_biases {

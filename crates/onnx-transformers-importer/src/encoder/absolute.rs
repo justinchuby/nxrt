@@ -38,12 +38,21 @@ pub(super) const BERT_LAYERS: LayerRoles = LayerRoles {
     ffn_norm: "output.LayerNorm",
 };
 
+#[derive(Clone, Copy)]
+pub(super) struct SharedLayerGroups {
+    pub groups: usize,
+    pub inner: usize,
+    pub inner_role: &'static str,
+}
+
 pub(super) struct AbsoluteEncoder {
     pub namespace: &'static str,
     pub weight_prefix: &'static str,
     pub hidden: usize,
+    pub embedding_projection: Option<(usize, &'static str)>,
     pub intermediate: usize,
     pub layers: usize,
+    pub shared_groups: Option<SharedLayerGroups>,
     pub heads: usize,
     pub vocab: usize,
     pub positions: usize,
@@ -54,6 +63,11 @@ pub(super) struct AbsoluteEncoder {
 }
 
 impl AbsoluteEncoder {
+    pub(super) fn embedding_width(&self) -> usize {
+        self.embedding_projection
+            .map_or(self.hidden, |(width, _)| width)
+    }
+
     pub(super) fn definition(
         &self,
         set: &AdmittedSafeTensors,
@@ -77,33 +91,55 @@ impl AbsoluteEncoder {
         let heads = self.heads;
         let head_width = hidden / heads;
         let intermediate = self.intermediate;
-        let embedding = roles.take(&key(WORDS), &[self.vocab, hidden])?;
+        let embedding_width = self.embedding_width();
+        let embedding = roles.take(&key(WORDS), &[self.vocab, embedding_width])?;
         let token_types = self
             .token_types
             .map(|count| {
                 roles.take(
                     &key("embeddings.token_type_embeddings.weight"),
-                    &[count, hidden],
+                    &[count, embedding_width],
                 )
             })
             .transpose()?;
         let position = roles.take(
             &key("embeddings.position_embeddings.weight"),
-            &[self.positions, hidden],
+            &[self.positions, embedding_width],
         )?;
-        let norm = |roles: &mut Roles<'_>, path: &str| -> Result<NormSpec> {
+        let norm = |roles: &mut Roles<'_>, path: &str, width| -> Result<NormSpec> {
             Ok(NormSpec {
                 kind: NormalizationKind::Layer,
-                weight: roles.take(&format!("{path}.weight"), &[hidden])?,
-                bias: Some(roles.take(&format!("{path}.bias"), &[hidden])?),
+                weight: roles.take(&format!("{path}.weight"), &[width])?,
+                bias: Some(roles.take(&format!("{path}.bias"), &[width])?),
                 epsilon: self.epsilon,
             })
         };
-        let embedding_norm = norm(&mut roles, &key("embeddings.LayerNorm"))?;
-        let mut layers = Vec::with_capacity(self.layers);
-        for index in 0..self.layers {
-            let path = |role: &str| key(&format!("{}.{index}.{role}", layer.root));
-            layers.push(EncoderLayerDefinition {
+        let embedding_norm = norm(&mut roles, &key("embeddings.LayerNorm"), embedding_width)?;
+        let token_embd_proj = self
+            .embedding_projection
+            .map(|(width, name)| {
+                roles
+                    .linear(&key(name), hidden, width, true)
+                    .map(|p| (width, p))
+            })
+            .transpose()?;
+        let physical_count = self
+            .shared_groups
+            .map_or(self.layers, |s| s.groups * s.inner);
+        let mut physical_layers = Vec::with_capacity(physical_count);
+        for index in 0..physical_count {
+            let stem = match self.shared_groups {
+                Some(s) => key(&format!(
+                    "{}.{}.{}.{}",
+                    layer.root,
+                    index / s.inner,
+                    s.inner_role,
+                    index % s.inner
+                )),
+                None => key(&format!("{}.{index}", layer.root)),
+            };
+            let path = |role: &str| format!("{stem}.{role}");
+            physical_layers.push(EncoderLayerDefinition {
                 heads,
                 kv_heads: heads,
                 head_width,
@@ -118,10 +154,10 @@ impl AbsoluteEncoder {
                 positional: EncoderPosEncoding::None,
                 symmetric_window: None,
                 attn_norm: None,
-                attn_post_norm: Some(norm(&mut roles, &path(layer.attention_norm))?),
+                attn_post_norm: Some(norm(&mut roles, &path(layer.attention_norm), hidden)?),
                 attn_norm_2: None,
                 ffn_norm: None,
-                ffn_post_norm: Some(norm(&mut roles, &path(layer.ffn_norm))?),
+                ffn_post_norm: Some(norm(&mut roles, &path(layer.ffn_norm), hidden)?),
                 ffn_pre_dwconv: None,
                 ffn: EncoderFfn::Plain {
                     up: roles.linear(&path(layer.ffn_up), intermediate, hidden, true)?,
@@ -131,6 +167,17 @@ impl AbsoluteEncoder {
                 per_layer_embed: None,
             });
         }
+        let layers = match self.shared_groups {
+            Some(s) => (0..self.layers)
+                .flat_map(|depth| {
+                    let group = depth * s.groups / self.layers;
+                    physical_layers[group * s.inner..(group + 1) * s.inner]
+                        .iter()
+                        .cloned()
+                })
+                .collect(),
+            None => physical_layers,
+        };
         let head = bind_head(&mut roles, prefix, &embedding)?;
         if let Some(name) = roles.source.keys().next() {
             anyhow::bail!(
@@ -145,7 +192,7 @@ impl AbsoluteEncoder {
             input_vocab: self.vocab,
             embedding,
             embedding_scale: 1.,
-            token_embd_proj: None,
+            token_embd_proj,
             token_types,
             position_embedding: Some(position),
             embedding_norm: Some(embedding_norm),

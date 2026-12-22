@@ -131,6 +131,8 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         let hidden = config.dim;
         let vocab = config.vocab_size;
         let encoder = AbsoluteEncoder {
+            embedding_projection: None,
+            shared_groups: None,
             namespace: "distilbert",
             weight_prefix: "distilbert",
             hidden,

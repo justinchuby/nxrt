@@ -5,6 +5,8 @@ use onnx_transformers_importer::{ImportOptions, import_checkpoint, import_encode
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
+#[path = "support/albert_native.rs"]
+mod albert;
 #[path = "support/masked_lm_native.rs"]
 mod masked_lm;
 #[path = "support/sequence_classification_native.rs"]
@@ -235,7 +237,7 @@ fn reference_encoder(
     activation: impl Fn(f32) -> f32,
 ) -> Vec<f32> {
     let row = |table: &str, row: usize| &weights[table].values[row * HIDDEN..(row + 1) * HIDDEN];
-    let mut state: Vec<_> = ids
+    let state: Vec<_> = ids
         .iter()
         .enumerate()
         .map(|(i, &token)| {
@@ -253,7 +255,21 @@ fn reference_encoder(
             norm(weights, "embeddings.LayerNorm", &embedding, epsilon)
         })
         .collect();
-    for layer in 0..LAYERS {
+    reference_blocks(weights, state, keep, epsilon, activation, 0..LAYERS)
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+fn reference_blocks(
+    weights: &Weights,
+    mut state: Vec<Vec<f32>>,
+    keep: &[i64],
+    epsilon: f32,
+    activation: impl Fn(f32) -> f32,
+    layer_order: impl IntoIterator<Item = usize>,
+) -> Vec<Vec<f32>> {
+    for layer in layer_order {
         let role = |name| format!("encoder.layer.{layer}.{name}");
         let projection = |name| {
             state
@@ -325,7 +341,7 @@ fn reference_encoder(
             })
             .collect();
     }
-    state.into_iter().flatten().collect()
+    state
 }
 
 fn distilbert_weight_key(key: &str) -> Option<String> {
