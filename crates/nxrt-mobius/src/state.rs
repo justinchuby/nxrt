@@ -1,6 +1,7 @@
 //! Graph-local state authoring. Execution and publication of state are caller-owned.
 mod hidden;
 mod rng;
+pub(crate) mod rwkv;
 mod sequence;
 #[cfg(test)]
 mod tests;
