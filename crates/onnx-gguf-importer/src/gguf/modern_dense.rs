@@ -1715,6 +1715,7 @@ pub(super) fn resolve(
         DenseModelExtensions {
             embedding_norm,
             post_norm_epsilon: profile.post_norm_epsilon,
+            ..DenseModelExtensions::default()
         },
     )
 }

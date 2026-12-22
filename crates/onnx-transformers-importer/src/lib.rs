@@ -17,10 +17,10 @@ use nxrt_mobius::{
         decoder::{BuiltModel, TaskOptions},
         dense::{
             self, AttentionDefinition, CausalAttentionDefinition, CausalMaskPolicy,
-            DenseDefinition, DenseLayerDefinition, DenseWeights, FeedForwardWeights,
-            FinishDefinition, GateUpWeights, LayerAttentionExtensions, LayerRotary,
-            NormalizationKind, NormalizationWeights, PositionEncoding, QkvWeights, QueryKeyNorm,
-            ResidualKind, RotaryLayout, RoutedCustomWeights,
+            DenseDefinition, DenseLayerDefinition, DenseModelExtensions, DenseWeights,
+            FeedForwardWeights, FinishDefinition, GateUpWeights, LayerAttentionExtensions,
+            LayerRotary, NormalizationKind, NormalizationWeights, PositionEncoding, QkvWeights,
+            QueryKeyNorm, ResidualKind, RotaryLayout, RoutedCustomWeights,
         },
     },
     nn::{
@@ -69,6 +69,7 @@ pub struct ImportedCheckpoint {
 struct DecoderDefinition {
     model: DenseDefinition,
     layers_without_rotary: Vec<usize>,
+    round_embedding_gain_to_storage: bool,
 }
 
 /// Build and bind an opset-29 decoder from a local immutable checkpoint.
@@ -167,11 +168,18 @@ fn import_checkpoint_impl(
             )
         })
         .collect();
-    let resolved =
-        dense::resolve_with_extensions(definition.model, 512, 16_384, BTreeMap::new(), attention)
-            .context(
-            "resolve Mobius decoder roles; check the original config and parameter geometry",
-        )?;
+    let resolved = dense::resolve_with_model_extensions(
+        definition.model,
+        512,
+        16_384,
+        BTreeMap::new(),
+        attention,
+        DenseModelExtensions {
+            round_embedding_gain_to_storage: definition.round_embedding_gain_to_storage,
+            ..DenseModelExtensions::default()
+        },
+    )
+    .context("resolve Mobius decoder roles; check the original config and parameter geometry")?;
     let module = dense::DenseDecoder::new(resolved, options.graph_limits.max_inline_bytes)
         .context("construct Mobius dense decoder within the graph limits")?;
     let mut model = dense::CausalLMTask {
@@ -275,6 +283,18 @@ impl Roles<'_> {
         })
     }
 
+    fn offset_rms_norm(
+        &mut self,
+        key: &str,
+        width: usize,
+        offset: f32,
+    ) -> Result<NormalizationWeights> {
+        Ok(NormalizationWeights::OffsetRms {
+            scale: self.take(key, &[width])?,
+            offset,
+        })
+    }
+
     fn linear(
         &mut self,
         path: &str,
@@ -347,6 +367,11 @@ fn definition(
     };
     let output_norm = match geometry.normalization {
         config::Normalization::PreLayerWithoutAffine => NormalizationWeights::NonAffine,
+        config::Normalization::PreOffsetRms(offset) => roles.offset_rms_norm(
+            &format!("{}.weight", geometry.tensor_roles.final_norm),
+            hidden,
+            offset,
+        )?,
         config::Normalization::PreAffineLayer(_) => {
             roles.affine_layer_norm(geometry.tensor_roles.final_norm, hidden)?
         }
@@ -374,37 +399,44 @@ fn definition(
                 epsilon: geometry.epsilon,
             },
         };
-        let (attention_norm, attention_post_norm, ffn_norm, ffn_post_norm) =
-            match geometry.normalization {
-                config::Normalization::PostRms => (
-                    None,
-                    Some(roles.norm(&key("post_attention_layernorm"), hidden)?),
-                    None,
-                    Some(roles.norm(&key("post_feedforward_layernorm"), hidden)?),
-                ),
-                config::Normalization::PreRms => (
-                    Some(roles.norm(&key("input_layernorm"), hidden)?),
-                    None,
-                    Some(roles.norm(&key("post_attention_layernorm"), hidden)?),
-                    None,
-                ),
-                config::Normalization::PreLayerWithoutAffine => (
-                    Some(NormalizationWeights::NonAffine),
-                    None,
-                    Some(NormalizationWeights::NonAffine),
-                    None,
-                ),
-                config::Normalization::PreAffineLayer(_) => (
-                    Some(roles.affine_layer_norm(&path("input_layernorm"), hidden)?),
-                    None,
-                    if geometry.parallel_residual {
-                        None
-                    } else {
-                        Some(roles.affine_layer_norm(&path("post_attention_layernorm"), hidden)?)
-                    },
-                    None,
-                ),
-            };
+        let (attention_norm, attention_post_norm, ffn_norm, ffn_post_norm) = match geometry
+            .normalization
+        {
+            config::Normalization::PostRms => (
+                None,
+                Some(roles.norm(&key("post_attention_layernorm"), hidden)?),
+                None,
+                Some(roles.norm(&key("post_feedforward_layernorm"), hidden)?),
+            ),
+            config::Normalization::PreRms => (
+                Some(roles.norm(&key("input_layernorm"), hidden)?),
+                None,
+                Some(roles.norm(&key("post_attention_layernorm"), hidden)?),
+                None,
+            ),
+            config::Normalization::PreOffsetRms(offset) => (
+                Some(roles.offset_rms_norm(&key("input_layernorm"), hidden, offset)?),
+                None,
+                Some(roles.offset_rms_norm(&key("post_attention_layernorm"), hidden, offset)?),
+                None,
+            ),
+            config::Normalization::PreLayerWithoutAffine => (
+                Some(NormalizationWeights::NonAffine),
+                None,
+                Some(NormalizationWeights::NonAffine),
+                None,
+            ),
+            config::Normalization::PreAffineLayer(_) => (
+                Some(roles.affine_layer_norm(&path("input_layernorm"), hidden)?),
+                None,
+                if geometry.parallel_residual {
+                    None
+                } else {
+                    Some(roles.affine_layer_norm(&path("post_attention_layernorm"), hidden)?)
+                },
+                None,
+            ),
+        };
         let experts = geometry.layer_experts[i];
         let feed_forward = if let Some(experts) = experts {
             let gate_up = path("mlp.experts.gate_up_proj");
@@ -570,5 +602,6 @@ fn definition(
     Ok(DecoderDefinition {
         model,
         layers_without_rotary: geometry.layers_without_rotary,
+        round_embedding_gain_to_storage: geometry.gains.round_embedding_gain_to_storage,
     })
 }
