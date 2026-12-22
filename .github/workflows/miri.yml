@@ -155,6 +155,11 @@ jobs:
             env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked \
               -p nxrt-ep-cpu --lib -- \
               --exact kernels::transpose::tests::an_aliasing_output_falls_back_and_stays_correct
+          run_miri "nxrt-ep-cpu in-place unary staging" \
+            env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked \
+              -p nxrt-ep-cpu --lib -- \
+              --exact kernels::simd_activations::host_pool_split::staged_in_place_writer_matches_out_of_place \
+              kernels::activations::tests::contiguous_f32_fast_path_declines_every_unsafe_layout
           run_miri "nxrt-ep-api Host shape-only overlap" \
             env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked \
               -p nxrt-ep-api --lib -- \

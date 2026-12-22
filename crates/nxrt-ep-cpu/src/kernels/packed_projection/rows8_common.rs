@@ -21,6 +21,9 @@ pub(super) struct Rows8Kernels {
     pub(super) rows16: Option<Rows16Dot>,
     pub(super) gemm4: Option<Rows8Gemm4Dot>,
     pub(super) gemm8: Option<Rows8Gemm8Dot>,
+    /// AMX tile layout for multi-row strips, used when the host enables AMX.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) amx: Option<super::amx_k::KTile>,
 }
 
 #[inline(always)]
@@ -191,14 +194,48 @@ pub(super) fn strip_q8_k_rows8(
     }
 
     const ROW_TILE: usize = 64;
+    #[cfg(target_arch = "x86_64")]
+    let mut amx_format = kernels.amx.filter(|_| rows >= super::amx_k::MIN_ROWS);
+    #[cfg(target_arch = "x86_64")]
+    let mut amx = None;
     let mut row_base = 0;
     while row_base < rows {
         let row_end = (row_base + ROW_TILE).min(rows);
         let mut f = features.start;
+        // `(feature, row)`: AMX already produced rows `row_base..row` of the
+        // next group, which starts at `feature`.
+        let mut amx_rows_done: Option<(usize, usize)> = None;
         while f < features.end {
             if f.is_multiple_of(ROWS8) && f + ROWS8 <= features.end.min(grouped) {
                 let g = &rows8[(f / ROWS8) * group_stride..][..group_stride];
-                let mut r = row_base;
+                let mut r = match amx_rows_done.take() {
+                    Some((feature, row)) if feature == f => row,
+                    _ => row_base,
+                };
+                #[cfg(target_arch = "x86_64")]
+                if r == row_base
+                    && f + 2 * ROWS8 <= features.end.min(grouped)
+                    && let Some(amx) = super::amx_k::AmxK::lazy(&mut amx, &mut amx_format)
+                {
+                    let g1 = &rows8[(f / ROWS8 + 1) * group_stride..][..group_stride];
+                    while row_end - r >= super::amx_k::MIN_ROWS {
+                        let tile = (row_end - r).min(super::amx_k::MAX_ROWS);
+                        let dots = amx.rows16(
+                            g,
+                            g1,
+                            &activations[r * activation_stride..],
+                            activation_stride,
+                            tile,
+                        );
+                        for (offset, dots) in dots.into_iter().take(tile).enumerate() {
+                            for (lane, dot) in dots.into_iter().enumerate() {
+                                emit(r + offset, f + lane, dot);
+                            }
+                        }
+                        r += tile;
+                    }
+                    amx_rows_done = Some((f + ROWS8, r));
+                }
                 if let Some(g8_fn) = kernels.gemm8 {
                     while r + GEMM_ROWS8 <= row_end {
                         let acts = std::array::from_fn(|i| act_row(r + i));

@@ -14,7 +14,9 @@
 //!    trunk LM head, `selector_hidden`, and native `TopK(k = selector_top_k)`
 //!    over only the `pred_positions` the proposer reads, emitting
 //!    `cand_vals [1, P, K]`, `cand_ids [1, P, K]`, and `gate [1, P, rank]`
-//!    (`P <= B - 1`, a few KiB of readback).
+//!    (`P <= B - 1`, a few KiB of readback). `pred_positions` must hold indices
+//!    in `0..P` (no negative indices): the last layer computes only block rows
+//!    `0..=P`.
 
 use std::collections::BTreeMap;
 
@@ -403,10 +405,13 @@ fn apply_rope(
 /// DFlash2 dynamic local causal convolution within one `block_size`-token block.
 ///
 /// Exact ONNX equivalent of `llama_model_dflash::build_dflash2_conv`:
-/// - `hidden`: `[1, B, H]`
-/// - `dynamic`: `[1, B, 2 * K * G]` where `G = H / group_size`
+/// - `hidden`: `[1, R, H]`, the first `R <= B` rows of the block
+/// - `dynamic`: `[1, R, 2 * K * G]` where `G = H / group_size`
 /// - `base`: `[2, K, H]` (plain F32)
 /// - `side`: `0` (pre-op conv) or `1` (post-op conv)
+///
+/// The convolution is causal, so row `p` reads only rows `p - K + 1 ..= p`;
+/// a block prefix therefore yields that prefix of the full-block result.
 #[allow(clippy::too_many_arguments)]
 fn build_dflash2_conv(
     op: &mut OpBuilder<'_>,
@@ -419,23 +424,22 @@ fn build_dflash2_conv(
     kernel_size: usize,
     group_size: usize,
 ) -> Result<Value> {
-    let b = block_size as i64;
     let h = hidden_size as i64;
     let k = kernel_size as i64;
     let g = (hidden_size / group_size) as i64;
     let gs = group_size as i64;
 
-    // dynamic [1, B, 2*K*G] -> rank-4 [B, 2, K, G] -> slice side -> [B, K, G, 1]
-    // -> Expand [B, K, G, GS] -> [1, B, K, H] (stays <= 4D for Drift Metal whole-graph).
-    let coeffs = op.reshape_to(dynamic, &[b, 2, k, g])?;
+    // dynamic [1, R, 2*K*G] -> rank-4 [R, 2, K, G] -> slice side -> [R, K, G, 1]
+    // -> Expand [R, K, G, GS] -> [1, R, K, H] (stays <= 4D for Drift Metal whole-graph).
+    let coeffs = op.reshape_to(dynamic, &[-1, 2, k, g])?;
     let coeffs_side = slice_axis(op, &coeffs, side as i64, side as i64 + 1, 1)?;
-    let coeffs_side = op.reshape_to(&coeffs_side, &[b, k, g, 1])?;
+    let coeffs_side = op.reshape_to(&coeffs_side, &[-1, k, g, 1])?;
     let coeff_expanded = op.onnx(
         "Expand",
-        &[(&coeffs_side).into(), Input::Ints(&[b, k, g, gs])],
+        &[(&coeffs_side).into(), Input::Ints(&[1, k, g, gs])],
         &[],
     )?;
-    let coeff_all = op.reshape_to(&coeff_expanded, &[1, b, k, h])?;
+    let coeff_all = op.reshape_to(&coeff_expanded, &[1, -1, k, h])?;
 
     // base [2, K, H] -> slice side -> [1, 1, K, H]
     let base_val = read_parameter(op, base_param, DataType::Float32)?;
@@ -450,20 +454,22 @@ fn build_dflash2_conv(
         let values = if tap == 0 {
             hidden.clone()
         } else {
-            let prev = slice_axis(op, hidden, 0, (block_size - tap) as i64, 1)?;
+            // Shift down by `tap` rows: prepend zeros, then drop the last `tap`
+            // rows, which also covers a prefix shorter than `tap`.
             let zeros = TensorData::from_raw(
                 DataType::Float32,
                 vec![1, tap, hidden_size],
                 vec![0u8; tap * hidden_size * std::mem::size_of::<f32>()],
             );
-            op.onnx(
+            let padded = op.onnx(
                 "Concat",
-                &[Input::Tensor(&zeros), (&prev).into()],
+                &[Input::Tensor(&zeros), hidden.into()],
                 &[("axis", Attribute::Int(1))],
-            )?
+            )?;
+            slice_axis(op, &padded, 0, -(tap as i64), 1)?
         };
         let w_tap = slice_axis(op, &weight_all, tap as i64, tap as i64 + 1, 2)?;
-        let w_tap = op.reshape_to(&w_tap, &[1, b, h])?;
+        let w_tap = op.reshape_to(&w_tap, &[1, -1, h])?;
         let term = op.onnx("Mul", &[(&w_tap).into(), (&values).into()], &[])?;
         result = Some(match result {
             Some(acc) => op.add(&acc, &term)?,
@@ -583,7 +589,31 @@ fn build_draft_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
     let embd_param = Parameter::new(facts.token_embd.clone());
     let mut hidden = read_parameter_rows(&mut op, &embd_param, &input_ids, DataType::Float32)?;
 
+    // The proposer reads block rows `1..=P`. Attention is non-causal across the
+    // block, so every layer's K/V needs all rows, but the last layer's queries
+    // and everything after them are per-row or causal (the DFlash2 conv), so
+    // that layer computes only the prefix `0..=P`.
+    let pred_count = op.onnx("Shape", &[(&pred_positions).into()], &[])?;
+    let rows_end = op.onnx("Add", &[(&pred_count).into(), Input::Ints(&[1])], &[])?;
+    let last_layer = facts.layers.len().saturating_sub(1);
+
     for (i, layer) in facts.layers.iter().enumerate() {
+        let prefix = |op: &mut OpBuilder<'_>, value: &Value, axis: i64| -> Result<Value> {
+            if i == last_layer {
+                op.onnx(
+                    "Slice",
+                    &[
+                        value.into(),
+                        Input::Ints(&[0]),
+                        (&rows_end).into(),
+                        Input::Ints(&[axis]),
+                    ],
+                    &[],
+                )
+            } else {
+                Ok(value.clone())
+            }
+        };
         let attn_norm = RmsNorm::new(
             Parameter::new(layer.attn_norm.clone()),
             m.rms_epsilon,
@@ -626,15 +656,17 @@ fn build_draft_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
             DataType::Float32,
         )?;
 
-        let q = wq.forward(&mut op, x.clone())?;
+        let x_q = prefix(&mut op, &x, 1)?;
+        let q = wq.forward(&mut op, x_q)?;
         let k = wk.forward(&mut op, x.clone())?;
         let v = wv.forward(&mut op, x)?;
-        let q = op.reshape_to(&q, &[1, b, m.num_heads as i64, m.head_dim as i64])?;
+        let q = op.reshape_to(&q, &[1, -1, m.num_heads as i64, m.head_dim as i64])?;
         let k = op.reshape_to(&k, &[1, b, m.num_kv_heads as i64, m.head_dim as i64])?;
         let v = op.reshape_to(&v, &[1, b, m.num_kv_heads as i64, m.head_dim as i64])?;
         let q = q_norm.forward(&mut op, q)?;
         let k = k_norm.forward(&mut op, k)?;
-        let q = apply_rope(&mut op, &q, &cos, &sin, m.head_dim, m.rope_dim)?;
+        let (q_cos, q_sin) = (prefix(&mut op, &cos, 1)?, prefix(&mut op, &sin, 1)?);
+        let q = apply_rope(&mut op, &q, &q_cos, &q_sin, m.head_dim, m.rope_dim)?;
         let k = apply_rope(&mut op, &k, &cos, &sin, m.head_dim, m.rope_dim)?;
 
         let q = op.onnx(
@@ -665,13 +697,14 @@ fn build_draft_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
             &[("axis", Attribute::Int(2))],
         )?;
 
+        let q_mask = prefix(&mut op, &attn_mask, 2)?;
         let context = op.onnx(
             "Attention",
             &[
                 (&q).into(),
                 (&k_all).into(),
                 (&v_all).into(),
-                (&attn_mask).into(),
+                (&q_mask).into(),
             ],
             &[("scale", Attribute::Float(kq_scale))],
         )?;
@@ -680,9 +713,10 @@ fn build_draft_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
             &[(&context).into()],
             &[("perm", Attribute::Ints(vec![0, 2, 1, 3]))],
         )?;
-        let context = op.reshape_to(&context, &[1, b, q_width])?;
+        let context = op.reshape_to(&context, &[1, -1, q_width])?;
         let mut attn_out = wo.forward(&mut op, context)?;
         if let Some((dyn_val, base_p)) = attn_dyn {
+            let dyn_val = prefix(&mut op, &dyn_val, 1)?;
             attn_out = build_dflash2_conv(
                 &mut op,
                 &attn_out,
@@ -695,7 +729,8 @@ fn build_draft_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
                 m.conv_group_size,
             )?;
         }
-        let ffn_inp = op.add(&attn_out, &hidden)?;
+        let residual = prefix(&mut op, &hidden, 1)?;
+        let ffn_inp = op.add(&attn_out, &residual)?;
 
         let ffn_norm = RmsNorm::new(
             Parameter::new(layer.ffn_norm.clone()),
@@ -911,6 +946,31 @@ mod tests {
             draft.nodes().values().any(|n| n.op_type == "Gather"
                 && n.inputs().get(1).copied().flatten() == Some(pred_positions)),
             "the LM head must read only the pred_positions rows"
+        );
+        let pred_count = draft
+            .nodes()
+            .values()
+            .find(|n| {
+                n.op_type == "Shape"
+                    && n.inputs().first().copied().flatten() == Some(pred_positions)
+            })
+            .and_then(|n| n.outputs().first().copied().flatten())
+            .expect("the prefix length derives from the shape of pred_positions");
+        let rows_end = draft
+            .nodes()
+            .values()
+            .find(|n| {
+                n.op_type == "Add" && n.inputs().first().copied().flatten() == Some(pred_count)
+            })
+            .and_then(|n| n.outputs().first().copied().flatten())
+            .expect("the prefix spans rows 0..=P");
+        assert!(
+            draft
+                .nodes()
+                .values()
+                .any(|n| n.op_type == "Slice"
+                    && n.inputs().get(2).copied().flatten() == Some(rows_end)),
+            "the last layer must compute only the block prefix the proposer reads"
         );
         assert_eq!(built.draft_graph.outputs().len(), 3);
         assert!(

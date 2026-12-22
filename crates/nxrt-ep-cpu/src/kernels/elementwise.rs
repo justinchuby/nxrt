@@ -2202,12 +2202,20 @@ impl Kernel for UnaryKernel {
         ) {
             return Err(unsupported_dtype(op.name(), inputs[0].dtype));
         }
-        let x = to_dense_f32_widen(op.name(), &inputs[0])?;
-        simd_activations::write_mapped!(op.name(), &mut outputs[0], &x, |x, y| match op {
+        let run_slice = |x: &[f32], y: &mut [f32]| match op {
             UnOp::Tanh => simd_activations::tanh_f32_slice(x, y),
             UnOp::Sqrt => simd_activations::sqrt_f32_slice(x, y),
             UnOp::Erf => simd_activations::erf_f32_slice(x, y),
-        },)
+        };
+        // Row-strided inputs stay on the pack-and-map path below: per-row calls
+        // could pick a different SIMD/scalar split than one whole-slice call.
+        if inputs[0].is_contiguous()
+            && super::activations::contiguous_f32(&inputs[0], &mut outputs[0], run_slice)
+        {
+            return Ok(());
+        }
+        let x = to_dense_f32_widen(op.name(), &inputs[0])?;
+        simd_activations::write_mapped!(op.name(), &mut outputs[0], &x, run_slice)
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
