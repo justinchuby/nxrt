@@ -13,7 +13,7 @@ use crate::{
         RmsNorm, RoutedMlp, RoutedWithShared, RouterScore, Routing, SlidingWindowMask, Softcap,
         WindowInputs, XIeluAlpha, XIeluMlp,
     },
-    state::{KvCache, KvSpec},
+    state::{CoordinateHistory, KvCache, KvSpec},
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
 use std::{
@@ -2397,12 +2397,21 @@ impl DenseCache {
 }
 /// One real graph-owned position-history tensor, never reconstructed from length.
 #[derive(Clone)]
-pub struct PositionHistory {
-    value: Value,
+pub struct PositionHistory(PositionHistoryValue);
+
+#[derive(Clone)]
+enum PositionHistoryValue {
+    Declared(CoordinateHistory),
+    Tensor(Value),
 }
+
 impl PositionHistory {
     pub fn new(op: &OpBuilder<'_>, value: Value) -> Result<Self> {
-        let info = op.type_info(&value)?;
+        Self::validate_type(op, &value)?;
+        Ok(Self(PositionHistoryValue::Tensor(value)))
+    }
+    fn validate_type(op: &OpBuilder<'_>, value: &Value) -> Result<()> {
+        let info = op.type_info(value)?;
         if !info.is_some_and(|t| t.dtype == DataType::Int32 && t.rank() == 2) {
             return Err(invalid(
                 "position history",
@@ -2411,14 +2420,30 @@ impl PositionHistory {
                 ),
             ));
         }
-        Ok(Self { value })
+        Ok(())
     }
     pub fn value(&self) -> &Value {
-        &self.value
+        match &self.0 {
+            PositionHistoryValue::Declared(state) => state.value(),
+            PositionHistoryValue::Tensor(value) => value,
+        }
+    }
+    fn append(&self, op: &mut OpBuilder<'_>, current: &Value) -> Result<Self> {
+        match &self.0 {
+            PositionHistoryValue::Declared(past) => {
+                let next = op.append_coordinate_history(past, current)?;
+                Self::validate_type(op, next.value())?;
+                Ok(Self(PositionHistoryValue::Declared(next)))
+            }
+            PositionHistoryValue::Tensor(past) => {
+                let next = op.concat_position_coordinates(past, current)?;
+                Self::new(op, next)
+            }
+        }
     }
     fn validate(&self, op: &OpBuilder<'_>, positions: &Value, caches: &[DenseCache]) -> Result<()> {
         let history = op
-            .type_info(&self.value)?
+            .type_info(self.value())?
             .ok_or_else(|| invalid("position history", "missing declared type"))?;
         let current = op
             .type_info(positions)?
@@ -2698,14 +2723,17 @@ impl CausalBlock {
                 };
                 let mask = input.attention_mask.as_ref()
                     .ok_or_else(|| invalid("fixed KV", "missing causal mask"))?;
-                let (context, cache) = geometry.forward(
+                let DenseCache::Declared(cache) = cache else {
+                    return Err(invalid("fixed KV", "indexed attention requires declared fixed-capacity state"));
+                };
+                let (context, cache) = geometry.forward_state(
                     op,
                     crate::nn::ProjectionValues { query, key, value },
                     write,
                     mask,
-                    cache.into_tensors()?,
+                    &cache,
                 )?;
-                (context, DenseCache::Tensors(cache))
+                (context, DenseCache::Declared(cache))
             } else {
                 causal_attention_with_cache(
                     op,
@@ -3630,14 +3658,7 @@ impl DenseForward<'_> {
         let position_history = input
             .position_history
             .as_ref()
-            .map(|history| {
-                let value = op.onnx(
-                    "Concat",
-                    &[history.value().into(), (&input.positions).into()],
-                    &[("axis", Attribute::Int(1))],
-                )?;
-                PositionHistory::new(op, value)
-            })
+            .map(|history| history.append(op, &input.positions))
             .transpose()?;
         let mut hidden = if decoder.gain == 1. {
             input.embeddings
@@ -3693,7 +3714,7 @@ impl DenseForward<'_> {
                             hidden: hidden.clone(),
                             positions: input.positions.clone(),
                             cache,
-                            position_history: position_history.as_ref().map(|h| h.value.clone()),
+                            position_history: position_history.as_ref().map(|h| h.value().clone()),
                             attention_mask: attn_mask_4d.clone(),
                             fixed_write: fixed.as_ref().map(|f| f.write_start.clone()),
                         },
@@ -3883,7 +3904,9 @@ impl CausalLMTask {
         let (position_history, history_state) = if module.position_history {
             let state = graph.coordinate_history(batch, past, capacity)?;
             (
-                Some(PositionHistory::new(&graph.ops(), state.value().clone())?),
+                Some(PositionHistory(PositionHistoryValue::Declared(
+                    state.clone(),
+                ))),
                 Some(state),
             )
         } else {
@@ -3919,13 +3942,7 @@ impl CausalLMTask {
             } else {
                 graph.decoder_kv_input(&name, i, shape, past, bounded_append)?
             };
-            let input = if bounded_append {
-                DenseCache::Declared(cache.clone())
-            } else {
-                let [key, value] = cache.operands().clone();
-                DenseCache::Tensors(KvValues { key, value })
-            };
-            caches.push(input);
+            caches.push(DenseCache::Declared(cache.clone()));
             cache_states.push(cache);
         }
         let mut residuals = Vec::new();
@@ -3957,20 +3974,24 @@ impl CausalLMTask {
         for (state, cache) in cache_states.iter().zip(result.caches) {
             match cache {
                 DenseCache::Declared(next) => graph.kv_output(state, &next)?,
-                DenseCache::Tensors(values) if !bounded_append => {
-                    graph.bind_causal_kv(state, values.key, values.value)?;
-                }
                 DenseCache::Tensors(_) => {
                     return Err(invalid(
                         "cache participants",
-                        "bounded append attention must return the typed successor from its actual Attention operation",
+                        "declared KV must return the typed successor from its actual append or indexed update",
                     ));
                 }
             }
         }
         if let Some(state) = &history_state {
-            let history = result.position_history.ok_or_else(||invalid("position history","position-ordered task lost its actual output; retain the same declared history participant"))?;
-            graph.replace_model_state(state, history.value().clone())?;
+            let Some(PositionHistory(PositionHistoryValue::Declared(next))) =
+                result.position_history
+            else {
+                return Err(invalid(
+                    "position history",
+                    "position-ordered task must return the typed successor from its actual coordinate append",
+                ));
+            };
+            graph.coordinate_history_output(state, &next)?;
         }
         let (graph, groups) = graph.finish_component()?.into_parts();
         let mut groups = groups.into_iter();
@@ -4323,12 +4344,31 @@ mod tests {
         let group = &built.decoder.state_groups[0];
         assert_eq!(group.update, Some(StateUpdate::Replace));
         assert_eq!(group.aliasing, StateAliasing::Permitted);
+        assert_eq!(group.sequence_axis, None);
         assert_eq!(group.ports.len(), 2);
-        for port in &group.ports {
+        let graph = &built.graph;
+        let attention = graph
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "Attention")
+            .unwrap();
+        for (port, read_slot) in group.ports.iter().zip([1, 2]) {
             assert_eq!(
                 port.contract.shape,
                 [Fixed(1), Fixed(2), Fixed(64), Fixed(4)]
             );
+            let present = attention.inputs()[read_slot].unwrap();
+            assert!(graph.outputs().contains(&present));
+            assert_eq!(
+                graph.value(present).name.as_deref(),
+                Some(port.output.as_str())
+            );
+            let write = graph.node(graph.value(present).producer().unwrap());
+            assert_eq!(write.op_type, "TensorScatter");
+            assert_eq!(write.attr("axis").and_then(Attribute::as_int), Some(2));
+            let past = write.inputs()[0].unwrap();
+            assert!(graph.inputs().contains(&past));
+            assert_eq!(graph.value(past).name.as_deref(), Some(port.input.as_str()));
         }
         assert!(build(true, Some("mask")).is_err());
         assert!(

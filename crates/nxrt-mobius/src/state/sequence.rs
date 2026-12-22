@@ -59,6 +59,15 @@ pub(crate) struct AudioDownsampleHistory {
 
 pub(crate) struct AudioDownsampleFeedback(Edge<1>);
 
+#[derive(Clone, Debug)]
+pub(crate) struct CoordinateHistory(Edge<1>);
+
+impl CoordinateHistory {
+    pub(crate) fn value(&self) -> &Value {
+        &self.0.values[0]
+    }
+}
+
 pub(crate) struct ModelSlot(Port);
 
 impl ModelSlot {
@@ -155,7 +164,7 @@ impl GraphBuilder {
         batch: Dim,
         past: Dim,
         capacity: NonZeroUsize,
-    ) -> Result<ModelReplacement> {
+    ) -> Result<CoordinateHistory> {
         if i64::try_from(capacity.get()).is_err() {
             return Err(invalid(format!(
                 "coordinate history capacity {capacity} exceeds INT64"
@@ -174,7 +183,15 @@ impl GraphBuilder {
         port.initial = Some(LiteralValue::Elements(Vec::new()));
         port.growth = Some((1, capacity, ""));
         self.declare(replacement(name), [port])
-            .map(ModelReplacement)
+            .map(CoordinateHistory)
+    }
+
+    pub(crate) fn coordinate_history_output(
+        &mut self,
+        input: &CoordinateHistory,
+        next: &CoordinateHistory,
+    ) -> Result<()> {
+        self.bind(&input.0, &next.0)
     }
 
     pub(crate) fn indexer_history(
@@ -206,6 +223,30 @@ impl GraphBuilder {
         present: Value,
     ) -> Result<()> {
         self.replace_model_tuple(input, [present])
+    }
+}
+
+impl OpBuilder<'_> {
+    pub(crate) fn append_coordinate_history(
+        &mut self,
+        past: &CoordinateHistory,
+        current: &Value,
+    ) -> Result<CoordinateHistory> {
+        self.builder.check_write(&past.0)?;
+        let next = self.concat_position_coordinates(past.value(), current)?;
+        Ok(CoordinateHistory(past.0.successor([next])))
+    }
+
+    pub(crate) fn concat_position_coordinates(
+        &mut self,
+        past: &Value,
+        current: &Value,
+    ) -> Result<Value> {
+        self.onnx(
+            "Concat",
+            &[past.into(), current.into()],
+            &[("axis", Attribute::Int(1))],
+        )
     }
 }
 
