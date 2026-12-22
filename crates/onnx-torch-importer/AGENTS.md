@@ -6,6 +6,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Pure-Rust (`#![forbid(unsafe_code)]`) PyTorch `.pt2` archive importer lowering ExportedProgram graphs into opset-29 `nxrt-ir::Graph`, keyed weights, and optional metadata.
 - Source arguments, compute casts and diagnostics for `aten.linear.default`; delegate dense projection geometry and emission to Mobius.
 - PT2 mutation origin, literal defaults, hints, and metadata publication policy. Validate program bindings after the last rewrite, then pass the graph, original owner and canonical declaration through Mobius assembly.
+- Scoped lowering of explicitly registered pure tensor source operators into portable standard ONNX. Never dispatch them at runtime.
 
 ## Does not own
 - Runtime session execution, EP compilation, or emitting `com.microsoft` ops (Rule 2).

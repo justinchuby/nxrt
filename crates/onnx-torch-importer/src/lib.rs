@@ -53,6 +53,8 @@ use nxrt_mobius::{assembly::ModelAssembly, component::ComponentArtifact};
 use nxrt_optimizer::{default_passes, run_passes, standard_fusion_passes};
 use nxrt_shape_inference::{InferenceRegistry, MergePolicy};
 
+pub mod extensions;
+
 /// Default ONNX IR version emitted by `onnx-torch-importer` (IR version 14).
 pub const DEFAULT_IMPORT_IR_VERSION: i64 = nxrt_loader::DEFAULT_IR_VERSION;
 
@@ -226,16 +228,16 @@ pub fn import_pt2(path: impl AsRef<Path>, options: &ImportOptions) -> Result<Imp
             }
         })?;
         let mut archive = Pt2Archive::from_mapped_bytes(path_ref, retained.bytes())?;
-        return import_from_archive(&mut archive, options, weights, true);
+        return import_from_archive(&mut archive, options, weights, true, None);
     }
     let mut archive = Pt2Archive::open(path_ref)?;
-    import_from_archive(&mut archive, options, WeightStore::new(), false)
+    import_from_archive(&mut archive, options, WeightStore::new(), false, None)
 }
 
 /// Import a `.pt2` archive from in-memory bytes into ONNX IR (and optional `InferenceMetadata`).
 pub fn import_pt2_bytes(bytes: &[u8], options: &ImportOptions) -> Result<ImportedProgram> {
     let mut archive = Pt2Archive::from_bytes(bytes)?;
-    import_from_archive(&mut archive, options, WeightStore::new(), false)
+    import_from_archive(&mut archive, options, WeightStore::new(), false, None)
 }
 
 fn import_from_archive<R: Read + Seek>(
@@ -243,6 +245,7 @@ fn import_from_archive<R: Read + Seek>(
     options: &ImportOptions,
     weights: WeightStore,
     zero_copy_mmap: bool,
+    lowerings: Option<extensions::SelectedLowerings<'_>>,
 ) -> Result<ImportedProgram> {
     let model_name = archive.resolve_model_name(options.model_name.as_deref())?;
     let ep = archive.load_exported_program(&model_name)?;
@@ -264,7 +267,12 @@ fn import_from_archive<R: Read + Seek>(
 
     {
         let mut builder = builder::IrBuilder::new(&mut graph);
-        ops::lower_fx_graph(&mut builder, &mut prepared, &ep.graph_module.graph)?;
+        ops::lower_fx_graph(
+            &mut builder,
+            &mut prepared,
+            &ep.graph_module.graph,
+            lowerings,
+        )?;
         signature::finalize_outputs(
             &mut builder,
             &mut prepared,

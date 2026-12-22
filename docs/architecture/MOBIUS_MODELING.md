@@ -20,6 +20,96 @@ The reviewed PyPI reference is ONNXScript 0.7.2, with module realization in
 Rust preserves that separation without reproducing Python reflection,
 attribute interception, dynamic module registries or a tracing DSL.
 
+## Authoring from another Rust crate
+
+These authoring APIs target `nxrt-mobius = "=0.1.0-dev.9"` and the same
+revision of `nxrt-ir` and any importer crate you use. Keep the versions in
+lockstep. They are Rust source APIs, not a native plugin ABI. Pre-release
+versions may require source changes.
+
+Implement `Module` for your own blocks; callers build their own topology and
+own public ports. A module keeps `Parameter` descriptors, not live `Value`s.
+Use `nn::Linear` for parameter-backed projections or `functional::linear`
+when the operands have already been bound in the caller's graph.
+
+```rust
+use nxrt_mobius::{
+    Result,
+    builder::{Module, OpBuilder, Value},
+    nn::{Activation, Linear},
+};
+
+struct GatedBlock { gate: Linear, up: Linear, down: Linear }
+
+impl Module for GatedBlock {
+    type Inputs = Value;
+    type Outputs = Value;
+
+    fn forward(&self, op: &mut OpBuilder<'_>, x: Value) -> Result<Value> {
+        let gate = self.gate.forward(op, x.clone())?;
+        let gate = Activation::Silu.forward(op, gate)?;
+        let up = self.up.forward(op, x)?;
+        let mixed = op.mul(&gate, &up)?;
+        self.down.forward(op, mixed)
+    }
+}
+```
+
+In the task, create inputs with `GraphBuilder`, call `forward`, bind outputs
+and finish the graph. Use `ComponentArtifact` for its declaration and pass
+the original admitted weight owner into `ModelAssembly::finish` after the
+last rewrite. A stateless standard ONNX graph needs neither decoder metadata
+nor the author's module at execution time.
+
+- **New Transformers architecture:** register a trusted resolver with
+  `ArchitectureResolvers::register` for a non-built-in `model_type` and an
+  exact positive `nxrt_config_revision`, then pass it to
+  `import_checkpoint_with_resolvers`. The resolver receives bounded
+  `config.json` bytes and read-only admitted tensor facts, and returns a
+  `DenseDefinition`. It must decode its own strict config schema. The
+  frontend verifies every returned binding against the original storage.
+  V1 supports dense causal topology on the existing local SafeTensors
+  layout; it does not allow overriding Llama or loading `auto_map` code.
+- **New PT2 operator:** call `extensions::TorchLowerings::register_pure` with
+  an exact `namespace.op.overload` and a host-selected source revision.
+  For example, return `vec![ops.mul(&ops_result, &inputs[1].value)?]` after
+  obtaining `ops_result = ops.silu(inputs[0].value.clone())?`. Use
+  `TorchLowerings::import_bytes` with that revision. V1 accepts top-level
+  tensor-only operators and exposes a bounded set of pure elementwise ops.
+  It rejects foreign handles and result arity, dtype, or symbolic shape
+  mismatches. Built-in namespaces, attributes, control-flow bodies, complex
+  tensors, aliasing/mutation, random operators, and effect tokens are not
+  part of this hook contract.
+
+Register only linked, trusted code; a model cannot discover, download or
+load an implementation. A source resolver or lowering identity never implies
+runtime semantic support. Typed required semantics go through
+`nxrt-metadata`'s existing consumer admission; device execution uses the
+separate EP claim/compile and plugin interfaces.
+
+When an application must select implementations at runtime, `import_host` is
+optional. Register a `SourceImporter` and, independently, any `ModelFactory`.
+The app supplies its admitted byte slice, source schema and cancellation flag.
+Auto selection probes only the bounded header for handlers of that schema and
+reports no match or ambiguity. Explicit selection skips probes, not schema
+and source validation. The host checks a factory's schema before its
+callback decodes the spec. Both adapters produce a `ModelAssembly` with
+caller-owned weights; neither owns package materialization. Provenance
+records the selected implementation versions and semantic options for use
+alongside the source identity in a cache key.
+
+The host cannot sandbox linked code or bound the memory it allocates
+internally. It limits admitted bytes, forwards graph construction limits, and
+checks aggregate emitted graph/inline/asset/metadata sizes before returning
+the result. This host accepts recognized default-domain operators through
+opset 29, including in nested graphs. That is not an EP support guarantee.
+V1 does not accept sparse constants, model-local functions or additional
+runtime semantic requirements. Direct assembly is independent of that policy.
+
+The [registry conformance examples](../../examples/mobius-authoring/README.md)
+use the versioned APIs from two separate crates, then reopen ONNX in an
+independent Native-only reader.
+
 ## Layers
 
 1. **Input frontends** resolve container facts into validated semantic geometry

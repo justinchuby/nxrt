@@ -9,6 +9,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Source-neutral functional model operations over values in the caller's graph, including dense Linear. Frontends own source argument interpretation and compute casts; modules own parameter binding and clipping.
 - Graph-local state declarations, portable lowering, and validation of a component's actual feedback ports. Keep source pairing and aliases out of model facts; keep state storage and publication outside construction.
 - Final validation of portable model contracts against supplied graphs and original immutable weight owners. Model assembly does not discover or materialize assets.
+- Optional app-local selection of trusted Rust assembly adapters over bounded caller-owned bytes. No concrete source parsing, discovery, filesystem access or runtime plugin admission.
 - Declaring explicit `StateAliasing` on fixed-capacity KV groups emitted into `InferenceMetadata` (checked by `.github/scripts/verify_hotpath_invariants.py`).
 
 ## Does not own
