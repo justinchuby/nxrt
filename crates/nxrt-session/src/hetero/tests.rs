@@ -845,6 +845,7 @@ fn selected_regions_must_cover_each_source_node_once() {
     let nodes = graph.topological_order().unwrap();
     let first_output = graph.node(nodes[0]).output_values().next().unwrap();
     let first = Partition {
+        execution: PartitionExecution::Extracted,
         ep: EpId(0),
         device: DeviceId::cpu(),
         nodes: vec![nodes[0]],
@@ -876,6 +877,7 @@ fn selected_regions_cannot_hide_cross_provider_edges() {
     let nodes = graph.topological_order().unwrap();
     let boundary = graph.node(nodes[0]).output_values().next().unwrap();
     let producer = Partition {
+        execution: PartitionExecution::Extracted,
         ep: EpId(0),
         device: DeviceId::cpu(),
         nodes: vec![nodes[0]],
@@ -883,6 +885,7 @@ fn selected_regions_cannot_hide_cross_provider_edges() {
         outputs: vec![boundary],
     };
     let consumer = Partition {
+        execution: PartitionExecution::Extracted,
         ep: EpId(1),
         device: DeviceId::new(DeviceType::Mlx, 0),
         nodes: vec![nodes[1]],

@@ -70,9 +70,16 @@ enum ProducerlessSource<'input, 'weight> {
     Initializer(&'weight WeightRef),
 }
 
-/// A maximal convex run of same-provider nodes, executed as one unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PartitionExecution {
+    Extracted,
+    CompiledHost,
+}
+
+/// A selected region executed as one unit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Partition {
+    execution: PartitionExecution,
     /// Provider assigned to every node in this partition.
     pub ep: EpId,
     /// Device the assigned provider executes on (used for transfer planning).
@@ -116,8 +123,8 @@ pub struct HeterogeneousPlan {
     pub transfers: Vec<Transfer>,
     /// Per-node provider assignment (stable across runs).
     pub node_placement: HashMap<NodeId, EpId>,
-    /// Legalized graph used by this plan when assignment-time function fallback
-    /// expanded kept model-local function ops.
+    /// Planned graph snapshot when function fallback expanded model-local ops
+    /// or selected compiled offers bind this exact source.
     /// TODO(hetero-session-phase3): make the public multi-EP executor own this
     /// planned graph directly, including child control-flow hetero plans, instead
     /// of threading it as a compatibility overlay for the Phase-1 planner.
@@ -142,6 +149,7 @@ fn partition_from_offer(slot: &ProviderPlacement, claim: SourceRegionClaim) -> P
     let mut nodes = claim.node_ids;
     nodes.sort_unstable_by_key(|n| n.0);
     Partition {
+        execution: PartitionExecution::Extracted,
         ep: slot.ep,
         device: slot.provider.device_id(),
         nodes,
@@ -350,8 +358,66 @@ pub fn plan(
     let (graph, legalized) = legalize_for_placement(graph, providers, limits, executor_owns_node)?;
     validate_execution_subset(&graph)?;
     let cache = source_view_cache(&graph)?;
-    let regions = select_priority_regions(&graph, &cache, providers)?.into_cover(&graph, &cache);
+    let regions =
+        select_priority_regions(&graph, &cache, providers, Vec::new())?.into_cover(&graph, &cache);
     plan_selected_regions(graph, legalized, regions)
+}
+
+/// Plan an explicit set of already selected Host offers, filling uncovered
+/// nodes with leaf-backed providers in priority order. Offers are kept whole
+/// and checked against the source graph before compilation.
+pub fn plan_with_selected_host_regions(
+    graph: &Graph,
+    providers: &[ProviderPlacement],
+    selected: Vec<(EpId, SourceRegionClaim)>,
+    limits: &OnnxLoadLimits,
+) -> Result<HeterogeneousPlan> {
+    if selected.is_empty() {
+        return plan(graph, providers, limits);
+    }
+    let mut provider_ids = HashSet::with_capacity(providers.len());
+    if let Some(duplicate) = providers.iter().find(|slot| !provider_ids.insert(slot.ep)) {
+        return Err(SessionError::Internal(format!(
+            "two providers use EpId({}); assign distinct IDs before selecting Host regions",
+            duplicate.ep.0,
+        )));
+    }
+    nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits).graph(graph, 0)?;
+    graph.validate().map_err(|errors| SessionError::Internal(format!(
+        "invalid source graph for selected Host regions: {errors:?}; repair the IR before planning"
+    )))?;
+    validate_execution_subset(graph)?;
+    let mut regions = Vec::with_capacity(selected.len());
+    for (ep, claim) in selected {
+        let slot = providers.iter().find(|slot| slot.ep == ep).ok_or_else(|| {
+            SessionError::Internal(format!("selected Host region refers to missing EpId({}); supply the provider that offered it", ep.0))
+        })?;
+        if !slot.provider.device_id().is_host_accessible()
+            || slot.provider.host_region_compiler().is_none()
+        {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: format!(
+                    "provider '{}' cannot compile a selected Host region; choose a Host compiler with caller-owned boundaries",
+                    slot.provider.name()
+                ),
+            });
+        }
+        let mut region = partition_from_offer(slot, claim);
+        region.execution = PartitionExecution::CompiledHost;
+        regions.push(region);
+    }
+    let leaf_providers: Vec<_> = providers
+        .iter()
+        .filter(|slot| slot.provider.host_region_compiler().is_none())
+        .cloned()
+        .collect();
+    if leaf_providers.is_empty() {
+        return plan_selected_regions(graph.clone(), true, regions);
+    }
+    let cache = source_view_cache(graph)?;
+    let regions =
+        select_priority_regions(graph, &cache, &leaf_providers, regions)?.into_cover(graph, &cache);
+    plan_selected_regions(graph.clone(), true, regions)
 }
 
 fn source_view_cache(graph: &Graph) -> Result<GraphViewCache> {
@@ -381,11 +447,12 @@ fn select_priority_regions<'a>(
     graph: &Graph,
     cache: &GraphViewCache,
     providers: &'a [ProviderPlacement],
+    mut regions: Vec<Partition>,
 ) -> Result<PriorityRegionSelection<'a>> {
     let view = nxrt_ir::GraphView::new(graph, cache);
     let offer_view = OrtGraphView::new(&view);
     let mut covered = HashSet::with_capacity(graph.num_nodes());
-    let mut regions: Vec<Partition> = Vec::new();
+    covered.extend(regions.iter().flat_map(|part| part.nodes.iter().copied()));
     let mut declines: HashMap<NodeId, Vec<(&str, Cow<'static, str>)>> = HashMap::new();
     for slot in providers {
         if covered.len() == graph.num_nodes() {
@@ -577,7 +644,7 @@ fn validate_partition_ports(
 /// changing any selected region's membership or ports.
 fn plan_selected_regions(
     planned_graph: Graph,
-    legalized: bool,
+    retain_source: bool,
     partitions: Vec<Partition>,
 ) -> Result<HeterogeneousPlan> {
     let graph = &planned_graph;
@@ -654,7 +721,7 @@ fn plan_selected_regions(
         partitions,
         transfers,
         node_placement,
-        legalized_graph: legalized.then(|| Arc::new(planned_graph)),
+        legalized_graph: retain_source.then(|| Arc::new(planned_graph)),
     })
 }
 
@@ -688,7 +755,7 @@ pub fn classify_placement(
 ) -> Result<PlacementDecision> {
     let (graph, legalized) = legalize_for_placement(graph, providers, limits, executor_owns_node)?;
     let cache = source_view_cache(&graph)?;
-    let selection = select_priority_regions(&graph, &cache, providers)?;
+    let selection = select_priority_regions(&graph, &cache, providers, Vec::new())?;
     match &selection {
         PriorityRegionSelection::Whole(slot)
             if slot.provider.device_id().is_host_accessible()
@@ -918,6 +985,92 @@ fn extract_subgraph(parent: &Graph, partition: &Partition) -> SubgraphExtraction
     }
 }
 
+fn extract_compiled_host_region(
+    source: &Graph,
+    partition: &Partition,
+    provider: &dyn ExecutionProvider,
+    weights: &WeightStore,
+) -> Result<SubgraphExtraction> {
+    let compiler = provider.host_region_compiler().ok_or_else(|| {
+        SessionError::Internal(format!(
+            "selected Host region on '{}' lost its compiler; replan with the offering provider",
+            provider.name()
+        ))
+    })?;
+    let mut graph = source
+        .isolate_region(&partition.nodes, &partition.inputs, &partition.outputs)
+        .map_err(|error| {
+            SessionError::Internal(format!(
+                "cannot isolate the selected Host region on '{}': {error}",
+                provider.name()
+            ))
+        })?;
+    let claim = SourceRegionClaim {
+        node_ids: partition.nodes.clone(),
+        input_values: partition.inputs.clone(),
+        output_values: partition.outputs.clone(),
+    };
+    let node = compiler.compile_selected_host_region(
+        source,
+        &claim,
+        &nxrt_executor::WeightStoreInitializerResolver(weights),
+    )?;
+    if !node.has_runtime_artifact()
+        || !node
+            .inputs()
+            .iter()
+            .copied()
+            .eq(claim.input_values.iter().copied().map(Some))
+        || !node
+            .outputs()
+            .iter()
+            .copied()
+            .eq(claim.output_values.iter().copied().map(Some))
+    {
+        return Err(SessionError::Internal(format!(
+            "provider '{}' compiled a Host region without its exact ordered ports and runtime artifact; recompile the selected offer unchanged",
+            provider.name(),
+        )));
+    }
+    if provider.executor_kernel_scope(&node) == ExecutorKernelScope::Required {
+        return Err(SessionError::HeterogeneousExecutionUnsupported {
+            placement_summary: format!(
+                "compiled Host region on '{}' requires an executor artifact scope; mixed Host regions must compile without a separate scope",
+                provider.name(),
+            ),
+        });
+    }
+    if graph.opset_import(node.domain()).is_none() {
+        let opset = node.local_opset().ok_or_else(|| {
+            SessionError::Internal(format!(
+                "provider '{}' compiled a Host region in domain '{}' without an opset; set the artifact node's local opset",
+                provider.name(), node.domain(),
+            ))
+        })?;
+        graph.set_opset_import(node.domain(), opset);
+    }
+    let boundary: HashSet<_> = partition.outputs.iter().copied().collect();
+    graph.replace_node_groups(vec![(partition.nodes.clone(), node)], &boundary);
+    let input_feeds: Vec<_> = partition
+        .inputs
+        .iter()
+        .copied()
+        .filter(|value| !source.is_initializer(*value))
+        .map(|value| (value, subgraph_value_name(value)))
+        .collect();
+    graph.set_inputs(input_feeds.iter().map(|(value, _)| *value).collect());
+    for &value in partition.inputs.iter().chain(&partition.outputs) {
+        graph
+            .value_mut(value)
+            .set_name(Some(subgraph_value_name(value)));
+    }
+    Ok(SubgraphExtraction {
+        graph,
+        input_feeds,
+        output_values: partition.outputs.clone(),
+    })
+}
+
 struct ResidentValue {
     dtype: DataType,
     shape: Vec<usize>,
@@ -1052,10 +1205,19 @@ impl HeterogeneousExecutor {
             .map(|slot| (slot.ep, Arc::clone(&slot.provider)))
             .collect();
 
-        // Validate every concrete kernel before building or running a partition.
+        // Validate every extracted leaf before building or running a partition.
         // This is also the first-slice alias gate: a kernel that may return a
         // zero-copy view cannot target independently owned boundary storage.
+        let compiled_nodes: HashSet<_> = plan
+            .partitions
+            .iter()
+            .filter(|part| part.execution == PartitionExecution::CompiledHost)
+            .flat_map(|part| part.nodes.iter().copied())
+            .collect();
         for (&node_id, &ep) in &plan.node_placement {
+            if compiled_nodes.contains(&node_id) {
+                continue;
+            }
             let node = graph.node(node_id);
             let provider = provider_by_ep.get(&ep).ok_or_else(|| {
                 SessionError::Internal(format!(
@@ -1161,19 +1323,29 @@ impl HeterogeneousExecutor {
                     partition.ep.0
                 ))
             })?;
-            let extraction = extract_subgraph(&graph, partition);
+            let extraction = match partition.execution {
+                PartitionExecution::Extracted => extract_subgraph(&graph, partition),
+                PartitionExecution::CompiledHost => {
+                    extract_compiled_host_region(&graph, partition, provider.as_ref(), weights)?
+                }
+            };
             let executor = crate::session_build::build_with_policy_and_mode_and_shared_weights(
                 extraction.graph,
                 Arc::clone(weights),
                 Arc::clone(provider),
                 crate::SessionRuntimePolicy::default()
-                    .with_require_cuda(provider.device_type() == DeviceType::Cuda)
+                    .with_require_cuda(partition.execution == PartitionExecution::Extracted
+                        && provider.device_type() == DeviceType::Cuda)
                     .with_log_growing_symbols(log_growing_symbols),
                 preparation,
                 false,
                 providers
                     .iter()
-                    .find(|entry| entry.provider.device_type() == DeviceType::Cpu)
+                    .find(|entry| {
+                        entry.provider.device_type() == DeviceType::Cpu
+                            && (compiled_nodes.is_empty()
+                                || entry.provider.host_region_compiler().is_none())
+                    })
                     .map(|entry| Arc::clone(&entry.provider)),
                 execution_resources.clone(),
                 limits,
