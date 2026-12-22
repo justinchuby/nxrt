@@ -482,29 +482,14 @@ fn unit_layer_normalize(
         )));
     }
     if dtype == DataType::Float32 {
-        op.onnx(
-            "LayerNormalization",
-            &[Input::Value(&input), Input::F32(1.)],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(epsilon)),
-            ],
-        )
-    } else {
-        let unit = op.onnx(
-            "Cast",
-            &[Input::F32(1.)],
-            &[("to", Attribute::Int(dtype.to_onnx() as i64))],
-        )?;
-        op.onnx(
-            "LayerNormalization",
-            &[Input::Value(&input), Input::Value(&unit)],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(epsilon)),
-            ],
-        )
+        return functional::layer_norm_last_axis(op, &input, Input::F32(1.), None, epsilon);
     }
+    let unit = op.onnx(
+        "Cast",
+        &[Input::F32(1.)],
+        &[("to", Attribute::Int(dtype.to_onnx() as i64))],
+    )?;
+    functional::layer_norm_last_axis(op, &input, (&unit).into(), None, epsilon)
 }
 impl Module for LayerNorm {
     type Inputs = Value;
@@ -519,18 +504,7 @@ impl Module for LayerNorm {
             .as_ref()
             .map(|b| read_parameter(op, b, self.dtype))
             .transpose()?;
-        op.onnx(
-            "LayerNormalization",
-            &[
-                Input::Value(&input),
-                Input::Value(&scale),
-                bias.as_ref().map_or(Input::Missing, Input::Value),
-            ],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(self.epsilon)),
-            ],
-        )
+        functional::layer_norm_last_axis(op, &input, (&scale).into(), bias.as_ref(), self.epsilon)
     }
 }
 

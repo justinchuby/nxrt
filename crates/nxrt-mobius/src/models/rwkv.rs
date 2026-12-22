@@ -10,6 +10,7 @@ use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Operator, Parameter, Value},
     component::{LinearWeights, TensorBinding},
+    functional,
     nn::{Activation, LayerNorm, Linear, RmsNorm, read_parameter, read_parameter_rows},
     state::{StateNames, coalesce_group},
 };
@@ -296,13 +297,12 @@ impl RwkvDecoder {
         );
         let ones_v = op.constant(&ones)?;
         let zeros_v = op.constant(&zeros)?;
-        let normed = op.onnx(
-            "LayerNormalization",
-            &[(&grouped).into(), (&ones_v).into(), (&zeros_v).into()],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(64e-5)),
-            ],
+        let normed = functional::layer_norm_last_axis(
+            op,
+            &grouped,
+            (&ones_v).into(),
+            Some(&zeros_v),
+            64e-5,
         )?;
         let flat = op.reshape_to(&normed, &[0, 0, (heads * head_size) as i64])?;
         let w = self.read_1d(op, ln_w)?;
