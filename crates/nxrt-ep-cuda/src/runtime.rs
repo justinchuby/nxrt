@@ -67,7 +67,7 @@ use crate::dynamic_library::{CudaLibrary, require, wheel_cuda_include_paths};
 use crate::error::{driver_err, nvrtc_err};
 #[cfg(feature = "gpu-tests")]
 pub use crate::graph::CapturedGraphBenchmark;
-use crate::graph::{CaptureCompletion, CaptureFinish, CudaGraphLifecycle, RecordedCudaExecutable};
+use crate::graph::{CaptureCompletion, CaptureFinish, CudaGraphLifecycle, RecordedCudaSegments};
 use crate::kernel_cache;
 use nxrt_cuda_memory::capture_gate;
 
@@ -970,13 +970,80 @@ impl RawCudaFunction {
 
 /// A retired-on-drop executable with its originating runtime and pins.
 pub(crate) struct CudaRecordedGraph {
-    executable: RecordedCudaExecutable,
+    segments: RecordedCudaSegments,
     _runtime: Arc<CudaRuntime>,
 }
 
 impl CudaRecordedGraph {
     pub(crate) fn replay(&self) -> Result<()> {
-        self.executable.replay()
+        if self.segments.len() != 1 {
+            return Err(EpError::KernelFailed(format!(
+                "CUDA whole-graph replay requires one segment, got {}; replay segments around their eager work",
+                self.segments.len()
+            )));
+        }
+        self.replay_segment(0)
+    }
+
+    pub(crate) fn replay_segment(&self, index: usize) -> Result<()> {
+        self.segments.replay_segment(index)
+    }
+}
+
+/// Owns an unpublished capture across multiple segments on one runtime.
+/// The caller controls where eager work occurs and how completed segments launch.
+pub(crate) struct DetachedGraphRecorder {
+    graph: Option<CudaGraphLifecycle>,
+    continuation: Option<DeviceGraphToken>,
+    runtime: Arc<CudaRuntime>,
+}
+
+impl DetachedGraphRecorder {
+    pub(crate) fn record_segment(
+        &mut self,
+        resources: Vec<DeviceGraphResource>,
+        record: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let graph = self.graph.as_ref().ok_or_else(|| {
+            EpError::KernelFailed(
+                "CUDA detached recorder previously failed; start a new recording".into(),
+            )
+        })?;
+        let token = self
+            .runtime
+            .begin_registered_capture(resources, |resources| {
+                graph.begin(self.continuation, resources)
+            })?;
+        let mut pending = PendingGraphRecording(Some(ActiveGraphRecording {
+            // Once capture starts, a failed segment discards the entire sequence.
+            graph: self.graph.take().expect("active detached recorder"),
+            token,
+            runtime: Arc::clone(&self.runtime),
+        }));
+        if let Err(error) = record() {
+            return match pending.abort() {
+                Ok(()) => Err(error),
+                Err(abort) => Err(EpError::KernelFailed(format!(
+                    "CUDA detached segment recording failed: {error}; abort also failed: {abort}"
+                ))),
+            };
+        }
+        let recording = pending.finish()?;
+        self.continuation = Some(recording.token);
+        self.graph = Some(recording.graph);
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<CudaRecordedGraph> {
+        let (Some(graph), Some(token)) = (self.graph, self.continuation) else {
+            return Err(EpError::KernelFailed(
+                "CUDA detached recorder has no complete segments to publish; record the entire graph first".into(),
+            ));
+        };
+        Ok(CudaRecordedGraph {
+            segments: graph.into_recorded_segments(token)?,
+            _runtime: self.runtime,
+        })
     }
 }
 
@@ -989,22 +1056,14 @@ struct ActiveGraphRecording {
 struct PendingGraphRecording(Option<ActiveGraphRecording>);
 
 impl PendingGraphRecording {
-    fn finish(mut self) -> Result<CudaRecordedGraph> {
+    fn finish(mut self) -> Result<ActiveGraphRecording> {
         let recording = self.0.as_ref().expect("active graph recording");
         let completion = recording
             .graph
             .finish(recording.token, CaptureFinish::Install)?;
-        let ActiveGraphRecording {
-            graph,
-            token,
-            runtime,
-        } = self.0.take().expect("settled graph recording");
-        runtime.complete_registered_capture(completion)?;
-        let executable = graph.into_single_executable(token)?;
-        Ok(CudaRecordedGraph {
-            executable,
-            _runtime: runtime,
-        })
+        let recording = self.0.take().expect("settled graph recording");
+        recording.runtime.complete_registered_capture(completion)?;
+        Ok(recording)
     }
 
     fn abort(&mut self) -> Result<()> {
@@ -2508,27 +2567,22 @@ impl CudaRuntime {
         resources: Vec<DeviceGraphResource>,
         record: impl FnOnce() -> Result<()>,
     ) -> Result<CudaRecordedGraph> {
+        let mut recorder = self.detached_graph_recorder();
+        recorder.record_segment(resources, record)?;
+        recorder.finish()
+    }
+
+    pub(crate) fn detached_graph_recorder(self: &Arc<Self>) -> DetachedGraphRecorder {
         let graph = CudaGraphLifecycle::new(
             self.stream.clone(),
             DeviceGraphOwner::new(),
             DeviceGraphSlot::Primary,
         );
-        let token =
-            self.begin_registered_capture(resources, |resources| graph.begin(None, resources))?;
-        let mut pending = PendingGraphRecording(Some(ActiveGraphRecording {
-            graph,
-            token,
+        DetachedGraphRecorder {
+            graph: Some(graph),
+            continuation: None,
             runtime: Arc::clone(self),
-        }));
-        if let Err(error) = record() {
-            return match pending.abort() {
-                Ok(()) => Err(error),
-                Err(abort) => Err(EpError::KernelFailed(format!(
-                    "CUDA fixed replay recording failed: {error}; abort also failed: {abort}"
-                ))),
-            };
         }
-        pending.finish()
     }
 
     fn begin_owned_graph_capture_pinned(

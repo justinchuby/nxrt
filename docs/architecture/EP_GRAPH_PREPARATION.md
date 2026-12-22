@@ -181,6 +181,10 @@ for a slot-scoped backend.
 Configured CUDA fixed-pair replay owns its native executable with the
 recording, not in a provider slot registry. The host can order and drop
 independent recordings. Releasing one keeps the others and their stream valid.
+The same detached recorder can return an owning set of ordered CUDA
+segments. The caller chooses which segment to replay around eager work;
+a failed segment cannot publish a partial set. The ordinary Native
+segmented executor still uses the token interface.
 The executable keeps both the binding-issued workspace view and its backing
 owner, releasing the view first after stream completion.
 The host leaves a failed capture attempt armed until the backend confirms
