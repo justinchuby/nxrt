@@ -1,7 +1,7 @@
 use super::{super::device_submission::ActiveIndexSeal, *};
 use crate::device_recording::{
-    PairedRecurrentRouteV1, REPLAY_INDEX_LIMIT, RecurrentReplaceRouteV1, ReplayIndexSeal,
-    ReplayIndexSpec, ReplayScratchSpec, ReplayStatePair, ReplaySubmission,
+    PairedRecurrentRouteV1, REPLAY_INDEX_LIMIT, RecurrentFfnRouteV1, RecurrentReplaceRouteV1,
+    ReplayIndexSeal, ReplayIndexSpec, ReplayScratchSpec, ReplayStatePair, ReplaySubmission,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -89,6 +89,7 @@ struct TypedScratch {
     dtype: DataType,
     trailing_width: usize,
     paired: Option<(PairedRecurrentRouteV1, usize)>,
+    corridor_width: Option<usize>,
 }
 
 impl TypedScratch {
@@ -107,6 +108,13 @@ impl TypedScratch {
             }
             route.workspace(rows).and_then(|shapes| shapes.into_iter().nth(slot))
                 .ok_or_else(|| kernel_error("paired recurrent workspace extent is not addressable; reduce logical row capacity"))?
+        } else if let Some(width) = self.corridor_width {
+            let &[1, rows, _] = input.shape.as_slice() else {
+                return Err(kernel_error(
+                    "closed recurrent/FFN scratch needs symbolic activation rows",
+                ));
+            };
+            vec![1, rows, width]
         } else {
             let mut shape = input.shape.clone();
             if self.trailing_width != 0 {
@@ -197,6 +205,7 @@ struct ReplayLayout {
     carry: Vec<Option<usize>>,
     fixed: Option<FixedPairLayout>,
     replace: Option<RecurrentReplaceLayout>,
+    corridor_alignment: usize,
 }
 
 struct RecurrentReplaceLayout {
@@ -303,6 +312,7 @@ impl ReplayLayout {
             carry,
             fixed: None,
             replace: None,
+            corridor_alignment: 1,
         })
     }
 
@@ -925,7 +935,124 @@ pub(in crate::abi) fn prepare_paired_recurrent(
             dtype: DataType::Float32,
             trailing_width: 0,
             paired: Some((route, slot)),
+            corridor_width: None,
         })
+        .collect();
+    prepare_layout(
+        shared,
+        host_slots,
+        layout,
+        scratch,
+        [None; REPLAY_INDEX_LIMIT],
+        ReplayMode::Turn { backing_limit },
+    )
+}
+
+type QueryRecurrentFfnV1 =
+    unsafe extern "C" fn(*const ort::OrtNodeComputeInfo, *mut RecurrentFfnRouteV1) -> u8;
+
+pub(in crate::abi) fn prepare_recurrent_ffn(
+    shared: &Arc<PluginKernelShared>,
+    host_slots: &[usize],
+    maximum_extents: &HashMap<SymbolId, usize>,
+    authored: &[AuthoredRecurrentReplace<'_>; 2],
+    backing_limit: usize,
+) -> Result<PreparedDeviceReplay> {
+    require_replay_partition(shared)?;
+    let refused = || {
+        kernel_error(
+            "compiled Device image does not authorize the exact closed recurrent/FFN replay",
+        )
+    };
+    // SAFETY: the distinct versioned export and the opaque ComputeInfo are
+    // pinned to the same image. Never substitute either previous query.
+    let query = unsafe {
+        shared
+            .runtime
+            .lib
+            .library()
+            .get::<QueryRecurrentFfnV1>(b"nxrt_query_recurrent_ffn_device_v1\0")
+    }
+    .map_err(|_| refused())?;
+    let mut route = RecurrentFfnRouteV1::default();
+    // SAFETY: writable storage for precisely one descriptor in this version.
+    if unsafe { query(shared.info, &mut route) } != 1 {
+        return Err(refused());
+    }
+    let Some(DeviceContract::Explicit(template)) = shared.device_contract.as_ref() else {
+        return Err(refused());
+    };
+    let [x, _, _] = template.inputs.as_slice() else {
+        return Err(refused());
+    };
+    let [normalized, skip, _, _] = template.outputs.as_slice() else {
+        return Err(refused());
+    };
+    let &[Dim::Static(1), Dim::Symbolic(rows), Dim::Static(hidden)] = x.dims.as_slice() else {
+        return Err(refused());
+    };
+    let paired = route.paired;
+    if host_slots != [0, 1]
+        || x.dtype != DataType::Float32
+        || hidden != paired.hidden
+        || [normalized, skip]
+            .into_iter()
+            .any(|output| output.dtype != x.dtype || output.dims != x.dims)
+        || maximum_extents.len() != 1
+        || maximum_extents
+            .get(&rows)
+            .and_then(|&extent| paired.workspace(extent))
+            .is_none()
+    {
+        return Err(refused());
+    }
+    let widths = route.routed_widths().ok_or_else(refused)?;
+    require_typed_replace(
+        template,
+        &authored[0],
+        ReplayStatePair {
+            past: 1,
+            present: 2,
+        },
+        RecurrentReplaceRole::ConvolutionHistory,
+        &[1, paired.channels, paired.history],
+    )?;
+    require_typed_replace(
+        template,
+        &authored[1],
+        ReplayStatePair {
+            past: 2,
+            present: 3,
+        },
+        RecurrentReplaceRole::GatedDeltaMatrix,
+        &[1, paired.heads, paired.head_width, paired.head_width],
+    )?;
+    let empty_output = (paired.history == 0).then_some(2);
+    let capacity = template.resolve_boundary(maximum_extents, true, empty_output)?;
+    let mut layout = ReplayLayout::new(capacity, &[(1, 2), (2, 3)], host_slots)?;
+    layout.replace = Some(RecurrentReplaceLayout { empty_output });
+    layout.corridor_alignment = PairedRecurrentRouteV1::ALIGNMENT;
+    let routed = |width| TypedScratch {
+        source: 0,
+        dtype: DataType::Float32,
+        trailing_width: 0,
+        paired: None,
+        corridor_width: Some(width),
+    };
+    let scratch = widths[..2]
+        .iter()
+        .copied()
+        .map(routed)
+        .chain(
+            (0..PairedRecurrentRouteV1::RANGES).map(|slot| TypedScratch {
+                source: 0,
+                dtype: DataType::Float32,
+                trailing_width: 0,
+                paired: Some((paired, slot)),
+                corridor_width: None,
+            }),
+        )
+        .chain(widths[2..].iter().copied().map(routed))
         .collect();
     prepare_layout(
         shared,
@@ -1224,7 +1351,7 @@ fn resolve_compact_layout(
             .filter(|dtype| dtype.byte_size() != 0 && !matches!(dtype, DataType::Undefined | DataType::String));
         match dtype {
             Some(dtype) if spec.slot == order
-                && layout.carry.get(spec.source_input) == Some(&None) =>                 Ok(TypedScratch { source: spec.source_input, dtype, trailing_width: spec.trailing_width, paired: None }),
+                && layout.carry.get(spec.source_input) == Some(&None) =>                 Ok(TypedScratch { source: spec.source_input, dtype, trailing_width: spec.trailing_width, paired: None, corridor_width: None }),
             _ => Err(kernel_error(format!(
                 "invalid retained scratch descriptor {spec:?}; use the complete ordered typed route sized from its non-carried source inputs"
             ))),
@@ -1286,6 +1413,7 @@ struct ReplayBacking<'a> {
     inputs: Vec<Option<&'a TensorSpec>>,
     outputs: Vec<&'a TensorSpec>,
     scratch: Vec<TensorSpec>,
+    alignment: usize,
 }
 
 fn resolve_backing<'a>(
@@ -1322,13 +1450,45 @@ fn resolve_backing<'a>(
         inputs,
         outputs,
         scratch: capacity,
+        alignment: layout.corridor_alignment,
     })
 }
 
 impl ReplayBacking<'_> {
     fn turn_bytes(&self, mode: ReplayMode) -> Result<usize> {
-        replay_backing_bytes(&self.inputs, &self.outputs, &self.scratch, mode.banks())
-            .ok_or_else(|| kernel_error("retained turn backing size is unrepresentable; choose smaller logical ceilings"))
+        let invalid = || {
+            kernel_error(
+                "retained turn backing size is unrepresentable; choose smaller logical ceilings",
+            )
+        };
+        if self.alignment == 1 {
+            return replay_backing_bytes(&self.inputs, &self.outputs, &self.scratch, mode.banks())
+                .ok_or_else(invalid);
+        }
+        let add = |acc: usize, s: &TensorSpec| {
+            acc.checked_add(
+                s.len
+                    .max(s.dtype.byte_size())
+                    .checked_next_multiple_of(self.alignment)?,
+            )
+        };
+        let inputs = self
+            .inputs
+            .iter()
+            .flatten()
+            .copied()
+            .try_fold(0, add)
+            .ok_or_else(invalid)?;
+        let bank = self
+            .outputs
+            .iter()
+            .copied()
+            .chain(&self.scratch)
+            .try_fold(0, add)
+            .ok_or_else(invalid)?;
+        bank.checked_mul(mode.banks())
+            .and_then(|b| b.checked_add(inputs))
+            .ok_or_else(invalid)
     }
 }
 
@@ -1380,6 +1540,7 @@ fn prepare_layout(
         inputs,
         outputs,
         scratch: capacity,
+        ..
     } = backing;
     let _transaction = available(boundary)?;
     let stream = InvocationStream::create(runtime, boundary)?.ok_or_else(|| {
@@ -1429,6 +1590,26 @@ fn prepare_layout(
     let banks = (0..mode.banks())
         .map(|offset| bank(slot + offset as u64))
         .collect::<Result<Vec<_>>>()?;
+    if layout.corridor_alignment != 1
+        && inputs
+            .iter()
+            .flatten()
+            .chain(
+                banks
+                    .iter()
+                    .flat_map(|bank| bank.outputs.iter().chain(&bank.scratch)),
+            )
+            .any(|buffer| {
+                !buffer
+                    .token
+                    .addr()
+                    .is_multiple_of(layout.corridor_alignment)
+            })
+    {
+        return Err(kernel_error(
+            "closed recurrent/FFN backing lacks its certified 64-byte alignment",
+        ));
+    }
     if layout.fixed.is_some() {
         check_fixed_backing(
             inputs

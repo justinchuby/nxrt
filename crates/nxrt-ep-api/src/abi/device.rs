@@ -477,7 +477,9 @@ pub use replay::{
     PreparedDeviceReplay, PreparedDeviceReplayTurn, RecurrentReplaceRole,
 };
 pub(super) use replay::{ReplayMode, prepare_replay};
-pub(super) use replay::{prepare_paired_recurrent, prepare_recurrent_replace};
+pub(super) use replay::{
+    prepare_paired_recurrent, prepare_recurrent_ffn, prepare_recurrent_replace,
+};
 
 /// An opaque, completed allocation from a Native plugin invocation.
 /// It is thread-local and can only be rebound to its originating runtime.
