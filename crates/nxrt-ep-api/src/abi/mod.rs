@@ -1579,6 +1579,70 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         Self { view }
     }
 
+    /// Validate the complete boundary of a source offer without changing its
+    /// ordered ports. The mixed Host executor requires initializer inputs to
+    /// remain in the extraction boundary.
+    pub fn closed_source_ports(&self, claim: &crate::SourceRegionClaim) -> bool {
+        if claim.validate_source_ids(self.view.graph()).is_err() {
+            return false;
+        }
+        let Some(nodes) = claim
+            .node_ids
+            .iter()
+            .map(|&id| self.view.node_index(id))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let members: HashSet<_> = nodes.iter().copied().collect();
+        let required = crate::SourceRegionClaim::from_membership(self.view, &nodes, |node| {
+            members.contains(&node)
+        });
+        let inputs: HashSet<_> = claim.input_values.iter().copied().collect();
+        let outputs: HashSet<_> = claim.output_values.iter().copied().collect();
+        inputs.len() == required.input_values.len()
+            && required
+                .input_values
+                .iter()
+                .all(|input| inputs.contains(input))
+            && required
+                .output_values
+                .iter()
+                .all(|output| outputs.contains(output))
+    }
+
+    /// Check a partial cover by contracting each whole region; uncovered
+    /// source nodes stay singleton vertices until a later offer owns them.
+    pub fn source_regions_are_schedulable<'regions>(
+        &self,
+        regions: impl IntoIterator<Item = &'regions [NodeId]>,
+    ) -> bool {
+        let count = self.view.nodes().len();
+        let mut membership = vec![false; count];
+        let mut partitions = UnionFind::new(count);
+        let mut contracted = false;
+        for region in regions {
+            let Some((first, rest)) = region.split_first() else {
+                return false;
+            };
+            let mut include = |id| {
+                let index = self.view.node_index(id)?.as_usize();
+                (!std::mem::replace(&mut membership[index], true)).then_some(index)
+            };
+            let Some(first) = include(*first) else {
+                return false;
+            };
+            for &id in rest {
+                let Some(index) = include(id) else {
+                    return false;
+                };
+                partitions.union(first, index);
+                contracted = true;
+            }
+        }
+        !contracted || CondensedDag::from_partitions(self.view, partitions).is_some()
+    }
+
     /// Ask a native Rust EP which subgraphs it can handle.
     ///
     /// Supported nodes are fused into deterministic, **convex** partitions.

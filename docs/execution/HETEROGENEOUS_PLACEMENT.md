@@ -55,8 +55,13 @@ whole offers from providers exposing a Host region compiler, then uses ordinary
 leaf providers for the remaining nodes. It validates the full source cover
 before execution. The mixed executor confirms each selected offer against
 discovery before compiling it, then runs the artifact through the same
-partition executor and transfer plan. Automatic priority and cost-aware
-discovery do not use this path yet.
+partition executor and transfer plan. Call `hetero::plan_with_host_region_discovery`
+to select whole Host offers in provider priority order instead of supplying
+them explicitly. Discovery uses the original static graph and its weight store,
+without expanding model-local functions. The first compatible offer wins;
+missing boundary ports, overlaps, and cycles leave the affected nodes eligible
+for later offers or leaf providers.
+Default session selection and cost-aware discovery do not use this path yet.
 
 ### Supported graph subset
 

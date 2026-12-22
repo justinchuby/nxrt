@@ -829,6 +829,52 @@ fn priority_offers_preserve_earlier_regions_without_closing_a_cycle() {
     );
     assert_eq!(plan.partitions[1].inputs, [x, b]);
     assert_eq!(plan.partitions[1].outputs, [a, sum]);
+
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let view = OrtGraphView::new(&view);
+    let offers = [
+        SourceRegionClaim {
+            node_ids: vec![neg, mul],
+            input_values: vec![x, a],
+            output_values: vec![b, product],
+        },
+        SourceRegionClaim {
+            node_ids: vec![neg],
+            input_values: Vec::new(),
+            output_values: vec![b],
+        },
+        SourceRegionClaim {
+            node_ids: vec![neg],
+            input_values: vec![x],
+            output_values: Vec::new(),
+        },
+        SourceRegionClaim {
+            node_ids: vec![neg],
+            input_values: vec![x],
+            output_values: vec![b],
+        },
+        SourceRegionClaim {
+            node_ids: vec![mul],
+            input_values: vec![a, b],
+            output_values: vec![product],
+        },
+    ];
+    let selected = select_host_offers(
+        &view,
+        &plan.partitions[1..2],
+        &HashSet::from([relu, add]),
+        &offers,
+    );
+    assert_eq!(
+        selected
+            .iter()
+            .map(|offer| offer.node_ids.as_slice())
+            .collect::<Vec<_>>(),
+        [&[neg][..], &[mul][..]],
+    );
+    assert_eq!(selected[0].output_values, [b]);
+
     let tensor = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     let inputs = [("x", &tensor)];
     let expected = reference(&graph, &inputs);
