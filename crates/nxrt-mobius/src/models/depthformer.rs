@@ -8,7 +8,7 @@ use crate::{
 };
 use nxrt_ir::{Attribute, DataType};
 
-pub(crate) struct Depthformer {
+pub struct Depthformer {
     pub codebooks: usize,
     pub vocabulary: usize,
     pub hidden: usize,
@@ -33,7 +33,7 @@ pub struct BuiltDepthformer {
 }
 
 impl Depthformer {
-    pub(crate) fn build(&self, limits: Limits) -> Result<BuiltDepthformer> {
+    pub fn build(&self, limits: Limits) -> Result<BuiltDepthformer> {
         let offsets: Vec<_> = (0..self.codebooks)
             .map(|i| (i * self.vocabulary) as i64)
             .collect();

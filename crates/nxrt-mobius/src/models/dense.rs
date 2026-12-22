@@ -102,7 +102,7 @@ pub enum QueryKeyNorm {
     },
 }
 #[derive(Clone, Debug)]
-pub(crate) enum SingleHeadLayerNorm {
+pub enum SingleHeadLayerNorm {
     Query { scale: String, epsilon: f32 },
     Key { scale: String, epsilon: f32 },
 }
@@ -179,7 +179,7 @@ pub enum XIeluAlphaSource {
     Scalar(f32),
 }
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) enum LayerRotary {
+pub enum LayerRotary {
     #[default]
     Default,
     /// Disable RoPE on this layer (NoPE layers: Cohere2, SmolLM3, Llama4, Exaone4).
@@ -192,12 +192,12 @@ pub(crate) enum LayerRotary {
     },
 }
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct AttentionTempTuning {
+pub struct AttentionTempTuning {
     pub scale: f32,
     pub floor_scale: f32,
 }
 #[derive(Clone, Debug, Default)]
-pub(crate) struct LayerAttentionExtensions {
+pub struct LayerAttentionExtensions {
     pub rotary: LayerRotary,
     pub temp_tuning: Option<AttentionTempTuning>,
     pub post_rotary_qk_norm_epsilon: Option<f32>,
@@ -211,7 +211,7 @@ pub(crate) struct LayerAttentionExtensions {
     pub attn_gate: Option<LinearWeights>,
 }
 #[derive(Clone, Debug, Default)]
-pub(crate) struct DenseModelExtensions {
+pub struct DenseModelExtensions {
     pub embedding_norm: Option<NormalizationWeights>,
 }
 #[derive(Clone, Debug)]
@@ -585,7 +585,7 @@ fn validate_norm_bias(
     }
     Ok(())
 }
-pub(crate) fn source_projection(
+pub fn source_projection(
     tensors: &BTreeMap<String, TensorBinding>,
     weights: &QkvWeights,
     used: &mut BTreeSet<String>,
@@ -953,7 +953,7 @@ pub fn resolve(
         BTreeMap::new(),
     )
 }
-pub(crate) fn resolve_with_single_head_layer_norms(
+pub fn resolve_with_single_head_layer_norms(
     def: DenseDefinition,
     max_layers: usize,
     max_tensors: usize,
@@ -967,7 +967,7 @@ pub(crate) fn resolve_with_single_head_layer_norms(
         BTreeMap::new(),
     )
 }
-pub(crate) fn resolve_with_extensions(
+pub fn resolve_with_extensions(
     def: DenseDefinition,
     max_layers: usize,
     max_tensors: usize,
@@ -983,7 +983,7 @@ pub(crate) fn resolve_with_extensions(
         DenseModelExtensions::default(),
     )
 }
-pub(crate) fn resolve_with_model_extensions(
+pub fn resolve_with_model_extensions(
     def: DenseDefinition,
     max_layers: usize,
     max_tensors: usize,
@@ -1706,7 +1706,7 @@ fn affine(c: &ResolvedDenseModel, binding: &LinearWeights) -> Result<Linear> {
     )
 }
 #[derive(Clone)]
-pub(crate) struct Rotary {
+pub struct Rotary {
     frequencies: TensorData,
     factors: Option<Parameter>,
     cos_sin_scale: f32,
@@ -1716,7 +1716,7 @@ pub(crate) struct Rotary {
     sections: Option<[usize; 3]>,
 }
 impl Rotary {
-    pub(crate) fn new(
+    pub fn new(
         width: usize,
         base: f64,
         scale: f32,
@@ -2863,7 +2863,7 @@ impl DenseDecoder {
         self.max_sequence_length
     }
 
-    pub(crate) fn set_rotary_sections(&mut self, sections: [usize; 3]) -> Result<()> {
+    pub fn set_rotary_sections(&mut self, sections: [usize; 3]) -> Result<()> {
         require(
             "MRoPE position contract",
             self.learned_position.is_none() && !self.position_history && !self.blocks.is_empty(),
@@ -2906,7 +2906,7 @@ impl DenseDecoder {
     }
     /// Declared original factor roles; executable GGUF admission scans these
     /// against its canonical complete source group before graph publication.
-    pub(crate) fn rotary_factor_bindings(&self) -> Vec<&TensorBinding> {
+    pub fn rotary_factor_bindings(&self) -> Vec<&TensorBinding> {
         let mut bindings = Vec::new();
         for block in &self.blocks {
             if let AttentionModule::Causal(causal) = &block.attention
@@ -3314,7 +3314,7 @@ impl Module for DenseForward<'_> {
 }
 
 impl DenseDecoder {
-    pub(crate) fn is_dense_causal(&self) -> bool {
+    pub fn is_dense_causal(&self) -> bool {
         !self.blocks.is_empty()
             && self.blocks.iter().all(|block| {
                 matches!(block.attention, AttentionModule::Causal(_))
@@ -3587,6 +3587,16 @@ impl CausalLMTask {
         )
         .map(|(model, _)| model)
     }
+    /// Build fixed-capacity attention, returning graph-local post-block residuals.
+    pub fn build_fixed_with_residuals(
+        self,
+        module: &DenseDecoder,
+        limits: Limits,
+        logits_indices: Option<&str>,
+    ) -> Result<(BuiltModel, Vec<nxrt_ir::ValueId>)> {
+        self.build_profile(module, limits, logits_indices, None, true)
+    }
+
     pub(crate) fn build_profile(
         self,
         module: &DenseDecoder,

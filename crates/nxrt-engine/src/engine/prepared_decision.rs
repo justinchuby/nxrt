@@ -10,12 +10,12 @@ use nxrt_metadata::{
     DecisionInputPolicy, DecisionInstructions, DecisionLegend, DecisionOrder, DecisionScore,
     DecisionVariants, InferenceMetadata,
 };
-use nxrt_mobius::gguf::{
+use nxrt_mobius::models::decision::DecisionHeadSpec;
+use nxrt_model_io::{TokenizationOptions, Tokenizer};
+use onnx_gguf_importer::{
     ResolvedDecoder,
     decision::{DecisionGgufConfig, DecisionGgufType},
 };
-use nxrt_mobius::models::decision::DecisionHeadSpec;
-use nxrt_model_io::{TokenizationOptions, Tokenizer};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
 
@@ -490,14 +490,14 @@ mod tests {
     mod qwen35_src {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../nxrt-mobius/tests/support/qwen35_fixture.rs"
+            "/../onnx-gguf-importer/tests/support/qwen35_fixture.rs"
         ));
     }
 
     mod test_wire {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../nxrt-mobius/tests/support/build_gguf_lora.rs"
+            "/../onnx-gguf-importer/tests/support/build_gguf_lora.rs"
         ));
     }
 

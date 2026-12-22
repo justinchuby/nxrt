@@ -2,7 +2,7 @@
 mod bare_lora_wire {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/build_gguf_lora.rs"
+        "/../onnx-gguf-importer/tests/support/build_gguf_lora.rs"
     ));
 }
 fn gguf_q_lora_factors(target: &str, outputs: usize) -> (Vec<u8>, Vec<f32>, Vec<f32>) {
@@ -269,9 +269,9 @@ fn original_gguf_scope_refuses_existing_generated_linear_initializer_physical_fa
         || Ok(()),
     )
     .unwrap();
-    let mut built = nxrt_mobius::gguf::build(
+    let mut built = onnx_gguf_importer::build(
         &admitted_group,
-        nxrt_mobius::gguf::BuildOptions {
+        onnx_gguf_importer::BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit: None,
             max_layers: 16,

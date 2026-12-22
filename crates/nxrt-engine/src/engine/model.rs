@@ -746,8 +746,9 @@ impl Engine {
                 }
             }
             if !verify_k_candidates.is_empty() && native.has_verify_trajectories() {
-                let max_verify_rows = (nxrt_mobius::gguf::MAX_VERIFY_TRAJECTORY_STEPS as usize)
-                    .min(max_ctx.saturating_sub(32));
+                let max_verify_rows =
+                    (nxrt_mobius::models::hybrid_causal::MAX_VERIFY_TRAJECTORY_STEPS as usize)
+                        .min(max_ctx.saturating_sub(32));
                 if max_verify_rows >= 2 {
                     let mut verify_widths = Vec::new();
                     for k in &verify_k_candidates {

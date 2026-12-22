@@ -834,7 +834,7 @@ impl AudioMmprojModel {
         self.build_with_frames(limits, None)
     }
 
-    pub(crate) fn build_with_frames(
+    pub fn build_with_frames(
         &self,
         limits: Limits,
         mel_frames: Option<usize>,

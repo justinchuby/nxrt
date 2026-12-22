@@ -56,7 +56,7 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
   independent test fixtures.
 - `com.microsoft` is an ingress-only legacy compatibility domain (aside from
   `com.microsoft::EPContext` as the ONNX Runtime precompiled-context
-  interchange container). Importers (`onnx-torch-importer`, `nxrt-mobius`)
+  interchange container). Importers (`onnx-torch-importer`, `onnx-gguf-importer`)
   and device-independent optimizers must not emit `com.microsoft` nodes or add/extend
   `com.microsoft` schemas. Before EP handoff, `nxrt-optimizer` lowers
   eligible `com.microsoft` operators to standard `ai.onnx` (opset 17–29) or
@@ -174,7 +174,8 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`nxrt-metadata`](../../crates/nxrt-metadata/Cargo.toml) | Metadata parsing and validation for generative ONNX models |
 | [`nxrt-minijinja`](../../crates/nxrt-minijinja/Cargo.toml) | a powerful template engine for Rust with minimal dependencies |
 | [`nxrt-minijinja-contrib`](../../crates/nxrt-minijinja-contrib/Cargo.toml) | Extra utilities for MiniJinja |
-| [`nxrt-mobius`](../../crates/nxrt-mobius/Cargo.toml) | Typed model graph construction and input frontends for Native GenAI inference |
+| [`nxrt-mobius`](../../crates/nxrt-mobius/Cargo.toml) | Source-neutral typed ONNX model graph construction |
+| [`onnx-gguf-importer`](../../crates/onnx-gguf-importer/Cargo.toml) | GGUF source roles, companion pairing, and lowering through Mobius |
 | [`nxrt-model-io`](../../crates/nxrt-model-io/Cargo.toml) | Backend-neutral model text and workflow I/O contracts |
 | [`nxrt-ort`](../../crates/nxrt-ort/Cargo.toml) | Safe Rust APIs for generative model inference with ONNX Runtime |
 | [`nxrt-api`](../../crates/nxrt-api/Cargo.toml) | Pure Rust plugin wire types and layout checks |

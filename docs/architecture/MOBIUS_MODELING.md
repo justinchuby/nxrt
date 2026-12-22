@@ -127,7 +127,7 @@ checks 15 logits/full-KV arrays over prefill and two cached steps, maximum
 absolute error `1.1920928955078125e-6`; independent NumPy supplies all 18 arrays,
 including hidden state. The same-original-GGUF Native golden test also passed
 within that historical 86-test cohort, checking all committed reference arrays. See
-[provenance](../../crates/nxrt-mobius/tests/fixtures/QWEN3MOE_PROVENANCE.md).
+[provenance](../../crates/onnx-gguf-importer/tests/fixtures/QWEN3MOE_PROVENANCE.md).
 
 The shared primitives follow pinned
 [Qwen4 modeling equations](https://github.com/huggingface/transformers/blob/08641c5b43aff7e606734299c606e3a62171bc5f/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py)
@@ -138,7 +138,7 @@ composes these modules with canonical I64/nonzero state seeds and bounded
 replacement. Separate actual Native backbone and GGUF Task exports compare all
 50 whole/chunk output arrays each against the same-source independent NumPy
 reference. The committed Task golden checks dtype, full shape and every value;
-see [provenance](../../crates/nxrt-mobius/tests/fixtures/qwen4/PROVENANCE.md).
+see [provenance](../../crates/onnx-gguf-importer/tests/fixtures/qwen4/PROVENANCE.md).
 
 Builder facts retain partially known shape vectors, integer truncating division
 and unchanged Pad axes. Query shape relations use real graph operations; no
@@ -148,7 +148,7 @@ view during computation.
 
 StarCoder2 has bounded original-GGUF Native CPU and Engine acceptance, with
 same-source HF/NumPy output/cache comparisons; see its
-[original-source receipt](../../crates/nxrt-mobius/tests/fixtures/starcoder2/receipt.json).
+[original-source receipt](../../crates/onnx-gguf-importer/tests/fixtures/starcoder2/receipt.json).
 Later merged authored-F32 contracts include
 [Phi-2 projection layouts](../validation/2026-12-05-phi2/),
 [Gemma2 and explicit configuration companions](../validation/2026-12-05-gemma2/),

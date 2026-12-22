@@ -50,16 +50,24 @@ impl Parameter {
     pub fn binding(&self) -> &TensorBinding {
         &self.0
     }
-    /// Unpacked storage has no decoding transform. Only redundant leading
-    /// singleton axes may differ from the semantic dimensions.
+    /// An unpacked logical view is an explicit row-major reshape, not a
+    /// decoding transform. The frontend selects that view before construction.
     pub(crate) fn validate_geometry(&self) -> Result<()> {
         let binding = self.binding();
-        if binding.packed_format.is_none()
-            && binding.storage_shape != binding.logical_shape
-            && !binding.has_redundant_storage_axes()
-        {
+        if binding.packed_format.is_none() && binding.storage_shape != binding.logical_shape {
+            let elements = |shape: &[usize]| {
+                shape
+                    .iter()
+                    .try_fold(1usize, |n, &axis| n.checked_mul(axis))
+            };
+            if let Some(extent) = elements(&binding.storage_shape)
+                && elements(&binding.logical_shape) == Some(extent)
+                && !binding.logical_shape.contains(&0)
+            {
+                return Ok(());
+            }
             return Err(invalid(format!(
-                "unpacked parameter {:?} declares storage shape {:?} but logical shape {:?}; use the actual source dimensions or only remove leading singleton axes",
+                "unpacked parameter {:?} declares storage shape {:?} but logical shape {:?}; use the actual dimensions or an explicit positive reshape with the same element count",
                 binding.name, binding.storage_shape, binding.logical_shape
             )));
         }
@@ -1387,9 +1395,46 @@ mod tests {
         builder.output("y", &y)?;
         let graph = builder.finish()?;
         assert_eq!(graph.ir_version, None);
-        let model = nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(&graph))?;
+        let model = nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(&graph)).unwrap();
         assert_eq!(model.ir_version, 14);
         assert_eq!(graph.opset_import(""), Some(29));
+        Ok(())
+    }
+
+    #[test]
+    fn unpacked_linear_uses_the_declared_view_without_changing_original_storage() -> Result<()> {
+        let binding = |logical_shape| TensorBinding {
+            name: "original_rows".into(),
+            storage_dtype: DataType::Float32,
+            storage_shape: vec![1, 2, 3],
+            logical_shape,
+            packed_format: None,
+        };
+        let linear =
+            crate::nn::Linear::new(Parameter::new(binding(vec![3, 2])), None, DataType::Float32)?;
+        let mut builder = builder();
+        let input = builder.input("x", DataType::Float32, vec![1.into(), 2.into()])?;
+        let output = linear.forward(&mut builder.ops(), input)?;
+        builder.output("y", &output)?;
+        let graph = builder.finish()?;
+        let weight = graph
+            .initializers()
+            .iter()
+            .find_map(|(&id, weight)| {
+                (graph.value(id).name.as_deref() == Some("original_rows")).then_some(weight)
+            })
+            .expect("original keyed initializer");
+        assert_eq!(weight.dims(), [1, 2, 3]);
+        assert!(matches!(weight, WeightRef::Unresolved { .. }));
+        assert_eq!(
+            graph.value(graph.outputs()[0]).shape(),
+            &[1.into(), 3.into()]
+        );
+
+        assert!(matches!(
+            crate::nn::Linear::new(Parameter::new(binding(vec![3, 3])), None, DataType::Float32),
+            Err(error) if error.to_string().contains("same element count")
+        ));
         Ok(())
     }
 

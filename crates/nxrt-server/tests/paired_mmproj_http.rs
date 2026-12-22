@@ -15,7 +15,7 @@ use tower::ServiceExt;
 mod oracle {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/gguf_decoder_oracle.rs"
+        "/../onnx-gguf-importer/tests/support/gguf_decoder_oracle.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -491,7 +491,8 @@ async fn native_paired_image_http_uses_real_chunks_without_vocab_marker_and_stre
         let mmproj = root.path().join("vision");
         let source = oracle::Fixture::new(4, vec![4, 4]).bare_container();
         std::fs::write(&path, &source).unwrap();
-        let original = include_bytes!("../../nxrt-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf");
+        let original =
+            include_bytes!("../../onnx-gguf-importer/tests/fixtures/clip_mlp_legacy_f32.gguf");
         std::fs::write(&mmproj, original).unwrap();
         let router = app(AppState::load_with_config(
             &path,

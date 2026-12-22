@@ -145,7 +145,7 @@ pub(super) fn application(name: &str, contract: TensorContract, media: bool) -> 
 }
 pub(super) fn attach(
     imported: &mut PreparedImport,
-    decoder: nxrt_mobius::gguf::BuiltModel,
+    decoder: nxrt_mobius::models::decoder::BuiltModel,
     metadata_document: serde_json::Value,
     group: &nxrt_loader::AdmittedGgufGroup<'_>,
     config: &EngineConfig,
@@ -165,7 +165,7 @@ pub(super) fn attach(
 
 pub(super) fn attach_audio(
     imported: &mut PreparedImport,
-    decoder: nxrt_mobius::gguf::BuiltModel,
+    decoder: nxrt_mobius::models::decoder::BuiltModel,
     metadata_document: serde_json::Value,
     group: &nxrt_loader::AdmittedGgufGroup<'_>,
     config: &EngineConfig,
@@ -185,7 +185,7 @@ pub(super) fn attach_audio(
 
 pub(super) fn attach_vision_and_audio(
     imported: &mut PreparedImport,
-    decoder: nxrt_mobius::gguf::BuiltModel,
+    decoder: nxrt_mobius::models::decoder::BuiltModel,
     metadata_document: serde_json::Value,
     group: &nxrt_loader::AdmittedGgufGroup<'_>,
     config: &EngineConfig,
@@ -205,7 +205,7 @@ pub(super) fn attach_vision_and_audio(
 
 pub(super) fn attach_windowed_image(
     imported: &mut PreparedImport,
-    decoder: nxrt_mobius::gguf::BuiltModel,
+    decoder: nxrt_mobius::models::decoder::BuiltModel,
     metadata_document: serde_json::Value,
     worker: crate::multimodal::windowed_image::WindowedImageWorker,
     config: &EngineConfig,
@@ -217,7 +217,7 @@ pub(super) fn attach_windowed_image(
 
 pub(super) fn attach_windowed_audio(
     imported: &mut PreparedImport,
-    decoder: nxrt_mobius::gguf::BuiltModel,
+    decoder: nxrt_mobius::models::decoder::BuiltModel,
     metadata_document: serde_json::Value,
     worker: crate::multimodal::windowed_audio::WindowedAudioWorker,
     config: &EngineConfig,
@@ -229,7 +229,7 @@ pub(super) fn attach_windowed_audio(
 
 fn attach_windowed_span(
     imported: &mut PreparedImport,
-    decoder: nxrt_mobius::gguf::BuiltModel,
+    decoder: nxrt_mobius::models::decoder::BuiltModel,
     metadata_document: serde_json::Value,
     span: &str,
     config: &EngineConfig,
@@ -359,10 +359,10 @@ fn attach_windowed_span(
 }
 
 fn build_audio_preprocessing(
-    audio: &nxrt_mobius::gguf::audio_mmproj::AudioContract,
+    audio: &onnx_gguf_importer::audio_mmproj::AudioContract,
     mel_contract: &TensorContract,
 ) -> anyhow::Result<AudioPreprocessingProgram> {
-    use nxrt_mobius::gguf::audio_mmproj::AudioPreprocessKind;
+    use onnx_gguf_importer::audio_mmproj::AudioPreprocessKind;
     match audio.kind {
         AudioPreprocessKind::RawWaveform => anyhow::bail!(
             "audio mmproj requires framed raw-waveform preprocessing, which is not yet wired for the paired workflow adapter; refusing silent log-mel substitution"
@@ -421,7 +421,7 @@ fn build_audio_preprocessing(
 #[allow(clippy::too_many_arguments)]
 fn attach_multimodal(
     imported: &mut PreparedImport,
-    decoder: nxrt_mobius::gguf::BuiltModel,
+    decoder: nxrt_mobius::models::decoder::BuiltModel,
     metadata_document: serde_json::Value,
     group: &nxrt_loader::AdmittedGgufGroup<'_>,
     config: &EngineConfig,
@@ -435,7 +435,7 @@ fn attach_multimodal(
     );
     let index = &group.index().index;
     let companion_files = group.keyed_files();
-    let bounds = || nxrt_mobius::gguf::clip::BuildOptions {
+    let bounds = || onnx_gguf_importer::clip::BuildOptions {
         max_layers: config.onnx_load_limits.expanded_nodes.get(),
         max_tensors: config.gguf_import.max_fact_values.get(),
         max_nodes: config.onnx_load_limits.expanded_nodes.get(),
@@ -448,7 +448,7 @@ fn attach_multimodal(
     let decoder_hidden = decoder.input_embedding.logical_shape[1];
 
     let vision = if enable_vision {
-        let built = nxrt_mobius::gguf::clip::build(index, bounds())?;
+        let built = onnx_gguf_importer::clip::build(index, bounds())?;
         anyhow::ensure!(
             decoder_hidden == built.model.projected_width,
             "mmproj vision projected width {} does not match decoder embedding width {}; use the companion trained for this decoder instead of reshaping its output",
@@ -475,7 +475,7 @@ fn attach_multimodal(
     };
 
     let audio = if enable_audio {
-        let built = nxrt_mobius::gguf::audio_mmproj::build(index, bounds())?;
+        let built = onnx_gguf_importer::audio_mmproj::build(index, bounds())?;
         anyhow::ensure!(
             decoder_hidden == built.model.projected_width,
             "mmproj audio projected width {} does not match decoder embedding width {}; use the companion trained for this decoder instead of reshaping its output",

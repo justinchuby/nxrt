@@ -89,7 +89,7 @@ fn unpacked_parameter_view(
     binding: &crate::component::TensorBinding,
     raw: Value,
 ) -> Result<Value> {
-    if !binding.has_redundant_storage_axes() {
+    if binding.storage_shape == binding.logical_shape {
         return Ok(raw);
     }
     let dimensions = binding
@@ -776,7 +776,7 @@ impl Module for XIeluMlp {
 }
 
 mod routed;
-pub(crate) use routed::{
+pub use routed::{
     ExpertActivation, ExpertGroupRouting, ExpertGroupScoring, ExpertWeightPlacement, RouterScore,
 };
 pub use routed::{

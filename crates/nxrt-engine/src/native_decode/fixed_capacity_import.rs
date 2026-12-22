@@ -16,7 +16,7 @@ impl FixedCapacityHostDecoder {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         sources: &[nxrt_loader::AdmittedWeightSource],
-        options: nxrt_mobius::gguf::BuildOptions,
+        options: onnx_gguf_importer::BuildOptions,
         (initial, larger, types): (usize, usize, (DataType, DataType)),
         resources: nxrt_ep_cpu::CpuMemoryResources,
         scope: crate::ProcessorAllocationScope,
@@ -521,7 +521,7 @@ enum AttentionProfile {
 #[cfg(test)]
 fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
     use crate::{Engine, EngineConfig, EngineDecodeBackend, ImportedKvStorage, NativeDecodeDevice};
-    use nxrt_mobius::gguf::BuildOptions;
+    use onnx_gguf_importer::BuildOptions;
 
     let path = std::env::var_os("NXRT_REAL_QWEN4_GGUF")
         .context("set NXRT_REAL_QWEN4_GGUF to the pinned Qwen4 GGUF directory")?;

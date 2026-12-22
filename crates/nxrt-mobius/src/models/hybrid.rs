@@ -14,6 +14,8 @@ use crate::{
     },
 };
 use nxrt_ir::{Attribute, DataType};
+
+use super::hybrid_causal::HybridTaskGeometry;
 fn invalid(detail: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("hybrid stream backbone: {detail}"))
 }
@@ -426,6 +428,39 @@ impl HybridLayer {
         self.geometry
     }
 
+    pub(super) fn validate_task_geometry(&self, g: &HybridTaskGeometry) -> Result<()> {
+        let matches_mixer = match &self.mixer.inner {
+            Mixer::Indexed(m) => {
+                m.config.kv_heads == g.kv_heads
+                    && m.config.head_width == g.key_width
+                    && m.config.head_width == g.value_width
+                    && m.config.rotary_width == g.rope_width
+                    && m.config.indexer.head_width == g.index_width
+                    && m.config.indexer.group_size == g.compression
+            }
+            Mixer::GatedDelta { module, config } => {
+                config.core.key_heads == g.linear_key_heads
+                    && config.core.key_width == g.linear_key_width
+                    && config.core.value_heads == g.linear_value_heads
+                    && config.core.value_width == g.linear_value_width
+                    && module.convolution_history_width() + 1 == g.convolution_kernel
+            }
+        };
+        if self.geometry.hidden() != g.hidden
+            || self.geometry.streams() != g.streams
+            || !matches_mixer
+        {
+            return Err(invalid(
+                "task port geometry must match the validated layer mixer and residual streams",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_indexed(&self) -> bool {
+        matches!(&self.mixer.inner, Mixer::Indexed(_))
+    }
+
     pub(crate) fn fixed_qsa_eligible(&self, ceiling: usize) -> bool {
         match &self.mixer.inner {
             Mixer::Indexed(module) => module.attention.all_groups_visible(ceiling),
@@ -503,6 +538,24 @@ pub struct HybridOutputs {
     pub verify_traces: Vec<HybridLayerVerifyTrace>,
 }
 impl HybridBackbone {
+    pub(crate) fn layers(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (bool, Option<&ConditionedNGram>)> {
+        self.layers
+            .iter()
+            .map(|layer| (layer.is_indexed(), layer.ple.as_ref()))
+    }
+
+    pub(crate) fn embedding(&self) -> &Parameter {
+        &self.embedding
+    }
+
+    pub(super) fn validate_task_geometry(&self, geometry: &HybridTaskGeometry) -> Result<()> {
+        self.layers
+            .iter()
+            .try_for_each(|layer| layer.validate_task_geometry(geometry))
+    }
+
     pub fn new(
         geometry: StreamGeometry,
         embedding: Parameter,
@@ -745,7 +798,7 @@ impl Module for HybridBackbone {
     }
 }
 impl HybridBackbone {
-    pub(crate) fn fixed_qsa_eligible(&self, ceiling: usize) -> bool {
+    pub fn fixed_qsa_eligible(&self, ceiling: usize) -> bool {
         let indexers: Vec<_> = self
             .layers
             .iter()

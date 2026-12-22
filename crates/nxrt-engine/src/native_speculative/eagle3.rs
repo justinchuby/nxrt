@@ -13,8 +13,8 @@ use std::sync::Arc;
 use anyhow::Context;
 use nxrt_ir::Graph;
 use nxrt_loader::AdmittedWeightSource;
-use nxrt_mobius::gguf as mobius_gguf;
 use nxrt_session::{DevicePreference, InferenceSession, KeyedWeightFile, Tensor};
+use onnx_gguf_importer as gguf;
 
 use crate::TokenId;
 use crate::engine::{EngineResourceGovernor, GgufImportPolicy};
@@ -175,7 +175,7 @@ impl GgufEagle3Runner {
         )
         .with_context(|| format!("index EAGLE-3 sidecar GGUF '{}'", path.display()))?;
 
-        let needs_trunk = mobius_gguf::eagle3::needs_trunk(&eagle_group.index().index);
+        let needs_trunk = gguf::eagle3::needs_trunk(&eagle_group.index().index);
         let trunk_group = if needs_trunk {
             anyhow::ensure!(
                 !trunk_sources.is_empty(),
@@ -197,7 +197,7 @@ impl GgufEagle3Runner {
 
         let (k, v) = policy.cache_types();
         let (key_dtype, value_dtype) = (k.data_type(), v.data_type());
-        let options = mobius_gguf::BuildOptions {
+        let options = gguf::BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit,
             max_layers: onnx_load_limits.expanded_nodes.get(),
@@ -206,7 +206,7 @@ impl GgufEagle3Runner {
             max_inline_bytes: policy.graph_bytes.get(),
         };
         let (mut built, source) =
-            mobius_gguf::build_eagle3_sidecar(&eagle_group, trunk_group.as_ref(), options)
+            gguf::build_eagle3_sidecar(&eagle_group, trunk_group.as_ref(), options)
                 .with_context(|| format!("build EAGLE-3 graphs from '{}'", path.display()))?;
         for graph in [&mut built.encoder_graph, &mut built.decoder_graph] {
             policy

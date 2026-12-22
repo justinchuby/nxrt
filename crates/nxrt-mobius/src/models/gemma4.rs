@@ -89,7 +89,7 @@ fn output_row_block(
     })
 }
 
-pub(crate) enum Gemma4KvSource {
+pub enum Gemma4KvSource {
     /// Own KV cache (`has_kv(il) == true`): fused or separate Q/K/V, where `v_proj`
     /// may be omitted (`use_alternative_attention`: reuse raw K before K-norm as V).
     Own { qkv: Gemma4Qkv, k_norm: RmsNorm },
@@ -98,7 +98,7 @@ pub(crate) enum Gemma4KvSource {
     Shared { q_proj: Linear, source_layer: usize },
 }
 
-pub(crate) enum Gemma4Qkv {
+pub enum Gemma4Qkv {
     Fused(Projection3),
     Separate {
         q: Linear,
@@ -107,19 +107,19 @@ pub(crate) enum Gemma4Qkv {
     },
 }
 
-pub(crate) struct Gemma4Attention {
-    pub(crate) kv: Gemma4KvSource,
-    pub(crate) q_norm: RmsNorm,
-    pub(crate) rotary: Rotary,
-    pub(crate) out: Linear,
-    pub(crate) heads: usize,
-    pub(crate) kv_heads: usize,
-    pub(crate) head_width: usize,
-    pub(crate) epsilon: f32,
-    pub(crate) window: Option<SlidingWindowMask>,
+pub struct Gemma4Attention {
+    pub kv: Gemma4KvSource,
+    pub q_norm: RmsNorm,
+    pub rotary: Rotary,
+    pub out: Linear,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_width: usize,
+    pub epsilon: f32,
+    pub window: Option<SlidingWindowMask>,
 }
 
-pub(crate) enum Gemma4Ffn {
+pub enum Gemma4Ffn {
     Dense {
         pre_norm: RmsNorm,
         mlp: GatedMlp,
@@ -135,66 +135,121 @@ pub(crate) enum Gemma4Ffn {
     },
 }
 
-pub(crate) struct Gemma4PleLayer {
-    pub(crate) inp_gate: Linear,
-    pub(crate) proj: Linear,
-    pub(crate) post_norm: RmsNorm,
+pub struct Gemma4PleLayer {
+    pub inp_gate: Linear,
+    pub proj: Linear,
+    pub post_norm: RmsNorm,
 }
 
-pub(crate) struct Gemma4PleModel {
-    pub(crate) dim: usize,
-    pub(crate) tok_embd: Parameter,
-    pub(crate) model_proj: Linear,
-    pub(crate) proj_norm: Parameter,
+pub struct Gemma4PleModel {
+    pub dim: usize,
+    pub tok_embd: Parameter,
+    pub model_proj: Linear,
+    pub proj_norm: Parameter,
 }
 
-pub(crate) struct Gemma4Layer {
-    pub(crate) attn_norm: RmsNorm,
-    pub(crate) attn: Gemma4Attention,
-    pub(crate) attn_post_norm: RmsNorm,
-    pub(crate) ffn: Gemma4Ffn,
-    pub(crate) ffn_post_norm: RmsNorm,
-    pub(crate) ple: Option<Gemma4PleLayer>,
-    pub(crate) out_scale: Option<Parameter>,
+pub struct Gemma4Layer {
+    pub attn_norm: RmsNorm,
+    pub attn: Gemma4Attention,
+    pub attn_post_norm: RmsNorm,
+    pub ffn: Gemma4Ffn,
+    pub ffn_post_norm: RmsNorm,
+    pub ple: Option<Gemma4PleLayer>,
+    pub out_scale: Option<Parameter>,
 }
 
-pub(crate) struct Gemma4 {
-    pub(crate) hidden: usize,
-    pub(crate) context: usize,
-    pub(crate) vocab: usize,
-    pub(crate) epsilon: f32,
-    pub(crate) embedding: Parameter,
-    pub(crate) ple: Option<Gemma4PleModel>,
-    pub(crate) output_norm: RmsNorm,
-    pub(crate) output: Linear,
-    pub(crate) final_softcap: Option<Softcap>,
-    pub(crate) layers: Vec<Gemma4Layer>,
-    pub(crate) rotary_factors: Option<TensorBinding>,
-    pub(crate) sources: Vec<TensorBinding>,
+pub struct Gemma4Definition {
+    pub hidden: usize,
+    pub context: usize,
+    pub vocab: usize,
+    pub epsilon: f32,
+    pub embedding: Parameter,
+    pub ple: Option<Gemma4PleModel>,
+    pub output_norm: RmsNorm,
+    pub output: Linear,
+    pub final_softcap: Option<Softcap>,
+    pub layers: Vec<Gemma4Layer>,
+    pub rotary_factors: Option<TensorBinding>,
+    pub sources: Vec<TensorBinding>,
 }
+
+pub struct Gemma4(Gemma4Definition);
 
 impl Gemma4 {
+    pub fn new(definition: Gemma4Definition) -> Result<Self> {
+        let d = &definition;
+        if d.hidden == 0
+            || d.context == 0
+            || d.vocab == 0
+            || !d.epsilon.is_finite()
+            || d.epsilon <= 0.0
+            || d.layers.is_empty()
+            || d.embedding.binding().logical_shape != [d.vocab, d.hidden]
+            || d.output.input_width() != d.hidden
+            || d.output.output_width() != d.vocab
+        {
+            return Err(MobiusError::InvalidArgument(
+                "Gemma 4 requires positive context, normalization epsilon and a nonempty trunk with matching embedding and output dimensions".into(),
+            ));
+        }
+        d.embedding.validate_geometry()?;
+        for (i, layer) in d.layers.iter().enumerate() {
+            let a = &layer.attn;
+            if a.kv_heads == 0
+                || a.heads == 0
+                || !a.heads.is_multiple_of(a.kv_heads)
+                || a.head_width == 0
+                || a.head_width.checked_mul(a.heads) != Some(a.out.input_width())
+                || a.out.output_width() != d.hidden
+                || d.ple.is_some() != layer.ple.is_some()
+            {
+                return Err(MobiusError::InvalidArgument(format!(
+                    "Gemma 4 layer {i} has inconsistent attention or per-layer embedding dimensions; match the trunk definition"
+                )));
+            }
+            if let Gemma4KvSource::Shared { source_layer, .. } = &a.kv
+                && (*source_layer >= i
+                    || !matches!(&d.layers[*source_layer].attn.kv, Gemma4KvSource::Own { .. })
+                    || d.layers[*source_layer].attn.kv_heads != a.kv_heads
+                    || d.layers[*source_layer].attn.head_width != a.head_width)
+            {
+                return Err(MobiusError::InvalidArgument(format!(
+                    "Gemma 4 layer {i} shares KV from layer {source_layer}; select an earlier KV owner with matching geometry"
+                )));
+            }
+        }
+        Ok(Self(definition))
+    }
+
+    pub fn source_context(&self) -> usize {
+        self.0.context
+    }
+
+    pub fn rotary_factors(&self) -> Option<&TensorBinding> {
+        self.0.rotary_factors.as_ref()
+    }
+
     /// True when the standard ONNX `attention_mask` (`Int64 [1, total_tokens]`,
     /// binary right-padded prefix) can drive fixed-capacity opset-25
     /// `Attention`: own layers via `Attention(..., attn_mask, past_k, past_v)`
     /// with `is_causal = 1` + optional `left_window_size`, and KV-shared layers
     /// via `Attention(q, k, v, None, None, None, nonpad_kv_seqlen)` driven by
     /// `ReduceSum(attention_mask, axes=[1], keepdims=0)`.
-    pub(crate) fn supports_attention_mask(&self) -> bool {
+    pub fn supports_attention_mask(&self) -> bool {
         true
     }
 
-    pub(crate) fn build_with_inputs(
+    pub fn build_with_inputs(
         &self,
         task: TaskOptions,
         limits: Limits,
         logits_indices_input: Option<&str>,
         attention_mask_input: Option<&str>,
     ) -> Result<BuiltModel> {
-        let context = task.effective_context(self.context);
+        let context = task.effective_context(self.0.context);
         let mut graph = GraphBuilder::new(limits);
         let tokens = graph.symbol("tokens")?;
-        if self.ple.is_some() && task.sequence_source != SequenceInputKind::TokenIds {
+        if self.0.ple.is_some() && task.sequence_source != SequenceInputKind::TokenIds {
             return Err(MobiusError::InvalidArgument(
                 "Gemma 4 with Per-Layer Embeddings (n_embd_per_layer > 0) requires TokenIds input"
                     .into(),
@@ -207,7 +262,7 @@ impl Gemma4 {
             SequenceInputKind::InputsEmbeds => graph.input(
                 "inputs_embeds",
                 DataType::Float32,
-                vec![1.into(), tokens, self.hidden.into()],
+                vec![1.into(), tokens, self.0.hidden.into()],
             )?,
         };
         let positions = graph.input("position_ids", DataType::Int64, vec![1.into(), tokens])?;
@@ -226,9 +281,9 @@ impl Gemma4 {
 
         let fixed_capacity_kv = attention_mask.is_some();
         let mut groups = Vec::new();
-        let mut past_caches: Vec<Option<KvValues>> = Vec::with_capacity(self.layers.len());
-        let mut group_idx_by_layer: Vec<Option<usize>> = Vec::with_capacity(self.layers.len());
-        for (i, layer) in self.layers.iter().enumerate() {
+        let mut past_caches: Vec<Option<KvValues>> = Vec::with_capacity(self.0.layers.len());
+        let mut group_idx_by_layer: Vec<Option<usize>> = Vec::with_capacity(self.0.layers.len());
+        for (i, layer) in self.0.layers.iter().enumerate() {
             match &layer.attn.kv {
                 Gemma4KvSource::Own { .. } => {
                     let shape = [
@@ -279,6 +334,7 @@ impl Gemma4 {
 
         let mut op = graph.ops();
         let has_shared_kv = self
+            .0
             .layers
             .iter()
             .any(|l| matches!(l.attn.kv, Gemma4KvSource::Shared { .. }));
@@ -304,17 +360,17 @@ impl Gemma4 {
         let mut hidden = match task.sequence_source {
             SequenceInputKind::TokenIds => {
                 let raw = op.with_scope("model/embed_tokens", |op| {
-                    TokenEmbedding::new(self.embedding.clone())?.forward(op, input.clone())
+                    TokenEmbedding::new(self.0.embedding.clone())?.forward(op, input.clone())
                 })?;
-                let gain = (self.hidden as f32).sqrt();
+                let gain = (self.0.hidden as f32).sqrt();
                 op.onnx("Mul", &[(&raw).into(), Input::F32(gain)], &[])?
             }
             SequenceInputKind::InputsEmbeds => input.clone(),
         };
 
         // Optional Per-Layer Embeddings (`gemma4.cpp:193-219,583-606`)
-        let ple_all = if let Some(ple) = &self.ple {
-            let n_layers = self.layers.len() as i64;
+        let ple_all = if let Some(ple) = &self.0.ple {
+            let n_layers = self.0.layers.len() as i64;
             let ple_dim = ple.dim as i64;
             let ple_tok = op.with_scope("model/ple_embed", |op| {
                 let raw = TokenEmbedding::new(ple.tok_embd.clone())?.forward(op, input.clone())?;
@@ -325,7 +381,7 @@ impl Gemma4 {
             let ple_proj = op.with_scope("model/ple_proj", |op| {
                 let proj = ple.model_proj.forward(op, hidden.clone())?;
                 let proj = op.reshape_to(&proj, &[0, 0, n_layers, ple_dim])?;
-                let proj_eps = self.epsilon * (self.hidden as f32);
+                let proj_eps = self.0.epsilon * (self.0.hidden as f32);
                 let norm_w = read_parameter(op, &ple.proj_norm, DataType::Float32)?;
                 let norm_w = op.onnx(
                     "Mul",
@@ -350,21 +406,22 @@ impl Gemma4 {
         };
 
         let mut presents = Vec::new();
-        let mut shared_kv_bank: Vec<Option<KvValues>> = vec![None; self.layers.len()];
+        let mut shared_kv_bank: Vec<Option<KvValues>> = vec![None; self.0.layers.len()];
         // Layers after the last KV-producing layer only feed the selected
         // output rows (`gemma4.cpp` selects `inp_out_ids` at the same point),
         // so they run on the output-row suffix instead of the whole chunk.
         let prune_after = self
+            .0
             .layers
             .iter()
             .rposition(|l| matches!(l.attn.kv, Gemma4KvSource::Own { .. }))
-            .filter(|&il| il + 1 < self.layers.len() && logits_indices.is_some());
+            .filter(|&il| il + 1 < self.0.layers.len() && logits_indices.is_some());
         let mut layer_positions = positions.clone();
         let mut layer_ple = ple_all.clone();
         let mut logits_rows = logits_indices.clone();
         let mut row_shift: Option<Value> = None;
         let hidden = op.with_scope("model", |op| {
-            for (il, (layer, past_kv)) in self.layers.iter().zip(past_caches).enumerate() {
+            for (il, (layer, past_kv)) in self.0.layers.iter().zip(past_caches).enumerate() {
                 let (next_hidden, out_kv) = op.with_scope(format!("layers.{il}"), |op| {
                     let residual = hidden.clone();
                     let normed = op.with_scope("input_layernorm", |op| {
@@ -536,10 +593,10 @@ impl Gemma4 {
                             let m_in = moe_pre_norm.forward(op, attn_out.clone())?;
                             // Gemma 4 custom router input (`gemma4.cpp:393-396`):
                             //   tmp = weightless_rms(attn_out) * (1 / sqrt(hidden)) * ffn_gate_inp.scale
-                            let r_rms = crate::nn::unit_rms_norm(op, &attn_out, self.epsilon)?;
+                            let r_rms = crate::nn::unit_rms_norm(op, &attn_out, self.0.epsilon)?;
                             let r_scaled = op.onnx(
                                 "Mul",
-                                &[(&r_rms).into(), Input::F32(1.0 / (self.hidden as f32).sqrt())],
+                                &[(&r_rms).into(), Input::F32(1.0 / (self.0.hidden as f32).sqrt())],
                                 &[],
                             )?;
                             let r_w = read_parameter(op, router_scale, DataType::Float32)?;
@@ -616,7 +673,7 @@ impl Gemma4 {
                     row_shift = Some(block.shift);
                 }
             }
-            op.with_scope("norm", |op| self.output_norm.forward(op, hidden))
+            op.with_scope("norm", |op| self.0.output_norm.forward(op, hidden))
         })?;
 
         let logits_hidden = match &logits_rows {
@@ -630,8 +687,8 @@ impl Gemma4 {
             None => hidden.clone(),
         };
         let logits = op.with_scope("lm_head", |op| {
-            let raw = self.output.forward(op, logits_hidden.clone())?;
-            match &self.final_softcap {
+            let raw = self.0.output.forward(op, logits_hidden.clone())?;
+            match &self.0.final_softcap {
                 Some(cap) => cap.forward(op, raw),
                 None => Ok(raw),
             }
@@ -681,10 +738,10 @@ impl Gemma4 {
         Ok(BuiltModel {
             graph: graph.finish()?,
             decoder,
-            source_bindings: self.sources.clone(),
-            input_embedding: self.embedding.binding().clone(),
-            input_vocab: self.vocab,
-            output_vocab: self.output.output_width(),
+            source_bindings: self.0.sources.clone(),
+            input_embedding: self.0.embedding.binding().clone(),
+            input_vocab: self.0.vocab,
+            output_vocab: self.0.output.output_width(),
             max_sequence_length: context,
         })
     }

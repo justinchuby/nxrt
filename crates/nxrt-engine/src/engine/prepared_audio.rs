@@ -6,11 +6,13 @@ use nxrt_loader::AdmittedGgufGroup;
 use nxrt_metadata::{
     ProfileRequirement, RealtimeInputs, RealtimeMode, RealtimeSelections, RealtimeSpec, TaskProfile,
 };
+use nxrt_mobius::models::decoder::BuiltModel;
 use nxrt_mobius::{
     builder::{Limits, Parameter},
-    gguf::{self, CompanionModelConfig, omni},
     models::embedding::{EmbeddingAssembler, EmbeddingTask, SequenceAssembly},
 };
+use onnx_gguf_importer as gguf;
+use onnx_gguf_importer::{CompanionModelConfig, omni};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 const PROCESSOR: &str = "processor";
@@ -287,7 +289,7 @@ fn projection_region(
 
 pub(super) fn attach(
     imported: &mut PreparedImport,
-    mut decoder: gguf::BuiltModel,
+    mut decoder: BuiltModel,
     metadata_document: serde_json::Value,
     group: &AdmittedGgufGroup<'_>,
     configs: &BTreeMap<String, CompanionModelConfig>,

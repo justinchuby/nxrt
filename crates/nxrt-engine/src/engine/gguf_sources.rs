@@ -10,11 +10,11 @@ use std::{path::Path, sync::Arc};
 pub(crate) fn build_mtp_sidecar(
     group: &nxrt_loader::AdmittedGgufGroup<'_>,
     target_sources: &[AdmittedWeightSource],
-    options: nxrt_mobius::gguf::BuildOptions,
+    options: onnx_gguf_importer::BuildOptions,
     policy: &super::GgufImportPolicy,
     prefer_fixed_kv: bool,
-) -> anyhow::Result<(nxrt_mobius::gguf::BuiltModel, usize)> {
-    use nxrt_mobius::gguf::speculative;
+) -> anyhow::Result<(nxrt_mobius::models::decoder::BuiltModel, usize)> {
+    use onnx_gguf_importer::speculative;
     let target_index = target_sources
         .first()
         .map(|source| source.gguf_index())
