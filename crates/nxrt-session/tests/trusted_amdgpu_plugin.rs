@@ -101,26 +101,33 @@ fn discovered_rocm_plugin_executes_matmul_with_resident_reuse()
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_pointwise_refuses_unfunded_device_io_and_releases_leases()
 -> Result<(), Box<dyn std::error::Error>> {
-    check_governed_rocm_pointwise(false, false)
+    check_governed_rocm_pointwise(GovernedFixture::Pointwise)
 }
 
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_pointwise_seals_initializer_weights_at_compile()
 -> Result<(), Box<dyn std::error::Error>> {
-    check_governed_rocm_pointwise(true, false)
+    check_governed_rocm_pointwise(GovernedFixture::Weighted)
 }
 
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_privately_lowers_legacy_unsqueeze_region() -> Result<(), Box<dyn std::error::Error>>
 {
-    check_governed_rocm_pointwise(false, true)
+    check_governed_rocm_pointwise(GovernedFixture::Legacy { terminal: false })?;
+    check_governed_rocm_pointwise(GovernedFixture::Legacy { terminal: true })
+}
+
+#[derive(Clone, Copy)]
+enum GovernedFixture {
+    Pointwise,
+    Weighted,
+    Legacy { terminal: bool },
 }
 
 fn check_governed_rocm_pointwise(
-    with_weights: bool,
-    legacy_region: bool,
+    fixture: GovernedFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
 
@@ -133,6 +140,9 @@ fn check_governed_rocm_pointwise(
         PluginDeviceGeometry, StrictDevicePluginSpec, amdgpu::discover_amdgpu_plugin_library,
     };
 
+    let with_weights = matches!(fixture, GovernedFixture::Weighted);
+    let legacy_region = matches!(fixture, GovernedFixture::Legacy { .. });
+    let terminal = matches!(fixture, GovernedFixture::Legacy { terminal: true });
     let mut graph = Graph::new();
     let opset = if legacy_region { 11 } else { 29 };
     graph.set_opset_import("", opset);
@@ -174,7 +184,11 @@ fn check_governed_rocm_pointwise(
         ));
     } else {
         let data = if legacy_region {
-            let expanded = graph.create_named_value("expanded", DataType::Float32, output_shape);
+            let expanded = if terminal {
+                y
+            } else {
+                graph.create_named_value("expanded", DataType::Float32, output_shape)
+            };
             let mut unsqueeze = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
             unsqueeze
                 .attributes
@@ -184,7 +198,9 @@ fn check_governed_rocm_pointwise(
         } else {
             x
         };
-        graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(data)], vec![y]));
+        if !terminal {
+            graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(data)], vec![y]));
+        }
     }
 
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 0, 0, 0);
@@ -273,7 +289,9 @@ fn check_governed_rocm_pointwise(
     let [PluginDeviceOutput::Host(result)] = outputs.as_slice() else {
         panic!("expected an explicitly read-back HIP output");
     };
-    let expected = if with_weights {
+    let expected = if terminal {
+        [-3_f32, 2., -1., 5.]
+    } else if with_weights {
         [-5_f32, 5., -1., 11.]
     } else {
         [3_f32, 2., 1., 5.]

@@ -114,7 +114,7 @@ impl AxesProof {
     }
 }
 
-struct Unsqueeze {
+pub(crate) struct Unsqueeze {
     hip: Arc<HipDevice>,
     device: DeviceId,
     axes: Vec<i64>,
