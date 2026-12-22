@@ -938,6 +938,140 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
 }
 
 #[test]
+fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
+    struct Models(std::path::PathBuf);
+    impl Drop for Models {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0.join("whole.onnx"));
+            let _ = std::fs::remove_file(self.0.join("split.onnx"));
+            let _ = std::fs::remove_file(self.0.join("managed.onnx"));
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    let dir = Models(std::env::temp_dir().join(format!(
+        "nxrt-default-host-region-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )));
+    std::fs::create_dir(&dir.0).unwrap();
+    let whole = dir.0.join("whole.onnx");
+    let split = dir.0.join("split.onnx");
+    let managed = dir.0.join("managed.onnx");
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2]));
+    let neg = graph.create_named_value("neg", DataType::Float32, static_shape([2, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2]));
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![neg]));
+    graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(neg)], vec![y]));
+    nxrt_loader::write_model(&nxrt_loader::Model::new(&graph), &whole).unwrap();
+    let extra = graph.create_named_value("extra", DataType::Float32, static_shape([2]));
+    let abs = graph.create_named_value("abs", DataType::Float32, static_shape([2]));
+    graph.add_input(extra);
+    graph.add_output(abs);
+    graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(extra)], vec![abs]));
+    nxrt_loader::write_model(&nxrt_loader::Model::new(&graph), &split).unwrap();
+    let mut labels = Graph::new();
+    labels.set_opset_import("", 29);
+    labels.set_opset_import("ai.onnx.ml", 1);
+    let input = labels.create_named_value("input", DataType::Int64, static_shape([2]));
+    let text = labels.create_named_value("text", DataType::String, static_shape([2]));
+    let output = labels.create_named_value("output", DataType::Int64, static_shape([2]));
+    labels.add_input(input);
+    labels.add_output(output);
+    for (from, to) in [(input, text), (text, output)] {
+        let mut mapper = Node::new(NodeId(0), "CategoryMapper", vec![Some(from)], vec![to]);
+        mapper.set_domain("ai.onnx.ml");
+        mapper
+            .attributes
+            .insert("cats_int64s".into(), nxrt_ir::Attribute::Ints(vec![1, 2]));
+        mapper.attributes.insert(
+            "cats_strings".into(),
+            nxrt_ir::Attribute::Strings(vec![b"one".to_vec(), b"two".to_vec()]),
+        );
+        labels.insert_node(mapper);
+    }
+    nxrt_loader::write_model(&nxrt_loader::Model::new(&labels), &managed).unwrap();
+
+    let mut selected = crate::InferenceSession::builder()
+        .model(&whole)
+        .build()
+        .unwrap();
+    assert_eq!(selected.graph().num_nodes(), 2);
+    assert!(selected.exec.core().adopted_native_host_program());
+    assert!(nxrt_loader::encode_model(&nxrt_loader::Model::new(selected.graph())).is_ok());
+    selected.set_release_dead_values(true);
+    let mut state = Tensor::from_f32(&[2, 2], &[1., -2., 3., -4.]).unwrap();
+    let alias = crate::ExternalTensorBinding::alias_host("x", "y", &mut state);
+    // SAFETY: this exclusive Host tensor stays live through the synchronous
+    // CPU call, which must read x before publishing y to the same storage.
+    let (outputs, _) =
+        unsafe { selected.run_with_external_tensor_bindings(&[], &mut [alias]) }.unwrap();
+    assert!(outputs[0].is_none());
+    assert_eq!(state.to_vec_f32(), [0., 2., 0., 4.]);
+
+    let mut padded = selected
+        .allocate_device_binding_fixed_strides("", "y", DataType::Float32, vec![2, 3], vec![2, 2])
+        .unwrap();
+    let initialized: Vec<_> = [91_f32, 91., 79., 91., 91., 83.]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    padded.write_bytes(0, &initialized).unwrap();
+    assert!(selected.enable_verify_sibling().unwrap());
+    let input = Tensor::from_f32(&[2, 2], &[-1., 2., -3., 4.]).unwrap();
+    let outputs = selected
+        .run_verify_sibling_with_device_bindings(
+            &[("x", &input)],
+            std::slice::from_mut(&mut padded),
+        )
+        .unwrap();
+    assert!(outputs[0].is_none());
+    let physical: Vec<_> = padded
+        .read_bytes()
+        .unwrap()
+        .chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect();
+    assert_eq!(physical, [1., 0., 79., 3., 0., 83.]);
+
+    for session in [
+        crate::InferenceSession::builder()
+            .model(&whole)
+            .execution_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
+            .build()
+            .unwrap(),
+        crate::InferenceSession::builder()
+            .model(&split)
+            .build()
+            .unwrap(),
+        crate::InferenceSession::builder()
+            .model(&whole)
+            .option("ep.context_enable", "1")
+            .build()
+            .unwrap(),
+    ] {
+        assert!(!session.exec.core().adopted_native_host_program());
+    }
+    let mut managed = crate::InferenceSession::builder()
+        .model(managed)
+        .build()
+        .unwrap();
+    assert!(!managed.exec.core().adopted_native_host_program());
+    let input = Tensor::from_i64(&[2], &[1, 2]).unwrap();
+    assert_eq!(
+        managed.run(&[("input", &input)]).unwrap()[0].to_vec_i64(),
+        [1, 2]
+    );
+}
+
+#[test]
 fn compile_only_cpu_rejects_malformed_artifacts_before_declining_the_owner() {
     let weights = weights();
     let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());

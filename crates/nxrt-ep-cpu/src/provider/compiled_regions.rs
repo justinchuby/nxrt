@@ -95,6 +95,58 @@ impl CompiledRegion {
 }
 
 impl CpuExecutionProvider {
+    /// Compile one complete source region as a root Host program. A caller
+    /// adopting that program can keep ordinary session bindings and graph
+    /// APIs rather than wrapping it as an opaque node in another executor.
+    pub fn compile_whole_host_program(
+        &self,
+        graph: &Graph,
+        compiler: &dyn nxrt_ep_api::GraphKernelCompiler,
+        context: &PassContext,
+    ) -> nxrt_ep_api::HostRootBuildResult {
+        let leaf = self.fork_for_native_execution()?;
+        let storage = TensorBodyOutputStorage::KernelOwned;
+        let scope = GraphKernelScope::Unscoped;
+        let offers = compiler.claim_host_regions(graph, leaf.as_ref(), &[], storage, scope)?;
+        let [claim] = offers.as_slice() else {
+            return Ok(None);
+        };
+        if claim.node_ids.len() != graph.num_nodes()
+            || graph
+                .outputs()
+                .iter()
+                .any(|&id| graph.value(id).producer().is_none())
+        {
+            return Ok(None);
+        }
+        let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
+            EpError::KernelFailed(format!(
+                "cannot verify the whole CPU source offer: {error}; provide a valid source graph"
+            ))
+        })?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        if !OrtGraphView::new(&view).exact_source_ports(claim) {
+            return Err(EpError::KernelFailed(
+                "the whole CPU offer does not match the source graph boundary; supply an exact closed offer"
+                    .into(),
+            ).into());
+        }
+        compiler.compile_root_host_program(
+            TensorBodyRequest {
+                initializer_resolver: context.initializer_resolver(),
+                execution_resources: None,
+                output_storage: storage,
+                scope,
+                graph,
+                nodes: &claim.node_ids,
+                inputs: graph.inputs(),
+                outputs: graph.outputs(),
+            },
+            leaf,
+            context,
+        )
+    }
+
     pub(super) fn compiled_region<'a>(&self, node: &'a Node) -> Result<Option<&'a CompiledRegion>> {
         let artifact = CompiledRegion::from_node(node)?;
         if artifact.is_some_and(|region| !region.belongs_to(&self.context)) {
