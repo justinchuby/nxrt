@@ -173,6 +173,12 @@ mod error {
     #[non_exhaustive]
     #[derive(Debug, thiserror::Error)]
     pub enum SessionError {
+        #[error("Host cover alternative #{index}: {source}")]
+        HostCoverAlternative {
+            index: usize,
+            #[source]
+            source: Box<SessionError>,
+        },
         #[error(
             "semantic state inventory for {node} failed: {source}; implement the selected provider's complete node-state inventory before capture or restore"
         )]
