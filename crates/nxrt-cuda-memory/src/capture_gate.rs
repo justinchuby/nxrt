@@ -306,7 +306,8 @@ pub fn run_or_defer_synchronizing(action: impl FnOnce() + Send + 'static) -> boo
 
 /// Final ownership drops may be reached while their caller holds a lock that
 /// an upcoming capture needs. Queue behind a waiting capture without blocking.
-pub(crate) fn defer_for_pending_capture(action: impl FnOnce() + Send + 'static) -> bool {
+/// Returns `true` when the action was deferred rather than run inline.
+pub fn defer_for_pending_capture(action: impl FnOnce() + Send + 'static) -> bool {
     run_or_defer(action, false)
 }
 

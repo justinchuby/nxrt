@@ -131,6 +131,7 @@ impl Drop for CapturedGraph {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct RecordedCudaSegments(Box<[Arc<CapturedGraph>]>);
 
 impl RecordedCudaSegments {
@@ -427,10 +428,13 @@ impl CudaGraphLifecycle {
             .stream
             .begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
         {
-            state.capture_resources.clear();
+            let resources = std::mem::take(&mut state.capture_resources);
             if state.segments.is_empty() {
                 state.installation = None;
             }
+            drop(state);
+            drop(exclusion);
+            drop(resources);
             return Err(driver_err("begin CUDA graph stream capture", error));
         }
         state.capture = CaptureState::Capturing {
@@ -500,7 +504,7 @@ impl CudaGraphLifecycle {
             }
         }
         state.capture = CaptureState::Idle;
-        let _exclusion = state.exclusion.take();
+        let exclusion = state.exclusion.take();
         let resources = std::mem::take(&mut state.capture_resources);
         if action == CaptureFinish::Abort {
             let discarded = match captured {
@@ -519,6 +523,9 @@ impl CudaGraphLifecycle {
                 }
                 Err(error) => Err(driver_err("end aborted CUDA graph capture", error)),
             };
+            drop(state);
+            drop(exclusion);
+            drop(resources);
             return Ok(CaptureCompletion::Finished(discarded));
         }
         let installed = captured
@@ -538,6 +545,8 @@ impl CudaGraphLifecycle {
                 .map_err(|error| driver_err("instantiate CUDA graph executable", error))
             })
             .and_then(|graph| self.install(&mut state, token, graph));
+        drop(state);
+        drop(exclusion);
         Ok(CaptureCompletion::Finished(installed))
     }
 
@@ -995,6 +1004,53 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
 
     #[test]
     #[cfg(feature = "gpu-tests")]
+    fn detached_graph_and_unpublished_prefix_retire_after_another_capture() {
+        let runtime = runtime().expect("CUDA device required with gpu-tests");
+        let function = runtime.nvrtc_function(MODULE, SOURCE, "add_one").unwrap();
+        let size = std::mem::size_of::<f32>();
+        let input = runtime.alloc_raw(size).unwrap();
+        let output = runtime.alloc_raw(size).unwrap();
+        // SAFETY: this scalar fits exactly in its live input allocation.
+        unsafe { runtime.htod(bytes(&[7.0]), input).unwrap() };
+        let record = || {
+            launch_add_one(&runtime, &function, input, output, 1);
+            Ok(())
+        };
+
+        let pins = [Arc::new(()), Arc::new(())];
+        let weak = pins.each_ref().map(Arc::downgrade);
+        let [published_pin, prefix_pin] = pins;
+        let published = runtime
+            .record_detached_graph(vec![DeviceGraphResource::new(1, published_pin)], record)
+            .unwrap();
+        published.replay().unwrap();
+        let mut unfinished = runtime.detached_graph_recorder();
+        unfinished
+            .record_segment(vec![DeviceGraphResource::new(2, prefix_pin)], record)
+            .unwrap();
+
+        let next = runtime
+            .record_detached_graph(Vec::new(), || {
+                drop(published);
+                drop(unfinished);
+                assert!(runtime.is_capturing()?);
+                assert!(weak.iter().all(|pin| pin.upgrade().is_some()));
+                record()
+            })
+            .unwrap();
+        assert!(weak.iter().all(|pin| pin.upgrade().is_none()));
+        next.replay().unwrap();
+        drop(next);
+        assert_eq!(read_f32(&runtime, output, 1), [8.]);
+        // SAFETY: all recordings have retired before freeing their buffers.
+        unsafe {
+            runtime.free_raw(input).unwrap();
+            runtime.free_raw(output).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "gpu-tests")]
     fn rejected_capture_finish_preserves_live_owners_and_other_replay() {
         let provider = crate::CudaExecutionProvider::initialized(0)
             .expect("CUDA device required with gpu-tests");
@@ -1040,6 +1096,7 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
         });
         let wrong_slot_abort = runtime.abort_graph_capture_in(DeviceGraphSlot::Verify);
         let rejected_replay = runtime.replay_owned_graph(a);
+        let rejected_reset = runtime.reset_owned_graph(a);
         let retained = runtime.require_captured_address_owner(identity, "active test region");
         let still_capturing = runtime.is_capturing().unwrap();
         launch_add_one(runtime, &function, input, second, 1);
@@ -1066,6 +1123,12 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
                 .expect_err("an installed token must not replay during another capture")
                 .to_string()
                 .contains("during a registered capture")
+        );
+        assert!(
+            rejected_reset
+                .expect_err("reset must not synchronize a stream that is recording")
+                .to_string()
+                .contains("cannot reset a CUDA graph during a registered capture")
         );
         runtime.replay_owned_graph(a).unwrap();
         runtime.replay_owned_graph(b).unwrap();
