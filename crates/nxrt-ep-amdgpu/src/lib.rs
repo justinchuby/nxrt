@@ -64,6 +64,8 @@ mod softmax;
 mod swiglu;
 #[cfg(target_os = "linux")]
 mod tree_ensemble;
+#[cfg(target_os = "linux")]
+mod unsqueeze;
 
 #[cfg(target_os = "linux")]
 pub use provider::AmdGpuExecutionProvider;
@@ -218,6 +220,7 @@ pub fn is_stateless_kernel(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
         || kernel.as_any().is::<rotary_phase::RotaryPhase>()
         || kernel.as_any().is::<tree_ensemble::Traversal>()
         || kernel.as_any().is::<pointwise::Pointwise>()
+        || kernel.as_any().is::<unsqueeze::Unsqueeze>()
         || kernel.as_any().is::<softmax::Softmax>()
         || kernel.as_any().is::<argmax::ArgMax>()
         || kernel.as_any().is::<ml_preprocess::Preprocess>()

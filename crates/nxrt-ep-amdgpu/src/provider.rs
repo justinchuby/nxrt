@@ -110,9 +110,10 @@ impl AmdGpuExecutionProvider {
     }
 
     fn check_governed_leaf(&self, node: &Node) -> Result<()> {
-        if self.governed.is_some() && !pointwise::matches(node) {
+        if self.governed.is_some() && !pointwise::matches(node) && !crate::unsqueeze::matches(node)
+        {
             return Err(EpError::KernelFailed(format!(
-                "AMD GPU governed allocation currently admits only the pointwise kernel family, not '{}'; use the standard ROCm profile for other kernels",
+                "AMD GPU governed allocation cannot admit '{}'; use supported pointwise kernels or a proven shape operation",
                 node.op_type,
             )));
         }
@@ -380,6 +381,31 @@ fn dense_output_match(outputs: usize) -> KernelMatch {
 }
 
 impl ExecutionProvider for AmdGpuExecutionProvider {
+    fn lower_closed_region(&self, source: &Graph) -> nxrt_ir::graph_rewrite::Result<Option<Graph>> {
+        use nxrt_ir::graph_rewrite::OptimizerError;
+        if self.governed.is_none() {
+            return Ok(None);
+        }
+        let current = nxrt_ep_ops::optimize::current_opset(source, self.name())?;
+        let std::borrow::Cow::Owned(mut graph) = current.into_graph() else {
+            return Ok(None);
+        };
+        let proofs = graph
+            .nodes()
+            .values()
+            .filter(|node| crate::unsqueeze::matches(node))
+            .map(|node| {
+                crate::unsqueeze::AxesProof::from_graph(&graph, node)
+                    .map(|proof| (node.id(), Arc::new(proof)))
+                    .map_err(|error| OptimizerError::Fusion(error.to_string()))
+            })
+            .collect::<nxrt_ir::graph_rewrite::Result<Vec<_>>>()?;
+        for (node, proof) in proofs {
+            graph.node_mut(node).set_runtime_artifact(proof);
+        }
+        Ok(Some(graph))
+    }
+
     fn optimize_graph(
         &self,
         graph: &mut nxrt_ir::Graph,
@@ -1168,6 +1194,14 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
 
     fn supports_node(&self, view: &GraphView<'_>, index: NodeIndex, opset: u64) -> KernelMatch {
         let node = view.node(index);
+        if self.governed.is_some() && crate::unsqueeze::matches(node) {
+            return match crate::unsqueeze::AxesProof::for_node(node, opset)
+                .and_then(|proof| proof.check(view.graph(), node))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
         if node.domain() == nxrt_ir::gguf_functions::DOMAIN
             && view.graph().opset_import("") != Some(crate::ONNX_OPSET)
         {
@@ -1215,7 +1249,9 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         ) {
             return state;
         }
-        if attention::matches(node) {
+        if self.governed.is_some() && crate::unsqueeze::matches(node) {
+            crate::unsqueeze::AxesProof::for_node(node, opset)?;
+        } else if attention::matches(node) {
             attention::Spec::parse(node, opset)?;
         } else if rms_norm::matches(node) {
             rms_norm::Spec::parse(node, opset)?;
@@ -1271,6 +1307,10 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             |reason| Err(EpError::KernelFailed(reason)),
         ) {
             return kernel;
+        }
+        if self.governed.is_some() && crate::unsqueeze::matches(node) {
+            return Ok(crate::unsqueeze::AxesProof::for_node(node, opset)?
+                .compile(self.hip.clone(), self.device));
         }
         if gather_spec::matches(node) {
             return Ok(Box::new(gather::Gather::new(
