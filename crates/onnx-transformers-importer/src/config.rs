@@ -10,6 +10,7 @@ use nxrt_ir::DataType;
 use nxrt_mobius::models::dense::{RotaryFactors, RotaryLayout};
 use rotary::{RopeConfig, RopeParameters};
 use serde::{Deserialize, Deserializer, de::IgnoredAny};
+use std::num::NonZeroUsize;
 
 pub(crate) use attention::{
     AttentionBias, ClipQkv, QkNorm, ScoreGeometry, ScorePolicy, WindowPolicy,
@@ -37,6 +38,7 @@ pub(crate) struct Config {
     head_dim: Option<usize>,
     pub vocab_size: usize,
     pub max_position_embeddings: usize,
+    original_max_position_embeddings: Option<NonZeroUsize>,
     hidden_act: Option<String>,
     hidden_activation: Option<String>,
     use_bidirectional_attention: Option<bool>,

@@ -659,19 +659,34 @@ fn definition(
             }
         } else {
             FeedForwardWeights::Gated {
-                gate_up: GateUpWeights::Separate {
-                    gate: roles.linear(
-                        &path("mlp.gate_proj"),
-                        intermediate,
-                        hidden,
-                        geometry.mlp_bias,
-                    )?,
-                    up: roles.linear(
-                        &path("mlp.up_proj"),
-                        intermediate,
-                        hidden,
-                        geometry.mlp_bias,
-                    )?,
+                gate_up: match geometry.tensor_roles.fused_gate_up {
+                    Some(role) => {
+                        let rows = intermediate.checked_mul(2).context(
+                            "intermediate_size overflows fused gate/up rows; restore the original model geometry",
+                        )?;
+                        GateUpWeights::Concatenated {
+                            projection: roles.linear(
+                                &path(role),
+                                rows,
+                                hidden,
+                                geometry.mlp_bias,
+                            )?,
+                        }
+                    }
+                    None => GateUpWeights::Separate {
+                        gate: roles.linear(
+                            &path("mlp.gate_proj"),
+                            intermediate,
+                            hidden,
+                            geometry.mlp_bias,
+                        )?,
+                        up: roles.linear(
+                            &path("mlp.up_proj"),
+                            intermediate,
+                            hidden,
+                            geometry.mlp_bias,
+                        )?,
+                    },
                 },
                 down: roles.linear(
                     &path("mlp.down_proj"),
@@ -691,15 +706,27 @@ fn definition(
                 qkv_clip: geometry.qkv_clip,
                 norm: attention_norm,
                 post_norm: attention_post_norm,
-                qkv: QkvWeights::Separate {
-                    query: roles.linear(&path("self_attn.q_proj"), q, hidden, geometry.qkv_bias)?,
-                    key: roles.linear(&path("self_attn.k_proj"), kv, hidden, geometry.qkv_bias)?,
-                    value: roles.linear(
-                        &path("self_attn.v_proj"),
-                        kv,
-                        hidden,
-                        geometry.qkv_bias,
-                    )?,
+                qkv: match geometry.tensor_roles.fused_qkv {
+                    Some(role) => {
+                        let rows = kv.checked_mul(2).and_then(|kv| q.checked_add(kv)).context(
+                            "attention widths overflow fused Q/K/V rows; restore the original head geometry",
+                        )?;
+                        QkvWeights::Fused {
+                            projection: roles.linear(&path(role), rows, hidden, geometry.qkv_bias)?,
+                            widths: [q, kv, kv],
+                            output_biases: None,
+                        }
+                    }
+                    None => QkvWeights::Separate {
+                        query: roles.linear(&path("self_attn.q_proj"), q, hidden, geometry.qkv_bias)?,
+                        key: roles.linear(&path("self_attn.k_proj"), kv, hidden, geometry.qkv_bias)?,
+                        value: roles.linear(
+                            &path("self_attn.v_proj"),
+                            kv,
+                            hidden,
+                            geometry.qkv_bias,
+                        )?,
+                    },
                 },
                 output: roles.linear(
                     &path(geometry.tensor_roles.attention_output),

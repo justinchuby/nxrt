@@ -8,6 +8,7 @@ use std::num::NonZeroUsize;
 #[derive(Clone, Copy)]
 pub(crate) enum RopePolicy {
     Default,
+    DefaultWithTrainingContext,
     Yarn,
     WavelengthRamp,
     Partial {
@@ -195,6 +196,12 @@ impl Config {
     }
 
     pub(super) fn rotary(&self, profile: &ModelProfile, head_dim: usize) -> Result<RotaryGeometry> {
+        ensure!(
+            self.original_max_position_embeddings.is_none()
+                || matches!(profile.rope, RopePolicy::DefaultWithTrainingContext),
+            "top-level original_max_position_embeddings is not part of {}; restore its original rotary configuration",
+            profile.class
+        );
         if let RopePolicy::GlobalLocal {
             global,
             local,

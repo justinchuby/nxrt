@@ -8,7 +8,7 @@ Build a portable ONNX opset-29 decoder from a **local** Transformers
 `GraniteForCausalLM`, `GraniteMoeForCausalLM`, `GraniteMoeSharedForCausalLM`, `LlamaForCausalLM`,
 `MistralForCausalLM`, `MixtralForCausalLM`, `MptForCausalLM`, `NemotronForCausalLM`,
 `OlmoForCausalLM`, `Olmo2ForCausalLM`, `Olmo3ForCausalLM`, `OlmoeForCausalLM`, `OPTForCausalLM`,
-`PhiForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
+`PhiForCausalLM`, `Phi3ForCausalLM` (including default-RoPE Phi-4), `Qwen2ForCausalLM` (including Qwen2.5),
 `Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`, `SmolLM3ForCausalLM`,
 `StableLmForCausalLM`, or `Starcoder2ForCausalLM`
 checkpoint. Supply `config.json` and exactly one of
@@ -55,6 +55,11 @@ The graph reshapes and splits projected activations, not weights. It supports
 sequential or dual-norm parallel residuals and default partial split-half
 RoPE, with matching legacy or nested rotary declarations. Legacy per-layer
 frequency and mask buffers are not needed by the graph.
+
+Phi-3 and Phi-4 checkpoints with default RoPE retain the original contiguous
+Q/K/V and gate/up projections. The graph splits activations rather than copying
+weights and supports full or uniform sliding attention with append-only K/V.
+LongRoPE checkpoints are not yet supported; custom-code discovery is not admitted.
 
 Falcon's data-only profiles preserve the original fused QKV rows:
 legacy multi-query weights are contiguous, while legacy multi-head and modern

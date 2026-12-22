@@ -48,7 +48,17 @@ pub(crate) struct TensorRoles {
     pub attention_output: &'static str,
     pub final_norm: &'static str,
     pub head_bias: bool,
+    pub fused_qkv: Option<&'static str>,
+    pub fused_gate_up: Option<&'static str>,
 }
+
+const DENSE_TENSOR_ROLES: TensorRoles = TensorRoles {
+    attention_output: "self_attn.o_proj",
+    final_norm: "model.norm",
+    head_bias: false,
+    fused_qkv: None,
+    fused_gate_up: None,
+};
 
 impl ModelProfile {
     const fn dense(model_type: &'static str, class: &'static str) -> Self {
@@ -77,11 +87,7 @@ impl ModelProfile {
             default_hidden_act: false,
             residual: ResidualPolicy::Sequential,
             admits_qk_layernorm_flag: false,
-            tensor_roles: TensorRoles {
-                attention_output: "self_attn.o_proj",
-                final_norm: "model.norm",
-                head_bias: false,
-            },
+            tensor_roles: DENSE_TENSOR_ROLES,
             tied_head_by_default: false,
             pretraining_tp_is_metadata: false,
         }
@@ -281,8 +287,20 @@ static BUILT_INS: &[ModelProfile] = &[
             attention_output: "self_attn.dense",
             final_norm: "model.final_layernorm",
             head_bias: true,
+            ..DENSE_TENSOR_ROLES
         },
         ..ModelProfile::dense("phi", "PhiForCausalLM")
+    },
+    ModelProfile {
+        windows: WindowPolicy::Uniform { required: false },
+        rope: RopePolicy::DefaultWithTrainingContext,
+        default_hidden_act: true,
+        tensor_roles: TensorRoles {
+            fused_qkv: Some("self_attn.qkv_proj"),
+            fused_gate_up: Some("mlp.gate_up_proj"),
+            ..DENSE_TENSOR_ROLES
+        },
+        ..ModelProfile::dense("phi3", "Phi3ForCausalLM")
     },
     ModelProfile {
         attention_bias: AttentionBias::RequiredQkv,

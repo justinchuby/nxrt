@@ -66,6 +66,9 @@ mod split_moe;
 #[path = "support/granite_moe_native.rs"]
 mod granite_moe;
 
+#[path = "support/phi3_native.rs"]
+mod phi3;
+
 mod oracle {
     #![allow(
         dead_code,
