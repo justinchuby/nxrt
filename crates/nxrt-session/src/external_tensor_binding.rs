@@ -187,6 +187,46 @@ mod tests {
     use nxrt_ir::{Dim, Graph, Node, NodeId};
 
     #[test]
+    fn aliased_host_output_is_seeded_after_the_live_input_is_read() -> Result<()> {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let [past, present, observed] = ["past", "present", "observed"]
+            .map(|name| graph.create_named_value(name, DataType::Int64, vec![Dim::Static(2)]));
+        graph.add_input(past);
+        graph.add_output(present);
+        graph.add_output(observed);
+        graph.set_initializer(
+            present,
+            nxrt_ir::WeightRef::Inline(std::sync::Arc::new(nxrt_ir::TensorData::from_raw(
+                DataType::Int64,
+                vec![2],
+                [3_i64, 8].into_iter().flat_map(i64::to_le_bytes).collect(),
+            ))),
+        );
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Neg",
+            vec![Some(past)],
+            vec![observed],
+        ));
+        let mut session = InferenceSession::builder()
+            .model_graph(
+                graph,
+                std::sync::Arc::new(nxrt_loader::WeightStore::default()),
+            )
+            .build()?;
+        let mut state = Tensor::from_i64(&[2], &[47, -9])?;
+        let alias = ExternalTensorBinding::alias_host("past", "present", &mut state);
+        // SAFETY: this exclusive Host tensor stays live through the synchronous
+        // CPU call, which reads past before updating the aliased present port.
+        let (outputs, _) = unsafe { session.run_with_external_tensor_bindings(&[], &mut [alias]) }?;
+        assert!(outputs[0].is_none());
+        assert_eq!(outputs[1].as_ref().unwrap().to_vec_i64(), [-47, 9]);
+        assert_eq!(state.to_vec_i64(), [3, 8]);
+        Ok(())
+    }
+
+    #[test]
     fn output_host_reuses_distinct_storage_and_checks_geometry() -> Result<()> {
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 18);

@@ -375,6 +375,7 @@ impl<'exec, 'input, Source> ScopedBindings<'exec, 'input, Source> {
                 return Err(invalid("the graph repeats this output value; compile a region with distinct output ports".into()).into());
             }
         }
+        self.bindings.disjoint_host_outputs = true;
         Ok(())
     }
 }

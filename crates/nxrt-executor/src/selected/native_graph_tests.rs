@@ -1299,6 +1299,7 @@ fn selected_host_body_declines_packed_kernel_owned_outputs() {
             outputs: &[y],
         },
         cpu.fork_for_native_execution().unwrap(),
+        &nxrt_ir::graph_rewrite::PassContext::new().with_required_only(),
     ) else {
         panic!("packed output must decline before a kernel-owned body is compiled");
     };
@@ -1307,6 +1308,96 @@ fn selected_host_body_declines_packed_kernel_owned_outputs() {
             .to_string()
             .contains("kernel-owned Host outputs must be byte-addressable")
     );
+}
+
+#[test]
+fn selected_host_body_preserves_optimization_levels_and_folded_outputs() {
+    use nxrt_ep_api::{DeviceId, GraphKernelCompiler, TensorBodyOutputStorage};
+    use nxrt_ir::graph_rewrite::PassContext;
+
+    let cpu = provider(Arc::new(WeightStore::new()));
+    let compiler = NativeGraphCompiler::default();
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Int64, static_shape([2]));
+    let extent = graph.create_named_value("extent", DataType::Int64, static_shape([1]));
+    let sum = graph.create_named_value("sum", DataType::Int64, static_shape([2]));
+    graph.add_input(x);
+    graph.add_output(extent);
+    graph.add_output(sum);
+    let nodes = [
+        graph.insert_node(Node::new(NodeId(0), "Shape", vec![Some(x)], vec![extent])),
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(x), Some(extent)],
+            vec![sum],
+        )),
+    ];
+    let output = |ptr: *mut i64, shape| {
+        TensorMut::new(
+            nxrt_ep_api::DevicePtrMut(ptr.cast()),
+            DataType::Int64,
+            shape,
+            &[1],
+            DeviceId::cpu(),
+        )
+    };
+
+    for (context, expect_fold) in [
+        (PassContext::new().with_required_only(), false),
+        (PassContext::new().with_folding_only(), true),
+        (PassContext::new(), true),
+    ] {
+        let kernel = compiler
+            .compile_host_region(
+                TensorBodyRequest {
+                    initializer_resolver: None,
+                    execution_resources: None,
+                    output_storage: TensorBodyOutputStorage::CallerProvided,
+                    scope: GraphKernelScope::Unscoped,
+                    graph: &graph,
+                    nodes: &nodes,
+                    inputs: &[x],
+                    outputs: &[extent, sum],
+                },
+                cpu.fork_for_native_execution().unwrap(),
+                &context,
+            )
+            .unwrap();
+        {
+            let compiled = kernel
+                .as_ref()
+                .as_any()
+                .downcast_ref::<NativeGraphKernel<Executor>>()
+                .unwrap()
+                .inspect_execution()
+                .unwrap();
+            assert_eq!(compiled.graph.is_constant_initializer(extent), expect_fold);
+        }
+        for data in [[0_i64, 1], [-1, 0]] {
+            let mut first = [i64::MIN];
+            let mut second = [i64::MIN; 2];
+            let input = TensorView::new(
+                DevicePtr(data.as_ptr().cast()),
+                DataType::Int64,
+                &[2],
+                &[1],
+                DeviceId::cpu(),
+            );
+            kernel
+                .execute(
+                    &[input],
+                    &mut [
+                        output(first.as_mut_ptr(), &[1]),
+                        output(second.as_mut_ptr(), &[2]),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(first, [2]);
+            assert_eq!(second, data.map(|value| value + 2));
+        }
+    }
 }
 
 #[test]
