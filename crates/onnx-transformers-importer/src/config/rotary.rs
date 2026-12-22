@@ -16,7 +16,11 @@ pub(crate) enum RopePolicy {
 #[derive(Clone, Copy)]
 pub(crate) enum RopeLayers {
     All,
-    PeriodicNoPe { default_every: usize },
+    /// Rotary follows the resolved sliding layers, not a second source schedule.
+    SlidingOnly,
+    PeriodicNoPe {
+        default_every: usize,
+    },
 }
 
 #[derive(Deserialize)]

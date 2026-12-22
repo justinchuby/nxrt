@@ -86,20 +86,33 @@ impl ModelProfile {
             pretraining_tp_is_metadata: false,
         }
     }
+    const fn cohere(model_type: &'static str, class: &'static str) -> Self {
+        Self {
+            normalization: Normalization::PreScaleLayer(AffineEpsilon::LayerNormEps),
+            attention_bias: AttentionBias::DeclaredAll,
+            rotary_layout: RotaryLayout::AdjacentPairs,
+            default_logit_scale: Some(0.0625),
+            residual: ResidualPolicy::ParallelShared,
+            tied_head_by_default: true,
+            default_hidden_act: true,
+            ..Self::dense(model_type, class)
+        }
+    }
 }
 
 static BUILT_INS: &[ModelProfile] = &[
     ModelProfile {
         qk_norm: QkNorm::PerHeadLayer,
-        normalization: Normalization::PreScaleLayer(AffineEpsilon::LayerNormEps),
-        attention_bias: AttentionBias::DeclaredAll,
-        rotary_layout: RotaryLayout::AdjacentPairs,
         default_rope_base: 500_000.,
-        default_logit_scale: Some(0.0625),
-        residual: ResidualPolicy::ParallelShared,
-        tied_head_by_default: true,
-        default_hidden_act: true,
-        ..ModelProfile::dense("cohere", "CohereForCausalLM")
+        ..ModelProfile::cohere("cohere", "CohereForCausalLM")
+    },
+    ModelProfile {
+        windows: WindowPolicy::Periodic {
+            default_width: 4096,
+            default_every: 4,
+        },
+        rope_layers: RopeLayers::SlidingOnly,
+        ..ModelProfile::cohere("cohere2", "Cohere2ForCausalLM")
     },
     ModelProfile {
         qk_norm: QkNorm::PerHead,

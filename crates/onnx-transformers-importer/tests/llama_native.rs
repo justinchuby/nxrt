@@ -281,12 +281,12 @@ mod oracle {
         f
     }
 
-    pub fn cohere(qk_norm: bool, logit_scale: f32, base: f32) -> Fixture {
+    pub fn cohere(layers: usize, qk_norm: bool, logit_scale: f32, base: f32) -> Fixture {
         let mut f = CommandRSource::new(CommandRSpec {
             hidden: 32,
             kv: 2,
             ff: 23,
-            layers: super::LAYERS,
+            layers,
             rotary: 8,
             bias: qk_norm,
             qk_norm,
@@ -296,11 +296,11 @@ mod oracle {
         .canonical;
         if qk_norm {
             let hidden = f.hidden;
-            for i in 0..super::LAYERS {
+            for i in 0..layers {
                 f.add(format!("blk.{i}.attn_output.bias"), &[hidden], false);
             }
         }
-        f.rotary_layer_parameters = Some(vec![(base, 1.); super::LAYERS]);
+        f.rotary_layer_parameters = Some(vec![(base, 1.); layers]);
         f
     }
 
@@ -827,7 +827,8 @@ fn check_trace(
     let position_ids = [0, 2, 5, 8, 11];
     let mut before = 0;
     let mut cache = BTreeMap::new();
-    for layer in 0..LAYERS {
+    let layers = fixture.head_dims.len();
+    for layer in 0..layers {
         for role in ["key", "value"] {
             cache.insert(
                 format!("past_key_values.{layer}.{role}"),
@@ -859,7 +860,7 @@ fn check_trace(
         );
         let mut compared = BTreeMap::new();
         cache.clear();
-        assert_eq!(outputs.len(), 2 + 2 * LAYERS);
+        assert_eq!(outputs.len(), 2 + 2 * layers);
         for (name, out) in output_names.into_iter().zip(outputs) {
             assert_eq!(out.dtype, DataType::Float32, "{name}");
             let mut values = out.to_vec_f32();

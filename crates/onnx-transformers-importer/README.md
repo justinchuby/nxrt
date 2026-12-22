@@ -1,7 +1,7 @@
 # onnx-transformers-importer
 
 Build a portable ONNX opset-29 decoder from a **local** Transformers
-`CohereForCausalLM`,
+`CohereForCausalLM`, `Cohere2ForCausalLM`,
 `Exaone4ForCausalLM`, `FalconForCausalLM`, `GemmaForCausalLM`, `Gemma2ForCausalLM`, `Gemma3ForCausalLM`,
 `GPT2LMHeadModel`, `GPTBigCodeForCausalLM`, `GPTJForCausalLM`, `GPTNeoForCausalLM`,
 `GPTNeoXForCausalLM` (including Pythia),
@@ -115,6 +115,10 @@ Cohere Command R uses adjacent-pair RoPE, scale-only centered LayerNorm shared
 by parallel attention and MLP, and a direct `logit_scale` (default `0.0625`).
 `use_qk_norm: true` retains the original `[heads, head_width]` Q/K scales,
 with separate query and KV head counts.
+Cohere2 shares the centered normalization and logits multiplier, but applies
+RoPE only to sliding-attention layers. Full-attention layers do not rotate.
+It accepts explicit `layer_types` or the legacy `sliding_window_pattern`
+(every fourth layer is global by default).
 Gemma uses a tanh-approximated gated GELU (including the original legacy `gelu`
 config spelling). The graph adds one to its stored RMS scales and rounds the
 embedding multiplier to the original embedding dtype before Float32 compute.

@@ -1,4 +1,5 @@
 use super::Config;
+use super::rotary::RopeLayers;
 use crate::registry::ModelProfile;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -320,16 +321,17 @@ impl Config {
                 }
             }
         };
-        let layers_without_rotary =
-            if matches!(profile.windows, WindowPolicy::LocalRope) && configured_window.is_some() {
-                widths
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, width)| width.is_none().then_some(i))
-                    .collect()
-            } else {
-                no_rope
-            };
+        let layers_without_rotary = if matches!(profile.rope_layers, RopeLayers::SlidingOnly)
+            || (matches!(profile.windows, WindowPolicy::LocalRope) && configured_window.is_some())
+        {
+            widths
+                .iter()
+                .enumerate()
+                .filter_map(|(i, width)| width.is_none().then_some(i))
+                .collect()
+        } else {
+            no_rope
+        };
         Ok(WindowSchedule {
             widths,
             layers_without_rotary,
