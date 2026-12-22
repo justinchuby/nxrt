@@ -1,4 +1,4 @@
-//! `ReduceMean`: mean over a set of axes for f32 (`docs/architecture/ORT2.md` §4.4).
+//! `ReduceMean`: mean over a set of axes for floating and integer inputs.
 //!
 //! Two axis-signature forms are supported:
 //! * **Legacy (opset ≤ 17):** the reduced axes are the `axes` **attribute**.
@@ -98,6 +98,17 @@ impl Kernel for ReduceMeanKernel {
                 };
                 reduce[ax] = true;
             }
+        }
+
+        if super::integer_reduce::is_integer(inputs[0].dtype) {
+            let _ = self.keepdims;
+            return super::integer_reduce::execute(
+                "ReduceMean",
+                super::integer_reduce::IntegerReduce::Mean,
+                &inputs[0],
+                &reduce,
+                &mut outputs[0],
+            );
         }
 
         // Kept (output) axes and the count of elements folded into each output.
