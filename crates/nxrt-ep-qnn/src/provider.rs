@@ -594,6 +594,7 @@ impl ExecutionProvider for QnnExecutionProvider {
                 node_ids: partition.node_ids,
                 input_values: partition.input_values,
                 output_values: partition.output_values,
+                lowered_work: None,
             })
             .collect())
     }
