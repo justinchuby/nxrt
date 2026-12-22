@@ -1217,6 +1217,11 @@ impl PreparedImport {
         &self.metadata
     }
 
+    /// The physical K/V storage this import specialized its graph with.
+    pub(super) fn kv_storage(&self) -> super::KvStoragePlan {
+        self.kv_storage
+    }
+
     pub(super) fn verify_sources_unchanged(&self) -> anyhow::Result<()> {
         for source in self.sources.iter().chain(&self.companion_sources) {
             source.verify_unchanged()?;
