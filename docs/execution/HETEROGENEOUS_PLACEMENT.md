@@ -93,6 +93,11 @@ owner after the last consuming partition.
   `copy_to_host` writes directly into a governed CPU `DeviceBuffer`.
 - There is no intermediate host `Vec` and no whole-session synchronization.
 - Realizations are deduplicated by `(value, destination EP)`.
+- Placement estimates charge an inbound realization to its first consuming
+  partition. Unknown link rates or symbolic transfer sizes remain unknown,
+  rather than appearing as free copies or one-element estimates.
+  The existing model assumes no link cost for same-device and unified-host
+  paths; a measured bandwidth without measured latency is only a lower bound.
 - Each child executor owns its kernel cache, workspace sizing, initializer
   materialization, and memory accounting. One EP does not size or free another
   EP's storage.
