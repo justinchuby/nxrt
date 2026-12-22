@@ -91,7 +91,16 @@ pub unsafe fn copy_expanded(input: &TensorView<'_>, output: &mut TensorMut<'_>) 
         &owned
     };
 
-    let mut outer = out_shape.len();
+    // Trailing broadcast axes become a per-element repeat count, so an
+    // innermost broadcast (e.g. [B, G, 1] -> [B, G, S]) fills each source
+    // element `repeat` times instead of issuing one copy per output element.
+    let mut inner = out_shape.len();
+    let mut repeat = 1usize;
+    while inner != 0 && steps[inner - 1] == 0 {
+        inner -= 1;
+        repeat *= out_shape[inner];
+    }
+    let mut outer = inner;
     let mut run = 1usize;
     while outer != 0 && steps[outer - 1] == run as i64 {
         outer -= 1;
@@ -107,13 +116,24 @@ pub unsafe fn copy_expanded(input: &TensorView<'_>, output: &mut TensorMut<'_>) 
             // contiguous runs. Source and destination are disjoint, and the
             // caller supplies the proven dense destination or owned scratch.
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    source.as_ptr().add(offset),
-                    dst.add(written),
-                    run_bytes,
-                );
+                if repeat == 1 {
+                    std::ptr::copy_nonoverlapping(
+                        source.as_ptr().add(offset),
+                        dst.add(written),
+                        run_bytes,
+                    );
+                } else {
+                    for element in 0..run {
+                        replicate_element(
+                            source.as_ptr().add(offset + element * width),
+                            dst.add(written + element * repeat * width),
+                            width,
+                            repeat,
+                        );
+                    }
+                }
             }
-            written += run_bytes;
+            written += run_bytes * repeat;
             if outer == 0 || !next_index(&out_shape[..outer], &mut index) {
                 break;
             }
@@ -135,11 +155,105 @@ pub unsafe fn copy_expanded(input: &TensorView<'_>, output: &mut TensorMut<'_>) 
     }
 }
 
+/// Write the `width`-byte element at `src` to `count` consecutive slots at `dst`.
+///
+/// # Safety
+/// `src` must be readable for `width` bytes, `dst` writable for
+/// `width * count` bytes, and the two ranges must not overlap.
+unsafe fn replicate_element(src: *const u8, dst: *mut u8, width: usize, count: usize) {
+    unsafe fn fill<const N: usize>(src: *const u8, dst: *mut u8, count: usize) {
+        // SAFETY: [u8; N] has alignment 1; the caller proves both extents.
+        unsafe {
+            let value = std::ptr::read(src.cast::<[u8; N]>());
+            std::slice::from_raw_parts_mut(dst.cast::<[u8; N]>(), count).fill(value);
+        }
+    }
+    // SAFETY: forwarded caller contract.
+    unsafe {
+        match width {
+            1 => std::ptr::write_bytes(dst, *src, count),
+            2 => fill::<2>(src, dst, count),
+            4 => fill::<4>(src, dst, count),
+            8 => fill::<8>(src, dst, count),
+            16 => fill::<16>(src, dst, count),
+            _ => {
+                let total = width * count;
+                std::ptr::copy_nonoverlapping(src, dst, width.min(total));
+                let mut filled = width.min(total);
+                while filled < total {
+                    let chunk = filled.min(total - filled);
+                    std::ptr::copy_nonoverlapping(dst, dst.add(filled), chunk);
+                    filled += chunk;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{DeviceId, DevicePtr, DevicePtrMut};
     use nxrt_ir::DataType;
+
+    #[test]
+    fn trailing_broadcast_repeats_match_reference_for_every_width() {
+        let cases: [(&[usize], &[usize]); 5] = [
+            (&[3, 1, 2, 1], &[3, 4, 2, 5]),
+            (&[2, 3, 1], &[2, 3, 4]),
+            (&[1], &[3, 2]),
+            (&[1, 3], &[2, 3]),
+            (&[2, 1, 1], &[2, 3, 1]),
+        ];
+        for dtype in [
+            DataType::Uint8,
+            DataType::Float16,
+            DataType::Float32,
+            DataType::Int64,
+            DataType::Complex128,
+        ] {
+            let width = elem_size(dtype).unwrap();
+            for (in_shape, out_shape) in cases {
+                let in_elems: usize = in_shape.iter().product();
+                let out_elems: usize = out_shape.iter().product();
+                let source: Vec<u8> = (0..in_elems * width).map(|i| (i * 7 + 3) as u8).collect();
+                let mut got = vec![0xAAu8; out_elems * width];
+                let in_strides: Vec<i64> = compute_contiguous_strides(in_shape).unwrap();
+                let out_strides: Vec<i64> = compute_contiguous_strides(out_shape).unwrap();
+                let input = TensorView::new(
+                    DevicePtr(source.as_ptr().cast()),
+                    dtype,
+                    in_shape,
+                    &in_strides,
+                    DeviceId::cpu(),
+                );
+                let mut output = TensorMut::new(
+                    DevicePtrMut(got.as_mut_ptr().cast()),
+                    dtype,
+                    out_shape,
+                    &out_strides,
+                    DeviceId::cpu(),
+                );
+                // SAFETY: both views cover their live, disjoint vectors.
+                unsafe { copy_expanded(&input, &mut output) }.unwrap();
+                let lead = out_shape.len() - in_shape.len();
+                let mut expected = Vec::with_capacity(got.len());
+                for flat in 0..out_elems {
+                    let mut rest = flat;
+                    let mut src = 0usize;
+                    for axis in (0..out_shape.len()).rev() {
+                        let coord = rest % out_shape[axis];
+                        rest /= out_shape[axis];
+                        if axis >= lead && in_shape[axis - lead] != 1 {
+                            src += coord * in_strides[axis - lead] as usize;
+                        }
+                    }
+                    expected.extend_from_slice(&source[src * width..(src + 1) * width]);
+                }
+                assert_eq!(got, expected, "{dtype:?} {in_shape:?} -> {out_shape:?}");
+            }
+        }
+    }
 
     #[test]
     fn expand_overlap_snapshots_source_before_writing() {
