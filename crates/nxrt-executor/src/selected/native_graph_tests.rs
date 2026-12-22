@@ -489,6 +489,9 @@ fn selected_host_loop_checks_actual_scan_extent_before_publication() {
 
 #[test]
 fn complete_unscoped_random_offer_can_only_build_a_root_program() {
+    use nxrt_ep_api::executor_artifacts::{
+        ExecutorArtifactGeneration, ExecutorArtifactProviderId, ExecutorInstanceId,
+    };
     use nxrt_ep_api::{GraphKernelCompiler, HostRegionSearch, TensorBodyOutputStorage};
 
     let weights = Arc::new(WeightStore::new());
@@ -509,6 +512,31 @@ fn complete_unscoped_random_offer_can_only_build_a_root_program() {
     graph.add_output(sample);
     let scope = GraphKernelScope::Unscoped;
     let storage = TensorBodyOutputStorage::KernelOwned;
+    for (scope, storage) in [
+        (scope, TensorBodyOutputStorage::CallerProvided),
+        (
+            GraphKernelScope::Executor {
+                provider: ExecutorArtifactProviderId::from_raw(1),
+                executor: ExecutorInstanceId::from_raw(1),
+                generation: ExecutorArtifactGeneration::from_raw(1),
+            },
+            storage,
+        ),
+    ] {
+        assert!(
+            compiler
+                .claim_host_regions(
+                    &graph,
+                    leaf.as_ref(),
+                    &[],
+                    storage,
+                    scope,
+                    HostRegionSearch::CompleteGraph,
+                )
+                .unwrap()
+                .is_empty()
+        );
+    }
     let offers = compiler
         .claim_host_regions(
             &graph,

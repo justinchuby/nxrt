@@ -81,19 +81,8 @@ pub(crate) fn try_compile_cpu_program(
     if !providers.additional.is_empty()
         || graph.nodes().is_empty()
         || graph.outputs().is_empty()
-        || !graph.subgraphs().is_empty()
         || nxrt_executor::contains_model_function_calls(graph)
         || nxrt_loader::ep_context_nodes(graph).next().is_some()
-        || graph.nodes().values().any(|node| {
-            node.has_runtime_artifact()
-                || nxrt_ep_api::capability::is_control_flow_op(&node.op_type, node.domain())
-                || nxrt_ep_api::capability::is_container_op(&node.op_type, node.domain())
-        })
-        || graph.values().values().any(|value| {
-            value
-                .tensor_dtype()
-                .is_none_or(|dtype| dtype.byte_size() == 0)
-        })
         || graph
             .inputs()
             .iter()
@@ -101,6 +90,20 @@ pub(crate) fn try_compile_cpu_program(
             .any(|&id| graph.value(id).tensor_shape().is_none())
     {
         return Ok(None);
+    }
+    let mut scopes = vec![graph];
+    while let Some(scope) = scopes.pop() {
+        if scope.nodes().values().any(|node| {
+            node.has_runtime_artifact()
+                || nxrt_ep_api::capability::is_container_op(&node.op_type, node.domain())
+        }) || scope.values().values().any(|value| {
+            value
+                .tensor_dtype()
+                .is_none_or(|dtype| dtype.byte_size() == 0)
+        }) {
+            return Ok(None);
+        }
+        scopes.extend(scope.subgraphs().values());
     }
     let compiler = nxrt_executor::NativeGraphCompiler::new(weights.clone(), *limits);
     let mut context = preparation.pass_context(weights, false);
