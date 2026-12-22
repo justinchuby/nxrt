@@ -146,6 +146,16 @@ impl GraphBuilder {
         layer: usize,
         shape: Shape,
     ) -> Result<ModelReplacement> {
+        self.declare_fixed_float_replacement(names, layer, shape)
+            .map(ModelReplacement)
+    }
+
+    pub(super) fn declare_fixed_float_replacement(
+        &mut self,
+        names: StateNames<'_>,
+        layer: usize,
+        shape: Shape,
+    ) -> Result<Edge<1>> {
         let mut port = fixed_port(
             names.input,
             names.output,
@@ -156,7 +166,6 @@ impl GraphBuilder {
         );
         port.layer = Some(layer);
         self.declare(replacement(names.group), [port])
-            .map(ModelReplacement)
     }
 
     pub(crate) fn coordinate_history(
