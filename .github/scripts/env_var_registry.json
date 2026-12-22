@@ -180,15 +180,19 @@
       "NXRT_SPEC_DRAFT_MAX",
       "NXRT_VRAM_LIMIT"
     ],
-    "nxrt-session": [
-      "NXRT_HETERO"
-    ],
     "nxrt-tracer": [
       "NXRT_PYTHON_SITE_PACKAGES",
       "NXRT_TRACE"
     ]
   },
   "registered": [
+    {
+      "name": "NXRT_HETERO",
+      "owner": "nxrt-session",
+      "scope": "runtime",
+      "purpose": "Control automatic heterogeneous placement for eligible numeric graphs. Set to 0 to keep whole-graph execution; CUDA managed-string placement and explicit placement plans are independent.",
+      "default": "Enabled for eligible top-level graphs when unset; 1, true, and on enable the setting and other values disable it."
+    },
     {
       "name": "NXRT_CUDA_EP_LIB",
       "owner": "nxrt-session",

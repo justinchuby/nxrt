@@ -31,6 +31,8 @@ use nxrt_loader::proto::onnx;
 
 use super::*;
 
+type ProbeLog = Arc<Mutex<Vec<(DeviceId, NodeId)>>>;
+
 /// A host-backed "accelerator" provider: it executes on the CPU but advertises a
 /// distinct, host-accessible logical device and only supports a fixed op set, so
 /// a graph must be split across it and the CPU EP.
@@ -38,7 +40,7 @@ struct AcceleratorEp {
     inner: CpuExecutionProvider,
     allowed: Vec<&'static str>,
     must_not_probe: Vec<&'static str>,
-    probes: Option<Arc<Mutex<Vec<(DeviceId, NodeId)>>>>,
+    probes: Option<ProbeLog>,
     claim_only: Vec<&'static str>,
     device_sized: Vec<&'static str>,
     unavailable_kernel: bool,
@@ -85,6 +87,9 @@ impl ExecutionProvider for AcceleratorEp {
     }
     fn device_id(&self) -> DeviceId {
         self.device
+    }
+    fn supports_overridable_initializer_inputs(&self) -> bool {
+        self.inner.supports_overridable_initializer_inputs()
     }
     fn initialize(&mut self, config: &EpConfig) -> EpResult<()> {
         self.inner.initialize(config)
@@ -1870,6 +1875,93 @@ fn ordered_executor_splits_across_explicit_providers_and_cpu_only_when_enabled()
         single.run(&inputs).unwrap()[0].as_bytes(),
         expected[0].as_bytes()
     );
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "requires spawning a subprocess with an isolated environment"
+)]
+fn automatic_numeric_split_defaults_on_and_can_be_disabled() {
+    let exe = std::env::current_exe().unwrap();
+    for setting in [None, Some("0")] {
+        let mut command = std::process::Command::new(&exe);
+        command.args([
+            "--exact",
+            "hetero::tests::automatic_numeric_split_child",
+            "--ignored",
+        ]);
+        if let Some(setting) = setting {
+            command.env("NXRT_HETERO", setting);
+        } else {
+            command.env_remove("NXRT_HETERO");
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "placement subprocess with NXRT_HETERO={setting:?}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
+#[test]
+#[ignore = "run in an isolated environment by automatic_numeric_split_defaults_on_and_can_be_disabled"]
+fn automatic_numeric_split_child() {
+    let graph = build_chain(&["Relu", "Abs", "Neg"]);
+    let order = crate::ExecutionProviderOrder::new(accel_slot(0, vec!["Relu"]).provider)
+        .then(accel_slot(1, vec!["Abs"]).provider);
+    let tensor = Tensor::from_f32(&[4], &[-2., 1., -3., 4.]).unwrap();
+    let expected = reference(&graph, &[("x", &tensor)]);
+    let mut session = crate::InferenceSession::from_graph_with_providers(
+        graph.clone(),
+        weights(),
+        Path::new("."),
+        order,
+        Some(cpu_slot(2).provider),
+    )
+    .unwrap();
+    if std::env::var_os("NXRT_HETERO").is_none() {
+        let report = session.heterogeneous_placement_report().unwrap();
+        assert!(report.contains("3 partition(s)"));
+        assert!(report.contains("2 cross-provider transfer(s)"));
+    } else {
+        assert!(session.heterogeneous_placement_report().is_none());
+    }
+    let actual = session.run(&[("x", &tensor)]).unwrap();
+    assert_eq!(actual[0].as_bytes(), expected[0].as_bytes());
+
+    // Neither a kernel-sized boundary nor an overridable initializer can
+    // enter a split. The caller must still be able to run the whole CPU graph.
+    let mut mutable = graph.clone();
+    mutable.ir_version = Some(10);
+    mutable.set_initializer(
+        mutable.inputs()[0],
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![4],
+            vec![0; 16],
+        ))),
+    );
+    for (graph, mut cuda) in [
+        (graph, AcceleratorEp::device_sized(vec!["Relu"])),
+        (mutable, AcceleratorEp::new(vec!["Relu"])),
+    ] {
+        cuda.device = DeviceId::cuda(0);
+        let mut session = crate::InferenceSession::from_graph_with_provider(
+            graph,
+            weights(),
+            Path::new("."),
+            Arc::new(cuda),
+            Some(cpu_slot(1).provider),
+        )
+        .unwrap();
+        assert!(session.heterogeneous_placement_report().is_none());
+        assert_eq!(session.device_id(), DeviceId::cpu());
+        let actual = session.run(&[("x", &tensor)]).unwrap();
+        assert_eq!(actual[0].as_bytes(), expected[0].as_bytes());
+    }
 }
 
 #[test]

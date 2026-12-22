@@ -42,7 +42,7 @@ pub(super) fn compile_child(
     request: ChildBuildRequest,
     policy: crate::SessionRuntimePolicy,
 ) -> Result<Executor> {
-    build_child(request, policy, hetero_placement_env_enabled())
+    build_child(request, policy, hetero_placement_env_enabled(false))
         .and_then(SessionPlan::into_control_flow_child)
 }
 
@@ -88,13 +88,13 @@ pub(super) fn build_with_placement(
     mut graph: Graph,
     weights: Arc<WeightStore>,
     ep: Arc<dyn ExecutionProvider>,
-    environment: SessionBuildEnvironment,
+    mut environment: SessionBuildEnvironment,
 ) -> Result<SessionPlan> {
     if let Some(fallback) = &environment.selected.fallback_ep {
         validate_cpu_fallback(fallback.as_ref())?;
     }
     prepare_execution(&mut graph)?;
-    if let Some(exec) = try_build(&graph, &weights, &ep, &environment)? {
+    if let Some(exec) = try_build(&graph, &weights, &ep, &mut environment)? {
         if let Some(scope) = &environment.selected.node_state_scope {
             scope.mark_mixed_placement()?;
         }
@@ -112,7 +112,7 @@ fn try_build(
     graph: &Graph,
     weights: &Arc<WeightStore>,
     ep: &Arc<dyn ExecutionProvider>,
-    environment: &SessionBuildEnvironment,
+    environment: &mut SessionBuildEnvironment,
 ) -> Result<Option<SessionPlan>> {
     let BuildPlacement {
         require_cuda,
@@ -120,12 +120,22 @@ fn try_build(
         hetero_enabled,
         ..
     } = environment.placement_mode;
-    if !(hetero_enabled || needs_cuda_host_strings(graph, ep.as_ref()))
-        || ep.requires_exclusive_graph_claim()
-        || require_cuda
-        || ep.device_type() == DeviceType::Cpu
-    {
+    if require_cuda || ep.device_type() == DeviceType::Cpu || ep.requires_exclusive_graph_claim() {
         return Ok(None);
+    }
+    let managed_strings = needs_cuda_host_strings(graph, ep.as_ref());
+    if !(hetero_enabled || managed_strings) {
+        return Ok(None);
+    }
+    if !managed_strings {
+        match crate::hetero::validate_execution_subset(graph) {
+            Ok(()) => {}
+            Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => {
+                environment.placement_mode.hetero_enabled = false;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
     }
 
     let cpu = resolve_cpu_fallback(environment.selected.fallback_ep.as_ref())?;
@@ -140,12 +150,17 @@ fn try_build(
         },
     ];
     let limits = &environment.selected.load_limits;
-    let PlacementDecision::Heterogeneous(plan) =
-        crate::hetero::classify_placement(graph, &providers, limits)?
-    else {
-        return Ok(None);
+    let plan = match crate::hetero::classify_placement(graph, &providers, limits) {
+        Ok(PlacementDecision::Heterogeneous(plan)) => plan,
+        Ok(PlacementDecision::SingleProvider(_)) => return Ok(None),
+        // Source leaf discovery cannot rule out whole-graph preparation.
+        Err(SessionError::UnsupportedOp { .. }) if !managed_strings => {
+            environment.placement_mode.hetero_enabled = false;
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
     };
-    build(
+    match build(
         *plan,
         graph,
         weights,
@@ -156,8 +171,14 @@ fn try_build(
         environment.placement_mode.preparation,
         limits,
         environment.selected.shared_weights.clone(),
-    )
-    .map(Some)
+    ) {
+        Ok(session) => Ok(Some(session)),
+        Err(SessionError::HeterogeneousExecutionUnsupported { .. }) if !managed_strings => {
+            environment.placement_mode.hetero_enabled = false;
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[allow(
@@ -176,9 +197,6 @@ pub(super) fn build(
     limits: &nxrt_loader::OnnxLoadLimits,
     shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
 ) -> Result<SessionPlan> {
-    if graph.overridable_initializer_inputs().next().is_some() {
-        return Err(SessionError::UnsupportedModel { reason: "heterogeneous execution does not support overridable initializer inputs; select a single provider declaring mutable parameter-default support or export immutable initializers".into() });
-    }
     let heterogeneous = HeterogeneousExecutor::build_with_logging(
         plan,
         graph,
