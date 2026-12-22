@@ -5385,7 +5385,7 @@ mod tests {
         let mut node = NodeDesc::new(
             op_type.to_string(),
             String::new(),
-            17,
+            29,
             crate::registry::CompileShapeSafety::Shapeless,
         );
         node.inputs = inputs.iter().map(|name| input(name)).collect();
@@ -5768,7 +5768,7 @@ mod frozen_view_tests {
             stream.as_raw(),
             &crate::resources::OperationResources::UNMANAGED,
         );
-        let mut cast = NodeDesc::new("Cast".into(), "".into(), 25, CompileShapeSafety::Shapeless);
+        let mut cast = NodeDesc::new("Cast".into(), "".into(), 29, CompileShapeSafety::Shapeless);
         cast.inputs.push(TensorRef {
             name: "weight".into(),
             source: Src::Intermediate,
@@ -5852,7 +5852,7 @@ mod frozen_view_tests {
         let mut sub_node = NodeDesc::new(
             "Identity".into(),
             "".into(),
-            1,
+            29,
             CompileShapeSafety::Shapeless,
         );
         sub_node.inputs.push(make_ctx_in("v_cache", 4));
@@ -6465,7 +6465,7 @@ mod frozen_view_tests {
         let mut extra_reader = NodeDesc::new(
             "Identity".into(),
             String::new(),
-            17,
+            29,
             CompileShapeSafety::Shapeless,
         );
         extra_reader.inputs = vec![k_ref.clone()];
@@ -6499,7 +6499,7 @@ mod frozen_view_tests {
         let mut output_consumer = NodeDesc::new(
             "Identity".into(),
             String::new(),
-            17,
+            29,
             CompileShapeSafety::Shapeless,
         );
         output_consumer.inputs = vec![TensorRef {
@@ -6950,7 +6950,7 @@ mod frozen_view_tests {
             let mut id = NodeDesc::new(
                 "Identity".into(),
                 String::new(),
-                14,
+                29,
                 CompileShapeSafety::Shapeless,
             );
             id.inputs = vec![TensorRef {
@@ -7326,7 +7326,7 @@ mod frozen_view_tests {
         let mut nz = NodeDesc::new(
             "NonZero".into(),
             String::new(),
-            13,
+            29,
             CompileShapeSafety::EagerOnly {
                 reason: "test mid-graph eval",
             },
@@ -7436,7 +7436,7 @@ mod frozen_view_tests {
         let mut if_node = NodeDesc::new(
             "If".into(),
             String::new(),
-            13,
+            29,
             CompileShapeSafety::ShapeKeyedOnly { reason: "test" },
         );
         if_node.subgraphs.push(SubgraphDesc {
@@ -7577,7 +7577,7 @@ mod frozen_view_tests {
         let mut shape_node = NodeDesc::new(
             "Shape".into(),
             String::new(),
-            15,
+            29,
             CompileShapeSafety::ShapeKeyedOnly {
                 reason: "test shape",
             },
@@ -7600,7 +7600,7 @@ mod frozen_view_tests {
         let mut gather_node = NodeDesc::new(
             "Gather".into(),
             String::new(),
-            13,
+            29,
             CompileShapeSafety::Shapeless,
         );
         gather_node.inputs = vec![
@@ -7766,7 +7766,7 @@ mod frozen_view_tests {
         let mut shape_node = NodeDesc::new(
             "Shape".into(),
             String::new(),
-            15,
+            29,
             CompileShapeSafety::ShapeKeyedOnly { reason: "test" },
         );
         shape_node.inputs = vec![TensorRef {
@@ -7787,7 +7787,7 @@ mod frozen_view_tests {
         let mut gather_node = NodeDesc::new(
             "Gather".into(),
             String::new(),
-            13,
+            29,
             CompileShapeSafety::Shapeless,
         );
         gather_node.inputs = vec![
@@ -7841,7 +7841,7 @@ mod frozen_view_tests {
         let fail_node = NodeDesc::new(
             "UnsupportedTestFailOp".into(),
             String::new(),
-            1,
+            29,
             CompileShapeSafety::Shapeless,
         );
         let err_body = SubgraphDesc {

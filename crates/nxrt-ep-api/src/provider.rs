@@ -1,6 +1,7 @@
 //! The [`ExecutionProvider`] trait and its supporting types.
 
 use std::any::Any;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -1289,7 +1290,7 @@ pub trait HostToDeviceCopier: Send + Sync {
 pub struct GraphKernelClaims(std::collections::HashSet<NodeId>);
 
 impl GraphKernelClaims {
-    pub fn query(provider: &dyn ExecutionProvider, graph: &Graph) -> Result<Self> {
+    pub fn query(provider: &(impl ExecutionProvider + ?Sized), graph: &Graph) -> Result<Self> {
         let mut nodes = std::collections::HashSet::new();
         for id in provider.claim_graph(graph)? {
             if graph.try_node(id).is_none() || !nodes.insert(id) {
@@ -1305,6 +1306,111 @@ impl GraphKernelClaims {
 
     pub fn contains(&self, node: NodeId) -> bool {
         self.0.contains(&node)
+    }
+}
+
+/// One graph-backed region offered by a provider before preparation. Node and
+/// value IDs are relative to the source graph. The caller supplies provider
+/// identity; the provider supplies its ordered runtime ports.
+#[derive(Clone, Debug)]
+pub struct SourceRegionClaim {
+    pub node_ids: Vec<NodeId>,
+    pub input_values: Vec<ValueId>,
+    pub output_values: Vec<ValueId>,
+}
+
+impl SourceRegionClaim {
+    /// Discover region offers and check that each names live source members
+    /// and well-formed ports. Offers may overlap; only selected claims must be
+    /// disjoint. The caller must still check boundary coverage and scheduling
+    /// for the selected cover.
+    pub fn query(
+        provider: &dyn ExecutionProvider,
+        graph: &Graph,
+        initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+    ) -> Result<Vec<Self>> {
+        let claims = provider.claim_source_regions(graph, initializers)?;
+        for (index, claim) in claims.iter().enumerate() {
+            claim.validate_source_ids(graph).map_err(|reason| {
+                EpError::KernelFailed(format!(
+                    "provider '{}' offered invalid source region #{index}: {reason}; return unique live members and ports from the supplied source graph",
+                    provider.name(),
+                ))
+            })?;
+        }
+        Ok(claims)
+    }
+
+    fn validate_source_ids(&self, graph: &Graph) -> std::result::Result<(), String> {
+        if self.node_ids.is_empty() {
+            return Err("region has no source nodes".into());
+        }
+        let mut members = HashSet::with_capacity(self.node_ids.len());
+        for &node in &self.node_ids {
+            if graph.try_node(node).is_none() {
+                return Err(format!("source node #{} does not exist", node.0));
+            }
+            if !members.insert(node) {
+                return Err(format!("source node #{} is repeated", node.0));
+            }
+        }
+        for (ports, is_output) in [(&self.input_values, false), (&self.output_values, true)] {
+            let kind = if is_output { "output" } else { "input" };
+            let mut seen = HashSet::with_capacity(ports.len());
+            for &id in ports {
+                let value = graph.try_value(id).ok_or_else(|| {
+                    format!("{kind} value #{} does not exist in the source graph", id.0)
+                })?;
+                if !seen.insert(id) {
+                    return Err(format!("{kind} value #{} is repeated", id.0));
+                }
+                let produced_inside = value.producer().is_some_and(|node| members.contains(&node));
+                if produced_inside != is_output {
+                    let expected = if is_output {
+                        "must be produced by a region member"
+                    } else {
+                        "must be supplied from outside the region"
+                    };
+                    return Err(format!("{kind} value #{} {expected}", id.0));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn from_membership(
+        view: &GraphView<'_>,
+        nodes: &[NodeIndex],
+        contains: impl Fn(NodeIndex) -> bool,
+    ) -> Self {
+        let mut inputs = Vec::new();
+        let mut seen_inputs = HashSet::new();
+        let mut outputs = Vec::new();
+        let mut seen_outputs = HashSet::new();
+        for &node in nodes {
+            for input in view.node_dependencies(node) {
+                if view
+                    .producer(input)
+                    .is_none_or(|producer| !contains(producer))
+                    && seen_inputs.insert(input)
+                {
+                    inputs.push(view.value_id(input));
+                }
+            }
+            for &output in view.node_outputs(node).iter().flatten() {
+                let crosses_partition = view.dependent_nodes(output).any(|user| !contains(user));
+                if (crosses_partition || view.value(output).is_graph_output())
+                    && seen_outputs.insert(output)
+                {
+                    outputs.push(view.value_id(output));
+                }
+            }
+        }
+        Self {
+            node_ids: nodes.iter().map(|&node| view.node_id(node)).collect(),
+            input_values: inputs,
+            output_values: outputs,
+        }
     }
 }
 
@@ -1631,9 +1737,18 @@ impl WorkspaceUpgradeAttempts {
 /// The core EP interface. Every backend crate implements this.
 pub trait ExecutionProvider: Send + Sync {
     /// Rewrite this private native candidate before kernel selection. The
-    /// default preserves the source. Providers run their own passes here,
-    /// respecting the source boundary and the caller's constraints. When
-    /// `ctx.folding_only()` holds, only fold constants and remove dead nodes.
+    /// default preserves the source. The host always calls this with the
+    /// provider's own private graph, even when optional optimization is
+    /// disabled. Providers run their own passes here, respecting the source
+    /// boundary. A provider converts whatever it needs in order to execute,
+    /// here or privately inside its claim and compile methods, so the host
+    /// never learns which operator versions it understands.
+    /// `ctx` limits only optional rewrites such as fusion, folding and
+    /// opportunistic upgrades, never a rewrite the provider requires. When
+    /// `ctx.folding_only()` holds, optional work is limited to folding
+    /// constants and removing dead nodes; when `ctx.required_only()` holds,
+    /// no optional work is allowed. Report an unsatisfiable requirement with
+    /// `OptimizerError::RequiredRewrite`; the host then rejects this candidate.
     fn optimize_graph(
         &self,
         _graph: &mut Graph,
@@ -3135,15 +3250,40 @@ pub trait ExecutionProvider: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// Query graph-backed support on source IR before provider optimization.
-    /// Providers that produce fused partitions override this to query their
-    /// source claims without compiling or publishing executor artifacts.
-    fn claim_source_graph(
+    /// Offer graph-backed regions before provider optimization. Members and
+    /// ordered ports refer to the supplied source graph, not the lowered graph.
+    /// Keep the provider's runtime port order; provider-owned inputs such as
+    /// compiled initializers need not be runtime ports.
+    /// Discovering a region must not compile it or publish executor artifacts.
+    /// The default treats graph-backed node kernels as singleton regions.
+    /// Query consumers use [`SourceRegionClaim::query`] to check source IDs.
+    fn claim_source_regions(
         &self,
         graph: &Graph,
         _initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
-    ) -> Result<Vec<NodeId>> {
-        self.claim_graph(graph)
+    ) -> Result<Vec<SourceRegionClaim>> {
+        let claims = GraphKernelClaims::query(self, graph)?;
+        if claims.0.is_empty() {
+            return Ok(Vec::new());
+        }
+        graph.validate().map_err(|error| {
+            EpError::KernelFailed(format!(
+                "provider '{}' cannot project source region claims from invalid IR: {error:?}; repair graph dependencies before querying regions",
+                self.name()
+            ))
+        })?;
+        let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
+            EpError::KernelFailed(format!(
+                "provider '{}' cannot project source region claims: {error}; supply a valid source graph",
+                self.name()
+            ))
+        })?;
+        let view = GraphView::new(graph, &cache);
+        Ok(view
+            .nodes()
+            .filter(|&node| claims.contains(view.node_id(node)))
+            .map(|node| SourceRegionClaim::from_membership(&view, &[node], |member| member == node))
+            .collect())
     }
 
     /// Compile a previously accepted graph-backed node under its executor's
@@ -3172,6 +3312,18 @@ pub trait ExecutionProvider: Send + Sync {
     /// the complete graph and must implement `compile_claimed_partition`.
     fn admits_whole_partition(&self, _graph: &Graph) -> bool {
         false
+    }
+
+    /// Optionally lower a closed source region privately for a shared runner.
+    /// Keep the exact external ports; new internal values may include owned
+    /// literals. Admission and compilation apply the same lowering without
+    /// allocating device resources during discovery. This does not select a
+    /// provider, and `None` leaves ordinary compilation in charge.
+    fn lower_closed_region(
+        &self,
+        _source: &Graph,
+    ) -> nxrt_ir::graph_rewrite::Result<Option<Graph>> {
+        Ok(None)
     }
 
     /// Optionally compile a claimed partition as one kernel with the graph's
@@ -3295,6 +3447,66 @@ fn is_control_flow_or_sequence(node: &Node) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_region_checks_members_and_ports_without_reordering_them() {
+        let mut graph = Graph::new();
+        let input = graph.create_value(DataType::Float32, vec![]);
+        let midpoint = graph.create_value(DataType::Float32, vec![]);
+        let output = graph.create_value(DataType::Float32, vec![]);
+        graph.add_input(input);
+        graph.set_outputs(vec![midpoint, output]);
+        let first = graph.insert_node(Node::new(
+            NodeId(0),
+            "Relu",
+            vec![Some(input)],
+            vec![midpoint],
+        ));
+        let second = graph.insert_node(Node::new(
+            NodeId(0),
+            "Neg",
+            vec![Some(midpoint)],
+            vec![output],
+        ));
+        let claim = SourceRegionClaim {
+            node_ids: vec![first, second],
+            input_values: vec![input],
+            output_values: vec![output, midpoint],
+        };
+        assert!(claim.validate_source_ids(&graph).is_ok());
+        assert_eq!(claim.output_values, [output, midpoint]);
+
+        let duplicate = SourceRegionClaim {
+            node_ids: vec![first, first],
+            ..claim.clone()
+        };
+        assert!(
+            duplicate
+                .validate_source_ids(&graph)
+                .unwrap_err()
+                .contains("repeated")
+        );
+        let foreign_output = SourceRegionClaim {
+            node_ids: vec![first],
+            ..claim.clone()
+        };
+        assert!(
+            foreign_output
+                .validate_source_ids(&graph)
+                .unwrap_err()
+                .contains("output")
+        );
+        let stale = SourceRegionClaim {
+            input_values: vec![ValueId(u32::MAX)],
+            ..claim
+        };
+        assert!(
+            stale
+                .validate_source_ids(&graph)
+                .unwrap_err()
+                .contains("does not exist")
+        );
+    }
 
     #[test]
     fn host_buffer_copy_rejects_unwritable_or_foreign_storage_without_writing() {

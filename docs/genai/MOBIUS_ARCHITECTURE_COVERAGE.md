@@ -130,6 +130,7 @@ standard or a limit on the port's scope.
 | Sparse-attention and recurrent GGUF decoders | The [synthetic Native CPU fixtures](../../crates/onnx-gguf-importer/tests/gguf_dsa_mhc_kda.rs) exercise prefill and cached decode for `glm-dsa`, `kimi-k3`, `kimi-k31`, `deepseek41`, `glm5-next`, and other related frontends. They check finite logits on small generated checkpoints, not parity with released weights or accelerator performance. |
 | Qwen3MoE routed decoder | Shared causal/QK-RMS/split-half path with original expert-major gate/up/down banks, full-softmax TopK and selected normalization; standard-op routed construction, four Native primitive tests and executed same-original-GGUF Native/Python/NumPy tensor reference; no tokenizer/checkpoint or public product acceptance implied |
 | Qwen4 experimental text trunk | Dense-valid B1/F32 `qwen4exp` frontend, conditioned n-gram, GDN/QSA and routed/shared FFN with canonical mixed state; synthetic Native/NumPy references and one full Q4_K_M Native CPU checkpoint acceptance; vision, MTP, task padding/packing and GPU remain unvalidated |
+| Muse Glimmer 1.5 text decoder | `muse-glimmer` profile following llama.cpp b13581: weightless RMSNorm on embeddings, per-head Q/K RMSNorm, adjacent-pair RoPE on sliding-window layers only (global layers NoPE, SWA base defaults to `rope.freq_base`), sigmoid attention gate, 1e-8 post-attention/post-FFW norms, logit scale and tanh softcap. NVFP4 per-tensor `.scale` multiplies projection outputs; `.input_scale` hints are validated and dropped as on llama.cpp CPU. A [two-layer synthetic Native CPU test](../../crates/onnx-gguf-importer/tests/gguf_remaining_arches.rs) matches an independent f64 reference for every prefill logit, including tokens beyond the sliding window. Hybrid KV, vision/video and DFlash drafts are not covered |
 | CLIP + MLP / embedding components | Reusable Native modules plus paired original-source Engine/HTTP/Hub paths; source ownership, image-dependent scores, physical context and cancellation/retry are exercised |
 | LFM3-Omni audio components | Original packed GGUF encoder/connector, bidirectional masked-codebook depthformer/feedback and causal FSQ codec; actual Q8_0 Native streaming tests include PCM synthesis, chunk/state equivalence and exact sample counts. Bounded local KV, streaming uncentered Slaney features and overlap-add state remain explicit. Vision/video and full-duplex execution are not implied |
 | NemoChonk | `nemochonk` wide residual streams, grouped delta products, NoPE sparse MQA and latent MoE with selected MXFP4 banks. The standalone MTP head shares MQA and routed-FFN lowering with the target and receives normalized target hidden rows. The Pixtral companion uses unpadded OpenCV-style preprocessing, rectangular rotary coordinates, and learned row separators. |
@@ -143,11 +144,20 @@ states and KV values across prefill and cached decode. See
 [`python_dense_native.rs`](../../crates/onnx-gguf-importer/tests/python_dense_native.rs)
 (the same committed GGUF bytes as the Python oracle), and
 [`shared_dense_safetensors_native.rs`](../../crates/nxrt-mobius/tests/shared_dense_safetensors_native.rs).
-For bounded full-attention Dense token tasks, the opset-29 `Attention` node
-consumes the graph-local KV declaration and produces its typed successor at
-the present K/V ports. This does not change the ONNX graph or the cache ABI.
-Fixed-capacity, window/position-history, `inputs_embeds` task profiles and
-standalone forwards retain their existing cache paths.
+Dense tasks carry their graph-local KV declaration through the op that
+produces the actual successor: opset-29 `Attention` for growing caches and
+`TensorScatter` with permitted aliasing for fixed-capacity caches. Typed
+feedback does not add a bound or trim to legacy growing profiles. Coordinate
+masks read the same Int32 `Concat` successor that the task exports as position
+history. Standalone forwards still accept caller-managed tensors.
+
+Sequential hybrid decoder tasks also bind bounded KV successors from the
+same opset-29 `Attention` lowering, including MLA with distinct key and value
+widths and attention parallel to a recurrent mixer. A window still masks the
+attention read without truncating the append ABI. Caller-managed KV stays a
+raw tensor pair, and decision prefill supplies empty K/V without exporting
+feedback ports.
+
 Qwen2 additionally has [split-half/bias Native tests](../../crates/onnx-gguf-importer/tests/qwen2_native.rs)
 and [same-GGUF Python provenance](../../crates/onnx-gguf-importer/tests/fixtures/QWEN2_PROVENANCE.md).
 Actual Python Mobius and independent NumPy agree on 15 logits/KV comparisons
@@ -167,6 +177,14 @@ successors from `Attention`. Full LFM3 attention feeds back both present
 tensors directly. Local attention computes context from the full present pair,
 then feeds back only the newest window on axis 2. The slice uses the attention
 window width even when the declared text cache bound is smaller.
+
+Gemma 4 also binds typed successors from its KV-producing layers. Shared
+layers read the owner's untrimmed present K/V in the same forward pass and
+declare no feedback ports. Only unmasked sliding-window owners slice the pair
+for the next invocation; mask-driven caches retain bounded append state.
+The [Gemma 4 Edge fixture](../../crates/onnx-gguf-importer/tests/modern_gguf_architectures.rs)
+covers this split in both mask modes and compares row-pruned logits and KV
+against an unpruned forward.
 
 Qwen3's [Native primitive tests](../../crates/onnx-gguf-importer/tests/qwen3_native.rs)
 exercise F32/representative Q4 and F32/F16/BF16 KV, including actual execution of

@@ -3,17 +3,17 @@
 //! dense valid-token sequences (no implicit padded recurrent mask semantics).
 use crate::{
     MobiusError, Result,
-    builder::{Input, Module, OpBuilder, Parameter, Value},
+    builder::{GraphBuilder, Input, Module, OpBuilder, Parameter, Value},
     nn::{
         ConditionedNGram, ConditionedNGramInputs, GatedDeltaMixer, GatedDeltaMixerConfig,
-        GatedDeltaMixerInputs, GatedDeltaMixerWeights, GatedResidual, GroupedRmsNorm,
-        HeadwiseGateProjection, IndexedSparseAttention, IndexedSparseAttentionConfig,
-        IndexedSparseAttentionInputs, Linear, PooledKeyIndexer, PooledKeyIndexerConfig,
-        PooledKeyIndexerInputs, PooledKeyIndexerWeights, RoutedWithShared, ScaleConvention,
-        StreamGeometry, StreamMixer, read_parameter_rows,
+        GatedDeltaMixerWeights, GatedResidual, GroupedRmsNorm, HeadwiseGateProjection,
+        IndexedAttentionCache, IndexedSparseAttention, IndexedSparseAttentionConfig, Linear,
+        PooledKeyIndexer, PooledKeyIndexerConfig, PooledKeyIndexerInputs, PooledKeyIndexerWeights,
+        RoutedWithShared, ScaleConvention, StreamGeometry, StreamMixer, read_parameter_rows,
     },
+    state::GatedDeltaState,
 };
-use nxrt_ir::{Attribute, DataType};
+use nxrt_ir::{Attribute, DataType, Dim};
 
 use super::hybrid_causal::HybridTaskGeometry;
 fn invalid(detail: impl std::fmt::Display) -> MobiusError {
@@ -238,21 +238,17 @@ impl IndexedMixer {
                     op, positions, capacity,
                 )?),
             };
-            let [context, key, value] = self.attention.forward_fixed(
+            let (context, cache) = self.attention.forward_fixed(
                 op,
-                &query,
-                &key,
-                &value,
-                &state.key,
-                &state.value,
+                [&query, &key, &value],
+                state.cache.declared()?,
                 positions,
                 mask,
             )?;
             (
                 context,
                 IndexedState {
-                    key,
-                    value,
+                    cache: IndexedAttentionCache::Declared(cache),
                     ..state
                 },
                 None,
@@ -260,29 +256,23 @@ impl IndexedMixer {
         } else {
             let attention = self.attention.forward_with_context(
                 op,
-                IndexedSparseAttentionInputs {
-                    indexer: PooledKeyIndexerInputs {
-                        hidden,
-                        cos: cos.clone(),
-                        sin: sin.clone(),
-                        boundary_counts: counts.clone(),
-                        tail: state.tail,
-                        pooled_keys: state.pooled_keys,
-                    },
-                    query,
-                    key,
-                    value,
-                    past_key: state.key,
-                    past_value: state.value,
+                PooledKeyIndexerInputs {
+                    hidden,
+                    cos: cos.clone(),
+                    sin: sin.clone(),
+                    boundary_counts: counts.clone(),
+                    tail: state.tail,
+                    pooled_keys: state.pooled_keys,
                 },
+                [&query, &key, &value],
+                state.cache,
                 contiguous_context,
                 fixed_positions,
             )?;
             (
                 attention.context,
                 IndexedState {
-                    key: attention.present_key,
-                    value: attention.present_value,
+                    cache: attention.cache,
                     pooled_keys: attention.indexer_keys,
                     tail: attention.indexer_tail,
                 },
@@ -344,13 +334,9 @@ impl HybridMixer {
         }
     }
 }
-pub struct GatedDeltaState {
-    pub convolution: Value,
-    pub recurrent: Value,
-}
 pub struct IndexedState {
-    pub key: Value,
-    pub value: Value,
+    /// Task-declared feedback, or caller-owned K/V for standalone append graphs.
+    pub cache: IndexedAttentionCache,
     pub pooled_keys: Value,
     pub tail: Value,
 }
@@ -538,6 +524,25 @@ pub struct HybridOutputs {
     pub verify_traces: Vec<HybridLayerVerifyTrace>,
 }
 impl HybridBackbone {
+    /// Declare a layer's gated-delta feedback, with convolution then matrix port names.
+    pub fn gated_delta_state_input(
+        &self,
+        graph: &mut GraphBuilder,
+        layer: usize,
+        group: &str,
+        ports: [(&str, &str); 2],
+        batch: Dim,
+    ) -> Result<GatedDeltaState> {
+        match self.layers.get(layer).map(|layer| &layer.mixer.inner) {
+            Some(Mixer::GatedDelta { module, .. }) => {
+                module.declare_state(graph, group, ports, Some(layer), batch)
+            }
+            _ => Err(invalid(format!(
+                "layer {layer} has no gated-delta mixer; declare feedback for a gated-delta layer"
+            ))),
+        }
+    }
+
     pub(crate) fn layers(
         &self,
     ) -> impl ExactSizeIterator<Item = (bool, Option<&ConditionedNGram>)> {
@@ -600,11 +605,13 @@ impl HybridBackbone {
         for state in &input.states {
             match &state.mixer {
                 MixerState::GatedDelta(s) => {
-                    op.type_info(&s.convolution)?;
-                    op.type_info(&s.recurrent)?;
+                    let (history, matrix) = s.operands();
+                    op.type_info(history)?;
+                    op.type_info(matrix)?;
                 }
                 MixerState::Indexed(s) => {
-                    for v in [&s.key, &s.value, &s.pooled_keys, &s.tail] {
+                    let [key, value] = s.cache.operands();
+                    for v in [key, value, &s.pooled_keys, &s.tail] {
                         op.type_info(v)?;
                     }
                 }
@@ -647,20 +654,21 @@ impl HybridBackbone {
         for (layer, state) in self.layers.iter().zip(&input.states) {
             match (&layer.mixer.inner, &state.mixer) {
                 (Mixer::GatedDelta { module, config }, MixerState::GatedDelta(state)) => {
+                    let (history, matrix) = state.operands();
                     tensor(
-                        &state.convolution,
+                        history,
                         DataType::Float32,
                         3,
                         Some(module.convolution_history_width() as i64),
                     )?;
                     tensor(
-                        &state.recurrent,
+                        matrix,
                         DataType::Float32,
                         4,
                         Some(config.core.value_width as i64),
                     )?;
-                    let conv = op.type_info(&state.convolution)?.expect("validated");
-                    let rec = op.type_info(&state.recurrent)?.expect("validated");
+                    let conv = op.type_info(history)?.expect("validated");
+                    let rec = op.type_info(matrix)?.expect("validated");
                     let channels = config.core.key_heads * config.core.key_width * 2
                         + config.core.value_heads * config.core.value_width;
                     if conv.shape[1].as_const() != Some(channels as i64)
@@ -674,13 +682,9 @@ impl HybridBackbone {
                 }
                 (Mixer::Indexed(module), MixerState::Indexed(state)) => {
                     let c = module.config;
-                    tensor(&state.key, DataType::Float32, 4, Some(c.head_width as i64))?;
-                    tensor(
-                        &state.value,
-                        DataType::Float32,
-                        4,
-                        Some(c.head_width as i64),
-                    )?;
+                    let [key, value] = state.cache.operands();
+                    tensor(key, DataType::Float32, 4, Some(c.head_width as i64))?;
+                    tensor(value, DataType::Float32, 4, Some(c.head_width as i64))?;
                     tensor(
                         &state.pooled_keys,
                         DataType::Float32,
@@ -693,8 +697,8 @@ impl HybridBackbone {
                         3,
                         Some((c.indexer.head_width + 2 * c.rotary_width) as i64),
                     )?;
-                    let key = op.type_info(&state.key)?.expect("validated");
-                    let value = op.type_info(&state.value)?.expect("validated");
+                    let key = op.type_info(key)?.expect("validated");
+                    let value = op.type_info(value)?.expect("validated");
                     let tail = op.type_info(&state.tail)?.expect("validated");
                     if key.shape != value.shape
                         || key.shape[1].as_const() != Some(c.kv_heads as i64)
@@ -949,11 +953,8 @@ impl HybridBackbone {
                             let result = op.with_scope("linear_attn", |op| {
                                 module.forward_with_options(
                                     op,
-                                    GatedDeltaMixerInputs {
-                                        hidden: residual.mixed,
-                                        convolution_history: Some(state.convolution),
-                                        recurrent_state: Some(state.recurrent),
-                                    },
+                                    residual.mixed,
+                                    &state,
                                     valid_prefix,
                                     record_verify_trajectories,
                                 )
@@ -962,10 +963,7 @@ impl HybridBackbone {
                             let conv_in = record_verify_trajectories.then_some(result.raw_qkv);
                             (
                                 result.output,
-                                MixerState::GatedDelta(GatedDeltaState {
-                                    convolution: result.convolution_history,
-                                    recurrent: result.recurrent_state,
-                                }),
+                                MixerState::GatedDelta(result.state),
                                 Some(HybridDiagnostics::GatedDelta {
                                     trajectory: result.trajectory,
                                 }),

@@ -1,11 +1,11 @@
 //! End-to-end synthetic GGUF build + native CPU EP execution tests for all 4
 //! RWKV-6 / RWKV-7 architectures (`rwkv6`, `rwkv6qwen2`, `rwkv7`, `arwkv7`),
 //! proving:
-//! 1. Mobius emits canonical `ai.ggml::RwkvWkv6` / `GatedLinearAttn` / `RwkvWkv7`
+//! 1. Mobius wires canonical `ai.ggml` WKV operators and token shifts to per-layer feedback ports
 //! 2. `nxrt-session` seamlessly lowers and executes them on native CPU
 //! 3. Multi-token prefill logits match sequential single-token stateful decode
 //!    step-by-step to `< 1e-4` (exact recurrent state-carry invariance).
-use nxrt_ir::ai_ggml;
+use nxrt_ir::{Graph, WeightRef, ai_ggml};
 use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_metadata::SequenceInputKind;
@@ -96,6 +96,104 @@ impl GgufBuilder {
     }
 }
 
+fn assert_raw_rwkv_feedback(graph: &Graph, label: &str, wkv_op: &str) {
+    let (arity, slots) = match label {
+        "rwkv6" => (6, 2),
+        "rwkv6qwen2" => (5, 1),
+        "rwkv7" => (7, 2),
+        "arwkv7" => (7, 1),
+        _ => panic!("unexpected RWKV fixture {label}"),
+    };
+    let producer = |id| graph.node(graph.value(id).producer().unwrap());
+    let assert_concat = |node: &nxrt_ir::Node| {
+        assert!(node.is_default_domain());
+        assert_eq!(node.op_type, "Concat");
+        assert_eq!(node.inputs().len(), 2);
+        assert_eq!(
+            node.attr("axis").and_then(nxrt_ir::Attribute::as_int),
+            Some(1)
+        );
+    };
+    let slice_bounds = |node: &nxrt_ir::Node| {
+        assert!(node.is_default_domain());
+        assert_eq!(node.op_type, "Slice");
+        assert_eq!(node.inputs().len(), 4);
+        [1, 2, 3].map(|i| {
+            let Some(WeightRef::Inline(tensor)) = graph.initializer(node.inputs()[i].unwrap())
+            else {
+                panic!("{label}: expected a constant Slice bound or axis");
+            };
+            i64::from_le_bytes(tensor.data.as_slice().try_into().unwrap())
+        })
+    };
+
+    // Both layers expose shift then WKV, with the original named ports in order.
+    assert_eq!(graph.inputs().len(), 5);
+    assert_eq!(graph.outputs().len(), 5);
+    for layer in 0..2 {
+        let start = 1 + layer * 2;
+        let past_shift = graph.inputs()[start];
+        let past_wkv = graph.inputs()[start + 1];
+        let present_shift = graph.outputs()[start];
+        let present_wkv = graph.outputs()[start + 1];
+        for (port, prefix, role) in [
+            (past_shift, "past_state", "rwkv_shift"),
+            (past_wkv, "past_state", "rwkv_wkv"),
+            (present_shift, "present_state", "rwkv_shift"),
+            (present_wkv, "present_state", "rwkv_wkv"),
+        ] {
+            let name = format!("{prefix}.{layer}.{role}");
+            assert_eq!(
+                graph.value(port).name.as_deref(),
+                Some(name.as_str()),
+                "{label}"
+            );
+        }
+
+        let wkv = producer(present_wkv);
+        assert_eq!(wkv.domain(), ai_ggml::DOMAIN);
+        assert_eq!(wkv.op_type, wkv_op);
+        assert_eq!(wkv.inputs().len(), arity);
+        assert_eq!(wkv.inputs()[arity - 1], Some(past_wkv));
+        assert_eq!(wkv.outputs().len(), 2);
+        assert_eq!(wkv.outputs()[1], Some(present_wkv));
+        if wkv_op == ai_ggml::GATED_LINEAR_ATTN {
+            assert_eq!(
+                wkv.attr("scale").and_then(nxrt_ir::Attribute::as_float),
+                Some(0.5)
+            );
+        }
+
+        let tails = if slots == 1 {
+            vec![present_shift]
+        } else {
+            let concat = producer(present_shift);
+            assert_concat(concat);
+            concat.inputs().iter().map(|id| id.unwrap()).collect()
+        };
+        let reads = graph.consumers(past_shift);
+        assert_eq!(reads.len(), slots);
+        for (slot, tail) in tails.into_iter().enumerate() {
+            let last = producer(tail);
+            assert_eq!(slice_bounds(last), [-1, i64::MAX, 1]);
+            let previous = reads
+                .iter()
+                .map(|&id| graph.node(id))
+                .find(|node| slice_bounds(node) == [slot as i64, slot as i64 + 1, 1])
+                .unwrap();
+            let previous = previous.outputs()[0].unwrap();
+            let shifted = graph.consumers(previous);
+            assert_eq!(shifted.len(), 1);
+            let concat = graph.node(shifted[0]);
+            assert_concat(concat);
+            assert_eq!(concat.inputs()[0], Some(previous));
+            let prefix = producer(concat.inputs()[1].unwrap());
+            assert_eq!(slice_bounds(prefix), [0, -1, 1]);
+            assert_eq!(prefix.inputs()[0], last.inputs()[0]);
+        }
+    }
+}
+
 fn verify_rwkv_chunk_equivalence(
     b: &GgufBuilder,
     label: &str,
@@ -134,14 +232,7 @@ fn verify_rwkv_chunk_equivalence(
         )
         .unwrap_or_else(|e| panic!("build {label} failed: {e}"));
 
-    assert!(
-        built
-            .graph
-            .nodes()
-            .values()
-            .any(|n| n.domain() == ai_ggml::DOMAIN && n.op_type == expected_ggml_op),
-        "{label}: expected ai.ggml::{expected_ggml_op} node in Mobius graph"
-    );
+    assert_raw_rwkv_feedback(&built.graph, label, expected_ggml_op);
 
     let count = |op: &str| {
         built

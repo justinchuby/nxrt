@@ -44,6 +44,7 @@ pub(super) fn fixed_port(
         layer: None,
         batch_axis,
         initial: initial.map(LiteralValue::Scalar),
+        empty_axis: None,
         growth: None,
     }
 }
@@ -67,6 +68,15 @@ pub(crate) struct AudioDownsampleHistory {
 }
 
 pub(crate) struct AudioDownsampleFeedback(Edge<1>);
+
+#[derive(Clone, Debug)]
+pub(crate) struct CoordinateHistory(Edge<1>);
+
+impl CoordinateHistory {
+    pub(crate) fn value(&self) -> &Value {
+        &self.0.values[0]
+    }
+}
 
 pub(crate) struct ModelSlot(Port);
 
@@ -140,12 +150,12 @@ impl GraphBuilder {
         self.bind(&input.0, &input.0.successor(present))
     }
 
-    pub(crate) fn fixed_model_state(
+    pub(super) fn declare_fixed_float_replacement(
         &mut self,
         names: StateNames<'_>,
         layer: usize,
         shape: Shape,
-    ) -> Result<ModelReplacement> {
+    ) -> Result<Edge<1>> {
         let mut port = fixed_port(
             names.input,
             names.output,
@@ -156,7 +166,6 @@ impl GraphBuilder {
         );
         port.layer = Some(layer);
         self.declare(replacement(names.group), [port])
-            .map(ModelReplacement)
     }
 
     pub(crate) fn coordinate_history(
@@ -164,7 +173,7 @@ impl GraphBuilder {
         batch: Dim,
         past: Dim,
         capacity: NonZeroUsize,
-    ) -> Result<ModelReplacement> {
+    ) -> Result<CoordinateHistory> {
         if i64::try_from(capacity.get()).is_err() {
             return Err(invalid(format!(
                 "coordinate history capacity {capacity} exceeds INT64"
@@ -183,7 +192,15 @@ impl GraphBuilder {
         port.initial = Some(LiteralValue::Elements(Vec::new()));
         port.growth = Some((1, capacity, ""));
         self.declare(replacement(name), [port])
-            .map(ModelReplacement)
+            .map(CoordinateHistory)
+    }
+
+    pub(crate) fn coordinate_history_output(
+        &mut self,
+        input: &CoordinateHistory,
+        next: &CoordinateHistory,
+    ) -> Result<()> {
+        self.bind(&input.0, &next.0)
     }
 
     pub(crate) fn indexer_history(
@@ -223,6 +240,30 @@ impl GraphBuilder {
         present: Value,
     ) -> Result<()> {
         self.replace_model_tuple(input, [present])
+    }
+}
+
+impl OpBuilder<'_> {
+    pub(crate) fn append_coordinate_history(
+        &mut self,
+        past: &CoordinateHistory,
+        current: &Value,
+    ) -> Result<CoordinateHistory> {
+        self.builder.check_write(&past.0)?;
+        let next = self.concat_position_coordinates(past.value(), current)?;
+        Ok(CoordinateHistory(past.0.successor([next])))
+    }
+
+    pub(crate) fn concat_position_coordinates(
+        &mut self,
+        past: &Value,
+        current: &Value,
+    ) -> Result<Value> {
+        self.onnx(
+            "Concat",
+            &[past.into(), current.into()],
+            &[("axis", Attribute::Int(1))],
+        )
     }
 }
 
@@ -385,24 +426,49 @@ pub struct GatedDeltaState {
     pub(crate) recurrent: RecurrentState,
 }
 
+/// Raw convolution history and the gated recurrence matrix of a Mamba mixer.
+#[derive(Clone, Debug)]
+pub struct MambaState {
+    pub(crate) convolution: ConvHistory,
+    pub(crate) recurrent: RecurrentState,
+}
+
+fn feedback_operands<'a>(
+    conv: &'a ConvHistory,
+    recurrent: &'a RecurrentState,
+) -> (&'a Value, &'a Value) {
+    (&conv.edge.values[0], &recurrent.0.values[0])
+}
+
+fn feedback_tuple(conv: &ConvHistory, recurrent: &RecurrentState, mixer: &str) -> Result<Edge<2>> {
+    let (history, matrix) = feedback_operands(conv, recurrent);
+    let conv = &conv.edge;
+    let recurrent = &recurrent.0;
+    if conv.anchor != recurrent.anchor || conv.is_input != recurrent.is_input {
+        return Err(invalid(format!(
+            "{mixer} feedback requires convolution and recurrence from the same declaration; supply both inputs or both successors"
+        )));
+    }
+    Ok(conv.with_values([history.clone(), matrix.clone()], conv.is_input))
+}
+
 impl GatedDeltaState {
     pub(crate) fn operands(&self) -> (&Value, &Value) {
-        (
-            &self.convolution.edge.values[0],
-            &self.recurrent.0.values[0],
-        )
+        feedback_operands(&self.convolution, &self.recurrent)
     }
 
     fn tuple(&self) -> Result<Edge<2>> {
-        let conv = &self.convolution.edge;
-        let recurrent = &self.recurrent.0;
-        if conv.anchor != recurrent.anchor || conv.is_input != recurrent.is_input {
-            return Err(invalid(
-                "gated-delta feedback requires convolution and recurrence from the same declaration; supply both inputs or both successors",
-            ));
-        }
-        let (history, matrix) = self.operands();
-        Ok(conv.with_values([history.clone(), matrix.clone()], conv.is_input))
+        feedback_tuple(&self.convolution, &self.recurrent, "gated-delta")
+    }
+}
+
+impl MambaState {
+    pub(crate) fn operands(&self) -> (&Value, &Value) {
+        feedback_operands(&self.convolution, &self.recurrent)
+    }
+
+    fn tuple(&self) -> Result<Edge<2>> {
+        feedback_tuple(&self.convolution, &self.recurrent, "Mamba")
     }
 }
 
@@ -526,11 +592,51 @@ impl GraphBuilder {
     pub(crate) fn declare_gated_delta_state(
         &mut self,
         group: &str,
-        [(conv_in, conv_out), (rec_in, rec_out)]: [(&str, &str); 2],
+        ports: [(&str, &str); 2],
         layer: Option<usize>,
         convolution: ConvHistorySpec,
         recurrent: RecurrentStateSpec,
     ) -> Result<GatedDeltaState> {
+        let (convolution, recurrent) =
+            self.declare_conv_recurrent_state(group, ports, layer, convolution, recurrent)?;
+        Ok(GatedDeltaState {
+            convolution,
+            recurrent,
+        })
+    }
+
+    pub(crate) fn declare_mamba_state(
+        &mut self,
+        group: &str,
+        ports: [(&str, &str); 2],
+        layer: Option<usize>,
+        convolution: ConvHistorySpec,
+        recurrent: RecurrentStateSpec,
+    ) -> Result<MambaState> {
+        let (convolution, recurrent) =
+            self.declare_conv_recurrent_state(group, ports, layer, convolution, recurrent)?;
+        Ok(MambaState {
+            convolution,
+            recurrent,
+        })
+    }
+
+    pub(crate) fn mamba_state_output(
+        &mut self,
+        input: &MambaState,
+        next: &MambaState,
+    ) -> Result<()> {
+        self.bind(&input.tuple()?, &next.tuple()?)
+    }
+
+    fn declare_conv_recurrent_state(
+        &mut self,
+        group: &str,
+        [(conv_in, conv_out), (rec_in, rec_out)]: [(&str, &str); 2],
+        layer: Option<usize>,
+        convolution: ConvHistorySpec,
+        recurrent: RecurrentStateSpec,
+    ) -> Result<(ConvHistory, RecurrentState)> {
         let edge = self.declare(
             replacement(group),
             [
@@ -553,13 +659,13 @@ impl GraphBuilder {
             ],
         )?;
         let [history, matrix] = edge.values.clone();
-        Ok(GatedDeltaState {
-            convolution: ConvHistory {
+        Ok((
+            ConvHistory {
                 edge: edge.with_values([history], true),
                 spec: convolution,
             },
-            recurrent: RecurrentState(edge.with_values([matrix], true)),
-        })
+            RecurrentState(edge.with_values([matrix], true)),
+        ))
     }
 
     /// Bind both typed successors as a single replacement.
@@ -644,16 +750,45 @@ impl OpBuilder<'_> {
         bias: Option<&Value>,
         activation: ShortConvActivation,
     ) -> Result<(Value, ConvHistory)> {
+        self.causal_conv_with_prefix(input, history, weight, bias, activation, None)
+    }
+
+    pub(crate) fn causal_conv_with_prefix(
+        &mut self,
+        input: &Value,
+        history: &ConvHistory,
+        weight: &Value,
+        bias: Option<&Value>,
+        activation: ShortConvActivation,
+        prefix_history_indices: Option<&Value>,
+    ) -> Result<(Value, ConvHistory)> {
         self.builder.check_write(&history.edge)?;
+        let past = &history.edge.values[0];
         let (output, present) = emit_causal_conv(
             self,
             input,
             weight,
             bias,
-            Some(&history.edge.values[0]),
+            Some(past),
             history.spec.dilation.get() as i64,
             activation,
         )?;
+        // The convolution still evaluates the full chunk; only accepted raw
+        // samples belong in the persisted history.
+        let present = if let Some(indices) = prefix_history_indices {
+            let combined = self.onnx(
+                "Concat",
+                &[past.into(), input.into()],
+                &[("axis", Attribute::Int(2))],
+            )?;
+            self.onnx(
+                "Gather",
+                &[(&combined).into(), indices.into()],
+                &[("axis", Attribute::Int(2))],
+            )?
+        } else {
+            present
+        };
         Ok((
             output,
             ConvHistory {

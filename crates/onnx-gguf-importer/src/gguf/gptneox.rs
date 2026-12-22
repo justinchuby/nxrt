@@ -258,6 +258,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
                 output: LinearWeights {
                     weight: "output.weight".into(),
                     bias: None,
+                    scale: None,
                 },
             },
             layers,

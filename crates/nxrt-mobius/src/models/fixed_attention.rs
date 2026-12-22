@@ -1,10 +1,9 @@
 //! Contiguous absolute positions with fixed-capacity head-major storage.
-use super::dense::KvValues;
 use crate::{
     Result,
     builder::{Input, OpBuilder, Value},
     nn::ProjectionValues,
-    state::{KvCache, indexed_component, read_components},
+    state::KvCache,
 };
 
 pub(super) struct Positions {
@@ -72,27 +71,5 @@ impl Geometry {
         let next = op.kv_indexed_update(cache, &k, &v, write_start)?;
         let context = op.kv_masked_attention(&q, &next, Some(fixed_mask))?;
         Ok((Self::flatten_context(op, &context)?, next))
-    }
-
-    pub fn forward(
-        &self,
-        op: &mut OpBuilder<'_>,
-        p: ProjectionValues,
-        write_start: &Value,
-        fixed_mask: &Value,
-        cache: KvValues,
-    ) -> Result<(Value, KvValues)> {
-        let [q, k, v] = self.project(op, p)?;
-        let present_key = indexed_component(op, &cache.key, &k, write_start)?;
-        let present_value = indexed_component(op, &cache.value, &v, write_start)?;
-        let context = read_components(op, &q, &present_key, &present_value, Some(fixed_mask))?;
-        let ctx = Self::flatten_context(op, &context)?;
-        Ok((
-            ctx,
-            KvValues {
-                key: present_key,
-                value: present_value,
-            },
-        ))
     }
 }

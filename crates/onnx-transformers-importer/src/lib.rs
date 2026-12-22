@@ -247,6 +247,7 @@ impl Roles<'_> {
         Ok(LinearWeights {
             weight: self.take(key, &[output, input])?,
             bias: None,
+            scale: None,
         })
     }
 }
@@ -293,6 +294,7 @@ fn definition(
         LinearWeights {
             weight: embedding.clone(),
             bias: None,
+            scale: None,
         }
     } else {
         roles

@@ -362,6 +362,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
         LinearWeights {
             weight: "token_embd.weight".into(),
             bias: None,
+            scale: None,
         }
     };
     dense::resolve(

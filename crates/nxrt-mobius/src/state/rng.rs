@@ -76,6 +76,7 @@ impl GraphBuilder {
                 layer: None,
                 batch_axis: None,
                 initial: None,
+                empty_axis: None,
                 growth: None,
             }],
         )

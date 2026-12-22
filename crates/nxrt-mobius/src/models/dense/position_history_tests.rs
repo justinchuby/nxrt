@@ -52,7 +52,13 @@ fn prefix_window_dense_export_executes_attention_with_discontinuous_history() ->
     assert_eq!(history_layout.op_type, "Unsqueeze");
     let history_cast = producer(history_layout.inputs()[0].unwrap());
     assert_eq!(history_cast.op_type, "Cast");
-    let history = producer(history_cast.inputs()[0].unwrap());
+    let history_value = history_cast.inputs()[0].unwrap();
+    assert!(exported.graph.outputs().contains(&history_value));
+    assert_eq!(
+        exported.graph.value(history_value).name.as_deref(),
+        Some("present_position_history")
+    );
+    let history = producer(history_value);
     assert_eq!(history.op_type, "Concat");
     assert_eq!(
         exported

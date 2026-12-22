@@ -113,18 +113,25 @@ pub struct EngineArgs {
     pub gguf_source_config: Vec<(String, std::path::PathBuf)>,
     /// Attention KV storage for bare GGUF execution. Defaults to f16.
     /// --kv-cache-dtype independently controls the paged mirror.
-    #[arg(long, value_name = "f32|f16|bf16|fp8", env = "NXRT_GGUF_KV_STORAGE", value_parser = parse_gguf_kv_storage)]
+    #[arg(long, value_name = "f32|f16|bf16|fp8|q4_1", env = "NXRT_GGUF_KV_STORAGE", value_parser = parse_gguf_kv_storage)]
     pub gguf_kv_storage: Option<ImportedKvStorage>,
     /// Activation arithmetic of packed projections in bare GGUF graphs.
     /// Defaults to q8_k,q8_0 (integer activation dots, like llama.cpp).
     #[arg(long, value_name = "float32|q8_k|q8_0|q8_k,q8_0", value_parser = parse_gguf_activation_arithmetic)]
     pub gguf_activation_arithmetic: Option<nxrt_engine::ArithmeticPreference>,
-    /// Override bare GGUF key storage. FP8 uses E4M3FN with scale 1.
-    #[arg(long, value_name="f32|f16|bf16|fp8",value_parser=parse_gguf_kv_storage)]
+    /// Override bare GGUF key storage. FP8 uses E4M3FN with scale 1; q4_1
+    /// stores GGML Q4_1 blocks of 32 head elements.
+    #[arg(long, value_name="f32|f16|bf16|fp8|q4_1",value_parser=parse_gguf_kv_storage)]
     pub cache_type_k: Option<ImportedKvStorage>,
     /// Override bare GGUF value storage independently of keys.
-    #[arg(long, value_name="f32|f16|bf16|fp8",value_parser=parse_gguf_kv_storage)]
+    #[arg(long, value_name="f32|f16|bf16|fp8|q4_1",value_parser=parse_gguf_kv_storage)]
     pub cache_type_v: Option<ImportedKvStorage>,
+    /// Key storage of sliding-window attention layers. Defaults to --cache-type-k.
+    #[arg(long, value_name="f32|f16|bf16|fp8|q4_1",value_parser=parse_gguf_kv_storage)]
+    pub cache_type_k_swa: Option<ImportedKvStorage>,
+    /// Value storage of sliding-window attention layers. Defaults to --cache-type-v.
+    #[arg(long, value_name="f32|f16|bf16|fp8|q4_1",value_parser=parse_gguf_kv_storage)]
+    pub cache_type_v_swa: Option<ImportedKvStorage>,
     /// Original GGUF multimodal companion for the selected decoder.
     /// The Engine validates its complete graph and source contract at load time.
     #[arg(long, env = "LLAMA_ARG_MMPROJ", value_name = "FILE")]
@@ -295,10 +302,11 @@ pub fn parse_gguf_kv_storage(input: &str) -> Result<ImportedKvStorage, String> {
         "f8" | "fp8" | "f8e4m3" | "f8e4m3fn" | "float8e4m3fn" => {
             Ok(ImportedKvStorage::Float8E4M3Fn)
         }
+        "q4_1" => Ok(ImportedKvStorage::Q4_1),
         _ => Err(format!(
             "What: {input:?} is not a bare-GGUF execution KV storage dtype. \
-             Why: the imported attention cache supports only f32, f16, bf16, or fp8 (float8e4m3fn) storage. \
-             How: pass --gguf-kv-storage f32, f16 (default), bf16, or fp8; quantized codecs such as int8 \
+             Why: the imported attention cache supports only f32, f16, bf16, fp8 (float8e4m3fn) or q4_1 storage. \
+             How: pass f32, f16 (default), bf16, fp8 or q4_1; other quantized codecs such as int8 \
              require a non-GGUF model with --kv-cache-dtype."
         )),
     }
@@ -356,6 +364,8 @@ impl EngineArgs {
         }
         config.gguf_import.cache_type_k = self.cache_type_k;
         config.gguf_import.cache_type_v = self.cache_type_v;
+        config.gguf_import.cache_type_k_swa = self.cache_type_k_swa;
+        config.gguf_import.cache_type_v_swa = self.cache_type_v_swa;
         for (role, path) in &self.gguf_source_config {
             anyhow::ensure!(
                 config
@@ -1250,8 +1260,32 @@ mod model_config_cli_tests {
             .to_config()
             .unwrap();
         assert_eq!(
-            mixed.gguf_import.cache_types(),
-            (ImportedKvStorage::Bfloat16, ImportedKvStorage::Float8E4M3Fn)
+            mixed.gguf_import.kv_storage_plan(),
+            nxrt_engine::KvStoragePlan::uniform(
+                ImportedKvStorage::Bfloat16,
+                ImportedKvStorage::Float8E4M3Fn
+            )
+        );
+        let hybrid = parse(&[
+            "nxrt",
+            "--cache-type-k",
+            "q4_1",
+            "--cache-type-v",
+            "Q4_1",
+            "--cache-type-k-swa",
+            "f16",
+            "--cache-type-v-swa",
+            "f16",
+        ])
+        .unwrap()
+        .to_config()
+        .unwrap();
+        assert_eq!(
+            hybrid.gguf_import.kv_storage_plan(),
+            nxrt_engine::KvStoragePlan {
+                full: (ImportedKvStorage::Q4_1, ImportedKvStorage::Q4_1),
+                sliding: (ImportedKvStorage::Float16, ImportedKvStorage::Float16),
+            }
         );
         for bad in ["int8", "float16", "q8_0"] {
             let error = parse(&["nxrt", "--gguf-kv-storage", bad])

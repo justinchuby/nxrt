@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Enforce caller and export constraints. Run explicit strict conversion and required ingress lowering before placement. Pass the caller’s optimization limit to each private candidate. Keep basic folding and dead-node cleanup out of shared ingress so every provider sees the same source during placement. Plan heterogeneous placement in source IDs before preparing extracted partitions.
+- Enforce caller and export constraints. Run explicit strict conversion and required ingress lowering before placement. Pass the caller’s optimization limit to each private candidate. Never convert on behalf of a provider. Keep basic folding and dead-node cleanup out of shared ingress so every provider sees the same source during placement. Plan heterogeneous placement in source IDs before preparing extracted partitions.
 - Native ONNX session construction, provider ordering, mixed placement/execution, sibling funding, and `EpContext` caching and export. Selected graph building and dispatch live in `nxrt-executor`; tensor and binding ownership lives in `nxrt-tensor`.
 - First-party plugin discovery and explicit provider configuration in `plugin_interop`. Keep provider options out of the shared ABI.
 - Validate caller-declared varying boundary axes and retain them through graph preparation; their resolution and interpretation for replay use the final graph.
@@ -21,4 +21,4 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## KV storage boundary
 
-Apply KV storage conversions only on explicit execution copies with declared bindings. Keep standard ONNX boundaries visible to EPs. Leave ordinary ONNX model loading and unrelated state untouched. E4M3FN storage uses saturating conversion with unit scale.
+Apply KV storage conversions only on explicit execution copies with declared bindings. Keep standard ONNX boundaries visible to EPs. Leave ordinary ONNX model loading and unrelated state untouched. E4M3FN storage uses saturating conversion with unit scale. Packed Q4_1 storage keeps `uint8` rows of self-contained 32-element blocks; it encodes only appended rows and attends over their decoded values, so chunked and one-shot steps store identical bytes.

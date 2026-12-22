@@ -23,6 +23,8 @@ mod label_encoder;
 #[cfg(target_os = "linux")]
 mod matmul;
 #[cfg(target_os = "linux")]
+mod memory;
+#[cfg(target_os = "linux")]
 mod migraphx;
 #[cfg(target_os = "linux")]
 mod ml_feature_extractor;

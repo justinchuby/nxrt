@@ -1,6 +1,7 @@
 //! Graph-local state authoring. Execution and publication of state are caller-owned.
 mod hidden;
 mod rng;
+pub(crate) mod rwkv;
 mod sequence;
 #[cfg(test)]
 mod tests;
@@ -12,9 +13,12 @@ pub use hidden::{
 pub use rng::{PhiloxSeed, RngState};
 pub use sequence::{
     ConvHistory, ConvHistorySpec, GatedDeltaState, LinearAttentionInputs, LinearAttentionOptions,
-    LinearAttentionOutput, LinearAttentionUpdate, RecurrentState, RecurrentStateSpec, StateNames,
+    LinearAttentionOutput, LinearAttentionUpdate, MambaState, RecurrentState, RecurrentStateSpec,
+    StateNames,
 };
-pub(crate) use sequence::{IndexerFeedback, IndexerHistory, ModelReplacement, ModelSlot};
+pub(crate) use sequence::{
+    CoordinateHistory, IndexerFeedback, IndexerHistory, ModelReplacement, ModelSlot,
+};
 pub(crate) use sequence::{emit_causal_conv, emit_linear_attention, history_width};
 pub use window::{WindowOutput, WindowSpec, WindowState, WindowTail};
 
@@ -93,6 +97,9 @@ struct Port {
     layer: Option<usize>,
     batch_axis: Option<usize>,
     initial: Option<LiteralValue>,
+    /// Axis whose initial extent is zero, e.g. the append axis of a KV cache.
+    /// The literal initializer starts empty there whether or not it is bounded.
+    empty_axis: Option<usize>,
     growth: Option<(usize, NonZeroUsize, &'static str)>,
 }
 
@@ -226,7 +233,7 @@ impl GraphBuilder {
             };
             let initializer = port.initial.clone().map(|value| {
                 let mut initial = contract.clone();
-                if let Some((axis, _, _)) = port.growth {
+                if let Some(axis) = port.growth.map(|(axis, _, _)| axis).or(port.empty_axis) {
                     initial.shape[axis] = TensorDimension::Fixed(0);
                 }
                 DecoderStateInitializer {
@@ -464,12 +471,48 @@ pub struct KvCache {
     capacity: NonZeroUsize,
 }
 
-/// Read-only encoder keys and values. The same bank can be read by several
+/// Read-only attention keys and values. The same bank can be read by several
 /// consumers without declaring a feedback port or inventing an update.
 #[derive(Clone, Debug)]
 pub struct KvBank {
     key: Value,
     value: Value,
+}
+
+impl KvBank {
+    pub(crate) fn operands(&self) -> [&Value; 2] {
+        [&self.key, &self.value]
+    }
+}
+
+/// The real present outputs of a declared cache's causal Attention.
+/// Same-call readers can use the full bank; only local feedback is trimmed.
+pub(crate) struct PendingCausalKv {
+    past: KvCache,
+    present: KvBank,
+    retention: Option<SlidingWindowMask>,
+}
+
+impl PendingCausalKv {
+    pub(crate) fn bank(&self) -> &KvBank {
+        &self.present
+    }
+
+    pub(crate) fn finish(self, op: &mut OpBuilder<'_>) -> Result<KvCache> {
+        op.builder.check_write(&self.past.edge)?;
+        let KvBank { key, value } = self.present;
+        let present = match self.retention {
+            Some(window) => [
+                window.retain_cache(op, &key)?,
+                window.retain_cache(op, &value)?,
+            ],
+            None => [key, value],
+        };
+        Ok(KvCache {
+            edge: self.past.edge.successor(present),
+            ..self.past
+        })
+    }
 }
 
 impl KvCache {
@@ -622,8 +665,10 @@ impl GraphBuilder {
             role: (!matches!(update, KvUpdate::Local { roles: false })).then_some(role),
             layer: Some(layer),
             batch_axis: Some(0),
-            initial: (update != KvUpdate::UnboundedAppend)
-                .then_some(LiteralValue::Scalar(ScalarValue::Float(0.))),
+            // Every append history starts empty along its sequence axis; a
+            // missing bound changes recurrence, not the initial value.
+            initial: Some(LiteralValue::Scalar(ScalarValue::Float(0.))),
+            empty_axis: append.then_some(2),
             growth: bounded.then_some((2, spec.capacity, maximum_name)),
         };
         let mut declaration = group(
@@ -665,18 +710,6 @@ impl GraphBuilder {
 
     pub fn kv_output(&mut self, input: &KvCache, next: &KvCache) -> Result<()> {
         self.bind(&input.edge, &next.edge)
-    }
-
-    /// Bind a K/V pair already produced by the model's causal attention.
-    /// The model may emit a single Attention or explicit cache updates; neither
-    /// path needs another append or a graph-pattern recognition pass.
-    pub(crate) fn bind_causal_kv(
-        &mut self,
-        input: &KvCache,
-        key: Value,
-        value: Value,
-    ) -> Result<()> {
-        self.bind(&input.edge, &input.edge.successor([key, value]))
     }
 }
 
@@ -760,9 +793,23 @@ impl OpBuilder<'_> {
         scores: bool,
         window: Option<&SlidingWindowMask>,
     ) -> Result<(Value, KvCache, Option<Value>)> {
+        let (context, pending, scores) =
+            self.kv_causal_attention_pending(past, qkv, mask, attributes, scores, window)?;
+        Ok((context, pending.finish(self)?, scores))
+    }
+
+    pub(crate) fn kv_causal_attention_pending(
+        &mut self,
+        past: &KvCache,
+        qkv: [&Value; 3],
+        mask: Option<&Value>,
+        attributes: &[(&str, Attribute)],
+        scores: bool,
+        window: Option<&SlidingWindowMask>,
+    ) -> Result<(Value, PendingCausalKv, Option<Value>)> {
         self.builder.check_write(&past.edge)?;
         let retention = match past.update {
-            KvUpdate::Append => None,
+            KvUpdate::Append | KvUpdate::UnboundedAppend => None,
             KvUpdate::Local { .. } => {
                 let name = &self.builder.check_edge(&past.edge)?.group.name;
                 Some(window.ok_or_else(|| {
@@ -774,25 +821,19 @@ impl OpBuilder<'_> {
             update => {
                 let name = &self.builder.check_edge(&past.edge)?.group.name;
                 return Err(invalid(format!(
-                    "KV group {name:?} declares {update:?}; causal Attention feedback requires bounded append or local KV"
+                    "KV group {name:?} declares {update:?}; causal Attention feedback requires append or local KV"
                 )));
             }
         };
         let [key, value] = past.operands();
         let (context, [key, value], scores) =
             self.attention_with_past(qkv, [key, value], mask, attributes, scores)?;
-        let present = match retention {
-            Some(window) => [
-                window.retain_cache(self, &key)?,
-                window.retain_cache(self, &value)?,
-            ],
-            None => [key, value],
-        };
         Ok((
             context,
-            KvCache {
-                edge: past.edge.successor(present),
-                ..past.clone()
+            PendingCausalKv {
+                past: past.clone(),
+                present: KvBank { key, value },
+                retention: retention.cloned(),
             },
             scores,
         ))
@@ -847,6 +888,51 @@ impl OpBuilder<'_> {
         self.kv_control(start, &batch, "write offsets")?;
         let key = indexed_component(self, pk, key, start)?;
         let value = indexed_component(self, pv, value, start)?;
+        Ok(KvCache {
+            edge: past.edge.successor([key, value]),
+            ..past.clone()
+        })
+    }
+
+    /// Write one physical slot per query row, not a contiguous slice at a start
+    /// offset. The caller supplies in-bounds positions for each batch lane.
+    pub(crate) fn kv_indexed_update_positions(
+        &mut self,
+        past: &KvCache,
+        key: &Value,
+        value: &Value,
+        positions: &Value,
+    ) -> Result<KvCache> {
+        self.kv_write_check(past, key, value, KvUpdate::Indexed)?;
+        let current = rank4(self, key, "indexed KV updates")?;
+        if current.shape != rank4(self, value, "indexed KV values")?.shape {
+            return Err(invalid(
+                "indexed KV physical positions share one index grid; match key and value update shapes",
+            ));
+        }
+        if !self.type_info(positions)?.is_some_and(|ty| {
+            ty.dtype == DataType::Int64
+                && ty.rank() == 2
+                && ty.shape[0] == current.shape[0]
+                && ty.shape[1] == current.shape[2]
+        }) {
+            return Err(invalid(
+                "indexed KV physical positions require Int64 [batch, query] matching the updates",
+            ));
+        }
+        let positions = self.onnx("Unsqueeze", &[positions.into(), Input::Ints(&[1, 3])], &[])?;
+        let shape = self.shape(key)?;
+        let indices = self.onnx("Expand", &[(&positions).into(), (&shape).into()], &[])?;
+        let scatter = |op: &mut Self, past: &Value, current: &Value| {
+            op.onnx(
+                "ScatterElements",
+                &[past.into(), (&indices).into(), current.into()],
+                &[("axis", Attribute::Int(2))],
+            )
+        };
+        let [pk, pv] = past.operands();
+        let key = scatter(self, pk, key)?;
+        let value = scatter(self, pv, value)?;
         Ok(KvCache {
             edge: past.edge.successor([key, value]),
             ..past.clone()
@@ -1033,7 +1119,7 @@ fn append_component(op: &mut OpBuilder<'_>, past: &Value, current: &Value) -> Re
     )
 }
 
-pub(crate) fn indexed_component(
+fn indexed_component(
     op: &mut OpBuilder<'_>,
     past: &Value,
     update: &Value,
@@ -1049,7 +1135,7 @@ pub(crate) fn indexed_component(
     )
 }
 
-pub(crate) fn read_components(
+fn read_components(
     op: &mut OpBuilder<'_>,
     query: &Value,
     key: &Value,

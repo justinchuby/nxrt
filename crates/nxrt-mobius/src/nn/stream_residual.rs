@@ -105,14 +105,7 @@ impl Module for GroupedRmsNorm {
                 op.onnx("Add", &[(&scale).into(), Input::F32(1.)], &[])?
             }
         };
-        let normalized = op.onnx(
-            "RMSNormalization",
-            &[(&grouped).into(), (&scale).into()],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(self.epsilon)),
-            ],
-        )?;
+        let normalized = functional::rms_norm(op, &grouped, &scale, -1, self.epsilon)?;
         let mut flat_shape = vec![0; rank - 1];
         flat_shape.push(self.width as i64);
         let output = op.reshape_to(&normalized, &flat_shape)?;

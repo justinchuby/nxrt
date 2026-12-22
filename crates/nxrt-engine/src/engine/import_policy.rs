@@ -4,21 +4,105 @@ use nxrt_model_io::gguf_inspection::{DEFAULT_GGUF_HEADER_BYTES, DEFAULT_GGUF_MAX
 use std::{num::NonZeroUsize, path::Path};
 
 /// Physical Native execution storage, separate from the paged logical KV codec.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ImportedKvStorage {
     Float32,
     Float16,
     Bfloat16,
     Float8E4M3Fn,
+    /// GGML Q4_1 blocks of 32 head elements (20 bytes each). Each appended
+    /// row is encoded once; attention reads the decoded rows.
+    Q4_1,
 }
 impl ImportedKvStorage {
-    pub(crate) fn data_type(self) -> nxrt_ir::DataType {
+    pub(crate) fn storage(self) -> nxrt_session::kv_storage::CacheStorage {
+        use nxrt_session::kv_storage::CacheStorage::{Packed, Scalar};
+        match self {
+            Self::Q4_1 => Packed(nxrt_ir::dequantize_packed::Format::Q4_1),
+            scalar => Scalar(scalar.scalar().expect("scalar KV storage")),
+        }
+    }
+
+    /// One element per logical value, or `None` for packed block storage.
+    pub(crate) fn scalar(self) -> Option<nxrt_ir::DataType> {
         use nxrt_ir::DataType;
         match self {
-            Self::Float32 => DataType::Float32,
-            Self::Float16 => DataType::Float16,
-            Self::Bfloat16 => DataType::BFloat16,
-            Self::Float8E4M3Fn => DataType::Float8E4M3FN,
+            Self::Float32 => Some(DataType::Float32),
+            Self::Float16 => Some(DataType::Float16),
+            Self::Bfloat16 => Some(DataType::BFloat16),
+            Self::Float8E4M3Fn => Some(DataType::Float8E4M3FN),
+            Self::Q4_1 => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Float32 => "f32",
+            Self::Float16 => "f16",
+            Self::Bfloat16 => "bf16",
+            Self::Float8E4M3Fn => "fp8",
+            Self::Q4_1 => "q4_1",
+        }
+    }
+}
+
+/// Resolved physical K/V storage for each semantic attention role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct KvStoragePlan {
+    /// (K, V) storage of full-attention state.
+    pub full: (ImportedKvStorage, ImportedKvStorage),
+    /// (K, V) storage of sliding-window attention state.
+    pub sliding: (ImportedKvStorage, ImportedKvStorage),
+}
+impl KvStoragePlan {
+    pub const fn uniform(key: ImportedKvStorage, value: ImportedKvStorage) -> Self {
+        Self {
+            full: (key, value),
+            sliding: (key, value),
+        }
+    }
+
+    /// Every attention role uses the same storage.
+    pub fn is_uniform(&self) -> bool {
+        self.full == self.sliding
+    }
+
+    /// The one packed block format among the roles, if any. Packed ports are
+    /// `uint8` rows, so distinct formats could not be told apart by dtype.
+    pub(crate) fn packed_format(
+        &self,
+    ) -> anyhow::Result<Option<nxrt_ir::dequantize_packed::Format>> {
+        use nxrt_session::kv_storage::CacheStorage::Packed;
+        let mut formats = [self.full.0, self.full.1, self.sliding.0, self.sliding.1]
+            .into_iter()
+            .filter_map(|storage| match storage.storage() {
+                Packed(format) => Some(format),
+                _ => None,
+            });
+        let first = formats.next();
+        anyhow::ensure!(
+            formats.all(|format| Some(format) == first),
+            "the KV storage policy mixes packed formats; select one packed format (q4_1) for every packed K/V role"
+        );
+        Ok(first)
+    }
+
+    /// Scalar (K, V) element types for a consumer that binds every K/V port
+    /// alike and has no packed-row writer.
+    pub(crate) fn uniform_scalar(
+        &self,
+        consumer: &str,
+    ) -> anyhow::Result<(nxrt_ir::DataType, nxrt_ir::DataType)> {
+        let (key, value) = self.full;
+        match (self.is_uniform(), key.scalar(), value.scalar()) {
+            (true, Some(key), Some(value)) => Ok((key, value)),
+            _ => anyhow::bail!(
+                "{consumer} binds every K/V port with one floating-point type, but the policy selects K={}/V={} for full attention and K={}/V={} for sliding attention; select one of f32, f16, bf16 or fp8 for --cache-type-k/v and leave the sliding-window overrides unset",
+                self.full.0.name(),
+                self.full.1.name(),
+                self.sliding.0.name(),
+                self.sliding.1.name(),
+            ),
         }
     }
 }
@@ -42,6 +126,9 @@ pub struct GgufImportPolicy {
     pub packed_activation_arithmetic: nxrt_ir::packed_arithmetic::ArithmeticPreference,
     pub cache_type_k: Option<ImportedKvStorage>,
     pub cache_type_v: Option<ImportedKvStorage>,
+    /// Sliding-window attention overrides; absent inherits the full-attention type.
+    pub cache_type_k_swa: Option<ImportedKvStorage>,
+    pub cache_type_v_swa: Option<ImportedKvStorage>,
     /// Opt in to a Native CPU windowed-image worker with this combined Host KV
     /// payload ceiling. The ordinary GGUF workflows do not select this mode.
     pub windowed_image_max_peak_kv_bytes: Option<NonZeroUsize>,
@@ -68,6 +155,8 @@ impl Default for GgufImportPolicy {
             packed_activation_arithmetic: nxrt_ir::packed_arithmetic::ArithmeticPreference::Q8,
             cache_type_k: None,
             cache_type_v: None,
+            cache_type_k_swa: None,
+            cache_type_v_swa: None,
             windowed_image_max_peak_kv_bytes: None,
             single_window_audio_max_peak_kv_bytes: None,
             windowed_cuda_image_max_peak_kv_bytes: None,
@@ -81,25 +170,36 @@ impl Default for GgufImportPolicy {
 }
 
 impl GgufImportPolicy {
-    /// Resolved physical (K, V) types, in port order.
-    pub fn cache_types(&self) -> (ImportedKvStorage, ImportedKvStorage) {
-        (
-            self.cache_type_k.unwrap_or(self.kv_storage),
-            self.cache_type_v.unwrap_or(self.kv_storage),
-        )
+    /// Resolved physical storage of full and sliding-window attention K/V.
+    pub fn kv_storage_plan(&self) -> KvStoragePlan {
+        let key = self.cache_type_k.unwrap_or(self.kv_storage);
+        let value = self.cache_type_v.unwrap_or(self.kv_storage);
+        KvStoragePlan {
+            full: (key, value),
+            sliding: (
+                self.cache_type_k_swa.unwrap_or(key),
+                self.cache_type_v_swa.unwrap_or(value),
+            ),
+        }
     }
     /// Physical page layout for the execution cache.
     /// Native contiguous bindings do not require a second paged mirror.
-    pub fn page_storage(&self, num_layers: usize) -> nxrt_kv::KvQuantConfig {
+    pub fn page_storage(&self, num_layers: usize) -> anyhow::Result<nxrt_kv::KvQuantConfig> {
         use nxrt_kv::KvDType;
+        let (k, v) = self
+            .kv_storage_plan()
+            .uniform_scalar("the paged KV page store")?;
         let component = |v| match v {
-            ImportedKvStorage::Float32 => KvDType::F32,
-            ImportedKvStorage::Float16 => KvDType::F16,
-            ImportedKvStorage::Bfloat16 => KvDType::BF16,
-            ImportedKvStorage::Float8E4M3Fn => KvDType::Fp8E4M3FnUnit,
+            nxrt_ir::DataType::Float32 => KvDType::F32,
+            nxrt_ir::DataType::Float16 => KvDType::F16,
+            nxrt_ir::DataType::BFloat16 => KvDType::BF16,
+            _ => KvDType::Fp8E4M3FnUnit,
         };
-        let (k, v) = self.cache_types();
-        nxrt_kv::KvQuantConfig::paired(component(k), component(v), num_layers)
+        Ok(nxrt_kv::KvQuantConfig::paired(
+            component(k),
+            component(v),
+            num_layers,
+        ))
     }
     pub(super) fn windowed_image_peak_kv_bytes(&self) -> anyhow::Result<Option<NonZeroUsize>> {
         anyhow::ensure!(

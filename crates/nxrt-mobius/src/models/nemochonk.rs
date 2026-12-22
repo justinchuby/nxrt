@@ -840,6 +840,7 @@ impl NemoChonk {
             self.linear(&LinearWeights {
                 weight: self.def.output.clone(),
                 bias: None,
+                scale: None,
             })?
             .forward(op, x)
         })

@@ -1,4 +1,4 @@
-//! The (domain, op_type, [min,max] opset) -> { handler, claim predicate } registry — the single
+//! The (domain, op_type) -> { handler, claim predicate } registry — the single
 //! source of truth for which ops the MLX EP can translate. Both the claim-time membership check
 //! (GetCapability) and the run-time translator dispatch through the SAME table, so "claimed" and
 //! "translatable" can never disagree (faithful port of `op_registry.{h,cc}`).
@@ -127,17 +127,41 @@ macro_rules! require {
     };
 }
 
-/// Sentinel for an unbounded opset endpoint.
-pub const K_ANY_OPSET: i32 = -1;
+/// All standard operators share the prepared graph's one execution version.
+/// Other domains have independent contracts.
+#[derive(Clone, Copy, Debug)]
+pub enum OpDomain {
+    Onnx,
+    Other(&'static str),
+    Since(&'static str, i32),
+    Exact(&'static str, i32),
+}
+
+impl OpDomain {
+    pub fn named(name: &'static str) -> Self {
+        if name.is_empty() {
+            Self::Onnx
+        } else {
+            Self::Other(name)
+        }
+    }
+
+    fn matches(self, name: &str, version: i32) -> bool {
+        match self {
+            Self::Onnx => name.is_empty() && version == nxrt_ir::TARGET_ONNX_OPSET as i32,
+            Self::Other(domain) => name == domain,
+            Self::Since(domain, min) => name == domain && version >= min,
+            Self::Exact(domain, v) => name == domain && version == v,
+        }
+    }
+}
 
 pub use nxrt_ep_api::abi::semantic_state::SemanticState;
 
-/// One registry entry: match (domain, op_type) with since_version in [min_opset, max_opset].
+/// One lowering and its admission policy.
 pub struct OpRegistration {
-    pub domain: &'static str,
+    pub domain: OpDomain,
     pub op_type: &'static str,
-    pub min_opset: i32,
-    pub max_opset: i32,
     pub handler: OpHandler,
     /// Explicit audit of hidden semantic state, not a compile-shape promise.
     pub semantic_state: SemanticState,
@@ -176,7 +200,7 @@ impl OpRegistry {
     pub fn register_shape_keyed(&mut self, entry: OpRegistration, reason: &'static str) {
         assert!(
             !reason.is_empty(),
-            "shape-keyed registration for {}::{} requires a reason",
+            "shape-keyed registration for {:?}::{} requires a reason",
             entry.domain,
             entry.op_type
         );
@@ -192,7 +216,7 @@ impl OpRegistry {
     pub fn register_eager(&mut self, entry: OpRegistration, reason: &'static str) {
         assert!(
             !reason.is_empty(),
-            "eager registration for {}::{} requires a reason",
+            "eager registration for {:?}::{} requires a reason",
             entry.domain,
             entry.op_type
         );
@@ -215,16 +239,15 @@ impl OpRegistry {
     }
 
     fn find_entry_index(&self, domain: &str, op_type: &str, since_version: i32) -> Option<usize> {
+        let domain = nxrt_ir::normalize_domain(domain);
         self.table.iter().position(|registered| {
             let e = &registered.entry;
-            e.domain == domain
+            e.domain.matches(domain, since_version)
                 && (e.op_type == op_type
                     || (domain == "pkg.onnax"
                         && e.op_type == "AttentionVJP"
                         && (op_type.starts_with("AttentionVJP_")
                             || op_type.starts_with("AttentionVJPRecompute_"))))
-                && (e.min_opset == K_ANY_OPSET || since_version >= e.min_opset)
-                && (e.max_opset == K_ANY_OPSET || since_version <= e.max_opset)
         })
     }
 
@@ -416,13 +439,13 @@ pub fn translate(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxEr
         .map(|e| e.handler)
         .ok_or_else(|| {
             format!(
-                "MLX: no translation for op {}::{}",
+                "MLX: no translation for op {}::{} at opset {}. Convert standard ONNX to opset 29 before lowering",
                 if n.domain.is_empty() {
                     "ai.onnx"
                 } else {
                     &n.domain
                 },
-                n.op_type
+                n.op_type,n.since_version
             )
         })?;
     // Bracket the handler so it can declare (via ctx.mark_fast/mark_composed) which path it took;
@@ -1925,23 +1948,10 @@ mod tests {
     }
 
     #[test]
-    fn nonzero_is_version_gated_and_always_eager() {
-        assert!(registry().find_entry("", "NonZero", 8).is_none());
-        for version in [9, 13, 26] {
-            let index = registry().find_entry_index("", "NonZero", version).unwrap();
+    fn dynamic_output_and_attention_lowerings_are_eager() {
+        for op in ["NonZero", "Unique", "GatherND", "Attention"] {
             assert!(matches!(
-                registry().table[index].compile_shape_rule,
-                CompileShapeRule::Always(CompileShapeSafety::EagerOnly { .. })
-            ));
-        }
-    }
-
-    #[test]
-    fn unique_preserves_future_dispatch_and_excludes_capture() {
-        assert!(registry().find_entry("", "Unique", 10).is_none());
-        for version in [11, 26, 27, 28] {
-            assert!(matches!(
-                compile_shape_rule("", "Unique", version),
+                compile_shape_rule("", op, 29),
                 CompileShapeRule::Always(CompileShapeSafety::EagerOnly { .. })
             ));
         }
@@ -2011,13 +2021,13 @@ mod tests {
             {
                 assert!(
                     !reason.is_empty(),
-                    "{}::{} omitted its shape-specialization reason",
+                    "{:?}::{} omitted its shape-specialization reason",
                     registered.entry.domain,
                     registered.entry.op_type
                 );
                 assert!(
                     reason.contains("output_shapes") || reason.contains("conservatively"),
-                    "{}::{} has an unactionable shape-specialization reason: {reason}",
+                    "{:?}::{} has an unactionable shape-specialization reason: {reason}",
                     registered.entry.domain,
                     registered.entry.op_type
                 );
@@ -2034,38 +2044,36 @@ mod tests {
             ("com.microsoft", "Attention", 1),
             ("com.microsoft", "PackedMultiHeadAttention", 1),
             ("com.microsoft", "MRotaryEmbedding", 1),
-            ("", "Scan", 24),
-            ("", "DeformConv", 22),
-            ("", "ConvTranspose", 22),
-            ("", "AveragePool", 24),
-            ("", "MaxPool", 24),
-            ("", "LpPool", 24),
-            ("", "BitCast", 26),
-            ("", "Scatter", 9),
-            ("", "LRN", 24),
+            ("", "Scan", 29),
+            ("", "DeformConv", 29),
+            ("", "ConvTranspose", 29),
+            ("", "AveragePool", 29),
+            ("", "MaxPool", 29),
+            ("", "LpPool", 29),
+            ("", "BitCast", 29),
+            ("", "LRN", 29),
             ("ai.onnx.ml", "SVMClassifier", 1),
             ("ai.onnx.ml", "FeatureVectorizer", 1),
             ("com.microsoft", "QMoE", 1),
-            ("", "RNN", 24),
-            ("", "GRU", 24),
-            ("", "LSTM", 24),
-            ("", "CumSum", 14),
-            ("", "CumProd", 26),
-            ("", "CenterCropPad", 24),
-            ("", "GatherND", 13),
-            ("", "Slice", 24),
-            ("", "Split", 24),
-            ("", "Pad", 24),
-            ("", "DFT", 17),
-            ("", "STFT", 17),
+            ("", "RNN", 29),
+            ("", "GRU", 29),
+            ("", "LSTM", 29),
+            ("", "CumSum", 29),
+            ("", "CumProd", 29),
+            ("", "CenterCropPad", 29),
+            ("", "Slice", 29),
+            ("", "Split", 29),
+            ("", "Pad", 29),
+            ("", "DFT", 29),
+            ("", "STFT", 29),
             ("com.microsoft", "CausalConvWithState", 1),
-            ("", "CausalConvWithState", 27),
+            ("", "CausalConvWithState", 29),
             ("com.microsoft", "LinearAttention", 1),
-            ("", "LinearAttention", 27),
-            ("", "GridSample", 24),
-            ("", "Col2Im", 24),
-            ("", "MaxRoiPool", 24),
-            ("", "MaxUnpool", 24),
+            ("", "LinearAttention", 29),
+            ("", "GridSample", 29),
+            ("", "Col2Im", 29),
+            ("", "MaxRoiPool", 29),
+            ("", "MaxUnpool", 29),
         ];
         for (domain, op_type, since_version) in always_shape_keyed {
             assert!(
@@ -2092,27 +2100,27 @@ mod tests {
             );
         }
 
-        for version in [16, 24, 29] {
+        {
             assert!(
                 matches!(
-                    compile_shape_rule("", "ScatterElements", version),
+                    compile_shape_rule("", "ScatterElements", 29),
                     CompileShapeRule::Classified(_)
                 ),
                 "ScatterElements ADD requires live-index validation"
             );
         }
         assert!(matches!(
-            compile_shape_rule("", "ScatterND", 24),
+            compile_shape_rule("", "ScatterND", 29),
             CompileShapeRule::Classified(_)
         ));
         assert!(matches!(
-            compile_shape_rule("", "RoiAlign", 24),
+            compile_shape_rule("", "RoiAlign", 29),
             CompileShapeRule::Classified(_)
         ));
         for (domain, op_type, since_version) in [
             ("com.microsoft", "GroupQueryAttention", 1),
             ("com.microsoft", "RotaryEmbedding", 1),
-            ("", "RotaryEmbedding", 23),
+            ("", "RotaryEmbedding", 29),
         ] {
             assert!(matches!(
                 compile_shape_rule(domain, op_type, since_version),
@@ -2120,28 +2128,23 @@ mod tests {
             ));
         }
         assert!(matches!(
-            compile_shape_rule("", "Softmax", 11),
-            CompileShapeRule::Classified(_)
+            compile_shape_rule("", "Softmax", 29),
+            CompileShapeRule::Always(CompileShapeSafety::Shapeless)
         ));
     }
 
     #[test]
     fn random_and_dropout_classify_live_keys_and_controls_per_node() {
-        for (op_type, since_version) in [
-            ("RandomNormal", 1),
-            ("RandomNormalLike", 1),
-            ("RandomUniform", 1),
-            ("RandomUniformLike", 1),
-            ("Bernoulli", 15),
-            ("Multinomial", 7),
-            ("Dropout", 1),
-            ("Dropout", 6),
-            ("Dropout", 7),
-            ("Dropout", 10),
-            ("Dropout", 12),
-            ("Dropout", 13),
-            ("Dropout", 22),
+        for op_type in [
+            "RandomNormal",
+            "RandomNormalLike",
+            "RandomUniform",
+            "RandomUniformLike",
+            "Bernoulli",
+            "Multinomial",
+            "Dropout",
         ] {
+            let since_version = 29;
             assert!(
                 matches!(
                     compile_shape_rule("", op_type, since_version),
@@ -2153,77 +2156,48 @@ mod tests {
     }
 
     #[test]
-    fn future_quantize_schemas_remain_registered_without_ort_loading_them() {
-        // ORT 1.29 cannot load the later ONNX opsets, so exercise the registry directly. The
-        // quant predicates themselves distinguish the supported integer forms from packed/fp8.
-        for version in [24, 25, 28] {
-            assert!(
-                registry()
-                    .find_entry("", "QuantizeLinear", version)
-                    .is_some(),
-                "QuantizeLinear-{version} lost its registration"
-            );
-            assert!(
-                registry()
-                    .find_entry("", "DequantizeLinear", version)
-                    .is_some(),
-                "DequantizeLinear-{version} lost its registration"
-            );
-        }
-    }
-
-    #[test]
-    fn current_tensor_opset_dispatches_remain_registered() {
-        // ORT 1.29 loads models through opset 27, while ONNX main has tensor schema revisions
-        // through opset 28. Keep the registry's future-version dispatch explicit so a newer ORT
-        // cannot silently lose these lowerings when it starts reporting those schema versions.
-        for (op_type, version) in [
-            ("Cast", 28),
-            ("CastLike", 25),
-            ("BitCast", 26),
-            ("Reshape", 25),
-            ("Shape", 25),
-            ("Size", 25),
-            ("Transpose", 25),
-            ("Squeeze", 25),
-            ("Unsqueeze", 25),
-            ("SpaceToDepth", 28),
-            ("DepthToSpace", 28),
-            ("Identity", 25),
-            ("Compress", 28),
-            ("OneHot", 28),
-            ("ReverseSequence", 28),
-            ("Unique", 28),
-            ("Pad", 25),
-            ("TensorScatter", 24),
+    fn standard_domain_accepts_only_prepared_nodes() {
+        for op in [
+            "QuantizeLinear",
+            "DequantizeLinear",
+            "Cast",
+            "CastLike",
+            "BitCast",
+            "Reshape",
+            "Shape",
+            "Size",
+            "Transpose",
+            "Squeeze",
+            "Unsqueeze",
+            "SpaceToDepth",
+            "DepthToSpace",
+            "Identity",
+            "Compress",
+            "OneHot",
+            "ReverseSequence",
+            "Unique",
+            "Pad",
+            "TensorScatter",
+            "Celu",
+            "Swish",
+            "SwiGLU",
+            "DeformConv",
+            "GridSample",
+            "Tile",
+            "Mod",
         ] {
-            assert!(
-                registry().find_entry("", op_type, version).is_some(),
-                "{op_type} must remain dispatched at opset {version}"
-            );
+            for domain in ["", "ai.onnx"] {
+                assert!(registry().find_entry(domain, op, 29).is_some(), "{op}");
+                for version in [0, 11, 27, 28, 30] {
+                    assert!(
+                        registry().find_entry(domain, op, version).is_none(),
+                        "{op}-{version}"
+                    );
+                }
+            }
         }
-        assert!(registry().find_entry("", "TensorScatter", 23).is_none());
-    }
-
-    #[test]
-    fn standard_opset_introductions_are_version_gated() {
-        let registry = registry();
-        for (op, before, first) in [
-            ("Celu", 11, 12),
-            ("Swish", 23, 24),
-            ("SwiGLU", 27, 28),
-            ("DeformConv", 18, 19),
-            ("GridSample", 15, 16),
-            ("Tile", 1, 6),
-        ] {
-            assert!(
-                registry.find_entry("", op, before).is_none(),
-                "{op} must not be registered before opset {first}"
-            );
-            assert!(
-                registry.find_entry("", op, first).is_some(),
-                "{op} must be registered at opset {first}"
-            );
+        for op in ["Upsample", "Scatter"] {
+            assert!(registry().find_entry("", op, 29).is_none());
         }
     }
 }

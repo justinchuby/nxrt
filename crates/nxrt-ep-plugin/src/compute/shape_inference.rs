@@ -333,6 +333,24 @@ impl ShapeInference {
         shapes: &[Vec<Option<usize>>],
         outputs: usize,
     ) -> Self {
+        // A private rewrite may leave the revision on the graph import.
+        // Resolve it once for both the constant and runtime shape paths.
+        let version = graph
+            .effective_opset(node)
+            .and_then(|opset| i64::try_from(opset).ok());
+        let resolved;
+        let node = if node.version != version || (version.is_some() && node.local_opset().is_none())
+        {
+            let mut planned = node.clone();
+            planned.version = version;
+            if planned.local_opset().is_none() {
+                planned.version = None;
+            }
+            resolved = planned;
+            &resolved
+        } else {
+            node
+        };
         // An immutable rank-1 int64 operand known from inline storage or
         // copied host metadata.
         let constant_i64_operand = |slot: usize| -> Option<Vec<i64>> {
