@@ -320,6 +320,17 @@ pub(crate) enum FeedForwardModule {
     RoutedSplitShared(Box<RoutedWithShared<SplitRoutedMlp>>),
     XIelu(XIeluMlp),
 }
+impl FeedForwardModule {
+    fn is_routed(&self) -> bool {
+        match self {
+            Self::Routed(_)
+            | Self::RoutedSplit(_)
+            | Self::RoutedShared(_)
+            | Self::RoutedSplitShared(_) => true,
+            Self::Plain(_) | Self::Gated(_) | Self::XIelu(_) => false,
+        }
+    }
+}
 impl std::fmt::Debug for FeedForwardModule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -4094,15 +4105,7 @@ impl DenseDecoder {
         !self.blocks.is_empty()
             && self.blocks.iter().all(|block| {
                 matches!(block.attention, AttentionModule::Causal(_))
-                    && !matches!(
-                        block.finish,
-                        FinishModule::FeedForward {
-                            mlp: FeedForwardModule::Routed(_)
-                                | FeedForwardModule::RoutedShared(_)
-                                | FeedForwardModule::RoutedSplit(_),
-                            ..
-                        }
-                    )
+                    && !matches!(&block.finish, FinishModule::FeedForward { mlp, .. } if mlp.is_routed())
             })
     }
 
@@ -4932,6 +4935,48 @@ mod tests {
             tensors,
         }
     }
+    #[test]
+    fn split_experts_with_a_shared_branch_are_not_a_dense_speculative_trunk() -> Result<()> {
+        let mut def = definition();
+        let tensors = &mut def.tensors;
+        for key in ["gate matrix", "expand matrix", "contract matrix"] {
+            tensors.remove(key);
+        }
+        let experts = (0..2)
+            .map(|index| SplitExpertWeights {
+                gate: tensor(tensors, &format!("expert {index} gate"), &[24, 16]),
+                up: tensor(tensors, &format!("expert {index} up"), &[24, 16]),
+                down: tensor(tensors, &format!("expert {index} down"), &[16, 24]),
+            })
+            .collect();
+        let FinishDefinition::FeedForward { weights, .. } = &mut def.layers[0].finish else {
+            panic!("fixture requires a feed-forward block");
+        };
+        **weights = FeedForwardWeights::RoutedSplit {
+            router: projection(tensors, "router", 2, 16),
+            experts,
+            routing: Routing {
+                selected: 1,
+                normalization: nn::SelectedNormalization::None,
+                output_scale: 1.,
+            },
+            shared: Some(Box::new(DenseSharedWeights {
+                gate: None,
+                up: projection(tensors, "shared fused gate and up", 48, 16),
+                down: projection(tensors, "shared down", 16, 24),
+                scalar_gate: None,
+                activation: Activation::Silu,
+                sum_scale: 1.,
+                swiglu_clamp: None,
+            })),
+        };
+        let decoder = DenseDecoder::new(resolve(def, 4, 64)?, 4096)?;
+        assert!(decoder.supports_attention_mask());
+        assert!(!decoder.is_dense_causal());
+        assert_eq!(decoder.speculative_trunk_layers(), None);
+        Ok(())
+    }
+
     fn lower(
         config: &ResolvedDenseModel,
         max_nodes: usize,
