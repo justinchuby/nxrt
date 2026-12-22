@@ -14,7 +14,7 @@ pub use sequence::{
     ConvHistory, ConvHistorySpec, LinearAttentionInputs, LinearAttentionOptions,
     LinearAttentionOutput, LinearAttentionUpdate, RecurrentState, RecurrentStateSpec, StateNames,
 };
-pub(crate) use sequence::{ModelReplacement, ModelSlot};
+pub(crate) use sequence::{CoordinateHistory, ModelReplacement, ModelSlot};
 pub(crate) use sequence::{emit_causal_conv, emit_linear_attention, history_width};
 pub use window::{WindowOutput, WindowSpec, WindowState, WindowTail};
 
@@ -751,7 +751,7 @@ impl OpBuilder<'_> {
     ) -> Result<(Value, KvCache, Option<Value>)> {
         self.builder.check_write(&past.edge)?;
         let retention = match past.update {
-            KvUpdate::Append => None,
+            KvUpdate::Append | KvUpdate::UnboundedAppend => None,
             KvUpdate::Local { .. } => {
                 let name = &self.builder.check_edge(&past.edge)?.group.name;
                 Some(window.ok_or_else(|| {
@@ -763,7 +763,7 @@ impl OpBuilder<'_> {
             update => {
                 let name = &self.builder.check_edge(&past.edge)?.group.name;
                 return Err(invalid(format!(
-                    "KV group {name:?} declares {update:?}; causal Attention feedback requires bounded append or local KV"
+                    "KV group {name:?} declares {update:?}; causal Attention feedback requires append or local KV"
                 )));
             }
         };
@@ -1022,7 +1022,7 @@ fn append_component(op: &mut OpBuilder<'_>, past: &Value, current: &Value) -> Re
     )
 }
 
-pub(crate) fn indexed_component(
+fn indexed_component(
     op: &mut OpBuilder<'_>,
     past: &Value,
     update: &Value,
@@ -1038,7 +1038,7 @@ pub(crate) fn indexed_component(
     )
 }
 
-pub(crate) fn read_components(
+fn read_components(
     op: &mut OpBuilder<'_>,
     query: &Value,
     key: &Value,

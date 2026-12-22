@@ -48,9 +48,18 @@ pub(super) fn fixed_port(
     }
 }
 
-/// Model-local replacement not represented by KV, convolution or a matrix
-/// recurrence, e.g. a coordinate history or a strided audio filter overlap.
+/// Model-local replacement without a dedicated typed transition, such as a
+/// strided audio filter overlap.
 pub(crate) struct ModelReplacement<const N: usize = 1>(Edge<N>);
+
+#[derive(Clone, Debug)]
+pub(crate) struct CoordinateHistory(Edge<1>);
+
+impl CoordinateHistory {
+    pub(crate) fn value(&self) -> &Value {
+        &self.0.values[0]
+    }
+}
 
 pub(crate) struct ModelSlot(Port);
 
@@ -148,7 +157,7 @@ impl GraphBuilder {
         batch: Dim,
         past: Dim,
         capacity: NonZeroUsize,
-    ) -> Result<ModelReplacement> {
+    ) -> Result<CoordinateHistory> {
         if i64::try_from(capacity.get()).is_err() {
             return Err(invalid(format!(
                 "coordinate history capacity {capacity} exceeds INT64"
@@ -167,7 +176,15 @@ impl GraphBuilder {
         port.initial = Some(LiteralValue::Elements(Vec::new()));
         port.growth = Some((1, capacity, ""));
         self.declare(replacement(name), [port])
-            .map(ModelReplacement)
+            .map(CoordinateHistory)
+    }
+
+    pub(crate) fn coordinate_history_output(
+        &mut self,
+        input: &CoordinateHistory,
+        next: &CoordinateHistory,
+    ) -> Result<()> {
+        self.bind(&input.0, &next.0)
     }
 
     pub(crate) fn indexer_history(
@@ -199,6 +216,30 @@ impl GraphBuilder {
         present: Value,
     ) -> Result<()> {
         self.replace_model_tuple(input, [present])
+    }
+}
+
+impl OpBuilder<'_> {
+    pub(crate) fn append_coordinate_history(
+        &mut self,
+        past: &CoordinateHistory,
+        current: &Value,
+    ) -> Result<CoordinateHistory> {
+        self.builder.check_write(&past.0)?;
+        let next = self.concat_position_coordinates(past.value(), current)?;
+        Ok(CoordinateHistory(past.0.successor([next])))
+    }
+
+    pub(crate) fn concat_position_coordinates(
+        &mut self,
+        past: &Value,
+        current: &Value,
+    ) -> Result<Value> {
+        self.onnx(
+            "Concat",
+            &[past.into(), current.into()],
+            &[("axis", Attribute::Int(1))],
+        )
     }
 }
 
