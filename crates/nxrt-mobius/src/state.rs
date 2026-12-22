@@ -12,7 +12,8 @@ pub use hidden::{
 pub use rng::{PhiloxSeed, RngState};
 pub use sequence::{
     ConvHistory, ConvHistorySpec, GatedDeltaState, LinearAttentionInputs, LinearAttentionOptions,
-    LinearAttentionOutput, LinearAttentionUpdate, RecurrentState, RecurrentStateSpec, StateNames,
+    LinearAttentionOutput, LinearAttentionUpdate, PleState, RecurrentState, RecurrentStateSpec,
+    StateNames,
 };
 pub(crate) use sequence::{CoordinateHistory, ModelReplacement, ModelSlot};
 pub(crate) use sequence::{emit_causal_conv, emit_linear_attention, history_width};

@@ -1,15 +1,16 @@
 //! Reusable multi-stream hybrid topology; sources, state ABI and public names
 //! belong to frontends/tasks. First computation policy is explicitly F32 over
 //! dense valid-token sequences (no implicit padded recurrent mask semantics).
+pub use crate::state::PleState;
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Module, OpBuilder, Parameter, Value},
     nn::{
-        ConditionedNGram, ConditionedNGramInputs, GatedDeltaMixer, GatedDeltaMixerConfig,
-        GatedDeltaMixerWeights, GatedResidual, GroupedRmsNorm, HeadwiseGateProjection,
-        IndexedAttentionCache, IndexedSparseAttention, IndexedSparseAttentionConfig, Linear,
-        PooledKeyIndexer, PooledKeyIndexerConfig, PooledKeyIndexerInputs, PooledKeyIndexerWeights,
-        RoutedWithShared, ScaleConvention, StreamGeometry, StreamMixer, read_parameter_rows,
+        ConditionedNGram, GatedDeltaMixer, GatedDeltaMixerConfig, GatedDeltaMixerWeights,
+        GatedResidual, GroupedRmsNorm, HeadwiseGateProjection, IndexedAttentionCache,
+        IndexedSparseAttention, IndexedSparseAttentionConfig, Linear, PooledKeyIndexer,
+        PooledKeyIndexerConfig, PooledKeyIndexerInputs, PooledKeyIndexerWeights, RoutedWithShared,
+        ScaleConvention, StreamGeometry, StreamMixer, read_parameter_rows,
     },
     state::GatedDeltaState,
 };
@@ -344,10 +345,6 @@ pub enum MixerState {
     GatedDelta(GatedDeltaState),
     Indexed(IndexedState),
 }
-pub struct PleState {
-    pub token_history: Value,
-    pub convolution: Value,
-}
 pub struct HybridLayerState {
     pub mixer: MixerState,
     pub ple: Option<PleState>,
@@ -543,6 +540,27 @@ impl HybridBackbone {
         }
     }
 
+    /// Declare a layer's PLE feedback, with token IDs then convolution port names.
+    pub fn ple_state_input(
+        &self,
+        graph: &mut GraphBuilder,
+        layer: usize,
+        group: &str,
+        ports: [(&str, &str); 2],
+        batch: Dim,
+    ) -> Result<PleState> {
+        let module = self
+            .layers
+            .get(layer)
+            .and_then(|layer| layer.ple.as_ref())
+            .ok_or_else(|| {
+                invalid(format!(
+                    "layer {layer} has no PLE; declare histories only for a layer with PLE"
+                ))
+            })?;
+        module.declare_state(graph, layer, group, ports, batch)
+    }
+
     pub(crate) fn layers(
         &self,
     ) -> impl ExactSizeIterator<Item = (bool, Option<&ConditionedNGram>)> {
@@ -615,10 +633,6 @@ impl HybridBackbone {
                         op.type_info(v)?;
                     }
                 }
-            }
-            if let Some(s) = &state.ple {
-                op.type_info(&s.token_history)?;
-                op.type_info(&s.convolution)?;
             }
         }
         let ids = op
@@ -764,26 +778,7 @@ impl HybridBackbone {
             }
             match (&layer.ple, &state.ple) {
                 (None, None) => {}
-                (Some(module), Some(state)) => {
-                    tensor(
-                        &state.token_history,
-                        DataType::Int64,
-                        2,
-                        Some(module.token_history_width() as i64),
-                    )?;
-                    tensor(
-                        &state.convolution,
-                        DataType::Float32,
-                        3,
-                        Some(module.convolution_history_width() as i64),
-                    )?;
-                    let ty = op.type_info(&state.convolution)?.expect("validated");
-                    if ty.shape[1].as_const() != Some(self.geometry.width() as i64) {
-                        return Err(invalid(
-                            "PLE raw convolution state channels must match streams*hidden",
-                        ));
-                    }
-                }
+                (Some(module), Some(state)) => module.check_history(op, state, ids.shape[0])?,
                 _ => {
                     return Err(invalid(
                         "PLE module needs both actual histories, and non-PLE layer accepts neither",
@@ -920,26 +915,17 @@ impl HybridBackbone {
                 let (ple, ple_conv_in) = match (&layer.ple, state.ple) {
                     (Some(module), Some(state)) => {
                         let result = op.with_scope("ple", |op| {
-                            module.forward_with_valid_tokens(
+                            module.forward_with_state(
                                 op,
-                                ConditionedNGramInputs {
-                                    hyper: hyper.clone(),
-                                    token_ids: input.token_ids.clone(),
-                                    token_history: state.token_history,
-                                    convolution_history: state.convolution,
-                                },
+                                hyper.clone(),
+                                input.token_ids.clone(),
+                                state,
                                 valid_tokens,
                             )
                         })?;
                         hyper = op.add(&hyper, &result.additive)?;
                         let conv_in = record_verify_trajectories.then_some(result.raw_conv_in);
-                        (
-                            Some(PleState {
-                                token_history: result.token_history,
-                                convolution: result.convolution_history,
-                            }),
-                            conv_in,
-                        )
+                        (Some(result.next), conv_in)
                     }
                     (None, None) => (None, None),
                     _ => return Err(invalid("private PLE state shape changed after preflight")),

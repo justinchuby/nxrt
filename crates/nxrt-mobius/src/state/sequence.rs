@@ -2,7 +2,7 @@ use super::{Edge, Port, group, invalid};
 use crate::{
     Result,
     builder::{GraphBuilder, Input, OpBuilder, Value},
-    nn::ShortConvActivation,
+    nn::{NGramInputs, NGramLookup, ShortConvActivation},
 };
 use nxrt_ir::{Attribute, DataType, Dim, Shape};
 use nxrt_metadata::{LiteralValue, ScalarValue, StateAliasing, StateKind, StateUpdate};
@@ -78,16 +78,6 @@ impl ModelSlot {
             shape,
             DataType::Float32,
             ScalarValue::Float(0.),
-        )
-    }
-
-    pub(crate) fn integer(layer: usize, role: &str, shape: Shape, seed: i64) -> Self {
-        Self::new(
-            layer,
-            role,
-            shape,
-            DataType::Int64,
-            ScalarValue::Integer(seed),
         )
     }
 
@@ -402,6 +392,94 @@ pub struct ConvHistory {
     spec: ConvHistorySpec,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct NGramHistory {
+    edge: Edge<1>,
+    batch: Dim,
+    width: usize,
+    eos: i64,
+}
+
+/// Chronological token IDs and raw convolution samples from one PLE layer.
+#[derive(Clone, Debug)]
+pub struct PleState {
+    pub(crate) tokens: NGramHistory,
+    pub(crate) convolution: ConvHistory,
+}
+
+impl PleState {
+    fn tuple(&self) -> Result<Edge<2>> {
+        let tokens = &self.tokens.edge;
+        let conv = &self.convolution.edge;
+        if tokens.anchor != conv.anchor || tokens.is_input != conv.is_input {
+            return Err(invalid(
+                "PLE feedback requires token and convolution histories from the same declaration; supply both inputs or both successors",
+            ));
+        }
+        Ok(tokens.with_values(
+            [tokens.values[0].clone(), conv.values[0].clone()],
+            tokens.is_input,
+        ))
+    }
+}
+
+impl NGramHistory {
+    pub(crate) fn check_consumer(
+        &self,
+        op: &OpBuilder<'_>,
+        lookup: &NGramLookup,
+        batch: Dim,
+    ) -> Result<()> {
+        op.builder.check_write(&self.edge)?;
+        if self.batch != batch
+            || self.width != lookup.history_length()
+            || self.eos != lookup.boundary_token_id()
+        {
+            return Err(invalid(format!(
+                "n-gram history batch/width/EOS {:?}/{}/{} do not match the input batch {:?} and lookup width/EOS {}/{}; declare history from that module",
+                self.batch,
+                self.width,
+                self.eos,
+                batch,
+                lookup.history_length(),
+                lookup.boundary_token_id(),
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl NGramLookup {
+    pub(crate) fn forward_with_history(
+        &self,
+        op: &mut OpBuilder<'_>,
+        token_ids: Value,
+        history: &NGramHistory,
+        valid_tokens: Option<&Value>,
+    ) -> Result<(Value, NGramHistory)> {
+        let batch = op
+            .type_info(&token_ids)?
+            .and_then(|ty| ty.shape.first().copied())
+            .ok_or_else(|| invalid("n-gram history requires token IDs with a known batch axis"))?;
+        history.check_consumer(op, self, batch)?;
+        let result = self.forward_with_prefix(
+            op,
+            NGramInputs {
+                token_ids,
+                past_tokens: history.edge.values[0].clone(),
+            },
+            valid_tokens,
+        )?;
+        Ok((
+            result.embeddings,
+            NGramHistory {
+                edge: history.edge.successor([result.present_tokens]),
+                ..history.clone()
+            },
+        ))
+    }
+}
+
 /// Raw convolution history and the grouped matrix of the same gated-delta layer.
 #[derive(Clone, Debug)]
 pub struct GatedDeltaState {
@@ -545,6 +623,60 @@ impl GraphBuilder {
 
     pub fn conv_history_output(&mut self, input: &ConvHistory, next: &ConvHistory) -> Result<()> {
         self.bind(&input.edge, &next.edge)
+    }
+
+    pub(crate) fn declare_ple_state(
+        &mut self,
+        group: &str,
+        [(tokens_in, tokens_out), (conv_in, conv_out)]: [(&str, &str); 2],
+        layer: usize,
+        lookup: &NGramLookup,
+        convolution: ConvHistorySpec,
+    ) -> Result<PleState> {
+        let batch = convolution.batch;
+        let width = lookup.history_length();
+        let eos = lookup.boundary_token_id();
+        let mut tokens = fixed_port(
+            tokens_in,
+            tokens_out,
+            DataType::Int64,
+            vec![batch, width.into()],
+            Some(0),
+            Some(ScalarValue::Integer(eos)),
+        );
+        tokens.layer = Some(layer);
+        let edge = self.declare(
+            replacement(group),
+            [
+                tokens,
+                convolution.port(
+                    StateNames {
+                        group,
+                        input: conv_in,
+                        output: conv_out,
+                    },
+                    Some(layer),
+                )?,
+            ],
+        )?;
+        let [tokens, history] = edge.values.clone();
+        Ok(PleState {
+            tokens: NGramHistory {
+                edge: edge.with_values([tokens], true),
+                batch,
+                width,
+                eos,
+            },
+            convolution: ConvHistory {
+                edge: edge.with_values([history], true),
+                spec: convolution,
+            },
+        })
+    }
+
+    /// Bind both histories as one replacement; neither port can be bound alone.
+    pub fn ple_state_output(&mut self, input: &PleState, next: &PleState) -> Result<()> {
+        self.bind(&input.tuple()?, &next.tuple()?)
     }
 
     pub(crate) fn declare_gated_delta_state(
