@@ -59,6 +59,12 @@ const DENSE_TENSOR_ROLES: TensorRoles = TensorRoles {
     fused_qkv: None,
     fused_gate_up: None,
 };
+const GEMMA_SANDWICH: Normalization = Normalization::SandwichRms {
+    offset: Some(1.),
+    post_attention: "post_attention_layernorm",
+    pre_ffn: "pre_feedforward_layernorm",
+    post_ffn: "post_feedforward_layernorm",
+};
 
 impl ModelProfile {
     const fn dense(model_type: &'static str, class: &'static str) -> Self {
@@ -101,6 +107,20 @@ impl ModelProfile {
             residual: ResidualPolicy::ParallelShared,
             tied_head_by_default: true,
             default_hidden_act: true,
+            ..Self::dense(model_type, class)
+        }
+    }
+    const fn glm(model_type: &'static str, class: &'static str) -> Self {
+        Self {
+            attention_bias: AttentionBias::DeclaredQkv { default: true },
+            rope: RopePolicy::Partial { default: 0.5 },
+            rotary_layout: RotaryLayout::AdjacentPairs,
+            default_kv_heads: Some(2),
+            default_hidden_act: true,
+            tensor_roles: TensorRoles {
+                fused_gate_up: Some("mlp.gate_up_proj"),
+                ..DENSE_TENSOR_ROLES
+            },
             ..Self::dense(model_type, class)
         }
     }
@@ -148,7 +168,7 @@ static BUILT_INS: &[ModelProfile] = &[
     },
     ModelProfile {
         attention_bias: AttentionBias::DeclaredAll,
-        normalization: Normalization::SandwichOffsetRms(1.),
+        normalization: GEMMA_SANDWICH,
         windows: WindowPolicy::Periodic {
             default_width: 4096,
             default_every: 2,
@@ -167,7 +187,7 @@ static BUILT_INS: &[ModelProfile] = &[
     },
     ModelProfile {
         attention_bias: AttentionBias::DeclaredAll,
-        normalization: Normalization::SandwichOffsetRms(1.),
+        normalization: GEMMA_SANDWICH,
         qk_norm: QkNorm::PerHeadOffset(1.),
         windows: WindowPolicy::Periodic {
             default_width: 4096,
@@ -189,6 +209,16 @@ static BUILT_INS: &[ModelProfile] = &[
         storage_embedding_scale: true,
         tied_head_by_default: true,
         ..ModelProfile::dense("gemma3_text", "Gemma3ForCausalLM")
+    },
+    ModelProfile::glm("glm", "GlmForCausalLM"),
+    ModelProfile {
+        normalization: Normalization::SandwichRms {
+            offset: None,
+            post_attention: "post_self_attn_layernorm",
+            pre_ffn: "post_attention_layernorm",
+            post_ffn: "post_mlp_layernorm",
+        },
+        ..ModelProfile::glm("glm4", "Glm4ForCausalLM")
     },
     ModelProfile {
         attention_bias: AttentionBias::DeclaredAll,

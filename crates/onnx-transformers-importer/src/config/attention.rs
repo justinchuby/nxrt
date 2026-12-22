@@ -8,6 +8,7 @@ use serde::Deserialize;
 pub(crate) enum AttentionBias {
     Forbidden,
     DeclaredAll,
+    DeclaredQkv { default: bool },
     RequiredQkv,
     RequiredAll,
     ExplicitQkv,
@@ -138,6 +139,9 @@ impl Config {
                 (false, false)
             }
             AttentionBias::DeclaredAll => (all_attention_bias, all_attention_bias),
+            AttentionBias::DeclaredQkv { default } => {
+                (self.attention_bias.unwrap_or(default), false)
+            }
             AttentionBias::Unified => {
                 ensure!(
                     self.attention_bias.is_none(),

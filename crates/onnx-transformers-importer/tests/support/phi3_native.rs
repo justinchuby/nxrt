@@ -1,6 +1,6 @@
 use super::{
-    Admission, CONTEXT, LAYERS, assert_original, check_trace, config, fixture, hf_tensors, import,
-    reject, write_checkpoint,
+    Admission, CONTEXT, LAYERS, assert_original, check_trace, config, fixture,
+    fuse_source_projections, hf_tensors, import, reject, write_checkpoint,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -17,27 +17,18 @@ fn phi3_fused_source_rows_match_full_and_sliding_native_feedback() {
         let dtype = if sharded { "BF16" } else { "F32" };
         let mut tensors = hf_tensors(&reference, false, dtype);
         for layer in 0..LAYERS {
-            let mut fuse = |roles: &[&str], target: &str| {
-                let part = |role: &str| format!("model.layers.{layer}.{role}.weight");
-                let mut constituents = roles.iter().map(|role| {
-                    let name = part(role);
-                    let index = tensors.iter().position(|t| t.name == name).unwrap();
-                    tensors.swap_remove(index)
-                });
-                let mut fused = constituents.next().unwrap();
-                for tensor in constituents {
-                    assert_eq!(tensor.shape[1], fused.shape[1]);
-                    fused.shape[0] += tensor.shape[0];
-                    fused.bytes.extend(tensor.bytes);
-                }
-                fused.name = part(target);
-                tensors.push(fused);
-            };
-            fuse(
+            fuse_source_projections(
+                &mut tensors,
+                layer,
                 &["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
                 "self_attn.qkv_proj",
             );
-            fuse(&["mlp.gate_proj", "mlp.up_proj"], "mlp.gate_up_proj");
+            fuse_source_projections(
+                &mut tensors,
+                layer,
+                &["mlp.gate_proj", "mlp.up_proj"],
+                "mlp.gate_up_proj",
+            );
         }
         if sharded {
             for values in reference.weights.values_mut() {

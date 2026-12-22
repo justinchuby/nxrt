@@ -3,6 +3,7 @@
 Build a portable ONNX opset-29 decoder from a **local** Transformers
 `ArceeForCausalLM`, `CohereForCausalLM`, `Cohere2ForCausalLM`,
 `Exaone4ForCausalLM`, `FalconForCausalLM`, `GemmaForCausalLM`, `Gemma2ForCausalLM`, `Gemma3ForCausalLM`,
+`GlmForCausalLM`, `Glm4ForCausalLM`,
 `GPT2LMHeadModel`, `GPTBigCodeForCausalLM`, `GPTJForCausalLM`, `GPTNeoForCausalLM`,
 `GPTNeoXForCausalLM` (including Pythia),
 `GraniteForCausalLM`, `GraniteMoeForCausalLM`, `GraniteMoeSharedForCausalLM`, `LlamaForCausalLM`,
@@ -60,6 +61,11 @@ Phi-3 and Phi-4 checkpoints with default RoPE retain the original contiguous
 Q/K/V and gate/up projections. The graph splits activations rather than copying
 weights and supports full or uniform sliding attention with append-only K/V.
 LongRoPE checkpoints are not yet supported; custom-code discovery is not admitted.
+
+GLM and GLM4 text checkpoints use adjacent-pair RoPE over the declared prefix
+(half the head by default), Q/K/V-only attention biases, and fused SwiGLU
+gate/up weights. GLM4 also applies RMSNorm after each attention and MLP
+projection, before the corresponding residual addition.
 
 Falcon's data-only profiles preserve the original fused QKV rows:
 legacy multi-query weights are contiguous, while legacy multi-head and modern

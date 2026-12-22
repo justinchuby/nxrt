@@ -69,6 +69,9 @@ mod granite_moe;
 #[path = "support/phi3_native.rs"]
 mod phi3;
 
+#[path = "support/glm_native.rs"]
+mod glm;
+
 mod oracle {
     #![allow(
         dead_code,
@@ -208,6 +211,32 @@ mod oracle {
                     ("ffn_down", hidden),
                 ] {
                     fixture.add(format!("blk.{layer}.{role}.bias"), &[width], false);
+                }
+            }
+        }
+        fixture
+    }
+
+    pub fn glm(sandwich: bool, biased: bool) -> Fixture {
+        let hidden = 16;
+        let head = 8;
+        let mut fixture = Fixture::new(hidden, vec![head; super::LAYERS]);
+        fixture.rotary_width = Some(head / 2);
+        fixture.post_attention_norm = sandwich;
+        fixture.post_ffn_norm = sandwich;
+        for layer in 0..super::LAYERS {
+            if biased {
+                for (role, width) in [("attn_q", hidden), ("attn_k", head), ("attn_v", head)] {
+                    fixture.add(format!("blk.{layer}.{role}.bias"), &[width], false);
+                }
+            }
+            if sandwich {
+                for role in ["post_attention_norm", "post_ffw_norm"] {
+                    let name = format!("blk.{layer}.{role}.weight");
+                    fixture.add(name.clone(), &[hidden], false);
+                    for value in fixture.weights.get_mut(&name).unwrap() {
+                        *value += 0.8;
+                    }
                 }
             }
         }
@@ -708,6 +737,29 @@ struct SourceTensor {
     shape: Vec<usize>,
     bytes: Vec<u8>,
     dtype: &'static str,
+}
+
+fn fuse_source_projections(
+    tensors: &mut Vec<SourceTensor>,
+    layer: usize,
+    roles: &[&str],
+    target: &str,
+) {
+    let path = |role: &str| format!("model.layers.{layer}.{role}.weight");
+    let mut constituents = roles.iter().map(|role| {
+        let name = path(role);
+        let index = tensors.iter().position(|t| t.name == name).unwrap();
+        tensors.swap_remove(index)
+    });
+    let mut fused = constituents.next().unwrap();
+    for tensor in constituents {
+        assert_eq!(tensor.shape[1], fused.shape[1]);
+        assert_eq!(tensor.dtype, fused.dtype);
+        fused.shape[0] += tensor.shape[0];
+        fused.bytes.extend(tensor.bytes);
+    }
+    fused.name = path(target);
+    tensors.push(fused);
 }
 
 fn hf_key(gguf: &str) -> String {

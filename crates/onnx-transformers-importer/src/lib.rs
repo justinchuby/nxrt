@@ -348,6 +348,18 @@ impl Roles<'_> {
         })
     }
 
+    fn rms_with_offset(
+        &mut self,
+        key: &str,
+        width: usize,
+        offset: Option<f32>,
+    ) -> Result<NormalizationWeights> {
+        match offset {
+            Some(offset) => self.offset_rms_norm(key, width, offset),
+            None => self.norm(key, width),
+        }
+    }
+
     fn linear(
         &mut self,
         path: &str,
@@ -401,8 +413,12 @@ fn definition(
     };
     let output_norm = match geometry.normalization {
         config::Normalization::PreLayerWithoutAffine => NormalizationWeights::NonAffine,
-        config::Normalization::PreOffsetRms(offset)
-        | config::Normalization::SandwichOffsetRms(offset) => roles.offset_rms_norm(
+        config::Normalization::PreOffsetRms(offset) => roles.offset_rms_norm(
+            &format!("{}.weight", geometry.tensor_roles.final_norm),
+            hidden,
+            offset,
+        )?,
+        config::Normalization::SandwichRms { offset, .. } => roles.rms_with_offset(
             &format!("{}.weight", geometry.tensor_roles.final_norm),
             hidden,
             offset,
@@ -475,11 +491,16 @@ fn definition(
                 Some(roles.offset_rms_norm(&key("post_attention_layernorm"), hidden, offset)?),
                 None,
             ),
-            config::Normalization::SandwichOffsetRms(offset) => (
-                Some(roles.offset_rms_norm(&key("input_layernorm"), hidden, offset)?),
-                Some(roles.offset_rms_norm(&key("post_attention_layernorm"), hidden, offset)?),
-                Some(roles.offset_rms_norm(&key("pre_feedforward_layernorm"), hidden, offset)?),
-                Some(roles.offset_rms_norm(&key("post_feedforward_layernorm"), hidden, offset)?),
+            config::Normalization::SandwichRms {
+                offset,
+                post_attention,
+                pre_ffn,
+                post_ffn,
+            } => (
+                Some(roles.rms_with_offset(&key("input_layernorm"), hidden, offset)?),
+                Some(roles.rms_with_offset(&key(post_attention), hidden, offset)?),
+                Some(roles.rms_with_offset(&key(pre_ffn), hidden, offset)?),
+                Some(roles.rms_with_offset(&key(post_ffn), hidden, offset)?),
             ),
             config::Normalization::PreLayerWithoutAffine => (
                 Some(NormalizationWeights::NonAffine),

@@ -6,12 +6,20 @@ use anyhow::{Context, Result, ensure};
 pub(crate) enum Normalization {
     PreRms,
     PreOffsetRms(f32),
-    SandwichOffsetRms(f32),
+    SandwichRms {
+        offset: Option<f32>,
+        post_attention: &'static str,
+        pre_ffn: &'static str,
+        post_ffn: &'static str,
+    },
     PostRms,
     PreLayerWithoutAffine,
     PreAffineLayer(AffineEpsilon),
     PreScaleLayer(AffineEpsilon),
-    PreOffsetLayer { epsilon: AffineEpsilon, offset: f32 },
+    PreOffsetLayer {
+        epsilon: AffineEpsilon,
+        offset: f32,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -61,7 +69,7 @@ impl Config {
             }
             Normalization::PreRms
             | Normalization::PreOffsetRms(_)
-            | Normalization::SandwichOffsetRms(_)
+            | Normalization::SandwichRms { .. }
             | Normalization::PostRms => {
                 let epsilon = self.rms_norm_eps.with_context(|| {
                     format!(
