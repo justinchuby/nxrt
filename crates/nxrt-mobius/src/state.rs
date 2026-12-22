@@ -467,12 +467,48 @@ pub struct KvCache {
     capacity: NonZeroUsize,
 }
 
-/// Read-only encoder keys and values. The same bank can be read by several
+/// Read-only attention keys and values. The same bank can be read by several
 /// consumers without declaring a feedback port or inventing an update.
 #[derive(Clone, Debug)]
 pub struct KvBank {
     key: Value,
     value: Value,
+}
+
+impl KvBank {
+    pub(crate) fn operands(&self) -> [&Value; 2] {
+        [&self.key, &self.value]
+    }
+}
+
+/// The real present outputs of a declared cache's causal Attention.
+/// Same-call readers can use the full bank; only local feedback is trimmed.
+pub(crate) struct PendingCausalKv {
+    past: KvCache,
+    present: KvBank,
+    retention: Option<SlidingWindowMask>,
+}
+
+impl PendingCausalKv {
+    pub(crate) fn bank(&self) -> &KvBank {
+        &self.present
+    }
+
+    pub(crate) fn finish(self, op: &mut OpBuilder<'_>) -> Result<KvCache> {
+        op.builder.check_write(&self.past.edge)?;
+        let KvBank { key, value } = self.present;
+        let present = match self.retention {
+            Some(window) => [
+                window.retain_cache(op, &key)?,
+                window.retain_cache(op, &value)?,
+            ],
+            None => [key, value],
+        };
+        Ok(KvCache {
+            edge: self.past.edge.successor(present),
+            ..self.past
+        })
+    }
 }
 
 impl KvCache {
@@ -765,6 +801,20 @@ impl OpBuilder<'_> {
         scores: bool,
         window: Option<&SlidingWindowMask>,
     ) -> Result<(Value, KvCache, Option<Value>)> {
+        let (context, pending, scores) =
+            self.kv_causal_attention_pending(past, qkv, mask, attributes, scores, window)?;
+        Ok((context, pending.finish(self)?, scores))
+    }
+
+    pub(crate) fn kv_causal_attention_pending(
+        &mut self,
+        past: &KvCache,
+        qkv: [&Value; 3],
+        mask: Option<&Value>,
+        attributes: &[(&str, Attribute)],
+        scores: bool,
+        window: Option<&SlidingWindowMask>,
+    ) -> Result<(Value, PendingCausalKv, Option<Value>)> {
         self.builder.check_write(&past.edge)?;
         let retention = match past.update {
             KvUpdate::Append | KvUpdate::UnboundedAppend => None,
@@ -786,18 +836,12 @@ impl OpBuilder<'_> {
         let [key, value] = past.operands();
         let (context, [key, value], scores) =
             self.attention_with_past(qkv, [key, value], mask, attributes, scores)?;
-        let present = match retention {
-            Some(window) => [
-                window.retain_cache(self, &key)?,
-                window.retain_cache(self, &value)?,
-            ],
-            None => [key, value],
-        };
         Ok((
             context,
-            KvCache {
-                edge: past.edge.successor(present),
-                ..past.clone()
+            PendingCausalKv {
+                past: past.clone(),
+                present: KvBank { key, value },
+                retention: retention.cloned(),
             },
             scores,
         ))
@@ -852,6 +896,51 @@ impl OpBuilder<'_> {
         self.kv_control(start, &batch, "write offsets")?;
         let key = indexed_component(self, pk, key, start)?;
         let value = indexed_component(self, pv, value, start)?;
+        Ok(KvCache {
+            edge: past.edge.successor([key, value]),
+            ..past.clone()
+        })
+    }
+
+    /// Write one physical slot per query row, not a contiguous slice at a start
+    /// offset. The caller supplies in-bounds positions for each batch lane.
+    pub(crate) fn kv_indexed_update_positions(
+        &mut self,
+        past: &KvCache,
+        key: &Value,
+        value: &Value,
+        positions: &Value,
+    ) -> Result<KvCache> {
+        self.kv_write_check(past, key, value, KvUpdate::Indexed)?;
+        let current = rank4(self, key, "indexed KV updates")?;
+        if current.shape != rank4(self, value, "indexed KV values")?.shape {
+            return Err(invalid(
+                "indexed KV physical positions share one index grid; match key and value update shapes",
+            ));
+        }
+        if !self.type_info(positions)?.is_some_and(|ty| {
+            ty.dtype == DataType::Int64
+                && ty.rank() == 2
+                && ty.shape[0] == current.shape[0]
+                && ty.shape[1] == current.shape[2]
+        }) {
+            return Err(invalid(
+                "indexed KV physical positions require Int64 [batch, query] matching the updates",
+            ));
+        }
+        let positions = self.onnx("Unsqueeze", &[positions.into(), Input::Ints(&[1, 3])], &[])?;
+        let shape = self.shape(key)?;
+        let indices = self.onnx("Expand", &[(&positions).into(), (&shape).into()], &[])?;
+        let scatter = |op: &mut Self, past: &Value, current: &Value| {
+            op.onnx(
+                "ScatterElements",
+                &[past.into(), (&indices).into(), current.into()],
+                &[("axis", Attribute::Int(2))],
+            )
+        };
+        let [pk, pv] = past.operands();
+        let key = scatter(self, pk, key)?;
+        let value = scatter(self, pv, value)?;
         Ok(KvCache {
             edge: past.edge.successor([key, value]),
             ..past.clone()

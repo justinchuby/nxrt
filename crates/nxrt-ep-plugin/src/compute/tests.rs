@@ -2779,24 +2779,24 @@ fn squeeze_removes_ones() {
 fn immutable_axes_specialize_planning_without_mutating_schema_attributes() {
     use nxrt_ir::{Graph, TensorData, WeightRef, static_shape};
     let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
     let data = graph.create_value(DataType::Float32, static_shape([2]));
     let axes = graph.create_named_value("axes", DataType::Int64, static_shape([1]));
     let output = graph.create_value(DataType::Float32, static_shape([1, 2]));
-    let mut node = Node::new(
+    let node = Node::new(
         NodeId(0),
         "Unsqueeze",
         vec![Some(data), Some(axes)],
         vec![output],
     );
-    node.version = Some(13);
     let shapes = [vec![Some(2)], vec![Some(1)]];
     let dynamic = ShapeInference::for_graph_node(&node, &graph, None, &shapes, 1);
     assert!(matches!(
         dynamic,
         ShapeInference::NativeRegistry {
             shape_operands: &[1],
-            ..
-        }
+            node: planned,
+        } if planned.local_opset() == Some(29)
     ));
     graph.set_initializer(
         axes,
@@ -2806,9 +2806,16 @@ fn immutable_axes_specialize_planning_without_mutating_schema_attributes() {
     );
     let planned = ShapeInference::for_graph_node(&node, &graph, None, &shapes, 1);
     assert!(matches!(planned, ShapeInference::Unsqueeze { axes } if axes == vec![0]));
+    let mut legacy = Node::new(NodeId(0), "Unsqueeze", vec![Some(data)], vec![output]);
+    legacy.version = Some(11);
+    legacy
+        .attributes
+        .insert("axes".into(), Attribute::Ints(vec![1]));
+    let planned = ShapeInference::for_graph_node(&legacy, &graph, None, &shapes[..1], 1);
+    assert!(matches!(planned, ShapeInference::Unsqueeze { axes } if axes == vec![1]));
     assert!(
-        node.attributes.is_empty(),
-        "shape facts must not pollute structural matching"
+        node.attributes.is_empty() && node.local_opset().is_none(),
+        "resolving graph facts must not mutate the source node"
     );
     // An initializer exposed as an input can be overridden at runtime.
     graph.add_input(axes);

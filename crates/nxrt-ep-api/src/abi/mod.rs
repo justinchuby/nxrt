@@ -19,7 +19,7 @@ use std::sync::{
 };
 
 use nxrt_api as ort;
-use nxrt_ir::{Graph, GraphView, NodeId, NodeIndex, ValueId, ValueIndex};
+use nxrt_ir::{Graph, GraphView, NodeId, NodeIndex, ValueId};
 
 use crate::error::{EpError, Result};
 use crate::kernel::{Kernel, KernelMatch};
@@ -441,6 +441,16 @@ pub struct SubgraphClaim {
     pub output_values: Vec<ValueId>,
     /// Optional plugin-specific metadata for a future compiled node.
     pub meta_def: Option<String>,
+}
+
+impl From<SubgraphClaim> for crate::SourceRegionClaim {
+    fn from(claim: SubgraphClaim) -> Self {
+        Self {
+            node_ids: claim.node_ids,
+            input_values: claim.input_values,
+            output_values: claim.output_values,
+        }
+    }
 }
 
 /// Result of asking an ORT plugin EP factory whether a cached `EPContext`
@@ -1539,32 +1549,39 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         F: FnMut(NodeIndex, bool) -> bool,
     {
         let graph_claims = crate::GraphKernelClaims::query(ep, self.view.graph())?;
-        let supported: Vec<_> = self
-            .view
-            .nodes()
-            .filter(|&node| {
-                let graph_kernel = graph_claims.contains(self.view.node(node).id());
-                if !node_admissible(node, graph_kernel) {
-                    return false;
-                }
-                let opset = self
-                    .view
-                    .graph()
-                    .effective_opset(self.view.node(node))
-                    .unwrap_or(0);
-                graph_kernel || ep.supports_node(self.view, node, opset).is_supported()
-            })
-            .collect();
-        if supported.is_empty() {
-            return Ok(Vec::new());
-        }
+        Ok(self.partition_selected_nodes(|node| {
+            let graph_kernel = graph_claims.contains(self.view.node(node).id());
+            if !node_admissible(node, graph_kernel) {
+                return false;
+            }
+            let opset = self
+                .view
+                .graph()
+                .effective_opset(self.view.node(node))
+                .unwrap_or(0);
+            graph_kernel || ep.supports_node(self.view, node, opset).is_supported()
+        }))
+    }
 
+    /// Partition an already selected node set into deterministic convex groups.
+    /// This is structural only: it neither queries a provider nor establishes
+    /// that the resulting groups are executable.
+    pub fn partition_selected_nodes(
+        &self,
+        mut selected: impl FnMut(NodeIndex) -> bool,
+    ) -> Vec<SubgraphClaim> {
         let node_count = self.view.nodes().len();
         let mut membership = vec![false; node_count];
-        for node in supported {
-            membership[node.as_usize()] = true;
+        let mut any_selected = false;
+        for node in self.view.nodes() {
+            let found = selected(node);
+            membership[node.as_usize()] = found;
+            any_selected |= found;
         }
-        Ok(self.group_claimed_nodes(&membership, UnionFind::new(node_count)))
+        if !any_selected {
+            return Vec::new();
+        }
+        self.group_claimed_nodes(&membership, UnionFind::new(node_count))
     }
 
     /// Coalesce already admitted, disjoint claims for the same provider.
@@ -1705,44 +1722,14 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         for &node in nodes {
             membership[node.as_usize()] = true;
         }
-        let mut inputs = Vec::<ValueIndex>::new();
-        let mut seen_inputs = HashSet::<ValueIndex>::new();
-        let mut outputs = Vec::<ValueIndex>::new();
-        let mut seen_outputs = HashSet::<ValueIndex>::new();
-        for &node in nodes {
-            for input in self.view.node_dependencies(node) {
-                if self
-                    .view
-                    .producer(input)
-                    .is_none_or(|producer| !membership[producer.as_usize()])
-                    && seen_inputs.insert(input)
-                {
-                    inputs.push(input);
-                }
-            }
-            for &output in self.view.node_outputs(node).iter().flatten() {
-                let crosses_partition = self
-                    .view
-                    .dependent_nodes(output)
-                    .any(|user| !membership[user.as_usize()]);
-                if (crosses_partition || self.view.value(output).is_graph_output())
-                    && seen_outputs.insert(output)
-                {
-                    outputs.push(output);
-                }
-            }
-        }
+        let region = crate::SourceRegionClaim::from_membership(self.view, nodes, |member| {
+            membership[member.as_usize()]
+        });
         SubgraphClaim {
             ep_id: EpId(0),
-            node_ids: nodes.iter().map(|&node| self.view.node_id(node)).collect(),
-            input_values: inputs
-                .into_iter()
-                .map(|value| self.view.value_id(value))
-                .collect(),
-            output_values: outputs
-                .into_iter()
-                .map(|value| self.view.value_id(value))
-                .collect(),
+            node_ids: region.node_ids,
+            input_values: region.input_values,
+            output_values: region.output_values,
             meta_def: None,
         }
     }
