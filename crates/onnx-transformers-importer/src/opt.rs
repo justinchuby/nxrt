@@ -6,8 +6,9 @@ use nxrt_mobius::{
     component::LinearWeights,
     models::dense::{
         AttentionDefinition, CausalAttentionDefinition, CausalMaskPolicy, DenseDefinition,
-        DenseLayerDefinition, DenseWeights, FeedForwardWeights, FinishDefinition,
-        NormalizationKind, PositionEncoding, QkvWeights, QueryKeyNorm, ResidualKind,
+        DenseLayerDefinition, DenseModelExtensions, DenseWeights, EmbeddingProjections,
+        FeedForwardWeights, FinishDefinition, LayerAttentionExtensions, NormalizationKind,
+        NormalizationWeights, PositionEncoding, QkvWeights, QueryKeyNorm, ResidualKind,
     },
     nn::Activation,
 };
@@ -79,18 +80,8 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedDecoder> {
         config.architectures
     );
     ensure!(
-        config.do_layer_norm_before.unwrap_or(true)
-            && !config.remove_final_layer_norm.unwrap_or(false)
-            && config.layer_norm_elementwise_affine.unwrap_or(true),
-        "OPT import requires affine pre-LayerNorm and the final LayerNorm; post-norm, non-affine, and removed-final-norm profiles are not admitted"
-    );
-    ensure!(
-        config
-            .word_embed_proj_dim
-            .is_none_or(|n| n == config.hidden_size),
-        "OPT word_embed_proj_dim={:?} differs from hidden_size={}; projected embedding profiles are not admitted",
-        config.word_embed_proj_dim,
-        config.hidden_size
+        config.layer_norm_elementwise_affine.unwrap_or(true),
+        "OPT import requires affine LayerNorm; supply the original affine normalization parameters"
     );
     for (field, value) in [
         ("hidden_size", config.hidden_size),
@@ -99,6 +90,10 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedDecoder> {
         ("ffn_dim", config.ffn_dim),
         ("max_position_embeddings", config.max_position_embeddings),
         ("vocab_size", config.vocab_size),
+        (
+            "word_embed_proj_dim",
+            config.word_embed_proj_dim.unwrap_or(config.hidden_size),
+        ),
     ] {
         ensure!(
             value > 0 && i64::try_from(value).is_ok(),
@@ -147,17 +142,18 @@ fn definition(
         "OPT checkpoint exceeds the 16384-tensor limit; select a supported model"
     );
     let hidden = config.hidden_size;
+    let embedding_width = config.word_embed_proj_dim.unwrap_or(hidden);
     let vocab = config.vocab_size;
     let inner = config.ffn_dim;
     let heads = config.num_attention_heads;
     let head_width = hidden / heads;
     let bias = config.enable_bias.unwrap_or(true);
     let mut roles = Roles::new(source, EMBEDDING, dtype)?;
-    let embedding = roles.take(EMBEDDING, &[vocab, hidden])?;
+    let embedding = roles.take(EMBEDDING, &[vocab, embedding_width])?;
     let position = roles.take(POSITION, &[rows, hidden])?;
     let head = if config.tie_word_embeddings.unwrap_or(true) {
         if roles.source.contains_key(HEAD) {
-            roles.take(HEAD, &[vocab, hidden])?;
+            roles.take(HEAD, &[vocab, embedding_width])?;
             ensure!(
                 source.tensor_bytes(HEAD) == source.tensor_bytes(EMBEDDING),
                 "OPT tied {HEAD} differs from {EMBEDDING}; restore the original tied checkpoint"
@@ -166,19 +162,43 @@ fn definition(
         }
         embedding.clone()
     } else {
-        roles.take(HEAD, &[vocab, hidden])?
+        roles.take(HEAD, &[vocab, embedding_width])?
     };
+    let embedding_projections = if embedding_width != hidden {
+        Some(EmbeddingProjections {
+            input: roles.linear("model.decoder.project_in", hidden, embedding_width, false)?,
+            output: roles.linear("model.decoder.project_out", embedding_width, hidden, false)?,
+        })
+    } else {
+        None
+    };
+    let pre_norm = config.do_layer_norm_before.unwrap_or(true);
+    let mut attention_extensions = BTreeMap::new();
     let mut layers = Vec::with_capacity(config.num_hidden_layers);
     for i in 0..config.num_hidden_layers {
         let stem = format!("model.decoder.layers.{i}");
         let attention = format!("{stem}.self_attn");
+        let attention_norm =
+            roles.affine_layer_norm(&format!("{stem}.self_attn_layer_norm"), hidden)?;
+        let ff_norm = roles.affine_layer_norm(&format!("{stem}.final_layer_norm"), hidden)?;
+        let (attention_norm, ff_norm) = if pre_norm {
+            (Some(attention_norm), Some(ff_norm))
+        } else {
+            attention_extensions.insert(
+                i,
+                LayerAttentionExtensions {
+                    attention_residual_norm: Some(attention_norm),
+                    loop_post_norm: Some(ff_norm),
+                    ..Default::default()
+                },
+            );
+            (None, None)
+        };
         layers.push(DenseLayerDefinition {
             residual: ResidualKind::Sequential,
             attention: AttentionDefinition::Causal(Box::new(CausalAttentionDefinition {
                 qkv_clip: None,
-                norm: Some(
-                    roles.affine_layer_norm(&format!("{stem}.self_attn_layer_norm"), hidden)?,
-                ),
+                norm: attention_norm,
                 post_norm: None,
                 qkv: QkvWeights::Separate {
                     query: roles.linear(&format!("{attention}.q_proj"), hidden, hidden, bias)?,
@@ -199,16 +219,20 @@ fn definition(
                     up: roles.linear(&format!("{stem}.fc1"), inner, hidden, bias)?,
                     down: roles.linear(&format!("{stem}.fc2"), hidden, inner, bias)?,
                 }),
-                norm: Some(roles.affine_layer_norm(&format!("{stem}.final_layer_norm"), hidden)?),
+                norm: ff_norm,
                 post_norm: None,
                 declared_width: Some(inner),
             },
         });
     }
-    let output_norm = roles.affine_layer_norm("model.decoder.final_layer_norm", hidden)?;
+    let output_norm = if pre_norm && !config.remove_final_layer_norm.unwrap_or(false) {
+        roles.affine_layer_norm("model.decoder.final_layer_norm", hidden)?
+    } else {
+        NormalizationWeights::Identity
+    };
     if let Some(name) = roles.source.keys().next() {
         anyhow::bail!(
-            "unexpected OPT tensor {name:?}; restore the original same-width pre-norm decoder layout"
+            "unexpected OPT tensor {name:?}; restore the original decoder layout and final norm declaration"
         );
     }
     Ok(DecoderDefinition {
@@ -241,7 +265,10 @@ fn definition(
             layers,
             tensors: roles.bindings,
         },
-        attention_extensions: BTreeMap::new(),
-        model_extensions: Default::default(),
+        attention_extensions,
+        model_extensions: DenseModelExtensions {
+            embedding_projections,
+            ..Default::default()
+        },
     })
 }

@@ -1022,6 +1022,7 @@ pub(super) fn resolve(
             attention_sub_norm: None,
             attention_value_scale,
             loop_post_norm: None,
+            attention_residual_norm: None,
             router_from_block_input: profile.router_from_block_input,
             sinks,
             attn_gate,

@@ -60,11 +60,12 @@ grouped-query weights are grouped by head. The graph uses the declared
 sequential, shared-norm parallel, or dual-norm parallel layout. ALiBi and
 custom-code discovery (`auto_map`) are not admitted.
 
-OPT's pre-LayerNorm profile keeps the complete learned position table,
+OPT keeps the complete learned position table,
 including its two reserved leading rows. Pass unpadded logical `position_ids`;
-the graph indexes the original table at `position_ids + 2`. The profile
-requires equal embedding and hidden widths and a retained affine final norm.
-Post-norm and projected-embedding variants are not admitted.
+the graph indexes the original table at `position_ids + 2`. It supports affine
+pre-norm and post-residual norm layouts. When embedding and hidden widths
+differ (as in OPT-350M), the graph binds the original input/output projections
+and returns the projected `last_hidden_state` used by the language head.
 
 The remaining decoder profiles use causal attention (including GQA) and split-half RoPE,
 with a SiLU-gated MLP except where noted. Llama and Mistral

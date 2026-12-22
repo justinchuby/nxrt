@@ -2071,6 +2071,7 @@ impl SequentialHybrid {
                                 hidden.clone(),
                                 branch,
                                 dense::SequentialFinish::FeedForward {
+                                    after_attention: None,
                                     norm: layer.post.as_ref(),
                                     mlp: ffn,
                                     post: layer.ffn_post.as_ref(),

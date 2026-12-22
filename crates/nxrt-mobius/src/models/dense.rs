@@ -40,6 +40,7 @@ pub enum NormalizationKind {
 }
 #[derive(Clone)]
 enum NormalizationModule {
+    Identity,
     Rms(RmsNorm),
     WeightlessRms(f32),
     Layer(LayerNorm),
@@ -50,6 +51,7 @@ impl Module for NormalizationModule {
     type Outputs = Value;
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
         match self {
+            Self::Identity => Ok(input),
             Self::Rms(norm) => norm.forward(op, input),
             Self::WeightlessRms(eps) => nn::unit_rms_norm(op, &input, *eps),
             Self::Layer(norm) => norm.forward(op, input),
@@ -223,6 +225,8 @@ pub struct LayerAttentionExtensions {
     pub attention_sub_norm: Option<NormalizationWeights>,
     pub attention_value_scale: Option<f32>,
     pub loop_post_norm: Option<NormalizationWeights>,
+    /// Normalize the attention residual sum before it enters the sequential FFN.
+    pub attention_residual_norm: Option<NormalizationWeights>,
     pub router_from_block_input: bool,
     pub sinks: Option<String>,
     pub attn_gate: Option<LinearWeights>,
@@ -237,6 +241,8 @@ pub enum EmbeddingNormalization {
 #[derive(Clone, Debug, Default)]
 pub struct DenseModelExtensions {
     pub embedding_norm: Option<EmbeddingNormalization>,
+    /// Original projections between token embedding width and the decoder width.
+    pub embedding_projections: Option<EmbeddingProjections>,
     /// Original unpacked projections stored as `[input,output]`, even when square.
     pub input_major_projections: BTreeSet<String>,
     /// Round only the embedding multiplier to the original embedding dtype before Float32 compute.
@@ -244,6 +250,11 @@ pub struct DenseModelExtensions {
     /// Epsilon of the attention and feed-forward post-sublayer norms when it
     /// differs from the model epsilon.
     pub post_norm_epsilon: Option<f32>,
+}
+#[derive(Clone, Debug)]
+pub struct EmbeddingProjections {
+    pub input: LinearWeights,
+    pub output: LinearWeights,
 }
 #[derive(Clone, Debug)]
 pub enum GateUpWeights {
@@ -320,10 +331,17 @@ impl Module for FeedForwardModule {
 /// Original normalization source roles for an explicit pre- or post-branch slot.
 #[derive(Clone, Debug)]
 pub enum NormalizationWeights {
+    Identity,
     /// Original affine source roles, never synthetic coefficients.
-    Affine { scale: String, bias: Option<String> },
+    Affine {
+        scale: String,
+        bias: Option<String>,
+    },
     /// Add a scalar to the original RMS scale after reading it in compute dtype.
-    OffsetRms { scale: String, offset: f32 },
+    OffsetRms {
+        scale: String,
+        offset: f32,
+    },
     /// Execute centered LayerNorm without original affine parameters.
     NonAffine,
 }
@@ -563,12 +581,12 @@ struct DenseLayer {
 pub struct ResolvedDenseModel {
     normalization: NormalizationKind,
     embedding_norm: Option<EmbeddingNormalization>,
+    embedding_projections: Option<EmbeddingProjections>,
     post_norm_epsilon: f32,
     embedding_gain: f32,
     embedding_gain_rounding: Option<DataType>,
     residual_gain: f32,
     logits_gain: f32,
-    hidden: usize,
     max_sequence_length: usize,
     input_vocab: usize,
     output_vocab: usize,
@@ -1042,6 +1060,7 @@ fn validate_normalization_slot(
     used: &mut BTreeSet<String>,
 ) -> Result<()> {
     match slot {
+        NormalizationWeights::Identity => Ok(()),
         NormalizationWeights::Affine { scale, bias } => {
             require(
                 scale,
@@ -1248,13 +1267,13 @@ pub fn resolve_with_model_extensions(
     let embedding = shape(&def.tensors, &def.weights.embedding)?;
     require(
         &def.weights.embedding,
-        embedding.len() == 2 && embedding[1] == def.hidden,
+        embedding.len() == 2,
         &format!(
-            "embedding logical shape {embedding:?} must be [vocab, {}]; unit padding axes are removed, other extra axes are not",
-            def.hidden
+            "embedding logical shape {embedding:?} must be [vocab, embedding_width]; retain the original table"
         ),
     )?;
     let input_vocab = embedding[0];
+    let embedding_width = embedding[1];
     let embedding_gain_rounding = if model_extensions.round_embedding_gain_to_storage {
         let source = &def.tensors[&def.weights.embedding];
         require(
@@ -1301,12 +1320,30 @@ pub fn resolve_with_model_extensions(
         }
         bind_affine(&def.tensors, role, orientation, used)
     };
+    if let Some(projections) = &model_extensions.embedding_projections {
+        let input = bind_projection(&projections.input, &mut used)?;
+        let output = bind_projection(&projections.output, &mut used)?;
+        require(
+            "embedding projections",
+            input.input_width() == embedding_width
+                && input.output_width() == def.hidden
+                && output.input_width() == def.hidden
+                && output.output_width() == embedding_width,
+            "input and output projections must map the original embedding width to and from decoder hidden width",
+        )?;
+    } else {
+        require(
+            &def.weights.embedding,
+            embedding_width == def.hidden,
+            "embedding width must equal hidden width unless explicit input and output projections are supplied",
+        )?;
+    }
     let output = bind_projection(&def.weights.output, &mut used)?;
     let (output_vocab, output_width) = (output.output_width(), output.input_width());
     require(
         "output projection",
-        output_width == def.hidden && output_vocab <= input_vocab,
-        "output must project hidden width to actual admitted input IDs",
+        output_width == embedding_width && output_vocab <= input_vocab,
+        "output must project the effective embedding width to actual admitted vocabulary IDs",
     )?;
     let mut layers = Vec::with_capacity(def.layers.len());
     for (ordinal, layer) in def.layers.into_iter().enumerate() {
@@ -1552,6 +1589,22 @@ pub fn resolve_with_model_extensions(
                         &def.tensors,
                         def.normalization,
                         loop_norm,
+                        def.hidden,
+                        &mut used,
+                    )?;
+                }
+                if let Some(norm) = &ext.attention_residual_norm {
+                    require(
+                        "attention residual normalization",
+                        layer.residual == ResidualKind::Sequential
+                            && matches!(&finish, ResolvedFinish::FeedForward { .. })
+                            && !ext.router_from_block_input,
+                        "attention residual normalization requires the sequential attention/FFN path",
+                    )?;
+                    validate_normalization_slot(
+                        &def.tensors,
+                        def.normalization,
+                        norm,
                         def.hidden,
                         &mut used,
                     )?;
@@ -1855,12 +1908,12 @@ pub fn resolve_with_model_extensions(
     Ok(ResolvedDenseModel {
         normalization: def.normalization,
         embedding_norm: model_extensions.embedding_norm,
+        embedding_projections: model_extensions.embedding_projections,
         post_norm_epsilon,
         embedding_gain: def.embedding_gain,
         embedding_gain_rounding,
         residual_gain: def.residual_gain,
         logits_gain: def.logits_gain,
-        hidden: def.hidden,
         max_sequence_length: def.max_sequence_length,
         input_vocab,
         output_vocab,
@@ -1895,6 +1948,7 @@ fn normalization_with_epsilon(
     epsilon: f32,
 ) -> Result<NormalizationModule> {
     let (scale, bias) = match slot {
+        NormalizationWeights::Identity => return Ok(NormalizationModule::Identity),
         NormalizationWeights::NonAffine => {
             require(
                 "non-affine normalization",
@@ -2522,6 +2576,7 @@ fn apply_gain(op: &mut OpBuilder<'_>, value: Value, gain: f32) -> Result<Value> 
 /// Borrowed execution policy for the one sequential residual/FFN envelope.
 pub(crate) enum SequentialFinish<'a, N, F> {
     FeedForward {
+        after_attention: Option<&'a N>,
         norm: Option<&'a N>,
         mlp: &'a F,
         post: Option<&'a N>,
@@ -2541,11 +2596,22 @@ where
 {
     match finish {
         SequentialFinish::PreserveInput => Ok(residual),
-        SequentialFinish::FeedForward { norm, mlp, post } => {
+        SequentialFinish::FeedForward {
+            after_attention,
+            norm,
+            mlp,
+            post,
+        } => {
             let residual = match branch {
                 Some(branch) => {
                     let branch = apply_gain(op, branch, gain)?;
                     op.add(&residual, &branch)?
+                }
+                None => residual,
+            };
+            let residual = match after_attention {
+                Some(norm) => {
+                    op.with_scope("attention_residual_norm", |op| norm.forward(op, residual))?
                 }
                 None => residual,
             };
@@ -3203,13 +3269,17 @@ enum FinishModule {
     PreserveInput,
 }
 impl FinishModule {
-    fn borrowed(&self) -> SequentialFinish<'_, NormalizationModule, FeedForwardModule> {
+    fn borrowed<'a>(
+        &'a self,
+        after_attention: Option<&'a NormalizationModule>,
+    ) -> SequentialFinish<'a, NormalizationModule, FeedForwardModule> {
         match self {
             Self::FeedForward {
                 norm,
                 post_norm,
                 mlp,
             } => SequentialFinish::FeedForward {
+                after_attention,
                 norm: norm.as_ref(),
                 post: post_norm.as_ref(),
                 mlp,
@@ -3225,6 +3295,7 @@ struct DenseBlock {
     attention: AttentionModule,
     finish: FinishModule,
     loop_post_norm: Option<NormalizationModule>,
+    attention_residual_norm: Option<NormalizationModule>,
     router_from_block_input: bool,
 }
 impl DenseBlock {
@@ -3301,7 +3372,7 @@ impl DenseBlock {
                         op,
                         original,
                         branch,
-                        self.finish.borrowed(),
+                        self.finish.borrowed(self.attention_residual_norm.as_ref()),
                         self.residual_gain,
                     )?
                 }
@@ -3371,6 +3442,7 @@ pub struct DenseDecoder {
     logits_gain: f32,
     pub input_embedding: Parameter,
     embedding_norm: Option<NormalizationModule>,
+    embedding_projections: Option<(Linear, Linear)>,
     learned_position: Option<nn::LearnedAbsolutePosition>,
     blocks: Vec<DenseBlock>,
     cache_layers: Vec<usize>,
@@ -3381,7 +3453,6 @@ pub struct DenseDecoder {
     final_softcap: Option<Softcap>,
     gain: f32,
     gain_rounding: Option<DataType>,
-    hidden: usize,
     input_vocab: usize,
     output_vocab: usize,
     max_sequence_length: usize,
@@ -3739,13 +3810,15 @@ impl DenseDecoder {
                 },
                 ResolvedAttention::Absent => AttentionModule::Absent,
             };
-            let (loop_post_norm, router_from_block_input) = match &layer.attention {
-                ResolvedAttention::Causal(causal) => (
-                    slot(&causal.extensions.loop_post_norm)?,
-                    causal.extensions.router_from_block_input,
-                ),
-                _ => (None, false),
-            };
+            let (loop_post_norm, attention_residual_norm, router_from_block_input) =
+                match &layer.attention {
+                    ResolvedAttention::Causal(causal) => (
+                        slot(&causal.extensions.loop_post_norm)?,
+                        slot(&causal.extensions.attention_residual_norm)?,
+                        causal.extensions.router_from_block_input,
+                    ),
+                    _ => (None, None, false),
+                };
             let finish = match &layer.finish {
                 ResolvedFinish::FeedForward {
                     norm,
@@ -3764,6 +3837,7 @@ impl DenseDecoder {
                 attention,
                 finish,
                 loop_post_norm,
+                attention_residual_norm,
                 router_from_block_input,
             });
         }
@@ -3777,6 +3851,11 @@ impl DenseDecoder {
                     Some(NormalizationModule::WeightlessRms(c.epsilon))
                 }
             },
+            embedding_projections: c
+                .embedding_projections
+                .as_ref()
+                .map(|p| -> Result<_> { Ok((affine(&c, &p.input)?, affine(&c, &p.output)?)) })
+                .transpose()?,
             learned_position: match &c.position {
                 PositionEncoding::LearnedAbsolute {
                     embedding,
@@ -3792,7 +3871,6 @@ impl DenseDecoder {
             final_softcap: c.final_softcap.map(Softcap::new).transpose()?,
             gain: c.embedding_gain,
             gain_rounding: c.embedding_gain_rounding,
-            hidden: c.hidden,
             input_vocab: c.input_vocab,
             output_vocab: c.output_vocab,
             max_sequence_length: c.max_sequence_length,
@@ -4034,6 +4112,9 @@ impl DenseForward<'_> {
                 &[],
             )?
         };
+        if let Some((project_input, _)) = &decoder.embedding_projections {
+            hidden = op.with_scope("project_in", |op| project_input.forward(op, hidden))?;
+        }
         if let Some(emb_norm) = &decoder.embedding_norm {
             hidden = op.with_scope("embedding_norm", |op| emb_norm.forward(op, hidden))?;
         }
@@ -4094,7 +4175,13 @@ impl DenseForward<'_> {
                     caches.push(cache);
                 }
             }
-            op.with_scope("norm", |op| decoder.output_norm.forward(op, hidden))
+            let hidden = op.with_scope("norm", |op| decoder.output_norm.forward(op, hidden))?;
+            match &decoder.embedding_projections {
+                Some((_, project_output)) => {
+                    op.with_scope("project_out", |op| project_output.forward(op, hidden))
+                }
+                None => Ok(hidden),
+            }
         })?;
         let logits = op.with_scope("lm_head", |op| {
             let logits_hidden = if let Some(indices) = logits_indices {
@@ -4269,7 +4356,11 @@ impl CausalLMTask {
             nxrt_metadata::SequenceInputKind::InputsEmbeds => graph.input(
                 "inputs_embeds",
                 DataType::Float32,
-                vec![batch, tokens, module.hidden.into()],
+                vec![
+                    batch,
+                    tokens,
+                    module.input_embedding.binding().logical_shape[1].into(),
+                ],
             )?,
         };
         let positions = graph.input(

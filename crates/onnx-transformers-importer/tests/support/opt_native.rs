@@ -162,5 +162,5 @@ fn opt_preserves_reserved_position_rows_and_logical_ids() {
     assert_trace(imported, &expected, HEADS);
     config["word_embed_proj_dim"] = json!(HIDDEN - 1);
     write_config(root.path(), &config);
-    reject(root.path(), "projected embedding profiles");
+    reject(root.path(), "model.decoder.embed_tokens.weight");
 }

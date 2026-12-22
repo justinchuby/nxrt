@@ -39,6 +39,9 @@ mod falcon;
 #[path = "support/opt_native.rs"]
 mod opt;
 
+#[path = "support/opt_projected_native.rs"]
+mod opt_projected;
+
 mod oracle {
     #![allow(
         dead_code,

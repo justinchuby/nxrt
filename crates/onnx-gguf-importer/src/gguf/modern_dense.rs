@@ -1631,6 +1631,7 @@ pub(super) fn resolve(
             attention_sub_norm: attn_sub_norm,
             attention_value_scale: None,
             loop_post_norm: None,
+            attention_residual_norm: None,
             router_from_block_input: false,
             sinks,
             attn_gate,
