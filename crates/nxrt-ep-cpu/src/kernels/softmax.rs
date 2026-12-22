@@ -1,4 +1,4 @@
-//! `Softmax`: numerically stable softmax for f32 (`docs/architecture/ORT2.md` §4.4).
+//! Numerically stable Softmax with native Float32 and Float64 arithmetic.
 //!
 //! ## Two opset semantics (both implemented, selected by opset)
 //!
@@ -36,7 +36,7 @@ use super::softmax_geometry::SoftmaxGeometry;
 #[cfg(test)]
 use crate::kernels::testutil::PreparedTestKernel;
 
-/// f32 Softmax kernel carrying the raw `axis` attribute and the opset semantics.
+/// Softmax kernel carrying the raw `axis` attribute and the opset semantics.
 pub struct SoftmaxKernel {
     axis: i64,
     /// `true` for opset ≤ 12 (coerce-to-2D over the flattened trailing block);
@@ -1561,12 +1561,17 @@ impl SoftmaxKernel {
             .map(OutputMetadata::from_view)
             .collect::<smallvec::SmallVec<[_; 1]>>();
         let geometry = self.geometry(&metadata, &facts)?;
-        Self::validate_views(&inputs[0], &outputs[0])?;
+        if !geometry.is_wide() {
+            Self::validate_views(&inputs[0], &outputs[0])?;
+        }
         crate::trace::record_kernel_metrics(inputs, outputs, || {
             (geometry.count as u64)
                 .saturating_mul(4)
                 .saturating_add((geometry.outer as u64).saturating_mul(geometry.inner as u64))
         });
+        if geometry.is_wide() {
+            return geometry.run_wide::<false>("Softmax", &inputs[0], &mut outputs[0], workspace);
+        }
         if geometry.count == 0 {
             return Ok(());
         }
@@ -1631,8 +1636,9 @@ impl Kernel for SoftmaxKernel {
         let geometry = self.geometry(inputs, outputs)?;
         if geometry.count == 0 {
             Ok(WorkspacePreparation::Ready(WorkspaceRequirement::NONE))
-        } else if geometry.output_dtype == nxrt_ir::DataType::Float32
-            && inputs[0].dtype == nxrt_ir::DataType::Float32
+        } else if geometry.is_wide()
+            || (geometry.output_dtype == nxrt_ir::DataType::Float32
+                && inputs[0].dtype == nxrt_ir::DataType::Float32)
         {
             Ok(WorkspacePreparation::Deferred)
         } else {
@@ -1663,6 +1669,11 @@ impl Kernel for SoftmaxKernel {
                     input.shape, output.shape, input.dtype, output.dtype
                 )));
             }
+            if geometry.is_wide() {
+                return Ok(WorkspaceExecutionPreparation::Ready(
+                    geometry.wide_requirement("Softmax", Some((input, output)))?,
+                ));
+            }
             Self::validate_views(input, output)?;
             if geometry.count == 0 || Self::direct(input, output, geometry.count)? {
                 return Ok(WorkspaceExecutionPreparation::Ready(
@@ -1673,7 +1684,11 @@ impl Kernel for SoftmaxKernel {
         // Missing real outputs cannot prove a direct route. Keep a complete
         // conservative bound, including on an unresolved-output execution path.
         Ok(WorkspaceExecutionPreparation::Ready(
-            geometry.workspace.requirement(),
+            if geometry.is_wide() {
+                geometry.wide_requirement("Softmax", None)?
+            } else {
+                geometry.workspace.requirement()
+            },
         ))
     }
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
