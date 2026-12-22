@@ -1585,6 +1585,9 @@ fn check_governed_cuda_legacy_region(with_weights: bool) -> Result<(), Box<dyn s
     assert!(session.execution_provider_fallback_report().is_none());
     assert_eq!(session.graph().opset_import(""), Some(11));
     assert_eq!(session.graph().inputs(), [x]);
+    if !with_weights {
+        assert!(session.graph().initializers().is_empty());
+    }
     assert_eq!(session.graph().num_nodes(), 1);
     let artifact = session
         .graph()

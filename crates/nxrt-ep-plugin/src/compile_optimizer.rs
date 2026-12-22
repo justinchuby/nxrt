@@ -785,10 +785,11 @@ pub(super) fn lower_device_region(
             }) {
                 return Err("the configured Device runner cannot bind empty private literals".into());
             }
-            let graph_kernels =
-                admit_with_source_initializers(source, &candidate, provider, entries, exclusions, owned)?;
-            if !owned.is_empty() && !graph_kernels.is_empty() {
-                return Err("graph kernels with source initializers require the specialized Device recording path".into());
+            admit_with_source_initializers(source, &candidate, provider, entries, exclusions, owned)?;
+            for node in candidate.nodes().values() {
+                if let Some(Err(reason)) = ep::verified_owned_packed_call(node, &candidate, owned) {
+                    return Err(format!("lowered packed call '{}': {reason}", node.name));
+                }
             }
             if source
                 .inputs()
@@ -820,7 +821,6 @@ pub(super) fn admit(
     exclusions: OperatorExclusions,
 ) -> Result<(), String> {
     admit_with_source_initializers(original, candidate, provider, entries, exclusions, &[])
-        .map(|_| ())
 }
 
 fn admit_with_source_initializers(
@@ -830,7 +830,7 @@ fn admit_with_source_initializers(
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
     owned: &[ValueId],
-) -> Result<HashSet<NodeId>, String> {
+) -> Result<(), String> {
     if original.inputs() != candidate.inputs() || original.outputs() != candidate.outputs() {
         return Err("rewrite changes the committed ORT input/output boundary".into());
     }
@@ -854,7 +854,14 @@ fn admit_with_source_initializers(
     {
         return Err("fusion weights require the provider's synchronous host-to-device upload capability; retain the original computation until the provider supplies it".into());
     }
-    admit_routed(candidate, &weights.slots, provider, entries, exclusions)
+    let graph_kernels = admit_routed(candidate, &weights.slots, provider, entries, exclusions)?;
+    if !owned.is_empty() && !graph_kernels.is_empty() {
+        return Err(
+            "graph kernels with source initializers require the specialized Device recording path"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn admit_routed(
