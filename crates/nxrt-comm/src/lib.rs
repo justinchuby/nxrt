@@ -1,15 +1,11 @@
 //! Runtime communicator abstraction, in-process reference backend, and the
 //! backend buffer-ownership lease registry and collective ordering.
 //!
-//! See `docs/distributed/COMMUNICATOR_BUFFER_IMPL.md` and
-//! `docs/distributed/COLLECTIVE_ORDERING_IMPL.md`.
-//!
 //! # What this crate provides
 //!
-//! * [`Communicator`] — the runtime-level collective/point-to-point trait
-//!   (`docs/distributed/DISTRIBUTED_RUNTIME.md` §3.1).
+//! * [`Communicator`] — the runtime-level collective/point-to-point trait.
 //! * [`InProcessCommunicator`] — the Phase-1 single-process, multi-rank
-//!   reference backend and test oracle (§4.6), including all collectives.
+//!   reference backend and test oracle, including all collectives.
 //! * [`OwnershipRegistry`] — the backend buffer-ownership lease registry,
 //!   refined against `specs/tla/BufferOwnership.tla`, emitting contract-revision
 //!   trace events at each linearization point for the independent replay
@@ -19,7 +15,7 @@
 //!
 //! This crate currently has **zero inbound Cargo edges** inside the workspace,
 //! and that is deliberate. It is the Phase-1 building block of the distributed
-//! runtime (see `docs/distributed/DISTRIBUTED_RUNTIME.md`): the [`Communicator`] trait, the
+//! runtime: the [`Communicator`] trait, the
 //! [`InProcessCommunicator`] reference backend/test oracle, and the
 //! [`OwnershipRegistry`] lease machinery are validated *in isolation* via the
 //! independent replay-checker conformance harness (`tests/`) against the TLA+

@@ -40,6 +40,10 @@ pub struct NGramOutputs {
     pub present_tokens: Value,
 }
 impl NGramLookup {
+    pub(crate) fn boundary_token_id(&self) -> i64 {
+        self.eos_token
+    }
+
     pub fn new(table: Parameter, config: NGramConfig, dtype: DataType) -> Result<Self> {
         compute_dtype(dtype)?;
         table.validate_geometry()?;

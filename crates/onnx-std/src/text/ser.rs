@@ -1,4 +1,4 @@
-//! The model → text printer (ONNX_RS §5.4 "Implementation reference").
+//! The model → text printer.
 //!
 //! Output shape, for a model `Z = Add(X, Y)`:
 //!
@@ -12,7 +12,7 @@
 //! }
 //! ```
 //!
-//! Design principles honoured here (§5.3): SSA-like syntax, `dtype[shape]`
+//! Design principles honoured here: SSA-like syntax, `dtype[shape]`
 //! types, compact `<attr = value>` attributes, `//` comments, weights as
 //! references (never inlined), and nested `graph { ... }` blocks for control-flow
 //! subgraphs.
@@ -23,7 +23,7 @@ use nxrt_ir::{Attribute, DataType, Dim, Graph, NodeId, ValueId, WeightRef, is_de
 
 use crate::model::Model;
 
-/// Options controlling textual output (ONNX_RS §5.4 `PrintOptions`).
+/// Options controlling textual output (`PrintOptions`).
 #[derive(Clone, Debug)]
 pub struct PrintOptions {
     /// Indentation unit for one nesting level (default `"  "`).
@@ -100,7 +100,7 @@ fn print_graph(out: &mut String, graph: &Graph, name: &str, depth: usize, opts: 
 
     let _ = writeln!(out, "{pad}{name} ({inputs}) => ({outputs}) {{");
 
-    // Initializers as references (never inlined data) — §5.3.
+    // Initializers as references (never inlined data).
     if opts.weight_shapes_only && !graph.initializers().is_empty() {
         let _ = writeln!(out, "{inner}// initializers");
         let mut inits: Vec<(&ValueId, &WeightRef)> = graph.initializers().iter().collect();
@@ -193,7 +193,7 @@ fn print_node(out: &mut String, graph: &Graph, nid: NodeId, depth: usize, opts: 
     };
     let _ = writeln!(out, "{pad}{lhs}{op}{attr_str}({inputs}){doc}");
 
-    // Nested subgraph bodies (If/Loop/Scan) — §5.3.
+    // Nested subgraph bodies (If/Loop/Scan).
     let mut subgraph_attrs: Vec<&String> = node
         .attributes
         .iter()

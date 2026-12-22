@@ -8,8 +8,7 @@
 //! excludes the MTP sidecar (`num_nextn_predict_layers=0`). The compressed/
 //! indexer CSA path (ratios 4/128) needs the same native-only sparse-
 //! attention primitives GLM-5.2's DSA IndexShare needs and is tracked
-//! separately as its own multi-phase effort in
-//! `docs/models/DEEPSEEK_CSA_MTP_RUNTIME.md`; it is out of scope here. With
+//! separately as its own multi-phase effort; it is out of scope here. With
 //! CSA dense and MTP absent, the built graph uses **only standard ONNX ops
 //! plus two real ORT contrib ops** (`com.microsoft::QMoE` for the routed
 //! experts, `com.microsoft::MatMulNBits` for every other quantized Linear) --

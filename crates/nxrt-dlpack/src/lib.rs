@@ -21,7 +21,7 @@
 //! consumed yet; the version constants below are exported so a versioned path
 //! can be layered on without touching this struct.
 //!
-//! ## Correspondence to `nxrt-ep-api`'s `TensorView` (§5.3)
+//! ## Correspondence to `nxrt-ep-api`'s `TensorView`
 //!
 //! The field mapping is deliberately 1:1 — `data` base pointer, separate
 //! `byte_offset`, element-count `strides` (`i64`, negative allowed), `device`,

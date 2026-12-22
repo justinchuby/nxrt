@@ -1,5 +1,5 @@
 //! Env-gated observability tracing for the MLX EP — the "available slice" of the
-//! Metal-tracing design (`docs/METAL_TRACING.md`) that our MLX-native architecture
+//! Metal-tracing design that our MLX-native architecture
 //! actually permits.
 //!
 //! ## Why this shape (and not the design's per-kernel GPU timing)
@@ -8,7 +8,7 @@
 //! `stop_capture` (the Xcode GPU-debugger capture). MLX creates, commits, and hides
 //! its own `MTLCommandBuffer`s *inside* `mlx_eval`, and it fuses a whole subgraph
 //! into ONE lazy graph → ONE eval. So the design's per-op `MTLCommandBuffer`
-//! `gpuStartTime` (§4) and per-kernel `MTLCounterSampleBuffer` counters (§6) are
+//! `gpuStartTime` and per-kernel `MTLCounterSampleBuffer` counters are
 //! simply **not reachable** through `mlx-c` on the default fast path. What *is*
 //! reachable, and what this module delivers:
 //!
@@ -1446,7 +1446,7 @@ mod gpu {
 }
 
 // ---------------------------------------------------------------------------
-// Confined FFI: os_signpost intervals (Apple's ITT equivalent, design §5).
+// Confined FFI: os_signpost intervals (Apple's ITT equivalent).
 // Zero cost when Instruments is not recording.
 // ---------------------------------------------------------------------------
 

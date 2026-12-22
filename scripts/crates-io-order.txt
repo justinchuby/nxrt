@@ -51,9 +51,11 @@ nxrt-qnn-sys
 nxrt-executor
 nxrt-session
 nxrt-ep-qnn
-onnx-torch-importer
 nxrt-capi
 nxrt-mobius
+onnx-gguf-importer
+onnx-transformers-importer
+onnx-torch-importer
 nxrt-decode
 nxrt-ort
 nxrt-engine

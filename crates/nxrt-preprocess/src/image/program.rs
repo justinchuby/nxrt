@@ -19,7 +19,7 @@ use super::{
 };
 use packed::{PackSpec, PreparedImage};
 
-/// Reusable image preprocessor resolved from a model input and §35 metadata.
+/// Reusable image preprocessor resolved from a model input and metadata.
 #[derive(Debug, Clone)]
 pub struct ImagePreprocessor {
     shape: Vec<i64>,
@@ -437,7 +437,7 @@ impl ImagePreprocessor {
         })
     }
 
-    /// Resolves preprocessing using model dimensions and default §35 behavior.
+    /// Resolves preprocessing using model dimensions and default behavior.
     pub fn from_input(shape: &[i64]) -> anyhow::Result<Self> {
         Self::from_input_and_metadata(shape, None)
     }

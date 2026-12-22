@@ -5,13 +5,14 @@
 use super::{
     decoder::{BuiltModel, TaskOptions},
     dense::NormalizationKind,
-    state_ports::{PortMode, group, port},
 };
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Operator, Parameter, Value},
     component::{LinearWeights, TensorBinding},
+    functional,
     nn::{Activation, LayerNorm, Linear, RmsNorm, read_parameter, read_parameter_rows},
+    state::{StateNames, coalesce_group},
 };
 use nxrt_ir::{Attribute, DataType, TensorData, ai_ggml};
 use nxrt_metadata::{DecoderAbi, SequenceInputKind};
@@ -296,13 +297,12 @@ impl RwkvDecoder {
         );
         let ones_v = op.constant(&ones)?;
         let zeros_v = op.constant(&zeros)?;
-        let normed = op.onnx(
-            "LayerNormalization",
-            &[(&grouped).into(), (&ones_v).into(), (&zeros_v).into()],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(64e-5)),
-            ],
+        let normed = functional::layer_norm_last_axis(
+            op,
+            &grouped,
+            (&ones_v).into(),
+            Some(&zeros_v),
+            64e-5,
         )?;
         let flat = op.reshape_to(&normed, &[0, 0, (heads * head_size) as i64])?;
         let w = self.read_1d(op, ln_w)?;
@@ -361,33 +361,37 @@ impl RwkvDecoder {
             .transpose()?;
 
         // Allocate recurrent state ports for each layer.
-        let mut state_ports = Vec::with_capacity(self.def.layers.len() * 2);
         let mut past_states = Vec::with_capacity(self.def.layers.len());
         for (i, layer) in self.def.layers.iter().enumerate() {
-            let shift_slots: i64 = if layer.channel_mix.uses_shift() { 2 } else { 1 };
+            let shift_slots = if layer.channel_mix.uses_shift() {
+                2usize
+            } else {
+                1usize
+            };
             let head_size = match &layer.time_mix {
                 RwkvTimeMix::V6(v) => v.head_size,
                 RwkvTimeMix::V7(v) => v.head_size,
             };
             let heads = self.def.hidden / head_size;
-            let (shift_in, shift_port) = port(
-                &mut graph,
-                i,
+            let mut bind = |role, shape| {
+                graph.fixed_model_state(
+                    StateNames {
+                        group: &format!("recurrent.{i}.{role}"),
+                        input: &format!("past_state.{i}.{role}"),
+                        output: &format!("present_state.{i}.{role}"),
+                    },
+                    i,
+                    shape,
+                )
+            };
+            let shift_in = bind(
                 "rwkv_shift",
-                &[1, shift_slots, self.def.hidden as i64],
-                DataType::Float32,
-                PortMode::Fixed(0),
+                vec![1.into(), shift_slots.into(), self.def.hidden.into()],
             )?;
-            let (wkv_in, wkv_port) = port(
-                &mut graph,
-                i,
+            let wkv_in = bind(
                 "rwkv_wkv",
-                &[1, heads as i64, head_size as i64, head_size as i64],
-                DataType::Float32,
-                PortMode::Fixed(0),
+                vec![1.into(), heads.into(), head_size.into(), head_size.into()],
             )?;
-            state_ports.push(shift_port);
-            state_ports.push(wkv_port);
             past_states.push((shift_in, wkv_in));
         }
 
@@ -396,6 +400,7 @@ impl RwkvDecoder {
 
         for (i, layer) in self.def.layers.iter().enumerate() {
             let (shift_in, wkv_in) = &past_states[i];
+            let (shift_in, wkv_in) = (shift_in.value(), wkv_in.value());
             let (next_x, shift_out, wkv_out, next_v_first) =
                 graph
                     .ops()
@@ -501,20 +506,22 @@ impl RwkvDecoder {
         })?;
 
         graph.output("logits", &logits)?;
-        for (i, (shift_out, wkv_out)) in present_states.iter().enumerate() {
-            graph.output(&format!("present_state.{i}.rwkv_shift"), shift_out)?;
-            graph.output(&format!("present_state.{i}.rwkv_wkv"), wkv_out)?;
+        for ((shift_in, wkv_in), (shift_out, wkv_out)) in past_states.iter().zip(present_states) {
+            graph.replace_model_state(shift_in, shift_out)?;
+            graph.replace_model_state(wkv_in, wkv_out)?;
         }
 
-        let built_graph = graph.finish()?;
-        let pairs: Vec<nxrt_metadata::LoopStatePair> = state_ports
+        let (built_graph, authored) = graph.finish_component()?.into_parts();
+        let group = coalesce_group("recurrent", authored.into_iter())?
+            .ok_or_else(|| bad("RWKV requires at least one recurrent state layer"))?;
+        let pairs: Vec<nxrt_metadata::LoopStatePair> = group
+            .ports
             .iter()
             .map(|p| nxrt_metadata::LoopStatePair {
                 input: p.input.clone(),
                 output: p.output.clone(),
             })
             .collect();
-        let state_group = group("recurrent".into(), state_ports, false);
         let decoder = DecoderAbi {
             sequence_source: Some(task.sequence_source),
             token_input: (input_name == "input_ids").then(|| input_name.into()),
@@ -522,7 +529,7 @@ impl RwkvDecoder {
             logits_indices_input: logits_indices_input.map(str::to_owned),
             logits_output: Some("logits".into()),
             state_pairs: Some(pairs),
-            state_groups: vec![state_group],
+            state_groups: vec![group],
             aliasing: Some(nxrt_metadata::StateAliasing::Forbidden),
             ..DecoderAbi::default()
         };

@@ -498,8 +498,7 @@ impl DecodeCudaState {
     /// `max_len × head_dim × elem` apart, crossing a granule once
     /// `capacity × head_dim × elem ≥ granule`, i.e. ≈8192 tokens at head_dim
     /// 128/fp16, #776); the growing bucket keeps head-major dense, so its dense
-    /// ranges equal its bucket ranges and it stays byte-identical (see
-    /// `docs/memory/MEMORY_ARCHITECTURE.md`, "KV layout and residency"). Seq-major
+    /// ranges equal its bucket ranges and it stays byte-identical. Seq-major
     /// instead reports a fixed full-context stride and commits its dense prefix
     /// through [`Self::seq_major_kv_commit_requests`].
     ///

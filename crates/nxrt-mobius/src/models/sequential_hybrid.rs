@@ -1,12 +1,16 @@
 //! Standard pre-norm sequential decoder with typed attention/recurrent carries.
 //! No family names, lexical hash inputs, stream mixers or invented parameters.
+//! Decoder short-convolution and gated-delta feedback bind the successors of
+//! graph-local state. Prefill-only decision graphs do not export that state.
 use super::{
     decoder::{BuiltModel, TaskOptions},
     dense::{
         self, FeedForwardModule, FeedForwardWeights, GateUpWeights, KvValues, QkvWeights, Rotary,
         RotaryLayout,
     },
-    state_ports::{PortMode, group, port},
+};
+use crate::state::{
+    ConvHistory, GatedDeltaState, KvCache, KvSpec, ModelReplacement, ModelSlot, StateNames,
 };
 use crate::{
     MobiusError, Result,
@@ -14,19 +18,21 @@ use crate::{
     component::{LinearWeights, TensorBinding},
     nn::{
         Activation, CausalDepthwiseConv, ExpertGateUp, ExpertLinear, GatedDeltaMixer,
-        GatedDeltaMixerConfig, GatedDeltaMixerInputs, GatedDeltaMixerWeights,
-        HeadwiseGateProjection, Linear, Mamba1Mixer, Mamba1MixerConfig, Mamba1MixerInputs,
-        Mamba1MixerWeights, Mamba2Mixer, Mamba2MixerConfig, Mamba2MixerInputs, Mamba2MixerWeights,
-        Projection3, ProjectionPairWeights, RmsNorm, RoutedMlp, RoutedWithShared, RouterScore,
-        Routing, ShortConvActivation, ShortConvInputs, SlidingWindowMask, Softcap, read_parameter,
+        GatedDeltaMixerConfig, GatedDeltaMixerWeights, HeadwiseGateProjection, Linear, Mamba1Mixer,
+        Mamba1MixerConfig, Mamba1MixerInputs, Mamba1MixerWeights, Mamba2Mixer, Mamba2MixerConfig,
+        Mamba2MixerInputs, Mamba2MixerWeights, Projection3, ProjectionPairWeights, RmsNorm,
+        RoutedMlp, RoutedWithShared, RouterScore, Routing, ShortConvActivation, ShortConvInputs,
+        SlidingWindowMask, Softcap, read_parameter,
     },
 };
 use nxrt_ir::{Attribute, DataType};
 use nxrt_metadata::{
-    DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing, StatePortRole,
-    StateUpdate,
+    DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing, StateUpdate,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 fn bad(why: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("sequential hybrid decoder: {why}"))
 }
@@ -136,7 +142,7 @@ pub struct Definition {
 }
 
 // Normalize public definitions and frontend-specific sources before binding weights.
-pub(crate) struct DecoderSources {
+pub struct DecoderSources {
     pub hidden: usize,
     pub context: usize,
     pub input_vocab: Option<usize>,
@@ -153,14 +159,14 @@ pub(crate) struct DecoderSources {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct AttentionExtras {
+pub struct AttentionExtras {
     pub window: Option<usize>,
     pub scale: Option<f32>,
     pub softcap: Option<f32>,
     pub sinks: Option<String>,
 }
 
-pub(crate) enum MlaQuerySources {
+pub enum MlaQuerySources {
     Direct(LinearWeights),
     LowRank {
         a: LinearWeights,
@@ -169,12 +175,12 @@ pub(crate) enum MlaQuerySources {
     },
 }
 
-pub(crate) enum MlaKvBSources {
+pub enum MlaKvBSources {
     Fused(LinearWeights),
     Split { k_b: String, v_b: String },
 }
 
-pub(crate) struct MlaSources {
+pub struct MlaSources {
     pub query: MlaQuerySources,
     pub kv_a_mqa: LinearWeights,
     pub kv_a_norm: String,
@@ -193,14 +199,14 @@ pub(crate) struct MlaSources {
     pub attention_scale: Option<f32>,
 }
 
-pub(crate) struct ShortConvSources {
+pub struct ShortConvSources {
     pub in_proj: LinearWeights,
     pub conv: String,
     pub conv_bias: Option<String>,
     pub out_proj: LinearWeights,
 }
 
-pub(crate) struct Mamba1Sources {
+pub struct Mamba1Sources {
     pub config: Mamba1MixerConfig,
     pub in_proj: LinearWeights,
     pub conv: String,
@@ -215,7 +221,7 @@ pub(crate) struct Mamba1Sources {
     pub out_proj: LinearWeights,
 }
 
-pub(crate) struct Mamba2Sources {
+pub struct Mamba2Sources {
     pub config: Mamba2MixerConfig,
     pub in_proj: LinearWeights,
     pub conv: String,
@@ -227,7 +233,7 @@ pub(crate) struct Mamba2Sources {
     pub out_proj: LinearWeights,
 }
 
-pub(crate) struct LayerSources {
+pub struct LayerSources {
     pub mixer_norm: Option<String>,
     pub mixer_post_norm: Option<String>,
     pub ffn_norm: Option<String>,
@@ -237,7 +243,7 @@ pub(crate) struct LayerSources {
     pub declared_ffn: Option<usize>,
 }
 
-pub(crate) enum MixerSources {
+pub enum MixerSources {
     Attention {
         definition: AttentionDefinition,
         output_gate: Option<LinearWeights>,
@@ -261,7 +267,7 @@ pub(crate) enum MixerSources {
     },
 }
 
-pub(crate) struct SharedSources {
+pub struct SharedSources {
     pub up: LinearWeights,
     pub down: LinearWeights,
     pub gate: LinearWeights,
@@ -269,7 +275,7 @@ pub(crate) struct SharedSources {
     pub declared_width: Option<usize>,
 }
 
-pub(crate) enum FfnSources {
+pub enum FfnSources {
     Dense(FeedForwardWeights),
     Routed {
         routed: RoutedDefinition,
@@ -329,10 +335,9 @@ pub enum CarryKind {
         key_width: usize,
         value_width: usize,
     },
-    ShortConv {
-        channels: usize,
-        history: usize,
-    },
+    ShortConv,
+    GatedDelta,
+    /// Mamba state, not the grouped LinearAttention recurrence.
     Delta {
         channels: usize,
         history: usize,
@@ -354,7 +359,10 @@ pub enum CarryKind {
 pub enum Carry {
     None,
     Kv(KvValues),
-    ShortConv(Value),
+    /// `None` runs a self-contained prefill from implicit zero history and discards the carry.
+    ShortConv(Option<ConvHistory>),
+    /// `None` runs a self-contained prefill from explicit zero state and discards the carry.
+    GatedDelta(Option<GatedDeltaState>),
     Delta {
         convolution: Value,
         recurrent: Value,
@@ -725,8 +733,8 @@ impl ShortConv {
         &self,
         op: &mut OpBuilder<'_>,
         hidden: Value,
-        state: Value,
-    ) -> Result<(Value, Value)> {
+        history: Option<ConvHistory>,
+    ) -> Result<(Value, Option<ConvHistory>)> {
         let proj = self.in_proj.forward(op, hidden)?;
         let c = self.channels as i64;
         let parts = op.onnx_multi(
@@ -740,16 +748,22 @@ impl ShortConv {
             .map_err(|_| bad("ShortConv Split must produce 3 chunks"))?;
         let bx = op.mul(&b_gate, &x_in)?;
         let bx_ct = op.transpose(&bx, &[0, 2, 1])?;
-        let conv = self.conv.forward(
-            op,
-            ShortConvInputs {
-                input: bx_ct,
-                past: Some(state),
-            },
-        )?;
-        let conv_tc = op.transpose(&conv.output, &[0, 2, 1])?;
+        let (conv, next) = if let Some(history) = history {
+            let (output, next) = self.conv.forward_with_history(op, &bx_ct, &history)?;
+            (output, Some(next))
+        } else {
+            let conv = self.conv.forward(
+                op,
+                ShortConvInputs {
+                    input: bx_ct,
+                    past: None,
+                },
+            )?;
+            (conv.output, None)
+        };
+        let conv_tc = op.transpose(&conv, &[0, 2, 1])?;
         let y = op.mul(&c_gate, &conv_tc)?;
-        Ok((self.out_proj.forward(op, y)?, conv.present))
+        Ok((self.out_proj.forward(op, y)?, next))
     }
 }
 #[derive(Clone)]
@@ -841,7 +855,7 @@ impl SequentialHybrid {
         )
     }
 
-    pub(crate) fn resolve_sources(
+    pub fn resolve_sources(
         def: DecoderSources,
         source_layers: Vec<impl Into<LayerSources>>,
         max_layers: usize,
@@ -1166,24 +1180,6 @@ impl SequentialHybrid {
                         ));
                     }
                     let convolution = parameter(&w.convolution, &mut used)?;
-                    let shape = &convolution.binding().logical_shape;
-                    if !matches!(shape.as_slice(),[_,k] if *k>0)
-                        && !matches!(shape.as_slice(),[_,1,k] if *k>0)
-                    {
-                        return Err(bad(
-                            "GDN original convolution requires positive [channels,kernel] or depthwise [channels,1,kernel] geometry; retain the original depthwise kernel",
-                        ));
-                    }
-                    let carry = CarryKind::Delta {
-                        channels: shape[0],
-                        history: *shape
-                            .last()
-                            .ok_or_else(|| bad("validated convolution kernel absent"))?
-                            - 1,
-                        heads: config.core.value_heads,
-                        key_width: config.core.key_width,
-                        value_width: config.core.value_width,
-                    };
                     let m = GatedDeltaMixer::new(
                         *config,
                         GatedDeltaMixerWeights {
@@ -1196,7 +1192,7 @@ impl SequentialHybrid {
                             output: parameter(&w.output, &mut used)?,
                         },
                     )?;
-                    (Some(Mixer::Delta(Box::new(m))), carry)
+                    (Some(Mixer::Delta(Box::new(m))), CarryKind::GatedDelta)
                 }
                 Some(MixerSources::Mla(m)) => {
                     if m.heads == 0
@@ -1357,6 +1353,14 @@ impl SequentialHybrid {
                         return Err(bad("ShortConv in_proj/out_proj shape mismatch"));
                     }
                     let conv_w = parameter(&s.conv, &mut used)?;
+                    if conv_w.binding().logical_shape.first() != Some(&def.hidden) {
+                        return Err(bad(format!(
+                            "ShortConv weight {:?} has shape {:?}; provide one depthwise kernel per hidden channel ({})",
+                            s.conv,
+                            conv_w.binding().logical_shape,
+                            def.hidden
+                        )));
+                    }
                     let conv_b = s
                         .conv_bias
                         .as_deref()
@@ -1369,7 +1373,6 @@ impl SequentialHybrid {
                         ShortConvActivation::None,
                         1,
                     )?;
-                    let history = conv.history_width();
                     (
                         Some(Mixer::ShortConv(Box::new(ShortConv {
                             in_proj,
@@ -1377,10 +1380,7 @@ impl SequentialHybrid {
                             out_proj,
                             channels: def.hidden,
                         }))),
-                        CarryKind::ShortConv {
-                            channels: def.hidden,
-                            history,
-                        },
+                        CarryKind::ShortConv,
                     )
                 }
                 Some(MixerSources::Mamba1(m)) => {
@@ -1734,14 +1734,16 @@ impl SequentialHybrid {
                         "past value",
                     )?;
                 }
-                (CarryKind::ShortConv { channels, history }, Carry::ShortConv(conv)) => {
-                    check(
-                        conv,
-                        DataType::Float32,
-                        &[Some(1), Some(channels), Some(history)],
-                        "shortconv history",
-                    )?;
+                (CarryKind::ShortConv, Carry::ShortConv(history)) => {
+                    if let Some(history) = history
+                        && history.batch().as_static() != Some(1)
+                    {
+                        return Err(bad(
+                            "shortconv history requires batch one; declare history with batch 1 for the sequential decoder",
+                        ));
+                    }
                 }
+                (CarryKind::GatedDelta, Carry::GatedDelta(_)) => {}
                 (
                     CarryKind::Delta {
                         channels,
@@ -1883,31 +1885,18 @@ impl SequentialHybrid {
                                         })?;
                                         (b, Carry::ShortConv(st))
                                     }
-                                    (
-                                        Mixer::Delta(m),
-                                        Carry::Delta {
-                                            convolution,
-                                            recurrent,
-                                        },
-                                    ) => {
-                                        let y = op.with_scope("linear_attn", |op| {
-                                            m.forward(
-                                                op,
-                                                GatedDeltaMixerInputs {
-                                                    hidden: normalized,
-                                                    convolution_history: Some(convolution),
-                                                    recurrent_state: Some(recurrent),
-                                                },
-                                            )
-                                        })?;
-                                        (
-                                            y.output,
-                                            Carry::Delta {
-                                                convolution: y.convolution_history,
-                                                recurrent: y.recurrent_state,
-                                            },
-                                        )
-                                    }
+                                    (Mixer::Delta(m), Carry::GatedDelta(state)) => op
+                                        .with_scope("linear_attn", |op| match state {
+                                            Some(state) => {
+                                                let (output, next) =
+                                                    m.forward_with_state(op, normalized, &state)?;
+                                                Ok((output, Carry::GatedDelta(Some(next))))
+                                            }
+                                            None => Ok((
+                                                m.forward_zero_prefill(op, normalized, 1)?,
+                                                Carry::GatedDelta(None),
+                                            )),
+                                        })?,
                                     (
                                         Mixer::Mamba1(m),
                                         Carry::Delta {
@@ -2156,54 +2145,168 @@ impl SequentialHybrid {
         } else {
             None
         };
-        let mut carries = Vec::new();
-        let mut groups = Vec::new();
-        for (i, layer) in self.layers.iter().enumerate() {
-            match layer.carry {
-                CarryKind::None => {
-                    carries.push(Carry::None);
+        enum Binding {
+            None,
+            Kv(KvCache),
+            ShortConv(ConvHistory),
+            GatedDelta(GatedDeltaState),
+            Delta(ModelReplacement<2>),
+            Parallel(KvCache, ModelReplacement<2>),
+        }
+        impl Binding {
+            fn operands(&self) -> Carry {
+                match self {
+                    Self::None => Carry::None,
+                    Self::Kv(cache) => {
+                        let [key, value] = cache.operands().clone();
+                        Carry::Kv(KvValues { key, value })
+                    }
+                    Self::ShortConv(history) => Carry::ShortConv(Some(history.clone())),
+                    Self::GatedDelta(state) => Carry::GatedDelta(Some(state.clone())),
+                    Self::Delta(state) => {
+                        let [convolution, recurrent] = state.values().clone();
+                        Carry::Delta {
+                            convolution,
+                            recurrent,
+                        }
+                    }
+                    Self::Parallel(cache, state) => {
+                        let [key, value] = cache.operands().clone();
+                        let [convolution, recurrent] = state.values().clone();
+                        Carry::ParallelKvDelta {
+                            kv: KvValues { key, value },
+                            convolution,
+                            recurrent,
+                        }
+                    }
                 }
+            }
+
+            fn bind(self, graph: &mut GraphBuilder, layer: usize, carry: Carry) -> Result<()> {
+                match (self, carry) {
+                    (Self::None, Carry::None) => Ok(()),
+                    (Self::Kv(cache), Carry::Kv(kv)) => {
+                        graph.bind_causal_kv(&cache, kv.key, kv.value)
+                    }
+                    (Self::ShortConv(past), Carry::ShortConv(Some(next))) => {
+                        graph.conv_history_output(&past, &next)
+                    }
+                    (Self::GatedDelta(past), Carry::GatedDelta(Some(next))) => {
+                        graph.gated_delta_state_output(&past, &next)
+                    }
+                    (
+                        Self::Delta(past),
+                        Carry::Delta {
+                            convolution,
+                            recurrent,
+                        },
+                    ) => graph.replace_model_tuple(&past, [convolution, recurrent]),
+                    (
+                        Self::Parallel(cache, past),
+                        Carry::ParallelKvDelta {
+                            kv,
+                            convolution,
+                            recurrent,
+                        },
+                    ) => {
+                        graph.bind_causal_kv(&cache, kv.key, kv.value)?;
+                        graph.replace_model_tuple(&past, [convolution, recurrent])
+                    }
+                    _ => Err(bad(format!(
+                        "layer {layer} returned a state variant different from its typed declaration"
+                    ))),
+                }
+            }
+        }
+        let positive = |size, role| {
+            NonZeroUsize::new(size).ok_or_else(|| bad(format!("state {role} must be positive")))
+        };
+        let capacity = positive(context, "context capacity")?;
+        let mut bindings = Vec::new();
+        for (i, layer) in self.layers.iter().enumerate() {
+            let kv = |graph: &mut GraphBuilder, heads, key_width, value_width| {
+                let past = graph.symbol("past_tokens")?;
+                graph.kv_input(
+                    &format!("sequential.{i}.kv"),
+                    i,
+                    KvSpec {
+                        batch: 1.into(),
+                        heads: positive(heads, "KV head count")?,
+                        key_width: positive(key_width, "key width")?,
+                        value_width: positive(value_width, "value width")?,
+                        capacity,
+                    },
+                    past,
+                )
+            };
+            let delta = |graph: &mut GraphBuilder,
+                         channels: usize,
+                         history: usize,
+                         heads: usize,
+                         key_width: usize,
+                         value_width: usize| {
+                graph.declare_model_tuple(
+                    &format!("sequential.{i}.gdn"),
+                    [
+                        ModelSlot::float(
+                            i,
+                            "gdn_conv",
+                            vec![1.into(), channels.into(), history.into()],
+                        ),
+                        ModelSlot::float(
+                            i,
+                            "gdn_recurrent",
+                            vec![1.into(), heads.into(), key_width.into(), value_width.into()],
+                        ),
+                    ],
+                )
+            };
+            let binding = match layer.carry {
+                CarryKind::None => Binding::None,
                 CarryKind::Kv {
                     heads,
                     key_width,
                     value_width,
-                } => {
-                    let (key, k) = port(
+                } => Binding::Kv(kv(&mut graph, heads, key_width, value_width)?),
+                CarryKind::ShortConv => {
+                    let Some(Mixer::ShortConv(mixer)) = &layer.mixer else {
+                        return Err(bad(format!(
+                            "layer {i} declares shortconv history without a shortconv mixer"
+                        )));
+                    };
+                    Binding::ShortConv(mixer.conv.declare_history(
                         &mut graph,
-                        i,
-                        "key",
-                        &[1, heads as i64, 0, key_width as i64],
-                        DataType::Float32,
-                        PortMode::Append {
-                            max: context,
-                            role: StatePortRole::Key,
+                        StateNames {
+                            group: &format!("sequential.{i}.shortconv"),
+                            input: &format!("past_state.{i}.shortconv"),
+                            output: &format!("present_state.{i}.shortconv"),
                         },
-                    )?;
-                    let (value, v) = port(
-                        &mut graph,
-                        i,
-                        "value",
-                        &[1, heads as i64, 0, value_width as i64],
-                        DataType::Float32,
-                        PortMode::Append {
-                            max: context,
-                            role: StatePortRole::Value,
-                        },
-                    )?;
-                    groups.push(group(format!("sequential.{i}.kv"), vec![k, v], true));
-                    carries.push(Carry::Kv(KvValues { key, value }));
+                        1.into(),
+                        Some(i),
+                    )?)
                 }
-                CarryKind::ShortConv { channels, history } => {
-                    let (conv, c) = port(
+                CarryKind::GatedDelta => {
+                    let Some(Mixer::Delta(mixer)) = &layer.mixer else {
+                        return Err(bad(format!(
+                            "layer {i} declares gated-delta state without a gated-delta mixer"
+                        )));
+                    };
+                    Binding::GatedDelta(mixer.declare_state(
                         &mut graph,
-                        i,
-                        "shortconv",
-                        &[1, channels as i64, history as i64],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
-                    )?;
-                    groups.push(group(format!("sequential.{i}.shortconv"), vec![c], false));
-                    carries.push(Carry::ShortConv(conv));
+                        &format!("sequential.{i}.gdn"),
+                        [
+                            (
+                                &format!("past_state.{i}.gdn_conv"),
+                                &format!("present_state.{i}.gdn_conv"),
+                            ),
+                            (
+                                &format!("past_state.{i}.gdn_recurrent"),
+                                &format!("present_state.{i}.gdn_recurrent"),
+                            ),
+                        ],
+                        Some(i),
+                        1.into(),
+                    )?)
                 }
                 CarryKind::Delta {
                     channels,
@@ -2211,29 +2314,14 @@ impl SequentialHybrid {
                     heads,
                     key_width,
                     value_width,
-                } => {
-                    let (convolution, c) = port(
-                        &mut graph,
-                        i,
-                        "gdn_conv",
-                        &[1, channels as i64, history as i64],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
-                    )?;
-                    let (recurrent, r) = port(
-                        &mut graph,
-                        i,
-                        "gdn_recurrent",
-                        &[1, heads as i64, key_width as i64, value_width as i64],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
-                    )?;
-                    groups.push(group(format!("sequential.{i}.gdn"), vec![c, r], false));
-                    carries.push(Carry::Delta {
-                        convolution,
-                        recurrent,
-                    });
-                }
+                } => Binding::Delta(delta(
+                    &mut graph,
+                    channels,
+                    history,
+                    heads,
+                    key_width,
+                    value_width,
+                )?),
                 CarryKind::ParallelKvDelta {
                     kv_heads,
                     kv_width,
@@ -2242,54 +2330,12 @@ impl SequentialHybrid {
                     heads,
                     key_width,
                     value_width,
-                } => {
-                    let (key, k) = port(
-                        &mut graph,
-                        i,
-                        "key",
-                        &[1, kv_heads as i64, 0, kv_width as i64],
-                        DataType::Float32,
-                        PortMode::Append {
-                            max: context,
-                            role: StatePortRole::Key,
-                        },
-                    )?;
-                    let (value, v) = port(
-                        &mut graph,
-                        i,
-                        "value",
-                        &[1, kv_heads as i64, 0, kv_width as i64],
-                        DataType::Float32,
-                        PortMode::Append {
-                            max: context,
-                            role: StatePortRole::Value,
-                        },
-                    )?;
-                    groups.push(group(format!("sequential.{i}.kv"), vec![k, v], true));
-                    let (convolution, c) = port(
-                        &mut graph,
-                        i,
-                        "gdn_conv",
-                        &[1, channels as i64, history as i64],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
-                    )?;
-                    let (recurrent, r) = port(
-                        &mut graph,
-                        i,
-                        "gdn_recurrent",
-                        &[1, heads as i64, key_width as i64, value_width as i64],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
-                    )?;
-                    groups.push(group(format!("sequential.{i}.gdn"), vec![c, r], false));
-                    carries.push(Carry::ParallelKvDelta {
-                        kv: KvValues { key, value },
-                        convolution,
-                        recurrent,
-                    });
-                }
-            }
+                } => Binding::Parallel(
+                    kv(&mut graph, kv_heads, kv_width, kv_width)?,
+                    delta(&mut graph, channels, history, heads, key_width, value_width)?,
+                ),
+            };
+            bindings.push(binding);
         }
         let embeddings = match task.sequence_source {
             SequenceInputKind::TokenIds => graph.ops().with_scope("model/embed_tokens", |op| {
@@ -2302,42 +2348,22 @@ impl SequentialHybrid {
             Inputs {
                 embeddings,
                 positions,
-                carries,
+                carries: bindings.iter().map(Binding::operands).collect(),
             },
             logits_indices.as_ref(),
             attention_mask.as_ref(),
         )?;
         graph.output("logits", &result.logits)?;
         graph.output("last_hidden_state", &result.hidden)?;
-        for (i, carry) in result.carries.into_iter().enumerate() {
-            match carry {
-                Carry::None => {}
-                Carry::Kv(kv) => {
-                    graph.output(&format!("present.{i}.key"), &kv.key)?;
-                    graph.output(&format!("present.{i}.value"), &kv.value)?;
-                }
-                Carry::ShortConv(conv) => {
-                    graph.output(&format!("present_state.{i}.shortconv"), &conv)?;
-                }
-                Carry::Delta {
-                    convolution,
-                    recurrent,
-                } => {
-                    graph.output(&format!("present_state.{i}.gdn_conv"), &convolution)?;
-                    graph.output(&format!("present_state.{i}.gdn_recurrent"), &recurrent)?;
-                }
-                Carry::ParallelKvDelta {
-                    kv,
-                    convolution,
-                    recurrent,
-                } => {
-                    graph.output(&format!("present.{i}.key"), &kv.key)?;
-                    graph.output(&format!("present.{i}.value"), &kv.value)?;
-                    graph.output(&format!("present_state.{i}.gdn_conv"), &convolution)?;
-                    graph.output(&format!("present_state.{i}.gdn_recurrent"), &recurrent)?;
-                }
-            }
+        if result.carries.len() != bindings.len() {
+            return Err(bad(
+                "forward returned a different number of carries than the layer declarations",
+            ));
         }
+        for (i, (binding, carry)) in bindings.into_iter().zip(result.carries).enumerate() {
+            binding.bind(&mut graph, i, carry)?;
+        }
+        let (graph, mut groups) = graph.finish_component()?.into_parts();
         let names = groups
             .iter()
             .map(|g| g.name.clone())
@@ -2385,7 +2411,7 @@ impl SequentialHybrid {
             ..DecoderAbi::default()
         };
         Ok(BuiltModel {
-            graph: graph.finish()?,
+            graph,
             decoder,
             source_bindings: self.sources.clone(),
             input_embedding: self.embedding.binding().clone(),
@@ -2436,14 +2462,8 @@ impl SequentialHybrid {
                     )?;
                     carries.push(Carry::Kv(KvValues { key, value }));
                 }
-                CarryKind::ShortConv { channels, history } => {
-                    let conv = super::decision::zero_tensor(
-                        &mut op,
-                        &[1, channels as i64, history as i64],
-                        DataType::Float32,
-                    )?;
-                    carries.push(Carry::ShortConv(conv));
-                }
+                CarryKind::ShortConv => carries.push(Carry::ShortConv(None)),
+                CarryKind::GatedDelta => carries.push(Carry::GatedDelta(None)),
                 CarryKind::Delta {
                     channels,
                     history,

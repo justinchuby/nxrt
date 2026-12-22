@@ -1,4 +1,4 @@
-//! Calibration (`docs/architecture/ORT2.md` §6.4): fill a
+//! Calibration: fill a
 //! [`PlacementCostModel`]'s rates from **hardware probes**, never from literals.
 //!
 //! The two probes that feed this live in `nxrt-bench`:

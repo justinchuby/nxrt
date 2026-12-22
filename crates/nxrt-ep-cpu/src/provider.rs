@@ -1,5 +1,5 @@
 //! The [`CpuExecutionProvider`]: a host execution provider backed by pure-Rust
-//! reference kernels (`docs/architecture/ORT2.md` §4.4).
+//! reference kernels.
 //!
 //! # Memory & safety invariants (ep-api safety review)
 //!
@@ -923,9 +923,6 @@ impl ExecutionProvider for CpuExecutionProvider {
     /// trait methods were deleted from `nxrt-ep-api`, so
     /// [`ExecutionProvider::supports_op`] is the only claim-time answer and a
     /// deferral cannot be reintroduced by overriding a default.
-    ///
-    /// The measured ORT gaps this EP still has to close are tracked in
-    /// `docs/performance/CPU_ACTIVATION_GAPS.md`.
     fn supports_op(
         &self,
         op: &Node,

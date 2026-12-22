@@ -2079,7 +2079,7 @@ fn gather_then_transpose_matches_reference() {
 }
 
 /// The shape-keyed kernel cache is populated once and reused on every run: hits
-/// grow while the compiled-entry count and miss count stay fixed (§11.1).
+/// grow while the compiled-entry count and miss count stay fixed.
 #[test]
 fn shape_keyed_cache_is_reused_across_runs() {
     let mut g = Graph::new();

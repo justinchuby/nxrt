@@ -1,6 +1,10 @@
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 //! Value-oriented modeling, with task-only named ports and source parameters.
-use crate::{MobiusError, Result, component::TensorBinding};
+use crate::{
+    MobiusError, Result,
+    component::TensorBinding,
+    functional::{self, SdpaLayout, SdpaOptions, SdpaScale},
+};
 use nxrt_ir::{
     AI_ONNX_DOMAIN, Attribute, DataType, Dim, Graph, Node, NodeId, Shape, SymbolConstraints,
     TARGET_ONNX_OPSET as ONNX_OPSET, TensorData, ValueId, WeightRef,
@@ -35,6 +39,11 @@ impl PartialEq for Value {
     }
 }
 impl Eq for Value {}
+impl Value {
+    pub(crate) fn in_graph(&self, origin: &Arc<()>) -> Option<ValueId> {
+        Arc::ptr_eq(&self.origin, origin).then_some(self.id)
+    }
+}
 /// Graph-independent original-source descriptor. Realize once per graph, not once per module call.
 #[derive(Clone, Debug)]
 pub struct Parameter(Arc<TensorBinding>);
@@ -45,16 +54,24 @@ impl Parameter {
     pub fn binding(&self) -> &TensorBinding {
         &self.0
     }
-    /// Unpacked storage has no decoding transform. Only redundant leading
-    /// singleton axes may differ from the semantic dimensions.
+    /// An unpacked logical view is an explicit row-major reshape, not a
+    /// decoding transform. The frontend selects that view before construction.
     pub(crate) fn validate_geometry(&self) -> Result<()> {
         let binding = self.binding();
-        if binding.packed_format.is_none()
-            && binding.storage_shape != binding.logical_shape
-            && !binding.has_redundant_storage_axes()
-        {
+        if binding.packed_format.is_none() && binding.storage_shape != binding.logical_shape {
+            let elements = |shape: &[usize]| {
+                shape
+                    .iter()
+                    .try_fold(1usize, |n, &axis| n.checked_mul(axis))
+            };
+            if let Some(extent) = elements(&binding.storage_shape)
+                && elements(&binding.logical_shape) == Some(extent)
+                && !binding.logical_shape.contains(&0)
+            {
+                return Ok(());
+            }
             return Err(invalid(format!(
-                "unpacked parameter {:?} declares storage shape {:?} but logical shape {:?}; use the actual source dimensions or only remove leading singleton axes",
+                "unpacked parameter {:?} declares storage shape {:?} but logical shape {:?}; use the actual dimensions or an explicit positive reshape with the same element count",
                 binding.name, binding.storage_shape, binding.logical_shape
             )));
         }
@@ -127,6 +144,7 @@ pub struct GraphBuilder {
     serial: usize,
     inline_bytes: usize,
     next_symbol: u32,
+    pub(crate) states: crate::state::Declarations,
 }
 impl GraphBuilder {
     pub fn new(limits: Limits) -> Self {
@@ -152,6 +170,7 @@ impl GraphBuilder {
             serial: 0,
             inline_bytes: 0,
             next_symbol: INFERENCE_FLOOR,
+            states: Default::default(),
         }
     }
     /// Set the logical ONNX graph name (`GraphProto.name`), e.g. the model identifier.
@@ -179,12 +198,15 @@ impl GraphBuilder {
         Ok(Dim::Symbolic(self.graph.intern_symbol(name)))
     }
     pub(crate) fn check(&self, value: &Value) -> Result<ValueId> {
-        if !Arc::ptr_eq(&self.origin, &value.origin) || self.graph.try_value(value.id).is_none() {
-            return Err(invalid(
+        value.in_graph(&self.origin).filter(|&id| self.graph.try_value(id).is_some()).ok_or_else(|| {
+            invalid(
                 "value belongs to a different graph; realize the module parameters in this task graph and pass its own inputs",
-            ));
-        }
-        Ok(value.id)
+            )
+        })
+    }
+
+    pub(crate) fn origin(&self) -> Arc<()> {
+        self.origin.clone()
     }
     fn handle(&self, id: ValueId) -> Value {
         Value {
@@ -192,7 +214,7 @@ impl GraphBuilder {
             id,
         }
     }
-    fn vacant(&self, name: &str) -> Result<()> {
+    pub(crate) fn vacant(&self, name: &str) -> Result<()> {
         if name.is_empty() || self.names.contains(name) {
             return Err(invalid(format!(
                 "port/source name {name:?} is empty or already defined; use one unique task ABI name"
@@ -265,6 +287,11 @@ impl GraphBuilder {
     pub fn ops(&mut self) -> OpBuilder<'_> {
         OpBuilder { builder: self }
     }
+
+    pub(crate) fn tensor_type(&self, value: &Value) -> Result<Option<&TypeInfo>> {
+        let id = self.check(value)?;
+        Ok(self.facts.get(&id).and_then(|v| v.type_info.as_ref()))
+    }
     fn auto_value(&mut self) -> ValueId {
         let name = loop {
             let name = format!("_mobius_v{}", self.serial);
@@ -336,7 +363,49 @@ impl GraphBuilder {
             }
         }
     }
-    pub fn finish(mut self) -> Result<Graph> {
+    pub(crate) fn state_dimension(&self, dim: Dim) -> Result<nxrt_metadata::TensorDimension> {
+        use nxrt_metadata::TensorDimension;
+        match dim {
+            Dim::Static(n) => i64::try_from(n)
+                .map(TensorDimension::Fixed)
+                .map_err(|_| invalid(format!("state dimension {n} exceeds int64"))),
+            Dim::Symbolic(id) => self
+                .graph
+                .symbol_constraints
+                .get(&id)
+                .and_then(|constraints| constraints.name.as_deref())
+                .map(|name| TensorDimension::Symbol(name.into()))
+                .ok_or_else(|| invalid("state port requires a named dimension from this builder")),
+        }
+    }
+
+    pub(crate) fn require_state_output(&self, value: &Value) -> Result<()> {
+        let id = self.check(value)?;
+        if self.graph.value(id).producer().is_none() || self.graph.outputs().contains(&id) {
+            return Err(invalid(
+                "state successor must have a distinct, unbound producer; bind it once before exposing any additional outputs",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<Graph> {
+        if !self.states.is_empty() {
+            return Err(invalid(
+                "this graph declares state; use finish_component to retain its feedback bindings",
+            ));
+        }
+        self.finish_graph()
+    }
+
+    pub(crate) fn parameter_requirements(&self) -> BTreeMap<ValueId, TensorBinding> {
+        self.parameters
+            .values()
+            .map(|(binding, id)| (*id, binding.clone()))
+            .collect()
+    }
+
+    pub(crate) fn finish_graph(mut self) -> Result<Graph> {
         if self.graph.outputs().is_empty() {
             return Err(invalid(
                 "task has no output ports; bind the actual outputs before finish",
@@ -385,8 +454,32 @@ impl GraphBuilder {
 }
 
 pub struct OpBuilder<'a> {
-    builder: &'a mut GraphBuilder,
+    pub(crate) builder: &'a mut GraphBuilder,
 }
+
+impl crate::functional::EmbeddingOps for OpBuilder<'_> {
+    type Value = Value;
+
+    fn embedding_facts(&self, value: &Value) -> Result<(Option<usize>, Option<DataType>)> {
+        let id = self.builder.check(value)?;
+        let facts = self.builder.facts.get(&id);
+        Ok((
+            facts.and_then(|io| io.type_info.as_ref().map(TypeInfo::rank)),
+            facts
+                .and_then(NodeIo::tensor_dtype)
+                .filter(|&dtype| dtype != DataType::Undefined),
+        ))
+    }
+
+    fn embedding_gather(&mut self, table: &Value, indices: &Value, axis: i64) -> Result<Value> {
+        self.onnx(
+            "Gather",
+            &[table.into(), indices.into()],
+            &[("axis", Attribute::Int(axis))],
+        )
+    }
+}
+
 impl OpBuilder<'_> {
     /// Look up or emit a pure, deterministic pair of graph values anchored on
     /// `input` and keyed by `key` (which must encode every additional parameter
@@ -854,12 +947,7 @@ impl OpBuilder<'_> {
         (upstream_id, Some(rewritten), dead_candidate)
     }
     pub fn type_info(&self, value: &Value) -> Result<Option<&TypeInfo>> {
-        let id = self.builder.check(value)?;
-        Ok(self
-            .builder
-            .facts
-            .get(&id)
-            .and_then(|v| v.type_info.as_ref()))
+        self.builder.tensor_type(value)
     }
     pub fn parameter(&mut self, parameter: &Parameter) -> Result<Value> {
         let t = parameter.binding();
@@ -948,9 +1036,19 @@ impl OpBuilder<'_> {
     }
     pub fn op_multi(
         &mut self,
+        operator: Operator<'_>,
+        inputs: &[Input<'_>],
+        attributes: &[(&str, Attribute)],
+    ) -> Result<Vec<Value>> {
+        self.emit_outputs(operator, inputs, attributes, false)
+    }
+
+    fn emit_outputs(
+        &mut self,
         mut operator: Operator<'_>,
         inputs: &[Input<'_>],
         attributes: &[(&str, Attribute)],
+        omit_first: bool,
     ) -> Result<Vec<Value>> {
         if matches!(operator.domain, "" | AI_ONNX_DOMAIN) {
             if operator.version != ONNX_OPSET {
@@ -1001,7 +1099,8 @@ impl OpBuilder<'_> {
             )));
         }
         let mut reshape_override: Option<(ValueId, Option<Vec<i64>>, Option<NodeId>)> = None;
-        if operator.domain.is_empty()
+        if !omit_first
+            && operator.domain.is_empty()
             && operator.name == "Reshape"
             && operator.outputs == 1
             && inputs.len() == 2
@@ -1052,11 +1151,11 @@ impl OpBuilder<'_> {
             }
         }
         let dead_prev_reshape = reshape_override.as_ref().and_then(|(_, _, dead)| *dead);
-        let mut node = Node::new(
-            NodeId(0),
-            operator.name,
-            vec![],
-            (0..operator.outputs).map(|i| ValueId(i as u32)).collect(),
+        let mut node = Node::new(NodeId(0), operator.name, vec![], Vec::new());
+        node.set_outputs(
+            (0..operator.outputs)
+                .map(|i| (!omit_first || i != 0).then_some(ValueId(i as u32)))
+                .collect(),
         );
         node.set_domain(operator.domain);
         node.version = Some(i64::try_from(operator.version).map_err(|_| {
@@ -1180,7 +1279,11 @@ impl OpBuilder<'_> {
         );
         let mut handles = vec![];
         node.set_outputs(Vec::new());
-        for facts in inferred {
+        for (index, facts) in inferred.into_iter().enumerate() {
+            if omit_first && index == 0 {
+                node.push_output(None);
+                continue;
+            }
             let id = self.builder.auto_value();
             self.builder.facts.insert(id, facts);
             node.push_output(Some(id));
@@ -1225,6 +1328,26 @@ impl OpBuilder<'_> {
             attributes,
         )
     }
+
+    pub(crate) fn onnx_without_first_output(
+        &mut self,
+        name: &str,
+        outputs: usize,
+        inputs: &[Input<'_>],
+        attributes: &[(&str, Attribute)],
+    ) -> Result<Vec<Value>> {
+        self.emit_outputs(
+            Operator {
+                domain: "",
+                name,
+                version: ONNX_OPSET,
+                outputs,
+            },
+            inputs,
+            attributes,
+            true,
+        )
+    }
     pub fn unary(&mut self, name: &str, x: &Value) -> Result<Value> {
         self.op(Operator::onnx(name), &[x.into()], &[])
     }
@@ -1267,14 +1390,21 @@ impl OpBuilder<'_> {
         heads: i64,
         scale: Option<f32>,
     ) -> Result<Value> {
-        let mut attrs = vec![
-            ("q_num_heads", Attribute::Int(heads)),
-            ("kv_num_heads", Attribute::Int(heads)),
-        ];
-        if let Some(scale) = scale {
-            attrs.push(("scale", Attribute::Float(scale)));
-        }
-        self.onnx("Attention", &[q.into(), k.into(), v.into()], &attrs)
+        functional::sdpa(
+            self,
+            q,
+            k,
+            v,
+            SdpaOptions {
+                layout: SdpaLayout::Packed {
+                    query_heads: heads,
+                    kv_heads: heads,
+                },
+                mask: None,
+                scale: scale.map(SdpaScale::new).transpose()?,
+                right_aligned_causal: None,
+            },
+        )
     }
     pub fn matmul(&mut self, x: &Value, y: &Value) -> Result<Value> {
         self.op(Operator::onnx("MatMul"), &[x.into(), y.into()], &[])
@@ -1342,9 +1472,46 @@ mod tests {
         builder.output("y", &y)?;
         let graph = builder.finish()?;
         assert_eq!(graph.ir_version, None);
-        let model = nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(&graph))?;
+        let model = nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(&graph)).unwrap();
         assert_eq!(model.ir_version, 14);
         assert_eq!(graph.opset_import(""), Some(29));
+        Ok(())
+    }
+
+    #[test]
+    fn unpacked_linear_uses_the_declared_view_without_changing_original_storage() -> Result<()> {
+        let binding = |logical_shape| TensorBinding {
+            name: "original_rows".into(),
+            storage_dtype: DataType::Float32,
+            storage_shape: vec![1, 2, 3],
+            logical_shape,
+            packed_format: None,
+        };
+        let linear =
+            crate::nn::Linear::new(Parameter::new(binding(vec![3, 2])), None, DataType::Float32)?;
+        let mut builder = builder();
+        let input = builder.input("x", DataType::Float32, vec![1.into(), 2.into()])?;
+        let output = linear.forward(&mut builder.ops(), input)?;
+        builder.output("y", &output)?;
+        let graph = builder.finish()?;
+        let weight = graph
+            .initializers()
+            .iter()
+            .find_map(|(&id, weight)| {
+                (graph.value(id).name.as_deref() == Some("original_rows")).then_some(weight)
+            })
+            .expect("original keyed initializer");
+        assert_eq!(weight.dims(), [1, 2, 3]);
+        assert!(matches!(weight, WeightRef::Unresolved { .. }));
+        assert_eq!(
+            graph.value(graph.outputs()[0]).shape(),
+            &[1.into(), 3.into()]
+        );
+
+        assert!(matches!(
+            crate::nn::Linear::new(Parameter::new(binding(vec![3, 3])), None, DataType::Float32),
+            Err(error) if error.to_string().contains("same element count")
+        ));
         Ok(())
     }
 

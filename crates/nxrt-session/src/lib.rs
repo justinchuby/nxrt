@@ -1,7 +1,7 @@
 //! # `nxrt-session`
 //!
-//! The user-facing session and inference API for the ORT 2.0 runtime
-//! (see `docs/architecture/ORT2.md` §20). Design goal: **zero-config by default** — the user
+//! The user-facing session and inference API for the ORT 2.0 runtime.
+//! Design goal: **zero-config by default** — the user
 //! never has to know what an execution provider is; the runtime auto-detects
 //! hardware and picks a strategy.
 //!
@@ -682,7 +682,7 @@ mod error {
 
 use error::Result;
 
-/// Metadata describing a model input or output (§20.2).
+/// Metadata describing a model input or output.
 #[derive(Clone, Debug)]
 pub struct IoMeta {
     pub name: String,
@@ -690,7 +690,7 @@ pub struct IoMeta {
     pub shape: Shape,
 }
 
-/// Intent-based device preference (§20.4). The runtime maps this to concrete
+/// Intent-based device preference. The runtime maps this to concrete
 /// EPs during `build`.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -706,7 +706,7 @@ pub enum DevicePreference {
     Explicit { device_type: DeviceType, index: u32 },
 }
 
-/// A shape to pre-compile kernels for at session init (§11.3).
+/// A shape to pre-compile kernels for at session init.
 #[derive(Clone, Debug)]
 pub struct WarmupShape {
     pub input_name: String,
@@ -910,7 +910,7 @@ impl Default for ExecutionPolicy {
     }
 }
 
-/// Builder for advanced session configuration (§20.6).
+/// Builder for advanced session configuration.
 #[derive(Default)]
 pub struct SessionBuilder {
     dimension_overrides: Vec<(String, usize, usize)>,
@@ -1208,7 +1208,7 @@ impl SessionBuilder {
     /// |-------------------------|------------------------------|----------|--------|
     /// | `"optimization"`        | `"none"`, `"basic"`, `"all"` | `"all"`  | Graph optimization level (see [`OptimizationLevel`]). |
     /// | `"opset_conversion"`    | `"auto"`, `"strict"`, `"none"` | `"auto"` | Upgrade `ai.onnx` to opset 29 and `ai.onnx.ml` to opset 5 when proven compatible. |
-    /// | `"ep.context_enable"`   | `"0"`/`"1"`/`"false"`/`"true"` | `"0"`  | Dump a `*_ctx.onnx` EPContext model after compile (§21.4 / §55.4). |
+    /// | `"ep.context_enable"`   | `"0"`/`"1"`/`"false"`/`"true"` | `"0"`  | Dump a `*_ctx.onnx` EPContext model after compile. |
     /// | `"ep.context_file_path"`| any path                     | `<orig>_ctx.onnx` | Output path for the generated context model. |
     /// | `"ep.context_embed_mode"`| `"0"` (external) / `"1"` (embed) | `"1"` | How the compiled blob is stored in each EPContext node. |
     ///
@@ -1228,7 +1228,7 @@ impl SessionBuilder {
     /// Parse every set session option in a single pass, rejecting any unknown
     /// key or unparseable value up front (no silent compat shim — an
     /// unrecognized key is a typo, never a no-op). Returns the resolved
-    /// [`OptimizationLevel`] and the EPContext dump config (§21.4 / §55.5)
+    /// [`OptimizationLevel`] and the EPContext dump config
     /// driven by the `ep.context_*` keys.
     ///
     /// # Recognized keys
@@ -1381,7 +1381,7 @@ impl SessionBuilder {
             }
             Some(ModelSource::Path(path)) => {
                 // The EPContext load path resolves `embed_mode=0` external blob
-                // paths relative to the model file's directory (§55.3), so
+                // paths relative to the model file's directory, so
                 // retain it (same base dir the loader used for external data).
                 let model_dir = path
                     .parent()
@@ -2013,7 +2013,7 @@ fn model_metadata_from_bytes(
     })
 }
 
-/// Parse a boolean-ish session-option value (§21.4). Accepts `1`/`0` and
+/// Parse a boolean-ish session-option value. Accepts `1`/`0` and
 /// `true`/`false` (case-insensitive), mirroring how ORT's C API treats its
 /// `int`-typed `ep.context_enable` flag while also allowing the textual form.
 /// Any other value is a typo, surfaced as [`SessionError::InvalidOption`].
@@ -2029,7 +2029,7 @@ fn parse_bool_option(key: &str, value: &str) -> Result<bool> {
     }
 }
 
-/// Parse the `ep.context_embed_mode` option (§21.4): `0` = external sidecar
+/// Parse the `ep.context_embed_mode` option: `0` = external sidecar
 /// file, `1` = embed the blob inline. Any other value is rejected with
 /// [`SessionError::InvalidOption`] (mirroring [`OptimizationLevel::parse`]'s
 /// fail-closed rejection rather than silently clamping).
@@ -2484,7 +2484,7 @@ impl Drop for BlockQuantizedMoeTrafficObserver<'_> {
     }
 }
 
-/// A loaded model ready to run inference (§20.2).
+/// A loaded model ready to run inference.
 /// Loaded, executable inference session.
 ///
 /// Executor artifact authority is private to the native runtime and cannot be
@@ -2520,8 +2520,8 @@ pub struct InferenceSession {
     /// M=1 decode graph. `None` (the default) for every non-MTP session, so an
     /// ordinary session has no sibling heap backing or header grant.
     verify_exec: Option<sibling_storage::OwnedSibling>,
-    /// EPContext dump config parsed from the `ep.context_*` session options
-    /// (§21.4). Drives [`InferenceSession::export_ep_context`]; disabled by
+    /// EPContext dump config parsed from the `ep.context_*` session options.
+    /// Drives [`InferenceSession::export_ep_context`]; disabled by
     /// default so an ordinary session never touches the dump path.
     ep_context_config: EpContextDumpConfig,
     sibling_storage: Option<SiblingStoragePolicy>,
@@ -2781,7 +2781,7 @@ impl InferenceSession {
             }
             (inputs, outputs)
         };
-        // EPContext consume path (§55.3): restore any pre-compiled EP contexts
+        // EPContext consume path: restore any pre-compiled EP contexts
         // before building the executor. Dispatch is a pure `source`-key lookup
         // over the session's selected EP, so a model carrying EPContext nodes
         // for an unloaded compiled EP fails with a clear `NoEpForContext`. The
@@ -3134,7 +3134,7 @@ impl InferenceSession {
     }
 
     /// Lazily build the decode-specialized inlined-body sibling executor
-    /// (Inc-1b PR-2, `cohaagen-27b-inc1b-design.md` §1). Idempotent: a second
+    /// (Inc-1b PR-2). Idempotent: a second
     /// call is a no-op. Returns `true` when a decode-inline plan is now
     /// available (the model is on the hybrid single-trip recurrent `Scan`
     /// path), or `false` when the model has no such `Scan` and the caller must
@@ -3163,7 +3163,7 @@ impl InferenceSession {
     /// Run one decode step through the decode-inline sibling executor (eager),
     /// binding the identical persistent device buffers `bindings` supplies so
     /// recurrent-state continuity across the prefill→decode boundary is
-    /// preserved (design §3). Only valid for a **single-trip** (scan-axis
+    /// preserved. Only valid for a **single-trip** (scan-axis
     /// extent 1) decode step: the caller must route any extent≠1 step to
     /// [`Self::run_with_device_bindings`] (the main exec) instead — the
     /// decode-inline graph is specialized to one iteration and would otherwise
@@ -3708,7 +3708,7 @@ impl InferenceSession {
         &self.model_metadata
     }
 
-    /// Kernel-cache statistics (§11.1); useful to observe warmup/run reuse.
+    /// Kernel-cache statistics; useful to observe warmup/run reuse.
     pub fn cache_stats(&self) -> CacheStats {
         self.exec.core().cache_stats()
     }
@@ -3719,8 +3719,8 @@ impl InferenceSession {
         self.exec.core().control_flow_stats()
     }
 
-    /// Pre-compile kernels for common shapes to avoid first-inference latency
-    /// (§11.3). Phase-1 minimal: the compiled plan's shapes already key the
+    /// Pre-compile kernels for common shapes to avoid first-inference latency.
+    /// Phase-1 minimal: the compiled plan's shapes already key the
     /// cache, so this repopulates it for the plan; `shapes` are validated to
     /// name real inputs.
     pub fn warmup(&mut self, shapes: &[WarmupShape]) -> Result<()> {
@@ -3735,7 +3735,7 @@ impl InferenceSession {
     }
 
     /// The EPContext dump configuration parsed from the `ep.context_*` session
-    /// options (§21.4). Disabled by default.
+    /// options. Disabled by default.
     pub fn ep_context_config(&self) -> &EpContextDumpConfig {
         &self.ep_context_config
     }
@@ -3760,7 +3760,7 @@ impl InferenceSession {
     }
 
     /// Export a `com.microsoft::EPContext` context-cache model for this session
-    /// (§55.4 dump path), driven by the `ep.context_*` session options
+    /// (dump path), driven by the `ep.context_*` session options
     /// ([`Self::ep_context_config`]).
     ///
     /// `orig_path` is the source model path the default output location
@@ -3771,7 +3771,7 @@ impl InferenceSession {
     /// [`save_context`](nxrt_ep_api::ExecutionProvider::save_context) and
     /// the `source` key via
     /// [`context_source_keys`](nxrt_ep_api::ExecutionProvider::context_source_keys)
-    /// (§55.6 — nothing is hardcoded).
+    /// (nothing is hardcoded).
     ///
     /// When `ep.context_enable` is `false` (the default) this is a **no-op**: no
     /// EP `save_context` is called and no files are written; it returns the path
@@ -3799,7 +3799,7 @@ impl InferenceSession {
     }
 }
 
-/// Load a model. Auto-detects the best available hardware (§20.2).
+/// Load a model. Auto-detects the best available hardware.
 ///
 /// This is the primary entry point — no configuration required.
 pub fn load(path: impl AsRef<Path>) -> Result<InferenceSession> {
@@ -4190,12 +4190,12 @@ mod device_binding_tests {
         assert_eq!(replay_b, values_b.to_vec());
     }
 
-    /// Inc-1b PR-3 capture-engagement (design §4 / Harry #588 rec #2, #3): the
+    /// Inc-1b PR-3 capture-engagement (Harry #588 rec #2, #3): the
     /// decode-inline sibling folds its inlined body ops into a captured device
     /// graph (`decode_inline_captured_graph_segment_count() >= 1`) while staying
     /// byte-exact with the eager sibling run — and the shared-EP invalidation path
     /// (`reset_decode_inline_device_graph`) drops that graph cleanly. Distinct
-    /// (non-aliased) present/past bindings per design §3, so each run is idempotent
+    /// (non-aliased) present/past bindings, so each run is idempotent
     /// for a fixed input and the eager vs captured comparison is exact.
     #[cfg(feature = "cuda")]
     #[test]
@@ -4699,7 +4699,7 @@ mod option_tests {
         );
     }
 
-    // ── EPContext dump options (§21.4 / §55.5) ────────────────────────────────
+    // ── EPContext dump options ──────────────────────────────────────────────
 
     #[test]
     fn ep_context_defaults_to_disabled() {

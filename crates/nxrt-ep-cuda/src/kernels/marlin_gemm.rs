@@ -7,8 +7,8 @@
 //! CUDA-core tiled GEMM with fp32 accumulation (`gemm_f16_tiled`). That fallback
 //! (a) leaves the tensor cores idle, producing the ~67 ms M=1→M=2 latency cliff,
 //! and (b) is not advertised as CUDA-graph capture-safe, which blocks
-//! speculative-decode capture (see `docs/research/speculative-capture-feasibility.md`,
-//! #957). This module provides a Marlin-style fused kernel that runs the int4
+//! speculative-decode capture (#957). This module provides a Marlin-style fused
+//! kernel that runs the int4
 //! GEMM on the SM80+ tensor cores with a **static launch grid** (capture-safe by
 //! construction) while reusing the packed weights across the M query rows.
 //!

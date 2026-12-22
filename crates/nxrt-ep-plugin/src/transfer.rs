@@ -630,8 +630,7 @@ unsafe extern "C" fn transfer_full_copy_tensors(
             // the process spins inside `cuMemcpyHtoD_v2` and never returns.
             //
             // An unreported capability must degrade to its most conservative
-            // reading, never its most convenient one (see the EP capability rules
-            // in docs/memory/MEMORY_MANAGEMENT_MODEL_DESIGN.md). Here the
+            // reading, never its most convenient one (an EP capability rule). Here the
             // conservative reading is "refuse", because guessing wrong is not a
             // slow path, it is an unbounded one.
             if src_mem_device.is_null() {

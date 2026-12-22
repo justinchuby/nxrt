@@ -1,4 +1,4 @@
-//! Transactional ONNX opset conversion (ONNX_RS §10).
+//! Transactional ONNX opset conversion.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 

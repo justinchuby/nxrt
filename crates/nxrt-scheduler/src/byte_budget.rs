@@ -1,4 +1,4 @@
-//! Global cross-session KV byte budget (DESIGN.md §26.4 / §26.11).
+//! Global cross-session KV byte budget.
 //!
 //! The per-scheduler `max_total_tokens` gate (see [`crate::SchedulerConfig`])
 //! bounds one scheduler instance in *tokens*. It cannot express the machine-level
@@ -9,13 +9,13 @@
 //! accounting primitive that tracks live KV **bytes** against a dynamic ceiling
 //! and is **shared across sessions/models** (clone the handle; every clone
 //! observes the same running total). Bytes are authoritative and pages/tokens
-//! are derived (DESIGN.md §26.11), so this type speaks only in bytes and stays
+//! are derived, so this type speaks only in bytes and stays
 //! model-, vendor-, and EP-agnostic (RULES.md #2): the caller converts its own
 //! token footprint into bytes via a per-model `bytes_per_token` cost.
 //!
 //! The ceiling is reconfigurable live ([`ByteBudget::reconfigure`]) so a governor
 //! can turn the limit down while another workload needs the device and back up
-//! afterwards, exactly as DESIGN.md §26.11.2 describes.
+//! afterwards.
 
 use std::sync::{Arc, Mutex};
 
@@ -75,7 +75,7 @@ pub struct ReconfigureOutcome {
     pub used: u64,
     /// Bytes by which live usage exceeds the new ceiling, if the limit was
     /// lowered below current usage. Non-zero means the caller must drive its
-    /// eviction tiers (DESIGN.md §26.11.2) until this many bytes are released.
+    /// eviction tiers until this many bytes are released.
     pub overage: u64,
 }
 
@@ -234,7 +234,7 @@ impl ByteBudget {
         state.used = state.used.saturating_sub(bytes);
     }
 
-    /// Replace the ceiling live (DESIGN.md §26.11.2).
+    /// Replace the ceiling live.
     ///
     /// Never evicts on its own — it reports how far usage now exceeds the ceiling
     /// via [`ReconfigureOutcome::overage`] so the caller can drive eviction. New

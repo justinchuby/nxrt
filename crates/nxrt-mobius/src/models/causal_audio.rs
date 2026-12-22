@@ -1,81 +1,84 @@
 //! Streaming convolutional downsampler, hybrid causal encoder and connector.
 //! Graph state is explicit; PCM analysis and utterance boundaries belong to the task.
-use super::{
-    causal_stack::BoundLayers,
-    lfm3::Layer,
-    state_ports::{PortMode, group, port},
-};
+use super::{causal_stack::BoundLayers, lfm3::Layer};
 use crate::{
     Result,
-    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
-    component::GraphArtifact,
+    builder::{GraphBuilder, Limits, Module, OpBuilder, Parameter, Value},
+    component::ComponentArtifact,
+    functional,
     nn::{self, LayerNorm, Linear, Mlp, RmsNorm},
+    state::StateNames,
 };
-use nxrt_ir::{Attribute, DataType};
-use nxrt_metadata::DecoderStateGroup;
+use nxrt_ir::DataType;
 
-pub(crate) struct SpatialConv {
-    pub(crate) weight: Parameter,
-    pub(crate) bias: Parameter,
-    pub(crate) channels: usize,
-    pub(crate) input_channels: usize,
-    pub(crate) frequency: usize,
-    pub(crate) kernel: [usize; 2],
-    pub(crate) stride: usize,
-    pub(crate) groups: usize,
+pub struct SpatialConv {
+    pub weight: Parameter,
+    pub bias: Parameter,
+    pub channels: usize,
+    pub input_channels: usize,
+    pub frequency: usize,
+    pub kernel: [usize; 2],
+    pub stride: usize,
+    pub groups: usize,
 }
 
 impl SpatialConv {
     fn conv(&self, op: &mut OpBuilder<'_>, x: Value, stride: usize) -> Result<Value> {
+        let onnx_int = |field, n| {
+            i64::try_from(n).map_err(|_| {
+                crate::MobiusError::InvalidArgument(format!(
+                    "audio downsample {field}={n} exceeds int64; supply geometry within the ONNX int64 range"
+                ))
+            })
+        };
+        let stride = onnx_int("stride", stride)?;
+        let groups = onnx_int("groups", self.groups)?;
+        let channels = onnx_int("channels", self.channels)?;
         let weight = nn::read_parameter(op, &self.weight, DataType::Float32)?;
         let bias = nn::read_parameter(op, &self.bias, DataType::Float32)?;
-        let bias = op.reshape_to(&bias, &[self.channels as i64])?;
-        op.onnx(
-            "Conv",
-            &[(&x).into(), (&weight).into(), (&bias).into()],
-            &[
-                ("group", Attribute::Int(self.groups as i64)),
-                ("strides", Attribute::Ints(vec![stride as i64; 2])),
-                (
-                    "pads",
-                    Attribute::Ints(if stride == 1 {
-                        vec![0; 4]
-                    } else {
-                        vec![
-                            (self.kernel[0] / 2) as i64,
-                            0,
-                            (self.kernel[0] / 2) as i64,
-                            (stride - 1) as i64,
-                        ]
-                    }),
-                ),
-            ],
+        let bias = op.reshape_to(&bias, &[channels])?;
+        let (pads_begin, pads_end) = if stride > 1 {
+            let frequency_pad = onnx_int("frequency padding", self.kernel[0] / 2)?;
+            ([frequency_pad, 0], [frequency_pad, stride - 1])
+        } else {
+            ([0, 0], [0, 0])
+        };
+        functional::conv(
+            op,
+            &x,
+            &weight,
+            Some(&bias),
+            functional::ConvGeometry {
+                strides: &[stride; 2],
+                dilations: &[1; 2],
+                pads_begin: &pads_begin,
+                pads_end: &pads_end,
+                groups,
+            },
         )
     }
 }
 
-pub(crate) struct Downsample {
-    pub(crate) spatial: SpatialConv,
-    pub(crate) pointwise: Option<SpatialConv>,
+pub struct Downsample {
+    pub spatial: SpatialConv,
+    pub pointwise: Option<SpatialConv>,
 }
 
-pub(crate) struct CausalAudio {
-    pub(crate) mel_bins: usize,
-    pub(crate) hidden: usize,
-    pub(crate) projected: usize,
-    pub(crate) downsample: Vec<Downsample>,
-    pub(crate) downsample_output: Linear,
-    pub(crate) layers: Vec<Layer>,
-    pub(crate) final_norm: RmsNorm,
-    pub(crate) connector_norm: LayerNorm,
-    pub(crate) connector: Mlp,
-    pub(crate) sources: Vec<crate::component::TensorBinding>,
+pub struct CausalAudio {
+    pub mel_bins: usize,
+    pub hidden: usize,
+    pub projected: usize,
+    pub downsample: Vec<Downsample>,
+    pub downsample_output: Linear,
+    pub layers: Vec<Layer>,
+    pub final_norm: RmsNorm,
+    pub connector_norm: LayerNorm,
+    pub connector: Mlp,
 }
 
 /// Complete executable component and its session-state ports, not a decoder ABI.
 pub struct BuiltCausalAudio {
-    pub artifact: GraphArtifact,
-    pub state_groups: Vec<DecoderStateGroup>,
+    pub artifact: ComponentArtifact,
     pub mel_bins: usize,
     pub projected_width: usize,
     /// Non-final calls contain a multiple of this many mel frames. The task
@@ -84,7 +87,7 @@ pub struct BuiltCausalAudio {
 }
 
 impl CausalAudio {
-    pub(crate) fn build(&self, limits: Limits) -> Result<BuiltCausalAudio> {
+    pub fn build(&self, limits: Limits) -> Result<BuiltCausalAudio> {
         let mut graph = GraphBuilder::new(limits);
         let frames = graph.symbol("mel_frames")?;
         let tokens = graph.symbol("audio_tokens")?;
@@ -95,25 +98,21 @@ impl CausalAudio {
         )?;
         let positions = graph.input("position_ids", DataType::Int64, vec![1.into(), tokens])?;
         let mut downsample_states = Vec::new();
-        let mut groups = Vec::new();
         for (i, stage) in self.downsample.iter().enumerate() {
             let spatial = &stage.spatial;
-            let shape = [
-                1,
-                spatial.input_channels as i64,
-                spatial.frequency as i64,
-                (spatial.kernel[1] - spatial.stride) as i64,
-            ];
-            let (value, p) = port(
-                &mut graph,
+            let state = graph.audio_downsample_history_input(
+                StateNames {
+                    group: &format!("audio.downsample.{i}"),
+                    input: &format!("past_state.{i}.downsample"),
+                    output: &format!("present_state.{i}.downsample"),
+                },
                 i,
-                "downsample",
-                &shape,
-                DataType::Float32,
-                PortMode::Fixed(0),
+                spatial.input_channels,
+                spatial.frequency,
+                spatial.kernel[1],
+                spatial.stride,
             )?;
-            groups.push(group(format!("audio.downsample.{i}"), vec![p], false));
-            downsample_states.push(value);
+            downsample_states.push(state);
         }
         let layers = BoundLayers::bind(
             &mut graph,
@@ -125,30 +124,15 @@ impl CausalAudio {
         let mut op = graph.ops();
         let mut x = mel;
         let mut outputs = Vec::new();
-        for ((stage, past), g) in self.downsample.iter().zip(downsample_states).zip(&groups) {
+        for (stage, past) in self.downsample.iter().zip(downsample_states) {
             let spatial = &stage.spatial;
-            x = op.onnx(
-                "Concat",
-                &[(&past).into(), (&x).into()],
-                &[("axis", Attribute::Int(3))],
-            )?;
-            let history = spatial.kernel[1] - spatial.stride;
-            let next = op.onnx(
-                "Slice",
-                &[
-                    (&x).into(),
-                    Input::Ints(&[-(history as i64)]),
-                    Input::Ints(&[i64::MAX]),
-                    Input::Ints(&[3]),
-                ],
-                &[],
-            )?;
-            outputs.push((g.ports[0].output.clone(), next));
-            x = spatial.conv(&mut op, x, spatial.stride)?;
+            let (combined, next) = op.audio_downsample_history(&past, &x)?;
+            outputs.push((past, next));
+            x = spatial.conv(&mut op, combined, spatial.stride)?;
             if let Some(pointwise) = &stage.pointwise {
                 x = pointwise.conv(&mut op, x, 1)?;
             }
-            x = op.unary("Swish", &x)?;
+            x = functional::silu(&mut op, &x)?;
         }
         // The source projection validates channels * frequency. Only the
         // time extent varies between streamed chunks.
@@ -156,27 +140,22 @@ impl CausalAudio {
         x = op.reshape_to(&x, &[1, features, -1])?;
         x = op.transpose(&x, &[0, 2, 1])?;
         x = self.downsample_output.forward(&mut op, x)?;
-        let (encoded, present, layer_groups) = layers.forward(&mut op, x, &positions)?;
+        let (encoded, layer_states) = layers.forward(&mut op, x, &positions)?;
         x = encoded;
-        outputs.extend(present);
-        groups.extend(layer_groups);
         x = self.final_norm.forward(&mut op, x)?;
         x = self.connector_norm.forward(&mut op, x)?;
         x = self.connector.forward(&mut op, x)?;
         graph.output("inputs_embeds", &x)?;
-        for (name, value) in outputs {
-            graph.output(&name, &value)?;
+        for (past, next) in outputs {
+            graph.audio_downsample_history_output(&past, &next)?;
         }
-        let names: std::collections::BTreeSet<_> = groups.iter().map(|g| g.name.clone()).collect();
-        for g in &mut groups {
-            g.capabilities.cascade = names.iter().filter(|n| **n != g.name).cloned().collect();
+        for state in layer_states {
+            state.bind(&mut graph)?;
         }
+        let mut artifact = graph.finish_component()?;
+        artifact.cascade_local_state_groups();
         Ok(BuiltCausalAudio {
-            artifact: GraphArtifact {
-                graph: graph.finish()?,
-                source_bindings: self.sources.clone(),
-            },
-            state_groups: groups,
+            artifact,
             mel_bins: self.mel_bins,
             projected_width: self.projected,
             frame_alignment: self.downsample.iter().map(|s| s.spatial.stride).product(),

@@ -1,9 +1,8 @@
-//! Owned model type and ergonomic model I/O (ONNX_RS §3 / §4).
+//! Owned model type and ergonomic model I/O.
 //!
 //! `onnx-std` deliberately does **not** own an IR: the graph, node, value, tensor
-//! and weight types all come from the shared [`nxrt_ir`] crate
-//! (ONNX_RS §4.1 "Shared Crate"), and the protobuf parse/encode stack is reused
-//! from [`nxrt_loader`] (ONNX_RS §3.4 "Built-in: Protobuf Format").
+//! and weight types all come from the shared [`nxrt_ir`] crate,
+//! and the protobuf parse/encode stack is reused from [`nxrt_loader`].
 //!
 //! What this module adds is an *owned, self-contained* [`Model`] — the loader's
 //! [`nxrt_loader::Model`] only borrows a `Graph`, which is awkward to
@@ -268,7 +267,7 @@ impl Model {
         }
     }
 
-    /// Render this model as a human-readable textual dump (ONNX_RS §5).
+    /// Render this model as a human-readable textual dump.
     pub fn to_text(&self) -> String {
         text::to_text(self)
     }
@@ -578,23 +577,23 @@ impl Model {
         }
     }
 
-    /// Render this model as text with explicit [`PrintOptions`] (ONNX_RS §5.4).
+    /// Render this model as text with explicit [`PrintOptions`].
     pub fn to_text_with(&self, opts: &PrintOptions) -> String {
         text::to_text_with(self, opts)
     }
 
-    /// Parse a model previously rendered in the textual format (ONNX_RS §5.4).
+    /// Parse a model previously rendered in the textual format.
     pub fn from_text(source: &str) -> Result<Self> {
         text::from_text(source)
     }
 
-    /// Validate this model with the default [`OnnxChecker`] (ONNX_RS §8).
+    /// Validate this model with the default [`OnnxChecker`].
     pub fn validate(&self) -> ValidationResult {
         OnnxChecker::new().check(self)
     }
 }
 
-/// Load an ONNX model from a `.onnx` protobuf file (ONNX_RS §3.4).
+/// Load an ONNX model from a `.onnx` protobuf file.
 ///
 /// This reuses the source-preserving loader (parse → build IR → resolve
 /// weights, without shape inference or function lowering) and decodes the model-level metadata
@@ -618,7 +617,7 @@ pub fn load_model(path: impl AsRef<Path>) -> Result<Model> {
     })
 }
 
-/// Save a [`Model`] to a `.onnx` protobuf file (ONNX_RS §3.4).
+/// Save a [`Model`] to a `.onnx` protobuf file.
 ///
 /// Models loaded from protobuf or a textual protobuf codec preserve and write
 /// their complete source proto. Programmatically-built models serialize the

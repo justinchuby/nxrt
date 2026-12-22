@@ -1,5 +1,5 @@
 //! The mutable graph model: node/value arenas, edge-consistent mutation,
-//! topological ordering, and validation (see `docs/architecture/ORT2.md` §3.3 and §3.5).
+//! topological ordering, and validation.
 
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
@@ -618,7 +618,7 @@ impl Graph {
     }
 
     /// Intern a symbolic dimension by protobuf dim-param name: repeated names
-    /// resolve to the same [`SymbolId`] (graph-construction invariant §3.5.4).
+    /// resolve to the same [`SymbolId`] (a graph-construction invariant).
     pub fn intern_symbol(&mut self, name: &str) -> SymbolId {
         if let Some(id) = self.symbol_names.get(name) {
             return *id;
@@ -971,7 +971,7 @@ impl Graph {
     /// All nodes that lie on a path between `inputs` and `outputs`.
     ///
     /// Walks backwards from `outputs` via producer edges, stopping at any value
-    /// in `inputs`. Used to extract subgraphs for EP capability claims (§3.4).
+    /// in `inputs`. Used to extract subgraphs for EP capability claims.
     pub fn nodes_between(&self, inputs: &[ValueId], outputs: &[ValueId]) -> Vec<NodeId> {
         let boundary: HashSet<ValueId> = inputs.iter().copied().collect();
         let mut nodes = Vec::new();
@@ -1611,7 +1611,7 @@ impl Graph {
 
     // === Validation ===
 
-    /// Verify structural invariants (§3.3). Returns every defect found.
+    /// Verify structural invariants. Returns every defect found.
     pub fn validate(&self) -> Result<(), Vec<GraphError>> {
         let mut errors = Vec::new();
         let graph_inputs: HashSet<_> = self.inputs.iter().copied().collect();

@@ -11,7 +11,7 @@ use nxrt_metadata::{
 };
 use sha2::{Digest, Sha256};
 
-#[path = "../../nxrt-mobius/tests/support/qwen_amdgpu_original.rs"]
+#[path = "../../onnx-gguf-importer/tests/support/qwen_amdgpu_original.rs"]
 mod original;
 use original::{CONTEXT, Result, VOCAB, original_graph};
 

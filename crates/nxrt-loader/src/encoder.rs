@@ -1,10 +1,10 @@
 //! ONNX protobuf **encoding** — the inverse of [`graph_builder`](crate::graph_builder)
-//! and [`weights`](crate::weights) (§19.1, §55.4 dump path).
+//! and [`weights`](crate::weights) (the EPContext dump path).
 //!
 //! Serialises an [`nxrt_ir::Graph`] (plus model-level metadata that the
 //! IR does not itself store) back into an ONNX `ModelProto`, then to protobuf
 //! bytes via `prost`. This is the foundational capability the EPContext writer
-//! (§55.4) builds on, but it is deliberately **model-agnostic**: it hardcodes no
+//! builds on, but it is deliberately **model-agnostic**: it hardcodes no
 //! op type, vendor, or model name.
 //!
 //! ## Round-trip contract
@@ -33,7 +33,7 @@
 //! and conflicting local graph imports that cannot be represented are rejected
 //! with their nested location instead of silently changing operator semantics.
 //!
-//! ### STRING attributes are byte-preserving (§55.3/§55.4)
+//! ### STRING attributes are byte-preserving
 //!
 //! ONNX `STRING` attributes are arbitrary byte strings — a compiled-vendor blob,
 //! a relative path, or text — that are not guaranteed to be valid UTF-8. The IR
@@ -59,7 +59,7 @@ use attributes::{ExportAttribute, ExportAttributes};
 use names::{ExportNames, GraphNames};
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use prost::Message;
 
@@ -268,6 +268,38 @@ fn reject_unrepresentable_node_versions(
 
 pub fn encode_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
     Ok(encode_model_proto(model)?.encode_to_vec())
+}
+
+/// Encode without materializing admitted external weights inline. The caller
+/// supplies lexically distinct package-relative locations for the original
+/// canonical backing files and must make those exact bytes available there.
+/// This function preserves the supplied spellings and does not resolve
+/// filesystem aliases, open, or copy the backing files.
+pub fn encode_model_with_external_data(
+    model: &Model,
+    locations: &std::collections::BTreeMap<PathBuf, String>,
+) -> Result<Vec<u8>, LoaderError> {
+    let mut destinations = HashMap::new();
+    for location in locations.values() {
+        // The shared base makes any leading `.` interior, where PathBuf ignores it.
+        let destination =
+            crate::pathsafe::guarded_join(Path::new("."), location).map_err(|reason| {
+                LoaderError::ExternalDataPath {
+                    path: location.clone(),
+                    reason,
+                }
+            })?;
+        if let Some(other) = destinations.insert(destination, location) {
+            return Err(LoaderError::GraphBuild(format!(
+                "external-data locations {other:?} and {location:?} refer to the same package path; choose distinct locations to retain each original file's byte ranges"
+            )));
+        }
+    }
+    let weights = model.weights.ok_or_else(|| LoaderError::GraphBuild(
+        "external-data export requires an admitted WeightStore; attach the original backing owner to the model".into()
+    ))?;
+    let proto = project_model(model, Initializers::ExternalData { weights, locations })?;
+    Ok(proto.encode_to_vec())
 }
 
 /// Serialize a graph with portable GGUF model-local functions for supported
@@ -710,7 +742,7 @@ pub fn write_model(model: &Model, path: impl AsRef<Path>) -> Result<(), LoaderEr
 }
 
 /// Build the [`ModelProto`] for `model` without serialising it (useful when the
-/// caller wants to mutate the proto before encoding, e.g. the §55.4 writer
+/// caller wants to mutate the proto before encoding, e.g. the EPContext writer
 /// splicing in `EPContext` nodes).
 pub fn encode_model_proto(model: &Model) -> Result<ModelProto, LoaderError> {
     project_model(model, Initializers::Export(model.weights))
@@ -728,6 +760,10 @@ pub fn keyed_graph_digest(graph: &Graph) -> Result<[u8; 32], LoaderError> {
 #[derive(Clone, Copy)]
 enum Initializers<'a> {
     Export(Option<&'a WeightStore>),
+    ExternalData {
+        weights: &'a WeightStore,
+        locations: &'a std::collections::BTreeMap<PathBuf, String>,
+    },
     KeyedIdentity,
 }
 
@@ -1188,6 +1224,35 @@ fn encode_weight(
                 return Err(LoaderError::GraphBuild(format!(
                     "external initializer {name:?}: STRING external data is unsupported"
                 )));
+            }
+            if let Initializers::ExternalData { weights, locations } = weights {
+                let (backing, offset, length) = weights.external_backing_location(weight)
+                    .filter(|&(_, _, length)| nxrt_ir::checked_expected_bytes(*dtype, dims) == Some(length))
+                    .ok_or_else(|| LoaderError::GraphBuild(format!(
+                        "external initializer {name:?} has no admitted exact byte range for {dtype:?} {dims:?}; bind its original backing before exporting"
+                    )))?;
+                let location = locations.get(&backing).ok_or_else(|| LoaderError::GraphBuild(format!(
+                    "external initializer {name:?} backing {} has no package location; supply a relative member for the original source",
+                    backing.display()
+                )))?;
+                return Ok(TensorProto {
+                    name,
+                    data_type: dtype.to_onnx(),
+                    dims: dims.iter().map(|&d| d as i64).collect(),
+                    data_location: onnx::tensor_proto::DataLocation::External as i32,
+                    external_data: [
+                        ("location", location.clone()),
+                        ("offset", offset.to_string()),
+                        ("length", length.to_string()),
+                    ]
+                    .into_iter()
+                    .map(|(key, value)| onnx::StringStringEntryProto {
+                        key: key.into(),
+                        value,
+                    })
+                    .collect(),
+                    ..Default::default()
+                });
             }
             let Initializers::Export(store) = weights else {
                 return Err(LoaderError::GraphBuild(format!(

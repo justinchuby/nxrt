@@ -1,4 +1,4 @@
-//! Communicator supporting types (`docs/distributed/DISTRIBUTED_RUNTIME.md` §3.1).
+//! Communicator supporting types.
 //!
 //! These are the identity, buffer, and result types referenced by the
 //! [`Communicator`](crate::Communicator) trait. For the in-process backend they
@@ -98,8 +98,7 @@ pub struct GlobalDeviceId {
     pub local: u32,
 }
 
-/// Describes what a communicator backend can access directly
-/// (`docs/distributed/DISTRIBUTED_RUNTIME.md` §3.3).
+/// Describes what a communicator backend can access directly.
 #[derive(Clone, Debug)]
 pub struct TransportCapability {
     /// Device types this backend can send FROM directly.
@@ -278,9 +277,8 @@ impl CommCompletion for ImmediateCompletion {
     }
 }
 
-/// Wire codec negotiated and frozen at plan compilation
-/// (`docs/distributed/DISTRIBUTED_RUNTIME.md` §3.1). Block-quantized reduction semantics are
-/// a slice-1c/Phase-3 capability.
+/// Wire codec negotiated and frozen at plan compilation. Block-quantized
+/// reduction semantics are a slice-1c/Phase-3 capability.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WireCodec {
     Identity,

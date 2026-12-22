@@ -3,13 +3,12 @@ use super::{causal_stack::BoundLayers, lfm3::Layer};
 use crate::{
     Result,
     builder::{GraphBuilder, Input, Limits, Module, Parameter},
-    component::{GraphArtifact, TensorBinding},
+    component::ComponentArtifact,
     nn::{self, Linear, RmsNorm},
 };
 use nxrt_ir::DataType;
-use nxrt_metadata::DecoderStateGroup;
 
-pub(crate) struct AudioCodec {
+pub struct AudioCodec {
     pub codebooks: usize,
     pub vocabulary: usize,
     pub levels: usize,
@@ -21,12 +20,10 @@ pub(crate) struct AudioCodec {
     pub layers: Vec<Layer>,
     pub final_norm: RmsNorm,
     pub output: Linear,
-    pub sources: Vec<TensorBinding>,
 }
 
 pub struct BuiltAudioCodec {
-    pub artifact: GraphArtifact,
-    pub state_groups: Vec<DecoderStateGroup>,
+    pub artifact: ComponentArtifact,
     pub codebooks: usize,
     /// EOS is not a codec input. The orchestrator removes it before invocation.
     pub vocabulary: usize,
@@ -35,7 +32,7 @@ pub struct BuiltAudioCodec {
 }
 
 impl AudioCodec {
-    pub(crate) fn build(&self, limits: Limits) -> Result<BuiltAudioCodec> {
+    pub fn build(&self, limits: Limits) -> Result<BuiltAudioCodec> {
         let mut graph = GraphBuilder::new(limits);
         let frames = graph.symbol("audio_frames")?;
         let positions = graph.symbol("codec_positions")?;
@@ -61,23 +58,17 @@ impl AudioCodec {
             &[],
         )?;
         let x = op.reshape_to(&x, &[1, -1, self.hidden as i64])?;
-        let (x, states, mut groups) = layers.forward(&mut op, x, &positions)?;
+        let (x, states) = layers.forward(&mut op, x, &positions)?;
         let x = self.final_norm.forward(&mut op, x)?;
         let polar = self.output.forward(&mut op, x)?;
         graph.output("polar", &polar)?;
-        for (name, state) in states {
-            graph.output(&name, &state)?;
+        for state in states {
+            state.bind(&mut graph)?;
         }
-        let names: std::collections::BTreeSet<_> = groups.iter().map(|g| g.name.clone()).collect();
-        for g in &mut groups {
-            g.capabilities.cascade = names.iter().filter(|n| **n != g.name).cloned().collect();
-        }
+        let mut artifact = graph.finish_component()?;
+        artifact.cascade_local_state_groups();
         Ok(BuiltAudioCodec {
-            artifact: GraphArtifact {
-                graph: graph.finish()?,
-                source_bindings: self.sources.clone(),
-            },
-            state_groups: groups,
+            artifact,
             codebooks: self.codebooks,
             vocabulary: self.vocabulary,
             positions_per_frame: self.frame_stack,

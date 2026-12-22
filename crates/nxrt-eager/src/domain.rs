@@ -1,14 +1,14 @@
 //! The domain registry: standard + custom ONNX operator domains and their
-//! default opset versions (`docs/execution/EAGER.md` §6).
+//! default opset versions.
 //!
-//! Each domain carries a `default_opset`. Unlike the design's `DomainInfo`
-//! (`docs/execution/EAGER.md` §6.4), which also nests a per-domain `KernelRegistry`, the
+//! Each domain carries a `default_opset`. Unlike the design's `DomainInfo`,
+//! which also nests a per-domain `KernelRegistry`, the
 //! kernels here are **not** owned by the domain registry: they live in the
 //! execution provider's [`OpRegistry`](nxrt_ep_api::OpRegistry), keyed
 //! on `(op_type, domain, opset)`. Reusing the EP registry keeps a single source
 //! of truth for op support and avoids duplicating the kernel abstraction. The
 //! per-domain kernel registry and the domain-namespace handle
-//! (`ms.dispatch(...)`, §6.2) are DEFERRED.
+//! (`ms.dispatch(...)`) are DEFERRED.
 
 use std::collections::HashMap;
 
@@ -23,16 +23,15 @@ pub struct DomainInfo {
     pub default_opset: u64,
 }
 
-/// Registry of known operator domains and their default opsets (`docs/execution/EAGER.md`
-/// §6.4).
+/// Registry of known operator domains and their default opsets.
 #[derive(Debug)]
 pub struct DomainRegistry {
     domains: HashMap<String, DomainInfo>,
 }
 
 impl DomainRegistry {
-    /// A registry pre-populated with the standard and common contrib domains
-    /// (`docs/execution/EAGER.md` §6.1): the default ONNX domain at [`LATEST_ONNX_OPSET`],
+    /// A registry pre-populated with the standard and common contrib domains:
+    /// the default ONNX domain at [`LATEST_ONNX_OPSET`],
     /// `ai.onnx.ml` at 3, and `com.microsoft` at 1.
     pub fn new() -> Self {
         let mut reg = Self {
@@ -44,8 +43,7 @@ impl DomainRegistry {
         reg
     }
 
-    /// Register (or update) a domain with a default opset (`docs/execution/EAGER.md` §6.1
-    /// `register_domain`).
+    /// Register (or update) a domain with a default opset.
     pub fn register(&mut self, domain: &str, default_opset: u64) {
         self.domains.insert(
             domain.to_string(),
@@ -57,7 +55,7 @@ impl DomainRegistry {
     }
 
     /// The registered default opset for `domain`, or [`LATEST_ONNX_OPSET`] for
-    /// an unregistered domain (`docs/execution/EAGER.md` §6.4 `resolve_opset`).
+    /// an unregistered domain.
     pub fn default_opset(&self, domain: &str) -> u64 {
         self.domains
             .get(domain)
@@ -66,7 +64,7 @@ impl DomainRegistry {
     }
 
     /// Resolve the effective opset for a dispatch: an explicit per-call value
-    /// wins, otherwise the domain's registered default (`docs/execution/EAGER.md` §5.2).
+    /// wins, otherwise the domain's registered default.
     pub fn resolve_opset(&self, domain: &str, explicit: Option<u64>) -> u64 {
         resolve_opset(self.default_opset(domain), explicit)
     }
@@ -76,8 +74,7 @@ impl DomainRegistry {
         self.domains.contains_key(domain)
     }
 
-    /// All registered domains and their default opsets (`docs/execution/EAGER.md` §6.1
-    /// `domains()`).
+    /// All registered domains and their default opsets.
     pub fn domains(&self) -> Vec<(String, u64)> {
         let mut out: Vec<(String, u64)> = self
             .domains

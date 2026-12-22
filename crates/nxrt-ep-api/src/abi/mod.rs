@@ -1,4 +1,4 @@
-//! ORT graph ABI bridge for legacy plugin EPs (§3.4, §4.5).
+//! ORT graph ABI bridge for legacy plugin EPs.
 //!
 //! Projects our IR through the small ONNX Runtime C graph API subset that a
 //! plugin EP uses during capability discovery. The bridge deliberately owns the

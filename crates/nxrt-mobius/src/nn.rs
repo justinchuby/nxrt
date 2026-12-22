@@ -2,6 +2,7 @@
 use crate::{
     MobiusError, Result,
     builder::{Input, Module, OpBuilder, Parameter, Value},
+    functional::{self, WeightOrientation},
 };
 use nxrt_ir::{Attribute, DataType};
 
@@ -88,7 +89,7 @@ fn unpacked_parameter_view(
     binding: &crate::component::TensorBinding,
     raw: Value,
 ) -> Result<Value> {
-    if !binding.has_redundant_storage_axes() {
+    if binding.storage_shape == binding.logical_shape {
         return Ok(raw);
     }
     let dimensions = binding
@@ -123,11 +124,7 @@ pub(crate) fn read_parameter_rows(
         let raw = op.parameter(parameter)?;
         unpacked_parameter_view(op, binding, raw)?
     };
-    let rows = op.onnx(
-        "Gather",
-        &[(&table).into(), indices.into()],
-        &[("axis", Attribute::Int(0))],
-    )?;
+    let rows = functional::embedding(op, &table, indices)?;
     if binding.packed_format.is_none() && binding.storage_dtype != dtype {
         op.cast(&rows, dtype)
     } else {
@@ -161,11 +158,7 @@ pub(crate) fn read_flattened_parameter_rows(
         &[(&raw).into()],
         &[("axis", Attribute::Int(rank as i64 - 1))],
     )?;
-    let rows = op.onnx(
-        "Gather",
-        &[(&table).into(), indices.into()],
-        &[("axis", Attribute::Int(0))],
-    )?;
+    let rows = functional::embedding(op, &table, indices)?;
     if parameter.binding().packed_format.is_none() && parameter.binding().storage_dtype != dtype {
         op.cast(&rows, dtype)
     } else {
@@ -249,11 +242,18 @@ impl Module for Linear {
             None => input,
         };
         let weight = read_parameter(op, &self.weight, self.dtype)?;
-        let mut output = op.matmul_transposed_rhs(&input, &weight)?;
-        if let Some(bias) = &self.bias {
-            let bias = read_parameter(op, bias, self.dtype)?;
-            output = op.add(&output, &bias)?;
-        }
+        let bias = self
+            .bias
+            .as_ref()
+            .map(|bias| read_parameter(op, bias, self.dtype))
+            .transpose()?;
+        let output = functional::linear(
+            op,
+            &input,
+            &weight,
+            bias.as_ref(),
+            WeightOrientation::OutputInput,
+        )?;
         match self.bounds.as_deref() {
             Some([_, _, lo, hi]) => self.clip(op, output, lo, hi),
             None => Ok(output),
@@ -323,24 +323,14 @@ impl Module for Activation {
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
         op.type_info(&input)?;
         match self {
-            Self::Silu => op.unary("Swish", &input),
+            Self::Silu => functional::silu(op, &input),
             Self::Relu => op.unary("Relu", &input),
             Self::ReluSquared => {
                 let activated = op.unary("Relu", &input)?;
                 op.mul(&activated, &activated)
             }
-            Self::GeluErf | Self::GeluTanh => op.onnx(
-                "Gelu",
-                &[Input::Value(&input)],
-                &[(
-                    "approximate",
-                    Attribute::String(if *self == Self::GeluTanh {
-                        b"tanh".to_vec()
-                    } else {
-                        b"none".to_vec()
-                    }),
-                )],
-            ),
+            Self::GeluErf => functional::gelu(op, &input, functional::GeluApproximation::Erf),
+            Self::GeluTanh => functional::gelu(op, &input, functional::GeluApproximation::Tanh),
             Self::QuickGelu => op.onnx(
                 "Swish",
                 &[Input::Value(&input)],
@@ -386,14 +376,7 @@ impl RmsNorm {
 /// Last-axis RMS normalization for FP32 activations without a learned scale.
 /// A shared scalar broadcasts across the feature axis regardless of head width.
 pub(crate) fn unit_rms_norm(op: &mut OpBuilder<'_>, input: &Value, epsilon: f32) -> Result<Value> {
-    op.onnx(
-        "RMSNormalization",
-        &[input.into(), Input::F32(1.)],
-        &[
-            ("axis", Attribute::Int(-1)),
-            ("epsilon", Attribute::Float(epsilon)),
-        ],
-    )
+    functional::unit_rms_norm(op, input, epsilon)
 }
 
 impl Module for RmsNorm {
@@ -402,14 +385,7 @@ impl Module for RmsNorm {
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
         op.type_info(&input)?;
         let scale = read_parameter(op, &self.scale, self.dtype)?;
-        op.onnx(
-            "RMSNormalization",
-            &[Input::Value(&input), Input::Value(&scale)],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(self.epsilon)),
-            ],
-        )
+        functional::rms_norm(op, &input, &scale, -1, self.epsilon)
     }
 }
 
@@ -498,29 +474,14 @@ fn unit_layer_normalize(
         )));
     }
     if dtype == DataType::Float32 {
-        op.onnx(
-            "LayerNormalization",
-            &[Input::Value(&input), Input::F32(1.)],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(epsilon)),
-            ],
-        )
-    } else {
-        let unit = op.onnx(
-            "Cast",
-            &[Input::F32(1.)],
-            &[("to", Attribute::Int(dtype.to_onnx() as i64))],
-        )?;
-        op.onnx(
-            "LayerNormalization",
-            &[Input::Value(&input), Input::Value(&unit)],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(epsilon)),
-            ],
-        )
+        return functional::layer_norm_last_axis(op, &input, Input::F32(1.), None, epsilon);
     }
+    let unit = op.onnx(
+        "Cast",
+        &[Input::F32(1.)],
+        &[("to", Attribute::Int(dtype.to_onnx() as i64))],
+    )?;
+    functional::layer_norm_last_axis(op, &input, (&unit).into(), None, epsilon)
 }
 impl Module for LayerNorm {
     type Inputs = Value;
@@ -535,18 +496,7 @@ impl Module for LayerNorm {
             .as_ref()
             .map(|b| read_parameter(op, b, self.dtype))
             .transpose()?;
-        op.onnx(
-            "LayerNormalization",
-            &[
-                Input::Value(&input),
-                Input::Value(&scale),
-                bias.as_ref().map_or(Input::Missing, Input::Value),
-            ],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(self.epsilon)),
-            ],
-        )
+        functional::layer_norm_last_axis(op, &input, (&scale).into(), bias.as_ref(), self.epsilon)
     }
 }
 
@@ -768,7 +718,7 @@ impl Module for XIeluMlp {
 }
 
 mod routed;
-pub(crate) use routed::{
+pub use routed::{
     ExpertActivation, ExpertGroupRouting, ExpertGroupScoring, ExpertWeightPlacement, RouterScore,
 };
 pub use routed::{

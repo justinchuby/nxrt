@@ -1,9 +1,8 @@
-//! The core single-op dispatch flow (`docs/execution/EAGER.md` §10.1), reconciled to the
-//! real runtime APIs.
+//! The core single-op dispatch flow, reconciled to the real runtime APIs.
 //!
 //! ## Design-vs-real-API reconciliation
 //!
-//! The design pseudocode (`docs/execution/EAGER.md` §10.1) calls
+//! The design pseudocode calls
 //! `registry.lookup(op_type, domain, opset)` then `factory.create(attrs)`. The
 //! real APIs are:
 //!
@@ -17,12 +16,12 @@
 //!   `NoEpForOp` into [`EagerError::NoKernel`]. This mirrors how
 //!   `nxrt-session/src/executor.rs` drives kernels.
 //! * Output shapes come from
-//!   [`InferenceRegistry::infer_node`](nxrt_shape_inference::InferenceRegistry)
-//!   (§9), fed the same ephemeral node plus per-input [`NodeIo`] built from the
+//!   [`InferenceRegistry::infer_node`](nxrt_shape_inference::InferenceRegistry),
+//!   fed the same ephemeral node plus per-input [`NodeIo`] built from the
 //!   concrete input shapes/dtypes. Because eager inputs have fully static
 //!   shapes, the inferred [`DimExpr`]s resolve to constants; a symbolic or
 //!   missing output is a [`EagerError::ShapeInference`] error (the kernel-
-//!   provided fallback of §9.2 is DEFERRED).
+//!   provided fallback is DEFERRED).
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -58,8 +57,8 @@ fn ephemeral_node(
 }
 
 impl EagerContext {
-    /// Dispatch a single ONNX op to a kernel and return its outputs
-    /// (`docs/execution/EAGER.md` §10.1). The 7-step flow, reconciled to the real APIs:
+    /// Dispatch a single ONNX op to a kernel and return its outputs.
+    /// The 7-step flow, reconciled to the real APIs:
     ///
     /// 1. resolve the effective opset (explicit per-call value > domain default),
     /// 2. resolve the target device from the inputs (mixed devices = error),
@@ -107,7 +106,7 @@ impl EagerContext {
             .expect("domain registry lock poisoned")
             .resolve_opset(domain, explicit_opset);
 
-        // 2. Target device (mixed-device inputs are rejected, §1.6).
+        // 2. Target device (mixed-device inputs are rejected).
         let device = self.resolve_device(inputs)?;
         let provider = self.synchronous_provider(device)?;
         let ep = provider.ep();
@@ -231,7 +230,7 @@ impl EagerContext {
         Ok(outputs)
     }
 
-    /// Per-op output shape/dtype inference (`docs/execution/EAGER.md` §9), driven by the
+    /// Per-op output shape/dtype inference, driven by the
     /// shared [`InferenceRegistry`](nxrt_shape_inference::InferenceRegistry).
     /// Returns one `(dtype, shape)` per output slot.
     fn infer_output_meta(
@@ -288,7 +287,7 @@ impl EagerContext {
                     domain: domain.to_string(),
                     reason: format!(
                         "no shape-inference rule resolved output {i} \
-                     (kernel-provided fallback is DEFERRED, EAGER.md §9.2)"
+                     (kernel-provided fallback is DEFERRED)"
                     ),
                 })?;
             let mut dims = Vec::with_capacity(type_info.shape.len());
