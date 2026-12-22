@@ -271,6 +271,12 @@ are private to the region and borrow the caller's exact admitted bytes.
 The parent omits those runtime slots and removes the now-unreferenced
 declarations. Public or shared weights, overridable defaults and mixed Host
 inputs stay runtime-bound.
+Selected kernel-owned Host bodies can use the native control-flow runner for
+`If`, `Loop`, and `Scan` with byte-addressable tensor ports and captures.
+The compiler rejects nested managed values, runtime artifacts, and stateful
+random streams in its offers and rechecks prepared child graphs before
+dispatch. It validates actual geometry against the source ports before
+publishing results. Caller-buffer bodies still require straight-line computation.
 Incomplete covers or portable export requests decline before any source
 nodes are replaced. The default CPU provider does not yet opt in.
 

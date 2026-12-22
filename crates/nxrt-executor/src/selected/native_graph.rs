@@ -43,7 +43,7 @@ impl BodyOutputContract {
         self.selected_host_region || self.storage == TensorBodyOutputStorage::CallerProvided
     }
 
-    fn checks_owned_output_shapes(self) -> bool {
+    fn is_selected_owned(self) -> bool {
         self.selected_host_region && self.storage == TensorBodyOutputStorage::KernelOwned
     }
 }
@@ -562,13 +562,9 @@ impl NativeGraphCompiler {
         let mut graph = request.isolate()?;
         let mut check_owned_shapes = false;
         if output.requires_scoped_host_proof() {
-            if let Err(reason) = Self::validate_scoped_host_body(
-                &graph,
-                leaf,
-                output.storage,
-                false,
-                "native tensor body",
-            ) {
+            if let Err(reason) =
+                Self::validate_scoped_host_body(&graph, leaf, output, false, "native tensor body")
+            {
                 return Ok(PreparedGraph::Declined(reason.to_string()));
             }
             let lowered = match leaf.lower_closed_region(&graph) {
@@ -592,19 +588,18 @@ impl NativeGraphCompiler {
                             .into(),
                     ));
                 }
-                if output.checks_owned_output_shapes() {
-                    check_owned_shapes = match Self::needs_owned_shape_validation(request, &lowered)
-                    {
-                        Ok(needed) => needed,
-                        Err(reason) => return Ok(PreparedGraph::Declined(reason.into())),
-                    };
-                }
                 graph = lowered;
+            }
+            if output.is_selected_owned() {
+                check_owned_shapes = match Self::needs_owned_shape_validation(request, &graph) {
+                    Ok(needed) => needed,
+                    Err(reason) => return Ok(PreparedGraph::Declined(reason.into())),
+                };
             }
             if let Err(reason) = Self::validate_scoped_host_body(
                 &graph,
                 leaf,
-                output.storage,
+                output,
                 false,
                 "lowered native tensor body",
             ) {
@@ -643,14 +638,29 @@ impl NativeGraphCompiler {
             && source
                 .outputs()
                 .iter()
-                .all(|&id| same_port(id, output.checks_owned_output_shapes()))
+                .all(|&id| same_port(id, output.is_selected_owned()))
     }
 
     fn needs_owned_shape_validation(
         request: &TensorBodyRequest<'_>,
         lowered: &Graph,
     ) -> std::result::Result<bool, &'static str> {
-        let changed: HashSet<_> = request
+        let has_control_flow = !lowered.subgraphs().is_empty();
+        let input_symbols: HashSet<_> = if has_control_flow {
+            request
+                .inputs
+                .iter()
+                .filter_map(|&id| request.graph.value(id).tensor_shape())
+                .flatten()
+                .filter_map(|dim| match dim {
+                    Dim::Symbolic(symbol) => Some(*symbol),
+                    Dim::Static(_) => None,
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let needs_local_proof: HashSet<_> = request
             .outputs
             .iter()
             .filter_map(|&id| {
@@ -662,12 +672,17 @@ impl NativeGraphCompiler {
             })
             .flat_map(|(before, after)| before.iter().zip(after))
             .filter_map(|(&before, &after)| match before {
-                Dim::Symbolic(symbol) if before != after => Some(symbol),
+                Dim::Symbolic(symbol)
+                    if before != after
+                        || (has_control_flow && !input_symbols.contains(&symbol)) =>
+                {
+                    Some(symbol)
+                }
                 _ => None,
             })
             .collect();
-        if changed.is_empty() {
-            return Ok(false);
+        if needs_local_proof.is_empty() {
+            return Ok(has_control_flow);
         }
         let ports: HashSet<_> = request
             .inputs
@@ -680,17 +695,15 @@ impl NativeGraphCompiler {
                 && value.tensor_shape().is_some_and(|shape| {
                     shape
                         .iter()
-                        .any(|dim| matches!(dim, Dim::Symbolic(symbol) if changed.contains(symbol)))
+                        .any(|dim| matches!(dim, Dim::Symbolic(symbol) if needs_local_proof.contains(symbol)))
                 })
         });
-        let has_unchecked_unification = request
-            .graph
-            .symbol_unifications
-            .iter()
-            .any(|(a, b)| a != b && (changed.contains(a) || changed.contains(b)));
+        let has_unchecked_unification = request.graph.symbol_unifications.iter().any(|(a, b)| {
+            a != b && (needs_local_proof.contains(a) || needs_local_proof.contains(b))
+        });
         if shared_outside_ports || has_unchecked_unification {
             return Err(
-                "private output symbols have a source dimension equality outside the checked Host ports; select a region that can validate the original equality",
+                "kernel-owned output symbols have a source dimension equality outside the checked Host ports; select a region that can validate the original equality",
             );
         }
         Ok(true)
@@ -699,10 +712,11 @@ impl NativeGraphCompiler {
     fn validate_scoped_host_body(
         graph: &Graph,
         provider: &dyn ExecutionProvider,
-        storage: TensorBodyOutputStorage,
+        output: BodyOutputContract,
         allow_folded_outputs: bool,
         context: &str,
     ) -> nxrt_ep_api::Result<()> {
+        let storage = output.storage;
         let decline = |reason| {
             EpError::KernelFailed(format!(
                 "{context} cannot use {storage:?} scoped Host execution: {reason}"
@@ -714,26 +728,18 @@ impl NativeGraphCompiler {
                 provider.name()
             )));
         }
-        if !graph.subgraphs().is_empty()
-            || graph.nodes().values().any(|node| {
-                node.has_runtime_artifact()
-                    || is_control_flow_op(&node.op_type, node.domain())
-                    || is_container_op(&node.op_type, node.domain())
-            })
+        if !output.is_selected_owned()
+            && (!graph.subgraphs().is_empty()
+                || graph
+                    .nodes()
+                    .values()
+                    .any(|node| is_control_flow_op(&node.op_type, node.domain())))
         {
             return Err(decline(
                 "the compiled body is not a straight-line tensor program".into(),
             ));
         }
-        if graph
-            .nodes()
-            .values()
-            .any(|node| nxrt_ep_api::random::is_native_only(&node.op_type, node.domain()))
-        {
-            return Err(decline(
-                "the compiled body has a stateful random stream".into(),
-            ));
-        }
+        Self::validate_tensor_program(graph, !graph.subgraphs().is_empty()).map_err(&decline)?;
         if storage == TensorBodyOutputStorage::KernelOwned {
             if graph.outputs().iter().any(|&id| {
                 graph
@@ -780,6 +786,85 @@ impl NativeGraphCompiler {
         Ok(())
     }
 
+    pub(super) fn validate_tensor_program(
+        graph: &Graph,
+        nested_contract: bool,
+    ) -> std::result::Result<(), String> {
+        if nested_contract && crate::contains_model_function_calls(graph) {
+            return Err(
+                "nested Host regions require visible tensor operators; expand model-local calls before selecting the region".into(),
+            );
+        }
+        let mut scopes = vec![graph];
+        while let Some(scope) = scopes.pop() {
+            if nested_contract
+                && scope.inputs().iter().chain(scope.outputs()).any(|&id| {
+                    scope
+                        .value(id)
+                        .tensor_dtype()
+                        .is_none_or(|dtype| dtype.byte_size() == 0)
+                })
+            {
+                return Err(
+                    "nested Host regions require byte-addressable tensor ports in every body"
+                        .into(),
+                );
+            }
+            if nested_contract {
+                for (owner, captures) in scope.captured_inputs_by_node() {
+                    for id in captures {
+                        let value = scope.value(id);
+                        if value
+                            .tensor_dtype()
+                            .is_none_or(|dtype| dtype.byte_size() == 0)
+                        {
+                            return Err(format!(
+                                "node #{} captures {:?} ({id:?}) with dtype {:?}; bind a byte-addressable tensor for the child input",
+                                owner.0,
+                                value.name,
+                                value.tensor_dtype(),
+                            ));
+                        }
+                    }
+                }
+            }
+            for node in scope.nodes().values() {
+                if node.has_runtime_artifact()
+                    || is_container_op(&node.op_type, node.domain())
+                    || (nested_contract
+                        && nxrt_ep_api::capability::uses_managed_strings(scope, node))
+                {
+                    return Err(format!(
+                        "node #{} '{}::{}' is not a plain tensor operation",
+                        node.id().0,
+                        node.domain(),
+                        node.op_type,
+                    ));
+                }
+                if nxrt_ep_api::random::is_native_only(&node.op_type, node.domain()) {
+                    return Err(format!(
+                        "node #{} '{}' has a stateful random stream; use a session path that owns its run state",
+                        node.id().0,
+                        node.op_type,
+                    ));
+                }
+            }
+            for ((owner, attribute), body) in scope.subgraphs() {
+                let node = scope.node(*owner);
+                if !is_control_flow_op(&node.op_type, node.domain()) {
+                    return Err(format!(
+                        "node #{} '{}::{}' owns graph attribute {attribute} outside the native control-flow contract",
+                        owner.0,
+                        node.domain(),
+                        node.op_type,
+                    ));
+                }
+                scopes.push(body);
+            }
+        }
+        Ok(())
+    }
+
     fn compile_program(
         &self,
         mut graph: Graph,
@@ -805,6 +890,7 @@ impl NativeGraphCompiler {
             )));
         }
         let output_slots = graph.outputs().len();
+        let admitted_control_flow = !graph.subgraphs().is_empty();
         let selected_ports = output
             .selected_host_region
             .then(|| (graph.inputs().to_vec(), graph.outputs().to_vec()));
@@ -839,7 +925,10 @@ impl NativeGraphCompiler {
             execution_resources.cloned(),
             None,
             &self.load_limits,
-            pass_context,
+            FixedHostGraphPolicy {
+                pass_context,
+                tensor_only_children: output.is_selected_owned(),
+            },
         )
         .map_err(|error| EpError::KernelFailed(format!("compile {context}: {error}")))?;
         if executor.execution_provider_fallback_report().is_some() {
@@ -852,11 +941,19 @@ impl NativeGraphCompiler {
                 "{context} optimization changed the ordered ports; keep the original selected region boundary"
             )));
         }
+        if output.is_selected_owned()
+            && !admitted_control_flow
+            && !executor.graph.subgraphs().is_empty()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "{context} optimization introduced control flow outside the admitted tensor scope; select a source region with explicit tensor bodies"
+            )));
+        }
         if output.requires_scoped_host_proof() {
             Self::validate_scoped_host_body(
                 &executor.graph,
                 executor.ep.as_ref(),
-                output.storage,
+                output,
                 pass_context.is_some_and(|context| !context.required_only()),
                 context,
             )?;
