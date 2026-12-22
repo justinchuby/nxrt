@@ -358,17 +358,21 @@ fn definition(
                     None,
                 ),
             };
-        let feed_forward = if let Some(experts) = &geometry.experts {
+        let experts = geometry.layer_experts[i];
+        let feed_forward = if let Some(experts) = experts {
             let gate_up = path("mlp.experts.gate_up_proj");
-            let width = intermediate.checked_mul(2).context(
-                "Mixtral intermediate_size overflows the gate/up bank width; restore the original expert geometry",
+            let width = experts.intermediate.checked_mul(2).context(
+                "expert intermediate width overflows the gate/up bank width; restore the original expert geometry",
             )?;
-            if roles
-                .source
-                .contains_key(path("block_sparse_moe.gate.weight").as_str())
+            if [
+                "block_sparse_moe.gate.weight",
+                "mlp.experts.0.gate_proj.weight",
+            ]
+            .iter()
+            .any(|role| roles.source.contains_key(path(role).as_str()))
             {
                 anyhow::bail!(
-                    "Mixtral layer {i} uses the legacy per-expert layout; supply the current grouped SafeTensors layout with original {gate_up}"
+                    "checkpoint layer {i} uses the legacy per-expert layout; supply the current grouped SafeTensors layout with original {gate_up}"
                 );
             }
             FeedForwardWeights::RoutedCustom(Box::new(RoutedCustomWeights {
@@ -380,14 +384,18 @@ fn definition(
                 up_bias: None,
                 down: roles.take(
                     &path("mlp.experts.down_proj"),
-                    &[experts.count, hidden, intermediate],
+                    &[experts.count, hidden, experts.intermediate],
                 )?,
                 down_bias: None,
                 experts: experts.count,
                 routing: Routing {
                     selected: experts.selected,
-                    normalization: SelectedNormalization::Sum {
-                        floor: f32::MIN_POSITIVE,
+                    normalization: if experts.renormalize {
+                        SelectedNormalization::Sum {
+                            floor: f32::MIN_POSITIVE,
+                        }
+                    } else {
+                        SelectedNormalization::None
                     },
                     output_scale: 1.,
                 },
@@ -455,7 +463,7 @@ fn definition(
                 weights: Box::new(feed_forward),
                 norm: ffn_norm,
                 post_norm: ffn_post_norm,
-                declared_width: Some(intermediate),
+                declared_width: Some(experts.map_or(intermediate, |experts| experts.intermediate)),
             },
         });
     }
