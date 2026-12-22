@@ -331,24 +331,14 @@ impl Module for Activation {
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
         op.type_info(&input)?;
         match self {
-            Self::Silu => op.unary("Swish", &input),
+            Self::Silu => functional::silu(op, &input),
             Self::Relu => op.unary("Relu", &input),
             Self::ReluSquared => {
                 let activated = op.unary("Relu", &input)?;
                 op.mul(&activated, &activated)
             }
-            Self::GeluErf | Self::GeluTanh => op.onnx(
-                "Gelu",
-                &[Input::Value(&input)],
-                &[(
-                    "approximate",
-                    Attribute::String(if *self == Self::GeluTanh {
-                        b"tanh".to_vec()
-                    } else {
-                        b"none".to_vec()
-                    }),
-                )],
-            ),
+            Self::GeluErf => functional::gelu(op, &input, functional::GeluApproximation::Erf),
+            Self::GeluTanh => functional::gelu(op, &input, functional::GeluApproximation::Tanh),
             Self::QuickGelu => op.onnx(
                 "Swish",
                 &[Input::Value(&input)],
