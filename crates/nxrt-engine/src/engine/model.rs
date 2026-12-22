@@ -794,8 +794,21 @@ impl Engine {
             if let Some(dflash2) = pool_dflash2
                 && let Ok(mut guard) = dflash2.lock()
             {
+                // The draft graph projects exactly `k` rows, so warm every
+                // draft width the dynamic-k ladder can select at runtime.
+                let mut draft_widths = Vec::new();
+                for k in &verify_k_candidates {
+                    for vw in crate::native_speculative::dynamic_k::DynamicDraftWidth::warmup_verify_widths(
+                        *k,
+                        usize::MAX,
+                    ) {
+                        if !draft_widths.contains(&(vw - 1)) {
+                            draft_widths.push(vw - 1);
+                        }
+                    }
+                }
                 guard
-                    .warmup_pipelines(vocab_bound)
+                    .warmup_pipelines(vocab_bound, &draft_widths)
                     .context("reset/warmup DFlash2 sidecar state during startup warmup")?;
             }
             tracing::info!(

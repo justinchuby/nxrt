@@ -9,9 +9,10 @@
 //!    ~10 MiB total in F16, UMA shared-allocated when the plugin supports it).
 //! 2. `draft_session`: fixed static shape `(B = block_size, C = swa)` running
 //!    the 5-layer dense DFlash2 Transformer + dynamic local causal conv +
-//!    cache-aware non-causal GQA attention + shared LM head + native `TopK(16)`
-//!    + `selector_hidden`, returning only ~9 KiB (`cand_vals`, `cand_ids`,
-//!      `gate`) for the exact 5 us CPU greedy bilinear lattice walk.
+//!    cache-aware non-causal GQA attention + shared LM head + native `TopK(16)` +
+//!    `selector_hidden` on only the `k` predicted positions the walk reads,
+//!    returning a few KiB (`cand_vals`, `cand_ids`, `gate`) for the exact 5 us
+//!    CPU greedy bilinear lattice walk.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -599,10 +600,15 @@ impl DFlash2Runner {
     }
 
     /// Pre-compile plugin/Metal pipelines for DFlash2 `inject` (all power-of-two
-    /// chunk widths up to `max_inject_pow2_chunk()`) and `draft` (initial
-    /// `active_ctx = 128` and `256` buckets) at startup so speculative requests
-    /// avoid `MTLCompilerService` JIT stalls, then unconditionally reset state.
-    pub(crate) fn warmup_pipelines(&mut self, vocab_bound: usize) -> anyhow::Result<()> {
+    /// chunk widths up to `max_inject_pow2_chunk()`) and `draft` (each of
+    /// `draft_widths` at the initial `active_ctx = 128` and `256` buckets) at
+    /// startup so speculative requests avoid `MTLCompilerService` JIT stalls,
+    /// then unconditionally reset state.
+    pub(crate) fn warmup_pipelines(
+        &mut self,
+        vocab_bound: usize,
+        draft_widths: &[usize],
+    ) -> anyhow::Result<()> {
         let swa = self.metadata.sliding_window;
         let max_chunk = self.max_inject_pow2_chunk();
         let tap_width = self.trunk_tap_width;
@@ -623,21 +629,25 @@ impl DFlash2Runner {
         // when `swa >= 256`) so `draft` compiles both plans at startup instead
         // of stalling mid-generation when a response crosses 128 tokens.
         let anchor = (17 % vocab_bound.max(1)) as TokenId;
-        let k = self.metadata.block_size.saturating_sub(1).max(1);
+        let max_k = self.metadata.block_size.saturating_sub(1).max(1);
         for &target_pos in &[1usize, 129] {
             if target_pos > swa {
                 continue;
             }
-            self.reset();
-            let seed = vec![0.0f32; target_pos * tap_width];
-            if self.inject(&seed, 0, target_pos).is_ok()
-                && let Err(err) = self.draft(anchor, target_pos, k)
-            {
-                tracing::warn!(
-                    target_pos,
-                    error = %err,
-                    "startup plugin warmup DFlash2 draft failed"
-                );
+            for &k in draft_widths {
+                let k = k.clamp(1, max_k);
+                self.reset();
+                let seed = vec![0.0f32; target_pos * tap_width];
+                if self.inject(&seed, 0, target_pos).is_ok()
+                    && let Err(err) = self.draft(anchor, target_pos, k)
+                {
+                    tracing::warn!(
+                        target_pos,
+                        k,
+                        error = %err,
+                        "startup plugin warmup DFlash2 draft failed"
+                    );
+                }
             }
         }
         self.reset();
@@ -766,7 +776,8 @@ impl DFlash2Runner {
 
         // Bucket active context length to power-of-two tiers (`128..=swa`) so
         // short/medium contexts avoid reading 2048 empty KV slots while Drift
-        // Metal compiles at most 5 fixed-shape plans over the server lifetime.
+        // Metal compiles at most 5 context tiers per draft width over the
+        // server lifetime.
         let active_ctx = if base_pos >= swa {
             swa
         } else {
@@ -815,6 +826,10 @@ impl DFlash2Runner {
         let ids_tensor = Tensor::from_i64(&[1, b], &ids)?;
         let pos_tensor = Tensor::from_i64(&[1, b], &pos_vec)?;
         let mask_tensor = Tensor::from_f32(&[1, 1, b, kv_len], &mask)?;
+        // Project only the positions the selector below reads.
+        let pred_rows = n_draft;
+        let pred_positions: Vec<i64> = (0..pred_rows as i64).collect();
+        let pred_positions_tensor = Tensor::from_i64(&[pred_rows], &pred_positions)?;
         let kv_names: Vec<(String, String)> = (0..self.metadata.num_layers)
             .map(|l| (format!("ctx_k.{l}"), format!("ctx_v.{l}")))
             .collect();
@@ -834,10 +849,11 @@ impl DFlash2Runner {
             Vec::new()
         };
 
-        let mut inputs: Vec<(&str, &Tensor)> = Vec::with_capacity(3 + self.metadata.num_layers * 2);
+        let mut inputs: Vec<(&str, &Tensor)> = Vec::with_capacity(4 + self.metadata.num_layers * 2);
         inputs.push(("input_ids", &ids_tensor));
         inputs.push(("position_ids", &pos_tensor));
         inputs.push(("attention_mask", &mask_tensor));
+        inputs.push(("pred_positions", &pred_positions_tensor));
         for (l, (kn, vn)) in kv_names.iter().enumerate() {
             if active_ctx < swa {
                 inputs.push((kn.as_str(), &sliced_kv[l].0));
@@ -875,7 +891,6 @@ impl DFlash2Runner {
             .try_as_slice_f32()
             .context("DFlash2 gate must be contiguous F32")?;
 
-        let pred_rows = b - 1;
         let top_k = self.metadata.selector_top_k;
         let rank = self.metadata.selector_rank;
         anyhow::ensure!(
