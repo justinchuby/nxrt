@@ -235,6 +235,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
             epsilon: number(index, "starcoder.attention.layer_norm_epsilon", None)? as f32,
             position: PositionEncoding::LearnedAbsolute {
                 embedding: "position_embd.weight".into(),
+                index_offset: 0,
             },
             attention_scale: None,
             weights: DenseWeights {

@@ -1014,6 +1014,7 @@ pub(super) fn resolve(
             },
         });
         extensions.push(LayerAttentionExtensions {
+            qkv_clip_after_qk_norm: false,
             rotary: layer_rotary,
             temp_tuning: if is_nope { temp_tuning } else { None },
             post_rotary_qk_norm_epsilon,
@@ -1022,6 +1023,7 @@ pub(super) fn resolve(
             attention_sub_norm: None,
             attention_value_scale,
             loop_post_norm: None,
+            attention_residual_norm: None,
             router_from_block_input: profile.router_from_block_input,
             sinks,
             attn_gate,

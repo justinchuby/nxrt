@@ -120,6 +120,52 @@ impl LinearDistanceBias {
             ),
         })
     }
+    /// Broadcast a bias over chronological keys. Under append causality,
+    /// dropping the query coordinate changes each row by a softmax-invariant constant.
+    pub(crate) fn for_appended_keys(
+        &self,
+        op: &mut OpBuilder<'_>,
+        query: &Value,
+        past_key: &Value,
+    ) -> Result<Value> {
+        let query_rank = op.type_info(query)?.map(|t| t.rank());
+        let past_rank = op.type_info(past_key)?.map(|t| t.rank());
+        let query_axis = match (query_rank, past_rank) {
+            (Some(3), Some(4)) => 1,
+            (Some(4), Some(4)) => 2,
+            _ => {
+                return Err(invalid(format!(
+                    "append-order bias requires rank-three packed or rank-four head-major queries and rank-four past K/V; got query rank {query_rank:?}, past key rank {past_rank:?}"
+                )));
+            }
+        };
+        let extent = |op: &mut OpBuilder<'_>, tensor: &Value, axis| {
+            let shape = op.onnx(
+                "Shape",
+                &[tensor.into()],
+                &[
+                    ("start", nxrt_ir::Attribute::Int(axis)),
+                    ("end", nxrt_ir::Attribute::Int(axis + 1)),
+                ],
+            )?;
+            op.onnx("Squeeze", &[(&shape).into(), Input::Ints(&[0])], &[])
+        };
+        let current = extent(op, query, query_axis)?;
+        let past = extent(op, past_key, 2)?;
+        let total = op.add(&past, &current)?;
+        let indices = op.onnx(
+            "Range",
+            &[Input::I64(0), (&total).into(), Input::I64(1)],
+            &[],
+        )?;
+        let indices = op.cast(&indices, DataType::Float32)?;
+        op.onnx(
+            "Mul",
+            &[(&indices).into(), Input::Tensor(&self.slopes)],
+            &[],
+        )
+    }
+
     fn forward_layout(&self, op: &mut OpBuilder<'_>, query: &Value, key: &Value) -> Result<Value> {
         let difference = op.sub(key, query)?;
         let distance = op.unary("Abs", &difference)?;

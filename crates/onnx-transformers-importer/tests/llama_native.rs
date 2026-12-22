@@ -24,6 +24,63 @@ use std::{
     },
 };
 
+#[path = "support/learned_decoder_native.rs"]
+mod learned_decoder;
+
+#[path = "support/gptj_native.rs"]
+mod gptj;
+
+#[path = "support/gpt_neox_native.rs"]
+mod gpt_neox;
+
+#[path = "support/falcon_native.rs"]
+mod falcon;
+
+#[path = "support/opt_native.rs"]
+mod opt;
+
+#[path = "support/opt_projected_native.rs"]
+mod opt_projected;
+
+#[path = "support/nemotron_native.rs"]
+mod nemotron;
+
+#[path = "support/cohere_native.rs"]
+mod cohere;
+
+#[path = "support/olmo3_native.rs"]
+mod olmo3;
+
+#[path = "support/mpt_native.rs"]
+mod mpt;
+
+#[path = "support/arcee_native.rs"]
+mod arcee;
+
+#[path = "support/olmoe_native.rs"]
+mod olmoe;
+
+#[path = "support/split_moe_native.rs"]
+mod split_moe;
+
+#[path = "support/granite_moe_native.rs"]
+mod granite_moe;
+
+#[path = "support/phi3_native.rs"]
+mod phi3;
+
+#[path = "support/glm_native.rs"]
+mod glm;
+
+#[path = "support/qwen2_moe_native.rs"]
+mod qwen2_moe;
+
+#[path = "support/apertus_native.rs"]
+mod apertus;
+
+#[path = "support/bloom_native.rs"]
+mod bloom;
+
 mod oracle {
     #![allow(
         dead_code,
@@ -31,6 +88,76 @@ mod oracle {
     )]
     include!("../../onnx-gguf-importer/tests/support/gguf_decoder_oracle.rs");
     include!("../../onnx-gguf-importer/tests/support/stablelm_source.rs");
+    include!("../../onnx-gguf-importer/tests/support/gptneox_fixture.rs");
+    include!("../../onnx-gguf-importer/tests/support/command_r_source.rs");
+    include!("../../onnx-gguf-importer/tests/support/command_r_conditioning.rs");
+    include!("../../onnx-gguf-importer/tests/support/arcee_source.rs");
+
+    pub fn yarn_divisors(
+        width: usize,
+        upper: usize,
+        base: f32,
+        original: usize,
+        factor: f32,
+    ) -> Vec<f32> {
+        let rotations = |turns: f64| {
+            width as f64 * (original as f64 / (turns * std::f64::consts::TAU)).ln()
+                / (2. * f64::from(base).ln())
+        };
+        let low = rotations(32.).floor().max(0.);
+        let high = rotations(1.).ceil().min(upper as f64);
+        let span = if low == high { 0.001 } else { high - low };
+        (0..width / 2)
+            .map(|band| {
+                let blend = ((band as f64 - low) / span).clamp(0., 1.);
+                (1. - blend + blend / f64::from(factor)).recip() as f32
+            })
+            .collect()
+    }
+
+    pub fn arcee(biased: bool, tied: bool) -> Fixture {
+        let mut f = ArceeSource::new(24, 2, 8, 41, biased, tied, None).canonical;
+        f.rotary_split_half = true;
+        if biased {
+            for i in 0..super::LAYERS {
+                for (role, width) in [
+                    ("attn_output", f.hidden),
+                    ("ffn_up", 41),
+                    ("ffn_down", f.hidden),
+                ] {
+                    f.add(format!("blk.{i}.{role}.bias"), &[width], false);
+                }
+            }
+        }
+        f
+    }
+
+    pub fn apertus() -> Fixture {
+        let mut fixture = super::fixture();
+        fixture.rotary_split_half = true;
+        fixture.per_head_qk_norm = true;
+        fixture.plain_mlp = true;
+        fixture.plain_activation = Some(PlainActivation::XIelu);
+        fixture
+            .wire
+            .retain(|(n, ..)| !n.contains(".ffn_gate.weight"));
+        for layer in 0..super::LAYERS {
+            for role in ["attn_q_norm", "attn_k_norm"] {
+                fixture.add(format!("blk.{layer}.{role}.weight"), &[HEAD], true);
+            }
+            for (name, value, shape) in [
+                ("alpha_p", 0.38 + 0.29 * layer as f32, &[1][..]),
+                ("alpha_n", -0.46 + 0.76 * layer as f32, &[1][..]),
+                ("beta", 0.32 + 0.28 * layer as f32, &[][..]),
+                ("eps", -0.08 - 0.18 * layer as f32, &[][..]),
+            ] {
+                let role = format!("blk.{layer}.ffn_act.{name}");
+                fixture.add(role.clone(), shape, false);
+                fixture.weights.get_mut(&role).unwrap()[0] = value;
+            }
+        }
+        fixture
+    }
 
     pub fn gguf(fixture: &Fixture) -> Vec<u8> {
         let u32_fact = |name: &str, value: usize| {
@@ -104,6 +231,87 @@ mod oracle {
         fixture
     }
 
+    pub fn bloom(tied: bool) -> Fixture {
+        let hidden = super::HIDDEN;
+        let heads = 3;
+        let width = hidden / heads;
+        let mut fixture = Fixture::new(hidden, vec![width; super::LAYERS]);
+        fixture.kv_heads = heads;
+        fixture.layer_norm = true;
+        fixture.embedding_layer_norm = true;
+        fixture.plain_mlp = true;
+        fixture.feed_forward_width = Some(4 * hidden);
+        fixture.layers_without_rotary = (0..super::LAYERS).collect();
+        fixture.append_linear_bias = Some(vec![1. / 16., 1. / 256., 1. / 4.]);
+        fixture.add("embedding_norm.weight".into(), &[hidden], false);
+        fixture.add("embedding_norm.bias".into(), &[hidden], false);
+        fixture.add("output_norm.bias".into(), &[hidden], false);
+        if tied {
+            fixture.wire.retain(|(n, ..)| n != "output.weight");
+            fixture.weights.insert(
+                "output.weight".into(),
+                fixture.weights["token_embd.weight"].clone(),
+            );
+        }
+        fixture.wire.retain(|(n, ..)| {
+            ![
+                "attn_q", "attn_k", "attn_v", "ffn_gate", "ffn_up", "ffn_down",
+            ]
+            .iter()
+            .any(|role| n.ends_with(&format!(".{role}.weight")))
+        });
+        for layer in 0..super::LAYERS {
+            let stem = format!("blk.{layer}");
+            for role in ["attn_k", "attn_v"] {
+                fixture.add(format!("{stem}.{role}.weight"), &[hidden, hidden], false);
+            }
+            for role in [
+                "attn_q",
+                "attn_k",
+                "attn_v",
+                "attn_output",
+                "attn_norm",
+                "ffn_norm",
+            ] {
+                fixture.add(format!("{stem}.{role}.bias"), &[hidden], false);
+            }
+            fixture.add(
+                format!("{stem}.ffn_up.weight"),
+                &[4 * hidden, hidden],
+                false,
+            );
+            fixture.add(
+                format!("{stem}.ffn_down.weight"),
+                &[hidden, 4 * hidden],
+                false,
+            );
+            fixture.add(format!("{stem}.ffn_up.bias"), &[4 * hidden], false);
+            fixture.add(format!("{stem}.ffn_down.bias"), &[hidden], false);
+            for (suffix, cols, shape) in [
+                ("weight", hidden, vec![3 * hidden, hidden]),
+                ("bias", 1, vec![3 * hidden]),
+            ] {
+                let mut packed = Vec::new();
+                for head in 0..heads {
+                    for role in ["attn_q", "attn_k", "attn_v"] {
+                        let start = head * width * cols;
+                        let values = &fixture.weights[&format!("{stem}.{role}.{suffix}")];
+                        packed.extend_from_slice(&values[start..start + width * cols]);
+                    }
+                }
+                let name = format!("{stem}.attn_qkv.{suffix}");
+                fixture.add(name.clone(), &shape, false);
+                fixture.weights.insert(name, packed);
+            }
+        }
+        fixture.wire.retain(|(n, ..)| {
+            !["attn_q", "attn_k", "attn_v"]
+                .iter()
+                .any(|role| n.contains(&format!(".{role}.")))
+        });
+        fixture
+    }
+
     pub fn granite(bias: bool) -> Fixture {
         let mut fixture = super::fixture();
         fixture.rotary_split_half = true;
@@ -120,6 +328,32 @@ mod oracle {
                     ("ffn_down", hidden),
                 ] {
                     fixture.add(format!("blk.{layer}.{role}.bias"), &[width], false);
+                }
+            }
+        }
+        fixture
+    }
+
+    pub fn glm(sandwich: bool, biased: bool) -> Fixture {
+        let hidden = 16;
+        let head = 8;
+        let mut fixture = Fixture::new(hidden, vec![head; super::LAYERS]);
+        fixture.rotary_width = Some(head / 2);
+        fixture.post_attention_norm = sandwich;
+        fixture.post_ffn_norm = sandwich;
+        for layer in 0..super::LAYERS {
+            if biased {
+                for (role, width) in [("attn_q", hidden), ("attn_k", head), ("attn_v", head)] {
+                    fixture.add(format!("blk.{layer}.{role}.bias"), &[width], false);
+                }
+            }
+            if sandwich {
+                for role in ["post_attention_norm", "post_ffw_norm"] {
+                    let name = format!("blk.{layer}.{role}.weight");
+                    fixture.add(name.clone(), &[hidden], false);
+                    for value in fixture.weights.get_mut(&name).unwrap() {
+                        *value += 0.8;
+                    }
                 }
             }
         }
@@ -182,6 +416,143 @@ mod oracle {
         fixture
     }
 
+    pub fn gptj(tied: bool) -> Fixture {
+        let mut fixture = phi(tied);
+        fixture.rotary_split_half = false;
+        if tied {
+            fixture.rotary_width = None;
+        }
+        fixture.kv_heads = fixture.hidden / fixture.head_dims[0];
+        let hidden = fixture.hidden;
+        for layer in 0..super::LAYERS {
+            for role in ["attn_q", "attn_k", "attn_v", "attn_output"] {
+                let name = format!("blk.{layer}.{role}.bias");
+                fixture.wire.retain(|(key, ..)| key != &name);
+                fixture.weights.remove(&name);
+            }
+            for role in ["attn_k", "attn_v"] {
+                let name = format!("blk.{layer}.{role}.weight");
+                fixture.wire.retain(|(key, ..)| key != &name);
+                fixture.add(name, &[hidden, hidden], false);
+            }
+        }
+        fixture
+    }
+
+    pub fn falcon(
+        heads: usize,
+        kv: usize,
+        residual: ResidualLayout,
+        bias: bool,
+        tied: bool,
+    ) -> Fixture {
+        let width = 8;
+        let hidden = heads * width;
+        let mut f = Fixture::new(hidden, vec![width; super::LAYERS]);
+        f.kv_heads = kv;
+        f.residual_layout = residual;
+        f.layer_norm = true;
+        f.plain_mlp = true;
+        f.rotary_split_half = true;
+        for i in 0..super::LAYERS {
+            for role in ["attn_k", "attn_v"] {
+                let key = format!("blk.{i}.{role}.weight");
+                f.wire.retain(|(n, ..)| n != &key);
+                f.add(key, &[kv * width, hidden], false);
+            }
+            f.add(format!("blk.{i}.attn_norm.bias"), &[hidden], false);
+            if residual == ResidualLayout::ParallelSharedNorm {
+                let key = format!("blk.{i}.ffn_norm.weight");
+                f.weights.remove(&key);
+                f.wire.retain(|(n, ..)| n != &key);
+            } else {
+                f.add(format!("blk.{i}.ffn_norm.bias"), &[hidden], false);
+            }
+            let gate = format!("blk.{i}.ffn_gate.weight");
+            f.wire.retain(|(n, ..)| n != &gate);
+            if bias {
+                for (role, rows) in [
+                    ("attn_q", hidden),
+                    ("attn_k", kv * width),
+                    ("attn_v", kv * width),
+                    ("attn_output", hidden),
+                    ("ffn_up", 2 * hidden),
+                    ("ffn_down", hidden),
+                ] {
+                    f.add(format!("blk.{i}.{role}.bias"), &[rows], false);
+                }
+            }
+        }
+        f.add("output_norm.bias".into(), &[hidden], false);
+        if tied {
+            f.wire.retain(|(n, ..)| n != "output.weight");
+            f.weights.insert(
+                "output.weight".into(),
+                f.weights["token_embd.weight"].clone(),
+            );
+        }
+        f
+    }
+
+    pub fn cohere(layers: usize, qk_norm: bool, logit_scale: f32, base: f32) -> Fixture {
+        let mut f = CommandRSource::new(CommandRSpec {
+            hidden: 32,
+            kv: 2,
+            ff: 23,
+            layers,
+            rotary: 8,
+            bias: qk_norm,
+            qk_norm,
+            defaults: false,
+            logit_scale: Some(logit_scale),
+        })
+        .canonical;
+        if qk_norm {
+            let hidden = f.hidden;
+            for i in 0..layers {
+                f.add(format!("blk.{i}.attn_output.bias"), &[hidden], false);
+            }
+        }
+        f.rotary_layer_parameters = Some(vec![(base, 1.); layers]);
+        f
+    }
+
+    pub fn mpt(tied: bool, clip: Option<f32>, scale: Option<f32>) -> Fixture {
+        let hidden = 24;
+        let mut f = Fixture::new(hidden, vec![8; super::LAYERS]);
+        f.kv_heads = 3;
+        f.layer_norm = true;
+        f.plain_mlp = true;
+        f.plain_activation = Some(PlainActivation::GeluErf);
+        f.layers_without_rotary = (0..super::LAYERS).collect();
+        f.feed_forward_width = Some(4 * hidden);
+        f.append_linear_bias = Some(vec![1. / 16., 1. / 256., 1. / 4.]);
+        f.qkv_clip = clip;
+        f.attention_scale = scale;
+        for i in 0..super::LAYERS {
+            for (role, shape) in [
+                ("attn_k", [hidden, hidden]),
+                ("attn_v", [hidden, hidden]),
+                ("ffn_up", [4 * hidden, hidden]),
+                ("ffn_down", [hidden, 4 * hidden]),
+            ] {
+                let key = format!("blk.{i}.{role}.weight");
+                f.wire.retain(|(n, ..)| n != &key);
+                f.add(key, &shape, false);
+            }
+            f.wire
+                .retain(|(key, ..)| key != &format!("blk.{i}.ffn_gate.weight"));
+        }
+        if tied {
+            f.wire.retain(|(key, ..)| key != "output.weight");
+            f.weights.insert(
+                "output.weight".into(),
+                f.weights["token_embd.weight"].clone(),
+            );
+        }
+        f
+    }
+
     pub fn gemma2(explicit: bool) -> Fixture {
         let mut fixture = super::fixture();
         fixture.rotary_split_half = true;
@@ -230,6 +601,40 @@ mod oracle {
         fixture.rotary_split_half = true;
         let intermediate = 2 * fixture.hidden;
         grouped_experts(fixture, &[0, 1], intermediate, true)
+    }
+
+    pub fn qwen2_moe(layers: &[usize], width: usize, shared: usize, renormalize: bool) -> Fixture {
+        let mut fixture = grouped_experts(qwen(false, false), layers, width, renormalize);
+        fixture.routed_shared_width = Some(shared);
+        fixture.routed_shared_gate = true;
+        let hidden = fixture.hidden;
+        for &layer in layers {
+            for (role, shape) in [
+                ("ffn_gate_shexp", [shared, hidden]),
+                ("ffn_up_shexp", [shared, hidden]),
+                ("ffn_down_shexp", [hidden, shared]),
+                ("ffn_gate_inp_shexp", [1, hidden]),
+            ] {
+                fixture.add(format!("blk.{layer}.{role}.weight"), &shape, false);
+            }
+        }
+        fixture
+    }
+
+    pub fn granite_moe_shared(fixture: &mut Fixture, width: usize) {
+        fixture.routed_shared_width = Some(width);
+        for layer in 0..super::LAYERS {
+            fixture.add(
+                format!("blk.{layer}.ffn_gate_up_shexp.weight"),
+                &[2 * width, fixture.hidden],
+                false,
+            );
+            fixture.add(
+                format!("blk.{layer}.ffn_down_shexp.weight"),
+                &[fixture.hidden, width],
+                false,
+            );
+        }
     }
 
     pub fn grouped_experts(
@@ -281,6 +686,21 @@ mod oracle {
                 .retain(|(name, ..)| *name != gate && *name != up);
         }
         fixture
+    }
+
+    pub fn olmoe(renormalize: bool) -> Fixture {
+        let mut f = super::fixture();
+        f.rotary_split_half = true;
+        f.full_qk_norm = true;
+        f.qkv_clip = Some(0.35);
+        f.qkv_clip_after_qk_norm = true;
+        for layer in 0..super::LAYERS {
+            let q_width = f.hidden;
+            let k_width = f.kv_heads * f.head_dims[layer];
+            f.add(format!("blk.{layer}.attn_q_norm.weight"), &[q_width], true);
+            f.add(format!("blk.{layer}.attn_k_norm.weight"), &[k_width], true);
+        }
+        grouped_experts(f, &[0, 1], 13, renormalize)
     }
 
     pub fn olmo2() -> Fixture {
@@ -454,6 +874,29 @@ struct SourceTensor {
     dtype: &'static str,
 }
 
+fn fuse_source_projections(
+    tensors: &mut Vec<SourceTensor>,
+    layer: usize,
+    roles: &[&str],
+    target: &str,
+) {
+    let path = |role: &str| format!("model.layers.{layer}.{role}.weight");
+    let mut constituents = roles.iter().map(|role| {
+        let name = path(role);
+        let index = tensors.iter().position(|t| t.name == name).unwrap();
+        tensors.swap_remove(index)
+    });
+    let mut fused = constituents.next().unwrap();
+    for tensor in constituents {
+        assert_eq!(tensor.shape[1], fused.shape[1]);
+        assert_eq!(tensor.dtype, fused.dtype);
+        fused.shape[0] += tensor.shape[0];
+        fused.bytes.extend(tensor.bytes);
+    }
+    fused.name = path(target);
+    tensors.push(fused);
+}
+
 fn hf_key(gguf: &str) -> String {
     match gguf {
         "token_embd.weight" => EMBEDDING.into(),
@@ -485,6 +928,10 @@ fn hf_key(gguf: &str) -> String {
                 "ffn_up" => "mlp.up_proj",
                 "ffn_down" => "mlp.down_proj",
                 "ffn_gate_inp" => "mlp.gate",
+                "ffn_gate_shexp" => "mlp.shared_expert.gate_proj",
+                "ffn_up_shexp" => "mlp.shared_expert.up_proj",
+                "ffn_down_shexp" => "mlp.shared_expert.down_proj",
+                "ffn_gate_inp_shexp" => "mlp.shared_expert_gate",
                 other => panic!("unexpected fixture role {other}"),
             };
             format!("model.layers.{}.{role}.{}", fields[1], fields[3])
@@ -705,7 +1152,8 @@ fn check_trace(
     let position_ids = [0, 2, 5, 8, 11];
     let mut before = 0;
     let mut cache = BTreeMap::new();
-    for layer in 0..LAYERS {
+    let layers = fixture.head_dims.len();
+    for layer in 0..layers {
         for role in ["key", "value"] {
             cache.insert(
                 format!("past_key_values.{layer}.{role}"),
@@ -737,7 +1185,7 @@ fn check_trace(
         );
         let mut compared = BTreeMap::new();
         cache.clear();
-        assert_eq!(outputs.len(), 2 + 2 * LAYERS);
+        assert_eq!(outputs.len(), 2 + 2 * layers);
         for (name, out) in output_names.into_iter().zip(outputs) {
             assert_eq!(out.dtype, DataType::Float32, "{name}");
             let mut values = out.to_vec_f32();
@@ -1394,7 +1842,7 @@ fn mixtral_grouped_expert_weights_match_scalar_top_k_routing() {
 }
 
 #[test]
-fn mixtral_rejects_bad_routing_geometry_and_legacy_weight_layout() {
+fn mixtral_rejects_bad_routing_geometry_and_mixed_weight_layout() {
     let root = tempfile::tempdir().unwrap();
     let config = mixtral_config();
     let mut invalid = config.clone();
@@ -1413,7 +1861,7 @@ fn mixtral_rejects_bad_routing_geometry_and_legacy_weight_layout() {
         .unwrap();
     router.name = "model.layers.0.block_sparse_moe.gate.weight".into();
     write_checkpoint(root.path(), &config, &tensors, false);
-    reject(root.path(), "legacy per-expert layout");
+    reject(root.path(), "mixes grouped and split expert weights");
 }
 
 #[test]

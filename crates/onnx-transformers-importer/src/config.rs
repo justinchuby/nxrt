@@ -7,14 +7,17 @@ use crate::registry::{ModelProfile, TensorRoles};
 use anyhow::{Result, ensure};
 use attention::WindowPattern;
 use nxrt_ir::DataType;
-use nxrt_mobius::models::dense::RotaryFactors;
+use nxrt_mobius::models::dense::{RotaryFactors, RotaryLayout};
 use rotary::{RopeConfig, RopeParameters};
 use serde::{Deserialize, Deserializer, de::IgnoredAny};
+use std::num::NonZeroUsize;
 
-pub(crate) use attention::{AttentionBias, QkNorm, ScoreGeometry, ScorePolicy, WindowPolicy};
+pub(crate) use attention::{
+    AttentionBias, ClipQkv, QkNorm, ScoreGeometry, ScorePolicy, WindowPolicy,
+};
 pub(crate) use normalization::{AffineEpsilon, Gains, Normalization};
 pub(crate) use rotary::{RopeLayers, RopePolicy};
-pub(crate) use routing::{ExpertPolicy, Experts};
+pub(crate) use routing::{ExpertLayout, ExpertPolicy, Experts, SharedExpertLayout};
 
 /// Shared causal checkpoint schema. The selected profile rejects fields that
 /// belong to another architecture; unknown source fields always fail closed.
@@ -29,14 +32,21 @@ pub(crate) struct Config {
     pub num_hidden_layers: usize,
     pub num_attention_heads: usize,
     num_key_value_heads: Option<usize>,
+    use_qk_norm: Option<bool>,
+    qk_norm: Option<bool>,
+    post_norm: Option<bool>,
+    #[serde(default, deserialize_with = "present_nullable")]
+    logit_scale: Option<Option<f32>>,
     head_dim: Option<usize>,
     pub vocab_size: usize,
     pub max_position_embeddings: usize,
+    original_max_position_embeddings: Option<NonZeroUsize>,
     hidden_act: Option<String>,
     hidden_activation: Option<String>,
     use_bidirectional_attention: Option<bool>,
     rms_norm_eps: Option<f32>,
     layer_norm_eps: Option<f32>,
+    #[serde(alias = "norm_eps")]
     norm_epsilon: Option<f32>,
     norm_type: Option<String>,
     mlp_type: Option<String>,
@@ -49,6 +59,7 @@ pub(crate) struct Config {
     no_rope_layers: Option<Vec<u8>>,
     no_rope_layer_interval: Option<usize>,
     attention_bias: Option<bool>,
+    qkv_bias: Option<bool>,
     use_bias: Option<bool>,
     use_qkv_bias: Option<bool>,
     use_parallel_residual: Option<bool>,
@@ -73,6 +84,9 @@ pub(crate) struct Config {
     num_experts: Option<usize>,
     num_experts_per_tok: Option<usize>,
     moe_intermediate_size: Option<usize>,
+    #[serde(default, deserialize_with = "present_nullable")]
+    shared_intermediate_size: Option<Option<usize>>,
+    shared_expert_intermediate_size: Option<usize>,
     decoder_sparse_step: Option<usize>,
     mlp_only_layers: Option<Vec<usize>>,
     norm_topk_prob: Option<bool>,
@@ -125,15 +139,18 @@ pub(crate) struct Geometry {
     pub kv_width: usize,
     pub rope_theta: f64,
     pub rope_scale: f32,
+    pub rotary_cos_sin_scale: f32,
     pub local_rope: Option<(f64, f32)>,
     pub rotary_width: usize,
     pub rotary_factors: RotaryFactors,
+    pub rotary_layout: RotaryLayout,
     pub qkv_bias: bool,
     pub output_bias: bool,
     pub qk_norm: QkNorm,
     pub normalization: Normalization,
     pub epsilon: f32,
     pub qkv_clip: Option<f32>,
+    pub qkv_clip_after_qk_norm: bool,
     pub parallel_residual: bool,
     pub mlp_bias: bool,
     pub feed_forward: FeedForwardPolicy,
@@ -155,6 +172,8 @@ pub(crate) enum FeedForwardPolicy {
         up: &'static str,
         down: &'static str,
     },
+    PlainReluSquared,
+    XIelu,
 }
 
 #[derive(Clone, Copy)]
@@ -180,15 +199,27 @@ impl FeedForwardPolicy {
             Self::PlainGeluTanh {
                 activation_name, ..
             } => activation_name,
+            Self::PlainReluSquared => "relu2",
+            Self::XIelu => "xielu",
         }
     }
 
     pub(crate) fn activation(self) -> nxrt_mobius::nn::Activation {
         match self {
-            Self::GatedSilu => nxrt_mobius::nn::Activation::Silu,
+            // xIELU binds its own per-layer coefficients, not the model-wide activation.
+            Self::GatedSilu | Self::XIelu => nxrt_mobius::nn::Activation::Silu,
+            Self::PlainReluSquared => nxrt_mobius::nn::Activation::ReluSquared,
             Self::GatedGeluTanh | Self::PlainGeluTanh { .. } => {
                 nxrt_mobius::nn::Activation::GeluTanh
             }
+        }
+    }
+
+    pub(crate) fn plain_roles(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::PlainGeluTanh { up, down, .. } => Some((up, down)),
+            Self::PlainReluSquared => Some(("mlp.up_proj", "mlp.down_proj")),
+            _ => None,
         }
     }
 }
@@ -196,6 +227,33 @@ impl FeedForwardPolicy {
 impl Config {
     pub fn geometry(&self, profile: &ModelProfile) -> Result<Geometry> {
         let class = profile.class;
+        if profile.admits_legacy_pre_norm_flags {
+            ensure!(
+                self.qk_norm != Some(false) && self.post_norm != Some(true),
+                "{class} requires pre-RMSNorm and per-head Q/K RMSNorm; restore the original post_norm=false and qk_norm=true flags"
+            );
+        } else {
+            ensure!(
+                self.qk_norm.is_none() && self.post_norm.is_none(),
+                "qk_norm and post_norm are not part of {class}; restore its original normalization config"
+            );
+        }
+        let qk_norm = match profile.qk_norm {
+            QkNorm::PerHeadLayer => {
+                if self.use_qk_norm.unwrap_or(false) {
+                    QkNorm::PerHeadLayer
+                } else {
+                    QkNorm::None
+                }
+            }
+            kind => {
+                ensure!(
+                    self.use_qk_norm.is_none(),
+                    "use_qk_norm is not part of {class}; restore its original attention normalization declaration"
+                );
+                kind
+            }
+        };
         ensure!(
             self.architectures
                 .as_ref()
@@ -205,10 +263,13 @@ impl Config {
         );
         let activation = profile.feed_forward.activation_name();
         let legacy_tanh = matches!(profile.feed_forward, FeedForwardPolicy::GatedGeluTanh);
+        let default_activation = legacy_tanh || profile.default_hidden_act;
         ensure!(
-            self.hidden_act.as_deref().map_or(legacy_tanh, |value| {
-                value == activation || (legacy_tanh && value == "gelu")
-            }),
+            self.hidden_act
+                .as_deref()
+                .map_or(default_activation, |value| {
+                    value == activation || (legacy_tanh && value == "gelu")
+                }),
             "hidden_act {:?} is not supported; use a {class} checkpoint declaring {activation:?}",
             self.hidden_act
         );
@@ -264,6 +325,10 @@ impl Config {
         if matches!(
             profile.normalization,
             Normalization::PreAffineLayer(AffineEpsilon::NormEpsilon)
+                | Normalization::PreOffsetLayer {
+                    epsilon: AffineEpsilon::NormEpsilon,
+                    ..
+                }
         ) {
             ensure!(
                 self.norm_type
@@ -286,6 +351,7 @@ impl Config {
             matches!(
                 profile.normalization,
                 Normalization::PreAffineLayer(AffineEpsilon::LayerNormEps)
+                    | Normalization::PreScaleLayer(AffineEpsilon::LayerNormEps)
             ) || self.layer_norm_eps.is_none(),
             "layer_norm_eps is not part of {class}; restore the original normalization config"
         );
@@ -339,8 +405,8 @@ impl Config {
         );
         if let Some(limit) = self.clip_qkv {
             ensure!(
-                profile.clip_qkv && limit.is_finite() && limit >= 0.,
-                "clip_qkv={limit} is supported only for OLMo with a finite, nonnegative bound; restore the original attention config"
+                profile.clip_qkv != ClipQkv::Forbidden && limit.is_finite() && limit >= 0.,
+                "clip_qkv={limit} requires a supported finite, nonnegative bound for {class}; restore the original attention config"
             );
         }
         for (field, value) in [
@@ -406,15 +472,19 @@ impl Config {
             kv_width: width(kv_heads)?,
             rope_theta: rotary.base,
             rope_scale: rotary.scale,
+            rotary_cos_sin_scale: rotary.cos_sin_scale,
             local_rope: rotary.local,
             rotary_width: rotary.width,
             rotary_factors: rotary.factors,
             qkv_bias,
             output_bias,
-            qk_norm: profile.qk_norm,
+            qk_norm,
+            rotary_layout: profile.rotary_layout,
             normalization: profile.normalization,
             epsilon: self.epsilon(profile)?,
             qkv_clip: self.clip_qkv,
+            qkv_clip_after_qk_norm: self.clip_qkv.is_some()
+                && profile.clip_qkv == ClipQkv::AfterNorm,
             parallel_residual,
             mlp_bias,
             feed_forward: profile.feed_forward,
@@ -453,9 +523,7 @@ pub(super) fn declared_dtype(
         .transpose()?;
     ensure!(
         dtype.zip(torch_dtype).is_none_or(|(a, b)| a == b),
-        "dtype {:?} disagrees with torch_dtype {:?}; declare the original storage dtype consistently",
-        dtype_name,
-        torch_dtype_name
+        "dtype {dtype_name:?} disagrees with torch_dtype {torch_dtype_name:?}; declare the original storage dtype consistently"
     );
     Ok(dtype.or(torch_dtype))
 }

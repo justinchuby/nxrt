@@ -1,19 +1,20 @@
-use super::PreparedEncoder;
-use crate::{Roles, config::declared_dtype};
+use super::{
+    CheckpointHead, EncoderTask, PreparedEncoder,
+    absolute::{AbsoluteEncoder, BERT_LAYERS, hidden_states_head, omit, qualified},
+    checkpoint_head,
+    classification::{ClassifierRoles, label_count, token_classifier},
+    masked_lm::MaskedLmRoles,
+};
+use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
 use nxrt_loader::AdmittedSafeTensors;
 use nxrt_mobius::{
-    models::{
-        dense::{NormalizationKind, QkvWeights},
-        encoder::{
-            EncoderDefinition, EncoderFfn, EncoderHead, EncoderLayerDefinition,
-            EncoderNormPlacement, EncoderPooling, EncoderPosEncoding, EncoderQkNorm, NormSpec,
-        },
-    },
+    models::encoder::{ClassifierActivation, EncoderDefinition, EncoderPositions},
     nn::Activation,
 };
 use serde::{Deserialize, de::IgnoredAny};
+use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,21 +52,43 @@ struct BertConfig {
     _transformers_version: Option<IgnoredAny>,
     #[serde(rename = "use_cache")]
     _use_cache: Option<IgnoredAny>,
-    #[serde(rename = "tie_word_embeddings")]
-    _tie_word_embeddings: Option<IgnoredAny>,
+    tie_word_embeddings: Option<bool>,
+    num_labels: Option<usize>,
+    id2label: Option<BTreeMap<usize, String>>,
+    label2id: Option<BTreeMap<String, usize>>,
+    #[serde(rename = "classifier_dropout")]
+    _classifier_dropout: Option<IgnoredAny>,
+    #[serde(rename = "problem_type")]
+    _problem_type: Option<IgnoredAny>,
 }
 
-pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedEncoder> {
+const HEAD: MaskedLmRoles = MaskedLmRoles {
+    transform: "cls.predictions.transform.dense",
+    norm: "cls.predictions.transform.LayerNorm",
+    decoder_weight: "cls.predictions.decoder.weight",
+    decoder_biases: &["cls.predictions.bias", "cls.predictions.decoder.bias"],
+};
+const CLASSIFIER: ClassifierRoles = ClassifierRoles {
+    transform: "pooler.dense",
+    output: "classifier",
+    activation: ClassifierActivation::Tanh,
+};
+
+pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
     let config: BertConfig = serde_json::from_slice(bytes)
         .context("read BERT config.json; supply the original data-only absolute-position config")?;
-    let masked_lm = match config.architectures.as_deref() {
-        None => false,
-        Some([class]) if class == "BertModel" => false,
-        Some([class]) if class == "BertForMaskedLM" => true,
-        unsupported => anyhow::bail!(
-            "BERT architectures {unsupported:?} are unsupported for feature extraction; supply BertModel or BertForMaskedLM"
-        ),
-    };
+    let head = checkpoint_head(config.architectures.as_deref(), "Bert")?;
+    task.validate_checkpoint(head, "BERT")?;
+    let labels = head
+        .uses_label_mapping()
+        .then(|| {
+            label_count(
+                config.num_labels,
+                config.id2label.as_ref(),
+                config.label2id.as_ref(),
+            )
+        })
+        .transpose()?;
     ensure!(
         !config.is_decoder.unwrap_or(false) && !config.add_cross_attention.unwrap_or(false),
         "BERT feature extraction requires bidirectional self-attention without decoder or cross-attention settings"
@@ -119,7 +142,8 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedEncoder> {
     );
     let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
     Ok(Box::new(move |source| {
-        definition(config, activation, dtype, masked_lm, source)
+        definition(config, activation, dtype, head, labels, task, source)
+            .map(|definition| (definition, EncoderPositions::SequenceOrder))
     }))
 }
 
@@ -127,130 +151,54 @@ fn definition(
     config: BertConfig,
     activation: Activation,
     dtype: Option<DataType>,
-    masked_lm: bool,
+    head: CheckpointHead,
+    labels: Option<usize>,
+    task: EncoderTask,
     set: &AdmittedSafeTensors,
 ) -> Result<EncoderDefinition> {
-    const WORDS: &str = "embeddings.word_embeddings.weight";
-    const PREFIXED_WORDS: &str = "bert.embeddings.word_embeddings.weight";
-    let bare = set.tensors().any(|(name, _)| name == WORDS);
-    let prefixed = set.tensors().any(|(name, _)| name == PREFIXED_WORDS);
-    ensure!(
-        bare != prefixed,
-        "BERT requires exactly one original embedding key ({WORDS} or {PREFIXED_WORDS}); restore a single encoder namespace"
-    );
-    let prefix = if prefixed { "bert." } else { "" };
-    let key = |role: &str| format!("{prefix}{role}");
-    let mut roles = Roles::new(set, &key(WORDS), dtype)?;
     let hidden = config.hidden_size;
-    let heads = config.num_attention_heads;
-    let head_width = hidden / heads;
-    let intermediate = config.intermediate_size;
-    let embedding = roles.take(&key(WORDS), &[config.vocab_size, hidden])?;
-    let token_types = roles.take(
-        &key("embeddings.token_type_embeddings.weight"),
-        &[config.type_vocab_size, hidden],
-    )?;
-    let position = roles.take(
-        &key("embeddings.position_embeddings.weight"),
-        &[config.max_position_embeddings, hidden],
-    )?;
-    let norm = |roles: &mut Roles<'_>, path: &str| -> Result<NormSpec> {
-        Ok(NormSpec {
-            kind: NormalizationKind::Layer,
-            weight: roles.take(&format!("{path}.weight"), &[hidden])?,
-            bias: Some(roles.take(&format!("{path}.bias"), &[hidden])?),
-            epsilon: config.layer_norm_eps,
-        })
-    };
-    let embedding_norm = norm(&mut roles, &key("embeddings.LayerNorm"))?;
-    let mut layers = Vec::with_capacity(config.num_hidden_layers);
-    for index in 0..config.num_hidden_layers {
-        let path = |role: &str| key(&format!("encoder.layer.{index}.{role}"));
-        layers.push(EncoderLayerDefinition {
-            heads,
-            kv_heads: heads,
-            head_width,
-            attention_scale: (head_width as f32).sqrt().recip(),
-            qkv: QkvWeights::Separate {
-                query: roles.linear(&path("attention.self.query"), hidden, hidden, true)?,
-                key: roles.linear(&path("attention.self.key"), hidden, hidden, true)?,
-                value: roles.linear(&path("attention.self.value"), hidden, hidden, true)?,
-            },
-            qk_norm: EncoderQkNorm::None,
-            attn_out: roles.linear(&path("attention.output.dense"), hidden, hidden, true)?,
-            positional: EncoderPosEncoding::None,
-            symmetric_window: None,
-            attn_norm: None,
-            attn_post_norm: Some(norm(&mut roles, &path("attention.output.LayerNorm"))?),
-            attn_norm_2: None,
-            ffn_norm: None,
-            ffn_post_norm: Some(norm(&mut roles, &path("output.LayerNorm"))?),
-            ffn_pre_dwconv: None,
-            ffn: EncoderFfn::Plain {
-                up: roles.linear(&path("intermediate.dense"), intermediate, hidden, true)?,
-                down: roles.linear(&path("output.dense"), hidden, intermediate, true)?,
-                activation,
-            },
-            per_layer_embed: None,
-        });
-    }
-
-    // Feature extraction deliberately omits only the task head declared by the checkpoint.
-    let discard = |roles: &mut Roles<'_>, name: &str, shape: &[usize]| -> Result<()> {
-        if roles.source.contains_key(name) {
-            let name = roles.take(name, shape)?;
-            roles.bindings.remove(&name);
-        }
-        Ok(())
-    };
-    if masked_lm {
-        for (name, shape) in [
-            (
-                "cls.predictions.transform.dense.weight",
-                &[hidden, hidden][..],
-            ),
-            ("cls.predictions.transform.dense.bias", &[hidden][..]),
-            ("cls.predictions.transform.LayerNorm.weight", &[hidden][..]),
-            ("cls.predictions.transform.LayerNorm.bias", &[hidden][..]),
-            (
-                "cls.predictions.decoder.weight",
-                &[config.vocab_size, hidden][..],
-            ),
-            ("cls.predictions.decoder.bias", &[config.vocab_size][..]),
-            ("cls.predictions.bias", &[config.vocab_size][..]),
-        ] {
-            discard(&mut roles, name, shape)?;
-        }
-    } else {
-        discard(&mut roles, &key("pooler.dense.weight"), &[hidden, hidden])?;
-        discard(&mut roles, &key("pooler.dense.bias"), &[hidden])?;
-    }
-    if let Some(name) = roles.source.keys().next() {
-        anyhow::bail!(
-            "unexpected BERT tensor {name:?}; restore the exact declared encoder and recognized task head"
-        );
-    }
-    Ok(EncoderDefinition {
-        arch: "bert".into(),
+    let encoder = AbsoluteEncoder {
+        namespace: "bert",
+        weight_prefix: "bert",
         hidden,
+        embedding_projection: None,
+        intermediate: config.intermediate_size,
+        layers: config.num_hidden_layers,
+        shared_groups: None,
+        heads: config.num_attention_heads,
+        vocab: config.vocab_size,
+        positions: config.max_position_embeddings,
         context: config.max_position_embeddings,
-        input_vocab: config.vocab_size,
-        embedding,
-        embedding_scale: 1.,
-        token_embd_proj: None,
-        token_types: Some(token_types),
-        position_embedding: Some(position),
-        embedding_norm: Some(embedding_norm),
-        norm_placement: EncoderNormPlacement::PostNorm,
-        per_layer_input: None,
-        layers,
-        final_norm: None,
-        head: EncoderHead::HiddenStates {
-            projections: Vec::new(),
-            output_dim: hidden,
-        },
-        pooling: EncoderPooling::None,
-        t5_decoder: None,
-        tensors: roles.bindings,
+        token_types: Some(config.type_vocab_size),
+        epsilon: config.layer_norm_eps,
+        activation,
+    };
+    encoder.definition(set, dtype, &BERT_LAYERS, |roles, prefix, embedding| {
+        if task == EncoderTask::MaskedLanguage {
+            return HEAD.bind(
+                roles,
+                set,
+                &encoder,
+                embedding,
+                config.tie_word_embeddings.unwrap_or(true),
+                activation,
+            );
+        }
+        let pooler = qualified(prefix, CLASSIFIER.transform);
+        if let Some(labels) = labels {
+            if head == CheckpointHead::TokenClassification {
+                return token_classifier(roles, hidden, labels, task);
+            }
+            if task == EncoderTask::SequenceClassification {
+                return CLASSIFIER.bind(roles, &pooler, hidden, labels);
+            }
+            CLASSIFIER.omit(roles, &pooler, hidden, labels)?;
+        } else if head == CheckpointHead::MaskedLanguage {
+            HEAD.omit(roles, &encoder)?;
+        } else {
+            omit(roles, &format!("{pooler}.weight"), &[hidden, hidden])?;
+            omit(roles, &format!("{pooler}.bias"), &[hidden])?;
+        }
+        Ok(hidden_states_head(hidden))
     })
 }

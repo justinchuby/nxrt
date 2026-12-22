@@ -9,9 +9,18 @@ mod wire {
     reason = "Shared oracle activation cases are selected by individual integration fixtures."
 )]
 pub enum PlainActivation {
+    GeluErf,
     ReluSquared,
     Relu,
     Silu,
+    XIelu,
+}
+fn gelu_erf_reference(x: f32) -> f32 {
+    let z = x.abs() * std::f32::consts::FRAC_1_SQRT_2;
+    let t = 1. / (1. + 0.3275911 * z);
+    let erf = 1. - (((((1.0614054 * t - 1.4531521) * t + 1.4214138) * t - 0.28449672) * t
+        + 0.2548296) * t) * (-z * z).exp();
+    0.5 * x * (1. + erf.copysign(x))
 }
 /// Explicit scalar residual topology; counterfactuals select another complete topology.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,6 +52,8 @@ pub struct Fixture {
     pub query_heads: Option<usize>,
     pub layer_windows: Option<Vec<Option<usize>>>,
     pub attention_scale: Option<f32>,
+    /// Optional per-head score slopes over chronological coordinates.
+    pub append_linear_bias: Option<Vec<f32>>,
     pub attention_softcap: Option<f32>,
     pub final_softcap: Option<f32>,
     pub post_attention_norm: bool,
@@ -57,6 +68,7 @@ pub struct Fixture {
     /// Actual normalization without original affine source roles.
     pub non_affine_norm: bool,
     pub qkv_clip: Option<f32>,
+    pub qkv_clip_after_qk_norm: bool,
     /// Mathematical wrong-order control only; original callers keep false.
     pub qkv_clip_after_rotary_control: bool,
     pub skip_normalization_control: bool,
@@ -74,7 +86,10 @@ pub struct Fixture {
     /// Existing callers retain no factors and exact unit sine/cosine scale.
     pub rotary_frequency_factors: Option<Vec<f32>>,
     pub rotary_cos_sin_scale: f32,
+    /// Optional per-layer frequency divisors and cos/sin amplitude for dual-regime fixtures.
+    pub rotary_layer_factors: Option<Vec<(Vec<f32>, f32)>>,
     pub embedding_gain: f32,
+    pub embedding_layer_norm: bool,
     pub residual_gain: f32,
     pub logits_gain: f32,
     pub gelu_tanh: bool,
@@ -88,6 +103,8 @@ pub struct Fixture {
     pub routed_experts: Option<(usize, usize)>,
     pub routed_layers: Option<Vec<usize>>,
     pub renormalize_routed_weights: bool,
+    pub routed_shared_width: Option<usize>,
+    pub routed_shared_gate: bool,
     pub weights: BTreeMap<String, Vec<f32>>,
     pub wire: Vec<wire::Tensor>,
 }
@@ -100,6 +117,7 @@ impl Fixture {
             query_heads: None,
             layer_windows: None,
             attention_scale: None,
+            append_linear_bias: None,
             attention_softcap: None,
             final_softcap: None,
             post_attention_norm: false,
@@ -113,6 +131,7 @@ impl Fixture {
             layer_norm: false,
             non_affine_norm: false,
             qkv_clip: None,
+            qkv_clip_after_qk_norm: false,
             qkv_clip_after_rotary_control: false,
             skip_normalization_control: false,
             missing_ffn_residual_control: false,
@@ -125,7 +144,9 @@ impl Fixture {
             rotary_split_half: false,
             rotary_frequency_factors: None,
             rotary_cos_sin_scale: 1.,
+            rotary_layer_factors: None,
             embedding_gain: 1.,
+            embedding_layer_norm: false,
             residual_gain: 1.,
             logits_gain: 1.,
             gelu_tanh: false,
@@ -137,6 +158,8 @@ impl Fixture {
             routed_experts: None,
             routed_layers: None,
             renormalize_routed_weights: true,
+            routed_shared_width: None,
+            routed_shared_gate: false,
             weights: BTreeMap::new(),
             wire: vec![],
         };
@@ -244,6 +267,29 @@ impl Fixture {
                 *out += expert * (probabilities[id] / divisor);
             }
         }
+        if let Some(width) = self.routed_shared_width {
+            let (gate, up, scale) = if self.routed_shared_gate {
+                let raw_gate = self.linear(x, &format!("{stem}.ffn_gate_inp_shexp.weight"), 1)[0];
+                (
+                    self.linear(x, &format!("{stem}.ffn_gate_shexp.weight"), width),
+                    self.linear(x, &format!("{stem}.ffn_up_shexp.weight"), width),
+                    1. / (1. + (-raw_gate).exp()),
+                )
+            } else {
+                let mut fused = self.linear(x, &format!("{stem}.ffn_gate_up_shexp.weight"), 2 * width);
+                let up = fused.split_off(width);
+                (fused, up, 1.)
+            };
+            let shared = gate
+                .into_iter()
+                .zip(up)
+                .map(|(gate, up)| gate / (1. + (-gate).exp()) * up)
+                .collect::<Vec<_>>();
+            let shared = self.linear(&shared, &format!("{stem}.ffn_down_shexp.weight"), x.len());
+            for (routed, shared) in output.iter_mut().zip(shared) {
+                *routed += shared * scale;
+            }
+        }
         output
     }
     fn norm(x: &[f32]) -> Vec<f32> {
@@ -312,10 +358,15 @@ impl Fixture {
         let mut xs = ids
             .iter()
             .map(|&id| {
-                self.weights["token_embd.weight"][id * h..(id + 1) * h]
+                let raw: Vec<_> = self.weights["token_embd.weight"][id * h..(id + 1) * h]
                     .iter()
                     .map(|v| v * self.embedding_gain)
-                    .collect::<Vec<_>>()
+                    .collect();
+                if self.embedding_layer_norm {
+                    self.weighted_norm(&raw, "embedding_norm.weight")
+                } else {
+                    raw
+                }
             })
             .collect::<Vec<_>>();
         let mut outputs = BTreeMap::new();
@@ -332,6 +383,10 @@ impl Fixture {
             };
             let (rope_base, divisor) = self.rotary_layer_parameters.as_ref()
                 .map_or((10000., 1.), |parameters| parameters[layer]);
+            let (factors, amplitude) = self.rotary_layer_factors.as_ref().map_or(
+                (self.rotary_frequency_factors.as_deref(), self.rotary_cos_sin_scale),
+                |layers| (Some(layers[layer].0.as_slice()), layers[layer].1),
+            );
             let mut normalized_inputs = Vec::new();
             let mut qs = vec![];
             let mut ks = vec![];
@@ -348,7 +403,7 @@ impl Fixture {
                 let mut v = self.linear(&normalized, &format!("{stem}.attn_v.weight"), kh * d);
                 if let Some(limit) = self
                     .qkv_clip
-                    .filter(|_| !self.qkv_clip_after_rotary_control)
+                    .filter(|_| !self.qkv_clip_after_rotary_control && !self.qkv_clip_after_qk_norm)
                 {
                     for values in [&mut q, &mut k, &mut v] {
                         for value in values {
@@ -422,23 +477,32 @@ impl Fixture {
                         }
                     }
                 }
+                if let Some(limit) = self.qkv_clip.filter(|_| {
+                    self.qkv_clip_after_qk_norm && !self.qkv_clip_after_rotary_control
+                }) {
+                    for values in [&mut q, &mut k, &mut v] {
+                        for value in values {
+                            *value = value.clamp(-limit, limit);
+                        }
+                    }
+                }
                 for values in [&mut q, &mut k] {
                     for head in values.chunks_exact_mut(d) {
                         for pair in 0..rotary / 2 {
                             let mut angle = coordinate(position, pair) as f32
                                 * rope_base.powf(-2.0 * pair as f32 / rotary as f32)
                                 / (factor * divisor);
-                            if let Some(factors) = &self.rotary_frequency_factors {
+                            if let Some(factors) = factors {
                                 assert_eq!(factors.len(), rotary / 2);
                                 angle /= factors[pair];
                             }
                             let (sin, cos) = angle.sin_cos();
-                            let (sin, cos) = if self.rotary_cos_sin_scale == 1. {
+                            let (sin, cos) = if amplitude == 1. {
                                 (sin, cos)
                             } else {
                                 (
-                                    sin * self.rotary_cos_sin_scale,
-                                    cos * self.rotary_cos_sin_scale,
+                                    sin * amplitude,
+                                    cos * amplitude,
                                 )
                             };
                             let (left, right) = if self.rotary_split_half {
@@ -500,6 +564,8 @@ impl Fixture {
                             let score = self
                                 .attention_scale
                                 .map_or_else(|| dot / (d as f32).sqrt(), |scale| dot * scale);
+                            let score = score + self.append_linear_bias.as_ref()
+                                .map_or(0., |slopes| slopes[head] * (j as f32 - t as f32));
                             self.attention_softcap
                                 .map_or(score, |cap| cap * (score / cap).tanh())
                         })
@@ -556,9 +622,20 @@ impl Fixture {
                     let activated = up
                         .into_iter()
                         .map(|x| match self.plain_activation {
+                            Some(PlainActivation::GeluErf) => gelu_erf_reference(x),
                             Some(PlainActivation::ReluSquared) => x.max(0.).powi(2),
                             Some(PlainActivation::Relu) => x.max(0.),
                             Some(PlainActivation::Silu) => x / (1. + (-x).exp()),
+                            Some(PlainActivation::XIelu) => {
+                                let scalar = |name| self.weights[&format!("{stem}.ffn_act.{name}")][0];
+                                let beta = scalar("beta");
+                                if x > 0. {
+                                    scalar("alpha_p").exp().ln_1p() * x * x + beta * x
+                                } else {
+                                    (x.min(scalar("eps")).exp_m1() - x)
+                                        * (scalar("alpha_n").exp().ln_1p() + beta) + beta * x
+                                }
+                            }
                             None => {
                                 0.5 * x
                                     * (1.

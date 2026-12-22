@@ -18,6 +18,65 @@ pub struct Routing {
     pub normalization: SelectedNormalization,
     pub output_scale: f32,
 }
+impl Routing {
+    pub(super) fn validate_scaling(self) -> Result<()> {
+        if !self.output_scale.is_finite()
+            || self.output_scale <= 0.
+            || matches!(self.normalization, SelectedNormalization::Sum { floor } if !floor.is_finite() || floor <= 0.)
+        {
+            return Err(invalid(
+                "routed MLP output scale and selected normalization floor must be finite positive values",
+            ));
+        }
+        Ok(())
+    }
+}
+pub(super) fn topk_descending(
+    op: &mut OpBuilder<'_>,
+    scores: &Value,
+    selected: i64,
+) -> Result<[Value; 2]> {
+    op.onnx_multi(
+        "TopK",
+        2,
+        &[scores.into(), Input::Ints(&[selected])],
+        &[
+            ("axis", Attribute::Int(-1)),
+            ("largest", Attribute::Int(1)),
+            ("sorted", Attribute::Int(1)),
+        ],
+    )?
+    .try_into()
+    .map_err(|_| invalid("canonical TopK must return values and IDs"))
+}
+
+pub(super) fn routed_weights(
+    op: &mut OpBuilder<'_>,
+    weights: Value,
+    routing: Routing,
+) -> Result<Value> {
+    let weights = match routing.normalization {
+        SelectedNormalization::None => weights,
+        SelectedNormalization::Sum { floor } => {
+            let sum = op.onnx(
+                "ReduceSum",
+                &[(&weights).into(), Input::Ints(&[1])],
+                &[("keepdims", Attribute::Int(1))],
+            )?;
+            let denominator = op.onnx("Clip", &[(&sum).into(), Input::F32(floor)], &[])?;
+            op.div(&weights, &denominator)?
+        }
+    };
+    if routing.output_scale == 1. {
+        Ok(weights)
+    } else {
+        op.onnx(
+            "Mul",
+            &[(&weights).into(), Input::F32(routing.output_scale)],
+            &[],
+        )
+    }
+}
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
 pub enum RouterScore {
@@ -449,14 +508,7 @@ impl RoutedMlp {
                 "routed MLP requires F32 router [experts,hidden], matching gate/up [experts,intermediate,expert_in], down [experts,expert_out,intermediate], matching optional latent down/up projections, and selected count in 1..=experts",
             ));
         }
-        if !routing.output_scale.is_finite()
-            || routing.output_scale <= 0.
-            || matches!(routing.normalization,SelectedNormalization::Sum{floor} if !floor.is_finite() || floor<=0.)
-        {
-            return Err(invalid(
-                "routed MLP output scale and selected normalization floor must be finite positive values",
-            ));
-        }
+        routing.validate_scaling()?;
         if let Some(bias) = &selection_bias {
             bias.validate_geometry()?;
             if bias.binding().logical_shape != [experts] {
@@ -659,19 +711,7 @@ impl RoutedMlp {
                     probabilities.clone()
                 };
                 let scores = self.apply_group_mask(op, scores)?;
-                let top = op.onnx_multi(
-                    "TopK",
-                    2,
-                    &[(&scores).into(), Input::Ints(&[selected])],
-                    &[
-                        ("axis", Attribute::Int(-1)),
-                        ("largest", Attribute::Int(1)),
-                        ("sorted", Attribute::Int(1)),
-                    ],
-                )?;
-                let [weights, ids]: [Value; 2] = top.try_into().map_err(|_| {
-                    invalid("canonical TopK must return values and IDs; correct its output-arity contract")
-                })?;
+                let [weights, ids] = topk_descending(op, &scores, selected)?;
                 // Correction bias and group masks select IDs but must not alter mixture weights.
                 let weights = if self.selection_bias.is_some() || has_group_mask {
                     op.onnx(
@@ -693,19 +733,7 @@ impl RoutedMlp {
                     logits.clone()
                 };
                 let scores = self.apply_group_mask(op, scores)?;
-                let top = op.onnx_multi(
-                    "TopK",
-                    2,
-                    &[(&scores).into(), Input::Ints(&[selected])],
-                    &[
-                        ("axis", Attribute::Int(-1)),
-                        ("largest", Attribute::Int(1)),
-                        ("sorted", Attribute::Int(1)),
-                    ],
-                )?;
-                let [_sel_scores, ids]: [Value; 2] = top.try_into().map_err(|_| {
-                    invalid("canonical TopK must return values and IDs; correct its output-arity contract")
-                })?;
+                let [_, ids] = topk_descending(op, &scores, selected)?;
                 let weights = op.onnx(
                     "GatherElements",
                     &[(&probabilities).into(), (&ids).into()],
@@ -721,19 +749,7 @@ impl RoutedMlp {
                     logits.clone()
                 };
                 let scores = self.apply_group_mask(op, scores)?;
-                let top = op.onnx_multi(
-                    "TopK",
-                    2,
-                    &[(&scores).into(), Input::Ints(&[selected])],
-                    &[
-                        ("axis", Attribute::Int(-1)),
-                        ("largest", Attribute::Int(1)),
-                        ("sorted", Attribute::Int(1)),
-                    ],
-                )?;
-                let [top_logits, ids]: [Value; 2] = top.try_into().map_err(|_| {
-                    invalid("canonical TopK must return values and IDs; correct its output-arity contract")
-                })?;
+                let [top_logits, ids] = topk_descending(op, &scores, selected)?;
                 let top_logits = if self.selection_bias.is_some() || has_group_mask {
                     op.onnx(
                         "GatherElements",
@@ -751,27 +767,7 @@ impl RoutedMlp {
                 (weights, ids)
             }
         };
-        let weights = match self.routing.normalization {
-            SelectedNormalization::None => weights,
-            SelectedNormalization::Sum { floor } => {
-                let sum = op.onnx(
-                    "ReduceSum",
-                    &[(&weights).into(), Input::Ints(&[1])],
-                    &[("keepdims", Attribute::Int(1))],
-                )?;
-                let denominator = op.onnx("Clip", &[(&sum).into(), Input::F32(floor)], &[])?;
-                op.div(&weights, &denominator)?
-            }
-        };
-        let weights = if self.routing.output_scale != 1. {
-            op.onnx(
-                "Mul",
-                &[(&weights).into(), Input::F32(self.routing.output_scale)],
-                &[],
-            )?
-        } else {
-            weights
-        };
+        let weights = routed_weights(op, weights, self.routing)?;
         let intermediate = i64::try_from(self.gate_up.intermediate_width())
             .map_err(|_| invalid("expert intermediate width exceeds INT64"))?;
         let expert_in = i64::try_from(self.gate_up.input_width())
