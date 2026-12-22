@@ -1,6 +1,13 @@
 use nxrt_ir::{Attribute, DataType, Graph, WeightRef};
 use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource, WeightStore};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
+use nxrt_metadata::{
+    ComponentImplementation, MetadataBuilder, ModelCapabilities, ShapeRecurrence, StatePortRole,
+    StateUpdate, TensorDimension, TokenFacts, decoder_workflow::DECODER_COMPONENT,
+};
+use nxrt_mobius::{
+    assembly::ModelAssembly, component::ComponentArtifact, metadata::declare_decoder_metadata,
+};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_gguf_importer::BuildOptions;
 use onnx_transformers_importer::{ImportOptions, ImportedCheckpoint, import_checkpoint};
@@ -34,7 +41,7 @@ mod oracle {
             &[
                 ("general.architecture".into(), 8, wire::string("llama")),
                 u32_fact("embedding_length", fixture.hidden),
-                u32_fact("context_length", 64),
+                u32_fact("context_length", super::CONTEXT),
                 u32_fact("block_count", fixture.head_dims.len()),
                 u32_fact("attention.head_count", fixture.hidden / HEAD),
                 u32_fact("attention.head_count_kv", fixture.kv_heads),
@@ -56,6 +63,7 @@ mod oracle {
 const HEAD: usize = 6;
 const HIDDEN: usize = 12;
 const LAYERS: usize = 2;
+const CONTEXT: usize = 64;
 const EMBEDDING: &str = "model.embed_tokens.weight";
 const HEAD_KEY: &str = "lm_head.weight";
 const Q: &str = "model.layers.0.self_attn.q_proj.weight";
@@ -100,7 +108,7 @@ fn config() -> Value {
         "model_type": "llama", "architectures": ["LlamaForCausalLM"],
         "hidden_size": HIDDEN, "intermediate_size": 2 * HIDDEN, "num_hidden_layers": LAYERS,
         "num_attention_heads": HIDDEN / HEAD, "num_key_value_heads": 1,
-        "max_position_embeddings": 64, "vocab_size": 7, "rms_norm_eps": 1e-5,
+        "max_position_embeddings": CONTEXT, "vocab_size": 7, "rms_norm_eps": 1e-5,
         "hidden_act": "silu", "rope_theta": 10000., "tie_word_embeddings": false,
         "torch_dtype": "float32"
     })
@@ -490,7 +498,9 @@ fn paired_llama_matches_scalar_prefill_decode_and_both_cache_roles() {
     .unwrap();
     let hf_info = imported.model.graph_info().unwrap();
     let gguf_info = gguf_model.graph_info().unwrap();
-    assert_eq!(imported.model.decoder_abi(), gguf_model.decoder_abi());
+    let hf_abi = imported.model.decoder_abi();
+    let gguf_abi = gguf_model.decoder_abi();
+    assert_eq!(hf_abi, gguf_abi);
     assert_eq!(hf_info.inputs, gguf_info.inputs);
     assert_eq!(hf_info.outputs, gguf_info.outputs);
     assert_eq!(
@@ -576,22 +586,89 @@ fn paired_llama_matches_scalar_prefill_decode_and_both_cache_roles() {
     }
     assert_eq!(gguf_admission.calls.load(Ordering::SeqCst), 1);
 
+    let facts = MetadataBuilder::new()
+        .model(ModelCapabilities {
+            max_sequence_length: Some(CONTEXT),
+            vocab_size: Some(fixture.vocab),
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    // The synthetic checkpoint pair has no tokenizer artifacts.
+    let tokens = TokenFacts {
+        eos_token_id: vec![6],
+        ..Default::default()
+    };
+    let assemble = |graph, weights, abi| {
+        let component = ComponentArtifact::from_graph(graph);
+        let metadata = declare_decoder_metadata(
+            abi,
+            0,
+            &component.graph_info().unwrap(),
+            ComponentImplementation::Graph,
+            facts.clone(),
+            &tokens,
+        )
+        .unwrap();
+        ModelAssembly::new(DECODER_COMPONENT, component, weights)
+            .metadata(metadata)
+            .unwrap()
+            .finish()
+            .unwrap()
+    };
+    let hf_artifact = assemble(imported.model.graph, imported.weights, hf_abi);
+    let gguf_artifact = assemble(gguf_graph, gguf_weights, gguf_abi);
+    let metadata = hf_artifact
+        .metadata()
+        .expect("finalized Transformers metadata");
+    let gguf_metadata = gguf_artifact.metadata().expect("finalized GGUF metadata");
+    assert_eq!(
+        serde_json::to_value(metadata).unwrap(),
+        serde_json::to_value(gguf_metadata).unwrap(),
+    );
+    let decoder = metadata.decoder_io().expect("finalized decoder workflow");
+    assert_eq!(decoder.token_input.as_deref(), Some("input_ids"));
+    assert_eq!(decoder.logits_output.as_deref(), Some("logits"));
+    let [cache] = decoder.state_groups.as_slice() else {
+        panic!("expected exactly one decoder KV group");
+    };
+    assert_eq!(cache.update, Some(StateUpdate::Append));
+    assert_eq!(cache.ports.len(), 2 * LAYERS);
+    for layer in 0..LAYERS {
+        for role in [StatePortRole::Key, StatePortRole::Value] {
+            let port = cache
+                .ports
+                .iter()
+                .find(|port| port.layer == Some(layer) && port.role == Some(role))
+                .unwrap_or_else(|| panic!("missing layer {layer} {role:?} cache port"));
+            assert!(matches!(
+                port.recurrence,
+                ShapeRecurrence::Bounded { axis: 2, .. }
+            ));
+            assert_eq!(port.maximum_extent, Some(CONTEXT));
+            let seed = port.initializer.as_ref().expect("empty cache seed");
+            assert_eq!(seed.contract.shape[2], TensorDimension::Fixed(0));
+        }
+    }
+
+    let hf = hf_artifact.single().unwrap();
+    let gguf = gguf_artifact.single().unwrap();
     for optimization in ["none", "all"] {
-        let inline = check_trace(
-            imported.model.graph.clone(),
-            imported.weights.clone(),
+        let hf_trace = check_trace(
+            hf.component().graph().clone(),
+            hf.weights().clone(),
             optimization,
             &fixture,
             true,
         );
-        let gguf = check_trace(
-            gguf_graph.clone(),
-            gguf_weights.clone(),
+        let gguf_trace = check_trace(
+            gguf.component().graph().clone(),
+            gguf.weights().clone(),
             optimization,
             &fixture,
             false,
         );
-        for (hf, gguf) in inline.iter().zip(&gguf) {
+        for (hf, gguf) in hf_trace.iter().zip(&gguf_trace) {
             for (name, expected) in gguf {
                 near(&hf[name], expected, name);
             }
