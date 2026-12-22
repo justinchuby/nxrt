@@ -1,6 +1,6 @@
 ---
 name: "test-discipline"
-description: "Pre-commit and pre-merge test, ledger, Miri, feature-matrix, and cross-platform hygiene for onnx-genai. Load before committing, opening/merging a PR, changing public APIs, editing maintained upstream crates, adding/removing env vars, writing parallel/fused kernels, touching unsafe FFI, or writing filesystem tests."
+description: "Pre-commit and pre-merge test, ledger, Miri, feature-matrix, and cross-platform hygiene for onnx-genai. Load before committing, opening/merging a PR, changing public APIs, editing maintained upstream crates, adding/removing env vars, writing parallel/fused kernels, touching unsafe FFI, writing filesystem tests, or validating packaged Rust crates."
 domain: "quality"
 confidence: "high"
 source: "earned (#3475 Qwen4 CausalConv/Miri/Windows/ledger sweep, #3437, #1909, #1913)"
@@ -8,7 +8,7 @@ source: "earned (#3475 Qwen4 CausalConv/Miri/Windows/ledger sweep, #3437, #1909,
 
 # Test & CI discipline
 
-Backs Rule 8 in [`RULES.md`](../../../RULES.md). Every rule here comes from a real `main` CI failure that passed a narrow local run and broke another lane, platform, or checker.
+Backs Rule 8 in [`RULES.md`](../../../RULES.md). These rules come from failures that narrower checks missed.
 
 ## 1. Keep repository ledgers and fast gates in sync (same commit)
 
@@ -58,6 +58,15 @@ Default local builds (`cargo test -p <crate>`) routinely miss CI lanes with stri
 
 - **Never merge over a completed red check.** Before merging (especially with `--admin`), inspect all already-completed CI checks and fix any failure rather than assuming it is unrelated.
 - **Prove test filters ran tests:** per Rule 8 and `measurement-discipline` §9, `cargo test <filter>` exits `0` when 0 tests match; confirm the reported `N passed` count is non-zero.
+
+## 6. Isolate Cargo packaging from registry replacement
+
+**Earned incident (#4327):** Grouped `cargo package` staged a local prerelease, but an inherited `[source.crates-io] replace-with` still directed its dependent crate to a mirror that lacked that version. `--registry crates-io` did not disable source replacement. Setting `CARGO_HOME` alone also failed: Cargo discovers config from its working directory and ancestors, even with an explicit manifest.
+
+1. Use a fresh working directory, `CARGO_HOME`, and target directory outside the checkout and any ancestor that supplies the replacement. Check the effective config first. Run from that directory with the repository's pinned toolchain and an absolute `--manifest-path`. Do not change global config or copy credentials.
+2. If using a mirror, seed the isolated canonical crates.io cache with the required third-party index entries and archives from an approved source. Verify archive checksums against `Cargo.lock`. Keep workspace prereleases out of that cache; Cargo should stage them from the checkout.
+3. Package the full local dependency closure in **one** `cargo package --registry crates-io --locked --offline --no-verify` invocation with one `-p` per crate. Use the dependency-first list in [`scripts/crates-io-order.txt`](../../../scripts/crates-io-order.txt) and the grouped invocation in [`scripts/publish_crates.py`](../../../scripts/publish_crates.py) as references. Don't pilot a dependent crate alone if its exact local dependency isn't published.
+4. Require the complete archive set before compiling consumers. Resolve them in fresh standalone workspaces against a temporary local registry, and verify each workspace crate's registry source and archive checksum from the consumer lockfile. Then run the named tests with `--locked --offline` and confirm they actually executed. Packaging alone is not test evidence; this procedure does not publish.
 
 ## Anti-Patterns
 
