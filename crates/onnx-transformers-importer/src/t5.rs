@@ -23,6 +23,7 @@ use serde::{Deserialize, de::IgnoredAny};
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 const SHARED: &str = "shared.weight";
+const HEAD: &str = "lm_head.weight";
 
 pub struct ImportedEncoderDecoderCheckpoint {
     pub encoder: BuiltEncoderModel,
@@ -113,7 +114,10 @@ struct T5Config {
     relative_attention_max_distance: Option<usize>,
     layer_norm_epsilon: f32,
     feed_forward_proj: Option<String>,
+    dense_act_fn: Option<String>,
+    is_gated_act: Option<bool>,
     is_encoder_decoder: Option<bool>,
+    is_decoder: Option<bool>,
     tie_word_embeddings: Option<bool>,
     scale_decoder_outputs: Option<bool>,
     decoder_start_token_id: Option<u32>,
@@ -137,38 +141,66 @@ struct T5Config {
     _use_cache: Option<IgnoredAny>,
     #[serde(rename = "task_specific_params")]
     _task_specific_params: Option<IgnoredAny>,
+    #[serde(rename = "classifier_dropout")]
+    _classifier_dropout: Option<IgnoredAny>,
 }
 
-struct T5Geometry {
+#[derive(Clone, Copy)]
+enum FeedForward {
+    Relu,
+    GatedGelu,
+}
+
+struct T5Profile {
     context: usize,
     decoder_layers: usize,
     buckets: usize,
     distance: usize,
     projection_width: usize,
+    feed_forward: FeedForward,
+    scale_decoder_outputs: bool,
 }
 
 pub(crate) fn prepare(
     bytes: &[u8],
     context_limit: Option<NonZeroUsize>,
 ) -> Result<PreparedEncoderDecoder> {
-    let config: T5Config = serde_json::from_slice(bytes).context(
-        "read T5 config.json; supply the original data-only tied encoder-decoder config",
-    )?;
+    let config: T5Config = serde_json::from_slice(bytes)
+        .context("read T5 config.json; supply the original data-only T5 encoder-decoder config")?;
     ensure!(
         config
             .architectures
             .as_ref()
             .is_none_or(|classes| classes.as_slice() == ["T5ForConditionalGeneration"])
-            && config.is_encoder_decoder.unwrap_or(true),
+            && config.is_encoder_decoder.unwrap_or(true)
+            && !config.is_decoder.unwrap_or(false),
         "T5 requires the T5ForConditionalGeneration encoder-decoder architecture"
     );
     ensure!(
-        config.tie_word_embeddings.unwrap_or(true) && config.scale_decoder_outputs.unwrap_or(true),
-        "T5 import requires original tied embeddings and scaled decoder output; untied and unscaled T5 v1.1 profiles are not admitted"
+        !(config.tie_word_embeddings == Some(false) && config.scale_decoder_outputs == Some(true)),
+        "T5 tie_word_embeddings=false conflicts with scale_decoder_outputs=true; restore the original scaling declaration"
     );
+    // T5's legacy flag governs scaling, not whether the checkpoint loader may tie a missing head.
+    let scale_decoder_outputs = config
+        .scale_decoder_outputs
+        .unwrap_or(config.tie_word_embeddings != Some(false));
+    let (feed_forward, source_activation, gated) =
+        match config.feed_forward_proj.as_deref().unwrap_or("relu") {
+            "relu" => (FeedForward::Relu, "relu", false),
+            "gated-gelu" => (FeedForward::GatedGelu, "gelu_new", true),
+            other => anyhow::bail!(
+                "unsupported T5 feed_forward_proj={other:?}; supply a relu or gated-gelu checkpoint"
+            ),
+        };
     ensure!(
-        config.feed_forward_proj.as_deref().unwrap_or("relu") == "relu",
-        "T5 feed_forward_proj={:?} is unsupported; supply an original ReLU checkpoint",
+        config
+            .dense_act_fn
+            .as_deref()
+            .is_none_or(|act| act == source_activation)
+            && config.is_gated_act.is_none_or(|value| value == gated),
+        "T5 dense_act_fn={:?} or is_gated_act={:?} disagrees with feed_forward_proj={:?}; restore the derived fields ({source_activation:?}, {gated})",
+        config.dense_act_fn,
+        config.is_gated_act,
         config.feed_forward_proj
     );
     let decoder_layers = config.num_decoder_layers.unwrap_or(config.num_layers);
@@ -227,51 +259,59 @@ pub(crate) fn prepare(
         i64::try_from(context).is_ok(),
         "T5 context {context} must fit ONNX Int64"
     );
-    let geometry = T5Geometry {
+    let profile = T5Profile {
         context,
         decoder_layers,
         buckets,
         distance,
         projection_width,
+        feed_forward,
+        scale_decoder_outputs,
     };
     let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
     Ok(Box::new(move |source| {
-        definition(config, geometry, dtype, source)
+        definition(config, profile, dtype, source)
     }))
 }
 
 fn definition(
     config: T5Config,
-    geometry: T5Geometry,
+    profile: T5Profile,
     dtype: Option<DataType>,
     set: &AdmittedSafeTensors,
 ) -> Result<(EncoderDefinition, T5DecoderOptions)> {
     let mut roles = Roles::new(set, SHARED, dtype)?;
     let hidden = config.d_model;
     let vocab = config.vocab_size;
-    let width = geometry.projection_width;
+    let width = profile.projection_width;
     let embedding = roles.take(SHARED, &[vocab, hidden])?;
+    let mut head = embedding.clone();
     for alias in [
         "encoder.embed_tokens.weight",
         "decoder.embed_tokens.weight",
-        "lm_head.weight",
+        HEAD,
     ] {
-        if roles.source.contains_key(alias) {
-            roles.take(alias, &[vocab, hidden])?;
-            ensure!(
-                set.tensor_bytes(alias) == set.tensor_bytes(SHARED),
+        if !roles.source.contains_key(alias) {
+            continue;
+        }
+        let binding = roles.take(alias, &[vocab, hidden])?;
+        if set.tensor_bytes(alias) == set.tensor_bytes(SHARED) {
+            roles.bindings.remove(alias);
+        } else if alias == HEAD && !profile.scale_decoder_outputs {
+            head = binding;
+        } else {
+            anyhow::bail!(
                 "T5 tied tensor {alias:?} differs from {SHARED}; restore the original tied checkpoint"
             );
-            roles.bindings.remove(alias);
         }
     }
     let encoder_bias = roles.take(
         "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight",
-        &[geometry.buckets, config.num_heads],
+        &[profile.buckets, config.num_heads],
     )?;
     let decoder_bias = roles.take(
         "decoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight",
-        &[geometry.buckets, config.num_heads],
+        &[profile.buckets, config.num_heads],
     )?;
     let norm = |roles: &mut Roles<'_>, stem: &str| -> Result<NormSpec> {
         Ok(NormSpec {
@@ -290,10 +330,19 @@ fn definition(
         })
     };
     let ffn = |roles: &mut Roles<'_>, stem: &str| -> Result<EncoderFfn> {
-        Ok(EncoderFfn::Plain {
-            up: roles.linear(&format!("{stem}.wi"), config.d_ff, hidden, false)?,
-            down: roles.linear(&format!("{stem}.wo"), hidden, config.d_ff, false)?,
-            activation: Activation::Relu,
+        let down = roles.linear(&format!("{stem}.wo"), hidden, config.d_ff, false)?;
+        Ok(match profile.feed_forward {
+            FeedForward::Relu => EncoderFfn::Plain {
+                up: roles.linear(&format!("{stem}.wi"), config.d_ff, hidden, false)?,
+                down,
+                activation: Activation::Relu,
+            },
+            FeedForward::GatedGelu => EncoderFfn::Gated {
+                gate: roles.linear(&format!("{stem}.wi_0"), config.d_ff, hidden, false)?,
+                up: roles.linear(&format!("{stem}.wi_1"), config.d_ff, hidden, false)?,
+                down,
+                activation: Activation::GeluTanh,
+            },
         })
     };
     let mut layers = Vec::with_capacity(config.num_layers);
@@ -314,8 +363,8 @@ fn definition(
             )?,
             positional: EncoderPosEncoding::T5RelativeBias {
                 table: encoder_bias.clone(),
-                num_buckets: geometry.buckets,
-                max_distance: geometry.distance,
+                num_buckets: profile.buckets,
+                max_distance: profile.distance,
             },
             symmetric_window: None,
             attn_norm: Some(norm(&mut roles, &format!("{block}.layer.0.layer_norm"))?),
@@ -329,8 +378,8 @@ fn definition(
         });
     }
     let output_norm = norm(&mut roles, "encoder.final_layer_norm")?;
-    let mut decoder_layers = Vec::with_capacity(geometry.decoder_layers);
-    for i in 0..geometry.decoder_layers {
+    let mut decoder_layers = Vec::with_capacity(profile.decoder_layers);
+    for i in 0..profile.decoder_layers {
         let block = format!("decoder.block.{i}");
         let self_attn = format!("{block}.layer.0.SelfAttention");
         let cross = format!("{block}.layer.1.EncDecAttention");
@@ -354,9 +403,7 @@ fn definition(
     }
     let decoder_norm = norm(&mut roles, "decoder.final_layer_norm")?;
     if let Some(name) = roles.source.keys().next() {
-        anyhow::bail!(
-            "unexpected T5 tensor {name:?}; restore the original tied encoder-decoder layout"
-        );
+        anyhow::bail!("unexpected T5 tensor {name:?}; restore the original encoder-decoder layout");
     }
     let decoder = T5DecoderDefinition {
         heads: config.num_heads,
@@ -365,13 +412,13 @@ fn definition(
         head_width: config.d_kv,
         attention_scale: 1.,
         self_rope: None,
-        num_buckets: geometry.buckets,
-        max_distance: geometry.distance,
+        num_buckets: profile.buckets,
+        max_distance: profile.distance,
         epsilon: config.layer_norm_epsilon,
         layers: decoder_layers,
         output_norm: decoder_norm,
         output: LinearWeights {
-            weight: embedding.clone(),
+            weight: head,
             bias: None,
             scale: None,
         },
@@ -382,7 +429,7 @@ fn definition(
         EncoderDefinition {
             arch: "t5".into(),
             hidden,
-            context: geometry.context,
+            context: profile.context,
             input_vocab: vocab,
             embedding,
             embedding_scale: 1.,
@@ -404,7 +451,9 @@ fn definition(
         },
         T5DecoderOptions {
             encoder_attention_mask: true,
-            logits_gain: Some((hidden as f32).sqrt().recip()),
+            logits_gain: profile
+                .scale_decoder_outputs
+                .then(|| (hidden as f32).sqrt().recip()),
         },
     ))
 }

@@ -27,7 +27,7 @@ fn config() -> Value {
     })
 }
 
-fn weights() -> Weights {
+fn weights(gated: bool, independent_head: bool) -> Weights {
     let mut store = Weights::new();
     let mut seed = 0x9372a519u32;
     let mut generate = |stem: &str, shape: &[usize], center: f32| {
@@ -46,6 +46,9 @@ fn weights() -> Weights {
         );
     };
     generate("shared", &[VOCAB, HIDDEN], 0.);
+    if independent_head {
+        generate("lm_head", &[VOCAB, HIDDEN], 0.);
+    }
     for (stack, layers) in [("encoder", ENCODER_LAYERS), ("decoder", DECODER_LAYERS)] {
         for i in 0..layers {
             let prefix = format!("{stack}.block.{i}");
@@ -66,7 +69,12 @@ fn weights() -> Weights {
             };
             let stem = format!("{prefix}.layer.{mlp}");
             generate(&format!("{stem}.layer_norm"), &[HIDDEN], 1.);
-            generate(&format!("{stem}.DenseReluDense.wi"), &[FF, HIDDEN], 0.);
+            if gated {
+                generate(&format!("{stem}.DenseReluDense.wi_0"), &[FF, HIDDEN], 0.);
+                generate(&format!("{stem}.DenseReluDense.wi_1"), &[FF, HIDDEN], 0.);
+            } else {
+                generate(&format!("{stem}.DenseReluDense.wi"), &[FF, HIDDEN], 0.);
+            }
             generate(&format!("{stem}.DenseReluDense.wo"), &[HIDDEN, FF], 0.);
         }
         generate(&format!("{stack}.final_layer_norm"), &[HIDDEN], 1.);
@@ -228,8 +236,19 @@ fn stack(weights: &Weights, ids: &[i64], mask: &[i64], encoder: Option<&Rows>) -
             &mut x,
             n.iter()
                 .map(|x| {
-                    let mut y = project(weights, &format!("{stem}.wi"), x);
-                    y.iter_mut().for_each(|y| *y = y.max(0.));
+                    let y: Vec<_> = if weights.contains_key(&format!("{stem}.wi_0.weight")) {
+                        let gate = project(weights, &format!("{stem}.wi_0"), x);
+                        let up = project(weights, &format!("{stem}.wi_1"), x);
+                        gate.into_iter()
+                            .zip(up)
+                            .map(|(g, u)| super::tanh_gelu(g) * u)
+                            .collect()
+                    } else {
+                        project(weights, &format!("{stem}.wi"), x)
+                            .into_iter()
+                            .map(|y| y.max(0.))
+                            .collect()
+                    };
                     project(weights, &format!("{stem}.wo"), &y)
                 })
                 .collect(),
@@ -247,15 +266,44 @@ fn close(actual: &[f32], expected: &[f32]) {
 
 #[test]
 fn t5_native_matches_masked_encoder_and_cached_decoder() {
+    assert_native(
+        &config(),
+        weights(false, false),
+        "shared",
+        1. / (HIDDEN as f32).sqrt(),
+        true,
+    );
+}
+
+#[test]
+fn t5_v11_uses_gated_gelu_and_unscaled_heads() {
+    let mut config = config();
+    config.as_object_mut().unwrap().remove("n_positions");
+    config["feed_forward_proj"] = json!("gated-gelu");
+    config["tie_word_embeddings"] = json!(false);
+    assert_native(&config, weights(true, true), "lm_head", 1., false);
+
+    config["tie_word_embeddings"] = json!(true);
+    config["scale_decoder_outputs"] = json!(false);
+    config["dense_act_fn"] = json!("gelu_new");
+    config["is_gated_act"] = json!(true);
+    assert_native(&config, weights(true, false), "shared", 1., false);
+}
+
+fn assert_native(config: &Value, weights: Weights, head: &str, scale: f32, duplicate: bool) {
     let root = tempfile::tempdir().unwrap();
-    let weights = weights();
     let shared = &weights["shared.weight"];
+    let aliases = [(
+        "lm_head.weight",
+        shared.shape.as_slice(),
+        shared.values.as_slice(),
+    )];
     write_mapped_checkpoint(
         root.path(),
         &weights,
-        &config(),
+        config,
         |key| Some(key.into()),
-        &[("lm_head.weight", &shared.shape, &shared.values)],
+        if duplicate { &aliases } else { &[] },
     );
     let imported = import_encoder_decoder_checkpoint(
         root.path(),
@@ -272,10 +320,13 @@ fn t5_native_matches_masked_encoder_and_cached_decoder() {
     assert_eq!(decoder.decoder_start_token_id, Some(0));
     assert_eq!(decoder.state_groups.len(), DECODER_LAYERS);
     let mut branches = Vec::new();
-    for (graph, store) in [
+    for (idx, (graph, store)) in [
         (encoder.graph, imported.encoder_weights),
         (decoder.graph, imported.decoder_weights),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         assert_eq!(graph.opset_import(""), Some(29));
         assert!(
             graph
@@ -283,7 +334,21 @@ fn t5_native_matches_masked_encoder_and_cached_decoder() {
                 .iter()
                 .all(|(_, node)| node.is_default_domain())
         );
-        assert!(store.named_initializer("lm_head.weight").is_none());
+        match store.named_initializer("lm_head.weight") {
+            Some(bound) => {
+                assert_eq!((idx, head), (1, "lm_head"));
+                assert!(store.external_mmap_provenance(bound.weight()).is_some());
+                assert_eq!(
+                    store.bytes(bound.weight()).unwrap(),
+                    weights["lm_head.weight"]
+                        .values
+                        .iter()
+                        .flat_map(|x| x.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                );
+            }
+            None => assert!(idx == 0 || head == "shared"),
+        }
         let bound = store.named_initializer("shared.weight").unwrap();
         assert!(store.external_mmap_provenance(bound.weight()).is_some());
         let stored_bytes = store.bytes(bound.weight()).unwrap();
@@ -314,15 +379,10 @@ fn t5_native_matches_masked_encoder_and_cached_decoder() {
             .zip(enc_unmasked.iter().flatten())
             .any(|(a, b)| (a - b).abs() > 0.01)
     );
-    let scale = 1. / (HIDDEN as f32).sqrt();
     let logits = |mask| {
         stack(&weights, &target, mask, Some(&enc_ref))
             .iter()
-            .flat_map(|x| {
-                project(&weights, "shared", x)
-                    .into_iter()
-                    .map(|v| v * scale)
-            })
+            .flat_map(|x| project(&weights, head, x).into_iter().map(|v| v * scale))
             .collect::<Vec<_>>()
     };
     let dec_ref = logits(&mask);
@@ -333,7 +393,19 @@ fn t5_native_matches_masked_encoder_and_cached_decoder() {
             .zip(cross_unmasked)
             .any(|(a, b)| (a - b).abs() > 0.01)
     );
-    assert!(dec_ref.iter().any(|a| (a - a / scale).abs() > 0.01));
+    let other_gain = if scale == 1. {
+        1. / (HIDDEN as f32).sqrt()
+    } else {
+        scale.recip()
+    };
+    assert!(dec_ref.iter().any(|a| (a - a * other_gain).abs() > 0.01));
+    if head == "lm_head" {
+        let tied = stack(&weights, &target, &mask, Some(&enc_ref))
+            .iter()
+            .flat_map(|x| project(&weights, "shared", x))
+            .collect::<Vec<_>>();
+        assert!(dec_ref.iter().zip(tied).any(|(a, b)| (a - b).abs() > 0.01));
+    }
     let encoder_ids = Tensor::from_i64(&[1, ids.len()], &ids).unwrap();
     let encoder_mask = Tensor::from_i64(&[1, mask.len()], &mask).unwrap();
     for optimization in ["none", "all"] {
@@ -392,8 +464,24 @@ fn t5_native_matches_masked_encoder_and_cached_decoder() {
 #[test]
 fn t5_rejects_unproven_config_and_tied_aliases() {
     let root = tempfile::tempdir().unwrap();
-    let weights = weights();
+    let weights = weights(false, false);
     let mut config = config();
+    write_mapped_checkpoint(
+        root.path(),
+        &weights,
+        &config,
+        |key| Some(key.into()),
+        &[("lm_head.weight", &[VOCAB, HIDDEN], &[0.; VOCAB * HIDDEN])],
+    );
+    let error = |options| {
+        let err = import_encoder_decoder_checkpoint(root.path(), Arc::new(Admission), options)
+            .err()
+            .unwrap();
+        format!("{err:#}")
+    };
+    assert!(
+        error(ImportOptions::default()).contains("\"lm_head.weight\" differs from shared.weight")
+    );
     write_mapped_checkpoint(
         root.path(),
         &weights,
@@ -405,24 +493,22 @@ fn t5_rejects_unproven_config_and_tied_aliases() {
             &[0.; VOCAB * HIDDEN],
         )],
     );
-    let error = |options| {
-        let err = import_encoder_decoder_checkpoint(root.path(), Arc::new(Admission), options)
-            .err()
-            .unwrap();
-        format!("{err:#}")
-    };
     assert!(error(ImportOptions::default()).contains("differs from shared.weight"));
     for (key, value, message) in [
-        ("tie_word_embeddings", json!(false), "scaled decoder output"),
-        (
-            "scale_decoder_outputs",
-            json!(false),
-            "scaled decoder output",
-        ),
         (
             "feed_forward_proj",
-            json!("gated-gelu"),
-            "original ReLU checkpoint",
+            json!("gated-unknown"),
+            "supply a relu or gated-gelu checkpoint",
+        ),
+        (
+            "dense_act_fn",
+            json!("gelu"),
+            "disagrees with feed_forward_proj",
+        ),
+        (
+            "is_gated_act",
+            json!(true),
+            "disagrees with feed_forward_proj",
         ),
         (
             "relative_attention_max_distance",
