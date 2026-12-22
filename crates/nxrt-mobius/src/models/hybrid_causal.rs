@@ -6,7 +6,7 @@ use crate::{
     component::TensorBinding,
     models::{decoder::BuiltModel, hybrid::*},
     nn::{IndexedAttentionCache, Linear},
-    state::{GatedDeltaState, KvCache, KvSpec, ModelReplacement, ModelSlot, QsaIndexHistory},
+    state::{GatedDeltaState, KvCache, KvSpec, ModelSlot, QsaIndexHistory},
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
 use nxrt_metadata::{
