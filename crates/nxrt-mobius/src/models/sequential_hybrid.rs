@@ -18,11 +18,11 @@ use crate::{
     component::{LinearWeights, TensorBinding},
     nn::{
         Activation, CausalDepthwiseConv, ExpertGateUp, ExpertLinear, GatedDeltaMixer,
-        GatedDeltaMixerConfig, GatedDeltaMixerInputs, GatedDeltaMixerWeights,
-        HeadwiseGateProjection, Linear, Mamba1Mixer, Mamba1MixerConfig, Mamba1MixerInputs,
-        Mamba1MixerWeights, Mamba2Mixer, Mamba2MixerConfig, Mamba2MixerInputs, Mamba2MixerWeights,
-        Projection3, ProjectionPairWeights, RmsNorm, RoutedMlp, RoutedWithShared, RouterScore,
-        Routing, ShortConvActivation, ShortConvInputs, SlidingWindowMask, Softcap, read_parameter,
+        GatedDeltaMixerConfig, GatedDeltaMixerWeights, HeadwiseGateProjection, Linear, Mamba1Mixer,
+        Mamba1MixerConfig, Mamba1MixerInputs, Mamba1MixerWeights, Mamba2Mixer, Mamba2MixerConfig,
+        Mamba2MixerInputs, Mamba2MixerWeights, Projection3, ProjectionPairWeights, RmsNorm,
+        RoutedMlp, RoutedWithShared, RouterScore, Routing, ShortConvActivation, ShortConvInputs,
+        SlidingWindowMask, Softcap, read_parameter,
     },
 };
 use nxrt_ir::{Attribute, DataType};
@@ -361,7 +361,7 @@ pub enum Carry {
     Kv(KvValues),
     /// `None` runs a self-contained prefill from implicit zero history and discards the carry.
     ShortConv(Option<ConvHistory>),
-    /// `None` runs a self-contained prefill from implicit zero state and discards the carry.
+    /// `None` runs a self-contained prefill from explicit zero state and discards the carry.
     GatedDelta(Option<GatedDeltaState>),
     Delta {
         convolution: Value,
@@ -1892,17 +1892,10 @@ impl SequentialHybrid {
                                                     m.forward_with_state(op, normalized, &state)?;
                                                 Ok((output, Carry::GatedDelta(Some(next))))
                                             }
-                                            None => {
-                                                let y = m.forward(
-                                                    op,
-                                                    GatedDeltaMixerInputs {
-                                                        hidden: normalized,
-                                                        convolution_history: None,
-                                                        recurrent_state: None,
-                                                    },
-                                                )?;
-                                                Ok((y.output, Carry::GatedDelta(None)))
-                                            }
+                                            None => Ok((
+                                                m.forward_zero_prefill(op, normalized, 1)?,
+                                                Carry::GatedDelta(None),
+                                            )),
                                         })?,
                                     (
                                         Mixer::Mamba1(m),

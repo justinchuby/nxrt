@@ -3,7 +3,7 @@ use super::projection::slice_last;
 use super::{
     CausalDepthwiseConv, GatedDeltaConfig, GatedDeltaCore, GatedDeltaInputs, Linear,
     ProjectionPair, ProjectionPairWeights, RmsNorm, ShortConvActivation, ShortConvInputs,
-    compute_dtype, invalid, read_parameter,
+    compute_dtype, invalid, read_parameter, zeros,
 };
 use crate::{
     Result,
@@ -374,6 +374,44 @@ impl GatedDeltaMixer {
         ))
     }
 
+    pub(crate) fn forward_zero_prefill(
+        &self,
+        op: &mut OpBuilder<'_>,
+        hidden: Value,
+        batch: i64,
+    ) -> Result<Value> {
+        let core = self.config.core;
+        let convolution = zeros(
+            op,
+            Input::Ints(&[
+                batch,
+                self.conv_width as i64,
+                self.convolution_history_width() as i64,
+            ]),
+            self.config.dtype,
+        )?;
+        let recurrent = zeros(
+            op,
+            Input::Ints(&[
+                batch,
+                core.value_heads as i64,
+                core.key_width as i64,
+                core.value_width as i64,
+            ]),
+            DataType::Float32,
+        )?;
+        Ok(self
+            .forward(
+                op,
+                GatedDeltaMixerInputs {
+                    hidden,
+                    convolution_history: Some(convolution),
+                    recurrent_state: Some(recurrent),
+                },
+            )?
+            .output)
+    }
+
     fn validate_inputs(
         &self,
         op: &OpBuilder<'_>,
@@ -394,7 +432,7 @@ impl GatedDeltaMixer {
                 "gated delta mixer needs explicit configured dtype hidden[B,T,hidden]",
             ));
         }
-        let batch = hidden.shape[0];
+        let batch = hidden.shape[0].clone();
         if let Some(history) = history {
             let ty = op.type_info(history)?.ok_or_else(|| {
                 invalid("gated delta convolution history requires actual type contract")
