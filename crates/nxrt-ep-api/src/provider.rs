@@ -1642,7 +1642,8 @@ pub type HostRootBuildResult = std::result::Result<
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostRegionSearch {
     Cover,
-    /// Only prepare a candidate if one region covers the complete source.
+    /// Only prepare a candidate if one region covers the complete source,
+    /// for adoption by the session rather than use as an unscoped kernel.
     CompleteGraph,
 }
 

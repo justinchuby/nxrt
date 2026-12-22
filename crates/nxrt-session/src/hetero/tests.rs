@@ -1131,6 +1131,96 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
 }
 
 #[test]
+fn automatic_file_cpu_preserves_portable_random_state() {
+    struct ModelFile(std::path::PathBuf);
+    impl Drop for ModelFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let path = ModelFile(std::env::temp_dir().join(format!(
+        "nxrt-default-host-random-{}-{}.onnx",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )));
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 22);
+    let rows = graph.intern_symbol("rows");
+    let [x, sample] = ["x", "sample"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, vec![rows.into()]));
+    graph.add_input(x);
+    graph.add_output(sample);
+    let mut random = Node::new(NodeId(0), "RandomUniformLike", vec![Some(x)], vec![sample]);
+    random
+        .attributes
+        .insert("seed".into(), nxrt_ir::Attribute::Float(42.0));
+    graph.insert_node(random);
+    nxrt_loader::write_model(&nxrt_loader::Model::new(&graph), &path.0).unwrap();
+    let mut adopted = crate::InferenceSession::builder()
+        .model(&path.0)
+        .build()
+        .unwrap();
+    let mut ordinary = crate::InferenceSession::builder()
+        .model(&path.0)
+        .execution_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
+        .build()
+        .unwrap();
+    assert!(adopted.exec.core().adopted_native_host_program());
+    assert!(!ordinary.exec.core().adopted_native_host_program());
+    let capture = |session: &mut crate::InferenceSession| {
+        let mut states = Vec::new();
+        session
+            .visit_node_execution_states(|path, state| {
+                let mut payload = vec![0; state.portable_len()];
+                state.write_portable(&mut payload)?;
+                states.push((path.clone(), state.portable_schema(), payload));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(states.len(), 1);
+        states.pop().unwrap()
+    };
+    let run = |session: &mut crate::InferenceSession, len| {
+        let input = Tensor::from_f32(&[len], &vec![0.; len]).unwrap();
+        session.run(&[("x", &input)]).unwrap()
+    };
+    let initial = capture(&mut adopted);
+    assert_eq!(initial, capture(&mut ordinary));
+    assert_byte_identical(&run(&mut adopted, 2), &run(&mut ordinary, 2));
+    let advanced = capture(&mut ordinary);
+    assert_eq!(advanced, capture(&mut adopted));
+    let expected = run(&mut ordinary, 5);
+    assert_byte_identical(&run(&mut adopted, 5), &expected);
+
+    adopted
+        .visit_node_execution_states(|path, state| {
+            assert_eq!(path, &advanced.0);
+            assert_eq!(state.portable_schema(), advanced.1);
+            state.restore_portable(&advanced.2)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_byte_identical(&run(&mut adopted, 5), &expected);
+    for session in [&adopted, &ordinary] {
+        let mut codecs = Vec::new();
+        session
+            .visit_initial_node_execution_states(|path, state| {
+                let mut payload = vec![0; state.portable_len()];
+                state.write_portable(&mut payload)?;
+                codecs.push((path.clone(), state.portable_schema(), payload));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(codecs, std::slice::from_ref(&initial));
+    }
+    assert_eq!(capture(&mut adopted), capture(&mut ordinary));
+}
+
+#[test]
 fn compile_only_cpu_rejects_malformed_artifacts_before_declining_the_owner() {
     let weights = weights();
     let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());

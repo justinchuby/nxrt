@@ -86,7 +86,6 @@ pub(crate) fn try_compile_cpu_program(
         || nxrt_loader::ep_context_nodes(graph).next().is_some()
         || graph.nodes().values().any(|node| {
             node.has_runtime_artifact()
-                || nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
                 || nxrt_ep_api::capability::is_control_flow_op(&node.op_type, node.domain())
                 || nxrt_ep_api::capability::is_container_op(&node.op_type, node.domain())
         })
