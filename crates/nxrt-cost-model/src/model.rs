@@ -172,13 +172,53 @@ impl PlacementCostModel {
         profile: &DeviceProfile,
         parallelism: u32,
     ) -> Option<CostEstimate> {
-        let bandwidth = profile.memory_bandwidth.at_parallelism(parallelism)?;
+        Self::kernel_cost_with_launches(structure, profile, parallelism, None)
+    }
+
+    /// Price the sequential kernels of one lowered region with one host
+    /// dispatch. Pass an empty slice only for a proven launch-free region;
+    /// unknown lowered work is not an empty program. Here `launch_count == 0`
+    /// explicitly means no device launch (for example, synchronous Host work).
+    /// Persistent weights,
+    /// scratch budgets, and boundary transfers are accounted for separately.
+    pub fn lowered_region_cost_with_profile(
+        kernels: &[KernelStructure],
+        profile: &DeviceProfile,
+        parallelism: u32,
+        dispatch_overhead: Option<Duration>,
+    ) -> Option<Cost> {
+        let dispatch = dispatch_overhead.map_or(Cost::lower_bound(Duration::ZERO, 0), |latency| {
+            Cost::estimate(latency, 0)
+        });
+        kernels.iter().try_fold(dispatch, |total, kernel| {
+            let cost = Self::kernel_cost_with_launches(
+                kernel,
+                profile,
+                parallelism,
+                Some(kernel.launch_count),
+            )?;
+            total.checked_add(cost.cost)
+        })
+    }
+
+    fn kernel_cost_with_launches(
+        structure: &KernelStructure,
+        profile: &DeviceProfile,
+        parallelism: u32,
+        exact_launches: Option<u32>,
+    ) -> Option<CostEstimate> {
+        let bandwidth = profile
+            .memory_bandwidth
+            .at_parallelism(parallelism)
+            .filter(|rate| rate.is_finite() && *rate > 0.0)?;
         let memory_time = structure.bytes_moved as f64 / bandwidth;
 
         let compute_tp = structure
             .compute_dtype
-            .and_then(|dtype| profile.compute_throughput.get(dtype));
+            .and_then(|dtype| profile.compute_throughput.get(dtype))
+            .filter(|rate| rate.is_finite() && *rate > 0.0);
         let compute_time = match (structure.flops, compute_tp) {
+            (Some(0), _) if exact_launches.is_some() => Some(0.0),
             (Some(flops), Some(tp)) => Some(flops as f64 / tp),
             _ => None,
         };
@@ -188,10 +228,11 @@ impl PlacementCostModel {
 
         let body_seconds = compute_time.map_or(memory_time, |ct| ct.max(memory_time));
         let compute_omitted = compute_time.is_none();
-        let launch_omitted = profile.launch_overhead.is_none();
-        let launch_seconds = profile.launch_overhead.map_or(0.0, |launch| {
-            launch.as_secs_f64() * structure.launch_count.max(1) as f64
-        });
+        let launches = exact_launches.unwrap_or_else(|| structure.launch_count.max(1));
+        let launch_omitted = launches != 0 && profile.launch_overhead.is_none();
+        let launch_seconds = profile
+            .launch_overhead
+            .map_or(0.0, |launch| launch.as_secs_f64() * f64::from(launches));
         let seconds = body_seconds + launch_seconds;
 
         let regime = if launch_seconds > body_seconds && launch_seconds > 0.0 {
@@ -208,7 +249,7 @@ impl PlacementCostModel {
             RooflineRegime::Unknown
         };
 
-        let time = Duration::from_secs_f64(seconds);
+        let time = Duration::try_from_secs_f64(seconds).ok()?;
         let cost = if compute_omitted || launch_omitted {
             Cost::lower_bound(time, structure.bytes_moved)
         } else {
@@ -267,14 +308,28 @@ impl PlacementCostModel {
         if src == dst {
             return Some(Cost::zero());
         }
+        self.copy_cost(bytes, src, dst, host)
+    }
+
+    /// Price an actual copy, even between providers on the same device. A
+    /// matching device ID is not a measurement and does not make copying free.
+    pub fn copy_cost(
+        &self,
+        bytes: u64,
+        src: &DeviceKey,
+        dst: &DeviceKey,
+        host: HostMemoryKind,
+    ) -> Option<Cost> {
         let profile = self.transfer_matrix.get(src, dst)?;
-        let bandwidth = profile.bandwidth(host)?;
+        let bandwidth = profile
+            .bandwidth(host)
+            .filter(|rate| rate.is_finite() && *rate > 0.0)?;
         // Unmeasured latency is treated as zero (an additive lower-bound term),
         // but the resulting cost is flagged as a lower bound so the optimism is
         // visible to the caller rather than silent.
         let latency = profile.latency_base.unwrap_or(Duration::ZERO);
         let seconds = latency.as_secs_f64() + bytes as f64 / bandwidth;
-        let time = Duration::from_secs_f64(seconds);
+        let time = Duration::try_from_secs_f64(seconds).ok()?;
         Some(if profile.latency_base.is_some() {
             Cost::estimate(time, bytes)
         } else {
@@ -399,6 +454,50 @@ mod tests {
     }
 
     #[test]
+    fn lowered_region_prices_each_kernel_and_one_region_dispatch() {
+        let mut profile = DeviceProfile::new("test-gpu");
+        profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+        profile.compute_throughput.set(DataType::Float32, 1.0e6);
+        profile.launch_overhead = Some(Duration::from_micros(5));
+        let kernels = [
+            KernelStructure::from_bytes(100)
+                .with_flops(10)
+                .with_compute_dtype(DataType::Float32)
+                .with_launch_count(2),
+            KernelStructure::from_bytes(5)
+                .with_flops(120)
+                .with_compute_dtype(DataType::Float32),
+        ];
+        assert_eq!(
+            PlacementCostModel::lowered_region_cost_with_profile(
+                &kernels,
+                &profile,
+                1,
+                Some(Duration::from_micros(7))
+            ),
+            Some(Cost::estimate(Duration::from_micros(242), 105)),
+        );
+
+        assert_eq!(
+            PlacementCostModel::lowered_region_cost_with_profile(&kernels, &profile, 1, None),
+            Some(Cost::lower_bound(Duration::from_micros(235), 105)),
+        );
+        profile.launch_overhead = None;
+        let launch_free = KernelStructure::from_bytes(20)
+            .with_flops(0)
+            .with_launch_count(0);
+        assert_eq!(
+            PlacementCostModel::lowered_region_cost_with_profile(
+                &[launch_free],
+                &profile,
+                1,
+                Some(Duration::from_micros(7))
+            ),
+            Some(Cost::estimate(Duration::from_micros(27), 20)),
+        );
+    }
+
+    #[test]
     fn transfer_same_device_is_free() {
         let model = PlacementCostModel::new();
         let cost = model
@@ -410,6 +509,29 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cost, Cost::zero());
+    }
+
+    #[test]
+    fn a_real_copy_on_one_device_requires_its_own_calibration() {
+        let mut model = PlacementCostModel::new();
+        let cpu = DeviceKey::cpu();
+        assert_eq!(
+            model.copy_cost(64, &cpu, &cpu, HostMemoryKind::Pinned),
+            None
+        );
+        model.set_transfer_profile(
+            cpu.clone(),
+            cpu.clone(),
+            TransferProfile {
+                latency_base: Some(Duration::from_micros(10)),
+                pinned_bandwidth: Some(1.0e6),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            model.copy_cost(64, &cpu, &cpu, HostMemoryKind::Pinned),
+            Some(Cost::estimate(Duration::from_micros(74), 64)),
+        );
     }
 
     #[test]
