@@ -4,7 +4,10 @@ use nxrt_ir::{
     Graph, NodeId,
     graph_rewrite::{OptimizerError, PassContext, Result},
 };
-use onnx_std::{OpsetDomain, VersionConverter, pipeline::has_opset_domain_nodes};
+use onnx_std::{
+    OpsetDomain, VersionConverter,
+    pipeline::{GraphPipeline, PreparationError, has_opset_domain_nodes},
+};
 use std::collections::{BTreeMap, HashSet};
 
 /// Convert a provider's private candidate to the standard ONNX version it
@@ -39,8 +42,9 @@ pub struct CurrentOpset<'a> {
     converted: Option<onnx_std::pipeline::CurrentOpset>,
 }
 
-/// Convert a private copy of `source` for `provider`. A structurally invalid
-/// source stays as given so the provider reports its own diagnostic.
+/// Convert a private copy of `source` for `provider`, checking its inferred
+/// facts against the source ports. A structurally invalid source stays as
+/// given so the provider reports its own diagnostic.
 pub fn current_opset<'a>(source: &'a Graph, provider: &str) -> Result<CurrentOpset<'a>> {
     if source.validate().is_err() {
         return Ok(CurrentOpset {
@@ -65,13 +69,65 @@ pub fn current_opset<'a>(source: &'a Graph, provider: &str) -> Result<CurrentOps
             source: Box::new(error),
         },
     })?;
-    // Helpers start without facts; a static-shape compiler needs them.
-    if let Some(current) = &mut converted
-        && let Ok(refreshed) = onnx_std::pipeline::GraphPipeline::new(&current.graph)
+    if let Some(current) = &mut converted {
+        let decline = |reason| OptimizerError::ProviderDeclined {
+            provider: provider.to_owned(),
+            reason,
+        };
+        let refreshed = GraphPipeline::new(&current.graph)
             .infer_shapes()
-            .and_then(|pipeline| pipeline.finish())
-    {
-        current.graph = refreshed.into_graph();
+            .map_err(|error| {
+                decline(format!(
+                    "shape inference after private opset conversion failed: {error}; provide valid source tensor shapes or select another provider"
+                ))
+            })?;
+        let inferred_graph = refreshed.graph();
+        if inferred_graph.inputs() != source.inputs()
+            || inferred_graph.outputs() != source.outputs()
+        {
+            return Err(decline(
+                "private opset conversion changed the ordered ports; select a provider that preserves the source boundary"
+                    .into(),
+            ));
+        }
+        for &id in source.inputs().iter().chain(source.outputs()) {
+            let before = source.value(id);
+            let after = inferred_graph.value(id);
+            if let (Some(declared), Some(inferred)) = (before.tensor_dtype(), after.tensor_dtype())
+                && declared != inferred
+            {
+                return Err(decline(format!(
+                    "private opset conversion inferred dtype {inferred:?} for port {:?} ({id:?}), conflicting with source dtype {declared:?}; correct the source type declaration or select another provider",
+                    before.name
+                )));
+            }
+            if let (Some(declared), Some(inferred)) = (before.tensor_shape(), after.tensor_shape())
+                && (declared.len() != inferred.len()
+                    || declared.iter().zip(inferred).any(|(before, after)| {
+                        before.is_static() && after.is_static() && before != after
+                    }))
+            {
+                return Err(decline(format!(
+                    "private opset conversion inferred shape {inferred:?} for port {:?} ({id:?}), conflicting with source shape {declared:?}; correct the source shape declaration or select another provider",
+                    before.name
+                )));
+            }
+        }
+        // Check the recomputed facts above even if a symbolic refinement
+        // prevents publishing the refresh under the existing exact port rules.
+        match refreshed.finish() {
+            Ok(prepared) => current.graph = prepared.into_graph(),
+            Err(PreparationError::Incompatible(reason)) => {
+                tracing::trace!(provider, %reason, "retaining the converted graph's original port metadata");
+            }
+            Err(error) => {
+                return Err(OptimizerError::RequiredRewrite {
+                    provider: provider.to_owned(),
+                    requirement: "validating the private opset conversion".into(),
+                    source: Box::new(error),
+                });
+            }
+        }
     }
     Ok(CurrentOpset { source, converted })
 }
@@ -355,6 +411,89 @@ mod tests {
         let producer = symbolic.value(shape_input).producer().unwrap();
         assert_eq!(symbolic.node(producer).op_type, "Shape");
         assert_ne!(producer, authored);
+    }
+
+    #[test]
+    fn current_opset_checks_concrete_facts_alongside_dynamic_outputs() {
+        let mut source = Graph::new();
+        source.set_opset_import("", 13);
+        let input = source.create_named_value("input", DataType::Float32, static_shape([2, 3]));
+        let count = source.intern_symbol("count");
+        let indices =
+            source.create_named_value("indices", DataType::Int64, vec![2.into(), count.into()]);
+        let reshaped =
+            source.create_named_value("reshaped", DataType::Float32, static_shape([2, 3]));
+        source.add_input(input);
+        source.add_output(indices);
+        source.add_output(reshaped);
+        source.insert_node(Node::new(
+            NodeId(0),
+            "NonZero",
+            vec![Some(input)],
+            vec![indices],
+        ));
+        let mut reshape = Node::new(NodeId(0), "Reshape", vec![Some(input)], vec![reshaped]);
+        reshape.version = Some(4);
+        reshape
+            .attributes
+            .insert("shape".into(), nxrt_ir::Attribute::Ints(vec![3, 2]));
+        source.insert_node(reshape);
+
+        let result = current_opset(&source, "shape proof test");
+        assert!(matches!(
+            result,
+            Err(OptimizerError::ProviderDeclined { reason, .. })
+                if reason.contains("reshaped") && reason.contains("conflicting with source shape")
+        ));
+        assert_eq!(
+            source.value(reshaped).tensor_shape(),
+            Some(&static_shape([2, 3]))
+        );
+        source.value_mut(reshaped).set_shape(static_shape([3, 2]));
+        let current = current_opset(&source, "shape proof test").unwrap();
+        assert_eq!(current.graph().opset_import(""), Some(29));
+        assert_eq!(
+            current.graph().value(reshaped).tensor_shape(),
+            Some(&static_shape([3, 2]))
+        );
+        assert_eq!(source.opset_import(""), Some(13));
+
+        source.value_mut(reshaped).set_dtype(DataType::Int64);
+        assert!(matches!(
+            current_opset(&source, "shape proof test"),
+            Err(OptimizerError::ProviderDeclined { reason, .. })
+                if reason.contains("reshaped") && reason.contains("conflicting with source dtype")
+        ));
+    }
+
+    #[test]
+    fn current_opset_keeps_convertible_symbolic_boundary_metadata() {
+        let mut source = Graph::new();
+        source.set_opset_import("", 4);
+        let batch = source.intern_symbol("batch");
+        let out_batch = source.intern_symbol("out_batch");
+        let original_shape = vec![out_batch.into(), 6.into()];
+        let input = source.create_named_value(
+            "input",
+            DataType::Float32,
+            vec![batch.into(), 2.into(), 3.into()],
+        );
+        let output = source.create_named_value("output", DataType::Float32, original_shape.clone());
+        source.add_input(input);
+        source.add_output(output);
+        let mut reshape = Node::new(NodeId(0), "Reshape", vec![Some(input)], vec![output]);
+        reshape
+            .attributes
+            .insert("shape".into(), nxrt_ir::Attribute::Ints(vec![0, 6]));
+        let node = source.insert_node(reshape);
+
+        let current = current_opset(&source, "shape proof test").unwrap();
+        assert_eq!(current.graph().opset_import(""), Some(29));
+        assert_eq!(current.graph().node(node).input_values().count(), 2);
+        assert_eq!(
+            current.graph().value(output).tensor_shape(),
+            Some(&original_shape)
+        );
     }
 
     #[test]
