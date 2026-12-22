@@ -863,7 +863,7 @@ struct PreparationOptions {
 }
 
 struct SessionExecutionConfig {
-    try_static_cpu_program: bool,
+    try_root_cpu_program: bool,
     preparation: PreparationOptions,
     load_limits: nxrt_loader::OnnxLoadLimits,
     runtime_policy: SessionRuntimePolicy,
@@ -1801,7 +1801,7 @@ impl SessionBuilder {
             ep_context_config,
             model_metadata,
             SessionExecutionConfig {
-                try_static_cpu_program: prefer_compiled_cpu,
+                try_root_cpu_program: prefer_compiled_cpu,
                 preparation: PreparationOptions {
                     level,
                     conversion: opset_conversion,
@@ -2669,7 +2669,7 @@ impl InferenceSession {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
-                try_static_cpu_program: false,
+                try_root_cpu_program: false,
                 preparation: PreparationOptions::default(),
                 load_limits: nxrt_loader::OnnxLoadLimits::default(),
                 runtime_policy: SessionRuntimePolicy::default(),
@@ -2729,7 +2729,7 @@ impl InferenceSession {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
-                try_static_cpu_program: false,
+                try_root_cpu_program: false,
                 preparation: PreparationOptions::default(),
                 load_limits: nxrt_loader::OnnxLoadLimits::default(),
                 runtime_policy: SessionRuntimePolicy::default(),
@@ -2772,7 +2772,7 @@ impl InferenceSession {
         execution: SessionExecutionConfig,
     ) -> Result<Self> {
         let SessionExecutionConfig {
-            try_static_cpu_program,
+            try_root_cpu_program,
             preparation,
             load_limits,
             runtime_policy,
@@ -2848,8 +2848,8 @@ impl InferenceSession {
 
         let exec = {
             let mut span = trace_span("session.executor_build", "session");
-            let compiled = if try_static_cpu_program {
-                crate::session_build::try_compile_static_cpu_program(
+            let compiled = if try_root_cpu_program {
+                crate::session_build::try_compile_cpu_program(
                     &graph,
                     &weights,
                     &providers,
@@ -3958,7 +3958,7 @@ mod device_binding_tests {
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
-                try_static_cpu_program: false,
+                try_root_cpu_program: false,
                 fallback_provider: None,
                 execution_resources: None,
                 shared_weights: None,
@@ -4048,7 +4048,7 @@ mod device_binding_tests {
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
-                try_static_cpu_program: false,
+                try_root_cpu_program: false,
                 fallback_provider: None,
                 execution_resources: None,
                 shared_weights: None,
@@ -4168,7 +4168,7 @@ mod device_binding_tests {
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
-                try_static_cpu_program: false,
+                try_root_cpu_program: false,
                 fallback_provider: None,
                 execution_resources: None,
                 shared_weights: None,
@@ -4337,7 +4337,7 @@ mod device_binding_tests {
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
-                try_static_cpu_program: false,
+                try_root_cpu_program: false,
                 fallback_provider: None,
                 execution_resources: None,
                 shared_weights: None,

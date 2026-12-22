@@ -3,8 +3,8 @@
 use super::{CpuExecutionContext, CpuExecutionProvider};
 use nxrt_ep_api::{
     EpError, ExecutionProvider, GraphKernelScope, GraphPreparationScope, HostRegionCompiler,
-    Kernel, KernelSizedOutput, Result, SourceRegionClaim, TensorBodyOutputStorage,
-    TensorBodyRequest, TensorMut, TensorView,
+    HostRegionSearch, Kernel, KernelSizedOutput, Result, SourceRegionClaim,
+    TensorBodyOutputStorage, TensorBodyRequest, TensorMut, TensorView,
     abi::OrtGraphView,
     resources::{ExecutionResources, KernelExecutionContext},
 };
@@ -105,18 +105,27 @@ impl CpuExecutionProvider {
         context: &PassContext,
     ) -> nxrt_ep_api::HostRootBuildResult {
         let leaf = self.fork_for_native_execution()?;
+        if graph
+            .outputs()
+            .iter()
+            .any(|&id| graph.value(id).producer().is_none())
+        {
+            return Ok(None);
+        }
         let storage = TensorBodyOutputStorage::KernelOwned;
         let scope = GraphKernelScope::Unscoped;
-        let offers = compiler.claim_host_regions(graph, leaf.as_ref(), &[], storage, scope)?;
+        let offers = compiler.claim_host_regions(
+            graph,
+            leaf.as_ref(),
+            &[],
+            storage,
+            scope,
+            HostRegionSearch::CompleteGraph,
+        )?;
         let [claim] = offers.as_slice() else {
             return Ok(None);
         };
-        if claim.node_ids.len() != graph.num_nodes()
-            || graph
-                .outputs()
-                .iter()
-                .any(|&id| graph.value(id).producer().is_none())
-        {
+        if claim.node_ids.len() != graph.num_nodes() {
             return Ok(None);
         }
         let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
@@ -168,6 +177,7 @@ impl CpuExecutionProvider {
             retained,
             output_storage,
             scope,
+            HostRegionSearch::Cover,
         )
     }
 

@@ -779,9 +779,10 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
             retained: &[&[NodeId]],
             output_storage: nxrt_ep_api::TensorBodyOutputStorage,
             scope: nxrt_ep_api::GraphKernelScope,
+            search: nxrt_ep_api::HostRegionSearch,
         ) -> EpResult<Vec<SourceRegionClaim>> {
             self.native
-                .claim_host_regions(graph, leaf, retained, output_storage, scope)
+                .claim_host_regions(graph, leaf, retained, output_storage, scope, search)
         }
 
         fn compile(
@@ -945,6 +946,8 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
             let _ = std::fs::remove_file(self.0.join("whole.onnx"));
             let _ = std::fs::remove_file(self.0.join("split.onnx"));
             let _ = std::fs::remove_file(self.0.join("managed.onnx"));
+            let _ = std::fs::remove_file(self.0.join("dynamic.onnx"));
+            let _ = std::fs::remove_file(self.0.join("dynamic_split.onnx"));
             let _ = std::fs::remove_dir(&self.0);
         }
     }
@@ -961,6 +964,8 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
     let whole = dir.0.join("whole.onnx");
     let split = dir.0.join("split.onnx");
     let managed = dir.0.join("managed.onnx");
+    let dynamic = dir.0.join("dynamic.onnx");
+    let dynamic_split = dir.0.join("dynamic_split.onnx");
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2]));
@@ -998,6 +1003,33 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
         labels.insert_node(mapper);
     }
     nxrt_loader::write_model(&nxrt_loader::Model::new(&labels), &managed).unwrap();
+    let mut symbolic = Graph::new();
+    symbolic.ir_version = Some(8);
+    symbolic.set_opset_import("", 29);
+    let rows = symbolic.intern_symbol("rows");
+    let [x, weight, sum] = ["x", "weight", "sum"]
+        .map(|name| symbolic.create_named_value(name, DataType::Float32, vec![rows.into()]));
+    symbolic.set_inputs(vec![x, weight]);
+    symbolic.add_output(sum);
+    symbolic.set_initializer(
+        weight,
+        nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+            DataType::Float32,
+            vec![2],
+            [2_f32, 3.].into_iter().flat_map(f32::to_le_bytes).collect(),
+        ))),
+    );
+    symbolic.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(weight)],
+        vec![sum],
+    ));
+    nxrt_loader::write_model(&nxrt_loader::Model::new(&symbolic), &dynamic).unwrap();
+    let extra = symbolic.create_named_value("extra", DataType::Float32, vec![rows.into()]);
+    symbolic.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![extra]));
+    symbolic.add_output(extra);
+    nxrt_loader::write_model(&nxrt_loader::Model::new(&symbolic), &dynamic_split).unwrap();
 
     let mut selected = crate::InferenceSession::builder()
         .model(&whole)
@@ -1069,6 +1101,33 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
         managed.run(&[("input", &input)]).unwrap()[0].to_vec_i64(),
         [1, 2]
     );
+
+    let short = Tensor::from_f32(&[2], &[0., 1.]).unwrap();
+    let long = Tensor::from_f32(&[3], &[4., 5., 6.]).unwrap();
+    let replacement = Tensor::from_f32(&[3], &[1., 10., 100.]).unwrap();
+    for (model, adopted) in [(dynamic, true), (dynamic_split, false)] {
+        let mut dynamic = crate::InferenceSession::builder()
+            .model(model)
+            .build()
+            .unwrap();
+        assert_eq!(dynamic.exec.core().adopted_native_host_program(), adopted);
+        assert_eq!(dynamic.graph().overridable_initializer_inputs().count(), 1);
+        let retained = dynamic.run(&[("x", &short)]).unwrap();
+        assert_eq!(retained[0].to_vec_f32(), [2., 4.]);
+        let updated = dynamic
+            .run(&[("x", &long), ("weight", &replacement)])
+            .unwrap();
+        assert_eq!(updated[0].to_vec_f32(), [5., 15., 106.]);
+        assert!(matches!(
+            dynamic.run(&[("x", &long)]),
+            Err(SessionError::SymbolConflict { symbol, first: 3, second: 2 }) if symbol == "rows"
+        ));
+        assert_eq!(
+            dynamic.run(&[("x", &short)]).unwrap()[0].to_vec_f32(),
+            [2., 4.]
+        );
+        assert_eq!(retained[0].to_vec_f32(), [2., 4.]);
+    }
 }
 
 #[test]

@@ -63,7 +63,7 @@ pub(crate) fn auto_detect_cpu_ep() -> Result<Arc<dyn ExecutionProvider>> {
     Ok(new_cpu_provider()?)
 }
 
-pub(crate) fn try_compile_static_cpu_program(
+pub(crate) fn try_compile_cpu_program(
     graph: &Graph,
     weights: &Arc<WeightStore>,
     providers: &crate::ExecutionProviderOrder,
@@ -82,7 +82,6 @@ pub(crate) fn try_compile_static_cpu_program(
         || graph.nodes().is_empty()
         || graph.outputs().is_empty()
         || !graph.subgraphs().is_empty()
-        || graph.overridable_initializer_inputs().next().is_some()
         || nxrt_executor::contains_model_function_calls(graph)
         || nxrt_loader::ep_context_nodes(graph).next().is_some()
         || graph.nodes().values().any(|node| {
@@ -96,12 +95,11 @@ pub(crate) fn try_compile_static_cpu_program(
                 .tensor_dtype()
                 .is_none_or(|dtype| dtype.byte_size() == 0)
         })
-        || graph.inputs().iter().chain(graph.outputs()).any(|&id| {
-            graph
-                .value(id)
-                .tensor_shape()
-                .is_none_or(|shape| !nxrt_ir::is_fully_static(shape))
-        })
+        || graph
+            .inputs()
+            .iter()
+            .chain(graph.outputs())
+            .any(|&id| graph.value(id).tensor_shape().is_none())
     {
         return Ok(None);
     }
