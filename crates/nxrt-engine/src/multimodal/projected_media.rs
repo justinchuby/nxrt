@@ -211,8 +211,10 @@ impl ProjectedMediaWorker {
             .video_codec_dir
             .as_deref()
             .map(|dir| {
-                let mut limits = VideoDecodeLimits::default();
-                limits.max_sampled_frames = vision.profile.contract.video_max_frames;
+                let limits = VideoDecodeLimits {
+                    max_sampled_frames: vision.profile.contract.video_max_frames,
+                    ..VideoDecodeLimits::default()
+                };
                 FfmpegVideoDecoder::from_directory(dir, limits)
             })
             .transpose()?;

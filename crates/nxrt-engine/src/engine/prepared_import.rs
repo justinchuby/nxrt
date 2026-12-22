@@ -1840,8 +1840,8 @@ impl PreparedImport {
                 || std::env::var_os("NXRT_EXPORT_VERIFY_TRACES").is_some());
         use onnx_gguf_importer::speculative;
         let mut union_taps: Vec<usize> = Vec::new();
-        if valid_tokens.is_some()
-            && let Some(trunk_layers) = module.hybrid_trunk_layers()
+        if !policy.fixed_attention
+            && let Some(trunk_layers) = module.speculative_trunk_layers(valid_tokens.is_some())
         {
             let want_taps = config.speculative_pool.needs_layer_taps()
                 || matches!(
@@ -1851,7 +1851,11 @@ impl PreparedImport {
                         | crate::SpeculativeMode::GgufEagle3 { .. }
                 );
             if want_taps {
-                union_taps = speculative::default_taps(trunk_layers);
+                // The hybrid profile has a predeclared hot-switch layout.
+                // Dense imports export only the taps declared by their sidecars.
+                if valid_tokens.is_some() {
+                    union_taps = speculative::default_taps(trunk_layers);
+                }
                 for sidecar_path in [
                     config.speculative_pool.dflash_sidecar.as_deref(),
                     config.speculative_pool.eagle3_sidecar.as_deref(),
@@ -1863,7 +1867,7 @@ impl PreparedImport {
                         && let Ok(file_len) = file.metadata().map(|m| m.len())
                     {
                         use std::io::Read as _;
-                        let cap = policy.header_bytes.get().min(16 * 1024 * 1024);
+                        let cap = policy.header_bytes.get();
                         let mut buf = Vec::new();
                         let _ = file.take(cap as u64).read_to_end(&mut buf);
                         if let Ok(hdr) = nxrt_loader::gguf_index(&buf, file_len) {
@@ -1910,6 +1914,7 @@ impl PreparedImport {
         }
         .stamp_model_metadata(&mut product.graph);
         let effective_context = product.max_sequence_length;
+        let target_verification = module.dense_target_verification();
         drop(module); // The task owns its graph/constants; release construction scratch before companion preparation.
         checkpoint(ModelLoadPhase::BuildGraph)?;
         let tokenizer_vocab = tokenizer.inner().get_vocab_size(true);
@@ -1931,6 +1936,13 @@ impl PreparedImport {
                 .map_err(anyhow::Error::msg)?;
         }
         let mut facts = product.metadata_facts();
+        if let Some(verification) = target_verification {
+            facts
+                .model
+                .as_mut()
+                .context("constructed dense decoder is missing model capability facts")?
+                .target_verification = verification;
+        }
         // This sealed product already owns the actual header-derived tokenizer.
         // There is no package-relative tokenizer artifact to materialize or
         // reopen: omit artifacts rather than inventing a source.gguf filename.

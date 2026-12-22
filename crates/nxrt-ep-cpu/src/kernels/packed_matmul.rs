@@ -395,6 +395,24 @@ impl Kernel for HalfWeightMatMul {
                     return Ok(());
                 }
             }
+            #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
+            if rows_count >= 2 {
+                // SAFETY: `x.is_contiguous()` and `Rows::new` (no scratch)
+                // validated `x` holds `rows_count * depth` aligned Host `f32`s.
+                let x_flat = unsafe {
+                    std::slice::from_raw_parts(x.data_ptr::<f32>(), rows_count * self.depth)
+                };
+                super::half_gemv::gemm_half_nk_rows_uninit(
+                    format,
+                    x_flat,
+                    w_bits,
+                    direct_out,
+                    rows_count,
+                    self.depth,
+                    self.width,
+                );
+                return Ok(());
+            }
             for (row, out) in direct_out.chunks_exact_mut(self.width).enumerate() {
                 let activation = x_rows.get(row, &mut [])?;
                 #[cfg(all(target_arch = "aarch64", not(miri)))]

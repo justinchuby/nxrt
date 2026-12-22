@@ -2083,13 +2083,19 @@ impl<'a> NativeSpeculativeDriver<'a> {
         } else {
             options.temperature > 0.0 && chain.has_static_device_transforms()
         };
-        let can_restore_verified_prefix =
-            if matches!(self.execution.proposer, NativeProposer::GgufMtp(_)) {
-                self.session.gguf_mtp_target_is_admitted()?
-            } else {
+        let can_restore_verified_prefix = match self.execution.proposer {
+            NativeProposer::GgufMtp(_) => self.session.gguf_mtp_target_is_admitted()?,
+            NativeProposer::DFlash2(_)
+            | NativeProposer::Dmtp { .. }
+            | NativeProposer::GgufEagle3(_) => {
+                self.session.supports_dflash2_target()
+                    && self.session.batch_verification_is_admitted()?
+            }
+            _ => {
                 self.session.has_verify_trajectories()
                     && self.session.batch_verification_is_admitted()?
-            };
+            }
+        };
         Ok(can_restore_verified_prefix
             && sampling_ok
             && options.top_logprobs.is_none()

@@ -399,6 +399,116 @@ pub(crate) fn gemv_half_nk_uninit(
     }
 }
 
+/// Output columns one task sweeps across every activation row while their
+/// weight rows stay cache-resident.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg_attr(miri, allow(dead_code))]
+const MULTI_ROW_COLUMNS: usize = 8;
+
+/// `out[r * n + j] = dot(a[r * k..][..k], b[j * k..][..k])` for `rows`
+/// activation rows against one `[N, K]` weight.
+///
+/// Calling [`gemv_half_nk`] once per row streams the whole weight from memory
+/// `rows` times. This walks blocks of [`MULTI_ROW_COLUMNS`] weight rows and
+/// applies each block to every activation row while it is cache-hot, so the
+/// weight is read from memory once. Every element is the same per-row dot
+/// [`gemv_half_nk`] computes, so results are bit-identical to it.
+///
+/// # Panics
+/// When an operand is shorter than its geometry.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg_attr(miri, allow(dead_code))]
+pub(crate) fn gemm_half_nk_rows_uninit(
+    format: HalfFormat,
+    a: &[f32],
+    b: &[u16],
+    out: &mut [std::mem::MaybeUninit<f32>],
+    rows: usize,
+    k: usize,
+    n: usize,
+) {
+    let weights = k
+        .checked_mul(n)
+        .expect("half GEMM weight geometry overflows usize");
+    let activations = rows
+        .checked_mul(k)
+        .expect("half GEMM activation geometry overflows usize");
+    let outputs = rows
+        .checked_mul(n)
+        .expect("half GEMM output geometry overflows usize");
+    assert!(
+        b.len() >= weights && a.len() >= activations && out.len() >= outputs,
+        "half GEMM operands are too small for rows={rows} k={k} n={n}: a={} b={} out={}",
+        a.len(),
+        b.len(),
+        out.len()
+    );
+    if outputs == 0 {
+        return;
+    }
+    let simd = !cfg!(miri) && simd_available(format);
+    let dot = |activation: &[f32], row: &[u16]| {
+        if simd {
+            // SAFETY: `simd_available(format)` confirmed this format's
+            // feature set, and both slices hold exactly `k` elements.
+            match format {
+                HalfFormat::F16 => unsafe { dot_row_simd_f16(activation, row, k) },
+                HalfFormat::Bf16 => unsafe { dot_row_simd_bf16(activation, row, k) },
+            }
+        } else {
+            dot_row_scalar(format, activation, row, k)
+        }
+    };
+
+    #[derive(Clone, Copy)]
+    struct SendOut(*mut std::mem::MaybeUninit<f32>);
+    // SAFETY: tasks own disjoint column blocks, so no two write one element.
+    unsafe impl Send for SendOut {}
+    unsafe impl Sync for SendOut {}
+    impl SendOut {
+        // A method call captures the whole wrapper, not its raw pointer field.
+        fn get(self) -> *mut std::mem::MaybeUninit<f32> {
+            self.0
+        }
+    }
+    let base = SendOut(out.as_mut_ptr());
+    let blocks = n.div_ceil(MULTI_ROW_COLUMNS);
+    let sweep = |first: usize, last: usize| {
+        let start = first * MULTI_ROW_COLUMNS;
+        let end = (last * MULTI_ROW_COLUMNS).min(n);
+        for j0 in (start..end).step_by(MULTI_ROW_COLUMNS) {
+            let j1 = (j0 + MULTI_ROW_COLUMNS).min(n);
+            for r in 0..rows {
+                let activation = &a[r * k..r * k + k];
+                for j in j0..j1 {
+                    let value = dot(activation, &b[j * k..j * k + k]);
+                    // SAFETY: `r * n + j < outputs <= out.len()`, and this task
+                    // exclusively owns column `j`.
+                    unsafe { (*base.get().add(r * n + j)).write(value) };
+                }
+            }
+        }
+    };
+
+    if weights.saturating_mul(rows) >= PARALLEL_MIN_WORK
+        && crate::task_runtime::caller_has_standard_fp_mode()
+    {
+        if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+            if rayon::current_num_threads() > 1 {
+                use rayon::prelude::*;
+                (0..blocks)
+                    .into_par_iter()
+                    .for_each(|block| sweep(block, block + 1));
+                return;
+            }
+        } else if crate::task_runtime::can_parallelize() {
+            crate::task_runtime::for_each_range(blocks, 1, sweep);
+            return;
+        }
+    }
+    sweep(0, blocks);
+}
+
 /// Reference for one `[N, K]` row, in the exact order [`gemv_half_nk`] documents.
 fn dot_row_scalar(format: HalfFormat, a: &[f32], row: &[u16], k: usize) -> f32 {
     let widen = |p: usize| widen_scalar(format, row[p]);
@@ -1367,6 +1477,62 @@ mod tests {
     fn a_short_nk_weight_panics_rather_than_reading_out_of_bounds() {
         let mut out = vec![0.0f32; 4];
         gemv_half_nk(HalfFormat::F16, &[1.0, 2.0], &[0u16; 5], &mut out, 2, 4);
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn multi_row_gemm_matches_per_row_gemv_bit_for_bit() {
+        for format in [HalfFormat::F16, HalfFormat::Bf16] {
+            for (rows, k, n) in [
+                (1usize, 9usize, 5usize),
+                (3, 40, 17),
+                (16, 300, 133),
+                (2, 0, 9),
+                // Above PARALLEL_MIN_WORK for a single row, so the per-row
+                // reference also takes its parallel stripe path.
+                (4, 512, 160),
+            ] {
+                let a = sample(rows * k, 71);
+                let b = halfv(format, &sample(k * n, 73));
+                let reference_in = |threads: usize| {
+                    let pool = rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .build()
+                        .expect("pool");
+                    let mut reference = vec![0.0f32; rows * n];
+                    pool.install(|| {
+                        for (row, out) in reference.chunks_exact_mut(n).enumerate() {
+                            gemv_half_nk(format, &a[row * k..row * k + k], &b, out, k, n);
+                        }
+                    });
+                    reference
+                };
+                let reference = reference_in(1);
+                assert_eq!(bits(&reference_in(3)), bits(&reference));
+                // None runs outside any Rayon pool, on the native task runtime.
+                for threads in [None, Some(1usize), Some(3)] {
+                    let mut out = vec![std::mem::MaybeUninit::new(f32::NAN); rows * n];
+                    let run = |out: &mut [std::mem::MaybeUninit<f32>]| {
+                        gemm_half_nk_rows_uninit(format, &a, &b, out, rows, k, n)
+                    };
+                    match threads {
+                        None => run(&mut out),
+                        Some(threads) => rayon::ThreadPoolBuilder::new()
+                            .num_threads(threads)
+                            .build()
+                            .expect("pool")
+                            .install(|| run(&mut out)),
+                    }
+                    // SAFETY: every element was initialized above.
+                    let out: Vec<f32> = out.iter().map(|v| unsafe { v.assume_init() }).collect();
+                    assert_eq!(
+                        bits(&out),
+                        bits(&reference),
+                        "{format:?} rows={rows} k={k} n={n} threads={threads:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

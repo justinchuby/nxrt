@@ -869,6 +869,32 @@ fn opened_source_digest_matches_independent_padding_and_chunk_boundary_vectors()
     }
 }
 
+#[test]
+fn multi_block_digest_matches_and_cancels_inside_a_later_read_block() {
+    let directory = Directory::new();
+    let length = 3 * (8 << 20) + 5;
+    let bytes: Vec<u8> = (0..length).map(|i| (i * 31 + i / 4099) as u8).collect();
+    std::fs::write(directory.0.join("source"), &bytes).unwrap();
+    let opened = OpenedWeightSource::open_confined(&directory.0, "source", "source.gguf").unwrap();
+    let accounting = policy(length);
+    let source = opened.admit_and_map(accounting.clone(), || Ok(())).unwrap();
+    assert_eq!(source.digest(), <[u8; 32]>::from(Sha256::digest(&bytes)));
+    drop(source);
+    let mut checkpoints = 0;
+    let error = opened
+        .admit_and_map(accounting.clone(), || {
+            checkpoints += 1;
+            if checkpoints == 140 {
+                Err(Box::new(Cancelled) as SourceCheckError)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+    assert!(matches!(error, LoaderError::OpenedSourceControl { .. }));
+    assert_eq!(checkpoints, 140);
+    assert_eq!(accounting.active.load(Ordering::SeqCst), 0);
+}
 #[cfg(windows)]
 #[test]
 fn positioned_digest_read_requires_the_complete_requested_block() {
@@ -878,10 +904,10 @@ fn positioned_digest_read_requires_the_complete_requested_block() {
     let file = std::fs::File::open(path).unwrap();
     let mut block = [0; 4];
 
-    super::read_digest_block(&file, &mut block, 4).unwrap();
+    super::read_source_block(&file, &mut block, 4).unwrap();
     assert_eq!(&block, b"4567");
-    super::read_digest_block(&file, &mut block, 0).unwrap();
+    super::read_source_block(&file, &mut block, 0).unwrap();
     assert_eq!(&block, b"0123");
-    let truncated = super::read_digest_block(&file, &mut block, 6).unwrap_err();
+    let truncated = super::read_source_block(&file, &mut block, 6).unwrap_err();
     assert_eq!(truncated.kind(), std::io::ErrorKind::UnexpectedEof);
 }

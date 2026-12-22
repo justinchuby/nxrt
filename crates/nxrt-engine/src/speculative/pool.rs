@@ -147,7 +147,7 @@ impl ProposerPool {
                 }
                 if !trunk_supports_dflash2 {
                     bail!(
-                        "loaded trunk does not export hidden_tap_features and verify trajectories; DFlash2 requires a Plugin/Metal Qwen4Exp GGUF trunk"
+                        "DFlash2 needs a target with matching block-input taps and prefix-equivalent verification that can rewind state; reload the target with the sidecar"
                     );
                 }
                 {

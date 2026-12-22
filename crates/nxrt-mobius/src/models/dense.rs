@@ -3650,6 +3650,12 @@ impl DenseDecoder {
                 )
             })
     }
+
+    pub fn speculative_trunk_layers(&self) -> Option<usize> {
+        // Append-order causal attention (including a sliding window) and
+        // token-local dense blocks cannot observe a future proposal row.
+        (self.is_dense_causal() && self.supports_attention_mask()).then_some(self.blocks.len())
+    }
 }
 
 impl DenseForward<'_> {
@@ -3670,7 +3676,7 @@ impl DenseForward<'_> {
             logits_indices,
             None,
             None,
-            &mut Vec::new(),
+            None,
         )?;
         Ok(DenseOutputs {
             logits: output.logits,
@@ -3691,7 +3697,7 @@ impl DenseForward<'_> {
         logits_indices: Option<&Value>,
         attention_mask: Option<&Value>,
         fixed_capacity: Option<usize>,
-        residuals: &mut Vec<Value>,
+        mut residuals: Option<&mut Vec<Value>>,
     ) -> Result<ForwardOutputs> {
         let decoder = self.decoder;
         let embedding_dtype=op.type_info(&input.embeddings)?.ok_or_else(||invalid("embedding dtype","dense computation requires declared Float32 embeddings before graph construction"))?.dtype;
@@ -3839,7 +3845,7 @@ impl DenseForward<'_> {
                     )
                 })?;
                 hidden = result.hidden;
-                if fixed_capacity.is_some() {
+                if let Some(residuals) = residuals.as_mut() {
                     residuals.push(hidden.clone());
                 }
                 if let Some(cache) = result.cache {
@@ -3925,6 +3931,37 @@ impl CausalLMTask {
         attention_mask_input: Option<&str>,
         fixed: bool,
     ) -> Result<(BuiltModel, Vec<nxrt_ir::ValueId>)> {
+        self.build_profile_with_taps(
+            module,
+            limits,
+            logits_indices_input,
+            attention_mask_input,
+            fixed,
+            &[],
+        )
+    }
+
+    pub fn build_profile_with_taps(
+        self,
+        module: &DenseDecoder,
+        limits: Limits,
+        logits_indices_input: Option<&str>,
+        attention_mask_input: Option<&str>,
+        fixed: bool,
+        tap_layers: &[usize],
+    ) -> Result<(BuiltModel, Vec<nxrt_ir::ValueId>)> {
+        if !tap_layers.is_empty() {
+            require(
+                "hidden_tap_layers",
+                !fixed
+                    && module.speculative_trunk_layers().is_some()
+                    && tap_layers
+                        .iter()
+                        .all(|&layer| layer > 0 && layer < module.blocks.len())
+                    && tap_layers.windows(2).all(|pair| pair[0] < pair[1]),
+                "supply strictly increasing block-input indices after the embedding stage for a dynamic append-order causal decoder",
+            )?;
+        }
         if fixed {
             let supported = module.supports_attention_mask()
                 && module.cache_layers.iter().all(|&i| {
@@ -4074,12 +4111,28 @@ impl CausalLMTask {
             logits_indices.as_ref(),
             attention_mask.as_ref(),
             fixed.then_some(capacity.get()),
-            &mut residuals,
+            (fixed || !tap_layers.is_empty()).then_some(&mut residuals),
         )?;
-        let residuals = residuals
-            .iter()
-            .map(|value| graph.check(value))
-            .collect::<Result<Vec<_>>>()?;
+        if !tap_layers.is_empty() {
+            // Block N consumes the residual left after block N-1, not the
+            // normalized input to attention or the final model norm.
+            let inputs: Vec<Input<'_>> = tap_layers
+                .iter()
+                .map(|&layer| (&residuals[layer - 1]).into())
+                .collect();
+            let taps = graph
+                .ops()
+                .onnx("Concat", &inputs, &[("axis", Attribute::Int(-1))])?;
+            graph.output("hidden_tap_features", &taps)?;
+        }
+        let residuals = if fixed {
+            residuals
+                .iter()
+                .map(|value| graph.check(value))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         graph.output("logits", &result.logits)?;
         graph.output("last_hidden_state", &result.hidden)?;
         if cache_states.len() != result.caches.len() {
@@ -4141,6 +4194,9 @@ impl CausalLMTask {
         );
         decoder.logits_indices_input = logits_indices_input.map(str::to_owned);
         decoder.attention_mask_input = attention_mask_input.map(str::to_owned);
+        if !tap_layers.is_empty() {
+            decoder.auxiliary_outputs.push("hidden_tap_features".into());
+        }
         if let [layer] = module.cache_layers.as_slice()
             && let AttentionModule::Causal(attention) = &module.blocks[*layer].attention
             && matches!(attention.mask, ResolvedCausalMask::PrefixWindow(_))
@@ -4428,6 +4484,50 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn dynamic_taps_are_ordered_block_inputs_and_admit_prefix_verification() -> Result<()> {
+        let mut module = DenseDecoder::new(resolve(definition(), 4, 64)?, 4096)?;
+        module.blocks.resize(3, module.blocks[0].clone());
+        module.cache_layers = vec![0, 1, 2];
+        let limits = Limits {
+            max_nodes: 4096,
+            max_inline_bytes: 4096,
+        };
+        let task = CausalLMTask::default();
+        let (built, _) =
+            task.build_profile_with_taps(&module, limits, None, None, false, &[1, 2])?;
+        assert_eq!(module.speculative_trunk_layers(), Some(3));
+        let graph = &built.graph;
+        let tap = graph
+            .outputs()
+            .iter()
+            .copied()
+            .find(|&id| graph.value(id).name.as_deref() == Some("hidden_tap_features"))
+            .unwrap();
+        let producer = graph.value(tap).producer().unwrap();
+        assert_eq!(graph.node(producer).op_type, "Concat");
+        let inputs = graph.node(producer).inputs();
+        assert_eq!(inputs.len(), 2);
+        for (layer, value) in inputs.iter().enumerate() {
+            let residual = graph.node(graph.value(value.unwrap()).producer().unwrap());
+            assert_eq!(residual.op_type, "Add");
+            assert!(
+                residual.name.contains(&format!("layers.{layer}")),
+                "{}",
+                residual.name
+            );
+        }
+        assert!(
+            task.build_profile_with_taps(&module, limits, None, None, false, &[0])
+                .is_err()
+        );
+        assert!(
+            task.build_profile_with_taps(&module, limits, None, None, false, &[2, 1])
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn fixed_attention_declares_replacement_state_and_rejects_external_masks() -> Result<()> {
         use nxrt_metadata::{StateAliasing, StateUpdate, TensorDimension::Fixed};
