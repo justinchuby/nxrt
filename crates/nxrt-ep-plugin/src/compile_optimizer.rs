@@ -13,7 +13,8 @@ use std::{
 use nxrt_ep_api::ExecutionProvider;
 use nxrt_ep_api::executor_artifacts::ExecutorKernelScope;
 use nxrt_ir::graph_rewrite::{
-    ClosedReplacement, DeviceClosedReplacement, OptimizationPass, PackedRewriteMember, PassContext,
+    ClosedReplacement, DeviceClosedReplacement, OptimizationPass, OptimizerError,
+    PackedRewriteMember, PassContext,
 };
 use nxrt_ir::pattern::MatchSession;
 use nxrt_ir::{Graph, GraphView, GraphViewCache, Node, NodeId, ValueId};
@@ -874,7 +875,7 @@ pub(super) fn lower_device_region(
     provider: &dyn ExecutionProvider,
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
-) -> Option<Graph> {
+) -> Result<Option<Graph>, String> {
     if source.nodes().is_empty()
         || !source.subgraphs().is_empty()
         || source.initializers().len() != owned.len()
@@ -891,15 +892,20 @@ pub(super) fn lower_device_region(
             .iter()
             .any(|&value| source.value(value).consumers().nodes().is_empty())
     {
-        return None;
+        return Ok(None);
     }
-    let governed = Some(GovernedRegion {
-        owned,
-        symbolic: device_region_symbolic_ports(source)?,
-    });
+    let Some(symbolic) = device_region_symbolic_ports(source) else {
+        return Ok(None);
+    };
+    let governed = Some(GovernedRegion { owned, symbolic });
 
-    let result = provider
-        .lower_closed_region(source)
+    let proposal = match provider.lower_closed_region(source) {
+        Err(error @ OptimizerError::ProviderOperationFailed { .. }) => {
+            return Err(error.to_string());
+        }
+        proposal => proposal,
+    };
+    let result = proposal
         .map_err(|error| error.to_string())
         .and_then(|candidate| {
             let Some(candidate) = candidate else {
@@ -937,13 +943,13 @@ pub(super) fn lower_device_region(
             Ok(Some(candidate))
         });
     match result {
-        Ok(candidate) => candidate,
+        Ok(candidate) => Ok(candidate),
         Err(reason) => {
             if let Some(trace) = nxrt_tracer::global_context().filter(|trace| trace.is_enabled()) {
                 let mut span = trace.span("plugin.compile_rewrite", "lower_device_region");
                 span.set_args(Args::new().with("accepted", false).with("reason", reason));
             }
-            None
+            Ok(None)
         }
     }
 }
