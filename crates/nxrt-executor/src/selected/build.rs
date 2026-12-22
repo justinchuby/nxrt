@@ -1310,6 +1310,7 @@ impl Executor {
         // dropped only after its buffers and deferred provider uses are retired.
         let (buffers, artifact_transaction) = unsafe { pending_buffers.into_runtime_parts() };
         let mut exec = Self {
+            adopted_host_program: false,
             load_limits,
             log_growing_symbols,
             temporary_host_arena: None,

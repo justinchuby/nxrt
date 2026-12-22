@@ -292,7 +292,12 @@ include these private streams.
 Incomplete covers or portable export requests decline before any source
 nodes are replaced. An operational failure compiling an accepted region is
 reported to the caller, not retried on the next provider. The default CPU
-provider does not yet opt in.
+path for eligible file-backed models with static tensor ports now probes one
+complete Host region. It adopts the compiled executor as the session root
+instead of wrapping it as an opaque node, preserving graph inspection,
+bindings, and sibling executors. If the offer lacks coverage, the original
+standalone single-provider build runs unchanged. Explicit providers,
+in-memory graphs, managed or stateful graphs, and export builds are unchanged.
 
 For example, implement this method on a concrete Rust EP to use the same
 pipeline as native CPU under both enabled levels.

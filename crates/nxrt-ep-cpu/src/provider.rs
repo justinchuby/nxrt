@@ -718,6 +718,10 @@ fn specialized_gguf_node(op: &Node) -> Option<(Node, u64)> {
 }
 
 impl ExecutionProvider for CpuExecutionProvider {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn host_region_compiler(&self) -> Option<&dyn nxrt_ep_api::HostRegionCompiler> {
         self.compile_host_regions.then_some(self)
     }

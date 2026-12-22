@@ -18,6 +18,8 @@ pub struct NativeGraphCompiler {
     weights: Arc<WeightStore>,
 }
 
+struct NativeRootHostProgram(Executor);
+
 enum PreparedGraph {
     Ready {
         graph: Box<Graph>,
@@ -535,6 +537,57 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         pass_context: &PassContext,
     ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
         self.compile_body(request, leaf_provider, Some(pass_context))
+    }
+
+    fn compile_root_host_program(
+        &self,
+        request: TensorBodyRequest<'_>,
+        leaf_provider: Arc<dyn ExecutionProvider>,
+        pass_context: &PassContext,
+    ) -> nxrt_ep_api::HostRootBuildResult {
+        if request
+            .graph
+            .overridable_initializer_inputs()
+            .next()
+            .is_some()
+        {
+            return Ok(None);
+        }
+        if request.scope != GraphKernelScope::Unscoped
+            || request.execution_resources.is_some()
+            || request.inputs != request.graph.inputs()
+            || request.outputs != request.graph.outputs()
+            || request.nodes.len() != request.graph.num_nodes()
+            || request.output_storage != TensorBodyOutputStorage::KernelOwned
+        {
+            return Err(EpError::KernelFailed(
+                "root CPU compilation requires one complete unscoped Host graph with its original ordered ports".into(),
+            ).into());
+        }
+        let output = BodyOutputContract::for_request(&request, true);
+        let PreparedGraph::Ready { graph, .. } =
+            self.prepare_tensor_body(&request, leaf_provider.as_ref(), output)?
+        else {
+            return Ok(None);
+        };
+        let executor = Executor::build_fixed_host_graph(
+            *graph,
+            self.weights.clone(),
+            leaf_provider,
+            None,
+            None,
+            &self.load_limits,
+            FixedHostGraphPolicy {
+                pass_context: Some(pass_context),
+                ..Default::default()
+            },
+        )?;
+        if !Self::preserves_source_ports(request.graph, &executor.graph, output) {
+            return Err(RuntimeError::UnsupportedModel {
+                reason: "whole CPU compilation changed the root source ports; preserve the model's declared I/O".into(),
+            }.into());
+        }
+        Ok(Some(Box::new(NativeRootHostProgram(executor))))
     }
 }
 
@@ -1187,5 +1240,26 @@ impl ScopedHostGraph for Executor {
     ) -> nxrt_ep_api::Result<()> {
         self.run_scoped_host_into(inputs, outputs)
             .map_err(|error| EpError::KernelFailed(format!("execute native graph: {error}")))
+    }
+}
+
+impl Executor {
+    /// Adopt a freshly compiled whole Host program rather than running it
+    /// through a second executor's scoped I/O adapter.
+    #[doc(hidden)]
+    pub fn adopt_native_host_program(program: Box<dyn std::any::Any + Send>) -> Result<Self> {
+        let program = program.downcast::<NativeRootHostProgram>().map_err(|_| {
+            RuntimeError::Internal(
+                "whole CPU compilation did not return a native Host program; use the native graph compiler for root execution".into(),
+            )
+        })?;
+        let mut executor = program.0;
+        executor.adopted_host_program = true;
+        Ok(executor)
+    }
+
+    #[doc(hidden)]
+    pub fn adopted_native_host_program(&self) -> bool {
+        self.adopted_host_program
     }
 }

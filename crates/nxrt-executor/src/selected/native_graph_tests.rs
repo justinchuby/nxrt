@@ -140,6 +140,63 @@ fn if_graph() -> (Graph, NodeId) {
 }
 
 #[test]
+fn whole_host_compilation_preserves_private_leaf_and_default_boundaries() {
+    use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
+
+    let weights = Arc::new(WeightStore::new());
+    let cpu = provider(weights.clone());
+    let compiler = Arc::new(NativeGraphCompiler::new(weights, Default::default()));
+    let context = nxrt_ir::graph_rewrite::PassContext::new();
+    let mut graph = Graph::new();
+    graph.ir_version = Some(8);
+    graph.set_opset_import("", 29);
+    let default = graph.create_named_value("default", DataType::Float32, static_shape([1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
+    graph.add_input(default);
+    graph.add_output(y);
+    graph.set_initializer(
+        default,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![1],
+            3_f32.to_le_bytes().to_vec(),
+        ))),
+    );
+    let node = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(default)], vec![y]));
+    let program = compiler
+        .compile_root_host_program(
+            TensorBodyRequest {
+                initializer_resolver: None,
+                execution_resources: None,
+                output_storage: TensorBodyOutputStorage::KernelOwned,
+                scope: GraphKernelScope::Unscoped,
+                graph: &graph,
+                nodes: &[node],
+                inputs: graph.inputs(),
+                outputs: graph.outputs(),
+            },
+            cpu.fork_for_native_execution().unwrap(),
+            &context,
+        )
+        .unwrap();
+    assert!(
+        program.is_none(),
+        "root isolation must not erase a runtime default"
+    );
+
+    let facade = CpuExecutionProvider::initialized_with_resources(Default::default())
+        .unwrap()
+        .with_host_region_compiler(compiler.clone());
+    let Err(error) = facade.compile_whole_host_program(&graph, compiler.as_ref(), &context) else {
+        panic!("a compile-only provider must not lend its leaf to a caller-supplied compiler");
+    };
+    assert!(
+        error.to_string().contains("keeps its leaf context private"),
+        "{error}"
+    );
+}
+
+#[test]
 fn native_compiler_executes_arbitrary_if_bodies_and_rebinds_dynamic_inputs() {
     let weights = Arc::new(WeightStore::new());
     let ep = provider(weights.clone());
