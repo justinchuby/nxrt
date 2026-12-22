@@ -638,13 +638,13 @@ fn shared_activations_preserve_raw_onnx_and_native_results() {
         ..ImportOptions::default()
     };
     let fixture = |target, approximation: Option<&str>, dtype| {
-        let mut args = vec![projection_arg("self", "x")];
+        let mut args = vec![tensor_arg("self", "x")];
         if let Some(approximation) = approximation {
             args.push(json!({
                 "name":"approximate", "arg":{"as_string":approximation}, "kind":2
             }));
         }
-        projection_fixture(
+        single_node_fixture(
             target,
             &args,
             &[("x", dense_meta(dtype, &[4]))],
