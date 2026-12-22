@@ -101,15 +101,15 @@ fn heterogeneous_api_error_for_test() -> SessionError {
     )
 }
 
-/// Whether to opt into heterogeneous placement beyond CUDA graphs with
-/// managed string operations (`NXRT_HETERO`).
-pub(super) fn hetero_placement_env_enabled() -> bool {
+/// Read the override, using the default of the execution scope when unset.
+pub(super) fn hetero_placement_env_enabled(default_enabled: bool) -> bool {
     match std::env::var("NXRT_HETERO") {
         Ok(value) => matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "on"
         ),
-        Err(_) => false,
+        Err(std::env::VarError::NotPresent) => default_enabled,
+        Err(std::env::VarError::NotUnicode(_)) => false,
     }
 }
 
@@ -150,7 +150,7 @@ pub(crate) fn build(
         weights,
         ep,
         false,
-        hetero_placement_env_enabled(),
+        hetero_placement_env_enabled(true),
         fallback_ep,
         execution_resources.clone(),
         limits,
@@ -181,7 +181,7 @@ pub(crate) fn build_ordered(
         weights,
         providers,
         runtime_policy,
-        hetero_placement_env_enabled(),
+        hetero_placement_env_enabled(true),
         preparation,
         preserve_single_opset,
         fallback_ep,
@@ -838,7 +838,7 @@ fn build_funded_sibling(
         Arc::clone(selected.weights()),
         Arc::clone(selected.provider()),
         runtime_policy,
-        hetero_placement_env_enabled(),
+        hetero_placement_env_enabled(true),
         selected.fallback_provider().cloned(),
         selected.execution_resources().cloned(),
         &selected.load_limits(),

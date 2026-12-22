@@ -1,9 +1,10 @@
 # Heterogeneous CPU+CUDA Placement
 
-> Native CUDA requests with top-level managed string operations attempt mixed
-> placement when CPU fallback is allowed. Other graphs still opt in with
-> `NXRT_HETERO=1`. This is a static execution slice, not broad
-> stateful-decode support. `NXRT_REQUIRE_CUDA=1` rejects CPU placement.
+> Automatic heterogeneous placement is enabled by default for eligible
+> static top-level graphs. Set `NXRT_HETERO=0` to disable numeric splitting.
+> Native CUDA requests with top-level managed strings still attempt mixed
+> placement when CPU fallback is allowed. `NXRT_REQUIRE_CUDA=1` rejects CPU
+> placement.
 
 ## What exists today
 
@@ -16,11 +17,12 @@ Standalone Rust callers can configure initialized native EPs with
 `SessionBuilder::execution_providers(ExecutionProviderOrder::new(primary).then(secondary))`
 or `InferenceSession::from_graph_with_providers`. Built-in and caller-supplied
 providers use the same `ExecutionProvider` contract. The session does not search
-for installed providers. Existing single-provider callers keep their placement behavior.
+for additional accelerators. CPU-only and exclusive-provider sessions still
+use a single provider.
 
 The ordered path selects the first configured EP that covers the whole graph,
 including managed strings and the bodies of control-flow nodes executed by the
-runtime. If none does, `NXRT_HETERO=1` permits eligible static splits
+runtime. If none does, the session permits eligible static splits by default
 across the configured EPs and the CPU fallback. Managed-string splits for a
 CUDA primary still use the existing CUDA/host placement path. Control-flow
 and sequence graphs cannot split; they use the existing CUDA-to-CPU fallback
@@ -31,7 +33,12 @@ artifacts are restored on the primary and do not participate in ordered
 selection. The loader still uses the primary EP to decide which model-local
 calls to retain for fusion; secondary-only function retention is outside this slice.
 
-The flag is not a speed guarantee: automatic numeric splitting needs
+When a numeric graph or boundary cannot split safely, the automatic path keeps
+whole-graph preparation and its existing fallback rules. Accepted compilation
+failures are not retried on another provider. Control-flow child executors do
+not split by default.
+
+Mixed placement is not a speed guarantee: numeric splitting needs
 transfer-cost and end-to-end measurements across representative graphs and devices.
 
 The highest-priority provider that supports a node owns it. Unsupported-by-all
@@ -42,13 +49,14 @@ accelerator provider genuinely declines.
 
 ### Supported graph subset
 
-The opt-in executor accepts:
+The mixed executor accepts:
 
 - acyclic top-level DAGs;
 - fully static tensor shapes;
 - tensor values only;
 - ordinary named tensor inputs and outputs;
 - independently owned kernel outputs rather than zero-copy views;
+- immutable initializer inputs;
 - model-local functions already legalized by the bounded fixpoint from #602.
 
 Nodes that read or produce `tensor(string)` stay on a string-aware host
@@ -59,7 +67,7 @@ cross to CUDA. Text-only graphs still use single-provider CPU fallback; mixed
 graphs with runtime-sized outputs (such as the token output of `StringSplit`)
 are outside this slice and fail at session creation.
 
-It fails closed **before execution** for:
+An explicit mixed plan rejects the following **before execution**:
 
 - symbolic or runtime-dynamic shapes and runtime-sized outputs;
 - `If`, `Loop`, `Scan`, subgraph bodies, and sequence operators/values;
@@ -101,7 +109,8 @@ counts by EP and planned cross-provider transfer counts.
 4. Transfer fences complete before destination consumption.
 5. A buffer is released exactly once by the EP that allocated it.
 6. Mixed execution never masquerades as a single-EP capture key.
-7. All-numeric sessions with the flag off retain the single-EP path.
+7. All-numeric sessions with automatic splitting disabled retain the single-EP
+   path unless given an explicit mixed placement plan.
 8. Unsupported state/control-flow/sequence/dynamic/view/capture cases fail
    closed with actionable diagnostics.
 
@@ -123,8 +132,8 @@ The remaining work is explicit:
 5. Overload-safe function identity and correct call-site/`ref_attr_name`
    attribute binding.
 6. Mixed-partition capture/cache re-keying, counters, and copy/compute overlap.
-7. Cost-aware partitioning, pinned D2H staging, peer/multi-GPU copies, and
-   real-model measurements before any default flip.
+7. Cost-aware region selection, pinned D2H staging, peer/multi-GPU copies, and
+   end-to-end measurements of split versus homogeneous execution.
 
 Issue #603 is **closed**. It tracked the older function-inlining phases: #602
 landed the bounded legalization fixpoint, and #2095 exposed the first public
@@ -142,11 +151,10 @@ cargo test --locked -p nxrt-session hetero::tests -- --nocapture
 The real CUDA acceptance test on a configured CUDA 13.1 host:
 
 ```powershell
-$env:NXRT_HETERO = "1"
 $env:NXRT_REQUIRE_CUDA = "1"
 cargo test --locked -p nxrt-session --features gpu-tests `
   --test hetero_cuda_gpu -- --test-threads=1 --nocapture
 ```
 
-Do not infer default enablement, dynamic graph support, stateful decode support,
-or mixed capture support from either test.
+Do not infer dynamic graph support, stateful decode support, or mixed capture
+support from either test.

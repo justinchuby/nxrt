@@ -263,6 +263,14 @@ fn plan_transfers(
 
 pub(crate) fn validate_execution_subset(graph: &Graph) -> Result<()> {
     validate_top_level_tensor_graph(graph)?;
+    if graph.overridable_initializer_inputs().next().is_some() {
+        return Err(SessionError::HeterogeneousExecutionUnsupported {
+            placement_summary: "mixed placement does not support overridable initializer inputs; \
+                select a single provider that supports mutable parameter defaults, or export \
+                immutable initializers"
+                .into(),
+        });
+    }
     for (value_id, value) in graph.values().iter() {
         if value
             .tensor_shape()

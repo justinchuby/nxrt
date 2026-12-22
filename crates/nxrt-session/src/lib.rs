@@ -268,8 +268,8 @@ mod error {
         #[error(
             "the heterogeneous executor cannot run this graph or API safely: \
              {placement_summary}. The first #603 execution slice supports fully-static, \
-             tensor-only acyclic graphs through ordinary run/run_outputs; unset \
-             NXRT_HETERO if you opted into mixed numeric placement"
+             tensor-only acyclic graphs through ordinary run/run_outputs; set \
+             NXRT_HETERO=0 to disable automatic mixed numeric placement"
         )]
         HeterogeneousExecutionUnsupported { placement_summary: String },
 
@@ -2676,8 +2676,8 @@ impl InferenceSession {
 
     /// Build a session from in-memory IR with explicitly ordered native providers.
     ///
-    /// The ordered path prefers a whole-graph provider. Numeric partitioning
-    /// still requires `NXRT_HETERO=1` and the supported static subset.
+    /// The ordered path prefers a whole-graph provider. Supported static graphs
+    /// can otherwise split across providers unless `NXRT_HETERO=0`.
     pub fn from_graph_with_providers(
         mut graph: nxrt_ir::Graph,
         weights: std::sync::Arc<nxrt_loader::WeightStore>,
