@@ -6,7 +6,7 @@ Build a portable ONNX opset-29 decoder from a **local** Transformers
 `GPT2LMHeadModel`, `GPTBigCodeForCausalLM`, `GPTJForCausalLM`, `GPTNeoForCausalLM`,
 `GPTNeoXForCausalLM` (including Pythia),
 `GraniteForCausalLM`, `LlamaForCausalLM`,
-`MistralForCausalLM`, `MixtralForCausalLM`, `NemotronForCausalLM`,
+`MistralForCausalLM`, `MixtralForCausalLM`, `MptForCausalLM`, `NemotronForCausalLM`,
 `OlmoForCausalLM`, `Olmo2ForCausalLM`, `Olmo3ForCausalLM`, `OPTForCausalLM`,
 `PhiForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
 `Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`, `SmolLM3ForCausalLM`,
@@ -63,6 +63,11 @@ sequential, shared-norm parallel, or dual-norm parallel layout. With
 `alibi: true`, unpadded graphs derive the bias from chronological K/V append
 order instead of applying RoPE or using `position_ids` as bias coordinates.
 Custom-code discovery (`auto_map`) is not admitted.
+
+MPT's native Transformers profile uses bias-free projections, contiguous QKV,
+exact GELU, and append-order ALiBi with the original head slope order. It
+honors `clip_qkv` and `softmax_scale`; prefix-LM, Q/K normalization,
+sequence-ID masking, and custom-code variants are not admitted.
 
 OPT keeps the complete learned position table,
 including its two reserved leading rows. Pass unpadded logical `position_ids`;

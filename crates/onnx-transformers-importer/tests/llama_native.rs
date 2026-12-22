@@ -51,6 +51,9 @@ mod cohere;
 #[path = "support/olmo3_native.rs"]
 mod olmo3;
 
+#[path = "support/mpt_native.rs"]
+mod mpt;
+
 mod oracle {
     #![allow(
         dead_code,
@@ -310,6 +313,42 @@ mod oracle {
             }
         }
         f.rotary_layer_parameters = Some(vec![(base, 1.); layers]);
+        f
+    }
+
+    pub fn mpt(tied: bool, clip: Option<f32>, scale: Option<f32>) -> Fixture {
+        let hidden = 24;
+        let mut f = Fixture::new(hidden, vec![8; super::LAYERS]);
+        f.kv_heads = 3;
+        f.layer_norm = true;
+        f.plain_mlp = true;
+        f.plain_activation = Some(PlainActivation::GeluErf);
+        f.layers_without_rotary = (0..super::LAYERS).collect();
+        f.feed_forward_width = Some(4 * hidden);
+        f.append_linear_bias = Some(vec![1. / 16., 1. / 256., 1. / 4.]);
+        f.qkv_clip = clip;
+        f.attention_scale = scale;
+        for i in 0..super::LAYERS {
+            for (role, shape) in [
+                ("attn_k", [hidden, hidden]),
+                ("attn_v", [hidden, hidden]),
+                ("ffn_up", [4 * hidden, hidden]),
+                ("ffn_down", [hidden, 4 * hidden]),
+            ] {
+                let key = format!("blk.{i}.{role}.weight");
+                f.wire.retain(|(n, ..)| n != &key);
+                f.add(key, &shape, false);
+            }
+            f.wire
+                .retain(|(key, ..)| key != &format!("blk.{i}.ffn_gate.weight"));
+        }
+        if tied {
+            f.wire.retain(|(key, ..)| key != "output.weight");
+            f.weights.insert(
+                "output.weight".into(),
+                f.weights["token_embd.weight"].clone(),
+            );
+        }
         f
     }
 

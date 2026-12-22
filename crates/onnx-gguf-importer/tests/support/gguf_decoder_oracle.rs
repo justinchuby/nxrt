@@ -9,9 +9,17 @@ mod wire {
     reason = "Shared oracle activation cases are selected by individual integration fixtures."
 )]
 pub enum PlainActivation {
+    GeluErf,
     ReluSquared,
     Relu,
     Silu,
+}
+fn gelu_erf_reference(x: f32) -> f32 {
+    let z = x.abs() * std::f32::consts::FRAC_1_SQRT_2;
+    let t = 1. / (1. + 0.3275911 * z);
+    let erf = 1. - (((((1.0614054 * t - 1.4531521) * t + 1.4214138) * t - 0.28449672) * t
+        + 0.2548296) * t) * (-z * z).exp();
+    0.5 * x * (1. + erf.copysign(x))
 }
 /// Explicit scalar residual topology; counterfactuals select another complete topology.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -568,6 +576,7 @@ impl Fixture {
                     let activated = up
                         .into_iter()
                         .map(|x| match self.plain_activation {
+                            Some(PlainActivation::GeluErf) => gelu_erf_reference(x),
                             Some(PlainActivation::ReluSquared) => x.max(0.).powi(2),
                             Some(PlainActivation::Relu) => x.max(0.),
                             Some(PlainActivation::Silu) => x / (1. + (-x).exp()),
