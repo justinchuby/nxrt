@@ -558,23 +558,24 @@ fn emit_layer_norm(
             ctx.builder.constant_of_shape(s, 1.0, run_dt)?
         }
     };
-    let mut inputs = vec![Some(x_run), Some(scale)];
-    if let Some(b) = bias {
-        inputs.push(Some(ctx.builder.cast(b, run_dt)));
-    }
-    let out_dtypes = if need_stats {
-        vec![run_dt, DataType::Float32, DataType::Float32]
-    } else {
-        vec![run_dt]
-    };
-    let outs = ctx.builder.emit(
-        "LayerNormalization",
-        inputs,
-        &out_dtypes,
-        vec![
-            ("axis", Attribute::Int(axis)),
-            ("epsilon", Attribute::Float(eps as f32)),
-        ],
+    let bias = bias.map(|b| ctx.builder.cast(b, run_dt));
+    let outs = functional::layer_norm(
+        x_run,
+        scale,
+        bias,
+        axis,
+        eps as f32,
+        need_stats,
+        |operator, inputs, attributes, statistics| {
+            let mut out_dtypes = vec![run_dt];
+            out_dtypes.extend_from_slice(statistics);
+            ctx.builder.emit(
+                operator.name,
+                inputs.into_iter().take_while(Option::is_some).collect(),
+                &out_dtypes,
+                attributes.into(),
+            )
+        },
     );
     let y_dt = fx_output_dtype(ctx, 0).unwrap_or(dt);
     let y = ctx.builder.cast(outs[0], y_dt);
