@@ -1025,6 +1025,103 @@ fn selected_linked_cpu_preserves_kernel_owned_mode_when_shape_resolution_succeed
 }
 
 #[test]
+fn selected_linked_cpu_compiles_control_flow_with_private_legacy_bodies() {
+    let weights = weights();
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 11);
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let capture = graph.create_named_value("capture", DataType::Float32, static_shape([2]));
+    let len = graph.intern_symbol("result_len");
+    let y = graph.create_named_value("y", DataType::Float32, vec![len.into()]);
+    graph.add_input(condition);
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![capture]));
+    let owner = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(condition)], vec![y]));
+    for (name, shorter) in [("then_branch", true), ("else_branch", false)] {
+        let mut branch = Graph::new();
+        let value = branch.create_named_value("capture", DataType::Float32, static_shape([2]));
+        let result = branch.create_named_value(
+            "result",
+            DataType::Float32,
+            static_shape([if shorter { 2 } else { 4 }]),
+        );
+        if shorter {
+            let expanded =
+                branch.create_named_value("expanded", DataType::Float32, static_shape([2, 1]));
+            for (op, input, output) in [
+                ("Unsqueeze", value, expanded),
+                ("Squeeze", expanded, result),
+            ] {
+                let mut node = Node::new(NodeId(0), op, vec![Some(input)], vec![output]);
+                node.attributes
+                    .insert("axes".into(), nxrt_ir::Attribute::Ints(vec![1]));
+                branch.insert_node(node);
+            }
+        } else {
+            let mut concat = Node::new(
+                NodeId(0),
+                "Concat",
+                vec![Some(value), Some(value)],
+                vec![result],
+            );
+            concat
+                .attributes
+                .insert("axis".into(), nxrt_ir::Attribute::Int(0));
+            branch.insert_node(concat);
+        }
+        branch.add_output(result);
+        graph.set_subgraph(owner, name, branch);
+    }
+
+    let mut selected = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .execution_provider(linked_compile_only_cpu(&weights, OnnxLoadLimits::default()))
+        .build()
+        .unwrap();
+    assert_eq!(selected.graph().opset_import(""), Some(11));
+    assert!(selected.graph().subgraphs().is_empty());
+    assert_eq!(selected.graph().num_nodes(), 2);
+    assert!(
+        selected
+            .graph()
+            .nodes()
+            .values()
+            .all(Node::requires_runtime_artifact)
+    );
+    let compiled = selected
+        .graph()
+        .node(selected.graph().value(y).producer().unwrap());
+    assert_eq!(compiled.inputs(), &[Some(condition), Some(capture)]);
+
+    let mut first = None;
+    for (step, (choose_short, data)) in [(true, [-2., 3.]), (false, [4., 7.]), (true, [8., 1.])]
+        .into_iter()
+        .enumerate()
+    {
+        let condition =
+            Tensor::from_raw(DataType::Bool, vec![], &[u8::from(choose_short)]).unwrap();
+        let x = Tensor::from_f32(&[2], &data).unwrap();
+        let inputs = [("condition", &condition), ("x", &x)];
+        let actual = selected.run(&inputs).unwrap();
+        let captured = data.map(|value| value.max(0.));
+        let expected = if choose_short {
+            captured.to_vec()
+        } else {
+            [captured, captured].concat()
+        };
+        assert_eq!(actual[0].shape, [expected.len()]);
+        assert_eq!(actual[0].to_vec_f32(), expected);
+        assert_byte_identical(&actual, &reference(&graph, &inputs));
+        if step == 0 {
+            first = actual.into_iter().next();
+        }
+    }
+    assert_eq!(first.unwrap().to_vec_f32(), [0., 3.]);
+}
+
+#[test]
 fn selected_linked_cpu_retains_initializer_backing_without_runtime_weight_slots() {
     let weights = weights();
     let mut graph = Graph::new();
