@@ -1019,14 +1019,15 @@ fn muse_glimmer_matches_reference_graph_on_native_cpu() {
     let error = resolve_error(&b.facts, &no_post_norm, "no-post-norm.gguf");
     assert!(error.contains("blk.1.post_ffw_norm.weight"), "{error}");
 
-    // Some exporters write every tensor at GGML rank 4 with unit outer axes.
+    // Some exporters write every tensor at GGML rank 4; GGML's trailing unit
+    // dims are leading axes in this builder's outermost-first order.
     let padded: Vec<_> = b
         .tensors
         .iter()
         .map(|(name, kind, dims, data)| {
-            let mut dims = dims.clone();
-            dims.resize(4, 1);
-            (name.clone(), *kind, dims, data.clone())
+            let mut padded_dims = vec![1; 4 - dims.len()];
+            padded_dims.extend(dims);
+            (name.clone(), *kind, padded_dims, data.clone())
         })
         .collect();
     let mut real_extra_axis = b.tensors.clone();
@@ -1034,7 +1035,7 @@ fn muse_glimmer_matches_reference_graph_on_native_cpu() {
         .iter_mut()
         .find(|(name, ..)| name == "token_embd.weight")
         .unwrap();
-    embd.2 = vec![h as u64, (vocab / 2) as u64, 2];
+    embd.2 = vec![2, (vocab / 2) as u64, h as u64];
     let error = resolve_error(&b.facts, &real_extra_axis, "extra-axis.gguf");
     assert!(
         error.contains("embedding logical shape [2, 5, 8]"),
