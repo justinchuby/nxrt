@@ -166,6 +166,15 @@ impl CudaExecutionProvider {
 }
 
 impl ExecutionProvider for CudaExecutionProvider {
+    fn lower_closed_region(&self, source: &Graph) -> nxrt_ir::graph_rewrite::Result<Option<Graph>> {
+        Ok(
+            match nxrt_ep_ops::optimize::current_opset(source, self.name())?.into_graph() {
+                std::borrow::Cow::Owned(graph) => Some(graph),
+                std::borrow::Cow::Borrowed(_) => None,
+            },
+        )
+    }
+
     fn optimize_graph(
         &self,
         graph: &mut nxrt_ir::Graph,

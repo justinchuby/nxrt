@@ -7,16 +7,16 @@
 //! Moshi, and CogVLM.
 use super::dense::{
     bindings, integer, layer_integer, number, optional_layer_integer, projection, rms_epsilon,
-    scalar,
+    scalar, trim_padded_role_ranks,
 };
 use super::{BuildOptions, projection as qkv_projection};
 use crate::component::{LinearWeights, TensorBinding};
 use crate::models::dense::{
     self, AttentionDefinition, CausalAttentionDefinition, CausalMaskPolicy, DenseDefinition,
-    DenseLayerDefinition, DenseModelExtensions, DenseWeights, FeedForwardWeights, FinishDefinition,
-    GateUpWeights, LayerAttentionExtensions, LayerRotary, NormalizationKind, NormalizationWeights,
-    PositionEncoding, QkvWeights, QueryKeyNorm, ResidualKind, ResolvedDenseModel, RotaryFactors,
-    RotaryLayout,
+    DenseLayerDefinition, DenseModelExtensions, DenseWeights, EmbeddingNormalization,
+    FeedForwardWeights, FinishDefinition, GateUpWeights, LayerAttentionExtensions, LayerRotary,
+    NormalizationKind, NormalizationWeights, PositionEncoding, QkvWeights, QueryKeyNorm,
+    ResidualKind, ResolvedDenseModel, RotaryFactors, RotaryLayout,
 };
 use crate::nn::Activation;
 use crate::{MobiusError, Result};
@@ -273,6 +273,96 @@ pub(super) fn opt_norm_slot(
     Some(NormalizationWeights::Affine { scale, bias })
 }
 
+/// GGUF stores per-tensor projection multipliers as `X.scale` beside `X.weight`
+/// (NVFP4 global scales). `llama.cpp` multiplies the projection output by them.
+fn attach_output_scale(tensors: &BTreeMap<String, TensorBinding>, linear: &mut LinearWeights) {
+    if let Some(stem) = linear.weight.strip_suffix(".weight") {
+        let scale = format!("{stem}.scale");
+        if tensors.contains_key(&scale) {
+            linear.scale = Some(scale);
+        }
+    }
+}
+
+fn attach_qkv_scales(tensors: &BTreeMap<String, TensorBinding>, qkv: &mut QkvWeights) {
+    match qkv {
+        QkvWeights::Separate { query, key, value } => {
+            for linear in [query, key, value] {
+                attach_output_scale(tensors, linear);
+            }
+        }
+        QkvWeights::Fused { projection, .. } => attach_output_scale(tensors, projection),
+    }
+}
+
+fn attach_gate_up_scales(tensors: &BTreeMap<String, TensorBinding>, gate_up: &mut GateUpWeights) {
+    match gate_up {
+        GateUpWeights::Separate { gate, up } => {
+            attach_output_scale(tensors, gate);
+            attach_output_scale(tensors, up);
+        }
+        GateUpWeights::Concatenated { projection } => attach_output_scale(tensors, projection),
+    }
+}
+
+/// Routed feed-forward variants keep their own weight layout; an unconsumed
+/// `*.scale` tensor is rejected later by the dense initializer-role check.
+fn attach_ffn_scales(tensors: &BTreeMap<String, TensorBinding>, ffn: &mut FeedForwardWeights) {
+    match ffn {
+        FeedForwardWeights::Plain { up, down } | FeedForwardWeights::XIelu { up, down, .. } => {
+            attach_output_scale(tensors, up);
+            attach_output_scale(tensors, down);
+        }
+        FeedForwardWeights::Gated { gate_up, down }
+        | FeedForwardWeights::GatedSubNorm { gate_up, down, .. } => {
+            attach_gate_up_scales(tensors, gate_up);
+            attach_output_scale(tensors, down);
+        }
+        FeedForwardWeights::Routed(_) | FeedForwardWeights::RoutedCustom(_) => {}
+    }
+}
+
+/// GGUF `X.input_scale` tensors are activation-quantization hints for `X.weight`.
+/// The `llama.cpp` CPU reference ignores them and Native keeps activations in
+/// Float32, so validate their contract and drop them from the semantic inventory.
+fn drop_input_scales(tensors: &mut BTreeMap<String, TensorBinding>) -> Result<()> {
+    let names: Vec<String> = tensors
+        .keys()
+        .filter(|name| name.ends_with(".input_scale"))
+        .cloned()
+        .collect();
+    for name in names {
+        let stem = &name[..name.len() - ".input_scale".len()];
+        if !tensors.contains_key(&format!("{stem}.weight")) {
+            return Err(invalid(
+                &name,
+                format!("activation input scale has no {stem}.weight projection to apply to"),
+            ));
+        }
+        let binding = &tensors[&name];
+        if binding.storage_dtype != nxrt_ir::DataType::Float32
+            || binding.packed_format.is_some()
+            || binding.logical_shape.iter().product::<usize>() != 1
+        {
+            return Err(invalid(
+                &name,
+                format!(
+                    "activation input scale must be one unpacked Float32 value, got {:?} {:?} (packed format {:?})",
+                    binding.storage_dtype, binding.logical_shape, binding.packed_format
+                ),
+            ));
+        }
+        tensors.remove(&name);
+    }
+    if tensors.contains_key("token_embd.scale") {
+        return Err(invalid(
+            "token_embd.scale",
+            "a per-tensor scale on the token embedding lookup is not supported; re-export the embedding without a global scale",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn resolve_output_head(tensors: &BTreeMap<String, TensorBinding>) -> LinearWeights {
     if tensors.contains_key("output.weight") {
         projection(tensors, "output")
@@ -282,6 +372,7 @@ pub(super) fn resolve_output_head(tensors: &BTreeMap<String, TensorBinding>) -> 
             bias: tensors
                 .contains_key("output.bias")
                 .then(|| "output.bias".into()),
+            scale: None,
         }
     }
 }
@@ -675,6 +766,18 @@ struct ModernDenseProfile {
     post_rotary_qk_norm: bool,
     /// Weightless per-head Q RMSNorm + weighted per-head K RMSNorm (`domynedge`).
     weightless_q_weighted_k_rms: bool,
+    /// SWA layers default `rope.freq_base_swa` to the global `rope.freq_base`
+    /// instead of 10000.0 when the key is absent.
+    swa_rope_base_follows_global: bool,
+    /// Normalize input embeddings with a weightless RMSNorm (`muse-glimmer`).
+    unit_rms_embedding_norm: bool,
+    /// Post-attention / post-feed-forward norm epsilon when it differs from
+    /// `attention.layer_norm_rms_epsilon` (`muse-glimmer` uses 1e-8).
+    post_norm_epsilon: Option<f32>,
+    /// `attention.sliding_window` must be present and positive.
+    requires_sliding_window: bool,
+    /// Every layer must carry `post_attention_norm` and `post_ffw_norm`.
+    requires_post_norms: bool,
 }
 
 fn profile_for(arch: &str) -> Option<ModernDenseProfile> {
@@ -697,6 +800,11 @@ fn profile_for(arch: &str) -> Option<ModernDenseProfile> {
         inv_head_dim_attention_scale: false,
         post_rotary_qk_norm: false,
         weightless_q_weighted_k_rms: false,
+        swa_rope_base_follows_global: false,
+        unit_rms_embedding_norm: false,
+        post_norm_epsilon: None,
+        requires_sliding_window: false,
+        requires_post_norms: false,
     };
     Some(match arch {
         "gemma3" => ModernDenseProfile {
@@ -732,6 +840,7 @@ fn profile_for(arch: &str) -> Option<ModernDenseProfile> {
             prefix: "exaone4",
             default_rope_base: 1_000_000.0,
             nope_on_global_layers: true,
+            swa_rope_base_follows_global: true,
             ..base
         },
         "olmo3" => ModernDenseProfile {
@@ -844,6 +953,8 @@ fn profile_for(arch: &str) -> Option<ModernDenseProfile> {
             prefix: "plamo3",
             rotary_layout: RotaryLayout::SplitHalves,
             separate_swa_rope: true,
+            swa_rope_base_follows_global: true,
+            requires_post_norms: true,
             ..base
         },
         "bitnet" => ModernDenseProfile {
@@ -907,6 +1018,7 @@ fn profile_for(arch: &str) -> Option<ModernDenseProfile> {
             activation: Activation::GeluErf,
             rotary_layout: RotaryLayout::SplitHalves,
             separate_swa_rope: true,
+            swa_rope_base_follows_global: true,
             ..base
         },
         "domynedge" => ModernDenseProfile {
@@ -958,6 +1070,11 @@ fn profile_for(arch: &str) -> Option<ModernDenseProfile> {
             default_swa_pattern: Some(4),
             nope_on_global_layers: true,
             separate_swa_rope: true,
+            swa_rope_base_follows_global: true,
+            unit_rms_embedding_norm: true,
+            post_norm_epsilon: Some(1e-8),
+            requires_sliding_window: true,
+            requires_post_norms: true,
             ..base
         },
         "hrm_text" => ModernDenseProfile {
@@ -1084,7 +1201,10 @@ pub(super) fn resolve(
     let hidden = scalar(index, &key("embedding_length"))?;
     let context = scalar(index, &key("context_length"))?;
     let epsilon = norm_epsilon(index, p, profile.normalization)?;
-    let tensors = bindings(index);
+    let mut tensors = bindings(index);
+    trim_padded_role_ranks(&mut tensors);
+    drop_input_scales(&mut tensors)?;
+    let tensors = tensors;
     let mut rope = parse_rope(index, p, context, &tensors, profile.default_rope_base)?;
     // Upstream `hunyuan-vl.cpp`: XD-RoPE / NTK-aware base adjustment:
     //   base = rope_theta * alpha^(head_dim / (head_dim - 2))
@@ -1101,6 +1221,14 @@ pub(super) fn resolve(
     }
 
     let raw_swa = opt_usize(index, &key("attention.sliding_window"))?;
+    if profile.requires_sliding_window && !raw_swa.is_some_and(|w| w > 0) {
+        return Err(invalid(
+            &key("attention.sliding_window"),
+            &format!(
+                "{arch} requires a positive sliding window for its local layers, found {raw_swa:?}; set it from the source checkpoint's sliding_window"
+            ),
+        ));
+    }
     let (swa_window, default_swa_pattern) = if arch == "exaone4" && count == 64 {
         // `llama.cpp` EXAONE 4 32B (64 layers): 3 sliding layers + 1 global NoPE layer,
         // defaulting to window=4096 when `attention.sliding_window` is absent.
@@ -1121,13 +1249,13 @@ pub(super) fn resolve(
     } else {
         vec![false; count]
     };
-    let rope_base_swa = opt_f64(index, &key("rope.freq_base_swa"))?.unwrap_or_else(|| {
-        if arch == "exaone4" || arch == "plamo3" || arch == "spark2_5" {
+    let rope_base_swa = opt_f64(index, &key("rope.freq_base_swa"))?.unwrap_or(
+        if profile.swa_rope_base_follows_global {
             rope.base
         } else {
             10_000.0
-        }
-    });
+        },
+    );
     let nope_step = opt_usize(index, &key("rope.no_rope_layer_step"))?
         .or(opt_usize(index, &key("attention.no_rope_layer_step"))?)
         .filter(|&n| n > 0)
@@ -1362,11 +1490,20 @@ pub(super) fn resolve(
             &format!("{stem}.post_ffw_norm"),
             profile.normalization,
         );
-        if arch == "plamo3" && (attn_post_norm.is_none() || ffn_post_norm.is_none()) {
-            return Err(invalid(
-                &stem,
-                "PLaMo 3 requires blk.{i}.post_attention_norm and blk.{i}.post_ffw_norm tensors",
-            ));
+        if profile.requires_post_norms {
+            for (slot, name) in [
+                (&attn_post_norm, "post_attention_norm"),
+                (&ffn_post_norm, "post_ffw_norm"),
+            ] {
+                if slot.is_none() {
+                    return Err(invalid(
+                        &format!("{stem}.{name}.weight"),
+                        format!(
+                            "{arch} applies this RMSNorm on every layer; the GGUF lacks the tensor, so re-export the checkpoint with it"
+                        ),
+                    ));
+                }
+            }
         }
 
         let residual = if (profile.residual == ResidualKind::ParallelSharedNorm
@@ -1378,7 +1515,8 @@ pub(super) fn resolve(
             ResidualKind::Sequential
         };
 
-        let qkv = resolve_qkv(&tensors, &stem, qh, kh, k_width, v_width)?;
+        let mut qkv = resolve_qkv(&tensors, &stem, qh, kh, k_width, v_width)?;
+        attach_qkv_scales(&tensors, &mut qkv);
         let weightless_q_weighted_k_rms = (profile.weightless_q_weighted_k_rms
             && tensors.contains_key(&format!("{stem}.attn_k_norm.weight"))
             && !tensors.contains_key(&format!("{stem}.attn_q_norm.weight")))
@@ -1405,7 +1543,7 @@ pub(super) fn resolve(
             &format!("{stem}.attn_sub_norm"),
             profile.normalization,
         );
-        let ffn = if let Some(xielu) = &xielu_meta {
+        let mut ffn = if let Some(xielu) = &xielu_meta {
             FeedForwardWeights::XIelu {
                 up: projection(&tensors, &format!("{stem}.ffn_up")),
                 down: projection(&tensors, &format!("{stem}.ffn_down")),
@@ -1436,12 +1574,19 @@ pub(super) fn resolve(
                 resolved
             }
         };
+        attach_ffn_scales(&tensors, &mut ffn);
         let sinks = tensors
             .contains_key(&format!("{stem}.attn_sinks.weight"))
             .then(|| format!("{stem}.attn_sinks.weight"));
         let attn_gate = tensors
             .contains_key(&format!("{stem}.attn_gate.weight"))
-            .then(|| projection(&tensors, &format!("{stem}.attn_gate")));
+            .then(|| {
+                let mut gate = projection(&tensors, &format!("{stem}.attn_gate"));
+                attach_output_scale(&tensors, &mut gate);
+                gate
+            });
+        let mut attn_output = projection(&tensors, &format!("{stem}.attn_output"));
+        attach_output_scale(&tensors, &mut attn_output);
 
         layers.push(DenseLayerDefinition {
             residual,
@@ -1451,7 +1596,7 @@ pub(super) fn resolve(
                 post_norm: attn_post_norm,
                 query_key_norm: qk_norm,
                 qkv,
-                output: projection(&tensors, &format!("{stem}.attn_output")),
+                output: attn_output,
                 mask,
                 query_heads: qh,
                 kv_heads: kh,
@@ -1490,7 +1635,14 @@ pub(super) fn resolve(
         });
     }
 
-    let embedding_norm = opt_norm_slot(&tensors, "token_embd_norm", profile.normalization);
+    let embedding_norm = if profile.unit_rms_embedding_norm {
+        Some(EmbeddingNormalization::UnitRms)
+    } else {
+        opt_norm_slot(&tensors, "token_embd_norm", profile.normalization)
+            .map(EmbeddingNormalization::Weights)
+    };
+    let mut output_head = resolve_output_head(&tensors);
+    attach_output_scale(&tensors, &mut output_head);
     let output_norm =
         opt_norm_slot(&tensors, "output_norm", profile.normalization).ok_or_else(|| {
             invalid(
@@ -1546,7 +1698,7 @@ pub(super) fn resolve(
         weights: DenseWeights {
             embedding: "token_embd.weight".into(),
             output_norm,
-            output: resolve_output_head(&tensors),
+            output: output_head,
         },
         layers,
         tensors,
@@ -1560,7 +1712,10 @@ pub(super) fn resolve(
         options.max_tensors,
         BTreeMap::new(),
         ext_map,
-        DenseModelExtensions { embedding_norm },
+        DenseModelExtensions {
+            embedding_norm,
+            post_norm_epsilon: profile.post_norm_epsilon,
+        },
     )
 }
 

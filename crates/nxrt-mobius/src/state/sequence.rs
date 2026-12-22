@@ -47,6 +47,7 @@ pub(super) fn fixed_port(
         layer: None,
         batch_axis,
         initial: initial.map(LiteralValue::Scalar),
+        empty_axis: None,
         growth: None,
     }
 }
@@ -656,16 +657,45 @@ impl OpBuilder<'_> {
         bias: Option<&Value>,
         activation: ShortConvActivation,
     ) -> Result<(Value, ConvHistory)> {
+        self.causal_conv_with_prefix(input, history, weight, bias, activation, None)
+    }
+
+    pub(crate) fn causal_conv_with_prefix(
+        &mut self,
+        input: &Value,
+        history: &ConvHistory,
+        weight: &Value,
+        bias: Option<&Value>,
+        activation: ShortConvActivation,
+        prefix_history_indices: Option<&Value>,
+    ) -> Result<(Value, ConvHistory)> {
         self.builder.check_write(&history.edge)?;
+        let past = &history.edge.values[0];
         let (output, present) = emit_causal_conv(
             self,
             input,
             weight,
             bias,
-            Some(&history.edge.values[0]),
+            Some(past),
             history.spec.dilation.get() as i64,
             activation,
         )?;
+        // The convolution still evaluates the full chunk; only accepted raw
+        // samples belong in the persisted history.
+        let present = if let Some(indices) = prefix_history_indices {
+            let combined = self.onnx(
+                "Concat",
+                &[past.into(), input.into()],
+                &[("axis", Attribute::Int(2))],
+            )?;
+            self.onnx(
+                "Gather",
+                &[(&combined).into(), indices.into()],
+                &[("axis", Attribute::Int(2))],
+            )?
+        } else {
+            present
+        };
         Ok((
             output,
             ConvHistory {

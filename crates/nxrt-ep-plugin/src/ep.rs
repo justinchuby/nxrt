@@ -356,6 +356,25 @@ impl Drop for OrtKernelRegistryHolder {
 }
 
 impl ExportedEp {
+    fn lower_device_region(&self, source: &nxrt_ir::Graph) -> Option<nxrt_ir::Graph> {
+        if self.host_accessible
+            || self.staged_device_partitions
+            || !self.inventories_node_run_state
+            || self.device_initializer_ownership
+                != crate::factory::DeviceInitializerOwnership::Governed
+        {
+            return None;
+        }
+        self.ep.with(|provider| {
+            crate::compile_optimizer::lower_device_region(
+                source,
+                provider,
+                &self.registry_entries,
+                self.operator_exclusions,
+            )
+        })
+    }
+
     /// Wrap compiled kernel entries with this provider's lifetime, registered
     /// execution ordering and tensor placement. The compiler attaches optional
     /// routing and boundary-input staging before publishing the compute info.
@@ -626,7 +645,12 @@ fn ep_get_capability_inner(
     // A closed rewrite can own source operators that are not independently
     // executable. Restrict this admission to the declared host-accessible ABI;
     // the existing device-placement and partial-GPU gates stay intact.
-    let rewritten = if exported.host_accessible {
+    let rewritten = if !owns_initializers && exported.lower_device_region(ir_graph).is_some() {
+        match crate::compile_optimizer::whole_graph_claim(ir_graph) {
+            Ok(claim) => claim,
+            Err(reason) => return fail_status(&format!("GetCapability: Device region: {reason}")),
+        }
+    } else if exported.host_accessible {
         match exported.ep.with(|ep| {
             crate::compile_optimizer::rewritten_whole_graph_claim(
                 ir_graph,
@@ -1546,13 +1570,19 @@ fn ep_compile_inner(
         let shape_metadata = owned_axes
             .as_ref()
             .unwrap_or_else(|| reader.initializer_metadata());
+        let lowered_region = if owns_initializers {
+            None
+        } else {
+            exported.lower_device_region(source)
+        };
+        let binds_private_device_literals = lowered_region.is_some();
         // Keep ORT schema admission identical to the ordinary compilation path.
         let partition_allowed = source.nodes().values().all(|node| {
             !excludes_schema_revision(exported.operator_exclusions, node)
                 && exceeded_ort_schema_max(node, source.effective_opset(node).unwrap_or(0))
                     .is_none()
         });
-        if partition_allowed && !owns_initializers {
+        if partition_allowed && !owns_initializers && lowered_region.is_none() {
             let prepared = exported.ep.with(|ep| {
                 let graph = crate::initializer_metadata::seed_metadata(
                     source,
@@ -1659,7 +1689,9 @@ fn ep_compile_inner(
                 )
             })
             .unwrap_or_default();
-        let optimized = if owns_initializers {
+        let optimized = if let Some(region) = lowered_region {
+            Ok(std::borrow::Cow::Owned(region))
+        } else if owns_initializers {
             Ok(device_rewrite_graph
                 .map_or(std::borrow::Cow::Borrowed(source), std::borrow::Cow::Owned))
         } else {
@@ -2185,6 +2217,7 @@ fn ep_compile_inner(
         info.set_constant_input_slots(constant_input_slots);
 
         let weights = match weight_plan {
+            Some(plan) if binds_private_device_literals => plan.bind_governed(&exported.ep),
             Some(plan) => plan.bind(&exported.ep),
             None => Ok(bound_initializers),
         };

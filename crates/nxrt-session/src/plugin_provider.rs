@@ -580,11 +580,11 @@ impl ExecutionProvider for PluginExecutionProvider {
         }
     }
 
-    fn claim_source_graph(
+    fn claim_source_regions(
         &self,
         graph: &Graph,
         initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
-    ) -> nxrt_ep_api::Result<Vec<NodeId>> {
+    ) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::SourceRegionClaim>> {
         let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
             EpError::KernelFailed(format!(
                 "cannot query '{}' plugin capabilities for this graph: {error}; provide a valid graph",
@@ -592,15 +592,13 @@ impl ExecutionProvider for PluginExecutionProvider {
             ))
         })?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
-        let claims = nxrt_ep_api::abi::OrtGraphView::new(&view).query_plugin_capabilities(
-            self.library()?,
-            self.identity.spec.registration(),
-            Some(initializers),
-        )?;
-        Ok(claims
-            .into_iter()
-            .flat_map(|claim| claim.node_ids)
-            .collect())
+        nxrt_ep_api::abi::OrtGraphView::new(&view)
+            .query_plugin_capabilities(
+                self.library()?,
+                self.identity.spec.registration(),
+                Some(initializers),
+            )
+            .map(|claims| claims.into_iter().map(Into::into).collect())
     }
 
     fn claim_graph(&self, graph: &Graph) -> nxrt_ep_api::Result<Vec<NodeId>> {
