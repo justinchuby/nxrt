@@ -774,9 +774,23 @@ impl OpBuilder<'_> {
         })
     }
 
-    /// Advance through Attention's own past/present ports. Finishing local
-    /// state retains the attention window tail, not the declared capacity.
+    /// Advance through Attention's own past/present ports. Local state keeps
+    /// the attention window tail (not the capacity bound) after the full read.
     pub(crate) fn kv_causal_attention(
+        &mut self,
+        past: &KvCache,
+        qkv: [&Value; 3],
+        mask: Option<&Value>,
+        attributes: &[(&str, Attribute)],
+        scores: bool,
+        window: Option<&SlidingWindowMask>,
+    ) -> Result<(Value, KvCache, Option<Value>)> {
+        let (context, pending, scores) =
+            self.kv_causal_attention_pending(past, qkv, mask, attributes, scores, window)?;
+        Ok((context, pending.finish(self)?, scores))
+    }
+
+    pub(crate) fn kv_causal_attention_pending(
         &mut self,
         past: &KvCache,
         qkv: [&Value; 3],
@@ -790,7 +804,7 @@ impl OpBuilder<'_> {
             KvUpdate::Append => None,
             KvUpdate::Local { .. } => {
                 let name = &self.builder.check_edge(&past.edge)?.group.name;
-                Some(window.cloned().ok_or_else(|| {
+                Some(window.ok_or_else(|| {
                     invalid(format!(
                         "local KV group {name:?} requires its attention window"
                     ))
@@ -811,7 +825,7 @@ impl OpBuilder<'_> {
             PendingCausalKv {
                 past: past.clone(),
                 present: KvBank { key, value },
-                retention,
+                retention: retention.cloned(),
             },
             scores,
         ))
