@@ -4618,7 +4618,7 @@ mod tests {
         // `Resize`, ...) was claimed by `supports_op` and then silently handed
         // back to ORT's CPU EP at capability time.
         let provider = crate::CpuExecutionProvider::new().unwrap();
-        let reg = provider.registry();
+        let reg = provider.registry().unwrap();
         let (_reg2, descriptors) = shared_registry_with_descriptors();
 
         let described: std::collections::BTreeSet<(&str, &str, u64)> = descriptors

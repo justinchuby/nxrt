@@ -506,7 +506,7 @@ fn declines(op_type: &str, domain: &str) -> bool {
 /// consults, which is what makes it the right source of truth here.
 fn registered_ops() -> Vec<(String, String)> {
     let ep = nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
-    let registry = ep.registry();
+    let registry = ep.registry().unwrap();
     let mut ops: Vec<(String, String)> = registry
         .keys()
         .filter(|k| !TEST_ONLY.contains(&k.op_type.as_str()))
@@ -520,7 +520,7 @@ fn registered_ops() -> Vec<(String, String)> {
 fn registered_op_versions() -> std::collections::BTreeMap<(String, String), Vec<i64>> {
     let ep = nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
     let mut versions = std::collections::BTreeMap::<_, Vec<_>>::new();
-    for key in ep.registry().keys() {
+    for key in ep.registry().unwrap().keys() {
         if TEST_ONLY.contains(&key.op_type.as_str()) {
             continue;
         }

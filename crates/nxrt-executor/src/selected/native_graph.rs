@@ -3,7 +3,8 @@
 use super::*;
 use crate::{NativeGraphKernel, ScopedHostGraph};
 use nxrt_ep_api::{
-    GraphKernelCompiler, GraphKernelRequest, TensorBodyOutputStorage, TensorBodyRequest,
+    GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, SourceRegionClaim,
+    TensorBodyOutputStorage, TensorBodyRequest, abi::OrtGraphView,
 };
 
 /// Compile tensor-boundary native control flow over an explicit immutable source.
@@ -271,6 +272,46 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         }
         Ok(claims)
     }
+
+    fn claim_host_regions(
+        &self,
+        graph: &Graph,
+        leaf_provider: &dyn ExecutionProvider,
+        retained: &[&[NodeId]],
+    ) -> nxrt_ep_api::Result<Vec<SourceRegionClaim>> {
+        let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
+            EpError::KernelFailed(format!(
+                "cannot discover native Host regions: {error}; provide a valid source graph"
+            ))
+        })?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let candidates = OrtGraphView::new(&view).partition_remaining_nodes(retained, |index| {
+            let node = view.node(index);
+            !nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
+        })?;
+        let mut offers = Vec::new();
+        for candidate in candidates {
+            let claim = SourceRegionClaim::from(candidate);
+            if self.admits_host_region(graph, leaf_provider, &claim)? {
+                offers.push(claim);
+            } else if claim.node_ids.len() > 1 {
+                for id in claim.node_ids {
+                    let index = view.node_index(id).ok_or_else(|| {
+                        EpError::KernelFailed(format!(
+                            "native Host region grouped an absent source node #{}; supply a valid source graph",
+                            id.0
+                        ))
+                    })?;
+                    let singleton =
+                        SourceRegionClaim::from_membership(&view, &[index], |node| node == index);
+                    if self.admits_host_region(graph, leaf_provider, &singleton)? {
+                        offers.push(singleton);
+                    }
+                }
+            }
+        }
+        Ok(offers)
+    }
     fn compile(
         &self,
         request: GraphKernelRequest<'_>,
@@ -316,8 +357,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         if !leaf_provider.device_id().is_host_accessible() {
             return Err(EpError::KernelFailed("native tensor-body compilation requires a host-accessible provider; use a device tensor-body compiler for device execution".into()));
         }
-        let graph = request.isolate()?;
-        let graph = match self.prepare_program(graph, leaf_provider.as_ref())? {
+        let graph = match self.prepare_tensor_body(&request, leaf_provider.as_ref())? {
             PreparedGraph::Ready(graph) => *graph,
             PreparedGraph::Declined(reason) => {
                 return Err(EpError::KernelFailed(format!(
@@ -338,6 +378,95 @@ impl GraphKernelCompiler for NativeGraphCompiler {
 }
 
 impl NativeGraphCompiler {
+    fn admits_host_region(
+        &self,
+        graph: &Graph,
+        leaf: &dyn ExecutionProvider,
+        claim: &SourceRegionClaim,
+    ) -> nxrt_ep_api::Result<bool> {
+        if claim.output_values.is_empty()
+            || claim
+                .input_values
+                .iter()
+                .chain(&claim.output_values)
+                .any(|&id| {
+                    graph
+                        .value(id)
+                        .tensor_dtype()
+                        .is_none_or(|dtype| dtype.bit_size() == 0)
+                })
+        {
+            return Ok(false);
+        }
+        let request = TensorBodyRequest {
+            initializer_resolver: None,
+            execution_resources: None,
+            output_storage: TensorBodyOutputStorage::CallerProvided,
+            scope: GraphKernelScope::Unscoped,
+            graph,
+            nodes: &claim.node_ids,
+            inputs: &claim.input_values,
+            outputs: &claim.output_values,
+        };
+        Ok(matches!(
+            self.prepare_tensor_body(&request, leaf)?,
+            PreparedGraph::Ready(_)
+        ))
+    }
+
+    fn prepare_tensor_body(
+        &self,
+        request: &TensorBodyRequest<'_>,
+        leaf: &dyn ExecutionProvider,
+    ) -> nxrt_ep_api::Result<PreparedGraph> {
+        let mut graph = request.isolate()?;
+        if request.output_storage == TensorBodyOutputStorage::CallerProvided {
+            if let Err(reason) = Self::validate_caller_outputs(&graph, leaf, "native tensor body") {
+                return Ok(PreparedGraph::Declined(reason.to_string()));
+            }
+            let lowered = match leaf.lower_closed_region(&graph) {
+                Ok(lowered) => lowered,
+                Err(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
+                    reason, ..
+                }) => {
+                    return Ok(PreparedGraph::Declined(reason));
+                }
+                Err(error) => {
+                    return Err(EpError::KernelFailed(format!(
+                        "prepare native tensor body on '{}': {error}",
+                        leaf.name(),
+                    )));
+                }
+            };
+            if let Some(lowered) = lowered {
+                if lowered.inputs() != graph.inputs()
+                    || lowered.outputs() != graph.outputs()
+                    || graph.inputs().iter().chain(graph.outputs()).any(|&id| {
+                        let source = graph.value(id);
+                        lowered.try_value(id).is_none_or(|value| {
+                            value.declared_type != source.declared_type
+                                || value.tensor_dtype() != source.tensor_dtype()
+                                || value.tensor_shape() != source.tensor_shape()
+                                || value.layout != source.layout
+                        })
+                    })
+                {
+                    return Ok(PreparedGraph::Declined(
+                        "private lowering changed the source port order, dtype, shape, or layout"
+                            .into(),
+                    ));
+                }
+                graph = lowered;
+            }
+            if let Err(reason) =
+                Self::validate_caller_outputs(&graph, leaf, "lowered native tensor body")
+            {
+                return Ok(PreparedGraph::Declined(reason.to_string()));
+            }
+        }
+        self.prepare_program(graph, leaf)
+    }
+
     fn validate_caller_outputs(
         graph: &Graph,
         provider: &dyn ExecutionProvider,
@@ -363,6 +492,15 @@ impl NativeGraphCompiler {
         {
             return Err(decline(
                 "the compiled body is not a straight-line tensor program".into(),
+            ));
+        }
+        if graph
+            .nodes()
+            .values()
+            .any(|node| nxrt_ep_api::random::is_native_only(&node.op_type, node.domain()))
+        {
+            return Err(decline(
+                "the compiled body has a stateful random stream".into(),
             ));
         }
         for &id in graph.outputs() {
@@ -405,9 +543,6 @@ impl NativeGraphCompiler {
         context: &str,
         execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
     ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
-        if output_storage == TensorBodyOutputStorage::CallerProvided {
-            Self::validate_caller_outputs(&graph, leaf_provider.as_ref(), context)?;
-        }
         let output_slots = graph.outputs().len();
         let mut inputs = Vec::new();
         for value in graph.inputs().to_vec() {

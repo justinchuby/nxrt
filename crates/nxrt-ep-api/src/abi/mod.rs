@@ -1705,36 +1705,7 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         mut decline: impl FnMut(NodeId, std::borrow::Cow<'static, str>),
     ) -> Result<NativeLeafRegionOffers> {
         let total = self.view.nodes().len();
-        let invalid = |reason: &str| {
-            EpError::KernelFailed(format!(
-                "cannot discover native region offers for '{}': retained regions {reason}; select disjoint schedulable regions on the current source graph",
-                ep.name(),
-            ))
-        };
-        let mut covered = None;
-        let mut retained_groups = None;
-        for region in retained {
-            let covered = covered.get_or_insert_with(|| vec![false; total]);
-            let (first, rest) = region
-                .split_first()
-                .ok_or_else(|| invalid("include an empty claim"))?;
-            let mut include = |id| {
-                let index = self
-                    .view
-                    .node_index(id)
-                    .ok_or_else(|| invalid("name an absent source node"))?
-                    .as_usize();
-                if std::mem::replace(&mut covered[index], true) {
-                    return Err(invalid("overlap"));
-                }
-                Ok(index)
-            };
-            let first = include(*first)?;
-            for &id in rest {
-                let partitions = retained_groups.get_or_insert_with(|| UnionFind::new(total));
-                partitions.union(first, include(id)?);
-            }
-        }
+        let (covered, retained_dag) = self.retained_source_regions(retained)?;
         let mut admitted = vec![false; total];
         let mut count = 0;
         for index in self.view.nodes() {
@@ -1760,9 +1731,7 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         }
         let offers = if count == 0 {
             Vec::new()
-        } else if let Some(partitions) = retained_groups {
-            let dag = CondensedDag::from_partitions(self.view, partitions)
-                .ok_or_else(|| invalid("form a cyclic partition graph"))?;
+        } else if let Some(dag) = retained_dag {
             self.group_claimed_nodes_with_dag(&admitted, dag)
         } else {
             self.group_claimed_nodes(&admitted, UnionFind::new(total))
@@ -1782,12 +1751,77 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         ))
     }
 
+    fn retained_source_regions<'regions>(
+        &self,
+        retained: impl IntoIterator<Item = &'regions [NodeId]>,
+    ) -> Result<(Option<Vec<bool>>, Option<CondensedDag>)> {
+        let invalid = |reason: &str| {
+            EpError::KernelFailed(format!(
+                "retained source regions {reason}; select disjoint schedulable regions on the current graph",
+            ))
+        };
+        let total = self.view.nodes().len();
+        let mut covered = None;
+        let mut retained_groups = None;
+        for region in retained {
+            let covered = covered.get_or_insert_with(|| vec![false; total]);
+            let (first, rest) = region
+                .split_first()
+                .ok_or_else(|| invalid("include an empty claim"))?;
+            let mut include = |id| {
+                let index = self
+                    .view
+                    .node_index(id)
+                    .ok_or_else(|| invalid("name an absent source node"))?
+                    .as_usize();
+                if std::mem::replace(&mut covered[index], true) {
+                    return Err(invalid("overlap"));
+                }
+                Ok(index)
+            };
+            let first = include(*first)?;
+            for &id in rest {
+                let partitions = retained_groups.get_or_insert_with(|| UnionFind::new(total));
+                partitions.union(first, include(id)?);
+            }
+        }
+        let dag = retained_groups
+            .map(|partitions| {
+                CondensedDag::from_partitions(self.view, partitions)
+                    .ok_or_else(|| invalid("form a cyclic partition graph"))
+            })
+            .transpose()?;
+        Ok((covered, dag))
+    }
+
+    /// Partition available source nodes around already selected indivisible
+    /// regions. This establishes closure and schedulability, not admission.
+    pub fn partition_remaining_nodes(
+        &self,
+        retained: &[&[NodeId]],
+        mut selected: impl FnMut(NodeIndex) -> bool,
+    ) -> Result<Vec<SubgraphClaim>> {
+        let (covered, dag) = self.retained_source_regions(retained.iter().copied())?;
+        Ok(self.partition_selected_nodes_with_dag(
+            |node| !covered.as_ref().is_some_and(|mask| mask[node.as_usize()]) && selected(node),
+            dag,
+        ))
+    }
+
     /// Partition an already selected node set into deterministic convex groups.
     /// This is structural only: it neither queries a provider nor establishes
     /// that the resulting groups are executable.
     pub fn partition_selected_nodes(
         &self,
+        selected: impl FnMut(NodeIndex) -> bool,
+    ) -> Vec<SubgraphClaim> {
+        self.partition_selected_nodes_with_dag(selected, None)
+    }
+
+    fn partition_selected_nodes_with_dag(
+        &self,
         mut selected: impl FnMut(NodeIndex) -> bool,
+        dag: Option<CondensedDag>,
     ) -> Vec<SubgraphClaim> {
         let node_count = self.view.nodes().len();
         let mut membership = vec![false; node_count];
@@ -1800,7 +1834,11 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         if !any_selected {
             return Vec::new();
         }
-        self.group_claimed_nodes(&membership, UnionFind::new(node_count))
+        if let Some(dag) = dag {
+            self.group_claimed_nodes_with_dag(&membership, dag)
+        } else {
+            self.group_claimed_nodes(&membership, UnionFind::new(node_count))
+        }
     }
 
     /// Coalesce already admitted, disjoint claims for the same provider.

@@ -100,7 +100,7 @@ fn ort_mod_keeps_one_unbounded_legacy_entry() {
     let entry = entries.next().unwrap();
     assert!(entries.next().is_none());
     let native = CpuExecutionProvider::new().unwrap();
-    let native = native.registry();
+    let native = native.registry().unwrap();
     let mut native_ranges: Vec<_> = native
         .keys()
         .filter(|key| key.op_type == "Mod")

@@ -34,6 +34,8 @@ use crate::optimizer::{
     cpu_compute_optimization_passes, cpu_routed_preparation_passes, cpu_sparse_preparation_passes,
 };
 
+mod compiled_regions;
+
 /// CPU execution provider. Always available; the fallback EP for any op.
 ///
 /// Holds the CPU op → kernel-factory registry, built once at construction. The
@@ -45,6 +47,7 @@ pub struct CpuExecutionProvider {
     initialized: bool,
     context: std::sync::Arc<CpuExecutionContext>,
     graph_compiler: Option<std::sync::Arc<dyn nxrt_ep_api::GraphKernelCompiler>>,
+    compile_host_regions: bool,
     expert_target: Option<std::sync::Arc<ExpertBodyTarget>>,
 }
 
@@ -236,6 +239,7 @@ impl CpuExecutionProvider {
                 memory: default_cpu_memory(),
             }),
             graph_compiler: None,
+            compile_host_regions: false,
             expert_target: None,
         }
     }
@@ -272,6 +276,18 @@ impl CpuExecutionProvider {
         compiler: std::sync::Arc<dyn nxrt_ep_api::GraphKernelCompiler>,
     ) -> Self {
         self.graph_compiler = Some(compiler);
+        self
+    }
+
+    /// Opt in to compile-only CPU region placement. The host must select a
+    /// source region before execution; the private leaf fork still owns the
+    /// unchanged CPU registry, workers, and allocation context.
+    pub fn with_host_region_compiler(
+        mut self,
+        compiler: std::sync::Arc<dyn nxrt_ep_api::GraphKernelCompiler>,
+    ) -> Self {
+        self.graph_compiler = Some(compiler);
+        self.compile_host_regions = true;
         self
     }
 
@@ -329,6 +345,7 @@ impl CpuExecutionProvider {
             initialized: true,
             context: self.context.clone(),
             graph_compiler: self.graph_compiler.clone(),
+            compile_host_regions: self.compile_host_regions,
             expert_target: Some(std::sync::Arc::new(ExpertBodyTarget {
                 provider,
                 eligible_experts,
@@ -377,6 +394,15 @@ impl CpuExecutionProvider {
     }
 
     pub fn fork_for_native_execution(&self) -> Result<std::sync::Arc<Self>> {
+        if self.compile_host_regions {
+            return Err(EpError::KernelFailed(
+                "compile-only CPU keeps its leaf context private; query and compile source Host regions instead of requesting a leaf fork".into(),
+            ));
+        }
+        self.compiler_leaf()
+    }
+
+    fn compiler_leaf(&self) -> Result<std::sync::Arc<Self>> {
         if !self.initialized {
             return Err(EpError::KernelFailed("cannot fork an uninitialized CPU execution context; initialize the provider before compiling native graphs".into()));
         }
@@ -386,6 +412,7 @@ impl CpuExecutionProvider {
             initialized: true,
             context: std::sync::Arc::clone(&self.context),
             graph_compiler: None,
+            compile_host_regions: false,
             expert_target: self.expert_target.clone(),
         }))
     }
@@ -416,9 +443,9 @@ impl CpuExecutionProvider {
             })
     }
 
-    /// Borrow the CPU op registry (shared with the session layer).
-    pub fn registry(&self) -> &OpRegistry {
-        &self.context.registry
+    /// Borrow the registry of a leaf CPU provider, not a compile-only facade.
+    pub fn registry(&self) -> Option<&OpRegistry> {
+        (!self.compile_host_regions).then_some(&self.context.registry)
     }
 }
 
@@ -691,6 +718,23 @@ fn specialized_gguf_node(op: &Node) -> Option<(Node, u64)> {
 }
 
 impl ExecutionProvider for CpuExecutionProvider {
+    fn host_region_compiler(&self) -> Option<&dyn nxrt_ep_api::HostRegionCompiler> {
+        self.compile_host_regions.then_some(self)
+    }
+
+    fn claim_source_regions(
+        &self,
+        graph: &nxrt_ir::Graph,
+        _: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+        _: Option<&std::path::Path>,
+        retained: &[&[nxrt_ir::NodeId]],
+    ) -> Result<Vec<nxrt_ep_api::SourceRegionClaim>> {
+        if self.compile_host_regions {
+            return self.discover_compiled_regions(graph, retained);
+        }
+        nxrt_ep_api::SourceRegionClaim::from_graph_kernels(self, graph)
+    }
+
     fn lower_closed_region(
         &self,
         source: &nxrt_ir::Graph,
@@ -728,6 +772,9 @@ impl ExecutionProvider for CpuExecutionProvider {
     }
 
     fn claim_graph(&self, graph: &nxrt_ir::Graph) -> Result<Vec<nxrt_ir::NodeId>> {
+        if self.compile_host_regions {
+            return Ok(Vec::new());
+        }
         let mut claims = match &self.graph_compiler {
             Some(compiler) => {
                 // Borrow a hook-free facade during discovery: no executor or
@@ -738,6 +785,7 @@ impl ExecutionProvider for CpuExecutionProvider {
                     initialized: self.initialized,
                     context: std::sync::Arc::clone(&self.context),
                     graph_compiler: None,
+                    compile_host_regions: false,
                     expert_target: self.expert_target.clone(),
                 };
                 compiler.claim_graph(graph, &leaf)
@@ -760,6 +808,9 @@ impl ExecutionProvider for CpuExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if self.compile_host_regions {
+            return self.get_kernel(request.node, shapes, opset);
+        }
         if let Some(target) = &self.expert_target
             && let Some(builder) = self.expert_builder(request.graph, request.node)?
         {
@@ -822,6 +873,9 @@ impl ExecutionProvider for CpuExecutionProvider {
         node: &Node,
         opset: u64,
     ) -> Result<Option<Box<dyn nxrt_ep_api::NodeRunState>>> {
+        if self.compiled_region(node)?.is_some() {
+            return Ok(None);
+        }
         let specialized = specialized_gguf_node(node);
         let (node, opset) = specialized.as_ref().map_or((node, opset), |(s, o)| (s, *o));
         let factory = self.context.registry.lookup(&node.op_type, node.domain(), opset)
@@ -943,6 +997,26 @@ impl ExecutionProvider for CpuExecutionProvider {
         input_dtypes: &[DataType],
         _layouts: &[TensorLayout],
     ) -> KernelMatch {
+        match self.compiled_region(op) {
+            Ok(Some(_)) => {
+                return KernelMatch::Supported {
+                    cost: Cost::ZERO,
+                    workspace_planning: nxrt_ep_api::WorkspacePlanning::None,
+                    required_input_layouts: Some(vec![
+                        TensorLayout::contiguous();
+                        op.inputs().len()
+                    ]),
+                    output_layouts: vec![TensorLayout::contiguous(); op.outputs().len()],
+                };
+            }
+            Err(error) => return KernelMatch::unsupported(error.to_string()),
+            Ok(None) if self.compile_host_regions => {
+                return KernelMatch::unsupported(
+                    "compile-only CPU requires a selected Host region; query and compile source offers before execution",
+                );
+            }
+            Ok(None) => {}
+        }
         let specialized = specialized_gguf_node(op);
         let (op, opset) = specialized.as_ref().map_or((op, opset), |(s, o)| (s, *o));
         // Keyed on (op_type, domain, opset) via the registry — the single source
@@ -1234,6 +1308,15 @@ impl ExecutionProvider for CpuExecutionProvider {
     }
 
     fn get_kernel(&self, op: &Node, shapes: &[Vec<usize>], opset: u64) -> Result<Box<dyn Kernel>> {
+        if let Some(region) = self.compiled_region(op)? {
+            return Ok(Box::new(region.clone()));
+        }
+        if self.compile_host_regions {
+            return Err(EpError::KernelFailed(format!(
+                "compile-only CPU cannot create a leaf kernel for '{}'; select and compile a source Host region",
+                op.op_type,
+            )));
+        }
         let specialized = specialized_gguf_node(op);
         let (op, opset) = specialized.as_ref().map_or((op, opset), |(s, o)| (s, *o));
         // Select the highest registered `since_version` that is <= the graph's
@@ -2718,9 +2801,10 @@ mod tests {
         assert_eq!(claims.len(), 2);
         assert_eq!(claims[0].node_ids, vec![add]);
         assert_eq!(claims[1].node_ids, vec![relu]);
-        assert!(ep.registry().supports("Add", "", 17));
-        assert!(!ep.registry().supports("UnregisteredCustom", "", 17));
-        assert!(ep.registry().supports("Relu", "", 17));
+        let registry = ep.registry().unwrap();
+        assert!(registry.supports("Add", "", 17));
+        assert!(!registry.supports("UnregisteredCustom", "", 17));
+        assert!(registry.supports("Relu", "", 17));
         assert!(!claims.iter().any(|claim| claim.node_ids.contains(&custom)));
     }
 
@@ -3954,7 +4038,10 @@ mod graph_execution_context_tests {
         assert!(Arc::ptr_eq(&root.context, &first.context));
         assert!(Arc::ptr_eq(&root.context, &second.context));
         assert!(Arc::ptr_eq(&root.context.memory, &first.context.memory));
-        assert!(std::ptr::eq(root.registry(), second.registry()));
+        assert!(std::ptr::eq(
+            root.registry().unwrap(),
+            second.registry().unwrap()
+        ));
         assert!(first.context.local_workspace.get().is_none());
         assert!(std::ptr::eq(
             first.workspace_pool().unwrap(),
