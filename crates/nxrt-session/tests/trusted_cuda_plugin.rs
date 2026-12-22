@@ -1492,6 +1492,17 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_plugin_lowers_legacy_region_privately() -> Result<(), Box<dyn std::error::Error>> {
+    check_governed_cuda_legacy_region(false)
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_plugin_binds_source_weights_and_private_literals()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_governed_cuda_legacy_region(true)
+}
+
+fn check_governed_cuda_legacy_region(with_weights: bool) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::{
         GovernedDeviceMemory, PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition,
     };
@@ -1510,7 +1521,43 @@ fn governed_cuda_plugin_lowers_legacy_region_privately() -> Result<(), Box<dyn s
         .attributes
         .insert("axes".into(), nxrt_ir::Attribute::Ints(vec![0]));
     source.insert_node(unsqueeze);
-    source.insert_node(Node::new(NodeId(0), "Relu", vec![Some(expanded)], vec![y]));
+    let activated = if with_weights {
+        let activated = source.create_value(DataType::Float32, static_shape([1, 2]));
+        let bias = source.create_named_value("bias", DataType::Float32, static_shape([2]));
+        let scale = source.create_named_value("scale", DataType::Float32, static_shape([2]));
+        for (id, values) in [(bias, [1_f32, -1.]), (scale, [2_f32, 3.])] {
+            source.set_initializer(
+                id,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Float32,
+                    vec![2],
+                    values.map(f32::to_le_bytes).concat(),
+                ))),
+            );
+        }
+        let scaled = source.create_value(DataType::Float32, static_shape([1, 2]));
+        source.insert_node(Node::new(
+            NodeId(0),
+            "Mul",
+            vec![Some(activated), Some(scale)],
+            vec![scaled],
+        ));
+        source.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(scaled), Some(bias)],
+            vec![y],
+        ));
+        activated
+    } else {
+        y
+    };
+    source.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(expanded)],
+        vec![activated],
+    ));
 
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
     let governor = Arc::new(LedgerGovernor::new(ledger.clone()));
@@ -1537,7 +1584,7 @@ fn governed_cuda_plugin_lowers_legacy_region_privately() -> Result<(), Box<dyn s
         .build()?;
     assert!(session.execution_provider_fallback_report().is_none());
     assert_eq!(session.graph().opset_import(""), Some(11));
-    assert!(session.graph().initializers().is_empty());
+    assert_eq!(session.graph().inputs(), [x]);
     assert_eq!(session.graph().num_nodes(), 1);
     let artifact = session
         .graph()
@@ -1546,7 +1593,7 @@ fn governed_cuda_plugin_lowers_legacy_region_privately() -> Result<(), Box<dyn s
         .next()
         .unwrap()
         .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("one CUDA artifact must cover Unsqueeze and Relu");
+        .expect("one CUDA artifact must cover the complete source region");
     assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
     assert!(
         ledger.used(Tier::Device) > 0,
@@ -1556,7 +1603,12 @@ fn governed_cuda_plugin_lowers_legacy_region_privately() -> Result<(), Box<dyn s
     let invocation = artifact
         .kernel()
         .prepare_device_invocation(&[PluginOutputDisposition::Host])?;
-    for (input, expected) in [([-3_f32, 2.], [0_f32, 2.]), ([4., -1.], [4., 0.])] {
+    let cases = if with_weights {
+        [([-3_f32, 2.], [1_f32, 5.]), ([4., -1.], [9., -1.])]
+    } else {
+        [([-3_f32, 2.], [0_f32, 2.]), ([4., -1.], [4., 0.])]
+    };
+    for (input, expected) in cases {
         let input = input.map(f32::to_ne_bytes).concat();
         let resident = invocation.upload_input(0, &input, None)?;
         let outputs = invocation.run(vec![PluginDeviceInput::Resident(&resident)], None)?;

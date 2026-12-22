@@ -356,7 +356,11 @@ impl Drop for OrtKernelRegistryHolder {
 }
 
 impl ExportedEp {
-    fn lower_device_region(&self, source: &nxrt_ir::Graph) -> Option<nxrt_ir::Graph> {
+    fn lower_device_region(
+        &self,
+        source: &nxrt_ir::Graph,
+        owned: &[nxrt_ir::ValueId],
+    ) -> Option<nxrt_ir::Graph> {
         if self.host_accessible
             || self.staged_device_partitions
             || !self.inventories_node_run_state
@@ -368,6 +372,7 @@ impl ExportedEp {
         self.ep.with(|provider| {
             crate::compile_optimizer::lower_device_region(
                 source,
+                owned,
                 provider,
                 &self.registry_entries,
                 self.operator_exclusions,
@@ -645,7 +650,7 @@ fn ep_get_capability_inner(
     // A closed rewrite can own source operators that are not independently
     // executable. Restrict this admission to the declared host-accessible ABI;
     // the existing device-placement and partial-GPU gates stay intact.
-    let rewritten = if !owns_initializers && exported.lower_device_region(ir_graph).is_some() {
+    let rewritten = if !owns_initializers && exported.lower_device_region(ir_graph, &[]).is_some() {
         match crate::compile_optimizer::whole_graph_claim(ir_graph) {
             Ok(claim) => claim,
             Err(reason) => return fail_status(&format!("GetCapability: Device region: {reason}")),
@@ -679,7 +684,12 @@ fn ep_get_capability_inner(
             )
         }
         .and_then(|rewrite| {
-            if rewrite.is_some() {
+            if rewrite.is_some()
+                || (owns_initializers
+                    && exported
+                        .lower_device_region(ir_graph, &strict_initializers)
+                        .is_some())
+            {
                 crate::compile_optimizer::whole_graph_claim(ir_graph)
             } else {
                 Ok(None)
@@ -1570,12 +1580,11 @@ fn ep_compile_inner(
         let shape_metadata = owned_axes
             .as_ref()
             .unwrap_or_else(|| reader.initializer_metadata());
-        let lowered_region = if owns_initializers {
+        let mut lowered_region = if owns_initializers {
             None
         } else {
-            exported.lower_device_region(source)
+            exported.lower_device_region(source, &[])
         };
-        let binds_private_device_literals = lowered_region.is_some();
         // Keep ORT schema admission identical to the ordinary compilation path.
         let partition_allowed = source.nodes().values().all(|node| {
             !excludes_schema_revision(exported.operator_exclusions, node)
@@ -1680,6 +1689,10 @@ fn ep_compile_inner(
         } else {
             None
         };
+        if owns_initializers && device_rewrite.is_none() {
+            lowered_region = exported.lower_device_region(source, &owned_initializers);
+        }
+        let binds_private_device_literals = lowered_region.is_some();
         let (device_rewrite_graph, device_graph_kernels, packed_bindings) = device_rewrite
             .map(|rewrite| {
                 (
@@ -1715,7 +1728,10 @@ fn ep_compile_inner(
             }
         };
         let ir_graph = optimized.as_ref();
-        let weight_plan = match if owns_initializers {
+        let weight_plan = match if binds_private_device_literals {
+            crate::weights::WeightPlan::for_device_region(source, ir_graph, &owned_initializers)
+                .map(Some)
+        } else if owns_initializers {
             Ok(None)
         } else {
             crate::weights::WeightPlan::new(source, ir_graph).map(Some)
@@ -2129,12 +2145,16 @@ fn ep_compile_inner(
                             binding.verify_compile(source, ir_graph, &owned_initializers, &weights)
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    bound_initializers = crate::weights::BoundWeights::bind_partition_initializers(
-                        &exported.ep,
-                        weights,
-                        &mut initializer_slots,
-                        exported.device_initializer_ownership,
-                    )?;
+                    bound_initializers = if let Some(plan) = &weight_plan {
+                        plan.bind_governed(&exported.ep, weights)?
+                    } else {
+                        crate::weights::BoundWeights::bind_partition_initializers(
+                            &exported.ep,
+                            weights,
+                            &mut initializer_slots,
+                            exported.device_initializer_ownership,
+                        )?
+                    };
                     Ok(())
                 })
             };
@@ -2217,7 +2237,8 @@ fn ep_compile_inner(
         info.set_constant_input_slots(constant_input_slots);
 
         let weights = match weight_plan {
-            Some(plan) if binds_private_device_literals => plan.bind_governed(&exported.ep),
+            Some(_) if owns_initializers => Ok(bound_initializers),
+            Some(plan) if binds_private_device_literals => plan.bind_governed(&exported.ep, vec![]),
             Some(plan) => plan.bind(&exported.ep),
             None => Ok(bound_initializers),
         };
