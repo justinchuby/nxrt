@@ -90,7 +90,7 @@ impl CpuWorkerPlan {
             EpContextDumpConfig::default(),
             self.model_metadata.clone(),
             crate::SessionExecutionConfig {
-                try_static_cpu_program: false,
+                try_root_cpu_program: false,
                 preparation: crate::PreparationOptions::DISABLED,
                 load_limits: self.load_limits,
                 runtime_policy: self.runtime_policy,

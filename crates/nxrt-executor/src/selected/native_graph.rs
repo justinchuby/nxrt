@@ -4,7 +4,7 @@ use super::*;
 use crate::host_graph::SourceHostShapes;
 use crate::{NativeGraphKernel, ScopedHostGraph};
 use nxrt_ep_api::{
-    GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, SourceRegionClaim,
+    GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, HostRegionSearch, SourceRegionClaim,
     TensorBodyOutputStorage, TensorBodyRequest, abi::OrtGraphView, capability::is_optional_op,
     resources::ExecutionResources,
 };
@@ -32,7 +32,7 @@ enum PreparedGraph {
 struct BodyOutputContract {
     storage: TensorBodyOutputStorage,
     selected_host_region: bool,
-    scoped_random: bool,
+    owns_random: bool,
 }
 
 struct HostProgramBuild<'a> {
@@ -47,14 +47,19 @@ pub(super) enum TensorProgramPolicy {
     StraightLine,
     PrivateContainers,
     ControlFlow,
-    ScopedRandom,
+    OwnedRandom,
 }
 
 impl BodyOutputContract {
-    fn for_request(request: &TensorBodyRequest<'_>, selected_host_region: bool) -> Self {
-        let scoped_random = selected_host_region
+    fn for_request(
+        request: &TensorBodyRequest<'_>,
+        selected_host_region: bool,
+        search: HostRegionSearch,
+    ) -> Self {
+        let owns_random = selected_host_region
             && request.output_storage == TensorBodyOutputStorage::KernelOwned
-            && matches!(request.scope, GraphKernelScope::Executor { .. })
+            && (search == HostRegionSearch::CompleteGraph
+                || matches!(request.scope, GraphKernelScope::Executor { .. }))
             && request.nodes.iter().any(|&id| {
                 request.graph.try_node(id).is_some_and(|node| {
                     nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
@@ -63,7 +68,7 @@ impl BodyOutputContract {
         Self {
             storage: request.output_storage,
             selected_host_region,
-            scoped_random,
+            owns_random,
         }
     }
 
@@ -340,6 +345,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         retained: &[&[NodeId]],
         output_storage: TensorBodyOutputStorage,
         scope: GraphKernelScope,
+        search: HostRegionSearch,
     ) -> nxrt_ep_api::Result<Vec<SourceRegionClaim>> {
         let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
             EpError::KernelFailed(format!(
@@ -349,11 +355,34 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         let view = nxrt_ir::GraphView::new(graph, &cache);
         let partition = OrtGraphView::new(&view);
         let allow_random = output_storage == TensorBodyOutputStorage::KernelOwned
-            && matches!(scope, GraphKernelScope::Executor { .. });
+            && (search == HostRegionSearch::CompleteGraph
+                || matches!(scope, GraphKernelScope::Executor { .. }));
         let candidates = partition.partition_remaining_nodes(retained, |index| {
             let node = view.node(index);
             allow_random || !nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
         })?;
+        if search == HostRegionSearch::CompleteGraph {
+            let mut candidates = candidates.into_iter();
+            let Some(candidate) = candidates.next() else {
+                return Ok(Vec::new());
+            };
+            if candidate.node_ids.len() != graph.num_nodes() || candidates.next().is_some() {
+                return Ok(Vec::new());
+            }
+            let claim = SourceRegionClaim::from(candidate);
+            return if self.admits_host_region(
+                graph,
+                leaf_provider,
+                &claim,
+                output_storage,
+                scope,
+                search,
+            )? {
+                Ok(vec![claim])
+            } else {
+                Ok(Vec::new())
+            };
+        }
         let mut offers = Vec::new();
         let mut fallback = Vec::new();
         let mut mixed_regimes = HashSet::new();
@@ -363,7 +392,14 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         };
         for candidate in candidates {
             let claim = SourceRegionClaim::from(candidate);
-            if self.admits_host_region(graph, leaf_provider, &claim, output_storage, scope)? {
+            if self.admits_host_region(
+                graph,
+                leaf_provider,
+                &claim,
+                output_storage,
+                scope,
+                search,
+            )? {
                 offers.push(claim);
             } else if claim.node_ids.len() > 1 {
                 if output_storage == TensorBodyOutputStorage::KernelOwned
@@ -399,6 +435,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
                         &claim,
                         output_storage,
                         scope,
+                        search,
                     )?;
                     if admitted || claim.node_ids.len() == 1 {
                         retried.extend(claim.node_ids.iter().copied());
@@ -418,7 +455,14 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             })?;
             let singleton =
                 SourceRegionClaim::from_membership(&view, &[index], |node| node == index);
-            if self.admits_host_region(graph, leaf_provider, &singleton, output_storage, scope)? {
+            if self.admits_host_region(
+                graph,
+                leaf_provider,
+                &singleton,
+                output_storage,
+                scope,
+                search,
+            )? {
                 offers.push(singleton);
             }
         }
@@ -459,7 +503,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
                 output: BodyOutputContract {
                     storage: TensorBodyOutputStorage::KernelOwned,
                     selected_host_region: false,
-                    scoped_random: false,
+                    owns_random: false,
                 },
                 label: &format!("native graph node #{}", request.node.id().0),
                 resources: request.execution_resources,
@@ -520,7 +564,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             inputs: &runtime,
             ..*request
         };
-        let output = BodyOutputContract::for_request(&private, true);
+        let output = BodyOutputContract::for_request(&private, true, HostRegionSearch::Cover);
         match self.prepare_tensor_body(&private, leaf_provider, output)? {
             PreparedGraph::Ready { .. } => Ok(retained),
             PreparedGraph::Declined(reason) => {
@@ -545,33 +589,38 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         leaf_provider: Arc<dyn ExecutionProvider>,
         pass_context: &PassContext,
     ) -> nxrt_ep_api::HostRootBuildResult {
-        if request
-            .graph
-            .overridable_initializer_inputs()
-            .next()
-            .is_some()
-        {
-            return Ok(None);
-        }
+        let members: HashSet<_> = request.nodes.iter().copied().collect();
         if request.scope != GraphKernelScope::Unscoped
             || request.execution_resources.is_some()
             || request.inputs != request.graph.inputs()
             || request.outputs != request.graph.outputs()
-            || request.nodes.len() != request.graph.num_nodes()
+            || request.nodes.len() != members.len()
+            || request.graph.num_nodes() != members.len()
+            || !request.graph.nodes().keys().all(|id| members.contains(&id))
             || request.output_storage != TensorBodyOutputStorage::KernelOwned
         {
             return Err(EpError::KernelFailed(
                 "root CPU compilation requires one complete unscoped Host graph with its original ordered ports".into(),
             ).into());
         }
-        let output = BodyOutputContract::for_request(&request, true);
-        let PreparedGraph::Ready { graph, .. } =
-            self.prepare_tensor_body(&request, leaf_provider.as_ref(), output)?
-        else {
+        let output =
+            BodyOutputContract::for_request(&request, true, HostRegionSearch::CompleteGraph);
+        if let Err(reason) = Self::validate_scoped_host_body(
+            request.graph,
+            leaf_provider.as_ref(),
+            output,
+            false,
+            "root Host program",
+        ) {
+            tracing::trace!(provider = leaf_provider.name(), %reason, "declining root Host program");
             return Ok(None);
-        };
+        }
+        // A root program owns the session's whole ONNX interface, including
+        // mutable initializer defaults. Region isolation would turn those
+        // defaults into required runtime operands and infer against a
+        // different graph than the standalone CPU path.
         let executor = Executor::build_fixed_host_graph(
-            *graph,
+            request.graph.clone(),
             self.weights.clone(),
             leaf_provider,
             None,
@@ -582,7 +631,14 @@ impl GraphKernelCompiler for NativeGraphCompiler {
                 ..Default::default()
             },
         )?;
-        if !Self::preserves_source_ports(request.graph, &executor.graph, output) {
+        if request.inputs != executor.graph.inputs()
+            || request.outputs != executor.graph.outputs()
+            || request
+                .inputs
+                .iter()
+                .chain(request.outputs)
+                .any(|&id| request.graph.value(id).name != executor.graph.value(id).name)
+        {
             return Err(RuntimeError::UnsupportedModel {
                 reason: "whole CPU compilation changed the root source ports; preserve the model's declared I/O".into(),
             }.into());
@@ -601,7 +657,11 @@ impl NativeGraphCompiler {
         if !leaf_provider.device_id().is_host_accessible() {
             return Err(EpError::KernelFailed("native tensor-body compilation requires a host-accessible provider; use a device tensor-body compiler for device execution".into()));
         }
-        let output = BodyOutputContract::for_request(&request, pass_context.is_some());
+        let output = BodyOutputContract::for_request(
+            &request,
+            pass_context.is_some(),
+            HostRegionSearch::Cover,
+        );
         let (graph, check_owned_shapes) =
             match self.prepare_tensor_body(&request, leaf_provider.as_ref(), output)? {
                 PreparedGraph::Ready {
@@ -644,6 +704,7 @@ impl NativeGraphCompiler {
         claim: &SourceRegionClaim,
         output_storage: TensorBodyOutputStorage,
         scope: GraphKernelScope,
+        search: HostRegionSearch,
     ) -> nxrt_ep_api::Result<bool> {
         if claim.output_values.is_empty()
             || claim
@@ -669,7 +730,7 @@ impl NativeGraphCompiler {
             inputs: &claim.input_values,
             outputs: &claim.output_values,
         };
-        let output = BodyOutputContract::for_request(&request, true);
+        let output = BodyOutputContract::for_request(&request, true, search);
         Ok(matches!(
             self.prepare_tensor_body(&request, leaf, output)?,
             PreparedGraph::Ready { .. }
@@ -875,13 +936,13 @@ impl NativeGraphCompiler {
                 "the compiled body is not a straight-line tensor program".into(),
             ));
         }
-        let policy = if output.scoped_random {
+        let policy = if output.owns_random {
             if !graph.subgraphs().is_empty() {
                 return Err(decline(
                     "executor-local random streams require a straight-line tensor region; separate nested control flow at tensor ports".into(),
                 ));
             }
-            TensorProgramPolicy::ScopedRandom
+            TensorProgramPolicy::OwnedRandom
         } else if !graph.subgraphs().is_empty() {
             TensorProgramPolicy::ControlFlow
         } else if output.is_selected_owned() {
@@ -1021,7 +1082,7 @@ impl NativeGraphCompiler {
                         ));
                     }
                 }
-                if policy != TensorProgramPolicy::ScopedRandom
+                if policy != TensorProgramPolicy::OwnedRandom
                     && nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
                 {
                     return Err(format!(

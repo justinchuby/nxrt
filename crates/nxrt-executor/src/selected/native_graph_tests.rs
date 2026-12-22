@@ -179,10 +179,15 @@ fn whole_host_compilation_preserves_private_leaf_and_default_boundaries() {
             &context,
         )
         .unwrap();
-    assert!(
-        program.is_none(),
-        "root isolation must not erase a runtime default"
+    let mut executor = Executor::adopt_native_host_program(program.unwrap()).unwrap();
+    assert!(executor.graph.is_initializer(default));
+    assert_eq!(executor.run(&[]).unwrap()[0].to_vec_f32(), [-3.]);
+    let replacement = Tensor::from_f32(&[1], &[9.]).unwrap();
+    assert_eq!(
+        executor.run(&[("default", &replacement)]).unwrap()[0].to_vec_f32(),
+        [-9.]
     );
+    assert_eq!(executor.run(&[]).unwrap()[0].to_vec_f32(), [-3.]);
 
     let facade = CpuExecutionProvider::initialized_with_resources(Default::default())
         .unwrap()
@@ -483,6 +488,66 @@ fn selected_host_loop_checks_actual_scan_extent_before_publication() {
 }
 
 #[test]
+fn complete_unscoped_random_offer_can_only_build_a_root_program() {
+    use nxrt_ep_api::{GraphKernelCompiler, HostRegionSearch, TensorBodyOutputStorage};
+
+    let weights = Arc::new(WeightStore::new());
+    let cpu = provider(weights.clone());
+    let leaf = cpu.fork_for_native_execution().unwrap();
+    let compiler = NativeGraphCompiler::new(weights, Default::default());
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let sample = graph.create_named_value("sample", DataType::Float32, static_shape([2]));
+    let mut random = Node::new(NodeId(0), "RandomUniform", vec![], vec![sample]);
+    random
+        .attributes
+        .insert("shape".into(), Attribute::Ints(vec![2]));
+    random
+        .attributes
+        .insert("seed".into(), Attribute::Float(42.0));
+    let node = graph.insert_node(random);
+    graph.add_output(sample);
+    let scope = GraphKernelScope::Unscoped;
+    let storage = TensorBodyOutputStorage::KernelOwned;
+    let offers = compiler
+        .claim_host_regions(
+            &graph,
+            leaf.as_ref(),
+            &[],
+            storage,
+            scope,
+            HostRegionSearch::CompleteGraph,
+        )
+        .unwrap();
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].node_ids, [node]);
+    let request = TensorBodyRequest {
+        initializer_resolver: None,
+        execution_resources: None,
+        output_storage: storage,
+        scope,
+        graph: &graph,
+        nodes: &offers[0].node_ids,
+        inputs: &offers[0].input_values,
+        outputs: &offers[0].output_values,
+    };
+    let context = nxrt_ir::graph_rewrite::PassContext::new();
+    let Err(error) = compiler.compile_host_region(request, leaf.clone(), &context) else {
+        panic!("root discovery must not grant an unscoped region permission to own RNG state");
+    };
+    assert!(
+        error.to_string().contains("stateful random stream"),
+        "{error}"
+    );
+    let program = compiler
+        .compile_root_host_program(request, leaf, &context)
+        .unwrap()
+        .unwrap();
+    let mut executor = Executor::adopt_native_host_program(program).unwrap();
+    assert_eq!(executor.run(&[]).unwrap()[0].shape, [2]);
+}
+
+#[test]
 fn selected_host_regions_decline_stateful_nested_bodies() {
     use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
 
@@ -508,6 +573,7 @@ fn selected_host_regions_decline_stateful_nested_bodies() {
                 &[],
                 TensorBodyOutputStorage::KernelOwned,
                 scope,
+                nxrt_ep_api::HostRegionSearch::Cover,
             )
             .unwrap()
     };
@@ -582,6 +648,7 @@ fn selected_host_regions_decline_internal_optional_with_invalid_arity() {
             &[],
             TensorBodyOutputStorage::KernelOwned,
             GraphKernelScope::Unscoped,
+            nxrt_ep_api::HostRegionSearch::Cover,
         )
         .unwrap();
     assert!(
@@ -695,6 +762,7 @@ fn selected_host_regions_decline_packed_child_captures() {
             &[],
             TensorBodyOutputStorage::KernelOwned,
             GraphKernelScope::Unscoped,
+            nxrt_ep_api::HostRegionSearch::Cover,
         )
         .unwrap();
     assert!(offers.iter().all(|offer| !offer.node_ids.contains(&owner)));
