@@ -305,11 +305,12 @@ fn registration_and_admission_reject_invalid_contracts() {
     ));
 
     let cancel = AtomicBool::new(false);
+    const REQUIRED_SEMANTICS: &[RequiredSemantic] = &[RequiredSemantic {
+        id: ExtensionId::new("org.example.unknown-semantics", "1"),
+        surface: ExtensionSurface::ComponentContract,
+    }];
     let desc = Descriptor {
-        required_semantics: &[RequiredSemantic {
-            id: ExtensionId::new("org.example.unknown-semantics", "1"),
-            surface: ExtensionSurface::ComponentContract,
-        }],
+        required_semantics: REQUIRED_SEMANTICS,
         ..descriptor("org.example.nonportable", SCHEMA)
     };
     host.register_importer(Recipe {
