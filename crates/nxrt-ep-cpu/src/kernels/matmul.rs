@@ -7171,6 +7171,44 @@ mod tests {
     }
 
     #[test]
+    fn float_matmul_handles_zero_sized_dimensions_for_every_float_type() {
+        for dtype in [
+            DataType::Float32,
+            DataType::Float64,
+            DataType::Float16,
+            DataType::BFloat16,
+        ] {
+            for (a_shape, b_shape, y_shape) in [
+                // K = 0: every output element is an empty sum and must be +0.
+                (vec![2, 3, 0], vec![0, 4], vec![2, 3, 4]),
+                (vec![0], vec![0], vec![]),
+                (vec![0], vec![0, 5], vec![5]),
+                (vec![0, 3], vec![3, 4], vec![0, 4]),
+                (vec![2, 3], vec![3, 0], vec![2, 0]),
+                (vec![0, 2, 3], vec![3, 4], vec![0, 2, 4]),
+            ] {
+                let operand = |shape: &[usize]| {
+                    let mut owned = Owned::zeros(dtype, shape);
+                    owned.bytes.iter_mut().for_each(|byte| *byte = 0x3c);
+                    owned
+                };
+                let (a, b) = (operand(&a_shape), operand(&b_shape));
+                let mut out = Owned::zeros(dtype, &y_shape);
+                // All-ones bytes are NaN in every float type: unwritten fails.
+                out.bytes.iter_mut().for_each(|byte| *byte = 0xff);
+                MatMulKernel::default()
+                    .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
+                    .unwrap_or_else(|e| panic!("{dtype:?} {a_shape:?}x{b_shape:?}: {e}"));
+                assert!(
+                    out.bytes.iter().all(|&byte| byte == 0),
+                    "{dtype:?} {a_shape:?} x {b_shape:?}: {:?}",
+                    out.bytes
+                );
+            }
+        }
+    }
+
+    #[test]
     fn matmul_2x3_times_3x2() {
         // A = [[1,2,3],[4,5,6]], B = [[7,8],[9,10],[11,12]]
         // C = [[58,64],[139,154]]

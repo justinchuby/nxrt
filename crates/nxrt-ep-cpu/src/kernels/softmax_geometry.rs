@@ -399,4 +399,35 @@ mod tests {
             check_pair(op == "LogSoftmax", -2.0, [backing[3], backing[4]]);
         }
     }
+
+    #[test]
+    fn native_f64_softmax_handles_zero_sized_extents() {
+        let registry = crate::kernels::build_cpu_registry().unwrap();
+        for (opset, op) in [12, 21, 29]
+            .into_iter()
+            .flat_map(|opset| ["Softmax", "LogSoftmax"].map(|op| (opset, op)))
+        {
+            for (shape, axis) in [
+                (vec![0, 3], 0),
+                (vec![0, 3], 1),
+                (vec![2, 0], 1),
+                (vec![2, 0, 3], 0),
+                (vec![2, 0, 3], 2),
+            ] {
+                let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+                node.attributes.insert("axis".into(), Attribute::Int(axis));
+                let kernel = registry
+                    .lookup(op, "", opset)
+                    .unwrap()
+                    .create(&node, std::slice::from_ref(&shape))
+                    .unwrap();
+                let input = Owned::f64(&shape, &[]);
+                let mut out = Owned::f64(&shape, &[]);
+                kernel
+                    .execute_prepared(&[input.view()], &mut [out.view_mut()])
+                    .unwrap_or_else(|e| panic!("{op}-{opset} {shape:?} axis {axis}: {e}"));
+                assert!(out.to_f64().is_empty());
+            }
+        }
+    }
 }
