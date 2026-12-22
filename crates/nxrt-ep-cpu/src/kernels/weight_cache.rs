@@ -668,6 +668,33 @@ fn remove_entry<K: WeightCacheKey, P>(inner: &mut CacheState<K, P>, key: &K) -> 
     entry
 }
 
+/// `Vec::resize(elements, T::default())` with the first-touch writes spread
+/// across workers: derived weights can total many GiB on a model's first
+/// forward, and a serial fill would fault every page on one thread.
+fn fill_default_parallel<T: Copy + Default + Send>(payload: &mut Vec<T>, elements: usize) {
+    const PARALLEL_FILL_BYTES: usize = 8 << 20;
+    const FILL_RUN_BYTES: usize = 1 << 20;
+    debug_assert!(payload.is_empty() && payload.capacity() >= elements);
+    let size = std::mem::size_of::<T>().max(1);
+    if elements.saturating_mul(size) < PARALLEL_FILL_BYTES
+        || !crate::task_runtime::can_parallelize()
+        || super::decoded_projection::in_explicit_rayon_pool()
+    {
+        payload.resize(elements, T::default());
+        return;
+    }
+    let spare = &mut payload.spare_capacity_mut()[..elements];
+    crate::task_runtime::chunk_runs_mut(spare, (FILL_RUN_BYTES / size).max(1), 1, |_, run| {
+        for slot in run {
+            slot.write(T::default());
+        }
+    });
+    // SAFETY: `chunk_runs_mut` returned normally, so its disjoint runs covered
+    // every element of `spare[..elements]` exactly once with an initialized
+    // value; a panicking body propagates before this point.
+    unsafe { payload.set_len(elements) };
+}
+
 impl<K: WeightCacheKey, T: Copy + Default + Send + Sync + 'static> WeightPreparation<K, Vec<T>> {
     /// Consume the same admitted specs for both staged and immediate callers.
     /// Ready hits never allocate a payload or invoke the builder. The ticket's
@@ -686,7 +713,7 @@ impl<K: WeightCacheKey, T: Copy + Default + Send + Sync + 'static> WeightPrepara
                     payload.try_reserve_exact(elements).map_err(|error| EpError::KernelFailed(format!(
                         "dense weight payload allocation of {bytes} bytes failed: {error}; reduce derived weight dimensions or memory pressure"
                     )))?;
-                    payload.resize(elements, T::default());
+                    fill_default_parallel(&mut payload, elements);
                     build(index, &mut payload)?;
                     Ok(payload)
                 }).map(WeightLoad::Ready)
@@ -748,6 +775,18 @@ mod tests {
             WeightLoad::Ready(ready) => ready,
             WeightLoad::Declined(reason) => panic!("expected grant: {reason}"),
         }
+    }
+
+    #[test]
+    fn parallel_default_fill_initializes_every_element() {
+        let elements = (9 << 20) / 4 + 3;
+        let mut payload: Vec<f32> = Vec::with_capacity(elements);
+        fill_default_parallel(&mut payload, elements);
+        assert_eq!(payload.len(), elements);
+        assert!(payload.iter().all(|&v| v.to_bits() == 0));
+        let mut small: Vec<u8> = Vec::with_capacity(5);
+        fill_default_parallel(&mut small, 5);
+        assert_eq!(small, [0; 5]);
     }
 
     #[test]
