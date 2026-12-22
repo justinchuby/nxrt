@@ -5,6 +5,7 @@ use anyhow::{Context, Result, ensure};
 #[derive(Clone, Copy)]
 pub(crate) enum Normalization {
     PreRms,
+    PreOffsetRms(f32),
     PostRms,
     PreLayerWithoutAffine,
     PreAffineLayer(AffineEpsilon),
@@ -21,6 +22,7 @@ pub(crate) struct Gains {
     pub residual: f32,
     pub logits: f32,
     pub attention: Option<f32>,
+    pub round_embedding_gain_to_storage: bool,
 }
 
 impl Config {
@@ -50,7 +52,7 @@ impl Config {
                 );
                 Ok(epsilon)
             }
-            Normalization::PreRms | Normalization::PostRms => {
+            Normalization::PreRms | Normalization::PreOffsetRms(_) | Normalization::PostRms => {
                 let epsilon = self.rms_norm_eps.with_context(|| {
                     format!(
                         "rms_norm_eps is missing for {class}; declare the original RMSNorm epsilon"
@@ -92,12 +94,17 @@ impl Config {
             "logits_scaling={divisor} must have a finite Float32 reciprocal; restore the original nonzero Granite divisor"
         );
         Ok(Gains {
-            embedding: self.embedding_multiplier.unwrap_or(1.),
+            embedding: if profile.storage_embedding_scale {
+                (self.hidden_size as f64).sqrt() as f32
+            } else {
+                self.embedding_multiplier.unwrap_or(1.)
+            },
             residual: self.residual_multiplier.unwrap_or(1.),
             logits,
             attention: profile
                 .granite_gains
                 .then(|| self.attention_multiplier.unwrap_or(1.)),
+            round_embedding_gain_to_storage: profile.storage_embedding_scale,
         })
     }
 }

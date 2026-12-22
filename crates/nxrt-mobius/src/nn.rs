@@ -382,6 +382,7 @@ pub(crate) fn tanh_bounded_relu_squared(
 #[derive(Clone)]
 pub struct RmsNorm {
     scale: Parameter,
+    scale_offset: f32,
     epsilon: f32,
     dtype: DataType,
 }
@@ -396,9 +397,20 @@ impl RmsNorm {
         }
         Ok(Self {
             scale,
+            scale_offset: 0.,
             epsilon,
             dtype,
         })
+    }
+
+    pub(crate) fn with_scale_offset(mut self, offset: f32) -> Result<Self> {
+        if !offset.is_finite() {
+            return Err(invalid(
+                "RMS scale offset must be finite; restore the source normalization rule",
+            ));
+        }
+        self.scale_offset = offset;
+        Ok(self)
     }
 }
 /// Last-axis RMS normalization for FP32 activations without a learned scale.
@@ -413,6 +425,22 @@ impl Module for RmsNorm {
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
         op.type_info(&input)?;
         let scale = read_parameter(op, &self.scale, self.dtype)?;
+        let scale = if self.scale_offset == 0. {
+            scale
+        } else if self.dtype == DataType::Float32 {
+            op.onnx(
+                "Add",
+                &[Input::Value(&scale), Input::F32(self.scale_offset)],
+                &[],
+            )?
+        } else {
+            let offset = op.onnx(
+                "Cast",
+                &[Input::F32(self.scale_offset)],
+                &[("to", Attribute::Int(i64::from(self.dtype.to_onnx())))],
+            )?;
+            op.add(&scale, &offset)?
+        };
         functional::rms_norm(op, &input, &scale, -1, self.epsilon)
     }
 }
