@@ -1325,6 +1325,20 @@ pub struct SourceRegionClaim {
 /// The existing partition executor owns I/O. Implementations must support
 /// caller-sized outputs with independent storage, not borrowed output views.
 pub trait HostRegionCompiler: Send + Sync {
+    /// Opt in to automatic mixed placement with this exact Host fallback.
+    /// Accepted static, typed offers must compile to unscoped artifacts with
+    /// caller-sized buffers and their original ordered source ports.
+    /// An absent fallback leaves the compiler available only for explicit offers.
+    fn automatic_host_fallback(&self) -> Option<Arc<dyn ExecutionProvider>> {
+        None
+    }
+
+    /// Apply the provider's configured selection preference after discovery.
+    /// This does not change which offers are executable.
+    fn prefers_automatic_host_offer(&self, _graph: &Graph, _claim: &SourceRegionClaim) -> bool {
+        true
+    }
+
     fn compile_selected_host_region(
         &self,
         graph: &Graph,

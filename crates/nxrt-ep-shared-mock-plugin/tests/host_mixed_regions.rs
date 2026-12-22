@@ -285,5 +285,54 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
         12,
         "only the complete cover after expanding Double should compile"
     );
+
+    let spec = NativePluginSpec::host(
+        path,
+        Some("nxrt_mock_compile_only".into()),
+        "nxrt_shared_mock_ep",
+        "cpu",
+        Default::default(),
+        HostPluginPlacement::AllowCpuFallback,
+    )?;
+    let plugin = Arc::new(PluginExecutionProvider::new(
+        spec,
+        providers[1].provider.clone(),
+    )?);
+    let mut automatic = InferenceSession::from_graph_with_provider(
+        graph.clone(),
+        weights.clone(),
+        std::path::Path::new("."),
+        plugin.clone(),
+        None,
+    )?;
+    if std::env::var("NXRT_HETERO").as_deref() == Ok("0") {
+        assert!(automatic.heterogeneous_placement_report().is_none());
+    } else {
+        let report = automatic
+            .heterogeneous_placement_report()
+            .expect("default Host mixed plan");
+        assert!(report.contains("1 cross-provider transfer(s)"));
+        assert!(report.ends_with("ops forced onto a fallback provider: ai.onnx::Neg"));
+    }
+    assert_eq!(unsafe { compiled() } - before, 15);
+    let outputs = automatic.run(&inputs)?;
+    assert_eq!(outputs[0].to_vec_f32(), [-10., -21.]);
+    assert_eq!(outputs[1].to_vec_f32(), [3., 5.]);
+
+    let distinct_fallback = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    let mut selected = InferenceSession::from_graph_with_provider(
+        graph,
+        weights,
+        std::path::Path::new("."),
+        plugin,
+        Some(distinct_fallback),
+    )?;
+    assert!(selected.heterogeneous_placement_report().is_none());
+    assert_eq!(unsafe { compiled() } - before, 18);
+    let outputs = selected.run(&inputs)?;
+    assert_eq!(outputs[0].to_vec_f32(), [-10., -21.]);
+    assert_eq!(outputs[1].to_vec_f32(), [3., 5.]);
     Ok(())
 }

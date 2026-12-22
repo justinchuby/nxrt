@@ -69,6 +69,7 @@ fn cost_declined_host_regions_do_not_compile() -> Result<(), Box<dyn std::error:
     let before = unsafe { compiled() };
     let mut fallback = build(i64::MAX)?;
     assert_eq!(unsafe { compiled() }, before);
+    assert!(fallback.heterogeneous_placement_report().is_none());
     assert!(!fallback.graph().nodes().values().any(is_plugin_fused_node));
     let a = Tensor::from_f32(&[2], &[2., 3.])?;
     let b = Tensor::from_f32(&[2], &[4., 5.])?;
@@ -81,22 +82,33 @@ fn cost_declined_host_regions_do_not_compile() -> Result<(), Box<dyn std::error:
     // two connected Muls above it, including the per-region ABI overhead.
     let mut mixed = build(1_000)?;
     assert_eq!(unsafe { compiled() } - before, 2);
-    let selected: Vec<_> = mixed
-        .graph()
-        .nodes()
-        .values()
-        .filter(|n| is_plugin_fused_node(n))
-        .collect();
-    assert_eq!(selected.len(), 1);
-    assert_eq!(
-        mixed
-            .graph()
-            .value(selected[0].outputs()[0].expect("selected claim output must be present"))
-            .name
-            .as_deref(),
-        Some("large")
-    );
+    if std::env::var("NXRT_HETERO").as_deref() == Ok("0") {
+        assert!(mixed.heterogeneous_placement_report().is_none());
+        assert_eq!(
+            mixed
+                .graph()
+                .nodes()
+                .values()
+                .filter(|n| is_plugin_fused_node(n))
+                .count(),
+            1
+        );
+    } else {
+        let report = mixed
+            .heterogeneous_placement_report()
+            .expect("static Host offers should use the default mixed-region runner");
+        assert!(report.ends_with("ops forced onto a fallback provider: ai.onnx::Add"));
+        assert!(!mixed.graph().nodes().values().any(is_plugin_fused_node));
+    }
     let outputs = mixed.run(&inputs)?;
+    assert_eq!(outputs[0].to_vec_f32(), [6., 8.]);
+    assert_eq!(outputs[1].to_vec_f32(), [32., 75.]);
+
+    let mut whole = build(0)?;
+    assert!(whole.heterogeneous_placement_report().is_none());
+    assert!(whole.graph().nodes().values().all(is_plugin_fused_node));
+    assert_eq!(unsafe { compiled() } - before, 5);
+    let outputs = whole.run(&inputs)?;
     assert_eq!(outputs[0].to_vec_f32(), [6., 8.]);
     assert_eq!(outputs[1].to_vec_f32(), [32., 75.]);
     Ok(())
