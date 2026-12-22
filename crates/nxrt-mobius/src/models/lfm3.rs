@@ -2,7 +2,7 @@
 //! full/local attention. Local KV retains only its declared attention window.
 use super::{
     decoder::{BuiltModel, TaskOptions, head_major_decoder_io},
-    dense::{self, CausalAttentionMask, CausalAttentionOptions, KvValues, Rotary},
+    dense::{self, CausalAttentionMask, CausalAttentionOptions, Rotary},
     embedding::TokenEmbedding,
 };
 use crate::{
@@ -79,10 +79,10 @@ impl Attention {
         op: &mut OpBuilder<'_>,
         x: Value,
         positions: &Value,
-        cache: KvValues,
-    ) -> Result<(Value, KvValues)> {
+        cache: &KvCache,
+    ) -> Result<(Value, KvCache)> {
         let p = self.project(op, &x, positions)?;
-        let (context, mut cache) = dense::causal_attention(
+        let (context, cache) = dense::causal_attention_with_state(
             op,
             p.query,
             p.key,
@@ -100,10 +100,6 @@ impl Attention {
                 },
             },
         )?;
-        if let Some(window) = &self.window {
-            cache.key = window.retain_cache(op, &cache.key)?;
-            cache.value = window.retain_cache(op, &cache.value)?;
-        }
         Ok((self.finish(op, x, context)?, cache))
     }
 
@@ -224,17 +220,13 @@ enum BoundMixer<'a> {
 }
 
 enum LayerState {
-    Indexed {
+    Kv {
         input: KvCache,
         next: KvCache,
     },
     Conv {
         input: ConvHistory,
         next: ConvHistory,
-    },
-    Kv {
-        input: KvCache,
-        next: KvValues,
     },
 }
 
@@ -462,8 +454,7 @@ impl Lfm3 {
                     })?;
                     let (mut y, states) = match mixer {
                         BoundMixer::Attention(m, past) => {
-                            let [key, value] = past.operands().clone();
-                            let (y, next) = op.with_scope("self_attn", |op| m.forward(op, x, &positions, KvValues { key, value }))?;
+                            let (y, next) = op.with_scope("self_attn", |op| m.forward(op, x, &positions, &past))?;
                             (y, LayerState::Kv { input: past, next })
                         }
                         BoundMixer::IndexedAttention(m, past) => {
@@ -474,7 +465,7 @@ impl Lfm3 {
                                 None => causal_mask,
                             };
                             let (y, next) = op.with_scope("self_attn", |op| m.forward_fixed(op, x, &positions, write_start, mask, &past))?;
-                            (y, LayerState::Indexed { input: past, next })
+                            (y, LayerState::Kv { input: past, next })
                         }
                         BoundMixer::ShortConv(m, past) => {
                             let (y, history) = op.with_scope("short_conv", |op| {
@@ -525,10 +516,7 @@ impl Lfm3 {
         graph.output("last_hidden_state", &hidden)?;
         for present in presents {
             match present {
-                LayerState::Kv { input, next } => {
-                    graph.bind_causal_kv(&input, next.key, next.value)?
-                }
-                LayerState::Indexed { input, next } => graph.kv_output(&input, &next)?,
+                LayerState::Kv { input, next } => graph.kv_output(&input, &next)?,
                 LayerState::Conv { input, next } => graph.conv_history_output(&input, &next)?,
             }
         }

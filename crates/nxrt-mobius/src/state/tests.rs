@@ -101,12 +101,16 @@ fn append_once_two_readers_and_feedback_match_two_native_invocations() {
 }
 
 #[test]
-fn kv_append_attention_matches_direct_attention_graph_and_checks_lineage() -> Result<()> {
-    let build = |typed| -> Result<_> {
+fn kv_causal_attention_matches_direct_attention_graph_and_checks_lineage() -> Result<()> {
+    let build = |typed, window: Option<&SlidingWindowMask>, local_roles| -> Result<_> {
         let mut g = builder();
         let tokens = g.symbol("tokens")?;
         let past = g.symbol("past")?;
-        let cache = g.kv_input("test.kv", 7, spec(), past)?;
+        let declare = |g: &mut GraphBuilder, past| match local_roles {
+            Some(roles) => g.local_kv_input("test.kv", 7, spec(), past, roles),
+            None => g.kv_input("test.kv", 7, spec(), past),
+        };
+        let cache = declare(&mut g, past)?;
         let query = g.input("q", DataType::Float32, vec![1.into(), tokens, 2.into()])?;
         let key = g.input("k", DataType::Float32, vec![1.into(), tokens, 1.into()])?;
         let value = g.input("v", DataType::Float32, vec![1.into(), tokens, 1.into()])?;
@@ -116,26 +120,36 @@ fn kv_append_attention_matches_direct_attention_graph_and_checks_lineage() -> Re
             DataType::Bool,
             vec![1.into(), 1.into(), 1.into(), total],
         )?;
-        let attrs = [
+        let mut attrs = vec![
             ("is_causal", Attribute::Int(1)),
             ("q_num_heads", Attribute::Int(2)),
             ("kv_num_heads", Attribute::Int(1)),
             ("scale", Attribute::Float(0.5)),
             ("qk_matmul_output_mode", Attribute::Int(2)),
         ];
+        if let Some(window) = window {
+            attrs.push(("left_window_size", Attribute::Int(window.left_extent())));
+        }
         let (context, scores) = if typed {
             let mut other = builder();
             let other_past = other.symbol("past")?;
-            let foreign = other.kv_input("test.kv", 7, spec(), other_past)?;
+            let foreign = declare(&mut other, other_past)?;
             let qkv = [&query, &key, &value];
             let error = g
                 .ops()
-                .kv_append_attention(&foreign, qkv, Some(&mask), &attrs, true)
+                .kv_causal_attention(&foreign, qkv, Some(&mask), &attrs, true, window)
                 .unwrap_err();
             assert!(error.to_string().contains("different graph"));
+            if local_roles.is_some() {
+                let error = g
+                    .ops()
+                    .kv_causal_attention(&cache, qkv, Some(&mask), &attrs, true, None)
+                    .unwrap_err();
+                assert!(error.to_string().contains("requires its attention window"));
+            }
             let (context, next, scores) =
                 g.ops()
-                    .kv_append_attention(&cache, qkv, Some(&mask), &attrs, true)?;
+                    .kv_causal_attention(&cache, qkv, Some(&mask), &attrs, true, window)?;
             g.kv_output(&cache, &next)?;
             (context, scores.expect("fourth Attention output"))
         } else {
@@ -157,6 +171,16 @@ fn kv_append_attention_matches_direct_attention_graph_and_checks_lineage() -> Re
                 )?
                 .try_into()
                 .expect("context, present key/value and scores");
+            let (key, value) = if local_roles.is_some() {
+                let window = window.expect("local reference requires a window");
+                let mut op = g.ops();
+                (
+                    window.retain_cache(&mut op, &key)?,
+                    window.retain_cache(&mut op, &value)?,
+                )
+            } else {
+                (key, value)
+            };
             g.bind_causal_kv(&cache, key, value)?;
             (context, scores)
         };
@@ -164,12 +188,21 @@ fn kv_append_attention_matches_direct_attention_graph_and_checks_lineage() -> Re
         g.output("scores", &scores)?;
         Ok(g.finish_component()?.into_parts())
     };
-    let (typed, typed_groups) = build(true)?;
-    let (raw, raw_groups) = build(false)?;
-    assert_eq!(typed_groups, raw_groups);
     let encode =
         |graph: &Graph| nxrt_loader::encode_model(&nxrt_loader::Model::new(graph)).unwrap();
-    assert_eq!(encode(&typed), encode(&raw));
+    // The mask window is intentionally wider than the cache's declared bound.
+    let window = SlidingWindowMask::new(11)?;
+    for (window, local_roles) in [
+        (None, None),
+        (Some(&window), None),
+        (Some(&window), Some(true)),
+        (Some(&window), Some(false)),
+    ] {
+        let (typed, typed_groups) = build(true, window, local_roles)?;
+        let (raw, raw_groups) = build(false, window, local_roles)?;
+        assert_eq!(typed_groups, raw_groups);
+        assert_eq!(encode(&typed), encode(&raw));
+    }
     Ok(())
 }
 
