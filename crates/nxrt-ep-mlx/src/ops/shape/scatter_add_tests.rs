@@ -66,7 +66,7 @@ fn scatter_add_i64_exact_partial_negative_and_limit() {
         stream.as_raw(),
         &crate::resources::OperationResources::UNMANAGED,
     );
-    let mut scatter = node("ScatterElements", &["x", "indices", "updates"], 16);
+    let mut scatter = node("ScatterElements", &["x", "indices", "updates"]);
     scatter.strings.insert("reduction".into(), "add".into());
     scatter.ints.insert("axis".into(), -1);
     let data = [i64::MIN, i64::MAX, -1, 17, 1 << 54, 42];
@@ -119,7 +119,7 @@ fn scatter_add_full_width_validation_retry_empty_and_guard() {
         stream.as_raw(),
         &crate::resources::OperationResources::UNMANAGED,
     );
-    let mut scatter = node("ScatterElements", &["x", "indices", "updates"], 24);
+    let mut scatter = node("ScatterElements", &["x", "indices", "updates"]);
     scatter.strings.insert("reduction".into(), "add".into());
     bind_i64(&mut ctx, "x", &[2], &[i64::MAX, -10]);
     bind_i64(&mut ctx, "updates", &[1], &[1]);
@@ -168,7 +168,7 @@ fn scatter_add_float_types_include_initial_and_preserve_partial_tail() {
         stream.as_raw(),
         &crate::resources::OperationResources::UNMANAGED,
     );
-    let mut scatter = node("ScatterElements", &["x", "indices", "updates"], 16);
+    let mut scatter = node("ScatterElements", &["x", "indices", "updates"]);
     scatter.strings.insert("reduction".into(), "add".into());
     scatter.ints.insert("axis".into(), -1);
     for dtype in [

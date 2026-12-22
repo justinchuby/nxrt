@@ -1,29 +1,143 @@
 //! Optional ONNX passes invoked by native providers on a private candidate.
 use nxrt_ep_api::{ExecutionProvider, capability};
 use nxrt_ir::{
-    Graph,
-    graph_rewrite::{PassContext, Result},
+    Graph, NodeId,
+    graph_rewrite::{OptimizerError, PassContext, Result},
 };
 use onnx_std::{OpsetDomain, VersionConverter, pipeline::has_opset_domain_nodes};
+use std::collections::{BTreeMap, HashSet};
+
+/// Convert a provider's private candidate to the standard ONNX version it
+/// implements, including control-flow bodies, local overrides and the
+/// functions its nodes call. A per-node provider, whose nodes the host plans
+/// individually, calls this from `optimize_graph`; a provider that compiles
+/// claimed regions converts privately with [`current_opset`] instead. It
+/// ignores the caller's limits on optional rewrites and never leaves a
+/// partially converted candidate. A structurally invalid graph stays untouched
+/// so the host reports its original diagnostic.
+pub fn require_current_opset(graph: &mut Graph, provider: &str) -> Result<()> {
+    if graph.validate().is_err() {
+        return Ok(());
+    }
+    onnx_std::pipeline::require_current_opset(graph).map_err(|source| {
+        OptimizerError::RequiredRewrite {
+            provider: provider.to_owned(),
+            requirement: format!(
+                "the standard ONNX domain at opset {}",
+                OpsetDomain::Standard.latest()
+            ),
+            source: Box::new(source),
+        }
+    })
+}
+
+/// A provider's private copy of a source scope at the current standard opset.
+/// The provider converts here, inside its own claim and compile steps, so the
+/// host never learns which versions it implements.
+pub struct CurrentOpset<'a> {
+    source: &'a Graph,
+    converted: Option<onnx_std::pipeline::CurrentOpset>,
+}
+
+/// Convert a private copy of `source` for `provider`. A structurally invalid
+/// source stays as given so the provider reports its own diagnostic.
+pub fn current_opset<'a>(source: &'a Graph, provider: &str) -> Result<CurrentOpset<'a>> {
+    if source.validate().is_err() {
+        return Ok(CurrentOpset {
+            source,
+            converted: None,
+        });
+    }
+    let mut converted = onnx_std::pipeline::current_opset(source).map_err(|error| {
+        OptimizerError::RequiredRewrite {
+            provider: provider.to_owned(),
+            requirement: format!(
+                "the standard ONNX domain at opset {}",
+                OpsetDomain::Standard.latest()
+            ),
+            source: Box::new(error),
+        }
+    })?;
+    // Helpers start without facts; a static-shape compiler needs them.
+    if let Some(current) = &mut converted
+        && let Ok(refreshed) = onnx_std::pipeline::GraphPipeline::new(&current.graph)
+            .infer_shapes()
+            .and_then(|pipeline| pipeline.finish())
+    {
+        current.graph = refreshed.into_graph();
+    }
+    Ok(CurrentOpset { source, converted })
+}
+
+impl<'a> CurrentOpset<'a> {
+    pub fn graph(&self) -> &Graph {
+        self.converted
+            .as_ref()
+            .map_or(self.source, |converted| &converted.graph)
+    }
+
+    pub fn into_graph(self) -> std::borrow::Cow<'a, Graph> {
+        match self.converted {
+            Some(converted) => std::borrow::Cow::Owned(converted.graph),
+            None => std::borrow::Cow::Borrowed(self.source),
+        }
+    }
+
+    /// Translate claims on [`Self::graph`] to source nodes. A source node is
+    /// claimed only when every node converted from it is claimed, so a claim
+    /// never splits one decomposition between providers.
+    pub fn source_claims(&self, claims: impl IntoIterator<Item = NodeId>) -> Vec<NodeId> {
+        let claimed: HashSet<NodeId> = claims.into_iter().collect();
+        let Some(converted) = &self.converted else {
+            let mut ids: Vec<_> = claimed.into_iter().collect();
+            ids.sort_unstable();
+            return ids;
+        };
+        let mut complete: BTreeMap<NodeId, bool> = BTreeMap::new();
+        for id in converted.graph.nodes().keys() {
+            let origin = converted.origins.get(&id).copied().unwrap_or(id);
+            if self.source.try_node(origin).is_none() {
+                continue;
+            }
+            *complete.entry(origin).or_insert(true) &= claimed.contains(&id);
+        }
+        complete
+            .into_iter()
+            .filter_map(|(id, all)| all.then_some(id))
+            .collect()
+    }
+}
 
 /// Run the shared native pipeline. Providers with different matching needs
 /// can call `upgrade` alone or work directly on the original graph.
 pub fn standard(graph: &mut Graph, ctx: &PassContext, ep: &dyn ExecutionProvider) -> Result<()> {
-    if graph.validate().is_err() {
+    if ctx.required_only() || graph.validate().is_err() {
         return Ok(());
     }
     upgrade(graph, ctx, ep);
+    fold_and_fuse_valid(graph, ctx)
+}
+
+/// Fold and fuse at the authored versions. A provider that converts each node
+/// privately calls this instead of [`standard`].
+pub fn fold_and_fuse(graph: &mut Graph, ctx: &PassContext) -> Result<()> {
+    if ctx.required_only() || graph.validate().is_err() {
+        return Ok(());
+    }
+    fold_and_fuse_valid(graph, ctx)
+}
+
+fn fold_and_fuse_valid(graph: &mut Graph, ctx: &PassContext) -> Result<()> {
     // Leave invalid candidates intact so the host can report the original
     // typed error or try another provider before folding hides a bad operand.
     if nxrt_loader::validate_native_operators(graph).is_err() {
         return Ok(());
     }
-    fold_and_fuse(graph, ctx)
+    run_folding(graph, ctx)
 }
 
-/// Lower a private partition only after conversion, folding and fusion.
-/// Adapters can introduce temporary Constant nodes that the plugin cannot
-/// execute but folding can eliminate. The plugin must admit the complete
+/// Fold and fuse a partition whose standard-domain nodes already execute at
+/// the provider's version. The plugin must admit the complete
 /// final plan, including its boundary. A decline discards every rewrite.
 pub fn standard_for_partition<T>(
     mut graph: Graph,
@@ -33,17 +147,14 @@ pub fn standard_for_partition<T>(
     if graph.validate().is_err() {
         return Ok(None);
     }
-    if !ctx.preserves_opsets() {
-        upgrade_with(&mut graph, "partition", |_, _| true);
-    }
     if nxrt_loader::validate_native_operators(&graph).is_err() {
         return Ok(None);
     }
-    fold_and_fuse(&mut graph, ctx)?;
+    run_folding(&mut graph, ctx)?;
     Ok(lower(&graph))
 }
 
-fn fold_and_fuse(graph: &mut Graph, ctx: &PassContext) -> Result<()> {
+fn run_folding(graph: &mut Graph, ctx: &PassContext) -> Result<()> {
     let passes = if ctx.folding_only() {
         nxrt_optimizer::default_passes()
     } else {
@@ -140,5 +251,34 @@ fn upgrade_with(
                 "provider declined converted ONNX graph, keeping source opset"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ir::{DataType, Node, static_shape};
+
+    #[test]
+    fn source_claims_never_split_a_decomposition() {
+        let mut g = Graph::new();
+        g.set_opset_import("", 11);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([2, 3, 4]));
+        g.add_input(x);
+        let y = g.create_named_value("y", DataType::Float32, static_shape([2, 3, 4]));
+        let z = g.create_named_value("z", DataType::Float32, static_shape([2, 3, 4]));
+        let softmax = g.insert_node(Node::new(NodeId(0), "Softmax", vec![Some(x)], vec![y]));
+        let relu = g.insert_node(Node::new(NodeId(0), "Relu", vec![Some(y)], vec![z]));
+        g.add_output(z);
+
+        let current = current_opset(&g, "test").unwrap();
+        assert_eq!(current.graph().opset_import(""), Some(29));
+        let ids: Vec<_> = current.graph().nodes().keys().collect();
+        assert!(ids.len() > 2, "legacy Softmax decomposes into helpers");
+        assert_eq!(current.source_claims(ids.clone()), vec![softmax, relu]);
+        let partial = ids.iter().copied().filter(|id| *id != relu).skip(1);
+        assert!(current.source_claims(partial).is_empty());
+        assert_eq!(current.source_claims([relu]), vec![relu]);
+        assert_eq!(g.opset_import(""), Some(11));
     }
 }

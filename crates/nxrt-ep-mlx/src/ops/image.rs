@@ -1,7 +1,7 @@
 //! Host-computed ai.onnx ImageDecoder.
 
 use crate::engine::{MlxError, NodeDesc, TranslationContext};
-use crate::registry::{ClaimResult, K_ANY_OPSET, NodeView, OpRegistration, OpRegistry};
+use crate::registry::{ClaimResult, NodeView, OpRegistration, OpRegistry};
 use crate::sys::{mlx, ort};
 use crate::{deny, require};
 use nxrt_ir::image_decoder::PixelFormat;
@@ -94,10 +94,8 @@ fn image_decoder_claim(node: &NodeView) -> ClaimResult {
 pub fn register(registry: &mut OpRegistry) {
     registry.register_shapeless(OpRegistration {
         semantic_state: crate::registry::SemanticState::Unknown,
-        domain: "",
+        domain: crate::registry::OpDomain::Onnx,
         op_type: "ImageDecoder",
-        min_opset: 20,
-        max_opset: K_ANY_OPSET,
         handler: image_decoder_op,
         claim: image_decoder_claim,
     });

@@ -132,6 +132,51 @@ fn indexed_kv_keeps_unwritten_rows_and_cross_attention_never_writes() {
 }
 
 #[test]
+fn indexed_kv_physical_positions_keep_unwritten_slots_and_lineage() -> Result<()> {
+    let mut g = builder();
+    let spec = KvSpec {
+        capacity: nz(4),
+        ..spec()
+    };
+    let cache = g.indexed_kv_input("fixed", 3, spec, StateAliasing::Permitted)?;
+    let mut other = builder();
+    let foreign = other.indexed_kv_input("fixed", 3, spec, StateAliasing::Permitted)?;
+    let shape = vec![1.into(), 1.into(), 2.into(), 1.into()];
+    let key = g.input("key", DataType::Float32, shape.clone())?;
+    let value = g.input("value", DataType::Float32, shape)?;
+    let positions = g.input("positions", DataType::Int64, vec![1.into(), 2.into()])?;
+    let mut op = g.ops();
+    assert!(
+        op.kv_indexed_update_positions(&foreign, &key, &value, &positions)
+            .unwrap_err()
+            .to_string()
+            .contains("different graph")
+    );
+    let next = op.kv_indexed_update_positions(&cache, &key, &value, &positions)?;
+    g.kv_output(&cache, &next)?;
+    let component = g.finish_component()?;
+    assert_eq!(
+        component.state_groups()[0].aliasing,
+        StateAliasing::Permitted
+    );
+    let outputs = session(component.into_parts().0)
+        .run(&[
+            ("past_state.3.key", &float(&[1, 1, 4, 1], &[1., 2., 3., 4.])),
+            (
+                "past_state.3.value",
+                &float(&[1, 1, 4, 1], &[5., 6., 7., 8.]),
+            ),
+            ("key", &float(&[1, 1, 2, 1], &[9., 10.])),
+            ("value", &float(&[1, 1, 2, 1], &[11., 12.])),
+            ("positions", &int(&[1, 2], &[3, 0])),
+        ])
+        .unwrap();
+    assert_eq!(outputs[0].to_vec_f32(), [10., 2., 3., 9.]);
+    assert_eq!(outputs[1].to_vec_f32(), [12., 6., 7., 11.]);
+    Ok(())
+}
+
+#[test]
 fn audio_convolution_and_linear_recurrence_match_chronological_oracle() {
     let taps = [2., 3.];
     for module in [false, true] {

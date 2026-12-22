@@ -1,15 +1,17 @@
 //! Portable operations over values already bound in the caller's graph.
 
 mod activation;
+mod attention;
 mod conv;
 
 pub use activation::{ActivationOps, GeluApproximation, gelu, silu};
+pub use attention::{SdpaLayout, SdpaOps, SdpaOptions, SdpaScale, sdpa};
 pub use conv::{ConvGeometry, ConvOps, conv};
 
 use std::borrow::Cow;
 
 use nxrt_ir::{
-    Attribute, DataType,
+    Attribute, DataType, Dim, TensorData,
     gemm::{GemmAxes, bias_broadcasts},
 };
 use nxrt_shape_inference::{DimExpr, TypeInfo};
@@ -331,6 +333,26 @@ impl RmsNormOps for OpBuilder<'_> {
     ) -> Result<Value> {
         self.op(operator, &[input.into(), scale.into()], attributes)
     }
+}
+
+pub(crate) fn rms_norm_inline_scale(
+    op: &mut OpBuilder<'_>,
+    input: &Value,
+    scale: &TensorData,
+    epsilon: f32,
+) -> Result<Value> {
+    let shape: Vec<_> = scale
+        .dims
+        .iter()
+        .map(|&dim| DimExpr::from(Dim::Static(dim)))
+        .collect();
+    let (operator, attributes) = rms_norm_node(
+        op.rms_norm_shape(input)?.as_deref(),
+        Some(&shape),
+        -1,
+        epsilon,
+    )?;
+    op.op(operator, &[input.into(), Input::Tensor(scale)], &attributes)
 }
 
 pub(crate) fn unit_rms_norm(op: &mut OpBuilder<'_>, input: &Value, epsilon: f32) -> Result<Value> {

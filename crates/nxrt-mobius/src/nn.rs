@@ -792,8 +792,8 @@ pub use compression_boundaries::{
 mod indexed_sparse_attention;
 pub(crate) mod sparse_mask;
 pub use indexed_sparse_attention::{
-    IndexedSparseAttention, IndexedSparseAttentionConfig, IndexedSparseAttentionInputs,
-    IndexedSparseAttentionOutputs,
+    IndexedAttentionCache, IndexedSparseAttention, IndexedSparseAttentionConfig,
+    IndexedSparseAttentionInputs, IndexedSparseAttentionOutputs,
 };
 
 mod attention_window;
