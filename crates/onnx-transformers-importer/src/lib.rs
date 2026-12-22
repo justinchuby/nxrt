@@ -1,4 +1,4 @@
-//! A local, data-only Transformers frontend for supported dense causal decoders.
+//! A local, data-only Transformers frontend for supported causal decoders.
 mod config;
 mod resolver;
 
@@ -19,9 +19,13 @@ use nxrt_mobius::{
             DenseDefinition, DenseLayerDefinition, DenseWeights, FeedForwardWeights,
             FinishDefinition, GateUpWeights, NormalizationKind, NormalizationWeights,
             PositionEncoding, QkvWeights, QueryKeyNorm, ResidualKind, RotaryFactors, RotaryLayout,
+            RoutedCustomWeights,
         },
     },
-    nn::Activation,
+    nn::{
+        Activation, ExpertActivation, ExpertWeightPlacement, RouterScore, Routing,
+        SelectedNormalization,
+    },
 };
 use serde::{
     Deserialize, Deserializer,
@@ -145,8 +149,9 @@ fn import_checkpoint_impl(
             )
         })?;
     let definition = resolve.definition(&bytes, &source)?;
-    let resolved = dense::resolve(definition, 512, 16_384)
-        .context("resolve Mobius dense roles; check the original config and parameter geometry")?;
+    let resolved = dense::resolve(definition, 512, 16_384).context(
+        "resolve Mobius decoder roles; check the original config and parameter geometry",
+    )?;
     let module = dense::DenseDecoder::new(resolved, options.graph_limits.max_inline_bytes)
         .context("construct Mobius dense decoder within the graph limits")?;
     let mut model = dense::CausalLMTask {
@@ -156,14 +161,14 @@ fn import_checkpoint_impl(
         },
     }
     .build(&module, options.graph_limits)
-    .context("build the portable dense graph; check geometry and graph limits")?;
+    .context("build the portable decoder graph; check geometry and graph limits")?;
     let (graph, weights) = bind_graph_keyed_weights(
         model.graph,
         &source.keyed_files(),
         Some(admission),
         &Default::default(),
     )
-    .context("bind dense graph initializers to the original SafeTensors mappings")?;
+    .context("bind decoder initializers to the original SafeTensors mappings")?;
     model.graph = graph;
     Ok(ImportedCheckpoint { model, weights })
 }
@@ -325,6 +330,72 @@ fn definition(
         } else {
             QueryKeyNorm::None
         };
+        let feed_forward = if let Some(experts) = &geometry.experts {
+            let gate_up = path("mlp.experts.gate_up_proj");
+            let width = intermediate.checked_mul(2).context(
+                "Mixtral intermediate_size overflows the gate/up bank width; restore the original expert geometry",
+            )?;
+            if roles
+                .source
+                .contains_key(path("block_sparse_moe.gate.weight").as_str())
+            {
+                anyhow::bail!(
+                    "Mixtral layer {i} uses the legacy per-expert layout; supply the current grouped SafeTensors layout with original {gate_up}"
+                );
+            }
+            FeedForwardWeights::RoutedCustom(Box::new(RoutedCustomWeights {
+                router: roles.linear(&path("mlp.gate"), experts.count, hidden, false)?,
+                gate: None,
+                gate_bias: None,
+                gate_up_fused: true,
+                up: roles.take(&gate_up, &[experts.count, width, hidden])?,
+                up_bias: None,
+                down: roles.take(
+                    &path("mlp.experts.down_proj"),
+                    &[experts.count, hidden, intermediate],
+                )?,
+                down_bias: None,
+                experts: experts.count,
+                routing: Routing {
+                    selected: experts.selected,
+                    normalization: SelectedNormalization::Sum {
+                        floor: f32::MIN_POSITIVE,
+                    },
+                    output_scale: 1.,
+                },
+                score: RouterScore::Softmax,
+                selection_bias: None,
+                group_routing: None,
+                weight_placement: ExpertWeightPlacement::Output,
+                activation: ExpertActivation::Gated(Activation::Silu),
+                shared: None,
+                latent_down: None,
+                latent_up: None,
+            }))
+        } else {
+            FeedForwardWeights::Gated {
+                gate_up: GateUpWeights::Separate {
+                    gate: roles.linear(
+                        &path("mlp.gate_proj"),
+                        intermediate,
+                        hidden,
+                        geometry.mlp_bias,
+                    )?,
+                    up: roles.linear(
+                        &path("mlp.up_proj"),
+                        intermediate,
+                        hidden,
+                        geometry.mlp_bias,
+                    )?,
+                },
+                down: roles.linear(
+                    &path("mlp.down_proj"),
+                    hidden,
+                    intermediate,
+                    geometry.mlp_bias,
+                )?,
+            }
+        };
         layers.push(DenseLayerDefinition {
             residual: ResidualKind::Sequential,
             attention: AttentionDefinition::Causal(Box::new(CausalAttentionDefinition {
@@ -353,28 +424,7 @@ fn definition(
                 declared_value_width: Some(geometry.head_dim),
             })),
             finish: FinishDefinition::FeedForward {
-                weights: Box::new(FeedForwardWeights::Gated {
-                    gate_up: GateUpWeights::Separate {
-                        gate: roles.linear(
-                            &path("mlp.gate_proj"),
-                            intermediate,
-                            hidden,
-                            geometry.mlp_bias,
-                        )?,
-                        up: roles.linear(
-                            &path("mlp.up_proj"),
-                            intermediate,
-                            hidden,
-                            geometry.mlp_bias,
-                        )?,
-                    },
-                    down: roles.linear(
-                        &path("mlp.down_proj"),
-                        hidden,
-                        intermediate,
-                        geometry.mlp_bias,
-                    )?,
-                }),
+                weights: Box::new(feed_forward),
                 norm: Some(roles.norm(&key("post_attention_layernorm"), hidden)?),
                 post_norm: None,
                 declared_width: Some(intermediate),
@@ -383,7 +433,7 @@ fn definition(
     }
     if let Some(key) = roles.source.keys().next() {
         anyhow::bail!(
-            "unexpected checkpoint tensor {key:?}; restore the exact declared dense architecture without extra layers, projection biases, aliases, rotary factors, or quantization tensors"
+            "unexpected checkpoint tensor {key:?}; restore the exact declared architecture without extra layers, projection biases, aliases, rotary factors, or quantization tensors"
         );
     }
     Ok(DenseDefinition {

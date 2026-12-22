@@ -1,7 +1,7 @@
 # onnx-transformers-importer
 
 Build a portable ONNX opset-29 decoder from a **local** Transformers
-`GraniteForCausalLM`, `LlamaForCausalLM`, `MistralForCausalLM`,
+`GraniteForCausalLM`, `LlamaForCausalLM`, `MistralForCausalLM`, `MixtralForCausalLM`,
 `Qwen2ForCausalLM` (including Qwen2.5), or `Qwen3ForCausalLM`
 checkpoint. Supply `config.json` and exactly one of
 `model.safetensors` or `model.safetensors.index.json` with its original shards.
@@ -18,7 +18,7 @@ let graph = imported.model.graph;
 let weights = imported.weights; // Keep with the graph; owns the original byte windows.
 ```
 
-These profiles require a dense SiLU-gated MLP, RMSNorm, causal attention
+These profiles require a SiLU-gated MLP, RMSNorm, causal attention
 (including GQA), and unscaled full-head split-half RoPE. Llama and Mistral
 attention are bias-free. Qwen2 retains its Q/K/V biases; Qwen3 requires an explicit `head_dim`,
 retains the declared attention biases, and normalizes Q and K per head before RoPE.
@@ -29,6 +29,10 @@ or `null` for full attention. Qwen can mix full and sliding attention with
 Granite retains declared attention and MLP biases. Its embedding and residual
 multipliers, attention score scale, and inverse logits divisor are represented
 in the shared graph.
+Mixtral uses the current Transformers grouped expert layout: `mlp.gate.weight`,
+`mlp.experts.gate_up_proj`, and `mlp.experts.down_proj` in each layer. It keeps
+these byte ranges intact and exports top-k routing with standard ONNX. The
+legacy per-expert layout and auxiliary router-logit outputs are not admitted.
 Projections retain Transformers' `[output, input]` rows even for square matrices;
 GGUF's adjacent-pair Q/K basis is not used. The model uses the same Mobius dense
 decoder as GGUF. It has `input_ids`, `position_ids` and append-only logical K/V
@@ -46,4 +50,4 @@ Untied checkpoints require the head as an independent key.
 
 Unsupported config or tensor fields fail closed. This frontend does not fetch
 from the Hub, run custom model code, load tokenizers, or support scaled RoPE,
-quantization, adapters, or MoE and multimodal variants.
+quantization, adapters, multimodal variants, or unlisted architectures.

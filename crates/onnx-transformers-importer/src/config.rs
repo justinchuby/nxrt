@@ -7,6 +7,7 @@ pub(crate) enum Architecture {
     Granite,
     Llama,
     Mistral,
+    Mixtral,
     Qwen2,
     Qwen3,
 }
@@ -17,6 +18,7 @@ impl Architecture {
             "granite" => Some(Self::Granite),
             "llama" => Some(Self::Llama),
             "mistral" => Some(Self::Mistral),
+            "mixtral" => Some(Self::Mixtral),
             "qwen2" => Some(Self::Qwen2),
             "qwen3" => Some(Self::Qwen3),
             _ => None,
@@ -28,6 +30,7 @@ impl Architecture {
             Self::Granite => "GraniteForCausalLM",
             Self::Llama => "LlamaForCausalLM",
             Self::Mistral => "MistralForCausalLM",
+            Self::Mixtral => "MixtralForCausalLM",
             Self::Qwen2 => "Qwen2ForCausalLM",
             Self::Qwen3 => "Qwen3ForCausalLM",
         }
@@ -65,6 +68,11 @@ pub(crate) struct Config {
     residual_multiplier: Option<f32>,
     logits_scaling: Option<f32>,
     attention_multiplier: Option<f32>,
+    num_local_experts: Option<usize>,
+    num_experts_per_tok: Option<usize>,
+    output_router_logits: Option<bool>,
+    router_aux_loss_coef: Option<f32>,
+    router_jitter_noise: Option<f32>,
     #[serde(default)]
     mlp_bias: bool,
     #[serde(default)]
@@ -113,6 +121,12 @@ pub(crate) struct Geometry {
     pub mlp_bias: bool,
     pub layer_windows: Vec<Option<usize>>,
     pub gains: Gains,
+    pub experts: Option<Experts>,
+}
+
+pub(crate) struct Experts {
+    pub count: usize,
+    pub selected: usize,
 }
 
 pub(crate) struct Gains {
@@ -123,6 +137,32 @@ pub(crate) struct Gains {
 }
 
 impl Config {
+    fn experts(&self, architecture: Architecture) -> Result<Option<Experts>> {
+        if !matches!(architecture, Architecture::Mixtral) {
+            ensure!(
+                self.num_local_experts.is_none()
+                    && self.num_experts_per_tok.is_none()
+                    && self.output_router_logits.is_none()
+                    && self.router_aux_loss_coef.is_none()
+                    && self.router_jitter_noise.is_none(),
+                "expert/router fields are unsupported for {}; restore a dense config without expert settings",
+                architecture.class()
+            );
+            return Ok(None);
+        }
+        ensure!(
+            !self.output_router_logits.unwrap_or(false),
+            "output_router_logits=true is unsupported for the Mixtral inference signature; request logits and KV only"
+        );
+        let count = self.num_local_experts.unwrap_or(8);
+        let selected = self.num_experts_per_tok.unwrap_or(2);
+        ensure!(
+            selected > 0 && selected <= count && i64::try_from(count).is_ok(),
+            "Mixtral num_experts_per_tok={selected} must be positive and at most num_local_experts={count}; restore the original router geometry"
+        );
+        Ok(Some(Experts { count, selected }))
+    }
+
     fn gains(&self, architecture: Architecture) -> Result<Gains> {
         let fields = [
             ("embedding_multiplier", self.embedding_multiplier),
@@ -179,18 +219,22 @@ impl Config {
                 );
                 Ok(vec![None; self.num_hidden_layers])
             }
-            Architecture::Mistral => {
+            Architecture::Mistral | Architecture::Mixtral => {
                 ensure!(
                     self.use_sliding_window.is_none()
                         && self.max_window_layers.is_none()
                         && self.layer_types.is_none(),
-                    "MistralForCausalLM expects one sliding_window for all layers, not a layer schedule; use the original Mistral config"
+                    "{class} expects one sliding_window for all layers, not a layer schedule; use the original config"
                 );
-                let width = self.sliding_window.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "sliding_window is missing for {class}; declare the original window width or null for full attention"
-                    )
-                })?;
+                let width = if matches!(architecture, Architecture::Mistral) {
+                    self.sliding_window.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "sliding_window is missing for {class}; declare the original window width or null for full attention"
+                        )
+                    })?
+                } else {
+                    configured_window
+                };
                 Ok(vec![width.map(window).transpose()?; self.num_hidden_layers])
             }
             Architecture::Qwen2 | Architecture::Qwen3 => {
@@ -249,7 +293,7 @@ impl Config {
         let all_attention_bias = self.attention_bias.unwrap_or(false);
         let (qkv_bias, output_bias, qk_norm) = match architecture {
             Architecture::Granite => (all_attention_bias, all_attention_bias, false),
-            Architecture::Llama | Architecture::Mistral => {
+            Architecture::Llama | Architecture::Mistral | Architecture::Mixtral => {
                 ensure!(
                     !all_attention_bias,
                     "attention_bias=true is unsupported; supply a bias-free {class} attention checkpoint"
@@ -313,7 +357,7 @@ impl Config {
             self.num_hidden_layers
         );
         let kv_heads = self.num_key_value_heads.unwrap_or(match architecture {
-            Architecture::Mistral => 8,
+            Architecture::Mistral | Architecture::Mixtral => 8,
             _ => self.num_attention_heads,
         });
         ensure!(
@@ -375,6 +419,7 @@ impl Config {
             mlp_bias: self.mlp_bias,
             layer_windows: self.layer_windows(architecture)?,
             gains: self.gains(architecture)?,
+            experts: self.experts(architecture)?,
         })
     }
 

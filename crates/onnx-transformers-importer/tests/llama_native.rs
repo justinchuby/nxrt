@@ -125,6 +125,53 @@ mod oracle {
         fixture
     }
 
+    pub fn mixtral() -> Fixture {
+        let mut fixture = super::fixture();
+        fixture.rotary_split_half = true;
+        fixture.routed_experts = Some((3, 2));
+        let hidden = fixture.hidden;
+        let intermediate = 2 * hidden;
+        for layer in 0..super::LAYERS {
+            let stem = format!("blk.{layer}");
+            fixture.wire.retain(|(name, ..)| {
+                !["ffn_gate", "ffn_up", "ffn_down"]
+                    .iter()
+                    .any(|role| *name == format!("{stem}.{role}.weight"))
+            });
+            let gate = format!("{stem}.ffn_gate_exps.weight");
+            let up = format!("{stem}.ffn_up_exps.weight");
+            fixture.add(format!("{stem}.ffn_gate_inp.weight"), &[3, hidden], false);
+            fixture.add(gate.clone(), &[3, intermediate, hidden], false);
+            fixture.add(up.clone(), &[3, intermediate, hidden], false);
+            fixture.add(
+                format!("{stem}.ffn_down_exps.weight"),
+                &[3, hidden, intermediate],
+                false,
+            );
+            let block = intermediate * hidden;
+            let stacked = fixture.weights[&gate]
+                .chunks_exact(block)
+                .zip(fixture.weights[&up].chunks_exact(block))
+                .flat_map(|(gate, up)| gate.iter().chain(up).copied())
+                .collect::<Vec<_>>();
+            let bank = format!("{stem}.ffn_gate_up_exps.weight");
+            fixture.wire.push((
+                bank.clone(),
+                0,
+                vec![3, (2 * intermediate) as u64, hidden as u64],
+                stacked
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect(),
+            ));
+            fixture.weights.insert(bank, stacked);
+            fixture
+                .wire
+                .retain(|(name, ..)| *name != gate && *name != up);
+        }
+        fixture
+    }
+
     const HEAD: usize = super::HEAD;
 }
 
@@ -203,6 +250,15 @@ fn qwen_config(qwen3: bool, qwen3_bias: bool) -> Value {
     config
 }
 
+fn mixtral_config() -> Value {
+    let mut config = config();
+    config["model_type"] = json!("mixtral");
+    config["architectures"] = json!(["MixtralForCausalLM"]);
+    config["num_local_experts"] = json!(3);
+    config["num_experts_per_tok"] = json!(2);
+    config
+}
+
 fn fixture() -> oracle::Fixture {
     let mut fixture = oracle::Fixture::new(HIDDEN, vec![HEAD; LAYERS]);
     for (name, _, _, bytes) in &mut fixture.wire {
@@ -232,6 +288,13 @@ fn hf_key(gguf: &str) -> String {
         "output_norm.weight" => "model.norm.weight".into(),
         name => {
             let fields: Vec<_> = name.split('.').collect();
+            if let Some(role) = match fields[2] {
+                "ffn_gate_up_exps" => Some("mlp.experts.gate_up_proj"),
+                "ffn_down_exps" => Some("mlp.experts.down_proj"),
+                _ => None,
+            } {
+                return format!("model.layers.{}.{role}", fields[1]);
+            }
             let role = match fields[2] {
                 "attn_norm" => "input_layernorm",
                 "attn_q" => "self_attn.q_proj",
@@ -244,6 +307,7 @@ fn hf_key(gguf: &str) -> String {
                 "ffn_gate" => "mlp.gate_proj",
                 "ffn_up" => "mlp.up_proj",
                 "ffn_down" => "mlp.down_proj",
+                "ffn_gate_inp" => "mlp.gate",
                 other => panic!("unexpected fixture role {other}"),
             };
             format!("model.layers.{}.{role}.{}", fields[1], fields[3])
@@ -1099,6 +1163,65 @@ fn rejects_invalid_or_misplaced_granite_scaling() {
         write_config(root.path(), &invalid);
         reject(root.path(), "finite Float32 reciprocal");
     }
+}
+
+#[test]
+fn mixtral_grouped_expert_weights_match_scalar_top_k_routing() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = oracle::mixtral();
+    let tensors = hf_tensors(&fixture, false, "F32");
+    let windows = write_checkpoint(root.path(), &mixtral_config(), &tensors, true);
+    let admission = Arc::new(Admission::default());
+    let imported = import(root.path(), admission.clone());
+    assert_original(&imported, &tensors, &windows, &admission, 2, false);
+    let graph = imported.model.graph;
+    assert_eq!(graph.opset_import(""), Some(29));
+    assert!(
+        graph
+            .nodes()
+            .iter()
+            .all(|(_, node)| node.is_default_domain())
+    );
+    assert_eq!(
+        graph
+            .nodes()
+            .iter()
+            .filter(|(_, node)| node.op_type == "TopK")
+            .count(),
+        LAYERS,
+    );
+    for optimization in ["none", "all"] {
+        check_trace(
+            graph.clone(),
+            imported.weights.clone(),
+            optimization,
+            &fixture,
+            false,
+        );
+    }
+}
+
+#[test]
+fn mixtral_rejects_bad_routing_geometry_and_legacy_weight_layout() {
+    let root = tempfile::tempdir().unwrap();
+    let config = mixtral_config();
+    let mut invalid = config.clone();
+    invalid["num_experts_per_tok"] = json!(4);
+    write_config(root.path(), &invalid);
+    reject(root.path(), "num_experts_per_tok=4");
+    invalid = config.clone();
+    invalid["output_router_logits"] = json!(true);
+    write_config(root.path(), &invalid);
+    reject(root.path(), "output_router_logits=true");
+
+    let mut tensors = hf_tensors(&oracle::mixtral(), false, "F32");
+    let router = tensors
+        .iter_mut()
+        .find(|tensor| tensor.name == "model.layers.0.mlp.gate.weight")
+        .unwrap();
+    router.name = "model.layers.0.block_sparse_moe.gate.weight".into();
+    write_checkpoint(root.path(), &config, &tensors, false);
+    reject(root.path(), "legacy per-expert layout");
 }
 
 #[test]
