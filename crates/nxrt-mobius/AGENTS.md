@@ -6,13 +6,14 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Proposal head graph options and default port names. Signature inspection consumes graph I/O directly. Keep executor state in nxrt-decode.
 - MTP and EAGLE-3 graph recognition, target hidden-output precedence, port binding, cache geometry and model-specific translation into generic speculative contracts. Read typed IR port declarations without constructing a session.
 - Typed ONNX opset-29 model graph construction, architecture recipes, and GGUF-to-ONNX frontend lowering into `Graph` + `InferenceMetadata`.
+- Source-neutral functional model operations over values in the caller's graph, including dense Linear. Frontends own source argument interpretation and compute casts; modules own parameter binding and clipping.
 - Declaring explicit `StateAliasing` on fixed-capacity KV groups emitted into `InferenceMetadata` (checked by `.github/scripts/verify_hotpath_invariants.py`).
 
 ## Does not own
 - Inference execution, decode loops, KV scheduling, EP kernels, or emitting `com.microsoft` ops (Rule 2).
 
 ## Dependency boundary
-- Model-graph builder/importer; production dependencies flow downward to `nxrt-ir`, `nxrt-loader`, `nxrt-shape-inference`, and `nxrt-metadata`. Must not add production dependencies on `nxrt-session` or EPs (`[dev-dependencies]` may use them for end-to-end tests).
+- Model-graph builder/importer; production dependencies flow downward to `nxrt-ir`, `nxrt-loader`, `nxrt-shape-inference`, and `nxrt-metadata`. Must not add production dependencies on frontend importers (including `onnx-torch-importer`), `nxrt-session`, or EPs (`[dev-dependencies]` may use sessions and EPs for end-to-end tests).
 
 For GGUF speculative companions, keep model pairing and hidden-layer selection
 in `gguf::speculative`. EAGLE-3 projection order, vocabulary mapping and

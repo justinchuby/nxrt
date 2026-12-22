@@ -396,6 +396,267 @@ fn dense_linear_opset29_preserves_parameters_and_native_results() {
     }
 }
 
+fn projection_fixture(
+    target: &str,
+    args: &[Value],
+    input_meta: &[(&str, Value)],
+    output_meta: Value,
+) -> Vec<u8> {
+    let tensor = |name| json!({"as_tensor":{"name":name}});
+    let inputs: Vec<_> = input_meta.iter().map(|(name, _)| tensor(*name)).collect();
+    let specs: Vec<_> = inputs
+        .iter()
+        .map(|arg| json!({"user_input":{"arg":arg}}))
+        .collect();
+    let mut meta: serde_json::Map<_, _> = input_meta
+        .iter()
+        .cloned()
+        .map(|(name, meta)| (name.to_owned(), meta))
+        .collect();
+    meta.insert("out".into(), output_meta);
+    let ep = wrap_ep(
+        json!({
+            "inputs": inputs, "outputs": [tensor("out")],
+            "nodes": [{
+                "target": target, "inputs": args, "outputs": [tensor("out")],
+                "metadata": {}, "name": "projection"
+            }],
+            "tensor_values": meta, "sym_int_values": {}, "sym_bool_values": {},
+        }),
+        json!({
+            "input_specs": specs,
+            "output_specs": [{"user_output":{"arg":tensor("out")}}],
+        }),
+        Some(input_meta.iter().map(|(name, _)| *name).collect()),
+    );
+    let mut fixture = Pt2FixtureBuilder::new("package/");
+    fixture.add_model("model", &ep, &json!({"config":{}}), &json!({"config":{}}));
+    fixture.build()
+}
+
+fn projection_arg(name: &str, value: &str) -> Value {
+    json!({"name":name,"arg":{"as_tensor":{"name":value}},"kind":1})
+}
+
+fn f16_input(shape: &[usize], values: &[f32]) -> Tensor {
+    let bytes: Vec<_> = values
+        .iter()
+        .flat_map(|&v| half::f16::from_f32(v).to_bits().to_ne_bytes())
+        .collect();
+    Tensor::from_raw(DataType::Float16, shape.to_vec(), &bytes).unwrap()
+}
+
+#[test]
+fn dense_linear_symbolic_runtime_weights_widen_before_projection_and_bias_add() {
+    let symbolic = |meta: &mut Value, axis, name| {
+        meta["sizes"][axis] = json!({"as_expr":{"expr_str":format!("Symbol('{name}')")}});
+    };
+    let mut x = dense_meta(7, &[1, 1, 3]);
+    let mut w = dense_meta(6, &[2, 3]);
+    let mut b = dense_meta(6, &[2]);
+    let mut out = dense_meta(7, &[1, 1, 2]);
+    symbolic(&mut x, 1usize, "sequence");
+    symbolic(&mut x, 2usize, "features");
+    symbolic(&mut w, 0usize, "outputs");
+    symbolic(&mut w, 1usize, "features");
+    symbolic(&mut b, 0usize, "outputs");
+    symbolic(&mut out, 1usize, "sequence");
+    symbolic(&mut out, 2usize, "outputs");
+    let pt2 = projection_fixture(
+        "torch.ops.aten.linear.default",
+        &[
+            projection_arg("input", "x"),
+            projection_arg("weight", "w"),
+            projection_arg("bias", "b"),
+        ],
+        &[("x", x), ("w", w), ("b", b)],
+        out,
+    );
+    let imported = import_pt2_bytes(
+        &pt2,
+        &ImportOptions {
+            optimize: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let graph = &imported.graph;
+    let &[xid, wid, bid] = graph.inputs() else {
+        panic!("expected runtime x, w and b")
+    };
+    let y = graph.value(graph.outputs()[0]);
+    assert_eq!(
+        y.shape(),
+        [
+            graph.value(xid).shape()[0],
+            graph.value(xid).shape()[1],
+            graph.value(wid).shape()[0],
+        ]
+    );
+    assert!(graph.initializers().is_empty());
+    assert_eq!(graph.nodes().len(), 4);
+    let add = graph.node(y.producer().unwrap());
+    assert_eq!(add.op_type, "Add");
+    let &[Some(projected), Some(bias)] = add.inputs() else {
+        panic!("expected separate Add")
+    };
+    let gemm = graph.node(graph.value(projected).producer().unwrap());
+    assert_eq!(nxrt_ir::gemm::projection_trans_b(graph, gemm), Some(true));
+    let &[Some(input), Some(weight)] = gemm.inputs() else {
+        panic!("expected bias-free Gemm")
+    };
+    assert_eq!(input, xid);
+    for (cast, original) in [(weight, wid), (bias, bid)] {
+        let value = graph.value(cast);
+        assert_eq!(value.dtype(), DataType::Float32);
+        let cast = graph.node(value.producer().unwrap());
+        assert_eq!(cast.op_type, "Cast");
+        assert_eq!(cast.inputs(), [Some(original)]);
+        assert_eq!(graph.value(original).dtype(), DataType::Float16);
+    }
+
+    let mut session = native_cpu_session(imported);
+    let x = Tensor::from_f32(&[1, 2, 3], &[1., 2., 3., -1., -2., -3.]).unwrap();
+    let w = f16_input(&[2, 3], &[1., 2., 3., 4., 5., 6.]);
+    let b = f16_input(&[2], &[0.5, -1.5]);
+    let result = session.run(&[("x", &x), ("w", &w), ("b", &b)]).unwrap();
+    assert_eq!(result[0].shape, [1, 2, 2]);
+    assert_eq!(result[0].to_vec_f32(), [14.5, 30.5, -13.5, -33.5]);
+}
+
+#[test]
+fn dense_linear_keeps_half_precision_rounding_before_bias() {
+    let pt2 = projection_fixture(
+        "torch.ops.aten.linear.default",
+        &[
+            projection_arg("input", "x"),
+            projection_arg("weight", "w"),
+            projection_arg("bias", "b"),
+        ],
+        &[
+            ("x", dense_meta(6, &[1, 2])),
+            ("w", dense_meta(6, &[1, 2])),
+            ("b", dense_meta(6, &[])),
+        ],
+        dense_meta(6, &[1, 1]),
+    );
+    let x = f16_input(&[1, 2], &[1., 1.]);
+    let w = f16_input(&[1, 2], &[1., 1. / 2048.]);
+    let b = f16_input(&[], &[-1.]);
+    for (optimize, session_optimization) in [(false, "none"), (true, "all")] {
+        let imported = import_pt2_bytes(
+            &pt2,
+            &ImportOptions {
+                optimize,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut session = InferenceSession::builder()
+            .model_graph(imported.graph, imported.weights)
+            .device(DevicePreference::Cpu)
+            .option("optimization", session_optimization)
+            .build()
+            .unwrap();
+        let result = session.run(&[("x", &x), ("w", &w), ("b", &b)]).unwrap();
+        // Gemm rounds the tie to 1 before Add subtracts 1. An epilogue
+        // that instead added bias to the wide accumulation would return 2^-11.
+        assert_eq!(result[0].dtype, DataType::Float16);
+        assert_eq!(result[0].as_bytes(), [0, 0]);
+    }
+}
+
+#[test]
+fn dense_linear_refuses_non_equivalent_source_operands() {
+    for (x, w, b, message) in [
+        (
+            dense_meta(7, &[3]),
+            dense_meta(7, &[3]),
+            None,
+            "weight has rank 1",
+        ),
+        (
+            dense_meta(7, &[3]),
+            dense_meta(7, &[1, 2, 3]),
+            None,
+            "weight has rank 3",
+        ),
+        (
+            dense_meta(10, &[3]),
+            dense_meta(10, &[2, 3]),
+            None,
+            "complex Linear",
+        ),
+        (
+            dense_meta(6, &[3]),
+            dense_meta(7, &[2, 3]),
+            None,
+            "implicit lossy cast",
+        ),
+        (
+            dense_meta(7, &[3]),
+            dense_meta(7, &[1, 3]),
+            Some(dense_meta(7, &[2])),
+            "without expanding",
+        ),
+    ] {
+        let mut args = vec![projection_arg("input", "x"), projection_arg("weight", "w")];
+        let mut meta = vec![("x", x), ("w", w)];
+        if let Some(b) = b {
+            args.push(projection_arg("bias", "b"));
+            meta.push(("b", b));
+        }
+        let pt2 = projection_fixture(
+            "torch.ops.aten.linear.default",
+            &args,
+            &meta,
+            dense_meta(7, &[2]),
+        );
+        let error = import_pt2_bytes(&pt2, &ImportOptions::default())
+            .err()
+            .expect("non-equivalent operand must fail");
+        let error = error.to_string();
+        assert!(
+            error.contains("aten.linear.default") && error.contains(message),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn dense_linear_does_not_absorb_scaled_addmm() {
+    let pt2 = projection_fixture(
+        "torch.ops.aten.addmm.default",
+        &[
+            projection_arg("input", "b"),
+            projection_arg("mat1", "x"),
+            projection_arg("mat2", "w"),
+            json!({"name":"beta","arg":{"as_float":0.5},"kind":1}),
+            json!({"name":"alpha","arg":{"as_float":2.0},"kind":1}),
+        ],
+        &[
+            ("x", dense_meta(7, &[1, 3])),
+            ("w", dense_meta(7, &[3, 2])),
+            ("b", dense_meta(7, &[2])),
+        ],
+        dense_meta(7, &[1, 2]),
+    );
+    let imported = import_pt2_bytes(
+        &pt2,
+        &ImportOptions {
+            optimize: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let graph = &imported.graph;
+    let node = graph.node(graph.value(graph.outputs()[0]).producer().unwrap());
+    assert_eq!(node.op_type, "Gemm");
+    assert_eq!(node.inputs().len(), 3);
+    assert_eq!(node.attr("alpha").unwrap().as_float(), Some(2.0));
+    assert_eq!(node.attr("beta").unwrap().as_float(), Some(0.5));
+}
+
 #[test]
 fn big_endian_strided_and_offset_weights_execute_accurately() {
     // Raw storage has 2 padding f32s (storage_offset = 2), followed by column-major 2x3 matrix
