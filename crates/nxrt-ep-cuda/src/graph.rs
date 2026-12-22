@@ -121,8 +121,23 @@ impl Drop for CapturedGraph {
         // A replay admitted before reset may already be queued even after its
         // enqueue guard retired. Wait for that stream tail before a resource
         // owner can return an embedded address to the raw allocation pool.
-        context.record_err(self.stream.synchronize());
-        self.resources.clear();
+        if let Err(error) = self.stream.synchronize() {
+            context.record_err::<()>(Err(error));
+            eprintln!(
+                "CUDA graph retirement could not confirm stream completion: {error}; retaining graph resources"
+            );
+            std::mem::forget(std::mem::take(&mut self.resources));
+        }
+    }
+}
+
+pub(crate) struct RecordedCudaExecutable(Arc<CapturedGraph>);
+
+impl RecordedCudaExecutable {
+    pub(crate) fn replay(&self) -> Result<()> {
+        self.0
+            .launch()
+            .map_err(|error| driver_err("launch retained CUDA graph executable", error))
     }
 }
 
@@ -226,6 +241,22 @@ unsafe impl Send for CudaGraphLifecycle {}
 unsafe impl Sync for CudaGraphLifecycle {}
 
 impl CudaGraphLifecycle {
+    pub(crate) fn into_single_executable(
+        self,
+        token: DeviceGraphToken,
+    ) -> Result<RecordedCudaExecutable> {
+        let installed = self.replay.into_inner();
+        if let Some(set) = installed
+            && set.token == token
+            && let [executable] = set.segments.as_slice()
+        {
+            return Ok(RecordedCudaExecutable(Arc::clone(executable)));
+        }
+        Err(EpError::KernelFailed(
+            "CUDA detached recording did not install exactly one executable for its token; discard the recording and rebuild it".into(),
+        ))
+    }
+
     #[cfg(feature = "gpu-tests")]
     pub(crate) fn benchmark_graph(&self) -> Result<CapturedGraphBenchmark> {
         let replay = self.replay.load_full().ok_or_else(|| EpError::KernelFailed("CUDA graph benchmark requires an installed graph; warm and capture the graph first".into()))?;
@@ -844,6 +875,59 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
             panic!("recording must settle before installing its executable");
         };
         result.unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "gpu-tests")]
+    fn detached_recordings_replay_and_retire_independently() {
+        let runtime = runtime().expect("CUDA device required with gpu-tests");
+        let function = runtime.nvrtc_function(MODULE, SOURCE, "add_one").unwrap();
+        let size = std::mem::size_of::<f32>();
+        let input = runtime.alloc_raw(size).unwrap();
+        let intermediate = runtime.alloc_raw(size).unwrap();
+        let output = runtime.alloc_raw(size).unwrap();
+        // SAFETY: this scalar fits exactly in the live input allocation.
+        unsafe { runtime.htod(bytes(&[3.0]), input).unwrap() };
+        let pin = Arc::new(());
+        let weak = Arc::downgrade(&pin);
+        let first = runtime
+            .record_detached_graph(vec![DeviceGraphResource::new(1, pin)], || {
+                launch_add_one(&runtime, &function, input, intermediate, 1);
+                Ok(())
+            })
+            .unwrap();
+        let failure = runtime.record_detached_graph(Vec::new(), || {
+            Err(EpError::KernelFailed("injected recording failure".into()))
+        });
+        assert!(
+            failure
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("injected recording failure")
+        );
+        let second = runtime
+            .record_detached_graph(Vec::new(), || {
+                launch_add_one(&runtime, &function, intermediate, output, 1);
+                Ok(())
+            })
+            .unwrap();
+        first.replay().unwrap();
+        second.replay().unwrap();
+        drop(first);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(read_f32(&runtime, output, 1), [5.0]);
+        // SAFETY: no graph will write this intermediate concurrently.
+        unsafe { runtime.htod(bytes(&[10.0]), intermediate).unwrap() };
+        second.replay().unwrap();
+        drop(second);
+        assert_eq!(read_f32(&runtime, output, 1), [11.0]);
+        // SAFETY: both executables have retired before freeing their buffers.
+        unsafe {
+            runtime.free_raw(input).unwrap();
+            runtime.free_raw(intermediate).unwrap();
+            runtime.free_raw(output).unwrap();
+        }
     }
 
     #[test]

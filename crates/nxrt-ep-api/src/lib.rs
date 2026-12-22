@@ -65,6 +65,7 @@ pub mod reverse_sequence;
 pub mod rnn;
 pub mod routed_execution;
 pub mod routed_experts;
+pub mod shape_operands;
 pub mod shared_weights;
 pub mod slice;
 pub mod sources;

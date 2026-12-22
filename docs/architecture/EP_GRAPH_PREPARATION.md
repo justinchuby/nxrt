@@ -178,6 +178,23 @@ an abort of an idle slot cannot disturb another owner's active capture.
 The Native executor's owned capture interface also declines providers that
 expose only legacy slots. It does not synthesize an owner or generation
 for a slot-scoped backend.
+Configured CUDA fixed-pair replay owns its native executable with the
+recording, not in a provider slot registry. The host can order and drop
+independent recordings. Releasing one keeps the others and their stream valid.
+The executable keeps both the binding-issued workspace view and its backing
+owner, releasing the view first after stream completion.
+The host leaves a failed capture attempt armed until the backend confirms
+recording shutdown. It declines to eager execution only after retiring the
+attempt; when cleanup cannot be confirmed it reports an error and keeps the
+retirement token attached to the affected bindings.
+
+CUDA's closed Device-region lowering can use immutable reduction axes
+introduced by an opset upgrade. The shared shape planner checks the exact
+initializer owner, and the compiled kernel consumes the proven axes without
+a device-to-host read. Runtime axes do not gain that proof.
+For non-last-axis `Softmax-11`, CUDA can also fold a conversion-introduced
+static `Shape` into the literal used to restore the result's rank. The
+converter's origin map limits this required preparation to its own helpers.
 
 `ExecutionProvider::optimize_graph` receives a private mutable graph and an
 IR pass context. The host calls it for every candidate at every optimization

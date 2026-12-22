@@ -215,11 +215,21 @@ impl<'a> PackedByteSource<'a> {
         }
     }
 
+    /// Content hash of the logical byte sequence, independent of layout.
+    ///
+    /// Constant weights are hashed once per identity, and a multi-GiB model
+    /// hashes every weight on its first forward, so contiguous sources hash
+    /// fixed [`DIGEST_CHUNK`] runs word-at-a-time in parallel. Strided sources
+    /// stream the same definition byte by byte.
     pub(super) fn digest(&self) -> Result<PackedByteDigest> {
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        self.walk(|_, byte| {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-        });
+        let hash = match self.borrowed() {
+            Some(bytes) => digest_contiguous(bytes)?,
+            None => {
+                let mut hasher = ChunkedDigest::default();
+                self.walk(|_, byte| hasher.push(byte));
+                hasher.finish()
+            }
+        };
         Ok(PackedByteDigest {
             bytes: self.len,
             hash,
@@ -271,16 +281,186 @@ impl<'a> PackedByteSource<'a> {
     }
 }
 
+/// Logical bytes per independently hashed digest chunk (a multiple of 8).
+const DIGEST_CHUNK: usize = 1 << 20;
+const DIGEST_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+const DIGEST_WORD_PRIME: u64 = 0x9e37_79b9_7f4a_7c15;
+const DIGEST_FOLD_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline(always)]
+fn digest_word(hash: u64, word: u64) -> u64 {
+    (hash ^ word)
+        .wrapping_mul(DIGEST_WORD_PRIME)
+        .rotate_left(29)
+}
+
+#[inline(always)]
+fn digest_chunk_finish(hash: u64, len: usize) -> u64 {
+    let mut h = hash ^ len as u64;
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^ (h >> 33)
+}
+
+#[inline(always)]
+fn digest_fold(outer: u64, value: u64) -> u64 {
+    (outer ^ value).wrapping_mul(DIGEST_FOLD_PRIME)
+}
+
+/// One chunk: little-endian words, a zero-padded tail word, then its length.
+fn digest_chunk(chunk: &[u8]) -> u64 {
+    let mut hash = DIGEST_SEED;
+    let mut words = chunk.chunks_exact(8);
+    for word in &mut words {
+        let word: [u8; 8] = word.try_into().expect("chunks_exact yields 8 bytes");
+        hash = digest_word(hash, u64::from_le_bytes(word));
+    }
+    let tail = words.remainder();
+    if !tail.is_empty() {
+        let mut word = [0u8; 8];
+        word[..tail.len()].copy_from_slice(tail);
+        hash = digest_word(hash, u64::from_le_bytes(word));
+    }
+    digest_chunk_finish(hash, chunk.len())
+}
+
+fn digest_contiguous(bytes: &[u8]) -> Result<u64> {
+    let chunks = bytes.len().div_ceil(DIGEST_CHUNK);
+    let parallel = chunks >= 2
+        && crate::task_runtime::can_parallelize()
+        && !super::decoded_projection::in_explicit_rayon_pool();
+    let mut outer = DIGEST_SEED;
+    if parallel {
+        let mut hashes = Vec::new();
+        hashes.try_reserve_exact(chunks).map_err(|source| {
+            EpError::KernelFailed(format!(
+                "cannot allocate {chunks} chunk hashes to digest {} packed bytes: {source}; reduce concurrent work or memory pressure",
+                bytes.len()
+            ))
+        })?;
+        hashes.resize(chunks, 0u64);
+        crate::task_runtime::chunk_runs_mut(&mut hashes, 1, 1, |start, run| {
+            for (offset, slot) in run.iter_mut().enumerate() {
+                let begin = (start + offset) * DIGEST_CHUNK;
+                let end = (begin + DIGEST_CHUNK).min(bytes.len());
+                *slot = digest_chunk(&bytes[begin..end]);
+            }
+        });
+        for hash in hashes {
+            outer = digest_fold(outer, hash);
+        }
+    } else {
+        for chunk in bytes.chunks(DIGEST_CHUNK) {
+            outer = digest_fold(outer, digest_chunk(chunk));
+        }
+    }
+    Ok(digest_fold(outer, bytes.len() as u64))
+}
+
+/// Streaming form of [`digest_contiguous`] for strided logical walks.
+struct ChunkedDigest {
+    outer: u64,
+    chunk: u64,
+    chunk_len: usize,
+    word: u64,
+    word_len: u32,
+    total: u64,
+}
+
+impl Default for ChunkedDigest {
+    fn default() -> Self {
+        Self {
+            outer: DIGEST_SEED,
+            chunk: DIGEST_SEED,
+            chunk_len: 0,
+            word: 0,
+            word_len: 0,
+            total: 0,
+        }
+    }
+}
+
+impl ChunkedDigest {
+    #[inline]
+    fn push(&mut self, byte: u8) {
+        self.word |= u64::from(byte) << (8 * self.word_len);
+        self.word_len += 1;
+        self.chunk_len += 1;
+        self.total += 1;
+        if self.word_len == 8 {
+            self.chunk = digest_word(self.chunk, self.word);
+            self.word = 0;
+            self.word_len = 0;
+        }
+        if self.chunk_len == DIGEST_CHUNK {
+            self.outer = digest_fold(self.outer, digest_chunk_finish(self.chunk, DIGEST_CHUNK));
+            self.chunk = DIGEST_SEED;
+            self.chunk_len = 0;
+        }
+    }
+
+    fn finish(mut self) -> u64 {
+        if self.chunk_len > 0 {
+            if self.word_len > 0 {
+                self.chunk = digest_word(self.chunk, self.word);
+            }
+            self.outer = digest_fold(self.outer, digest_chunk_finish(self.chunk, self.chunk_len));
+        }
+        digest_fold(self.outer, self.total)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use nxrt_ep_api::DevicePtr;
     use nxrt_ir::{DataType, DeviceId};
 
-    fn legacy_hash(bytes: &[u8]) -> u64 {
-        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-        })
+    fn reference_hash(bytes: &[u8]) -> u64 {
+        let mut hasher = ChunkedDigest::default();
+        bytes.iter().for_each(|&byte| hasher.push(byte));
+        hasher.finish()
+    }
+
+    #[test]
+    fn multi_chunk_contiguous_and_strided_digests_agree() {
+        let len = 2 * DIGEST_CHUNK + DIGEST_CHUNK / 2 + 3;
+        let bytes: Vec<u8> = (0..len).map(|i| (i * 31 + i / 7) as u8).collect();
+        let reversed: Vec<u8> = bytes.iter().rev().copied().collect();
+        let shape = [len];
+        let contiguous = TensorView::new(
+            DevicePtr(reversed.as_ptr().cast()),
+            DataType::Uint8,
+            &shape,
+            &[1],
+            DeviceId::cpu(),
+        );
+        let contiguous = PackedByteSource::full("packed test", &contiguous).unwrap();
+        assert!(contiguous.borrowed().is_some());
+        let strided = TensorView::new(
+            DevicePtr(bytes.as_ptr().cast()),
+            DataType::Uint8,
+            &shape,
+            &[-1],
+            DeviceId::cpu(),
+        )
+        .with_byte_offset(len - 1);
+        let strided = PackedByteSource::full("packed test", &strided).unwrap();
+        assert!(strided.borrowed().is_none());
+        let expected = PackedByteDigest {
+            bytes: len,
+            hash: reference_hash(&reversed),
+        };
+        assert_eq!(contiguous.digest().unwrap(), expected);
+        assert_eq!(strided.digest().unwrap(), expected);
+
+        let mut changed = reversed.clone();
+        changed[2 * DIGEST_CHUNK + 1] ^= 1;
+        assert_ne!(digest_contiguous(&changed).unwrap(), expected.hash);
+        assert_ne!(
+            digest_contiguous(&reversed[..len - 1]).unwrap(),
+            expected.hash
+        );
     }
 
     #[test]
@@ -295,7 +475,7 @@ mod tests {
         );
         let full = PackedByteSource::full("packed test", &full_view).unwrap();
         assert_eq!(full.borrowed().unwrap(), bytes);
-        assert_eq!(full.digest().unwrap().hash, legacy_hash(&bytes));
+        assert_eq!(full.digest().unwrap().hash, reference_hash(&bytes));
         for reverse in [false, true] {
             let strides = [if reverse { -8 } else { 8 }, 4, 2, 1];
             let view = TensorView::new(
@@ -318,7 +498,7 @@ mod tests {
                     source.digest().unwrap(),
                     PackedByteDigest {
                         bytes: 4,
-                        hash: legacy_hash(expected)
+                        hash: reference_hash(expected)
                     }
                 );
             }
@@ -344,7 +524,7 @@ mod tests {
             source.digest().unwrap(),
             PackedByteDigest {
                 bytes: 4,
-                hash: legacy_hash(&expected)
+                hash: reference_hash(&expected)
             }
         );
         assert_eq!(source.owned().unwrap(), expected);
@@ -376,7 +556,7 @@ mod tests {
         .with_byte_offset(1);
         let source = PackedByteSource::full("packed test", &higher_rank).unwrap();
         assert_eq!(source.owned().unwrap(), expected);
-        assert_eq!(source.digest().unwrap().hash, legacy_hash(&expected));
+        assert_eq!(source.digest().unwrap().hash, reference_hash(&expected));
     }
 
     #[test]
@@ -456,7 +636,7 @@ mod tests {
             source.digest().unwrap(),
             PackedByteDigest {
                 bytes: 0,
-                hash: legacy_hash(&[])
+                hash: reference_hash(&[])
             }
         );
         assert!(source.owned().unwrap().is_empty());

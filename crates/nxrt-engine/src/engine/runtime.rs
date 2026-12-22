@@ -19,6 +19,7 @@ struct NativePipelineInvocation<'a> {
 enum WindowedInput<'a> {
     Image(crate::multimodal::windowed_image::WindowedTurnFeatures<'a>),
     Audio(crate::multimodal::windowed_audio::AudioTurn<'a>),
+    ProjectedMedia(crate::multimodal::projected_media::ProjectedMediaTurn<'a>),
 }
 
 impl NativePipelineCache {
@@ -596,6 +597,97 @@ impl Engine {
         )
     }
 
+    /// Run one stateless request whose prompt came from
+    /// [`crate::PreparedModel::prepare_media_chat_prompt`]. `media` supplies
+    /// encoded images and videos in the prompt's typed-slot order; the
+    /// declared CPU projector expands each slot to its exact feature rows.
+    pub fn generate_projected_media_cpu(
+        &mut self,
+        request: GenerateRequest,
+        media: &[crate::multimodal::projected_media::EncodedMedia],
+        control: Option<crate::GenerationControl>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.generate_projected_media_cpu_inner(
+            request,
+            media,
+            control,
+            false,
+            crate::ServingCallbacks::default(),
+        )
+    }
+
+    /// [`Self::generate_projected_media_cpu`] with token streaming.
+    pub fn generate_projected_media_cpu_with_callback(
+        &mut self,
+        request: GenerateRequest,
+        media: &[crate::multimodal::projected_media::EncodedMedia],
+        callback: &mut GenerateTokenCallback<'_>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.generate_projected_media_cpu_inner(
+            request,
+            media,
+            None,
+            false,
+            crate::ServingCallbacks {
+                admitted: None,
+                token: Some(callback),
+                stream: None,
+            },
+        )
+    }
+
+    pub(crate) fn generate_projected_media_cpu_inner(
+        &mut self,
+        mut request: GenerateRequest,
+        media: &[crate::multimodal::projected_media::EncodedMedia],
+        control: Option<crate::GenerationControl>,
+        reserve_output: bool,
+        callbacks: crate::ServingCallbacks<'_>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.workflow.require_execution_admitted()?;
+        let prepared = self._prepared_model.clone().context(
+            "projected media generation has no prepared model; load the decoder with its mmproj",
+        )?;
+        let imported = prepared
+            .import()
+            .context("projected media needs the original paired GGUF sources")?;
+        let worker = imported.projected_media.as_ref().context(
+            "projected media requires a decoder loaded with an mmproj that declares per-input image and video projection",
+        )?;
+        request.options.validate()?;
+        self.validate_adapter_request(&request.options)?;
+        anyhow::ensure!(
+            matches!(
+                request.options.speculative_mode,
+                None | Some(SpeculativeMode::None)
+            ) && request.options.num_speculative_tokens.is_none()
+                && request.options.semantic_prefix_len.is_none(),
+            "projected media turns are stateless and cannot use speculation or a retained semantic prefix; disable speculative_mode and omit semantic_prefix_len"
+        );
+        anyhow::ensure!(
+            self.native_active_session.is_none()
+                || self.native_active_session == self.native_default_session,
+            "projected media cannot replace an active named decoder owner; close the named session first"
+        );
+        if let Some(control) = &control {
+            control.check(crate::GenerationBoundary::BeforeWorkflowNode)?;
+        }
+        let (prompt_rows, turn) =
+            worker.plan(&mut request, media, &imported.tokenizer, reserve_output)?;
+        self.generate_native_cold_with_callback_with_bound_adapters(
+            request.clone(),
+            ToolCallPolicy::Disabled,
+            control.as_ref(),
+            callbacks.admitted,
+            callbacks.token,
+            Some(NativePipelineInvocation {
+                request: PipelineGenerateRequest::new(request),
+                cache: NativePipelineCache::StatelessMediaHost,
+                windowed: Some((prompt_rows, WindowedInput::ProjectedMedia(turn))),
+            }),
+        )
+    }
+
     /// Execute a model-bound image on a dedicated strict eager Native CUDA
     /// decoder. The CPU produces embeddings and positions for the existing
     /// eager input bridge; the Device allocator governs KV. No reusable state
@@ -1028,6 +1120,14 @@ impl Engine {
                         request
                             .inputs
                             .insert("image.features".into(), worker.project(image, cpu)?);
+                    }
+                    WindowedInput::ProjectedMedia(turn) => {
+                        if turn.has_media()
+                            && let Some(control) = control
+                        {
+                            control.check(crate::GenerationBoundary::BeforeImageProjection)?;
+                        }
+                        turn.project(&cpu()?, request)?;
                     }
                     WindowedInput::Audio(audio) => {
                         if let Some(control) = control {

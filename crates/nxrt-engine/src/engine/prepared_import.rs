@@ -550,6 +550,49 @@ impl PreparedModel {
         )
     }
 
+    /// Media kinds this model's per-input media projector declares, or `None`
+    /// when no such projector was paired with the decoder.
+    pub fn projected_media_capabilities(
+        &self,
+    ) -> Option<crate::multimodal::projected_media::MediaInputCapabilities> {
+        self.import()
+            .and_then(|imported| imported.projected_media.as_ref())
+            .map(crate::multimodal::projected_media::ProjectedMediaWorker::capabilities)
+    }
+
+    /// Render typed text, image and video parts with the original template.
+    /// Supply the encoded attachments in
+    /// [`PreparedMediaChatPrompt::media_kinds`] order when generating.
+    ///
+    /// [`PreparedMediaChatPrompt::media_kinds`]: crate::multimodal::projected_media::PreparedMediaChatPrompt::media_kinds
+    pub fn prepare_media_chat_prompt(
+        self: &Arc<Self>,
+        messages: &[nxrt_model_io::ChatMessage],
+        limits: nxrt_model_io::TemplateLimits,
+    ) -> anyhow::Result<crate::multimodal::projected_media::PreparedMediaChatPrompt> {
+        let imported = self
+            .import()
+            .context("media chat requires the original GGUF decoder and its mmproj")?;
+        let worker = imported
+            .projected_media
+            .as_ref()
+            .context("media chat requires a decoder paired with an mmproj that declares per-input image and video projection")?;
+        let template = imported
+            .chat_template
+            .as_ref()
+            .context("media chat requires the original decoder-owned chat template")?;
+        let (tokens, slots, rendered) =
+            worker.prepare_chat_prompt(template, &imported.tokenizer, messages, limits)?;
+        Ok(
+            crate::multimodal::projected_media::PreparedMediaChatPrompt {
+                model: Arc::clone(self),
+                tokens,
+                slots,
+                rendered,
+            },
+        )
+    }
+
     pub fn model_directory(&self) -> &ModelDirectory {
         &self.directory
     }
@@ -1149,6 +1192,7 @@ pub(crate) struct PreparedImport {
     pub(super) audio_geometry: Option<PreparedAudioGeometry>,
     pub(super) windowed_image: Option<crate::multimodal::windowed_image::WindowedImageWorker>,
     pub(super) windowed_audio: Option<crate::multimodal::windowed_audio::WindowedAudioWorker>,
+    pub(super) projected_media: Option<crate::multimodal::projected_media::ProjectedMediaWorker>,
     fixed_attention: bool,
     pub(super) residuals: Vec<nxrt_ir::ValueId>,
     kv_storage: super::KvStoragePlan,
@@ -1660,6 +1704,7 @@ impl PreparedImport {
                 audio_geometry: None,
                 windowed_image: None,
                 windowed_audio: None,
+                projected_media: None,
                 adapter_product: None,
                 directory,
                 metadata,
@@ -1743,6 +1788,7 @@ impl PreparedImport {
                 audio_geometry: None,
                 windowed_image: None,
                 windowed_audio: None,
+                projected_media: None,
                 adapter_product: None,
                 directory,
                 metadata,
@@ -1794,8 +1840,8 @@ impl PreparedImport {
                 || std::env::var_os("NXRT_EXPORT_VERIFY_TRACES").is_some());
         use onnx_gguf_importer::speculative;
         let mut union_taps: Vec<usize> = Vec::new();
-        if valid_tokens.is_some()
-            && let Some(trunk_layers) = module.hybrid_trunk_layers()
+        if !policy.fixed_attention
+            && let Some(trunk_layers) = module.speculative_trunk_layers(valid_tokens.is_some())
         {
             let want_taps = config.speculative_pool.needs_layer_taps()
                 || matches!(
@@ -1805,7 +1851,11 @@ impl PreparedImport {
                         | crate::SpeculativeMode::GgufEagle3 { .. }
                 );
             if want_taps {
-                union_taps = speculative::default_taps(trunk_layers);
+                // The hybrid profile has a predeclared hot-switch layout.
+                // Dense imports export only the taps declared by their sidecars.
+                if valid_tokens.is_some() {
+                    union_taps = speculative::default_taps(trunk_layers);
+                }
                 for sidecar_path in [
                     config.speculative_pool.dflash_sidecar.as_deref(),
                     config.speculative_pool.eagle3_sidecar.as_deref(),
@@ -1817,7 +1867,7 @@ impl PreparedImport {
                         && let Ok(file_len) = file.metadata().map(|m| m.len())
                     {
                         use std::io::Read as _;
-                        let cap = policy.header_bytes.get().min(16 * 1024 * 1024);
+                        let cap = policy.header_bytes.get();
                         let mut buf = Vec::new();
                         let _ = file.take(cap as u64).read_to_end(&mut buf);
                         if let Ok(hdr) = nxrt_loader::gguf_index(&buf, file_len) {
@@ -1864,6 +1914,7 @@ impl PreparedImport {
         }
         .stamp_model_metadata(&mut product.graph);
         let effective_context = product.max_sequence_length;
+        let target_verification = module.dense_target_verification();
         drop(module); // The task owns its graph/constants; release construction scratch before companion preparation.
         checkpoint(ModelLoadPhase::BuildGraph)?;
         let tokenizer_vocab = tokenizer.inner().get_vocab_size(true);
@@ -1885,6 +1936,13 @@ impl PreparedImport {
                 .map_err(anyhow::Error::msg)?;
         }
         let mut facts = product.metadata_facts();
+        if let Some(verification) = target_verification {
+            facts
+                .model
+                .as_mut()
+                .context("constructed dense decoder is missing model capability facts")?
+                .target_verification = verification;
+        }
         // This sealed product already owns the actual header-derived tokenizer.
         // There is no package-relative tokenizer artifact to materialize or
         // reopen: omit artifacts rather than inventing a source.gguf filename.
@@ -2014,6 +2072,7 @@ impl PreparedImport {
             audio_geometry: None,
             windowed_image: None,
             windowed_audio: None,
+            projected_media: None,
             adapter_product,
             directory,
             metadata,
@@ -2087,13 +2146,29 @@ impl PreparedImport {
                 match frontend
                     .context("ordinary paired GGUF load lost its admitted mmproj frontend")?
                 {
-                    gguf::MmprojFrontend::Vision => super::prepared_image::attach(
-                        &mut imported,
-                        product,
-                        &group,
-                        config,
-                        control,
-                    )?,
+                    gguf::MmprojFrontend::Vision => {
+                        match crate::multimodal::projected_media::ProjectedMediaWorker::for_declared_projector(
+                            &group,
+                            &imported.tokenizer,
+                            &product,
+                            &imported.keyed_files,
+                            config,
+                        )? {
+                            Some(worker) => super::prepared_image::attach_projected_media(
+                                &mut imported,
+                                product,
+                                worker,
+                                config,
+                            )?,
+                            None => super::prepared_image::attach(
+                                &mut imported,
+                                product,
+                                &group,
+                                config,
+                                control,
+                            )?,
+                        }
+                    }
                     gguf::MmprojFrontend::Audio => super::prepared_image::attach_audio(
                         &mut imported,
                         product,

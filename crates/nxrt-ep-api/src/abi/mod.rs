@@ -512,7 +512,6 @@ pub struct PluginLibrary {
     execution: PluginExecution,
     device_candidate: Option<PluginHardwareDevice>,
     governed_device: Option<GovernedDeviceMemory>,
-    native_compile_only: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -577,7 +576,6 @@ impl PluginLibrary {
             execution: PluginExecution::Host,
             device_candidate: None,
             governed_device: None,
-            native_compile_only: false,
         })
     }
 

@@ -433,7 +433,7 @@ fn check_configured_fixed_pair_replay(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use fixed_pair_source::{authored_fixed, authored_transition};
     use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginOutputDisposition, PluginSessionOptions};
-    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
     use std::collections::HashMap;
 
@@ -459,13 +459,9 @@ fn check_configured_fixed_pair_replay(
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
         Default::default(),
     )?);
-    let build = |g, retained| -> SessionResult {
-        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
-            DeviceKey::device(0),
-            64 << 20,
-            0,
-            0,
-        )));
+    let new_ledger = || LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let build = |g, retained, ledger| -> SessionResult {
+        let governor = Arc::new(LedgerGovernor::new(ledger));
         let cfg = if retained {
             PluginSessionOptions::new([(
                 "nxrt.pre_factory.cuda.fixed_pair_replay".into(),
@@ -503,7 +499,8 @@ fn check_configured_fixed_pair_replay(
         }
     };
     let source = authored(0, false);
-    let gpu = build(source.clone(), true)?;
+    let ledger = new_ledger();
+    let gpu = build(source.clone(), true, ledger.clone())?;
     assert!(gpu.execution_provider_fallback_report().is_none());
     assert_eq!(gpu.graph().num_nodes(), 1);
     let artifact = gpu
@@ -766,8 +763,8 @@ fn check_configured_fixed_pair_replay(
         }
         past = live;
     }
+    drop(replay);
     if transition {
-        drop(replay);
         // V1 certifies operand roles, not a caller's requested capacity. Even
         // with a larger ceiling, metadata admission must reject Q=3 before
         // recording or replaying a graph or exposing output.
@@ -796,7 +793,7 @@ fn check_configured_fixed_pair_replay(
             assert_eq!(unsafe { binding_audit.as_ref().unwrap()(&mut ids) }, 0);
         }
     }
-    let error = build(authored(1, false), true)
+    let error = build(authored(1, false), true, new_ledger())
         .err()
         .expect("nonzero Gather must refuse Compile");
     assert!(
@@ -804,7 +801,7 @@ fn check_configured_fixed_pair_replay(
         "{error:#}"
     );
     for (graph, retained) in [(authored(0, true), true), (authored(0, false), false)] {
-        let ordinary = match build(graph, retained) {
+        let ordinary = match build(graph, retained, new_ledger()) {
             Ok(ordinary) => ordinary,
             Err(error) => {
                 let message = format!("{error:#}");
@@ -855,6 +852,13 @@ fn check_configured_fixed_pair_replay(
             "{error}"
         );
     }
+    drop(invocation);
+    drop(gpu);
+    assert_eq!(
+        ledger.used(Tier::Device),
+        0,
+        "fixed-pair replay must retire all governed device backing"
+    );
     Ok(())
 }
 
@@ -1509,15 +1513,163 @@ fn governed_cuda_plugin_reuses_lowered_region_at_two_extents()
     check_governed_cuda_legacy_region(true, true)
 }
 
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_plugin_lowers_legacy_reduce_mean() -> Result<(), Box<dyn std::error::Error>> {
+    let mut source = Graph::new();
+    source.set_opset_import("", 13);
+    let x = source.create_named_value("x", DataType::Float32, static_shape([2, 3]));
+    let mean = source.create_value(DataType::Float32, static_shape([2]));
+    let y = source.create_named_value("y", DataType::Float32, static_shape([2]));
+    let mut reduce = Node::new(NodeId(0), "ReduceMean", vec![Some(x)], vec![mean]);
+    reduce
+        .attributes
+        .insert("axes".into(), nxrt_ir::Attribute::Ints(vec![1]));
+    reduce
+        .attributes
+        .insert("keepdims".into(), nxrt_ir::Attribute::Int(0));
+    source.insert_node(reduce);
+    source.insert_node(Node::new(NodeId(0), "Relu", vec![Some(mean)], vec![y]));
+    source.add_input(x);
+    source.add_output(y);
+    let input = Tensor::from_f32(&[2, 3], &[-6., -2., 2., 1., 2., 6.])?;
+    check_legacy_cuda_region_against_cpu(source, input, 0.0).map(|_| ())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_plugin_lowers_legacy_non_last_axis_softmax()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut source = Graph::new();
+    source.set_opset_import("", 11);
+    let x = source.create_named_value("x", DataType::Float32, static_shape([2, 2, 2]));
+    let y = source.create_named_value("y", DataType::Float32, static_shape([2, 2, 2]));
+    let mut softmax = Node::new(NodeId(0), "Softmax", vec![Some(x)], vec![y]);
+    softmax
+        .attributes
+        .insert("axis".into(), nxrt_ir::Attribute::Int(1));
+    source.insert_node(softmax);
+    source.add_input(x);
+    source.add_output(y);
+    let input = Tensor::from_f32(&[2, 2, 2], &[0., 1., 2., 3., 3., 0., -1., 1.])?;
+    let actual = check_legacy_cuda_region_against_cpu(source, input, 1.0e-6)?;
+    // Softmax-11 normalizes all four trailing elements together, not just
+    // the two elements along axis 1. Check independently of conversion.
+    for (actual, expected) in
+        actual[..4]
+            .iter()
+            .zip([0.032058604, 0.08714432, 0.23688282, 0.6439143])
+    {
+        assert!(
+            (actual - expected).abs() <= 1.0e-6,
+            "legacy first row: {actual} != {expected}"
+        );
+    }
+    Ok(())
+}
+
+fn check_legacy_cuda_region_against_cpu(
+    source: Graph,
+    input: Tensor,
+    tolerance: f32,
+) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition};
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::LeaseLedger;
+
+    let opset = source.opset_import("");
+    let ports = source.inputs().to_vec();
+    let output_shape = source.value(source.outputs()[0]).shape().to_vec();
+    let mut cpu = InferenceSession::from_graph(source.clone())?;
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let session = governed_legacy_session(source, ledger.clone(), PluginDeviceGeometry::Static)?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(session.graph().opset_import(""), opset);
+    assert_eq!(session.graph().inputs(), ports);
+    assert_eq!(
+        session.graph().value(session.graph().outputs()[0]).shape(),
+        output_shape
+    );
+    assert!(session.graph().initializers().is_empty());
+    assert_eq!(session.graph().num_nodes(), 1);
+    assert!(
+        ledger.used(Tier::Device) > 0,
+        "private shape operands are governed"
+    );
+    let artifact = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("compiled CUDA region");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let invocation = artifact
+        .kernel()
+        .prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    let resident = invocation.upload_input(0, input.as_bytes(), None)?;
+    let output = invocation.run(vec![PluginDeviceInput::Resident(&resident)], None)?;
+    let [PluginDeviceOutput::Host(bytes)] = output.as_slice() else {
+        panic!("expected a single requested host result");
+    };
+    let expected = cpu.run(&[("x", &input)])?.remove(0);
+    let actual = Tensor::from_raw(DataType::Float32, expected.shape.clone(), bytes)?.to_vec_f32();
+    for (actual, expected) in actual.iter().zip(expected.to_vec_f32()) {
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "{actual} != {expected} within {tolerance}"
+        );
+    }
+    drop(resident);
+    drop(invocation);
+    drop(session);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while ledger.used(Tier::Device) != 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(ledger.used(Tier::Device), 0);
+    Ok(actual)
+}
+
+fn governed_legacy_session(
+    source: Graph,
+    ledger: Arc<nxrt_memory_governor::LeaseLedger>,
+    geometry: PluginDeviceGeometry,
+) -> SessionResult {
+    use nxrt_ep_api::abi::GovernedDeviceMemory;
+    use nxrt_memory_governor::LedgerGovernor;
+
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    // SAFETY: the hardware runner supplies a trusted, ABI-matched Device plugin.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new_configured(
+            cuda_plugin_path()?,
+            None,
+            "cuda_ep",
+            DeviceType::Cuda,
+            Default::default(),
+            GovernedDeviceMemory::new(0, Arc::new(LedgerGovernor::new(ledger)))?,
+            geometry,
+        )
+    }?;
+    Ok(InferenceSession::builder()
+        .model_graph(source, Default::default())
+        .execution_provider(Arc::new(PluginExecutionProvider::new(spec, cpu)?))
+        .option("optimization", "none")
+        .option("opset_conversion", "none")
+        .build()?)
+}
+
 fn check_governed_cuda_legacy_region(
     with_weights: bool,
     symbolic: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use nxrt_ep_api::abi::{
-        GovernedDeviceMemory, PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition,
-    };
+    use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition};
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::LeaseLedger;
     use std::collections::HashMap;
 
     let mut source = Graph::new();
@@ -1578,32 +1730,15 @@ fn check_governed_cuda_legacy_region(
     ));
 
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
-    let governor = Arc::new(LedgerGovernor::new(ledger.clone()));
-    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
-        Default::default(),
-    )?);
-    // SAFETY: the hardware runner supplies a trusted, ABI-matched Device plugin.
-    let spec = unsafe {
-        StrictDevicePluginSpec::new_configured(
-            cuda_plugin_path()?,
-            None,
-            "cuda_ep",
-            DeviceType::Cuda,
-            Default::default(),
-            GovernedDeviceMemory::new(0, governor)?,
-            if symbolic {
-                PluginDeviceGeometry::Symbolic
-            } else {
-                PluginDeviceGeometry::Static
-            },
-        )
-    }?;
-    let session = InferenceSession::builder()
-        .model_graph(source, Default::default())
-        .execution_provider(Arc::new(PluginExecutionProvider::new(spec, cpu)?))
-        .option("optimization", "none")
-        .option("opset_conversion", "none")
-        .build()?;
+    let session = governed_legacy_session(
+        source,
+        ledger.clone(),
+        if symbolic {
+            PluginDeviceGeometry::Symbolic
+        } else {
+            PluginDeviceGeometry::Static
+        },
+    )?;
     assert!(session.execution_provider_fallback_report().is_none());
     assert_eq!(session.graph().opset_import(""), Some(11));
     assert_eq!(session.graph().inputs(), [x]);

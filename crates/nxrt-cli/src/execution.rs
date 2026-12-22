@@ -74,8 +74,11 @@ pub(super) fn install_ctrlc_handler() {
 #[derive(Debug, Default)]
 pub(super) struct TurnInput {
     pub(super) prompt: String,
+    /// The typed user text before template rendering.
+    pub(super) user_text: String,
     pub(super) images: Vec<PathBuf>,
     pub(super) audio: Vec<PathBuf>,
+    pub(super) videos: Vec<PathBuf>,
     pub(super) options: GenerateOptions,
     pub(super) prompt_tokens: Option<usize>,
     pub(super) context_limit: Option<usize>,
@@ -101,6 +104,12 @@ pub(super) struct Backend {
     multimodal: Option<MultimodalSpecs>,
     generation_defaults: Option<GenerationDefaults>,
     prompt_template_source: PromptTemplateSource,
+    /// A GGUF decoder paired with a per-input image/video projector, and the
+    /// media kinds that projector declares.
+    projected_media: Option<(
+        std::sync::Arc<nxrt_engine::PreparedModel>,
+        nxrt_engine::multimodal::projected_media::MediaInputCapabilities,
+    )>,
 }
 
 impl Backend {
@@ -115,6 +124,9 @@ impl Backend {
                 nxrt_engine::ModelLoadControl::uncancelled(),
             )?;
             let template = prepared.chat_template().cloned();
+            let projected_media = prepared
+                .projected_media_capabilities()
+                .map(|capabilities| (std::sync::Arc::clone(&prepared), capabilities));
             let engine = Engine::from_prepared(prepared, config)?;
             return Ok(Self {
                 engine,
@@ -123,6 +135,7 @@ impl Backend {
                 multimodal: None,
                 generation_defaults: None,
                 prompt_template_source: PromptTemplateSource::Prepared(template),
+                projected_media,
             });
         }
         let audio_decode_limits = config.audio_decode_limits;
@@ -144,6 +157,7 @@ impl Backend {
                     multimodal: Some(setup.multimodal),
                     generation_defaults: setup.generation_defaults,
                     prompt_template_source: PromptTemplateSource::Package,
+                    projected_media: None,
                 })
             }
             None => Ok(Self {
@@ -153,6 +167,7 @@ impl Backend {
                 multimodal: None,
                 generation_defaults: None,
                 prompt_template_source: PromptTemplateSource::Package,
+                projected_media: None,
             }),
         }
     }
@@ -324,6 +339,18 @@ impl Backend {
         turn: TurnInput,
         callback: &mut GenerateTokenCallback<'_>,
     ) -> anyhow::Result<GenerateResult> {
+        anyhow::ensure!(
+            turn.videos.is_empty()
+                || self
+                    .projected_media
+                    .as_ref()
+                    .is_some_and(|(_, capabilities)| capabilities.video),
+            "What: --video was given, but the loaded model's mmproj does not declare video projection. \
+             How: load a GGUF decoder with a video-capable --mmproj and --video-codec-dir, or remove --video."
+        );
+        if let Some((model, _)) = self.projected_media.clone() {
+            return self.generate_projected_media(&model, turn, callback);
+        }
         multimodal::admit_attachments(
             self.multimodal(),
             "the loaded model",
@@ -359,6 +386,52 @@ impl Backend {
                     )),
                 _ => error,
             })
+    }
+}
+
+impl Backend {
+    /// Per-input media projector: render one user message with typed image
+    /// and video parts through the original template; the Engine expands each
+    /// slot.
+    fn generate_projected_media(
+        &mut self,
+        model: &std::sync::Arc<nxrt_engine::PreparedModel>,
+        turn: TurnInput,
+        callback: &mut GenerateTokenCallback<'_>,
+    ) -> anyhow::Result<GenerateResult> {
+        use nxrt_engine::multimodal::projected_media::EncodedMedia;
+        use nxrt_model_io::{ChatMessage, TemplateContent, TemplateContentPart};
+        anyhow::ensure!(
+            turn.audio.is_empty(),
+            "What: --audio was given, but the loaded image/video projector has no audio input. How: remove --audio."
+        );
+        let mut parts = Vec::new();
+        let mut media = Vec::new();
+        for path in &turn.images {
+            parts.push(TemplateContentPart::Image);
+            media.push(EncodedMedia::Image(read_attachment(path, "image")?));
+        }
+        for path in &turn.videos {
+            parts.push(TemplateContentPart::Video {});
+            media.push(EncodedMedia::Video(read_attachment(path, "video")?));
+        }
+        parts.push(TemplateContentPart::Text {
+            text: turn.user_text,
+        });
+        let mut message = ChatMessage::user(String::new());
+        message.content = TemplateContent::Parts(parts);
+        let prompt = model.prepare_media_chat_prompt(
+            &[message],
+            nxrt_engine::transcription::generative::PromptLimits::default().template,
+        )?;
+        self.engine.generate_projected_media_cpu_with_callback(
+            GenerateRequest {
+                prompt: GeneratePrompt::TokenIds(prompt.token_ids().to_vec()),
+                options: turn.options,
+            },
+            &media,
+            callback,
+        )
     }
 }
 
@@ -419,8 +492,10 @@ pub(super) fn build_pipeline_request(
 ) -> anyhow::Result<PipelineGenerateRequest> {
     let TurnInput {
         prompt,
+        user_text: _,
         images,
         audio,
+        videos: _,
         options,
         prompt_tokens: _,
         context_limit: _,

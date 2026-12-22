@@ -80,8 +80,18 @@ pub enum ClassTokenPlacement {
 #[derive(Clone, Debug)]
 pub enum PositionEmbeddingKind {
     None,
-    Table1D { key: String, resize_2d: bool },
-    Separable2D { key: String },
+    Table1D {
+        key: String,
+        resize_2d: bool,
+    },
+    Separable2D {
+        key: String,
+    },
+    /// Square `[side*side, hidden]` table, bilinearly resampled with half-pixel
+    /// centers (no corner alignment) to the actual rectangular patch grid.
+    BilinearGrid {
+        key: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -172,6 +182,16 @@ pub enum VisionProjector {
     },
     /// Perceiver cross-attention resampler (`MiniCPMV`, `MiniCPMV4.6/4.7`, `MiniCPM-OCR`).
     Resampler(Box<ResamplerWeights>),
+    /// Optional `video_pool x video_pool` average pool of the raster patch grid
+    /// (frame-pair inputs only), channel-major `spatial_merge x spatial_merge`
+    /// pixel shuffle (feature `c * m * m + ry * m + rx`), then affine layers
+    /// separated by `activation`. Covers Muse Glimmer 1.5.
+    ShuffleMlp {
+        spatial_merge: usize,
+        video_pool: usize,
+        linears: Vec<LinearWeights>,
+        activation: Activation,
+    },
     /// Stride-`stride` 2D conv downsample + optional pre-norm + 2-affine MLP (`LDP`, `LDPv2`, `GLM-Edge`).
     ConvDownsampleMlp {
         conv_weight: String,
@@ -451,6 +471,16 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
                     "resizable 2D position table must be a perfect square grid or exact patch count",
                 )?;
             }
+            used.insert(key.clone());
+        }
+        PositionEmbeddingKind::BilinearGrid { key } => {
+            let ps = shape(&d, key)?;
+            let side = ps.first().map_or(0, |rows| rows.isqrt());
+            require(
+                key,
+                ps.len() == 2 && ps[1] == d.hidden && side > 0 && side * side == ps[0],
+                "bilinear grid position table must be a square [side*side, hidden] table",
+            )?;
             used.insert(key.clone());
         }
         PositionEmbeddingKind::Separable2D { key } => {
@@ -780,6 +810,35 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
                 r_dim
             };
             (num_q, out_w)
+        }
+        VisionProjector::ShuffleMlp {
+            spatial_merge,
+            video_pool,
+            linears,
+            ..
+        } => {
+            let m = (*spatial_merge).max(1);
+            require(
+                "spatial_merge",
+                *video_pool > 0 && grid.is_multiple_of(m),
+                "patch grid must be divisible by spatial_merge and video pooling must be positive",
+            )?;
+            require(
+                "projector",
+                !linears.is_empty(),
+                "shuffle MLP projector requires at least one affine layer",
+            )?;
+            let mut width = trunk_out_width * m * m;
+            for linear in linears {
+                let (out, inp) = validate_linear(&d, linear, &mut used)?;
+                require(
+                    &linear.weight,
+                    inp == width,
+                    "shuffle MLP projector layer input width mismatch",
+                )?;
+                width = out;
+            }
+            (patches / (m * m), width)
         }
         VisionProjector::ConvDownsampleMlp {
             conv_weight,
@@ -1558,12 +1617,15 @@ enum PosModule {
     None,
     Table1D { param: Parameter, resize_2d: bool },
     Separable2D { param: Parameter },
+    BilinearGrid { param: Parameter },
 }
 
 #[derive(Clone, Copy)]
 struct WindowAttention {
     patch_edge: usize,
     full_every: std::num::NonZeroUsize,
+    /// The final block also attends globally, independent of `full_every`.
+    final_full: bool,
 }
 
 // Coarse feasibility bound for this dense lowering, not a whole-graph budget.
@@ -1611,6 +1673,9 @@ pub struct ClipEncoder {
     patch_size: i64,
     grid: PatchGrid,
     window_attention: Option<WindowAttention>,
+    /// Temporally ordered frames per patch: 1 for images, 2 for a video pair
+    /// whose frames use the two temporal kernel slices separately.
+    frames: usize,
     hidden: i64,
     head_dim: usize,
 }
@@ -1626,7 +1691,7 @@ impl ClipEncoder {
         if self.window_attention.is_some() {
             let height = self.grid.height as i64 * self.patch_size;
             let width = self.grid.width as i64 * self.patch_size;
-            let expected = [1, 3, height, width];
+            let expected = [self.frames as i64, 3, height, width];
             require(
                 "window attention",
                 input_type.is_some_and(|info| {
@@ -1639,7 +1704,8 @@ impl ClipEncoder {
                             .all(|(dim, size)| dim.as_const() == Some(size))
                 }),
                 &format!(
-                    "expected Float32 NCHW {expected:?} for the resolved {width}x{height} pixel grid with batch 1, got {input_type:?}; bind the exact resolved input or build a matching graph"
+                    "expected Float32 NCHW {expected:?} for the resolved {width}x{height} pixel grid with {} temporally ordered frame(s), got {input_type:?}; bind the exact resolved input or build a matching graph",
+                    self.frames
                 ),
             )?;
         }
@@ -1652,10 +1718,30 @@ impl ClipEncoder {
         let mut weight = nn::read_parameter(op, &self.patch_weight, DataType::Float32)?;
         if let Some(t1) = &self.patch_weight_temporal {
             let w1 = nn::read_parameter(op, t1, DataType::Float32)?;
-            weight = op.add(&weight, &w1)?;
+            if self.frames == 2 {
+                // Conv3D(kt=2) over an ordered pair is one Conv2D over the
+                // frame-major channel stack with the slices stacked likewise.
+                weight = op.onnx(
+                    "Concat",
+                    &[Input::Value(&weight), Input::Value(&w1)],
+                    &[("axis", Attribute::Int(1))],
+                )?;
+                input = op.reshape_to(&input, &[1, 6, 0, 0])?;
+            } else {
+                // A still image repeats one frame across both temporal slices.
+                weight = op.add(&weight, &w1)?;
+            }
         }
         if self.patch_weight.binding().logical_shape.len() == 2 {
-            weight = op.reshape_to(&weight, &[self.hidden, 3, self.patch_size, self.patch_size])?;
+            weight = op.reshape_to(
+                &weight,
+                &[
+                    self.hidden,
+                    3 * self.frames as i64,
+                    self.patch_size,
+                    self.patch_size,
+                ],
+            )?;
         }
         let bias = self
             .patch_bias
@@ -1789,6 +1875,37 @@ impl ClipEncoder {
                 let pos = op.reshape_to(&pos, &[n_patches as i64, self.hidden])?;
                 op.add(&combined, &pos)?
             }
+            PosModule::BilinearGrid { param } => {
+                let pos = nn::read_parameter(op, param, DataType::Float32)?;
+                let side = param.binding().logical_shape[0].isqrt() as i64;
+                let table = op.reshape_to(&pos, &[1, side, side, self.hidden])?;
+                let table = op.transpose(&table, &[0, 3, 1, 2])?;
+                let target = [
+                    1i64,
+                    self.hidden,
+                    self.grid.height as i64,
+                    self.grid.width as i64,
+                ];
+                let resized = op.onnx(
+                    "Resize",
+                    &[
+                        Input::Value(&table),
+                        Input::Missing,
+                        Input::Missing,
+                        Input::Ints(&target),
+                    ],
+                    &[
+                        ("mode", Attribute::String("linear".into())),
+                        (
+                            "coordinate_transformation_mode",
+                            Attribute::String("half_pixel".into()),
+                        ),
+                    ],
+                )?;
+                let resized = op.transpose(&resized, &[0, 2, 3, 1])?;
+                let pos = op.reshape_to(&resized, &[n_patches as i64, self.hidden])?;
+                op.add(&combined, &pos)?
+            }
         };
 
         let encoder_input = match &self.pre_norm {
@@ -1857,9 +1974,13 @@ impl ClipEncoder {
                 tapped.push(hidden.clone());
             }
             let rope_ref = rope_tensors.as_ref().map(|(c, s, n)| (c, s, *n));
+            let last = idx + 1 == self.blocks.len();
             let visibility = window_visibility
                 .as_ref()
-                .filter(|(window, _)| !(idx + 1).is_multiple_of(window.full_every.get()))
+                .filter(|(window, _)| {
+                    !(idx + 1).is_multiple_of(window.full_every.get())
+                        && !(window.final_full && last)
+                })
                 .map(|(_, visibility)| visibility);
             hidden = block.forward(op, hidden, rope_ref, visibility)?;
         }
@@ -2063,6 +2184,16 @@ enum ProjectorModule {
         grid: usize,
         heads: i64,
         r_dim: i64,
+    },
+    ShuffleMlp {
+        spatial_merge: usize,
+        /// Pooling factor applied to frame-pair inputs.
+        video_pool: usize,
+        /// Pooling factor of the specialized geometry (1 for still images).
+        pool: usize,
+        in_channels: usize,
+        linears: Vec<Linear>,
+        activation: Activation,
     },
     ConvDownsampleMlp {
         conv_weight: Parameter,
@@ -2296,6 +2427,45 @@ impl ProjectorModule {
                     out = p.forward(op, out)?;
                 }
                 Ok(out)
+            }
+            Self::ShuffleMlp {
+                spatial_merge,
+                pool,
+                in_channels,
+                linears,
+                activation,
+                ..
+            } => {
+                let mut grid = patch_grid;
+                if *pool > 1 {
+                    let c = *in_channels as i64;
+                    let nhwc = op.reshape_to(&x, &[0, grid.height as i64, grid.width as i64, c])?;
+                    let nchw = op.transpose(&nhwc, &[0, 3, 1, 2])?;
+                    let k = *pool as i64;
+                    let pooled = op.onnx(
+                        "AveragePool",
+                        &[Input::Value(&nchw)],
+                        &[
+                            ("kernel_shape", Attribute::Ints(vec![k, k])),
+                            ("strides", Attribute::Ints(vec![k, k])),
+                        ],
+                    )?;
+                    grid = PatchGrid {
+                        height: grid.height / pool,
+                        width: grid.width / pool,
+                    };
+                    let nhwc = op.transpose(&pooled, &[0, 2, 3, 1])?;
+                    x = op.reshape_to(&nhwc, &[0, grid.count() as i64, c])?;
+                }
+                x = spatial_unfold_nchw_2d(op, x, grid, None, *spatial_merge, *in_channels)?;
+                let last = linears.len() - 1;
+                for (index, linear) in linears.iter().enumerate() {
+                    x = linear.forward(op, x)?;
+                    if index < last {
+                        x = activation.forward(op, x)?;
+                    }
+                }
+                Ok(x)
             }
             Self::ConvDownsampleMlp {
                 conv_weight,
@@ -2599,6 +2769,22 @@ impl ClipModel {
                     r_dim: r_dim as i64,
                 }
             }
+            VisionProjector::ShuffleMlp {
+                spatial_merge,
+                video_pool,
+                linears,
+                activation,
+            } => ProjectorModule::ShuffleMlp {
+                spatial_merge: (*spatial_merge).max(1),
+                video_pool: *video_pool,
+                pool: 1,
+                in_channels,
+                linears: linears
+                    .iter()
+                    .map(|w| affine_module(d, w))
+                    .collect::<Result<_>>()?,
+                activation: *activation,
+            },
             VisionProjector::ConvDownsampleMlp {
                 conv_weight,
                 conv_bias,
@@ -2639,6 +2825,9 @@ impl ClipModel {
             PositionEmbeddingKind::Separable2D { key } => PosModule::Separable2D {
                 param: parameter(d, key)?,
             },
+            PositionEmbeddingKind::BilinearGrid { key } => PosModule::BilinearGrid {
+                param: parameter(d, key)?,
+            },
         };
 
         Ok(Self {
@@ -2669,6 +2858,7 @@ impl ClipModel {
                 patch_size: d.patch_size as i64,
                 grid: PatchGrid::square(grid),
                 window_attention: None,
+                frames: 1,
                 hidden: d.hidden as i64,
                 head_dim,
             },
@@ -2759,19 +2949,7 @@ impl ClipModel {
         )?;
         if let Some(first) = self.encoder.blocks.first() {
             let heads = first.attention.heads as usize;
-            let visibility_bytes = if full_every.get() > 1 {
-                size_of::<bool>()
-            } else {
-                0
-            };
-            // Conservatively cover scaled/masked scores and probabilities
-            // plus one shared visibility plane. The forward requires batch 1.
-            let bytes = grid.count().checked_mul(grid.count()).and_then(|cells| {
-                heads
-                    .checked_mul(3 * size_of::<f32>())
-                    .and_then(|n| n.checked_add(visibility_bytes))
-                    .and_then(|bytes_per_cell| cells.checked_mul(bytes_per_cell))
-            });
+            let bytes = dense_attention_bytes(grid, heads, full_every.get() > 1);
             if bytes.is_none_or(|n| n > MAX_WINDOW_ATTENTION_BYTES) {
                 return Err(bad(
                     "window attention",
@@ -2792,9 +2970,134 @@ impl ClipModel {
         self.encoder.window_attention = Some(WindowAttention {
             patch_edge: window_pixels / self.patch_size,
             full_every,
+            final_full: false,
         });
         Ok(self)
     }
+
+    /// Specialize a shuffle-MLP projector with a bilinear position grid and
+    /// split 2D rotary to one resolved rectangle of `frames` temporally ordered
+    /// frames: 1 for a still image, 2 for a video pair (which also applies the
+    /// declared video pooling). Non-global blocks attend within non-overlapping,
+    /// possibly clipped `window_patches`-edge windows on the raster patch grid;
+    /// every `full_every`-th block and, when `final_full`, the last block attend
+    /// globally. `max_attention_bytes` bounds the dense FP32 scores at batch 1.
+    pub fn with_frame_geometry(
+        mut self,
+        pixel_dimensions: (usize, usize),
+        frames: usize,
+        window_patches: usize,
+        full_every: std::num::NonZeroUsize,
+        final_full: bool,
+        max_attention_bytes: usize,
+    ) -> Result<Self> {
+        let ProjectorModule::ShuffleMlp {
+            spatial_merge,
+            video_pool,
+            pool,
+            ..
+        } = &mut self.projector
+        else {
+            return Err(bad(
+                "frame geometry",
+                "resolved frame geometry requires a channel-major shuffle MLP projector",
+            ));
+        };
+        require(
+            "frame geometry",
+            matches!(self.encoder.class_token, ClsModule::None)
+                && matches!(self.encoder.positions, PosModule::BilinearGrid { .. })
+                && matches!(self.encoder.rotary, VisionRotary::Rope2D { .. }),
+            "resolved frame geometry requires patch-only split 2D rotary coordinates with a bilinear position grid",
+        )?;
+        require(
+            "frame geometry",
+            frames == 1 || (frames == 2 && self.encoder.patch_weight_temporal.is_some()),
+            &format!(
+                "{frames} frame(s) per group is unsupported; use 1 for an image or 2 for a video pair with both temporal kernel slices"
+            ),
+        )?;
+        require(
+            "frame geometry",
+            window_patches > 0,
+            "attention window edge must be positive",
+        )?;
+        let group_pool = if frames == 2 { *video_pool } else { 1 };
+        let alignment = self
+            .patch_size
+            .checked_mul((*spatial_merge).max(1))
+            .and_then(|n| n.checked_mul(group_pool))
+            .ok_or_else(|| {
+                bad(
+                    "frame geometry",
+                    "pixel alignment exceeds the platform range",
+                )
+            })?;
+        let (width, height) = pixel_dimensions;
+        require(
+            "frame geometry",
+            [width, height]
+                .into_iter()
+                .all(|extent| extent > 0 && extent.is_multiple_of(alignment)),
+            &format!(
+                "{frames}-frame input {width}x{height} must use positive multiples of the {alignment}-pixel patch/merge/pool alignment; plan the resize with the projector contract"
+            ),
+        )?;
+        let grid = PatchGrid {
+            height: height / self.patch_size,
+            width: width / self.patch_size,
+        };
+        require(
+            "frame geometry",
+            width <= i64::MAX as usize
+                && height <= i64::MAX as usize
+                && grid
+                    .height
+                    .checked_mul(grid.width)
+                    .is_some_and(|n| n <= i64::MAX as usize),
+            "frame grid exceeds the ONNX dimension range",
+        )?;
+        if let Some(first) = self.encoder.blocks.first() {
+            let heads = first.attention.heads as usize;
+            let bytes = dense_attention_bytes(grid, heads, true);
+            if bytes.is_none_or(|n| n > max_attention_bytes) {
+                return Err(bad(
+                    "frame geometry",
+                    &format!(
+                        "{width}x{height} pixels ({}x{} patches) with {heads} heads requires {} for dense FP32 scores and visibility at batch 1, exceeding the configured {max_attention_bytes}-byte attention budget; lower the visual token budget or raise the attention budget",
+                        grid.width,
+                        grid.height,
+                        bytes.map_or_else(
+                            || "more bytes than the platform can address".to_owned(),
+                            |n| format!("{n} bytes")
+                        ),
+                    ),
+                ));
+            }
+        }
+        *pool = group_pool;
+        self.patch_rows = (height / alignment) * (width / alignment);
+        self.encoder.grid = grid;
+        self.encoder.frames = frames;
+        self.encoder.window_attention = Some(WindowAttention {
+            patch_edge: window_patches,
+            full_every,
+            final_full,
+        });
+        Ok(self)
+    }
+}
+
+/// Conservatively cover scaled/masked scores and probabilities plus one shared
+/// visibility plane for one dense batch-one attention layer.
+fn dense_attention_bytes(grid: PatchGrid, heads: usize, masked: bool) -> Option<usize> {
+    let visibility_bytes = if masked { size_of::<bool>() } else { 0 };
+    grid.count().checked_mul(grid.count()).and_then(|cells| {
+        heads
+            .checked_mul(3 * size_of::<f32>())
+            .and_then(|n| n.checked_add(visibility_bytes))
+            .and_then(|bytes_per_cell| cells.checked_mul(bytes_per_cell))
+    })
 }
 
 impl Module for ClipModel {
@@ -2933,7 +3236,7 @@ impl VisionTask {
         let batch_dim = if dynamic_batch {
             graph.symbol("images")?
         } else {
-            1.into()
+            model.encoder.frames.into()
         };
         let pixel_dimensions = (
             model.encoder.grid.width * model.patch_size,

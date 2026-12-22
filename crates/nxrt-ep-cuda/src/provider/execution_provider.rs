@@ -167,12 +167,32 @@ impl CudaExecutionProvider {
 
 impl ExecutionProvider for CudaExecutionProvider {
     fn lower_closed_region(&self, source: &Graph) -> nxrt_ir::graph_rewrite::Result<Option<Graph>> {
-        Ok(
-            match nxrt_ep_ops::optimize::current_opset(source, self.name())?.into_graph() {
-                std::borrow::Cow::Owned(graph) => Some(graph),
-                std::borrow::Cow::Borrowed(_) => None,
-            },
-        )
+        let std::borrow::Cow::Owned(mut graph) =
+            nxrt_ep_ops::optimize::current_opset(source, self.name())?
+                .into_graph_with_static_shape_literals()
+        else {
+            return Ok(None);
+        };
+        use nxrt_ep_api::shape_operands::{ImmutableI64Operand, reduction_axes_are_input};
+        let proofs: Vec<_> = graph
+            .nodes()
+            .iter()
+            .filter_map(|(id, node)| {
+                (node.is_default_domain()
+                    && !node.has_runtime_artifact()
+                    && graph
+                        .effective_opset(node)
+                        .and_then(|opset| i64::try_from(opset).ok())
+                        .is_some_and(|opset| reduction_axes_are_input(&node.op_type, opset)))
+                .then(|| ImmutableI64Operand::from_graph(&graph, node, 1))
+                .flatten()
+                .map(|proof| (id, proof))
+            })
+            .collect();
+        for (id, proof) in proofs {
+            graph.node_mut(id).set_runtime_artifact(Arc::new(proof));
+        }
+        Ok(Some(graph))
     }
 
     fn optimize_graph(

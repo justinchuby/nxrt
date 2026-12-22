@@ -1150,7 +1150,7 @@ fn output_index(session: &InferenceSession, name: &str) -> anyhow::Result<usize>
         .with_context(|| format!("windowed image task lost required output {name:?}"))
 }
 
-fn run_one(
+pub(super) fn run_one(
     session: &mut InferenceSession,
     inputs: &[(&str, &Tensor)],
     output: &str,

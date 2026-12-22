@@ -5,7 +5,7 @@
 //! `token_embd.weight` or `output.weight` (as in `dflash-Qwen4-35B-A3B-Q8_0.gguf`),
 //! those roles are resolved zero-copy from the companion trunk GGUF index.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nxrt_ir::DataType;
 use nxrt_loader::{GgufIndex, GgufMetadataValue, GgufTensorMetadata};
@@ -47,6 +47,73 @@ fn to_binding(name: &str, t: &GgufTensorMetadata) -> Result<TensorBinding> {
         logical_shape: logical,
         packed_format: t.packed_format.map(str::to_owned),
     })
+}
+
+/// GGUF exporters may pad a role with outer unit axes. Trim only to the role's
+/// rank; `DFlash2Facts::new` then checks its exact dimensions.
+fn role(name: &str, t: &GgufTensorMetadata, rank: usize) -> Result<TensorBinding> {
+    let mut binding = to_binding(name, t)?;
+    binding.trim_leading_singletons(rank);
+    Ok(binding)
+}
+
+fn validate_vocabulary(
+    index: &GgufIndex<'_>,
+    trunk: &GgufIndex<'_>,
+    vocab_size: usize,
+) -> Result<()> {
+    use GgufMetadataValue as M;
+    for (key, required) in [
+        ("tokenizer.ggml.tokens", true),
+        ("tokenizer.ggml.token_type", false),
+        ("tokenizer.ggml.merges", false),
+    ] {
+        let error = || {
+            invalid(
+                key,
+                "DFlash2 and trunk token inventories differ; use a drafter with the trunk's exact token ID mapping",
+            )
+        };
+        let (a, b) = match (index.metadata.get(key), trunk.metadata.get(key)) {
+            (Some(M::Array(a)), Some(M::Array(b))) => (a, b),
+            (None, None) if !required => continue,
+            _ => return Err(error()),
+        };
+        if a.len() != b.len()
+            || a.element_type() != b.element_type()
+            || (required && a.len() != vocab_size)
+        {
+            return Err(error());
+        }
+        for (x, y) in a.iter().zip(b.iter()) {
+            let equal = match (
+                super::metadata_entry(key, x)?,
+                super::metadata_entry(key, y)?,
+            ) {
+                (M::String(x), M::String(y)) => x == y,
+                (M::Int32(x), M::Int32(y)) => x == y,
+                (M::Uint32(x), M::Uint32(y)) => x == y,
+                _ => false,
+            };
+            if !equal {
+                return Err(error());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// NVFP4 projections may carry one scalar F32 `<stem>.scale` output multiplier.
+fn output_scale(index: &GgufIndex<'_>, weight: &str) -> Result<Option<TensorBinding>> {
+    let Some(stem) = weight.strip_suffix(".weight") else {
+        return Ok(None);
+    };
+    let name = format!("{stem}.scale");
+    index
+        .tensors
+        .get(&name)
+        .map(|meta| role(&name, meta, 1))
+        .transpose()
 }
 
 fn meta_usize(index: &GgufIndex<'_>, key: &str) -> Result<usize> {
@@ -248,7 +315,7 @@ pub(super) fn from_indices(
     let (token_embd, shared_token_embd) = if let Some(meta) = index.tensors.get("token_embd.weight")
     {
         used.insert("token_embd.weight".to_owned());
-        (to_binding("token_embd.weight", meta)?, false)
+        (role("token_embd.weight", meta, 2)?, false)
     } else {
         let trunk = trunk_index.ok_or_else(|| {
             invalid(
@@ -262,7 +329,7 @@ pub(super) fn from_indices(
                 "companion trunk GGUF is missing token_embd.weight",
             )
         })?;
-        (to_binding("token_embd.weight", meta)?, true)
+        (role("token_embd.weight", meta, 2)?, true)
     };
     if token_embd.logical_shape.len() != 2 || token_embd.logical_shape[1] != hidden_size {
         return Err(invalid(
@@ -274,11 +341,14 @@ pub(super) fn from_indices(
         ));
     }
     let vocab_size = token_embd.logical_shape[0];
+    if let Some(trunk) = trunk_index {
+        validate_vocabulary(index, trunk, vocab_size)?;
+    }
 
     let (output_head, shared_output_head, shared_tied_output_head) =
         if let Some(meta) = index.tensors.get("output.weight") {
             used.insert("output.weight".to_owned());
-            (to_binding("output.weight", meta)?, false, false)
+            (role("output.weight", meta, 2)?, false, false)
         } else {
             let trunk = trunk_index.ok_or_else(|| {
                 invalid(
@@ -287,14 +357,14 @@ pub(super) fn from_indices(
                 )
             })?;
             if let Some(meta) = trunk.tensors.get("output.weight") {
-                (to_binding("output.weight", meta)?, true, false)
+                (role("output.weight", meta, 2)?, true, false)
             } else if let Some(meta) = trunk.tensors.get("token_embd.weight") {
                 if shared_token_embd {
                     // Both embedding and tied head come from the trunk's single `token_embd.weight`.
-                    (to_binding("token_embd.weight", meta)?, true, false)
+                    (role("token_embd.weight", meta, 2)?, true, false)
                 } else {
                     // Sidecar owns `token_embd.weight`: use a distinct initializer name for the borrowed trunk head.
-                    (to_binding("trunk.tied_output.weight", meta)?, true, true)
+                    (role("trunk.tied_output.weight", meta, 2)?, true, true)
                 }
             } else {
                 return Err(invalid(
@@ -313,36 +383,36 @@ pub(super) fn from_indices(
         ));
     }
 
-    let mut req_sidecar = |name: &str| -> Result<TensorBinding> {
+    let mut req_sidecar = |name: &str, rank: usize| -> Result<TensorBinding> {
         let meta = index
             .tensors
             .get(name)
             .ok_or_else(|| invalid(name, "required DFlash2 tensor missing"))?;
-        let b = to_binding(name, meta)?;
+        let b = role(name, meta, rank)?;
         used.insert(name.to_owned());
         Ok(b)
     };
 
-    let fc = req_sidecar("fc.weight")?;
-    let enc_output_norm = req_sidecar("enc.output_norm.weight")?;
-    let output_norm = req_sidecar("output_norm.weight")?;
-    let selector_hidden = req_sidecar("selector_hidden.weight")?;
-    let selector_predecessor = req_sidecar("selector_predecessor.weight")?;
-    let selector_successor = req_sidecar("selector_successor.weight")?;
+    let fc = req_sidecar("fc.weight", 2)?;
+    let enc_output_norm = req_sidecar("enc.output_norm.weight", 1)?;
+    let output_norm = req_sidecar("output_norm.weight", 1)?;
+    let selector_hidden = req_sidecar("selector_hidden.weight", 2)?;
+    let selector_predecessor = req_sidecar("selector_predecessor.weight", 2)?;
+    let selector_successor = req_sidecar("selector_successor.weight", 2)?;
 
     let mut layers = Vec::with_capacity(num_layers);
     for i in 0..num_layers {
         let p = |suffix: &str| format!("blk.{i}.{suffix}");
-        let attn_norm = req_sidecar(&p("attn_norm.weight"))?;
-        let attn_q = req_sidecar(&p("attn_q.weight"))?;
-        let attn_k = req_sidecar(&p("attn_k.weight"))?;
-        let attn_v = req_sidecar(&p("attn_v.weight"))?;
-        let attn_output = req_sidecar(&p("attn_output.weight"))?;
-        let attn_q_norm = req_sidecar(&p("attn_q_norm.weight"))?;
-        let attn_k_norm = req_sidecar(&p("attn_k_norm.weight"))?;
+        let attn_norm = req_sidecar(&p("attn_norm.weight"), 1)?;
+        let attn_q = req_sidecar(&p("attn_q.weight"), 2)?;
+        let attn_k = req_sidecar(&p("attn_k.weight"), 2)?;
+        let attn_v = req_sidecar(&p("attn_v.weight"), 2)?;
+        let attn_output = req_sidecar(&p("attn_output.weight"), 2)?;
+        let attn_q_norm = req_sidecar(&p("attn_q_norm.weight"), 1)?;
+        let attn_k_norm = req_sidecar(&p("attn_k_norm.weight"), 1)?;
         let attn_conv = if index.tensors.contains_key(&p("attn_conv_proj.weight")) {
-            let base = req_sidecar(&p("attn_conv_base"))?;
-            let proj = req_sidecar(&p("attn_conv_proj.weight"))?;
+            let base = req_sidecar(&p("attn_conv_base"), 3)?;
+            let proj = req_sidecar(&p("attn_conv_proj.weight"), 2)?;
             if base.storage_dtype != DataType::Float32 || base.packed_format.is_some() {
                 return Err(invalid(
                     &base.name,
@@ -353,13 +423,13 @@ pub(super) fn from_indices(
         } else {
             None
         };
-        let ffn_norm = req_sidecar(&p("ffn_norm.weight"))?;
-        let ffn_gate = req_sidecar(&p("ffn_gate.weight"))?;
-        let ffn_up = req_sidecar(&p("ffn_up.weight"))?;
-        let ffn_down = req_sidecar(&p("ffn_down.weight"))?;
+        let ffn_norm = req_sidecar(&p("ffn_norm.weight"), 1)?;
+        let ffn_gate = req_sidecar(&p("ffn_gate.weight"), 2)?;
+        let ffn_up = req_sidecar(&p("ffn_up.weight"), 2)?;
+        let ffn_down = req_sidecar(&p("ffn_down.weight"), 2)?;
         let ffn_conv = if index.tensors.contains_key(&p("ffn_conv_proj.weight")) {
-            let base = req_sidecar(&p("ffn_conv_base"))?;
-            let proj = req_sidecar(&p("ffn_conv_proj.weight"))?;
+            let base = req_sidecar(&p("ffn_conv_base"), 3)?;
+            let proj = req_sidecar(&p("ffn_conv_proj.weight"), 2)?;
             if base.storage_dtype != DataType::Float32 || base.packed_format.is_some() {
                 return Err(invalid(
                     &base.name,
@@ -385,6 +455,57 @@ pub(super) fn from_indices(
             ffn_down,
             ffn_conv,
         });
+    }
+
+    let mut output_scales = BTreeMap::new();
+    let mut add_scale = |weight: &TensorBinding| -> Result<()> {
+        if weight.packed_format.as_deref() != Some("gguf:nvfp4")
+            || output_scales.contains_key(&weight.name)
+        {
+            return Ok(());
+        }
+        let borrowed = shared_output_head && weight.name == output_head.name;
+        let scale = if borrowed {
+            let trunk = trunk_index.expect("a borrowed head has its trunk index");
+            let source = if shared_tied_output_head {
+                "token_embd.weight"
+            } else {
+                weight.name.as_str()
+            };
+            output_scale(trunk, source)?
+        } else {
+            output_scale(index, &weight.name)?
+        };
+        if let Some(scale) = scale {
+            if !borrowed {
+                used.insert(scale.name.clone());
+            }
+            output_scales.insert(weight.name.clone(), scale);
+        }
+        Ok(())
+    };
+    for weight in [&fc, &output_head, &selector_hidden] {
+        add_scale(weight)?;
+    }
+    for l in &layers {
+        for weight in [
+            &l.attn_q,
+            &l.attn_k,
+            &l.attn_v,
+            &l.attn_output,
+            &l.ffn_gate,
+            &l.ffn_up,
+            &l.ffn_down,
+        ]
+        .into_iter()
+        .chain(
+            [&l.attn_conv, &l.ffn_conv]
+                .into_iter()
+                .flatten()
+                .map(|c| &c.proj),
+        ) {
+            add_scale(weight)?;
+        }
     }
 
     let unused: Vec<&String> = index
@@ -435,6 +556,7 @@ pub(super) fn from_indices(
             selector_predecessor,
             selector_successor,
             layers,
+            output_scales,
         },
     )?;
     Ok((
