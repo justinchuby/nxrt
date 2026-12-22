@@ -32,7 +32,9 @@ own public ports. A module keeps `Parameter` descriptors, not live `Value`s.
 Use `nn::Linear` for parameter-backed projections or `functional::linear`
 when the operands have already been bound in the caller's graph. Likewise,
 `nn::RmsNorm` binds its scale, while `functional::rms_norm` takes a resolved
-scale and emits the standard ONNX node after validating known geometry.
+scale and emits the standard ONNX node after validating known geometry. The
+same lowering also handles first-party unit scales without changing their
+literal representation.
 `nn::LayerNorm` uses `functional::layer_norm` for the opset-29
 `LayerNormalization` contract: explicit axis and epsilon, optional bias, and
 the default Float32 stash for mean and inverse standard deviation. The module
@@ -44,6 +46,12 @@ begin/end padding and groups. It checks known ranks, channels, kernels and
 bias shape and emits one standard ONNX `Conv`. Unknown ranks and symbolic
 extents can be refined later. Operand conversion, padding policy and streaming
 state stay with the caller.
+
+Use `functional::embedding` to select rows of an already resolved tensor
+with Int32 or Int64 indices. It preserves the full index shape followed by
+the table's trailing dimensions, in the table's dtype. Parameter-backed
+lookup keeps storage decisions outside this operation: packed tables decode
+before Gather, and plain tables gather before any compute cast.
 
 ```rust
 use nxrt_mobius::{
@@ -78,6 +86,13 @@ For bound activation values, `functional::silu` and `functional::gelu` use the
 same standard lowering as Mobius modules and Torch. Pass the desired GELU
 approximation explicitly. Source-specific conversions, such as Torch promoting
 an integral SiLU input, remain in the frontend.
+
+For bound query, key, and value tensors, `functional::sdpa` emits one standard
+ONNX Attention output. Specify packed rank-3 head counts or explicit rank-4
+heads, an optional mask or bias, and a resolved positive scale or the ONNX
+default. ONNX causal masking is right-aligned; other alignments require an
+explicit mask. Layout transforms, signed scaling, and KV state stay outside
+this stateless operation.
 
 - **New Transformers architecture:** register a trusted resolver with
   `ArchitectureResolvers::register` for a non-built-in `model_type` and an
@@ -215,6 +230,11 @@ identity, actual backing ownership, cancellation and output commit semantics
 remain separate correctness requirements.
 
 ## Final model assembly
+
+The streaming audio downsampler feeds a fixed Float32 `[1, C, F, kernel_y -
+stride]` overlap into each spatial convolution. The typed feedback is the raw
+time-axis tail of the same concatenation consumed by that convolution, before
+padding or activation. A zero-width overlap writes an empty slice.
 
 Finish graph rewrites before publication. `ComponentArtifact` retains the local
 state contract and references to its own ports and parameters. A rewrite that

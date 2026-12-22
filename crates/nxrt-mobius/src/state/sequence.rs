@@ -48,9 +48,15 @@ pub(super) fn fixed_port(
     }
 }
 
-/// Model-local replacement not represented by KV, convolution or a matrix
-/// recurrence, e.g. a coordinate history or a strided audio filter overlap.
+/// Model-local replacement not represented by a concrete state operation.
 pub(crate) struct ModelReplacement<const N: usize = 1>(Edge<N>);
+
+pub(crate) struct AudioDownsampleHistory {
+    edge: Edge<1>,
+    width: i64,
+}
+
+pub(crate) struct AudioDownsampleFeedback(Edge<1>);
 
 pub(crate) struct ModelSlot(Port);
 
@@ -229,6 +235,27 @@ pub struct RecurrentStateSpec {
 #[derive(Clone, Debug)]
 pub struct RecurrentState(Edge<1>);
 
+impl RecurrentStateSpec {
+    fn port(self, names: StateNames<'_>, layer: Option<usize>) -> Result<Port> {
+        compute_dtype(self.dtype)?;
+        let mut port = fixed_port(
+            names.input,
+            names.output,
+            self.dtype,
+            vec![
+                self.batch,
+                self.heads.get().into(),
+                self.key_width.get().into(),
+                self.value_width.get().into(),
+            ],
+            Some(0),
+            Some(ScalarValue::Float(0.)),
+        );
+        port.layer = layer;
+        Ok(port)
+    }
+}
+
 /// The gate operands are tied to the exact ONNX update equation.
 #[derive(Clone, Copy, Debug)]
 pub enum LinearAttentionUpdate<'a> {
@@ -299,6 +326,24 @@ impl ConvHistorySpec {
     pub fn history_width(self) -> Result<usize> {
         history_width(self.kernel.get(), self.dilation.get())
     }
+
+    fn port(self, names: StateNames<'_>, layer: Option<usize>) -> Result<Port> {
+        compute_dtype(self.dtype)?;
+        let mut port = fixed_port(
+            names.input,
+            names.output,
+            self.dtype,
+            vec![
+                self.batch,
+                self.channels.get().into(),
+                self.history_width()?.into(),
+            ],
+            Some(0),
+            Some(ScalarValue::Float(0.)),
+        );
+        port.layer = layer;
+        Ok(port)
+    }
 }
 
 pub(crate) fn history_width(kernel: usize, dilation: usize) -> Result<usize> {
@@ -313,6 +358,34 @@ pub(crate) fn history_width(kernel: usize, dilation: usize) -> Result<usize> {
 pub struct ConvHistory {
     edge: Edge<1>,
     spec: ConvHistorySpec,
+}
+
+/// Raw convolution history and the grouped matrix of the same gated-delta layer.
+#[derive(Clone, Debug)]
+pub struct GatedDeltaState {
+    pub(crate) convolution: ConvHistory,
+    pub(crate) recurrent: RecurrentState,
+}
+
+impl GatedDeltaState {
+    pub(crate) fn operands(&self) -> (&Value, &Value) {
+        (
+            &self.convolution.edge.values[0],
+            &self.recurrent.0.values[0],
+        )
+    }
+
+    fn tuple(&self) -> Result<Edge<2>> {
+        let conv = &self.convolution.edge;
+        let recurrent = &self.recurrent.0;
+        if conv.anchor != recurrent.anchor || conv.is_input != recurrent.is_input {
+            return Err(invalid(
+                "gated-delta feedback requires convolution and recurrence from the same declaration; supply both inputs or both successors",
+            ));
+        }
+        let (history, matrix) = self.operands();
+        Ok(conv.with_values([history.clone(), matrix.clone()], conv.is_input))
+    }
 }
 
 impl ConvHistory {
@@ -344,6 +417,46 @@ impl ConvHistory {
 }
 
 impl GraphBuilder {
+    pub(crate) fn audio_downsample_history_input(
+        &mut self,
+        names: StateNames<'_>,
+        layer: usize,
+        channels: usize,
+        frequency: usize,
+        temporal_kernel: usize,
+        stride: usize,
+    ) -> Result<AudioDownsampleHistory> {
+        let history = temporal_kernel.checked_sub(stride).ok_or_else(|| {
+            invalid(format!(
+                "audio downsample layer {layer} stride {stride} exceeds temporal kernel {temporal_kernel}; use a stride no larger than the temporal kernel"
+            ))
+        })?;
+        let width = i64::try_from(history).map_err(|_| {
+            invalid(format!(
+                "audio downsample layer {layer} history {history} exceeds INT64; reduce the temporal kernel"
+            ))
+        })?;
+        let mut port = fixed_port(
+            names.input,
+            names.output,
+            DataType::Float32,
+            vec![1.into(), channels.into(), frequency.into(), history.into()],
+            Some(0),
+            Some(ScalarValue::Float(0.)),
+        );
+        port.layer = Some(layer);
+        let edge = self.declare(replacement(names.group), [port])?;
+        Ok(AudioDownsampleHistory { edge, width })
+    }
+
+    pub(crate) fn audio_downsample_history_output(
+        &mut self,
+        input: &AudioDownsampleHistory,
+        next: &AudioDownsampleFeedback,
+    ) -> Result<()> {
+        self.bind(&input.edge, &next.0)
+    }
+
     pub fn recurrent_state_input(
         &mut self,
         names: StateNames<'_>,
@@ -358,22 +471,7 @@ impl GraphBuilder {
         spec: RecurrentStateSpec,
         layer: Option<usize>,
     ) -> Result<RecurrentState> {
-        compute_dtype(spec.dtype)?;
-        let mut port = fixed_port(
-            names.input,
-            names.output,
-            spec.dtype,
-            vec![
-                spec.batch,
-                spec.heads.get().into(),
-                spec.key_width.get().into(),
-                spec.value_width.get().into(),
-            ],
-            Some(0),
-            Some(ScalarValue::Float(0.)),
-        );
-        port.layer = layer;
-        self.declare(replacement(names.group), [port])
+        self.declare(replacement(names.group), [spec.port(names, layer)?])
             .map(RecurrentState)
     }
 
@@ -399,30 +497,93 @@ impl GraphBuilder {
         spec: ConvHistorySpec,
         layer: Option<usize>,
     ) -> Result<ConvHistory> {
-        compute_dtype(spec.dtype)?;
-        let mut port = fixed_port(
-            names.input,
-            names.output,
-            spec.dtype,
-            vec![
-                spec.batch,
-                spec.channels.get().into(),
-                spec.history_width()?.into(),
-            ],
-            Some(0),
-            Some(ScalarValue::Float(0.)),
-        );
-        port.layer = layer;
-        let edge = self.declare(replacement(names.group), [port])?;
+        let edge = self.declare(replacement(names.group), [spec.port(names, layer)?])?;
         Ok(ConvHistory { edge, spec })
     }
 
     pub fn conv_history_output(&mut self, input: &ConvHistory, next: &ConvHistory) -> Result<()> {
         self.bind(&input.edge, &next.edge)
     }
+
+    pub(crate) fn declare_gated_delta_state(
+        &mut self,
+        group: &str,
+        [(conv_in, conv_out), (rec_in, rec_out)]: [(&str, &str); 2],
+        layer: Option<usize>,
+        convolution: ConvHistorySpec,
+        recurrent: RecurrentStateSpec,
+    ) -> Result<GatedDeltaState> {
+        let edge = self.declare(
+            replacement(group),
+            [
+                convolution.port(
+                    StateNames {
+                        group,
+                        input: conv_in,
+                        output: conv_out,
+                    },
+                    layer,
+                )?,
+                recurrent.port(
+                    StateNames {
+                        group,
+                        input: rec_in,
+                        output: rec_out,
+                    },
+                    layer,
+                )?,
+            ],
+        )?;
+        let [history, matrix] = edge.values.clone();
+        Ok(GatedDeltaState {
+            convolution: ConvHistory {
+                edge: edge.with_values([history], true),
+                spec: convolution,
+            },
+            recurrent: RecurrentState(edge.with_values([matrix], true)),
+        })
+    }
+
+    /// Bind both typed successors as a single replacement.
+    pub fn gated_delta_state_output(
+        &mut self,
+        input: &GatedDeltaState,
+        next: &GatedDeltaState,
+    ) -> Result<()> {
+        self.bind(&input.tuple()?, &next.tuple()?)
+    }
 }
 
 impl OpBuilder<'_> {
+    pub(crate) fn audio_downsample_history(
+        &mut self,
+        history: &AudioDownsampleHistory,
+        input: &Value,
+    ) -> Result<(Value, AudioDownsampleFeedback)> {
+        self.builder.check_write(&history.edge)?;
+        let combined = self.onnx(
+            "Concat",
+            &[(&history.edge.values[0]).into(), input.into()],
+            &[("axis", Attribute::Int(3))],
+        )?;
+        let width = history.width;
+        let end = if width == 0 { 0 } else { i64::MAX };
+        let tail = self.onnx(
+            "Slice",
+            &[
+                (&combined).into(),
+                Input::Ints(&[-width]),
+                Input::Ints(&[end]),
+                Input::Ints(&[3]),
+            ],
+            &[],
+        )?;
+        Ok((
+            combined,
+            AudioDownsampleFeedback(history.edge.successor([tail])),
+        ))
+    }
+
     /// Emit exact opset-29 LinearAttention with immutable input state and one
     /// successor. Graph output precision follows the declared ONNX operands.
     pub fn linear_attention(

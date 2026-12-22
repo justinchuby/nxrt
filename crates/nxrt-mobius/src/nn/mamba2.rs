@@ -11,6 +11,7 @@ use crate::state::{
 use crate::{
     Result,
     builder::{Input, Module, OpBuilder, Parameter, Value},
+    functional::rms_norm,
 };
 use nxrt_ir::{Attribute, DataType};
 
@@ -200,14 +201,7 @@ impl Mamba2Mixer {
             scale = op.reshape_to(&scale, &[self.config.d_inner as i64])?;
         }
         if self.config.n_groups == 1 {
-            return op.onnx(
-                "RMSNormalization",
-                &[Input::Value(&input), Input::Value(&scale)],
-                &[
-                    ("axis", Attribute::Int(-1)),
-                    ("epsilon", Attribute::Float(self.config.epsilon)),
-                ],
-            );
+            return rms_norm(op, &input, &scale, -1, self.config.epsilon);
         }
         let group_size = (self.config.d_inner / self.config.n_groups) as i64;
         let grouped = op.reshape_to(&input, &[0, 0, self.config.n_groups as i64, group_size])?;
