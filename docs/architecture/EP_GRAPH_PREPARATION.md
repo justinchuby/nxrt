@@ -188,6 +188,11 @@ recording shutdown. It declines to eager execution only after retiring the
 attempt; when cleanup cannot be confirmed it reports an error and keeps the
 retirement token attached to the affected bindings.
 
+CUDA's closed Device-region lowering can use immutable reduction axes
+introduced by an opset upgrade. The shared shape planner checks the exact
+initializer owner, and the compiled kernel consumes the proven axes without
+a device-to-host read. Runtime axes do not gain that proof.
+
 `ExecutionProvider::optimize_graph` receives a private mutable graph and an
 IR pass context. The host calls it for every candidate at every optimization
 level. The default implementation leaves the graph unchanged.
