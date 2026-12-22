@@ -61,20 +61,21 @@ impl AudioCodec {
             &[],
         )?;
         let x = op.reshape_to(&x, &[1, -1, self.hidden as i64])?;
-        let (x, states, mut groups) = layers.forward(&mut op, x, &positions)?;
+        let (x, states) = layers.forward(&mut op, x, &positions)?;
         let x = self.final_norm.forward(&mut op, x)?;
         let polar = self.output.forward(&mut op, x)?;
         graph.output("polar", &polar)?;
-        for (name, state) in states {
-            graph.output(&name, &state)?;
+        for state in states {
+            state.bind(&mut graph)?;
         }
+        let (graph, mut groups) = graph.finish_component()?.into_parts();
         let names: std::collections::BTreeSet<_> = groups.iter().map(|g| g.name.clone()).collect();
         for g in &mut groups {
             g.capabilities.cascade = names.iter().filter(|n| **n != g.name).cloned().collect();
         }
         Ok(BuiltAudioCodec {
             artifact: GraphArtifact {
-                graph: graph.finish()?,
+                graph,
                 source_bindings: self.sources.clone(),
             },
             state_groups: groups,

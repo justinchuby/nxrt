@@ -4,10 +4,9 @@
 //! scaled RMS router and per-expert `ffn_down_exps.scale`), and Edge (E2B / E4B
 //! Per-Layer Embeddings + KV-cache sharing).
 use super::{
-    decoder::{BuiltModel, TaskOptions, head_major_decoder_abi},
+    decoder::{BuiltModel, TaskOptions, head_major_decoder_io},
     dense::{self, CausalAttentionMask, CausalAttentionOptions, KvValues, Rotary},
     embedding::TokenEmbedding,
-    state_ports::{PortMode, group, port},
 };
 use crate::{
     MobiusError, Result,
@@ -17,10 +16,11 @@ use crate::{
         Activation, GatedMlp, Linear, Projection3, RmsNorm, RoutedMlp, SlidingWindowMask, Softcap,
         read_parameter,
     },
+    state::{KvCache, KvSpec},
 };
 use nxrt_ir::{Attribute, DataType};
-use nxrt_metadata::{SequenceInputKind, StatePortRole};
-use std::collections::BTreeSet;
+use nxrt_metadata::SequenceInputKind;
+use std::{collections::BTreeSet, num::NonZeroUsize};
 
 /// The contiguous query rows that layers after the last KV-producing layer
 /// still compute once `logits_indices` selects the output rows: those layers
@@ -280,53 +280,38 @@ impl Gemma4 {
         };
 
         let fixed_capacity_kv = attention_mask.is_some();
-        let mut groups = Vec::new();
-        let mut past_caches: Vec<Option<KvValues>> = Vec::with_capacity(self.0.layers.len());
-        let mut group_idx_by_layer: Vec<Option<usize>> = Vec::with_capacity(self.0.layers.len());
+        let mut past_caches: Vec<Option<KvCache>> = Vec::with_capacity(self.0.layers.len());
         for (i, layer) in self.0.layers.iter().enumerate() {
             match &layer.attn.kv {
                 Gemma4KvSource::Own { .. } => {
-                    let shape = [
-                        1,
-                        layer.attn.kv_heads as i64,
-                        0,
-                        layer.attn.head_width as i64,
-                    ];
-                    let use_append = fixed_capacity_kv || layer.attn.window.is_none();
-                    let mode = |role| match (&layer.attn.window, use_append) {
-                        (Some(window), false) => PortMode::LocalKv {
-                            role,
-                            max: window.width().min(context),
-                        },
-                        _ => PortMode::Append { max: context, role },
+                    let name = format!("gemma4.{i}.kv");
+                    let local = layer.attn.window.as_ref().filter(|_| !fixed_capacity_kv);
+                    let positive = |size| {
+                        NonZeroUsize::new(size).ok_or_else(|| {
+                            MobiusError::InvalidArgument(format!(
+                                "Gemma4 layer {i} requires positive KV heads, width and capacity"
+                            ))
+                        })
                     };
-                    let (key, k_meta) = port(
-                        &mut graph,
-                        i,
-                        "key",
-                        &shape,
-                        DataType::Float32,
-                        mode(StatePortRole::Key),
-                    )?;
-                    let (value, v_meta) = port(
-                        &mut graph,
-                        i,
-                        "value",
-                        &shape,
-                        DataType::Float32,
-                        mode(StatePortRole::Value),
-                    )?;
-                    let g_idx = groups.len();
-                    groups.push(group(
-                        format!("gemma4.{i}.kv"),
-                        vec![k_meta, v_meta],
-                        use_append,
-                    ));
-                    group_idx_by_layer.push(Some(g_idx));
-                    past_caches.push(Some(KvValues { key, value }));
+                    let shape = KvSpec {
+                        batch: 1.into(),
+                        heads: positive(layer.attn.kv_heads)?,
+                        key_width: positive(layer.attn.head_width)?,
+                        value_width: positive(layer.attn.head_width)?,
+                        capacity: positive(
+                            local.map_or(context, |window| window.width().min(context)),
+                        )?,
+                    };
+                    let cache = if local.is_some() {
+                        let past = graph.symbol("local_past_tokens")?;
+                        graph.local_kv_input(&name, i, shape, past, true)?
+                    } else {
+                        let past = graph.symbol("past_tokens")?;
+                        graph.kv_input(&name, i, shape, past)?
+                    };
+                    past_caches.push(Some(cache));
                 }
                 Gemma4KvSource::Shared { .. } => {
-                    group_idx_by_layer.push(None);
                     past_caches.push(None);
                 }
             }
@@ -438,8 +423,10 @@ impl Gemma4 {
                             let v = norm.forward(op, v)?;
                             op.reshape_to(&v, &[0, 0, -1])
                         };
-                        match (&a.kv, past_kv) {
+                        match (&a.kv, past_kv.as_ref()) {
                             (Gemma4KvSource::Own { qkv, k_norm }, Some(cache)) => {
+                                let [key, value] = cache.operands().clone();
+                                let cache = KvValues { key, value };
                                 let (q_raw, k_raw, v_raw) = match qkv {
                                     Gemma4Qkv::Fused(proj) => {
                                         let p = proj.forward(op, normed.clone())?;
@@ -636,7 +623,7 @@ impl Gemma4 {
                     Ok((cur, present_kv))
                 })?;
 
-                if let (Some(kv), Some(g_idx)) = (out_kv, group_idx_by_layer[il]) {
+                if let (Some(kv), Some(cache)) = (out_kv, past_kv) {
                     // Preserve the untrimmed present K/V for downstream KV-shared layers in
                     // this forward pass, then bound SWA layers to their sliding window for
                     // persistent state output (e.g. 1024 tokens vs 32K context).
@@ -648,9 +635,7 @@ impl Gemma4 {
                         ),
                         _ => (kv.key, kv.value),
                     };
-                    let state_group = &groups[g_idx];
-                    presents.push((state_group.ports[0].clone(), present_k));
-                    presents.push((state_group.ports[1].clone(), present_v));
+                    presents.push((cache, present_k, present_v));
                 }
                 hidden = next_hidden;
                 if prune_after == Some(il)
@@ -703,9 +688,10 @@ impl Gemma4 {
             &hidden
         };
         graph.output("last_hidden_state", last_hidden)?;
-        for (p, present) in presents {
-            graph.output(&p.output, &present)?;
+        for (cache, key, value) in presents {
+            graph.bind_causal_kv(&cache, key, value)?;
         }
+        let (graph, mut groups) = graph.finish_component()?.into_parts();
 
         let names: BTreeSet<_> = groups.iter().map(|g| g.name.clone()).collect();
         for group in &mut groups {
@@ -720,7 +706,7 @@ impl Gemma4 {
             .flat_map(|g| &g.ports)
             .cloned()
             .partition(|p| p.role.is_some());
-        let mut decoder = head_major_decoder_abi(task.sequence_source, &kv);
+        let mut decoder = head_major_decoder_io(task.sequence_source, &kv);
         decoder.attention_mask_input = attention_mask_input.map(str::to_owned);
         decoder.logits_indices_input = logits_indices_input.map(str::to_owned);
         decoder.state_groups = groups;
@@ -736,7 +722,7 @@ impl Gemma4 {
             );
         }
         Ok(BuiltModel {
-            graph: graph.finish()?,
+            graph,
             decoder,
             source_bindings: self.0.sources.clone(),
             input_embedding: self.0.embedding.binding().clone(),

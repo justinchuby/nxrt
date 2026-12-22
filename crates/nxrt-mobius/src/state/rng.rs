@@ -71,11 +71,13 @@ impl GraphBuilder {
                 input: input.into(),
                 output: next.into(),
                 shape: vec![WORDS.into()],
+                dtype: DataType::Uint32,
                 role: None,
+                layer: None,
+                batch_axis: None,
+                initial: None,
+                growth: None,
             }],
-            DataType::Uint32,
-            None,
-            None,
         )
         .map(RngState)
     }

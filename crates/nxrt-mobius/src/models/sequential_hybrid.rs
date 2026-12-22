@@ -6,8 +6,8 @@ use super::{
         self, FeedForwardModule, FeedForwardWeights, GateUpWeights, KvValues, QkvWeights, Rotary,
         RotaryLayout,
     },
-    state_ports::{PortMode, group, port},
 };
+use crate::state::{KvCache, KvSpec, ModelReplacement, ModelSlot};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -23,10 +23,12 @@ use crate::{
 };
 use nxrt_ir::{Attribute, DataType};
 use nxrt_metadata::{
-    DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing, StatePortRole,
-    StateUpdate,
+    DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing, StateUpdate,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 fn bad(why: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("sequential hybrid decoder: {why}"))
 }
@@ -2156,54 +2158,133 @@ impl SequentialHybrid {
         } else {
             None
         };
-        let mut carries = Vec::new();
-        let mut groups = Vec::new();
-        for (i, layer) in self.layers.iter().enumerate() {
-            match layer.carry {
-                CarryKind::None => {
-                    carries.push(Carry::None);
+        enum Binding {
+            None,
+            Kv(KvCache),
+            ShortConv(ModelReplacement),
+            Delta(ModelReplacement<2>),
+            Parallel(KvCache, ModelReplacement<2>),
+        }
+        impl Binding {
+            fn operands(&self) -> Carry {
+                match self {
+                    Self::None => Carry::None,
+                    Self::Kv(cache) => {
+                        let [key, value] = cache.operands().clone();
+                        Carry::Kv(KvValues { key, value })
+                    }
+                    Self::ShortConv(history) => Carry::ShortConv(history.value().clone()),
+                    Self::Delta(state) => {
+                        let [convolution, recurrent] = state.values().clone();
+                        Carry::Delta {
+                            convolution,
+                            recurrent,
+                        }
+                    }
+                    Self::Parallel(cache, state) => {
+                        let [key, value] = cache.operands().clone();
+                        let [convolution, recurrent] = state.values().clone();
+                        Carry::ParallelKvDelta {
+                            kv: KvValues { key, value },
+                            convolution,
+                            recurrent,
+                        }
+                    }
                 }
+            }
+
+            fn bind(self, graph: &mut GraphBuilder, layer: usize, carry: Carry) -> Result<()> {
+                match (self, carry) {
+                    (Self::None, Carry::None) => Ok(()),
+                    (Self::Kv(cache), Carry::Kv(kv)) => {
+                        graph.bind_causal_kv(&cache, kv.key, kv.value)
+                    }
+                    (Self::ShortConv(past), Carry::ShortConv(next)) => {
+                        graph.replace_model_state(&past, next)
+                    }
+                    (
+                        Self::Delta(past),
+                        Carry::Delta {
+                            convolution,
+                            recurrent,
+                        },
+                    ) => graph.replace_model_tuple(&past, [convolution, recurrent]),
+                    (
+                        Self::Parallel(cache, past),
+                        Carry::ParallelKvDelta {
+                            kv,
+                            convolution,
+                            recurrent,
+                        },
+                    ) => {
+                        graph.bind_causal_kv(&cache, kv.key, kv.value)?;
+                        graph.replace_model_tuple(&past, [convolution, recurrent])
+                    }
+                    _ => Err(bad(format!(
+                        "layer {layer} returned a state variant different from its typed declaration"
+                    ))),
+                }
+            }
+        }
+        let positive = |size, role| {
+            NonZeroUsize::new(size).ok_or_else(|| bad(format!("state {role} must be positive")))
+        };
+        let capacity = positive(context, "context capacity")?;
+        let mut bindings = Vec::new();
+        for (i, layer) in self.layers.iter().enumerate() {
+            let kv = |graph: &mut GraphBuilder, heads, key_width, value_width| {
+                let past = graph.symbol("past_tokens")?;
+                graph.kv_input(
+                    &format!("sequential.{i}.kv"),
+                    i,
+                    KvSpec {
+                        batch: 1.into(),
+                        heads: positive(heads, "KV head count")?,
+                        key_width: positive(key_width, "key width")?,
+                        value_width: positive(value_width, "value width")?,
+                        capacity,
+                    },
+                    past,
+                )
+            };
+            let delta = |graph: &mut GraphBuilder,
+                         channels: usize,
+                         history: usize,
+                         heads: usize,
+                         key_width: usize,
+                         value_width: usize| {
+                graph.declare_model_tuple(
+                    &format!("sequential.{i}.gdn"),
+                    [
+                        ModelSlot::float(
+                            i,
+                            "gdn_conv",
+                            vec![1.into(), channels.into(), history.into()],
+                        ),
+                        ModelSlot::float(
+                            i,
+                            "gdn_recurrent",
+                            vec![1.into(), heads.into(), key_width.into(), value_width.into()],
+                        ),
+                    ],
+                )
+            };
+            let binding = match layer.carry {
+                CarryKind::None => Binding::None,
                 CarryKind::Kv {
                     heads,
                     key_width,
                     value_width,
-                } => {
-                    let (key, k) = port(
-                        &mut graph,
-                        i,
-                        "key",
-                        &[1, heads as i64, 0, key_width as i64],
-                        DataType::Float32,
-                        PortMode::Append {
-                            max: context,
-                            role: StatePortRole::Key,
-                        },
-                    )?;
-                    let (value, v) = port(
-                        &mut graph,
-                        i,
-                        "value",
-                        &[1, heads as i64, 0, value_width as i64],
-                        DataType::Float32,
-                        PortMode::Append {
-                            max: context,
-                            role: StatePortRole::Value,
-                        },
-                    )?;
-                    groups.push(group(format!("sequential.{i}.kv"), vec![k, v], true));
-                    carries.push(Carry::Kv(KvValues { key, value }));
-                }
+                } => Binding::Kv(kv(&mut graph, heads, key_width, value_width)?),
                 CarryKind::ShortConv { channels, history } => {
-                    let (conv, c) = port(
-                        &mut graph,
-                        i,
-                        "shortconv",
-                        &[1, channels as i64, history as i64],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
-                    )?;
-                    groups.push(group(format!("sequential.{i}.shortconv"), vec![c], false));
-                    carries.push(Carry::ShortConv(conv));
+                    Binding::ShortConv(graph.declare_model_tuple(
+                        &format!("sequential.{i}.shortconv"),
+                        [ModelSlot::float(
+                            i,
+                            "shortconv",
+                            vec![1.into(), channels.into(), history.into()],
+                        )],
+                    )?)
                 }
                 CarryKind::Delta {
                     channels,
@@ -2211,29 +2292,14 @@ impl SequentialHybrid {
                     heads,
                     key_width,
                     value_width,
-                } => {
-                    let (convolution, c) = port(
-                        &mut graph,
-                        i,
-                        "gdn_conv",
-                        &[1, channels as i64, history as i64],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
-                    )?;
-                    let (recurrent, r) = port(
-                        &mut graph,
-                        i,
-                        "gdn_recurrent",
-                        &[1, heads as i64, key_width as i64, value_width as i64],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
-                    )?;
-                    groups.push(group(format!("sequential.{i}.gdn"), vec![c, r], false));
-                    carries.push(Carry::Delta {
-                        convolution,
-                        recurrent,
-                    });
-                }
+                } => Binding::Delta(delta(
+                    &mut graph,
+                    channels,
+                    history,
+                    heads,
+                    key_width,
+                    value_width,
+                )?),
                 CarryKind::ParallelKvDelta {
                     kv_heads,
                     kv_width,
@@ -2242,54 +2308,12 @@ impl SequentialHybrid {
                     heads,
                     key_width,
                     value_width,
-                } => {
-                    let (key, k) = port(
-                        &mut graph,
-                        i,
-                        "key",
-                        &[1, kv_heads as i64, 0, kv_width as i64],
-                        DataType::Float32,
-                        PortMode::Append {
-                            max: context,
-                            role: StatePortRole::Key,
-                        },
-                    )?;
-                    let (value, v) = port(
-                        &mut graph,
-                        i,
-                        "value",
-                        &[1, kv_heads as i64, 0, kv_width as i64],
-                        DataType::Float32,
-                        PortMode::Append {
-                            max: context,
-                            role: StatePortRole::Value,
-                        },
-                    )?;
-                    groups.push(group(format!("sequential.{i}.kv"), vec![k, v], true));
-                    let (convolution, c) = port(
-                        &mut graph,
-                        i,
-                        "gdn_conv",
-                        &[1, channels as i64, history as i64],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
-                    )?;
-                    let (recurrent, r) = port(
-                        &mut graph,
-                        i,
-                        "gdn_recurrent",
-                        &[1, heads as i64, key_width as i64, value_width as i64],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
-                    )?;
-                    groups.push(group(format!("sequential.{i}.gdn"), vec![c, r], false));
-                    carries.push(Carry::ParallelKvDelta {
-                        kv: KvValues { key, value },
-                        convolution,
-                        recurrent,
-                    });
-                }
-            }
+                } => Binding::Parallel(
+                    kv(&mut graph, kv_heads, kv_width, kv_width)?,
+                    delta(&mut graph, channels, history, heads, key_width, value_width)?,
+                ),
+            };
+            bindings.push(binding);
         }
         let embeddings = match task.sequence_source {
             SequenceInputKind::TokenIds => graph.ops().with_scope("model/embed_tokens", |op| {
@@ -2302,42 +2326,22 @@ impl SequentialHybrid {
             Inputs {
                 embeddings,
                 positions,
-                carries,
+                carries: bindings.iter().map(Binding::operands).collect(),
             },
             logits_indices.as_ref(),
             attention_mask.as_ref(),
         )?;
         graph.output("logits", &result.logits)?;
         graph.output("last_hidden_state", &result.hidden)?;
-        for (i, carry) in result.carries.into_iter().enumerate() {
-            match carry {
-                Carry::None => {}
-                Carry::Kv(kv) => {
-                    graph.output(&format!("present.{i}.key"), &kv.key)?;
-                    graph.output(&format!("present.{i}.value"), &kv.value)?;
-                }
-                Carry::ShortConv(conv) => {
-                    graph.output(&format!("present_state.{i}.shortconv"), &conv)?;
-                }
-                Carry::Delta {
-                    convolution,
-                    recurrent,
-                } => {
-                    graph.output(&format!("present_state.{i}.gdn_conv"), &convolution)?;
-                    graph.output(&format!("present_state.{i}.gdn_recurrent"), &recurrent)?;
-                }
-                Carry::ParallelKvDelta {
-                    kv,
-                    convolution,
-                    recurrent,
-                } => {
-                    graph.output(&format!("present.{i}.key"), &kv.key)?;
-                    graph.output(&format!("present.{i}.value"), &kv.value)?;
-                    graph.output(&format!("present_state.{i}.gdn_conv"), &convolution)?;
-                    graph.output(&format!("present_state.{i}.gdn_recurrent"), &recurrent)?;
-                }
-            }
+        if result.carries.len() != bindings.len() {
+            return Err(bad(
+                "forward returned a different number of carries than the layer declarations",
+            ));
         }
+        for (i, (binding, carry)) in bindings.into_iter().zip(result.carries).enumerate() {
+            binding.bind(&mut graph, i, carry)?;
+        }
+        let (graph, mut groups) = graph.finish_component()?.into_parts();
         let names = groups
             .iter()
             .map(|g| g.name.clone())
@@ -2385,7 +2389,7 @@ impl SequentialHybrid {
             ..DecoderAbi::default()
         };
         Ok(BuiltModel {
-            graph: graph.finish()?,
+            graph,
             decoder,
             source_bindings: self.sources.clone(),
             input_embedding: self.embedding.binding().clone(),

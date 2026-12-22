@@ -1,8 +1,22 @@
 //! Graph-local state authoring. Execution and publication of state are caller-owned.
+mod hidden;
 mod rng;
+mod sequence;
 #[cfg(test)]
 mod tests;
+mod window;
+pub use hidden::{
+    HiddenState, HiddenStateSpec, RecurrentCell, RecurrentDirection, RecurrentInputs,
+    RecurrentLayout, RecurrentOptions, RecurrentOutput,
+};
 pub use rng::{PhiloxSeed, RngState};
+pub use sequence::{
+    ConvHistory, ConvHistorySpec, LinearAttentionInputs, LinearAttentionOptions,
+    LinearAttentionOutput, LinearAttentionUpdate, RecurrentState, RecurrentStateSpec, StateNames,
+};
+pub(crate) use sequence::{ModelReplacement, ModelSlot};
+pub(crate) use sequence::{emit_causal_conv, emit_linear_attention, history_width};
+pub use window::{WindowOutput, WindowSpec, WindowState, WindowTail};
 
 use crate::{
     MobiusError, Result,
@@ -69,7 +83,12 @@ struct Port {
     input: String,
     output: String,
     shape: Shape,
+    dtype: DataType,
     role: Option<StatePortRole>,
+    layer: Option<usize>,
+    batch_axis: Option<usize>,
+    initial: Option<LiteralValue>,
+    growth: Option<(usize, NonZeroUsize, &'static str)>,
 }
 
 fn group(
@@ -99,14 +118,61 @@ fn group(
     }
 }
 
+/// Compose equivalent graph-local declarations into one existing service
+/// group. Tensor names, order and actual port contracts remain unchanged.
+pub(crate) fn coalesce_group(
+    name: &str,
+    mut declarations: impl Iterator<Item = DecoderStateGroup>,
+) -> Result<Option<DecoderStateGroup>> {
+    let Some(mut group) = declarations.next() else {
+        return Ok(None);
+    };
+    group.name = name.into();
+    let mut ports = std::mem::take(&mut group.ports);
+    for mut declaration in declarations {
+        declaration.name = name.into();
+        let next = std::mem::take(&mut declaration.ports);
+        if declaration != group {
+            return Err(invalid(format!(
+                "cannot combine incompatible declarations into service group {name:?}; preserve separate state semantics"
+            )));
+        }
+        ports.extend(next);
+    }
+    group.ports = ports;
+    Ok(Some(group))
+}
+
+pub(crate) fn coalesce_named_groups(
+    declarations: Vec<DecoderStateGroup>,
+    service_names: &[&str],
+) -> Result<Vec<DecoderStateGroup>> {
+    let mut buckets = vec![Vec::new(); service_names.len()];
+    for declaration in declarations {
+        let family = declaration.name.split_once('.').map(|(family, _)| family);
+        let index = service_names
+            .iter()
+            .position(|name| Some(*name) == family)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "state declaration {:?} is not in a declared service group",
+                    declaration.name
+                ))
+            })?;
+        buckets[index].push(declaration);
+    }
+    let mut groups = Vec::new();
+    for (name, ports) in service_names.iter().zip(buckets) {
+        groups.extend(coalesce_group(name, ports.into_iter())?);
+    }
+    Ok(groups)
+}
+
 impl GraphBuilder {
     fn declare<const N: usize>(
         &mut self,
         mut group: DecoderStateGroup,
         ports: [Port; N],
-        dtype: DataType,
-        layer: Option<usize>,
-        max_append: Option<NonZeroUsize>,
     ) -> Result<Edge<N>> {
         if group.name.is_empty() || self.states.0.iter().any(|d| d.group.name == group.name) {
             return Err(invalid(format!(
@@ -114,13 +180,18 @@ impl GraphBuilder {
                 group.name
             )));
         }
-        let dtype_name = match dtype {
-            DataType::Float32 => "float32",
-            DataType::Uint32 => "uint32",
-            _ => return Err(invalid(format!("unsupported state port dtype {dtype:?}"))),
-        };
         let mut names = std::collections::BTreeSet::new();
         for port in &ports {
+            if port.batch_axis.is_some_and(|axis| axis >= port.shape.len())
+                || port.growth.is_some_and(|(axis, maximum, _)| {
+                    axis >= port.shape.len() || i64::try_from(maximum.get()).is_err()
+                })
+            {
+                return Err(invalid(format!(
+                    "state port {:?} needs in-rank batch and growth axes and an INT64 bound",
+                    port.input
+                )));
+            }
             for name in [&port.input, &port.output] {
                 self.vacant(name)?;
                 if !names.insert(name)
@@ -135,51 +206,52 @@ impl GraphBuilder {
                     )));
                 }
             }
-            let batch_axis = layer.map(|_| 0);
             let contract = TensorContract {
-                dtype: dtype_name.into(),
+                dtype: crate::io::dtype_name(port.dtype).into(),
                 shape: port
                     .shape
                     .iter()
                     .map(|&dim| self.state_dimension(dim))
                     .collect::<Result<_>>()?,
                 optional: false,
-                batch_layout: batch_axis.map_or(BatchLayout::Shared, |axis| {
+                batch_layout: port.batch_axis.map_or(BatchLayout::Shared, |axis| {
                     BatchLayout::RequestAligned { axis }
                 }),
                 padding: Vec::new(),
             };
-            let initializer = (dtype == DataType::Float32).then(|| {
+            let initializer = port.initial.clone().map(|value| {
                 let mut initial = contract.clone();
-                if max_append.is_some() {
-                    initial.shape[2] = TensorDimension::Fixed(0);
+                if let Some((axis, _, _)) = port.growth {
+                    initial.shape[axis] = TensorDimension::Fixed(0);
                 }
                 DecoderStateInitializer {
                     origin: DecoderStateInitializerOrigin::Literal,
                     contract: initial,
-                    value: LiteralValue::Scalar(ScalarValue::Float(0.)),
+                    value,
                 }
             });
             group.ports.push(DecoderStatePort {
                 input: port.input.clone(),
                 output: port.output.clone(),
                 role: port.role,
-                layer,
-                batch_axis,
+                layer: port.layer,
+                batch_axis: port.batch_axis,
                 contract,
                 initializer,
-                recurrence: max_append.map_or(ShapeRecurrence::Invariant, |_| {
-                    ShapeRecurrence::Bounded {
-                        axis: 2,
-                        max: String::new(),
-                    }
-                }),
-                maximum_extent: max_append.map(NonZeroUsize::get),
+                recurrence: port
+                    .growth
+                    .map_or(ShapeRecurrence::Invariant, |(axis, _, max)| {
+                        ShapeRecurrence::Bounded {
+                            axis,
+                            max: max.into(),
+                        }
+                    }),
+                maximum_extent: port.growth.map(|(_, max, _)| max.get()),
             });
         }
         let mut values = Vec::with_capacity(N);
         for port in ports {
-            values.push(self.input(&port.input, dtype, port.shape)?);
+            values.push(self.input(&port.input, port.dtype, port.shape)?);
         }
         let inputs = values
             .iter()
@@ -239,9 +311,32 @@ impl GraphBuilder {
             )));
         }
         let names: Vec<_> = decl.group.ports.iter().map(|p| p.output.clone()).collect();
-        for (i, (name, value)) in names.iter().zip(&next.values).enumerate() {
+        for (i, ((name, value), port)) in names
+            .iter()
+            .zip(&next.values)
+            .zip(&decl.group.ports)
+            .enumerate()
+        {
             self.vacant(name)?;
             self.require_state_output(value)?;
+            let ty = self.tensor_type(value)?.ok_or_else(|| {
+                invalid(format!("state output {name:?} needs a known tensor dtype and rank; supply an inferred successor"))
+            })?;
+            let growing = match &port.recurrence {
+                ShapeRecurrence::Bounded { axis, .. } => Some(*axis),
+                _ => None,
+            };
+            if crate::io::dtype_name(ty.dtype) != port.contract.dtype
+                || ty.rank() != port.contract.shape.len()
+                || ty.shape.iter().zip(&port.contract.shape).enumerate().any(|(axis, (actual, expected))| {
+                    Some(axis) != growing && matches!((actual.as_const(), expected), (Some(a), TensorDimension::Fixed(b)) if a != *b)
+                })
+            {
+                return Err(invalid(format!(
+                    "state output {name:?} has {:?} {:?}; preserve input dtype {} and geometry {:?}",
+                    ty.dtype, ty.shape, port.contract.dtype, port.contract.shape
+                )));
+            }
             if next.values[..i].contains(value) {
                 return Err(invalid(format!(
                     "state output {name:?} would alias another state port; bind distinct producers"
@@ -308,10 +403,44 @@ pub struct KvSpec {
     pub capacity: NonZeroUsize,
 }
 
+/// Fixed-cache geometry and its existing port naming convention.
+#[derive(Clone, Copy, Debug)]
+pub struct IndexedKvSpec {
+    geometry: KvSpec,
+    slot_prefix: &'static str,
+}
+
+impl From<KvSpec> for IndexedKvSpec {
+    fn from(geometry: KvSpec) -> Self {
+        Self {
+            geometry,
+            slot_prefix: "",
+        }
+    }
+}
+
+impl KvSpec {
+    pub(crate) fn fixed_slots(self) -> IndexedKvSpec {
+        IndexedKvSpec {
+            geometry: self,
+            slot_prefix: "fixed_",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KvUpdate {
     Append,
+    UnboundedAppend,
     Indexed,
+    Local { roles: bool },
+}
+
+struct KvDeclaration {
+    update: KvUpdate,
+    aliasing: StateAliasing,
+    maximum_name: &'static str,
+    slot_prefix: &'static str,
 }
 
 /// A persistent version of a graph-local key/value pair. Reads never mutate it.
@@ -320,6 +449,20 @@ pub struct KvCache {
     edge: Edge<2>,
     update: KvUpdate,
     capacity: NonZeroUsize,
+}
+
+/// Read-only encoder keys and values. The same bank can be read by several
+/// consumers without declaring a feedback port or inventing an update.
+#[derive(Clone, Debug)]
+pub struct KvBank {
+    key: Value,
+    value: Value,
+}
+
+impl KvCache {
+    pub(crate) fn operands(&self) -> &[Value; 2] {
+        &self.edge.values
+    }
 }
 
 impl GraphBuilder {
@@ -342,25 +485,87 @@ impl GraphBuilder {
             layer,
             spec,
             past,
-            KvUpdate::Append,
-            StateAliasing::Forbidden,
+            KvDeclaration {
+                update: KvUpdate::Append,
+                aliasing: StateAliasing::Forbidden,
+                maximum_name: "",
+                slot_prefix: "",
+            },
         )
     }
 
-    pub(crate) fn indexed_kv_input(
+    /// Declare fixed-capacity BNSH storage. The exported successor replaces the
+    /// whole tensor pair; write positions and valid lengths are invocation operands.
+    pub fn indexed_kv_input(
         &mut self,
         name: &str,
         layer: usize,
-        spec: KvSpec,
+        spec: impl Into<IndexedKvSpec>,
         aliasing: StateAliasing,
     ) -> Result<KvCache> {
+        let IndexedKvSpec {
+            geometry: spec,
+            slot_prefix,
+        } = spec.into();
         self.declare_kv(
             name,
             layer,
             spec,
             spec.capacity.get().into(),
-            KvUpdate::Indexed,
-            aliasing,
+            KvDeclaration {
+                update: KvUpdate::Indexed,
+                aliasing,
+                maximum_name: "",
+                slot_prefix,
+            },
+        )
+    }
+
+    pub(crate) fn decoder_kv_input(
+        &mut self,
+        name: &str,
+        layer: usize,
+        spec: KvSpec,
+        past: Dim,
+        bounded: bool,
+    ) -> Result<KvCache> {
+        self.declare_kv(
+            name,
+            layer,
+            spec,
+            past,
+            KvDeclaration {
+                update: if bounded {
+                    KvUpdate::Append
+                } else {
+                    KvUpdate::UnboundedAppend
+                },
+                aliasing: StateAliasing::Forbidden,
+                maximum_name: "package.decoder_kv.maximum",
+                slot_prefix: "",
+            },
+        )
+    }
+
+    pub(crate) fn local_kv_input(
+        &mut self,
+        name: &str,
+        layer: usize,
+        spec: KvSpec,
+        past: Dim,
+        roles: bool,
+    ) -> Result<KvCache> {
+        self.declare_kv(
+            name,
+            layer,
+            spec,
+            past,
+            KvDeclaration {
+                update: KvUpdate::Local { roles },
+                aliasing: StateAliasing::Forbidden,
+                maximum_name: "",
+                slot_prefix: "",
+            },
         )
     }
 
@@ -370,52 +575,73 @@ impl GraphBuilder {
         layer: usize,
         spec: KvSpec,
         past: Dim,
-        update: KvUpdate,
-        aliasing: StateAliasing,
+        declaration: KvDeclaration,
     ) -> Result<KvCache> {
+        let KvDeclaration {
+            update,
+            aliasing,
+            maximum_name,
+            slot_prefix,
+        } = declaration;
         if spec.batch == Dim::Static(0) || i64::try_from(spec.capacity.get()).is_err() {
             return Err(invalid(format!(
                 "KV group {name:?} requires positive batch and int64 capacity; got {:?} / {}",
                 spec.batch, spec.capacity
             )));
         }
-        let append = update == KvUpdate::Append;
+        let append = matches!(update, KvUpdate::Append | KvUpdate::UnboundedAppend);
+        let bounded = matches!(update, KvUpdate::Append | KvUpdate::Local { .. });
         let (input, output) = if append {
             ("past_key_values", "present")
         } else {
             ("past_state", "present_state")
         };
         let port = |suffix, role, width: NonZeroUsize| Port {
-            input: format!("{input}.{layer}.{suffix}"),
-            output: format!("{output}.{layer}.{suffix}"),
+            input: format!("{input}.{layer}.{slot_prefix}{suffix}"),
+            output: format!("{output}.{layer}.{slot_prefix}{suffix}"),
             shape: vec![
                 spec.batch,
                 spec.heads.get().into(),
                 past,
                 width.get().into(),
             ],
-            role: Some(role),
+            dtype: DataType::Float32,
+            role: (!matches!(update, KvUpdate::Local { roles: false })).then_some(role),
+            layer: Some(layer),
+            batch_axis: Some(0),
+            initial: (update != KvUpdate::UnboundedAppend)
+                .then_some(LiteralValue::Scalar(ScalarValue::Float(0.))),
+            growth: bounded.then_some((2, spec.capacity, maximum_name)),
         };
+        let mut declaration = group(
+            name.into(),
+            if matches!(update, KvUpdate::Local { .. }) {
+                StateKind::Recurrent
+            } else {
+                StateKind::FullAttention
+            },
+            if matches!(update, KvUpdate::Local { .. }) {
+                "explicit"
+            } else {
+                "head_major_bnsh"
+            },
+            if append {
+                StateUpdate::Append
+            } else {
+                StateUpdate::Replace
+            },
+            aliasing,
+            append.then_some(2),
+        );
+        if update == KvUpdate::UnboundedAppend {
+            declaration.update = None;
+        }
         let edge = self.declare(
-            group(
-                name.into(),
-                StateKind::FullAttention,
-                "head_major_bnsh",
-                if append {
-                    StateUpdate::Append
-                } else {
-                    StateUpdate::Replace
-                },
-                aliasing,
-                append.then_some(2),
-            ),
+            declaration,
             [
                 port("key", StatePortRole::Key, spec.key_width),
                 port("value", StatePortRole::Value, spec.value_width),
             ],
-            DataType::Float32,
-            Some(layer),
-            append.then_some(spec.capacity),
         )?;
         Ok(KvCache {
             edge,
@@ -426,6 +652,18 @@ impl GraphBuilder {
 
     pub fn kv_output(&mut self, input: &KvCache, next: &KvCache) -> Result<()> {
         self.bind(&input.edge, &next.edge)
+    }
+
+    /// Bind a K/V pair already produced by the model's causal attention.
+    /// The model may emit a single Attention or explicit cache updates; neither
+    /// path needs another append or a graph-pattern recognition pass.
+    pub(crate) fn bind_causal_kv(
+        &mut self,
+        input: &KvCache,
+        key: Value,
+        value: Value,
+    ) -> Result<()> {
+        self.bind(&input.edge, &input.edge.successor([key, value]))
     }
 }
 
@@ -498,7 +736,9 @@ impl OpBuilder<'_> {
         })
     }
 
-    pub(crate) fn kv_indexed_update(
+    /// Write a linear slice at each batch lane's Int64 offset. The caller
+    /// supplies in-bounds offsets for the current chunk, not valid lengths.
+    pub fn kv_indexed_update(
         &mut self,
         past: &KvCache,
         key: &Value,
@@ -507,6 +747,8 @@ impl OpBuilder<'_> {
     ) -> Result<KvCache> {
         self.kv_write_check(past, key, value, KvUpdate::Indexed)?;
         let [pk, pv] = &past.edge.values;
+        let batch = rank4(self, pk, "indexed KV storage")?.shape[0].clone();
+        self.kv_control(start, &batch, "write offsets")?;
         let key = indexed_component(self, pk, key, start)?;
         let value = indexed_component(self, pv, value, start)?;
         Ok(KvCache {
@@ -523,8 +765,135 @@ impl OpBuilder<'_> {
         state: &KvCache,
         mask: Option<&Value>,
     ) -> Result<Value> {
+        if !matches!(state.update, KvUpdate::Append | KvUpdate::UnboundedAppend) {
+            return Err(invalid(
+                "kv_attention reads append storage; indexed KV requires valid lengths via kv_indexed_attention and local KV requires its window mask",
+            ));
+        }
+        self.kv_masked_attention(query, state, mask)
+    }
+
+    pub(crate) fn kv_masked_attention(
+        &mut self,
+        query: &Value,
+        state: &KvCache,
+        mask: Option<&Value>,
+    ) -> Result<Value> {
         self.builder.check_edge(&state.edge)?;
         let [key, value] = &state.edge.values;
+        self.kv_read(query, key, value, mask)
+    }
+
+    /// Read only the valid prefix of each fixed buffer. The caller provides
+    /// lengths in 1..=capacity and (if masked) a visible key per query row.
+    pub fn kv_indexed_attention(
+        &mut self,
+        query: &Value,
+        state: &KvCache,
+        valid_lengths: &Value,
+        mask: Option<&Value>,
+    ) -> Result<Value> {
+        self.builder.check_edge(&state.edge)?;
+        if state.update != KvUpdate::Indexed {
+            return Err(invalid(
+                "indexed KV read needs fixed-capacity storage; use kv_attention for append state",
+            ));
+        }
+        let batch = rank4(self, &state.edge.values[0], "indexed KV storage")?.shape[0].clone();
+        self.kv_control(valid_lengths, &batch, "valid lengths")?;
+        if let Some(mask) = mask {
+            self.check_kv_mask(query, &state.edge.values[0], mask)?;
+        }
+        let positions = self.onnx(
+            "Range",
+            &[
+                Input::I64(0),
+                Input::I64(state.capacity.get() as i64),
+                Input::I64(1),
+            ],
+            &[],
+        )?;
+        let lengths = self.onnx(
+            "Unsqueeze",
+            &[valid_lengths.into(), Input::Ints(&[1, 2, 3])],
+            &[],
+        )?;
+        let visible = self.onnx("Less", &[(&positions).into(), (&lengths).into()], &[])?;
+        let visible = if let Some(mask) = mask {
+            self.onnx("And", &[(&visible).into(), mask.into()], &[])?
+        } else {
+            visible
+        };
+        let [key, value] = &state.edge.values;
+        self.validate_kv_query(query, key)?;
+        read_components(self, query, key, value, Some(&visible))
+    }
+
+    fn kv_control(
+        &self,
+        value: &Value,
+        batch: &nxrt_shape_inference::DimExpr,
+        role: &str,
+    ) -> Result<()> {
+        if !self.type_info(value)?.is_some_and(|ty| {
+            ty.dtype == DataType::Int64 && ty.rank() == 1 && &ty.shape[0] == batch
+        }) {
+            return Err(invalid(format!(
+                "indexed KV {role} require Int64 [batch] matching the cache"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Retain the supplied encoder values as one immutable read-only bank.
+    pub fn read_only_kv(&self, key: &Value, value: &Value) -> Result<KvBank> {
+        let k = rank4(self, key, "encoder key")?;
+        let v = rank4(self, value, "encoder value")?;
+        if k.shape[..3] != v.shape[..3] || k.shape[2].as_const() == Some(0) {
+            return Err(invalid(
+                "encoder K/V require equal batch, head and nonempty sequence geometry",
+            ));
+        }
+        Ok(KvBank {
+            key: key.clone(),
+            value: value.clone(),
+        })
+    }
+
+    pub fn kv_cross_attention(
+        &mut self,
+        query: &Value,
+        bank: &KvBank,
+        mask: Option<&Value>,
+    ) -> Result<Value> {
+        self.kv_read(query, &bank.key, &bank.value, mask)
+    }
+
+    pub(crate) fn kv_cross_attention_scaled(
+        &mut self,
+        query: &Value,
+        bank: &KvBank,
+        scale: f32,
+    ) -> Result<Value> {
+        self.validate_kv_query(query, &bank.key)?;
+        read_components_scaled(self, query, &bank.key, &bank.value, None, Some(scale))
+    }
+
+    fn kv_read(
+        &mut self,
+        query: &Value,
+        key: &Value,
+        value: &Value,
+        mask: Option<&Value>,
+    ) -> Result<Value> {
+        self.validate_kv_query(query, key)?;
+        if let Some(mask) = mask {
+            self.check_kv_mask(query, key, mask)?;
+        }
+        read_components(self, query, key, value, mask)
+    }
+
+    fn validate_kv_query(&self, query: &Value, key: &Value) -> Result<()> {
         let q = rank4(self, query, "KV query")?;
         let k = rank4(self, key, "KV key")?;
         let heads = (q.shape[1].as_const(), k.shape[1].as_const());
@@ -538,29 +907,29 @@ impl OpBuilder<'_> {
                 "KV attention query must match the state's batch and key width, have a positive multiple of KV heads, and read a nonempty sequence",
             ));
         }
-        if let Some(mask) = mask
-            && !self.type_info(mask)?.is_some_and(|t| {
-                t.dtype == DataType::Bool
-                    && t.rank() == 4
-                    && t.shape[0] == q.shape[0]
-                    && t.shape[1].as_const() == Some(1)
-                    && t.shape[2] == q.shape[2]
-                    && t.shape[3] == k.shape[2]
-            })
-        {
+        Ok(())
+    }
+
+    fn check_kv_mask(&self, query: &Value, key: &Value, mask: &Value) -> Result<()> {
+        let q = rank4(self, query, "KV query")?;
+        let k = rank4(self, key, "KV key")?;
+        if !self.type_info(mask)?.is_some_and(|t| {
+            t.dtype == DataType::Bool
+                && t.rank() == 4
+                && t.shape[0] == q.shape[0]
+                && t.shape[1].as_const() == Some(1)
+                && t.shape[2] == q.shape[2]
+                && t.shape[3] == k.shape[2]
+        }) {
             return Err(invalid(
                 "KV attention mask must be Bool [batch, 1, query_tokens, full_kv_tokens]",
             ));
         }
-        read_components(self, query, key, value, mask)
+        Ok(())
     }
 }
 
-pub(crate) fn append_component(
-    op: &mut OpBuilder<'_>,
-    past: &Value,
-    current: &Value,
-) -> Result<Value> {
+fn append_component(op: &mut OpBuilder<'_>, past: &Value, current: &Value) -> Result<Value> {
     op.onnx(
         "Concat",
         &[past.into(), current.into()],
@@ -591,6 +960,21 @@ pub(crate) fn read_components(
     value: &Value,
     mask: Option<&Value>,
 ) -> Result<Value> {
+    read_components_scaled(op, query, key, value, mask, None)
+}
+
+fn read_components_scaled(
+    op: &mut OpBuilder<'_>,
+    query: &Value,
+    key: &Value,
+    value: &Value,
+    mask: Option<&Value>,
+    scale: Option<f32>,
+) -> Result<Value> {
+    let mut attrs = vec![("is_causal", Attribute::Int(0))];
+    if let Some(scale) = scale {
+        attrs.push(("scale", Attribute::Float(scale)));
+    }
     op.onnx(
         "Attention",
         &[
@@ -599,6 +983,6 @@ pub(crate) fn read_components(
             value.into(),
             mask.map_or(Input::Missing, Input::Value),
         ],
-        &[("is_causal", Attribute::Int(0))],
+        &attrs,
     )
 }

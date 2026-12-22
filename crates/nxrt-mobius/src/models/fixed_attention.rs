@@ -70,7 +70,7 @@ impl Geometry {
     ) -> Result<(Value, KvCache)> {
         let [q, k, v] = self.project(op, p)?;
         let next = op.kv_indexed_update(cache, &k, &v, write_start)?;
-        let context = op.kv_attention(&q, &next, Some(fixed_mask))?;
+        let context = op.kv_masked_attention(&q, &next, Some(fixed_mask))?;
         Ok((Self::flatten_context(op, &context)?, next))
     }
 

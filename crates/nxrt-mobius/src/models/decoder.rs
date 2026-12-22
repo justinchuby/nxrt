@@ -54,7 +54,7 @@ impl BuiltModel {
     }
 }
 
-pub(crate) fn head_major_decoder_abi(
+pub(crate) fn head_major_decoder_io(
     sequence_source: nxrt_metadata::SequenceInputKind,
     cache_bindings: &[nxrt_metadata::DecoderStatePort],
 ) -> nxrt_metadata::DecoderAbi {
@@ -83,20 +83,6 @@ pub(crate) fn head_major_decoder_abi(
                 .collect(),
         ),
         aliasing: Some(StateAliasing::Forbidden),
-        state_groups: if cache_bindings.is_empty() {
-            Vec::new()
-        } else {
-            let mut group =
-                super::state_ports::group("decoder_kv".into(), cache_bindings.to_vec(), true);
-            // Match the existing canonical raw-Dense fallback, while retaining
-            // explicit original layer ordinals and actual typed port contracts.
-            group.update = None;
-            group.reuse = nxrt_metadata::StateReuse {
-                prefix_reusable: true,
-                evictable_prefix: true,
-            };
-            vec![group]
-        },
         ..DecoderAbi::default()
     }
 }
