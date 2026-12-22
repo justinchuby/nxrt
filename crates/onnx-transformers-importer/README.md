@@ -2,7 +2,7 @@
 
 Build a portable ONNX opset-29 decoder from a **local** Transformers
 `Exaone4ForCausalLM`, `GraniteForCausalLM`, `LlamaForCausalLM`, `MistralForCausalLM`, `MixtralForCausalLM`,
-`OlmoForCausalLM`, `Olmo2ForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
+`OlmoForCausalLM`, `Olmo2ForCausalLM`, `PhiForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
 `Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`, `SmolLM3ForCausalLM`,
 `StableLmForCausalLM`, or `Starcoder2ForCausalLM`
 checkpoint. Supply `config.json` and exactly one of
@@ -57,6 +57,9 @@ enabled sliding window applies only to its NoPE layers.
 StarCoder2 uses affine LayerNorm and original `mlp.c_fc` / `mlp.c_proj` weights
 with tanh-approximated GELU. Its `use_bias` applies to both attention and MLP
 projections, and `sliding_window` controls a uniform local-attention window.
+Phi uses partial RoPE, affine LayerNorm, shared-normalization parallel residuals,
+and a plain `gelu_new` feed-forward layer. Its logits bias remains independent
+when the head shares embedding weights. Optional Q/K LayerNorm is not admitted.
 Projections retain Transformers' `[output, input]` rows even for square matrices;
 GGUF's adjacent-pair Q/K basis is not used. The model uses the same Mobius dense
 decoder as GGUF. It has `input_ids`, `position_ids` and append-only logical K/V

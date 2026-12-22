@@ -3,7 +3,7 @@ mod normalization;
 mod rotary;
 mod routing;
 
-use crate::registry::ModelProfile;
+use crate::registry::{ModelProfile, TensorRoles};
 use anyhow::{Result, ensure};
 use nxrt_ir::DataType;
 use nxrt_mobius::models::dense::RotaryFactors;
@@ -69,8 +69,7 @@ pub(crate) struct Config {
     output_router_logits: Option<bool>,
     router_aux_loss_coef: Option<f32>,
     router_jitter_noise: Option<f32>,
-    #[serde(default)]
-    mlp_bias: bool,
+    mlp_bias: Option<bool>,
     tie_word_embeddings: Option<bool>,
     pretraining_tp: Option<usize>,
     torch_dtype: Option<String>,
@@ -95,6 +94,10 @@ pub(crate) struct Config {
     _residual_dropout: Option<IgnoredAny>,
     #[serde(rename = "embedding_dropout")]
     _embedding_dropout: Option<IgnoredAny>,
+    #[serde(rename = "embd_pdrop")]
+    _embd_pdrop: Option<IgnoredAny>,
+    #[serde(rename = "resid_pdrop")]
+    _resid_pdrop: Option<IgnoredAny>,
     #[serde(rename = "initializer_range")]
     _initializer_range: Option<IgnoredAny>,
 }
@@ -120,6 +123,7 @@ pub(crate) struct Geometry {
     pub parallel_residual: bool,
     pub mlp_bias: bool,
     pub feed_forward: FeedForwardPolicy,
+    pub tensor_roles: TensorRoles,
     pub tied_head: bool,
     pub layer_windows: Vec<Option<usize>>,
     pub layers_without_rotary: Vec<usize>,
@@ -131,16 +135,34 @@ pub(crate) struct Geometry {
 pub(crate) enum FeedForwardPolicy {
     GatedSilu,
     PlainGeluTanh {
+        activation_name: &'static str,
         up: &'static str,
         down: &'static str,
     },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MlpBias {
+    Forbidden,
+    Declared,
+    Required,
+    FollowAttention,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ResidualPolicy {
+    Sequential,
+    Declared,
+    ParallelShared,
 }
 
 impl FeedForwardPolicy {
     fn activation_name(self) -> &'static str {
         match self {
             Self::GatedSilu => "silu",
-            Self::PlainGeluTanh { .. } => "gelu_pytorch_tanh",
+            Self::PlainGeluTanh {
+                activation_name, ..
+            } => activation_name,
         }
     }
 
@@ -214,17 +236,58 @@ impl Config {
             );
         }
         ensure!(
-            stablelm
-                || (self.use_qkv_bias.is_none()
-                    && self.use_parallel_residual.is_none()
-                    && self.qk_layernorm.is_none()
-                    && self.layer_norm_eps.is_none()),
-            "StableLM normalization, bias, and residual fields are unsupported for {class}; restore the original {class} config"
+            stablelm || self.use_qkv_bias.is_none(),
+            "use_qkv_bias is not supported for {class}; restore its original attention bias config"
         );
         ensure!(
-            !self.mlp_bias || profile.mlp_bias,
-            "mlp_bias=true is unsupported; supply a bias-free {class} MLP checkpoint"
+            matches!(
+                profile.normalization,
+                Normalization::PreAffineLayer(AffineEpsilon::LayerNormEps)
+            ) || self.layer_norm_eps.is_none(),
+            "layer_norm_eps is not part of {class}; restore the original normalization config"
         );
+        ensure!(
+            profile.admits_qk_layernorm_flag || self.qk_layernorm.is_none(),
+            "qk_layernorm is not part of {class}; restore the original normalization config"
+        );
+        ensure!(
+            !self.qk_layernorm.unwrap_or(false),
+            "qk_layernorm=true for {class} requires individual per-head or shared Q/K norm weights, which are not supported; supply a profile without Q/K LayerNorm"
+        );
+        let parallel_residual = match profile.residual {
+            ResidualPolicy::Declared => self.use_parallel_residual.unwrap_or(false),
+            ResidualPolicy::Sequential | ResidualPolicy::ParallelShared => {
+                ensure!(
+                    self.use_parallel_residual.is_none(),
+                    "use_parallel_residual is not part of {class}; restore its fixed residual topology"
+                );
+                matches!(profile.residual, ResidualPolicy::ParallelShared)
+            }
+        };
+        let mlp_bias = match profile.mlp_bias {
+            MlpBias::Forbidden => {
+                ensure!(
+                    !self.mlp_bias.unwrap_or(false),
+                    "mlp_bias=true is unsupported; supply a bias-free {class} MLP checkpoint"
+                );
+                false
+            }
+            MlpBias::Declared => self.mlp_bias.unwrap_or(false),
+            MlpBias::Required => {
+                ensure!(
+                    self.mlp_bias != Some(false),
+                    "mlp_bias=false conflicts with the required MLP biases for {class}; restore the original config and biases"
+                );
+                true
+            }
+            MlpBias::FollowAttention => {
+                ensure!(
+                    self.mlp_bias.is_none_or(|value| value == qkv_bias),
+                    "mlp_bias conflicts with use_bias for {class}; declare one consistent bias policy"
+                );
+                qkv_bias
+            }
+        };
         let tp = self.pretraining_tp.unwrap_or(1);
         ensure!(
             tp == 1 || (profile.pretraining_tp_is_metadata && tp > 0),
@@ -307,13 +370,10 @@ impl Config {
             normalization: profile.normalization,
             epsilon: self.epsilon(profile)?,
             qkv_clip: self.clip_qkv,
-            parallel_residual: self.use_parallel_residual.unwrap_or(false),
-            mlp_bias: if unified_bias {
-                qkv_bias
-            } else {
-                self.mlp_bias
-            },
+            parallel_residual,
+            mlp_bias,
             feed_forward: profile.feed_forward,
+            tensor_roles: profile.tensor_roles,
             tied_head: self
                 .tie_word_embeddings
                 .unwrap_or(profile.tied_head_by_default),

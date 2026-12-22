@@ -157,6 +157,31 @@ mod oracle {
         fixture
     }
 
+    pub fn phi(tied: bool) -> Fixture {
+        let mut fixture = Fixture::stablelm(true, false);
+        fixture.plain_mlp = true;
+        let hidden = fixture.hidden;
+        for layer in 0..super::LAYERS {
+            for (role, width) in [
+                ("attn_output", hidden),
+                ("ffn_up", 2 * hidden),
+                ("ffn_down", hidden),
+            ] {
+                fixture.add(format!("blk.{layer}.{role}.bias"), &[width], false);
+            }
+        }
+        fixture
+            .wire
+            .retain(|(name, ..)| !name.ends_with("ffn_gate.weight"));
+        fixture.add("output.bias".into(), &[fixture.vocab], false);
+        if tied {
+            fixture.wire.retain(|(name, ..)| name != "output.weight");
+            let embedding = fixture.weights["token_embd.weight"].clone();
+            fixture.weights.insert("output.weight".into(), embedding);
+        }
+        fixture
+    }
+
     pub fn mixtral() -> Fixture {
         let mut fixture = super::fixture();
         fixture.rotary_split_half = true;
@@ -390,6 +415,7 @@ fn hf_key(gguf: &str) -> String {
     match gguf {
         "token_embd.weight" => EMBEDDING.into(),
         "output.weight" => HEAD_KEY.into(),
+        "output.bias" => "lm_head.bias".into(),
         "output_norm.weight" => "model.norm.weight".into(),
         "output_norm.bias" => "model.norm.bias".into(),
         name => {
@@ -1875,6 +1901,67 @@ fn starcoder2_matches_plain_gelu_affine_layer_norm_and_windowed_decode() {
             write_config(root.path(), &config);
             reject(root.path(), "use the original affine layer_norm");
         }
+    }
+}
+
+#[test]
+fn phi_preserves_parallel_residual_partial_rope_and_logits_bias() {
+    for tied in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = oracle::phi(tied);
+        let mut config = config();
+        config["model_type"] = json!("phi");
+        config["architectures"] = json!(["PhiForCausalLM"]);
+        config["hidden_size"] = json!(fixture.hidden);
+        config["intermediate_size"] = json!(2 * fixture.hidden);
+        config["hidden_act"] = json!("gelu_new");
+        config["layer_norm_eps"] = json!(1e-5);
+        config["partial_rotary_factor"] = json!(0.55);
+        config["embd_pdrop"] = json!(0.0);
+        config["resid_pdrop"] = json!(0.1);
+        config["tie_word_embeddings"] = json!(tied);
+        config.as_object_mut().unwrap().remove("rms_norm_eps");
+        let mut tensors = hf_tensors(&fixture, false, "F32");
+        for tensor in &mut tensors {
+            tensor.name = tensor
+                .name
+                .replace(".mlp.up_proj.", ".mlp.fc1.")
+                .replace(".mlp.down_proj.", ".mlp.fc2.")
+                .replace(".self_attn.o_proj.", ".self_attn.dense.")
+                .replace("model.norm.", "model.final_layernorm.");
+        }
+        let windows = write_checkpoint(root.path(), &config, &tensors, tied);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(
+            &imported,
+            &tensors,
+            &windows,
+            &admission,
+            if tied { 2 } else { 1 },
+            tied,
+        );
+        assert_eq!(imported.weights.named_initializer(HEAD_KEY).is_none(), tied);
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        config["qk_layernorm"] = json!(true);
+        write_config(root.path(), &config);
+        reject(root.path(), "shared Q/K norm weights");
     }
 }
 
