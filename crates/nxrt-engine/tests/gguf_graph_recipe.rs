@@ -124,7 +124,7 @@ fn assert_fixture(fixture: Fixture, factors: bool, cache_dtype: DataType) {
             .map(|(past, present)| nxrt_session::kv_storage::CachePort {
                 input: Some(past),
                 output: Some(present),
-                dtype: cache_dtype,
+                storage: nxrt_session::kv_storage::CacheStorage::Scalar(cache_dtype),
             }),
     )
     .unwrap();

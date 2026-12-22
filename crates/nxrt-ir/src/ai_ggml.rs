@@ -22,6 +22,7 @@ pub mod movement;
 pub mod normalization;
 mod optimizer_step;
 mod out_prod;
+pub mod packed_rows;
 pub mod pooling;
 mod portable;
 mod portable_body;
