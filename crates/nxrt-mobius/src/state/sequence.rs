@@ -316,6 +316,10 @@ pub struct ConvHistory {
 }
 
 impl ConvHistory {
+    pub(crate) fn batch(&self) -> Dim {
+        self.spec.batch
+    }
+
     pub(crate) fn check_consumer(
         &self,
         op: &OpBuilder<'_>,
