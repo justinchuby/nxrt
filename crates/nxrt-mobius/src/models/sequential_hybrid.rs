@@ -1748,7 +1748,7 @@ impl SequentialHybrid {
                 }
                 (CarryKind::ShortConv, Carry::ShortConv(history)) => {
                     if let Some(history) = history
-                        && history.batch().as_const() != Some(1)
+                        && history.batch().as_static() != Some(1)
                     {
                         return Err(bad(
                             "shortconv history requires batch one; declare history with batch 1 for the sequential decoder",
