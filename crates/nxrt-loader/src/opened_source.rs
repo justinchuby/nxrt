@@ -265,6 +265,12 @@ impl OpenedWeightSource {
             const READ_BLOCK_BYTES: usize = 8 << 20;
             let length = mapping.bytes().len();
             let file = self.file();
+            let validation = |source: std::io::Error| LoaderError::OpenedSourceValidation {
+                label: self.logical_label().into(),
+                source: Box::new(source),
+            };
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            check(&mut checkpoint)?;
             std::thread::scope(|scope| -> Result<(), LoaderError> {
                 let (full_tx, full_rx) =
                     std::sync::mpsc::sync_channel::<std::io::Result<(Vec<u8>, usize)>>(1);
@@ -273,39 +279,58 @@ impl OpenedWeightSource {
                 for _ in 0..2 {
                     let _ = empty_tx.send(vec![0; buffer_len]);
                 }
-                scope.spawn(move || {
-                    for offset in (0..length).step_by(READ_BLOCK_BYTES) {
-                        // A closed channel means the hasher stopped early.
-                        let Ok(mut buffer) = empty_rx.recv() else {
-                            return;
-                        };
-                        let len = (length - offset).min(READ_BLOCK_BYTES);
-                        let read = read_source_block(file, &mut buffer[..len], offset as u64)
-                            .map(|()| (buffer, len));
-                        let failed = read.is_err();
-                        if full_tx.send(read).is_err() || failed {
-                            return;
+                let stop = &stop;
+                let reader = std::thread::Builder::new()
+                    .name("weight-source-hash-reader".into())
+                    .spawn_scoped(scope, move || {
+                        for offset in (0..length).step_by(READ_BLOCK_BYTES) {
+                            // A closed channel or stop flag means the hasher
+                            // stopped early; issue no further I/O.
+                            let Ok(mut buffer) = empty_rx.recv() else {
+                                return;
+                            };
+                            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                                return;
+                            }
+                            let len = (length - offset).min(READ_BLOCK_BYTES);
+                            let read = read_source_block(file, &mut buffer[..len], offset as u64)
+                                .map(|()| (buffer, len));
+                            let failed = read.is_err();
+                            if full_tx.send(read).is_err() || failed {
+                                return;
+                            }
                         }
+                    })
+                    .map_err(validation)?;
+                let mut hash_blocks = || -> Result<(), LoaderError> {
+                    for _ in (0..length).step_by(READ_BLOCK_BYTES) {
+                        let (buffer, len) = full_rx
+                            .recv()
+                            .unwrap_or_else(|_| {
+                                Err(std::io::Error::other(
+                                    "weight source reader stopped before end of file; retry the load",
+                                ))
+                            })
+                            .map_err(validation)?;
+                        for block in buffer[..len].chunks(HASH_BLOCK_BYTES) {
+                            check(&mut checkpoint)?;
+                            hash.update(block);
+                        }
+                        let _ = empty_tx.send(buffer);
                     }
-                });
-                for _ in (0..length).step_by(READ_BLOCK_BYTES) {
-                    let read = full_rx.recv().unwrap_or_else(|_| {
-                        Err(std::io::Error::other(
-                            "weight source reader stopped before end of file; retry the load",
-                        ))
-                    });
-                    let (buffer, len) =
-                        read.map_err(|source| LoaderError::OpenedSourceValidation {
-                            label: self.logical_label().into(),
-                            source: Box::new(source),
-                        })?;
-                    for block in buffer[..len].chunks(HASH_BLOCK_BYTES) {
-                        check(&mut checkpoint)?;
-                        hash.update(block);
-                    }
-                    let _ = empty_tx.send(buffer);
-                }
-                Ok(())
+                    Ok(())
+                };
+                let hashed = hash_blocks();
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                drop(empty_tx);
+                drop(full_rx);
+                let joined = reader.join();
+                hashed?;
+                joined.map_err(|_| {
+                    validation(std::io::Error::other(
+                        "weight source reader thread panicked while hashing; retry the load",
+                    ))
+                })
             })?;
         }
         #[cfg(not(any(target_os = "macos", windows)))]

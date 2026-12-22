@@ -872,7 +872,7 @@ fn opened_source_digest_matches_independent_padding_and_chunk_boundary_vectors()
 #[test]
 fn multi_block_digest_matches_and_cancels_inside_a_later_read_block() {
     let directory = Directory::new();
-    let length = 2 * (8 << 20) + 5;
+    let length = 3 * (8 << 20) + 5;
     let bytes: Vec<u8> = (0..length).map(|i| (i * 31 + i / 4099) as u8).collect();
     std::fs::write(directory.0.join("source"), &bytes).unwrap();
     let opened = OpenedWeightSource::open_confined(&directory.0, "source", "source.gguf").unwrap();
