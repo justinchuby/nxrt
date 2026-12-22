@@ -1539,32 +1539,39 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         F: FnMut(NodeIndex, bool) -> bool,
     {
         let graph_claims = crate::GraphKernelClaims::query(ep, self.view.graph())?;
-        let supported: Vec<_> = self
-            .view
-            .nodes()
-            .filter(|&node| {
-                let graph_kernel = graph_claims.contains(self.view.node(node).id());
-                if !node_admissible(node, graph_kernel) {
-                    return false;
-                }
-                let opset = self
-                    .view
-                    .graph()
-                    .effective_opset(self.view.node(node))
-                    .unwrap_or(0);
-                graph_kernel || ep.supports_node(self.view, node, opset).is_supported()
-            })
-            .collect();
-        if supported.is_empty() {
-            return Ok(Vec::new());
-        }
+        Ok(self.partition_selected_nodes(|node| {
+            let graph_kernel = graph_claims.contains(self.view.node(node).id());
+            if !node_admissible(node, graph_kernel) {
+                return false;
+            }
+            let opset = self
+                .view
+                .graph()
+                .effective_opset(self.view.node(node))
+                .unwrap_or(0);
+            graph_kernel || ep.supports_node(self.view, node, opset).is_supported()
+        }))
+    }
 
+    /// Partition an already selected node set into deterministic convex groups.
+    /// This is structural only: it neither queries a provider nor establishes
+    /// that the resulting groups are executable.
+    pub fn partition_selected_nodes(
+        &self,
+        mut selected: impl FnMut(NodeIndex) -> bool,
+    ) -> Vec<SubgraphClaim> {
         let node_count = self.view.nodes().len();
         let mut membership = vec![false; node_count];
-        for node in supported {
-            membership[node.as_usize()] = true;
+        let mut any_selected = false;
+        for node in self.view.nodes() {
+            let found = selected(node);
+            membership[node.as_usize()] = found;
+            any_selected |= found;
         }
-        Ok(self.group_claimed_nodes(&membership, UnionFind::new(node_count)))
+        if !any_selected {
+            return Vec::new();
+        }
+        self.group_claimed_nodes(&membership, UnionFind::new(node_count))
     }
 
     /// Coalesce already admitted, disjoint claims for the same provider.

@@ -10,9 +10,8 @@
 //!    oracle ([`ExecutionProvider::supports_op`], the same contract the
 //!    GraphView lens / `query_capabilities` projection landed in #76 uses),
 //! 2. **partitions** the placed nodes into deterministic, **convex** claims by
-//!    reusing the landed [`OrtGraphView::query_capabilities`] union-find + Kahn
-//!    acyclicity machinery — one gated capability oracle per provider so each
-//!    provider only claims the nodes it exclusively owns, and
+//!    reusing [`OrtGraphView::partition_selected_nodes`] without re-probing
+//!    provider capability, and
 //! 3. **plans the cross-provider transfers** (H2D / D2H / D2D) that must be
 //!    inserted at partition boundaries, deduplicated so a value that fans out to
 //!    several consumers on the same destination device is transferred once.
@@ -45,15 +44,15 @@ use std::sync::Arc;
 
 use nxrt_ep_api::abi::OrtGraphView;
 use nxrt_ep_api::{
-    DeviceBuffer, DeviceId, DeviceType, EpConfig, EpId, ExecutionProvider, Fence, Kernel,
-    KernelMatch, Result as EpResult, abi::SubgraphClaim, executor_artifacts::ExecutorKernelScope,
+    DeviceBuffer, DeviceId, DeviceType, EpId, ExecutionProvider,
+    executor_artifacts::ExecutorKernelScope,
 };
 pub use nxrt_executor::ProviderPlacement;
 use nxrt_executor::{assign_nodes, legalize_for_placement};
 #[cfg(test)]
 use nxrt_executor::{contains_model_function_calls, expand_model_function_nodes};
 use nxrt_ir::{
-    DataType, Graph, GraphViewCache, Node, NodeId, Shape, TensorLayout, ValueId, WeightRef,
+    DataType, Graph, GraphViewCache, Node, NodeId, TensorLayout, ValueId, WeightRef,
     as_static_shape,
 };
 use nxrt_loader::WeightStore;
@@ -126,110 +125,19 @@ pub struct HeterogeneousPlan {
     pub legalized_graph: Option<Arc<Graph>>,
 }
 
-/// Capability oracle that reports support only for a fixed set of nodes.
-///
-/// Wrapping each real provider in one of these and running the landed
-/// [`OrtGraphView::query_capabilities`] over it yields that provider's convex
-/// claims **restricted to the nodes it exclusively owns**, so overlapping
-/// support across providers (e.g. both CPU and CUDA can run `Add`) collapses to
-/// a single deterministic assignment without re-deriving the convexity logic.
-struct AssignedOracle<'a> {
-    inner: &'a dyn ExecutionProvider,
-    assigned: &'a HashSet<NodeId>,
-}
-
-impl ExecutionProvider for AssignedOracle<'_> {
-    fn workspace_preparation_context(&self) -> nxrt_ep_api::WorkspaceContextReader {
-        self.inner.workspace_preparation_context()
-    }
-
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-    fn device_type(&self) -> DeviceType {
-        self.inner.device_type()
-    }
-    fn device_id(&self) -> DeviceId {
-        self.inner.device_id()
-    }
-    fn initialize(&mut self, _config: &EpConfig) -> EpResult<()> {
-        unreachable!("AssignedOracle is a planning-only capability gate")
-    }
-    fn shutdown(&mut self) -> EpResult<()> {
-        unreachable!("AssignedOracle is a planning-only capability gate")
-    }
-    fn supports_op(
-        &self,
-        op: &Node,
-        opset: u64,
-        shapes: &[Shape],
-        input_dtypes: &[DataType],
-        layouts: &[TensorLayout],
-    ) -> KernelMatch {
-        if self.assigned.contains(&op.id()) {
-            self.inner
-                .supports_op(op, opset, shapes, input_dtypes, layouts)
-        } else {
-            KernelMatch::unsupported("node assigned to another provider")
-        }
-    }
-    fn get_kernel(
-        &self,
-        _op: &Node,
-        _shapes: &[Vec<usize>],
-        _opset: u64,
-    ) -> EpResult<Box<dyn Kernel>> {
-        unreachable!("AssignedOracle is a planning-only capability gate")
-    }
-    fn allocate(&self, _size: usize, _alignment: usize) -> EpResult<DeviceBuffer> {
-        unreachable!("AssignedOracle is a planning-only capability gate")
-    }
-    fn deallocate(&self, _buffer: DeviceBuffer) -> EpResult<()> {
-        unreachable!("AssignedOracle is a planning-only capability gate")
-    }
-    fn copy(&self, _src: &DeviceBuffer, _dst: &mut DeviceBuffer, _size: usize) -> EpResult<()> {
-        unreachable!("AssignedOracle is a planning-only capability gate")
-    }
-    fn copy_async(
-        &self,
-        _src: &DeviceBuffer,
-        _dst: &mut DeviceBuffer,
-        _size: usize,
-    ) -> EpResult<Fence> {
-        unreachable!("AssignedOracle is a planning-only capability gate")
-    }
-    fn sync(&self) -> EpResult<()> {
-        unreachable!("AssignedOracle is a planning-only capability gate")
-    }
-}
-
 fn provider_by_id(providers: &[ProviderPlacement], ep: EpId) -> Option<&ProviderPlacement> {
     providers.iter().find(|slot| slot.ep == ep)
 }
 
-/// Emit convex partitions for one provider by running the landed
-/// `query_capabilities` over a gated oracle.
 fn provider_partitions(
     graph: &Graph,
     cache: &GraphViewCache,
     slot: &ProviderPlacement,
     placement: &HashMap<NodeId, EpId>,
-) -> Result<Vec<Partition>> {
-    let assigned: HashSet<NodeId> = placement
-        .iter()
-        .filter(|&(_, &ep)| ep == slot.ep)
-        .map(|(&node, _)| node)
-        .collect();
-    if assigned.is_empty() {
-        return Ok(Vec::new());
-    }
-    let oracle = AssignedOracle {
-        inner: slot.provider.as_ref(),
-        assigned: &assigned,
-    };
+) -> Vec<Partition> {
     let view = nxrt_ir::GraphView::new(graph, cache);
-    let claims: Vec<SubgraphClaim> = OrtGraphView::new(&view).query_capabilities(&oracle)?;
-    Ok(claims
+    OrtGraphView::new(&view)
+        .partition_selected_nodes(|node| placement.get(&view.node(node).id()) == Some(&slot.ep))
         .into_iter()
         .map(|claim| {
             let mut nodes = claim.node_ids;
@@ -242,7 +150,7 @@ fn provider_partitions(
                 outputs: claim.output_values,
             }
         })
-        .collect())
+        .collect()
 }
 
 /// Kahn topological sort of the partition DAG, deterministic by
@@ -452,7 +360,7 @@ pub(crate) fn plan_assigned(
 
     let mut partitions = Vec::new();
     for slot in providers {
-        partitions.extend(provider_partitions(graph, &cache, slot, &node_placement)?);
+        partitions.extend(provider_partitions(graph, &cache, slot, &node_placement));
     }
 
     // Map every produced value to its producing partition (pre-ordering ids are
