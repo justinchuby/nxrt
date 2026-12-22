@@ -68,7 +68,7 @@ pub struct ImportedCheckpoint {
 
 struct DecoderDefinition {
     model: DenseDefinition,
-    layers_without_rotary: Vec<usize>,
+    attention_extensions: BTreeMap<usize, LayerAttentionExtensions>,
     round_embedding_gain_to_storage: bool,
 }
 
@@ -155,25 +155,12 @@ fn import_checkpoint_impl(
             )
         })?;
     let definition = resolve.definition(&bytes, &source)?;
-    let attention = definition
-        .layers_without_rotary
-        .into_iter()
-        .map(|index| {
-            (
-                index,
-                LayerAttentionExtensions {
-                    rotary: LayerRotary::None,
-                    ..LayerAttentionExtensions::default()
-                },
-            )
-        })
-        .collect();
     let resolved = dense::resolve_with_model_extensions(
         definition.model,
         512,
         16_384,
         BTreeMap::new(),
-        attention,
+        definition.attention_extensions,
         DenseModelExtensions {
             round_embedding_gain_to_storage: definition.round_embedding_gain_to_storage,
             ..DenseModelExtensions::default()
@@ -394,6 +381,12 @@ fn definition(
                 key: roles.take(&key("self_attn.k_norm"), &[geometry.head_dim])?,
                 epsilon: geometry.epsilon,
             },
+            config::QkNorm::PerHeadOffset(offset) => QueryKeyNorm::PerHeadOffsetRms {
+                query: roles.take(&key("self_attn.q_norm"), &[geometry.head_dim])?,
+                key: roles.take(&key("self_attn.k_norm"), &[geometry.head_dim])?,
+                epsilon: geometry.epsilon,
+                offset,
+            },
             config::QkNorm::FullProjection => QueryKeyNorm::FullRms {
                 query: roles.take(&key("self_attn.q_norm"), &[q])?,
                 key: roles.take(&key("self_attn.k_norm"), &[kv])?,
@@ -592,7 +585,7 @@ fn definition(
         epsilon: geometry.epsilon,
         position: PositionEncoding::Rotary {
             base: geometry.rope_theta,
-            scale: 1.,
+            scale: geometry.rope_scale,
             layout: RotaryLayout::SplitHalves,
             factors: geometry.rotary_factors,
             cos_sin_scale: 1.,
@@ -606,9 +599,34 @@ fn definition(
         layers,
         tensors: roles.bindings,
     };
+    let attention_extensions = geometry
+        .layer_windows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, window)| {
+            let rotary = if geometry.layers_without_rotary.contains(&i) {
+                LayerRotary::None
+            } else if let (Some(_), Some((base, scale))) = (window, geometry.local_rope) {
+                LayerRotary::Custom {
+                    base,
+                    scale,
+                    use_model_factors: false,
+                }
+            } else {
+                return None;
+            };
+            Some((
+                i,
+                LayerAttentionExtensions {
+                    rotary,
+                    ..LayerAttentionExtensions::default()
+                },
+            ))
+        })
+        .collect();
     Ok(DecoderDefinition {
         model,
-        layers_without_rotary: geometry.layers_without_rotary,
+        attention_extensions,
         round_embedding_gain_to_storage: geometry.gains.round_embedding_gain_to_storage,
     })
 }

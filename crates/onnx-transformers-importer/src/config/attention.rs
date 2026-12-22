@@ -1,6 +1,7 @@
 use super::Config;
 use crate::registry::ModelProfile;
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttentionBias {
@@ -16,17 +17,32 @@ pub(crate) enum AttentionBias {
 pub(crate) enum QkNorm {
     None,
     PerHead,
+    PerHeadOffset(f32),
     FullProjection,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum WindowPolicy {
     Full,
-    Uniform { required: bool },
+    Uniform {
+        required: bool,
+    },
     OptInGlobal,
-    OptInPerLayer { derive_for_nope: bool },
+    OptInPerLayer {
+        derive_for_nope: bool,
+    },
     LocalRope,
-    Alternating { default_width: usize },
+    Periodic {
+        default_width: usize,
+        default_every: usize,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum WindowPattern {
+    Count(usize),
+    Named(String),
 }
 
 #[derive(Clone, Copy)]
@@ -34,8 +50,8 @@ pub(crate) enum ScorePolicy {
     Default,
     Softcapped {
         query_scalar: f32,
-        attention_cap: f32,
-        final_cap: f32,
+        attention_cap: Option<f32>,
+        final_cap: Option<f32>,
     },
 }
 
@@ -78,7 +94,7 @@ impl Config {
                     "query_pre_attn_scalar={query} must be finite and positive; restore the original attention scale"
                 );
                 let cap = |value: Option<Option<f32>>, default, field| {
-                    let value = value.unwrap_or(Some(default));
+                    let value = value.unwrap_or(default);
                     ensure!(
                         value.is_none_or(|cap| cap.is_finite() && cap > 0.),
                         "{field}={value:?} must be finite and positive, or null to disable the cap"
@@ -154,8 +170,10 @@ impl Config {
         let class = profile.class;
         let configured_window = self.sliding_window.flatten();
         ensure!(
-            matches!(profile.windows, WindowPolicy::LocalRope)
-                || self.sliding_window_pattern.is_none(),
+            matches!(
+                profile.windows,
+                WindowPolicy::LocalRope | WindowPolicy::Periodic { .. }
+            ) || self.sliding_window_pattern.is_none(),
             "sliding_window_pattern is not part of {class}; restore its original attention config"
         );
         let window = |width: usize| {
@@ -166,7 +184,10 @@ impl Config {
             Ok(width)
         };
         let widths = match profile.windows {
-            WindowPolicy::Alternating { default_width } => {
+            WindowPolicy::Periodic {
+                default_width,
+                default_every,
+            } => {
                 ensure!(
                     self.use_sliding_window.is_none() && self.max_window_layers.is_none(),
                     "{class} does not use Qwen sliding-window fields; declare sliding_window and layer_types"
@@ -184,9 +205,20 @@ impl Config {
                 if let Some(widths) = self.declared_layer_windows(class, sliding)? {
                     widths
                 } else {
+                    let every = match &self.sliding_window_pattern {
+                        None => default_every,
+                        Some(WindowPattern::Count(every)) => *every,
+                        Some(WindowPattern::Named(name)) => anyhow::bail!(
+                            "sliding_window_pattern={name:?} is unsupported for {class}; declare a positive interval or explicit layer_types"
+                        ),
+                    };
+                    ensure!(
+                        every > 0,
+                        "sliding_window_pattern=0 for {class}; declare a positive interval or explicit layer_types"
+                    );
                     (0..self.num_hidden_layers)
                         .map(|index| {
-                            if index.is_multiple_of(2) {
+                            if !(index + 1).is_multiple_of(every) {
                                 sliding(index).map(Some)
                             } else {
                                 Ok(None)

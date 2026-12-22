@@ -49,6 +49,7 @@ pub struct Fixture {
     pub post_ffn_norm: bool,
     pub kv_heads: usize,
     pub rotary_width: Option<usize>,
+    pub rotary_layer_parameters: Option<Vec<(f32, f32)>>,
     pub layers_without_rotary: Vec<usize>,
     pub feed_forward_width: Option<usize>,
     pub residual_layout: ResidualLayout,
@@ -105,6 +106,7 @@ impl Fixture {
             post_ffn_norm: false,
             kv_heads: 1,
             rotary_width: None,
+            rotary_layer_parameters: None,
             layers_without_rotary: Vec::new(),
             feed_forward_width: None,
             residual_layout: ResidualLayout::Sequential,
@@ -328,6 +330,8 @@ impl Fixture {
             } else {
                 self.rotary_width.unwrap_or(d)
             };
+            let (rope_base, divisor) = self.rotary_layer_parameters.as_ref()
+                .map_or((10000., 1.), |parameters| parameters[layer]);
             let mut normalized_inputs = Vec::new();
             let mut qs = vec![];
             let mut ks = vec![];
@@ -422,8 +426,8 @@ impl Fixture {
                     for head in values.chunks_exact_mut(d) {
                         for pair in 0..rotary / 2 {
                             let mut angle = coordinate(position, pair) as f32
-                                * 10000f32.powf(-2.0 * pair as f32 / rotary as f32)
-                                / factor;
+                                * rope_base.powf(-2.0 * pair as f32 / rotary as f32)
+                                / (factor * divisor);
                             if let Some(factors) = &self.rotary_frequency_factors {
                                 assert_eq!(factors.len(), rotary / 2);
                                 angle /= factors[pair];
