@@ -247,6 +247,15 @@ pub struct BuiltEncoderModel {
     pub output_vocab: Option<usize>,
 }
 
+/// Optional explicit request ports for token-based encoders.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EncoderRequestPorts {
+    /// Accept an Int64 [1, sequence] `attention_mask`; nonzero entries are visible keys.
+    pub attention_mask: bool,
+    /// Accept Int64 [1, sequence] `token_type_ids` instead of using segment zero.
+    pub token_type_ids: bool,
+}
+
 pub struct BuiltT5DecoderModel {
     pub graph: Graph,
     pub state_groups: Vec<nxrt_metadata::DecoderStateGroup>,
@@ -452,14 +461,48 @@ impl NonCausalEncoder {
         context_limit: Option<std::num::NonZeroUsize>,
         limits: Limits,
     ) -> Result<BuiltEncoderModel> {
+        self.build_with_ports(
+            sequence_source,
+            EncoderRequestPorts::default(),
+            context_limit,
+            limits,
+        )
+    }
+
+    pub fn build_with_token_ports(
+        &self,
+        ports: EncoderRequestPorts,
+        context_limit: Option<std::num::NonZeroUsize>,
+        limits: Limits,
+    ) -> Result<BuiltEncoderModel> {
+        self.build_with_ports(
+            nxrt_metadata::SequenceInputKind::TokenIds,
+            ports,
+            context_limit,
+            limits,
+        )
+    }
+
+    fn build_with_ports(
+        &self,
+        sequence_source: nxrt_metadata::SequenceInputKind,
+        ports: EncoderRequestPorts,
+        context_limit: Option<std::num::NonZeroUsize>,
+        limits: Limits,
+    ) -> Result<BuiltEncoderModel> {
         let _ = self.max_inline_bytes;
+        if ports.token_type_ids && self.def.token_types.is_none() {
+            return Err(bad(
+                "token_type_ids requires an original token-type embedding table; supply the source binding or omit the input port",
+            ));
+        }
         let max_seq = context_limit.map_or(self.def.context, |l| self.def.context.min(l.get()));
         let mut graph = GraphBuilder::new(limits);
         let seq_sym = graph.symbol("sequence")?;
+        let token_shape = vec![1usize.into(), seq_sym.clone()];
         let (seq_port, raw_embeds) = match sequence_source {
             nxrt_metadata::SequenceInputKind::TokenIds => {
-                let ids =
-                    graph.input("input_ids", DataType::Int64, vec![1usize.into(), seq_sym])?;
+                let ids = graph.input("input_ids", DataType::Int64, token_shape.clone())?;
                 (ids, None)
             }
             nxrt_metadata::SequenceInputKind::InputsEmbeds => {
@@ -471,6 +514,21 @@ impl NonCausalEncoder {
                 (emb.clone(), Some(emb))
             }
         };
+        let attention_mask = ports
+            .attention_mask
+            .then(|| graph.input("attention_mask", DataType::Int64, token_shape.clone()))
+            .transpose()?;
+        let token_type_ids = ports
+            .token_type_ids
+            .then(|| graph.input("token_type_ids", DataType::Int64, token_shape))
+            .transpose()?;
+        let padding_mask = attention_mask
+            .map(|mask| {
+                let mut op = graph.ops();
+                let keep = op.cast(&mask, DataType::Bool)?;
+                op.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[1, 2])], &[])
+            })
+            .transpose()?;
 
         // Build position vector [0, 1, ..., seq - 1] dynamically from sequence port shape.
         let (positions_1d, positions_2d) = {
@@ -534,21 +592,25 @@ impl NonCausalEncoder {
                 }
                 if let Some(tt_key) = &self.def.token_types {
                     let tt_param = self.param(tt_key)?;
-                    let zero = scope.onnx(
-                        "Constant",
-                        &[],
-                        &[(
-                            "value",
-                            Attribute::Tensor(TensorData::from_raw(
-                                DataType::Int64,
-                                vec![1],
-                                0i64.to_le_bytes().to_vec(),
-                            )),
-                        )],
-                    )?;
-                    let row0 = read_parameter_rows(scope, &tt_param, &zero, DataType::Float32)?;
-                    let row0 = scope.reshape_to(&row0, &[1, 1, self.def.hidden as i64])?;
-                    emb = scope.add(&emb, &row0)?;
+                    let type_emb = if let Some(ids) = &token_type_ids {
+                        read_parameter_rows(scope, &tt_param, ids, DataType::Float32)?
+                    } else {
+                        let zero = scope.onnx(
+                            "Constant",
+                            &[],
+                            &[(
+                                "value",
+                                Attribute::Tensor(TensorData::from_raw(
+                                    DataType::Int64,
+                                    vec![1],
+                                    0i64.to_le_bytes().to_vec(),
+                                )),
+                            )],
+                        )?;
+                        let row0 = read_parameter_rows(scope, &tt_param, &zero, DataType::Float32)?;
+                        scope.reshape_to(&row0, &[1, 1, self.def.hidden as i64])?
+                    };
+                    emb = scope.add(&emb, &type_emb)?;
                 }
                 if let Some(pos_key) = &self.def.position_embedding {
                     let pos_param = self.param(pos_key)?;
@@ -783,6 +845,7 @@ impl NonCausalEncoder {
                         }
                     }
 
+                    let mut keep_mask = padding_mask.clone();
                     if let Some(window) = layer.symmetric_window {
                         let half = (window / 2) as i64;
                         let q_pos =
@@ -795,12 +858,18 @@ impl NonCausalEncoder {
                             ascope.onnx("LessOrEqual", &[(&abs_diff).into(), Input::I64(half)], &[])?;
                         let keep_4d =
                             ascope.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[0, 1])], &[])?;
-                        attn_bias = Some(match attn_bias {
+                        keep_mask = Some(match keep_mask {
                             None => keep_4d,
+                            Some(existing) => ascope.onnx("And", &[(&existing).into(), (&keep_4d).into()], &[])?,
+                        });
+                    }
+                    if let Some(keep) = keep_mask {
+                        attn_bias = Some(match attn_bias {
+                            None => keep,
                             Some(existing) => ascope.onnx(
                                 "Where",
                                 &[
-                                    (&keep_4d).into(),
+                                    (&keep).into(),
                                     (&existing).into(),
                                     Input::F32(f32::NEG_INFINITY),
                                 ],

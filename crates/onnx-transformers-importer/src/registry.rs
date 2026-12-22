@@ -2,6 +2,9 @@ use crate::config::{
     AffineEpsilon, AttentionBias, ExpertPolicy, FeedForwardPolicy, MlpBias, Normalization, QkNorm,
     ResidualPolicy, RopeLayers, RopePolicy, ScorePolicy, WindowPolicy,
 };
+use crate::encoder::{PreparedEncoder, bert};
+use anyhow::Result;
+use nxrt_mobius::models::encoder::EncoderRequestPorts;
 
 /// Source-side policies for one built-in checkpoint class. Lowering remains in Mobius.
 pub(crate) struct ModelProfile {
@@ -252,6 +255,29 @@ pub(crate) fn built_in(model_type: &str) -> Option<&'static ModelProfile> {
         .find(|profile| profile.model_type == model_type)
 }
 
+type EncoderPrepare = fn(&[u8]) -> Result<PreparedEncoder>;
+
+pub(crate) struct EncoderProfile {
+    model_type: &'static str,
+    pub prepare: EncoderPrepare,
+    pub ports: EncoderRequestPorts,
+}
+
+static ENCODERS: &[EncoderProfile] = &[EncoderProfile {
+    model_type: "bert",
+    prepare: bert::prepare,
+    ports: EncoderRequestPorts {
+        attention_mask: true,
+        token_type_ids: true,
+    },
+}];
+
+pub(crate) fn encoder(model_type: &str) -> Option<&'static EncoderProfile> {
+    ENCODERS
+        .iter()
+        .find(|profile| profile.model_type == model_type)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +298,16 @@ mod tests {
                 .register(profile.model_type, NonZeroU32::MIN, |_, _| unreachable!())
                 .unwrap_err();
             assert!(error.to_string().contains("non-built-in"));
+        }
+        for profile in ENCODERS {
+            let key = profile.model_type;
+            assert!(keys.insert(key), "duplicate {key}");
+            assert!(encoder(key).is_some());
+            assert!(
+                resolvers
+                    .register(key, NonZeroU32::MIN, |_, _| unreachable!())
+                    .is_err()
+            );
         }
         resolvers
             .register("custom_decoder", NonZeroU32::MIN, |_, _| unreachable!())

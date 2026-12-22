@@ -99,3 +99,13 @@ normalization and gains, rotary parameters, and expert routing each have a
 separate module under `src/config/`. Reuse the existing policies where the
 checkpoint semantics match. Keep tensor roles in the importer and graph lowering
 in Mobius. The same registry reserves built-in keys from custom registration.
+
+## Feature extraction
+
+`import_encoder_checkpoint` exports the BERT encoder trunk from local
+`BertModel` or `BertForMaskedLM` checkpoints, without their pooler or language
+model head. Its opset-29 graph takes batch-one Int64 `input_ids`,
+`attention_mask` (nonzero marks a visible key), and `token_type_ids`, and
+returns Float32 `hidden_states`. Positions follow sequence order. As with the
+decoder importer, an original Float32 checkpoint requires an explicit
+`dtype` or `torch_dtype` declaration.
