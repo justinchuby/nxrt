@@ -1556,13 +1556,26 @@ fn governed_cuda_plugin_lowers_legacy_region_privately() -> Result<(), Box<dyn s
     let invocation = artifact
         .kernel()
         .prepare_device_invocation(&[PluginOutputDisposition::Host])?;
-    let input = [-3_f32, 2.].map(f32::to_ne_bytes).concat();
-    let resident = invocation.upload_input(0, &input, None)?;
-    let outputs = invocation.run(vec![PluginDeviceInput::Resident(&resident)], None)?;
-    let [PluginDeviceOutput::Host(bytes)] = outputs.as_slice() else {
-        panic!("expected one explicitly read-back output");
-    };
-    assert_eq!(bytes, &[0_f32, 2.].map(f32::to_ne_bytes).concat());
+    for (input, expected) in [([-3_f32, 2.], [0_f32, 2.]), ([4., -1.], [4., 0.])] {
+        let input = input.map(f32::to_ne_bytes).concat();
+        let resident = invocation.upload_input(0, &input, None)?;
+        let outputs = invocation.run(vec![PluginDeviceInput::Resident(&resident)], None)?;
+        let [PluginDeviceOutput::Host(bytes)] = outputs.as_slice() else {
+            panic!("expected one explicitly read-back output");
+        };
+        assert_eq!(bytes, &expected.map(f32::to_ne_bytes).concat());
+    }
+    drop(invocation);
+    drop(session);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while ledger.used(Tier::Device) != 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        ledger.used(Tier::Device),
+        0,
+        "private device storage must retire"
+    );
     Ok(())
 }
 

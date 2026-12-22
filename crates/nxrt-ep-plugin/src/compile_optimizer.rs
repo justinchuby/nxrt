@@ -724,6 +724,14 @@ pub(super) fn lower_device_region(
             node.has_runtime_artifact() || excludes_source(node, source, entries, exclusions)
         })
         || source
+            .outputs()
+            .iter()
+            .any(|&value| source.value(value).producer().is_none())
+        || source
+            .inputs()
+            .iter()
+            .any(|&value| source.value(value).consumers().nodes().is_empty())
+        || source
             .inputs()
             .iter()
             .chain(source.outputs())
@@ -732,9 +740,11 @@ pub(super) fn lower_device_region(
                 value
                     .tensor_dtype()
                     .is_none_or(|dtype| dtype.bit_size() == 0)
-                    || value
-                        .tensor_shape()
-                        .is_none_or(|shape| shape.iter().any(|dim| !dim.is_static()))
+                    || value.tensor_shape().is_none_or(|shape| {
+                        shape
+                            .iter()
+                            .any(|dim| dim.as_static().is_none_or(|n| n == 0))
+                    })
             })
     {
         return None;
@@ -750,6 +760,15 @@ pub(super) fn lower_device_region(
             candidate
                 .validate()
                 .map_err(|errors| format!("invalid lowered IR: {errors:?}"))?;
+            let candidate = match optimize(&candidate, &HashMap::new(), provider, entries, exclusions)? {
+                Cow::Borrowed(_) => candidate,
+                Cow::Owned(optimized) => optimized,
+            };
+            if candidate.initializers().values().any(|weight| {
+                matches!(weight, nxrt_ir::WeightRef::Inline(tensor) if tensor.data.is_empty())
+            }) {
+                return Err("the configured Device runner cannot bind empty private literals".into());
+            }
             admit(source, &candidate, provider, entries, exclusions)?;
             if source
                 .inputs()
@@ -1939,18 +1958,28 @@ mod tests {
         );
         let mut observable = fixture.graph.clone();
         observable.add_output(fixture.selected);
-        assert!(
-            rewritten_whole_graph_claim(
-                &observable,
-                &HashMap::new(),
-                &HashSet::new(),
-                &provider,
-                &[],
-                &[]
-            )
-            .unwrap()
-            .is_none(),
-            "an observable routing result must not disappear inside a fused kernel"
+        let claim = rewritten_whole_graph_claim(
+            &observable,
+            &HashMap::new(),
+            &HashSet::new(),
+            &provider,
+            &[],
+            &[],
+        )
+        .unwrap()
+        .expect("an unrelated fusion can claim the complete region with visible routes");
+        assert_eq!(claim.output_values, observable.outputs());
+        let optimized = optimize(&observable, &HashMap::new(), &provider, &[], &[]).unwrap();
+        assert_eq!(optimized.outputs(), observable.outputs());
+        let route = observable
+            .value(fixture.selected)
+            .producer()
+            .expect("the fixture selects routes through a Sub");
+        assert_eq!(optimized.value(fixture.selected).producer(), Some(route));
+        assert_eq!(optimized.node(route).op_type, "Sub");
+        assert_eq!(
+            optimized.node(route).inputs(),
+            observable.node(route).inputs()
         );
     }
 
