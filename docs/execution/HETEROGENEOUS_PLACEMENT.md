@@ -18,7 +18,8 @@ Standalone Rust callers can configure initialized native EPs with
 or `InferenceSession::from_graph_with_providers`. Built-in and caller-supplied
 providers use the same `ExecutionProvider` contract. The session does not search
 for additional accelerators. CPU-only and exclusive-provider sessions still
-use a single provider.
+use a single provider. An exclusive Host plugin must cover every node the
+executor does not own before any of its offers are compiled.
 
 The ordered path selects the first configured EP that covers the whole graph,
 including managed strings and the bodies of control-flow nodes executed by the

@@ -949,6 +949,8 @@ pub enum PluginClaimRequirement {
     CompleteTensorBody,
 }
 
+type HostClaimSelector<'a> = dyn FnMut(&[SubgraphClaim], &mut [bool]) + 'a;
+
 impl PluginExecutionPlan {
     /// Load `library_path`, run capability discovery, compile the selected fused
     /// groups, and return the claims plus runnable kernels in the same order.
@@ -1032,10 +1034,10 @@ impl PluginExecutionPlan {
         })
     }
 
-    /// Visit validated Host claims in discovery order, before output sizing
-    /// and `Compile`. Returning `false` leaves the claim uncompiled. Declining
-    /// every offer yields an empty plan; `requirement` still governs discovery
-    /// when the plugin offers nothing.
+    /// Select from all validated Host offers before output sizing and `Compile`.
+    /// The callback marks accepted indices in an initially false mask. Selected
+    /// offers are compiled in discovery order. Declining every offer yields an
+    /// empty plan; `requirement` still governs discovery when there are no offers.
     #[allow(clippy::too_many_arguments)]
     pub fn compile_selected_host_claims<'graph>(
         graph: &'graph Graph,
@@ -1046,13 +1048,13 @@ impl PluginExecutionPlan {
         host_provider: Arc<dyn ExecutionProvider>,
         requirement: PluginClaimRequirement,
         model_path: Option<&Path>,
-        select: &mut dyn FnMut(&SubgraphClaim) -> bool,
+        select: &mut HostClaimSelector<'_>,
     ) -> Result<PluginGraphCompilation<'graph>> {
         if library.execution != PluginExecution::Host
             || requirement == PluginClaimRequirement::CompleteTensorBody
         {
             return Err(EpError::KernelFailed(
-                "claim selection requires a Host plugin graph with fallback; use the complete-claim API for a tensor body or Device invocation".into(),
+                "claim selection requires a Host plugin graph; use the complete-claim API for a tensor body or Device invocation".into(),
             ));
         }
         let (claims, plan) = Self::compile_checked(
@@ -1208,7 +1210,7 @@ impl PluginExecutionPlan {
         requirement: PluginClaimRequirement,
         explicit_extents: bool,
         model_path: Option<&Path>,
-        select_host_claim: Option<&mut dyn FnMut(&SubgraphClaim) -> bool>,
+        select_host_claims: Option<&mut HostClaimSelector<'_>>,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
         if host_provider.device_type() != nxrt_ir::DeviceType::Cpu {
             return Err(EpError::KernelFailed(format!(
@@ -1323,8 +1325,11 @@ impl PluginExecutionPlan {
             });
         }
 
-        if let Some(select) = select_host_claim {
-            claims.retain(select);
+        if let Some(select) = select_host_claims {
+            let mut selected = vec![false; claims.len()];
+            select(&claims, &mut selected);
+            let mut selected = selected.into_iter();
+            claims.retain(|_| selected.next() == Some(true));
             if claims.is_empty() {
                 return Ok((claims, Self::without_claims(runtime)));
             }

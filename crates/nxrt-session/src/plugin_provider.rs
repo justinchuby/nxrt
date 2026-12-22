@@ -487,7 +487,6 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
         use nxrt_ep_api::abi::PluginClaimRequirement;
 
         let members: HashSet<_> = claim.node_ids.iter().copied().collect();
-        let mut selected = false;
         let matcher = self.identity.function_matcher();
         let spec = self.spec();
         let compilation = PluginExecutionPlan::compile_selected_host_claims(
@@ -499,15 +498,16 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
             self.cpu.clone(),
             PluginClaimRequirement::AllowNoNodes,
             None,
-            &mut |reported| {
-                let matches = !selected
-                    && reported.node_ids.len() == members.len()
-                    && reported.node_ids.iter().copied().collect::<HashSet<_>>() == members
-                    && reported.input_values == claim.input_values
-                    && reported.output_values == claim.output_values
-                    && verified_host_source_members(graph, &reported.node_ids, matcher.as_ref());
-                selected |= matches;
-                matches
+            &mut |offers, selected| {
+                if let Some(index) = offers.iter().position(|reported| {
+                    reported.node_ids.len() == members.len()
+                        && reported.node_ids.iter().copied().collect::<HashSet<_>>() == members
+                        && reported.input_values == claim.input_values
+                        && reported.output_values == claim.output_values
+                        && verified_host_source_members(graph, &reported.node_ids, matcher.as_ref())
+                }) {
+                    selected[index] = true;
+                }
             },
         )?;
         let [reported] = compilation.claims() else {
@@ -1112,6 +1112,17 @@ fn verified_host_source_members(
         .all(|&id| verified_model_functions(graph, graph, id, matcher))
 }
 
+fn uncovered_exclusive_nodes<'a>(
+    graph: &'a Graph,
+    covered: &'a HashSet<NodeId>,
+) -> impl Iterator<Item = (NodeId, &'a Node)> + 'a {
+    graph.nodes().iter().filter(|(id, node)| {
+        !is_plugin_fused(node)
+            && !crate::executor::is_container_op(&node.op_type, node.domain())
+            && !covered.contains(id)
+    })
+}
+
 fn has_model_function_catalog(graph: &Graph) -> bool {
     !graph.model_functions.is_empty() || graph.subgraphs().values().any(has_model_function_catalog)
 }
@@ -1226,6 +1237,7 @@ impl OptimizationPass for PluginFusionPass {
                 &*graph
             };
             let mut declined = Vec::new();
+            let mut exclusive_host_coverage = None;
             let compilation = if spec.profile().uses_symbolic_geometry() {
                 // SAFETY: the unsafe strict spec constructor requires this contract.
                 unsafe {
@@ -1240,7 +1252,7 @@ impl OptimizationPass for PluginFusionPass {
                         ctx.model_path(),
                     )
                 }
-            } else if allow_cpu_fallback && !staged_partitions {
+            } else if matches!(spec.profile(), NativePluginProfile::Host(_)) {
                 PluginExecutionPlan::compile_selected_host_claims(
                     plugin_graph,
                     ctx.initializer_resolver(),
@@ -1250,29 +1262,42 @@ impl OptimizationPass for PluginFusionPass {
                     self.cpu.clone(),
                     requirement,
                     ctx.model_path(),
-                    &mut |claim| {
-                        if claim.node_ids.is_empty() {
-                            declined.push(ClaimDecisionAudit {
-                                estimate: ClaimCostEstimate::empty(),
-                                reason: "empty plugin claim".to_string(),
-                            });
-                            return false;
+                    &mut |offers, selected| {
+                        for (claim, select) in offers.iter().zip(selected.iter_mut()) {
+                            if claim.node_ids.is_empty() {
+                                declined.push(ClaimDecisionAudit {
+                                    estimate: ClaimCostEstimate::empty(),
+                                    reason: "empty plugin claim".to_string(),
+                                });
+                                continue;
+                            }
+                            if !verified_host_source_members(graph, &claim.node_ids, self.function_matcher.as_ref()) {
+                                continue;
+                            }
+                            if !allow_cpu_fallback {
+                                *select = true;
+                                continue;
+                            }
+                            let estimate = cost_model.estimate(graph, claim);
+                            *select = estimate.net_score >= min_net_score;
+                            if !*select {
+                                let reason = format!(
+                                    "estimated net score {} is below configured plugin fusion min_net_score={min_net_score}",
+                                    estimate.net_score
+                                );
+                                declined.push(ClaimDecisionAudit { estimate, reason });
+                            }
                         }
-                        if claim.node_ids.iter().any(|&id| {
-                            !verified_model_functions(graph, graph, id, self.function_matcher.as_ref())
-                        }) {
-                            return false;
+                        if !allow_cpu_fallback {
+                            let covered = offers.iter().zip(selected.iter())
+                                .filter(|&(_, &select)| select)
+                                .flat_map(|(claim, _)| claim.node_ids.iter().copied())
+                                .collect();
+                            if uncovered_exclusive_nodes(graph, &covered).next().is_some() {
+                                selected.fill(false);
+                            }
+                            exclusive_host_coverage = Some(covered);
                         }
-                        let estimate = cost_model.estimate(graph, claim);
-                        if estimate.net_score >= min_net_score {
-                            return true;
-                        }
-                        let reason = format!(
-                            "estimated net score {} is below configured plugin fusion min_net_score={min_net_score}",
-                            estimate.net_score
-                        );
-                        declined.push(ClaimDecisionAudit { estimate, reason });
-                        false
                     },
                 )
             } else {
@@ -1330,10 +1355,12 @@ impl OptimizationPass for PluginFusionPass {
             let compatibility_info = plan.compatibility_info().map(str::to_owned);
             drop(compilation);
             if !allow_cpu_fallback {
-                let covered: HashSet<_> = groups
-                    .iter()
-                    .flat_map(|(ids, _)| ids.iter().copied())
-                    .collect();
+                let covered = exclusive_host_coverage.unwrap_or_else(|| {
+                    groups
+                        .iter()
+                        .flat_map(|(ids, _)| ids.iter().copied())
+                        .collect()
+                });
                 if can_expand_declined_functions {
                     let declined_functions: Vec<NodeId> = graph
                         .nodes()
@@ -1365,11 +1392,7 @@ impl OptimizationPass for PluginFusionPass {
                 annotate_plugin_fusion_decisions(&accepted, &declined, min_net_score);
                 // Optional and sequence values are owned by the native executor.
                 // Their structural operators are never CPU EP fallback.
-                if let Some((id, node)) = graph.nodes().iter().find(|(id, node)| {
-                    !is_plugin_fused(node)
-                        && !crate::executor::is_container_op(&node.op_type, node.domain())
-                        && !covered.contains(id)
-                }) {
+                if let Some((id, node)) = uncovered_exclusive_nodes(graph, &covered).next() {
                     return Err(OptimizerError::Fusion(format!(
                         "plugin {} did not claim node #{} '{}' ({}); CPU fallback is disabled",
                         spec.library().display(),
