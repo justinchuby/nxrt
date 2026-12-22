@@ -160,6 +160,18 @@ nodes; the host retains the ordered ports and does not regroup selected offers.
 Graph-backed offers still require a matching mixed-region execution contract,
 and cost-aware placement still uses its existing assignment policy.
 
+The CPU cdylib exposes only compiled regions, including singleton offers.
+Its leaf descriptors still validate dtype and opset admission inside the
+plugin; the host does not need ORT's optional kernel registry callbacks.
+For closed Host regions, the CPU compiler can privately upgrade standard
+ONNX and bind introduced helpers without changing the model's opset or
+external ports. Discovery and compile use the same lowering proof; an
+unproved rewrite does not replace the ordinary plugin program.
+Keep the in-process CPU implementation for allocation, reference execution,
+and existing Native session paths while migrating the default graph provider.
+Before switching that default, preserve managed strings, dynamic and mutable
+ports, control-flow state, and caller-owned resources across the new boundary.
+
 `ExecutionProvider::optimize_graph` receives a private mutable graph and an
 IR pass context. The host calls it for every candidate at every optimization
 level. The default implementation leaves the graph unchanged.
