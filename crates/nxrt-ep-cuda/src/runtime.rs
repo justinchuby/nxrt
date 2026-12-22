@@ -67,7 +67,7 @@ use crate::dynamic_library::{CudaLibrary, require, wheel_cuda_include_paths};
 use crate::error::{driver_err, nvrtc_err};
 #[cfg(feature = "gpu-tests")]
 pub use crate::graph::CapturedGraphBenchmark;
-use crate::graph::CudaGraphLifecycle;
+use crate::graph::{CaptureCompletion, CaptureFinish, CudaGraphLifecycle};
 use crate::kernel_cache;
 use nxrt_cuda_memory::capture_gate;
 
@@ -2333,20 +2333,17 @@ impl CudaRuntime {
 
     /// Slot-aware [`end_graph_capture`](Self::end_graph_capture).
     pub fn end_graph_capture_in(&self, slot: DeviceGraphSlot) -> Result<()> {
-        let result = self.graph_slot(slot).end_current();
-        self.registered_capture_active
-            .store(false, Ordering::Release);
-        self.active_capture_resources.store(None);
-        result
+        self.complete_registered_capture(
+            self.graph_slot(slot)
+                .finish_current(CaptureFinish::Install)?,
+        )
     }
 
     /// Slot-aware [`abort_graph_capture`](Self::abort_graph_capture).
     pub fn abort_graph_capture_in(&self, slot: DeviceGraphSlot) -> Result<()> {
-        let result = self.graph_slot(slot).abort_current();
-        self.registered_capture_active
-            .store(false, Ordering::Release);
-        self.active_capture_resources.store(None);
-        result
+        self.complete_registered_capture(
+            self.graph_slot(slot).finish_current(CaptureFinish::Abort)?,
+        )
     }
 
     /// Slot-aware [`replay_graph`](Self::replay_graph).
@@ -2504,29 +2501,35 @@ impl CudaRuntime {
     }
 
     pub(crate) fn end_owned_graph_capture(&self, token: DeviceGraphToken) -> Result<()> {
-        let result = self
+        let completion = self
             .owned_graph(token.owner(), token.slot())
             .ok_or_else(|| {
                 EpError::KernelFailed(
                     "cuda_ep: cannot end a retired executor-owned CUDA graph".into(),
                 )
             })?
-            .end(token);
-        self.registered_capture_active
-            .store(false, Ordering::Release);
-        self.active_capture_resources.store(None);
-        result
+            .finish(token, CaptureFinish::Install)?;
+        self.complete_registered_capture(completion)
     }
 
     pub(crate) fn abort_owned_graph_capture(&self, token: DeviceGraphToken) -> Result<()> {
-        let result = match self.owned_graph(token.owner(), token.slot()) {
-            Some(graph) => graph.abort(token),
-            None => Ok(()),
+        let completion = match self.owned_graph(token.owner(), token.slot()) {
+            Some(graph) => graph.finish(token, CaptureFinish::Abort)?,
+            None => CaptureCompletion::Idle,
         };
-        self.registered_capture_active
-            .store(false, Ordering::Release);
-        self.active_capture_resources.store(None);
-        result
+        self.complete_registered_capture(completion)
+    }
+
+    fn complete_registered_capture(&self, completion: CaptureCompletion) -> Result<()> {
+        match completion {
+            CaptureCompletion::Idle => Ok(()),
+            CaptureCompletion::Finished(result) => {
+                self.active_capture_resources.store(None);
+                self.registered_capture_active
+                    .store(false, Ordering::Release);
+                result
+            }
+        }
     }
 
     pub(crate) fn replay_owned_graph(&self, token: DeviceGraphToken) -> Result<()> {

@@ -23,6 +23,17 @@ enum CaptureState {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureFinish {
+    Install,
+    Abort,
+}
+
+pub(crate) enum CaptureCompletion {
+    Idle,
+    Finished(Result<()>),
+}
+
 /// Owns the graph and graph-exec handles created from one runtime stream.
 ///
 /// CUDA graph handles may cross threads only when every access is externally
@@ -36,19 +47,12 @@ struct CapturedGraph {
 }
 
 impl CapturedGraph {
-    fn end_capture(
+    fn instantiate(
         stream: &Arc<CudaStream>,
+        graph: CUgraph,
         flags: CUgraphInstantiate_flags,
         resources: Vec<DeviceGraphResource>,
-    ) -> std::result::Result<Option<Self>, cudarc::driver::DriverError> {
-        stream.context().bind_to_thread()?;
-        // SAFETY: this lifecycle holds the state mutex and `stream` is currently
-        // capturing on the calling thread.
-        let graph = unsafe { result::stream::end_capture(stream.cu_stream()) }?;
-        if graph.is_null() {
-            return Ok(None);
-        }
-
+    ) -> std::result::Result<Self, cudarc::driver::DriverError> {
         // SAFETY: `graph` is the fresh non-null handle returned by end_capture.
         let graph_exec = match unsafe { result::graph::instantiate(graph, flags) } {
             Ok(graph_exec) => graph_exec,
@@ -65,12 +69,12 @@ impl CapturedGraph {
             }
         };
 
-        Ok(Some(Self {
+        Ok(Self {
             graph,
             graph_exec,
             stream: stream.clone(),
             resources,
-        }))
+        })
     }
 
     fn upload(&self) -> std::result::Result<(), cudarc::driver::DriverError> {
@@ -393,9 +397,12 @@ impl CudaGraphLifecycle {
         Ok(token)
     }
 
-    /// End the active segment capture, instantiate it, and append it to the
-    /// ordered segment list.
-    pub(crate) fn end(&self, token: DeviceGraphToken) -> Result<()> {
+    /// Only a completed recording may release the runtime's capture pins.
+    pub(crate) fn finish(
+        &self,
+        token: DeviceGraphToken,
+        action: CaptureFinish,
+    ) -> Result<CaptureCompletion> {
         let mut state = self.lock()?;
         match state.capture {
             CaptureState::Capturing {
@@ -404,15 +411,18 @@ impl CudaGraphLifecycle {
             } if thread == std::thread::current().id() && active == token => {}
             CaptureState::Capturing { thread, .. } if thread != std::thread::current().id() => {
                 return Err(EpError::KernelFailed(
-                    "cuda_ep: CUDA graph capture must end on the thread that began the \
+                    "cuda_ep: CUDA graph capture must finish on the thread that began the \
                      thread-local capture"
                         .into(),
                 ));
             }
             CaptureState::Capturing { token: active, .. } => {
                 return Err(EpError::KernelFailed(format!(
-                    "cuda_ep: CUDA graph end token mismatch: active={active:?}, supplied={token:?}"
+                    "cuda_ep: CUDA graph finish token mismatch: active={active:?}, supplied={token:?}"
                 )));
+            }
+            CaptureState::Idle if action == CaptureFinish::Abort => {
+                return Ok(CaptureCompletion::Idle);
             }
             CaptureState::Idle => {
                 return Err(EpError::KernelFailed(
@@ -421,31 +431,82 @@ impl CudaGraphLifecycle {
             }
         }
 
-        // Clear the capture flag even when end/instantiate fails. CUDA has ended
-        // or invalidated the capture at that point, and no executable is usable.
+        self.stream
+            .context()
+            .bind_to_thread()
+            .map_err(|error| driver_err("bind CUDA context to finish graph capture", error))?;
+        // SAFETY: the lifecycle mutex protects this recording, and the calling
+        // thread owns the active token and has bound its CUDA context.
+        let captured = unsafe { result::stream::end_capture(self.stream.cu_stream()) };
+        if let Err(error) = &captured
+            && error.0 != cudarc::driver::sys::CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED
+        {
+            let status = self.stream.capture_status().map_err(|query| {
+                EpError::KernelFailed(format!(
+                    "cuda_ep: cannot confirm that failed graph capture ended: {error}; \
+                     querying the recording stream also failed: {query}; keep resources pinned \
+                     and finish on the owning thread before retrying",
+                ))
+            })?;
+            if status != cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE {
+                return Err(driver_err(
+                    "finish CUDA graph capture: stream is still recording; retry abort on the owning thread",
+                    *error,
+                ));
+            }
+        }
         state.capture = CaptureState::Idle;
-        // Bind rather than clear: the stream is still capturing until
-        // `end_capture` returns, and `?` below must not skip the release. As a
-        // local, it drops at every exit from this function and never earlier.
         let _exclusion = state.exclusion.take();
         let resources = std::mem::take(&mut state.capture_resources);
-        let graph = Arc::new(
-            CapturedGraph::end_capture(
-                &self.stream,
-                CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY,
-                resources,
-            )
-            .map_err(|error| driver_err("end and instantiate CUDA graph capture", error))?
-            .ok_or_else(|| {
-                EpError::KernelFailed(
-                    "cuda_ep: CUDA graph capture ended without producing a graph".into(),
+        if action == CaptureFinish::Abort {
+            let discarded = match captured {
+                Ok(graph) if !graph.is_null() => {
+                    // SAFETY: this is the fresh graph from end_capture; no
+                    // executable uses it because this recording was aborted.
+                    unsafe { result::graph::destroy(graph) }
+                        .map_err(|error| driver_err("discard aborted CUDA graph", error))
+                }
+                Ok(_) => Ok(()),
+                Err(error)
+                    if error.0
+                        == cudarc::driver::sys::CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED =>
+                {
+                    Ok(())
+                }
+                Err(error) => Err(driver_err("end aborted CUDA graph capture", error)),
+            };
+            return Ok(CaptureCompletion::Finished(discarded));
+        }
+        let installed = captured
+            .map_err(|error| driver_err("end CUDA graph capture", error))
+            .and_then(|graph| {
+                if graph.is_null() {
+                    return Err(EpError::KernelFailed(
+                        "cuda_ep: CUDA graph capture ended without producing a graph".into(),
+                    ));
+                }
+                CapturedGraph::instantiate(
+                    &self.stream,
+                    graph,
+                    CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY,
+                    resources,
                 )
-            })?,
-        );
+                .map_err(|error| driver_err("instantiate CUDA graph executable", error))
+            })
+            .and_then(|graph| self.install(&mut state, token, graph));
+        Ok(CaptureCompletion::Finished(installed))
+    }
+
+    fn install(
+        &self,
+        state: &mut LifecycleState,
+        token: DeviceGraphToken,
+        graph: CapturedGraph,
+    ) -> Result<()> {
         graph
             .upload()
             .map_err(|error| driver_err("upload CUDA graph executable", error))?;
-        state.segments.push(graph);
+        state.segments.push(Arc::new(graph));
         self.replay.store(Some(Arc::new(ReplaySet {
             token,
             segments: state.segments.clone(),
@@ -517,63 +578,6 @@ impl CudaGraphLifecycle {
             .launch()
             .map_err(|error| driver_err("launch CUDA graph segment", error))?;
         self.replay_launches.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-
-    /// Abort an in-progress segment capture: terminate the stream capture,
-    /// discard any half-recorded graph, and return the lifecycle to `Idle`.
-    ///
-    /// This is the recovery path when a node fails mid-record during segmented
-    /// capture. `cuStreamEndCapture` **must** be called to take the stream out
-    /// of capture mode even after the capture was invalidated — otherwise the
-    /// stream stays wedged and every later launch fails with
-    /// `STREAM_CAPTURE_INVALIDATED`. The invariant callers rely on is "capture
-    /// is always ended before [`reset`]", so this leaves the lifecycle in a
-    /// state where [`reset`] succeeds and the session can cleanly decline to an
-    /// eager run.
-    ///
-    /// Legal only while `Capturing` on the owning thread; a no-op when idle.
-    pub(crate) fn abort(&self, token: DeviceGraphToken) -> Result<()> {
-        let mut state = self.lock()?;
-        match state.capture {
-            CaptureState::Capturing {
-                thread,
-                token: active,
-            } if thread == std::thread::current().id() && active == token => {}
-            CaptureState::Capturing { thread, .. } if thread != std::thread::current().id() => {
-                return Err(EpError::KernelFailed(
-                    "cuda_ep: CUDA graph capture must abort on the thread that began the \
-                     thread-local capture"
-                        .into(),
-                ));
-            }
-            CaptureState::Capturing { token: active, .. } => {
-                return Err(EpError::KernelFailed(format!(
-                    "cuda_ep: CUDA graph abort token mismatch: active={active:?}, \
-                     supplied={token:?}"
-                )));
-            }
-            CaptureState::Idle => return Ok(()),
-        }
-
-        // Clear the flag unconditionally: once we call end_capture the stream is
-        // no longer capturing regardless of whether a usable graph came back.
-        state.capture = CaptureState::Idle;
-        // Released once this function returns, i.e. after `end_capture` has
-        // taken the stream out of capture mode. See `end`.
-        let _exclusion = state.exclusion.take();
-        let resources = std::mem::take(&mut state.capture_resources);
-        // End the stream capture to drain the half-recorded graph, then drop it.
-        // A mid-capture failure invalidates the capture, so end_capture may
-        // report an error — but it still takes the stream out of capture mode,
-        // which is the whole point, so that outcome is swallowed here.
-        if let Ok(Some(graph)) = CapturedGraph::end_capture(
-            &self.stream,
-            CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY,
-            resources,
-        ) {
-            drop(graph);
-        }
         Ok(())
     }
 
@@ -670,20 +674,17 @@ impl CudaGraphLifecycle {
         self.begin(continuation, resources)
     }
 
-    pub(crate) fn end_current(&self) -> Result<()> {
-        let token = self.current_token()?.ok_or_else(|| {
-            EpError::KernelFailed(
-                "cuda_ep: cannot end CUDA graph capture without an installation token".into(),
-            )
-        })?;
-        self.end(token)
-    }
-
-    pub(crate) fn abort_current(&self) -> Result<()> {
+    pub(crate) fn finish_current(&self, action: CaptureFinish) -> Result<CaptureCompletion> {
         let Some(token) = self.current_token()? else {
-            return Ok(());
+            return if action == CaptureFinish::Abort {
+                Ok(CaptureCompletion::Idle)
+            } else {
+                Err(EpError::KernelFailed(
+                    "cuda_ep: cannot end CUDA graph capture without an installation token".into(),
+                ))
+            };
         };
-        self.abort(token)
+        self.finish(token, action)
     }
 
     pub(crate) fn replay_current(&self) -> Result<()> {
@@ -833,6 +834,103 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
             builder
                 .launch(LaunchConfig::for_num_elems(n as u32))
                 .unwrap();
+        }
+    }
+
+    fn install_segment(lifecycle: &CudaGraphLifecycle, token: DeviceGraphToken) {
+        let CaptureCompletion::Finished(result) =
+            lifecycle.finish(token, CaptureFinish::Install).unwrap()
+        else {
+            panic!("recording must settle before installing its executable");
+        };
+        result.unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "gpu-tests")]
+    fn rejected_capture_finish_preserves_live_owners_and_other_replay() {
+        let provider = crate::CudaExecutionProvider::initialized(0)
+            .expect("CUDA device required with gpu-tests");
+        let runtime = provider.runtime();
+        let context = provider.provider_context_identity();
+        let owners = [DeviceGraphOwner::new(), DeviceGraphOwner::new()];
+        let slot = DeviceGraphSlot::Primary;
+        let function = runtime.nvrtc_function(MODULE, SOURCE, "add_one").unwrap();
+        let size = std::mem::size_of::<f32>();
+        let input = runtime.alloc_raw(size).unwrap();
+        let first = runtime.alloc_raw(size).unwrap();
+        let second = runtime.alloc_raw(size).unwrap();
+        // SAFETY: this scalar fits exactly in the live input allocation.
+        unsafe { runtime.htod(bytes(&[3.0]), input).unwrap() };
+
+        let a = runtime
+            .begin_owned_graph_capture_in(owners[0], slot, None, &[], Vec::new(), context)
+            .unwrap();
+        launch_add_one(runtime, &function, input, first, 1);
+        runtime.end_owned_graph_capture(a).unwrap();
+
+        let pin = Arc::new(());
+        let weak = Arc::downgrade(&pin);
+        let identity = Arc::as_ptr(&pin) as usize;
+        let b = runtime
+            .begin_owned_graph_capture_in(
+                owners[1],
+                slot,
+                None,
+                &[],
+                vec![DeviceGraphResource::new(identity, pin)],
+                context,
+            )
+            .unwrap();
+        let idle_owner_abort = runtime.abort_owned_graph_capture(a);
+        let wrong_generation = DeviceGraphToken::new(b.owner(), b.slot(), b.generation() + 1);
+        let rejected_abort = runtime.abort_owned_graph_capture(wrong_generation);
+        let foreign_end = std::thread::scope(|scope| {
+            scope
+                .spawn(|| runtime.end_owned_graph_capture(b))
+                .join()
+                .unwrap()
+        });
+        let wrong_slot_abort = runtime.abort_graph_capture_in(DeviceGraphSlot::Verify);
+        let retained = runtime.require_captured_address_owner(identity, "active test region");
+        let still_capturing = runtime.is_capturing().unwrap();
+        launch_add_one(runtime, &function, input, second, 1);
+        runtime.end_owned_graph_capture(b).unwrap();
+
+        idle_owner_abort.unwrap();
+        wrong_slot_abort.unwrap();
+        assert!(
+            rejected_abort
+                .unwrap_err()
+                .to_string()
+                .contains("token mismatch")
+        );
+        assert!(
+            foreign_end
+                .unwrap_err()
+                .to_string()
+                .contains("thread that began")
+        );
+        retained.unwrap();
+        assert!(still_capturing);
+        runtime.replay_owned_graph(a).unwrap();
+        runtime.replay_owned_graph(b).unwrap();
+        assert_eq!(read_f32(runtime, first, 1), [4.]);
+        assert_eq!(read_f32(runtime, second, 1), [4.]);
+        assert!(runtime.reset_owned_graph(a).unwrap());
+        assert!(weak.upgrade().is_some(), "retiring A must keep B's pin");
+        // SAFETY: graph B still owns a live binding; this write precedes its
+        // next replay on the same runtime.
+        unsafe { runtime.htod(bytes(&[7.0]), input).unwrap() };
+        runtime.replay_owned_graph(b).unwrap();
+        assert_eq!(read_f32(runtime, second, 1), [8.]);
+        assert!(runtime.reset_owned_graph(b).unwrap());
+        assert!(weak.upgrade().is_none());
+        // SAFETY: both recorded generations are retired before freeing their buffers.
+        unsafe {
+            runtime.free_raw(input).unwrap();
+            runtime.free_raw(first).unwrap();
+            runtime.free_raw(second).unwrap();
         }
     }
 
@@ -1351,14 +1449,14 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
         // One whole-subgraph segment satisfies the option (c) retain invariant.
         let token = lifecycle.begin(None, Vec::new()).unwrap();
         launch_add_one(&runtime, &function, input_ptr, output_ptr, n);
-        lifecycle.end(token).unwrap();
+        install_segment(&lifecycle, token);
         assert!(lifecycle.holds_single_capture(token).unwrap());
         assert_eq!(lifecycle.segment_count(token).unwrap(), 1);
 
         // A second appended segment (segmented capture) breaks the invariant.
         assert_eq!(lifecycle.begin(Some(token), Vec::new()).unwrap(), token);
         launch_add_one(&runtime, &function, output_ptr, input_ptr, n);
-        lifecycle.end(token).unwrap();
+        install_segment(&lifecycle, token);
         assert!(!lifecycle.holds_single_capture(token).unwrap());
         assert_eq!(lifecycle.segment_count(token).unwrap(), 2);
 
@@ -1400,7 +1498,7 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
         ));
         let token = lifecycle.begin(None, Vec::new()).unwrap();
         launch_add_one(&runtime, &function, input_ptr, output_ptr, n);
-        lifecycle.end(token).unwrap();
+        install_segment(&lifecycle, token);
 
         let wrong_owner =
             DeviceGraphToken::new(DeviceGraphOwner::new(), token.slot(), token.generation());
