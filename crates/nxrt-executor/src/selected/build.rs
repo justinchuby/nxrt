@@ -918,8 +918,11 @@ fn fixed_host_child_compiler(tensor_only_children: bool) -> ChildCompiler {
             },
         )?;
         if tensor_only_children {
-            NativeGraphCompiler::validate_tensor_program(&child.graph, true)
-                .map_err(|reason| RuntimeError::UnsupportedModel { reason })?;
+            NativeGraphCompiler::validate_tensor_program(
+                &child.graph,
+                super::native_graph::TensorProgramPolicy::ControlFlow,
+            )
+            .map_err(|reason| RuntimeError::UnsupportedModel { reason })?;
         }
         Ok(child)
     })
@@ -1731,7 +1734,10 @@ impl Executor {
 
     /// Containers are excluded from tensor buffer sizing. Control-flow outputs
     /// seed the capture plan so capturable consumers do not each form an eager seam.
-    fn classify_special_values(graph: &Graph, order: &[NodeId]) -> Result<SpecialValues> {
+    pub(super) fn classify_special_values(
+        graph: &Graph,
+        order: &[NodeId],
+    ) -> Result<SpecialValues> {
         let mut facts = SpecialValues::default();
         let mut captures = None;
         for &input in graph.inputs() {
@@ -1751,6 +1757,7 @@ impl Executor {
         }
         for &nid in order {
             let node = graph.node(nid);
+            sequence_ops::validate_sequence_signature(node)?;
             let first = node.inputs().first().copied().flatten();
             let vectorizer = is_dict_vectorizer(&node.op_type, node.domain());
             let cast = is_cast_map(&node.op_type, node.domain());

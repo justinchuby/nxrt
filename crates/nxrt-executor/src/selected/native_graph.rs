@@ -5,7 +5,8 @@ use crate::host_graph::SourceHostShapes;
 use crate::{NativeGraphKernel, ScopedHostGraph};
 use nxrt_ep_api::{
     GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, SourceRegionClaim,
-    TensorBodyOutputStorage, TensorBodyRequest, abi::OrtGraphView, resources::ExecutionResources,
+    TensorBodyOutputStorage, TensorBodyRequest, abi::OrtGraphView, capability::is_optional_op,
+    resources::ExecutionResources,
 };
 use nxrt_ir::graph_rewrite::PassContext;
 
@@ -36,6 +37,13 @@ struct HostProgramBuild<'a> {
     label: &'a str,
     resources: Option<&'a Arc<ExecutionResources>>,
     pass_context: Option<&'a PassContext>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TensorProgramPolicy {
+    StraightLine,
+    PrivateContainers,
+    ControlFlow,
 }
 
 impl BodyOutputContract {
@@ -559,6 +567,15 @@ impl NativeGraphCompiler {
         leaf: &dyn ExecutionProvider,
         output: BodyOutputContract,
     ) -> nxrt_ep_api::Result<PreparedGraph> {
+        if output.is_selected_owned()
+            && let Err(reason) = Self::check_managed_ports(
+                request.graph,
+                request.inputs.iter().chain(request.outputs).copied(),
+                false,
+            )
+        {
+            return Ok(PreparedGraph::Declined(reason));
+        }
         let mut graph = request.isolate()?;
         let mut check_owned_shapes = false;
         if output.requires_scoped_host_proof() {
@@ -645,8 +662,12 @@ impl NativeGraphCompiler {
         request: &TensorBodyRequest<'_>,
         lowered: &Graph,
     ) -> std::result::Result<bool, &'static str> {
-        let has_control_flow = !lowered.subgraphs().is_empty();
-        let input_symbols: HashSet<_> = if has_control_flow {
+        let needs_actual_shapes = !lowered.subgraphs().is_empty()
+            || lowered
+                .nodes()
+                .values()
+                .any(|node| is_container_op(&node.op_type, node.domain()));
+        let input_symbols: HashSet<_> = if needs_actual_shapes {
             request
                 .inputs
                 .iter()
@@ -674,7 +695,7 @@ impl NativeGraphCompiler {
             .filter_map(|(&before, &after)| match before {
                 Dim::Symbolic(symbol)
                     if before != after
-                        || (has_control_flow && !input_symbols.contains(&symbol)) =>
+                        || (needs_actual_shapes && !input_symbols.contains(&symbol)) =>
                 {
                     Some(symbol)
                 }
@@ -682,7 +703,7 @@ impl NativeGraphCompiler {
             })
             .collect();
         if needs_local_proof.is_empty() {
-            return Ok(has_control_flow);
+            return Ok(needs_actual_shapes);
         }
         let ports: HashSet<_> = request
             .inputs
@@ -739,7 +760,22 @@ impl NativeGraphCompiler {
                 "the compiled body is not a straight-line tensor program".into(),
             ));
         }
-        Self::validate_tensor_program(graph, !graph.subgraphs().is_empty()).map_err(&decline)?;
+        let policy = if !graph.subgraphs().is_empty() {
+            TensorProgramPolicy::ControlFlow
+        } else if output.is_selected_owned() {
+            TensorProgramPolicy::PrivateContainers
+        } else {
+            TensorProgramPolicy::StraightLine
+        };
+        Self::validate_tensor_program(graph, policy).map_err(&decline)?;
+        if policy == TensorProgramPolicy::PrivateContainers {
+            Self::check_managed_ports(
+                graph,
+                graph.inputs().iter().chain(graph.outputs()).copied(),
+                true,
+            )
+            .map_err(&decline)?;
+        }
         if storage == TensorBodyOutputStorage::KernelOwned {
             if graph.outputs().iter().any(|&id| {
                 graph
@@ -788,13 +824,20 @@ impl NativeGraphCompiler {
 
     pub(super) fn validate_tensor_program(
         graph: &Graph,
-        nested_contract: bool,
+        policy: TensorProgramPolicy,
     ) -> std::result::Result<(), String> {
+        let nested_contract = policy == TensorProgramPolicy::ControlFlow;
+        let private_containers = policy == TensorProgramPolicy::PrivateContainers;
         if nested_contract && crate::contains_model_function_calls(graph) {
             return Err(
                 "nested Host regions require visible tensor operators; expand model-local calls before selecting the region".into(),
             );
         }
+        let has_private_containers = private_containers
+            && graph
+                .nodes()
+                .values()
+                .any(|node| is_container_op(&node.op_type, node.domain()));
         let mut scopes = vec![graph];
         while let Some(scope) = scopes.pop() {
             if nested_contract
@@ -829,9 +872,13 @@ impl NativeGraphCompiler {
                 }
             }
             for node in scope.nodes().values() {
+                let private_tensor_container = private_containers
+                    && node.is_default_domain()
+                    && (is_sequence_op(&node.op_type, node.domain())
+                        || is_optional_op(&node.op_type, node.domain()));
                 if node.has_runtime_artifact()
-                    || is_container_op(&node.op_type, node.domain())
-                    || (nested_contract
+                    || (is_container_op(&node.op_type, node.domain()) && !private_tensor_container)
+                    || ((nested_contract || has_private_containers)
                         && nxrt_ep_api::capability::uses_managed_strings(scope, node))
                 {
                     return Err(format!(
@@ -840,6 +887,17 @@ impl NativeGraphCompiler {
                         node.domain(),
                         node.op_type,
                     ));
+                }
+                if private_tensor_container {
+                    sequence_ops::validate_sequence_signature(node)
+                        .map_err(|error| error.to_string())?;
+                    if Self::uses_string_containers(scope, node) {
+                        return Err(format!(
+                            "node #{} '{}' has string tensor elements; use fixed-width tensor containers inside the Host region",
+                            node.id().0,
+                            node.op_type,
+                        ));
+                    }
                 }
                 if nxrt_ep_api::random::is_native_only(&node.op_type, node.domain()) {
                     return Err(format!(
@@ -860,6 +918,77 @@ impl NativeGraphCompiler {
                     ));
                 }
                 scopes.push(body);
+            }
+        }
+        Ok(())
+    }
+
+    fn uses_string_containers(graph: &Graph, node: &Node) -> bool {
+        use nxrt_ir::onnx::{TypeProto, type_proto::Value};
+
+        fn has_string_type(mut ty: &TypeProto) -> bool {
+            loop {
+                let element = match &ty.value {
+                    Some(Value::TensorType(t)) => return t.elem_type == DataType::String.to_onnx(),
+                    Some(Value::OptionalType(t)) => t.elem_type.as_deref(),
+                    Some(Value::SequenceType(t)) => t.elem_type.as_deref(),
+                    _ => return false,
+                };
+                let Some(element) = element else {
+                    return false;
+                };
+                ty = element;
+            }
+        }
+
+        (node.op_type == "SequenceEmpty"
+            && node.attr("dtype").and_then(Attribute::as_int)
+                == Some(i64::from(DataType::String.to_onnx())))
+            || matches!(node.attr("type"), Some(Attribute::TypeProto(ty)) if has_string_type(ty))
+            || node.input_values().chain(node.output_values()).any(|id| {
+                graph
+                    .value(id)
+                    .declared_type
+                    .as_ref()
+                    .is_some_and(has_string_type)
+            })
+    }
+
+    fn check_managed_ports(
+        graph: &Graph,
+        ports: impl Iterator<Item = ValueId> + Clone,
+        validate_internal_optionals: bool,
+    ) -> std::result::Result<(), String> {
+        let possible_managed_port = ports.clone().any(|id| {
+            graph
+                .try_value(id)
+                .and_then(|value| value.producer())
+                .and_then(|producer| graph.try_node(producer))
+                .is_some_and(|node| is_container_op(&node.op_type, node.domain()))
+        });
+        if !possible_managed_port
+            && !(validate_internal_optionals
+                && graph
+                    .nodes()
+                    .values()
+                    .any(|node| is_optional_op(&node.op_type, node.domain())))
+        {
+            return Ok(());
+        }
+        let order = graph
+            .topological_order()
+            .map_err(|error| error.to_string())?;
+        let mut sequences = Executor::classify_special_values(graph, &order)
+            .map_err(|error| error.to_string())?
+            .sequences;
+        let optionals = optional_ops::classify_optional_values(graph, &order, &mut sequences)
+            .map_err(|error| error.to_string())?;
+        for id in ports {
+            if sequences.contains(&id) || optionals.contains_key(&id) {
+                return Err(format!(
+                    "managed value {id:?} ({:?}) crosses the Host tensor boundary; keep its producer and consumers inside one region",
+                    graph.value(id).name,
+                ));
             }
         }
         Ok(())

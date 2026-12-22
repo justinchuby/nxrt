@@ -278,6 +278,9 @@ The compiler rejects nested managed values, runtime artifacts, and stateful
 random streams in its offers and rechecks prepared child graphs before
 dispatch. It validates actual geometry against the source ports before
 publishing results. Caller-buffer bodies still require straight-line computation.
+A straight-line kernel-owned body may also use private tensor sequences and
+optionals. The source and compiled ports must still be tensors, including
+ports whose managed result kind is inferred from its producing operator.
 Incomplete covers or portable export requests decline before any source
 nodes are replaced. The default CPU provider does not yet opt in.
 

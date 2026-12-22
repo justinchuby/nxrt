@@ -27,6 +27,53 @@ use super::*;
 // Elements are immutable after construction and only ever shared read-only
 // through `Arc`; there is no interior mutability, so concurrent readers cannot
 // race (the only cross-thread state is `Arc`'s atomic refcount).
+pub(super) fn validate_sequence_signature(node: &Node) -> Result<()> {
+    if !node.is_default_domain() || !is_sequence_op(&node.op_type, node.domain()) {
+        return Ok(());
+    }
+    let (min, max) = match node.op_type.as_str() {
+        "SequenceEmpty" => (0, 0),
+        "SequenceConstruct" => (1, usize::MAX),
+        "SequenceInsert" => (2, 3),
+        "SequenceErase" | "SplitToSequence" => (1, 2),
+        "SequenceAt" => (2, 2),
+        "SequenceLength" | "ConcatFromSequence" => (1, 1),
+        _ => {
+            return Err(RuntimeError::SequenceOp {
+                op: node.op_type.clone(),
+                reason: format!(
+                    "node #{} has no supported tensor sequence signature",
+                    node.id().0
+                ),
+            });
+        }
+    };
+    let inputs = node.inputs();
+    let required = if node.op_type == "SequenceConstruct" {
+        inputs.len()
+    } else {
+        min
+    };
+    if !(min..=max).contains(&inputs.len())
+        || inputs[..required].iter().any(Option::is_none)
+        || !matches!(node.outputs(), [Some(_)])
+    {
+        let arity = if max == usize::MAX {
+            format!("at least {min}")
+        } else {
+            format!("{min} to {max}")
+        };
+        return Err(RuntimeError::SequenceOp {
+            op: node.op_type.clone(),
+            reason: format!(
+                "node #{} needs {arity} input slots with all required operands present and one named output; correct the sequence operator's positional signature",
+                node.id().0,
+            ),
+        });
+    }
+    Ok(())
+}
+
 impl Executor {
     /// Execute one Sequence-op plan node.
     pub(super) fn exec_sequence_node(
