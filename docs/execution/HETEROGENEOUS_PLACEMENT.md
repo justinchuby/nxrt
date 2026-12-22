@@ -29,10 +29,12 @@ CUDA primary still use the existing CUDA/host placement path. Control-flow
 and sequence graphs cannot split; they use the existing CUDA-to-CPU fallback
 or an explicitly configured CPU fallback for other primaries. Only a
 capability decline advances provider selection; other provider build errors
-and runtime errors are not retried on another provider. Compiled EPContext
-artifacts are restored on the primary and do not participate in ordered
-selection. The loader still uses the primary EP to decide which model-local
-calls to retain for fusion; secondary-only function retention is outside this slice.
+and runtime errors are not retried on another provider. An exclusive Host
+candidate with incomplete coverage is a decline, not a compilation failure.
+Compiled EPContext artifacts are restored on the primary and do not participate
+in ordered selection. The loader still uses the primary EP to decide which
+model-local calls to retain for fusion; secondary-only function retention is
+outside this slice.
 
 When a numeric graph or boundary cannot split safely, the automatic path keeps
 whole-graph preparation and its existing fallback rules. Accepted compilation
@@ -62,7 +64,17 @@ them explicitly. Discovery uses the original static graph and its weight store,
 without expanding model-local functions. The first compatible offer wins;
 missing boundary ports, overlaps, and cycles leave the affected nodes eligible
 for later offers or leaf providers.
-Default session selection and cost-aware discovery do not use this path yet.
+Default Native sessions can use this runner for static numeric graphs
+when the Host compiler opts into automatic placement with a CPU fallback.
+Absent offers and offers below the configured cost cutoff go to CPU. The
+cutoff uses the source offers before isolated preparation, and the session
+keeps its existing whole-provider path if the plugin wins all or none of the
+nodes. A mixed session reports the original graph, not its private compiled
+regions. These plans have the same direct-binding and capture restrictions as
+other mixed sessions; set `NXRT_HETERO=0` when single-provider execution is needed.
+For file-backed models, discovery and compilation use the same source model
+path and initializer store. Model-local calls, export, governed resources,
+and general cost-aware placement do not use this automatic Host path yet.
 
 ### Supported graph subset
 

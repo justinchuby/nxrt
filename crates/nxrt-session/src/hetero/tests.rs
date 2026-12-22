@@ -32,6 +32,7 @@ use nxrt_loader::proto::onnx;
 use super::*;
 
 type ProbeLog = Arc<Mutex<Vec<(DeviceId, NodeId)>>>;
+type ModelPathLog = Arc<Mutex<Vec<Option<PathBuf>>>>;
 
 /// A host-backed "accelerator" provider: it executes on the CPU but advertises a
 /// distinct, host-accessible logical device and only supports a fixed op set, so
@@ -41,6 +42,7 @@ struct AcceleratorEp {
     allowed: Vec<&'static str>,
     must_not_probe: Vec<&'static str>,
     probes: Option<ProbeLog>,
+    host_model_paths: Option<ModelPathLog>,
     claim_only: Vec<&'static str>,
     device_sized: Vec<&'static str>,
     unavailable_kernel: bool,
@@ -56,6 +58,7 @@ impl AcceleratorEp {
             allowed,
             must_not_probe: Vec::new(),
             probes: None,
+            host_model_paths: None,
             claim_only: Vec::new(),
             device_sized: Vec::new(),
             unavailable_kernel: false,
@@ -79,6 +82,36 @@ impl AcceleratorEp {
 }
 
 impl ExecutionProvider for AcceleratorEp {
+    fn host_region_compiler(&self) -> Option<&dyn nxrt_ep_api::HostRegionCompiler> {
+        self.host_model_paths
+            .as_ref()
+            .map(|_| self as &dyn nxrt_ep_api::HostRegionCompiler)
+    }
+
+    fn claim_source_regions(
+        &self,
+        graph: &Graph,
+        _: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+        model_path: Option<&Path>,
+    ) -> EpResult<Vec<SourceRegionClaim>> {
+        let Some(paths) = &self.host_model_paths else {
+            return Ok(Vec::new());
+        };
+        paths
+            .lock()
+            .unwrap()
+            .push(model_path.map(Path::to_path_buf));
+        let cache = GraphViewCache::build(graph).unwrap();
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        Ok(OrtGraphView::new(&view)
+            .partition_selected_nodes(|index| {
+                self.allowed.contains(&view.node(index).op_type.as_str())
+            })
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
     fn name(&self) -> &str {
         "accel_ep"
     }
@@ -166,6 +199,26 @@ impl ExecutionProvider for AcceleratorEp {
     }
     fn sync(&self) -> EpResult<()> {
         self.inner.sync()
+    }
+}
+
+impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
+    fn compile_selected_host_region(
+        &self,
+        _: &Graph,
+        _: &SourceRegionClaim,
+        _: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+        model_path: Option<&Path>,
+    ) -> EpResult<Node> {
+        self.host_model_paths
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .push(model_path.map(Path::to_path_buf));
+        Err(nxrt_ep_api::EpError::KernelFailed(
+            "recorded model source path".into(),
+        ))
     }
 }
 
@@ -525,6 +578,36 @@ fn primitive_add_relu_graph() -> Graph {
     graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(sum)], vec![y]));
     graph.add_output(y);
     graph
+}
+
+#[test]
+fn compiled_host_split_passes_the_source_path_to_discovery_and_compile() {
+    let paths = ModelPathLog::default();
+    let mut host = AcceleratorEp::new(vec!["Add"]);
+    host.host_model_paths = Some(paths.clone());
+    let providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: Arc::new(host),
+        },
+        cpu_slot(1),
+    ];
+    let mut graph = primitive_add_relu_graph();
+    graph.set_opset_import("", 29);
+    let weights = Arc::new(WeightStore::new());
+    let limits = OnnxLoadLimits::default();
+    let model_path = std::path::absolute("selected-host-source.onnx").unwrap();
+    let plan = plan_automatic_host_split(&graph, &providers, &weights, &limits, Some(&model_path))
+        .unwrap()
+        .expect("a compiled Add followed by a CPU Relu must split");
+    let Err(error) = execute(&plan, &graph, &weights, &providers, &[], &limits) else {
+        panic!("the path probe must stop during compilation");
+    };
+    assert!(error.to_string().contains("recorded model source path"));
+    assert_eq!(
+        *paths.lock().unwrap(),
+        [Some(model_path.clone()), Some(model_path)],
+    );
 }
 
 fn op_count(graph: &Graph, op: &str) -> usize {

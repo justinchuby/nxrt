@@ -39,6 +39,7 @@
 use nxrt_loader::OnnxLoadLimits;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nxrt_ep_api::abi::{NativeLeafRegionOffers, OrtGraphView};
@@ -129,6 +130,8 @@ pub struct HeterogeneousPlan {
     /// planned graph directly, including child control-flow hetero plans, instead
     /// of threading it as a compatibility overlay for the Phase-1 planner.
     pub legalized_graph: Option<Arc<Graph>>,
+    // The absolute source model path seen during Host capability discovery.
+    host_model_path: Option<PathBuf>,
 }
 
 fn provider_partitions(
@@ -373,12 +376,52 @@ pub fn plan_with_host_region_discovery(
     weights: &WeightStore,
     limits: &OnnxLoadLimits,
 ) -> Result<HeterogeneousPlan> {
+    let regions = discover_host_region_cover(graph, providers, weights, limits, None, false)?;
+    plan_selected_regions(graph.clone(), true, regions)
+}
+
+pub(crate) fn plan_automatic_host_split(
+    graph: &Graph,
+    providers: &[ProviderPlacement],
+    weights: &WeightStore,
+    limits: &OnnxLoadLimits,
+    model_path: Option<&Path>,
+) -> Result<Option<HeterogeneousPlan>> {
+    let regions = discover_host_region_cover(graph, providers, weights, limits, model_path, true)?;
+    if !regions
+        .iter()
+        .any(|region| region.execution == PartitionExecution::CompiledHost)
+        || !regions
+            .iter()
+            .any(|region| region.execution == PartitionExecution::Extracted)
+    {
+        return Ok(None);
+    }
+    let mut plan = plan_selected_regions(graph.clone(), true, regions)?;
+    plan.host_model_path = model_path.map(Path::to_path_buf);
+    Ok(Some(plan))
+}
+
+fn discover_host_region_cover(
+    graph: &Graph,
+    providers: &[ProviderPlacement],
+    weights: &WeightStore,
+    limits: &OnnxLoadLimits,
+    model_path: Option<&Path>,
+    automatic: bool,
+) -> Result<Vec<Partition>> {
     validate_source_for_host_regions(graph, providers, limits)?;
     let cache = source_view_cache(graph)?;
     let resolver = nxrt_executor::WeightStoreInitializerResolver(weights);
-    let regions = select_priority_regions(graph, &cache, providers, Vec::new(), Some(&resolver))?
-        .into_cover(graph, &cache);
-    plan_selected_regions(graph.clone(), true, regions)
+    let discovery = HostOfferDiscovery {
+        initializers: &resolver,
+        model_path,
+        automatic,
+    };
+    Ok(
+        select_priority_regions(graph, &cache, providers, Vec::new(), Some(discovery))?
+            .into_cover(graph, &cache),
+    )
 }
 
 /// Plan an explicit set of already selected Host offers, filling uncovered
@@ -524,12 +567,18 @@ impl PriorityRegionSelection<'_> {
     }
 }
 
+struct HostOfferDiscovery<'a> {
+    initializers: &'a dyn nxrt_ir::graph_rewrite::InitializerResolver,
+    model_path: Option<&'a Path>,
+    automatic: bool,
+}
+
 fn select_priority_regions<'a>(
     graph: &Graph,
     cache: &GraphViewCache,
     providers: &'a [ProviderPlacement],
     mut regions: Vec<Partition>,
-    initializers: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+    host_discovery: Option<HostOfferDiscovery<'_>>,
 ) -> Result<PriorityRegionSelection<'a>> {
     let view = nxrt_ir::GraphView::new(graph, cache);
     let offer_view = OrtGraphView::new(&view);
@@ -540,8 +589,8 @@ fn select_priority_regions<'a>(
         if covered.len() == graph.num_nodes() {
             break;
         }
-        if let Some(initializers) = initializers
-            && slot.provider.host_region_compiler().is_some()
+        if let Some(discovery) = &host_discovery
+            && let Some(compiler) = slot.provider.host_region_compiler()
         {
             if !slot.provider.device_id().is_host_accessible() {
                 return Err(SessionError::HeterogeneousExecutionUnsupported {
@@ -551,7 +600,15 @@ fn select_priority_regions<'a>(
                     ),
                 });
             }
-            let offers = SourceRegionClaim::query(slot.provider.as_ref(), graph, initializers)?;
+            let mut offers = SourceRegionClaim::query(
+                slot.provider.as_ref(),
+                graph,
+                discovery.initializers,
+                discovery.model_path,
+            )?;
+            if discovery.automatic {
+                offers.retain(|offer| compiler.prefers_automatic_host_offer(graph, offer));
+            }
             let selected = select_host_offers(&offer_view, &regions, &covered, &offers);
             for offer in selected {
                 for id in &offer.node_ids {
@@ -834,6 +891,7 @@ fn plan_selected_regions(
         transfers,
         node_placement,
         legalized_graph: retain_source.then(|| Arc::new(planned_graph)),
+        host_model_path: None,
     })
 }
 
@@ -1102,6 +1160,7 @@ fn extract_compiled_host_region(
     partition: &Partition,
     provider: &dyn ExecutionProvider,
     weights: &WeightStore,
+    model_path: Option<&Path>,
 ) -> Result<SubgraphExtraction> {
     let compiler = provider.host_region_compiler().ok_or_else(|| {
         SessionError::Internal(format!(
@@ -1126,6 +1185,7 @@ fn extract_compiled_host_region(
         source,
         &claim,
         &nxrt_executor::WeightStoreInitializerResolver(weights),
+        model_path,
     )?;
     if !node.has_runtime_artifact()
         || !node
@@ -1145,12 +1205,10 @@ fn extract_compiled_host_region(
         )));
     }
     if provider.executor_kernel_scope(&node) == ExecutorKernelScope::Required {
-        return Err(SessionError::HeterogeneousExecutionUnsupported {
-            placement_summary: format!(
-                "compiled Host region on '{}' requires an executor artifact scope; mixed Host regions must compile without a separate scope",
-                provider.name(),
-            ),
-        });
+        return Err(SessionError::Internal(format!(
+            "compiled Host region on '{}' requires an executor artifact scope; return an unscoped Host artifact or decline the offer before compilation",
+            provider.name(),
+        )));
     }
     if graph.opset_import(node.domain()).is_none() {
         let opset = node.local_opset().ok_or_else(|| {
@@ -1437,9 +1495,13 @@ impl HeterogeneousExecutor {
             })?;
             let extraction = match partition.execution {
                 PartitionExecution::Extracted => extract_subgraph(&graph, partition),
-                PartitionExecution::CompiledHost => {
-                    extract_compiled_host_region(&graph, partition, provider.as_ref(), weights)?
-                }
+                PartitionExecution::CompiledHost => extract_compiled_host_region(
+                    &graph,
+                    partition,
+                    provider.as_ref(),
+                    weights,
+                    plan.host_model_path.as_deref(),
+                )?,
             };
             let executor = crate::session_build::build_with_policy_and_mode_and_shared_weights(
                 extraction.graph,
@@ -1462,6 +1524,7 @@ impl HeterogeneousExecutor {
                 execution_resources.clone(),
                 limits,
                 shared_weights.clone(),
+                plan.host_model_path.clone(),
             )?
             .into_selected(|| SessionError::Internal(format!(
                 "partition assigned to provider '{}' required another mixed plan; make its placement explicit before partition compilation",

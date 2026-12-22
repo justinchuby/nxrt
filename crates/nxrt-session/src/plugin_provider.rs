@@ -13,7 +13,7 @@ use nxrt_ep_api::{
     KernelMatch, StructuralCaptureDecline, abi::PluginCompiledKernel, abi::PluginExecutionPlan,
 };
 use nxrt_ir::{
-    Attribute, DataType, DeviceId, DeviceType, Graph, Node, NodeId, Shape, TensorLayout,
+    Attribute, DataType, DeviceId, DeviceType, Graph, Node, NodeId, Shape, TensorLayout, ValueId,
 };
 
 use nxrt_ir::graph_rewrite::{OptimizationPass, OptimizerError, PassContext};
@@ -477,11 +477,41 @@ fn compiled_partition_node(
 }
 
 impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
+    fn automatic_host_fallback(&self) -> Option<Arc<dyn ExecutionProvider>> {
+        let spec = self.spec();
+        (matches!(
+            spec.profile(),
+            NativePluginProfile::Host(nxrt_ep_api::abi::HostPluginPlacement::AllowCpuFallback)
+        ) && self.ep_context_override.is_none()
+            && spec.options().get("ep.context_enable") != Some("1"))
+        .then(|| self.cpu.clone())
+    }
+
+    fn prefers_automatic_host_offer(
+        &self,
+        graph: &Graph,
+        claim: &nxrt_ep_api::SourceRegionClaim,
+    ) -> bool {
+        let model = PluginFusionCostModel {
+            plugin_device: self.spec().device_type(),
+        };
+        model
+            .estimate(
+                graph,
+                &claim.node_ids,
+                &claim.input_values,
+                &claim.output_values,
+            )
+            .net_score
+            >= self.fusion_min_net_score
+    }
+
     fn compile_selected_host_region(
         &self,
         graph: &Graph,
         claim: &nxrt_ep_api::SourceRegionClaim,
         initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+        model_path: Option<&std::path::Path>,
     ) -> nxrt_ep_api::Result<Node> {
         use nxrt_ep_api::Kernel;
         use nxrt_ep_api::abi::PluginClaimRequirement;
@@ -497,7 +527,7 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
             spec.device_label(),
             self.cpu.clone(),
             PluginClaimRequirement::AllowNoNodes,
-            None,
+            model_path,
             &mut |offers, selected| {
                 if let Some(index) = offers.iter().position(|reported| {
                     reported.node_ids.len() == members.len()
@@ -665,6 +695,7 @@ impl ExecutionProvider for PluginExecutionProvider {
         &self,
         graph: &Graph,
         initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+        model_path: Option<&std::path::Path>,
     ) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::SourceRegionClaim>> {
         let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
             EpError::KernelFailed(format!(
@@ -677,6 +708,8 @@ impl ExecutionProvider for PluginExecutionProvider {
             self.library()?,
             self.identity.spec.registration(),
             Some(initializers),
+            model_path,
+            self.cpu.resource_domain(),
         )?;
         if self.host_region_compiler().is_some() {
             let matcher = self.identity.function_matcher();
@@ -979,23 +1012,23 @@ impl PluginFusionCostModel {
     fn estimate(
         &self,
         graph: &Graph,
-        claim: &nxrt_ep_api::abi::SubgraphClaim,
+        nodes: &[NodeId],
+        inputs: &[ValueId],
+        outputs: &[ValueId],
     ) -> ClaimCostEstimate {
-        let node_count = claim.node_ids.len();
+        let node_count = nodes.len();
         let mut op_arity = 0usize;
-        for &node_id in &claim.node_ids {
+        for &node_id in nodes {
             let node = graph.node(node_id);
             op_arity += node.input_values().count();
             op_arity += node.outputs().len();
         }
-        let runtime_input_count = claim
-            .input_values
+        let runtime_input_count = inputs
             .iter()
             .filter(|&&value_id| is_runtime_input(graph, value_id))
             .count();
         let constant_foldable = runtime_input_count == 0;
-        let all_boundary_inputs_on_plugin = claim
-            .input_values
+        let all_boundary_inputs_on_plugin = inputs
             .iter()
             .filter(|&&value_id| is_runtime_input(graph, value_id))
             .all(|&value_id| {
@@ -1004,7 +1037,7 @@ impl PluginFusionCostModel {
                     .device
                     .is_some_and(|device| device.device_type == self.plugin_device)
             });
-        let boundary_bytes = boundary_bytes(graph, claim);
+        let boundary_bytes = boundary_bytes(graph, inputs, outputs);
         let boundary_kib = boundary_bytes.map(|bytes| bytes.div_ceil(1024) as i64);
         let byte_score = boundary_kib
             .map(|kib| kib * Self::BOUNDARY_KIB_SCORE)
@@ -1202,6 +1235,8 @@ impl OptimizationPass for PluginFusionPass {
         let cost_model = PluginFusionCostModel {
             plugin_device: spec.device_type(),
         };
+        let host_plugin = matches!(spec.profile(), NativePluginProfile::Host(_));
+        let exclusive_host = host_plugin && !allow_cpu_fallback;
         let min_net_score = self.min_net_score;
 
         let mut final_groups = Vec::new();
@@ -1215,8 +1250,8 @@ impl OptimizationPass for PluginFusionPass {
             let can_expand_declined_functions = !allow_cpu_fallback
                 && round < MAX_EXCLUSIVE_MODEL_FUNCTION_EXPANSION_ROUNDS
                 && has_model_function_calls;
-            let requirement = if (allow_cpu_fallback
-                && (staged_partitions || has_model_function_calls))
+            let requirement = if exclusive_host
+                || (allow_cpu_fallback && (staged_partitions || has_model_function_calls))
                 || can_expand_declined_functions
             {
                 PluginClaimRequirement::AllowNoNodes
@@ -1252,7 +1287,7 @@ impl OptimizationPass for PluginFusionPass {
                         ctx.model_path(),
                     )
                 }
-            } else if matches!(spec.profile(), NativePluginProfile::Host(_)) {
+            } else if host_plugin {
                 PluginExecutionPlan::compile_selected_host_claims(
                     plugin_graph,
                     ctx.initializer_resolver(),
@@ -1278,7 +1313,7 @@ impl OptimizationPass for PluginFusionPass {
                                 *select = true;
                                 continue;
                             }
-                            let estimate = cost_model.estimate(graph, claim);
+                            let estimate = cost_model.estimate(graph, &claim.node_ids, &claim.input_values, &claim.output_values);
                             *select = estimate.net_score >= min_net_score;
                             if !*select {
                                 let reason = format!(
@@ -1331,7 +1366,12 @@ impl OptimizationPass for PluginFusionPass {
                 }) {
                     continue;
                 }
-                let estimate = cost_model.estimate(graph, claim);
+                let estimate = cost_model.estimate(
+                    graph,
+                    &claim.node_ids,
+                    &claim.input_values,
+                    &claim.output_values,
+                );
                 let artifact = compilation
                     .retain_partition(index, self.identity.clone())
                     .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
@@ -1393,13 +1433,23 @@ impl OptimizationPass for PluginFusionPass {
                 // Optional and sequence values are owned by the native executor.
                 // Their structural operators are never CPU EP fallback.
                 if let Some((id, node)) = uncovered_exclusive_nodes(graph, &covered).next() {
-                    return Err(OptimizerError::Fusion(format!(
+                    let reason = format!(
                         "plugin {} did not claim node #{} '{}' ({}); CPU fallback is disabled",
                         spec.library().display(),
                         id.0,
                         node.name,
                         node.op_type
-                    )));
+                    );
+                    return Err(if exclusive_host {
+                        OptimizerError::ProviderDeclined {
+                            provider: spec.provider_name().to_owned(),
+                            reason: format!(
+                                "{reason}; select a provider that covers this node or configure CPU fallback"
+                            ),
+                        }
+                    } else {
+                        OptimizerError::Fusion(reason)
+                    });
                 }
             } else {
                 annotate_plugin_fusion_decisions(&accepted, &declined, min_net_score);
@@ -1455,12 +1505,11 @@ fn is_runtime_input(graph: &Graph, value_id: nxrt_ir::ValueId) -> bool {
     !graph.initializers().contains_key(&value_id)
 }
 
-fn boundary_bytes(graph: &Graph, claim: &nxrt_ep_api::abi::SubgraphClaim) -> Option<u64> {
-    claim
-        .input_values
+fn boundary_bytes(graph: &Graph, inputs: &[ValueId], outputs: &[ValueId]) -> Option<u64> {
+    inputs
         .iter()
         .filter(|&&value_id| is_runtime_input(graph, value_id))
-        .chain(claim.output_values.iter())
+        .chain(outputs.iter())
         .try_fold(0u64, |total, &value_id| {
             let value = graph.value(value_id);
             if !graph.value_shape_is_known(value_id) || !graph.value_type_is_known(value_id) {
@@ -2504,7 +2553,12 @@ mod domain_tests {
         let estimate = PluginFusionCostModel {
             plugin_device: DeviceType::Mlx,
         }
-        .estimate(&graph, &claim);
+        .estimate(
+            &graph,
+            &claim.node_ids,
+            &claim.input_values,
+            &claim.output_values,
+        );
 
         assert!(estimate.constant_foldable);
         assert!(
@@ -2530,7 +2584,12 @@ mod domain_tests {
         let estimate = PluginFusionCostModel {
             plugin_device: DeviceType::Mlx,
         }
-        .estimate(&graph, &claim);
+        .estimate(
+            &graph,
+            &claim.node_ids,
+            &claim.input_values,
+            &claim.output_values,
+        );
 
         assert!(!estimate.constant_foldable);
         assert!(
@@ -2567,7 +2626,12 @@ mod domain_tests {
         let estimate = PluginFusionCostModel {
             plugin_device: DeviceType::Mlx,
         }
-        .estimate(&graph, &claim);
+        .estimate(
+            &graph,
+            &claim.node_ids,
+            &claim.input_values,
+            &claim.output_values,
+        );
 
         assert_eq!(
             estimate.boundary_bytes,

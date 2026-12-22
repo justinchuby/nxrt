@@ -108,6 +108,43 @@ pub(super) fn build_with_placement(
         .map(SessionPlan::Selected)
 }
 
+fn automatic_host_fallback(
+    graph: &Graph,
+    ep: &dyn ExecutionProvider,
+    environment: &SessionBuildEnvironment,
+) -> Option<Arc<dyn ExecutionProvider>> {
+    let selected = &environment.selected;
+    if !environment.placement_mode.hetero_enabled
+        || environment.placement_mode.preserve_single_opset
+        || selected.node_state_scope.is_some()
+        || selected.execution_resources.is_some()
+        || selected.shared_weights.is_some()
+    {
+        return None;
+    }
+    let fallback = ep.host_region_compiler()?.automatic_host_fallback()?;
+    if fallback.host_region_compiler().is_some()
+        || selected
+            .fallback_ep
+            .as_ref()
+            .is_some_and(|configured| !Arc::ptr_eq(configured, &fallback))
+        || graph.values().values().any(|value| {
+            value
+                .tensor_dtype()
+                .is_none_or(|dtype| dtype == nxrt_ir::DataType::String)
+        })
+        || graph
+            .nodes()
+            .values()
+            .any(|node| node.has_runtime_artifact())
+        || nxrt_executor::contains_model_function_calls(graph)
+        || nxrt_loader::ep_context_nodes(graph).next().is_some()
+    {
+        return None;
+    }
+    Some(fallback)
+}
+
 fn try_build(
     graph: &Graph,
     weights: &Arc<WeightStore>,
@@ -120,7 +157,12 @@ fn try_build(
         hetero_enabled,
         ..
     } = environment.placement_mode;
-    if require_cuda || ep.device_type() == DeviceType::Cpu || ep.requires_exclusive_graph_claim() {
+    if require_cuda || ep.requires_exclusive_graph_claim() {
+        return Ok(None);
+    }
+    let host_fallback = automatic_host_fallback(graph, ep.as_ref(), environment);
+    let discover_host = host_fallback.is_some();
+    if ep.device_type() == DeviceType::Cpu && !discover_host {
         return Ok(None);
     }
     let managed_strings = needs_cuda_host_strings(graph, ep.as_ref());
@@ -138,7 +180,13 @@ fn try_build(
         }
     }
 
-    let cpu = resolve_cpu_fallback(environment.selected.fallback_ep.as_ref())?;
+    let cpu = match host_fallback {
+        Some(cpu) => {
+            validate_cpu_fallback(cpu.as_ref())?;
+            cpu
+        }
+        None => resolve_cpu_fallback(environment.selected.fallback_ep.as_ref())?,
+    };
     let providers = [
         ProviderPlacement {
             ep: EpId(0),
@@ -150,9 +198,28 @@ fn try_build(
         },
     ];
     let limits = &environment.selected.load_limits;
-    let plan = match crate::hetero::classify_placement(graph, &providers, limits) {
-        Ok(PlacementDecision::Heterogeneous(plan)) => plan,
-        Ok(PlacementDecision::SingleProvider(_)) => return Ok(None),
+    let plan = if discover_host {
+        crate::hetero::plan_automatic_host_split(
+            graph,
+            &providers,
+            weights,
+            limits,
+            environment.selected.model_path.as_deref(),
+        )
+    } else {
+        crate::hetero::classify_placement(graph, &providers, limits).map(
+            |selection| match selection {
+                PlacementDecision::Heterogeneous(plan) => Some(*plan),
+                PlacementDecision::SingleProvider(_) => None,
+            },
+        )
+    };
+    let plan = match plan {
+        Ok(Some(plan)) => plan,
+        Ok(None) => return Ok(None),
+        Err(SessionError::HeterogeneousExecutionUnsupported { .. }) if discover_host => {
+            return Ok(None);
+        }
         // Source leaf discovery cannot rule out whole-graph preparation.
         Err(SessionError::UnsupportedOp { .. }) if !managed_strings => {
             environment.placement_mode.hetero_enabled = false;
@@ -161,7 +228,7 @@ fn try_build(
         Err(error) => return Err(error),
     };
     match build(
-        *plan,
+        plan,
         graph,
         weights,
         &providers,

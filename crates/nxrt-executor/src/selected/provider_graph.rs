@@ -9,6 +9,23 @@ pub struct FallbackRequest<'a> {
     pub report: &'a ExecutionProviderFallbackReport,
 }
 
+fn candidate_preparation_error(
+    error: crate::PreparationError,
+    ordered_probe: bool,
+) -> RuntimeError {
+    use nxrt_ir::graph_rewrite::OptimizerError;
+
+    match error {
+        crate::PreparationError::Optimize(
+            error @ (OptimizerError::RequiredRewrite { .. }
+            | OptimizerError::ProviderDeclined { .. }),
+        ) if ordered_probe => RuntimeError::OrderedProviderDeclined {
+            reason: error.to_string(),
+        },
+        error => error.into(),
+    }
+}
+
 fn optimize_candidate(
     graph: &mut Graph,
     ep: &dyn ExecutionProvider,
@@ -16,18 +33,8 @@ fn optimize_candidate(
 ) -> Result<()> {
     // The provider always runs on its private candidate, even when optional
     // rewrites are disabled, so it can establish the versions it executes.
-    match ep.optimize_graph(graph, &options.pass_context) {
-        Ok(()) => {}
-        // A later provider may accept this graph when this one cannot prepare it.
-        Err(error @ nxrt_ir::graph_rewrite::OptimizerError::RequiredRewrite { .. })
-            if options.ordered_probe =>
-        {
-            return Err(RuntimeError::OrderedProviderDeclined {
-                reason: format!("{}: {error}", ep.name()),
-            });
-        }
-        Err(error) => return Err(crate::PreparationError::from(error).into()),
-    }
+    ep.optimize_graph(graph, &options.pass_context)
+        .map_err(|error| candidate_preparation_error(error.into(), options.ordered_probe))?;
     if let Err(error) = nxrt_loader::validate_native_operators(graph) {
         // A later provider may support a newer schema for these operands.
         // Shared structural errors were already rejected before placement.
@@ -179,7 +186,8 @@ fn place_graph(
         ep.as_ref(),
         model_path,
         preserve_single_opset,
-    )?;
+    )
+    .map_err(|error| candidate_preparation_error(error, ordered_probe))?;
     if ep.handles_ep_context_in_custom_passes() {
         let model_dir = model_path
             .and_then(std::path::Path::parent)
