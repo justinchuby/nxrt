@@ -824,6 +824,71 @@ fn shared_forward_conv_rejects_invalid_geometry() {
 }
 
 #[test]
+fn shared_forward_conv_defers_unknown_input_and_bias_ranks() {
+    let tensor = |name| json!({"as_tensor":{"name":name}});
+    let inputs = [tensor("x"), tensor("w"), tensor("b")];
+    let specs: Vec<_> = inputs
+        .iter()
+        .map(|arg| json!({"user_input":{"arg":arg}}))
+        .collect();
+    let ep = wrap_ep(
+        json!({
+            "inputs": inputs, "outputs": [tensor("out")],
+            "nodes": [
+                {"target":"torch.ops.aten.neg.default","name":"neg_x",
+                 "inputs":[tensor_arg("self","x")],"outputs":[tensor("neg_x")],"metadata":{}},
+                {"target":"torch.ops.aten.neg.default","name":"neg_b",
+                 "inputs":[tensor_arg("self","b")],"outputs":[tensor("neg_b")],"metadata":{}},
+                {"target":"torch.ops.aten.conv1d.default","name":"conv",
+                 "inputs":[tensor_arg("input","neg_x"),tensor_arg("weight","w"),
+                           tensor_arg("bias","neg_b")],
+                 "outputs":[tensor("out")],"metadata":{}},
+            ],
+            "tensor_values": {
+                "x":dense_meta(7,&[1,1,3]), "w":dense_meta(7,&[1,1,2]),
+                "b":dense_meta(5,&[1]), "out":dense_meta(7,&[1,1,2]),
+            },
+            "sym_int_values": {}, "sym_bool_values": {},
+        }),
+        json!({"input_specs":specs,"output_specs":[{"user_output":{"arg":tensor("out")}}]}),
+        Some(vec!["x", "w", "b"]),
+    );
+    let mut fixture = Pt2FixtureBuilder::new("package/");
+    fixture.add_model("model", &ep, &json!({"config":{}}), &json!({"config":{}}));
+    let imported = import_pt2_bytes(
+        &fixture.build(),
+        &ImportOptions {
+            optimize: false,
+            ..ImportOptions::default()
+        },
+    )
+    .unwrap();
+    // Neither Neg output has FX shape metadata. X is already batched, and the
+    // bias still needs its source Cast before inference resolves the ranks.
+    let graph = &imported.graph;
+    let conv = graph
+        .nodes()
+        .values()
+        .find(|node| node.op_type == "Conv")
+        .unwrap();
+    for (slot, expected_op) in [(0, "Neg"), (2, "Cast")] {
+        let producer = graph
+            .value(conv.inputs()[slot].unwrap())
+            .producer()
+            .unwrap();
+        assert_eq!(graph.node(producer).op_type, expected_op);
+    }
+    let x = Tensor::from_f32(&[1, 1, 3], &[1., 2., 3.]).unwrap();
+    let w = Tensor::from_f32(&[1, 1, 2], &[2., 3.]).unwrap();
+    let b = Tensor::from_i64(&[1], &[4]).unwrap();
+    let outputs = native_cpu_session(imported)
+        .run(&[("x", &x), ("w", &w), ("b", &b)])
+        .unwrap();
+    assert_eq!(outputs[0].shape, [1, 1, 2]);
+    assert_eq!(outputs[0].to_vec_f32(), [-12., -17.]);
+}
+
+#[test]
 fn shared_activations_preserve_raw_onnx_and_native_results() {
     use nxrt_mobius::{
         builder::{GraphBuilder, Limits, Module},

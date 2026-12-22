@@ -40,8 +40,9 @@ pub trait ConvOps {
 /// `[M, C / groups, kernel...]` weight, with optional `[M]` bias.
 ///
 /// The caller binds operands in one compute type and resolves padding and
-/// spatial defaults. Ranks must be known, but extents may remain symbolic;
-/// channel and kernel checks that need concrete sizes are deferred to execution.
+/// spatial defaults. Known ranks and extents are validated; unknown ranks and
+/// symbolic extents can be refined later. An unknown-rank input must be batched
+/// when its shape resolves.
 pub fn conv<G: ConvOps>(
     graph: &mut G,
     input: &G::Value,
@@ -50,10 +51,13 @@ pub fn conv<G: ConvOps>(
     geometry: ConvGeometry<'_>,
 ) -> Result<G::Value> {
     {
-        let x = ranked(graph, input, "input")?;
-        let w = ranked(graph, weight, "weight")?;
-        let b = bias.map(|value| ranked(graph, value, "bias")).transpose()?;
-        validate(&x, &w, b.as_deref(), geometry)?;
+        let x = graph.conv_shape(input)?;
+        let w = graph.conv_shape(weight)?;
+        let b = match bias {
+            Some(bias) => graph.conv_shape(bias)?,
+            None => None,
+        };
+        validate(x.as_deref(), w.as_deref(), b.as_deref(), geometry)?;
     }
 
     let pads = [geometry.pads_begin, geometry.pads_end].concat();
@@ -71,32 +75,31 @@ pub fn conv<G: ConvOps>(
     )
 }
 
-fn ranked<'a, G: ConvOps>(
-    graph: &'a G,
-    value: &G::Value,
-    operand: &str,
-) -> Result<Cow<'a, [DimExpr]>> {
-    graph.conv_shape(value)?.ok_or_else(|| {
-        invalid(format!(
-            "{operand} has unknown rank; declare its tensor shape (extents may be symbolic)"
-        ))
-    })
-}
-
 fn validate(
-    x: &[DimExpr],
-    w: &[DimExpr],
+    x: Option<&[DimExpr]>,
+    w: Option<&[DimExpr]>,
     bias: Option<&[DimExpr]>,
     g: ConvGeometry<'_>,
 ) -> Result<()> {
-    if x.len() < 3 || x.len() != w.len() {
-        return Err(invalid(format!(
-            "input rank {} and weight rank {} must agree and be at least 3; supply batched [N, C, spatial...] and [M, C/groups, kernel...] tensors",
-            x.len(),
-            w.len()
-        )));
+    let spatial = w
+        .or(x)
+        .map_or(g.strides.len(), |shape| shape.len().saturating_sub(2));
+    if spatial == 0 {
+        return Err(invalid(
+            "at least one spatial axis is required; supply batched [N, C, spatial...] input, [M, C/groups, kernel...] weight and one stride per spatial axis",
+        ));
     }
-    let spatial = x.len() - 2;
+    for (name, shape) in [("input", x), ("weight", w)] {
+        if let Some(shape) = shape
+            && shape.len() != spatial + 2
+        {
+            return Err(invalid(format!(
+                "{name} rank {} does not match rank {} for {spatial} spatial axes; supply batched [N, C, spatial...] input and [M, C/groups, kernel...] weight",
+                shape.len(),
+                spatial + 2
+            )));
+        }
+    }
     for (name, values, min) in [
         ("strides", g.strides, 1),
         ("dilations", g.dilations, 1),
@@ -115,7 +118,11 @@ fn validate(
             g.groups
         )));
     }
-    let (c, m, per_group) = (x[1].as_const(), w[0].as_const(), w[1].as_const());
+    let (c, m, per_group) = (
+        x.and_then(|shape| shape[1].as_const()),
+        w.and_then(|shape| shape[0].as_const()),
+        w.and_then(|shape| shape[1].as_const()),
+    );
     if c.is_some_and(|c| c % g.groups != 0)
         || m.is_some_and(|m| m % g.groups != 0)
         || per_group.is_some_and(|n| {
@@ -137,7 +144,7 @@ fn validate(
         )));
     }
     for axis in 0..spatial {
-        if let Some(k) = w[axis + 2].as_const()
+        if let Some(k) = w.and_then(|shape| shape[axis + 2].as_const())
             && (k <= 0
                 || (k - 1)
                     .checked_mul(g.dilations[axis])
@@ -149,7 +156,7 @@ fn validate(
                 g.dilations[axis]
             )));
         }
-        let dim = x[axis + 2].as_const();
+        let dim = x.and_then(|shape| shape[axis + 2].as_const());
         let (begin, end) = (g.pads_begin[axis], g.pads_end[axis]);
         if dim
             .unwrap_or(0)

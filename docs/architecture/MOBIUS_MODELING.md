@@ -36,10 +36,10 @@ scale and emits the standard ONNX node after validating known geometry.
 
 Use `functional::conv` for forward convolution over already-bound batched
 channel-first tensors. Supply `ConvGeometry` with explicit stride, dilation,
-begin/end padding and groups. It checks ranks and known channel, kernel and
-bias geometry and emits one standard ONNX `Conv`. Symbolic extents stay
-symbolic; operand conversion, padding policy and streaming state stay with
-the caller.
+begin/end padding and groups. It checks known ranks, channels, kernels and
+bias shape and emits one standard ONNX `Conv`. Unknown ranks and symbolic
+extents can be refined later. Operand conversion, padding policy and streaming
+state stay with the caller.
 
 ```rust
 use nxrt_mobius::{
