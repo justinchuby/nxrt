@@ -1344,6 +1344,7 @@ pub trait HostRegionCompiler: Send + Sync {
         graph: &Graph,
         claim: &SourceRegionClaim,
         initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+        model_path: Option<&std::path::Path>,
     ) -> Result<Node>;
 }
 
@@ -1351,13 +1352,15 @@ impl SourceRegionClaim {
     /// Discover region offers and check that each names live source members
     /// and well-formed ports. Offers may overlap; only selected claims must be
     /// disjoint. The caller must still check boundary coverage and scheduling
-    /// for the selected cover.
+    /// for the selected cover. Pass the original model path and initializer
+    /// resolver again when compiling a selected file-backed region.
     pub fn query(
         provider: &dyn ExecutionProvider,
         graph: &Graph,
         initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+        model_path: Option<&std::path::Path>,
     ) -> Result<Vec<Self>> {
-        let claims = provider.claim_source_regions(graph, initializers)?;
+        let claims = provider.claim_source_regions(graph, initializers, model_path)?;
         for (index, claim) in claims.iter().enumerate() {
             claim.validate_source_ids(graph).map_err(|reason| {
                 EpError::KernelFailed(format!(
@@ -3285,6 +3288,7 @@ pub trait ExecutionProvider: Send + Sync {
         &self,
         graph: &Graph,
         _initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+        _model_path: Option<&std::path::Path>,
     ) -> Result<Vec<SourceRegionClaim>> {
         let claims = GraphKernelClaims::query(self, graph)?;
         if claims.0.is_empty() {

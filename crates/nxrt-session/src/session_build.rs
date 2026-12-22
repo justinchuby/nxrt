@@ -648,6 +648,7 @@ pub(crate) fn build_with_policy_and_mode(
         execution_resources,
         limits,
         None,
+        None,
     )
 }
 
@@ -666,6 +667,7 @@ pub(crate) fn build_with_policy_and_mode_and_shared_weights(
     execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
     limits: &nxrt_loader::OnnxLoadLimits,
     shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
+    model_path: Option<std::path::PathBuf>,
 ) -> Result<SessionPlan> {
     mixed::build_with_placement(
         graph,
@@ -685,7 +687,7 @@ pub(crate) fn build_with_policy_and_mode_and_shared_weights(
                 fallback_ep,
                 node_state_scope: None,
                 execution_resources,
-                model_path: None,
+                model_path,
                 shared_weights,
             },
         },
@@ -726,9 +728,12 @@ fn build_selected_for_session(
     placement: BuildPlacement,
     environment: BuildEnvironment,
 ) -> Result<Executor> {
-    let pass_context = placement
+    let mut pass_context = placement
         .preparation
         .pass_context(&weights, placement.preserve_single_opset);
+    if let Some(path) = environment.model_path.as_deref() {
+        pass_context = pass_context.with_model_path(path);
+    }
     Ok(Executor::build_selected(
         graph,
         weights,

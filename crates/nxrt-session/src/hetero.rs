@@ -39,6 +39,7 @@
 use nxrt_loader::OnnxLoadLimits;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nxrt_ep_api::abi::{NativeLeafRegionOffers, OrtGraphView};
@@ -129,6 +130,8 @@ pub struct HeterogeneousPlan {
     /// planned graph directly, including child control-flow hetero plans, instead
     /// of threading it as a compatibility overlay for the Phase-1 planner.
     pub legalized_graph: Option<Arc<Graph>>,
+    // The absolute source model path seen during Host capability discovery.
+    host_model_path: Option<PathBuf>,
 }
 
 fn provider_partitions(
@@ -373,7 +376,7 @@ pub fn plan_with_host_region_discovery(
     weights: &WeightStore,
     limits: &OnnxLoadLimits,
 ) -> Result<HeterogeneousPlan> {
-    let regions = discover_host_region_cover(graph, providers, weights, limits, false)?;
+    let regions = discover_host_region_cover(graph, providers, weights, limits, None, false)?;
     plan_selected_regions(graph.clone(), true, regions)
 }
 
@@ -382,8 +385,9 @@ pub(crate) fn plan_automatic_host_split(
     providers: &[ProviderPlacement],
     weights: &WeightStore,
     limits: &OnnxLoadLimits,
+    model_path: Option<&Path>,
 ) -> Result<Option<HeterogeneousPlan>> {
-    let regions = discover_host_region_cover(graph, providers, weights, limits, true)?;
+    let regions = discover_host_region_cover(graph, providers, weights, limits, model_path, true)?;
     if !regions
         .iter()
         .any(|region| region.execution == PartitionExecution::CompiledHost)
@@ -393,7 +397,9 @@ pub(crate) fn plan_automatic_host_split(
     {
         return Ok(None);
     }
-    plan_selected_regions(graph.clone(), true, regions).map(Some)
+    let mut plan = plan_selected_regions(graph.clone(), true, regions)?;
+    plan.host_model_path = model_path.map(Path::to_path_buf);
+    Ok(Some(plan))
 }
 
 fn discover_host_region_cover(
@@ -401,6 +407,7 @@ fn discover_host_region_cover(
     providers: &[ProviderPlacement],
     weights: &WeightStore,
     limits: &OnnxLoadLimits,
+    model_path: Option<&Path>,
     automatic: bool,
 ) -> Result<Vec<Partition>> {
     validate_source_for_host_regions(graph, providers, limits)?;
@@ -408,6 +415,7 @@ fn discover_host_region_cover(
     let resolver = nxrt_executor::WeightStoreInitializerResolver(weights);
     let discovery = HostOfferDiscovery {
         initializers: &resolver,
+        model_path,
         automatic,
     };
     Ok(
@@ -561,6 +569,7 @@ impl PriorityRegionSelection<'_> {
 
 struct HostOfferDiscovery<'a> {
     initializers: &'a dyn nxrt_ir::graph_rewrite::InitializerResolver,
+    model_path: Option<&'a Path>,
     automatic: bool,
 }
 
@@ -591,8 +600,12 @@ fn select_priority_regions<'a>(
                     ),
                 });
             }
-            let mut offers =
-                SourceRegionClaim::query(slot.provider.as_ref(), graph, discovery.initializers)?;
+            let mut offers = SourceRegionClaim::query(
+                slot.provider.as_ref(),
+                graph,
+                discovery.initializers,
+                discovery.model_path,
+            )?;
             if discovery.automatic {
                 offers.retain(|offer| compiler.prefers_automatic_host_offer(graph, offer));
             }
@@ -878,6 +891,7 @@ fn plan_selected_regions(
         transfers,
         node_placement,
         legalized_graph: retain_source.then(|| Arc::new(planned_graph)),
+        host_model_path: None,
     })
 }
 
@@ -1146,6 +1160,7 @@ fn extract_compiled_host_region(
     partition: &Partition,
     provider: &dyn ExecutionProvider,
     weights: &WeightStore,
+    model_path: Option<&Path>,
 ) -> Result<SubgraphExtraction> {
     let compiler = provider.host_region_compiler().ok_or_else(|| {
         SessionError::Internal(format!(
@@ -1170,6 +1185,7 @@ fn extract_compiled_host_region(
         source,
         &claim,
         &nxrt_executor::WeightStoreInitializerResolver(weights),
+        model_path,
     )?;
     if !node.has_runtime_artifact()
         || !node
@@ -1479,9 +1495,13 @@ impl HeterogeneousExecutor {
             })?;
             let extraction = match partition.execution {
                 PartitionExecution::Extracted => extract_subgraph(&graph, partition),
-                PartitionExecution::CompiledHost => {
-                    extract_compiled_host_region(&graph, partition, provider.as_ref(), weights)?
-                }
+                PartitionExecution::CompiledHost => extract_compiled_host_region(
+                    &graph,
+                    partition,
+                    provider.as_ref(),
+                    weights,
+                    plan.host_model_path.as_deref(),
+                )?,
             };
             let executor = crate::session_build::build_with_policy_and_mode_and_shared_weights(
                 extraction.graph,
@@ -1504,6 +1524,7 @@ impl HeterogeneousExecutor {
                 execution_resources.clone(),
                 limits,
                 shared_weights.clone(),
+                plan.host_model_path.clone(),
             )?
             .into_selected(|| SessionError::Internal(format!(
                 "partition assigned to provider '{}' required another mixed plan; make its placement explicit before partition compilation",

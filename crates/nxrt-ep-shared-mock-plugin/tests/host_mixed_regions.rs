@@ -90,7 +90,7 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
         vec![extra],
     ));
     let before = unsafe { compiled() };
-    let offers = SourceRegionClaim::query(plugin.as_ref(), &graph, &InlineInitializers)?;
+    let offers = SourceRegionClaim::query(plugin.as_ref(), &graph, &InlineInitializers, None)?;
     assert_eq!(offers.len(), 2);
     let offer = offers
         .into_iter()
@@ -287,7 +287,7 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
     );
 
     let spec = NativePluginSpec::host(
-        path,
+        path.clone(),
         Some("nxrt_mock_compile_only".into()),
         "nxrt_shared_mock_ep",
         "cpu",
@@ -334,5 +334,91 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
     let outputs = selected.run(&inputs)?;
     assert_eq!(outputs[0].to_vec_f32(), [-10., -21.]);
     assert_eq!(outputs[1].to_vec_f32(), [3., 5.]);
+
+    let fixture = FileModel::new()?;
+    let spec = NativePluginSpec::host(
+        path,
+        Some("nxrt_mock_compile_only".into()),
+        "nxrt_shared_mock_ep",
+        "cpu",
+        Default::default(),
+        HostPluginPlacement::AllowCpuFallback,
+    )?;
+    let provider = Arc::new(PluginExecutionProvider::new(
+        spec,
+        providers[1].provider.clone(),
+    )?);
+    let mut loaded = InferenceSession::builder()
+        .model(fixture.0.join("model.onnx"))
+        .execution_provider(provider)
+        .build()?;
+    if std::env::var("NXRT_HETERO").as_deref() == Ok("0") {
+        assert!(loaded.heterogeneous_placement_report().is_none());
+    } else {
+        let report = loaded
+            .heterogeneous_placement_report()
+            .expect("file-backed Host mixed plan");
+        assert!(report.contains("1 cross-provider transfer(s)"));
+        assert!(report.ends_with("ops forced onto a fallback provider: ai.onnx::Neg"));
+    }
+    assert_eq!(unsafe { compiled() } - before, 20);
+    let a = Tensor::from_f32(&[129], &[1.; 129])?;
+    let b = Tensor::from_f32(&[129], &[2.; 129])?;
+    assert_eq!(
+        loaded.run(&[("a", &a), ("b", &b)])?[0].to_vec_f32(),
+        [-10.; 129]
+    );
+    drop(loaded);
+    fixture.remove()?;
     Ok(())
+}
+
+struct FileModel(std::path::PathBuf);
+
+impl FileModel {
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let path = std::env::temp_dir().join(format!("nxrt-host-region-{}", std::process::id()));
+        std::fs::create_dir(&path)?;
+        let fixture = Self(path);
+        let model = onnx_std::textproto::to_binary(
+            r#"
+            ir_version: 10 opset_import { version: 29 }
+            graph {
+              name: "host-region-with-sidecar"
+              initializer {
+                name: "weight" data_type: 1 dims: 129 data_location: EXTERNAL
+                external_data { key: "location" value: "weights.bin" }
+                external_data { key: "offset" value: "0" }
+                external_data { key: "length" value: "516" }
+              }
+              input { name: "a" type { tensor_type { elem_type: 1 shape { dim { dim_value: 129 } } } } }
+              input { name: "b" type { tensor_type { elem_type: 1 shape { dim { dim_value: 129 } } } } }
+              output { name: "neg" type { tensor_type { elem_type: 1 shape { dim { dim_value: 129 } } } } }
+              node { op_type: "Add" input: "a" input: "weight" output: "sum" }
+              node { op_type: "Mul" input: "sum" input: "b" output: "product" }
+              node { op_type: "Neg" input: "product" output: "neg" }
+            }
+        "#,
+        )?;
+        std::fs::write(fixture.0.join("model.onnx"), model)?;
+        std::fs::write(
+            fixture.0.join("weights.bin"),
+            [4_f32; 129].map(f32::to_le_bytes).concat(),
+        )?;
+        Ok(fixture)
+    }
+
+    fn remove(&self) -> std::io::Result<()> {
+        std::fs::remove_file(self.0.join("weights.bin"))?;
+        std::fs::remove_file(self.0.join("model.onnx"))?;
+        std::fs::remove_dir(&self.0)
+    }
+}
+
+impl Drop for FileModel {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0.join("weights.bin"));
+        let _ = std::fs::remove_file(self.0.join("model.onnx"));
+        let _ = std::fs::remove_dir(&self.0);
+    }
 }

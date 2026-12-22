@@ -1383,6 +1383,8 @@ impl SessionBuilder {
                 )
             }
             Some(ModelSource::Path(path)) => {
+                let path = std::path::absolute(&path)
+                    .map_err(|source| nxrt_loader::LoaderError::Io { path, source })?;
                 // The EPContext load path resolves `embed_mode=0` external blob
                 // paths relative to the model file's directory, so
                 // retain it (same base dir the loader used for external data).
@@ -1534,6 +1536,7 @@ impl SessionBuilder {
                 order: &providers,
                 cpu_fallback: self.cpu_fallback_provider.as_deref(),
                 require_cuda: self.runtime_policy.require_cuda,
+                model_path: model_path.as_deref(),
             },
         )?;
 
@@ -2052,6 +2055,7 @@ struct ConversionProviders<'a> {
     order: &'a ExecutionProviderOrder,
     cpu_fallback: Option<&'a dyn nxrt_ep_api::ExecutionProvider>,
     require_cuda: bool,
+    model_path: Option<&'a Path>,
 }
 
 fn lower_ingress(
@@ -2151,6 +2155,7 @@ fn prepare_cpu_graph(
             order: &order,
             cpu_fallback: None,
             require_cuda: false,
+            model_path: None,
         },
     )?;
     let ctx = (PreparationOptions { level, conversion }).pass_context(weights, !allow_opset_bump);
@@ -2209,6 +2214,7 @@ fn changed_provider_decline(
     providers: &ConversionProviders<'_>,
 ) -> Option<String> {
     let order = providers.order;
+    let model_path = providers.model_path;
     let alternatives_allowed =
         !providers.require_cuda && !order.primary.requires_exclusive_graph_claim();
     let additional = if alternatives_allowed {
@@ -2241,7 +2247,7 @@ fn changed_provider_decline(
         let claimed = source_claims
             .entry((index, std::ptr::from_ref(scope)))
             .or_insert_with(|| {
-                nxrt_ep_api::SourceRegionClaim::query(provider, scope, &initializers)
+                nxrt_ep_api::SourceRegionClaim::query(provider, scope, &initializers, model_path)
                     .map(|regions| {
                         regions
                             .into_iter()

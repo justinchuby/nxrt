@@ -64,7 +64,7 @@ them explicitly. Discovery uses the original static graph and its weight store,
 without expanding model-local functions. The first compatible offer wins;
 missing boundary ports, overlaps, and cycles leave the affected nodes eligible
 for later offers or leaf providers.
-Default Native in-memory sessions can use this runner for static numeric graphs
+Default Native sessions can use this runner for static numeric graphs
 when the Host compiler opts into automatic placement with a CPU fallback.
 Absent offers and offers below the configured cost cutoff go to CPU. The
 cutoff uses the source offers before isolated preparation, and the session
@@ -72,8 +72,9 @@ keeps its existing whole-provider path if the plugin wins all or none of the
 nodes. A mixed session reports the original graph, not its private compiled
 regions. These plans have the same direct-binding and capture restrictions as
 other mixed sessions; set `NXRT_HETERO=0` when single-provider execution is needed.
-File-backed model paths, model-local calls, export, governed resources, and
-general cost-aware placement do not use this automatic Host path yet.
+For file-backed models, discovery and compilation use the same source model
+path and initializer store. Model-local calls, export, governed resources,
+and general cost-aware placement do not use this automatic Host path yet.
 
 ### Supported graph subset
 

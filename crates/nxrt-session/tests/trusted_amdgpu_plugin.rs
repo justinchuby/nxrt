@@ -1710,7 +1710,7 @@ fn strict_rocm_rejects_bad_k_quant_projection_and_unimplemented_embeddings()
         let cache = GraphViewCache::build(&graph)?;
         let view = GraphView::new(&graph, &cache);
         Ok(OrtGraphView::new(&view)
-            .query_plugin_capabilities(&library, None, Some(&Weights(&store)))?
+            .query_plugin_capabilities(&library, None, Some(&Weights(&store)), None, None)?
             .len())
     };
     // SAFETY: The library stays live and each call supplies a readable

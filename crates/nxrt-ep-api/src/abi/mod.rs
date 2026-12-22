@@ -1957,18 +1957,26 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
     /// The plugin sees this graph as an `OrtGraph` and reports fused node groups
     /// via `OrtEpGraphSupportInfo_AddNodesToFuse`. This does not compile or run
     /// the groups; it is the Stage-1 capability discovery boundary.
+    /// For subsequent compilation use the same source model path, resolver and
+    /// Host resource domain.
     pub fn query_plugin_capabilities(
         &self,
         library: &PluginLibrary,
         registration_name: Option<&CStr>,
         initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        model_path: Option<&Path>,
+        resource_domain: Option<&crate::resources::ResourceDomain>,
     ) -> Result<Vec<SubgraphClaim>> {
         let graph = self.view.graph();
-        let host = HostGraph::new(graph, None, initializer_resolver).map_err(|reason| {
-            EpError::EpLoadFailed {
-                path: library.path.clone(),
-                reason,
-            }
+        let host = HostGraph::new_with_model_path(
+            graph,
+            resource_domain.cloned(),
+            initializer_resolver,
+            model_path,
+        )
+        .map_err(|reason| EpError::EpLoadFailed {
+            path: library.path.clone(),
+            reason,
         })?;
         // Capability-only and compiled paths use the same configured factory,
         // Host-device arrays and RAII teardown, including callback failures.

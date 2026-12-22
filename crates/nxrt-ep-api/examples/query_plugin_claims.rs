@@ -25,6 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let model = std::path::absolute(model)?;
     let (model_graph, weights) =
         nxrt_loader::load_model_with_weights(&model, &nxrt_loader::OnnxLoadLimits::default())?;
     struct Resolver(std::sync::Arc<nxrt_loader::WeightStore>);
@@ -45,8 +46,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !options.is_empty() {
         plugin = plugin.with_session_config(PluginSessionOptions::new(options)?);
     }
-    let claims =
-        view.query_plugin_capabilities(&plugin, registration_name.as_deref(), Some(&resolver))?;
+    let claims = view.query_plugin_capabilities(
+        &plugin,
+        registration_name.as_deref(),
+        Some(&resolver),
+        Some(&model),
+        None,
+    )?;
 
     println!("claims={}", claims.len());
     for (i, claim) in claims.iter().enumerate() {

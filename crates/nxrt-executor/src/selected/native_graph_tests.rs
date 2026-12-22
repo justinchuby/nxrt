@@ -1385,7 +1385,7 @@ fn mlx_plugin_receives_cold_session_options() {
     let frozen = nxrt_ir::FrozenGraph::build(plugin_config_test_graph()).unwrap();
     let view = frozen.view();
     let claims = nxrt_ep_api::abi::OrtGraphView::new(&view)
-        .query_plugin_capabilities(&library, None, None)
+        .query_plugin_capabilities(&library, None, None, None, None)
         .unwrap();
     assert_eq!(claims.len(), 1);
     assert_eq!(claims[0].node_ids, [NodeId(0)]);
@@ -1407,7 +1407,7 @@ fn mlx_plugin_rejects_invalid_cold_configuration() {
     let frozen = nxrt_ir::FrozenGraph::build(graph.clone()).unwrap();
     let view = frozen.view();
     let error = OrtGraphView::new(&view)
-        .query_plugin_capabilities(&library, None, None)
+        .query_plugin_capabilities(&library, None, None, None, None)
         .unwrap_err();
     let message = error.to_string();
     assert!(
