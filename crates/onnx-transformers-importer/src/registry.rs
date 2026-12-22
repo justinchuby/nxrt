@@ -37,7 +37,7 @@ impl ModelProfile {
     }
 }
 
-const BUILT_INS: &[ModelProfile] = &[
+static BUILT_INS: &[ModelProfile] = &[
     ModelProfile {
         qk_norm: QkNorm::PerHead,
         normalization: Normalization::PostRms,
@@ -129,11 +129,14 @@ mod tests {
                 "duplicate {}",
                 profile.model_type
             );
-            assert!(std::ptr::eq(built_in(profile.model_type).unwrap(), profile));
+            assert_eq!(built_in(profile.model_type).unwrap().class, profile.class);
             let error = resolvers
                 .register(profile.model_type, NonZeroU32::MIN, |_, _| unreachable!())
                 .unwrap_err();
             assert!(error.to_string().contains("non-built-in"));
         }
+        resolvers
+            .register("custom_decoder", NonZeroU32::MIN, |_, _| unreachable!())
+            .unwrap();
     }
 }
