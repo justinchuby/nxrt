@@ -4239,9 +4239,59 @@ fn gemma4_kv_shared_layers_run_only_the_output_row_suffix() {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(shared.len(), 2);
-            for n in shared {
+            for n in &shared {
                 assert_eq!(n.attr("is_causal").and_then(|v| v.as_int()), Some(1));
                 assert!(n.inputs()[3..6].iter().all(Option::is_none));
+            }
+            let local_reader = shared
+                .into_iter()
+                .find(|n| n.attr("left_window_size").and_then(|v| v.as_int()) == Some(3))
+                .unwrap();
+            let bank = &local_reader.inputs()[1..3];
+            let owner = built
+                .graph
+                .node(built.graph.value(bank[0].unwrap()).producer().unwrap());
+            assert_eq!(owner.op_type, "Attention");
+            assert_eq!(&owner.outputs()[1..3], bank);
+            let group = &built.decoder.state_groups[0];
+            assert_eq!(group.name, "gemma4.0.kv");
+            assert_eq!(group.aliasing, StateAliasing::Forbidden);
+            assert_eq!(group.ports.len(), bank.len());
+            let masked = mask.is_some();
+            assert_eq!(
+                group.update,
+                Some(if masked {
+                    StateUpdate::Append
+                } else {
+                    StateUpdate::Replace
+                })
+            );
+            for (&raw, port) in bank.iter().zip(&group.ports) {
+                let output = *built
+                    .graph
+                    .outputs()
+                    .iter()
+                    .find(|&&id| {
+                        built.graph.value(id).name.as_deref() == Some(port.output.as_str())
+                    })
+                    .unwrap();
+                if masked {
+                    assert_eq!(
+                        Some(output),
+                        raw,
+                        "masked owner feeds back its untrimmed bank"
+                    );
+                } else {
+                    let trim = built
+                        .graph
+                        .node(built.graph.value(output).producer().unwrap());
+                    assert_eq!(trim.op_type, "Slice");
+                    assert_eq!(
+                        trim.inputs()[0],
+                        raw,
+                        "local feedback must slice the owner's untrimmed bank"
+                    );
+                }
             }
             assert!(!nodes.values().any(|n| n.op_type == "ReduceMean"));
             assert!(nodes.values().any(|n| n.op_type == "RMSNormalization"

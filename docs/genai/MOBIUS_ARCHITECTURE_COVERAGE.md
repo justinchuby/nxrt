@@ -169,6 +169,14 @@ tensors directly. Local attention computes context from the full present pair,
 then feeds back only the newest window on axis 2. The slice uses the attention
 window width even when the declared text cache bound is smaller.
 
+Gemma 4 also binds typed successors from its KV-producing layers. Shared
+layers read the owner's untrimmed present K/V in the same forward pass and
+declare no feedback ports. Only unmasked sliding-window owners slice the pair
+for the next invocation; mask-driven caches retain bounded append state.
+The [Gemma 4 Edge fixture](../../crates/onnx-gguf-importer/tests/modern_gguf_architectures.rs)
+covers this split in both mask modes and compares row-pruned logits and KV
+against an unpruned forward.
+
 Qwen3's [Native primitive tests](../../crates/onnx-gguf-importer/tests/qwen3_native.rs)
 exercise F32/representative Q4 and F32/F16/BF16 KV, including actual execution of
 a structurally valid wrong-no-QK-normalization graph that must disagree. The
