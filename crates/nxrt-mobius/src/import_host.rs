@@ -9,8 +9,8 @@ use std::{
 };
 
 use nxrt_ir::{
-    Attribute, GraphAttribute, TARGET_ONNX_OPSET, TensorData, WeightRef,
-    graph_rewrite::InitializerResolver, is_default_domain,
+    Attribute, TARGET_ONNX_OPSET, TensorData, WeightRef, graph_rewrite::InitializerResolver,
+    is_default_domain,
 };
 use nxrt_metadata::extensions::{
     ExtensionConsumerSupport, ExtensionId, ExtensionSurface, admit_exact,
@@ -448,24 +448,9 @@ fn check_artifact<W>(artifact: &ModelArtifact<W>, limits: HostLimits) -> Result<
             }
             for (name, attribute) in &node.attributes {
                 match attribute {
-                    // Indexed bodies replace the inline fallbacks at the same locations.
-                    Attribute::Graph(body) => {
-                        if graph
-                            .subgraph(node.id(), &GraphAttribute::single(name.as_str()))
-                            .is_none()
-                        {
-                            pending.push((body.as_ref(), opset));
-                        }
-                    }
+                    Attribute::Graph(body) => pending.push((body.as_ref(), opset)),
                     Attribute::Graphs(bodies) => {
-                        for (index, body) in bodies.iter().enumerate() {
-                            if graph
-                                .subgraph(node.id(), &GraphAttribute::element(name.as_str(), index))
-                                .is_none()
-                            {
-                                pending.push((body, opset));
-                            }
-                        }
+                        pending.extend(bodies.iter().map(|body| (body, opset)))
                     }
                     Attribute::Tensor(tensor) => {
                         tensor_payload_chunks(tensor).try_for_each(&mut charge_inline)?;
@@ -672,35 +657,5 @@ mod tests {
             graph.add_output(output);
             assert_inline_limit(graph, 2, bytes + 2);
         }
-    }
-
-    #[test]
-    fn budgets_indexed_bodies_once_and_keeps_unindexed_fallbacks() {
-        let branch = |value: &[u8]| {
-            constant_graph(
-                "value_string",
-                Attribute::String(value.to_vec()),
-                DataType::String,
-                vec![],
-            )
-        };
-        let mut graph = Graph::new();
-        graph.set_opset_import("", TARGET_ONNX_OPSET);
-        let cond = graph.create_named_value("cond", DataType::Bool, vec![]);
-        let output = graph.create_named_value("result", DataType::String, vec![]);
-        graph.set_inputs(vec![cond]);
-        let mut node = Node::new(NodeId(0), "If", vec![Some(cond)], vec![output]);
-        node.attributes.insert(
-            "then_branch".into(),
-            Attribute::Graph(Box::new(branch(b"stale"))),
-        );
-        node.attributes.insert(
-            "else_branch".into(),
-            Attribute::Graph(Box::new(branch(b"de"))),
-        );
-        let node = graph.insert_node(node);
-        graph.set_subgraph(node, "then_branch", branch(b"abc"));
-        graph.set_outputs(vec![output]);
-        assert_inline_limit(graph, 3, 5);
     }
 }
