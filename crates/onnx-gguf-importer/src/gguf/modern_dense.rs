@@ -208,6 +208,7 @@ pub(super) fn parse_rope(
                     orig_ctx,
                     beta_fast,
                     beta_slow,
+                    correction_range: dense::YarnCorrectionRange::FrequencyBands,
                 },
                 cos_sin_scale,
                 yarn_mscale,

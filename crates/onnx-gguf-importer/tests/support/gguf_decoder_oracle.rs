@@ -74,6 +74,8 @@ pub struct Fixture {
     /// Existing callers retain no factors and exact unit sine/cosine scale.
     pub rotary_frequency_factors: Option<Vec<f32>>,
     pub rotary_cos_sin_scale: f32,
+    /// Optional per-layer frequency divisors and cos/sin amplitude for dual-regime fixtures.
+    pub rotary_layer_factors: Option<Vec<(Vec<f32>, f32)>>,
     pub embedding_gain: f32,
     pub residual_gain: f32,
     pub logits_gain: f32,
@@ -125,6 +127,7 @@ impl Fixture {
             rotary_split_half: false,
             rotary_frequency_factors: None,
             rotary_cos_sin_scale: 1.,
+            rotary_layer_factors: None,
             embedding_gain: 1.,
             residual_gain: 1.,
             logits_gain: 1.,
@@ -332,6 +335,10 @@ impl Fixture {
             };
             let (rope_base, divisor) = self.rotary_layer_parameters.as_ref()
                 .map_or((10000., 1.), |parameters| parameters[layer]);
+            let (factors, amplitude) = self.rotary_layer_factors.as_ref().map_or(
+                (self.rotary_frequency_factors.as_deref(), self.rotary_cos_sin_scale),
+                |layers| (Some(layers[layer].0.as_slice()), layers[layer].1),
+            );
             let mut normalized_inputs = Vec::new();
             let mut qs = vec![];
             let mut ks = vec![];
@@ -428,17 +435,17 @@ impl Fixture {
                             let mut angle = coordinate(position, pair) as f32
                                 * rope_base.powf(-2.0 * pair as f32 / rotary as f32)
                                 / (factor * divisor);
-                            if let Some(factors) = &self.rotary_frequency_factors {
+                            if let Some(factors) = factors {
                                 assert_eq!(factors.len(), rotary / 2);
                                 angle /= factors[pair];
                             }
                             let (sin, cos) = angle.sin_cos();
-                            let (sin, cos) = if self.rotary_cos_sin_scale == 1. {
+                            let (sin, cos) = if amplitude == 1. {
                                 (sin, cos)
                             } else {
                                 (
-                                    sin * self.rotary_cos_sin_scale,
-                                    cos * self.rotary_cos_sin_scale,
+                                    sin * amplitude,
+                                    cos * amplitude,
                                 )
                             };
                             let (left, right) = if self.rotary_split_half {

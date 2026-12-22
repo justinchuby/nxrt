@@ -168,6 +168,7 @@ static BUILT_INS: &[ModelProfile] = &[
         rope: RopePolicy::GlobalLocal {
             global: 1_000_000.,
             local: 10_000.,
+            full_yarn: false,
         },
         default_kv_heads: Some(4),
         default_head_dim: Some(256),
@@ -219,6 +220,21 @@ static BUILT_INS: &[ModelProfile] = &[
         qk_norm: QkNorm::FullProjection,
         normalization: Normalization::PostRms,
         ..ModelProfile::dense("olmo2", "Olmo2ForCausalLM")
+    },
+    ModelProfile {
+        attention_bias: AttentionBias::DeclaredAll,
+        qk_norm: QkNorm::FullProjection,
+        normalization: Normalization::PostRms,
+        windows: WindowPolicy::Periodic {
+            default_width: 4096,
+            default_every: 4,
+        },
+        rope: RopePolicy::GlobalLocal {
+            global: 500_000.,
+            local: 500_000.,
+            full_yarn: true,
+        },
+        ..ModelProfile::dense("olmo3", "Olmo3ForCausalLM")
     },
     ModelProfile {
         attention_bias: AttentionBias::RequiredAll,

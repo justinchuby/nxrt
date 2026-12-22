@@ -663,7 +663,7 @@ fn definition(
             scale: geometry.rope_scale,
             layout: geometry.rotary_layout,
             factors: geometry.rotary_factors,
-            cos_sin_scale: 1.,
+            cos_sin_scale: geometry.rotary_cos_sin_scale,
         },
         attention_scale: geometry.scores.scale.or(geometry.gains.attention),
         weights: DenseWeights {

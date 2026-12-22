@@ -1,7 +1,7 @@
 use super::Config;
 use crate::registry::ModelProfile;
 use anyhow::{Context, Result, ensure};
-use nxrt_mobius::models::dense::{RotaryFactors, WavelengthRamp};
+use nxrt_mobius::models::dense::{RotaryFactors, WavelengthRamp, YarnCorrectionRange};
 use serde::Deserialize;
 use std::num::NonZeroUsize;
 
@@ -9,8 +9,14 @@ use std::num::NonZeroUsize;
 pub(crate) enum RopePolicy {
     Default,
     WavelengthRamp,
-    Partial { default: f64 },
-    GlobalLocal { global: f64, local: f64 },
+    Partial {
+        default: f64,
+    },
+    GlobalLocal {
+        global: f64,
+        local: f64,
+        full_yarn: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -34,8 +40,20 @@ pub(super) struct RopeParameters {
     low_freq_factor: Option<f64>,
     high_freq_factor: Option<f64>,
     original_max_position_embeddings: Option<NonZeroUsize>,
+    attention_factor: Option<f32>,
+    beta_fast: Option<f32>,
+    beta_slow: Option<f32>,
+    truncate: Option<bool>,
 }
 
+impl RopeParameters {
+    fn has_yarn_fields(&self) -> bool {
+        self.attention_factor.is_some()
+            || self.beta_fast.is_some()
+            || self.beta_slow.is_some()
+            || self.truncate.is_some()
+    }
+}
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub(super) enum RopeConfig {
@@ -55,6 +73,7 @@ pub(super) struct RotaryGeometry {
     pub scale: f32,
     pub width: usize,
     pub factors: RotaryFactors,
+    pub cos_sin_scale: f32,
     pub local: Option<(f64, f32)>,
 }
 
@@ -112,6 +131,11 @@ impl Config {
         let Some((field, params)) = spec else {
             return Ok(RotaryFactors::None);
         };
+        ensure!(
+            !params.has_yarn_fields(),
+            "YaRN fields are unsupported in {field} for {}; restore the original flat rotary config",
+            profile.class
+        );
         match params.rope_type.as_str() {
             "default" if field == "rope_parameters" => {
                 ensure!(
@@ -153,8 +177,13 @@ impl Config {
     }
 
     pub(super) fn rotary(&self, profile: &ModelProfile, head_dim: usize) -> Result<RotaryGeometry> {
-        if let RopePolicy::GlobalLocal { global, local } = profile.rope {
-            return self.global_local_rotary(global, local, head_dim);
+        if let RopePolicy::GlobalLocal {
+            global,
+            local,
+            full_yarn,
+        } = profile.rope
+        {
+            return self.global_local_rotary(global, local, head_dim, full_yarn);
         }
         ensure!(
             self.rope_local_base_freq.is_none(),
@@ -215,11 +244,18 @@ impl Config {
             scale: 1.,
             width,
             factors,
+            cos_sin_scale: 1.,
             local: None,
         })
     }
 
-    fn global_local_rotary(&self, global: f64, local: f64, width: usize) -> Result<RotaryGeometry> {
+    fn global_local_rotary(
+        &self,
+        global: f64,
+        local: f64,
+        width: usize,
+        full_yarn: bool,
+    ) -> Result<RotaryGeometry> {
         ensure!(
             self.partial_rotary_factor.is_none_or(|factor| factor == 1.),
             "partial_rotary_factor is unsupported for dual rotary profiles; use the full head width"
@@ -234,7 +270,11 @@ impl Config {
                 "declare either legacy rope_scaling or per-attention rope_parameters with full_attention and sliding_attention"
             ),
         };
-        let regime = |field, params: Option<&RopeParameters>, legacy: Option<f64>, default| {
+        let regime = |field,
+                      params: Option<&RopeParameters>,
+                      legacy: Option<f64>,
+                      default,
+                      allow_yarn| {
             let theta = params.and_then(|p| p.rope_theta);
             ensure!(
                 legacy.zip(theta).is_none_or(|(a, b)| a == b),
@@ -246,19 +286,63 @@ impl Config {
                 "{field}.rope_theta={base} must be finite and at least 1"
             );
             let Some(params) = params else {
-                return Ok((base, 1.));
+                return Ok((base, 1., RotaryFactors::None, 1.));
             };
             ensure!(
                 params
                     .partial_rotary_factor
                     .is_none_or(|factor| factor == 1.)
                     && params.low_freq_factor.is_none()
-                    && params.high_freq_factor.is_none()
-                    && params.original_max_position_embeddings.is_none(),
-                "{field} supports only full-width default or linear RoPE; restore the admitted parameters"
+                    && params.high_freq_factor.is_none(),
+                "{field} requires full-width rotary and does not use a wavelength ramp"
+            );
+            if params.rope_type == "yarn" && allow_yarn {
+                let context = params.original_max_position_embeddings.with_context(|| {
+                    format!("{field}.original_max_position_embeddings is required for YaRN")
+                })?;
+                ensure!(
+                    context.get() <= self.max_position_embeddings && base > 1.,
+                    "{field} YaRN requires a base greater than 1 and original context no larger than max_position_embeddings"
+                );
+                let factor = params
+                    .factor
+                    .with_context(|| format!("{field}.factor is required for YaRN"))?
+                    as f32;
+                let beta_fast = params.beta_fast.unwrap_or(32.);
+                let beta_slow = params.beta_slow.unwrap_or(1.);
+                let amplitude = params
+                    .attention_factor
+                    .unwrap_or_else(|| 1. + 0.1 * factor.ln());
+                ensure!(
+                    factor.is_finite()
+                        && factor >= 1.
+                        && beta_fast.is_finite()
+                        && beta_slow.is_finite()
+                        && beta_fast >= beta_slow
+                        && beta_slow > 0.
+                        && amplitude.is_finite()
+                        && amplitude > 0.
+                        && params.truncate != Some(false),
+                    "{field} YaRN requires finite factor >= 1, beta_fast >= beta_slow > 0, positive attention_factor, and truncated correction bounds"
+                );
+                return Ok((
+                    base,
+                    factor,
+                    RotaryFactors::Yarn {
+                        orig_ctx: context.get(),
+                        beta_fast,
+                        beta_slow,
+                        correction_range: YarnCorrectionRange::RotaryFeatures,
+                    },
+                    amplitude,
+                ));
+            }
+            ensure!(
+                !params.has_yarn_fields() && params.original_max_position_embeddings.is_none(),
+                "{field} has YaRN fields without an admitted YaRN rotary policy"
             );
             match params.rope_type.as_str() {
-                "default" if params.factor.is_none() => Ok((base, 1.)),
+                "default" if params.factor.is_none() => Ok((base, 1., RotaryFactors::None, 1.)),
                 "linear" => {
                     let factor = params
                         .factor
@@ -268,26 +352,29 @@ impl Config {
                         factor.is_finite() && factor >= 1.,
                         "{field}.factor={factor} must be finite and at least 1 for linear RoPE"
                     );
-                    Ok((base, factor))
+                    Ok((base, factor, RotaryFactors::None, 1.))
                 }
                 kind => anyhow::bail!(
                     "{field}.rope_type={kind:?} is unsupported with these values; use default or linear RoPE"
                 ),
             }
         };
-        let (base, scale) = regime("full_attention", full, self.rope_theta, global)?;
-        let local = regime(
+        let (base, scale, factors, cos_sin_scale) =
+            regime("full_attention", full, self.rope_theta, global, full_yarn)?;
+        let (local_base, local_scale, _, _) = regime(
             "sliding_attention",
             sliding,
             self.rope_local_base_freq,
             local,
+            false,
         )?;
         Ok(RotaryGeometry {
             base,
             scale,
             width,
-            factors: RotaryFactors::None,
-            local: Some(local),
+            factors,
+            cos_sin_scale,
+            local: Some((local_base, local_scale)),
         })
     }
 }

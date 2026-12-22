@@ -442,13 +442,21 @@ pub enum RotaryFactors {
         original_context: std::num::NonZeroUsize,
     },
     WavelengthRamp(WavelengthRamp),
-    /// YaRN per-frequency interpolation/extrapolation ramp (`llama.cpp` `ggml_rope_yarn`).
+    /// YaRN per-frequency interpolation/extrapolation with an explicit ramp bound.
     #[doc(hidden)]
     Yarn {
         orig_ctx: usize,
         beta_fast: f32,
         beta_slow: f32,
+        correction_range: YarnCorrectionRange,
     },
+}
+#[derive(Clone, Copy, Debug)]
+pub enum YarnCorrectionRange {
+    /// Clamp the upper end to the last frequency band.
+    FrequencyBands,
+    /// Clamp the upper end to the last rotary feature, not the last band.
+    RotaryFeatures,
 }
 impl RotaryFactors {
     pub fn source_keys(&self) -> Vec<&str> {
@@ -2138,6 +2146,24 @@ impl Rotary {
         yarn: (usize, f32, f32, f32),
         layout: RotaryLayout,
     ) -> Result<Self> {
+        Self::new_yarn_with_range(
+            width,
+            base,
+            factor,
+            yarn,
+            layout,
+            YarnCorrectionRange::FrequencyBands,
+        )
+    }
+
+    fn new_yarn_with_range(
+        width: usize,
+        base: f64,
+        factor: f32,
+        yarn: (usize, f32, f32, f32),
+        layout: RotaryLayout,
+        correction_range: YarnCorrectionRange,
+    ) -> Result<Self> {
         let (orig_ctx, beta_fast, beta_slow, cos_sin_scale) = yarn;
         if !(width > 0
             && width.is_multiple_of(2)
@@ -2165,9 +2191,11 @@ impl Rotary {
                 / (2.0 * base.ln())
         };
         let low = corr_dim(f64::from(beta_fast)).floor().max(0.0);
-        let high = corr_dim(f64::from(beta_slow))
-            .ceil()
-            .min(half.saturating_sub(1) as f64);
+        let upper = match correction_range {
+            YarnCorrectionRange::FrequencyBands => half - 1,
+            YarnCorrectionRange::RotaryFeatures => width - 1,
+        };
+        let high = corr_dim(f64::from(beta_slow)).ceil().min(upper as f64);
         let denom = if (high - low).abs() < 0.001 {
             0.001
         } else {
@@ -2921,6 +2949,7 @@ enum RotaryFactorParameters {
         orig_ctx: usize,
         beta_fast: f32,
         beta_slow: f32,
+        correction_range: YarnCorrectionRange,
     },
 }
 impl RotarySpec {
@@ -2929,14 +2958,16 @@ impl RotarySpec {
             orig_ctx,
             beta_fast,
             beta_slow,
+            correction_range,
         } = self.factors
         {
-            return Rotary::new_yarn(
+            return Rotary::new_yarn_with_range(
                 self.width,
                 self.base,
                 self.scale,
                 (orig_ctx, beta_fast, beta_slow, self.cos_sin_scale),
                 self.layout,
+                correction_range,
             );
         }
         let selected = match &self.factors {
@@ -3641,10 +3672,12 @@ impl DenseDecoder {
                                         orig_ctx,
                                         beta_fast,
                                         beta_slow,
+                                        correction_range,
                                     } => RotaryFactorParameters::Yarn {
                                         orig_ctx: *orig_ctx,
                                         beta_fast: *beta_fast,
                                         beta_slow: *beta_slow,
+                                        correction_range: *correction_range,
                                     },
                                 };
                                 (f, *cos_sin_scale)

@@ -7,7 +7,8 @@ Build a portable ONNX opset-29 decoder from a **local** Transformers
 `GPTNeoXForCausalLM` (including Pythia),
 `GraniteForCausalLM`, `LlamaForCausalLM`,
 `MistralForCausalLM`, `MixtralForCausalLM`, `NemotronForCausalLM`,
-`OlmoForCausalLM`, `Olmo2ForCausalLM`, `OPTForCausalLM`, `PhiForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
+`OlmoForCausalLM`, `Olmo2ForCausalLM`, `Olmo3ForCausalLM`, `OPTForCausalLM`,
+`PhiForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
 `Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`, `SmolLM3ForCausalLM`,
 `StableLmForCausalLM`, or `Starcoder2ForCausalLM`
 checkpoint. Supply `config.json` and exactly one of
@@ -87,6 +88,9 @@ Qwen3 MoE can mix routed and dense layers and honor `norm_topk_prob`; its
 attention window is global, as in the pinned Transformers profile.
 OLMo 2 normalizes each whole Q/K projection before splitting heads, and applies
 RMSNorm to both branch outputs before adding their residuals.
+OLMo 3 retains those norms and mixes sliding and full attention. Its full
+attention can use YaRN with Transformers' truncated correction bounds and cos/sin
+multiplier, independently of the local RoPE regime.
 Original OLMo uses weightless centered LayerNorm instead and applies optional
 Q/K/V clipping before RoPE.
 StableLM retains affine LayerNorm, optional Q/K/V biases, partial RoPE, and

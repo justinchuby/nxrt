@@ -48,6 +48,9 @@ mod nemotron;
 #[path = "support/cohere_native.rs"]
 mod cohere;
 
+#[path = "support/olmo3_native.rs"]
+mod olmo3;
+
 mod oracle {
     #![allow(
         dead_code,
