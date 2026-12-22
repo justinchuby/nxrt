@@ -112,6 +112,11 @@ Lowering rules are ported directly from `torch-onnx` (`_ir_builder.py`, `_promot
 
 `aten.layer_norm.default` and `aten.native_layer_norm.default` share Mobius's standard `LayerNormalization` node contract. The importer keeps ownership of source axes, shape-derived unit scale, mixed-precision compute casts, and casts to FX-declared output dtypes. A live mean or reciprocal standard deviation requests both Float32 stash outputs before those output casts.
 
+Forward convolution resolves Torch defaults, symmetric padding, bias casts,
+and unbatched input handling in the importer, then uses
+`nxrt_mobius::functional::conv` to validate the batched geometry and emit
+standard ONNX `Conv`. `ConvTranspose` and its output padding remain separate.
+
 - **Core, Prims, SymOps, Factories, Embedding, Normalization, and Neural Network Ops:**
   - `symops` (`src/ops/symops.rs`): `torch.sym_*`, `aten.sym_size`, Python `operator.*`, `math.*`.
   - `prims` (`src/ops/prims.rs`): `prims.*` elementwise, reductions, casts, `broadcast_in_dim`, `reshape`, `transpose`, `var`, `iota`.

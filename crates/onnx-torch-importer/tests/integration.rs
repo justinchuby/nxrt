@@ -626,6 +626,268 @@ fn tensor_arg(name: &str, value: &str) -> Value {
     json!({"name":name,"arg":{"as_tensor":{"name":value}},"kind":1})
 }
 
+fn grouped_conv_fixture(strides: &[i64], weight: &[i64], bias: &[i64], groups: i64) -> Vec<u8> {
+    single_node_fixture(
+        "torch.ops.aten.conv2d.default",
+        &[
+            tensor_arg("input", "x"),
+            tensor_arg("weight", "w"),
+            tensor_arg("bias", "b"),
+            json!({"name":"stride","arg":{"as_ints":strides},"kind":1}),
+            json!({"name":"padding","arg":{"as_ints":[0,1]},"kind":1}),
+            json!({"name":"dilation","arg":{"as_ints":[1,2]},"kind":1}),
+            json!({"name":"groups","arg":{"as_int":groups},"kind":1}),
+        ],
+        &[
+            ("x", dense_meta(7, &[4, 2, 4])),
+            ("w", dense_meta(7, weight)),
+            ("b", dense_meta(7, bias)),
+        ],
+        dense_meta(7, &[4, 1, 2]),
+    )
+}
+
+#[test]
+fn shared_forward_conv_preserves_raw_onnx_and_native_results() {
+    use nxrt_mobius::{
+        builder::{GraphBuilder, Limits},
+        functional::{ConvGeometry, conv},
+    };
+
+    let imported = import_pt2_bytes(
+        &grouped_conv_fixture(&[1, 2], &[4, 2, 2, 2], &[4], 2),
+        &ImportOptions {
+            optimize: false,
+            ..ImportOptions::default()
+        },
+    )
+    .unwrap();
+    let authored = |pads_begin: &[i64], with_bias: bool| {
+        let mut graph = GraphBuilder::new(Limits {
+            max_nodes: 4,
+            max_inline_bytes: 0,
+        });
+        let x = graph
+            .input("x", DataType::Float32, nxrt_ir::static_shape([1, 4, 2, 4]))
+            .unwrap();
+        let w = graph
+            .input("w", DataType::Float32, nxrt_ir::static_shape([4, 2, 2, 2]))
+            .unwrap();
+        let bias = with_bias.then(|| {
+            graph
+                .input("b", DataType::Float32, nxrt_ir::static_shape([4]))
+                .unwrap()
+        });
+        let y = conv(
+            &mut graph.ops(),
+            &x,
+            &w,
+            bias.as_ref(),
+            ConvGeometry {
+                strides: &[1, 2],
+                dilations: &[1, 2],
+                pads_begin,
+                pads_end: &[0, 1],
+                groups: 2,
+            },
+        )
+        .unwrap();
+        graph.output("out", &y).unwrap();
+        graph.finish().unwrap()
+    };
+    let symmetric = authored(&[0, 1], true);
+    let asymmetric = authored(&[0, 0], false);
+    for (graph, wrapped, pads, input_count) in [
+        (&imported.graph, true, [0, 1, 0, 1], 3),
+        (&symmetric, false, [0, 1, 0, 1], 3),
+        (&asymmetric, false, [0, 0, 0, 1], 2),
+    ] {
+        let conv = graph
+            .nodes()
+            .values()
+            .find(|node| node.op_type == "Conv")
+            .unwrap();
+        assert!(conv.is_default_domain());
+        assert_eq!(graph.effective_opset(conv), Some(29));
+        assert_eq!(conv.inputs().len(), input_count);
+        assert!(conv.inputs().iter().all(Option::is_some));
+        assert_eq!(conv.attributes.len(), 4);
+        assert_eq!(conv.attributes["group"].as_int(), Some(2));
+        assert_eq!(conv.attributes["strides"].as_ints(), Some(&[1, 2][..]));
+        assert_eq!(conv.attributes["dilations"].as_ints(), Some(&[1, 2][..]));
+        assert_eq!(conv.attributes["pads"].as_ints(), Some(pads.as_slice()));
+        if wrapped {
+            let producer = graph.value(conv.inputs()[0].unwrap()).producer().unwrap();
+            assert_eq!(graph.node(producer).op_type, "Unsqueeze");
+            let output = graph.outputs()[0];
+            let squeeze = graph.node(graph.value(output).producer().unwrap());
+            assert_eq!(squeeze.op_type, "Squeeze");
+            assert_eq!(squeeze.inputs()[0], conv.outputs()[0]);
+        }
+    }
+
+    let x: Vec<_> = (1..=32).map(|n| n as f32).collect();
+    let unbatched = Tensor::from_f32(&[4, 2, 4], &x).unwrap();
+    let batched = Tensor::from_f32(&[1, 4, 2, 4], &x).unwrap();
+    let w = Tensor::from_f32(
+        &[4, 2, 2, 2],
+        &[
+            1., 2., 3., 4., 0., 0., 0., 0., 0., 0., 0., 0., -1., 1., 2., -2., 1., 0., 0., 1., 0.,
+            1., 1., 0., 0., 1., -1., 0., 1., 0., 0., -1.,
+        ],
+    )
+    .unwrap();
+    let b = Tensor::from_f32(&[4], &[1., -2., 3., -4.]).unwrap();
+    // The top-left output is 2*2 + 4*6 + 1 when left-padded; without
+    // left padding or bias it is 1 + 2*3 + 3*5 + 4*7.
+    let expected = [29., 61., -20., -4., 51., 103., -16., -12.];
+    let torch = native_cpu_session(imported)
+        .run(&[("x", &unbatched), ("w", &w), ("b", &b)])
+        .unwrap();
+    assert_eq!(torch[0].shape, [4, 1, 2]);
+    assert_eq!(torch[0].dtype, DataType::Float32);
+    assert_eq!(torch[0].to_vec_f32(), expected);
+    for (graph, bias, expected) in [
+        (symmetric, Some(&b), expected),
+        (asymmetric, None, [50., 24., -2., 19., 96., 50., -8., 4.]),
+    ] {
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, std::sync::Arc::new(nxrt_loader::WeightStore::new()))
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let mut inputs = vec![("x", &batched), ("w", &w)];
+        inputs.extend(bias.map(|b| ("b", b)));
+        let outputs = session.run(&inputs).unwrap();
+        assert_eq!(outputs[0].shape, [1, 4, 1, 2]);
+        assert_eq!(outputs[0].dtype, DataType::Float32);
+        assert_eq!(outputs[0].to_vec_f32(), expected);
+    }
+}
+
+#[test]
+fn shared_forward_conv_rejects_invalid_geometry() {
+    let options = ImportOptions {
+        optimize: false,
+        ..ImportOptions::default()
+    };
+    for (strides, weight, bias, groups, detail) in [
+        (
+            &[1, 2, 3][..],
+            [4, 2, 2, 2],
+            [4],
+            2,
+            "strides must have 2 entries",
+        ),
+        (
+            &[1, 0][..],
+            [4, 2, 2, 2],
+            [4],
+            2,
+            "strides must have 2 entries >= 1",
+        ),
+        (&[1, 2][..], [4, 2, 2, 2], [4], 0, "groups must be positive"),
+        (
+            &[1, 2][..],
+            [4, 1, 2, 2],
+            [4],
+            2,
+            "incompatible with groups=2",
+        ),
+        (
+            &[1, 2][..],
+            [3, 2, 2, 2],
+            [3],
+            2,
+            "incompatible with groups=2",
+        ),
+        (
+            &[1, 2][..],
+            [4, 2, 2, 2],
+            [3],
+            2,
+            "bias shape [3] must be [M]",
+        ),
+    ] {
+        let error = import_pt2_bytes(
+            &grouped_conv_fixture(strides, &weight, &bias, groups),
+            &options,
+        )
+        .err()
+        .expect("reject invalid forward Conv geometry")
+        .to_string();
+        assert!(
+            error.contains("forward Conv") && error.contains(detail),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn shared_forward_conv_defers_unknown_input_and_bias_ranks() {
+    let tensor = |name| json!({"as_tensor":{"name":name}});
+    let inputs = [tensor("x"), tensor("w"), tensor("b")];
+    let specs: Vec<_> = inputs
+        .iter()
+        .map(|arg| json!({"user_input":{"arg":arg}}))
+        .collect();
+    let ep = wrap_ep(
+        json!({
+            "inputs": inputs, "outputs": [tensor("out")],
+            "nodes": [
+                {"target":"torch.ops.aten.neg.default","name":"neg_x",
+                 "inputs":[tensor_arg("self","x")],"outputs":[tensor("neg_x")],"metadata":{}},
+                {"target":"torch.ops.aten.neg.default","name":"neg_b",
+                 "inputs":[tensor_arg("self","b")],"outputs":[tensor("neg_b")],"metadata":{}},
+                {"target":"torch.ops.aten.conv1d.default","name":"conv",
+                 "inputs":[tensor_arg("input","neg_x"),tensor_arg("weight","w"),
+                           tensor_arg("bias","neg_b")],
+                 "outputs":[tensor("out")],"metadata":{}},
+            ],
+            "tensor_values": {
+                "x":dense_meta(7,&[1,1,3]), "w":dense_meta(7,&[1,1,2]),
+                "b":dense_meta(5,&[1]), "out":dense_meta(7,&[1,1,2]),
+            },
+            "sym_int_values": {}, "sym_bool_values": {},
+        }),
+        json!({"input_specs":specs,"output_specs":[{"user_output":{"arg":tensor("out")}}]}),
+        Some(vec!["x", "w", "b"]),
+    );
+    let mut fixture = Pt2FixtureBuilder::new("package/");
+    fixture.add_model("model", &ep, &json!({"config":{}}), &json!({"config":{}}));
+    let imported = import_pt2_bytes(
+        &fixture.build(),
+        &ImportOptions {
+            optimize: false,
+            ..ImportOptions::default()
+        },
+    )
+    .unwrap();
+    // Neither Neg output has FX shape metadata. X is already batched, and the
+    // bias still needs its source Cast before inference resolves the ranks.
+    let graph = &imported.graph;
+    let conv = graph
+        .nodes()
+        .values()
+        .find(|node| node.op_type == "Conv")
+        .unwrap();
+    for (slot, expected_op) in [(0, "Neg"), (2, "Cast")] {
+        let producer = graph
+            .value(conv.inputs()[slot].unwrap())
+            .producer()
+            .unwrap();
+        assert_eq!(graph.node(producer).op_type, expected_op);
+    }
+    let x = Tensor::from_f32(&[1, 1, 3], &[1., 2., 3.]).unwrap();
+    let w = Tensor::from_f32(&[1, 1, 2], &[2., 3.]).unwrap();
+    let b = Tensor::from_i64(&[1], &[4]).unwrap();
+    let outputs = native_cpu_session(imported)
+        .run(&[("x", &x), ("w", &w), ("b", &b)])
+        .unwrap();
+    assert_eq!(outputs[0].shape, [1, 1, 2]);
+    assert_eq!(outputs[0].to_vec_f32(), [-12., -17.]);
+}
+
 #[test]
 fn shared_activations_preserve_raw_onnx_and_native_results() {
     use nxrt_mobius::{
