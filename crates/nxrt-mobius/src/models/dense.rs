@@ -368,6 +368,10 @@ pub enum CausalMaskPolicy {
     AppendOrder {
         window: Option<usize>,
     },
+    /// Head-specific logit bias over unpadded append order, with no external mask.
+    AppendLinearBias {
+        slopes: Vec<f32>,
+    },
     PositionOrder {
         slopes: Option<Vec<f32>>,
         window: Option<usize>,
@@ -1757,6 +1761,7 @@ pub fn resolve_with_model_extensions(
                 }
                 let (window, slopes) = match &attention.mask {
                     CausalMaskPolicy::AppendOrder { window } => (*window, None),
+                    CausalMaskPolicy::AppendLinearBias { slopes } => (None, Some(slopes)),
                     CausalMaskPolicy::PositionOrder { window, slopes } => {
                         (*window, slopes.as_ref())
                     }
@@ -2385,6 +2390,7 @@ pub(crate) enum CausalAttentionMask<'a> {
         mask: Option<&'a Value>,
         window: Option<&'a SlidingWindowMask>,
     },
+    AppendLinearBias(&'a nn::LinearDistanceBias),
     PositionOrder {
         window: Option<&'a SlidingWindowMask>,
         mask: &'a nn::PositionCausalMask,
@@ -2502,6 +2508,11 @@ fn lower_causal_attention<'a, C>(
     let (query, scale) = op.attention_scale(query, scale)?;
     let (mask, window, is_causal) = match mask {
         CausalAttentionMask::AppendOrder { mask, window } => (mask.cloned(), window, 1),
+        CausalAttentionMask::AppendLinearBias(bias) => (
+            Some(bias.for_appended_keys(op, &query, cache.operands()[0])?),
+            None,
+            1,
+        ),
         CausalAttentionMask::PositionOrder {
             window,
             mask,
@@ -3012,6 +3023,7 @@ enum ResolvedCausalMask {
     AppendOrder {
         window: Option<SlidingWindowMask>,
     },
+    AppendLinearBias(nn::LinearDistanceBias),
     PositionOrder {
         window: Option<SlidingWindowMask>,
         mask: nn::PositionCausalMask,
@@ -3170,6 +3182,14 @@ impl CausalBlock {
                                     mask: input.attention_mask.as_ref(),
                                     window: window.as_ref(),
                                 }
+                            }
+                            ResolvedCausalMask::AppendLinearBias(bias) => {
+                                require(
+                                    "append-order bias",
+                                    input.attention_mask.is_none(),
+                                    "append-order linear bias requires unpadded inputs without an external attention mask",
+                                )?;
+                                CausalAttentionMask::AppendLinearBias(bias)
                             }
                             ResolvedCausalMask::PositionOrder { window, mask } => {
                                 CausalAttentionMask::PositionOrder {
@@ -3782,6 +3802,11 @@ impl DenseDecoder {
                                 ResolvedCausalMask::AppendOrder {
                                     window: window.map(SlidingWindowMask::new).transpose()?,
                                 }
+                            }
+                            CausalMaskPolicy::AppendLinearBias { slopes } => {
+                                ResolvedCausalMask::AppendLinearBias(nn::LinearDistanceBias::new(
+                                    slopes.clone(),
+                                )?)
                             }
                             CausalMaskPolicy::PositionOrder { window, slopes } => {
                                 position_history = true;

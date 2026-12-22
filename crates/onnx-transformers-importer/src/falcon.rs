@@ -142,10 +142,6 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedDecoder> {
         config.architectures
     );
     ensure!(
-        config.alibi != Some(true),
-        "Falcon alibi=true is not admitted by the rotary profile; use a Falcon checkpoint with default RoPE"
-    );
-    ensure!(
         config.apply_residual_connection_post_layernorm != Some(true),
         "Falcon apply_residual_connection_post_layernorm=true is unsupported; supply an original pre-normalized checkpoint"
     );
@@ -177,7 +173,7 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedDecoder> {
     );
     let head_width = config.hidden_size / config.num_attention_heads;
     ensure!(
-        head_width.is_multiple_of(2),
+        config.alibi == Some(true) || head_width.is_multiple_of(2),
         "Falcon rotary head width {head_width} must be even; restore the original rotary dimensions"
     );
     let factor_width = config
@@ -272,6 +268,17 @@ struct Profile {
     layout: Layout,
 }
 
+fn alibi_slopes(heads: usize, head_width: usize) -> Vec<f32> {
+    let power = 1usize << heads.ilog2();
+    let base = (-8. / power as f64).exp2() as f32;
+    let extra_base = (-4. / power as f64).exp2() as f32;
+    let scale = (head_width as f32).sqrt().recip();
+    (1..=power)
+        .map(|p| base.powf(p as f32) * scale)
+        .chain((0..heads - power).map(|p| extra_base.powf((p * 2 + 1) as f32) * scale))
+        .collect()
+}
+
 fn definition(
     config: Config,
     profile: Profile,
@@ -288,6 +295,10 @@ fn definition(
     let kv_heads = profile.layout.kv_heads;
     let mut roles = Roles::new(source, EMBEDDING, dtype)?;
     let embedding = roles.take(EMBEDDING, &[vocab, hidden])?;
+    let slopes = config
+        .alibi
+        .unwrap_or(false)
+        .then(|| alibi_slopes(heads, profile.head_width));
     let head = if config.tie_word_embeddings.unwrap_or(true) {
         if roles.source.contains_key(HEAD) {
             roles.take(HEAD, &[vocab, hidden])?;
@@ -340,7 +351,12 @@ fn definition(
                 qkv,
                 output: roles.linear(&format!("{attention}.dense"), hidden, hidden, bias)?,
                 query_key_norm: QueryKeyNorm::None,
-                mask: CausalMaskPolicy::AppendOrder { window: None },
+                mask: match &slopes {
+                    Some(slopes) => CausalMaskPolicy::AppendLinearBias {
+                        slopes: slopes.clone(),
+                    },
+                    None => CausalMaskPolicy::AppendOrder { window: None },
+                },
                 query_heads: heads,
                 kv_heads,
                 rotary_width: None,
@@ -372,9 +388,7 @@ fn definition(
     }
     let output_norm = roles.affine_layer_norm("transformer.ln_f", hidden)?;
     if let Some(name) = roles.source.keys().next() {
-        anyhow::bail!(
-            "unexpected Falcon tensor {name:?}; restore the original rotary decoder layout"
-        );
+        anyhow::bail!("unexpected Falcon tensor {name:?}; restore the original decoder layout");
     }
     Ok(DecoderDefinition {
         model: DenseDefinition {
@@ -389,12 +403,16 @@ fn definition(
             max_sequence_length: profile.positions,
             declared_input_vocab: Some(vocab),
             epsilon: config.layer_norm_epsilon,
-            position: PositionEncoding::Rotary {
-                base: profile.base,
-                scale: 1.,
-                layout: RotaryLayout::SplitHalves,
-                factors: RotaryFactors::None,
-                cos_sin_scale: 1.,
+            position: if slopes.is_some() {
+                PositionEncoding::None
+            } else {
+                PositionEncoding::Rotary {
+                    base: profile.base,
+                    scale: 1.,
+                    layout: RotaryLayout::SplitHalves,
+                    factors: RotaryFactors::None,
+                    cos_sin_scale: 1.,
+                }
             },
             attention_scale: None,
             weights: DenseWeights {

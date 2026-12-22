@@ -43,6 +43,8 @@ pub struct Fixture {
     pub query_heads: Option<usize>,
     pub layer_windows: Option<Vec<Option<usize>>>,
     pub attention_scale: Option<f32>,
+    /// Optional per-head score slopes over chronological coordinates.
+    pub append_linear_bias: Option<Vec<f32>>,
     pub attention_softcap: Option<f32>,
     pub final_softcap: Option<f32>,
     pub post_attention_norm: bool,
@@ -102,6 +104,7 @@ impl Fixture {
             query_heads: None,
             layer_windows: None,
             attention_scale: None,
+            append_linear_bias: None,
             attention_softcap: None,
             final_softcap: None,
             post_attention_norm: false,
@@ -507,6 +510,8 @@ impl Fixture {
                             let score = self
                                 .attention_scale
                                 .map_or_else(|| dot / (d as f32).sqrt(), |scale| dot * scale);
+                            let score = score + self.append_linear_bias.as_ref()
+                                .map_or(0., |slopes| slopes[head] * (j as f32 - t as f32));
                             self.attention_softcap
                                 .map_or(score, |cap| cap * (score / cap).tanh())
                         })

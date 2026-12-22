@@ -235,9 +235,15 @@ mod oracle {
         fixture
     }
 
-    pub fn falcon(kv: usize, residual: ResidualLayout, bias: bool, tied: bool) -> Fixture {
-        let hidden = 32;
+    pub fn falcon(
+        heads: usize,
+        kv: usize,
+        residual: ResidualLayout,
+        bias: bool,
+        tied: bool,
+    ) -> Fixture {
         let width = 8;
+        let hidden = heads * width;
         let mut f = Fixture::new(hidden, vec![width; super::LAYERS]);
         f.kv_heads = kv;
         f.residual_layout = residual;

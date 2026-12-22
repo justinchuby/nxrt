@@ -56,11 +56,13 @@ sequential or dual-norm parallel residuals and default partial split-half
 RoPE, with matching legacy or nested rotary declarations. Legacy per-layer
 frequency and mask buffers are not needed by the graph.
 
-Falcon's data-only rotary profiles preserve the original fused QKV rows:
+Falcon's data-only profiles preserve the original fused QKV rows:
 legacy multi-query weights are contiguous, while legacy multi-head and modern
 grouped-query weights are grouped by head. The graph uses the declared
-sequential, shared-norm parallel, or dual-norm parallel layout. ALiBi and
-custom-code discovery (`auto_map`) are not admitted.
+sequential, shared-norm parallel, or dual-norm parallel layout. With
+`alibi: true`, unpadded graphs derive the bias from chronological K/V append
+order instead of applying RoPE or using `position_ids` as bias coordinates.
+Custom-code discovery (`auto_map`) is not admitted.
 
 OPT keeps the complete learned position table,
 including its two reserved leading rows. Pass unpadded logical `position_ids`;
