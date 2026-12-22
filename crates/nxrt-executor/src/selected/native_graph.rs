@@ -326,29 +326,72 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             ))
         })?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
-        let candidates = OrtGraphView::new(&view).partition_remaining_nodes(retained, |index| {
+        let partition = OrtGraphView::new(&view);
+        let candidates = partition.partition_remaining_nodes(retained, |index| {
             let node = view.node(index);
             !nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
         })?;
         let mut offers = Vec::new();
+        let mut fallback = Vec::new();
+        let mut mixed_regimes = HashSet::new();
+        let is_nested = |id| {
+            let node = graph.node(id);
+            is_control_flow_op(&node.op_type, node.domain())
+        };
         for candidate in candidates {
             let claim = SourceRegionClaim::from(candidate);
             if self.admits_host_region(graph, leaf_provider, &claim, output_storage)? {
                 offers.push(claim);
             } else if claim.node_ids.len() > 1 {
-                for id in claim.node_ids {
-                    let index = view.node_index(id).ok_or_else(|| {
-                        EpError::KernelFailed(format!(
-                            "native Host region grouped an absent source node #{}; supply a valid source graph",
-                            id.0
-                        ))
-                    })?;
-                    let singleton =
-                        SourceRegionClaim::from_membership(&view, &[index], |node| node == index);
-                    if self.admits_host_region(graph, leaf_provider, &singleton, output_storage)? {
-                        offers.push(singleton);
+                if output_storage == TensorBodyOutputStorage::KernelOwned
+                    && claim.node_ids.iter().copied().any(is_nested)
+                    && claim.node_ids.iter().copied().any(|id| !is_nested(id))
+                {
+                    mixed_regimes.extend(claim.node_ids.iter().copied());
+                }
+                fallback.extend(claim.node_ids);
+            }
+        }
+
+        let mut retried = HashSet::new();
+        if !mixed_regimes.is_empty() {
+            // A rejected nested region can contain a valid flat body with
+            // private containers. Retry the compatible scopes as whole
+            // groups before exposing any of their edges as singleton ports.
+            for nested in [false, true] {
+                let fixed: Vec<_> = retained
+                    .iter()
+                    .copied()
+                    .chain(offers.iter().map(|offer| offer.node_ids.as_slice()))
+                    .collect();
+                let candidates = partition.partition_remaining_nodes(&fixed, |index| {
+                    let id = view.node_id(index);
+                    mixed_regimes.contains(&id) && is_nested(id) == nested
+                })?;
+                for candidate in candidates {
+                    let claim = SourceRegionClaim::from(candidate);
+                    let admitted =
+                        self.admits_host_region(graph, leaf_provider, &claim, output_storage)?;
+                    if admitted || claim.node_ids.len() == 1 {
+                        retried.extend(claim.node_ids.iter().copied());
+                    }
+                    if admitted {
+                        offers.push(claim);
                     }
                 }
+            }
+        }
+        for id in fallback.into_iter().filter(|id| !retried.contains(id)) {
+            let index = view.node_index(id).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "native Host region grouped an absent source node #{}; supply a valid source graph",
+                    id.0
+                ))
+            })?;
+            let singleton =
+                SourceRegionClaim::from_membership(&view, &[index], |node| node == index);
+            if self.admits_host_region(graph, leaf_provider, &singleton, output_storage)? {
+                offers.push(singleton);
             }
         }
         Ok(offers)

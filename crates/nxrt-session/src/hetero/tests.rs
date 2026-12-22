@@ -1122,6 +1122,74 @@ fn selected_linked_cpu_compiles_control_flow_with_private_legacy_bodies() {
 }
 
 #[test]
+fn selected_linked_cpu_splits_private_optional_work_from_control_flow() {
+    let weights = weights();
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let flip = graph.create_named_value("flip", DataType::Bool, static_shape([]));
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let bridge = graph.create_named_value("bridge", DataType::Float32, static_shape([2]));
+    let optional = graph.create_named_value("optional", DataType::Undefined, vec![]);
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
+    graph.set_inputs(vec![flip, x]);
+    graph.add_output(y);
+    let add_if = |graph: &mut Graph, cond, capture, output, then, otherwise| {
+        let owner = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![output]));
+        for (name, op) in [("then_branch", then), ("else_branch", otherwise)] {
+            let mut branch = Graph::new();
+            let captured = branch.create_named_value(capture, DataType::Float32, static_shape([2]));
+            let result = branch.create_named_value("result", DataType::Float32, static_shape([2]));
+            branch.insert_node(Node::new(NodeId(0), op, vec![Some(captured)], vec![result]));
+            branch.add_output(result);
+            graph.set_subgraph(owner, name, branch);
+        }
+    };
+    add_if(&mut graph, flip, "x", bridge, "Neg", "Abs");
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Optional",
+        vec![Some(bridge)],
+        vec![optional],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "OptionalHasElement",
+        vec![Some(optional)],
+        vec![condition],
+    ));
+    // The capture directly connects the two If nodes, but the path through
+    // the Optional group makes merging them non-convex.
+    add_if(&mut graph, condition, "bridge", y, "Neg", "Relu");
+
+    let mut selected = crate::InferenceSession::builder()
+        .model_graph(graph, weights.clone())
+        .execution_provider(linked_compile_only_cpu(&weights, OnnxLoadLimits::default()))
+        .build()
+        .unwrap();
+    let prepared = selected.graph();
+    assert_eq!(prepared.num_nodes(), 3);
+    assert!(
+        prepared
+            .nodes()
+            .values()
+            .all(Node::requires_runtime_artifact)
+    );
+    let first = prepared.node(prepared.value(bridge).producer().unwrap());
+    assert_eq!(first.inputs(), &[Some(flip), Some(x)]);
+    let predicate = prepared.node(prepared.value(condition).producer().unwrap());
+    assert_eq!(predicate.inputs(), &[Some(bridge)]);
+    let conditional = prepared.node(prepared.value(y).producer().unwrap());
+    assert_eq!(conditional.inputs(), &[Some(condition), Some(bridge)]);
+    for (flip, data, expected) in [(true, [-2., 3.], [-2., 3.]), (false, [8., -9.], [-8., -9.])] {
+        let flip = Tensor::from_raw(DataType::Bool, vec![], &[u8::from(flip)]).unwrap();
+        let input = Tensor::from_f32(&[2], &data).unwrap();
+        let result = selected.run(&[("flip", &flip), ("x", &input)]).unwrap();
+        assert_eq!(result[0].to_vec_f32(), expected);
+    }
+}
+
+#[test]
 fn selected_linked_cpu_keeps_tensor_sequences_and_optionals_private() {
     let weights = weights();
     let mut graph = Graph::new();
