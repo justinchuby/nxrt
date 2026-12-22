@@ -118,8 +118,9 @@ pub use provider::{
     ExecutionProvider, ExternalDeviceAllocation, Fence, GraphKernelClaims, GraphKernelCompiler,
     GraphKernelRequest, GraphKernelScope, HostPayloadFunding, HostToDeviceCopier,
     HostWorkspaceExecutionProof, NestedGraphPolicy, RawDeviceAllocationSiteStats,
-    SealedDeviceAllocation, StableInputBacking, StructuralCaptureDecline, SynchronousHostWorkspace,
-    TensorBodyOutputStorage, TensorBodyRequest, WorkspaceAllocation, WorkspaceUpgradeAttempts,
+    SealedDeviceAllocation, SourceRegionClaim, StableInputBacking, StructuralCaptureDecline,
+    SynchronousHostWorkspace, TensorBodyOutputStorage, TensorBodyRequest, WorkspaceAllocation,
+    WorkspaceUpgradeAttempts,
 };
 pub use shared_weights::{
     EpArtifactNamespace, SharedEpContextArtifact, SharedEpWeightArtifact, SharedWeightGroup,
