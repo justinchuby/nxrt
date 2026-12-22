@@ -47,6 +47,8 @@
 // dimensions often exceed Clippy's generic argument-count threshold.
 #![allow(clippy::too_many_arguments)]
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod amx;
 pub mod backend;
 pub mod core_topology;
 pub mod decode_affinity;

@@ -226,16 +226,6 @@ pub(super) mod q8_k_rows8 {
         bytes_for(ActivationArithmetic::Q8K, format, k, n)
     }
 
-    #[cfg(test)]
-    pub(in crate::kernels) fn repack(
-        packed: &[u8],
-        k: usize,
-        n: usize,
-        target: &mut [u8],
-    ) -> Result<()> {
-        q8_k::repack_q4_k_rows8(packed, k, n, target)
-    }
-
     /// Repacked byte count when `arithmetic`/`format`/`n` admit rows8, else `None`.
     pub(in crate::kernels) fn bytes_for(
         arithmetic: ActivationArithmetic,
@@ -908,7 +898,7 @@ impl IntegerRowDot {
     }
 
     /// [`Self::strip`] for a q8_k Q4_K weight with its persistent
-    /// [`q8_k_rows8::repack`] form `rows8` (`n` total output features): full
+    /// [`q8_k_rows8::repack_for`] form `rows8` (`n` total output features): full
     /// 8-aligned groups inside `features` use the rows8 kernel (4-activation-row
     /// GEMM tiles, single-row tails), every other feature uses [`Self::strip`]
     /// up to the next group boundary, exactly as standalone
@@ -980,7 +970,7 @@ impl IntegerRowDot {
             || features.end > n
         {
             return Err(error(format!(
-                "rows8 strip requires q8_k activations against a gguf:q4_k weight and its {}-byte repack for N={n}, features {features:?}; got {} arithmetic over {} repacked bytes with activation stride {activation_stride}; repack with q8_k_rows8::repack or use IntegerRowDot::strip",
+                "rows8 strip requires q8_k activations against a gguf:q4_k weight and its {}-byte repack for N={n}, features {features:?}; got {} arithmetic over {} repacked bytes with activation stride {activation_stride}; repack with q8_k_rows8::repack_for or use IntegerRowDot::strip",
                 (n / ROWS8).saturating_mul(group_stride),
                 self.arithmetic().name(),
                 rows8.len()
@@ -997,6 +987,10 @@ impl IntegerRowDot {
         let grouped = n / ROWS8 * ROWS8;
         let activation =
             |row: usize| &activations[row * activation_stride..(row + 1) * activation_stride];
+        #[cfg(target_arch = "x86_64")]
+        let mut amx_format = (rows >= amx_k::MIN_ROWS).then_some(amx_k::KTile::Q4K);
+        #[cfg(target_arch = "x86_64")]
+        let mut amx = None;
         if rows == 1
             && let Some(r16) = rows16_dot
         {
@@ -1051,6 +1045,25 @@ impl IntegerRowDot {
                     let g0 = &rows8[feature / ROWS8 * group_stride..][..group_stride];
                     let g1 = &rows8[(feature / ROWS8 + 1) * group_stride..][..group_stride];
                     let mut row = row_start;
+                    #[cfg(target_arch = "x86_64")]
+                    if let Some(amx) = amx_k::AmxK::lazy(&mut amx, &mut amx_format) {
+                        while row_end - row >= amx_k::MIN_ROWS {
+                            let tile = (row_end - row).min(amx_k::MAX_ROWS);
+                            let dots = amx.rows16(
+                                g0,
+                                g1,
+                                &activations[row * activation_stride..],
+                                activation_stride,
+                                tile,
+                            );
+                            for (offset, dots) in dots.into_iter().take(tile).enumerate() {
+                                for (lane, dot) in dots.into_iter().enumerate() {
+                                    emit(row + offset, feature + lane, dot);
+                                }
+                            }
+                            row += tile;
+                        }
+                    }
                     if let Some(gemm16_8) = rows16_gemm8_dot {
                         while row + GEMM_ROWS8 <= row_end {
                             let tile = std::array::from_fn(|offset| activation(row + offset));
@@ -1271,6 +1284,8 @@ fn project_q8(
 
 #[cfg(test)]
 thread_local! { static ACTIVATION_CONVERSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(target_arch = "x86_64")]
+mod amx_k;
 mod q5_k_rows8;
 mod q6_k_rows8;
 #[cfg(target_arch = "x86_64")]

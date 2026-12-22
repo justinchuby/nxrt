@@ -7801,7 +7801,6 @@ fn int8_row(
 #[cfg(target_arch = "x86_64")]
 mod amx {
     use std::arch::asm;
-    use std::sync::OnceLock;
 
     use rayon::prelude::*;
 
@@ -7813,85 +7812,20 @@ mod amx {
     /// VNNI/scalar prefill path handles `M < AMX_PREFILL_MIN_M`. Tunable.
     pub(super) const AMX_PREFILL_MIN_M: usize = 16;
 
-    /// 64-byte `TILECFG` operand for `ldtilecfg` (palette 1). Only tiles 0..=2
-    /// are used: tmm0 = C (i32 accumulator), tmm1 = A (u8 activations), tmm2 =
-    /// B (i8 weights, VNNI4-packed).
-    #[repr(C, align(64))]
-    struct TileConfig {
-        palette: u8,
-        start_row: u8,
-        reserved: [u8; 14],
-        colsb: [u16; 16],
-        rows: [u8; 16],
+    /// Tile shapes for a `ksub`-wide K sub-tile (`ksub` is the bytes of K
+    /// consumed per `tdpbusd`, `<= 64` and a multiple of 4): tmm0 = C (16 x 16
+    /// i32), tmm1 = A (16 rows x `ksub` u8), tmm2 = B (VNNI4, `ksub / 4` rows x
+    /// 64 bytes).
+    fn tile_config(ksub: usize) -> crate::amx::TileConfig {
+        crate::amx::TileConfig::new()
+            .tile(0, 16, 64)
+            .tile(1, 16, ksub)
+            .tile(2, ksub / 4, 64)
     }
 
-    impl TileConfig {
-        /// Build the config for a `ksub`-wide K sub-tile (`ksub` is the bytes of
-        /// K consumed per `tdpbusd`, `<= 64` and a multiple of 4).
-        fn new(ksub: usize) -> Self {
-            let mut cfg = TileConfig {
-                palette: 1,
-                start_row: 0,
-                reserved: [0; 14],
-                colsb: [0; 16],
-                rows: [0; 16],
-            };
-            // tmm0 = C: 16 rows x 16 i32 columns (64 bytes/row).
-            cfg.rows[0] = 16;
-            cfg.colsb[0] = 64;
-            // tmm1 = A: 16 rows x `ksub` u8 columns.
-            cfg.rows[1] = 16;
-            cfg.colsb[1] = ksub as u16;
-            // tmm2 = B (VNNI4): `ksub/4` rows x 16 columns x 4 bytes = 64 bytes.
-            cfg.rows[2] = (ksub / 4) as u8;
-            cfg.colsb[2] = 64;
-            cfg
-        }
-    }
-
-    /// Request permission to use AMX tile data (`XFEATURE_XTILEDATA`) from the
-    /// Linux kernel via `arch_prctl(ARCH_REQ_XCOMP_PERM, ...)`. Without this the
-    /// first tile instruction `#GP`-faults. The grant is process-wide, so a
-    /// single successful call enables every current and future thread. Returns
-    /// `true` on success (`rax == 0`).
-    fn request_amx_tile_permission() -> bool {
-        const SYS_ARCH_PRCTL: i64 = 158;
-        const ARCH_REQ_XCOMP_PERM: i64 = 0x1023;
-        const XFEATURE_XTILEDATA: i64 = 18;
-        let ret: i64;
-        // SAFETY: a plain `arch_prctl` syscall with constant, valid arguments;
-        // it only toggles this process's AMX permission and clobbers the
-        // syscall-clobbered `rcx`/`r11`.
-        unsafe {
-            asm!(
-                "syscall",
-                inlateout("rax") SYS_ARCH_PRCTL => ret,
-                in("rdi") ARCH_REQ_XCOMP_PERM,
-                in("rsi") XFEATURE_XTILEDATA,
-                out("rcx") _,
-                out("r11") _,
-                options(nostack),
-            );
-        }
-        ret == 0
-    }
-
-    /// Runtime AMX-INT8 capability, detected once and cached.
-    ///
-    /// Requires CPUID leaf 7 sub-leaf 0 `EDX[24]` (AMX-TILE) and `EDX[25]`
-    /// (AMX-INT8) **and** a successful tile-data permission request. The
-    /// unstable `is_x86_feature_detected!("amx-int8")` macro is unavailable on
-    /// stable Rust, so this reads CPUID directly (the same bits it would check).
+    /// Runtime AMX-INT8 capability; see [`crate::amx::int8_available`].
     pub(super) fn amx_int8_available() -> bool {
-        static AVAILABLE: OnceLock<bool> = OnceLock::new();
-        *AVAILABLE.get_or_init(|| {
-            // CPUID leaf 7 is present on every x86_64 CPU that reaches this
-            // crate; `__cpuid_count` only reads processor feature flags.
-            let leaf7 = std::arch::x86_64::__cpuid_count(7, 0);
-            let has_amx_tile = (leaf7.edx >> 24) & 1 == 1;
-            let has_amx_int8 = (leaf7.edx >> 25) & 1 == 1;
-            has_amx_tile && has_amx_int8 && request_amx_tile_permission()
-        })
+        crate::amx::int8_available()
     }
 
     /// Whether a `block_size` maps cleanly onto AMX K sub-tiles: K per
@@ -8037,10 +7971,12 @@ mod amx {
                     act_scales[row * k_blocks..(row + 1) * k_blocks].copy_from_slice(&s);
                 }
 
-                let cfg = TileConfig::new(ksub);
-                // SAFETY: AMX availability was verified before dispatch; the
-                // config describes only tmm0..=2 with in-range rows/colsb.
-                unsafe { asm!("ldtilecfg [{0}]", in(reg) &cfg, options(nostack, readonly)) };
+                // Workers run this closure without nesting tile users, so the
+                // session is free; dropping it releases the tiles.
+                let mut tiles = crate::amx::TileSession::new().expect(
+                    "AMX was detected before dispatch and no other tile session is live on a MatMulNBits prefill worker; a nested AMX tile user on this thread is a kernel bug",
+                );
+                tiles.configure(ksub as u64, || tile_config(ksub));
 
                 let mut c_buf = [0i32; 16 * 16];
                 for n_tile in 0..n_tiles {
@@ -8081,9 +8017,7 @@ mod amx {
                         }
                     }
                 }
-
-                // SAFETY: releases this thread's tile state after all tile ops.
-                unsafe { asm!("tilerelease", options(nostack)) };
+                drop(tiles);
             },
         );
     }
