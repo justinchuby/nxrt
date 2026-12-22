@@ -2,7 +2,9 @@
 //! No provider-local interpreter or foreign pointer owner is introduced here.
 use super::*;
 use crate::{NativeGraphKernel, ScopedHostGraph};
-use nxrt_ep_api::{GraphKernelCompiler, GraphKernelRequest, TensorBodyRequest};
+use nxrt_ep_api::{
+    GraphKernelCompiler, GraphKernelRequest, TensorBodyOutputStorage, TensorBodyRequest,
+};
 
 /// Compile tensor-boundary native control flow over an explicit immutable source.
 /// The source is retained verbatim; unavailable body-local storage is declined,
@@ -299,7 +301,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         self.compile_program(
             graph,
             request.inputs,
-            request.node.outputs().len(),
+            TensorBodyOutputStorage::KernelOwned,
             leaf_provider,
             &format!("native graph node #{}", request.node.id().0),
             request.execution_resources,
@@ -311,9 +313,6 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         request: TensorBodyRequest<'_>,
         leaf_provider: Arc<dyn ExecutionProvider>,
     ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
-        if request.output_storage != nxrt_ep_api::TensorBodyOutputStorage::KernelOwned {
-            return Err(EpError::KernelFailed("native tensor body owns Executor outputs and cannot execute into caller-provided storage; select a body compiler that supports borrowed destinations instead of admitting a sub-Executor per expert".into()));
-        }
         if !leaf_provider.device_id().is_host_accessible() {
             return Err(EpError::KernelFailed("native tensor-body compilation requires a host-accessible provider; use a device tensor-body compiler for device execution".into()));
         }
@@ -330,7 +329,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         self.compile_program(
             graph,
             &boundary,
-            request.outputs.len(),
+            request.output_storage,
             leaf_provider,
             "native tensor body",
             request.execution_resources,
@@ -339,15 +338,77 @@ impl GraphKernelCompiler for NativeGraphCompiler {
 }
 
 impl NativeGraphCompiler {
+    fn validate_caller_outputs(
+        graph: &Graph,
+        provider: &dyn ExecutionProvider,
+        context: &str,
+    ) -> nxrt_ep_api::Result<()> {
+        let decline = |reason| {
+            EpError::KernelFailed(format!(
+                "{context} cannot borrow caller outputs: {reason}; use kernel-owned Host outputs"
+            ))
+        };
+        if provider.synchronous_host_workspace().is_none() {
+            return Err(decline(format!(
+                "provider '{}' does not certify synchronous Host execution",
+                provider.name()
+            )));
+        }
+        if !graph.subgraphs().is_empty()
+            || graph.nodes().values().any(|node| {
+                node.has_runtime_artifact()
+                    || is_control_flow_op(&node.op_type, node.domain())
+                    || is_container_op(&node.op_type, node.domain())
+            })
+        {
+            return Err(decline(
+                "the compiled body is not a straight-line tensor program".into(),
+            ));
+        }
+        for &id in graph.outputs() {
+            let value = graph.value(id);
+            if value.producer().is_none() {
+                return Err(decline(format!(
+                    "output value#{} has no producing node in the compiled body",
+                    id.0,
+                )));
+            }
+            let Some(shape) = value
+                .tensor_shape()
+                .and_then(|shape| nxrt_ir::as_static_shape(shape))
+            else {
+                return Err(decline(format!(
+                    "output value#{} has no fixed Host shape",
+                    id.0
+                )));
+            };
+            if value
+                .tensor_dtype()
+                .and_then(|dtype| nxrt_ir::checked_expected_bytes(dtype, &shape))
+                .is_none_or(|bytes| bytes == 0 || bytes > isize::MAX as usize)
+            {
+                return Err(decline(format!(
+                    "output value#{} needs nonempty, addressable fixed-width storage",
+                    id.0,
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn compile_program(
         &self,
         mut graph: Graph,
         input_boundary: &[Option<ValueId>],
-        output_slots: usize,
+        output_storage: TensorBodyOutputStorage,
         leaf_provider: Arc<dyn ExecutionProvider>,
         context: &str,
         execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
     ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
+        if output_storage == TensorBodyOutputStorage::CallerProvided {
+            Self::validate_caller_outputs(&graph, leaf_provider.as_ref(), context)?;
+        }
+        let output_slots = graph.outputs().len();
         let mut inputs = Vec::new();
         for value in graph.inputs().to_vec() {
             let slot = input_boundary.iter().position(|&input| input == Some(value)).ok_or_else(|| EpError::KernelFailed(format!("{context} has no ABI slot for capture {:?} (value#{}); send the complete graph and lexical input boundary", graph.value(value).name, value.0)))?;
@@ -384,6 +445,9 @@ impl NativeGraphCompiler {
         if executor.execution_provider_fallback_report().is_some() {
             return Err(EpError::KernelFailed("native graph compilation changed execution providers; decline this claim instead of switching resource contexts".into()));
         }
+        if output_storage == TensorBodyOutputStorage::CallerProvided {
+            Self::validate_caller_outputs(&executor.graph, executor.ep.as_ref(), context)?;
+        }
         // The child's initializer catalog is derived without changing the
         // caller's prepared envelope, which remains the invocation contract.
         Ok(Box::new(NativeGraphKernel::new(
@@ -392,6 +456,7 @@ impl NativeGraphCompiler {
             inputs,
             input_boundary.len(),
             output_slots,
+            output_storage,
         )?))
     }
 }
@@ -402,6 +467,15 @@ impl ScopedHostGraph for Executor {
         inputs: &[(&str, crate::HostTensorRef<'_>)],
     ) -> nxrt_ep_api::Result<Vec<Tensor>> {
         self.run_scoped_host_inputs(inputs)
+            .map_err(|error| EpError::KernelFailed(format!("execute native graph: {error}")))
+    }
+
+    fn execute_host_graph_into(
+        &mut self,
+        inputs: &[(&str, crate::HostTensorRef<'_>)],
+        outputs: &mut [TensorMut<'_>],
+    ) -> nxrt_ep_api::Result<()> {
+        self.run_scoped_host_into(inputs, outputs)
             .map_err(|error| EpError::KernelFailed(format!("execute native graph: {error}")))
     }
 }
