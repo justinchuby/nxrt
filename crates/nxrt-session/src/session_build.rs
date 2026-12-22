@@ -63,6 +63,74 @@ pub(crate) fn auto_detect_cpu_ep() -> Result<Arc<dyn ExecutionProvider>> {
     Ok(new_cpu_provider()?)
 }
 
+pub(crate) fn try_compile_static_cpu_program(
+    graph: &Graph,
+    weights: &Arc<WeightStore>,
+    providers: &crate::ExecutionProviderOrder,
+    preparation: crate::PreparationOptions,
+    limits: &nxrt_loader::OnnxLoadLimits,
+    model_path: Option<&std::path::Path>,
+) -> Result<Option<Executor>> {
+    let Some(cpu) = providers
+        .primary
+        .as_any()
+        .and_then(|provider| provider.downcast_ref::<nxrt_ep_cpu::CpuExecutionProvider>())
+    else {
+        return Ok(None);
+    };
+    if !providers.additional.is_empty()
+        || graph.nodes().is_empty()
+        || graph.outputs().is_empty()
+        || !graph.subgraphs().is_empty()
+        || graph.overridable_initializer_inputs().next().is_some()
+        || nxrt_executor::contains_model_function_calls(graph)
+        || nxrt_loader::ep_context_nodes(graph).next().is_some()
+        || graph.nodes().values().any(|node| {
+            node.has_runtime_artifact()
+                || nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
+                || nxrt_ep_api::capability::is_control_flow_op(&node.op_type, node.domain())
+                || nxrt_ep_api::capability::is_container_op(&node.op_type, node.domain())
+        })
+        || graph.values().values().any(|value| {
+            value
+                .tensor_dtype()
+                .is_none_or(|dtype| dtype.byte_size() == 0)
+        })
+        || graph.inputs().iter().chain(graph.outputs()).any(|&id| {
+            graph
+                .value(id)
+                .tensor_shape()
+                .is_none_or(|shape| !nxrt_ir::is_fully_static(shape))
+        })
+    {
+        return Ok(None);
+    }
+    let compiler = nxrt_executor::NativeGraphCompiler::new(weights.clone(), *limits);
+    let mut context = preparation.pass_context(weights, false);
+    if let Some(path) = model_path {
+        context = context.with_model_path(path);
+    }
+    cpu.compile_whole_host_program(graph, &compiler, &context)
+        .map_err(
+            |error| match error.downcast::<nxrt_executor::RuntimeError>() {
+                Ok(error) => SessionError::from(*error),
+                Err(error) => match error.downcast::<nxrt_ep_api::EpError>() {
+                    Ok(error) => SessionError::Ep(*error),
+                    Err(source) => SessionError::Optimize(
+                        nxrt_ir::graph_rewrite::OptimizerError::ProviderOperationFailed {
+                            provider: cpu.name().into(),
+                            operation: "compiling the root Host program".into(),
+                            source,
+                        },
+                    ),
+                },
+            },
+        )?
+        .map(Executor::adopt_native_host_program)
+        .transpose()
+        .map_err(Into::into)
+}
+
 /// Shared standalone CPU execution context for callers that also need a
 /// concrete CPU fallback or a provider for borrowed Host memory.
 pub fn cpu_allocator() -> Arc<dyn ExecutionProvider> {

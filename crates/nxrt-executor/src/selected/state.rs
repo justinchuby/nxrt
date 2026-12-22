@@ -120,6 +120,7 @@ pub(super) struct InputBindingShapePolicy {
 /// The compiled, runnable graph: buffers + plan + kernel cache. Owned by the
 /// public [`InferenceSession`](crate::InferenceSession).
 pub struct Executor {
+    pub(super) adopted_host_program: bool,
     pub(super) load_limits: nxrt_loader::OnnxLoadLimits,
     pub(super) log_growing_symbols: bool,
     pub(super) temporary_host_arena: Option<super::host_arena::HostArenaOwner>,

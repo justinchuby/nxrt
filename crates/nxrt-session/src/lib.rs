@@ -863,6 +863,7 @@ struct PreparationOptions {
 }
 
 struct SessionExecutionConfig {
+    try_static_cpu_program: bool,
     preparation: PreparationOptions,
     load_limits: nxrt_loader::OnnxLoadLimits,
     runtime_policy: SessionRuntimePolicy,
@@ -1476,6 +1477,24 @@ impl SessionBuilder {
     )> {
         let (level, ep_context_config, opset_conversion) = Self::parse_options(&self.options)?;
 
+        let prefer_compiled_cpu = matches!(
+            &self.execution_policy,
+            ExecutionPolicy::Auto(DevicePreference::Auto | DevicePreference::Cpu)
+        ) && matches!(&self.model_source, Some(ModelSource::Path(_)))
+            && level == OptimizationLevel::All
+            && opset_conversion == OpsetConversionPolicy::Auto
+            && !ep_context_config.enable
+            && !self.runtime_policy.require_cuda
+            && !self.runtime_policy.log_growing_symbols
+            && self.cpu_fallback_provider.is_none()
+            && self.execution_resources.is_none()
+            && self.sibling_storage.is_none()
+            && self.dimension_overrides.is_empty()
+            && self.varying_boundary_extents.is_empty()
+            && self.weight_sharing_group.is_none()
+            && self.placement_control.is_none()
+            && sources.is_none_or(|sources| sources.is_empty());
+
         let target_is_gpu = match &self.execution_policy {
             ExecutionPolicy::Auto(device) => device_preference_is_gpu(device),
             ExecutionPolicy::Explicit(order) => !order.primary.device_type().is_host_accessible(),
@@ -1782,6 +1801,7 @@ impl SessionBuilder {
             ep_context_config,
             model_metadata,
             SessionExecutionConfig {
+                try_static_cpu_program: prefer_compiled_cpu,
                 preparation: PreparationOptions {
                     level,
                     conversion: opset_conversion,
@@ -2649,6 +2669,7 @@ impl InferenceSession {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
+                try_static_cpu_program: false,
                 preparation: PreparationOptions::default(),
                 load_limits: nxrt_loader::OnnxLoadLimits::default(),
                 runtime_policy: SessionRuntimePolicy::default(),
@@ -2708,6 +2729,7 @@ impl InferenceSession {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
+                try_static_cpu_program: false,
                 preparation: PreparationOptions::default(),
                 load_limits: nxrt_loader::OnnxLoadLimits::default(),
                 runtime_policy: SessionRuntimePolicy::default(),
@@ -2750,6 +2772,7 @@ impl InferenceSession {
         execution: SessionExecutionConfig,
     ) -> Result<Self> {
         let SessionExecutionConfig {
+            try_static_cpu_program,
             preparation,
             load_limits,
             runtime_policy,
@@ -2825,20 +2848,36 @@ impl InferenceSession {
 
         let exec = {
             let mut span = trace_span("session.executor_build", "session");
-            let exec = crate::session_build::build_ordered(
-                graph,
-                weights,
-                providers,
-                fallback_provider,
-                execution_resources,
-                runtime_policy,
-                preparation,
-                ep_context_config.enable,
-                &load_limits,
-                model_path,
-                shared_weights.clone(),
-                placement_plan.as_ref().map(|p| p.heterogeneous.clone()),
-            )?;
+            let compiled = if try_static_cpu_program {
+                crate::session_build::try_compile_static_cpu_program(
+                    &graph,
+                    &weights,
+                    &providers,
+                    preparation,
+                    &load_limits,
+                    model_path.as_deref(),
+                )?
+            } else {
+                None
+            };
+            let exec = if let Some(compiled) = compiled {
+                session_plan::SessionPlan::Selected(compiled)
+            } else {
+                crate::session_build::build_ordered(
+                    graph,
+                    weights,
+                    providers,
+                    fallback_provider,
+                    execution_resources,
+                    runtime_policy,
+                    preparation,
+                    ep_context_config.enable,
+                    &load_limits,
+                    model_path,
+                    shared_weights.clone(),
+                    placement_plan.as_ref().map(|p| p.heterogeneous.clone()),
+                )?
+            };
             if let Some(span) = span.as_mut() {
                 span.set_args(
                     Args::new().with("cache_entries", exec.core().cache_stats().entries as u64),
@@ -3919,6 +3958,7 @@ mod device_binding_tests {
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
+                try_static_cpu_program: false,
                 fallback_provider: None,
                 execution_resources: None,
                 shared_weights: None,
@@ -4008,6 +4048,7 @@ mod device_binding_tests {
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
+                try_static_cpu_program: false,
                 fallback_provider: None,
                 execution_resources: None,
                 shared_weights: None,
@@ -4127,6 +4168,7 @@ mod device_binding_tests {
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
+                try_static_cpu_program: false,
                 fallback_provider: None,
                 execution_resources: None,
                 shared_weights: None,
@@ -4295,6 +4337,7 @@ mod device_binding_tests {
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
+                try_static_cpu_program: false,
                 fallback_provider: None,
                 execution_resources: None,
                 shared_weights: None,

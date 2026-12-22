@@ -1631,6 +1631,13 @@ pub enum NestedGraphPolicy {
     PreserveForOwner,
 }
 
+/// An in-process root Host program, or a coverage decline. Build failures
+/// retain their original error type.
+pub type HostRootBuildResult = std::result::Result<
+    Option<Box<dyn std::any::Any + Send>>,
+    Box<dyn std::error::Error + Send + Sync>,
+>;
+
 /// Optional whole-graph compiler injected by the host runtime. The provider
 /// supplies an owned leaf execution context; a compiler must never reconstruct
 /// allocators, workspace domains or memory authorities from configuration.
@@ -1687,6 +1694,19 @@ pub trait GraphKernelCompiler: Send + Sync {
         _pass_context: &nxrt_ir::graph_rewrite::PassContext,
     ) -> Result<Box<dyn Kernel>> {
         self.compile_tensor_body(request, leaf_provider)
+    }
+
+    /// Compile one whole, unscoped Host graph for adoption as the session's
+    /// root program. The opaque result is not a region kernel. `None` means no
+    /// compatible whole program was admitted; build failures retain their
+    /// typed cause and must not be retried on a fallback provider.
+    fn compile_root_host_program(
+        &self,
+        _request: TensorBodyRequest<'_>,
+        _leaf_provider: Arc<dyn ExecutionProvider>,
+        _pass_context: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> HostRootBuildResult {
+        Ok(None)
     }
 
     /// Compile an explicitly requested, no-owner tensor body. This is distinct
