@@ -38,11 +38,14 @@ type Weights = BTreeMap<String, SourceTensor>;
 
 fn weights() -> Weights {
     let mut weights = BTreeMap::new();
+    let mut state = 0x8cad_c397u32;
     let mut add = |name: String, shape: &[usize], scale: bool| {
-        let seed = weights.len();
         let values = (0..shape.iter().product())
-            .map(|i| {
-                let value = ((i * 13 + seed * 11) % 29) as f32 * 0.023 - 0.31;
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let value = (state >> 16) as f32 * (1.5 / 65535.) - 0.75;
                 if scale { value + 1. } else { value }
             })
             .collect();
@@ -281,15 +284,22 @@ fn bert_extracts_hidden_states_with_padding_and_segment_types() {
     let segments = [0, 1, 1];
     let mask = [1, 1, 0];
     let expected = reference(&weights, &ids, &segments, &mask);
-    for alternative in [
-        reference(&weights, &ids, &[0; 3], &mask),
-        reference(&weights, &ids, &segments, &[1; 3]),
+    for (control, alternative) in [
+        (
+            "all segment IDs zero",
+            reference(&weights, &ids, &[0; 3], &mask),
+        ),
+        (
+            "no masked keys",
+            reference(&weights, &ids, &segments, &[1; 3]),
+        ),
     ] {
         assert!(
             expected
                 .iter()
                 .zip(alternative)
-                .any(|(a, b)| (a - b).abs() > 0.001)
+                .any(|(a, b)| (a - b).abs() > 0.001),
+            "fixture must detect {control}"
         );
     }
     for masked_lm in [false, true] {
