@@ -1128,11 +1128,17 @@ impl Engine {
                 .map_err(|e| {
                     anyhow::anyhow!("Failed to read native decoder graph I/O for KV geometry: {e}")
                 })?;
+            let packed = prepared
+                .import()
+                .map(|imported| imported.kv_storage().packed_format())
+                .transpose()?
+                .flatten();
             infer_kv_model_info(
                 &graph_io,
                 decoder_abi,
                 config.page_size,
                 config.kv_cache_dtype,
+                packed,
             )
             .context("failed to infer native decoder KV geometry from model graph I/O")?
         };
@@ -4402,9 +4408,14 @@ mod pool_sizing_tests {
             nxrt_ort::SessionOptions::default(),
         )
         .map_err(|e| anyhow::anyhow!("Failed to load ORT fixture session: {e}"))?;
-        let ort_kv_model =
-            infer_kv_model_info(&session, Some(&io), config.page_size, config.kv_cache_dtype)?
-                .context("ORT fixture session should expose KV geometry")?;
+        let ort_kv_model = infer_kv_model_info(
+            &session,
+            Some(&io),
+            config.page_size,
+            config.kv_cache_dtype,
+            None,
+        )?
+        .context("ORT fixture session should expose KV geometry")?;
 
         let native_graph_io = nxrt_model_io::graph_io_from_model_path(
             &model_path,
@@ -4416,6 +4427,7 @@ mod pool_sizing_tests {
             Some(&io),
             config.page_size,
             config.kv_cache_dtype,
+            None,
         )?
         .context("native graph I/O should expose KV geometry")?;
 

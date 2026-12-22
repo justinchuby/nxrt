@@ -67,6 +67,26 @@ impl KvStoragePlan {
         self.full == self.sliding
     }
 
+    /// The one packed block format among the roles, if any. Packed ports are
+    /// `uint8` rows, so distinct formats could not be told apart by dtype.
+    pub(crate) fn packed_format(
+        &self,
+    ) -> anyhow::Result<Option<nxrt_ir::dequantize_packed::Format>> {
+        use nxrt_session::kv_storage::CacheStorage::Packed;
+        let mut formats = [self.full.0, self.full.1, self.sliding.0, self.sliding.1]
+            .into_iter()
+            .filter_map(|storage| match storage.storage() {
+                Packed(format) => Some(format),
+                _ => None,
+            });
+        let first = formats.next();
+        anyhow::ensure!(
+            formats.all(|format| Some(format) == first),
+            "the KV storage policy mixes packed formats; select one packed format (q4_1) for every packed K/V role"
+        );
+        Ok(first)
+    }
+
     /// Scalar (K, V) element types for a consumer that binds every K/V port
     /// alike and has no packed-row writer.
     pub(crate) fn uniform_scalar(

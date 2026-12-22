@@ -9,6 +9,7 @@ use crate::logits::TokenId;
 #[cfg(test)]
 use crate::session::EngineSession;
 use anyhow::Context;
+use nxrt_ir::dequantize_packed::Format;
 #[cfg(test)]
 use nxrt_kv::{
     KvCacheOps, KvLayerPayload, KvPayload, KvPayloadDtype, LayerKv, PageId, PagedKvCache,
@@ -80,13 +81,17 @@ struct ResolvedKvLayer {
     value_past_info: TensorInfo,
 }
 
+/// `packed` is the block format the import's storage plan selected for
+/// `uint8` K/V ports, if any. Those ports carry encoded rows whose last axis
+/// counts bytes; geometry reports their logical head width.
 pub(crate) fn infer_kv_model_info(
     graph: &dyn GraphIo,
     io: Option<&nxrt_metadata::DecoderAbi>,
     page_size: usize,
     dtype: KvDType,
+    packed: Option<Format>,
 ) -> anyhow::Result<Option<KvModelInfo>> {
-    let Some(resolved_layers) = resolve_kv_layers(graph, io)? else {
+    let Some(resolved_layers) = resolve_kv_layers(graph, io, packed)? else {
         return Ok(None);
     };
 
@@ -94,7 +99,7 @@ pub(crate) fn infer_kv_model_info(
         .iter()
         .map(|layer| layer.key_present_info.clone())
         .collect::<Vec<_>>();
-    let layer_configs = layer_configs_from_key_outputs(&key_outputs)?;
+    let layer_configs = layer_configs_from_key_outputs(&key_outputs, packed)?;
     let native_kv_tensors = resolved_layers
         .iter()
         .flat_map(|layer| [&layer.key_past_info, &layer.value_past_info])
@@ -131,7 +136,7 @@ pub(crate) fn infer_kv_model_info(
 }
 
 fn native_kv_tensor_spec(info: &TensorInfo) -> anyhow::Result<KvTensorSpec> {
-    if !is_supported_kv_dtype(info.dtype) {
+    if !is_supported_kv_dtype(info.dtype) && info.dtype != DataType::Uint8 {
         anyhow::bail!(
             "past KV input '{}' has dtype {:?}, which the paged KV cache cannot store \
              (its pages hold Float32, Float16, BFloat16, or Float8E4M3FN). The declaration is well \
@@ -161,6 +166,7 @@ fn native_kv_tensor_spec(info: &TensorInfo) -> anyhow::Result<KvTensorSpec> {
             DataType::Float16 => KvStorageType::Float16,
             DataType::BFloat16 => KvStorageType::BFloat16,
             DataType::Float8E4M3FN => KvStorageType::Float8E4M3Fn,
+            DataType::Uint8 => KvStorageType::PackedRows,
             _ => unreachable!("validated above"),
         },
         shape,
@@ -188,6 +194,7 @@ fn native_kv_tensor_spec(info: &TensorInfo) -> anyhow::Result<KvTensorSpec> {
 fn resolve_kv_layers(
     graph: &dyn GraphIo,
     io: Option<&nxrt_metadata::DecoderAbi>,
+    packed: Option<Format>,
 ) -> anyhow::Result<Option<Vec<ResolvedKvLayer>>> {
     let Some(io) = io else {
         return Ok(None);
@@ -208,8 +215,8 @@ fn resolve_kv_layers(
     }
     let mut layers = Vec::with_capacity(port_layers.len());
     for ports in port_layers {
-        let key_present_info = require_present_kv_output(graph, &ports.key_present)?;
-        let value_present_info = require_present_kv_output(graph, &ports.value_present)?;
+        let key_present_info = require_present_kv_output(graph, &ports.key_present, packed)?;
+        let value_present_info = require_present_kv_output(graph, &ports.value_present, packed)?;
         let key_past_info = require_kv_input(graph, &ports.key_past)?;
         let value_past_info = require_kv_input(graph, &ports.value_past)?;
         for (past, present) in [
@@ -380,8 +387,13 @@ fn pair_kv_ports(
 
 /// Look up a declared present-KV output and validate its element type, returning
 /// its shape record for structural geometry inference. Errors name the exact
-/// missing/invalid `kv_outputs` port.
-fn require_present_kv_output(graph: &dyn GraphIo, name: &str) -> anyhow::Result<TensorInfo> {
+/// missing/invalid `kv_outputs` port. `uint8` rows are admitted only when the
+/// import selected a packed format for them.
+fn require_present_kv_output(
+    graph: &dyn GraphIo,
+    name: &str,
+    packed: Option<Format>,
+) -> anyhow::Result<TensorInfo> {
     let info = graph
         .outputs()
         .iter()
@@ -390,10 +402,11 @@ fn require_present_kv_output(graph: &dyn GraphIo, name: &str) -> anyhow::Result<
         .with_context(|| {
             format!("declared kv_outputs port '{name}' is not exposed by the graph")
         })?;
-    if !is_supported_kv_dtype(info.dtype) {
+    if !is_supported_kv_dtype(info.dtype) && !(info.dtype == DataType::Uint8 && packed.is_some()) {
         anyhow::bail!(
             "KV present output '{name}' has dtype {:?}, which the paged KV cache cannot \
-             store (its pages hold Float32, Float16, BFloat16, or Float8E4M3FN). The declaration is \
+             store (its pages hold Float32, Float16, BFloat16, or Float8E4M3FN; uint8 rows only \
+             when the GGUF import selects packed KV storage such as q4_1). The declaration is \
              well formed; this backend lacks the capability.",
             info.dtype
         );
@@ -422,14 +435,19 @@ fn require_kv_input(graph: &dyn GraphIo, name: &str) -> anyhow::Result<TensorInf
 /// `shared_kv.target_layers` indices map directly onto these positions (post
 /// kv-sharing). Different layers may declare different head_dim (e.g. Gemma-4
 /// sliding=256 vs full=512); geometry is read structurally from the ONNX I/O
-/// shapes, never from model names.
+/// shapes, never from model names. Packed `uint8` outputs report the logical
+/// head width of `packed`'s block encoding.
 pub(crate) fn layer_configs_from_key_outputs(
     key_outputs: &[TensorInfo],
+    packed: Option<Format>,
 ) -> anyhow::Result<Vec<LayerTensorConfig>> {
     key_outputs
         .iter()
         .map(|info| {
-            let (num_kv_heads, head_dim) = infer_kv_heads_and_head_dim(info)?;
+            let (num_kv_heads, head_dim) = match (info.dtype, packed) {
+                (DataType::Uint8, Some(format)) => packed_heads_and_head_dim(info, format)?,
+                _ => infer_kv_heads_and_head_dim(info)?,
+            };
             Ok(LayerTensorConfig::new(num_kv_heads, head_dim))
         })
         .collect()
@@ -459,6 +477,24 @@ pub(crate) fn infer_kv_heads_and_head_dim(info: &TensorInfo) -> anyhow::Result<(
         })
         .with_context(|| format!("cannot infer KV heads from '{}'", info.name))?;
     Ok((num_kv_heads, head_dim))
+}
+
+/// Logical heads and head width of a packed `uint8 [.., heads, .., row_bytes]`
+/// port. The row must hold whole blocks; otherwise the port is not `format`.
+fn packed_heads_and_head_dim(info: &TensorInfo, format: Format) -> anyhow::Result<(usize, usize)> {
+    let scalar = TensorInfo {
+        dtype: DataType::Float32,
+        ..info.clone()
+    };
+    let (num_kv_heads, row_bytes) = infer_kv_heads_and_head_dim(&scalar)?;
+    let (block, bytes) = format.block();
+    anyhow::ensure!(
+        row_bytes % bytes == 0,
+        "packed KV output '{}' has {row_bytes}-byte rows, which are not whole {} blocks of {bytes} bytes; re-import with a floating-point KV storage type or a format whose blocks divide the head width",
+        info.name,
+        format.name()
+    );
+    Ok((num_kv_heads, row_bytes / bytes * block))
 }
 
 /// Native storage uses the logical port dtype. FP8 is unit-scale E4M3FN.
@@ -1358,8 +1394,14 @@ mod tests {
     {
         let _guard = model_test_lock();
         let (_environment, session) = load_session("tiny-llm")?;
-        let info = infer_kv_model_info(&session, Some(&fixture_io("tiny-llm")?), 4, KvDType::F32)?
-            .expect("past/present KV model");
+        let info = infer_kv_model_info(
+            &session,
+            Some(&fixture_io("tiny-llm")?),
+            4,
+            KvDType::F32,
+            None,
+        )?
+        .expect("past/present KV model");
         assert_eq!(
             info.tensor_config,
             PageTensorConfig {
@@ -1387,7 +1429,8 @@ mod tests {
                 &static_session,
                 Some(&fixture_io("tiny-llm-scatter")?),
                 4,
-                KvDType::F32
+                KvDType::F32,
+                None
             )?
             .is_none()
         );
@@ -1398,16 +1441,16 @@ mod tests {
         // model, or a past/present model whose metadata was simply not loaded).
         // KV correctness is enforced separately by the decode-path resolver.
         assert!(
-            infer_kv_model_info(&session, None, 4, KvDType::F32)?.is_none(),
+            infer_kv_model_info(&session, None, 4, KvDType::F32, None)?.is_none(),
             "no metadata must yield no paged KV, never a name/shape guess"
         );
-        assert!(infer_kv_model_info(&static_session, None, 4, KvDType::F32)?.is_none());
+        assert!(infer_kv_model_info(&static_session, None, 4, KvDType::F32, None)?.is_none());
 
         // Declaring only one side of the positional pairing is an actionable
         // error that names both required keys, never a silent half-guess.
         let mut half_declared = fixture_io("tiny-llm")?;
         half_declared.kv_outputs = None;
-        let mismatch = infer_kv_model_info(&session, Some(&half_declared), 4, KvDType::F32)
+        let mismatch = infer_kv_model_info(&session, Some(&half_declared), 4, KvDType::F32, None)
             .expect_err("declaring kv_inputs without kv_outputs must fail");
         assert!(
             mismatch.to_string().contains("kv_inputs")
@@ -1449,7 +1492,7 @@ mod tests {
             },
         ];
 
-        let configs = layer_configs_from_key_outputs(&key_outputs).unwrap();
+        let configs = layer_configs_from_key_outputs(&key_outputs, None).unwrap();
         assert_eq!(
             configs,
             vec![
@@ -1501,7 +1544,7 @@ mod tests {
         );
         let io = fixture_io("tiny-llm")?;
 
-        let info = infer_kv_model_info(&graph, Some(&io), 16, KvDType::F32)?
+        let info = infer_kv_model_info(&graph, Some(&io), 16, KvDType::F32, None)?
             .context("declared KV pairs should produce model info")?;
 
         assert_eq!(info.native_kv_tensors.len(), 2);
@@ -1510,6 +1553,47 @@ mod tests {
             80,
             "f16 key (16 B/token) plus wider f32 value (64 B/token)"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn packed_kv_rows_report_logical_geometry_and_exact_bytes() -> anyhow::Result<()> {
+        let tensor = |name: &str, row: i64| TensorInfo {
+            name: name.into(),
+            dtype: DataType::Uint8,
+            shape: vec![-1, 2, -1, row],
+        };
+        let graph = |row| {
+            nxrt_model_io::GraphIoMetadata::new(
+                vec![
+                    tensor("past_key_values.0.key", row),
+                    tensor("past_key_values.0.value", row),
+                ],
+                vec![tensor("present.0.key", row), tensor("present.0.value", row)],
+            )
+        };
+        let io = fixture_io("tiny-llm")?;
+
+        // Two Q4_1 blocks (2 x 20 bytes) encode a 64-wide head.
+        let info =
+            infer_kv_model_info(&graph(40), Some(&io), 16, KvDType::F32, Some(Format::Q4_1))?
+                .context("declared packed KV pairs should produce model info")?;
+        assert_eq!(info.layer_configs, vec![LayerTensorConfig::new(2, 64)]);
+        assert_eq!(
+            crate::kv_sizing::kv_cache_bytes_for_tensors(&info.native_kv_tensors, 3)?,
+            2 * 2 * 3 * 40,
+            "K and V charge their encoded row bytes, not a logical scalar width"
+        );
+
+        let unplanned = infer_kv_model_info(&graph(40), Some(&io), 16, KvDType::F32, None)
+            .unwrap_err()
+            .to_string();
+        assert!(unplanned.contains("q4_1"), "{unplanned}");
+        let partial =
+            infer_kv_model_info(&graph(30), Some(&io), 16, KvDType::F32, Some(Format::Q4_1))
+                .unwrap_err()
+                .to_string();
+        assert!(partial.contains("not whole gguf:q4_1 blocks"), "{partial}");
         Ok(())
     }
 
@@ -1755,8 +1839,14 @@ mod tests {
     fn mirrors_present_append_range_into_paged_cache() -> anyhow::Result<()> {
         let _guard = model_test_lock();
         let (_environment, session) = load_session("tiny-llm")?;
-        let model = infer_kv_model_info(&session, Some(&fixture_io("tiny-llm")?), 2, KvDType::F32)?
-            .unwrap();
+        let model = infer_kv_model_info(
+            &session,
+            Some(&fixture_io("tiny-llm")?),
+            2,
+            KvDType::F32,
+            None,
+        )?
+        .unwrap();
         let mut cache = PagedKvCache::new_with_tensor_config(model.tensor_config, 4);
         let seq = cache.create_sequence();
 
@@ -1804,7 +1894,7 @@ mod tests {
             let _guard = model_test_lock();
             let (_environment, session) = load_session("tiny-llm")?;
             let io = fixture_io("tiny-llm")?;
-            let model = infer_kv_model_info(&session, Some(&io), 2, KvDType::F32)?.unwrap();
+            let model = infer_kv_model_info(&session, Some(&io), 2, KvDType::F32, None)?.unwrap();
             let mut cache = PagedKvCache::new_with_tensor_config(model.tensor_config, 8);
             let id = cache.create_sequence();
             let mut state = DecodeState::new_with_io(&session, Some(&io))?;
@@ -1867,7 +1957,7 @@ mod tests {
         let _guard = model_test_lock();
         let (_environment, session) = load_session("tiny-llm")?;
         let io = fixture_io("tiny-llm")?;
-        let model = infer_kv_model_info(&session, Some(&io), 2, KvDType::F32)?.unwrap();
+        let model = infer_kv_model_info(&session, Some(&io), 2, KvDType::F32, None)?.unwrap();
         let mut cache = PagedKvCache::new_with_tensor_config(model.tensor_config, 8);
         let seq = cache.create_sequence();
         let mut original = DecodeState::new_with_io(&session, Some(&io))?;
@@ -1903,8 +1993,14 @@ mod tests {
     fn materializes_past_values_in_model_input_layout() -> anyhow::Result<()> {
         let _guard = model_test_lock();
         let (_environment, session) = load_session("tiny-llm")?;
-        let model = infer_kv_model_info(&session, Some(&fixture_io("tiny-llm")?), 2, KvDType::F32)?
-            .unwrap();
+        let model = infer_kv_model_info(
+            &session,
+            Some(&fixture_io("tiny-llm")?),
+            2,
+            KvDType::F32,
+            None,
+        )?
+        .unwrap();
         let materialized = nxrt_kv::MaterializedKv {
             start_position: 0,
             sink_len: 0,
@@ -1999,8 +2095,14 @@ mod tests {
     fn rewinds_materialized_ort_past_and_handles_edge_branches() -> anyhow::Result<()> {
         let _guard = model_test_lock();
         let (_environment, session) = load_session("tiny-llm")?;
-        let model = infer_kv_model_info(&session, Some(&fixture_io("tiny-llm")?), 2, KvDType::F32)?
-            .unwrap();
+        let model = infer_kv_model_info(
+            &session,
+            Some(&fixture_io("tiny-llm")?),
+            2,
+            KvDType::F32,
+            None,
+        )?
+        .unwrap();
         let mut cache = PagedKvCache::new_with_tensor_config(model.tensor_config, 8);
         let seq = cache.create_sequence();
         for base in [0.0, 10.0, 20.0] {
@@ -2331,7 +2433,7 @@ mod tests {
     ) -> anyhow::Result<()> {
         let _guard = model_test_lock();
         let (_environment, session) = load_session("tiny-llm")?;
-        let info = infer_kv_model_info(&session, Some(&fixture_io("tiny-llm")?), 4, dtype)?
+        let info = infer_kv_model_info(&session, Some(&fixture_io("tiny-llm")?), 4, dtype, None)?
             .expect("tiny-llm exposes past/present KV outputs");
         assert_eq!(
             info.tensor_config.dtype, dtype,
