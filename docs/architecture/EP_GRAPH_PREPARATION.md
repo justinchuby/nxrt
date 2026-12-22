@@ -131,9 +131,11 @@ moved basic folding into the same hook.
 | External plugin | No new C ABI dependency and no declared capability. The host hands every plugin the source graph and never converts on its behalf; a plugin that implements fewer versions converts privately, as Drift, ANE and MLX do. Source discovery preserves each returned region and its ordered boundary. Preserve the existing composite contract for dedicated fallback boundary passes. Keep fallback compute fusions after plugin claims. Never inherit the fallback's native optimization passes. |
 | Ordered and heterogeneous placement | Give each ordered probe an independent source candidate. A provider that cannot prepare its candidate reports `OptimizerError::RequiredRewrite` and the probe moves to the next provider. Priority assignment stops probing at the first supporting EP. Group assigned source nodes into convex partitions without rechecking EP eligibility. The selected partitions must cover each source node exactly once; their membership determines node ownership. Prepare each extracted partition with its IR, domain imports and ordered ports intact. |
 
-The configured CUDA Device plugin can privately lower a closed, static tensor
-region before leaf admission. Discovery and compile check the same boundary and
-run the lowered kernels through the existing partition runner. The provider
+The configured CUDA Device plugin can privately lower a closed tensor
+region before leaf admission. Ranked symbolic ports require caller-supplied
+extents, input-bound output symbols, and leaf kernels whose output shapes do
+not require tensor payloads. Discovery and compile check the same boundary
+and run the lowered kernels through the existing partition runner. The provider
 retains unchanged immutable source initializers and seals them together with
 conversion-introduced literals at compile time. Neither becomes a caller port.
 

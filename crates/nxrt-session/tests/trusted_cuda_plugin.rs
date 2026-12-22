@@ -1492,28 +1492,46 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_plugin_lowers_legacy_region_privately() -> Result<(), Box<dyn std::error::Error>> {
-    check_governed_cuda_legacy_region(false)
+    check_governed_cuda_legacy_region(false, false)
 }
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_plugin_binds_source_weights_and_private_literals()
 -> Result<(), Box<dyn std::error::Error>> {
-    check_governed_cuda_legacy_region(true)
+    check_governed_cuda_legacy_region(true, false)
 }
 
-fn check_governed_cuda_legacy_region(with_weights: bool) -> Result<(), Box<dyn std::error::Error>> {
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_plugin_reuses_lowered_region_at_two_extents()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_governed_cuda_legacy_region(true, true)
+}
+
+fn check_governed_cuda_legacy_region(
+    with_weights: bool,
+    symbolic: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::{
         GovernedDeviceMemory, PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition,
     };
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use std::collections::HashMap;
 
     let mut source = Graph::new();
     source.set_opset_import("", 11);
-    let x = source.create_named_value("x", DataType::Float32, static_shape([2]));
-    let expanded = source.create_named_value("expanded", DataType::Float32, static_shape([1, 2]));
-    let y = source.create_named_value("y", DataType::Float32, static_shape([1, 2]));
+    let rows = symbolic.then(|| source.intern_symbol("rows"));
+    let mut input_shape = static_shape([2]);
+    if let Some(rows) = rows {
+        input_shape.insert(0, nxrt_ir::Dim::Symbolic(rows));
+    }
+    let mut output_shape = input_shape.clone();
+    output_shape.insert(0, nxrt_ir::Dim::Static(1));
+    let x = source.create_named_value("x", DataType::Float32, input_shape);
+    let expanded = source.create_named_value("expanded", DataType::Float32, output_shape.clone());
+    let y = source.create_named_value("y", DataType::Float32, output_shape.clone());
     source.add_input(x);
     source.add_output(y);
     let mut unsqueeze = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
@@ -1522,7 +1540,7 @@ fn check_governed_cuda_legacy_region(with_weights: bool) -> Result<(), Box<dyn s
         .insert("axes".into(), nxrt_ir::Attribute::Ints(vec![0]));
     source.insert_node(unsqueeze);
     let activated = if with_weights {
-        let activated = source.create_value(DataType::Float32, static_shape([1, 2]));
+        let activated = source.create_value(DataType::Float32, output_shape.clone());
         let bias = source.create_named_value("bias", DataType::Float32, static_shape([2]));
         let scale = source.create_named_value("scale", DataType::Float32, static_shape([2]));
         for (id, values) in [(bias, [1_f32, -1.]), (scale, [2_f32, 3.])] {
@@ -1535,7 +1553,7 @@ fn check_governed_cuda_legacy_region(with_weights: bool) -> Result<(), Box<dyn s
                 ))),
             );
         }
-        let scaled = source.create_value(DataType::Float32, static_shape([1, 2]));
+        let scaled = source.create_value(DataType::Float32, output_shape);
         source.insert_node(Node::new(
             NodeId(0),
             "Mul",
@@ -1573,7 +1591,11 @@ fn check_governed_cuda_legacy_region(with_weights: bool) -> Result<(), Box<dyn s
             DeviceType::Cuda,
             Default::default(),
             GovernedDeviceMemory::new(0, governor)?,
-            PluginDeviceGeometry::Static,
+            if symbolic {
+                PluginDeviceGeometry::Symbolic
+            } else {
+                PluginDeviceGeometry::Static
+            },
         )
     }?;
     let session = InferenceSession::builder()
@@ -1606,19 +1628,41 @@ fn check_governed_cuda_legacy_region(with_weights: bool) -> Result<(), Box<dyn s
     let invocation = artifact
         .kernel()
         .prepare_device_invocation(&[PluginOutputDisposition::Host])?;
-    let cases = if with_weights {
-        [([-3_f32, 2.], [1_f32, 5.]), ([4., -1.], [9., -1.])]
+    let cases: [(&[f32], &[f32]); 2] = if symbolic {
+        [
+            (&[-3., 2.], &[1., 5.]),
+            (&[4., -1., 2., 3.], &[9., -1., 5., 8.]),
+        ]
+    } else if with_weights {
+        [(&[-3., 2.], &[1., 5.]), (&[4., -1.], &[9., -1.])]
     } else {
-        [([-3_f32, 2.], [0_f32, 2.]), ([4., -1.], [4., 0.])]
+        [(&[-3., 2.], &[0., 2.]), (&[4., -1.], &[4., 0.])]
     };
+    if symbolic {
+        let Err(error) = invocation.upload_input(0, &[0; 8], Some(&HashMap::new())) else {
+            panic!("a symbolic invocation must reject missing extents");
+        };
+        assert!(error.to_string().contains("unresolved symbol"), "{error}");
+    }
     for (input, expected) in cases {
-        let input = input.map(f32::to_ne_bytes).concat();
-        let resident = invocation.upload_input(0, &input, None)?;
-        let outputs = invocation.run(vec![PluginDeviceInput::Resident(&resident)], None)?;
+        let extents = rows.map(|symbol| HashMap::from([(symbol, input.len() / 2)]));
+        let input: Vec<_> = input.iter().copied().flat_map(f32::to_ne_bytes).collect();
+        let resident = invocation.upload_input(0, &input, extents.as_ref())?;
+        let outputs = invocation.run(
+            vec![PluginDeviceInput::Resident(&resident)],
+            extents.as_ref(),
+        )?;
         let [PluginDeviceOutput::Host(bytes)] = outputs.as_slice() else {
             panic!("expected one explicitly read-back output");
         };
-        assert_eq!(bytes, &expected.map(f32::to_ne_bytes).concat());
+        assert_eq!(
+            bytes,
+            &expected
+                .iter()
+                .copied()
+                .flat_map(f32::to_ne_bytes)
+                .collect::<Vec<_>>()
+        );
     }
     drop(invocation);
     drop(session);
