@@ -1,0 +1,139 @@
+use crate::config::{AttentionBias, ExpertPolicy, Normalization, QkNorm, RopePolicy, WindowPolicy};
+
+/// Source-side policies for one built-in checkpoint class. Lowering remains in Mobius.
+pub(crate) struct ModelProfile {
+    model_type: &'static str,
+    pub class: &'static str,
+    pub qk_norm: QkNorm,
+    pub normalization: Normalization,
+    pub attention_bias: AttentionBias,
+    pub windows: WindowPolicy,
+    pub experts: ExpertPolicy,
+    pub rope: RopePolicy,
+    pub default_kv_heads: Option<usize>,
+    pub require_head_dim: bool,
+    pub clip_qkv: bool,
+    pub granite_gains: bool,
+    pub mlp_bias: bool,
+}
+
+impl ModelProfile {
+    const fn dense(model_type: &'static str, class: &'static str) -> Self {
+        Self {
+            model_type,
+            class,
+            qk_norm: QkNorm::None,
+            normalization: Normalization::PreRms,
+            attention_bias: AttentionBias::Forbidden,
+            windows: WindowPolicy::Full,
+            experts: ExpertPolicy::None,
+            rope: RopePolicy::Default,
+            default_kv_heads: None,
+            require_head_dim: false,
+            clip_qkv: false,
+            granite_gains: false,
+            mlp_bias: false,
+        }
+    }
+}
+
+const BUILT_INS: &[ModelProfile] = &[
+    ModelProfile {
+        qk_norm: QkNorm::PerHead,
+        normalization: Normalization::PostRms,
+        windows: WindowPolicy::LocalRope,
+        rope: RopePolicy::WavelengthRamp,
+        default_kv_heads: Some(32),
+        ..ModelProfile::dense("exaone4", "Exaone4ForCausalLM")
+    },
+    ModelProfile {
+        attention_bias: AttentionBias::DeclaredAll,
+        granite_gains: true,
+        mlp_bias: true,
+        ..ModelProfile::dense("granite", "GraniteForCausalLM")
+    },
+    ModelProfile {
+        rope: RopePolicy::WavelengthRamp,
+        ..ModelProfile::dense("llama", "LlamaForCausalLM")
+    },
+    ModelProfile {
+        windows: WindowPolicy::Uniform { required: true },
+        default_kv_heads: Some(8),
+        ..ModelProfile::dense("mistral", "MistralForCausalLM")
+    },
+    ModelProfile {
+        windows: WindowPolicy::Uniform { required: false },
+        experts: ExpertPolicy::Mixtral,
+        default_kv_heads: Some(8),
+        ..ModelProfile::dense("mixtral", "MixtralForCausalLM")
+    },
+    ModelProfile {
+        attention_bias: AttentionBias::DeclaredAll,
+        normalization: Normalization::PreLayerWithoutAffine,
+        clip_qkv: true,
+        ..ModelProfile::dense("olmo", "OlmoForCausalLM")
+    },
+    ModelProfile {
+        attention_bias: AttentionBias::DeclaredAll,
+        qk_norm: QkNorm::FullProjection,
+        normalization: Normalization::PostRms,
+        ..ModelProfile::dense("olmo2", "Olmo2ForCausalLM")
+    },
+    ModelProfile {
+        attention_bias: AttentionBias::RequiredQkv,
+        windows: WindowPolicy::OptInPerLayer,
+        ..ModelProfile::dense("qwen2", "Qwen2ForCausalLM")
+    },
+    ModelProfile {
+        attention_bias: AttentionBias::DeclaredAll,
+        qk_norm: QkNorm::PerHead,
+        windows: WindowPolicy::OptInPerLayer,
+        require_head_dim: true,
+        ..ModelProfile::dense("qwen3", "Qwen3ForCausalLM")
+    },
+    ModelProfile {
+        attention_bias: AttentionBias::DeclaredAll,
+        qk_norm: QkNorm::PerHead,
+        windows: WindowPolicy::OptInGlobal,
+        experts: ExpertPolicy::Qwen,
+        default_kv_heads: Some(4),
+        ..ModelProfile::dense("qwen3_moe", "Qwen3MoeForCausalLM")
+    },
+    ModelProfile {
+        attention_bias: AttentionBias::ExplicitQkv,
+        normalization: Normalization::PreAffineLayer,
+        rope: RopePolicy::Partial { default: 0.25 },
+        default_kv_heads: Some(32),
+        ..ModelProfile::dense("stablelm", "StableLmForCausalLM")
+    },
+];
+
+pub(crate) fn built_in(model_type: &str) -> Option<&'static ModelProfile> {
+    BUILT_INS
+        .iter()
+        .find(|profile| profile.model_type == model_type)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::BTreeSet, num::NonZeroU32};
+
+    #[test]
+    fn every_built_in_key_is_unique_and_reserved_from_registration() {
+        let mut keys = BTreeSet::new();
+        let mut resolvers = crate::ArchitectureResolvers::default();
+        for profile in BUILT_INS {
+            assert!(
+                keys.insert(profile.model_type),
+                "duplicate {}",
+                profile.model_type
+            );
+            assert!(std::ptr::eq(built_in(profile.model_type).unwrap(), profile));
+            let error = resolvers
+                .register(profile.model_type, NonZeroU32::MIN, |_, _| unreachable!())
+                .unwrap_err();
+            assert!(error.to_string().contains("non-built-in"));
+        }
+    }
+}

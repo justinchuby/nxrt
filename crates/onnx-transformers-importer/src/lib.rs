@@ -1,5 +1,6 @@
 //! A local, data-only Transformers frontend for supported causal decoders.
 mod config;
+mod registry;
 mod resolver;
 
 use anyhow::{Context, Result, ensure};

@@ -69,3 +69,12 @@ Unsupported config or tensor fields fail closed. This frontend does not fetch
 from the Hub, run custom model code, load tokenizers, or support other RoPE
 scaling profiles, quantization, adapters, multimodal variants, or unlisted
 architectures.
+
+## Adding a decoder profile
+
+Declare the built-in key and its source policies in `src/registry.rs`. Keep
+shared shape and dtype admission in `src/config.rs`; attention windows,
+normalization and gains, rotary parameters, and expert routing each have a
+separate module under `src/config/`. Reuse the existing policies where the
+checkpoint semantics match. Keep tensor roles in the importer and graph lowering
+in Mobius. The same registry reserves built-in keys from custom registration.

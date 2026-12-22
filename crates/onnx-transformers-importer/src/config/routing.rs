@@ -1,0 +1,114 @@
+use super::Config;
+use crate::registry::ModelProfile;
+use anyhow::{Result, ensure};
+
+#[derive(Clone, Copy)]
+pub(crate) enum ExpertPolicy {
+    None,
+    Mixtral,
+    Qwen,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Experts {
+    pub count: usize,
+    pub selected: usize,
+    pub intermediate: usize,
+    pub renormalize: bool,
+}
+
+impl Config {
+    pub(super) fn layer_experts(&self, profile: &ModelProfile) -> Result<Vec<Option<Experts>>> {
+        let class = profile.class;
+        let qwen_fields = self.num_experts.is_some()
+            || self.moe_intermediate_size.is_some()
+            || self.decoder_sparse_step.is_some()
+            || self.mlp_only_layers.is_some()
+            || self.norm_topk_prob.is_some();
+        let mixtral_fields = self.num_local_experts.is_some() || self.router_jitter_noise.is_some();
+        let mut schedule = vec![None; self.num_hidden_layers];
+        let (expert_field, count, selected, intermediate, renormalize, step, dense_layers) =
+            match profile.experts {
+                ExpertPolicy::Mixtral => {
+                    ensure!(
+                        !qwen_fields,
+                        "Qwen expert fields are unsupported for {class}; restore num_local_experts and the original Mixtral routing config"
+                    );
+                    (
+                        "num_local_experts",
+                        self.num_local_experts.unwrap_or(8),
+                        self.num_experts_per_tok.unwrap_or(2),
+                        self.intermediate_size,
+                        true,
+                        1,
+                        &[][..],
+                    )
+                }
+                ExpertPolicy::Qwen => {
+                    ensure!(
+                        !mixtral_fields,
+                        "Mixtral expert fields are unsupported for {class}; restore num_experts and the original Qwen3 MoE routing config"
+                    );
+                    (
+                        "num_experts",
+                        self.num_experts.unwrap_or(128),
+                        self.num_experts_per_tok.unwrap_or(8),
+                        self.moe_intermediate_size.unwrap_or(768),
+                        self.norm_topk_prob.unwrap_or(false),
+                        self.decoder_sparse_step.unwrap_or(1),
+                        self.mlp_only_layers.as_deref().unwrap_or(&[]),
+                    )
+                }
+                ExpertPolicy::None => {
+                    ensure!(
+                        !qwen_fields
+                            && !mixtral_fields
+                            && self.num_experts_per_tok.is_none()
+                            && self.output_router_logits.is_none()
+                            && self.router_aux_loss_coef.is_none(),
+                        "expert/router fields are unsupported for {class}; restore a dense config without expert settings"
+                    );
+                    return Ok(schedule);
+                }
+            };
+        ensure!(
+            !self.output_router_logits.unwrap_or(false),
+            "output_router_logits=true is unsupported for the {class} inference signature; request logits and KV only"
+        );
+        ensure!(
+            step > 0,
+            "decoder_sparse_step=0 is invalid for {class}; declare a positive interval"
+        );
+        let mut dense = vec![false; self.num_hidden_layers];
+        for &index in dense_layers {
+            ensure!(
+                index < dense.len() && !dense[index],
+                "mlp_only_layers contains invalid or repeated layer {index} for {class}; declare each dense layer once within num_hidden_layers"
+            );
+            dense[index] = true;
+        }
+        if count == 0 && matches!(profile.experts, ExpertPolicy::Qwen) {
+            return Ok(schedule);
+        }
+        ensure!(
+            selected > 0 && selected <= count && i64::try_from(count).is_ok(),
+            "{class} num_experts_per_tok={selected} must be positive and at most {expert_field}={count}; restore the original router geometry"
+        );
+        ensure!(
+            intermediate > 0,
+            "{class} expert intermediate width must be positive; restore the original expert projection geometry"
+        );
+        let experts = Some(Experts {
+            count,
+            selected,
+            intermediate,
+            renormalize,
+        });
+        for (index, slot) in schedule.iter_mut().enumerate() {
+            if !dense[index] && (index + 1).is_multiple_of(step) {
+                *slot = experts;
+            }
+        }
+        Ok(schedule)
+    }
+}

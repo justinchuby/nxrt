@@ -7,7 +7,8 @@ use serde::{Deserialize, de::IgnoredAny};
 
 use crate::{
     DecoderDefinition,
-    config::{Architecture, Config, Geometry},
+    config::{Config, Geometry},
+    registry::built_in,
 };
 
 type ResolveDense = dyn Fn(&[u8], CheckpointTensors<'_>) -> Result<DenseDefinition> + Send + Sync;
@@ -47,7 +48,7 @@ impl ArchitectureResolvers {
         + 'static,
     ) -> Result<()> {
         ensure!(
-            Architecture::from_model_type(model_type).is_none()
+            built_in(model_type).is_none()
                 && !model_type.is_empty()
                 && model_type
                     .bytes()
@@ -97,13 +98,13 @@ pub(super) fn select<'a>(
         !identity.auto_map,
         "config.json contains auto_map; supply a data-only checkpoint without custom code discovery"
     );
-    if let Some(architecture) = Architecture::from_model_type(&identity.model_type) {
-        let class = architecture.class();
+    if let Some(profile) = built_in(&identity.model_type) {
+        let class = profile.class;
         let config: Config = serde_json::from_slice(bytes).with_context(|| {
             format!("supply a supported {class} config, without custom code or unknown fields")
         })?;
         let geometry = config
-            .geometry(architecture)
+            .geometry(profile)
             .with_context(|| format!("resolve {class} config.json"))?;
         let dtype = config
             .declared_dtype()
