@@ -148,6 +148,16 @@ impl GatedDeltaCore {
         input: LinearAttentionInputs<'_>,
         state: &RecurrentState,
     ) -> Result<LinearAttentionOutput> {
+        self.forward_with_state_and_trajectory(op, input, state, false)
+    }
+
+    pub(crate) fn forward_with_state_and_trajectory(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: LinearAttentionInputs<'_>,
+        state: &RecurrentState,
+        record_trajectory: bool,
+    ) -> Result<LinearAttentionOutput> {
         let LinearAttentionUpdate::GatedDelta { log_decay, beta } = input.update else {
             return Err(invalid(
                 "gated delta requires both log_decay and beta; use the GatedDelta update",
@@ -163,7 +173,10 @@ impl GatedDeltaCore {
                 ..input
             },
             state,
-            self.attention,
+            LinearAttentionOptions {
+                trajectory: self.attention.trajectory || record_trajectory,
+                ..self.attention
+            },
         )
     }
 

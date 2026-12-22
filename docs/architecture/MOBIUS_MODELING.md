@@ -236,6 +236,12 @@ stride]` overlap into each spatial convolution. The typed feedback is the raw
 time-axis tail of the same concatenation consumed by that convolution, before
 padding or activation. A zero-width overlap writes an empty slice.
 
+Hybrid gated-delta layers bind convolution history and the grouped recurrent
+matrix as one `GatedDeltaState`. For padded prefill, the convolution still
+evaluates the full chunk, but its typed history gathers the window ending at
+the valid prefix. The recurrent matrix stops advancing after that prefix.
+Verification trajectories and raw QKV are observations, not feedback ports.
+
 Finish graph rewrites before publication. `ComponentArtifact` retains the local
 state contract and references to its own ports and parameters. A rewrite that
 replaces public values must supply its old-to-new mapping to `rebind_graph`;

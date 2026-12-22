@@ -707,18 +707,6 @@ impl GraphBuilder {
     pub fn kv_output(&mut self, input: &KvCache, next: &KvCache) -> Result<()> {
         self.bind(&input.edge, &next.edge)
     }
-
-    /// Bind a K/V pair already produced by the model's causal attention.
-    /// The model may emit a single Attention or explicit cache updates; neither
-    /// path needs another append or a graph-pattern recognition pass.
-    pub(crate) fn bind_causal_kv(
-        &mut self,
-        input: &KvCache,
-        key: Value,
-        value: Value,
-    ) -> Result<()> {
-        self.bind(&input.edge, &input.edge.successor([key, value]))
-    }
 }
 
 fn rank4(op: &OpBuilder<'_>, value: &Value, role: &str) -> Result<TypeInfo> {
