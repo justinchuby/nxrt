@@ -309,7 +309,9 @@ impl Executor {
             stage2,
             measure_activation_plan,
         );
-        let validation = if nested {
+        let capture_unsettled =
+            matches!(&outcome, Err(RuntimeError::DeviceGraphCleanupFailed { .. }));
+        let validation = if nested || capture_unsettled {
             drop(artifact_use);
             Ok(())
         } else {
@@ -1233,7 +1235,16 @@ impl Executor {
                     ) {
                         Ok(_) => break 'capture schedule,
                         Err(error) => {
-                            let _ = self.reset_device_graph();
+                            if matches!(error, RuntimeError::DeviceGraphCleanupFailed { .. }) {
+                                return Err(error);
+                            }
+                            // Never retry on an unretired recording or clear
+                            // bindings whose addresses may still be captured.
+                            if let Err(reset) = self.reset_device_graph() {
+                                return Err(RuntimeError::device_graph_cleanup_failed(
+                                    error, reset,
+                                ));
+                            }
                             // Quarantine the op-type that aborted recording and
                             // retry, unless we already quarantined it (no
                             // progress), hit the attempt bound, or cannot
@@ -1284,18 +1295,24 @@ impl Executor {
                     .map(|(vid, seeded)| (*vid, seeded.clone()))
                 {
                     let current = resolved.get(&vid).cloned();
-                    let _ = self.reset_device_graph();
+                    let reason = format!(
+                        "warm decode shape seed for value#{} ({seeded:?}) diverged from the \
+                         captured shape ({current:?}); recapturing",
+                        vid.0
+                    );
+                    if let Err(reset) = self.reset_device_graph() {
+                        return Err(RuntimeError::device_graph_cleanup_failed(
+                            RuntimeError::Internal(reason),
+                            reset,
+                        ));
+                    }
                     let cap = self.cap_mut();
                     cap.capture_schedule = None;
                     cap.capture_segmentation.clear();
                     cap.capture_cf_shapes.clear();
                     cap.capture_warm_seeded.clear();
                     return Ok(Some(ScopedRunResult::NotCapturable(
-                        CaptureDeclineReport::one(CaptureDecline::graph(format!(
-                            "warm decode shape seed for value#{} ({seeded:?}) diverged from the \
-                             captured shape ({current:?}); recapturing",
-                            vid.0
-                        ))),
+                        CaptureDeclineReport::one(CaptureDecline::graph(reason)),
                     )));
                 }
                 // Snapshot the concrete control-flow output shapes this capture

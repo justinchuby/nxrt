@@ -1877,6 +1877,17 @@ fn ep_compile_inner(
                 ));
             }
 
+            if node
+                .runtime_artifact::<nxrt_ep_api::shape_operands::ImmutableI64Operand>()
+                .is_some_and(|proof| !proof.still_bound_in(ir_graph, node))
+            {
+                cleanup_partial_infos(out_infos, i);
+                return fail_status(&format!(
+                    "Compile: subgraph {i}, node #{} ('{}'): immutable shape operand changed after lowering; recompute the proof for this initializer binding",
+                    node.id().0,
+                    node.op_type,
+                ));
+            }
             let compiled = exported.ep.with(|ep| {
                 if graph_kernel {
                     if ep.executor_kernel_scope(node) == nxrt_ep_api::executor_artifacts::ExecutorKernelScope::Required {

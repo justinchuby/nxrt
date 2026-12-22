@@ -3595,6 +3595,8 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
         installation: Mutex<(u64, Option<DeviceGraphToken>)>,
         segments: Mutex<Vec<Vec<RecordedOp>>>,
         replay_calls: Mutex<usize>,
+        fail_install: Mutex<bool>,
+        fail_abort: Mutex<bool>,
     }
 
     impl SegmentedViewMockEp {
@@ -3605,6 +3607,8 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
                 installation: Mutex::new((1, None)),
                 segments: Mutex::new(Vec::new()),
                 replay_calls: Mutex::new(0),
+                fail_install: Mutex::new(false),
+                fail_abort: Mutex::new(false),
             })
         }
     }
@@ -3806,11 +3810,17 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
         }
         fn end_owned_device_graph_capture(&self, token: DeviceGraphToken) -> EpResult<()> {
             assert_eq!(self.0.installation.lock().unwrap().1, Some(token));
+            if std::mem::take(&mut *self.0.fail_install.lock().unwrap()) {
+                return Err(EpError::KernelFailed("injected graph install failure".into()));
+            }
             *self.0.capturing.lock().unwrap() = false;
             Ok(())
         }
         fn abort_owned_device_graph_capture(&self, token: DeviceGraphToken) -> EpResult<()> {
             assert_eq!(self.0.installation.lock().unwrap().1, Some(token));
+            if std::mem::take(&mut *self.0.fail_abort.lock().unwrap()) {
+                return Err(EpError::KernelFailed("injected graph abort failure".into()));
+            }
             let mut capturing = self.0.capturing.lock().unwrap();
             if std::mem::take(&mut *capturing) {
                 self.0.segments.lock().unwrap().pop();
@@ -3931,6 +3941,15 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
     exec.run_with_device_bindings(&[], &mut bindings).unwrap();
     assert_eq!(read_f32(&mut bindings[1]), vec![4.0, 6.0]);
 
+    *state.fail_install.lock().unwrap() = true;
+    let failed = exec.try_capture_with_device_bindings(&[], &mut bindings).unwrap();
+    let DeviceGraphCaptureResult::NotCapturable(report) = failed else {
+        panic!("a settled install failure should decline capture");
+    };
+    assert!(report.to_string().contains("injected graph install failure"));
+    assert!(!*state.capturing.lock().unwrap());
+    assert!(exec.cap().device_graph_token.is_none());
+
     // Step 2: segmented capture (segment 0: AddOne + UnsqueezeView; seam: EagerDouble).
     write_f32(&mut bindings[1], &[f32::NAN, f32::NAN]);
     let cap = exec
@@ -3963,6 +3982,20 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
         "replay with missing capture_schedule must retire and request recapture"
     );
     assert!(exec.cap().device_graph_token.is_none());
+
+    *state.fail_install.lock().unwrap() = true;
+    *state.fail_abort.lock().unwrap() = true;
+    let Err(error) = exec.try_capture_with_device_bindings(&[], &mut bindings) else {
+        panic!("unconfirmed graph cleanup must not produce an eager fallback");
+    };
+    assert!(matches!(error, RuntimeError::DeviceGraphCleanupFailed { .. }));
+    assert!(error.to_string().contains("injected graph install failure"));
+    assert!(error.to_string().contains("injected graph abort failure"));
+    assert!(!*state.capturing.lock().unwrap(), "the guard retries abort on drop");
+    let token = exec.cap().device_graph_token.unwrap();
+    assert_eq!(state.installation.lock().unwrap().1, Some(token));
+    drop(bindings);
+    assert!(state.installation.lock().unwrap().1.is_none());
 }
 
 #[test]

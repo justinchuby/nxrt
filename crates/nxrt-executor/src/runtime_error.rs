@@ -152,11 +152,27 @@ pub enum RuntimeError {
         build: Box<RuntimeError>,
         rollback: EpError,
     },
+    #[error(
+        "device graph operation failed: {operation}; capture cleanup also failed: {cleanup}; \
+         keep any unretired capture bindings alive until the provider confirms retirement"
+    )]
+    DeviceGraphCleanupFailed {
+        #[source]
+        operation: Box<RuntimeError>,
+        cleanup: Box<RuntimeError>,
+    },
     #[error(transparent)]
     Composition(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl RuntimeError {
+    pub(crate) fn device_graph_cleanup_failed(operation: Self, cleanup: impl Into<Self>) -> Self {
+        Self::DeviceGraphCleanupFailed {
+            operation: Box::new(operation),
+            cleanup: Box::new(cleanup.into()),
+        }
+    }
+
     pub(crate) fn shape_overflow(value: String, dims: Vec<usize>) -> Self {
         TensorError::ShapeOverflow { value, dims }.into()
     }

@@ -5,6 +5,8 @@ use nxrt_loader::{AdmittedSafeTensors, KeyedTensorMetadata};
 use nxrt_mobius::models::dense::DenseDefinition;
 use serde::{Deserialize, de::IgnoredAny};
 
+use crate::config::{Architecture, Config, Geometry};
+
 type ResolveDense = dyn Fn(&[u8], CheckpointTensors<'_>) -> Result<DenseDefinition> + Send + Sync;
 
 /// Read-only tensor directory. A resolver cannot replace the admitted owner or
@@ -42,7 +44,7 @@ impl ArchitectureResolvers {
         + 'static,
     ) -> Result<()> {
         ensure!(
-            model_type != "llama"
+            Architecture::from_model_type(model_type).is_none()
                 && !model_type.is_empty()
                 && model_type
                     .bytes()
@@ -75,11 +77,7 @@ fn present<'de, D: serde::Deserializer<'de>>(input: D) -> Result<bool, D::Error>
 pub(super) struct Selected<'a>(Choice<'a>);
 
 enum Choice<'a> {
-    BuiltIn(
-        Box<super::config::Config>,
-        super::config::Geometry,
-        Option<nxrt_ir::DataType>,
-    ),
+    BuiltIn(Box<Config>, Geometry, Option<nxrt_ir::DataType>),
     Registered {
         identity: Identity,
         resolve: &'a ResolveDense,
@@ -96,20 +94,23 @@ pub(super) fn select<'a>(
         !identity.auto_map,
         "config.json contains auto_map; supply a data-only checkpoint without custom code discovery"
     );
-    if identity.model_type == "llama" {
-        let config: super::config::Config = serde_json::from_slice(bytes).context(
-            "supply a supported built-in Llama config, without custom code or unknown fields",
-        )?;
-        let geometry = config.geometry().context("resolve Llama config.json")?;
+    if let Some(architecture) = Architecture::from_model_type(&identity.model_type) {
+        let class = architecture.class();
+        let config: Config = serde_json::from_slice(bytes).with_context(|| {
+            format!("supply a supported {class} config, without custom code or unknown fields")
+        })?;
+        let geometry = config
+            .geometry(architecture)
+            .with_context(|| format!("resolve {class} config.json"))?;
         let dtype = config
             .declared_dtype()
-            .context("resolve Llama config.json precision")?;
+            .with_context(|| format!("resolve {class} config.json precision"))?;
         return Ok(Selected(Choice::BuiltIn(Box::new(config), geometry, dtype)));
     }
     let handlers = resolvers
         .and_then(|registry| registry.handlers.get(&identity.model_type))
         .with_context(|| format!(
-            "model_type {:?} is not supported; use a built-in dense 'llama' checkpoint or register an explicit data-only architecture resolver",
+            "model_type {:?} is not supported; use a dense llama, qwen2, or qwen3 checkpoint or register an explicit data-only architecture resolver",
             identity.model_type
         ))?;
     let revision = identity.nxrt_config_revision.with_context(|| {

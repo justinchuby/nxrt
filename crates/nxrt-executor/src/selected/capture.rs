@@ -352,25 +352,13 @@ impl OpCaptureTrace<'_> {
     }
 }
 
-/// Scope guard that guarantees an in-progress segment capture is always ended
-/// before its enclosing function returns.
-///
-/// During [`RunMode::Capture`], nodes are recorded between
-/// `begin_device_graph_capture` and `end_device_graph_capture`. If a node fails
-/// mid-record, the `?` early return would otherwise skip the end call and leave
-/// the CUDA stream wedged in capture mode — the caller's
-/// `reset_device_graph()` is then a no-op (reset is rejected while capturing),
-/// so every later eager/replay launch fails with `STREAM_CAPTURE_INVALIDATED`.
-///
-/// While armed, [`Drop`] aborts the capture (ending stream capture and
-/// discarding the half-recorded graph). The success path calls [`disarm`] and
-/// then ends the capture normally via `end_device_graph_capture`.
-///
-/// [`disarm`]: SegmentCaptureGuard::disarm
+/// Owns the attempt to finish a recording, not an installed executable.
+/// Installation disarms only after success; recovery stays responsible for
+/// aborting the exact token if recording or installation fails.
 pub(super) struct SegmentCaptureGuard<'a> {
-    pub(super) ep: &'a dyn ExecutionProvider,
-    pub(super) token: DeviceGraphToken,
-    pub(super) armed: bool,
+    ep: &'a dyn ExecutionProvider,
+    token: DeviceGraphToken,
+    armed: bool,
 }
 
 impl<'a> SegmentCaptureGuard<'a> {
@@ -382,17 +370,35 @@ impl<'a> SegmentCaptureGuard<'a> {
         }
     }
 
-    pub(super) fn disarm(&mut self) {
+    pub(super) fn install(mut self) -> Result<()> {
+        if let Err(error) = self.ep.end_owned_device_graph_capture(self.token) {
+            return Err(self.rollback(error.into()));
+        }
         self.armed = false;
+        Ok(())
+    }
+
+    pub(super) fn rollback(mut self, failure: RuntimeError) -> RuntimeError {
+        match self.ep.abort_owned_device_graph_capture(self.token) {
+            Ok(()) => {
+                self.armed = false;
+                failure
+            }
+            Err(error) => RuntimeError::device_graph_cleanup_failed(failure, error),
+        }
     }
 }
 
 impl Drop for SegmentCaptureGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            // Best-effort: the abort itself may fail, but the caller is already
-            // unwinding a capture failure and will reset the lifecycle next.
-            let _ = self.ep.abort_owned_device_graph_capture(self.token);
+        if self.armed
+            && let Err(error) = self.ep.abort_owned_device_graph_capture(self.token)
+        {
+            eprintln!(
+                "{}: could not settle device graph recording {:?}: {error}",
+                self.ep.name(),
+                self.token
+            );
         }
     }
 }

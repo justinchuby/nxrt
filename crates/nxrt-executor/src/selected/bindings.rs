@@ -1966,6 +1966,25 @@ impl Executor {
             None,
         );
         self.scratch_external_bindings = external.into_scratch();
+        let captured = self.finish_capture_with_bindings(result, bindings);
+        if let Some(token) = self.cap().device_graph_token {
+            for binding in bindings {
+                // SAFETY: this exact recording started against these bindings.
+                // Their drop must retire it, even after unsuccessful capture.
+                unsafe { binding.set_device_graph_token(token) };
+            }
+        }
+        captured
+    }
+
+    fn finish_capture_with_bindings(
+        &mut self,
+        result: Result<ScopedRunResult>,
+        bindings: &[DeviceIoBinding],
+    ) -> Result<DeviceGraphCaptureResult> {
+        if let Err(error @ RuntimeError::DeviceGraphCleanupFailed { .. }) = result {
+            return Err(error);
+        }
         self.release_workspaces()?;
         match result? {
             ScopedRunResult::Executed(outputs) => {
@@ -1988,27 +2007,22 @@ impl Executor {
                         }
                     }
                 }
-                let token = self.cap().device_graph_token.ok_or_else(|| {
-                    RuntimeError::Internal(
+                if self.cap().device_graph_token.is_none() {
+                    return Err(RuntimeError::Internal(
                         "device graph capture completed without an installation token".into(),
-                    )
-                })?;
+                    ));
+                }
                 let requirement = match self.provider_artifacts.captured_requirement() {
                     Ok(requirement) => requirement,
                     Err(error) => {
                         return match self.reset_device_graph() {
                             Ok(_) => Err(error),
-                            Err(reset) => Err(RuntimeError::Internal(format!(
-                                "device graph capture could not retain provider artifacts: {error}; resetting the incomplete capture also failed: {reset}"
-                            ))),
+                            Err(reset) => {
+                                Err(RuntimeError::device_graph_cleanup_failed(error, reset))
+                            }
                         };
                     }
                 };
-                for binding in bindings.iter_mut() {
-                    // SAFETY: this installation token belongs to the graph just
-                    // captured against these bindings.
-                    unsafe { binding.set_device_graph_token(token) };
-                }
                 self.cap_mut().provider_artifact_requirement = Some(requirement);
                 self.cap_mut().device_graph_signature = Some(Self::binding_signature(bindings));
                 Ok(DeviceGraphCaptureResult::Captured(tensors))
