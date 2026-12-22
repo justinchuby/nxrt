@@ -1,11 +1,9 @@
 //! `MatMul`: numpy-style matrix multiplication for floating-point tensors,
-//! including batched and broadcast leading dimensions and 1-D vector operands
-//! (`docs/architecture/ORT2.md` §4.4).
+//! including batched and broadcast leading dimensions and 1-D vector operands.
 //!
 //! ## Perf seam (Phase-1.5)
 //!
-//! The 2-D tile GEMM ([`gemm_with_backend`]) consumes an explicitly resolved [`CpuBackend`]
-//! (`docs/architecture/ORT2.md` §25.2):
+//! The 2-D tile GEMM ([`gemm_with_backend`]) consumes an explicitly resolved [`CpuBackend`]:
 //!
 //! * **Generic** (default fallback, always compiled, offline): a blocked,
 //!   register-tiled, rayon-parallelized pure-Rust f32 GEMM ([`gemm_generic`]).
