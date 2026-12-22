@@ -13,7 +13,7 @@ use crate::{
         RmsNorm, RoutedMlp, RoutedWithShared, RouterScore, Routing, SlidingWindowMask, Softcap,
         WindowInputs, XIeluAlpha, XIeluMlp,
     },
-    state::KvSpec,
+    state::{KvCache, KvSpec},
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
 use std::{
@@ -2031,6 +2031,19 @@ pub(crate) fn causal_attention(
     cache: KvValues,
     options: CausalAttentionOptions<'_>,
 ) -> Result<(Value, KvValues)> {
+    let (context, cache) =
+        causal_attention_with_cache(op, query, key, value, DenseCache::Tensors(cache), options)?;
+    Ok((context, cache.into_tensors()?))
+}
+
+fn causal_attention_with_cache(
+    op: &mut OpBuilder<'_>,
+    query: Value,
+    key: Value,
+    value: Value,
+    cache: DenseCache,
+    options: CausalAttentionOptions<'_>,
+) -> Result<(Value, DenseCache)> {
     let CausalAttentionOptions {
         query_heads,
         kv_heads,
@@ -2039,7 +2052,6 @@ pub(crate) fn causal_attention(
         sinks,
         mask,
     } = options;
-    let (past_key, past_value) = (cache.key, cache.value);
     let (query, scale) = op.attention_scale(query, scale)?;
     let (window, left_window_size, is_causal) = match mask {
         CausalAttentionMask::AppendOrder { mask, window } => {
@@ -2086,7 +2098,7 @@ pub(crate) fn causal_attention(
                 op,
                 WindowInputs {
                     query: query.clone(),
-                    past_key: past_key.clone(),
+                    past_key: cache.operands()[0].clone(),
                 },
             )?),
             None,
@@ -2107,41 +2119,36 @@ pub(crate) fn causal_attention(
     if let Some(cap) = softcap {
         attributes.push(("softcap", Attribute::Float(cap)));
     }
-    let output_count = if sinks.is_some() {
+    if sinks.is_some() {
         // qk_matmul_output_mode = 2 yields post-mask, post-softcap logits [B, H_q, T_q, T_kv]
         // so attention sinks apply the exact identity:
         //   O_sink = sigmoid(logsumexp(scores, -1) - sink_h) * O_no_sink
         attributes.push(("qk_matmul_output_mode", Attribute::Int(2)));
-        4
-    } else {
-        3
+    }
+    let qkv = [&query, &key, &value];
+    let (mut context, cache, scores) = match cache {
+        DenseCache::Append(past) => {
+            let (context, next, scores) =
+                op.kv_append_attention(&past, qkv, window.as_ref(), &attributes, sinks.is_some())?;
+            (context, DenseCache::Append(next), scores)
+        }
+        DenseCache::Tensors(past) => {
+            let (context, [key, value], scores) = op.attention_with_past(
+                qkv,
+                [&past.key, &past.value],
+                window.as_ref(),
+                &attributes,
+                sinks.is_some(),
+            )?;
+            (
+                context,
+                DenseCache::Tensors(KvValues { key, value }),
+                scores,
+            )
+        }
     };
-    let mut attended = op
-        .onnx_multi(
-            "Attention",
-            output_count,
-            &[
-                Input::Value(&query),
-                Input::Value(&key),
-                Input::Value(&value),
-                window.as_ref().map_or(Input::Missing, Input::Value),
-                Input::Value(&past_key),
-                Input::Value(&past_value),
-            ],
-            &attributes,
-        )?
-        .into_iter();
-    let mut context = attended
-        .next()
-        .ok_or_else(|| invalid("attention", "canonical operator omitted context"))?;
-    let key = attended
-        .next()
-        .ok_or_else(|| invalid("attention", "canonical operator omitted present key"))?;
-    let value = attended
-        .next()
-        .ok_or_else(|| invalid("attention", "canonical operator omitted present value"))?;
     if let Some(sinks) = sinks {
-        let scores = attended.next().ok_or_else(|| {
+        let scores = scores.ok_or_else(|| {
             invalid(
                 "attention",
                 "canonical operator omitted qk scores for sinks",
@@ -2162,7 +2169,7 @@ pub(crate) fn causal_attention(
         context = op.reshape_to(&gated, &[0, 0, -1])?;
     }
 
-    Ok((context, KvValues { key, value }))
+    Ok((context, cache))
 }
 fn apply_gain(op: &mut OpBuilder<'_>, value: Value, gain: f32) -> Result<Value> {
     if gain == 1. {
@@ -2270,6 +2277,31 @@ pub struct KvValues {
     pub key: Value,
     pub value: Value,
 }
+enum DenseCache {
+    Append(KvCache),
+    Tensors(KvValues),
+}
+impl DenseCache {
+    fn operands(&self) -> [&Value; 2] {
+        match self {
+            Self::Append(cache) => {
+                let [key, value] = cache.operands();
+                [key, value]
+            }
+            Self::Tensors(cache) => [&cache.key, &cache.value],
+        }
+    }
+
+    fn into_tensors(self) -> Result<KvValues> {
+        match self {
+            Self::Tensors(values) => Ok(values),
+            Self::Append(_) => Err(invalid(
+                "cache participant",
+                "a declared append successor cannot be returned as an external tensor pair; bind it to its original declaration",
+            )),
+        }
+    }
+}
 /// One real graph-owned position-history tensor, never reconstructed from length.
 #[derive(Clone)]
 pub struct PositionHistory {
@@ -2291,7 +2323,7 @@ impl PositionHistory {
     pub fn value(&self) -> &Value {
         &self.value
     }
-    fn validate(&self, op: &OpBuilder<'_>, positions: &Value, caches: &[KvValues]) -> Result<()> {
+    fn validate(&self, op: &OpBuilder<'_>, positions: &Value, caches: &[DenseCache]) -> Result<()> {
         let history = op
             .type_info(&self.value)?
             .ok_or_else(|| invalid("position history", "missing declared type"))?;
@@ -2313,7 +2345,7 @@ impl PositionHistory {
             ));
         }
         for (index, cache) in caches.iter().enumerate() {
-            for (role, value) in [("key", &cache.key), ("value", &cache.value)] {
+            for (role, value) in ["key", "value"].into_iter().zip(cache.operands()) {
                 let info = op.type_info(value)?.ok_or_else(|| {
                     invalid(
                         "position history",
@@ -2349,17 +2381,29 @@ pub struct DenseOutputs {
     pub caches: Vec<KvValues>,
     pub position_history: Option<PositionHistory>,
 }
+struct ForwardInputs {
+    embeddings: Value,
+    positions: Value,
+    caches: Vec<DenseCache>,
+    position_history: Option<PositionHistory>,
+}
+struct ForwardOutputs {
+    logits: Value,
+    hidden: Value,
+    caches: Vec<DenseCache>,
+    position_history: Option<PositionHistory>,
+}
 struct BlockInputs {
     hidden: Value,
     positions: Value,
-    cache: Option<KvValues>,
+    cache: Option<DenseCache>,
     position_history: Option<Value>,
     attention_mask: Option<Value>,
     fixed_write: Option<Value>,
 }
 struct BlockOutputs {
     hidden: Value,
-    cache: Option<KvValues>,
+    cache: Option<DenseCache>,
 }
 #[derive(Clone)]
 struct RotarySpec {
@@ -2471,7 +2515,7 @@ impl CausalBlock {
         input: BlockInputs,
         rotary: Option<&Rotary>,
         need_branch: bool,
-    ) -> Result<(Option<Value>, Value, KvValues)> {
+    ) -> Result<(Option<Value>, Value, DenseCache)> {
         let normalized = match &self.attention_norm {
             Some(norm) => op.with_scope("input_layernorm", |op| {
                 norm.forward(op, input.hidden.clone())
@@ -2561,9 +2605,16 @@ impl CausalBlock {
                 };
                 let mask = input.attention_mask.as_ref()
                     .ok_or_else(|| invalid("fixed KV", "missing causal mask"))?;
-                geometry.forward(op, crate::nn::ProjectionValues { query, key, value }, write, mask, cache)?
+                let (context, cache) = geometry.forward(
+                    op,
+                    crate::nn::ProjectionValues { query, key, value },
+                    write,
+                    mask,
+                    cache.into_tensors()?,
+                )?;
+                (context, DenseCache::Tensors(cache))
             } else {
-                causal_attention(
+                causal_attention_with_cache(
                     op,
                     query,
                     key,
@@ -3359,18 +3410,40 @@ impl DenseForward<'_> {
         input: DenseInputs,
         logits_indices: Option<&Value>,
     ) -> Result<DenseOutputs> {
-        self.forward_with_inputs(op, input, logits_indices, None, None, &mut Vec::new())
+        let output = self.forward_with_inputs(
+            op,
+            ForwardInputs {
+                embeddings: input.embeddings,
+                positions: input.positions,
+                caches: input.caches.into_iter().map(DenseCache::Tensors).collect(),
+                position_history: input.position_history,
+            },
+            logits_indices,
+            None,
+            None,
+            &mut Vec::new(),
+        )?;
+        Ok(DenseOutputs {
+            logits: output.logits,
+            hidden: output.hidden,
+            caches: output
+                .caches
+                .into_iter()
+                .map(DenseCache::into_tensors)
+                .collect::<Result<_>>()?,
+            position_history: output.position_history,
+        })
     }
 
     fn forward_with_inputs(
         &self,
         op: &mut OpBuilder<'_>,
-        input: DenseInputs,
+        input: ForwardInputs,
         logits_indices: Option<&Value>,
         attention_mask: Option<&Value>,
         fixed_capacity: Option<usize>,
         residuals: &mut Vec<Value>,
-    ) -> Result<DenseOutputs> {
+    ) -> Result<ForwardOutputs> {
         let decoder = self.decoder;
         let embedding_dtype=op.type_info(&input.embeddings)?.ok_or_else(||invalid("embedding dtype","dense computation requires declared Float32 embeddings before graph construction"))?.dtype;
         if embedding_dtype != DataType::Float32 {
@@ -3404,8 +3477,9 @@ impl DenseForward<'_> {
             position.validate_ids(op, &input.positions)?;
         }
         for cache in &input.caches {
-            op.type_info(&cache.key)?;
-            op.type_info(&cache.value)?;
+            for value in cache.operands() {
+                op.type_info(value)?;
+            }
         }
         require(
             "cache participants",
@@ -3549,7 +3623,7 @@ impl DenseForward<'_> {
                 None => Ok(logits),
             }
         })?;
-        Ok(DenseOutputs {
+        Ok(ForwardOutputs {
             logits,
             hidden,
             caches,
@@ -3741,14 +3815,19 @@ impl CausalLMTask {
             } else {
                 graph.decoder_kv_input(&name, i, shape, past, bounded_append)?
             };
-            let [key, value] = cache.operands().clone();
-            caches.push(KvValues { key, value });
+            let input = if bounded_append {
+                DenseCache::Append(cache.clone())
+            } else {
+                let [key, value] = cache.operands().clone();
+                DenseCache::Tensors(KvValues { key, value })
+            };
+            caches.push(input);
             cache_states.push(cache);
         }
         let mut residuals = Vec::new();
         let result = lowered.forward_with_inputs(
             &mut graph.ops(),
-            DenseInputs {
+            ForwardInputs {
                 embeddings: input,
                 positions,
                 caches,
@@ -3772,7 +3851,18 @@ impl CausalLMTask {
             ));
         }
         for (state, cache) in cache_states.iter().zip(result.caches) {
-            graph.bind_causal_kv(state, cache.key, cache.value)?;
+            match cache {
+                DenseCache::Append(next) => graph.kv_output(state, &next)?,
+                DenseCache::Tensors(values) if !bounded_append => {
+                    graph.bind_causal_kv(state, values.key, values.value)?;
+                }
+                DenseCache::Tensors(_) => {
+                    return Err(invalid(
+                        "cache participants",
+                        "bounded append attention must return the typed successor from its actual Attention operation",
+                    ));
+                }
+            }
         }
         if let Some(state) = &history_state {
             let history = result.position_history.ok_or_else(||invalid("position history","position-ordered task lost its actual output; retain the same declared history participant"))?;
@@ -4221,6 +4311,24 @@ mod tests {
             let attention = graph.node(graph.value(present).producer().expect("cache producer"));
             assert_eq!(attention.op_type, "Attention");
             assert_eq!(attention.outputs()[output_slot], Some(present));
+            let mask = attention.inputs()[3].expect("external mask is an Attention operand");
+            let unsqueeze = graph.node(graph.value(mask).producer().expect("broadcast mask"));
+            assert_eq!(unsqueeze.op_type, "Unsqueeze");
+            let cast = unsqueeze.inputs()[0].expect("cast mask");
+            let cast = graph.node(graph.value(cast).producer().expect("mask cast node"));
+            assert_eq!(cast.op_type, "Cast");
+            assert_eq!(
+                graph
+                    .value(cast.inputs()[0].expect("public mask port"))
+                    .name
+                    .as_deref(),
+                Some("visible")
+            );
+            assert!(matches!(
+                attention.attr("is_causal"),
+                Some(Attribute::Int(1))
+            ));
+            assert!(attention.attr("left_window_size").is_none());
             let past = graph.value(attention.inputs()[input_slot].expect("corresponding past"));
             assert_eq!(past.name.as_deref(), Some(port.input.as_str()));
             assert_eq!(past.dtype(), DataType::Float32);
@@ -4230,6 +4338,21 @@ mod tests {
         let windowed = build(windowed)?;
         let group = &windowed.decoder.state_groups[0];
         assert!(group.update.is_none());
+        let (_, attention) = windowed
+            .graph
+            .nodes()
+            .iter()
+            .find(|(_, node)| node.op_type == "Attention")
+            .expect("windowed Attention");
+        assert!(attention.inputs()[3].is_some());
+        assert!(matches!(
+            attention.attr("is_causal"),
+            Some(Attribute::Int(1))
+        ));
+        assert!(matches!(
+            attention.attr("left_window_size"),
+            Some(Attribute::Int(7))
+        ));
         assert!(
             group
                 .ports

@@ -626,6 +626,125 @@ fn tensor_arg(name: &str, value: &str) -> Value {
     json!({"name":name,"arg":{"as_tensor":{"name":value}},"kind":1})
 }
 
+#[test]
+fn shared_activations_preserve_raw_onnx_and_native_results() {
+    use nxrt_mobius::{
+        builder::{GraphBuilder, Limits, Module},
+        nn::Activation,
+    };
+
+    let options = ImportOptions {
+        optimize: false,
+        ..ImportOptions::default()
+    };
+    let fixture = |target, approximation: Option<&str>, dtype| {
+        let mut args = vec![tensor_arg("self", "x")];
+        if let Some(approximation) = approximation {
+            args.push(json!({
+                "name":"approximate", "arg":{"as_string":approximation}, "kind":2
+            }));
+        }
+        single_node_fixture(
+            target,
+            &args,
+            &[("x", dense_meta(dtype, &[4]))],
+            dense_meta(7, &[4]),
+        )
+    };
+    let input = Tensor::from_f32(&[4], &[-2.5, -1.0, 0.5, 2.0]).unwrap();
+    for (target, approximation, activation, op_type, expected) in [
+        (
+            "torch.ops.aten.silu.default",
+            None,
+            Activation::Silu,
+            "Swish",
+            [-0.18964545, -0.26894142, 0.31122968, 1.7615942],
+        ),
+        (
+            "torch.ops.aten.gelu.default",
+            None,
+            Activation::GeluErf,
+            "Gelu",
+            [-0.01552416, -0.15865526, 0.34573123, 1.9544997],
+        ),
+        (
+            "torch.ops.aten.gelu.default",
+            Some("tanh"),
+            Activation::GeluTanh,
+            "Gelu",
+            [-0.01508427, -0.15880801, 0.345714, 1.9545977],
+        ),
+    ] {
+        let imported = import_pt2_bytes(&fixture(target, approximation, 7), &options).unwrap();
+        let mut graph = GraphBuilder::new(Limits {
+            max_nodes: 4,
+            max_inline_bytes: 0,
+        });
+        let x = graph
+            .input("x", DataType::Float32, nxrt_ir::static_shape([4]))
+            .unwrap();
+        let out = activation.forward(&mut graph.ops(), x).unwrap();
+        graph.output("out", &out).unwrap();
+        let graph = graph.finish().unwrap();
+        for g in [&imported.graph, &graph] {
+            let node = g
+                .nodes()
+                .values()
+                .find(|node| node.op_type == op_type)
+                .unwrap();
+            assert!(node.is_default_domain());
+            assert_eq!(g.effective_opset(node), Some(29));
+            if op_type == "Swish" {
+                assert_eq!(node.attributes["alpha"].as_float(), Some(1.0));
+            } else {
+                assert_eq!(
+                    node.attributes["approximate"].as_str(),
+                    Some(approximation.unwrap_or("none"))
+                );
+            }
+        }
+        let mut authored = InferenceSession::builder()
+            .model_graph(graph, std::sync::Arc::new(nxrt_loader::WeightStore::new()))
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let a = authored.run(&[("x", &input)]).unwrap();
+        let b = native_cpu_session(imported).run(&[("x", &input)]).unwrap();
+        for outputs in [&a, &b] {
+            let [value] = outputs.as_slice() else {
+                panic!("expected exactly one activation output");
+            };
+            assert_eq!(value.shape, [4]);
+            assert_eq!(value.dtype, DataType::Float32);
+            assert_close(&value.to_vec_f32(), &expected, 1e-6);
+        }
+        assert_eq!(a[0].as_bytes(), b[0].as_bytes());
+    }
+
+    let error = import_pt2_bytes(
+        &fixture("torch.ops.aten.gelu.default", Some("unsupported"), 7),
+        &options,
+    )
+    .err()
+    .expect("reject an unsupported approximation");
+    assert!(
+        error
+            .to_string()
+            .contains("GELU approximate=\"unsupported\"")
+    );
+
+    let imported =
+        import_pt2_bytes(&fixture("torch.ops.aten.silu.default", None, 5), &options).unwrap();
+    let input = Tensor::from_i64(&[4], &[-2, -1, 0, 2]).unwrap();
+    let outputs = native_cpu_session(imported).run(&[("x", &input)]).unwrap();
+    assert_eq!(outputs[0].dtype, DataType::Float32);
+    assert_close(
+        &outputs[0].to_vec_f32(),
+        &[-0.23840584, -0.26894142, 0.0, 1.7615942],
+        1e-6,
+    );
+}
+
 fn f16_input(shape: &[usize], values: &[f32]) -> Tensor {
     let bytes: Vec<_> = values
         .iter()

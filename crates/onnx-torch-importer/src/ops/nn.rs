@@ -4,7 +4,10 @@
 use std::borrow::Cow;
 
 use nxrt_ir::{Attribute, DataType, ValueId};
-use nxrt_mobius::functional::{self, LinearOps, WeightOrientation};
+use nxrt_mobius::{
+    builder::Operator,
+    functional::{self, ActivationOps, GeluApproximation, LinearOps, WeightOrientation},
+};
 use nxrt_shape_inference::TypeInfo;
 
 use super::{DispatchOutcome, LoweringCtx};
@@ -91,18 +94,20 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         }
         "aten.gelu.default" => {
             let x = ctx.tensor_arg("self", 0)?;
-            let approx = ctx.opt_str_arg("approximate", 1)?.unwrap_or("none");
-            let dt = ctx.builder.dtype(x);
-            let out = ctx.builder.emit1(
-                "Gelu",
-                vec![Some(x)],
-                dt,
-                vec![("approximate", Attribute::String(approx.as_bytes().to_vec()))],
-            );
+            let approximation = match ctx.opt_str_arg("approximate", 1)?.unwrap_or("none") {
+                "none" => GeluApproximation::Erf,
+                "tanh" => GeluApproximation::Tanh,
+                other => {
+                    return Err(ctx.err(format!(
+                        "GELU approximate={other:?} is unsupported; export with \"none\" or \"tanh\""
+                    )));
+                }
+            };
+            let out = functional::gelu(ctx.builder, &x, approximation)
+                .map_err(|error| ctx.err(error.to_string()))?;
             Ok(vec![out])
         }
         "aten.silu.default" => {
-            // Native opset 24+ Swish(alpha=1.0) == SiLU.
             let x = ctx.tensor_arg("self", 0)?;
             let dt = ctx.builder.dtype(x);
             let xf = if dt.is_float() {
@@ -110,13 +115,8 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             } else {
                 ctx.builder.cast(x, DataType::Float32)
             };
-            let out_dt = ctx.builder.dtype(xf);
-            let out = ctx.builder.emit1(
-                "Swish",
-                vec![Some(xf)],
-                out_dt,
-                vec![("alpha", Attribute::Float(1.0))],
-            );
+            let out =
+                functional::silu(ctx.builder, &xf).map_err(|error| ctx.err(error.to_string()))?;
             Ok(vec![out])
         }
         "aten.sigmoid.default" => {
@@ -864,6 +864,35 @@ impl LinearOps for TorchLinear<'_, '_> {
 
     fn linear_add(&mut self, projection: &ValueId, bias: &ValueId) -> nxrt_mobius::Result<ValueId> {
         Ok(self.0.add(*projection, *bias))
+    }
+}
+
+impl ActivationOps for IrBuilder<'_> {
+    type Value = ValueId;
+
+    fn activation_dtype(&self, input: &ValueId) -> nxrt_mobius::Result<Option<DataType>> {
+        let value = self.graph.try_value(*input).ok_or_else(|| {
+            nxrt_mobius::MobiusError::InvalidArgument(format!(
+                "activation value {input:?} is not bound in the current graph; resolve it in the active source scope"
+            ))
+        })?;
+        Ok(value
+            .tensor_dtype()
+            .filter(|dtype| *dtype != DataType::Undefined))
+    }
+
+    fn emit_activation(
+        &mut self,
+        input: &ValueId,
+        operator: Operator<'_>,
+        attributes: &[(&str, Attribute)],
+    ) -> nxrt_mobius::Result<ValueId> {
+        Ok(self.emit1(
+            operator.name,
+            vec![Some(*input)],
+            self.dtype(*input),
+            attributes.to_vec(),
+        ))
     }
 }
 

@@ -143,6 +143,11 @@ states and KV values across prefill and cached decode. See
 [`python_dense_native.rs`](../../crates/onnx-gguf-importer/tests/python_dense_native.rs)
 (the same committed GGUF bytes as the Python oracle), and
 [`shared_dense_safetensors_native.rs`](../../crates/nxrt-mobius/tests/shared_dense_safetensors_native.rs).
+For bounded full-attention Dense token tasks, the opset-29 `Attention` node
+consumes the graph-local KV declaration and produces its typed successor at
+the present K/V ports. This does not change the ONNX graph or the cache ABI.
+Fixed-capacity, window/position-history, `inputs_embeds` task profiles and
+standalone forwards retain their existing cache paths.
 Qwen2 additionally has [split-half/bias Native tests](../../crates/onnx-gguf-importer/tests/qwen2_native.rs)
 and [same-GGUF Python provenance](../../crates/onnx-gguf-importer/tests/fixtures/QWEN2_PROVENANCE.md).
 Actual Python Mobius and independent NumPy agree on 15 logits/KV comparisons

@@ -5,6 +5,7 @@ use crate::{
     Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::ComponentArtifact,
+    functional,
     nn::{self, LayerNorm, Linear, Mlp, RmsNorm},
     state::StateNames,
 };
@@ -147,7 +148,7 @@ impl CausalAudio {
             if let Some(pointwise) = &stage.pointwise {
                 x = pointwise.conv(&mut op, x, 1)?;
             }
-            x = op.unary("Swish", &x)?;
+            x = functional::silu(&mut op, &x)?;
         }
         // The source projection validates channels * frequency. Only the
         // time extent varies between streamed chunks.
