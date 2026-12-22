@@ -32,6 +32,10 @@ struct Config {
     rotary: Option<bool>,
     #[serde(default, deserialize_with = "rotary_dim")]
     rotary_dim: Option<Option<usize>>,
+    multi_query: Option<bool>,
+    num_key_value_heads: Option<usize>,
+    attention_softmax_in_fp32: Option<bool>,
+    scale_attention_softmax_in_fp32: Option<bool>,
     vocab_size: usize,
     activation_function: Option<String>,
     layer_norm_epsilon: f32,
@@ -60,6 +64,8 @@ struct Config {
     _gradient_checkpointing: Option<IgnoredAny>,
     #[serde(rename = "resid_pdrop")]
     _resid_pdrop: Option<IgnoredAny>,
+    #[serde(rename = "runner_max_sequence_length")]
+    _runner_max_sequence_length: Option<IgnoredAny>,
     #[serde(rename = "summary_activation")]
     _summary_activation: Option<IgnoredAny>,
     #[serde(rename = "summary_first_dropout")]
@@ -90,6 +96,7 @@ fn rotary_dim<'de, D: serde::Deserializer<'de>>(
 enum Family {
     Gpt2,
     GptJ,
+    BigCode,
 }
 
 pub(crate) fn prepare_gpt2(bytes: &[u8]) -> Result<PreparedDecoder> {
@@ -100,10 +107,15 @@ pub(crate) fn prepare_gptj(bytes: &[u8]) -> Result<PreparedDecoder> {
     prepare(bytes, Family::GptJ)
 }
 
+pub(crate) fn prepare_bigcode(bytes: &[u8]) -> Result<PreparedDecoder> {
+    prepare(bytes, Family::BigCode)
+}
+
 fn prepare(bytes: &[u8], family: Family) -> Result<PreparedDecoder> {
     let (name, class) = match family {
         Family::Gpt2 => ("GPT-2", "GPT2LMHeadModel"),
         Family::GptJ => ("GPT-J", "GPTJForCausalLM"),
+        Family::BigCode => ("GPTBigCode", "GPTBigCodeForCausalLM"),
     };
     let config: Config = serde_json::from_slice(bytes).with_context(|| {
         format!("read {name} config.json; supply the original data-only {class} config")
@@ -141,7 +153,7 @@ fn prepare(bytes: &[u8], family: Family) -> Result<PreparedDecoder> {
     );
     ensure!(
         config.n_embd.is_multiple_of(config.n_head),
-        "{name} n_embd={} must be divisible by n_head={}; restore the original MHA dimensions",
+        "{name} n_embd={} must be divisible by n_head={}; restore the original attention dimensions",
         config.n_embd,
         config.n_head
     );
@@ -179,11 +191,40 @@ fn prepare(bytes: &[u8], family: Family) -> Result<PreparedDecoder> {
         ),
     };
     let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
+    let kv_heads = if family == Family::BigCode {
+        let kv_heads = if config.multi_query.unwrap_or(true) {
+            1
+        } else {
+            config.n_head
+        };
+        ensure!(
+            config
+                .num_key_value_heads
+                .is_none_or(|heads| heads == kv_heads),
+            "GPTBigCode num_key_value_heads={:?} disagrees with multi_query and n_head; expected {kv_heads}",
+            config.num_key_value_heads
+        );
+        ensure!(
+            config.attention_softmax_in_fp32 != Some(false)
+                && config.scale_attention_softmax_in_fp32 != Some(false),
+            "GPTBigCode import uses Float32 attention; restore the original Float32 softmax and scaling options"
+        );
+        kv_heads
+    } else {
+        ensure!(
+            config.multi_query.is_none()
+                && config.num_key_value_heads.is_none()
+                && config.attention_softmax_in_fp32.is_none()
+                && config.scale_attention_softmax_in_fp32.is_none(),
+            "{name} does not accept GPTBigCode multi-query or softmax options; restore its original checkpoint config"
+        );
+        config.n_head
+    };
     let (position, residual) = match family {
-        Family::Gpt2 => {
+        Family::Gpt2 | Family::BigCode => {
             ensure!(
                 config.rotary != Some(true) && config.rotary_dim.is_none(),
-                "GPT-2 uses learned positions; restore a GPT2LMHeadModel config without rotary dimensions"
+                "{name} uses learned positions; restore a {class} config without rotary dimensions"
             );
             (Position::Learned, ResidualKind::Sequential)
         }
@@ -208,13 +249,14 @@ fn prepare(bytes: &[u8], family: Family) -> Result<PreparedDecoder> {
         family: name,
         hidden: config.n_embd,
         heads: config.n_head,
+        kv_heads,
         layers: config.n_layer,
         positions: config.n_positions,
         vocab: config.vocab_size,
         inner,
         epsilon: config.layer_norm_epsilon,
         activation,
-        tied: config.tie_word_embeddings.unwrap_or(family == Family::Gpt2),
+        tied: config.tie_word_embeddings.unwrap_or(family != Family::GptJ),
         head_bias: family == Family::GptJ,
         position,
         residual,
@@ -235,6 +277,42 @@ fn prepare(bytes: &[u8], family: Family) -> Result<PreparedDecoder> {
                     output: roles.linear(&format!("{attn}.out_proj"), hidden, hidden, false)?,
                     up: roles.linear(&format!("{stem}.mlp.fc_in"), inner, hidden, true)?,
                     down: roles.linear(&format!("{stem}.mlp.fc_out"), hidden, inner, true)?,
+                    window: None,
+                })
+            })
+        }));
+    }
+    if family == Family::BigCode {
+        let mqa = config.multi_query.unwrap_or(true);
+        let hidden = decoder.hidden;
+        let width = hidden / decoder.heads;
+        let kv_width = decoder.kv_heads * width;
+        let fused = kv_width.checked_mul(2).and_then(|n| hidden.checked_add(n))
+            .filter(|&n| i64::try_from(n).is_ok())
+            .context("GPTBigCode fused QKV width exceeds ONNX Int64; restore the original projection dimensions")?;
+        return Ok(Box::new(move |source| {
+            decoder.bind(dtype, source, |roles, stem, _| {
+                let attn = format!("{stem}.attn");
+                omit_legacy_attention_buffers(roles, &attn, decoder.positions)?;
+                let projection = roles.linear(&format!("{attn}.c_attn"), fused, hidden, true)?;
+                let qkv = if mqa {
+                    QkvWeights::Fused {
+                        projection,
+                        widths: [hidden, kv_width, kv_width],
+                        output_biases: None,
+                    }
+                } else {
+                    QkvWeights::Grouped {
+                        projection,
+                        groups: decoder.heads,
+                        widths: [width; 3],
+                    }
+                };
+                Ok(Projections {
+                    qkv,
+                    output: roles.linear(&format!("{attn}.c_proj"), hidden, hidden, true)?,
+                    up: roles.linear(&format!("{stem}.mlp.c_fc"), inner, hidden, true)?,
+                    down: roles.linear(&format!("{stem}.mlp.c_proj"), hidden, inner, true)?,
                     window: None,
                 })
             })

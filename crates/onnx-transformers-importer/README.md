@@ -2,7 +2,8 @@
 
 Build a portable ONNX opset-29 decoder from a **local** Transformers
 `Exaone4ForCausalLM`, `GemmaForCausalLM`, `Gemma2ForCausalLM`, `Gemma3ForCausalLM`,
-`GPT2LMHeadModel`, `GPTJForCausalLM`, `GPTNeoForCausalLM`, `GPTNeoXForCausalLM` (including Pythia),
+`GPT2LMHeadModel`, `GPTBigCodeForCausalLM`, `GPTJForCausalLM`, `GPTNeoForCausalLM`,
+`GPTNeoXForCausalLM` (including Pythia),
 `GraniteForCausalLM`, `LlamaForCausalLM`,
 `MistralForCausalLM`, `MixtralForCausalLM`,
 `OlmoForCausalLM`, `Olmo2ForCausalLM`, `PhiForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
@@ -29,6 +30,11 @@ remain mapped in their original order and use `Gemm` without transposing the
 weight. Both bare and `transformer.` tensor namespaces are supported. Standard
 causal masking replaces legacy serialized mask buffers. Cross-attention,
 layer-index scaling, and reordered upcast attention are not admitted.
+
+GPTBigCode (SantaCoder and original StarCoder) uses learned positions and
+output-major fused QKV. Multi-query checkpoints store Q, K, and V
+contiguously, while multi-head checkpoints group Q/K/V by head. Both retain
+the original biased projections and run attention in Float32.
 
 GPT-Neo also uses learned positions and affine LayerNorm. It preserves
 separate bias-free Q/K/V projections and scale-1 attention. Local layers

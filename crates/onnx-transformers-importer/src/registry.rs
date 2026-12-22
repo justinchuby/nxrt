@@ -266,6 +266,7 @@ const CAUSAL_PREPARERS: &[(&str, CausalPrepare)] = &[
     ("gpt2", gpt::prepare_gpt2),
     ("gpt_neo", gpt_neo::prepare),
     ("gptj", gpt::prepare_gptj),
+    ("gpt_bigcode", gpt::prepare_bigcode),
     ("gpt_neox", gpt_neox::prepare),
 ];
 

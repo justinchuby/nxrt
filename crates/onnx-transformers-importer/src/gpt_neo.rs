@@ -180,6 +180,7 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedDecoder> {
         family: "GPT-Neo",
         hidden: config.hidden_size,
         heads: config.num_heads,
+        kv_heads: config.num_heads,
         layers: config.num_layers,
         positions: config.max_position_embeddings,
         vocab: config.vocab_size,

@@ -27,7 +27,7 @@ fn config() -> Value {
     })
 }
 
-fn fixture(prefix: &str, tied: bool) -> (Weights, Vec<SourceTensor>) {
+fn fixture(prefix: &str, tied: bool, kv_heads: usize) -> (Weights, Vec<SourceTensor>) {
     let mut weights = Weights::new();
     let mut tensors = Vec::new();
     let mut seed = 0xa39e98bdu32;
@@ -68,7 +68,7 @@ fn fixture(prefix: &str, tied: bool) -> (Weights, Vec<SourceTensor>) {
             write(format!("{stem}.{norm}.bias"), &[HIDDEN], None);
         }
         for (role, input, output) in [
-            ("attn.c_attn", HIDDEN, 3 * HIDDEN),
+            ("attn.c_attn", HIDDEN, HIDDEN + 2 * kv_heads * WIDTH),
             ("attn.c_proj", HIDDEN, HIDDEN),
             ("mlp.c_fc", HIDDEN, INNER),
             ("mlp.c_proj", INNER, HIDDEN),
@@ -124,7 +124,9 @@ fn reference(
     tied: bool,
     scale: f32,
     windows: [Option<usize>; LAYERS],
+    kv_heads: usize,
 ) -> BTreeMap<String, Vec<f32>> {
+    let kv_width = kv_heads * WIDTH;
     let mut x: Vec<Vec<f32>> = ids
         .iter()
         .zip(positions)
@@ -150,12 +152,12 @@ fn reference(
                 )
             })
             .collect::<Vec<_>>();
-        for (role, field) in [("key", 1), ("value", 2)] {
+        for (role, field) in [("key", HIDDEN), ("value", HIDDEN + kv_width)] {
             out.insert(
                 format!("present.{i}.{role}"),
-                (0..HEADS)
+                (0..kv_heads)
                     .flat_map(|h| {
-                        let offset = field * HIDDEN + h * WIDTH;
+                        let offset = field + h * WIDTH;
                         qkv.iter()
                             .flat_map(move |row| row[offset..offset + WIDTH].iter().copied())
                     })
@@ -166,24 +168,27 @@ fn reference(
             let mut context = [0.; HIDDEN];
             for h in 0..HEADS {
                 let off = h * WIDTH;
+                let kv_off = h / (HEADS / kv_heads) * WIDTH;
                 let first = width.map_or(0, |w| (t + 1).saturating_sub(w));
                 let window = &qkv[first..=t];
                 let scores: Vec<_> = window
                     .iter()
                     .map(|row| {
                         scale
-                            * (off..off + WIDTH)
-                                .map(|d| qkv[t][d] * row[HIDDEN + d])
+                            * (0..WIDTH)
+                                .map(|d| qkv[t][off + d] * row[HIDDEN + kv_off + d])
                                 .sum::<f32>()
                     })
                     .collect();
                 let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let sum: f32 = scores.iter().map(|v| (v - max).exp()).sum();
-                for d in off..off + WIDTH {
-                    context[d] = window
+                for d in 0..WIDTH {
+                    context[off + d] = window
                         .iter()
                         .zip(&scores)
-                        .map(|(row, s)| row[2 * HIDDEN + d] * ((s - max).exp() / sum))
+                        .map(|(row, s)| {
+                            row[HIDDEN + kv_width + kv_off + d] * ((s - max).exp() / sum)
+                        })
                         .sum();
                 }
             }
@@ -225,7 +230,7 @@ fn reference(
 fn gpt2_uses_original_conv1d_axes_and_learned_positions_with_cached_decode() {
     for (prefix, tied) in [("", true), ("transformer.", false)] {
         let root = tempfile::tempdir().unwrap();
-        let (w, tensors) = fixture(prefix, tied);
+        let (w, tensors) = fixture(prefix, tied, HEADS);
         let mut config = config();
         config["tie_word_embeddings"] = json!(tied);
         config["scale_attn_weights"] = json!(tied);
@@ -280,22 +285,30 @@ fn gpt2_uses_original_conv1d_axes_and_learned_positions_with_cached_decode() {
             assert_eq!((offset, len), (windows[&tensor.name].1, tensor.bytes.len()));
         }
         let scale = if tied { 1. / (WIDTH as f32).sqrt() } else { 1. };
-        let expected = reference(&w, &IDS, &POSITIONS, tied, scale, [None; LAYERS]);
-        let different_pos = reference(&w, &IDS, &[0, 1, 2, 3, 4], tied, scale, [None; LAYERS]);
+        let expected = reference(&w, &IDS, &POSITIONS, tied, scale, [None; LAYERS], HEADS);
+        let different_pos = reference(
+            &w,
+            &IDS,
+            &[0, 1, 2, 3, 4],
+            tied,
+            scale,
+            [None; LAYERS],
+            HEADS,
+        );
         assert!(
             expected["logits"]
                 .iter()
                 .zip(&different_pos["logits"])
                 .any(|(a, b)| (a - b).abs() > 0.01)
         );
-        assert_trace(imported, &expected);
+        assert_trace(imported, &expected, HEADS);
     }
 }
 
 #[test]
 fn gpt2_rejects_transposed_storage_and_unsupported_attention_modes() {
     let root = tempfile::tempdir().unwrap();
-    let (_, mut tensors) = fixture("", true);
+    let (_, mut tensors) = fixture("", true, HEADS);
     let mut config = config();
     let weight = tensors
         .iter_mut()
@@ -309,7 +322,11 @@ fn gpt2_rejects_transposed_storage_and_unsupported_attention_modes() {
     reject(root.path(), "scale_attn_by_inverse_layer_idx=true");
 }
 
-fn assert_trace(imported: ImportedCheckpoint, expected: &BTreeMap<String, Vec<f32>>) {
+fn assert_trace(
+    imported: ImportedCheckpoint,
+    expected: &BTreeMap<String, Vec<f32>>,
+    kv_heads: usize,
+) {
     for optimization in ["none", "all"] {
         let mut sess = session(
             imported.model.graph.clone(),
@@ -322,7 +339,7 @@ fn assert_trace(imported: ImportedCheckpoint, expected: &BTreeMap<String, Vec<f3
             for role in ["key", "value"] {
                 past.insert(
                     format!("past_key_values.{i}.{role}"),
-                    Tensor::zeros(DataType::Float32, vec![1, HEADS, 0, WIDTH]).unwrap(),
+                    Tensor::zeros(DataType::Float32, vec![1, kv_heads, 0, WIDTH]).unwrap(),
                 );
             }
         }
@@ -340,7 +357,7 @@ fn assert_trace(imported: ImportedCheckpoint, expected: &BTreeMap<String, Vec<f3
                         .chunks_exact(IDS.len() * WIDTH)
                         .flat_map(|head| head[..end * WIDTH].iter().copied())
                         .collect();
-                    assert_eq!(tensor.shape, [1, HEADS, end, WIDTH], "{name}");
+                    assert_eq!(tensor.shape, [1, kv_heads, end, WIDTH], "{name}");
                     near(&actual, &prefix, name);
                     past.insert(name.replacen("present.", "past_key_values.", 1), tensor);
                 } else {
@@ -366,7 +383,7 @@ fn neo_config() -> Value {
 #[test]
 fn gpt_neo_keeps_unscaled_attention_and_replays_its_local_cache() {
     let root = tempfile::tempdir().unwrap();
-    let (mut oracle, mut tensors) = fixture("transformer.", true);
+    let (mut oracle, mut tensors) = fixture("transformer.", true, HEADS);
     for i in 0..LAYERS {
         let stem = format!("h.{i}");
         let fused = format!("{stem}.attn.c_attn.weight");
@@ -463,8 +480,8 @@ fn gpt_neo_keeps_unscaled_attention_and_replays_its_local_cache() {
         assert!(imported.weights.external_mmap_provenance(weight).is_some());
     }
     let windows = [None, Some(2)];
-    let expected = reference(&oracle, &IDS, &POSITIONS, true, 1., windows);
-    let all_global = reference(&oracle, &IDS, &POSITIONS, true, 1., [None; LAYERS]);
+    let expected = reference(&oracle, &IDS, &POSITIONS, true, 1., windows, HEADS);
+    let all_global = reference(&oracle, &IDS, &POSITIONS, true, 1., [None; LAYERS], HEADS);
     let scaled = reference(
         &oracle,
         &IDS,
@@ -472,6 +489,7 @@ fn gpt_neo_keeps_unscaled_attention_and_replays_its_local_cache() {
         true,
         1. / (WIDTH as f32).sqrt(),
         windows,
+        HEADS,
     );
     for wrong in [all_global, scaled] {
         assert!(
@@ -481,7 +499,7 @@ fn gpt_neo_keeps_unscaled_attention_and_replays_its_local_cache() {
                 .any(|(a, b)| (a - b).abs() > 0.001)
         );
     }
-    assert_trace(imported, &expected);
+    assert_trace(imported, &expected, HEADS);
 }
 
 #[test]
@@ -505,4 +523,102 @@ fn gpt_neo_rejects_conflicting_or_unbounded_schedules() {
         write_config(root.path(), &config);
         reject(root.path(), message);
     }
+}
+
+#[test]
+fn bigcode_preserves_contiguous_mqa_and_grouped_mha_checkpoint_rows() {
+    for (multi_query, tied) in [(true, true), (false, false)] {
+        let root = tempfile::tempdir().unwrap();
+        let kv_heads = if multi_query { 1 } else { HEADS };
+        let (oracle, mut tensors) = fixture("transformer.", tied, kv_heads);
+        for tensor in &mut tensors {
+            let key = tensor
+                .name
+                .strip_prefix("transformer.")
+                .unwrap_or(&tensor.name);
+            if [
+                ".attn.c_attn.weight",
+                ".attn.c_proj.weight",
+                ".mlp.c_fc.weight",
+                ".mlp.c_proj.weight",
+            ]
+            .iter()
+            .any(|suffix| key.ends_with(suffix))
+            {
+                let (inputs, outputs) = (tensor.shape[0], tensor.shape[1]);
+                let matrix = &oracle[key];
+                let order = |row| {
+                    if multi_query || !key.ends_with(".attn.c_attn.weight") {
+                        row
+                    } else {
+                        grouped_to_contiguous_row(row)
+                    }
+                };
+                tensor.shape.swap(0, 1);
+                tensor.bytes = (0..outputs)
+                    .flat_map(|row| (0..inputs).map(move |col| matrix[col * outputs + order(row)]))
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect();
+            } else if !multi_query && key.ends_with(".attn.c_attn.bias") {
+                tensor.bytes = (0..3 * HIDDEN)
+                    .map(|row| oracle[key][grouped_to_contiguous_row(row)])
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect();
+            }
+        }
+        let mut config = config();
+        config["model_type"] = json!("gpt_bigcode");
+        config["architectures"] = json!(["GPTBigCodeForCausalLM"]);
+        config["multi_query"] = json!(multi_query);
+        config["num_key_value_heads"] = json!(kv_heads);
+        config["tie_word_embeddings"] = json!(tied);
+        config["runner_max_sequence_length"] = Value::Null;
+        config["attention_softmax_in_fp32"] = json!(true);
+        config["scale_attention_softmax_in_fp32"] = json!(true);
+        let windows = write_checkpoint(root.path(), &config, &tensors, !tied);
+        let admission = Arc::new(Admission::default());
+        let imported = super::import(root.path(), admission.clone());
+        super::assert_original(
+            &imported,
+            &tensors,
+            &windows,
+            &admission,
+            if tied { 1 } else { 2 },
+            tied,
+        );
+        let graph = &imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, n)| n.is_default_domain() && n.op_type != "RotaryEmbedding")
+        );
+        let actual: Vec<_> = graph
+            .nodes()
+            .iter()
+            .filter(|(_, n)| n.op_type == "Attention")
+            .map(|(_, n)| n.attr("kv_num_heads").and_then(Attribute::as_int))
+            .collect();
+        assert_eq!(actual, vec![Some(kv_heads as i64); LAYERS]);
+        let expected = reference(
+            &oracle,
+            &IDS,
+            &POSITIONS,
+            tied,
+            1. / (WIDTH as f32).sqrt(),
+            [None; LAYERS],
+            kv_heads,
+        );
+        assert_trace(imported, &expected, kv_heads);
+        config["num_key_value_heads"] = json!(kv_heads + 1);
+        write_config(root.path(), &config);
+        reject(root.path(), "num_key_value_heads");
+    }
+}
+
+fn grouped_to_contiguous_row(row: usize) -> usize {
+    let (head, within_head) = (row / (3 * WIDTH), row % (3 * WIDTH));
+    let (role, feature) = (within_head / WIDTH, within_head % WIDTH);
+    role * HIDDEN + head * WIDTH + feature
 }
