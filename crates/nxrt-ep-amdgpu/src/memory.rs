@@ -16,7 +16,7 @@ use nxrt_memory_governor::{
     ProcessMemoryManager, RegisteredMemoryHolder, ScopedMemoryBinding,
 };
 
-use crate::hip::{CopyKind, HipDevice};
+use crate::hip::{CopyFailure, CopyKind, HipDevice};
 
 const UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
 
@@ -253,14 +253,26 @@ impl GovernedMemory {
                         let destination = owner.as_ptr().as_ptr().wrapping_add(start).cast();
                         // SAFETY: checked parts bound this chunk in the new owning
                         // allocation. Staging is retained even if completion fails.
-                        unsafe {
-                            self.allocator.hip.copy(
+                        let copied = unsafe {
+                            self.allocator.hip.copy_with_completion(
                                 upload.staging.as_ptr().cast(), destination, chunk.len(), CopyKind::HostToDevice,
                             )
-                        }.map_err(|error| AllocationStepError::retained(format!(
-                            "sealed HIP upload at byte {start} failed: {error}; retain the arena and staging until completion is proven",
-                        )))?;
-                        upload.pending = false;
+                        };
+                        match copied {
+                            Ok(()) => upload.pending = false,
+                            Err(CopyFailure::Settled(error)) => {
+                                upload.pending = false;
+                                upload.staging = Vec::new();
+                                return Err(AllocationStepError::new(format!(
+                                    "sealed HIP upload at byte {start} failed: {error}",
+                                )));
+                            }
+                            Err(CopyFailure::CompletionUnknown(error)) => {
+                                return Err(AllocationStepError::retained(format!(
+                                    "sealed HIP upload at byte {start} did not complete: {error}; retain the arena and staging until completion is proven",
+                                )));
+                            }
+                        }
                     }
                 }
                 upload.staging = Vec::new();

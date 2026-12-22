@@ -125,24 +125,25 @@ fn check_governed_rocm_pointwise(with_weights: bool) -> Result<(), Box<dyn std::
 
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
-    let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
-    let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+    let len = if with_weights { (1 << 18) + 4 } else { 4 };
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([len]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([len]));
     graph.add_input(x);
     graph.add_output(y);
     if with_weights {
-        let bias = graph.create_named_value("bias", DataType::Float32, static_shape([4]));
-        let scale = graph.create_named_value("scale", DataType::Float32, static_shape([4]));
-        for (id, values) in [(bias, [1_f32; 4]), (scale, [2_f32; 4])] {
+        let bias = graph.create_named_value("bias", DataType::Float32, static_shape([1]));
+        let scale = graph.create_named_value("scale", DataType::Float32, static_shape([len]));
+        for (id, count, value) in [(bias, 1, 1_f32), (scale, len, 2_f32)] {
             graph.set_initializer(
                 id,
                 nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
                     DataType::Float32,
-                    vec![4],
-                    values.map(f32::to_le_bytes).concat(),
+                    vec![count],
+                    value.to_le_bytes().repeat(count),
                 ))),
             );
         }
-        let scaled = graph.create_value(DataType::Float32, static_shape([4]));
+        let scaled = graph.create_value(DataType::Float32, static_shape([len]));
         graph.insert_node(Node::new(
             NodeId(0),
             "Mul",
@@ -192,11 +193,12 @@ fn check_governed_rocm_pointwise(with_weights: bool) -> Result<(), Box<dyn std::
             "{error:#}"
         );
         assert_eq!(ledger.used(Tier::Device), 0);
-        ledger.set_limit(Tier::Device, 1024);
+        ledger.set_limit(Tier::Device, 16 << 20);
     }
     let session = build()?;
     assert_eq!(session.graph().inputs(), [x]);
     assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(session.graph().num_nodes(), 1);
     let artifact = session
         .graph()
         .nodes()
@@ -208,11 +210,14 @@ fn check_governed_rocm_pointwise(with_weights: bool) -> Result<(), Box<dyn std::
     let invocation = artifact
         .kernel()
         .prepare_device_invocation(&[PluginOutputDisposition::Host])?;
-    let bytes = [-3_f32, 2., -1., 5.].map(f32::to_ne_bytes).concat();
+    let bytes = [-3_f32, 2., -1., 5.]
+        .map(f32::to_ne_bytes)
+        .concat()
+        .repeat(len / 4);
     let weight_charge = ledger.used(Tier::Device);
     if with_weights {
         assert!(
-            weight_charge >= 32,
+            weight_charge >= (bytes.len() + 4) as u64,
             "both initializers must be charged before invocation"
         );
         assert!(invocation.upload_input(1, &bytes, None).is_err());
@@ -235,10 +240,13 @@ fn check_governed_rocm_pointwise(with_weights: bool) -> Result<(), Box<dyn std::
     } else {
         [3_f32, 2., 1., 5.]
     };
-    assert_eq!(result, &expected.map(f32::to_ne_bytes).concat());
+    assert_eq!(
+        result,
+        &expected.map(f32::to_ne_bytes).concat().repeat(len / 4)
+    );
     drop(input);
-    assert_eq!(ledger.used(Tier::Device), weight_charge);
     drop(invocation);
+    assert_eq!(ledger.used(Tier::Device), weight_charge);
     drop(session);
     assert_eq!(ledger.used(Tier::Device), 0);
     Ok(())
