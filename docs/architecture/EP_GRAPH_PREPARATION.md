@@ -131,11 +131,29 @@ moved basic folding into the same hook.
 | External plugin | No new C ABI dependency and no declared capability. The host hands every plugin the source graph and never converts on its behalf; a plugin that implements fewer versions converts privately, as Drift, ANE and MLX do. Source discovery preserves each returned region and its ordered boundary. Preserve the existing composite contract for dedicated fallback boundary passes. Keep fallback compute fusions after plugin claims. Never inherit the fallback's native optimization passes. |
 | Ordered and heterogeneous placement | Give each ordered probe an independent source candidate. A provider that cannot prepare its candidate reports `OptimizerError::RequiredRewrite` and the probe moves to the next provider. Priority assignment stops probing at the first supporting EP. Group assigned source nodes into convex partitions without rechecking EP eligibility. The selected partitions must cover each source node exactly once; their membership determines node ownership. Prepare each extracted partition with its IR, domain imports and ordered ports intact. |
 
-The configured CUDA Device plugin can privately lower a closed, static tensor
-region before leaf admission. Discovery and compile check the same boundary and
-run the lowered kernels through the existing partition runner. The provider
+The configured CUDA Device plugin can privately lower a closed tensor
+region before leaf admission. Ranked symbolic ports require caller-supplied
+extents, input-bound output symbols, and leaf kernels whose output shapes do
+not require tensor payloads. Discovery and compile check the same boundary
+and run the lowered kernels through the existing partition runner. The provider
 retains unchanged immutable source initializers and seals them together with
 conversion-introduced literals at compile time. Neither becomes a caller port.
+
+The configured AMD Device plugin can opt into host-governed HIP allocation
+for pointwise graphs. Immutable initializer payloads are sealed in governed
+device storage before compilation publishes an artifact. It can privately
+lower a closed legacy region containing `Unsqueeze` when conversion supplies
+inline axes. The HIP leaf checks shape from that immutable proof and does not
+read axes back at invocation. This profile does not admit graph-backed kernels.
+
+Rust source-region discovery checks members and ports against the same source
+graph without reordering them. Offers can overlap; only the selected cover
+must be disjoint, complete, and schedulable. Mixed execution checks its selected
+ports against source dependencies and graph outputs before ordering regions or
+planning transfers.
+Host plugin placement with CPU fallback applies its existing region cost
+threshold after discovery and before compilation. Declined offers do not
+allocate plugin execution artifacts; strict and staged Device policy is unchanged.
 
 `ExecutionProvider::optimize_graph` receives a private mutable graph and an
 IR pass context. The host calls it for every candidate at every optimization

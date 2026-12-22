@@ -781,6 +781,68 @@ fn selected_regions_must_cover_each_source_node_once() {
 }
 
 #[test]
+fn selected_regions_cannot_hide_cross_provider_edges() {
+    let graph = build_chain(&["Relu", "Abs"]);
+    let nodes = graph.topological_order().unwrap();
+    let boundary = graph.node(nodes[0]).output_values().next().unwrap();
+    let producer = Partition {
+        ep: EpId(0),
+        device: DeviceId::cpu(),
+        nodes: vec![nodes[0]],
+        inputs: graph.inputs().to_vec(),
+        outputs: vec![boundary],
+    };
+    let consumer = Partition {
+        ep: EpId(1),
+        device: DeviceId::new(DeviceType::Mlx, 0),
+        nodes: vec![nodes[1]],
+        inputs: vec![boundary],
+        outputs: graph.outputs().to_vec(),
+    };
+
+    let valid = plan_selected_regions(
+        graph.clone(),
+        false,
+        vec![consumer.clone(), producer.clone()],
+    )
+    .unwrap();
+    assert_eq!(valid.transfers.len(), 1);
+    assert_eq!(valid.transfers[0].value, boundary);
+    let omitted_input = Partition {
+        inputs: vec![],
+        ..consumer.clone()
+    };
+    let error = plan_selected_regions(graph.clone(), false, vec![producer.clone(), omitted_input])
+        .unwrap_err();
+    assert!(error.to_string().contains("missing from the input ports"));
+    let extra_input = Partition {
+        inputs: vec![boundary, graph.inputs()[0]],
+        ..consumer.clone()
+    };
+    let error = plan_selected_regions(graph.clone(), false, vec![producer.clone(), extra_input])
+        .unwrap_err();
+    assert!(error.to_string().contains("not read by this region"));
+    let omitted_graph_output = Partition {
+        outputs: vec![],
+        ..consumer.clone()
+    };
+    let error = plan_selected_regions(
+        graph.clone(),
+        false,
+        vec![producer.clone(), omitted_graph_output],
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("region #1 on EpId(1)"));
+    assert!(error.to_string().contains("missing from the output ports"));
+    let omitted_output = Partition {
+        outputs: vec![],
+        ..producer
+    };
+    let error = plan_selected_regions(graph, false, vec![omitted_output, consumer]).unwrap_err();
+    assert!(error.to_string().contains("missing from the output ports"));
+}
+
+#[test]
 fn pure_cpu_single_partition() {
     // Accelerator supports nothing; every node lands on the CPU EP as one
     // partition, with no cross-device transfers.
@@ -1343,6 +1405,14 @@ fn initializer_consumed_by_partition_and_returned_as_output_is_not_a_transfer() 
         plan.transfers.len(),
         1,
         "the initializer is attached to its partition, not planned as a transfer"
+    );
+    let mut missing_bias = plan.partitions.clone();
+    missing_bias[0].inputs.retain(|&id| id != bias);
+    let error = plan_selected_regions(graph.clone(), false, missing_bias).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("external value #{}", bias.0))
     );
     let mut executor = HeterogeneousExecutor::build(
         plan,

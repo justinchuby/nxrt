@@ -1625,6 +1625,7 @@ pub(crate) fn kv_cache_bytes_per_sequence(
                 DataType::Float16 => crate::kv_sizing::KvStorageType::Float16,
                 DataType::BFloat16 => crate::kv_sizing::KvStorageType::BFloat16,
                 DataType::Float8E4M3FN => crate::kv_sizing::KvStorageType::Float8E4M3Fn,
+                DataType::Uint8 => crate::kv_sizing::KvStorageType::PackedRows,
                 dtype => bail!("unsupported KV dtype {dtype:?} for '{}'", meta.name),
             },
             shape: meta

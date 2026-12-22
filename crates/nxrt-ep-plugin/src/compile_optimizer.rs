@@ -24,6 +24,12 @@ use crate::compute::ShapeInference;
 use crate::ep::{self, KernelRegistryEntry, OperatorExclusions};
 use crate::initializer_metadata::seed_metadata;
 
+#[derive(Clone, Copy)]
+struct GovernedRegion<'a> {
+    owned: &'a [ValueId],
+    symbolic: bool,
+}
+
 pub(crate) fn optimize<'a>(
     original: &'a Graph,
     metadata: &HashMap<String, Arc<nxrt_ir::TensorData>>,
@@ -31,16 +37,16 @@ pub(crate) fn optimize<'a>(
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
 ) -> Result<Cow<'a, Graph>, String> {
-    optimize_with_source_initializers(original, metadata, provider, entries, exclusions, &[])
+    optimize_routed(original, metadata, provider, entries, exclusions, None)
 }
 
-fn optimize_with_source_initializers<'a>(
+fn optimize_routed<'a>(
     original: &'a Graph,
     metadata: &HashMap<String, Arc<nxrt_ir::TensorData>>,
     provider: &dyn ExecutionProvider,
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
-    owned: &[ValueId],
+    governed: Option<GovernedRegion<'_>>,
 ) -> Result<Cow<'a, Graph>, String> {
     let mut graph = seed_metadata(original, metadata);
     let mut admitted = Cow::Borrowed(original);
@@ -63,8 +69,8 @@ fn optimize_with_source_initializers<'a>(
                 pass.name()
             )
         })?;
-        let admission = admit_with_source_initializers(
-            original, &candidate, provider, entries, exclusions, owned,
+        let admission = admit_partition(
+            original, &candidate, provider, entries, exclusions, governed,
         );
 
         if let Some(trace) = nxrt_tracer::global_context().filter(|trace| trace.is_enabled()) {
@@ -464,7 +470,7 @@ pub(super) fn device_initializer_rewrite(
     rewritten.validate().map_err(|errors| {
         format!("Device closed replacement produced invalid IR: {errors:?}; fix the EP rewrite")
     })?;
-    let admission = admit_routed(&rewritten, &slots, provider, entries, exclusions).and_then(|graph_kernels| {
+    let admission = admit_routed(&rewritten, &slots, provider, entries, exclusions, false).and_then(|graph_kernels| {
         for (id, node) in rewritten.nodes().iter() {
             if node.requires_runtime_artifact()
                 && (!rewritten.owns_required_runtime_artifact(node) || !graph_kernels.contains(&id))
@@ -720,8 +726,36 @@ fn excludes_source(
         || !ep::plugin_bitshift_is_admissible(node, graph, entries)
 }
 
-/// Admit a provider-lowered Device region using the ordinary routed runner.
-/// Only static regions with exact, unchanged ownership of source initializers.
+/// Check the ordinary Device runner's port contract. Return whether the
+/// region needs per-invocation shape resolution.
+fn device_region_symbolic_ports(source: &Graph) -> Option<bool> {
+    let shape = |id| {
+        let value = source.try_value(id)?;
+        value.tensor_dtype().filter(|dtype| dtype.bit_size() != 0)?;
+        let dims = value.tensor_shape()?;
+        (!dims.contains(&nxrt_ir::Dim::Static(0))).then_some(dims.as_slice())
+    };
+    let mut input_symbols = HashSet::new();
+    for &id in source.inputs() {
+        input_symbols.extend(shape(id)?.iter().filter_map(|dim| match *dim {
+            nxrt_ir::Dim::Symbolic(symbol) => Some(symbol),
+            nxrt_ir::Dim::Static(_) => None,
+        }));
+    }
+    for &id in source.outputs() {
+        for dim in shape(id)? {
+            if let nxrt_ir::Dim::Symbolic(symbol) = dim
+                && !input_symbols.contains(symbol)
+            {
+                return None;
+            }
+        }
+    }
+    Some(!input_symbols.is_empty())
+}
+
+/// Admit a provider-lowered Device region using the ordinary routed runner,
+/// with exact, unchanged ownership of source initializers.
 pub(super) fn lower_device_region(
     source: &Graph,
     owned: &[ValueId],
@@ -744,24 +778,13 @@ pub(super) fn lower_device_region(
             .inputs()
             .iter()
             .any(|&value| source.value(value).consumers().nodes().is_empty())
-        || source
-            .inputs()
-            .iter()
-            .chain(source.outputs())
-            .any(|&value| {
-                let value = source.value(value);
-                value
-                    .tensor_dtype()
-                    .is_none_or(|dtype| dtype.bit_size() == 0)
-                    || value.tensor_shape().is_none_or(|shape| {
-                        shape
-                            .iter()
-                            .any(|dim| dim.as_static().is_none_or(|n| n == 0))
-                    })
-            })
     {
         return None;
     }
+    let governed = Some(GovernedRegion {
+        owned,
+        symbolic: device_region_symbolic_ports(source)?,
+    });
 
     let result = provider
         .lower_closed_region(source)
@@ -774,8 +797,8 @@ pub(super) fn lower_device_region(
                 .validate()
                 .map_err(|errors| format!("invalid lowered IR: {errors:?}"))?;
             let candidate =
-                match optimize_with_source_initializers(
-                    &candidate, &HashMap::new(), provider, entries, exclusions, owned,
+                match optimize_routed(
+                    &candidate, &HashMap::new(), provider, entries, exclusions, governed,
                 )? {
                     Cow::Borrowed(_) => candidate,
                     Cow::Owned(optimized) => optimized,
@@ -785,7 +808,7 @@ pub(super) fn lower_device_region(
             }) {
                 return Err("the configured Device runner cannot bind empty private literals".into());
             }
-            admit_with_source_initializers(source, &candidate, provider, entries, exclusions, owned)?;
+            admit_partition(source, &candidate, provider, entries, exclusions, governed)?;
             for node in candidate.nodes().values() {
                 if let Some(Err(reason)) = ep::verified_owned_packed_call(node, &candidate, owned) {
                     return Err(format!("lowered packed call '{}': {reason}", node.name));
@@ -820,16 +843,16 @@ pub(super) fn admit(
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
 ) -> Result<(), String> {
-    admit_with_source_initializers(original, candidate, provider, entries, exclusions, &[])
+    admit_partition(original, candidate, provider, entries, exclusions, None)
 }
 
-fn admit_with_source_initializers(
+fn admit_partition(
     original: &Graph,
     candidate: &Graph,
     provider: &dyn ExecutionProvider,
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
-    owned: &[ValueId],
+    governed: Option<GovernedRegion<'_>>,
 ) -> Result<(), String> {
     if original.inputs() != candidate.inputs() || original.outputs() != candidate.outputs() {
         return Err("rewrite changes the committed ORT input/output boundary".into());
@@ -846,18 +869,29 @@ fn admit_with_source_initializers(
             ));
         }
     }
+    let owned = governed.map_or(&[][..], |region| region.owned);
+    let symbolic_device = governed.is_some_and(|region| region.symbolic);
     let weights = crate::weights::WeightPlan::for_device_region(original, candidate, owned)?;
-    if owned.is_empty()
+    // The governed factory binds its literals with the sealed upload API, not
+    // the ordinary plugin's raw Host-to-Device copier.
+    if governed.is_none()
         && !weights.slots.is_empty()
         && !provider.device_id().is_host_accessible()
         && provider.host_to_device_copier().is_none()
     {
         return Err("fusion weights require the provider's synchronous host-to-device upload capability; retain the original computation until the provider supplies it".into());
     }
-    let graph_kernels = admit_routed(candidate, &weights.slots, provider, entries, exclusions)?;
-    if !owned.is_empty() && !graph_kernels.is_empty() {
+    let graph_kernels = admit_routed(
+        candidate,
+        &weights.slots,
+        provider,
+        entries,
+        exclusions,
+        symbolic_device,
+    )?;
+    if (symbolic_device || !owned.is_empty()) && !graph_kernels.is_empty() {
         return Err(
-            "graph kernels with source initializers require the specialized Device recording path"
+            "graph kernels with symbolic ports or source initializers require a separate Device compilation contract"
                 .into(),
         );
     }
@@ -870,6 +904,7 @@ fn admit_routed(
     provider: &dyn ExecutionProvider,
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
+    symbolic_device: bool,
 ) -> Result<HashSet<NodeId>, String> {
     if candidate.num_nodes() == 0 {
         return Err("rewrite requires forwarding boundary values without a compiled kernel".into());
@@ -926,7 +961,18 @@ fn admit_routed(
                 &shapes,
                 node.outputs().len(),
             );
-            !matches!(strategy, ShapeInference::Declined { .. })
+            let has_input = |slot| node.inputs().get(slot).is_some_and(Option::is_some);
+            let unproven_symbolic_output = symbolic_device
+                && match strategy {
+                    ShapeInference::KernelSizedOutputs
+                    | ShapeInference::TopK { legacy_k: None, .. }
+                    | ShapeInference::GroupQueryAttention { .. } => true,
+                    ShapeInference::Pad(_) => has_input(1) || has_input(3),
+                    ShapeInference::Split(_) => has_input(1),
+                    _ => false,
+                };
+            !unproven_symbolic_output
+                && !matches!(strategy, ShapeInference::Declined { .. })
                 && (provider.device_type() == nxrt_ir::DeviceType::Cpu
                     || !ep::shape_inference_reads_runtime_values(&strategy, node))
         },
@@ -955,6 +1001,26 @@ mod tests {
     use nxrt_ep_api::{DeviceBuffer, EpConfig, EpError, Fence, Kernel, KernelMatch};
     use nxrt_ir::{DataType, Node, NodeId, TensorData, WeightRef, static_shape};
     use std::sync::Mutex;
+
+    #[test]
+    fn device_region_ports_require_input_bound_symbols_and_nonempty_static_axes() {
+        use nxrt_ir::Dim;
+        let mut graph = Graph::new();
+        let rows = graph.intern_symbol("rows");
+        let independent = graph.intern_symbol("independent");
+        let input = graph.create_value(DataType::Float32, vec![Dim::Symbolic(rows)]);
+        let valid =
+            graph.create_value(DataType::Float32, vec![Dim::Static(1), Dim::Symbolic(rows)]);
+        let unknown = graph.create_value(DataType::Float32, vec![Dim::Symbolic(independent)]);
+        let empty = graph.create_value(DataType::Float32, static_shape([0]));
+        graph.add_input(input);
+        graph.set_outputs(vec![valid]);
+        assert_eq!(device_region_symbolic_ports(&graph), Some(true));
+        graph.set_outputs(vec![unknown]);
+        assert_eq!(device_region_symbolic_ports(&graph), None);
+        graph.set_outputs(vec![empty]);
+        assert_eq!(device_region_symbolic_ports(&graph), None);
+    }
 
     #[test]
     fn verified_packed_members_require_exact_declarations_and_final_routes() {

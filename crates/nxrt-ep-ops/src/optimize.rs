@@ -205,12 +205,16 @@ pub fn upgrade(graph: &mut Graph, ctx: &PassContext, ep: &dyn ExecutionProvider)
             claims
                 .entry(std::ptr::from_ref(scope))
                 .or_insert_with(|| {
-                    ep.claim_source_regions(scope, initializers).map(|regions| {
-                        regions
-                            .into_iter()
-                            .flat_map(|region| region.node_ids)
-                            .collect::<HashSet<_>>()
-                    })
+                    nxrt_ep_api::SourceRegionClaim::query(ep, scope, initializers)
+                        .inspect_err(|error| {
+                            tracing::warn!(provider = ep.name(), %error, "retaining source ONNX opset");
+                        })
+                        .map(|regions| {
+                            regions
+                                .into_iter()
+                                .flat_map(|region| region.node_ids)
+                                .collect::<HashSet<_>>()
+                        })
                 })
                 .as_ref()
                 .is_ok_and(|ids| ids.contains(&node.id()))

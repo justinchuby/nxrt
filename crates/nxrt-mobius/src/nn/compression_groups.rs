@@ -3,6 +3,7 @@ use super::{compute_dtype, invalid};
 use crate::{
     Result,
     builder::{Input, Module, OpBuilder, Value},
+    state::CompressionTail,
 };
 use nxrt_ir::{Attribute, DataType};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,11 +30,11 @@ pub struct CompressionGroupsInputs {
     /// [B,G,D], zero-padded retained unfinished raw group, initially all zero.
     pub past_tail: Value,
 }
-pub struct CompressionGroupsOutputs {
+pub struct CompressionGroupsOutputs<T = Value> {
     /// [B,N,G,D], zero-padded candidates, including unfinished/unused pools.
     pub groups: Value,
     /// [B,G,D], selected by completed_groups; raw key+cos+sin preserved.
-    pub tail: Value,
+    pub tail: T,
     /// [B,1] floor(boundary at query START/G); cache overwrite origin.
     pub past_groups: Value,
     /// [B,1] floor(end/G)-past_groups, not candidate allocation length.
@@ -99,7 +100,19 @@ impl Module for CompressionGroups {
     type Inputs = CompressionGroupsInputs;
     type Outputs = CompressionGroupsOutputs;
     fn forward(&self, op: &mut OpBuilder<'_>, input: Self::Inputs) -> Result<Self::Outputs> {
-        self.forward_with_count_window(op, input, false)
+        let next = self.forward_with_count_window(
+            op,
+            input.states,
+            input.boundary_counts,
+            CompressionTail::external(input.past_tail),
+            false,
+        )?;
+        Ok(CompressionGroupsOutputs {
+            groups: next.groups,
+            tail: next.tail.value().clone(),
+            past_groups: next.past_groups,
+            completed_groups: next.completed_groups,
+        })
     }
 }
 impl CompressionGroups {
@@ -108,12 +121,14 @@ impl CompressionGroups {
     pub(super) fn forward_with_count_window(
         &self,
         op: &mut OpBuilder<'_>,
-        input: CompressionGroupsInputs,
+        input: Value,
+        boundary_counts: Value,
+        past_tail: CompressionTail,
         query_window: bool,
-    ) -> Result<CompressionGroupsOutputs> {
-        let states = op.type_info(&input.states)?.cloned();
-        let counts = op.type_info(&input.boundary_counts)?.cloned();
-        let tail = op.type_info(&input.past_tail)?.cloned();
+    ) -> Result<CompressionGroupsOutputs<CompressionTail>> {
+        let states = op.type_info(&input)?.cloned();
+        let counts = op.type_info(&boundary_counts)?.cloned();
+        let tail = op.type_info(past_tail.value())?.cloned();
         let (Some(states), Some(counts), Some(tail)) = (states, counts, tail) else {
             return Err(invalid(
                 "compression groups needs actual states/counts/tail rank and dtype contracts",
@@ -166,18 +181,18 @@ impl CompressionGroups {
         // entries start nonnegative, slots fit the declared full mask capacity,
         // and all differences/products fit INT64. These are count semantics,
         // not assumptions inferred from model names or position IDs.
-        let state_shape = op.onnx("Shape", &[(&input.states).into()], &[])?;
+        let state_shape = op.onnx("Shape", &[(&input).into()], &[])?;
         let batch = shape_dim(op, &state_shape, 0)?;
         let time = shape_dim(op, &state_shape, 1)?;
         let width = shape_dim(op, &state_shape, 2)?;
-        let counts_shape = op.onnx("Shape", &[(&input.boundary_counts).into()], &[])?;
+        let counts_shape = op.onnx("Shape", &[(&boundary_counts).into()], &[])?;
         let full_len = shape_dim(op, &counts_shape, length_axis as i64)?;
         let counts = if query_window {
-            input.boundary_counts
+            boundary_counts
         } else {
             let window_len = op.onnx("Add", &[(&time).into(), Input::I64(1)], &[])?;
             let query_start = op.sub(&full_len, &window_len)?;
-            slice(op, &input.boundary_counts, &query_start, i64::MAX, -1)?
+            slice(op, &boundary_counts, &query_start, i64::MAX, -1)?
         };
         let counts = if self.layout == CompressionCountLayout::Packed {
             unsqueeze(op, &counts, &[0])?
@@ -231,7 +246,7 @@ impl CompressionGroups {
         let zero = crate::nn::zeros(op, (&padding_shape).into(), self.dtype)?;
         let window = op.onnx(
             "Concat",
-            &[(&input.past_tail).into(), (&zero).into()],
+            &[past_tail.value().into(), (&zero).into()],
             &[("axis", Attribute::Int(1))],
         )?;
         let next = op.onnx(
@@ -263,11 +278,7 @@ impl CompressionGroups {
         )?;
         let updates = op.onnx(
             "Where",
-            &[
-                (&valid).into(),
-                (&input.states).into(),
-                (&zero_scalar).into(),
-            ],
+            &[(&valid).into(), (&input).into(), (&zero_scalar).into()],
             &[],
         )?;
         let origin = op.onnx(
@@ -296,34 +307,14 @@ impl CompressionGroups {
             &[(&window).into(), (&group_shape).into()],
             &[("allowzero", Attribute::Int(1))],
         )?;
-        let tail = if states.shape[0].as_const() == Some(1) && self.dtype == DataType::Float32 {
-            // A single batch has one group index for the entire raw tail.
-            let index = op.onnx(
-                "Squeeze",
-                &[(&completed_groups).into(), Input::Ints(&[0])],
-                &[],
-            )?;
-            op.onnx(
-                "Gather",
-                &[(&groups).into(), (&index).into()],
-                &[("axis", Attribute::Int(1))],
-            )?
-        } else {
-            let tail_indices = unsqueeze(op, &completed_groups, &[2, 3])?;
-            let one = op.onnx("Identity", &[Input::Ints(&[1])], &[])?;
-            let tail_shape = concat(op, &[&batch, &one, &group, &width])?;
-            let tail_indices = op.onnx(
-                "Expand",
-                &[(&tail_indices).into(), (&tail_shape).into()],
-                &[],
-            )?;
-            op.onnx(
-                "GatherElements",
-                &[(&groups).into(), (&tail_indices).into()],
-                &[("axis", Attribute::Int(1))],
-            )?
-        };
-        let tail = op.onnx("Squeeze", &[(&tail).into(), Input::Ints(&[1])], &[])?;
+        // A single F32 batch uses one group index for the entire raw tail.
+        let expand = !(states.shape[0].as_const() == Some(1) && self.dtype == DataType::Float32);
+        let tail = past_tail.select(
+            op,
+            &groups,
+            &completed_groups,
+            expand.then_some([&batch, &group, &width]),
+        )?;
         let groups = op.onnx(
             "Slice",
             &[

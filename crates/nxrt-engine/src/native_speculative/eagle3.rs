@@ -195,8 +195,9 @@ impl GgufEagle3Runner {
             None
         };
 
-        let (k, v) = policy.cache_types();
-        let (key_dtype, value_dtype) = (k.data_type(), v.data_type());
+        let (key_dtype, value_dtype) = policy
+            .kv_storage_plan()
+            .uniform_scalar("the EAGLE-3 sidecar")?;
         let options = gguf::BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit,
@@ -219,7 +220,7 @@ impl GgufEagle3Runner {
             .with_context(|| format!("bind EAGLE-3 sidecar '{}' to target", path.display()))?;
 
         let max_len = context_limit.map_or(DEFAULT_EAGLE3_MAX_LEN, |n| n.get());
-        use nxrt_session::kv_storage::{CachePort, specialize};
+        use nxrt_session::kv_storage::{CachePort, CacheStorage, specialize};
         specialize(
             &mut built.decoder_graph,
             [
@@ -229,7 +230,7 @@ impl GgufEagle3Runner {
             .map(|(input, output, dtype)| CachePort {
                 input: Some(input),
                 output: Some(output),
-                dtype,
+                storage: CacheStorage::Scalar(dtype),
             }),
         )
         .map_err(anyhow::Error::msg)?;

@@ -83,7 +83,7 @@ pub fn original_graph() -> Result<(Graph, Arc<WeightStore>, DecoderAbi)> {
             .map(|(input, output)| nxrt_session::kv_storage::CachePort {
                 input: Some(input.as_str()),
                 output: Some(output.as_str()),
-                dtype: DataType::Float16,
+                storage: nxrt_session::kv_storage::CacheStorage::Scalar(DataType::Float16),
             }),
     )?;
     graph

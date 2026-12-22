@@ -9,6 +9,7 @@ mod admitted_source;
 mod fixture;
 #[path = "logical_attention_prefix.rs"]
 mod logical_prefix;
+#[cfg(test)]
 use nxrt_ir::DataType;
 use nxrt_ir::graph_io::{GraphTensorInfo, ModelGraphInfo};
 use nxrt_loader::{AdmittedGgufGroup, AdmittedWeightSource, KeyedWeightFile};
@@ -150,7 +151,10 @@ impl CapacityPair {
                 max_nodes: 16384,
                 max_inline_bytes: 1024 * 1024,
             },
-            (DataType::Float16, DataType::Float16),
+            crate::KvStoragePlan::uniform(
+                crate::ImportedKvStorage::Float16,
+                crate::ImportedKvStorage::Float16,
+            ),
             old,
             new,
         )
@@ -159,7 +163,7 @@ impl CapacityPair {
     pub(super) fn build_sources(
         sources: &[AdmittedWeightSource],
         options: BuildOptions,
-        types: (DataType, DataType),
+        types: crate::KvStoragePlan,
         old: usize,
         new: usize,
     ) -> Result<Self, String> {

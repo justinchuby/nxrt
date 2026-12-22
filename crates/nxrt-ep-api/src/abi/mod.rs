@@ -1016,6 +1016,49 @@ impl PluginExecutionPlan {
             requirement,
             false,
             model_path,
+            None,
+        )?;
+        Ok(PluginGraphCompilation {
+            source: graph,
+            claims,
+            plan,
+        })
+    }
+
+    /// Visit validated Host claims in discovery order, before output sizing
+    /// and `Compile`. Returning `false` leaves the claim uncompiled. Declining
+    /// every offer yields an empty plan; `requirement` still governs discovery
+    /// when the plugin offers nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_selected_host_claims<'graph>(
+        graph: &'graph Graph,
+        initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        library: &PluginLibrary,
+        registration_name: Option<&CStr>,
+        device_label: impl Into<String>,
+        host_provider: Arc<dyn ExecutionProvider>,
+        requirement: PluginClaimRequirement,
+        model_path: Option<&Path>,
+        select: &mut dyn FnMut(&SubgraphClaim) -> bool,
+    ) -> Result<PluginGraphCompilation<'graph>> {
+        if library.execution != PluginExecution::Host
+            || requirement == PluginClaimRequirement::CompleteTensorBody
+        {
+            return Err(EpError::KernelFailed(
+                "claim selection requires a Host plugin graph with fallback; use the complete-claim API for a tensor body or Device invocation".into(),
+            ));
+        }
+        let (claims, plan) = Self::compile_checked(
+            graph,
+            initializer_resolver,
+            library,
+            registration_name,
+            device_label.into(),
+            host_provider,
+            requirement,
+            false,
+            model_path,
+            Some(select),
         )?;
         Ok(PluginGraphCompilation {
             source: graph,
@@ -1109,6 +1152,7 @@ impl PluginExecutionPlan {
             requirement,
             true,
             model_path,
+            None,
         )?;
         Ok(PluginGraphCompilation {
             source: graph,
@@ -1138,6 +1182,7 @@ impl PluginExecutionPlan {
             PluginClaimRequirement::CompleteTensorBody,
             false,
             None,
+            None,
         )?;
         let kernel = plan.kernel(0).ok_or_else(|| EpError::KernelFailed(
             "complete plugin tensor body has no compiled kernel; rebuild the plugin's compile callbacks".into()
@@ -1156,6 +1201,7 @@ impl PluginExecutionPlan {
         requirement: PluginClaimRequirement,
         explicit_extents: bool,
         model_path: Option<&Path>,
+        select_host_claim: Option<&mut dyn FnMut(&SubgraphClaim) -> bool>,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
         if host_provider.device_type() != nxrt_ir::DeviceType::Cpu {
             return Err(EpError::KernelFailed(format!(
@@ -1260,15 +1306,7 @@ impl PluginExecutionPlan {
             {
                 // Existing opaque nodes remain independently owned. There is
                 // no new Compile work, not an authorization to re-wrap them.
-                return Ok((
-                    claims,
-                    Self {
-                        inner: Arc::new(runtime),
-                        kernels: Vec::new(),
-                        ep_context_nodes: Vec::new(),
-                        compatibility_info: None,
-                    },
-                ));
+                return Ok((claims, Self::without_claims(runtime)));
             }
             return Err(EpError::EpLoadFailed {
                 path: library_path.to_path_buf(),
@@ -1276,6 +1314,13 @@ impl PluginExecutionPlan {
                     "plugin loaded but GetCapability claimed no nodes; fix by selecting a model/operator set the plugin supports or using a different provider"
                         .into(),
             });
+        }
+
+        if let Some(select) = select_host_claim {
+            claims.retain(select);
+            if claims.is_empty() {
+                return Ok((claims, Self::without_claims(runtime)));
+            }
         }
 
         if requirement == PluginClaimRequirement::CompleteTensorBody {
@@ -1482,6 +1527,15 @@ impl PluginExecutionPlan {
                 compatibility_info,
             },
         ))
+    }
+
+    fn without_claims(runtime: PluginRuntime) -> Self {
+        Self {
+            inner: Arc::new(runtime),
+            kernels: Vec::new(),
+            ep_context_nodes: Vec::new(),
+            compatibility_info: None,
+        }
     }
 
     /// Return a runnable kernel for the claim at `index`.

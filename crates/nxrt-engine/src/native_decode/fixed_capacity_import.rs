@@ -17,7 +17,7 @@ impl FixedCapacityHostDecoder {
     pub(crate) fn open(
         sources: &[nxrt_loader::AdmittedWeightSource],
         options: onnx_gguf_importer::BuildOptions,
-        (initial, larger, types): (usize, usize, (DataType, DataType)),
+        (initial, larger, types): (usize, usize, crate::KvStoragePlan),
         resources: nxrt_ep_cpu::CpuMemoryResources,
         scope: crate::ProcessorAllocationScope,
         mapping: Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>,
@@ -585,7 +585,10 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
             max_nodes: config.onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: config.gguf_import.graph_bytes.get(),
         },
-        (DataType::Float16, DataType::Float16),
+        crate::KvStoragePlan::uniform(
+            crate::ImportedKvStorage::Float16,
+            crate::ImportedKvStorage::Float16,
+        ),
         8,
         16,
     )
