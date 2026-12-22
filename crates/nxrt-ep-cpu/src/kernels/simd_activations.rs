@@ -302,97 +302,194 @@ fn dispatch_staged_uninit<F>(
     F: Fn(&[f32], &mut [std::mem::MaybeUninit<f32>]) + Sync,
 {
     let n = x.len();
+    if !dispatch_staged_split(n, row_width) {
+        serial_scope(|| run_range(x, out_uninit));
+        return;
+    }
+    let span = RawSpan {
+        src: x.as_ptr(),
+        dst: out_uninit.as_mut_ptr().cast::<f32>(),
+    };
+    dispatch_staged_ranges(n, row_width, &|start, len| {
+        // SAFETY: `dispatch_staged_ranges` hands out disjoint in-bounds
+        // `(start, len)` ranges of `0..n`, and `x`/`out_uninit` are disjoint.
+        let (src, dst) = unsafe {
+            (
+                core::slice::from_raw_parts(span.src().add(start), len),
+                core::slice::from_raw_parts_mut(
+                    span.dst().add(start).cast::<std::mem::MaybeUninit<f32>>(),
+                    len,
+                ),
+            )
+        };
+        run_range(src, dst);
+    });
+}
+
+/// Source/destination base pointers shared by every staged range task.
+#[derive(Clone, Copy)]
+struct RawSpan {
+    src: *const f32,
+    dst: *mut f32,
+}
+
+// SAFETY: every task reads and writes only its own disjoint range of the span.
+unsafe impl Send for RawSpan {}
+unsafe impl Sync for RawSpan {}
+
+impl RawSpan {
+    #[inline(always)]
+    fn src(&self) -> *const f32 {
+        self.src
+    }
+
+    #[inline(always)]
+    fn dst(&self) -> *mut f32 {
+        self.dst
+    }
+}
+
+/// Whether [`dispatch_staged_ranges`] may split `n` elements across workers;
+/// `false` means the caller runs the whole span serially.
+#[cfg(not(miri))]
+fn dispatch_staged_split(n: usize, row_width: Option<usize>) -> bool {
     if n < HOST_MIN_LEN
         || force_serial()
         || nxrt_ep_api::host_parallel::in_host_task()
         || crate::task_runtime::pool::in_task()
     {
-        serial_scope(|| run_range(x, out_uninit));
-        return;
+        return false;
     }
-
-    struct UninitRangeTable {
-        src: *const f32,
-        dst: *mut std::mem::MaybeUninit<f32>,
-        ranges: StagedRanges,
-    }
-    // SAFETY: `ranges` partitions `0..n` into strictly disjoint half-open
-    // intervals; each index runs at most once on one worker.
-    unsafe impl Sync for UninitRangeTable {}
-
-    impl UninitRangeTable {
-        unsafe fn run<F>(&self, index: usize, run_range: &F)
-        where
-            F: Fn(&[f32], &mut [std::mem::MaybeUninit<f32>]),
-        {
-            let (start, len) = self.ranges.range(index);
-            // SAFETY: `(start, len)` is in-bounds and disjoint across indices.
-            let (src, dst) = unsafe {
-                (
-                    core::slice::from_raw_parts(self.src.add(start), len),
-                    core::slice::from_raw_parts_mut(self.dst.add(start), len),
-                )
-            };
-            serial_scope(|| run_range(src, dst));
-        }
-    }
-
     if let Some(host) = nxrt_ep_api::host_parallel::current() {
-        if host.prefer_host() {
-            let split = match row_width {
-                Some(width) => host_chunk_len_rows(n, width),
-                None => host_chunk_len(n),
-            };
-            if let Some((chunk, _)) = split {
-                let ranges = StagedRanges::new(n, chunk);
-                if ranges.count >= 2 {
-                    let count = ranges.count;
-                    let table = UninitRangeTable {
-                        src: x.as_ptr(),
-                        dst: out_uninit.as_mut_ptr(),
-                        ranges,
-                    };
-                    let table = &table;
-                    host.run(count, &|index| {
-                        // SAFETY: `HostParallel::run` invokes each index in `0..count` once.
-                        unsafe { table.run(index, &run_range) };
-                    });
-                    return;
-                }
-            }
-        }
-        serial_scope(|| run_range(x, out_uninit));
-        return;
+        return host.prefer_host() && staged_ranges(n, row_width, true).is_some();
     }
+    n >= PAR_MIN_LEN
+        && rayon::current_thread_index().is_none()
+        && staged_ranges(n, row_width, false).is_some()
+}
 
-    if n >= PAR_MIN_LEN && rayon::current_thread_index().is_none() {
+#[cfg(not(miri))]
+fn staged_ranges(n: usize, row_width: Option<usize>, host: bool) -> Option<StagedRanges> {
+    let chunk = if host {
+        match row_width {
+            Some(width) => host_chunk_len_rows(n, width),
+            None => host_chunk_len(n),
+        }
+        .map(|(chunk, _)| chunk)
+    } else {
         let threads = crate::task_runtime::planning_width();
-        let chunk = match row_width {
+        match row_width {
             Some(width) => par_chunk_len_rows(n, width, threads),
             None => par_chunk_len(n, threads),
-        };
-        if let Some(chunk) = chunk {
-            let ranges = StagedRanges::new(n, chunk);
-            if ranges.count >= 2 {
-                let count = ranges.count;
-                let table = UninitRangeTable {
-                    src: x.as_ptr(),
-                    dst: out_uninit.as_mut_ptr(),
-                    ranges,
-                };
-                let table = &table;
-                crate::task_runtime::for_each_range(count, 1, |start_idx, end_idx| {
-                    for index in start_idx..end_idx {
-                        // SAFETY: `for_each_range` partitions `0..count` into disjoint ranges.
-                        unsafe { table.run(index, &run_range) };
-                    }
-                });
-                return;
-            }
         }
-    }
+    }?;
+    let ranges = StagedRanges::new(n, chunk);
+    (ranges.count >= 2).then_some(ranges)
+}
 
-    serial_scope(|| run_range(x, out_uninit));
+/// Runs `run(start, len)` over the host-pool (`HOST_MIN_LEN`) or native
+/// `task_runtime` (`PAR_MIN_LEN`) partition of `0..n`, each range once and
+/// inside [`serial_scope`]. Callers check [`dispatch_staged_split`] first.
+#[cfg(not(miri))]
+#[inline(never)]
+fn dispatch_staged_ranges(n: usize, row_width: Option<usize>, run: &(dyn Fn(usize, usize) + Sync)) {
+    if let Some(host) = nxrt_ep_api::host_parallel::current() {
+        if let Some(ranges) = staged_ranges(n, row_width, true) {
+            host.run(ranges.count, &|index| {
+                let (start, len) = ranges.range(index);
+                serial_scope(|| run(start, len));
+            });
+            return;
+        }
+    } else if let Some(ranges) = staged_ranges(n, row_width, false) {
+        let ranges = &ranges;
+        crate::task_runtime::for_each_range(ranges.count, 1, |start_idx, end_idx| {
+            for index in start_idx..end_idx {
+                let (start, len) = ranges.range(index);
+                serial_scope(|| run(start, len));
+            }
+        });
+        return;
+    }
+    serial_scope(|| run(0, n));
+}
+
+/// Elements staged in L1 between an elementwise kernel and its store.
+const STAGE_CHUNK: usize = 8192;
+
+/// Evaluates `f` over `len` elements from `src` in L1-sized stages and stores
+/// each stage to `dst` through a raw pointer.
+///
+/// Stages absorb a trailing remainder shorter than [`SIMD_MIN_LEN`], so every
+/// element takes the same vector or scalar path as one whole-slice call.
+///
+/// # Safety
+/// `src` must be valid for reads and `dst` valid for writes of `len` aligned
+/// `f32`s, and the two must either be disjoint or identical (`src == dst`).
+/// Each stage's shared borrow of `src` ends before that stage is written back,
+/// so the identical case never overlaps a live reference with a write.
+unsafe fn run_staged_raw<F>(src: *const f32, dst: *mut f32, len: usize, f: &F)
+where
+    F: Fn(&[f32], &mut [f32]),
+{
+    let mut stage = [0.0f32; STAGE_CHUNK + SIMD_MIN_LEN];
+    let mut start = 0usize;
+    while start < len {
+        let mut end = (start + STAGE_CHUNK).min(len);
+        if len - end < SIMD_MIN_LEN {
+            end = len;
+        }
+        let chunk_len = end - start;
+        let buf = &mut stage[..chunk_len];
+        // SAFETY: `start..end` lies within the caller's `len` readable elements.
+        f(
+            unsafe { core::slice::from_raw_parts(src.add(start), chunk_len) },
+            buf,
+        );
+        // SAFETY: `dst[start..end]` is writable and disjoint from `stage`.
+        unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), dst.add(start), chunk_len) };
+        start = end;
+    }
+}
+
+/// [`write_f32_staged_uninit`] for an in-place `y = f(y)` node whose input and
+/// output are the same `n` contiguous `f32`s.
+///
+/// Each stage is read through a short-lived shared slice, computed into L1
+/// scratch, and stored back with raw pointers after that borrow ends, so the
+/// input and output are never borrowed as overlapping `&` and `&mut`. Results
+/// and parallel partitioning match the disjoint path exactly.
+///
+/// # Safety
+/// `data` must be valid for reads and writes of `n` aligned, initialized `f32`s,
+/// with no live Rust reference to them for the duration of the call.
+pub(crate) unsafe fn write_f32_staged_in_place<F>(data: *mut f32, n: usize, f: F)
+where
+    F: Fn(&[f32], &mut [f32]) + Sync,
+{
+    if n == 0 {
+        return;
+    }
+    let span = RawSpan {
+        src: data,
+        dst: data,
+    };
+    let run = |start: usize, len: usize| {
+        // SAFETY: each range is in-bounds and touched by exactly one task;
+        // `src == dst` satisfies `run_staged_raw`'s identical-span contract.
+        unsafe { run_staged_raw(span.src().add(start), span.dst().add(start), len, &f) }
+    };
+    // Workers start in the standard FP mode, so a caller with a different
+    // mode (e.g. DAZ/FTZ) stays serial to keep subnormal results unchanged.
+    #[cfg(not(miri))]
+    if crate::task_runtime::caller_has_standard_fp_mode() && dispatch_staged_split(n, None) {
+        dispatch_staged_ranges(n, None, &|start, len| {
+            let _fp = crate::task_runtime::StandardFpModeGuard::enter();
+            run(start, len);
+        });
+        return;
+    }
+    serial_scope(|| run(0, n));
 }
 
 /// L1-staged elementwise f32 writer into potentially uninitialized `out_uninit`.
@@ -415,30 +512,9 @@ pub(crate) fn write_f32_staged_uninit<F>(
     if n == 0 {
         return;
     }
-    const STAGE_CHUNK: usize = 8192;
     let run_staged = |src: &[f32], dst: &mut [std::mem::MaybeUninit<f32>]| {
-        let len = src.len();
-        let mut stage = [0.0f32; STAGE_CHUNK + SIMD_MIN_LEN];
-        let mut start = 0usize;
-        while start < len {
-            let mut end = (start + STAGE_CHUNK).min(len);
-            if len - end < SIMD_MIN_LEN {
-                end = len;
-            }
-            let chunk_len = end - start;
-            let buf = &mut stage[..chunk_len];
-            f(&src[start..end], buf);
-            // SAFETY: `dst[start..end]` is disjoint from `buf` and covers
-            // `chunk_len` aligned writable `f32` slots.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    buf.as_ptr(),
-                    dst[start..end].as_mut_ptr().cast::<f32>(),
-                    chunk_len,
-                );
-            }
-            start = end;
-        }
+        // SAFETY: `src` and `dst` are equal-length disjoint slices.
+        unsafe { run_staged_raw(src.as_ptr(), dst.as_mut_ptr().cast::<f32>(), src.len(), &f) }
     };
 
     #[cfg(not(miri))]
@@ -6767,6 +6843,64 @@ mod host_pool_split {
             host_chunk_len(N).expect("N is long enough to split").1,
             "every chunk should have been dispatched exactly once"
         );
+    }
+
+    /// `write_f32_staged_in_place` must equal one whole-slice out-of-place
+    /// call bit for bit, serially, on the host pool, and at Rayon scale.
+    #[test]
+    fn staged_in_place_writer_matches_out_of_place() {
+        let sizes = [
+            1usize,
+            SIMD_MIN_LEN - 1,
+            STAGE_CHUNK + SIMD_MIN_LEN - 1,
+            // Two stages: the second reads source after the first writeback.
+            STAGE_CHUNK + SIMD_MIN_LEN,
+            HOST_MIN_LEN + 1,
+            PAR_MIN_LEN + 37,
+        ];
+        // Miri perturbs transcendental results randomly, so it checks the
+        // pointer protocol with an exact kernel instead.
+        let kernel: fn(&[f32], &mut [f32]) = if cfg!(miri) {
+            |x, y| {
+                for (y, x) in y.iter_mut().zip(x) {
+                    *y = x * 0.5 - 1.0;
+                }
+            }
+        } else {
+            tanh_f32_slice
+        };
+        for n in sizes {
+            if cfg!(miri) && n > STAGE_CHUNK + SIMD_MIN_LEN {
+                continue;
+            }
+            let x = probe(n);
+            let mut want = vec![0.0f32; n];
+            serial_scope(|| kernel(&x, &mut want));
+            let mut got = x.clone();
+            // SAFETY: `got` holds `n` initialized f32s and is not borrowed.
+            unsafe { write_f32_staged_in_place(got.as_mut_ptr(), n, kernel) };
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "in-place tanh n={n}"
+            );
+            #[cfg(not(miri))]
+            if n >= HOST_MIN_LEN {
+                let mut got = x.clone();
+                reset_dispatched();
+                host_parallel::scope(fake_host(), || {
+                    // SAFETY: as above.
+                    unsafe { write_f32_staged_in_place(got.as_mut_ptr(), n, kernel) };
+                });
+                assert!(dispatched() > 1, "in-place n={n} must use the host pool");
+                assert!(
+                    got.iter()
+                        .zip(&want)
+                        .all(|(g, w)| g.to_bits() == w.to_bits()),
+                    "host-pool in-place tanh n={n}"
+                );
+            }
+        }
     }
 
     /// Staged uninitialized writers (`write_f32_staged_uninit` and
