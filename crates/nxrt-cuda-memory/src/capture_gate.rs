@@ -275,7 +275,7 @@ pub fn synchronizing_section() -> Option<SynchronizingSection> {
 
 /// Try to synchronize while holding a lock that a capture might need. Do not
 /// wait behind capture, or allow the capturing thread itself to issue work.
-pub(crate) fn try_synchronizing_outside_capture() -> Option<SynchronizingSection> {
+pub fn try_synchronizing_outside_capture() -> Option<SynchronizingSection> {
     if CAPTURE_DEPTH.with(Cell::get) > 0 {
         return None;
     }
@@ -306,7 +306,8 @@ pub fn run_or_defer_synchronizing(action: impl FnOnce() + Send + 'static) -> boo
 
 /// Final ownership drops may be reached while their caller holds a lock that
 /// an upcoming capture needs. Queue behind a waiting capture without blocking.
-pub(crate) fn defer_for_pending_capture(action: impl FnOnce() + Send + 'static) -> bool {
+/// Returns `true` when the action was deferred rather than run inline.
+pub fn defer_for_pending_capture(action: impl FnOnce() + Send + 'static) -> bool {
     run_or_defer(action, false)
 }
 

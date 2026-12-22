@@ -555,6 +555,16 @@ pub struct DeviceGraphToken {
     generation: u64,
 }
 
+/// An executable for one sealed device graph installation on its originating
+/// provider context. The caller must validate bindings and open any required
+/// validation submission before replay. Retirement revokes this executable;
+/// it must never replay a replacement installation.
+pub trait DeviceGraphExecutable: Send + Sync {
+    fn is_live(&self) -> bool;
+    fn segment_count(&self) -> usize;
+    fn replay_segment(&self, index: usize) -> Result<()>;
+}
+
 impl DeviceGraphToken {
     /// Construct a provider-issued installation token.
     pub const fn new(owner: DeviceGraphOwner, slot: DeviceGraphSlot, generation: u64) -> Self {
@@ -2721,6 +2731,17 @@ pub trait ExecutionProvider: Send + Sync {
         _index: usize,
     ) -> Result<()> {
         Err(unsupported_owned_graph(self.name()))
+    }
+
+    /// Seal a completed installation and retain direct access for the host
+    /// scheduler. A sealed installation can no longer accept segments.
+    /// `None` keeps legacy token replay. Resetting the token still revokes a
+    /// retained executable and lets the provider release its pinned resources.
+    fn retain_owned_device_graph_executable(
+        &self,
+        _token: DeviceGraphToken,
+    ) -> Result<Option<Arc<dyn DeviceGraphExecutable>>> {
+        Ok(None)
     }
 
     /// Reset only the exact installed generation identified by `token`.

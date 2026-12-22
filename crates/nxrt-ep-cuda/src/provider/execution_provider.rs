@@ -2070,6 +2070,16 @@ impl ExecutionProvider for CudaExecutionProvider {
         })
     }
 
+    fn retain_owned_device_graph_executable(
+        &self,
+        token: DeviceGraphToken,
+    ) -> Result<Option<Arc<dyn nxrt_ep_api::DeviceGraphExecutable>>> {
+        if self.owned_replay_validation.is_some() {
+            return Ok(None);
+        }
+        self.runtime.retain_owned_graph_executable(token).map(Some)
+    }
+
     fn reset_owned_device_graph(&self, token: DeviceGraphToken) -> Result<bool> {
         self.runtime.reset_owned_graph(token)
     }

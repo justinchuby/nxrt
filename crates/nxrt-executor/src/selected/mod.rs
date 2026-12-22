@@ -825,7 +825,10 @@ impl Executor {
                     "resetting an owned device graph",
                     || self.ep.reset_owned_device_graph(token),
                 ) {
-                    Ok(_) => cap.device_graph_token = None,
+                    Ok(_) => {
+                        cap.device_graph_token = None;
+                        cap.device_graph_executable = None;
+                    }
                     Err(error) => {
                         graphs_reset = false;
                         safe_to_release = false;
