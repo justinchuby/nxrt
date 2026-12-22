@@ -293,14 +293,14 @@ Incomplete covers or portable export requests decline before any source
 nodes are replaced. An operational failure compiling an accepted region is
 reported to the caller, not retried on the next provider. The default CPU
 path for eligible file-backed models with known-rank tensor ports now probes one
-complete Host region. Symbolic dimensions and initializer defaults remain
-part of the session interface, as do top-level random streams and their
-portable state. It adopts the compiled executor as the session root
-instead of wrapping it as an opaque node, preserving graph inspection,
+complete Host region. Symbolic dimensions, initializer defaults, tensor
+control flow, and portable state for top-level or nested random streams
+remain part of the session interface. It adopts the compiled executor as the
+session root instead of wrapping it as an opaque node, preserving graph inspection,
 bindings, and sibling executors. If the offer lacks coverage, the original
 standalone single-provider build runs unchanged; the root probe does not
-try partial regions. Explicit providers, in-memory graphs, managed or nested
-graphs, and export builds are unchanged.
+try partial regions. Explicit providers, in-memory graphs, managed graphs,
+and export builds are unchanged.
 
 For example, implement this method on a concrete Rust EP to use the same
 pipeline as native CPU under both enabled levels.
