@@ -323,7 +323,7 @@ fn definition(
     let vocab = config.vocab_size;
     let intermediate = config.intermediate_size;
     let embedding = roles.take(EMBEDDING, &[vocab, hidden])?;
-    let output = if config.tie_word_embeddings {
+    let output = if geometry.tied_head {
         if roles.source.contains_key(HEAD) {
             roles.take(HEAD, &[vocab, hidden])?;
             ensure!(
@@ -344,7 +344,9 @@ fn definition(
     };
     let output_norm = match geometry.normalization {
         config::Normalization::PreLayerWithoutAffine => NormalizationWeights::NonAffine,
-        config::Normalization::PreAffineLayer => roles.affine_layer_norm("model.norm", hidden)?,
+        config::Normalization::PreAffineLayer(_) => {
+            roles.affine_layer_norm("model.norm", hidden)?
+        }
         _ => roles.norm(NORM, hidden)?,
     };
     let mut layers = Vec::with_capacity(config.num_hidden_layers);
@@ -386,7 +388,7 @@ fn definition(
                     Some(NormalizationWeights::NonAffine),
                     None,
                 ),
-                config::Normalization::PreAffineLayer => (
+                config::Normalization::PreAffineLayer(_) => (
                     Some(roles.affine_layer_norm(&path("input_layernorm"), hidden)?),
                     None,
                     if geometry.parallel_residual {
@@ -447,6 +449,12 @@ fn definition(
                 latent_down: None,
                 latent_up: None,
             }))
+        } else if let config::FeedForwardPolicy::PlainGeluTanh { up, down } = geometry.feed_forward
+        {
+            FeedForwardWeights::Plain {
+                up: roles.linear(&path(up), intermediate, hidden, geometry.mlp_bias)?,
+                down: roles.linear(&path(down), hidden, intermediate, geometry.mlp_bias)?,
+            }
         } else {
             FeedForwardWeights::Gated {
                 gate_up: GateUpWeights::Separate {
@@ -520,13 +528,13 @@ fn definition(
         final_softcap: None,
         normalization: match geometry.normalization {
             config::Normalization::PreLayerWithoutAffine
-            | config::Normalization::PreAffineLayer => NormalizationKind::Layer,
+            | config::Normalization::PreAffineLayer(_) => NormalizationKind::Layer,
             _ => NormalizationKind::Rms,
         },
         embedding_gain: geometry.gains.embedding,
         residual_gain: geometry.gains.residual,
         logits_gain: geometry.gains.logits,
-        activation: Activation::Silu,
+        activation: geometry.feed_forward.activation(),
         hidden,
         max_sequence_length: config.max_position_embeddings,
         declared_input_vocab: Some(vocab),

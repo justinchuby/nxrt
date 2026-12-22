@@ -126,6 +126,37 @@ mod oracle {
         fixture
     }
 
+    pub fn starcoder2(bias: bool) -> Fixture {
+        let mut fixture = Fixture::stablelm(false, false);
+        fixture.rotary_width = None;
+        fixture.plain_mlp = true;
+        fixture.attention_window = bias.then_some(2);
+        fixture
+            .wire
+            .retain(|(name, ..)| !name.ends_with("ffn_gate.weight"));
+        let hidden = fixture.hidden;
+        for layer in 0..super::LAYERS {
+            if bias {
+                for (role, width) in [
+                    ("attn_output", hidden),
+                    ("ffn_up", 2 * hidden),
+                    ("ffn_down", hidden),
+                ] {
+                    fixture.add(format!("blk.{layer}.{role}.bias"), &[width], false);
+                }
+            } else {
+                for role in ["attn_q", "attn_k", "attn_v"] {
+                    let name = format!("blk.{layer}.{role}.bias");
+                    fixture.wire.retain(|(key, ..)| key != &name);
+                    fixture.weights.remove(&name);
+                }
+            }
+        }
+        fixture.wire.retain(|(name, ..)| name != "output.weight");
+        fixture.weights.remove("output.weight");
+        fixture
+    }
+
     pub fn mixtral() -> Fixture {
         let mut fixture = super::fixture();
         fixture.rotary_split_half = true;
@@ -1712,6 +1743,137 @@ fn exaone4_keeps_rotary_on_sliding_layers_and_nope_on_hybrid_global_layers() {
             config.as_object_mut().unwrap().remove("layer_types");
             write_config(root.path(), &config);
             reject(root.path(), "requires explicit layer_types");
+        }
+    }
+}
+
+#[test]
+fn smollm3_resolves_nope_and_local_masks_without_conflating_them() {
+    for explicit in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut fixture = fixture();
+        fixture.rotary_split_half = true;
+        fixture.layers_without_rotary = vec![if explicit { 0 } else { 1 }];
+        fixture.layer_windows = Some(vec![None, Some(2)]);
+        fixture.wire.retain(|(name, ..)| name != "output.weight");
+        fixture.weights.remove("output.weight");
+        let mut config = config();
+        config["model_type"] = json!("smollm3");
+        config["architectures"] = json!(["SmolLM3ForCausalLM"]);
+        config["pretraining_tp"] = json!(2);
+        config["use_sliding_window"] = json!(true);
+        config["sliding_window"] = json!(2);
+        config
+            .as_object_mut()
+            .unwrap()
+            .remove("tie_word_embeddings");
+        if explicit {
+            config["no_rope_layers"] = json!([0, 1]);
+            config["layer_types"] = json!(["full_attention", "sliding_attention"]);
+        } else {
+            config["no_rope_layer_interval"] = json!(2);
+        }
+        let tensors = hf_tensors(&fixture, false, "F32");
+        let windows = write_checkpoint(root.path(), &config, &tensors, false);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(&imported, &tensors, &windows, &admission, 1, true);
+        assert!(imported.weights.named_initializer(HEAD_KEY).is_none());
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        assert_eq!(
+            graph
+                .nodes()
+                .iter()
+                .filter(|(_, node)| node.op_type == "RotaryEmbedding")
+                .count(),
+            2,
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        if explicit {
+            config["no_rope_layers"] = json!([0, 2]);
+            write_config(root.path(), &config);
+            reject(root.path(), "flags (0 skips RoPE, 1 uses RoPE)");
+        } else {
+            config["no_rope_layer_interval"] = json!(0);
+            write_config(root.path(), &config);
+            reject(root.path(), "no_rope_layer_interval=0");
+        }
+    }
+}
+
+#[test]
+fn starcoder2_matches_plain_gelu_affine_layer_norm_and_windowed_decode() {
+    for bias in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = oracle::starcoder2(bias);
+        let mut config = config();
+        config["model_type"] = json!("starcoder2");
+        config["architectures"] = json!(["Starcoder2ForCausalLM"]);
+        config["hidden_size"] = json!(fixture.hidden);
+        config["intermediate_size"] = json!(2 * fixture.hidden);
+        config["use_bias"] = json!(bias);
+        config["hidden_act"] = json!("gelu_pytorch_tanh");
+        config["norm_epsilon"] = json!(1e-5);
+        config["norm_type"] = json!("layer_norm");
+        config["mlp_type"] = json!("default");
+        config["sliding_window"] = json!(fixture.attention_window);
+        for field in ["rms_norm_eps", "tie_word_embeddings"] {
+            config.as_object_mut().unwrap().remove(field);
+        }
+        let mut tensors = hf_tensors(&fixture, false, "F32");
+        for tensor in &mut tensors {
+            tensor.name = tensor
+                .name
+                .replace(".mlp.up_proj.", ".mlp.c_fc.")
+                .replace(".mlp.down_proj.", ".mlp.c_proj.");
+        }
+        let windows = write_checkpoint(root.path(), &config, &tensors, bias);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(
+            &imported,
+            &tensors,
+            &windows,
+            &admission,
+            if bias { 2 } else { 1 },
+            true,
+        );
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        if bias {
+            config["norm_type"] = json!("rms_norm");
+            write_config(root.path(), &config);
+            reject(root.path(), "use the original affine layer_norm");
         }
     }
 }
