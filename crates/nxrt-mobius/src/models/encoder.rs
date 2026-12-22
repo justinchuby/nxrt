@@ -784,6 +784,12 @@ impl NonCausalEncoder {
                             }
                             (q, k, v)
                         }
+                        QkvWeights::Grouped { projection, groups, widths } => {
+                            let qkv = crate::nn::Projection3::grouped(
+                                self.make_linear(projection)?, *groups, *widths,
+                            )?.forward(ascope, attn_in)?;
+                            (qkv.query, qkv.key, qkv.value)
+                        }
                         QkvWeights::Separate { query, key, value } => {
                             let q = self.make_linear(query)?.forward(ascope, attn_in.clone())?;
                             let k = self.make_linear(key)?.forward(ascope, attn_in.clone())?;
@@ -1349,6 +1355,19 @@ impl NonCausalEncoder {
                         let sa_in = self.apply_norm(lscope, &layer.self_norm, x.clone())?;
                         let (sa_out, present) = lscope.with_scope("self_attn", |s| {
                             let (q, k, v) = match &layer.self_qkv {
+                                QkvWeights::Grouped {
+                                    projection,
+                                    groups,
+                                    widths,
+                                } => {
+                                    let qkv = crate::nn::Projection3::grouped(
+                                        self.make_linear(projection)?,
+                                        *groups,
+                                        *widths,
+                                    )?
+                                    .forward(s, sa_in)?;
+                                    (qkv.query, qkv.key, qkv.value)
+                                }
                                 QkvWeights::Separate { query, key, value } => (
                                     self.make_linear(query)?.forward(s, sa_in.clone())?,
                                     self.make_linear(key)?.forward(s, sa_in.clone())?,

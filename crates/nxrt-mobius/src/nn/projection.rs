@@ -1,4 +1,4 @@
-//! Reusable separate or contiguous fused three-way affine projections.
+//! Reusable separate, contiguous, or group-major three-way affine projections.
 use super::{GroupedProjection, Linear, read_parameter, split_last};
 use crate::{
     MobiusError, Result,
@@ -15,6 +15,11 @@ enum ProjectionKind {
         projection: Linear,
         widths: [usize; 3],
         output_biases: Option<[Parameter; 3]>,
+    },
+    Grouped {
+        projection: GroupedProjection,
+        input_width: usize,
+        output_widths: [usize; 3],
     },
 }
 #[derive(Clone)]
@@ -35,6 +40,19 @@ impl std::fmt::Debug for Projection3 {
     }
 }
 impl Projection3 {
+    /// One original affine with Q/K/V rows repeated within each head group.
+    pub fn grouped(projection: Linear, groups: usize, widths: [usize; 3]) -> Result<Self> {
+        let input_width = projection.input_width();
+        let projection = GroupedProjection::new(projection, groups, widths.to_vec())?;
+        Ok(Self {
+            kind: ProjectionKind::Grouped {
+                projection,
+                input_width,
+                output_widths: widths.map(|width| width * groups),
+            },
+        })
+    }
+
     pub fn separate(query: Linear, key: Linear, value: Linear) -> Result<Self> {
         if query.input_width() != key.input_width() || query.input_width() != value.input_width() {
             return Err(invalid("separate input widths must agree"));
@@ -60,6 +78,7 @@ impl Projection3 {
                 "positive slice widths must exactly cover the original fused output and fit int64",
             ));
         }
+
         if output_biases.is_some() && projection.bias.is_some() {
             return Err(invalid("fused and separate biases cannot both be declared"));
         }
@@ -85,12 +104,14 @@ impl Projection3 {
         match &self.kind {
             ProjectionKind::Separate(v) => v[0].input_width(),
             ProjectionKind::Fused { projection, .. } => projection.input_width(),
+            ProjectionKind::Grouped { input_width, .. } => *input_width,
         }
     }
     pub fn output_widths(&self) -> [usize; 3] {
         match &self.kind {
             ProjectionKind::Separate(v) => v.each_ref().map(Linear::output_width),
             ProjectionKind::Fused { widths, .. } => *widths,
+            ProjectionKind::Grouped { output_widths, .. } => *output_widths,
         }
     }
 }
@@ -125,6 +146,15 @@ impl Module for Projection3 {
                     key = biased(key, &biases[1])?;
                     value = biased(value, &biases[2])?;
                 }
+                Ok(ProjectionValues { query, key, value })
+            }
+            ProjectionKind::Grouped { projection, .. } => {
+                let [query, key, value] =
+                    projection.forward(op, input)?.try_into().map_err(|_| {
+                        invalid(
+                            "grouped QKV projection must produce exactly three activation views",
+                        )
+                    })?;
                 Ok(ProjectionValues { query, key, value })
             }
         }

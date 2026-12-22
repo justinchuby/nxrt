@@ -30,6 +30,9 @@ mod learned_decoder;
 #[path = "support/gptj_native.rs"]
 mod gptj;
 
+#[path = "support/gpt_neox_native.rs"]
+mod gpt_neox;
+
 mod oracle {
     #![allow(
         dead_code,
@@ -37,6 +40,7 @@ mod oracle {
     )]
     include!("../../onnx-gguf-importer/tests/support/gguf_decoder_oracle.rs");
     include!("../../onnx-gguf-importer/tests/support/stablelm_source.rs");
+    include!("../../onnx-gguf-importer/tests/support/gptneox_fixture.rs");
 
     pub fn gguf(fixture: &Fixture) -> Vec<u8> {
         let u32_fact = |name: &str, value: usize| {

@@ -76,6 +76,12 @@ pub enum QkvWeights {
         widths: [usize; 3],
         output_biases: Option<[String; 3]>,
     },
+    /// One linear projection with Q, K, and V fields repeated within each group.
+    Grouped {
+        projection: LinearWeights,
+        groups: usize,
+        widths: [usize; 3],
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidualKind {
@@ -715,6 +721,11 @@ fn source_projection_with(
             };
             Projection3::fused(projection, *widths, biases)
         }
+        QkvWeights::Grouped {
+            projection,
+            groups,
+            widths,
+        } => Projection3::grouped(affine(projection, used)?, *groups, *widths),
     }
 }
 pub(crate) fn feed_forward(

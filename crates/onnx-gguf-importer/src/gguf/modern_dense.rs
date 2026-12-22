@@ -291,7 +291,9 @@ fn attach_qkv_scales(tensors: &BTreeMap<String, TensorBinding>, qkv: &mut QkvWei
                 attach_output_scale(tensors, linear);
             }
         }
-        QkvWeights::Fused { projection, .. } => attach_output_scale(tensors, projection),
+        QkvWeights::Fused { projection, .. } | QkvWeights::Grouped { projection, .. } => {
+            attach_output_scale(tensors, projection)
+        }
     }
 }
 
