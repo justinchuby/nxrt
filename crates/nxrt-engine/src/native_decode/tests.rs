@@ -766,6 +766,93 @@ fn dflash_accepted_prefix_rewind_keeps_packed_and_half_append_rows() -> anyhow::
     Ok(())
 }
 
+#[test]
+fn in_place_cpu_kv_publishes_committed_tap_rows() -> anyhow::Result<()> {
+    use nxrt_mobius::builder::{GraphBuilder, Input, Limits, Operator};
+
+    let mut graph = GraphBuilder::new(Limits {
+        max_nodes: 64,
+        max_inline_bytes: 4096,
+    });
+    let seq = graph.symbol("tokens")?;
+    let total = graph.symbol("total_tokens")?;
+    let past = graph.symbol("past_tokens")?;
+    let ids = graph.input("input_ids", DataType::Int64, vec![1.into(), seq])?;
+    let mask = graph.input("attention_mask", DataType::Int64, vec![1.into(), total])?;
+    let mut op = graph.ops();
+    let x = op.cast(&ids, DataType::Float32)?;
+    let logits = op.onnx("Unsqueeze", &[(&x).into(), Input::Ints(&[2])], &[])?;
+    let query = op.onnx("Tile", &[(&logits).into(), Input::Ints(&[1, 1, 4])], &[])?;
+    let mask_sum = op.onnx(
+        "ReduceSum",
+        &[(&mask).into(), Input::Ints(&[1])],
+        &[("keepdims", Attribute::Int(0))],
+    )?;
+    let last = op.onnx("Sub", &[(&mask_sum).into(), Input::I64(1)], &[])?;
+    let seqlens_k = op.cast(&last, DataType::Int32)?;
+    let total_len = op.cast(&mask_sum, DataType::Int32)?;
+    let past_key = graph.input(
+        "past_key_values.0.key",
+        DataType::Float32,
+        vec![1.into(), 1.into(), past, 4usize.into()],
+    )?;
+    let past_value = graph.input(
+        "past_key_values.0.value",
+        DataType::Float32,
+        vec![1.into(), 1.into(), past, 4usize.into()],
+    )?;
+    let outputs = graph.ops().op_multi(
+        Operator {
+            domain: "com.microsoft",
+            name: "GroupQueryAttention",
+            version: 1,
+            outputs: 3,
+        },
+        &[
+            (&query).into(),
+            (&query).into(),
+            (&query).into(),
+            (&past_key).into(),
+            (&past_value).into(),
+            (&seqlens_k).into(),
+            (&total_len).into(),
+        ],
+        &[
+            ("num_heads", Attribute::Int(1)),
+            ("kv_num_heads", Attribute::Int(1)),
+        ],
+    )?;
+    graph.output("logits", &logits)?;
+    graph.output("hidden_tap_features", &logits)?;
+    graph.output("present.0.key", &outputs[1])?;
+    graph.output("present.0.value", &outputs[2])?;
+    let mut io = tiny_decoder_io();
+    io.position_ids_input = None;
+    let mut session = NativeDecodeSession::from_session_with_io(
+        InferenceSession::from_graph(graph.finish()?)?,
+        &io,
+    )?;
+    let scope = session.fixture_state_scope(4)?;
+    session.bind_semantic_payload_scope(scope)?;
+    session.cpu_kv = super::cpu::DecodeCpuKvState::new(
+        &mut session.session,
+        &session.present_to_past,
+        8,
+        session.semantic_payload_scope.as_ref(),
+    )?;
+    assert!(
+        session.cpu_kv.is_some(),
+        "fixture must exercise in-place KV"
+    );
+    session.decode(&[7, 8, 9], 0)?;
+    assert_eq!(
+        session.last_tap_features(),
+        Some((3, [7.0f32, 8.0, 9.0].as_slice()))
+    );
+    session.decode(&[10], 3)?;
+    assert_eq!(session.last_tap_features(), Some((1, [10.0f32].as_slice())));
+    Ok(())
+}
 /// A tiny hybrid decoder mirroring `tiny_decoder` but adding a recurrent
 /// linear-attention layer: layer 0 carries `conv_state`/`recurrent_state`
 /// (fixed loop-carried state, threaded past→present by `Identity`), layer 1 is
