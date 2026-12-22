@@ -8658,20 +8658,8 @@ opset_import: [{{ version: 17 }}, {{ domain: "com.microsoft" version: 1 }}]
 /// ONNX Runtime's own copy of this library must not build the persistent SPMD
 /// decode pool.
 ///
-/// `CreateEpFactories` opts the process out because nothing in the plugin path
-/// ever enters an SPMD decode scope, and a pool that is built but never
-/// dispatched to is pure cost: resident workers competing with ORT's intra-op
-/// pool, plus a `MatMulNBits` weight pre-split into one MLAS shard per decode
-/// worker, which caps an unscoped decode GEMV at that worker count. Measured
-/// 0.376 ms -> 0.092 ms on int4 block-32 K=N=2048 M=1, against ORT's CPU EP at
-/// 0.097 ms.
-///
-/// The sibling unit test in `decode_pool_optout.rs` can only prove the library
-/// plumbing: a test binary links its *own* copy of `nxrt-ep-cpu`, whose
-/// pool statics are not the ones the `dlopen`ed cdylib uses. This test reads
-/// the answer back out of the library ORT actually loaded, after ORT has run a
-/// decode through it, so it fails if the `CreateEpFactories` call site is ever
-/// dropped.
+/// The test reads the worker state of the cdylib ORT actually loaded, after a
+/// decode through that library. Reading the probe must not create workers.
 #[test]
 fn the_plugin_ep_disables_the_decode_pool_in_ort() {
     let _lock = lock_ort_ep();
@@ -8715,8 +8703,7 @@ fn the_plugin_ep_disables_the_decode_pool_in_ort() {
     assert_eq!(
         unsafe { pool_built() },
         0,
-        "ONNX Runtime's copy of the plugin built the persistent SPMD decode \
-         pool it never dispatches to; CreateEpFactories must opt the process out"
+        "the foreign CPU decode must not build the persistent Native worker pool by default"
     );
 }
 
