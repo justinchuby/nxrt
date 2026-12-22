@@ -43,6 +43,15 @@ not split by default.
 
 Mixed placement is not a speed guarantee: numeric splitting needs
 transfer-cost and end-to-end measurements across representative graphs and devices.
+`PlacementPlanner::estimate_lowered_cover` prices a finalized cover from
+the provider's sequential lowered kernels, one separately calibrated dispatch
+per region, and the actual boundary copies in the plan. A copy needs a link
+profile even when both providers report the same device; only a borrowed
+boundary has no copy to price for nonempty tensors. Host-to-host copies use
+pageable calibration. Missing work or link rates leave the total unknown.
+An unmeasured dispatch or launch cost yields a lower bound, not a point
+estimate for choosing a cover. Legacy leaf ranking is unchanged; finalized
+placement summaries price the physical copies that were actually selected.
 
 The highest-priority provider that supports a node owns it. Unsupported-by-all
 errors report the node/domain/opset, provider order, and each provider's decline
