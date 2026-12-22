@@ -304,6 +304,14 @@ pub struct BuiltT5DecoderModel {
     pub decoder_start_token_id: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct T5DecoderOptions {
+    /// Accept the encoder's original Int64 [1, encoder_sequence] key mask.
+    pub encoder_attention_mask: bool,
+    /// Optional Float32 gain applied after final decoder normalization and before the head.
+    pub logits_gain: Option<f32>,
+}
+
 pub struct NonCausalEncoder {
     def: EncoderDefinition,
     max_inline_bytes: usize,
@@ -579,11 +587,7 @@ impl NonCausalEncoder {
             .then(|| graph.input("token_type_ids", DataType::Int64, token_shape))
             .transpose()?;
         let padding_mask = attention_mask
-            .map(|mask| {
-                let mut op = graph.ops();
-                let keep = op.cast(&mask, DataType::Bool)?;
-                op.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[1, 2])], &[])
-            })
+            .map(|mask| encoder_key_mask(&mut graph.ops(), &mask))
             .transpose()?;
 
         // Build position vector [0, 1, ..., seq - 1] dynamically from sequence port shape.
@@ -1197,6 +1201,15 @@ impl NonCausalEncoder {
         context_limit: Option<std::num::NonZeroUsize>,
         limits: Limits,
     ) -> Result<BuiltT5DecoderModel> {
+        self.build_t5_decoder_with_options(context_limit, limits, T5DecoderOptions::default())
+    }
+
+    pub fn build_t5_decoder_with_options(
+        &self,
+        context_limit: Option<std::num::NonZeroUsize>,
+        limits: Limits,
+        options: T5DecoderOptions,
+    ) -> Result<BuiltT5DecoderModel> {
         let dec = self
             .def
             .t5_decoder
@@ -1205,6 +1218,14 @@ impl NonCausalEncoder {
         if dec.layers.is_empty() {
             return Err(bad(
                 "T5 cross-attention decoder requires at least one layer",
+            ));
+        }
+        if !options
+            .logits_gain
+            .is_none_or(|gain| gain.is_finite() && gain > 0.)
+        {
+            return Err(bad(
+                "T5 logits gain must be finite and positive; restore the original output scaling",
             ));
         }
         let max_seq = context_limit.map_or(self.def.context, |l| self.def.context.min(l.get()));
@@ -1220,8 +1241,18 @@ impl NonCausalEncoder {
         let enc_hidden = graph.input(
             "encoder_hidden_states",
             DataType::Float32,
-            vec![1usize.into(), enc_seq_sym, self.def.hidden.into()],
+            vec![1usize.into(), enc_seq_sym.clone(), self.def.hidden.into()],
         )?;
+        let encoder_key_mask = if options.encoder_attention_mask {
+            let input = graph.input(
+                "encoder_attention_mask",
+                DataType::Int64,
+                vec![1usize.into(), enc_seq_sym],
+            )?;
+            Some(encoder_key_mask(&mut graph.ops(), &input)?)
+        } else {
+            None
+        };
 
         let positive = |size, role| {
             std::num::NonZeroUsize::new(size)
@@ -1452,8 +1483,12 @@ impl NonCausalEncoder {
                                     .forward(s, k)?;
                             }
                             let bank = s.read_only_kv(&k, &v)?;
-                            let ctx =
-                                s.kv_cross_attention_scaled(&q, &bank, dec.attention_scale)?;
+                            let ctx = s.kv_cross_attention_scaled(
+                                &q,
+                                &bank,
+                                dec.attention_scale,
+                                encoder_key_mask.as_ref(),
+                            )?;
                             let ctx = s.onnx(
                                 "Transpose",
                                 &[(&ctx).into()],
@@ -1479,6 +1514,12 @@ impl NonCausalEncoder {
 
         let logits = graph.ops().with_scope("decoder/head", |scope| {
             let normed = self.apply_norm(scope, &dec.output_norm, x)?;
+            let normed = match options.logits_gain {
+                Some(gain) if gain != 1. => {
+                    scope.onnx("Mul", &[(&normed).into(), Input::F32(gain)], &[])?
+                }
+                _ => normed,
+            };
             self.make_linear(&dec.output)?.forward(scope, normed)
         })?;
         graph.output("logits", &logits)?;
@@ -1497,6 +1538,11 @@ impl NonCausalEncoder {
             decoder_start_token_id: dec.decoder_start_token_id,
         })
     }
+}
+
+fn encoder_key_mask(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
+    let keep = op.cast(mask, DataType::Bool)?;
+    op.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[1, 2])], &[])
 }
 
 /// Compute symmetric bidirectional ALiBi bias `[1, heads, seq, seq]` = `-slope_h * |i - j|`.

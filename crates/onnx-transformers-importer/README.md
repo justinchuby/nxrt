@@ -125,3 +125,22 @@ original tensor it aliases.
 `logits` for the supported `ForSequenceClassification` architectures. It
 keeps the original first-token pooling transform, activation and classifier
 projection, and validates the checkpoint's label count and index mappings.
+
+## Encoder-decoder generation
+
+`import_encoder_decoder_checkpoint` exports two opset-29 graphs for original
+`T5ForConditionalGeneration` checkpoints (ReLU, tied and scaled output).
+Supply a positive `context_limit` if the config has no `n_positions`. The
+batch-one encoder takes Int64 `input_ids` and `attention_mask` and returns
+Float32 `hidden_states`. Pass those states as `encoder_hidden_states` and the
+same mask as `encoder_attention_mask` to the decoder. A nonzero mask value
+marks a visible encoder key. Supply unpadded target `input_ids` and empty
+self-attention KV on the first call; feed the returned KV back for subsequent
+calls. The decoder returns raw Float32 `logits`, with the original
+`1 / sqrt(d_model)` scaling before the tied head. It does not cache cross
+projections or take a decoder padding mask.
+
+Keep each graph with its returned store. Both stores retain the same original
+SafeTensors mapping for `shared.weight`; explicitly saved tied aliases must
+be byte-identical. Unscaled, untied, and gated variants (including T5 v1.1)
+are not admitted.

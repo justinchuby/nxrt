@@ -3,7 +3,9 @@ use crate::config::{
     ResidualPolicy, RopeLayers, RopePolicy, ScorePolicy, WindowPolicy,
 };
 use crate::encoder::{EncoderTask, PreparedEncoder, bert, distilbert, roberta};
+use crate::t5::{self, PreparedEncoderDecoder};
 use anyhow::Result;
+use std::num::NonZeroUsize;
 
 /// Source-side policies for one built-in checkpoint class. Lowering remains in Mobius.
 pub(crate) struct ModelProfile {
@@ -296,6 +298,17 @@ pub(crate) fn encoder(model_type: &str) -> Option<&'static EncoderProfile> {
         .find(|profile| profile.model_type == model_type)
 }
 
+type EncoderDecoderPrepare = fn(&[u8], Option<NonZeroUsize>) -> Result<PreparedEncoderDecoder>;
+
+const ENCODER_DECODERS: &[(&str, EncoderDecoderPrepare)] = &[("t5", t5::prepare)];
+
+pub(crate) fn encoder_decoder(model_type: &str) -> Option<EncoderDecoderPrepare> {
+    ENCODER_DECODERS
+        .iter()
+        .find(|(key, _)| *key == model_type)
+        .map(|(_, prepare)| *prepare)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,6 +334,14 @@ mod tests {
             let key = profile.model_type;
             assert!(keys.insert(key), "duplicate {key}");
             assert!(encoder(key).is_some());
+            assert!(
+                resolvers
+                    .register(key, NonZeroU32::MIN, |_, _| unreachable!())
+                    .is_err()
+            );
+        }
+        for &(key, _) in ENCODER_DECODERS {
+            assert!(keys.insert(key), "duplicate {key}");
             assert!(
                 resolvers
                     .register(key, NonZeroU32::MIN, |_, _| unreachable!())

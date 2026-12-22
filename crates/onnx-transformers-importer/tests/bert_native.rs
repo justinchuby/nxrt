@@ -9,6 +9,8 @@ use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 mod masked_lm;
 #[path = "support/sequence_classification_native.rs"]
 mod sequence_classification;
+#[path = "support/t5_native.rs"]
+mod t5;
 
 const HIDDEN: usize = 4;
 const INTERMEDIATE: usize = 6;

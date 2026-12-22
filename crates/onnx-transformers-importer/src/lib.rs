@@ -3,6 +3,7 @@ mod config;
 mod encoder;
 mod registry;
 mod resolver;
+mod t5;
 
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
@@ -40,6 +41,7 @@ pub use encoder::{
     import_sequence_classification_checkpoint,
 };
 pub use resolver::{ArchitectureResolvers, CheckpointTensors};
+pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint};
 
 const CONFIG: &str = "config.json";
 const SINGLE: &str = "model.safetensors";

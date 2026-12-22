@@ -8,7 +8,7 @@ use serde::{Deserialize, de::IgnoredAny};
 use crate::{
     DecoderDefinition,
     config::{Config, Geometry},
-    registry::{built_in, encoder},
+    registry::{built_in, encoder, encoder_decoder},
 };
 
 type ResolveDense = dyn Fn(&[u8], CheckpointTensors<'_>) -> Result<DenseDefinition> + Send + Sync;
@@ -50,6 +50,7 @@ impl ArchitectureResolvers {
         ensure!(
             built_in(model_type).is_none()
                 && encoder(model_type).is_none()
+                && encoder_decoder(model_type).is_none()
                 && !model_type.is_empty()
                 && model_type
                     .bytes()
@@ -120,6 +121,11 @@ pub(super) fn select<'a>(
     ensure!(
         encoder(&identity.model_type).is_none(),
         "model_type {:?} is a feature encoder, not a causal decoder; use import_encoder_checkpoint",
+        identity.model_type
+    );
+    ensure!(
+        encoder_decoder(&identity.model_type).is_none(),
+        "model_type {:?} requires encoder and decoder graphs; use import_encoder_decoder_checkpoint",
         identity.model_type
     );
     let handlers = resolvers
