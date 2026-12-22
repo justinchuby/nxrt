@@ -365,7 +365,9 @@ pub(super) fn resolve_dense(
         ),
         "rotary-scaling topology needs its actual structural implementation",
     )?;
-    let tensors = bindings(index);
+    let mut tensors = bindings(index);
+    trim_padded_role_ranks(&mut tensors);
+    let tensors = tensors;
     let mut layers = Vec::with_capacity(count);
     for i in 0..count {
         let stem = format!("blk.{i}");
@@ -720,6 +722,39 @@ mod tests {
                 .iter()
                 .any(|t| t.name == "output.weight")
         );
+        Ok(())
+    }
+    #[test]
+    fn direct_dense_trims_unit_padding_axes_to_role_rank_only() -> Result<()> {
+        let plain = lower(
+            &resolve_dense(&fixture(false, true), DenseProfile::Llama, 4, 64)?,
+            1024,
+            4096,
+        )?;
+        let mut padded = fixture(false, true);
+        for tensor in padded.tensors.values_mut() {
+            while tensor.storage.shape.len() < 4 {
+                tensor.storage.shape.insert(0, 1);
+            }
+        }
+        let model = lower(
+            &resolve_dense(&padded, DenseProfile::Llama, 4, 64)?,
+            1024,
+            4096,
+        )?;
+        assert_eq!(model.output_vocab, plain.output_vocab);
+        assert_eq!(model.graph.num_nodes(), plain.graph.num_nodes());
+        padded
+            .tensors
+            .get_mut("token_embd.weight")
+            .unwrap()
+            .storage
+            .shape = vec![1, 2, 13, 16];
+        let error = resolve_dense(&padded, DenseProfile::Llama, 4, 64)
+            .and_then(|config| lower(&config, 1024, 4096).map(|_| ()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("token_embd.weight"), "{error}");
         Ok(())
     }
     #[test]
