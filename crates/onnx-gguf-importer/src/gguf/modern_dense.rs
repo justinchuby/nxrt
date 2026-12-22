@@ -700,10 +700,10 @@ pub(super) fn resolve_dense_ffn(
         return FeedForwardWeights::XIelu {
             up: projection(tensors, &format!("{stem}.ffn_up")),
             down: projection(tensors, &format!("{stem}.ffn_down")),
-            alpha_p: dense::XIeluAlphaSource::Tensor(alpha_p),
-            alpha_n: dense::XIeluAlphaSource::Tensor(alpha_n),
-            beta: 0.5,
-            eps: -1e-6,
+            alpha_p: dense::XIeluScalarSource::Tensor(alpha_p),
+            alpha_n: dense::XIeluScalarSource::Tensor(alpha_n),
+            beta: dense::XIeluScalarSource::Scalar(0.5),
+            eps: dense::XIeluScalarSource::Scalar(-1e-6),
         };
     }
     let gate_key = format!("{stem}.ffn_gate.weight");
@@ -1552,10 +1552,10 @@ pub(super) fn resolve(
             FeedForwardWeights::XIelu {
                 up: projection(&tensors, &format!("{stem}.ffn_up")),
                 down: projection(&tensors, &format!("{stem}.ffn_down")),
-                alpha_p: dense::XIeluAlphaSource::Scalar(xielu.alpha_p[i]),
-                alpha_n: dense::XIeluAlphaSource::Scalar(xielu.alpha_n[i]),
-                beta: xielu.beta[i],
-                eps: xielu.eps[i],
+                alpha_p: dense::XIeluScalarSource::Scalar(xielu.alpha_p[i]),
+                alpha_n: dense::XIeluScalarSource::Scalar(xielu.alpha_n[i]),
+                beta: dense::XIeluScalarSource::Scalar(xielu.beta[i]),
+                eps: dense::XIeluScalarSource::Scalar(xielu.eps[i]),
             }
         } else {
             let resolved = resolve_dense_ffn(&tensors, &stem);

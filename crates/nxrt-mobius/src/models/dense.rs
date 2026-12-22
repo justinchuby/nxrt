@@ -12,7 +12,7 @@ use crate::{
         self, Activation, ChunkedAttentionMask, ExpertActivation, ExpertGateUp, ExpertGroupRouting,
         ExpertLinear, ExpertWeightPlacement, GatedMlp, LayerNorm, Linear, Mlp, Projection3,
         RmsNorm, RoutedMlp, RoutedWithShared, RouterScore, Routing, SlidingWindowMask, Softcap,
-        SplitExpert, SplitRoutedMlp, WindowInputs, XIeluAlpha, XIeluMlp,
+        SplitExpert, SplitRoutedMlp, WindowInputs, XIeluMlp, XIeluScalar,
     },
     state::{CoordinateHistory, KvCache, KvSpec},
 };
@@ -193,7 +193,7 @@ pub struct RoutedCustomWeights {
 /// Source for xIELU `alpha_p` / `alpha_n`: either an explicit tensor name or a scalar metadata value.
 #[doc(hidden)]
 #[derive(Clone, Debug)]
-pub enum XIeluAlphaSource {
+pub enum XIeluScalarSource {
     Tensor(String),
     Scalar(f32),
 }
@@ -304,10 +304,10 @@ pub enum FeedForwardWeights {
     XIelu {
         up: LinearWeights,
         down: LinearWeights,
-        alpha_p: XIeluAlphaSource,
-        alpha_n: XIeluAlphaSource,
-        beta: f32,
-        eps: f32,
+        alpha_p: XIeluScalarSource,
+        alpha_n: XIeluScalarSource,
+        beta: XIeluScalarSource,
+        eps: XIeluScalarSource,
     },
 }
 #[derive(Clone)]
@@ -1106,28 +1106,25 @@ fn feed_forward_with(
                 up.input_width() == hidden && down.output_width() == hidden,
                 "xIELU MLP input/output must match the residual hidden width",
             )?;
-            let resolve_alpha =
-                |src: &XIeluAlphaSource, used: &mut BTreeSet<String>| -> Result<XIeluAlpha> {
-                    match src {
-                        XIeluAlphaSource::Tensor(name) => {
-                            let p = source_parameter(tensors, name)?;
-                            used.insert(name.clone());
-                            Ok(XIeluAlpha::Parameter(p))
-                        }
-                        XIeluAlphaSource::Scalar(v) => Ok(XIeluAlpha::Scalar(*v)),
+            let mut resolve_scalar = |src: &XIeluScalarSource| -> Result<XIeluScalar> {
+                match src {
+                    XIeluScalarSource::Tensor(name) => {
+                        let p = source_parameter(tensors, name)?;
+                        used.insert(name.clone());
+                        Ok(XIeluScalar::Parameter(p))
                     }
-                };
-            let ap = resolve_alpha(alpha_p, used)?;
-            let an = resolve_alpha(alpha_n, used)?;
+                    XIeluScalarSource::Scalar(v) => Ok(XIeluScalar::Scalar(*v)),
+                }
+            };
             let width = up.output_width();
             Ok((
                 FeedForwardModule::XIelu(XIeluMlp::new(
                     up,
                     down,
-                    ap,
-                    an,
-                    *beta,
-                    *eps,
+                    resolve_scalar(alpha_p)?,
+                    resolve_scalar(alpha_n)?,
+                    resolve_scalar(beta)?,
+                    resolve_scalar(eps)?,
                     DataType::Float32,
                 )?),
                 width,

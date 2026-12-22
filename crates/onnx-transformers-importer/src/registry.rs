@@ -38,6 +38,7 @@ pub(crate) struct ModelProfile {
     pub default_hidden_act: bool,
     pub residual: ResidualPolicy,
     pub admits_qk_layernorm_flag: bool,
+    pub admits_legacy_pre_norm_flags: bool,
     pub tensor_roles: TensorRoles,
     pub tied_head_by_default: bool,
     pub pretraining_tp_is_metadata: bool,
@@ -47,6 +48,8 @@ pub(crate) struct ModelProfile {
 pub(crate) struct TensorRoles {
     pub attention_output: &'static str,
     pub final_norm: &'static str,
+    pub attention_input_norm: &'static str,
+    pub ffn_input_norm: &'static str,
     pub head_bias: bool,
     pub fused_qkv: Option<&'static str>,
     pub fused_gate_up: Option<&'static str>,
@@ -55,6 +58,8 @@ pub(crate) struct TensorRoles {
 const DENSE_TENSOR_ROLES: TensorRoles = TensorRoles {
     attention_output: "self_attn.o_proj",
     final_norm: "model.norm",
+    attention_input_norm: "input_layernorm",
+    ffn_input_norm: "post_attention_layernorm",
     head_bias: false,
     fused_qkv: None,
     fused_gate_up: None,
@@ -93,6 +98,7 @@ impl ModelProfile {
             default_hidden_act: false,
             residual: ResidualPolicy::Sequential,
             admits_qk_layernorm_flag: false,
+            admits_legacy_pre_norm_flags: false,
             tensor_roles: DENSE_TENSOR_ROLES,
             tied_head_by_default: false,
             pretraining_tp_is_metadata: false,
@@ -127,6 +133,20 @@ impl ModelProfile {
 }
 
 static BUILT_INS: &[ModelProfile] = &[
+    ModelProfile {
+        attention_bias: AttentionBias::DeclaredAll,
+        qk_norm: QkNorm::PerHead,
+        rope: RopePolicy::WavelengthRamp,
+        feed_forward: FeedForwardPolicy::XIelu,
+        default_hidden_act: true,
+        admits_legacy_pre_norm_flags: true,
+        tensor_roles: TensorRoles {
+            attention_input_norm: "attention_layernorm",
+            ffn_input_norm: "feedforward_layernorm",
+            ..DENSE_TENSOR_ROLES
+        },
+        ..ModelProfile::dense("apertus", "ApertusForCausalLM")
+    },
     ModelProfile {
         attention_bias: AttentionBias::DeclaredAll,
         mlp_bias: MlpBias::Declared,

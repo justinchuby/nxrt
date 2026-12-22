@@ -30,7 +30,7 @@ use nxrt_mobius::{
             DenseWeights, FeedForwardWeights, FinishDefinition, GateUpWeights,
             LayerAttentionExtensions, LayerRotary, NormalizationKind, NormalizationWeights,
             PositionEncoding, QkvWeights, QueryKeyNorm, ResidualKind, RoutedCustomWeights,
-            SplitExpertWeights,
+            SplitExpertWeights, XIeluScalarSource,
         },
     },
     nn::{
@@ -480,9 +480,9 @@ fn definition(
                 Some(roles.norm(&key("post_feedforward_layernorm"), hidden)?),
             ),
             config::Normalization::PreRms => (
-                Some(roles.norm(&key("input_layernorm"), hidden)?),
+                Some(roles.norm(&key(geometry.tensor_roles.attention_input_norm), hidden)?),
                 None,
-                Some(roles.norm(&key("post_attention_layernorm"), hidden)?),
+                Some(roles.norm(&key(geometry.tensor_roles.ffn_input_norm), hidden)?),
                 None,
             ),
             config::Normalization::PreOffsetRms(offset) => (
@@ -707,6 +707,32 @@ fn definition(
                     latent_down: None,
                     latent_up: None,
                 }))
+            }
+        } else if matches!(geometry.feed_forward, config::FeedForwardPolicy::XIelu) {
+            let up = roles.linear(
+                &path("mlp.up_proj"),
+                intermediate,
+                hidden,
+                geometry.mlp_bias,
+            )?;
+            let down = roles.linear(
+                &path("mlp.down_proj"),
+                hidden,
+                intermediate,
+                geometry.mlp_bias,
+            )?;
+            let mut coefficient = |name, shape| {
+                roles
+                    .take(&path(name), shape)
+                    .map(XIeluScalarSource::Tensor)
+            };
+            FeedForwardWeights::XIelu {
+                up,
+                down,
+                alpha_p: coefficient("mlp.act_fn.alpha_p", &[1])?,
+                alpha_n: coefficient("mlp.act_fn.alpha_n", &[1])?,
+                beta: coefficient("mlp.act_fn.beta", &[])?,
+                eps: coefficient("mlp.act_fn.eps", &[])?,
             }
         } else if let Some((up, down)) = geometry.feed_forward.plain_roles() {
             FeedForwardWeights::Plain {

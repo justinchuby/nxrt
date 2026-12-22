@@ -13,6 +13,7 @@ pub enum PlainActivation {
     ReluSquared,
     Relu,
     Silu,
+    XIelu,
 }
 fn gelu_erf_reference(x: f32) -> f32 {
     let z = x.abs() * std::f32::consts::FRAC_1_SQRT_2;
@@ -618,6 +619,16 @@ impl Fixture {
                             Some(PlainActivation::ReluSquared) => x.max(0.).powi(2),
                             Some(PlainActivation::Relu) => x.max(0.),
                             Some(PlainActivation::Silu) => x / (1. + (-x).exp()),
+                            Some(PlainActivation::XIelu) => {
+                                let scalar = |name| self.weights[&format!("{stem}.ffn_act.{name}")][0];
+                                let beta = scalar("beta");
+                                if x > 0. {
+                                    scalar("alpha_p").exp().ln_1p() * x * x + beta * x
+                                } else {
+                                    (x.min(scalar("eps")).exp_m1() - x)
+                                        * (scalar("alpha_n").exp().ln_1p() + beta) + beta * x
+                                }
+                            }
                             None => {
                                 0.5 * x
                                     * (1.

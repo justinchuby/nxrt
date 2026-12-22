@@ -1,7 +1,7 @@
 # onnx-transformers-importer
 
 Build a portable ONNX opset-29 decoder from a **local** Transformers
-`ArceeForCausalLM`, `CohereForCausalLM`, `Cohere2ForCausalLM`,
+`ApertusForCausalLM`, `ArceeForCausalLM`, `CohereForCausalLM`, `Cohere2ForCausalLM`,
 `Exaone4ForCausalLM`, `FalconForCausalLM`, `GemmaForCausalLM`, `Gemma2ForCausalLM`, `Gemma3ForCausalLM`,
 `GlmForCausalLM`, `Glm4ForCausalLM`,
 `GPT2LMHeadModel`, `GPTBigCodeForCausalLM`, `GPTJForCausalLM`, `GPTNeoForCausalLM`,
@@ -33,6 +33,11 @@ remain mapped in their original order and use `Gemm` without transposing the
 weight. Both bare and `transformer.` tensor namespaces are supported. Standard
 causal masking replaces legacy serialized mask buffers. Cross-attention,
 layer-index scaling, and reordered upcast attention are not admitted.
+
+Apertus keeps its per-head Q/K RMSNorm, optional Llama-3 wavelength scaling,
+and xIELU activation. The original SafeTensors `alpha_p`, `alpha_n`, `beta`,
+and `eps` storage stays mapped; the graph reads them without replacing them
+with constructor defaults.
 
 GPTBigCode (SantaCoder and original StarCoder) uses learned positions and
 output-major fused QKV. Multi-query checkpoints store Q, K, and V

@@ -33,6 +33,8 @@ pub(crate) struct Config {
     pub num_attention_heads: usize,
     num_key_value_heads: Option<usize>,
     use_qk_norm: Option<bool>,
+    qk_norm: Option<bool>,
+    post_norm: Option<bool>,
     #[serde(default, deserialize_with = "present_nullable")]
     logit_scale: Option<Option<f32>>,
     head_dim: Option<usize>,
@@ -171,6 +173,7 @@ pub(crate) enum FeedForwardPolicy {
         down: &'static str,
     },
     PlainReluSquared,
+    XIelu,
 }
 
 #[derive(Clone, Copy)]
@@ -197,12 +200,14 @@ impl FeedForwardPolicy {
                 activation_name, ..
             } => activation_name,
             Self::PlainReluSquared => "relu2",
+            Self::XIelu => "xielu",
         }
     }
 
     pub(crate) fn activation(self) -> nxrt_mobius::nn::Activation {
         match self {
-            Self::GatedSilu => nxrt_mobius::nn::Activation::Silu,
+            // xIELU binds its own per-layer coefficients, not the model-wide activation.
+            Self::GatedSilu | Self::XIelu => nxrt_mobius::nn::Activation::Silu,
             Self::PlainReluSquared => nxrt_mobius::nn::Activation::ReluSquared,
             Self::GatedGeluTanh | Self::PlainGeluTanh { .. } => {
                 nxrt_mobius::nn::Activation::GeluTanh
@@ -222,6 +227,17 @@ impl FeedForwardPolicy {
 impl Config {
     pub fn geometry(&self, profile: &ModelProfile) -> Result<Geometry> {
         let class = profile.class;
+        if profile.admits_legacy_pre_norm_flags {
+            ensure!(
+                self.qk_norm != Some(false) && self.post_norm != Some(true),
+                "{class} requires pre-RMSNorm and per-head Q/K RMSNorm; restore the original post_norm=false and qk_norm=true flags"
+            );
+        } else {
+            ensure!(
+                self.qk_norm.is_none() && self.post_norm.is_none(),
+                "qk_norm and post_norm are not part of {class}; restore its original normalization config"
+            );
+        }
         let qk_norm = match profile.qk_norm {
             QkNorm::PerHeadLayer => {
                 if self.use_qk_norm.unwrap_or(false) {

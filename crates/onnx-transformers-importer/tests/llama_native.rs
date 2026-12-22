@@ -75,6 +75,9 @@ mod glm;
 #[path = "support/qwen2_moe_native.rs"]
 mod qwen2_moe;
 
+#[path = "support/apertus_native.rs"]
+mod apertus;
+
 mod oracle {
     #![allow(
         dead_code,
@@ -124,6 +127,33 @@ mod oracle {
             }
         }
         f
+    }
+
+    pub fn apertus() -> Fixture {
+        let mut fixture = super::fixture();
+        fixture.rotary_split_half = true;
+        fixture.per_head_qk_norm = true;
+        fixture.plain_mlp = true;
+        fixture.plain_activation = Some(PlainActivation::XIelu);
+        fixture
+            .wire
+            .retain(|(n, ..)| !n.contains(".ffn_gate.weight"));
+        for layer in 0..super::LAYERS {
+            for role in ["attn_q_norm", "attn_k_norm"] {
+                fixture.add(format!("blk.{layer}.{role}.weight"), &[HEAD], true);
+            }
+            for (name, value, shape) in [
+                ("alpha_p", 0.38 + 0.29 * layer as f32, &[1][..]),
+                ("alpha_n", -0.46 + 0.76 * layer as f32, &[1][..]),
+                ("beta", 0.32 + 0.28 * layer as f32, &[][..]),
+                ("eps", -0.08 - 0.18 * layer as f32, &[][..]),
+            ] {
+                let role = format!("blk.{layer}.ffn_act.{name}");
+                fixture.add(role.clone(), shape, false);
+                fixture.weights.get_mut(&role).unwrap()[0] = value;
+            }
+        }
+        fixture
     }
 
     pub fn gguf(fixture: &Fixture) -> Vec<u8> {
