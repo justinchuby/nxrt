@@ -37,6 +37,7 @@ use super::*;
 struct AcceleratorEp {
     inner: CpuExecutionProvider,
     allowed: Vec<&'static str>,
+    must_not_probe: Vec<&'static str>,
     claim_only: Vec<&'static str>,
     device_sized: Vec<&'static str>,
     unavailable_kernel: bool,
@@ -50,6 +51,7 @@ impl AcceleratorEp {
         Self {
             inner,
             allowed,
+            must_not_probe: Vec::new(),
             claim_only: Vec::new(),
             device_sized: Vec::new(),
             unavailable_kernel: false,
@@ -96,6 +98,11 @@ impl ExecutionProvider for AcceleratorEp {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
+        assert!(
+            !self.must_not_probe.contains(&op.op_type.as_str()),
+            "lower-priority provider was asked about already selected {}",
+            op.op_type,
+        );
         if self.claim_only.contains(&op.op_type.as_str())
             || self.device_sized.contains(&op.op_type.as_str())
         {
@@ -716,6 +723,30 @@ fn partition_assembly_keeps_assignments_without_leaf_admission() {
     assert_eq!(plan.partitions[1].inputs, [boundary]);
     assert_eq!(plan.transfers.len(), 1);
     assert_eq!(plan.transfers[0].value, boundary);
+}
+
+#[test]
+fn priority_placement_does_not_probe_fallback_for_covered_nodes() {
+    let graph = build_chain(&["Relu", "Abs", "Neg"]);
+    let mut fallback = AcceleratorEp::new(vec!["Relu", "Abs", "Neg"]);
+    fallback.must_not_probe = vec!["Relu", "Abs"];
+    let providers = vec![
+        accel_slot(0, vec!["Relu", "Abs"]),
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: Arc::new(fallback),
+        },
+    ];
+    let PlacementDecision::Heterogeneous(plan) =
+        classify_placement(&graph, &providers, &OnnxLoadLimits::default()).unwrap()
+    else {
+        panic!("expected the uncovered Neg to be assigned to the fallback");
+    };
+    let nodes = graph.topological_order().unwrap();
+    assert_eq!(plan.partitions[0].nodes, nodes[..2]);
+    assert_eq!(plan.partitions[0].ep, EpId(0));
+    assert_eq!(plan.partitions[1].nodes, nodes[2..]);
+    assert_eq!(plan.partitions[1].ep, EpId(1));
 }
 
 #[test]
