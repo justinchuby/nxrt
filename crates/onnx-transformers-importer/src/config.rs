@@ -10,7 +10,7 @@ use nxrt_mobius::models::dense::RotaryFactors;
 use rotary::RopeParameters;
 use serde::{Deserialize, Deserializer, de::IgnoredAny};
 
-pub(crate) use attention::{AttentionBias, QkNorm, WindowPolicy};
+pub(crate) use attention::{AttentionBias, QkNorm, ScoreGeometry, ScorePolicy, WindowPolicy};
 pub(crate) use normalization::{AffineEpsilon, Gains, Normalization};
 pub(crate) use rotary::{RopeLayers, RopePolicy};
 pub(crate) use routing::{ExpertPolicy, Experts};
@@ -31,7 +31,7 @@ pub(crate) struct Config {
     head_dim: Option<usize>,
     pub vocab_size: usize,
     pub max_position_embeddings: usize,
-    hidden_act: String,
+    hidden_act: Option<String>,
     hidden_activation: Option<String>,
     use_bidirectional_attention: Option<bool>,
     rms_norm_eps: Option<f32>,
@@ -52,7 +52,7 @@ pub(crate) struct Config {
     use_parallel_residual: Option<bool>,
     qk_layernorm: Option<bool>,
     use_sliding_window: Option<bool>,
-    #[serde(default, deserialize_with = "present_window")]
+    #[serde(default, deserialize_with = "present_nullable")]
     sliding_window: Option<Option<usize>>,
     max_window_layers: Option<usize>,
     sliding_window_pattern: Option<IgnoredAny>,
@@ -61,6 +61,12 @@ pub(crate) struct Config {
     residual_multiplier: Option<f32>,
     logits_scaling: Option<f32>,
     attention_multiplier: Option<f32>,
+    query_pre_attn_scalar: Option<f32>,
+    #[serde(default, deserialize_with = "present_nullable")]
+    attn_logit_softcapping: Option<Option<f32>>,
+    #[serde(default, deserialize_with = "present_nullable")]
+    final_logit_softcapping: Option<Option<f32>>,
+    cache_implementation: Option<String>,
     num_local_experts: Option<usize>,
     num_experts: Option<usize>,
     num_experts_per_tok: Option<usize>,
@@ -104,7 +110,9 @@ pub(crate) struct Config {
     _initializer_range: Option<IgnoredAny>,
 }
 
-fn present_window<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Option<usize>>, D::Error> {
+fn present_nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> Result<Option<Option<T>>, D::Error> {
     Option::deserialize(input).map(Some)
 }
 
@@ -130,6 +138,7 @@ pub(crate) struct Geometry {
     pub layer_windows: Vec<Option<usize>>,
     pub layers_without_rotary: Vec<usize>,
     pub gains: Gains,
+    pub scores: ScoreGeometry,
     pub layer_experts: Vec<Option<Experts>>,
 }
 
@@ -193,7 +202,9 @@ impl Config {
         let activation = profile.feed_forward.activation_name();
         let legacy_tanh = matches!(profile.feed_forward, FeedForwardPolicy::GatedGeluTanh);
         ensure!(
-            self.hidden_act == activation || (legacy_tanh && self.hidden_act == "gelu"),
+            self.hidden_act.as_deref().map_or(legacy_tanh, |value| {
+                value == activation || (legacy_tanh && value == "gelu")
+            }),
             "hidden_act {:?} is not supported; use a {class} checkpoint declaring {activation:?}",
             self.hidden_act
         );
@@ -207,6 +218,16 @@ impl Config {
         ensure!(
             !self.use_bidirectional_attention.unwrap_or(false),
             "use_bidirectional_attention=true is incompatible with {class} causal export; use a causal checkpoint"
+        );
+        ensure!(
+            self.cache_implementation
+                .as_deref()
+                .is_none_or(
+                    |value| matches!(profile.windows, WindowPolicy::Alternating { .. })
+                        && value == "hybrid"
+                ),
+            "cache_implementation {:?} is unsupported for {class}; export the admitted logical KV profile",
+            self.cache_implementation
         );
         ensure!(
             !profile.require_head_dim || self.head_dim.is_some(),
@@ -398,6 +419,7 @@ impl Config {
             layer_windows: windows.widths,
             layers_without_rotary: windows.layers_without_rotary,
             gains: self.gains(profile)?,
+            scores: self.scores(profile)?,
             layer_experts: self.layer_experts(profile)?,
         })
     }
