@@ -3436,7 +3436,7 @@ fn workspace_capture_default_cannot_silently_discard_real_pins() {
     assert!(
         error
             .to_string()
-            .contains("implement begin_owned_device_graph_capture"),
+            .contains("implement exact owner and generation checks"),
         "{error}"
     );
     assert_eq!(
