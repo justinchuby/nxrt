@@ -99,6 +99,86 @@ fn discovered_rocm_plugin_executes_matmul_with_resident_reuse()
 
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_pointwise_refuses_unfunded_device_io_and_releases_leases()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+
+    use nxrt_ep_api::abi::GovernedDeviceMemory;
+    use nxrt_ep_cpu::CpuExecutionProvider;
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_session::PluginExecutionProvider;
+    use nxrt_session::plugin_interop::{
+        PluginDeviceGeometry, StrictDevicePluginSpec, amdgpu::discover_amdgpu_plugin_library,
+    };
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(x)], vec![y]));
+
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 0, 0, 0);
+    let governor = Arc::new(LedgerGovernor::new(ledger.clone()));
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    // SAFETY: this test loads the matching first-party ROCm Device plugin.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new_configured(
+            discover_amdgpu_plugin_library()?,
+            None,
+            "amdgpu_ep",
+            DeviceType::Rocm,
+            Default::default(),
+            GovernedDeviceMemory::new(0, governor)?,
+            PluginDeviceGeometry::Static,
+        )
+    }?;
+    let session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(PluginExecutionProvider::new(spec, cpu)?))
+        .option("optimization", "none")
+        .option("opset_conversion", "none")
+        .build()?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    let artifact = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("HIP must own this claim");
+    let invocation = artifact
+        .kernel()
+        .prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    let bytes = [-3_f32, 2., -1., 5.].map(f32::to_ne_bytes).concat();
+    let Err(error) = invocation.upload_input(0, &bytes, None) else {
+        panic!("zero Device budget must deny the input allocation");
+    };
+    assert!(error.to_string().contains("allocator"), "{error}");
+    assert_eq!(ledger.used(Tier::Device), 0);
+
+    ledger.set_limit(Tier::Device, 1024);
+    let input = invocation.upload_input(0, &bytes, None)?;
+    assert!(ledger.used(Tier::Device) >= bytes.len() as u64);
+    let outputs = invocation.run(vec![PluginDeviceInput::Resident(&input)], None)?;
+    let [PluginDeviceOutput::Host(result)] = outputs.as_slice() else {
+        panic!("expected an explicitly read-back HIP output");
+    };
+    assert_eq!(result, &[3_f32, 2., 1., 5.].map(f32::to_ne_bytes).concat());
+    drop(input);
+    drop(invocation);
+    drop(session);
+    assert_eq!(ledger.used(Tier::Device), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn rocm_plugin_rejects_bad_ordinal_and_unclaimed_matmul() {
     let invalid = build(u32::MAX, DataType::Float32, 29)
         .err()

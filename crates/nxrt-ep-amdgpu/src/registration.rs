@@ -4,11 +4,11 @@ use std::sync::{Arc, Mutex};
 
 use crate::AmdGpuExecutionProvider;
 use nxrt_ep_api::ExecutionProvider;
-use nxrt_ep_api::abi::GovernedDeviceV1;
 use nxrt_ep_api::abi::extensions::{
     CAP_CREATE_CONFIGURED_FACTORY_V1, CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1,
     CAP_RETAIN_MODEL_FUNCTION_V1, NxrtEpExtensionsV1, respond_extensions_v1,
 };
+use nxrt_ep_api::abi::{ForeignDeviceGovernor, GovernedDeviceV1};
 use nxrt_ep_plugin::device::DeviceSupport;
 use nxrt_ep_plugin::factory::{self, ExportedFactory};
 use nxrt_ep_plugin::nxrt_api as ort;
@@ -45,6 +45,7 @@ unsafe fn create_factory(
     out: *mut *mut ort::OrtEpFactory,
     ordinal: u32,
     masked_flash_graph: Option<bool>,
+    governor: Option<ForeignDeviceGovernor>,
 ) -> *mut ort::OrtStatus {
     let api = unsafe { query_api(api_base, ort::ORT_API_VERSION) };
     if api.is_null() {
@@ -95,6 +96,15 @@ unsafe fn create_factory(
     } else {
         provider
     };
+    let is_governed = governor.is_some();
+    let provider = if let Some(governor) = governor {
+        match provider.with_governed_memory(governor) {
+            Ok(provider) => provider,
+            Err(error) => return unsafe { status(api_base, &error.to_string()) },
+        }
+    } else {
+        provider
+    };
     let stream = provider.native_stream_handle();
     let support = DeviceSupport::gpu("Rocm", provider.memory_vendor_id());
     let provider = Arc::new(Mutex::new(
@@ -122,8 +132,11 @@ unsafe fn create_factory(
         unsafe {
             let factory = &mut *(*out).cast::<ExportedFactory>();
             factory.bound_hardware_vendor = Some(c"AMD");
-            factory.device_initializer_ownership = factory::DeviceInitializerOwnership::Provider;
-            factory.device_initializer_rewrites = true;
+            if !is_governed {
+                factory.device_initializer_ownership =
+                    factory::DeviceInitializerOwnership::Provider;
+                factory.device_initializer_rewrites = true;
+            }
         }
         *bound = Some(api.addr());
     }
@@ -150,7 +163,7 @@ pub unsafe extern "C" fn CreateEpFactories(
             );
         }
         *out = ptr::null_mut();
-        let result = create_factory(api_base, out, 0, None);
+        let result = create_factory(api_base, out, 0, None, None);
         if result.is_null() && !(*out).is_null() {
             *count = 1;
         }
@@ -188,15 +201,31 @@ unsafe extern "C" fn create_configured(
             );
         }
         *out = ptr::null_mut();
-        if !governed.is_null() {
-            return status(
-                api_base,
-                "AMD GPU plugin does not implement governed device allocations; select the standard device factory",
-            );
-        }
         match parse_factory_options(keys, values, count) {
             Ok((ordinal, masked_flash_graph)) => {
-                create_factory(api_base, out, ordinal, masked_flash_graph)
+                let governor = if governed.is_null() {
+                    None
+                } else {
+                    let Some(governor) = ForeignDeviceGovernor::retain(governed) else {
+                        return status(
+                            api_base,
+                            "AMD GPU governed factory needs a live host memory governor",
+                        );
+                    };
+                    if masked_flash_graph.is_some()
+                        || ordinal.is_some_and(|ordinal| ordinal != governor.ordinal())
+                    {
+                        return status(
+                            api_base,
+                            "AMD GPU governed factory requires the host-authorized ordinal and cannot select masked Flash recording; remove the conflicting factory options",
+                        );
+                    }
+                    Some(governor)
+                };
+                let ordinal = ordinal
+                    .or_else(|| governor.as_ref().map(ForeignDeviceGovernor::ordinal))
+                    .unwrap_or(0);
+                create_factory(api_base, out, ordinal, masked_flash_graph, governor)
             }
             Err(reason) => status(api_base, reason),
         }
@@ -215,7 +244,7 @@ unsafe fn parse_factory_options(
     keys: *const *const c_char,
     values: *const *const c_char,
     count: usize,
-) -> Result<(u32, Option<bool>), &'static str> {
+) -> Result<(Option<u32>, Option<bool>), &'static str> {
     let mut ordinal = None;
     let mut masked_flash_graph = None;
     if count > 2 || (count != 0 && (keys.is_null() || values.is_null())) {
@@ -261,7 +290,7 @@ unsafe fn parse_factory_options(
             }
         }
     }
-    Ok((ordinal.unwrap_or(0), masked_flash_graph))
+    Ok((ordinal, masked_flash_graph))
 }
 
 unsafe extern "C" fn retain_model_function(function: *const u8, len: usize, opset: u64) -> u8 {

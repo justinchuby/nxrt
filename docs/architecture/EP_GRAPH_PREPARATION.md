@@ -139,6 +139,10 @@ and run the lowered kernels through the existing partition runner. The provider
 retains unchanged immutable source initializers and seals them together with
 conversion-introduced literals at compile time. Neither becomes a caller port.
 
+The configured AMD Device plugin can opt into host-governed HIP allocation
+for pointwise graphs without initializers. This profile does not admit
+graph-backed kernels or sealed initializer uploads.
+
 Rust source-region discovery checks members and ports against the same source
 graph without reordering them. Offers can overlap; only the selected cover
 must be disjoint, complete, and schedulable.
