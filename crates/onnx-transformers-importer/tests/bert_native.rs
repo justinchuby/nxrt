@@ -742,7 +742,7 @@ fn bert_rejects_the_wrong_task_and_unsupported_source_contracts() {
     for (field, value) in [
         ("is_decoder", json!(true)),
         ("position_embedding_type", json!("relative_key")),
-        ("architectures", json!(["BertForSequenceClassification"])),
+        ("architectures", json!(["BertForQuestionAnswering"])),
         ("auto_map", json!({"AutoModel": "other.Model"})),
     ] {
         let mut config = config(false);

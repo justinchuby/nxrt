@@ -6,7 +6,7 @@ use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_sequence_classification_checkpoint};
 use serde_json::json;
-use std::sync::Arc;
+use std::{fs, sync::Arc};
 
 const LABELS: usize = 3;
 
@@ -170,7 +170,11 @@ fn classifiers_use_first_token_original_projection_and_source_activation() {
             }
         }
         config["num_labels"] = json!(2);
-        write_mapped_checkpoint(root.path(), &weights, &config, |key| family.key(key), extra);
+        fs::write(
+            root.path().join("config.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
         let error = import_sequence_classification_checkpoint(
             root.path(),
             Arc::new(Admission),
