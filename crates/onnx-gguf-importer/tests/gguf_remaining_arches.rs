@@ -1059,6 +1059,20 @@ fn muse_glimmer_matches_reference_graph_on_native_cpu() {
             .unwrap_or_else(|e| panic!("resolve {fname}: {e}"))
             .build(SequenceInputKind::TokenIds, default_limits())
             .unwrap_or_else(|e| panic!("build {fname}: {e}"));
+        // The CLI publishes this decoder through the canonical metadata product;
+        // its sliding-window KV must still declare an empty initial history.
+        nxrt_mobius::metadata::declare_decoder_metadata(
+            built.decoder_abi(),
+            0,
+            &built.graph_info().unwrap(),
+            nxrt_metadata::ComponentImplementation::Graph,
+            built.metadata_facts(),
+            &nxrt_metadata::TokenFacts {
+                eos_token_id: vec![2],
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("metadata product {fname}: {e}"));
         let graph = built.graph;
         let logits_idx = graph
             .outputs()
