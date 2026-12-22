@@ -26,8 +26,8 @@ fn classifiers_use_first_token_original_projection_and_source_activation() {
     let types = [0, 1, 1];
     let pad_positions = [2, 1, 3];
     let transform: [f32; HIDDEN * HIDDEN] =
-        std::array::from_fn(|i| ((i * 13 + 1) % 17) as f32 * 0.06 - 0.3);
-    let transform_bias = [0.2, -0.07, 0.09, -0.16];
+        std::array::from_fn(|i| if i / HIDDEN == i % HIDDEN { 0.75 } else { 0. });
+    let transform_bias = [-2., 0.5, 0.35, 0.42];
     let classifier: [f32; LABELS * HIDDEN] =
         std::array::from_fn(|i| ((i * 11 + 3) % 19) as f32 * 0.05 - 0.29);
     let classifier_bias = [0.15, 0.09, -0.05];
@@ -122,15 +122,20 @@ fn classifiers_use_first_token_original_projection_and_source_activation() {
             project(&classifier, &classifier_bias, &projected)
         };
         let expected = predict(0, distil);
-        for alternative in [predict(2, distil), predict(0, !distil)] {
-            assert!(
-                expected
-                    .iter()
-                    .zip(alternative)
-                    .any(|(a, b)| (a - b).abs() > 0.001),
-                "{class} fixture must distinguish token and activation"
-            );
-        }
+        let differs = |alternative: Vec<f32>| {
+            expected
+                .iter()
+                .zip(alternative)
+                .any(|(a, b)| (a - b).abs() > 0.001)
+        };
+        assert!(
+            differs(predict(1, distil)) || differs(predict(2, distil)),
+            "{class} fixture must distinguish a non-first token"
+        );
+        assert!(
+            differs(predict(0, !distil)),
+            "{class} fixture must distinguish the classifier activation"
+        );
         let graph = imported.model.graph;
         assert_eq!(graph.opset_import(""), Some(29));
         assert!(
