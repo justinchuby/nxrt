@@ -300,7 +300,8 @@ pub(crate) fn encoder(model_type: &str) -> Option<&'static EncoderProfile> {
 
 type EncoderDecoderPrepare = fn(&[u8], Option<NonZeroUsize>) -> Result<PreparedEncoderDecoder>;
 
-const ENCODER_DECODERS: &[(&str, EncoderDecoderPrepare)] = &[("t5", t5::prepare)];
+const ENCODER_DECODERS: &[(&str, EncoderDecoderPrepare)] =
+    &[("t5", t5::prepare), ("mt5", t5::prepare_mt5)];
 
 pub(crate) fn encoder_decoder(model_type: &str) -> Option<EncoderDecoderPrepare> {
     ENCODER_DECODERS

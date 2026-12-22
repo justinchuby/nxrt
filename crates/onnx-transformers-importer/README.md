@@ -129,7 +129,8 @@ projection, and validates the checkpoint's label count and index mappings.
 ## Encoder-decoder generation
 
 `import_encoder_decoder_checkpoint` exports two opset-29 graphs for
-`T5ForConditionalGeneration` SafeTensors checkpoints. It supports ReLU and
+`T5ForConditionalGeneration` and `MT5ForConditionalGeneration` SafeTensors
+checkpoints. It supports ReLU and
 the T5 v1.1 `gated-gelu` profile, which applies tanh-approximated GELU to
 `wi_0` before multiplying by `wi_1`.
 Supply a positive `context_limit` if the config has no `n_positions`. The
@@ -141,6 +142,7 @@ self-attention KV on the first call; feed the returned KV back for subsequent
 calls. The decoder returns raw Float32 `logits`. Original T5 applies
 `1 / sqrt(d_model)` before the tied head. T5 v1.1 disables this gain with
 legacy `tie_word_embeddings: false` or `scale_decoder_outputs: false`.
+Multilingual mT5 defaults to `gated-gelu` and always uses unscaled logits.
 An unscaled checkpoint uses a distinct saved `lm_head.weight` when present,
 or the shared embedding otherwise. The decoder does not cache cross
 projections or take a decoder padding mask.

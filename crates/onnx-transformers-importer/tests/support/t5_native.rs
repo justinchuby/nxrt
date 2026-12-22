@@ -290,6 +290,15 @@ fn t5_v11_uses_gated_gelu_and_unscaled_heads() {
     assert_native(&config, weights(true, false), "shared", 1., false);
 }
 
+#[test]
+fn mt5_defaults_to_gated_gelu_and_never_scales_logits() {
+    let mut config = config();
+    config["model_type"] = json!("mt5");
+    config["architectures"] = json!(["MT5ForConditionalGeneration"]);
+    config["tokenizer_class"] = json!("T5Tokenizer");
+    assert_native(&config, weights(true, true), "lm_head", 1., false);
+}
+
 fn assert_native(config: &Value, weights: Weights, head: &str, scale: f32, duplicate: bool) {
     let root = tempfile::tempdir().unwrap();
     let shared = &weights["shared.weight"];

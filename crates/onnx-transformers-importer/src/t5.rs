@@ -98,8 +98,7 @@ pub fn import_encoder_decoder_checkpoint(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct T5Config {
-    #[serde(rename = "model_type")]
-    _model_type: String,
+    model_type: String,
     architectures: Option<Vec<String>>,
     d_model: usize,
     d_kv: usize,
@@ -133,6 +132,8 @@ struct T5Config {
     _output_past: Option<IgnoredAny>,
     #[serde(rename = "pad_token_id")]
     _pad_token_id: Option<IgnoredAny>,
+    #[serde(rename = "bos_token_id")]
+    _bos_token_id: Option<IgnoredAny>,
     #[serde(rename = "eos_token_id")]
     _eos_token_id: Option<IgnoredAny>,
     #[serde(rename = "transformers_version")]
@@ -143,6 +144,14 @@ struct T5Config {
     _task_specific_params: Option<IgnoredAny>,
     #[serde(rename = "classifier_dropout")]
     _classifier_dropout: Option<IgnoredAny>,
+    #[serde(rename = "tokenizer_class")]
+    _tokenizer_class: Option<IgnoredAny>,
+}
+
+#[derive(Clone, Copy)]
+enum Family {
+    T5,
+    Mt5,
 }
 
 #[derive(Clone, Copy)]
@@ -165,27 +174,56 @@ pub(crate) fn prepare(
     bytes: &[u8],
     context_limit: Option<NonZeroUsize>,
 ) -> Result<PreparedEncoderDecoder> {
+    prepare_family(bytes, context_limit, Family::T5)
+}
+
+pub(crate) fn prepare_mt5(
+    bytes: &[u8],
+    context_limit: Option<NonZeroUsize>,
+) -> Result<PreparedEncoderDecoder> {
+    prepare_family(bytes, context_limit, Family::Mt5)
+}
+
+fn prepare_family(
+    bytes: &[u8],
+    context_limit: Option<NonZeroUsize>,
+    family: Family,
+) -> Result<PreparedEncoderDecoder> {
     let config: T5Config = serde_json::from_slice(bytes)
         .context("read T5 config.json; supply the original data-only T5 encoder-decoder config")?;
+    let (class, default_ffn, scale_decoder_outputs) = match family {
+        Family::T5 => {
+            ensure!(
+                !(config.tie_word_embeddings == Some(false)
+                    && config.scale_decoder_outputs == Some(true)),
+                "T5 tie_word_embeddings=false conflicts with scale_decoder_outputs=true; restore the original scaling declaration"
+            );
+            // T5's legacy flag governs scaling, not whether the checkpoint loader may tie a missing head.
+            let scale = config
+                .scale_decoder_outputs
+                .unwrap_or(config.tie_word_embeddings != Some(false));
+            ("T5ForConditionalGeneration", "relu", scale)
+        }
+        Family::Mt5 => {
+            ensure!(
+                config.scale_decoder_outputs.is_none(),
+                "mT5 always uses unscaled logits and does not declare scale_decoder_outputs; restore its original config"
+            );
+            ("MT5ForConditionalGeneration", "gated-gelu", false)
+        }
+    };
     ensure!(
         config
             .architectures
             .as_ref()
-            .is_none_or(|classes| classes.as_slice() == ["T5ForConditionalGeneration"])
+            .is_none_or(|classes| classes.as_slice() == [class])
             && config.is_encoder_decoder.unwrap_or(true)
             && !config.is_decoder.unwrap_or(false),
-        "T5 requires the T5ForConditionalGeneration encoder-decoder architecture"
+        "model_type {:?} requires the {class} encoder-decoder architecture",
+        config.model_type,
     );
-    ensure!(
-        !(config.tie_word_embeddings == Some(false) && config.scale_decoder_outputs == Some(true)),
-        "T5 tie_word_embeddings=false conflicts with scale_decoder_outputs=true; restore the original scaling declaration"
-    );
-    // T5's legacy flag governs scaling, not whether the checkpoint loader may tie a missing head.
-    let scale_decoder_outputs = config
-        .scale_decoder_outputs
-        .unwrap_or(config.tie_word_embeddings != Some(false));
     let (feed_forward, source_activation, gated) =
-        match config.feed_forward_proj.as_deref().unwrap_or("relu") {
+        match config.feed_forward_proj.as_deref().unwrap_or(default_ffn) {
             "relu" => (FeedForward::Relu, "relu", false),
             "gated-gelu" => (FeedForward::GatedGelu, "gelu_new", true),
             other => anyhow::bail!(
@@ -427,7 +465,7 @@ fn definition(
     };
     Ok((
         EncoderDefinition {
-            arch: "t5".into(),
+            arch: config.model_type,
             hidden,
             context: profile.context,
             input_vocab: vocab,
