@@ -1608,17 +1608,18 @@ fn collect_nonzero_le_bytes(input: &TensorView) -> Result<Vec<usize>> {
     Ok(nonzero)
 }
 
-fn fill_nonzero_coords(
+fn fill_nonzero_coords<T>(
     nonzero: &[usize],
     shape: &[usize],
     strides: &[usize],
-    dst: &mut [MaybeUninit<i64>],
+    dst: &mut [T],
+    mut write: impl FnMut(&mut T, i64),
 ) {
     let rank = shape.len();
     let nnz = nonzero.len();
     if rank == 1 {
         for (&linear, slot) in nonzero.iter().zip(dst.iter_mut()) {
-            slot.write(linear as i64);
+            write(slot, linear as i64);
         }
         return;
     }
@@ -1628,45 +1629,238 @@ fn fill_nonzero_coords(
         let dim = shape[d];
         if d == 0 {
             for (&linear, slot) in nonzero.iter().zip(row.iter_mut()) {
-                slot.write((linear / stride) as i64);
+                write(slot, (linear / stride) as i64);
             }
         } else if d + 1 == rank {
             for (&linear, slot) in nonzero.iter().zip(row.iter_mut()) {
-                slot.write((linear % dim) as i64);
+                write(slot, (linear % dim) as i64);
             }
         } else {
             for (&linear, slot) in nonzero.iter().zip(row.iter_mut()) {
-                slot.write(((linear / stride) % dim) as i64);
+                write(slot, ((linear / stride) % dim) as i64);
             }
         }
     }
 }
 
-pub struct NonZeroKernel;
-pub struct NonZeroFactory;
+fn validate_nonzero_input(input: &TensorView<'_>) -> Result<()> {
+    input.validate()?;
+    if !input.device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "NonZero: input 0 is on non-host device {:?}; transfer it to CPU first",
+                input.device
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn nonzero_indices(input: &TensorView<'_>) -> Result<Vec<usize>> {
+    let numel = nxrt_ir::checked_numel(input.shape).ok_or_else(|| {
+        EpError::KernelFailed(format!(
+            "NonZero: input shape {:?} overflows element count",
+            input.shape
+        ))
+    })?;
+    for &dim in input.shape {
+        if dim > 0 && i64::try_from(dim - 1).is_err() {
+            return Err(EpError::KernelFailed(format!(
+                "NonZero: input dimension {dim} exceeds Int64 coordinate range"
+            )));
+        }
+    }
+
+    // Evaluate non-zero natively per dtype using integer bit-masks for
+    // floating types so Float64 small values never underflow through f32
+    // and subnormals remain nonzero even under DAZ FP control modes.
+    let nonzero = if numel == 0 {
+        Vec::new()
+    } else {
+        #[cfg(not(target_endian = "little"))]
+        {
+            match input.dtype {
+                DataType::Bool
+                | DataType::Uint8
+                | DataType::Int8
+                | DataType::Uint16
+                | DataType::Int16
+                | DataType::Uint32
+                | DataType::Int32
+                | DataType::Uint64
+                | DataType::Int64
+                | DataType::Float16
+                | DataType::BFloat16
+                | DataType::Float32
+                | DataType::Float64 => collect_nonzero_le_bytes(input)?,
+                other => {
+                    return Err(EpError::KernelFailed(format!(
+                        "NonZero: unsupported input dtype {other:?}"
+                    )));
+                }
+            }
+        }
+        #[cfg(target_endian = "little")]
+        match input.dtype {
+            DataType::Bool => {
+                let can_borrow = input.is_contiguous()
+                    && numel <= isize::MAX as usize
+                    && (input.data.0 as usize)
+                        .checked_add(input.byte_offset)
+                        .and_then(|start| start.checked_add(numel))
+                        .is_some();
+                if can_borrow {
+                    // SAFETY: validated contiguous host-accessible Bool tensor of
+                    // `numel <= isize::MAX` bytes with non-wrapping span.
+                    let bytes =
+                        unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), numel) };
+                    let mut indices = Vec::new();
+                    for (idx, &b) in bytes.iter().enumerate() {
+                        if b != 0 {
+                            indices.push(idx);
+                        }
+                    }
+                    indices
+                } else {
+                    to_dense_bool(input)?
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(idx, b)| (b != 0).then_some(idx))
+                        .collect()
+                }
+            }
+            DataType::Uint8 => collect_nonzero_typed::<u8>(input, |v| v != 0)?,
+            DataType::Int8 => collect_nonzero_typed::<i8>(input, |v| v != 0)?,
+            DataType::Uint16 => collect_nonzero_typed::<u16>(input, |v| v != 0)?,
+            DataType::Int16 => collect_nonzero_typed::<i16>(input, |v| v != 0)?,
+            DataType::Uint32 => collect_nonzero_typed::<u32>(input, |v| v != 0)?,
+            DataType::Int32 => collect_nonzero_typed::<i32>(input, |v| v != 0)?,
+            DataType::Uint64 => collect_nonzero_typed::<u64>(input, |v| v != 0)?,
+            DataType::Int64 => collect_nonzero_typed::<i64>(input, |v| v != 0)?,
+            DataType::Float16 => {
+                collect_nonzero_typed::<half::f16>(input, |v| (v.to_bits() & 0x7FFF) != 0)?
+            }
+            DataType::BFloat16 => {
+                collect_nonzero_typed::<half::bf16>(input, |v| (v.to_bits() & 0x7FFF) != 0)?
+            }
+            DataType::Float32 => {
+                collect_nonzero_typed::<f32>(input, |v| (v.to_bits() & 0x7FFF_FFFF) != 0)?
+            }
+            DataType::Float64 => {
+                collect_nonzero_typed::<f64>(input, |v| (v.to_bits() & 0x7FFF_FFFF_FFFF_FFFF) != 0)?
+            }
+            other => {
+                return Err(EpError::KernelFailed(format!(
+                    "NonZero: unsupported input dtype {other:?}"
+                )));
+            }
+        }
+    };
+    Ok(nonzero)
+}
+
+fn nonzero_output_count(rank: usize, nnz: usize) -> Result<usize> {
+    rank.checked_mul(nnz).ok_or_else(|| {
+        EpError::KernelFailed(format!(
+            "NonZero: output element count overflow ({rank} * {nnz}); reduce tensor size"
+        ))
+    })
+}
+
+#[derive(Default)]
+pub struct NonZeroKernel {
+    native_output: bool,
+}
+
+pub struct NonZeroFactory {
+    pub(super) native_output: bool,
+}
+
 impl KernelFactory for NonZeroFactory {
     fn create(&self, _: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        Ok(Box::new(NonZeroKernel))
+        Ok(Box::new(NonZeroKernel {
+            native_output: self.native_output,
+        }))
     }
 }
+
 impl Kernel for NonZeroKernel {
     fn uses_workspace(&self) -> bool {
         false
+    }
+
+    fn has_kernel_sized_outputs(&self) -> bool {
+        self.native_output
+    }
+
+    fn execute_kernel_sized(
+        &self,
+        inputs: &[TensorView],
+        requested: &[bool],
+        _: nxrt_ep_api::resources::KernelExecutionContext<'_>,
+    ) -> Result<Vec<Option<KernelSizedOutput>>> {
+        if !self.native_output {
+            return Err(EpError::KernelFailed(
+                "NonZero: this registration requires caller-provided output storage; use the Native CPU provider for runtime-sized output".into(),
+            ));
+        }
+        let ([input], [wanted]) = (inputs, requested) else {
+            return Err(EpError::KernelFailed(format!(
+                "NonZero: expected one input and one output slot, got {} and {}; preserve the compiled boundary",
+                inputs.len(),
+                requested.len()
+            )));
+        };
+        if !*wanted {
+            return Ok(vec![None]);
+        }
+        validate_nonzero_input(input)?;
+        let indices = nonzero_indices(input)?;
+        let rank = input.shape.len();
+        let nnz = indices.len();
+        let len = nonzero_output_count(rank, nnz)?
+            .checked_mul(size_of::<i64>())
+            .ok_or_else(|| {
+                EpError::KernelFailed(
+                    "NonZero: output byte extent overflows; reduce tensor size".into(),
+                )
+            })?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).map_err(|error| {
+            EpError::KernelFailed(format!(
+                "NonZero: cannot allocate {len} output bytes ({error}); reduce tensor size"
+            ))
+        })?;
+        if len != 0 {
+            let (coordinates, _) =
+                bytes.spare_capacity_mut()[..len].as_chunks_mut::<{ size_of::<i64>() }>();
+            fill_nonzero_coords(
+                &indices,
+                input.shape,
+                &contiguous(input.shape),
+                coordinates,
+                |slot, coordinate| {
+                    for (dst, byte) in slot.iter_mut().zip(coordinate.to_le_bytes()) {
+                        dst.write(byte);
+                    }
+                },
+            );
+            // SAFETY: the coordinate writer initialized rank * nnz complete
+            // little-endian i64 slots, exactly len bytes of spare capacity.
+            unsafe { bytes.set_len(len) };
+        }
+        Ok(vec![Some(KernelSizedOutput {
+            shape: vec![rank, nnz],
+            dtype: DataType::Int64,
+            bytes: bytes.into(),
+        })])
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("NonZero", inputs, outputs, 1, 1, 1)?;
         let input = &inputs[0];
         let output = &mut outputs[0];
-        input.validate()?;
-        if !input.device.is_host_accessible() {
-            return Err(EpError::InvalidTensorView {
-                reason: format!(
-                    "NonZero: input 0 is on non-host device {:?}; transfer it to CPU first",
-                    input.device
-                ),
-            });
-        }
+        validate_nonzero_input(input)?;
         validate_host_output("NonZero", output)?;
         if output.dtype != DataType::Int64 {
             return Err(EpError::KernelFailed(
@@ -1674,106 +1868,7 @@ impl Kernel for NonZeroKernel {
             ));
         }
         let rank = input.shape.len();
-        let numel = nxrt_ir::checked_numel(input.shape).ok_or_else(|| {
-            EpError::KernelFailed(format!(
-                "NonZero: input shape {:?} overflows element count",
-                input.shape
-            ))
-        })?;
-        for &dim in input.shape {
-            if dim > 0 && i64::try_from(dim - 1).is_err() {
-                return Err(EpError::KernelFailed(format!(
-                    "NonZero: input dimension {dim} exceeds Int64 coordinate range"
-                )));
-            }
-        }
-
-        // Evaluate non-zero natively per dtype using integer bit-masks for
-        // floating types so Float64 small values never underflow through f32
-        // and subnormals remain nonzero even under DAZ FP control modes.
-        let nonzero: Vec<usize> = if numel == 0 {
-            Vec::new()
-        } else {
-            #[cfg(not(target_endian = "little"))]
-            {
-                match input.dtype {
-                    DataType::Bool
-                    | DataType::Uint8
-                    | DataType::Int8
-                    | DataType::Uint16
-                    | DataType::Int16
-                    | DataType::Uint32
-                    | DataType::Int32
-                    | DataType::Uint64
-                    | DataType::Int64
-                    | DataType::Float16
-                    | DataType::BFloat16
-                    | DataType::Float32
-                    | DataType::Float64 => collect_nonzero_le_bytes(input)?,
-                    other => {
-                        return Err(EpError::KernelFailed(format!(
-                            "NonZero: unsupported input dtype {other:?}"
-                        )));
-                    }
-                }
-            }
-            #[cfg(target_endian = "little")]
-            match input.dtype {
-                DataType::Bool => {
-                    let can_borrow = input.is_contiguous()
-                        && numel <= isize::MAX as usize
-                        && (input.data.0 as usize)
-                            .checked_add(input.byte_offset)
-                            .and_then(|start| start.checked_add(numel))
-                            .is_some();
-                    if can_borrow {
-                        // SAFETY: validated contiguous host-accessible Bool tensor of
-                        // `numel <= isize::MAX` bytes with non-wrapping span.
-                        let bytes =
-                            unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), numel) };
-                        let mut indices = Vec::new();
-                        for (idx, &b) in bytes.iter().enumerate() {
-                            if b != 0 {
-                                indices.push(idx);
-                            }
-                        }
-                        indices
-                    } else {
-                        to_dense_bool(input)?
-                            .into_iter()
-                            .enumerate()
-                            .filter_map(|(idx, b)| (b != 0).then_some(idx))
-                            .collect()
-                    }
-                }
-                DataType::Uint8 => collect_nonzero_typed::<u8>(input, |v| v != 0)?,
-                DataType::Int8 => collect_nonzero_typed::<i8>(input, |v| v != 0)?,
-                DataType::Uint16 => collect_nonzero_typed::<u16>(input, |v| v != 0)?,
-                DataType::Int16 => collect_nonzero_typed::<i16>(input, |v| v != 0)?,
-                DataType::Uint32 => collect_nonzero_typed::<u32>(input, |v| v != 0)?,
-                DataType::Int32 => collect_nonzero_typed::<i32>(input, |v| v != 0)?,
-                DataType::Uint64 => collect_nonzero_typed::<u64>(input, |v| v != 0)?,
-                DataType::Int64 => collect_nonzero_typed::<i64>(input, |v| v != 0)?,
-                DataType::Float16 => {
-                    collect_nonzero_typed::<half::f16>(input, |v| (v.to_bits() & 0x7FFF) != 0)?
-                }
-                DataType::BFloat16 => {
-                    collect_nonzero_typed::<half::bf16>(input, |v| (v.to_bits() & 0x7FFF) != 0)?
-                }
-                DataType::Float32 => {
-                    collect_nonzero_typed::<f32>(input, |v| (v.to_bits() & 0x7FFF_FFFF) != 0)?
-                }
-                DataType::Float64 => collect_nonzero_typed::<f64>(input, |v| {
-                    (v.to_bits() & 0x7FFF_FFFF_FFFF_FFFF) != 0
-                })?,
-                other => {
-                    return Err(EpError::KernelFailed(format!(
-                        "NonZero: unsupported input dtype {other:?}"
-                    )));
-                }
-            }
-        };
-
+        let nonzero = nonzero_indices(input)?;
         let nnz = nonzero.len();
         if output.shape != [rank, nnz] {
             return Err(EpError::KernelFailed(format!(
@@ -1784,11 +1879,7 @@ impl Kernel for NonZeroKernel {
         if rank == 0 || nnz == 0 {
             return Ok(());
         }
-        let total_out = rank.checked_mul(nnz).ok_or_else(|| {
-            EpError::KernelFailed(format!(
-                "NonZero: output element count overflow ({rank} * {nnz})"
-            ))
-        })?;
+        let total_out = nonzero_output_count(rank, nnz)?;
         let strides = contiguous(input.shape);
 
         #[cfg(target_endian = "little")]
@@ -1798,7 +1889,9 @@ impl Kernel for NonZeroKernel {
             let dst = unsafe {
                 std::slice::from_raw_parts_mut(output.data_ptr_mut::<MaybeUninit<i64>>(), total_out)
             };
-            fill_nonzero_coords(&nonzero, input.shape, &strides, dst);
+            fill_nonzero_coords(&nonzero, input.shape, &strides, dst, |slot, coordinate| {
+                slot.write(coordinate);
+            });
             return Ok(());
         }
 
@@ -1813,6 +1906,9 @@ impl Kernel for NonZeroKernel {
             input.shape,
             &strides,
             &mut staged.spare_capacity_mut()[..total_out],
+            |slot, coordinate| {
+                slot.write(coordinate);
+            },
         );
         // SAFETY: `fill_nonzero_coords` initialized all `total_out` slots.
         unsafe { staged.set_len(total_out) };
@@ -2861,7 +2957,7 @@ mod tests {
     fn nonzero_accepts_bfloat16() {
         let input = Owned::bf16(&[2, 3], &[0.0, -0.0, 2.5, -1.0, 0.0, 3.0]);
         let mut output = Owned::zeros(DataType::Int64, &[2, 3]);
-        NonZeroKernel
+        NonZeroKernel::default()
             .execute(&[input.view()], &mut [output.view_mut()])
             .unwrap();
         assert_eq!(output.to_i64(), vec![0, 1, 1, 2, 0, 2]);
@@ -2872,10 +2968,80 @@ mod tests {
         // Same true positions as the bf16 case above: (0,1), (0,2), (1,2).
         let input = Owned::bool_(&[2, 3], &[false, true, true, false, false, true]);
         let mut output = Owned::zeros(DataType::Int64, &[2, 3]);
-        NonZeroKernel
+        NonZeroKernel::default()
             .execute(&[input.view()], &mut [output.view_mut()])
             .unwrap();
         assert_eq!(output.to_i64(), vec![0, 0, 1, 1, 2, 2]);
+    }
+
+    #[test]
+    fn native_nonzero_owns_exact_coordinates_without_changing_foreign_registration() {
+        let native = CpuExecutionProvider::new().unwrap();
+        let foreign = CpuExecutionProvider::for_ort_plugin_with_backend(crate::CpuBackend::Generic);
+        let node = Node::new(NodeId(0), "NonZero", vec![], vec![]);
+        let native = native.get_kernel(&node, &[], 29).unwrap();
+        let foreign = foreign.get_kernel(&node, &[], 29).unwrap();
+        assert!(native.has_kernel_sized_outputs());
+        assert!(!foreign.has_kernel_sized_outputs());
+
+        let compare = |input: TensorView<'_>, shape: &[usize], coordinates: &[i64]| {
+            let context = nxrt_ep_api::resources::KernelExecutionContext::new(None, None);
+            let outputs = native
+                .execute_kernel_sized(std::slice::from_ref(&input), &[true], context)
+                .unwrap();
+            let [Some(owned)] = outputs.as_slice() else {
+                panic!("Native NonZero must publish one owned Host tensor");
+            };
+            assert_eq!(owned.dtype, DataType::Int64);
+            assert_eq!(owned.shape, shape);
+            assert_eq!(
+                nxrt_ir::read_vec_le::<i64>(&owned.bytes).unwrap(),
+                coordinates
+            );
+            let mut caller = Owned::i64(shape, &vec![i64::MAX; coordinates.len()]);
+            foreign.execute(&[input], &mut [caller.view_mut()]).unwrap();
+            assert_eq!(caller.to_i64(), coordinates);
+        };
+        for (input, shape, coordinates) in [
+            (
+                Owned::f64(&[2, 3], &[0., -0., f64::from_bits(1), f64::NAN, 0., -5.]),
+                &[2, 3][..],
+                &[0, 1, 1, 2, 0, 2][..],
+            ),
+            (Owned::f64(&[2, 0], &[]), &[2, 0][..], &[][..]),
+            (Owned::f64(&[], &[-1.]), &[0, 1][..], &[][..]),
+            (Owned::f64(&[], &[0.]), &[0, 0][..], &[][..]),
+        ] {
+            compare(input.view(), shape, coordinates);
+        }
+        let backing = Owned::f64(
+            &[12],
+            &[1., 0., 0., 0., 0., 2., 0., -3., 0., f64::NAN, 0., 0.],
+        );
+        let strided = TensorView::new(
+            backing.view().data,
+            DataType::Float64,
+            &[2, 3, 2],
+            &[6, 1, -3],
+            nxrt_ir::DeviceId::cpu(),
+        )
+        .with_byte_offset(3 * size_of::<f64>());
+        compare(strided, &[3, 4], &[0, 0, 1, 1, 0, 2, 0, 1, 1, 0, 0, 1]);
+        let overflow = TensorView::new(
+            backing.view().data,
+            DataType::Float64,
+            &[usize::MAX, 2],
+            &[2, 1],
+            nxrt_ir::DeviceId::cpu(),
+        );
+        let error = native
+            .execute_kernel_sized(
+                &[overflow],
+                &[true],
+                nxrt_ep_api::resources::KernelExecutionContext::new(None, None),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("overflow"));
     }
 
     #[test]
@@ -2894,7 +3060,7 @@ mod tests {
         assert_eq!(i.to_i64(), vec![1, 3]);
         let z = Owned::f32(&[2, 2], &[0., 3., 4., 0.]);
         let mut o = Owned::zeros(DataType::Int64, &[2, 2]);
-        NonZeroKernel
+        NonZeroKernel::default()
             .execute(&[z.view()], &mut [o.view_mut()])
             .unwrap();
         assert_eq!(o.to_i64(), vec![0, 1, 1, 0]);
@@ -3766,7 +3932,7 @@ mod tests {
 
         // 2. NonZero: Float64 subnormal/1e-100 must NOT underflow to zero, ±0.0 are zero,
         //    NaN is nonzero, direct MaybeUninit<i64> writes, and host/shape guards.
-        assert!(!NonZeroKernel.uses_workspace());
+        assert!(!NonZeroKernel::default().uses_workspace());
         assert!(
             !ArgKernel {
                 op: ArgOp::Max,
@@ -3806,7 +3972,9 @@ mod tests {
             &[3, 1],
             DeviceId::cpu(),
         );
-        NonZeroKernel.execute(&[nz_in], &mut [nz_out]).unwrap();
+        NonZeroKernel::default()
+            .execute(&[nz_in], &mut [nz_out])
+            .unwrap();
         let coords: Vec<i64> = nz_uninit
             .into_iter()
             .map(|s| unsafe { s.assume_init() })
@@ -3817,7 +3985,7 @@ mod tests {
         // Shape mismatch rejected cleanly.
         let mut bad_shape = Owned::zeros(DataType::Int64, &[2, 2]);
         assert!(
-            NonZeroKernel
+            NonZeroKernel::default()
                 .execute(&[nz_in], &mut [bad_shape.view_mut()])
                 .is_err()
         );
@@ -3831,7 +3999,7 @@ mod tests {
             DeviceId::cuda(0),
         );
         assert!(
-            NonZeroKernel
+            NonZeroKernel::default()
                 .execute(&[nz_in], std::slice::from_mut(&mut gpu_out))
                 .is_err()
         );
