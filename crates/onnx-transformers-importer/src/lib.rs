@@ -41,7 +41,6 @@ const SINGLE: &str = "model.safetensors";
 const INDEX: &str = "model.safetensors.index.json";
 const EMBEDDING: &str = "model.embed_tokens.weight";
 const HEAD: &str = "lm_head.weight";
-const NORM: &str = "model.norm.weight";
 
 /// Limits on the portable graph, independent of the original checkpoint geometry.
 #[derive(Clone, Copy, Debug)]
@@ -334,20 +333,27 @@ fn definition(
         }
         LinearWeights {
             weight: embedding.clone(),
-            bias: None,
+            bias: geometry
+                .tensor_roles
+                .head_bias
+                .then(|| roles.take("lm_head.bias", &[vocab]))
+                .transpose()?,
             scale: None,
         }
     } else {
         roles
-            .linear("lm_head", vocab, hidden, false)
+            .linear("lm_head", vocab, hidden, geometry.tensor_roles.head_bias)
             .context("tie_word_embeddings=false requires an independent lm_head.weight")?
     };
     let output_norm = match geometry.normalization {
         config::Normalization::PreLayerWithoutAffine => NormalizationWeights::NonAffine,
         config::Normalization::PreAffineLayer(_) => {
-            roles.affine_layer_norm("model.norm", hidden)?
+            roles.affine_layer_norm(geometry.tensor_roles.final_norm, hidden)?
         }
-        _ => roles.norm(NORM, hidden)?,
+        _ => roles.norm(
+            &format!("{}.weight", geometry.tensor_roles.final_norm),
+            hidden,
+        )?,
     };
     let mut layers = Vec::with_capacity(config.num_hidden_layers);
     for i in 0..config.num_hidden_layers {
@@ -449,7 +455,8 @@ fn definition(
                 latent_down: None,
                 latent_up: None,
             }))
-        } else if let config::FeedForwardPolicy::PlainGeluTanh { up, down } = geometry.feed_forward
+        } else if let config::FeedForwardPolicy::PlainGeluTanh { up, down, .. } =
+            geometry.feed_forward
         {
             FeedForwardWeights::Plain {
                 up: roles.linear(&path(up), intermediate, hidden, geometry.mlp_bias)?,
@@ -499,7 +506,12 @@ fn definition(
                         geometry.qkv_bias,
                     )?,
                 },
-                output: roles.linear(&path("self_attn.o_proj"), hidden, q, geometry.output_bias)?,
+                output: roles.linear(
+                    &path(geometry.tensor_roles.attention_output),
+                    hidden,
+                    q,
+                    geometry.output_bias,
+                )?,
                 query_key_norm,
                 mask: CausalMaskPolicy::AppendOrder {
                     window: geometry.layer_windows[i],

@@ -7,6 +7,7 @@ pub(crate) enum AttentionBias {
     Forbidden,
     DeclaredAll,
     RequiredQkv,
+    RequiredAll,
     ExplicitQkv,
     Unified,
 }
@@ -60,14 +61,17 @@ impl Config {
                 );
                 (true, false)
             }
+            AttentionBias::RequiredAll => {
+                ensure!(
+                    self.attention_bias != Some(false),
+                    "attention_bias=false conflicts with the required projection biases for {class}; restore the original config and biases"
+                );
+                (true, true)
+            }
             AttentionBias::ExplicitQkv => {
                 ensure!(
                     self.attention_bias.is_none(),
                     "attention_bias is not used by {class}; declare Q/K/V biases with use_qkv_bias"
-                );
-                ensure!(
-                    !self.qk_layernorm.unwrap_or(false),
-                    "qk_layernorm=true for {class} requires individual per-head Q/K norm weights, which are not supported; supply a profile without Q/K LayerNorm"
                 );
                 (self.use_qkv_bias.unwrap_or(false), false)
             }

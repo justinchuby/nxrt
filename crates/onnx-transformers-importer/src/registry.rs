@@ -1,6 +1,6 @@
 use crate::config::{
-    AffineEpsilon, AttentionBias, ExpertPolicy, FeedForwardPolicy, Normalization, QkNorm,
-    RopeLayers, RopePolicy, WindowPolicy,
+    AffineEpsilon, AttentionBias, ExpertPolicy, FeedForwardPolicy, MlpBias, Normalization, QkNorm,
+    ResidualPolicy, RopeLayers, RopePolicy, WindowPolicy,
 };
 
 /// Source-side policies for one built-in checkpoint class. Lowering remains in Mobius.
@@ -18,10 +18,20 @@ pub(crate) struct ModelProfile {
     pub require_head_dim: bool,
     pub clip_qkv: bool,
     pub granite_gains: bool,
-    pub mlp_bias: bool,
+    pub mlp_bias: MlpBias,
     pub feed_forward: FeedForwardPolicy,
+    pub residual: ResidualPolicy,
+    pub admits_qk_layernorm_flag: bool,
+    pub tensor_roles: TensorRoles,
     pub tied_head_by_default: bool,
     pub pretraining_tp_is_metadata: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TensorRoles {
+    pub attention_output: &'static str,
+    pub final_norm: &'static str,
+    pub head_bias: bool,
 }
 
 impl ModelProfile {
@@ -40,8 +50,15 @@ impl ModelProfile {
             require_head_dim: false,
             clip_qkv: false,
             granite_gains: false,
-            mlp_bias: false,
+            mlp_bias: MlpBias::Forbidden,
             feed_forward: FeedForwardPolicy::GatedSilu,
+            residual: ResidualPolicy::Sequential,
+            admits_qk_layernorm_flag: false,
+            tensor_roles: TensorRoles {
+                attention_output: "self_attn.o_proj",
+                final_norm: "model.norm",
+                head_bias: false,
+            },
             tied_head_by_default: false,
             pretraining_tp_is_metadata: false,
         }
@@ -60,7 +77,7 @@ static BUILT_INS: &[ModelProfile] = &[
     ModelProfile {
         attention_bias: AttentionBias::DeclaredAll,
         granite_gains: true,
-        mlp_bias: true,
+        mlp_bias: MlpBias::Declared,
         ..ModelProfile::dense("granite", "GraniteForCausalLM")
     },
     ModelProfile {
@@ -89,6 +106,25 @@ static BUILT_INS: &[ModelProfile] = &[
         qk_norm: QkNorm::FullProjection,
         normalization: Normalization::PostRms,
         ..ModelProfile::dense("olmo2", "Olmo2ForCausalLM")
+    },
+    ModelProfile {
+        attention_bias: AttentionBias::RequiredAll,
+        normalization: Normalization::PreAffineLayer(AffineEpsilon::LayerNormEps),
+        rope: RopePolicy::Partial { default: 0.5 },
+        mlp_bias: MlpBias::Required,
+        feed_forward: FeedForwardPolicy::PlainGeluTanh {
+            activation_name: "gelu_new",
+            up: "mlp.fc1",
+            down: "mlp.fc2",
+        },
+        residual: ResidualPolicy::ParallelShared,
+        admits_qk_layernorm_flag: true,
+        tensor_roles: TensorRoles {
+            attention_output: "self_attn.dense",
+            final_norm: "model.final_layernorm",
+            head_bias: true,
+        },
+        ..ModelProfile::dense("phi", "PhiForCausalLM")
     },
     ModelProfile {
         attention_bias: AttentionBias::RequiredQkv,
@@ -121,7 +157,7 @@ static BUILT_INS: &[ModelProfile] = &[
         },
         rope_layers: RopeLayers::PeriodicNoPe { default_every: 4 },
         default_kv_heads: Some(4),
-        mlp_bias: true,
+        mlp_bias: MlpBias::Declared,
         tied_head_by_default: true,
         pretraining_tp_is_metadata: true,
         ..ModelProfile::dense("smollm3", "SmolLM3ForCausalLM")
@@ -131,6 +167,8 @@ static BUILT_INS: &[ModelProfile] = &[
         normalization: Normalization::PreAffineLayer(AffineEpsilon::LayerNormEps),
         rope: RopePolicy::Partial { default: 0.25 },
         default_kv_heads: Some(32),
+        residual: ResidualPolicy::Declared,
+        admits_qk_layernorm_flag: true,
         ..ModelProfile::dense("stablelm", "StableLmForCausalLM")
     },
     ModelProfile {
@@ -138,9 +176,11 @@ static BUILT_INS: &[ModelProfile] = &[
         normalization: Normalization::PreAffineLayer(AffineEpsilon::NormEpsilon),
         windows: WindowPolicy::Uniform { required: false },
         feed_forward: FeedForwardPolicy::PlainGeluTanh {
+            activation_name: "gelu_pytorch_tanh",
             up: "mlp.c_fc",
             down: "mlp.c_proj",
         },
+        mlp_bias: MlpBias::FollowAttention,
         default_kv_heads: Some(2),
         tied_head_by_default: true,
         ..ModelProfile::dense("starcoder2", "Starcoder2ForCausalLM")
