@@ -11,9 +11,10 @@
 //!    SWA ring capacity `C = sliding_window` (2048). Runs the 5-layer dense
 //!    Transformer with dynamic local causal convolution (`k = 2, g = 16`),
 //!    cache-aware non-causal GQA `Attention` over `[ctx_kv, block_kv]`, shared
-//!    trunk LM head, `selector_hidden`, and native `TopK(k = selector_top_k)`,
-//!    emitting only `cand_vals [1, B, K]`, `cand_ids [1, B, K]`, and
-//!    `gate [1, B, rank]` (~9 KiB readback).
+//!    trunk LM head, `selector_hidden`, and native `TopK(k = selector_top_k)`
+//!    over only the `pred_positions` the proposer reads, emitting
+//!    `cand_vals [1, P, K]`, `cand_ids [1, P, K]`, and `gate [1, P, rank]`
+//!    (`P <= B - 1`, a few KiB of readback).
 
 use std::collections::BTreeMap;
 
@@ -556,6 +557,11 @@ fn build_draft_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
         DataType::Float32,
         vec![1.into(), 1.into(), m.block_size.into(), total_seq],
     )?;
+    // Indices `0..P` into the predicted positions; its symbolic length `P`
+    // (not data) sizes the LM head, selector and TopK, keeping shapes static
+    // per call for whole-graph backends. The proposer reads no other rows.
+    let pred_rows = graph.symbol("pred_rows")?;
+    let pred_positions = graph.input("pred_positions", DataType::Int64, vec![pred_rows])?;
     let mut ctx_kv = Vec::with_capacity(m.num_layers);
     for i in 0..m.num_layers {
         let ck = graph.input(
@@ -746,8 +752,14 @@ fn build_draft_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
         DataType::Float32,
     )?;
     let final_h = final_norm.forward(&mut op, hidden)?;
-    // Only positions 1..block_size predict draft tokens; skip projecting row 0 (anchor).
+    // Only positions 1..block_size predict draft tokens; skip projecting row 0
+    // (anchor), and project just the `pred_positions` the proposer reads.
     let pred_h = slice_axis(&mut op, &final_h, 1, b, 1)?;
+    let pred_h = op.onnx(
+        "Gather",
+        &[(&pred_h).into(), (&pred_positions).into()],
+        &[("axis", Attribute::Int(1))],
+    )?;
 
     let lm_head = projection(facts, &facts.output_head)?;
     let mut logits = lm_head.forward(&mut op, pred_h.clone())?;
@@ -887,7 +899,19 @@ mod tests {
         let built = build_dflash2_models(&facts, limits).unwrap();
         assert_eq!(built.inject_graph.inputs().len(), 2);
         assert_eq!(built.inject_graph.outputs().len(), 4);
-        assert_eq!(built.draft_graph.inputs().len(), 3 + 4);
+        assert_eq!(built.draft_graph.inputs().len(), 4 + 4);
+        let draft = &built.draft_graph;
+        let pred_positions = draft
+            .inputs()
+            .iter()
+            .copied()
+            .find(|&id| draft.value(id).name.as_deref() == Some("pred_positions"))
+            .expect("draft graph exposes pred_positions");
+        assert!(
+            draft.nodes().values().any(|n| n.op_type == "Gather"
+                && n.inputs().get(1).copied().flatten() == Some(pred_positions)),
+            "the LM head must read only the pred_positions rows"
+        );
         assert_eq!(built.draft_graph.outputs().len(), 3);
         assert!(
             built
