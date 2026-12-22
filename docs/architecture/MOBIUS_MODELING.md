@@ -33,6 +33,11 @@ Use `nn::Linear` for parameter-backed projections or `functional::linear`
 when the operands have already been bound in the caller's graph. Likewise,
 `nn::RmsNorm` binds its scale, while `functional::rms_norm` takes a resolved
 scale and emits the standard ONNX node after validating known geometry.
+Use `functional::embedding` to select rows of an already resolved tensor
+with Int32 or Int64 indices. It preserves the full index shape followed by
+the table's trailing dimensions, in the table's dtype. Parameter-backed
+lookup keeps storage decisions outside this operation: packed tables decode
+before Gather, and plain tables gather before any compute cast.
 
 ```rust
 use nxrt_mobius::{

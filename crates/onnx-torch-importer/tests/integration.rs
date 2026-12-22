@@ -4287,6 +4287,172 @@ fn sdpa_zero_scale_split_scale_causal_plus_mask_and_efficient_lse_rejection() {
 }
 
 #[test]
+fn embedding_shared_opset29_and_native_results() {
+    use nxrt_mobius::{
+        builder::{GraphBuilder, Limits, Module, Parameter},
+        component::TensorBinding,
+        models::embedding::TokenEmbedding,
+    };
+
+    fn gather(graph: &Graph) -> &nxrt_ir::Node {
+        let node = graph
+            .nodes()
+            .values()
+            .find(|node| node.op_type == "Gather")
+            .unwrap();
+        assert!(node.is_default_domain());
+        assert_eq!(graph.effective_opset(node), Some(29));
+        assert_eq!(node.attr("axis").and_then(Attribute::as_int), Some(0));
+        let rows = graph.value(node.outputs()[0].unwrap());
+        assert_eq!(rows.tensor_dtype(), Some(DataType::Float16));
+        assert_eq!(rows.shape(), &[2.into(), 2.into(), 2.into()]);
+        node
+    }
+
+    let table = f16_input(&[3, 2], &[1., -2., 3., 4., -5., 6.]);
+    let expected = [-5., 6., 1., -2., 3., 4., -5., 6.];
+    let expected_half = f16_input(&[2, 2, 2], &expected);
+    let ids = [2, 0, 1, 2];
+    let ids64 = Tensor::from_i64(&[2, 2], &ids.map(i64::from)).unwrap();
+    let ids32 = Tensor::from_raw(
+        DataType::Int32,
+        vec![2, 2],
+        &ids.map(i32::to_ne_bytes).concat(),
+    )
+    .unwrap();
+    let ids16 = Tensor::from_raw(
+        DataType::Int16,
+        vec![2, 2],
+        &ids.map(|i| (i as i16).to_ne_bytes()).concat(),
+    )
+    .unwrap();
+
+    for (source_dtype, indices, gather_dtype) in [
+        (4, &ids32, DataType::Int32),
+        (5, &ids64, DataType::Int64),
+        (3, &ids16, DataType::Int64),
+    ] {
+        let torch = import_pt2_bytes(
+            &single_node_fixture(
+                "torch.ops.aten.embedding.default",
+                &[tensor_arg("weight", "table"), tensor_arg("indices", "ids")],
+                &[
+                    ("table", dense_meta(6, &[3, 2])),
+                    ("ids", dense_meta(source_dtype, &[2, 2])),
+                ],
+                dense_meta(6, &[2, 2, 2]),
+            ),
+            &ImportOptions {
+                optimize: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let node = gather(&torch.graph);
+        assert_eq!(node.inputs()[0], Some(torch.graph.inputs()[0]));
+        let index = node.inputs()[1].unwrap();
+        assert_eq!(torch.graph.value(index).dtype(), gather_dtype);
+        assert_eq!(index == torch.graph.inputs()[1], source_dtype != 3);
+
+        let output = native_cpu_session(torch)
+            .run(&[("table", &table), ("ids", indices)])
+            .unwrap();
+        assert_eq!(output[0].dtype, DataType::Float16);
+        assert_eq!(output[0].shape, [2, 2, 2]);
+        assert_eq!(output[0].as_bytes(), expected_half.as_bytes());
+    }
+
+    let mut mobius = GraphBuilder::new(Limits {
+        max_nodes: 8,
+        max_inline_bytes: 64,
+    });
+    let input = mobius
+        .input("ids", DataType::Int64, vec![2.into(), 2.into()])
+        .unwrap();
+    let parameter = Parameter::new(TensorBinding {
+        name: "table".into(),
+        storage_dtype: DataType::Float16,
+        storage_shape: vec![3, 2],
+        logical_shape: vec![3, 2],
+        packed_format: None,
+    });
+    let rows = TokenEmbedding::new(parameter)
+        .unwrap()
+        .forward(&mut mobius.ops(), input)
+        .unwrap();
+    mobius.output("rows", &rows).unwrap();
+    let mut mobius = mobius.finish().unwrap();
+    let node = gather(&mobius);
+    let &[Some(weight), Some(index)] = node.inputs() else {
+        panic!("expected Gather of the original table and indices");
+    };
+    assert_eq!(mobius.inputs(), &[index]);
+    assert_eq!(mobius.value(weight).name.as_deref(), Some("table"));
+    let cast = mobius
+        .nodes()
+        .values()
+        .find(|node| node.op_type == "Cast")
+        .unwrap();
+    assert_eq!(cast.inputs(), node.outputs());
+    assert_eq!(cast.outputs()[0], Some(mobius.outputs()[0]));
+    mobius.set_initializer(
+        weight,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float16, vec![3, 2], table.as_bytes().to_vec()).into(),
+        ),
+    );
+    let output = InferenceSession::builder()
+        .model_graph(mobius, WeightStore::new().into())
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap()
+        .run(&[("ids", &ids64)])
+        .unwrap();
+    assert_eq!(output[0].dtype, DataType::Float32);
+    assert_eq!(output[0].shape, [2, 2, 2]);
+    assert_eq!(output[0].to_vec_f32(), expected);
+}
+
+#[test]
+fn embedding_shared_geometry_uses_a_row_axis_not_a_matrix_requirement() {
+    use nxrt_mobius::{
+        builder::{GraphBuilder, Limits},
+        functional::embedding,
+    };
+
+    let mut graph = GraphBuilder::new(Limits {
+        max_nodes: 2,
+        max_inline_bytes: 0,
+    });
+    let table = graph
+        .input(
+            "table",
+            DataType::Float32,
+            vec![4.into(), 2.into(), 3.into()],
+        )
+        .unwrap();
+    let scalar = graph.input("scalar", DataType::Float32, vec![]).unwrap();
+    let index = graph.input("index", DataType::Int32, vec![]).unwrap();
+    let mut op = graph.ops();
+    let error = embedding(&mut op, &scalar, &index).unwrap_err();
+    assert!(error.to_string().contains("embedding table has rank 0"));
+    let float_index = op.cast(&index, DataType::Float32).unwrap();
+    let error = embedding(&mut op, &table, &float_index).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("supply Int32 or Int64 row indices")
+    );
+    let row = embedding(&mut op, &table, &index).unwrap();
+    graph.output("row", &row).unwrap();
+    let graph = graph.finish().unwrap();
+    assert_eq!(
+        graph.value(graph.outputs()[0]).shape(),
+        &[2.into(), 3.into()]
+    );
+}
+
+#[test]
 fn embedding_renorm_keeps_index_width_and_prefix() {
     for (dtype, shape) in [(4, vec![1, 2]), (5, vec![2])] {
         let tensor = |name: &str| json!({"as_tensor":{"name":name}});
