@@ -16,7 +16,9 @@ pub use sequence::{
     LinearAttentionOutput, LinearAttentionUpdate, MambaState, RecurrentState, RecurrentStateSpec,
     StateNames,
 };
-pub(crate) use sequence::{CoordinateHistory, ModelReplacement, ModelSlot};
+pub(crate) use sequence::{
+    CoordinateHistory, IndexerFeedback, IndexerHistory, ModelReplacement, ModelSlot,
+};
 pub(crate) use sequence::{emit_causal_conv, emit_linear_attention, history_width};
 pub use window::{WindowOutput, WindowSpec, WindowState, WindowTail};
 

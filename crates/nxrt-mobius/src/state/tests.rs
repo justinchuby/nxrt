@@ -261,6 +261,58 @@ fn state_binding_rejects_foreign_stale_and_conflicting_edges() {
 }
 
 #[test]
+fn indexer_feedback_publishes_the_same_full_keys_consumed_by_the_graph() -> Result<()> {
+    let mut g = builder();
+    let past = g.symbol("past_tokens")?;
+    let tokens = g.symbol("tokens")?;
+    let mut declare = |group, input, output, layer| {
+        g.indexer_history(
+            StateNames {
+                group,
+                input,
+                output,
+            },
+            layer,
+            1.into(),
+            past,
+            NonZeroUsize::new(4).unwrap(),
+            NonZeroUsize::new(8).unwrap(),
+        )
+    };
+    let left = declare("indexer.0", "past_left", "present_left", 0)?;
+    let right = declare("indexer.1", "past_right", "present_right", 1)?;
+    let keys = g.input("keys", DataType::Float32, vec![1.into(), tokens, 4.into()])?;
+    let mut op = g.ops();
+    let left_next = op.append_indexer_keys(&left, &keys)?;
+    let right_next = op.append_indexer_keys(&right, &keys)?;
+    let read = op.unary("Neg", left_next.keys())?;
+    g.output("read", &read)?;
+    assert!(
+        g.indexer_history_output(&right, &left_next)
+            .unwrap_err()
+            .to_string()
+            .contains("same declaration")
+    );
+    g.indexer_history_output(&left, &left_next)?;
+    g.indexer_history_output(&right, &right_next)?;
+
+    let (graph, _) = g.finish_component()?.into_parts();
+    let [past_left, _, keys] = graph.inputs() else {
+        panic!("expected both declared histories and new keys")
+    };
+    let [read, present_left, _] = graph.outputs() else {
+        panic!("expected the reader and both feedback outputs")
+    };
+    let read = graph.node(graph.value(*read).producer().unwrap());
+    assert_eq!(read.inputs(), [Some(*present_left)]);
+    let append = graph.node(graph.value(*present_left).producer().unwrap());
+    assert_eq!(append.op_type, "Concat");
+    assert_eq!(append.attr("axis").and_then(Attribute::as_int), Some(1));
+    assert_eq!(append.inputs(), [Some(*past_left), Some(*keys)]);
+    Ok(())
+}
+
+#[test]
 fn audio_downsample_feedback_preserves_the_raw_tail_and_its_lineage() -> Result<()> {
     let mut g = builder();
     let input = g.input("samples", DataType::Float32, vec![1.into(); 4])?;
