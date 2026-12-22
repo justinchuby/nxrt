@@ -6,6 +6,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Pure-Rust (`#![forbid(unsafe_code)]`) PyTorch `.pt2` archive importer lowering ExportedProgram graphs into opset-29 `nxrt-ir::Graph`, keyed weights, and optional metadata.
 - Source arguments, compute casts and diagnostics for `aten.linear.default`; delegate dense projection geometry and emission to Mobius.
 - Source defaults, casts, unit scale and Float64 decomposition for `aten.rms_norm.default`; delegate the standard RMS node and its geometry to Mobius.
+- Source axes, casts, unit scale and live statistics for ATen layer norm; delegate the standard LayerNormalization node contract to Mobius.
 - PT2 mutation origin, literal defaults, hints, and metadata publication policy. Validate program bindings after the last rewrite, then pass the graph, original owner and canonical declaration through Mobius assembly.
 - Scoped lowering of explicitly registered pure tensor source operators into portable standard ONNX. Never dispatch them at runtime.
 

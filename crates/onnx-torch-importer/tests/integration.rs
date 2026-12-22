@@ -803,6 +803,229 @@ fn rms_norm_torch_keeps_dynamic_unit_scale_and_mixed_precision() {
     }
 }
 
+fn import_native_layer_norm(affine: bool, epsilon: f32) -> onnx_torch_importer::ImportedProgram {
+    let tensor = |name| json!({"as_tensor":{"name":name}});
+    let (norm_shape, stats_shape, stats_dtype) = if affine {
+        (&[3][..], &[2, 1][..], 7)
+    } else {
+        (&[2, 3][..], &[1, 1][..], 6)
+    };
+    let mut args = vec![
+        tensor_arg("input", "x"),
+        json!({"name":"normalized_shape","arg":{"as_ints":norm_shape},"kind":1}),
+    ];
+    let mut names = vec!["x"];
+    let mut meta = json!({
+        "x": dense_meta(6, &[2, 3]),
+        "y": dense_meta(6, &[2, 3]),
+        "mean": dense_meta(stats_dtype, stats_shape),
+        "rstd": dense_meta(stats_dtype, stats_shape),
+    });
+    if affine {
+        names.extend(["scale", "bias"]);
+        args.extend([tensor_arg("weight", "scale"), tensor_arg("bias", "bias")]);
+        meta["scale"] = dense_meta(7, &[3]);
+        meta["bias"] = dense_meta(7, &[3]);
+    }
+    args.push(json!({"name":"eps","arg":{"as_float":epsilon},"kind":1}));
+    let inputs: Vec<_> = names.iter().copied().map(tensor).collect();
+    let outputs = [tensor("y"), tensor("mean"), tensor("rstd")];
+    let ep = wrap_ep(
+        json!({
+            "inputs": inputs, "outputs": outputs,
+            "nodes": [{
+                "target": "torch.ops.aten.native_layer_norm.default",
+                "inputs": args, "outputs": outputs, "metadata": {}, "name": "norm"
+            }],
+            "tensor_values": meta, "sym_int_values": {}, "sym_bool_values": {},
+        }),
+        json!({
+            "input_specs": inputs.iter().map(|arg| json!({"user_input":{"arg":arg}})).collect::<Vec<_>>(),
+            "output_specs": outputs.iter().map(|arg| json!({"user_output":{"arg":arg}})).collect::<Vec<_>>(),
+        }),
+        Some(names),
+    );
+    let mut fixture = Pt2FixtureBuilder::new("package/");
+    fixture.add_model("model", &ep, &json!({"config":{}}), &json!({"config":{}}));
+    import_pt2_bytes(
+        &fixture.build(),
+        &ImportOptions {
+            optimize: false,
+            fuse_standard_ops: false,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn layer_norm_node(graph: &Graph, axis: i64, epsilon: f32) -> &nxrt_ir::Node {
+    let node = graph
+        .nodes()
+        .values()
+        .find(|node| node.op_type == "LayerNormalization")
+        .unwrap();
+    assert!(node.is_default_domain());
+    assert_eq!(graph.effective_opset(node), Some(29));
+    assert_eq!(node.attr("axis").and_then(Attribute::as_int), Some(axis));
+    assert_eq!(
+        node.attr("epsilon").and_then(Attribute::as_float),
+        Some(epsilon)
+    );
+    assert!(node.attr("stash_type").is_none());
+    node
+}
+
+#[test]
+fn layer_norm_shared_opset29_and_native_results() {
+    use nxrt_mobius::{
+        builder::{GraphBuilder, Limits, Module, Parameter},
+        component::TensorBinding,
+        nn::LayerNorm,
+    };
+
+    let epsilon = 0.25;
+    let input = [1., 3., 5., 4., 4., 4.];
+    let scale = [-1.5, 2., 0.5];
+    let bias = [0.25, -0.5, 1.25];
+    let rstd = (8.0_f32 / 3. + epsilon).sqrt().recip();
+    let expected = [3. * rstd + 0.25, -0.5, rstd + 1.25, 0.25, -0.5, 1.25];
+
+    let torch = import_native_layer_norm(true, epsilon);
+    let graph = &torch.graph;
+    let node = layer_norm_node(graph, -1, epsilon);
+    let &[x, w, b] = graph.inputs() else {
+        panic!("expected Torch inputs x, scale, and bias")
+    };
+    let &[Some(x_run), Some(scale_id), Some(bias_id)] = node.inputs() else {
+        panic!("expected LayerNormalization inputs X, Scale, and B")
+    };
+    assert_eq!((scale_id, bias_id), (w, b));
+    let producer = |id| graph.node(graph.value(id).producer().unwrap());
+    assert_eq!(producer(x_run).op_type, "Cast");
+    assert_eq!(producer(x_run).inputs(), &[Some(x)]);
+    let &[Some(y_run), Some(mean), Some(inv_std)] = node.outputs() else {
+        panic!("expected all three standard normalization outputs")
+    };
+    for id in [x_run, y_run, mean, inv_std] {
+        assert_eq!(graph.value(id).dtype(), DataType::Float32);
+    }
+    let y = graph.outputs()[0];
+    assert_eq!(graph.outputs(), &[y, mean, inv_std]);
+    assert_eq!(producer(y).op_type, "Cast");
+    assert_eq!(producer(y).inputs(), &[Some(y_run)]);
+
+    let w_tensor = Tensor::from_f32(&[3], &scale).unwrap();
+    let b_tensor = Tensor::from_f32(&[3], &bias).unwrap();
+    let torch_out = native_cpu_session(torch)
+        .run(&[
+            ("x", &f16_input(&[2, 3], &input)),
+            ("scale", &w_tensor),
+            ("bias", &b_tensor),
+        ])
+        .unwrap();
+    assert_eq!(torch_out.len(), 3);
+    assert_eq!(torch_out[0].dtype, DataType::Float16);
+    assert_eq!(torch_out[0].shape, [2, 3]);
+    assert_eq!(
+        torch_out[0].as_bytes(),
+        f16_input(&[2, 3], &expected).as_bytes()
+    );
+    assert_eq!(torch_out[1].shape, [2, 1]);
+    assert_eq!(torch_out[2].shape, [2, 1]);
+    assert_close(&torch_out[1].to_vec_f32(), &[3., 4.], 1e-6);
+    assert_close(&torch_out[2].to_vec_f32(), &[rstd, 2.], 1e-6);
+
+    let mut mobius = GraphBuilder::new(Limits {
+        max_nodes: 8,
+        max_inline_bytes: 64,
+    });
+    let x = mobius
+        .input("x", DataType::Float32, vec![2.into(), 3.into()])
+        .unwrap();
+    let parameter = |name: &str| {
+        Parameter::new(TensorBinding {
+            name: name.into(),
+            storage_dtype: DataType::Float32,
+            storage_shape: vec![3],
+            logical_shape: vec![3],
+            packed_format: None,
+        })
+    };
+    let y = LayerNorm::new(
+        parameter("scale"),
+        Some(parameter("bias")),
+        epsilon,
+        DataType::Float32,
+    )
+    .unwrap()
+    .forward(&mut mobius.ops(), x)
+    .unwrap();
+    mobius.output("y", &y).unwrap();
+    let mut mobius = mobius.finish().unwrap();
+    let node = layer_norm_node(&mobius, -1, epsilon);
+    assert_eq!(node.outputs().len(), 1);
+    let &[Some(x), Some(w), Some(b)] = node.inputs() else {
+        panic!("expected Mobius LayerNormalization with original affine parameters")
+    };
+    assert_eq!(mobius.inputs(), &[x]);
+    for (id, name, values) in [(w, "scale", scale), (b, "bias", bias)] {
+        assert_eq!(mobius.value(id).name.as_deref(), Some(name));
+        assert!(matches!(
+            mobius.initializer(id),
+            Some(WeightRef::Unresolved { .. })
+        ));
+        mobius.set_initializer(
+            id,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float32, vec![3], f32_bytes_le(&values)).into(),
+            ),
+        );
+    }
+    let mobius_out = InferenceSession::builder()
+        .model_graph(mobius, WeightStore::new().into())
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap()
+        .run(&[("x", &Tensor::from_f32(&[2, 3], &input).unwrap())])
+        .unwrap();
+    assert_eq!(mobius_out[0].shape, [2, 3]);
+    let mobius_y = mobius_out[0].to_vec_f32();
+    assert_close(&mobius_y, &expected, 1e-6);
+    assert_eq!(
+        torch_out[0].as_bytes(),
+        f16_input(&[2, 3], &mobius_y).as_bytes()
+    );
+}
+
+#[test]
+fn layer_norm_torch_keeps_shape_derived_scale_and_fx_stat_casts() {
+    let torch = import_native_layer_norm(false, 0.25);
+    let graph = &torch.graph;
+    let node = layer_norm_node(graph, -2, 0.25);
+    let &[Some(x), Some(unit)] = node.inputs() else {
+        panic!("expected unit scale with no bias input")
+    };
+    assert_eq!(graph.inputs(), &[x]);
+    let producer = |id| graph.node(graph.value(id).producer().unwrap());
+    let ones = producer(unit);
+    assert_eq!(ones.op_type, "ConstantOfShape");
+    let shape = producer(ones.inputs()[0].unwrap());
+    assert_eq!(shape.op_type, "Shape");
+    assert_eq!(shape.inputs(), &[Some(x)]);
+    assert_eq!(shape.attr("start").and_then(Attribute::as_int), Some(-2));
+    let &[Some(y), Some(mean), Some(rstd)] = node.outputs() else {
+        panic!("expected all three standard normalization outputs")
+    };
+    assert_eq!(graph.outputs()[0], y);
+    assert_eq!(graph.outputs().len(), 3);
+    for (&out, saved) in graph.outputs()[1..].iter().zip([mean, rstd]) {
+        assert_eq!(graph.value(saved).dtype(), DataType::Float32);
+        assert_eq!(graph.value(out).dtype(), DataType::Float16);
+        assert_eq!(producer(out).op_type, "Cast");
+        assert_eq!(producer(out).inputs(), &[Some(saved)]);
+    }
+}
+
 #[test]
 fn rms_norm_shared_geometry_rejects_nonbroadcastable_scale() {
     let pt2 = single_node_fixture(

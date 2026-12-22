@@ -33,6 +33,10 @@ Use `nn::Linear` for parameter-backed projections or `functional::linear`
 when the operands have already been bound in the caller's graph. Likewise,
 `nn::RmsNorm` binds its scale, while `functional::rms_norm` takes a resolved
 scale and emits the standard ONNX node after validating known geometry.
+`nn::LayerNorm` uses `functional::layer_norm` for the opset-29
+`LayerNormalization` contract: explicit axis and epsilon, optional bias, and
+the default Float32 stash for mean and inverse standard deviation. The module
+binds its own affine parameters or uses an interned scalar unit scale.
 
 ```rust
 use nxrt_mobius::{
