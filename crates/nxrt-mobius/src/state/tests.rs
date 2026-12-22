@@ -101,6 +101,79 @@ fn append_once_two_readers_and_feedback_match_two_native_invocations() {
 }
 
 #[test]
+fn kv_append_attention_matches_direct_attention_graph_and_checks_lineage() -> Result<()> {
+    let build = |typed| -> Result<_> {
+        let mut g = builder();
+        let tokens = g.symbol("tokens")?;
+        let past = g.symbol("past")?;
+        let cache = g.kv_input("test.kv", 7, spec(), past)?;
+        let query = g.input("q", DataType::Float32, vec![1.into(), tokens, 2.into()])?;
+        let key = g.input("k", DataType::Float32, vec![1.into(), tokens, 1.into()])?;
+        let value = g.input("v", DataType::Float32, vec![1.into(), tokens, 1.into()])?;
+        let total = g.symbol("total")?;
+        let mask = g.input(
+            "mask",
+            DataType::Bool,
+            vec![1.into(), 1.into(), 1.into(), total],
+        )?;
+        let attrs = [
+            ("is_causal", Attribute::Int(1)),
+            ("q_num_heads", Attribute::Int(2)),
+            ("kv_num_heads", Attribute::Int(1)),
+            ("scale", Attribute::Float(0.5)),
+            ("qk_matmul_output_mode", Attribute::Int(2)),
+        ];
+        let (context, scores) = if typed {
+            let mut other = builder();
+            let other_past = other.symbol("past")?;
+            let foreign = other.kv_input("test.kv", 7, spec(), other_past)?;
+            let qkv = [&query, &key, &value];
+            let error = g
+                .ops()
+                .kv_append_attention(&foreign, qkv, Some(&mask), &attrs, true)
+                .unwrap_err();
+            assert!(error.to_string().contains("different graph"));
+            let (context, next, scores) =
+                g.ops()
+                    .kv_append_attention(&cache, qkv, Some(&mask), &attrs, true)?;
+            g.kv_output(&cache, &next)?;
+            (context, scores.expect("fourth Attention output"))
+        } else {
+            let [past_key, past_value] = cache.operands();
+            let [context, key, value, scores] = g
+                .ops()
+                .onnx_multi(
+                    "Attention",
+                    4,
+                    &[
+                        (&query).into(),
+                        (&key).into(),
+                        (&value).into(),
+                        (&mask).into(),
+                        past_key.into(),
+                        past_value.into(),
+                    ],
+                    &attrs,
+                )?
+                .try_into()
+                .expect("context, present key/value and scores");
+            g.bind_causal_kv(&cache, key, value)?;
+            (context, scores)
+        };
+        g.output("context", &context)?;
+        g.output("scores", &scores)?;
+        Ok(g.finish_component()?.into_parts())
+    };
+    let (typed, typed_groups) = build(true)?;
+    let (raw, raw_groups) = build(false)?;
+    assert_eq!(typed_groups, raw_groups);
+    let encode =
+        |graph: &Graph| nxrt_loader::encode_model(&nxrt_loader::Model::new(graph)).unwrap();
+    assert_eq!(encode(&typed), encode(&raw));
+    Ok(())
+}
+
+#[test]
 fn state_binding_rejects_foreign_stale_and_conflicting_edges() {
     let mut g = builder();
     let left = g.rng_input("left", "left", "next_left").unwrap();

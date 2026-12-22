@@ -737,6 +737,70 @@ impl OpBuilder<'_> {
         })
     }
 
+    /// Append through Attention's own past/present ports, without a separate
+    /// concatenation or read. Only the operator's present outputs can advance
+    /// this declaration.
+    pub(crate) fn kv_append_attention(
+        &mut self,
+        past: &KvCache,
+        qkv: [&Value; 3],
+        mask: Option<&Value>,
+        attributes: &[(&str, Attribute)],
+        scores: bool,
+    ) -> Result<(Value, KvCache, Option<Value>)> {
+        self.builder.check_write(&past.edge)?;
+        if past.update != KvUpdate::Append {
+            return Err(invalid(
+                "Attention append requires bounded append KV; use the operation for the declared update",
+            ));
+        }
+        let [key, value] = past.operands();
+        let (context, present, scores) =
+            self.attention_with_past(qkv, [key, value], mask, attributes, scores)?;
+        Ok((
+            context,
+            KvCache {
+                edge: past.edge.successor(present),
+                ..past.clone()
+            },
+            scores,
+        ))
+    }
+
+    pub(crate) fn attention_with_past(
+        &mut self,
+        [query, key, value]: [&Value; 3],
+        [past_key, past_value]: [&Value; 2],
+        mask: Option<&Value>,
+        attributes: &[(&str, Attribute)],
+        scores: bool,
+    ) -> Result<(Value, [Value; 2], Option<Value>)> {
+        let mut outputs = self.onnx_multi(
+            "Attention",
+            if scores { 4 } else { 3 },
+            &[
+                query.into(),
+                key.into(),
+                value.into(),
+                mask.map_or(Input::Missing, Input::Value),
+                past_key.into(),
+                past_value.into(),
+            ],
+            attributes,
+        )?;
+        let scores = if scores {
+            Some(outputs.pop().ok_or_else(|| {
+                invalid("Attention omitted QK scores; request its fourth output for sinks")
+            })?)
+        } else {
+            None
+        };
+        let [context, key, value] = outputs.try_into().map_err(|_| {
+            invalid("Attention append must produce context, present key and present value")
+        })?;
+        Ok((context, [key, value], scores))
+    }
+
     /// Write a linear slice at each batch lane's Int64 offset. The caller
     /// supplies in-bounds offsets for the current chunk, not valid lengths.
     pub fn kv_indexed_update(
