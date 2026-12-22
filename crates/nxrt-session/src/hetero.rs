@@ -36,6 +36,7 @@
 //! dynamic shapes, partition-level CUDA-graph capture, and multi-GPU peer
 //! copies fail closed before execution.
 
+use nxrt_cost_model::PlacementCostModel;
 use nxrt_loader::OnnxLoadLimits;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -60,6 +61,7 @@ use nxrt_tracer::TraceContext;
 
 use crate::error::{Result, SessionError};
 use crate::executor::{Executor, executor_owns_node};
+use crate::placement::{EpCandidate, PlacementPlanner};
 use crate::tensor::{DeviceIoBinding, ExternalMemorySpec, Tensor};
 
 /// Exhaustive source classification for a value with no producing node.
@@ -81,12 +83,21 @@ enum PartitionExecution {
 struct SelectedHostOffer {
     ep: EpId,
     provider: Weak<dyn ExecutionProvider>,
+    source: Option<Weak<Graph>>,
     claim: SourceRegionClaim,
 }
 
 impl PartialEq for SelectedHostOffer {
     fn eq(&self, other: &Self) -> bool {
-        self.ep == other.ep && self.provider.ptr_eq(&other.provider) && self.claim == other.claim
+        let same_source = match (&self.source, &other.source) {
+            (None, None) => true,
+            (Some(source), Some(other)) => source.ptr_eq(other),
+            _ => false,
+        };
+        self.ep == other.ep
+            && self.provider.ptr_eq(&other.provider)
+            && same_source
+            && self.claim == other.claim
     }
 }
 
@@ -113,11 +124,22 @@ pub struct Partition {
 impl Partition {
     pub(crate) fn selected_source_offer(
         &self,
+        graph: &Graph,
         provider: &Arc<dyn ExecutionProvider>,
     ) -> Result<Option<&SourceRegionClaim>> {
         let PartitionExecution::CompiledHost(offer) = &self.execution else {
             return Ok(None);
         };
+        if offer
+            .source
+            .as_ref()
+            .is_some_and(|source| !std::ptr::eq(source.as_ptr(), graph))
+        {
+            return Err(SessionError::Internal(format!(
+                "selected Host region on EpId({}) no longer uses its discovery source; query new offers before changing the graph",
+                offer.ep.0,
+            )));
+        }
         if self.ep != offer.ep
             || self.device != provider.device_id()
             || !offer.provider.ptr_eq(&Arc::downgrade(provider))
@@ -180,6 +202,7 @@ pub struct HeterogeneousPlan {
     pub legalized_graph: Option<Arc<Graph>>,
     // The absolute source model path seen during Host capability discovery.
     host_model_path: Option<PathBuf>,
+    host_offer_weights: Option<Weak<WeightStore>>,
     shared_host_boundary: Option<SharedHostBoundary>,
 }
 
@@ -236,11 +259,16 @@ fn partition_from_offer(slot: &ProviderPlacement, claim: SourceRegionClaim) -> P
     }
 }
 
-fn compiled_host_partition(slot: &ProviderPlacement, claim: SourceRegionClaim) -> Partition {
+fn compiled_host_partition(
+    slot: &ProviderPlacement,
+    claim: SourceRegionClaim,
+    source: Option<&Arc<Graph>>,
+) -> Partition {
     let mut partition = partition_from_offer(slot, claim.clone());
     partition.execution = PartitionExecution::CompiledHost(SelectedHostOffer {
         ep: slot.ep,
         provider: Arc::downgrade(&slot.provider),
+        source: source.map(Arc::downgrade),
         claim,
     });
     partition
@@ -532,23 +560,7 @@ pub fn plan_with_selected_host_regions(
         return plan(graph, providers, limits);
     }
     validate_source_for_host_regions(graph, providers, limits)?;
-    let mut regions = Vec::with_capacity(selected.len());
-    for (ep, claim) in selected {
-        let slot = providers.iter().find(|slot| slot.ep == ep).ok_or_else(|| {
-            SessionError::Internal(format!("selected Host region refers to missing EpId({}); supply the provider that offered it", ep.0))
-        })?;
-        if !slot.provider.device_id().is_host_accessible()
-            || slot.provider.host_region_compiler().is_none()
-        {
-            return Err(SessionError::HeterogeneousExecutionUnsupported {
-                placement_summary: format!(
-                    "provider '{}' cannot compile a selected Host region; choose a Host compiler with caller-owned boundaries",
-                    slot.provider.name()
-                ),
-            });
-        }
-        regions.push(compiled_host_partition(slot, claim));
-    }
+    let regions = selected_host_partitions(providers, selected)?;
     let leaf_providers: Vec<_> = providers
         .iter()
         .filter(|slot| slot.provider.host_region_compiler().is_none())
@@ -561,6 +573,175 @@ pub fn plan_with_selected_host_regions(
     let regions = select_priority_regions(graph, &cache, &leaf_providers, regions, None)?
         .into_cover(graph, &cache);
     plan_selected_regions(graph.clone(), true, regions)
+}
+
+/// An offer as returned by the Host provider queried in a [`HostRegionOffers`] snapshot.
+pub struct HostRegionOffer {
+    provider: ProviderPlacement,
+    claim: SourceRegionClaim,
+}
+
+impl HostRegionOffer {
+    pub fn ep(&self) -> EpId {
+        self.provider.ep
+    }
+
+    pub fn claim(&self) -> &SourceRegionClaim {
+        &self.claim
+    }
+}
+
+/// Discovered Host offers bound to one source graph, initializer store, and
+/// the exact configured providers that supplied them.
+pub struct HostRegionOffers {
+    source: Arc<Graph>,
+    weights: Arc<WeightStore>,
+    model_path: Option<PathBuf>,
+    candidates: Vec<EpCandidate>,
+    offers: Vec<HostRegionOffer>,
+}
+
+impl HostRegionOffers {
+    /// Discover every candidate's offers once, without compiling. An optional
+    /// model path must be absolute so discovery and compilation resolve the
+    /// same artifacts even if the working directory changes.
+    pub fn query(
+        graph: &Graph,
+        weights: Arc<WeightStore>,
+        model_path: Option<&Path>,
+        candidates: Vec<EpCandidate>,
+        limits: &OnnxLoadLimits,
+    ) -> Result<Self> {
+        if model_path.is_some_and(|path| !path.is_absolute()) {
+            return Err(SessionError::Internal(
+                "Host offer discovery requires the absolute source model path; resolve the path before querying file-backed offers".into(),
+            ));
+        }
+        let providers: Vec<_> = candidates
+            .iter()
+            .map(|candidate| ProviderPlacement {
+                ep: candidate.ep,
+                provider: candidate.provider.clone(),
+            })
+            .collect();
+        validate_source_for_host_regions(graph, &providers, limits)?;
+        let source = Arc::new(graph.clone());
+        let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+        let mut offers = Vec::new();
+        for provider in providers {
+            require_host_region_compiler(&provider)?;
+            let claims = SourceRegionClaim::query(
+                provider.provider.as_ref(),
+                &source,
+                &resolver,
+                model_path,
+            )?;
+            offers.extend(claims.into_iter().map(|claim| HostRegionOffer {
+                provider: provider.clone(),
+                claim,
+            }));
+        }
+        Ok(Self {
+            source,
+            weights,
+            model_path: model_path.map(Path::to_path_buf),
+            candidates,
+            offers,
+        })
+    }
+
+    pub fn offers(&self) -> &[HostRegionOffer] {
+        &self.offers
+    }
+
+    /// Choose among complete covers of this snapshot's offers in priority
+    /// order, without rediscovery or compilation. The caller must first apply
+    /// its pins, exclusions, and memory/residency budgets. Partial, overlapping,
+    /// or unschedulable covers are errors, never filled with leaves. Execute the
+    /// result with the same providers and initializer store used for discovery.
+    ///
+    /// An alternative displaces the current winner only when both estimates
+    /// are complete and it is strictly faster. Keep priority when estimates
+    /// are unknown, lower bounds, or tied.
+    pub fn plan<'a>(
+        &'a self,
+        covers: impl IntoIterator<Item = Vec<&'a HostRegionOffer>>,
+        model: PlacementCostModel,
+    ) -> Result<HeterogeneousPlan> {
+        let issued: HashSet<_> = self.offers.iter().map(std::ptr::from_ref).collect();
+        let planner = PlacementPlanner::new(self.candidates.clone()).with_cost_model(model);
+        let mut best = None;
+        for (index, selected) in covers.into_iter().enumerate() {
+            let mut regions = Vec::with_capacity(selected.len());
+            for offer in selected {
+                if !issued.contains(&std::ptr::from_ref(offer)) {
+                    return Err(SessionError::Internal(format!(
+                        "Host cover alternative #{index} uses an offer from a different discovery snapshot; build the cover from this query's offers",
+                    )));
+                }
+                regions.push(compiled_host_partition(
+                    &offer.provider,
+                    offer.claim.clone(),
+                    Some(&self.source),
+                ));
+            }
+            let context = |source| SessionError::HostCoverAlternative {
+                index,
+                source: Box::new(source),
+            };
+            let candidate =
+                plan_selected_regions(Arc::clone(&self.source), true, regions).map_err(context)?;
+            if matches!(best, Some((None, _))) {
+                continue;
+            }
+            let time = planner
+                .estimate_lowered_cover(&self.source, &candidate)
+                .map_err(context)?
+                .filter(|cost| !cost.is_lower_bound)
+                .map(|cost| cost.time);
+            if best.as_ref().is_none_or(|(best_time, _)| {
+                time.zip(*best_time)
+                    .is_some_and(|(new, current)| new < current)
+            }) {
+                best = Some((time, candidate));
+            }
+        }
+        let (_, mut plan) = best.ok_or_else(|| SessionError::Internal(
+            "Host cover comparison requires at least one complete cover in provider priority order".into(),
+        ))?;
+        plan.host_model_path = self.model_path.clone();
+        plan.host_offer_weights = Some(Arc::downgrade(&self.weights));
+        Ok(plan)
+    }
+}
+
+fn require_host_region_compiler(slot: &ProviderPlacement) -> Result<()> {
+    if !slot.provider.device_id().is_host_accessible()
+        || slot.provider.host_region_compiler().is_none()
+    {
+        return Err(SessionError::HeterogeneousExecutionUnsupported {
+            placement_summary: format!(
+                "provider '{}' cannot compile a selected Host region; choose a Host compiler with caller-owned boundaries",
+                slot.provider.name(),
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn selected_host_partitions(
+    providers: &[ProviderPlacement],
+    selected: Vec<(EpId, SourceRegionClaim)>,
+) -> Result<Vec<Partition>> {
+    let mut regions = Vec::with_capacity(selected.len());
+    for (ep, claim) in selected {
+        let slot = providers.iter().find(|slot| slot.ep == ep).ok_or_else(|| {
+            SessionError::Internal(format!("selected Host region refers to missing EpId({}); supply the provider that offered it", ep.0))
+        })?;
+        require_host_region_compiler(slot)?;
+        regions.push(compiled_host_partition(slot, claim, None));
+    }
+    Ok(regions)
 }
 
 fn validate_source_for_host_regions(
@@ -708,7 +889,7 @@ fn select_priority_regions<'a>(
                     covered.insert(*id);
                     declines.remove(id);
                 }
-                regions.push(compiled_host_partition(slot, offer.clone()));
+                regions.push(compiled_host_partition(slot, offer.clone(), None));
             }
             for id in graph.nodes().keys().filter(|id| !covered.contains(id)) {
                 declines.entry(id).or_default().push((
@@ -903,11 +1084,12 @@ fn validate_partition_ports(
 /// been resolved by the caller. Validate ownership, ports and schedulability without
 /// changing any selected region's membership or ports.
 fn plan_selected_regions(
-    planned_graph: Graph,
+    planned_graph: impl Into<Arc<Graph>>,
     retain_source: bool,
     partitions: Vec<Partition>,
 ) -> Result<HeterogeneousPlan> {
-    let graph = &planned_graph;
+    let planned_graph = planned_graph.into();
+    let graph = planned_graph.as_ref();
     let mut node_placement = HashMap::with_capacity(graph.num_nodes());
     let mut value_to_partition = HashMap::new();
     for (index, part) in partitions.iter().enumerate() {
@@ -981,8 +1163,9 @@ fn plan_selected_regions(
         partitions,
         transfers,
         node_placement,
-        legalized_graph: retain_source.then(|| Arc::new(planned_graph)),
+        legalized_graph: retain_source.then_some(planned_graph),
         host_model_path: None,
+        host_offer_weights: None,
         shared_host_boundary: None,
     })
 }
@@ -1460,6 +1643,15 @@ impl HeterogeneousExecutor {
         limits: &OnnxLoadLimits,
         shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
     ) -> Result<Self> {
+        if plan
+            .host_offer_weights
+            .as_ref()
+            .is_some_and(|owner| !owner.ptr_eq(&Arc::downgrade(weights)))
+        {
+            return Err(SessionError::Internal(
+                "selected Host cover no longer uses the initializer store from discovery; execute with the original store or query new offers".into(),
+            ));
+        }
         let graph = plan
             .legalized_graph
             .clone()
@@ -1494,7 +1686,7 @@ impl HeterogeneousExecutor {
                         part.ep.0,
                     ))
                 })?;
-                Ok((provider, part.selected_source_offer(provider)?))
+                Ok((provider, part.selected_source_offer(&graph, provider)?))
             })
             .collect::<Result<Vec<_>>>()?;
 

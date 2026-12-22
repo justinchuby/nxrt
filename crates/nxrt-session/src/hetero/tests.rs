@@ -605,6 +605,178 @@ fn primitive_add_relu_graph() -> Graph {
 }
 
 #[test]
+fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority() {
+    fn host(ops: Vec<&'static str>, bytes: Option<u64>) -> Arc<AcceleratorEp> {
+        let mut provider = AcceleratorEp::new(ops);
+        provider.device = DeviceId::cpu();
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_lowered_work = bytes.map(|bytes| {
+            Arc::from([KernelStructure::from_bytes(bytes)
+                .with_launch_count(0)
+                .with_flops(0)])
+        });
+        Arc::new(provider)
+    }
+
+    let graph = primitive_add_relu_graph();
+    let whole = host(vec!["Add", "Relu"], Some(200));
+    let add = host(vec!["Add"], Some(40));
+    let relu = host(vec!["Relu"], Some(10));
+    let unknown = host(vec!["Add", "Relu"], None);
+    let providers: Vec<_> = [&whole, &add, &relu, &unknown]
+        .into_iter()
+        .enumerate()
+        .map(|(index, provider)| ProviderPlacement {
+            ep: EpId(index as u32),
+            provider: provider.clone(),
+        })
+        .collect();
+    let weights = weights();
+    let candidates: Vec<_> = providers
+        .iter()
+        .map(|slot| {
+            let mut profile = DeviceProfile::new("cpu-test");
+            if slot.ep == EpId(2) {
+                profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 2.0e6)]);
+            }
+            EpCandidate::new(
+                slot.ep,
+                slot.provider.clone(),
+                EpHardwareProfile::from_device_profile(profile)
+                    .with_dispatch_overhead(Duration::from_micros(10)),
+            )
+        })
+        .collect();
+    let limits = OnnxLoadLimits::default();
+    let model_path = std::path::absolute("host-cover-comparison.onnx").unwrap();
+    let offers = HostRegionOffers::query(
+        &graph,
+        weights.clone(),
+        Some(&model_path),
+        candidates.clone(),
+        &limits,
+    )
+    .unwrap();
+    let offer = |id| {
+        offers
+            .offers()
+            .iter()
+            .find(|offer| offer.ep() == EpId(id))
+            .unwrap()
+    };
+    let priority = vec![offer(0)];
+    let split = vec![offer(1), offer(2)];
+    let alternatives = [priority, split.clone()];
+    let choose = |model| offers.plan(alternatives.clone(), model).unwrap();
+
+    let mut profile = DeviceProfile::new("cpu-test");
+    profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+    let mut model = PlacementCostModel::new();
+    model.set_device_profile(DeviceKey::cpu(), profile);
+    assert_eq!(choose(model.clone()).partitions[0].ep, EpId(0));
+    // The full region costs 210 us. The split costs 81 us plus link latency.
+    for (latency, expected) in [(None, 0), (Some(200), 0), (Some(129), 0), (Some(3), 1)] {
+        model.set_transfer_profile(
+            DeviceKey::cpu(),
+            DeviceKey::cpu(),
+            TransferProfile {
+                latency_base: latency.map(Duration::from_micros),
+                pageable_bandwidth: Some(1.0e6),
+                ..Default::default()
+            },
+        );
+        assert_eq!(choose(model.clone()).partitions[0].ep, EpId(expected));
+        if latency.is_none() {
+            let plan = offers
+                .plan([split.clone(), vec![offer(0)]], model.clone())
+                .unwrap();
+            assert_eq!(plan.partitions[0].ep, EpId(1));
+        }
+    }
+    let no_baseline_price = offers
+        .plan([vec![offer(3)], split.clone()], model.clone())
+        .unwrap();
+    assert_eq!(no_baseline_price.partitions[0].ep, EpId(3));
+    let incomplete = offers
+        .plan([vec![offer(3)], vec![offer(1)]], model.clone())
+        .unwrap_err();
+    assert!(
+        incomplete
+            .to_string()
+            .contains("Host cover alternative #1:")
+    );
+    assert!(incomplete.to_string().contains("no selected region covers"));
+    let mut revision = graph.clone();
+    revision.set_opset_import("", 29);
+    let other = HostRegionOffers::query(
+        &revision,
+        weights.clone(),
+        Some(&model_path),
+        candidates,
+        &limits,
+    )
+    .unwrap();
+    let other_whole = other
+        .offers()
+        .iter()
+        .find(|offer| offer.ep() == EpId(0))
+        .unwrap();
+    assert_eq!(other_whole.claim(), offer(0).claim());
+    let foreign = offers.plan([vec![other_whole]], model.clone()).unwrap_err();
+    assert!(foreign.to_string().contains("different discovery snapshot"));
+
+    let selected = choose(model);
+    assert_eq!(selected.partitions.len(), 2);
+    assert_eq!(selected.transfers.len(), 1);
+    for provider in [&whole, &add, &relu, &unknown] {
+        assert!(provider.compiled_host_claims.lock().unwrap().is_empty());
+        assert_eq!(
+            *provider.host_model_paths.as_ref().unwrap().lock().unwrap(),
+            [Some(model_path.clone()), Some(model_path.clone())]
+        );
+    }
+    let mut changed_plan = selected.clone();
+    changed_plan.legalized_graph = Some(Arc::new(revision));
+    let error = execute(&changed_plan, &graph, &weights, &providers, &[], &limits)
+        .err()
+        .expect("a modified plan must not compile a discovered offer on another graph");
+    assert!(error.to_string().contains("discovery source"));
+    let replaced_weights = Arc::new(WeightStore::new());
+    let error = execute(
+        &selected,
+        &graph,
+        &replaced_weights,
+        &providers,
+        &[],
+        &limits,
+    )
+    .err()
+    .expect("an unrelated store must not be used to compile a discovered offer");
+    assert!(
+        error
+            .to_string()
+            .contains("initializer store from discovery")
+    );
+    let error = execute(&selected, &graph, &weights, &providers, &[], &limits)
+        .err()
+        .expect("the fixture must stop at the first winning region's compile");
+    assert!(error.to_string().contains("recorded model source path"));
+    assert_eq!(
+        *add.compiled_host_claims.lock().unwrap(),
+        [split[0].claim().clone()]
+    );
+    assert_eq!(
+        *add.host_model_paths.as_ref().unwrap().lock().unwrap(),
+        [
+            Some(model_path.clone()),
+            Some(model_path.clone()),
+            Some(model_path)
+        ]
+    );
+    assert!(whole.compiled_host_claims.lock().unwrap().is_empty());
+}
+
+#[test]
 fn selected_host_offers_keep_their_lowered_work_after_topological_ordering() {
     use crate::placement::{EpCandidate, PlacementPlanner};
 
