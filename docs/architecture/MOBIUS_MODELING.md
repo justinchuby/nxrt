@@ -248,6 +248,12 @@ evaluates the full chunk, but its typed history gathers the window ending at
 the valid prefix. The recurrent matrix stops advancing after that prefix.
 Verification trajectories and raw QKV are observations, not feedback ports.
 
+Hybrid PLE layers bind EOS-seeded raw token IDs and zero-seeded raw
+convolution samples as one `PleState`, in that order. The lookup and convolution
+advance their typed histories at the accepted prefix, not at the end of the
+padded chunk. The convolution verification trace still exposes the full
+token-major normalized input, not its activated output.
+
 Finish graph rewrites before publication. `ComponentArtifact` retains the local
 state contract and references to its own ports and parameters. A rewrite that
 replaces public values must supply its old-to-new mapping to `rebind_graph`;

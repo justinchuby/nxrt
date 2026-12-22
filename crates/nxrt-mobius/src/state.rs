@@ -14,12 +14,10 @@ pub use rng::{PhiloxSeed, RngState};
 pub(crate) use sequence::{CompressionTail, PooledKeyTable, QsaIndexHistory};
 pub use sequence::{
     ConvHistory, ConvHistorySpec, GatedDeltaState, LinearAttentionInputs, LinearAttentionOptions,
-    LinearAttentionOutput, LinearAttentionUpdate, MambaState, RecurrentState, RecurrentStateSpec,
-    StateNames,
+    LinearAttentionOutput, LinearAttentionUpdate, MambaState, PleState, RecurrentState,
+    RecurrentStateSpec, StateNames,
 };
-pub(crate) use sequence::{
-    CoordinateHistory, IndexerFeedback, IndexerHistory, ModelReplacement, ModelSlot,
-};
+pub(crate) use sequence::{CoordinateHistory, IndexerFeedback, IndexerHistory, ModelSlot};
 pub(crate) use sequence::{emit_causal_conv, emit_linear_attention, history_width};
 pub use window::{WindowOutput, WindowSpec, WindowState, WindowTail};
 

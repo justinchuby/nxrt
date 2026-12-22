@@ -371,34 +371,23 @@ impl HybridCausalLMTask {
                 }
             };
             let (ple, ple_binding) = if let Some(p) = ple {
-                let state = graph.declare_model_tuple(
+                let state = p.declare_state(
+                    &mut graph,
+                    i,
                     &format!("hybrid.{i}.ple"),
                     [
-                        ModelSlot::integer(
-                            i,
-                            "ple_tokens",
-                            vec![1.into(), p.token_history_width().into()],
-                            p.boundary_token_id(),
+                        (
+                            &format!("past_state.{i}.ple_tokens"),
+                            &format!("present_state.{i}.ple_tokens"),
                         ),
-                        ModelSlot::float(
-                            i,
-                            "ple_conv",
-                            vec![
-                                1.into(),
-                                (g.streams * g.hidden).into(),
-                                p.convolution_history_width().into(),
-                            ],
+                        (
+                            &format!("past_state.{i}.ple_conv"),
+                            &format!("present_state.{i}.ple_conv"),
                         ),
                     ],
+                    1.into(),
                 )?;
-                let [token_history, convolution] = state.values().clone();
-                (
-                    Some(PleState {
-                        token_history,
-                        convolution,
-                    }),
-                    Some(state),
-                )
+                (Some(state.clone()), Some(state))
             } else {
                 (None, None)
             };
@@ -703,9 +692,7 @@ impl HybridCausalLMTask {
                 }
             }
             match (ple, state.ple) {
-                (Some(input), Some(next)) => {
-                    graph.replace_model_tuple(&input, [next.token_history, next.convolution])?
-                }
+                (Some(input), Some(next)) => graph.ple_state_output(&input, &next)?,
                 (None, None) => {}
                 _ => {
                     return Err(invalid(format!(
