@@ -126,6 +126,13 @@ original tensor it aliases.
 keeps the original first-token pooling transform, activation and classifier
 projection, and validates the checkpoint's label count and index mappings.
 
+`import_token_classification_checkpoint` selects `ForTokenClassification`
+checkpoints for the same four families. It applies the original classifier
+directly to each encoder row and returns raw Float32 `[1, sequence, num_labels]`
+`logits` in checkpoint label order. The attention mask controls key visibility;
+it does not zero the logits at masked token positions. Feature extraction
+can also load these checkpoints without retaining their classifier.
+
 ## Encoder-decoder generation
 
 `import_encoder_decoder_checkpoint` exports two opset-29 graphs for

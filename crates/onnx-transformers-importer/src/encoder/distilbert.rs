@@ -2,7 +2,7 @@ use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
     absolute::{AbsoluteEncoder, LayerRoles, hidden_states_head},
     checkpoint_head,
-    classification::{ClassifierRoles, label_count},
+    classification::{ClassifierRoles, label_count, token_classifier},
     masked_lm::MaskedLmRoles,
 };
 use crate::config::declared_dtype;
@@ -73,14 +73,10 @@ const CLASSIFIER: ClassifierRoles = ClassifierRoles {
 pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
     let config: DistilBertConfig = serde_json::from_slice(bytes)
         .context("read DistilBERT config.json; supply the original data-only encoder config")?;
-    let head = checkpoint_head(
-        config.architectures.as_deref(),
-        "DistilBertModel",
-        "DistilBertForMaskedLM",
-        "DistilBertForSequenceClassification",
-    )?;
+    let head = checkpoint_head(config.architectures.as_deref(), "DistilBert")?;
     task.validate_checkpoint(head, "DistilBERT")?;
-    let labels = (head == CheckpointHead::SequenceClassification)
+    let labels = head
+        .uses_label_mapping()
         .then(|| {
             label_count(
                 config.num_labels,
@@ -172,6 +168,9 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
                         return HEAD.bind(roles, source, &encoder, embedding, tied, activation);
                     }
                     if let Some(labels) = labels {
+                        if head == CheckpointHead::TokenClassification {
+                            return token_classifier(roles, hidden, labels, task);
+                        }
                         if task == EncoderTask::SequenceClassification {
                             return CLASSIFIER.bind(roles, CLASSIFIER.transform, hidden, labels);
                         }

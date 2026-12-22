@@ -1,4 +1,7 @@
-use super::absolute::omit;
+use super::{
+    EncoderTask,
+    absolute::{hidden_states_head, omit},
+};
 use crate::Roles;
 use anyhow::{Result, ensure};
 use nxrt_mobius::models::encoder::{ClassifierActivation, EncoderHead, SequenceClassificationHead};
@@ -46,6 +49,23 @@ pub(super) struct ClassifierRoles {
     pub transform: &'static str,
     pub output: &'static str,
     pub activation: ClassifierActivation,
+}
+
+pub(super) fn token_classifier(
+    roles: &mut Roles<'_>,
+    hidden: usize,
+    labels: usize,
+    task: EncoderTask,
+) -> Result<EncoderHead> {
+    if task == EncoderTask::TokenClassification {
+        return Ok(EncoderHead::TokenClassification {
+            output: roles.linear("classifier", labels, hidden, true)?,
+            labels,
+        });
+    }
+    omit(roles, "classifier.weight", &[labels, hidden])?;
+    omit(roles, "classifier.bias", &[labels])?;
+    Ok(hidden_states_head(hidden))
 }
 
 impl ClassifierRoles {

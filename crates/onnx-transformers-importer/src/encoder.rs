@@ -29,6 +29,7 @@ pub(crate) enum EncoderTask {
     Features,
     MaskedLanguage,
     SequenceClassification,
+    TokenClassification,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,21 +37,31 @@ enum CheckpointHead {
     Base,
     MaskedLanguage,
     SequenceClassification,
+    TokenClassification,
 }
 
-fn checkpoint_head(
-    architectures: Option<&[String]>,
-    base: &str,
-    masked: &str,
-    classifier: &str,
-) -> Result<CheckpointHead> {
-    match architectures {
-        None => Ok(CheckpointHead::Base),
-        Some([class]) if class == base => Ok(CheckpointHead::Base),
-        Some([class]) if class == masked => Ok(CheckpointHead::MaskedLanguage),
-        Some([class]) if class == classifier => Ok(CheckpointHead::SequenceClassification),
-        unsupported => anyhow::bail!(
-            "architectures {unsupported:?} are unsupported; use {base}, {masked}, or {classifier}"
+impl CheckpointHead {
+    fn uses_label_mapping(self) -> bool {
+        matches!(
+            self,
+            Self::SequenceClassification | Self::TokenClassification
+        )
+    }
+}
+
+fn checkpoint_head(architectures: Option<&[String]>, stem: &str) -> Result<CheckpointHead> {
+    let class = match architectures {
+        None => return Ok(CheckpointHead::Base),
+        Some([class]) => class.strip_prefix(stem),
+        _ => None,
+    };
+    match class {
+        Some("Model") => Ok(CheckpointHead::Base),
+        Some("ForMaskedLM") => Ok(CheckpointHead::MaskedLanguage),
+        Some("ForSequenceClassification") => Ok(CheckpointHead::SequenceClassification),
+        Some("ForTokenClassification") => Ok(CheckpointHead::TokenClassification),
+        _ => anyhow::bail!(
+            "architectures {architectures:?} are unsupported; use {stem}Model, {stem}ForMaskedLM, {stem}ForSequenceClassification, or {stem}ForTokenClassification"
         ),
     }
 }
@@ -65,6 +76,10 @@ impl EncoderTask {
             Self::SequenceClassification => ensure!(
                 head == CheckpointHead::SequenceClassification,
                 "{architecture} is not declared as a sequence-classification checkpoint; use the ForSequenceClassification architecture"
+            ),
+            Self::TokenClassification => ensure!(
+                head == CheckpointHead::TokenClassification,
+                "{architecture} is not declared as a token-classification checkpoint; use the ForTokenClassification architecture"
             ),
             Self::Features => {}
         }
@@ -104,6 +119,20 @@ pub fn import_sequence_classification_checkpoint(
         admission,
         options,
         EncoderTask::SequenceClassification,
+    )
+}
+
+/// Build a batch-one token classifier with raw logits for each token in checkpoint label order.
+pub fn import_token_classification_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedEncoderCheckpoint> {
+    import_encoder_task(
+        directory,
+        admission,
+        options,
+        EncoderTask::TokenClassification,
     )
 }
 

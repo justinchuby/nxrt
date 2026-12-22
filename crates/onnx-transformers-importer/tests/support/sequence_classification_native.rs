@@ -4,7 +4,10 @@ use super::{
 };
 use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use onnx_transformers_importer::{ImportOptions, import_sequence_classification_checkpoint};
+use onnx_transformers_importer::{
+    ImportOptions, import_encoder_checkpoint, import_sequence_classification_checkpoint,
+    import_token_classification_checkpoint,
+};
 use serde_json::json;
 use std::{fs, sync::Arc};
 
@@ -99,6 +102,7 @@ fn classifiers_use_first_token_original_projection_and_source_activation() {
                     .is_some()
             );
         }
+
         let distil = matches!(family, Family::DistilBert);
         let padded_positions = matches!(family, Family::Roberta | Family::XlmRoberta);
         let hidden = reference_encoder(
@@ -188,5 +192,141 @@ fn classifiers_use_first_token_original_projection_and_source_activation() {
         .err()
         .expect("label count must agree with the checkpoint label IDs");
         assert!(format!("{error:#}").contains("id2label"));
+    }
+}
+
+#[test]
+fn token_classifiers_project_all_rows_without_pooling_or_activation() {
+    let weights = weights();
+    let ids = [2, 1, 3];
+    let mask = [1, 0, 1];
+    let types = [0, 1, 1];
+    let pad_positions = [2, 1, 3];
+    let classifier = std::array::from_fn::<_, { LABELS * HIDDEN }, _>(|i| {
+        ((i * 11 + 3) % 19) as f32 * 0.05 - 0.29
+    });
+    let bias = [0.15, 0.09, -0.05];
+
+    for (family, class) in [
+        (Family::Bert, "BertForTokenClassification"),
+        (Family::DistilBert, "DistilBertForTokenClassification"),
+        (Family::Roberta, "RobertaForTokenClassification"),
+        (Family::XlmRoberta, "XLMRobertaForTokenClassification"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = family.config(true);
+        config["architectures"] = json!([class]);
+        config["id2label"] = json!({"0":"O","1":"B-ORG","2":"I-ORG"});
+        config["label2id"] = json!({"O":0,"B-ORG":1,"I-ORG":2});
+        let extra: &[(&str, &[usize], &[f32])] = &[
+            ("classifier.weight", &[LABELS, HIDDEN], &classifier),
+            ("classifier.bias", &[LABELS], &bias),
+        ];
+        write_mapped_checkpoint(root.path(), &weights, &config, |key| family.key(key), extra);
+        let imported = import_token_classification_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|error| panic!("{error:#}"));
+        assert_eq!(imported.model.output_dim, LABELS);
+        assert_eq!(imported.model.output_name, "logits");
+        assert_eq!(imported.model.output_vocab, None);
+        for &(name, _, values) in extra {
+            let bound = imported.weights.named_initializer(name).unwrap();
+            let bytes = values
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>();
+            assert_eq!(imported.weights.bytes(bound.weight()).unwrap(), bytes);
+            assert!(
+                imported
+                    .weights
+                    .external_mmap_provenance(bound.weight())
+                    .is_some()
+            );
+        }
+        let features =
+            import_encoder_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+                .unwrap_or_else(|error| panic!("{error:#}"));
+        assert_eq!(features.model.output_name, "hidden_states");
+        assert!(
+            features
+                .weights
+                .named_initializer("classifier.weight")
+                .is_none()
+        );
+        assert!(
+            features
+                .weights
+                .named_initializer("classifier.bias")
+                .is_none()
+        );
+        let wrong_task = import_sequence_classification_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            format!("{wrong_task:#}").contains("use the ForSequenceClassification architecture")
+        );
+
+        let distil = matches!(family, Family::DistilBert);
+        let pad_offset = matches!(family, Family::Roberta | Family::XlmRoberta);
+        let hidden = reference_encoder(
+            &weights,
+            &ids,
+            (!distil).then_some(&types[..]),
+            pad_offset.then_some(&pad_positions[..]),
+            &mask,
+            if distil { 1e-12 } else { EPSILON },
+            if distil { gelu_exact } else { tanh_gelu },
+        );
+        let expected = hidden
+            .chunks_exact(HIDDEN)
+            .flat_map(|x| project(&classifier, &bias, x))
+            .collect::<Vec<_>>();
+        assert!(expected[LABELS..2 * LABELS].iter().any(|x| x.abs() > 0.01));
+        assert!(
+            expected[..LABELS]
+                .iter()
+                .zip(&expected[2 * LABELS..])
+                .any(|(a, b)| (a - b).abs() > 0.01)
+        );
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        let ids = Tensor::from_i64(&[1, 3], &ids).unwrap();
+        let mask = Tensor::from_i64(&[1, 3], &mask).unwrap();
+        let types = Tensor::from_i64(&[1, 3], &types).unwrap();
+        let mut inputs = vec![("input_ids", &ids), ("attention_mask", &mask)];
+        if !distil {
+            inputs.push(("token_type_ids", &types));
+        }
+        for optimization in ["none", "all"] {
+            let mut session = InferenceSession::builder()
+                .model_graph(graph.clone(), imported.weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", optimization)
+                .build()
+                .unwrap();
+            let out = session.run(&inputs).unwrap();
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].dtype, DataType::Float32);
+            assert_eq!(out[0].shape, [1, 3, LABELS]);
+            for (i, (actual, want)) in out[0].to_vec_f32().iter().zip(&expected).enumerate() {
+                assert!(
+                    (actual - want).abs() < 0.00015,
+                    "{class} {optimization} logits[{i}]: {actual} vs {want}"
+                );
+            }
+        }
     }
 }

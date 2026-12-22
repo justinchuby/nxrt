@@ -2,7 +2,7 @@ use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
     absolute::{AbsoluteEncoder, BERT_LAYERS, hidden_states_head, omit, qualified},
     checkpoint_head,
-    classification::{ClassifierRoles, label_count},
+    classification::{ClassifierRoles, label_count, token_classifier},
     masked_lm::MaskedLmRoles,
 };
 use crate::config::declared_dtype;
@@ -77,14 +77,10 @@ const CLASSIFIER: ClassifierRoles = ClassifierRoles {
 pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
     let config: BertConfig = serde_json::from_slice(bytes)
         .context("read BERT config.json; supply the original data-only absolute-position config")?;
-    let head = checkpoint_head(
-        config.architectures.as_deref(),
-        "BertModel",
-        "BertForMaskedLM",
-        "BertForSequenceClassification",
-    )?;
+    let head = checkpoint_head(config.architectures.as_deref(), "Bert")?;
     task.validate_checkpoint(head, "BERT")?;
-    let labels = (head == CheckpointHead::SequenceClassification)
+    let labels = head
+        .uses_label_mapping()
         .then(|| {
             label_count(
                 config.num_labels,
@@ -188,6 +184,9 @@ fn definition(
         }
         let pooler = qualified(prefix, CLASSIFIER.transform);
         if let Some(labels) = labels {
+            if head == CheckpointHead::TokenClassification {
+                return token_classifier(roles, hidden, labels, task);
+            }
             if task == EncoderTask::SequenceClassification {
                 return CLASSIFIER.bind(roles, &pooler, hidden, labels);
             }

@@ -2,7 +2,7 @@ use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
     absolute::{AbsoluteEncoder, BERT_LAYERS, hidden_states_head, omit, qualified},
     checkpoint_head,
-    classification::{ClassifierRoles, label_count},
+    classification::{ClassifierRoles, label_count, token_classifier},
     masked_lm::MaskedLmRoles,
 };
 use crate::config::declared_dtype;
@@ -76,48 +76,28 @@ const CLASSIFIER: ClassifierRoles = ClassifierRoles {
 };
 
 pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
-    prepare_profile(
-        bytes,
-        task,
-        "roberta",
-        "RobertaModel",
-        "RobertaForMaskedLM",
-        "RobertaForSequenceClassification",
-    )
+    prepare_profile(bytes, task, "roberta", "Roberta")
 }
 
 pub(crate) fn prepare_xlm(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
-    prepare_profile(
-        bytes,
-        task,
-        "xlm-roberta",
-        "XLMRobertaModel",
-        "XLMRobertaForMaskedLM",
-        "XLMRobertaForSequenceClassification",
-    )
+    prepare_profile(bytes, task, "xlm-roberta", "XLMRoberta")
 }
 
 fn prepare_profile(
     bytes: &[u8],
     task: EncoderTask,
     namespace: &'static str,
-    base_class: &str,
-    masked_class: &str,
-    classifier_class: &str,
+    class_stem: &str,
 ) -> Result<PreparedEncoder> {
     let config: RobertaConfig = serde_json::from_slice(bytes).with_context(|| {
         format!(
             "read {namespace} config.json; supply the original data-only absolute-position config"
         )
     })?;
-    let head = checkpoint_head(
-        config.architectures.as_deref(),
-        base_class,
-        masked_class,
-        classifier_class,
-    )?;
+    let head = checkpoint_head(config.architectures.as_deref(), class_stem)?;
     task.validate_checkpoint(head, namespace)?;
-    let labels = (head == CheckpointHead::SequenceClassification)
+    let labels = head
+        .uses_label_mapping()
         .then(|| {
             label_count(
                 config.num_labels,
@@ -221,6 +201,9 @@ fn prepare_profile(
                     );
                 }
                 if let Some(labels) = labels {
+                    if head == CheckpointHead::TokenClassification {
+                        return token_classifier(roles, hidden, labels, task);
+                    }
                     if task == EncoderTask::SequenceClassification {
                         return CLASSIFIER.bind(roles, CLASSIFIER.transform, hidden, labels);
                     }

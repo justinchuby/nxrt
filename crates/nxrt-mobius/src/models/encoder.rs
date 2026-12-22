@@ -171,6 +171,11 @@ pub enum EncoderHead {
     MaskedLanguageModel(Box<MaskedLanguageHead>),
     /// Emit one vector of raw scores from the first token of the sequence.
     SequenceClassification(Box<SequenceClassificationHead>),
+    /// Apply one classifier to every token without pooling.
+    TokenClassification {
+        output: LinearWeights,
+        labels: usize,
+    },
     /// Emit `[1, seq, vocab]` logits for masked diffusion language models
     /// (`dream`, `llada`, `llada-moe`, `rnd1`).
     MaskedDiffusionLm {
@@ -1159,6 +1164,10 @@ impl NonCausalEncoder {
                         };
                         let logits = self.make_linear(&head.output)?.forward(scope, activated)?;
                         Ok((logits, "logits".into(), head.labels, false, None))
+                    }
+                    EncoderHead::TokenClassification { output, labels } => {
+                        let logits = self.make_linear(output)?.forward(scope, x)?;
+                        Ok((logits, "logits".into(), *labels, false, None))
                     }
                     EncoderHead::MaskedDiffusionLm {
                         output,
