@@ -122,12 +122,25 @@ fn attributed(
     embed_literals: bool,
 ) -> Option<Graph> {
     let mut graph = source.ir.clone();
+    if embed_literals {
+        // The host passes an ABI-certified constant as a fused input at
+        // compile time. Conversion adapters must still read it as a literal.
+        let constants = graph
+            .inputs()
+            .iter()
+            .filter_map(|&id| Some((id, literal(bindings.initializers.get(&id)?)?)))
+            .collect::<HashMap<_, _>>();
+        graph.retain_inputs(|id| !constants.contains_key(&id));
+        for (id, tensor) in constants {
+            graph.set_initializer(id, WeightRef::Inline(Arc::new(tensor)));
+        }
+    }
     let inputs = graph.inputs().iter().copied().collect::<HashSet<_>>();
     let mut weights = source
         .initializers
         .keys()
         .copied()
-        .filter(|id| !inputs.contains(id))
+        .filter(|id| !inputs.contains(id) && !graph.is_initializer(*id))
         .collect::<Vec<_>>();
     weights.sort_unstable();
     for id in weights {
@@ -182,6 +195,12 @@ fn copy_nodes(
             node.set_version(Some(metadata.since_version.into()));
         }
         let count = view.num_attributes()?;
+        // Bodies are indexed separately and copied by `copy_bodies`.
+        let bodies = source
+            .subgraphs
+            .keys()
+            .filter(|(owner, _)| *owner == id)
+            .count();
         if count != 0 {
             let mut desc = NodeDesc::new(
                 metadata.op_type.clone(),
@@ -193,7 +212,7 @@ fn copy_nodes(
             unsafe { collect_attributes(api, raw, &mut desc) };
             let attrs = node.attributes_mut();
             copy_attributes(desc, attrs)?;
-            if attrs.len() != count {
+            if attrs.len() + bodies != count {
                 return None;
             }
         }
@@ -230,7 +249,6 @@ fn literal(data: &InitData) -> Option<TensorData> {
 /// Run `lower` on a private copy of `source`, including its control-flow
 /// bodies, at the current standard ONNX revision, which is the only one MLX
 /// lowers. The converted partition still takes the optional fusion path.
-/// Partitions with non-tensor values are not converted.
 pub(super) fn current<T>(
     api: &ort::OrtApi,
     source: &OrtGraphSnapshot,
@@ -243,15 +261,6 @@ pub(super) fn current<T>(
     ) -> Result<T, String>,
 ) -> Result<T, String> {
     let target = nxrt_ir::TARGET_ONNX_OPSET;
-    if source
-        .values
-        .values()
-        .any(|v| v.type_kind != ValueTypeKind::Tensor)
-    {
-        return Err(format!(
-            "MLX converts only tensor partitions to opset {target}; convert models with sequence or optional values to opset {target} before loading"
-        ));
-    }
     let graph = attributed(api, source, bindings, true).ok_or_else(|| {
         format!("MLX could not read the attributes or weights of this partition to convert it to opset {target}; control-flow bodies may hold only short literal initializers")
     })?;
@@ -270,14 +279,17 @@ pub(super) fn current<T>(
         let mut sidecars =
             unsafe { GraphSidecars::capture(local, raw, &rewritten, &HashMap::new()) }?;
         for (&id, data) in &bindings.initializers {
-            if graph.is_initializer(id) {
+            // Embedded compile-time constants keep the original owned bytes;
+            // other embedded literals live in the projection like adapters.
+            let embedded = graph.is_initializer(id);
+            if embedded && !source.ir.inputs().contains(&id) {
                 continue;
             }
             let name = &source.values[&id].name;
             let Some(&slot) = rewritten.value_by_name.get(name) else {
                 continue;
             };
-            if sidecars.initializers.insert(slot, data.clone()).is_some() {
+            if sidecars.initializers.insert(slot, data.clone()).is_some() != embedded {
                 return Err(format!("opset {target} conversion shadowed weight {name}"));
             }
         }
