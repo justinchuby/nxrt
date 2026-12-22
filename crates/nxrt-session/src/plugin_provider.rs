@@ -516,10 +516,17 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
         claim: &nxrt_ep_api::SourceRegionClaim,
         initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
         model_path: Option<&std::path::Path>,
+        execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
     ) -> nxrt_ep_api::Result<Node> {
         use nxrt_ep_api::Kernel;
         use nxrt_ep_api::abi::PluginClaimRequirement;
 
+        if execution_resources.is_some() {
+            return Err(EpError::KernelFailed(format!(
+                "plugin '{}' cannot compile an explicit Host offer with prepared resource scopes; use unscoped Host placement or the plugin's whole-graph resource path",
+                self.name(),
+            )));
+        }
         let members: HashSet<_> = claim.node_ids.iter().copied().collect();
         let matcher = self.identity.function_matcher();
         let spec = self.spec();

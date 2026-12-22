@@ -543,6 +543,17 @@ impl NativeGraphCompiler {
         context: &str,
         execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
     ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
+        if output_storage == TensorBodyOutputStorage::CallerProvided
+            && let Some(expected) = execution_resources
+            && !Arc::ptr_eq(
+                &expected.bind_initializer_sources(self.weights.retained_external_mappings())?,
+                expected,
+            )
+        {
+            return Err(EpError::KernelFailed(format!(
+                "{context} needs additional initializer sources outside its caller's resource envelope; bind the source mappings before compiling caller-owned Host outputs",
+            )));
+        }
         let output_slots = graph.outputs().len();
         let mut inputs = Vec::new();
         for value in graph.inputs().to_vec() {
