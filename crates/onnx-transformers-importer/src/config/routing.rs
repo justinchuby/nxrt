@@ -16,6 +16,7 @@ pub(crate) struct Experts {
     pub selected: usize,
     pub intermediate: usize,
     pub renormalize: bool,
+    pub split_legacy: bool,
 }
 
 impl Config {
@@ -128,6 +129,7 @@ impl Config {
             selected,
             intermediate,
             renormalize,
+            split_legacy: matches!(profile.experts, ExpertPolicy::Olmoe),
         });
         for (index, slot) in schedule.iter_mut().enumerate() {
             if !dense[index] && (index + 1).is_multiple_of(step) {

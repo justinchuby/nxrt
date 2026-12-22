@@ -321,7 +321,9 @@ fn attach_ffn_scales(tensors: &BTreeMap<String, TensorBinding>, ffn: &mut FeedFo
             attach_gate_up_scales(tensors, gate_up);
             attach_output_scale(tensors, down);
         }
-        FeedForwardWeights::Routed(_) | FeedForwardWeights::RoutedCustom(_) => {}
+        FeedForwardWeights::Routed(_)
+        | FeedForwardWeights::RoutedCustom(_)
+        | FeedForwardWeights::RoutedSplit { .. } => {}
     }
 }
 

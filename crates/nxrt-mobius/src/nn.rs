@@ -834,12 +834,14 @@ impl Module for XIeluMlp {
 }
 
 mod routed;
+mod split_routed;
 pub use routed::{
     ExpertActivation, ExpertGroupRouting, ExpertGroupScoring, ExpertWeightPlacement, RouterScore,
 };
 pub use routed::{
     ExpertGateUp, ExpertLinear, GateUpValues, RoutedMlp, Routing, SelectedNormalization,
 };
+pub(crate) use split_routed::{SplitExpert, SplitRoutedMlp};
 
 mod mamba;
 pub(crate) use mamba::{MambaMixer, RawMambaFeedback};

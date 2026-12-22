@@ -12,7 +12,7 @@ use crate::{
         self, Activation, ChunkedAttentionMask, ExpertActivation, ExpertGateUp, ExpertGroupRouting,
         ExpertLinear, ExpertWeightPlacement, GatedMlp, LayerNorm, Linear, Mlp, Projection3,
         RmsNorm, RoutedMlp, RoutedWithShared, RouterScore, Routing, SlidingWindowMask, Softcap,
-        WindowInputs, XIeluAlpha, XIeluMlp,
+        SplitExpert, SplitRoutedMlp, WindowInputs, XIeluAlpha, XIeluMlp,
     },
     state::{CoordinateHistory, KvCache, KvSpec},
 };
@@ -269,6 +269,12 @@ pub enum GateUpWeights {
     },
 }
 #[derive(Clone, Debug)]
+pub struct SplitExpertWeights {
+    pub gate: String,
+    pub up: String,
+    pub down: String,
+}
+#[derive(Clone, Debug)]
 pub enum FeedForwardWeights {
     Plain {
         up: LinearWeights,
@@ -286,6 +292,11 @@ pub enum FeedForwardWeights {
         down: LinearWeights,
     },
     Routed(RoutedWeights),
+    RoutedSplit {
+        router: LinearWeights,
+        experts: Vec<SplitExpertWeights>,
+        routing: Routing,
+    },
     #[doc(hidden)]
     RoutedCustom(Box<RoutedCustomWeights>),
     #[doc(hidden)]
@@ -303,6 +314,7 @@ pub(crate) enum FeedForwardModule {
     Plain(Mlp),
     Gated(Box<GatedMlp>),
     Routed(Box<RoutedMlp>),
+    RoutedSplit(Box<SplitRoutedMlp>),
     RoutedShared(Box<RoutedWithShared>),
     XIelu(XIeluMlp),
 }
@@ -312,6 +324,7 @@ impl std::fmt::Debug for FeedForwardModule {
             Self::Plain(_) => "Mlp",
             Self::Gated(_) => "GatedMlp",
             Self::Routed(_) => "RoutedMlp",
+            Self::RoutedSplit(_) => "SplitRoutedMlp",
             Self::RoutedShared(_) => "RoutedWithShared",
             Self::XIelu(_) => "XIeluMlp",
         })
@@ -325,6 +338,7 @@ impl Module for FeedForwardModule {
             Self::Plain(module) => module.forward(op, input),
             Self::Gated(module) => module.forward(op, input),
             Self::Routed(module) => module.forward(op, input),
+            Self::RoutedSplit(module) => module.forward(op, input),
             Self::RoutedShared(module) => module.forward(op, input),
             Self::XIelu(module) => module.forward(op, input),
         }
@@ -891,6 +905,36 @@ fn feed_forward_with(
                 used.insert(name.clone());
             }
             Ok((FeedForwardModule::Routed(Box::new(module)), width))
+        }
+        FeedForwardWeights::RoutedSplit {
+            router,
+            experts,
+            routing,
+        } => {
+            let router = affine(router, used)?;
+            require(
+                "split-expert router",
+                router.input_width() == hidden,
+                "routing input must match the decoder hidden width",
+            )?;
+            let mut parameter = |key: &str| {
+                let source = source_parameter(tensors, key)?;
+                used.insert(key.to_owned());
+                Ok::<_, MobiusError>(source)
+            };
+            let experts = experts
+                .iter()
+                .map(|expert| {
+                    Ok(SplitExpert {
+                        gate: parameter(&expert.gate)?,
+                        up: parameter(&expert.up)?,
+                        down: parameter(&expert.down)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let module = SplitRoutedMlp::new(router, experts, *routing, activation)?;
+            let width = module.intermediate_width();
+            Ok((FeedForwardModule::RoutedSplit(Box::new(module)), width))
         }
         FeedForwardWeights::RoutedCustom(weights) => {
             let router = affine(&weights.router, used)?;
@@ -4035,7 +4079,9 @@ impl DenseDecoder {
                     && !matches!(
                         block.finish,
                         FinishModule::FeedForward {
-                            mlp: FeedForwardModule::Routed(_) | FeedForwardModule::RoutedShared(_),
+                            mlp: FeedForwardModule::Routed(_)
+                                | FeedForwardModule::RoutedShared(_)
+                                | FeedForwardModule::RoutedSplit(_),
                             ..
                         }
                     )

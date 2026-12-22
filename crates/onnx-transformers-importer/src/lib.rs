@@ -29,7 +29,7 @@ use nxrt_mobius::{
             DenseDefinition, DenseLayerDefinition, DenseModelExtensions, DenseWeights,
             FeedForwardWeights, FinishDefinition, GateUpWeights, LayerAttentionExtensions,
             LayerRotary, NormalizationKind, NormalizationWeights, PositionEncoding, QkvWeights,
-            QueryKeyNorm, ResidualKind, RoutedCustomWeights,
+            QueryKeyNorm, ResidualKind, RoutedCustomWeights, SplitExpertWeights,
         },
     },
     nn::{
@@ -516,53 +516,81 @@ fn definition(
         let experts = geometry.layer_experts[i];
         let feed_forward = if let Some(experts) = experts {
             let gate_up = path("mlp.experts.gate_up_proj");
-            let width = experts.intermediate.checked_mul(2).context(
-                "expert intermediate width overflows the gate/up bank width; restore the original expert geometry",
-            )?;
-            if [
-                "block_sparse_moe.gate.weight",
-                "mlp.experts.0.gate_proj.weight",
-            ]
-            .iter()
-            .any(|role| roles.source.contains_key(path(role).as_str()))
+            let split = roles
+                .source
+                .contains_key(path("mlp.experts.0.gate_proj.weight").as_str());
+            if (split && !experts.split_legacy)
+                || roles
+                    .source
+                    .contains_key(path("block_sparse_moe.gate.weight").as_str())
             {
                 anyhow::bail!(
                     "checkpoint layer {i} uses the legacy per-expert layout; supply the current grouped SafeTensors layout with original {gate_up}"
                 );
             }
-            FeedForwardWeights::RoutedCustom(Box::new(RoutedCustomWeights {
-                router: roles.linear(&path("mlp.gate"), experts.count, hidden, false)?,
-                gate: None,
-                gate_bias: None,
-                gate_up_fused: true,
-                up: roles.take(&gate_up, &[experts.count, width, hidden])?,
-                up_bias: None,
-                down: roles.take(
-                    &path("mlp.experts.down_proj"),
-                    &[experts.count, hidden, experts.intermediate],
-                )?,
-                down_bias: None,
-                experts: experts.count,
-                routing: Routing {
-                    selected: experts.selected,
-                    normalization: if experts.renormalize {
-                        SelectedNormalization::Sum {
-                            floor: f32::MIN_POSITIVE,
-                        }
-                    } else {
-                        SelectedNormalization::None
-                    },
-                    output_scale: 1.,
+            let router = roles.linear(&path("mlp.gate"), experts.count, hidden, false)?;
+            let routing = Routing {
+                selected: experts.selected,
+                normalization: if experts.renormalize {
+                    SelectedNormalization::Sum {
+                        floor: f32::MIN_POSITIVE,
+                    }
+                } else {
+                    SelectedNormalization::None
                 },
-                score: RouterScore::Softmax,
-                selection_bias: None,
-                group_routing: None,
-                weight_placement: ExpertWeightPlacement::Output,
-                activation: ExpertActivation::Gated(Activation::Silu),
-                shared: None,
-                latent_down: None,
-                latent_up: None,
-            }))
+                output_scale: 1.,
+            };
+            if split {
+                ensure!(
+                    !roles.source.contains_key(gate_up.as_str()),
+                    "checkpoint layer {i} mixes grouped and split expert weights; restore one original layout"
+                );
+                let width = experts.intermediate;
+                let weights = (0..experts.count)
+                    .map(|expert| {
+                        let stem = path(&format!("mlp.experts.{expert}"));
+                        Ok(SplitExpertWeights {
+                            gate: roles
+                                .take(&format!("{stem}.gate_proj.weight"), &[width, hidden])?,
+                            up: roles.take(&format!("{stem}.up_proj.weight"), &[width, hidden])?,
+                            down: roles
+                                .take(&format!("{stem}.down_proj.weight"), &[hidden, width])?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                FeedForwardWeights::RoutedSplit {
+                    router,
+                    experts: weights,
+                    routing,
+                }
+            } else {
+                let width = experts.intermediate.checked_mul(2).context(
+                    "expert intermediate width overflows the gate/up bank width; restore the original expert geometry",
+                )?;
+                FeedForwardWeights::RoutedCustom(Box::new(RoutedCustomWeights {
+                    router,
+                    gate: None,
+                    gate_bias: None,
+                    gate_up_fused: true,
+                    up: roles.take(&gate_up, &[experts.count, width, hidden])?,
+                    up_bias: None,
+                    down: roles.take(
+                        &path("mlp.experts.down_proj"),
+                        &[experts.count, hidden, experts.intermediate],
+                    )?,
+                    down_bias: None,
+                    experts: experts.count,
+                    routing,
+                    score: RouterScore::Softmax,
+                    selection_bias: None,
+                    group_routing: None,
+                    weight_placement: ExpertWeightPlacement::Output,
+                    activation: ExpertActivation::Gated(Activation::Silu),
+                    shared: None,
+                    latent_down: None,
+                    latent_up: None,
+                }))
+            }
         } else if let Some((up, down)) = geometry.feed_forward.plain_roles() {
             FeedForwardWeights::Plain {
                 up: roles.linear(&path(up), intermediate, hidden, geometry.mlp_bias)?,

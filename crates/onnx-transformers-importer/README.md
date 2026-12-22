@@ -95,7 +95,10 @@ Qwen3 MoE can mix routed and dense layers and honor `norm_topk_prob`; its
 attention window is global, as in the pinned Transformers profile.
 OLMoE uses the same grouped expert banks and its declared `norm_topk_prob`.
 It normalizes the full Q/K projections before optional Q/K/V clipping and
-RoPE. Legacy OLMoE per-expert checkpoints are not admitted.
+RoPE. Published split-expert OLMoE checkpoints also keep each original
+matrix mapped separately. The graph gathers routed activations and takes
+empty weight views for inactive experts before casting, rather than
+reconstructing grouped weight banks.
 OLMo 2 normalizes each whole Q/K projection before splitting heads, and applies
 RMSNorm to both branch outputs before adding their residuals.
 OLMo 3 retains those norms and mixes sliding and full attention. Its full
