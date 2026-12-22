@@ -114,14 +114,14 @@ pub use kernel::{
 };
 pub use provider::{
     ArgmaxTieBreak, BoundBufferOwnership, BufferRetirement, CaptureRegionShapeStatus, DeviceBuffer,
-    DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken, DeviceValidationCompletion,
-    DeviceValidationOwner, DeviceValidationRegistration, DeviceValidationToken, EpConfig, EpId,
-    ExecutionProvider, ExternalDeviceAllocation, Fence, GraphKernelClaims, GraphKernelCompiler,
-    GraphKernelRequest, GraphKernelScope, HostPayloadFunding, HostRegionCompiler,
-    HostToDeviceCopier, HostWorkspaceExecutionProof, NestedGraphPolicy,
-    RawDeviceAllocationSiteStats, SealedDeviceAllocation, SourceRegionClaim, StableInputBacking,
-    StructuralCaptureDecline, SynchronousHostWorkspace, TensorBodyOutputStorage, TensorBodyRequest,
-    WorkspaceAllocation, WorkspaceUpgradeAttempts,
+    DeviceGraphExecutable, DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken,
+    DeviceValidationCompletion, DeviceValidationOwner, DeviceValidationRegistration,
+    DeviceValidationToken, EpConfig, EpId, ExecutionProvider, ExternalDeviceAllocation, Fence,
+    GraphKernelClaims, GraphKernelCompiler, GraphKernelRequest, GraphKernelScope,
+    HostPayloadFunding, HostRegionCompiler, HostToDeviceCopier, HostWorkspaceExecutionProof,
+    NestedGraphPolicy, RawDeviceAllocationSiteStats, SealedDeviceAllocation, SourceRegionClaim,
+    StableInputBacking, StructuralCaptureDecline, SynchronousHostWorkspace,
+    TensorBodyOutputStorage, TensorBodyRequest, WorkspaceAllocation, WorkspaceUpgradeAttempts,
 };
 pub use shared_weights::{
     EpArtifactNamespace, SharedEpContextArtifact, SharedEpWeightArtifact, SharedWeightGroup,

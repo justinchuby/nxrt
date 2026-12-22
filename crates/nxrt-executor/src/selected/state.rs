@@ -56,6 +56,8 @@ impl<T> ParkedViewVec<T> {
 pub(crate) struct SlotCaptureState {
     /// Exact provider installation token for this executor/slot.
     pub(super) device_graph_token: Option<DeviceGraphToken>,
+    /// Direct replay of a sealed installation; the token remains its retirement key.
+    pub(super) device_graph_executable: Option<Arc<dyn nxrt_ep_api::DeviceGraphExecutable>>,
     /// Exact provider-artifact requirement captured with this graph.
     pub(super) provider_artifact_requirement: Option<CapturedProviderArtifactRequirement>,
     /// Binding signature (I/O name + dtype + physical shape + device ptr) the

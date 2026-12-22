@@ -2007,13 +2007,31 @@ impl Executor {
                         }
                     }
                 }
-                if self.cap().device_graph_token.is_none() {
-                    return Err(RuntimeError::Internal(
-                        "device graph capture completed without an installation token".into(),
-                    ));
-                }
-                let requirement = match self.provider_artifacts.captured_requirement() {
-                    Ok(requirement) => requirement,
+                let installation = (|| {
+                    let token = self.cap().device_graph_token.ok_or_else(|| {
+                        RuntimeError::Internal(
+                            "device graph capture completed without an installation token".into(),
+                        )
+                    })?;
+                    let requirement = self.provider_artifacts.captured_requirement()?;
+                    let executable = self.ep.retain_owned_device_graph_executable(token)?;
+                    if let Some(executable) = &executable {
+                        let expected = self
+                            .cap()
+                            .capture_schedule
+                            .as_ref()
+                            .map(CaptureSchedule::captured_segments);
+                        let actual = executable.segment_count();
+                        if !executable.is_live() || expected != Some(actual) {
+                            return Err(RuntimeError::Internal(format!(
+                                "retained graph has {actual} live segments for capture schedule {expected:?}; retire the installation before replay",
+                            )));
+                        }
+                    }
+                    Ok((requirement, executable))
+                })();
+                let (requirement, executable) = match installation {
+                    Ok(installed) => installed,
                     Err(error) => {
                         return match self.reset_device_graph() {
                             Ok(_) => Err(error),
@@ -2023,6 +2041,7 @@ impl Executor {
                         };
                     }
                 };
+                self.cap_mut().device_graph_executable = executable;
                 self.cap_mut().provider_artifact_requirement = Some(requirement);
                 self.cap_mut().device_graph_signature = Some(Self::binding_signature(bindings));
                 Ok(DeviceGraphCaptureResult::Captured(tensors))
@@ -2067,7 +2086,11 @@ impl Executor {
         // hard-error ("no executable is installed"); detect it and report an
         // invalidation so the caller re-warms and re-captures, exactly as it does
         // for a control-flow branch flip.
-        if !self.ep.has_owned_device_graph(token)? {
+        let live = match &self.cap().device_graph_executable {
+            Some(executable) => executable.is_live(),
+            None => self.ep.has_owned_device_graph(token)?,
+        };
+        if !live {
             self.reset_device_graph()?;
             return Ok(false);
         }
@@ -2097,7 +2120,11 @@ impl Executor {
                 .acquire_use(Some(exact_requirement))?;
             let mut validation_submission =
                 self.begin_device_validation_submission_for_bindings(bindings)?;
-            if let Err(replay_error) = self.ep.replay_owned_device_graph(token) {
+            let replay = match &self.cap().device_graph_executable {
+                Some(executable) => executable.replay_segment(0),
+                None => self.ep.replay_owned_device_graph(token),
+            };
+            if let Err(replay_error) = replay {
                 let sync = self.ep.sync();
                 drop(artifact_use);
                 let validation = match sync {
@@ -2171,6 +2198,7 @@ impl Executor {
         if token.is_some() {
             let cap = self.cap_mut();
             cap.device_graph_token = None;
+            cap.device_graph_executable = None;
             cap.provider_artifact_requirement = None;
             cap.device_graph_signature = None;
             cap.capture_schedule = None;

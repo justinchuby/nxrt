@@ -202,31 +202,111 @@ pub(crate) struct CudaGraphLifecycle {
     owner: DeviceGraphOwner,
     slot: DeviceGraphSlot,
     state: Mutex<LifecycleState>,
-    replay: ArcSwapOption<ReplaySet>,
-    /// Published generation and admitted replay count form a lock-free reader
-    /// epoch. Reset first retires the generation, then waits for already
-    /// admitted readers to finish their enqueue. A reader increments before
-    /// rechecking the generation, so it either observes retirement and backs
-    /// out or is covered by reset's wait.
-    installed_generation: AtomicU64,
-    active_replays: AtomicUsize,
+    replay: ArcSwapOption<ReplayInstallation>,
     lock_acquisitions: AtomicU64,
     completed_captures: AtomicU64,
-    replay_launches: AtomicU64,
+    replay_launches: Arc<AtomicU64>,
 }
 
-struct ReplaySet {
+/// One exact installation. A retained instance never resolves through a slot
+/// and cannot observe a newer generation. Retirement clears its segments even
+/// if a caller still holds the revoked installation.
+pub(crate) struct ReplayInstallation {
     token: DeviceGraphToken,
-    segments: Vec<Arc<CapturedGraph>>,
+    segments: ArcSwapOption<Vec<Arc<CapturedGraph>>>,
+    admissions: AtomicUsize,
+    replay_launches: Arc<AtomicU64>,
 }
 
 struct AdmittedReplay<'a> {
-    active_replays: &'a AtomicUsize,
+    admissions: &'a AtomicUsize,
 }
 
 impl Drop for AdmittedReplay<'_> {
     fn drop(&mut self) {
-        self.active_replays.fetch_sub(1, Ordering::Release);
+        self.admissions.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl ReplayInstallation {
+    const RETIRED: usize = 1 << (usize::BITS - 1);
+
+    fn admit(&self) -> Result<AdmittedReplay<'_>> {
+        self.admissions
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                state.checked_add(1).filter(|&next| next < Self::RETIRED)
+            })
+            .map(|_| AdmittedReplay { admissions: &self.admissions })
+            .map_err(|state| {
+                if state & Self::RETIRED != 0 {
+                    EpError::KernelFailed(
+                        "cuda_ep: CUDA graph generation was retired before replay enqueue; capture it again".into(),
+                    )
+                } else {
+                    EpError::KernelFailed("cuda_ep: CUDA graph replay admission count exhausted".into())
+                }
+            })
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.admissions.load(Ordering::Acquire) & Self::RETIRED == 0
+    }
+
+    pub(crate) fn segment_count(&self) -> usize {
+        let Ok(_reader) = self.admit() else {
+            return 0;
+        };
+        self.segments
+            .load()
+            .as_ref()
+            .map_or(0, |segments| segments.len())
+    }
+
+    fn retire(&self) {
+        self.admissions.fetch_or(Self::RETIRED, Ordering::AcqRel);
+        while self.admissions.load(Ordering::Acquire) != Self::RETIRED {
+            std::thread::yield_now();
+        }
+        self.segments.store(None);
+    }
+
+    fn replay_with_hooks(
+        &self,
+        mut before_launch: impl FnMut(),
+        mut after_launch: impl FnMut(),
+    ) -> Result<()> {
+        let _reader = self.admit()?;
+        let segments = self.segments.load();
+        let Some(segments) = segments.as_ref() else {
+            return Err(EpError::KernelFailed(
+                "cuda_ep: cannot replay CUDA graph because no executable is installed".into(),
+            ));
+        };
+        for graph in segments.iter() {
+            before_launch();
+            graph
+                .launch()
+                .map_err(|error| driver_err("launch CUDA graph executable", error))?;
+            after_launch();
+            self.replay_launches.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn replay_segment(&self, index: usize) -> Result<()> {
+        let _reader = self.admit()?;
+        let segments = self.segments.load();
+        let graph = segments.as_ref().and_then(|segments| segments.get(index)).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "cuda_ep: cannot replay CUDA graph segment {index}; only {} segment(s) installed",
+                segments.as_ref().map_or(0, |segments| segments.len())
+            ))
+        })?;
+        graph
+            .launch()
+            .map_err(|error| driver_err("launch CUDA graph segment", error))?;
+        self.replay_launches.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -242,6 +322,7 @@ struct LifecycleState {
     /// drops them after the half-recorded graph is destroyed.
     capture_resources: Vec<DeviceGraphResource>,
     installation: Option<DeviceGraphToken>,
+    sealed: bool,
     next_generation: u64,
     segments: Vec<Arc<CapturedGraph>>,
 }
@@ -260,10 +341,10 @@ impl CudaGraphLifecycle {
         let installed = self.replay.into_inner();
         if let Some(set) = installed
             && set.token == token
-            && !set.segments.is_empty()
+            && let Some(segments) = set.segments.load_full()
         {
             return Ok(RecordedCudaSegments(
-                set.segments.clone().into_boxed_slice(),
+                segments.as_ref().clone().into_boxed_slice(),
             ));
         }
         Err(EpError::KernelFailed(
@@ -274,14 +355,17 @@ impl CudaGraphLifecycle {
     #[cfg(feature = "gpu-tests")]
     pub(crate) fn benchmark_graph(&self) -> Result<CapturedGraphBenchmark> {
         let replay = self.replay.load_full().ok_or_else(|| EpError::KernelFailed("CUDA graph benchmark requires an installed graph; warm and capture the graph first".into()))?;
-        if replay.segments.len() != 1 {
+        let segments = replay.segments.load_full().ok_or_else(|| {
+            EpError::KernelFailed("CUDA graph benchmark installation was retired".into())
+        })?;
+        if segments.len() != 1 {
             return Err(EpError::KernelFailed(format!(
                 "CUDA graph benchmark requires one whole graph, found {} segments; use the segmented replay API instead",
-                replay.segments.len()
+                segments.len()
             )));
         }
         Ok(CapturedGraphBenchmark {
-            graph: replay.segments[0].clone(),
+            graph: segments[0].clone(),
         })
     }
 
@@ -299,15 +383,14 @@ impl CudaGraphLifecycle {
                 exclusion: None,
                 capture_resources: Vec::new(),
                 installation: None,
+                sealed: false,
                 next_generation: 1,
                 segments: Vec::new(),
             }),
             replay: ArcSwapOption::empty(),
-            installed_generation: AtomicU64::new(0),
-            active_replays: AtomicUsize::new(0),
             lock_acquisitions: AtomicU64::new(0),
             completed_captures: AtomicU64::new(0),
-            replay_launches: AtomicU64::new(0),
+            replay_launches: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -327,32 +410,6 @@ impl CudaGraphLifecycle {
             self.completed_captures.load(Ordering::Relaxed),
             self.replay_launches.load(Ordering::Relaxed),
         )
-    }
-
-    fn admit_replay(&self, token: DeviceGraphToken) -> Result<AdmittedReplay<'_>> {
-        let generation = self.installed_generation.load(Ordering::Acquire);
-        if generation == 0 {
-            return Err(EpError::KernelFailed(
-                "cuda_ep: cannot replay CUDA graph because no executable is installed".into(),
-            ));
-        }
-        if generation != token.generation() {
-            return Err(EpError::KernelFailed(format!(
-                "cuda_ep: CUDA graph replay generation mismatch: installed={generation}, \
-                 supplied={}",
-                token.generation()
-            )));
-        }
-        self.active_replays.fetch_add(1, Ordering::AcqRel);
-        if self.installed_generation.load(Ordering::Acquire) != generation {
-            self.active_replays.fetch_sub(1, Ordering::Release);
-            return Err(EpError::KernelFailed(
-                "cuda_ep: CUDA graph generation was retired before replay enqueue".into(),
-            ));
-        }
-        Ok(AdmittedReplay {
-            active_replays: &self.active_replays,
-        })
     }
 
     /// Begin recording a new segment. Additional segments may be captured while
@@ -383,6 +440,11 @@ impl CudaGraphLifecycle {
                         installed.slot(),
                         installed.generation()
                     )));
+                }
+                if state.sealed {
+                    return Err(EpError::KernelFailed(
+                        "cuda_ep: cannot append to a sealed CUDA graph installation; retire it before recapturing".into(),
+                    ));
                 }
                 installed
             }
@@ -559,15 +621,57 @@ impl CudaGraphLifecycle {
         graph
             .upload()
             .map_err(|error| driver_err("upload CUDA graph executable", error))?;
+        let publication = self.replay.load_full();
+        if publication
+            .as_ref()
+            .is_some_and(|replay| replay.token != token)
+        {
+            return Err(EpError::KernelFailed(
+                "cuda_ep: cannot publish CUDA graph segments for a different installation token"
+                    .into(),
+            ));
+        }
         state.segments.push(Arc::new(graph));
-        self.replay.store(Some(Arc::new(ReplaySet {
-            token,
-            segments: state.segments.clone(),
-        })));
-        self.installed_generation
-            .store(token.generation(), Ordering::Release);
+        let segments = Arc::new(state.segments.clone());
+        if let Some(replay) = publication {
+            replay.segments.store(Some(segments));
+        } else {
+            self.replay.store(Some(Arc::new(ReplayInstallation {
+                token,
+                segments: ArcSwapOption::new(Some(segments)),
+                admissions: AtomicUsize::new(0),
+                replay_launches: Arc::clone(&self.replay_launches),
+            })));
+        }
         self.completed_captures.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    fn installed(&self, token: DeviceGraphToken) -> Result<Arc<ReplayInstallation>> {
+        let replay = self.replay.load_full().ok_or_else(|| {
+            EpError::KernelFailed(
+                "cuda_ep: cannot replay CUDA graph because no executable is installed".into(),
+            )
+        })?;
+        if replay.token != token {
+            return Err(EpError::KernelFailed(format!(
+                "cuda_ep: CUDA graph replay token mismatch: installed={:?}, supplied={token:?}",
+                replay.token
+            )));
+        }
+        Ok(replay)
+    }
+
+    pub(crate) fn seal(&self, token: DeviceGraphToken) -> Result<Arc<ReplayInstallation>> {
+        let mut state = self.lock()?;
+        if matches!(state.capture, CaptureState::Capturing { .. }) {
+            return Err(EpError::KernelFailed(
+                "cuda_ep: finish CUDA graph capture before sealing its executable".into(),
+            ));
+        }
+        let replay = self.installed(token)?;
+        state.sealed = true;
+        Ok(replay)
     }
 
     /// Replay every installed segment in capture order. For a whole-subgraph
@@ -579,59 +683,18 @@ impl CudaGraphLifecycle {
     fn replay_with_hooks(
         &self,
         token: DeviceGraphToken,
-        mut before_launch: impl FnMut(),
-        mut after_launch: impl FnMut(),
+        before_launch: impl FnMut(),
+        after_launch: impl FnMut(),
     ) -> Result<()> {
-        let _reader = self.admit_replay(token)?;
-        let replay = self.replay.load();
-        let Some(replay) = replay.as_ref() else {
-            return Err(EpError::KernelFailed(
-                "cuda_ep: cannot replay CUDA graph because no executable is installed".into(),
-            ));
-        };
-        if replay.token != token {
-            return Err(EpError::KernelFailed(format!(
-                "cuda_ep: CUDA graph replay token mismatch: installed={:?}, supplied={token:?}",
-                replay.token
-            )));
-        }
-        for graph in &replay.segments {
-            before_launch();
-            graph
-                .launch()
-                .map_err(|error| driver_err("launch CUDA graph executable", error))?;
-            after_launch();
-            self.replay_launches.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(())
+        self.installed(token)?
+            .replay_with_hooks(before_launch, after_launch)
     }
 
     /// Replay one installed segment by its zero-based capture-order index. The
     /// executor drives this per segment, running the non-capturable seam nodes
     /// eagerly between replays.
     pub(crate) fn replay_segment(&self, token: DeviceGraphToken, index: usize) -> Result<()> {
-        let _reader = self.admit_replay(token)?;
-        let replay = self.replay.load();
-        if let Some(replay) = replay.as_ref()
-            && replay.token != token
-        {
-            return Err(EpError::KernelFailed(format!(
-                "cuda_ep: CUDA graph segment replay token mismatch: installed={:?}, \
-                 supplied={token:?}",
-                replay.token
-            )));
-        }
-        let graph = replay.as_ref().and_then(|set| set.segments.get(index)).ok_or_else(|| {
-            EpError::KernelFailed(format!(
-                "cuda_ep: cannot replay CUDA graph segment {index}; only {} segment(s) installed",
-                replay.as_ref().map_or(0, |set| set.segments.len())
-            ))
-        })?;
-        graph
-            .launch()
-            .map_err(|error| driver_err("launch CUDA graph segment", error))?;
-        self.replay_launches.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        self.installed(token)?.replay_segment(index)
     }
 
     pub(crate) fn reset(&self, token: DeviceGraphToken) -> Result<(bool, bool)> {
@@ -646,44 +709,36 @@ impl CudaGraphLifecycle {
                     .into(),
             ));
         }
-        let installed = self.installed_generation.load(Ordering::Acquire);
-        if installed == token.generation() {
-            self.installed_generation
-                .compare_exchange(token.generation(), 0, Ordering::AcqRel, Ordering::Acquire)
-                .map_err(|changed| {
-                    EpError::KernelFailed(format!(
-                        "cuda_ep: CUDA graph generation changed during reset: \
-                         installed={changed}, token={}",
-                        token.generation()
-                    ))
-                })?;
-        } else if installed != 0 || !state.segments.is_empty() {
+        if let Some(replay) = self.replay.load_full() {
+            if replay.token != token {
+                return Err(EpError::KernelFailed(format!(
+                    "cuda_ep: CUDA graph generation publication mismatch during reset: installed={:?}, supplied={token:?}",
+                    replay.token,
+                )));
+            }
+            replay.retire();
+            self.replay.store(None);
+        } else if !state.segments.is_empty() {
             return Err(EpError::KernelFailed(format!(
-                "cuda_ep: CUDA graph generation publication mismatch during reset: \
-                 installed={installed}, token={}",
-                token.generation()
+                "cuda_ep: CUDA graph generation {token:?} has segments without a publication during reset",
             )));
         }
-        while self.active_replays.load(Ordering::Acquire) != 0 {
-            std::thread::yield_now();
-        }
-        let had_graph = !state.segments.is_empty();
-        state.segments.clear();
+        let segments = std::mem::take(&mut state.segments);
         state.installation = None;
+        state.sealed = false;
         state.capture_resources.clear();
-        self.replay.store(None);
+        drop(state);
+        let had_graph = !segments.is_empty();
+        drop(segments);
         Ok((true, had_graph))
     }
 
     pub(crate) fn has_executable(&self, token: DeviceGraphToken) -> Result<bool> {
-        Ok(
-            self.installed_generation.load(Ordering::Acquire) == token.generation()
-                && self
-                    .replay
-                    .load()
-                    .as_ref()
-                    .is_some_and(|set| set.token == token && !set.segments.is_empty()),
-        )
+        Ok(self
+            .replay
+            .load()
+            .as_ref()
+            .is_some_and(|replay| replay.token == token && replay.is_live()))
     }
 
     /// Number of installed segment executables (1 for a whole-subgraph capture).
@@ -693,7 +748,7 @@ impl CudaGraphLifecycle {
             .load()
             .as_ref()
             .filter(|set| set.token == token)
-            .map_or(0, |set| set.segments.len()))
+            .map_or(0, |set| set.segment_count()))
     }
 
     /// Whether exactly one whole-subgraph segment is installed.
@@ -712,7 +767,7 @@ impl CudaGraphLifecycle {
             .replay
             .load()
             .as_ref()
-            .is_some_and(|set| set.token == token && set.segments.len() == 1))
+            .is_some_and(|set| set.token == token && set.segment_count() == 1))
     }
 
     pub(crate) fn current_token(&self) -> Result<Option<DeviceGraphToken>> {
@@ -1066,6 +1121,8 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
     #[test]
     #[cfg(feature = "gpu-tests")]
     fn rejected_capture_finish_preserves_live_owners_and_other_replay() {
+        use nxrt_ep_api::ExecutionProvider;
+
         let provider = crate::CudaExecutionProvider::initialized(0)
             .expect("CUDA device required with gpu-tests");
         let runtime = provider.runtime();
@@ -1085,6 +1142,27 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
             .unwrap();
         launch_add_one(runtime, &function, input, first, 1);
         runtime.end_owned_graph_capture(a).unwrap();
+        let tail = runtime.alloc_raw(size).unwrap();
+        assert_eq!(
+            runtime
+                .begin_owned_graph_capture_in(owners[0], slot, Some(a), &[], Vec::new(), context)
+                .unwrap(),
+            a,
+        );
+        launch_add_one(runtime, &function, first, tail, 1);
+        runtime.end_owned_graph_capture(a).unwrap();
+        let handle = provider
+            .retain_owned_device_graph_executable(a)
+            .unwrap()
+            .expect("Native CUDA supports direct executable replay");
+        assert_eq!(handle.segment_count(), 2);
+        assert!(
+            runtime
+                .begin_owned_graph_capture_in(owners[0], slot, Some(a), &[], Vec::new(), context,)
+                .unwrap_err()
+                .to_string()
+                .contains("sealed CUDA graph")
+        );
 
         let pin = Arc::new(());
         let weak = Arc::downgrade(&pin);
@@ -1144,17 +1222,42 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
                 .to_string()
                 .contains("cannot reset a CUDA graph during a registered capture")
         );
-        runtime.replay_owned_graph(a).unwrap();
+        handle.replay_segment(0).unwrap();
+        handle.replay_segment(1).unwrap();
         runtime.replay_owned_graph(b).unwrap();
         assert_eq!(read_f32(runtime, first, 1), [4.]);
+        assert_eq!(read_f32(runtime, tail, 1), [5.]);
         assert_eq!(read_f32(runtime, second, 1), [4.]);
         assert!(runtime.reset_owned_graph(a).unwrap());
+        assert!(!handle.is_live());
+        assert_eq!(handle.segment_count(), 0);
+        assert!(handle.replay_segment(0).is_err());
         assert!(weak.upgrade().is_some(), "retiring A must keep B's pin");
         // SAFETY: graph B still owns a live binding; this write precedes its
         // next replay on the same runtime.
         unsafe { runtime.htod(bytes(&[7.0]), input).unwrap() };
         runtime.replay_owned_graph(b).unwrap();
         assert_eq!(read_f32(runtime, second, 1), [8.]);
+        let replacement = runtime
+            .begin_owned_graph_capture_in(owners[0], slot, None, &[], Vec::new(), context)
+            .unwrap();
+        launch_add_one(runtime, &function, input, first, 1);
+        runtime.end_owned_graph_capture(replacement).unwrap();
+        assert_ne!(replacement, a);
+        assert!(
+            handle
+                .replay_segment(0)
+                .expect_err("old handle must not replay the replacement")
+                .to_string()
+                .contains("retired")
+        );
+        let replacement_handle = provider
+            .retain_owned_device_graph_executable(replacement)
+            .unwrap()
+            .unwrap();
+        replacement_handle.replay_segment(0).unwrap();
+        assert_eq!(read_f32(runtime, first, 1), [8.]);
+        assert!(runtime.reset_owned_graph(replacement).unwrap());
         assert!(runtime.reset_owned_graph(b).unwrap());
         assert!(weak.upgrade().is_none());
         // SAFETY: both recorded generations are retired before freeing their buffers.
@@ -1162,6 +1265,7 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
             runtime.free_raw(input).unwrap();
             runtime.free_raw(first).unwrap();
             runtime.free_raw(second).unwrap();
+            runtime.free_raw(tail).unwrap();
         }
     }
 

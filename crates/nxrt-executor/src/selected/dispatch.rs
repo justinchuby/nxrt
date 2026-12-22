@@ -747,12 +747,16 @@ impl Executor {
                         ep.replay_owned_device_graph_segment(token, seg.graph_index)?;
                     }
                     RunMode::Replay => {
-                        let token = self.cap().device_graph_token.ok_or_else(|| {
-                            RuntimeError::Internal(
-                                "segmented replay has no executor-owned graph token".into(),
-                            )
-                        })?;
-                        ep.replay_owned_device_graph_segment(token, seg.graph_index)?;
+                        if let Some(executable) = &self.cap().device_graph_executable {
+                            executable.replay_segment(seg.graph_index)?;
+                        } else {
+                            let token = self.cap().device_graph_token.ok_or_else(|| {
+                                RuntimeError::Internal(
+                                    "segmented replay has no executor-owned graph token".into(),
+                                )
+                            })?;
+                            ep.replay_owned_device_graph_segment(token, seg.graph_index)?;
+                        }
                         for (vid, view) in &seg.captured_views {
                             self.pinned.insert(view.source);
                             resolved.insert(*vid, view.shape.clone());
