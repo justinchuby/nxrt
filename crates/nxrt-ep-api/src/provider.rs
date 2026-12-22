@@ -1551,6 +1551,7 @@ pub enum TensorBodyOutputStorage {
 /// and `outputs` identify the closed body. Initializer declarations on `inputs`
 /// are removed before compilation: selected expert slices are rebound per call,
 /// never materialized as whole banks by a body compiler.
+#[derive(Clone, Copy)]
 pub struct TensorBodyRequest<'a> {
     pub initializer_resolver: Option<&'a dyn nxrt_ir::graph_rewrite::InitializerResolver>,
     pub execution_resources: Option<&'a Arc<crate::resources::ExecutionResources>>,
@@ -1647,6 +1648,22 @@ pub trait GraphKernelCompiler: Send + Sync {
         _retained: &[&[NodeId]],
         _output_storage: TensorBodyOutputStorage,
     ) -> Result<Vec<SourceRegionClaim>> {
+        Ok(Vec::new())
+    }
+
+    /// Identify source inputs the selected Host compiler can retain as
+    /// immutable initializers, borrowing the exact admitted backing. The
+    /// caller supplies candidates it has proved private to the region. The
+    /// returned IDs must be a subset of those candidates and of the original
+    /// request's ordered inputs. The caller can omit them from runtime slots
+    /// only after validating the full source claim. Do not copy weights or
+    /// construct an executor here.
+    fn retained_host_initializers(
+        &self,
+        _request: &TensorBodyRequest<'_>,
+        _leaf_provider: &dyn ExecutionProvider,
+        _candidates: &[ValueId],
+    ) -> Result<Vec<ValueId>> {
         Ok(Vec::new())
     }
 

@@ -1025,6 +1025,113 @@ fn selected_linked_cpu_preserves_kernel_owned_mode_when_shape_resolution_succeed
 }
 
 #[test]
+fn selected_linked_cpu_retains_initializer_backing_without_runtime_weight_slots() {
+    let weights = weights();
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, a, b, constants, sum] = ["x", "a", "b", "constants", "sum"]
+        .map(|name| graph.create_named_value(name, DataType::Uint8, static_shape([2])));
+    graph.add_input(x);
+    graph.add_output(constants);
+    graph.add_output(sum);
+    for (id, bytes) in [(a, vec![1, 2]), (b, vec![3, 4])] {
+        graph.set_initializer(
+            id,
+            nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+                DataType::Uint8,
+                vec![2],
+                bytes,
+            ))),
+        );
+    }
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(a), Some(b)],
+        vec![constants],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(constants)],
+        vec![sum],
+    ));
+    for (level, public_weight) in [("none", false), ("basic", false), ("all", true)] {
+        let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+        let build = |model| {
+            crate::InferenceSession::builder()
+                .model_graph(model, weights.clone())
+                .execution_provider(cpu.clone())
+                .option("optimization", level)
+                .build()
+        };
+        let mut source = graph.clone();
+        if public_weight {
+            source.add_output(b);
+        }
+        let mut selected = build(source).unwrap();
+        let prepared = selected.graph();
+        assert_eq!(prepared.num_nodes(), 1);
+        let node = prepared.nodes().values().next().unwrap();
+        assert!(node.requires_runtime_artifact());
+        assert_eq!(node.input_values().count(), 1 + usize::from(public_weight));
+        assert!(node.input_values().any(|id| id == x));
+        assert_eq!(node.input_values().any(|id| id == b), public_weight);
+        assert!(prepared.try_value(a).is_none());
+        assert_eq!(prepared.is_initializer(b), public_weight);
+        assert!(prepared.required_outer_names().is_empty());
+        for data in [[10_u8, 20], [2, 1]] {
+            let input = Tensor::from_raw(DataType::Uint8, vec![2], &data).unwrap();
+            let actual = selected.run(&[("x", &input)]).unwrap();
+            assert_eq!(actual[0].as_bytes(), [4, 6]);
+            assert_eq!(actual[1].as_bytes(), [data[0] + 4, data[1] + 6]);
+            if public_weight {
+                assert_eq!(actual[2].as_bytes(), [3, 4]);
+            }
+        }
+        if public_weight {
+            let mut reused = selected.graph().clone();
+            let weight = |bytes| {
+                nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+                    DataType::Uint8,
+                    vec![2],
+                    bytes,
+                )))
+            };
+            reused.set_initializer(b, weight(vec![30, 40]));
+            let unrelated =
+                reused.create_named_value("unrelated", DataType::Uint8, static_shape([2]));
+            assert_eq!(unrelated, a, "exercise reuse of the retired arena slot");
+            reused.set_initializer(unrelated, weight(vec![100, 101]));
+            reused.add_output(unrelated);
+            let input = Tensor::from_raw(DataType::Uint8, vec![2], &[10, 20]).unwrap();
+            let actual = build(reused.clone())
+                .unwrap()
+                .run(&[("x", &input)])
+                .unwrap();
+            assert_eq!(actual[0].as_bytes(), [31, 42]);
+            assert_eq!(actual[1].as_bytes(), [41, 62]);
+            assert_eq!(actual[2].as_bytes(), [30, 40]);
+            assert_eq!(actual[3].as_bytes(), [100, 101]);
+
+            let reintroduced = reused.create_named_value("a", DataType::Uint8, static_shape([2]));
+            assert_ne!(reintroduced, a);
+            reused.set_initializer(reintroduced, weight(vec![11, 12]));
+            reused.set_outputs(vec![constants, sum, b, reintroduced]);
+            reused.remove_initializer(unrelated);
+            reused.gc_value_if_orphan(unrelated);
+            let Err(error) = build(reused) else {
+                panic!("reintroducing a retired weight name cannot reuse the compiled artifact");
+            };
+            assert!(
+                error.to_string().contains("private initializer 'a'"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn selected_linked_cpu_publishes_constant_outputs_used_inside_region() {
     let weights = weights();
     let mut graph = Graph::new();

@@ -396,6 +396,63 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         self.compile_body(request, leaf_provider, None)
     }
 
+    fn retained_host_initializers(
+        &self,
+        request: &TensorBodyRequest<'_>,
+        leaf_provider: &dyn ExecutionProvider,
+        candidates: &[ValueId],
+    ) -> nxrt_ep_api::Result<Vec<ValueId>> {
+        if candidates.is_empty() || !leaf_provider.device_id().is_host_accessible() {
+            return Ok(Vec::new());
+        }
+        let Some(resolver) = request.initializer_resolver else {
+            return Ok(Vec::new());
+        };
+        let candidates: HashSet<_> = candidates.iter().copied().collect();
+        let (retained, runtime): (Vec<_>, Vec<_>) =
+            request.inputs.iter().copied().partition(|&id| {
+                let Some(weight) = request.graph.initializers().get(&id) else {
+                    return false;
+                };
+                if !candidates.contains(&id)
+                    || !request.graph.is_constant_initializer(id)
+                    || request.graph.value(id).producer().is_some()
+                {
+                    return false;
+                }
+                self.weights
+                    .bytes(weight)
+                    .zip(resolver.bytes(weight))
+                    .is_some_and(|(local, source)| {
+                        // Match the fixed Host executor's read-only binding requirements.
+                        !local.is_empty()
+                            && std::ptr::eq(local, source)
+                            && (local.as_ptr() as usize)
+                                .is_multiple_of(host_dtype_alignment(weight.dtype()))
+                            && nxrt_ir::checked_expected_bytes(weight.dtype(), weight.dims())
+                                == Some(local.len())
+                    })
+            });
+        if retained.is_empty() {
+            return Ok(retained);
+        }
+        let private = TensorBodyRequest {
+            inputs: &runtime,
+            ..*request
+        };
+        let output = BodyOutputContract {
+            storage: request.output_storage,
+            selected_host_region: true,
+        };
+        match self.prepare_tensor_body(&private, leaf_provider, output)? {
+            PreparedGraph::Ready { .. } => Ok(retained),
+            PreparedGraph::Declined(reason) => {
+                tracing::trace!(provider = leaf_provider.name(), %reason, "keeping source initializers in the Host runtime boundary");
+                Ok(Vec::new())
+            }
+        }
+    }
+
     fn compile_host_region(
         &self,
         request: TensorBodyRequest<'_>,
