@@ -22,8 +22,8 @@ use nxrt_quantization::q8_k::CODES_OFFSET;
 use nxrt_quantization::q8_k::Q8KBlock;
 
 const Q6_K_BYTES: usize = 210;
-const QL_OFFSET: usize = 160;
-const QH_OFFSET: usize = 1184;
+pub(super) const QL_OFFSET: usize = 160;
+pub(super) const QH_OFFSET: usize = 1184;
 
 /// `d: [f32; 8]` (32 B) + `scales: [[i8; 8]; 16]` (128 B) +
 /// 4-byte-interleaved `ql` (1024 B) + 4-byte-interleaved `qh` (512 B).
@@ -977,6 +977,8 @@ fn select_kernels() -> Rows8Kernels {
                 rows16: Some(q6_k_rows16_avx512_dispatch),
                 gemm4: Some(q6_k_rows8_gemm4_avx512_dispatch),
                 gemm8: Some(q6_k_rows8_gemm8_avx512_dispatch),
+                #[cfg(target_arch = "x86_64")]
+                amx: Some(super::amx_k::KTile::Q6K),
             };
         }
         if rows8_common::has_avx_vnni() {
@@ -985,6 +987,8 @@ fn select_kernels() -> Rows8Kernels {
                 rows16: None,
                 gemm4: Some(q6_k_rows8_gemm4_avx_vnni_dispatch),
                 gemm8: None,
+                #[cfg(target_arch = "x86_64")]
+                amx: None,
             };
         }
         if rows8_common::has_avx2() {
@@ -993,6 +997,8 @@ fn select_kernels() -> Rows8Kernels {
                 rows16: None,
                 gemm4: None,
                 gemm8: None,
+                #[cfg(target_arch = "x86_64")]
+                amx: None,
             };
         }
     }
@@ -1001,6 +1007,8 @@ fn select_kernels() -> Rows8Kernels {
         rows16: None,
         gemm4: None,
         gemm8: None,
+        #[cfg(target_arch = "x86_64")]
+        amx: None,
     }
 }
 

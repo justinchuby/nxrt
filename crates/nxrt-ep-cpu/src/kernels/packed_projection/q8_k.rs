@@ -55,9 +55,9 @@ pub(super) type TileGemm16Dot =
 /// AVX-512 VNNI execute 512-bit `vpdpbusd` directly across 8 or 16 output rows
 /// with zero horizontal reductions.
 pub(super) const Q4_K_ROWS8_BYTES: usize = 64 + 128 + ROWS8 * 128;
-const ROWS8_SCALES: usize = 64;
-const ROWS8_MINS: usize = 128;
-const ROWS8_QUANTS: usize = 192;
+pub(super) const ROWS8_SCALES: usize = 64;
+pub(super) const ROWS8_MINS: usize = 128;
+pub(super) const ROWS8_QUANTS: usize = 192;
 
 pub(super) type Rows8Dot = fn(&[u8], &[u8]) -> [f32; ROWS8];
 pub(super) type Rows16Dot = fn(&[u8], &[u8], &[u8]) -> ([f32; ROWS8], [f32; ROWS8]);
