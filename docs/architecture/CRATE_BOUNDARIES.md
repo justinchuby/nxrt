@@ -176,6 +176,7 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`nxrt-minijinja-contrib`](../../crates/nxrt-minijinja-contrib/Cargo.toml) | Extra utilities for MiniJinja |
 | [`nxrt-mobius`](../../crates/nxrt-mobius/Cargo.toml) | Source-neutral typed ONNX model graph construction |
 | [`onnx-gguf-importer`](../../crates/onnx-gguf-importer/Cargo.toml) | GGUF source roles, companion pairing, and lowering through Mobius |
+| [`onnx-transformers-importer`](../../crates/onnx-transformers-importer/Cargo.toml) | Local Transformers config and SafeTensors roles lowered through Mobius; no Hub or custom model code |
 | [`nxrt-model-io`](../../crates/nxrt-model-io/Cargo.toml) | Backend-neutral model text and workflow I/O contracts |
 | [`nxrt-ort`](../../crates/nxrt-ort/Cargo.toml) | Safe Rust APIs for generative model inference with ONNX Runtime |
 | [`nxrt-api`](../../crates/nxrt-api/Cargo.toml) | Pure Rust plugin wire types and layout checks |

@@ -1,0 +1,352 @@
+//! A local, data-only Transformers frontend for dense Llama causal decoders.
+mod config;
+
+use anyhow::{Context, Result, ensure};
+use nxrt_ir::DataType;
+use nxrt_loader::{
+    AdmittedSafeTensors, KeyedTensorMetadata, OpenedWeightSource, SafeTensorsLayout, WeightStore,
+    bind_graph_keyed_weights,
+};
+use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
+use nxrt_mobius::{
+    builder::Limits,
+    component::{LinearWeights, TensorBinding},
+    models::{
+        decoder::{BuiltModel, TaskOptions},
+        dense::{
+            self, AttentionDefinition, CausalAttentionDefinition, CausalMaskPolicy,
+            DenseDefinition, DenseLayerDefinition, DenseWeights, FeedForwardWeights,
+            FinishDefinition, GateUpWeights, NormalizationKind, NormalizationWeights,
+            PositionEncoding, QkvWeights, QueryKeyNorm, ResidualKind, RotaryFactors, RotaryLayout,
+        },
+    },
+    nn::Activation,
+};
+use serde::{
+    Deserialize, Deserializer,
+    de::{IgnoredAny, MapAccess, Visitor},
+};
+use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
+
+const CONFIG: &str = "config.json";
+const SINGLE: &str = "model.safetensors";
+const INDEX: &str = "model.safetensors.index.json";
+const EMBEDDING: &str = "model.embed_tokens.weight";
+const HEAD: &str = "lm_head.weight";
+const NORM: &str = "model.norm.weight";
+
+/// Limits on the portable graph, independent of the original checkpoint geometry.
+#[derive(Clone, Copy, Debug)]
+pub struct ImportOptions {
+    pub context_limit: Option<NonZeroUsize>,
+    pub graph_limits: Limits,
+}
+
+impl Default for ImportOptions {
+    fn default() -> Self {
+        Self {
+            context_limit: None,
+            graph_limits: Limits {
+                max_nodes: 100_000,
+                max_inline_bytes: 64 * 1024 * 1024,
+            },
+        }
+    }
+}
+
+pub struct ImportedCheckpoint {
+    pub model: BuiltModel,
+    pub weights: Arc<WeightStore>,
+}
+
+/// Build and bind an opset-29 decoder from a local immutable checkpoint.
+///
+/// The returned store retains the original admitted file windows. No model code
+/// runs and no tensor bytes are converted. Mobius performs the graph's math in
+/// Float32, with explicit ONNX casts from narrow checkpoint storage.
+pub fn import_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedCheckpoint> {
+    let read = |member, limit| -> Result<Vec<u8>> {
+        Ok(OpenedWeightSource::open_confined(directory, member, member)?.read_metadata(limit)?)
+    };
+    let config: config::Config = serde_json::from_slice(&read(CONFIG, 1024 * 1024)?)
+        .with_context(|| format!("read {CONFIG} in {}; supply a supported built-in Llama config, without custom code or unknown fields", directory.display()))?;
+    let geometry = config.geometry().context("resolve Llama config.json")?;
+    let declared_dtype = config
+        .declared_dtype()
+        .context("resolve Llama config.json precision")?;
+    let present = |name| match directory.join(name).symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "inspect {name} in {}; check checkpoint directory access",
+                directory.display()
+            )
+        }),
+    };
+    let single = present(SINGLE)?;
+    let indexed = present(INDEX)?;
+    ensure!(
+        single != indexed,
+        "checkpoint {} must contain exactly one of {SINGLE} or {INDEX}; select a single complete SafeTensors layout",
+        directory.display()
+    );
+    let index = if indexed {
+        Some(
+            serde_json::from_slice::<ShardIndex>(&read(INDEX, 64 * 1024 * 1024)?).with_context(
+                || {
+                    format!(
+                        "read {INDEX} in {}; supply a unique, complete weight_map",
+                        directory.display()
+                    )
+                },
+            )?,
+        )
+    } else {
+        None
+    };
+    let layout = match &index {
+        Some(index) => SafeTensorsLayout::Indexed(&index.weight_map),
+        None => SafeTensorsLayout::Single(SINGLE),
+    };
+    let source = AdmittedSafeTensors::open(directory, layout, 1024, admission.clone())
+        .with_context(|| {
+            format!(
+                "admit SafeTensors in {}; restore the original files and shard index",
+                directory.display()
+            )
+        })?;
+    let definition = definition(config, geometry, declared_dtype, &source)?;
+    let resolved = dense::resolve(definition, 512, 16_384).context(
+        "resolve Mobius dense Llama roles; check the original config and parameter geometry",
+    )?;
+    let module = dense::DenseDecoder::new(resolved, options.graph_limits.max_inline_bytes)
+        .context("construct Mobius dense decoder within the graph limits")?;
+    let mut model = dense::CausalLMTask {
+        options: TaskOptions {
+            context_limit: options.context_limit,
+            ..TaskOptions::default()
+        },
+    }
+    .build(&module, options.graph_limits)
+    .context("build the portable Llama graph; check geometry and graph limits")?;
+    let (graph, weights) = bind_graph_keyed_weights(
+        model.graph,
+        &source.keyed_files(),
+        Some(admission),
+        &Default::default(),
+    )
+    .context("bind Llama graph initializers to the original SafeTensors mappings")?;
+    model.graph = graph;
+    Ok(ImportedCheckpoint { model, weights })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShardIndex {
+    #[serde(rename = "metadata")]
+    _metadata: Option<IgnoredAny>,
+    #[serde(deserialize_with = "unique_weight_map")]
+    weight_map: BTreeMap<String, String>,
+}
+
+fn unique_weight_map<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    struct Weights;
+    impl<'de> Visitor<'de> for Weights {
+        type Value = BTreeMap<String, String>;
+        fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            out.write_str("an object mapping each tensor key once to its original shard filename")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+            let mut keys = BTreeMap::new();
+            while let Some((key, value)) = entries.next_entry::<String, String>()? {
+                if keys.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate weight_map key {key:?}; restore the original index"
+                    )));
+                }
+                keys.insert(key, value);
+            }
+            Ok(keys)
+        }
+    }
+    input.deserialize_map(Weights)
+}
+
+struct Roles<'a> {
+    source: BTreeMap<&'a str, &'a KeyedTensorMetadata>,
+    bindings: BTreeMap<String, TensorBinding>,
+    dtype: DataType,
+}
+
+impl Roles<'_> {
+    fn take(&mut self, key: &str, shape: &[usize]) -> Result<String> {
+        let Some(tensor) = self.source.remove(key) else {
+            anyhow::bail!(
+                "missing Llama tensor {key:?}; restore the checkpoint parameter with shape {shape:?}"
+            );
+        };
+        ensure!(
+            tensor.shape == shape && tensor.dtype == self.dtype,
+            "Llama tensor {key:?} has {:?} {:?}, expected {:?} {shape:?} in original Transformers storage order; restore the matching checkpoint and config (no transposing or retyping)",
+            tensor.dtype,
+            tensor.shape,
+            self.dtype
+        );
+        let name = key.to_owned();
+        self.bindings.insert(
+            name.clone(),
+            TensorBinding {
+                name: name.clone(),
+                storage_dtype: self.dtype,
+                storage_shape: shape.to_vec(),
+                logical_shape: shape.to_vec(),
+                packed_format: None,
+            },
+        );
+        Ok(name)
+    }
+
+    fn norm(&mut self, key: &str, width: usize) -> Result<NormalizationWeights> {
+        Ok(NormalizationWeights::Affine {
+            scale: self.take(key, &[width])?,
+            bias: None,
+        })
+    }
+
+    fn linear(&mut self, key: &str, output: usize, input: usize) -> Result<LinearWeights> {
+        Ok(LinearWeights {
+            weight: self.take(key, &[output, input])?,
+            bias: None,
+        })
+    }
+}
+
+fn definition(
+    config: config::Config,
+    geometry: config::Geometry,
+    declared_dtype: Option<DataType>,
+    set: &AdmittedSafeTensors,
+) -> Result<DenseDefinition> {
+    let source = set.tensors().collect::<BTreeMap<_, _>>();
+    let dtype = source
+        .get(EMBEDDING)
+        .with_context(|| {
+            format!("missing Llama tensor {EMBEDDING:?}; restore the original token embedding")
+        })?
+        .dtype;
+    ensure!(
+        matches!(
+            dtype,
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16
+        ) && declared_dtype.is_none_or(|declared| declared == dtype)
+            && (dtype != DataType::Float32 || declared_dtype == Some(dtype)),
+        "{EMBEDDING} storage {dtype:?} disagrees with or is unsupported by config dtype {declared_dtype:?}; supply original homogeneous float16, bfloat16 or explicitly declared float32 SafeTensors"
+    );
+    let mut roles = Roles {
+        source,
+        bindings: BTreeMap::new(),
+        dtype,
+    };
+    let hidden = config.hidden_size;
+    let vocab = config.vocab_size;
+    let intermediate = config.intermediate_size;
+    let embedding = roles.take(EMBEDDING, &[vocab, hidden])?;
+    let output = if config.tie_word_embeddings {
+        if roles.source.contains_key(HEAD) {
+            roles.take(HEAD, &[vocab, hidden])?;
+            ensure!(
+                set.tensor_bytes(HEAD) == set.tensor_bytes(EMBEDDING),
+                "tie_word_embeddings=true but explicit {HEAD} differs from {EMBEDDING}; restore the tied checkpoint or declare the original untied head"
+            );
+            roles.bindings.remove(HEAD);
+        }
+        LinearWeights {
+            weight: embedding.clone(),
+            bias: None,
+        }
+    } else {
+        roles
+            .linear(HEAD, vocab, hidden)
+            .context("tie_word_embeddings=false requires an independent lm_head.weight")?
+    };
+    let output_norm = roles.norm(NORM, hidden)?;
+    let mut layers = Vec::with_capacity(config.num_hidden_layers);
+    for i in 0..config.num_hidden_layers {
+        let key = |role: &str| format!("model.layers.{i}.{role}.weight");
+        let q = geometry.query_width;
+        let kv = geometry.kv_width;
+        layers.push(DenseLayerDefinition {
+            residual: ResidualKind::Sequential,
+            attention: AttentionDefinition::Causal(Box::new(CausalAttentionDefinition {
+                qkv_clip: None,
+                norm: Some(roles.norm(&key("input_layernorm"), hidden)?),
+                post_norm: None,
+                qkv: QkvWeights::Separate {
+                    query: roles.linear(&key("self_attn.q_proj"), q, hidden)?,
+                    key: roles.linear(&key("self_attn.k_proj"), kv, hidden)?,
+                    value: roles.linear(&key("self_attn.v_proj"), kv, hidden)?,
+                },
+                output: roles.linear(&key("self_attn.o_proj"), hidden, q)?,
+                query_key_norm: QueryKeyNorm::None,
+                mask: CausalMaskPolicy::AppendOrder { window: None },
+                query_heads: config.num_attention_heads,
+                kv_heads: geometry.kv_heads,
+                rotary_width: Some(geometry.head_dim),
+                declared_key_width: Some(geometry.head_dim),
+                declared_value_width: Some(geometry.head_dim),
+            })),
+            finish: FinishDefinition::FeedForward {
+                weights: Box::new(FeedForwardWeights::Gated {
+                    gate_up: GateUpWeights::Separate {
+                        gate: roles.linear(&key("mlp.gate_proj"), intermediate, hidden)?,
+                        up: roles.linear(&key("mlp.up_proj"), intermediate, hidden)?,
+                    },
+                    down: roles.linear(&key("mlp.down_proj"), hidden, intermediate)?,
+                }),
+                norm: Some(roles.norm(&key("post_attention_layernorm"), hidden)?),
+                post_norm: None,
+                declared_width: Some(intermediate),
+            },
+        });
+    }
+    if let Some(key) = roles.source.keys().next() {
+        anyhow::bail!(
+            "unexpected Llama tensor {key:?}; supply the exact dense bias-free checkpoint, without extra layers, shared-layer aliases, biases, rotary factors, or quantization tensors"
+        );
+    }
+    Ok(DenseDefinition {
+        attention_softcap: None,
+        final_softcap: None,
+        normalization: NormalizationKind::Rms,
+        embedding_gain: 1.,
+        residual_gain: 1.,
+        logits_gain: 1.,
+        activation: Activation::Silu,
+        hidden,
+        max_sequence_length: config.max_position_embeddings,
+        declared_input_vocab: Some(vocab),
+        epsilon: config.rms_norm_eps,
+        position: PositionEncoding::Rotary {
+            base: geometry.rope_theta,
+            scale: 1.,
+            layout: RotaryLayout::SplitHalves,
+            factors: RotaryFactors::None,
+            cos_sin_scale: 1.,
+        },
+        attention_scale: None,
+        weights: DenseWeights {
+            embedding,
+            output_norm,
+            output,
+        },
+        layers,
+        tensors: roles.bindings,
+    })
+}

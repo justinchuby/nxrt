@@ -3905,6 +3905,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "onnx-transformers-importer"
+version = "0.1.0-dev.9"
+dependencies = [
+ "anyhow",
+ "half",
+ "nxrt-ir",
+ "nxrt-loader",
+ "nxrt-memory-api",
+ "nxrt-metadata",
+ "nxrt-mobius",
+ "nxrt-session",
+ "onnx-gguf-importer",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "oorandom"
 version = "11.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

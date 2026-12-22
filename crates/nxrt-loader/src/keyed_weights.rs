@@ -11,6 +11,8 @@ pub use gguf_group::{
     gguf_split_info,
 };
 mod safetensors;
+mod safetensors_set;
+pub use safetensors_set::{AdmittedSafeTensors, SafeTensorsLayout};
 
 #[derive(Clone, Copy, Debug)]
 enum Format {
@@ -62,6 +64,13 @@ impl KeyedWeightFile {
             group_encoding: None,
         }
     }
+
+    fn safetensors_source(source: crate::AdmittedWeightSource) -> Self {
+        let mut file = Self::safetensors(source.source().path());
+        file.source = Some(source);
+        file
+    }
+
     pub(crate) fn gguf_group_source(
         source: crate::AdmittedWeightSource,
         encoding: crate::opened_source::gguf_group::AdmittedGroupEncoding,
