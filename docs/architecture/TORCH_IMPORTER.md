@@ -108,7 +108,14 @@ When `stateful_io` is non-empty (or `ImportOptions::metadata_policy == MetadataP
 
 Lowering rules are ported directly from `torch-onnx` (`_ir_builder.py`, `_promotion.py`, and `_torchlib/ops/`) into safe Rust targeting ONNX IR 14 / opset 29 native operators, with zero `com.microsoft` emissions. Dense `aten.linear.default` resolves arguments and lossless floating-point operand widening here, then uses `nxrt_mobius::functional::linear` on the same graph. It retains `[out, in]` weight storage and emits two-input `Gemm` with `transB=1`, followed by `Add` for broadcastable bias that does not expand the projection. Export vector, batched-weight, or complex projections as explicit operations; decomposed and scaled `addmm` are not folded into this path.
 
-`aten.rms_norm.default` resolves the normalization axes, epsilon, mixed-precision casts, and shape-derived unit scale in the importer. It uses `nxrt_mobius::functional::rms_norm` for the standard node; Float64 retains an explicit Float64 decomposition rather than using the node's default Float32 stash. LayerNorm retains separate lowering for its live statistics and FX-declared output types.
+`aten.rms_norm.default` resolves the normalization axes, epsilon, mixed-precision casts, and shape-derived unit scale in the importer. It uses `nxrt_mobius::functional::rms_norm` for the standard node; Float64 retains an explicit Float64 decomposition rather than using the node's default Float32 stash.
+
+`aten.layer_norm.default` and `aten.native_layer_norm.default` share Mobius's standard `LayerNormalization` node contract. The importer keeps ownership of source axes, shape-derived unit scale, mixed-precision compute casts, and casts to FX-declared output dtypes. A live mean or reciprocal standard deviation requests both Float32 stash outputs before those output casts.
+
+Forward convolution resolves Torch defaults, symmetric padding, bias casts,
+and unbatched input handling in the importer, then uses
+`nxrt_mobius::functional::conv` to validate the batched geometry and emit
+standard ONNX `Conv`. `ConvTranspose` and its output padding remain separate.
 
 Eligible SDPA uses `nxrt_mobius::functional::sdpa`: independent rank-3 slices
 use one head each, and rank-4 inputs can use MHA, GQA, or MQA without repeating
