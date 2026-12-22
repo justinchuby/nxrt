@@ -5,7 +5,7 @@ Build a portable ONNX opset-29 decoder from a **local** Transformers
 `Exaone4ForCausalLM`, `FalconForCausalLM`, `GemmaForCausalLM`, `Gemma2ForCausalLM`, `Gemma3ForCausalLM`,
 `GPT2LMHeadModel`, `GPTBigCodeForCausalLM`, `GPTJForCausalLM`, `GPTNeoForCausalLM`,
 `GPTNeoXForCausalLM` (including Pythia),
-`GraniteForCausalLM`, `GraniteMoeForCausalLM`, `LlamaForCausalLM`,
+`GraniteForCausalLM`, `GraniteMoeForCausalLM`, `GraniteMoeSharedForCausalLM`, `LlamaForCausalLM`,
 `MistralForCausalLM`, `MixtralForCausalLM`, `MptForCausalLM`, `NemotronForCausalLM`,
 `OlmoForCausalLM`, `Olmo2ForCausalLM`, `Olmo3ForCausalLM`, `OlmoeForCausalLM`, `OPTForCausalLM`,
 `PhiForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
@@ -90,6 +90,9 @@ in the shared graph.
 Granite MoE keeps the same gains, accepts published `input_linear`/`output_linear`
 expert banks and newer grouped banks, and applies softmax only after selecting
 the top router logits.
+Granite MoE Shared also binds the fused `shared_mlp.input_linear` and output
+projection when `shared_intermediate_size` is positive. The shared SwiGLU
+branch is added to the routed output before residual scaling.
 Mixtral and Qwen3 MoE support the current Transformers grouped expert layout: `mlp.gate.weight`,
 `mlp.experts.gate_up_proj`, and `mlp.experts.down_proj` in each layer. It keeps
 these byte ranges intact and exports top-k routing with standard ONNX. The

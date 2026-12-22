@@ -79,6 +79,8 @@ pub(crate) struct Config {
     num_experts: Option<usize>,
     num_experts_per_tok: Option<usize>,
     moe_intermediate_size: Option<usize>,
+    #[serde(default, deserialize_with = "present_nullable")]
+    shared_intermediate_size: Option<Option<usize>>,
     decoder_sparse_step: Option<usize>,
     mlp_only_layers: Option<Vec<usize>>,
     norm_topk_prob: Option<bool>,

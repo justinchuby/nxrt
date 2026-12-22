@@ -454,6 +454,22 @@ mod oracle {
         grouped_experts(fixture, &[0, 1], intermediate, true)
     }
 
+    pub fn granite_moe_shared(fixture: &mut Fixture, width: usize) {
+        fixture.routed_shared_width = Some(width);
+        for layer in 0..super::LAYERS {
+            fixture.add(
+                format!("blk.{layer}.ffn_gate_up_shexp.weight"),
+                &[2 * width, fixture.hidden],
+                false,
+            );
+            fixture.add(
+                format!("blk.{layer}.ffn_down_shexp.weight"),
+                &[fixture.hidden, width],
+                false,
+            );
+        }
+    }
+
     pub fn grouped_experts(
         mut fixture: Fixture,
         layers: &[usize],

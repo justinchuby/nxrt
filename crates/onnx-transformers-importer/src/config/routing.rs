@@ -1,6 +1,6 @@
 use super::Config;
 use crate::registry::ModelProfile;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 #[derive(Clone, Copy)]
 pub(crate) enum ExpertPolicy {
@@ -8,7 +8,7 @@ pub(crate) enum ExpertPolicy {
     Mixtral,
     Qwen,
     Olmoe,
-    Granite,
+    Granite { shared: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +51,7 @@ pub(crate) struct Experts {
     pub count: usize,
     pub selected: usize,
     pub intermediate: usize,
+    pub shared_intermediate: Option<usize>,
     pub renormalize: bool,
     pub layout: ExpertLayout,
 }
@@ -64,6 +65,19 @@ impl Config {
             || self.mlp_only_layers.is_some()
             || self.norm_topk_prob.is_some();
         let mixtral_fields = self.num_local_experts.is_some() || self.router_jitter_noise.is_some();
+        let shared_intermediate = match self.shared_intermediate_size {
+            None => None,
+            Some(width) => {
+                ensure!(
+                    matches!(profile.experts, ExpertPolicy::Granite { shared: true }),
+                    "shared_intermediate_size is not part of {class}; restore its original checkpoint config"
+                );
+                let width = width.context(
+                    "shared_intermediate_size cannot be null; supply the original shared width or zero for no shared MLP",
+                )?;
+                (width != 0).then_some(width)
+            }
+        };
         let mut schedule = vec![None; self.num_hidden_layers];
         let (expert_field, count, selected, intermediate, renormalize, step, dense_layers, layout) =
             match profile.experts {
@@ -124,7 +138,7 @@ impl Config {
                         ExpertLayout::Standard(SplitExpertLayout::Mlp),
                     )
                 }
-                ExpertPolicy::Granite => {
+                ExpertPolicy::Granite { .. } => {
                     ensure!(
                         !qwen_fields && self.router_jitter_noise.is_none(),
                         "Granite MoE expects num_local_experts and its original selected-logit routing; remove fields from other expert layouts"
@@ -183,6 +197,7 @@ impl Config {
             count,
             selected,
             intermediate,
+            shared_intermediate,
             renormalize,
             layout,
         });

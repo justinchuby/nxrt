@@ -26,10 +26,11 @@ use nxrt_mobius::{
         decoder::{BuiltModel, TaskOptions},
         dense::{
             self, AttentionDefinition, CausalAttentionDefinition, CausalMaskPolicy,
-            DenseDefinition, DenseLayerDefinition, DenseModelExtensions, DenseWeights,
-            FeedForwardWeights, FinishDefinition, GateUpWeights, LayerAttentionExtensions,
-            LayerRotary, NormalizationKind, NormalizationWeights, PositionEncoding, QkvWeights,
-            QueryKeyNorm, ResidualKind, RoutedCustomWeights, SplitExpertWeights,
+            DenseDefinition, DenseLayerDefinition, DenseModelExtensions, DenseSharedWeights,
+            DenseWeights, FeedForwardWeights, FinishDefinition, GateUpWeights,
+            LayerAttentionExtensions, LayerRotary, NormalizationKind, NormalizationWeights,
+            PositionEncoding, QkvWeights, QueryKeyNorm, ResidualKind, RoutedCustomWeights,
+            SplitExpertWeights,
         },
     },
     nn::{
@@ -613,6 +614,23 @@ fn definition(
                 let width = experts.intermediate.checked_mul(2).context(
                     "expert intermediate width overflows the gate/up bank width; restore the original expert geometry",
                 )?;
+                let shared = experts
+                    .shared_intermediate
+                    .map(|width| -> Result<_> {
+                        let doubled = width.checked_mul(2).context(
+                            "shared_intermediate_size overflows the gate/up projection width; restore the original shared MLP geometry",
+                        )?;
+                        Ok(DenseSharedWeights {
+                            gate: None,
+                            up: roles.linear(&path("shared_mlp.input_linear"), doubled, hidden, false)?,
+                            down: roles.linear(&path("shared_mlp.output_linear"), hidden, width, false)?,
+                            scalar_gate: None,
+                            activation: Activation::Silu,
+                            sum_scale: 1.,
+                            swiglu_clamp: None,
+                        })
+                    })
+                    .transpose()?;
                 FeedForwardWeights::RoutedCustom(Box::new(RoutedCustomWeights {
                     router: roles.linear(&router_key, experts.count, hidden, false)?,
                     gate: None,
@@ -629,7 +647,7 @@ fn definition(
                     group_routing: None,
                     weight_placement: ExpertWeightPlacement::Output,
                     activation: ExpertActivation::Gated(Activation::Silu),
-                    shared: None,
+                    shared,
                     latent_down: None,
                     latent_up: None,
                 }))

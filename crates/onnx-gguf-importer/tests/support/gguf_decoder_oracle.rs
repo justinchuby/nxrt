@@ -101,6 +101,7 @@ pub struct Fixture {
     pub routed_experts: Option<(usize, usize)>,
     pub routed_layers: Option<Vec<usize>>,
     pub renormalize_routed_weights: bool,
+    pub routed_shared_width: Option<usize>,
     pub weights: BTreeMap<String, Vec<f32>>,
     pub wire: Vec<wire::Tensor>,
 }
@@ -153,6 +154,7 @@ impl Fixture {
             routed_experts: None,
             routed_layers: None,
             renormalize_routed_weights: true,
+            routed_shared_width: None,
             weights: BTreeMap::new(),
             wire: vec![],
         };
@@ -258,6 +260,18 @@ impl Fixture {
                     .map(|i| downs[(id * x.len() + j) * width + i] * activation[i])
                     .sum::<f32>();
                 *out += expert * (probabilities[id] / divisor);
+            }
+        }
+        if let Some(width) = self.routed_shared_width {
+            let fused = self.linear(x, &format!("{stem}.ffn_gate_up_shexp.weight"), 2 * width);
+            let shared = fused[..width]
+                .iter()
+                .zip(&fused[width..])
+                .map(|(&gate, &up)| gate / (1. + (-gate).exp()) * up)
+                .collect::<Vec<_>>();
+            let shared = self.linear(&shared, &format!("{stem}.ffn_down_shexp.weight"), x.len());
+            for (routed, shared) in output.iter_mut().zip(shared) {
+                *routed += shared;
             }
         }
         output

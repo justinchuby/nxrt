@@ -194,8 +194,15 @@ static BUILT_INS: &[ModelProfile] = &[
         attention_bias: AttentionBias::DeclaredAll,
         granite_gains: true,
         default_hidden_act: true,
-        experts: ExpertPolicy::Granite,
+        experts: ExpertPolicy::Granite { shared: false },
         ..ModelProfile::dense("granitemoe", "GraniteMoeForCausalLM")
+    },
+    ModelProfile {
+        attention_bias: AttentionBias::DeclaredAll,
+        granite_gains: true,
+        default_hidden_act: true,
+        experts: ExpertPolicy::Granite { shared: true },
+        ..ModelProfile::dense("granitemoeshared", "GraniteMoeSharedForCausalLM")
     },
     ModelProfile {
         rope: RopePolicy::WavelengthRamp,
