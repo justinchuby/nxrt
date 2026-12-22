@@ -1121,6 +1121,8 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
     #[test]
     #[cfg(feature = "gpu-tests")]
     fn rejected_capture_finish_preserves_live_owners_and_other_replay() {
+        use nxrt_ep_api::ExecutionProvider;
+
         let provider = crate::CudaExecutionProvider::initialized(0)
             .expect("CUDA device required with gpu-tests");
         let runtime = provider.runtime();
