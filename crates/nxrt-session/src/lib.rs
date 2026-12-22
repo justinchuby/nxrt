@@ -2108,16 +2108,15 @@ impl PreparationOptions {
         self,
         weights: &std::sync::Arc<nxrt_loader::WeightStore>,
         export: bool,
-    ) -> Option<nxrt_ir::graph_rewrite::PassContext> {
-        if self.level == OptimizationLevel::None {
-            return None;
-        }
+    ) -> nxrt_ir::graph_rewrite::PassContext {
         let mut ctx = nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(
             std::sync::Arc::new(nxrt_executor::WeightStoreInitializerResolver(
                 weights.clone(),
             )),
         );
-        if self.level == OptimizationLevel::Basic {
+        if self.level == OptimizationLevel::None {
+            ctx = ctx.with_required_only();
+        } else if self.level == OptimizationLevel::Basic {
             ctx = ctx.with_folding_only();
         }
         if export {
@@ -2126,7 +2125,7 @@ impl PreparationOptions {
         if export || self.conversion != OpsetConversionPolicy::Auto {
             ctx = ctx.with_preserved_opsets();
         }
-        Some(ctx)
+        ctx
     }
 }
 
@@ -2151,11 +2150,10 @@ fn prepare_cpu_graph(
             require_cuda: false,
         },
     )?;
-    if let Some(ctx) =
-        (PreparationOptions { level, conversion }).pass_context(weights, !allow_opset_bump)
-    {
-        order.primary.optimize_graph(graph, &ctx)?;
-    }
+    let ctx = (PreparationOptions { level, conversion }).pass_context(weights, !allow_opset_bump);
+    // Measure the session's constraints on the shared optional helper rather
+    // than the provider's own required conversion.
+    nxrt_ep_ops::optimize::standard(graph, &ctx, order.primary.as_ref())?;
     Ok(())
 }
 
@@ -2241,8 +2239,13 @@ fn changed_provider_decline(
             .entry((index, std::ptr::from_ref(scope)))
             .or_insert_with(|| {
                 provider
-                    .claim_source_graph(scope, &initializers)
-                    .map(|nodes| nodes.into_iter().collect::<std::collections::HashSet<_>>())
+                    .claim_source_regions(scope, &initializers)
+                    .map(|regions| {
+                        regions
+                            .into_iter()
+                            .flat_map(|region| region.node_ids)
+                            .collect::<std::collections::HashSet<_>>()
+                    })
                     .map_err(|error| error.to_string())
             });
         match claimed {

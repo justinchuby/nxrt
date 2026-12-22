@@ -32,7 +32,9 @@ own public ports. A module keeps `Parameter` descriptors, not live `Value`s.
 Use `nn::Linear` for parameter-backed projections or `functional::linear`
 when the operands have already been bound in the caller's graph. Likewise,
 `nn::RmsNorm` binds its scale, while `functional::rms_norm` takes a resolved
-scale and emits the standard ONNX node after validating known geometry.
+scale and emits the standard ONNX node after validating known geometry. The
+same lowering also handles first-party unit scales without changing their
+literal representation.
 `nn::LayerNorm` uses `functional::layer_norm` for the opset-29
 `LayerNormalization` contract: explicit axis and epsilon, optional bias, and
 the default Float32 stash for mean and inverse standard deviation. The module
@@ -228,6 +230,11 @@ identity, actual backing ownership, cancellation and output commit semantics
 remain separate correctness requirements.
 
 ## Final model assembly
+
+The streaming audio downsampler feeds a fixed Float32 `[1, C, F, kernel_y -
+stride]` overlap into each spatial convolution. The typed feedback is the raw
+time-axis tail of the same concatenation consumed by that convolution, before
+padding or activation. A zero-width overlap writes an empty slice.
 
 Finish graph rewrites before publication. `ComponentArtifact` retains the local
 state contract and references to its own ports and parameters. A rewrite that

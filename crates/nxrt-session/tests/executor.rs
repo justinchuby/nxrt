@@ -28,9 +28,7 @@ use nxrt_ir::{
     TensorLayout, ValueId, WeightRef, static_shape,
 };
 use nxrt_loader::{Model, encode_model};
-use nxrt_session::{
-    DeviceGraphCaptureResult, InferenceSession, OpsetVersion, SessionError, Tensor, WarmupShape,
-};
+use nxrt_session::{DeviceGraphCaptureResult, InferenceSession, SessionError, Tensor, WarmupShape};
 use nxrt_shape_inference::{InferenceRegistry, MAX_SHAPE_DATA_ELEMS, MergePolicy};
 
 // This synthetic name must remain unregistered so unsupported-op error tests cannot go stale.
@@ -1596,7 +1594,7 @@ fn op_shaped(
 #[test]
 fn unsupported_op_error_is_actionable() {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let x = input(&mut graph, "x", DataType::Float32, &[1]);
     let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
     let mut node = Node::new(NodeId(0), UNSUPPORTED_OP_SENTINEL, vec![Some(x)], vec![y]);
@@ -1611,16 +1609,37 @@ fn unsupported_op_error_is_actionable() {
     assert!(message.contains(UNSUPPORTED_OP_SENTINEL), "{message}");
     assert!(message.contains("ai.onnx"), "{message}");
     assert!(message.contains("unsupported_activation"), "{message}");
-    assert!(message.contains("opset 17"), "{message}");
+    assert!(message.contains("opset 29"), "{message}");
     assert!(message.contains("cpu_ep"), "{message}");
     assert!(
         message.contains(&format!(
-            "no handler for ai.onnx::{UNSUPPORTED_OP_SENTINEL} at opset 17"
+            "no handler for ai.onnx::{UNSUPPORTED_OP_SENTINEL} at opset 29"
         )),
         "{message}"
     );
     assert!(message.contains("add a claim+handler"), "{message}");
     assert!(message.contains("To fix:"), "{message}");
+}
+
+#[test]
+fn unconvertible_operator_reports_the_required_conversion() {
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 17);
+    let x = input(&mut graph, "x", DataType::Float32, &[1]);
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
+    let mut node = Node::new(NodeId(0), UNSUPPORTED_OP_SENTINEL, vec![Some(x)], vec![y]);
+    node.name = "unsupported_activation".to_string();
+    graph.insert_node(node);
+    graph.add_output(y);
+
+    let message = match InferenceSession::from_graph(graph) {
+        Err(err) => err.to_string(),
+        Ok(_) => panic!("an operator without an upgrade path unexpectedly built"),
+    };
+    assert!(message.contains("cpu_ep"), "{message}");
+    assert!(message.contains("opset 29"), "{message}");
+    assert!(message.contains(UNSUPPORTED_OP_SENTINEL), "{message}");
+    assert!(message.contains("unsupported_activation"), "{message}");
 }
 
 #[test]
@@ -1745,31 +1764,29 @@ fn session_topk_bfloat16_auto_upgrades_before_opset_24() {
 }
 
 #[test]
-fn too_new_kernel_is_declined_at_claim_time_with_actionable_reason() {
+fn too_new_kernel_is_declined_with_actionable_reason() {
     let error = match InferenceSession::from_graph(standard_gelu_graph(19)) {
         Err(error) => error,
         Ok(_) => panic!("opset-19 standard Gelu must be declined"),
     };
+    // The CPU provider must convert to its own version before claiming, and
+    // Gelu cannot exist at 19, so conversion reports the fix.
+    let message = error.to_string();
+    assert!(message.contains("cpu_ep"), "{message}");
+    assert!(
+        message.contains("Gelu was introduced at opset 20"),
+        "{message}"
+    );
+    assert!(message.contains("declare opset 20 or newer"), "{message}");
 
-    match error {
-        SessionError::UnsupportedOp {
-            op_type,
-            domain,
-            opset,
-            reason,
-            ..
-        } => {
-            assert_eq!(op_type, "Gelu");
-            assert_eq!(domain, "ai.onnx");
-            assert_eq!(opset, OpsetVersion::Known(19));
-            assert!(
-                reason.contains("no handler for ai.onnx::Gelu at opset 19"),
-                "{reason}"
-            );
-            assert!(reason.contains("registers Gelu since opset 20"), "{reason}");
-        }
-        other => panic!("expected actionable UnsupportedOp, got {other}"),
-    }
+    let graph = standard_gelu_graph(19);
+    let node = graph.nodes().values().next().unwrap();
+    let cpu = CpuExecutionProvider::new().unwrap();
+    let shapes = [static_shape([2])];
+    let dtypes = [DataType::Float32];
+    let claim = |opset| cpu.supports_op(node, opset, &shapes, &dtypes, &[]);
+    assert!(!claim(19).is_supported());
+    assert!(claim(20).is_supported());
 }
 
 #[test]

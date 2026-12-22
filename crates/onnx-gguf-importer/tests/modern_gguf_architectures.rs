@@ -9,7 +9,7 @@ use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_metadata::{
     DecoderAbi, LiteralValue, LoopStatePair, ScalarValue, SequenceInputKind, ShapeRecurrence,
-    StateAliasing, StateKind, StateUpdate, TensorDimension,
+    StateAliasing, StateKind, StatePortRole, StateUpdate, TensorDimension,
 };
 use nxrt_mobius::builder::Limits;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
@@ -297,6 +297,81 @@ fn assert_lfm2_shortconv_feedback(outputs: &[String], prefill: &[Tensor], decode
     }
 }
 
+fn assert_sequential_attention_feedback(graph: &Graph, decoder: &DecoderAbi, context: usize) {
+    let groups = decoder
+        .state_groups
+        .iter()
+        .filter(|group| group.update == Some(StateUpdate::Append))
+        .collect::<Vec<_>>();
+    let attentions = graph
+        .nodes()
+        .values()
+        .filter(|node| node.op_type == "Attention")
+        .collect::<Vec<_>>();
+    assert!(!groups.is_empty());
+    assert_eq!(groups.len(), attentions.len());
+    for group in groups {
+        assert_eq!(group.kind, StateKind::FullAttention);
+        assert_eq!(group.aliasing, StateAliasing::Forbidden);
+        assert_eq!(group.sequence_axis, Some(2));
+        let [key, value] = group.ports.as_slice() else {
+            panic!("{} must bind one K/V pair", group.name);
+        };
+        assert_eq!(key.role, Some(StatePortRole::Key));
+        assert_eq!(value.role, Some(StatePortRole::Value));
+        let node = attentions
+            .iter()
+            .find(|node| {
+                let past_key = node.inputs()[4].unwrap();
+                graph.value(past_key).name.as_deref() == Some(key.input.as_str())
+            })
+            .unwrap_or_else(|| panic!("{} does not feed Attention's past key", group.name));
+        assert_eq!(node.attr("is_causal").and_then(|a| a.as_int()), Some(1));
+        for (i, port) in [key, value].into_iter().enumerate() {
+            assert!(matches!(
+                &port.recurrence,
+                ShapeRecurrence::Bounded { axis: 2, .. }
+            ));
+            assert_eq!(port.maximum_extent, Some(context));
+            let past = node.inputs()[4 + i].unwrap();
+            let present = node.outputs()[1 + i].unwrap();
+            assert!(graph.inputs().contains(&past));
+            assert!(graph.outputs().contains(&present));
+            assert_eq!(graph.value(past).name.as_deref(), Some(port.input.as_str()));
+            assert_eq!(
+                graph.value(present).name.as_deref(),
+                Some(port.output.as_str())
+            );
+            assert_eq!(
+                graph.value(past).shape()[3],
+                graph.value(present).shape()[3]
+            );
+        }
+    }
+}
+
+fn assert_sequential_decision_has_raw_empty_kv(graph: &Graph) {
+    let input_names = graph
+        .inputs()
+        .iter()
+        .map(|&id| graph.value(id).name.as_deref().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(input_names, ["input_ids", "option_count"]);
+    let [output] = graph.outputs() else {
+        panic!("decision prefill must expose only probabilities");
+    };
+    assert_eq!(graph.value(*output).name.as_deref(), Some("probabilities"));
+    let mut attentions = 0;
+    for node in graph.nodes().values().filter(|n| n.op_type == "Attention") {
+        attentions += 1;
+        assert!(node.inputs()[3].is_none());
+        for past in [node.inputs()[4].unwrap(), node.inputs()[5].unwrap()] {
+            assert_eq!(graph.value(past).shape()[2], Dim::Static(0));
+        }
+    }
+    assert!(attentions > 0);
+}
+
 fn build_and_run_prefill_decode(
     gguf_bytes: &[u8],
     expected_name: &str,
@@ -349,6 +424,28 @@ fn build_and_run_prefill_decode(
     let shortconv_fixture = matches!(expected_arch, "lfm2" | "lfm2moe");
     if shortconv_fixture {
         expose_lfm2_shortconv_samples(&mut built.graph, &built.decoder);
+    }
+    if matches!(expected_arch, "deepseek2" | "falcon-h1") {
+        assert_sequential_attention_feedback(
+            &built.graph,
+            &built.decoder,
+            built.max_sequence_length,
+        );
+    }
+    if expected_arch == "deepseek2" {
+        let decision = module
+            .build_decision(
+                &nxrt_mobius::models::decision::DecisionHeadSpec::LogitLabels {
+                    label_token_ids: vec![0, 1],
+                    temperature: 1.0,
+                },
+                Limits {
+                    max_nodes: opts.max_nodes,
+                    max_inline_bytes: opts.max_inline_bytes,
+                },
+            )
+            .unwrap();
+        assert_sequential_decision_has_raw_empty_kv(&decision.graph);
     }
 
     let mut session = InferenceSession::builder()
@@ -4239,9 +4336,59 @@ fn gemma4_kv_shared_layers_run_only_the_output_row_suffix() {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(shared.len(), 2);
-            for n in shared {
+            for n in &shared {
                 assert_eq!(n.attr("is_causal").and_then(|v| v.as_int()), Some(1));
                 assert!(n.inputs()[3..6].iter().all(Option::is_none));
+            }
+            let local_reader = shared
+                .into_iter()
+                .find(|n| n.attr("left_window_size").and_then(|v| v.as_int()) == Some(3))
+                .unwrap();
+            let bank = &local_reader.inputs()[1..3];
+            let owner = built
+                .graph
+                .node(built.graph.value(bank[0].unwrap()).producer().unwrap());
+            assert_eq!(owner.op_type, "Attention");
+            assert_eq!(&owner.outputs()[1..3], bank);
+            let group = &built.decoder.state_groups[0];
+            assert_eq!(group.name, "gemma4.0.kv");
+            assert_eq!(group.aliasing, StateAliasing::Forbidden);
+            assert_eq!(group.ports.len(), bank.len());
+            let masked = mask.is_some();
+            assert_eq!(
+                group.update,
+                Some(if masked {
+                    StateUpdate::Append
+                } else {
+                    StateUpdate::Replace
+                })
+            );
+            for (&raw, port) in bank.iter().zip(&group.ports) {
+                let output = *built
+                    .graph
+                    .outputs()
+                    .iter()
+                    .find(|&&id| {
+                        built.graph.value(id).name.as_deref() == Some(port.output.as_str())
+                    })
+                    .unwrap();
+                if masked {
+                    assert_eq!(
+                        Some(output),
+                        raw,
+                        "masked owner feeds back its untrimmed bank"
+                    );
+                } else {
+                    let trim = built
+                        .graph
+                        .node(built.graph.value(output).producer().unwrap());
+                    assert_eq!(trim.op_type, "Slice");
+                    assert_eq!(
+                        trim.inputs()[0],
+                        raw,
+                        "local feedback must slice the owner's untrimmed bank"
+                    );
+                }
             }
             assert!(!nodes.values().any(|n| n.op_type == "ReduceMean"));
             assert!(nodes.values().any(|n| n.op_type == "RMSNormalization"

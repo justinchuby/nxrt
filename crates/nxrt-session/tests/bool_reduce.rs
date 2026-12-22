@@ -1,7 +1,7 @@
 //! Native CPU execution at the ONNX ReduceMax/ReduceMin BOOL version boundary.
 
-#[path = "support/opset.rs"]
-mod opset;
+#[path = "support/cpu_claim.rs"]
+mod cpu_claim;
 
 use nxrt_ir::{DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
 use nxrt_session::{InferenceSession, Tensor};
@@ -32,10 +32,10 @@ fn extrema_graph(op: &str, opset: u64, width: usize, dtype: DataType) -> Graph {
 #[test]
 fn bool_extrema_decline_opset_19() {
     for op in ["ReduceMax", "ReduceMin"] {
-        let Err(error) = opset::at_source(extrema_graph(op, 19, 3, DataType::Bool)) else {
+        let Some(message) = cpu_claim::first_decline(&extrema_graph(op, 19, 3, DataType::Bool))
+        else {
             panic!("{op} accepted BOOL at opset 19");
         };
-        let message = error.to_string();
         assert!(message.contains(op) && message.contains("19"), "{message}");
         assert!(
             message.contains("BOOL") && message.contains("20"),

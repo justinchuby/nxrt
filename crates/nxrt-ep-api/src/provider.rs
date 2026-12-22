@@ -1,6 +1,7 @@
 //! The [`ExecutionProvider`] trait and its supporting types.
 
 use std::any::Any;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -1289,7 +1290,7 @@ pub trait HostToDeviceCopier: Send + Sync {
 pub struct GraphKernelClaims(std::collections::HashSet<NodeId>);
 
 impl GraphKernelClaims {
-    pub fn query(provider: &dyn ExecutionProvider, graph: &Graph) -> Result<Self> {
+    pub fn query(provider: &(impl ExecutionProvider + ?Sized), graph: &Graph) -> Result<Self> {
         let mut nodes = std::collections::HashSet::new();
         for id in provider.claim_graph(graph)? {
             if graph.try_node(id).is_none() || !nodes.insert(id) {
@@ -1305,6 +1306,53 @@ impl GraphKernelClaims {
 
     pub fn contains(&self, node: NodeId) -> bool {
         self.0.contains(&node)
+    }
+}
+
+/// One graph-backed region offered by a provider before preparation. Node and
+/// value IDs are relative to the source graph. The caller supplies provider
+/// identity; the provider supplies its ordered runtime ports.
+#[derive(Clone, Debug)]
+pub struct SourceRegionClaim {
+    pub node_ids: Vec<NodeId>,
+    pub input_values: Vec<ValueId>,
+    pub output_values: Vec<ValueId>,
+}
+
+impl SourceRegionClaim {
+    pub(crate) fn from_membership(
+        view: &GraphView<'_>,
+        nodes: &[NodeIndex],
+        contains: impl Fn(NodeIndex) -> bool,
+    ) -> Self {
+        let mut inputs = Vec::new();
+        let mut seen_inputs = HashSet::new();
+        let mut outputs = Vec::new();
+        let mut seen_outputs = HashSet::new();
+        for &node in nodes {
+            for input in view.node_dependencies(node) {
+                if view
+                    .producer(input)
+                    .is_none_or(|producer| !contains(producer))
+                    && seen_inputs.insert(input)
+                {
+                    inputs.push(view.value_id(input));
+                }
+            }
+            for &output in view.node_outputs(node).iter().flatten() {
+                let crosses_partition = view.dependent_nodes(output).any(|user| !contains(user));
+                if (crosses_partition || view.value(output).is_graph_output())
+                    && seen_outputs.insert(output)
+                {
+                    outputs.push(view.value_id(output));
+                }
+            }
+        }
+        Self {
+            node_ids: nodes.iter().map(|&node| view.node_id(node)).collect(),
+            input_values: inputs,
+            output_values: outputs,
+        }
     }
 }
 
@@ -1631,9 +1679,18 @@ impl WorkspaceUpgradeAttempts {
 /// The core EP interface. Every backend crate implements this.
 pub trait ExecutionProvider: Send + Sync {
     /// Rewrite this private native candidate before kernel selection. The
-    /// default preserves the source. Providers run their own passes here,
-    /// respecting the source boundary and the caller's constraints. When
-    /// `ctx.folding_only()` holds, only fold constants and remove dead nodes.
+    /// default preserves the source. The host always calls this with the
+    /// provider's own private graph, even when optional optimization is
+    /// disabled. Providers run their own passes here, respecting the source
+    /// boundary. A provider converts whatever it needs in order to execute,
+    /// here or privately inside its claim and compile methods, so the host
+    /// never learns which operator versions it understands.
+    /// `ctx` limits only optional rewrites such as fusion, folding and
+    /// opportunistic upgrades, never a rewrite the provider requires. When
+    /// `ctx.folding_only()` holds, optional work is limited to folding
+    /// constants and removing dead nodes; when `ctx.required_only()` holds,
+    /// no optional work is allowed. Report an unsatisfiable requirement with
+    /// `OptimizerError::RequiredRewrite`; the host then rejects this candidate.
     fn optimize_graph(
         &self,
         _graph: &mut Graph,
@@ -3135,15 +3192,39 @@ pub trait ExecutionProvider: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// Query graph-backed support on source IR before provider optimization.
-    /// Providers that produce fused partitions override this to query their
-    /// source claims without compiling or publishing executor artifacts.
-    fn claim_source_graph(
+    /// Offer graph-backed regions before provider optimization. Members and
+    /// ordered ports refer to the supplied source graph, not the lowered graph.
+    /// Keep the provider's runtime port order; provider-owned inputs such as
+    /// compiled initializers need not be runtime ports.
+    /// Discovering a region must not compile it or publish executor artifacts.
+    /// The default treats graph-backed node kernels as singleton regions.
+    fn claim_source_regions(
         &self,
         graph: &Graph,
         _initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
-    ) -> Result<Vec<NodeId>> {
-        self.claim_graph(graph)
+    ) -> Result<Vec<SourceRegionClaim>> {
+        let claims = GraphKernelClaims::query(self, graph)?;
+        if claims.0.is_empty() {
+            return Ok(Vec::new());
+        }
+        graph.validate().map_err(|error| {
+            EpError::KernelFailed(format!(
+                "provider '{}' cannot project source region claims from invalid IR: {error:?}; repair graph dependencies before querying regions",
+                self.name()
+            ))
+        })?;
+        let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
+            EpError::KernelFailed(format!(
+                "provider '{}' cannot project source region claims: {error}; supply a valid source graph",
+                self.name()
+            ))
+        })?;
+        let view = GraphView::new(graph, &cache);
+        Ok(view
+            .nodes()
+            .filter(|&node| claims.contains(view.node_id(node)))
+            .map(|node| SourceRegionClaim::from_membership(&view, &[node], |member| member == node))
+            .collect())
     }
 
     /// Compile a previously accepted graph-backed node under its executor's

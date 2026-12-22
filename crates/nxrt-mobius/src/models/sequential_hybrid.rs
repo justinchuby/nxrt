@@ -1,7 +1,8 @@
 //! Standard pre-norm sequential decoder with typed attention/recurrent carries.
 //! No family names, lexical hash inputs, stream mixers or invented parameters.
-//! Decoder short-convolution and gated-delta feedback bind the successors of
-//! graph-local state. Prefill-only decision graphs do not export that state.
+//! Decoder attention, short-convolution and gated-delta feedback bind the
+//! successors of graph-local state. Prefill-only decision graphs do not export
+//! that state.
 use super::{
     decoder::{BuiltModel, TaskOptions},
     dense::{
@@ -357,16 +358,53 @@ pub enum CarryKind {
     },
 }
 #[derive(Clone)]
+pub enum AttentionCarry {
+    /// Graph-local state advanced by Attention's own past/present ports.
+    Declared(KvCache),
+    /// Caller-owned past/present tensors, including empty decision-prefill seeds.
+    Tensors(KvValues),
+}
+impl AttentionCarry {
+    fn operands(&self) -> [&Value; 2] {
+        match self {
+            Self::Declared(cache) => cache.operands().each_ref(),
+            Self::Tensors(kv) => [&kv.key, &kv.value],
+        }
+    }
+
+    fn attend(
+        self,
+        op: &mut OpBuilder<'_>,
+        query: Value,
+        key: Value,
+        value: Value,
+        options: dense::CausalAttentionOptions<'_>,
+    ) -> Result<(Value, Self)> {
+        match self {
+            Self::Declared(past) => {
+                let (context, next) =
+                    dense::causal_attention_with_state(op, query, key, value, &past, options)?;
+                Ok((context, Self::Declared(next)))
+            }
+            Self::Tensors(past) => {
+                let (context, next) =
+                    dense::causal_attention(op, query, key, value, past, options)?;
+                Ok((context, Self::Tensors(next)))
+            }
+        }
+    }
+}
+#[derive(Clone)]
 pub enum Carry {
     None,
-    Kv(KvValues),
+    Kv(AttentionCarry),
     /// `None` runs a self-contained prefill from implicit zero history and discards the carry.
     ShortConv(Option<ConvHistory>),
     /// `None` runs a self-contained prefill from explicit zero state and discards the carry.
     GatedDelta(Option<GatedDeltaState>),
     Delta(MambaCarry),
     ParallelKvDelta {
-        kv: KvValues,
+        kv: AttentionCarry,
         mamba: MambaCarry,
     },
 }
@@ -472,9 +510,9 @@ impl Attention {
         op: &mut OpBuilder<'_>,
         hidden: Value,
         positions: &Value,
-        cache: KvValues,
+        cache: AttentionCarry,
         attention_mask: Option<&Value>,
-    ) -> Result<(Value, KvValues)> {
+    ) -> Result<(Value, AttentionCarry)> {
         let (mut query, mut key, value, gate) = match &self.projection {
             Projection::Qkv {
                 weights,
@@ -511,12 +549,11 @@ impl Attention {
             query = rotary.rotate(op, &query, &cos, &sin, self.heads)?;
             key = rotary.rotate(op, &key, &cos, &sin, self.kv_heads)?;
         }
-        let (mut context, cache) = dense::causal_attention(
+        let (mut context, cache) = cache.attend(
             op,
             query,
             key,
             value,
-            cache,
             dense::CausalAttentionOptions {
                 query_heads: self.heads,
                 kv_heads: self.kv_heads,
@@ -576,9 +613,9 @@ impl Mla {
         op: &mut OpBuilder<'_>,
         hidden: Value,
         positions: &Value,
-        cache: KvValues,
+        cache: AttentionCarry,
         attention_mask: Option<&Value>,
-    ) -> Result<(Value, KvValues)> {
+    ) -> Result<(Value, AttentionCarry)> {
         let q_raw = match &self.query {
             MlaQuery::Direct(proj) => proj.forward(op, hidden.clone())?,
             MlaQuery::LowRank { a, a_norm, b } => {
@@ -678,12 +715,11 @@ impl Mla {
                 let scale = self
                     .attention_scale
                     .unwrap_or_else(|| 1.0 / ((self.nope_width + self.rope_width) as f32).sqrt());
-                let (context_latent, cache) = dense::causal_attention(
+                let (context_latent, cache) = cache.attend(
                     op,
                     q_full,
                     k_latent,
                     c_kv,
-                    cache,
                     dense::CausalAttentionOptions {
                         query_heads: self.heads,
                         kv_heads: 1,
@@ -751,12 +787,11 @@ impl Mla {
                     &[("axis", Attribute::Int(-1))],
                 )?;
                 let k_full = op.reshape_to(&k_full, &[0, 0, heads * qk_head])?;
-                let (context, cache) = dense::causal_attention(
+                let (context, cache) = cache.attend(
                     op,
                     q_full,
                     k_full,
                     v,
-                    cache,
                     dense::CausalAttentionOptions {
                         query_heads: self.heads,
                         kv_heads: self.heads,
@@ -1774,14 +1809,15 @@ impl SequentialHybrid {
                     },
                     Carry::Kv(kv),
                 ) => {
+                    let [key, value] = kv.operands();
                     check(
-                        &kv.key,
+                        key,
                         DataType::Float32,
                         &[Some(1), Some(heads), None, Some(key_width)],
                         "past key",
                     )?;
                     check(
-                        &kv.value,
+                        value,
                         DataType::Float32,
                         &[Some(1), Some(heads), None, Some(value_width)],
                         "past value",
@@ -1833,14 +1869,15 @@ impl SequentialHybrid {
                     },
                     Carry::ParallelKvDelta { kv, mamba },
                 ) => {
+                    let [key, value] = kv.operands();
                     check(
-                        &kv.key,
+                        key,
                         DataType::Float32,
                         &[Some(1), Some(kv_heads), None, Some(kv_width)],
                         "parallel past key",
                     )?;
                     check(
-                        &kv.value,
+                        value,
                         DataType::Float32,
                         &[Some(1), Some(kv_heads), None, Some(kv_width)],
                         "parallel past value",
@@ -2154,28 +2191,22 @@ impl SequentialHybrid {
             fn operands(&self) -> Carry {
                 match self {
                     Self::None => Carry::None,
-                    Self::Kv(cache) => {
-                        let [key, value] = cache.operands().clone();
-                        Carry::Kv(KvValues { key, value })
-                    }
+                    Self::Kv(cache) => Carry::Kv(AttentionCarry::Declared(cache.clone())),
                     Self::ShortConv(history) => Carry::ShortConv(Some(history.clone())),
                     Self::GatedDelta(state) => Carry::GatedDelta(Some(state.clone())),
                     Self::Delta(state) => Carry::Delta(MambaCarry::Declared(state.clone())),
-                    Self::Parallel(cache, state) => {
-                        let [key, value] = cache.operands().clone();
-                        Carry::ParallelKvDelta {
-                            kv: KvValues { key, value },
-                            mamba: MambaCarry::Declared(state.clone()),
-                        }
-                    }
+                    Self::Parallel(cache, state) => Carry::ParallelKvDelta {
+                        kv: AttentionCarry::Declared(cache.clone()),
+                        mamba: MambaCarry::Declared(state.clone()),
+                    },
                 }
             }
 
             fn bind(self, graph: &mut GraphBuilder, layer: usize, carry: Carry) -> Result<()> {
                 match (self, carry) {
                     (Self::None, Carry::None) => Ok(()),
-                    (Self::Kv(cache), Carry::Kv(kv)) => {
-                        graph.bind_causal_kv(&cache, kv.key, kv.value)
+                    (Self::Kv(cache), Carry::Kv(AttentionCarry::Declared(next))) => {
+                        graph.kv_output(&cache, &next)
                     }
                     (Self::ShortConv(past), Carry::ShortConv(Some(next))) => {
                         graph.conv_history_output(&past, &next)
@@ -2189,12 +2220,12 @@ impl SequentialHybrid {
                     (
                         Self::Parallel(cache, past),
                         Carry::ParallelKvDelta {
-                            kv,
-                            mamba: MambaCarry::Declared(next),
+                            kv: AttentionCarry::Declared(next_kv),
+                            mamba: MambaCarry::Declared(next_mamba),
                         },
                     ) => {
-                        graph.bind_causal_kv(&cache, kv.key, kv.value)?;
-                        graph.mamba_state_output(&past, &next)
+                        graph.kv_output(&cache, &next_kv)?;
+                        graph.mamba_state_output(&past, &next_mamba)
                     }
                     _ => Err(bad(format!(
                         "layer {layer} returned a state variant different from its typed declaration"
@@ -2457,7 +2488,7 @@ impl SequentialHybrid {
                         &[1, heads as i64, 0, value_width as i64],
                         DataType::Float32,
                     )?;
-                    carries.push(Carry::Kv(KvValues { key, value }));
+                    carries.push(Carry::Kv(AttentionCarry::Tensors(KvValues { key, value })));
                 }
                 CarryKind::ShortConv => carries.push(Carry::ShortConv(None)),
                 CarryKind::GatedDelta => carries.push(Carry::GatedDelta(None)),
@@ -2513,7 +2544,7 @@ impl SequentialHybrid {
                         DataType::Float32,
                     )?;
                     carries.push(Carry::ParallelKvDelta {
-                        kv: KvValues { key, value },
+                        kv: AttentionCarry::Tensors(KvValues { key, value }),
                         mamba: MambaCarry::Explicit {
                             convolution,
                             recurrent,

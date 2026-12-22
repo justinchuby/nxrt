@@ -78,8 +78,10 @@ fn auto_conversion_preserves_legacy_softmax_across_dynamic_shapes() {
 }
 
 #[test]
-fn both_opsets_share_one_peak_refuse_unfunded_staging_and_readmit_after_trim() {
-    for opset in [11, 13] {
+fn softmax_shares_one_peak_refuses_unfunded_staging_and_readmits_after_trim() {
+    // Softmax-11 converts to reshaped Softmax-13 semantics before execution,
+    // so only the native opset-13 kernel's own workspace is measured here.
+    for opset in [13] {
         for (dtype, budget) in [
             (DataType::Float32, 0u64),
             (DataType::Float64, 95),
@@ -105,9 +107,6 @@ fn both_opsets_share_one_peak_refuse_unfunded_staging_and_readmit_after_trim() {
                 nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
             let mut session = InferenceSession::builder()
                 .model_bytes(model(opset, dtype))
-                // Measure each native kernel directly. Converting Softmax-11
-                // inserts reshape nodes with their own workspace requirements.
-                .option("opset_conversion", "none")
                 .execution_provider(Arc::new(cpu))
                 .build()
                 .unwrap();

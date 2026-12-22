@@ -236,16 +236,16 @@ fn equal_conversion_respects_the_source_operand_types() {
             .build()
             .map_err(Box::new)
     };
-    for policy in ["strict", "none"] {
-        let error = build(policy, 18, DataType::String)
-            .err()
-            .expect("string Equal requires opset 19");
-        let message = error.to_string();
-        assert!(
-            message.contains("Equal") && message.contains("opset 19"),
-            "{policy}: {message}"
-        );
-    }
+    let error = build("strict", 18, DataType::String)
+        .err()
+        .expect("string Equal requires opset 19");
+    let message = error.to_string();
+    assert!(
+        message.contains("Equal") && message.contains("opset 19"),
+        "{message}"
+    );
+    // The CPU provider converts for itself even when the session keeps imports.
+    build("none", 18, DataType::String).unwrap();
     // A blanket refusal to convert Equal would pass auto mode via fallback.
     build("strict", 18, DataType::Float32).unwrap();
     build("strict", 19, DataType::String).unwrap();

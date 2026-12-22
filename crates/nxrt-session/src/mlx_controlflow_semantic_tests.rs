@@ -335,3 +335,34 @@ fn mlx_unselected_rng_branch_and_zero_trip_rng_body_refuse_semantic_inventory() 
         );
     }
 }
+
+#[test]
+#[ignore = "requires actual MLX/Metal control-flow plugin"]
+fn mlx_converts_nested_unsqueeze_before_claim() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 4]));
+    graph.add_input(condition);
+    graph.add_input(x);
+    graph.add_output(y);
+    let owner = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(condition)], vec![y]));
+    for name in ["then_branch", "else_branch"] {
+        let mut body = Graph::new();
+        body.set_opset_import("", 11);
+        let capture = body.create_named_value("x", DataType::Float32, static_shape([4]));
+        let out = body.create_named_value("out", DataType::Float32, static_shape([1, 4]));
+        let mut expand = Node::new(NodeId(0), "Unsqueeze", vec![Some(capture)], vec![out]);
+        expand
+            .attributes
+            .insert("axes".into(), nxrt_ir::Attribute::Ints(vec![0]));
+        body.insert_node(expand);
+        body.add_output(out);
+        graph.set_subgraph(owner, name, body);
+    }
+    let mut session = session(graph, plugin());
+    for (selected, values) in [(true, [1., 2., 3., 4.]), (false, [5., 4., 3., 2.])] {
+        assert_eq!(run_if(&mut session, selected, values), values);
+    }
+}

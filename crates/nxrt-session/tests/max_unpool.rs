@@ -1,6 +1,6 @@
 use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, SymbolId, static_shape};
-#[path = "support/opset.rs"]
-mod opset;
+#[path = "support/cpu_claim.rs"]
+mod cpu_claim;
 
 use nxrt_session::{InferenceSession, Tensor};
 
@@ -146,8 +146,8 @@ fn max_unpool_cpu_preserves_f64_bits_and_bfloat16_schema_gate() {
     );
 
     let dtype = DataType::BFloat16;
-    let rejected = opset::at_source(graph(21, dtype, false));
-    assert!(matches!(rejected, Err(ref error) if error.to_string().contains("BFloat16")));
+    let rejected = cpu_claim::first_decline(&graph(21, dtype, false));
+    assert!(matches!(rejected, Some(ref reason) if reason.contains("BFloat16")));
     for opset in [21, 22] {
         let mut session = InferenceSession::from_graph(graph(opset, dtype, false)).unwrap();
         let payload: Vec<u8> = [0x3f80u16, 0x4000, 0x4040, 0x4080]

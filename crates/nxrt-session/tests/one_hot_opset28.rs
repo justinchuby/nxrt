@@ -1,6 +1,6 @@
 use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, static_shape};
-#[path = "support/opset.rs"]
-mod opset;
+#[path = "support/cpu_claim.rs"]
+mod cpu_claim;
 
 use nxrt_session::{InferenceSession, Tensor};
 
@@ -57,12 +57,10 @@ fn one_hot_opset28_cpu_bf16_exact_reference() {
 }
 
 #[test]
-fn one_hot_cpu_declines_bf16_before_opset28_without_conversion() {
+fn one_hot_cpu_declines_bf16_before_opset28() {
     for opset in [9, 11, 27] {
-        let error = opset::at_source(one_hot_graph(opset, DataType::BFloat16))
-            .err()
-            .expect("legacy OneHot must decline BF16 at session construction")
-            .to_string();
+        let error = cpu_claim::first_decline(&one_hot_graph(opset, DataType::BFloat16))
+            .expect("legacy OneHot must decline BF16");
         assert!(error.contains("OneHot"), "{error}");
         assert!(error.contains("'values'"), "{error}");
         assert!(error.contains("BFloat16"), "{error}");
@@ -71,20 +69,26 @@ fn one_hot_cpu_declines_bf16_before_opset28_without_conversion() {
 }
 
 #[test]
-fn one_hot_cpu_opset9_negative_indices_stay_off() {
+fn one_hot_cpu_opset9_has_no_upgrade_and_opset11_wraps_negative_indices() {
+    // Negative indices changed meaning at opset 11 and no adapter preserves
+    // the old reading, so the provider's required conversion refuses it.
+    let error = InferenceSession::from_graph(one_hot_graph(9, DataType::Float32))
+        .err()
+        .expect("OneHot-9 cannot be converted without changing its meaning")
+        .to_string();
+    assert!(error.contains("cpu_ep"), "{error}");
+    assert!(
+        error.contains("OneHot changed semantics at opset 11"),
+        "{error}"
+    );
+
     let values = Tensor::from_f32(&[2], &[0.0, 1.0]).unwrap();
-    let v9 = run_cpu(9, &values);
-    let v11 = run_cpu(11, &values);
-    for (output, first_row) in [
-        (v9, [0.0_f32; 9]),
-        (v11, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
-    ] {
-        let second_row = [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
-        let expected = [first_row, second_row].concat();
-        let bytes = expected
-            .iter()
-            .flat_map(|value| value.to_ne_bytes())
-            .collect::<Vec<_>>();
-        assert_eq!(output.as_bytes(), bytes);
-    }
+    let first_row = [1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let second_row = [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+    let bytes = [first_row, second_row]
+        .concat()
+        .iter()
+        .flat_map(|value| value.to_ne_bytes())
+        .collect::<Vec<_>>();
+    assert_eq!(run_cpu(11, &values).as_bytes(), bytes);
 }

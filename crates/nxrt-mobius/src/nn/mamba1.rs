@@ -12,8 +12,9 @@ use crate::state::{LinearAttentionInputs, LinearAttentionOptions, LinearAttentio
 use crate::{
     Result,
     builder::{Input, Module, OpBuilder, Parameter, Value},
+    functional::rms_norm,
 };
-use nxrt_ir::{Attribute, DataType};
+use nxrt_ir::DataType;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Mamba1MixerConfig {
@@ -203,14 +204,7 @@ impl Mamba1Mixer {
     ) -> Result<Value> {
         if let Some(w) = weight {
             let scale = read_parameter(op, w, self.config.dtype)?;
-            return op.onnx(
-                "RMSNormalization",
-                &[Input::Value(&input), Input::Value(&scale)],
-                &[
-                    ("axis", Attribute::Int(-1)),
-                    ("epsilon", Attribute::Float(self.config.epsilon)),
-                ],
-            );
+            return rms_norm(op, &input, &scale, -1, self.config.epsilon);
         }
         let input_f32 = if self.config.dtype != DataType::Float32 {
             op.cast(&input, DataType::Float32)?
