@@ -38,6 +38,13 @@ scale and emits the standard ONNX node after validating known geometry.
 the default Float32 stash for mean and inverse standard deviation. The module
 binds its own affine parameters or uses an interned scalar unit scale.
 
+Use `functional::conv` for forward convolution over already-bound batched
+channel-first tensors. Supply `ConvGeometry` with explicit stride, dilation,
+begin/end padding and groups. It checks known ranks, channels, kernels and
+bias shape and emits one standard ONNX `Conv`. Unknown ranks and symbolic
+extents can be refined later. Operand conversion, padding policy and streaming
+state stay with the caller.
+
 Use `functional::embedding` to select rows of an already resolved tensor
 with Int32 or Int64 indices. It preserves the full index shape followed by
 the table's trailing dimensions, in the table's dtype. Parameter-backed

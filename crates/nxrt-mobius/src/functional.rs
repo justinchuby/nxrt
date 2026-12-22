@@ -1,8 +1,10 @@
 //! Portable operations over values already bound in the caller's graph.
 
 mod activation;
+mod conv;
 
 pub use activation::{ActivationOps, GeluApproximation, gelu, silu};
+pub use conv::{ConvGeometry, ConvOps, conv};
 
 use std::borrow::Cow;
 
