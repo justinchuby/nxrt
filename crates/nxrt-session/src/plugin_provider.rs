@@ -487,6 +487,7 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
         use nxrt_ep_api::abi::PluginClaimRequirement;
 
         let members: HashSet<_> = claim.node_ids.iter().copied().collect();
+        let mut selected = false;
         let matcher = self.identity.function_matcher();
         let spec = self.spec();
         let compilation = PluginExecutionPlan::compile_selected_host_claims(
@@ -499,13 +500,17 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
             PluginClaimRequirement::AllowNoNodes,
             None,
             &mut |reported| {
-                reported.node_ids.len() == members.len()
-                    && reported.node_ids.iter().all(|id| {
-                        members.contains(id)
-                            && verified_model_functions(graph, graph, *id, matcher.as_ref())
-                    })
+                let matches = !selected
+                    && reported.node_ids.len() == members.len()
+                    && reported.node_ids.iter().copied().collect::<HashSet<_>>() == members
                     && reported.input_values == claim.input_values
                     && reported.output_values == claim.output_values
+                    && reported
+                        .node_ids
+                        .iter()
+                        .all(|&id| verified_model_functions(graph, graph, id, matcher.as_ref()));
+                selected |= matches;
+                matches
             },
         )?;
         let [reported] = compilation.claims() else {
