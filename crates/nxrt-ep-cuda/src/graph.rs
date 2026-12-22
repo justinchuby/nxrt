@@ -1029,15 +1029,29 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
             .record_segment(vec![DeviceGraphResource::new(2, prefix_pin)], record)
             .unwrap();
 
-        let next = runtime
-            .record_detached_graph(Vec::new(), || {
+        let (done, retired) = std::sync::mpsc::channel();
+        let mut worker = None;
+        let next = runtime.record_detached_graph(Vec::new(), || {
+            worker = Some(std::thread::spawn(move || {
                 drop(published);
                 drop(unfinished);
-                assert!(runtime.is_capturing()?);
-                assert!(weak.iter().all(|pin| pin.upgrade().is_some()));
-                record()
-            })
-            .unwrap();
+                done.send(()).unwrap();
+            }));
+            retired
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|error| {
+                    EpError::KernelFailed(format!(
+                        "detached retirement blocked during capture: {error}"
+                    ))
+                })?;
+            assert!(runtime.is_capturing()?);
+            assert!(weak.iter().all(|pin| pin.upgrade().is_some()));
+            record()
+        });
+        if let Some(worker) = worker {
+            worker.join().unwrap();
+        }
+        let next = next.unwrap();
         assert!(weak.iter().all(|pin| pin.upgrade().is_none()));
         next.replay().unwrap();
         drop(next);

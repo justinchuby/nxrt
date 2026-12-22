@@ -2609,7 +2609,7 @@ impl CudaRuntime {
 
     /// Slot-aware [`reset_graph`](Self::reset_graph).
     pub fn reset_graph_in(&self, slot: DeviceGraphSlot) -> Result<bool> {
-        let _retirement = self.graph_use.admit_retirement()?;
+        let _retirement = self.admit_graph_retirement()?;
         self.graph_slot(slot).reset_current()
     }
 
@@ -2739,12 +2739,16 @@ impl CudaRuntime {
         resources: Vec<DeviceGraphResource>,
         begin: impl FnOnce(Vec<DeviceGraphResource>) -> Result<T>,
     ) -> Result<T> {
+        if let Err(error) = self.graph_use.admit_capture() {
+            retire_detached(resources);
+            return Err(error);
+        }
         let capture_resources = Arc::new(resources.clone());
-        self.graph_use.admit_capture()?;
         let recording = match begin(resources) {
             Ok(token) => token,
             Err(error) => {
                 self.graph_use.release_capture();
+                retire_detached(capture_resources);
                 return Err(error);
             }
         };
@@ -2776,8 +2780,11 @@ impl CudaRuntime {
         match completion {
             CaptureCompletion::Idle => Ok(()),
             CaptureCompletion::Finished(result) => {
-                self.active_capture_resources.store(None);
+                let resources = self.active_capture_resources.swap(None);
                 self.graph_use.release_capture();
+                if let Some(resources) = resources {
+                    retire_detached(resources);
+                }
                 result
             }
         }
@@ -2810,7 +2817,10 @@ impl CudaRuntime {
     }
 
     pub(crate) fn reset_owned_graph(&self, token: DeviceGraphToken) -> Result<bool> {
-        let _retirement = self.graph_use.admit_retirement()?;
+        if self.owned_graph(token.owner(), token.slot()).is_none() {
+            return Ok(false);
+        }
+        let _retirement = self.admit_graph_retirement()?;
         let _writer = self.owned_graphs_write.lock().map_err(|_| {
             EpError::KernelFailed("cuda_ep: owned CUDA graph registry was poisoned".into())
         })?;
@@ -2819,6 +2829,18 @@ impl CudaRuntime {
         };
         let (_, had_graph) = graph.reset(token)?;
         Ok(had_graph)
+    }
+
+    fn admit_graph_retirement(
+        &self,
+    ) -> Result<(GraphStreamAdmission<'_>, capture_gate::SynchronizingSection)> {
+        let stream = self.graph_use.admit_retirement()?;
+        let process = capture_gate::try_synchronizing_outside_capture().ok_or_else(|| {
+            EpError::KernelFailed(
+                "cuda_ep: cannot reset a CUDA graph while a process capture is active or pending; retry reset after capture settles".into(),
+            )
+        })?;
+        Ok((stream, process))
     }
 
     pub(crate) fn retire_owned_graphs(&self, owner: DeviceGraphOwner) -> Result<()> {

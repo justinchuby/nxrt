@@ -275,7 +275,7 @@ pub fn synchronizing_section() -> Option<SynchronizingSection> {
 
 /// Try to synchronize while holding a lock that a capture might need. Do not
 /// wait behind capture, or allow the capturing thread itself to issue work.
-pub(crate) fn try_synchronizing_outside_capture() -> Option<SynchronizingSection> {
+pub fn try_synchronizing_outside_capture() -> Option<SynchronizingSection> {
     if CAPTURE_DEPTH.with(Cell::get) > 0 {
         return None;
     }
