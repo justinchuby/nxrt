@@ -8,10 +8,11 @@ use crate::{
         ConditionedNGram, ConditionedNGramInputs, GatedDeltaMixer, GatedDeltaMixerConfig,
         GatedDeltaMixerInputs, GatedDeltaMixerWeights, GatedResidual, GroupedRmsNorm,
         HeadwiseGateProjection, IndexedAttentionCache, IndexedSparseAttention,
-        IndexedSparseAttentionConfig, Linear, PooledKeyIndexer, PooledKeyIndexerConfig,
-        PooledKeyIndexerInputs, PooledKeyIndexerWeights, RoutedWithShared, ScaleConvention,
+        IndexedSparseAttentionConfig, IndexerStepInputs, Linear, PooledKeyIndexer,
+        PooledKeyIndexerConfig, PooledKeyIndexerWeights, RoutedWithShared, ScaleConvention,
         StreamGeometry, StreamMixer, read_parameter_rows,
     },
+    state::QsaIndexHistory,
 };
 use nxrt_ir::{Attribute, DataType};
 
@@ -203,11 +204,11 @@ impl IndexedMixer {
         cos: &Value,
         sin: &Value,
         counts: &Value,
-        state: IndexedState,
+        state: IndexedLayerState,
         contiguous_context: Option<(usize, &Value)>,
         fixed_positions: Option<&Value>,
         causal_mask: &mut Option<Value>,
-    ) -> Result<(Value, IndexedState, Option<IndexedDiagnostics>)> {
+    ) -> Result<(Value, IndexedLayerState, Option<IndexedDiagnostics>)> {
         let projected = self.query_gate.forward(op, hidden.clone())?;
         let query = self.query_norm.forward(op, projected.query)?;
         let key = self.key.forward(op, hidden.clone())?;
@@ -247,7 +248,7 @@ impl IndexedMixer {
             )?;
             (
                 context,
-                IndexedState {
+                IndexedLayerState {
                     cache: IndexedAttentionCache::Declared(cache),
                     ..state
                 },
@@ -256,13 +257,13 @@ impl IndexedMixer {
         } else {
             let attention = self.attention.forward_with_context(
                 op,
-                PooledKeyIndexerInputs {
+                IndexerStepInputs {
                     hidden,
                     cos: cos.clone(),
                     sin: sin.clone(),
                     boundary_counts: counts.clone(),
-                    tail: state.tail,
-                    pooled_keys: state.pooled_keys,
+                    tail: state.index.tail,
+                    pooled_keys: state.index.pool,
                 },
                 [&query, &key, &value],
                 state.cache,
@@ -271,10 +272,9 @@ impl IndexedMixer {
             )?;
             (
                 attention.context,
-                IndexedState {
+                IndexedLayerState {
                     cache: attention.cache,
-                    pooled_keys: attention.indexer_keys,
-                    tail: attention.indexer_tail,
+                    index: attention.index,
                 },
                 Some(IndexedDiagnostics {
                     physical_indices: attention.physical_indices,
@@ -344,17 +344,35 @@ pub struct IndexedState {
     pub pooled_keys: Value,
     pub tail: Value,
 }
-pub enum MixerState {
-    GatedDelta(GatedDeltaState),
-    Indexed(IndexedState),
+pub(super) struct IndexedLayerState {
+    pub(super) cache: IndexedAttentionCache,
+    pub(super) index: QsaIndexHistory,
 }
+
+pub enum MixerState<I = IndexedState> {
+    GatedDelta(GatedDeltaState),
+    Indexed(I),
+}
+
 pub struct PleState {
     pub token_history: Value,
     pub convolution: Value,
 }
-pub struct HybridLayerState {
-    pub mixer: MixerState,
+pub struct HybridLayerState<I = IndexedState> {
+    pub mixer: MixerState<I>,
     pub ple: Option<PleState>,
+}
+
+impl<I> HybridLayerState<I> {
+    fn map_index<J>(self, map: impl FnOnce(I) -> J) -> HybridLayerState<J> {
+        HybridLayerState {
+            mixer: match self.mixer {
+                MixerState::GatedDelta(state) => MixerState::GatedDelta(state),
+                MixerState::Indexed(state) => MixerState::Indexed(map(state)),
+            },
+            ple: self.ple,
+        }
+    }
 }
 pub struct IndexedDiagnostics {
     pub physical_indices: Value,
@@ -459,18 +477,18 @@ impl HybridLayer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_indexed(
+    pub(super) fn forward_indexed(
         &self,
         op: &mut OpBuilder<'_>,
         hyper: Value,
         cos: &Value,
         sin: &Value,
         boundary_counts: &Value,
-        state: IndexedState,
+        state: IndexedLayerState,
         contiguous_context: Option<(usize, &Value)>,
         fixed_positions: Option<&Value>,
         causal_mask: &mut Option<Value>,
-    ) -> Result<(Value, IndexedState)> {
+    ) -> Result<(Value, IndexedLayerState)> {
         let residual = self.attention_residual.forward(op, hyper)?;
         let (mixed, next_state) = match &self.mixer.inner {
             Mixer::Indexed(module) => {
@@ -506,7 +524,7 @@ pub struct HybridBackbone {
     layers: Vec<HybridLayer>,
     head: StreamMixer,
 }
-pub struct HybridInputs {
+pub struct HybridInputs<I = IndexedState> {
     /// True text IDs, not physical-position placeholders.
     pub token_ids: Value,
     /// Actual shared mRoPE producer outputs [B or1,S,R].
@@ -514,15 +532,15 @@ pub struct HybridInputs {
     pub sin: Value,
     /// Actual full compression-mask boundaries, never RoPE positions.
     pub boundary_counts: Value,
-    pub states: Vec<HybridLayerState>,
+    pub states: Vec<HybridLayerState<I>>,
 }
-pub struct HybridOutputs {
+pub struct HybridOutputs<I = IndexedState> {
     pub hidden: Value,
     /// Pre-head multi-stream residual `[B, S, streams * hidden]` (consumed by Qwen4 Native MTP).
     pub stream_hidden: Value,
     /// Per-layer stream-mean `[B, S, hidden]` taps captured at each requested layer's input.
     pub tap_hiddens: Vec<(usize, Value)>,
-    pub states: Vec<HybridLayerState>,
+    pub states: Vec<HybridLayerState<I>>,
     pub diagnostics: Vec<HybridDiagnostics>,
     /// Per-layer raw step traces for zero-replay speculative verify rollback.
     pub verify_traces: Vec<HybridLayerVerifyTrace>,
@@ -574,7 +592,12 @@ impl HybridBackbone {
             head,
         })
     }
-    fn validate(&self, op: &OpBuilder<'_>, input: &HybridInputs, _fixed_cache: bool) -> Result<()> {
+    fn validate(
+        &self,
+        op: &OpBuilder<'_>,
+        input: &HybridInputs<IndexedLayerState>,
+        _fixed_cache: bool,
+    ) -> Result<()> {
         if input.states.len() != self.layers.len() {
             return Err(invalid("state vector must match every actual layer"));
         }
@@ -595,7 +618,7 @@ impl HybridBackbone {
                 }
                 MixerState::Indexed(s) => {
                     let [key, value] = s.cache.operands();
-                    for v in [key, value, &s.pooled_keys, &s.tail] {
+                    for v in [key, value, s.index.pool.value(), s.index.tail.value()] {
                         op.type_info(v)?;
                     }
                 }
@@ -669,20 +692,20 @@ impl HybridBackbone {
                     tensor(key, DataType::Float32, 4, Some(c.head_width as i64))?;
                     tensor(value, DataType::Float32, 4, Some(c.head_width as i64))?;
                     tensor(
-                        &state.pooled_keys,
+                        state.index.pool.value(),
                         DataType::Float32,
                         3,
                         Some(c.indexer.head_width as i64),
                     )?;
                     tensor(
-                        &state.tail,
+                        state.index.tail.value(),
                         DataType::Float32,
                         3,
                         Some((c.indexer.head_width + 2 * c.rotary_width) as i64),
                     )?;
                     let key = op.type_info(key)?.expect("validated");
                     let value = op.type_info(value)?.expect("validated");
-                    let tail = op.type_info(&state.tail)?.expect("validated");
+                    let tail = op.type_info(state.index.tail.value())?.expect("validated");
                     if key.shape != value.shape
                         || key.shape[1].as_const() != Some(c.kv_heads as i64)
                         || tail.shape[1].as_const() != Some(c.indexer.group_size as i64)
@@ -781,7 +804,49 @@ impl Module for HybridBackbone {
     type Inputs = HybridInputs;
     type Outputs = HybridOutputs;
     fn forward(&self, op: &mut OpBuilder<'_>, input: HybridInputs) -> Result<HybridOutputs> {
-        self.forward_with_context(op, input, None, None)
+        let next = self.forward_with_options(
+            op,
+            HybridInputs {
+                token_ids: input.token_ids,
+                cos: input.cos,
+                sin: input.sin,
+                boundary_counts: input.boundary_counts,
+                states: input
+                    .states
+                    .into_iter()
+                    .map(|layer| {
+                        layer.map_index(|state| IndexedLayerState {
+                            cache: state.cache,
+                            index: QsaIndexHistory::external(state.pooled_keys, state.tail),
+                        })
+                    })
+                    .collect(),
+            },
+            None,
+            None,
+            None,
+            None,
+            &[],
+            false,
+        )?;
+        Ok(HybridOutputs {
+            hidden: next.hidden,
+            stream_hidden: next.stream_hidden,
+            tap_hiddens: next.tap_hiddens,
+            states: next
+                .states
+                .into_iter()
+                .map(|layer| {
+                    layer.map_index(|state| IndexedState {
+                        cache: state.cache,
+                        pooled_keys: state.index.pool.value().clone(),
+                        tail: state.index.tail.value().clone(),
+                    })
+                })
+                .collect(),
+            diagnostics: next.diagnostics,
+            verify_traces: next.verify_traces,
+        })
     }
 }
 impl HybridBackbone {
@@ -799,56 +864,18 @@ impl HybridBackbone {
                 .iter()
                 .all(|attention| attention.all_groups_visible(ceiling))
     }
-    pub(crate) fn forward_with_context(
-        &self,
-        op: &mut OpBuilder<'_>,
-        input: HybridInputs,
-        contiguous_context: Option<(usize, &Value)>,
-        fixed_positions: Option<&Value>,
-    ) -> Result<HybridOutputs> {
-        self.forward_with_context_and_valid_prefix(
-            op,
-            input,
-            contiguous_context,
-            fixed_positions,
-            None,
-            None,
-        )
-    }
-
-    pub(crate) fn forward_with_context_and_valid_prefix(
-        &self,
-        op: &mut OpBuilder<'_>,
-        input: HybridInputs,
-        contiguous_context: Option<(usize, &Value)>,
-        fixed_positions: Option<&Value>,
-        valid_tokens: Option<&Value>,
-        valid_prefix: Option<crate::nn::GatedDeltaValidPrefix<'_>>,
-    ) -> Result<HybridOutputs> {
-        self.forward_with_options(
-            op,
-            input,
-            contiguous_context,
-            fixed_positions,
-            valid_tokens,
-            valid_prefix,
-            &[],
-            false,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_with_options(
+    pub(super) fn forward_with_options(
         &self,
         op: &mut OpBuilder<'_>,
-        input: HybridInputs,
+        input: HybridInputs<IndexedLayerState>,
         contiguous_context: Option<(usize, &Value)>,
         fixed_positions: Option<&Value>,
         valid_tokens: Option<&Value>,
         valid_prefix: Option<crate::nn::GatedDeltaValidPrefix<'_>>,
         tap_layers: &[usize],
         record_verify_trajectories: bool,
-    ) -> Result<HybridOutputs> {
+    ) -> Result<HybridOutputs<IndexedLayerState>> {
         self.validate(op, &input, fixed_positions.is_some())?;
         let embedding = op.with_scope("model/embed_tokens", |op| {
             read_parameter_rows(op, &self.embedding, &input.token_ids, DataType::Float32)

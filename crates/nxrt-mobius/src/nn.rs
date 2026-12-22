@@ -777,6 +777,7 @@ pub use compression_groups::{
 };
 
 mod pooled_key_indexer;
+pub(crate) use pooled_key_indexer::IndexerStepInputs;
 pub use pooled_key_indexer::{
     IndexProjectionWeights, PooledKeyIndexer, PooledKeyIndexerConfig, PooledKeyIndexerInputs,
     PooledKeyIndexerOutputs, PooledKeyIndexerWeights,

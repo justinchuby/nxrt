@@ -1,3 +1,6 @@
+mod qsa;
+pub(crate) use qsa::{CompressionTail, PooledKeyTable, QsaIndexHistory};
+
 use super::{Edge, Port, group, invalid};
 use crate::{
     Result,
