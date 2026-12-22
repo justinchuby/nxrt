@@ -1,7 +1,7 @@
 //! Run precision-sensitive oracles against the Native execution graph.
 use nxrt_ir::DataType;
 use nxrt_metadata::StatePortRole;
-use nxrt_mobius::gguf::BuiltModel;
+use nxrt_mobius::models::decoder::BuiltModel;
 use nxrt_session::kv_storage::{CachePort, specialize};
 pub fn apply(mut model: BuiltModel, dtype: DataType) -> BuiltModel {
     graph(&mut model.graph, &mut model.decoder, dtype);

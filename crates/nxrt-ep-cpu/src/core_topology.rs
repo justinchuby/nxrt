@@ -10,14 +10,13 @@
 //! runs at roughly half rate, while one spinning sibling next to one *working*
 //! sibling steals issue slots from real arithmetic.
 //!
-//! This is not hypothetical on this project. `docs/benchmarks/`
-//! `2026-08-15-cpu-ep-vs-ort-attention-moe.md` §26.2(b) records a bistable
-//! result — the same command measuring 0.030 ms and 0.441 ms on consecutive
+//! This is not hypothetical on this project. A CPU EP vs ORT attention/MoE
+//! benchmark recorded a bistable result — the same command measuring 0.030 ms and 0.441 ms on consecutive
 //! runs — traced to 15 pinned spinning workers confined to CPUs 0-15, which on
 //! that host is **8 physical cores** (siblings are adjacent: `cpu0`/`cpu1` =
 //! core 0). A blocktime sweep over 500/200/50/20/5/0 us produced ratios from
 //! 0.233 to 72.3 with no monotone trend, which is the signature of a scheduling
-//! pathology rather than a tuning parameter. §27.1 lists "SMT-aware spin
+//! pathology rather than a tuning parameter. That benchmark lists "SMT-aware spin
 //! capping" as blocker #1 for the entire t=8/16 column, and this module is that
 //! discovery step.
 //!
@@ -797,7 +796,7 @@ mod tests {
 
     #[test]
     fn compact_mask_on_adjacent_smt_covers_half_the_cores() {
-        // The §26.2(b) failure: `DECODE_THREADS=16` confines to CPUs 0-15, which
+        // The bistable-benchmark failure: `DECODE_THREADS=16` confines to CPUs 0-15, which
         // is 8 physical cores, and 15 spinning workers were placed on them.
         let topology = adjacent_smt(16);
         let compact: Vec<usize> = (0..16).collect();

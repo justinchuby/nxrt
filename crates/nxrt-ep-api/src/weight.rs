@@ -778,7 +778,7 @@ pub trait LazyDeviceWeightBinder {
 ///
 /// A paging-capable device binder uses this to copy only the selected region
 /// bytes host→device, rather than materializing the whole resident tensor on the
-/// host first (WEIGHT_OFFLOAD §9 invariant 5: never allocate an unbudgeted full
+/// host first (weight-offload invariant: never allocate an unbudgeted full
 /// expansion). The executor's weight store owns the live mappings and implements
 /// this; the returned slice must stay valid for the duration of the copy.
 pub trait MmapRegionSource {

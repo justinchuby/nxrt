@@ -1,6 +1,6 @@
-//! [`PlacementCostModel`] — the assembled cost model (`docs/architecture/ORT2.md`
-//! §6.2/§6.3/§6.4): per-device rate profiles, a transfer matrix, the cost
-//! formulas that combine them with kernel structure, and `save`/`load`.
+//! [`PlacementCostModel`] — the assembled cost model: per-device rate
+//! profiles, a transfer matrix, the cost formulas that combine them with
+//! kernel structure, and `save`/`load`.
 //!
 //! `save`/`load` is a product requirement, not a convenience (issue #995): a
 //! user calibrates on their own hardware, saves the artifact, and passes it in
@@ -122,7 +122,7 @@ impl PlacementCostModel {
         self.device_profiles.keys()
     }
 
-    // ---- Cost formulas (§6.3) ------------------------------------------------
+    // ---- Cost formulas ------------------------------------------------------
 
     /// Estimate the cost of running a kernel with the given [`KernelStructure`]
     /// on `device`, assuming `parallelism` concurrently active threads/streams.
@@ -306,7 +306,7 @@ impl PlacementCostModel {
         self.op_cost(&structure, device, parallelism)
     }
 
-    // ---- Persistence (§6.4) --------------------------------------------------
+    // ---- Persistence --------------------------------------------------------
 
     /// Serialize the cost model to a pretty-printed JSON string.
     pub fn to_json(&self) -> Result<String, CostModelError> {
@@ -319,7 +319,7 @@ impl PlacementCostModel {
     }
 
     /// Save the cost model to `path` as JSON, so it can be reloaded for offline
-    /// planning without re-calibrating (§6.4).
+    /// planning without re-calibrating.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), CostModelError> {
         let path = path.as_ref();
         let json = self.to_json()?;

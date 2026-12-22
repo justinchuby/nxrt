@@ -1,5 +1,4 @@
-//! Per-device rate profile: the **machine-specific** half of the cost model
-//! (`docs/architecture/ORT2.md` §6.2 `DeviceProfile`).
+//! Per-device rate profile: the **machine-specific** half of the cost model.
 //!
 //! Everything here is a *rate* — a property of the hardware, not of any kernel.
 //! Kernel *structure* (bytes moved, FLOPs) is reported by the EP and lives in

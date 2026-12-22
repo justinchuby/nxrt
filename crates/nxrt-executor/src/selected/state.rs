@@ -311,7 +311,7 @@ pub struct Executor {
     /// set transiently by [`Self::run_plan_segmented`] so the capture retry loop
     /// can quarantine its op-type. `None` outside a failed capture pass.
     pub(super) last_capture_failed_node: Option<NodeId>,
-    /// Run-scoped zero-copy **view** metadata (§5.4). A value id present here is
+    /// Run-scoped zero-copy **view** metadata. A value id present here is
     /// a strided view aliasing another value's buffer (a layout/movement-op
     /// output such as `Slice`) rather than an owner in [`Self::buffers`]. Built
     /// during the run loop and cleared at the start of every run.

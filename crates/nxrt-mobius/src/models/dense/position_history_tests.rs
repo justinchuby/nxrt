@@ -253,7 +253,7 @@ fn position_order_task_declares_real_i32_bounded_history_without_fake_kv_or_sour
             ..Default::default()
         };
         let facts = built.metadata_facts();
-        let product = crate::metadata::decoder_metadata(
+        let product = crate::metadata::declare_decoder_metadata(
             built.decoder.clone(),
             0,
             &info,
@@ -261,7 +261,7 @@ fn position_order_task_declares_real_i32_bounded_history_without_fake_kv_or_sour
             facts,
             &tokens,
         )?;
-        let workflow = product.into_metadata().pipeline.unwrap().workflow;
+        let workflow = product.pipeline.unwrap().workflow;
         let canonical = nxrt_metadata::decoder_abi(&workflow, "decoder").unwrap();
         let declared = canonical
             .state_groups

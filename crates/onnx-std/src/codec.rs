@@ -17,7 +17,7 @@ pub trait TextCodec {
     fn deserialize(source: &str) -> Result<Model>;
 }
 
-/// The human-readable ONNX text DSL (ONNX_RS §5).
+/// The human-readable ONNX text DSL.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Text;
 
@@ -33,7 +33,7 @@ impl TextCodec for Text {
     }
 }
 
-/// Canonical protobuf JSON mapping (ONNX_RS §6).
+/// Canonical protobuf JSON mapping.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Json;
 
@@ -49,7 +49,7 @@ impl TextCodec for Json {
     }
 }
 
-/// Protobuf TextFormat (`.onnxtxt` / `.pbtxt`) (ONNX_RS §6).
+/// Protobuf TextFormat (`.onnxtxt` / `.pbtxt`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TextProto;
 

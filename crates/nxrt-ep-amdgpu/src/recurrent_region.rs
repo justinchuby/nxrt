@@ -15,6 +15,7 @@ use crate::{
     rms_norm,
 };
 
+pub(crate) mod corridor;
 pub(crate) mod paired_recording;
 mod proof;
 pub(crate) use proof::{Fuse, matches, paired_q8, spec};

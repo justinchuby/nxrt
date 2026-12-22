@@ -1,11 +1,11 @@
-//! `com.microsoft::EPContext` **dump / writer path** tests (§55.4).
+//! `com.microsoft::EPContext` **dump / writer path** tests.
 //!
 //! These exercise the loader-owned writer [`nxrt_loader::dump_ep_context`]
 //! standalone — no `nxrt-ep-api` / session — via the model-agnostic
 //! [`EpContextPartition`] view. They assert the produced `*_ctx.onnx` round-trips
 //! back through the load path byte-exact (embed **and** external sidecar), that
 //! the compiled subgraph is replaced by a single boundary-wired EPContext node,
-//! and that the output path / sidecar naming follow §55.4. Temp files use
+//! and that the output path / sidecar naming follow the writer conventions. Temp files use
 //! `CARGO_TARGET_TMPDIR`, never `/tmp`.
 
 use std::path::Path;
@@ -527,7 +527,7 @@ fn disabled_config_writes_nothing() {
 /// compiled PRIMARY partitions (`main_context=1`) sharing the SAME `source` and
 /// the SAME (here empty/omitted) `partition_name`. Such duplicates are NOT an
 /// error: the injective per-partition index keeps their sidecars distinct, and
-/// the §55.3 consume path loads every `main_context=1` node independently. This
+/// the consume path loads every `main_context=1` node independently. This
 /// asserts both distinct-index sidecars exist and each node reloads ITS OWN blob
 /// byte-exact — the case v2's blanket `(source, partition_name)` rejection wrongly
 /// blocked.

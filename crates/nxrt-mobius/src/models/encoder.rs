@@ -1,6 +1,6 @@
 //! Shared non-causal bidirectional encoder, T5 encoder-decoder, and masked
 //! diffusion Transformer builders. All weights and geometry arrive as explicit
-//! typed definitions; container frontends live in `crate::gguf::encoder`.
+//! typed definitions; container frontends supply already interpreted roles.
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -11,6 +11,7 @@ use crate::{
         RoutedMlp, RouterScore, Routing, SelectedNormalization, read_parameter,
         read_parameter_rows,
     },
+    state::KvSpec,
 };
 use nxrt_ir::{Attribute, DataType, Graph, TensorData};
 use std::collections::BTreeMap;
@@ -247,6 +248,7 @@ pub struct BuiltEncoderModel {
 
 pub struct BuiltT5DecoderModel {
     pub graph: Graph,
+    pub state_groups: Vec<nxrt_metadata::DecoderStateGroup>,
     pub source_bindings: Vec<TensorBinding>,
     pub input_vocab: usize,
     pub output_vocab: usize,
@@ -1045,29 +1047,20 @@ impl NonCausalEncoder {
             vec![1usize.into(), enc_seq_sym, self.def.hidden.into()],
         )?;
 
+        let positive = |size, role| {
+            std::num::NonZeroUsize::new(size)
+                .ok_or_else(|| bad(format!("T5 decoder {role} must be positive")))
+        };
+        let cache_spec = KvSpec {
+            batch: 1.into(),
+            heads: positive(dec.kv_heads, "KV head count")?,
+            key_width: positive(dec.head_width, "head width")?,
+            value_width: positive(dec.head_width, "head width")?,
+            capacity: positive(max_seq, "context capacity")?,
+        };
         let mut past_kv = Vec::with_capacity(dec.layers.len());
         for i in 0..dec.layers.len() {
-            let pk = graph.input(
-                &format!("past_key_values.{i}.key"),
-                DataType::Float32,
-                vec![
-                    1usize.into(),
-                    dec.kv_heads.into(),
-                    past_seq_sym,
-                    dec.head_width.into(),
-                ],
-            )?;
-            let pv = graph.input(
-                &format!("past_key_values.{i}.value"),
-                DataType::Float32,
-                vec![
-                    1usize.into(),
-                    dec.kv_heads.into(),
-                    past_seq_sym,
-                    dec.head_width.into(),
-                ],
-            )?;
-            past_kv.push((pk, pv));
+            past_kv.push(graph.kv_input(&format!("t5.{i}.kv"), i, cache_spec, past_seq_sym)?);
         }
 
         // Dynamic past_len + dec_seq positions for causal T5 relative position bias.
@@ -1085,7 +1078,7 @@ impl NonCausalEncoder {
                 &[],
             )?;
             let dec_seq = op.onnx("Squeeze", &[(&dec_seq_1d).into(), Input::Ints(&[0])], &[])?;
-            let pk_shape = op.shape(&past_kv[0].0)?;
+            let pk_shape = op.shape(&past_kv[0].operands()[0])?;
             let past_len_1d = op.onnx(
                 "Slice",
                 &[
@@ -1132,13 +1125,13 @@ impl NonCausalEncoder {
             };
 
         for (i, layer) in dec.layers.iter().enumerate() {
-            let (next_x, pres_k, pres_v) =
+            let (next_x, present) =
                 graph
                     .ops()
                     .with_scope(format!("decoder/layers/{i}"), |lscope| {
                         // 1. Causal self-attention with T5 relative bias + KV cache
                         let sa_in = self.apply_norm(lscope, &layer.self_norm, x.clone())?;
-                        let (sa_out, pres_k, pres_v) = lscope.with_scope("self_attn", |s| {
+                        let (sa_out, present) = lscope.with_scope("self_attn", |s| {
                             let (q, k, v) = match &layer.self_qkv {
                                 QkvWeights::Separate { query, key, value } => (
                                     self.make_linear(query)?.forward(s, sa_in.clone())?,
@@ -1210,16 +1203,8 @@ impl NonCausalEncoder {
                                 q = rotary.rotate(s, &q, &cos, &sin, dec.heads)?;
                                 k = rotary.rotate(s, &k, &cos, &sin, dec.kv_heads)?;
                             }
-                            let pres_k = s.onnx(
-                                "Concat",
-                                &[(&past_kv[i].0).into(), (&k).into()],
-                                &[("axis", Attribute::Int(2))],
-                            )?;
-                            let pres_v = s.onnx(
-                                "Concat",
-                                &[(&past_kv[i].1).into(), (&v).into()],
-                                &[("axis", Attribute::Int(2))],
-                            )?;
+                            let present = s.kv_append(&past_kv[i], &k, &v)?;
+                            let [pres_k, pres_v] = present.operands();
                             let qp =
                                 s.onnx("Unsqueeze", &[(&q_pos).into(), Input::Ints(&[1])], &[])?;
                             let kp =
@@ -1251,12 +1236,7 @@ impl NonCausalEncoder {
                             };
                             let ctx = s.onnx(
                                 "Attention",
-                                &[
-                                    (&q).into(),
-                                    (&pres_k).into(),
-                                    (&pres_v).into(),
-                                    (&mask).into(),
-                                ],
+                                &[(&q).into(), pres_k.into(), pres_v.into(), (&mask).into()],
                                 &[
                                     ("is_causal", Attribute::Int(0)),
                                     ("scale", Attribute::Float(dec.attention_scale)),
@@ -1270,7 +1250,7 @@ impl NonCausalEncoder {
                             let ctx =
                                 s.reshape_to(&ctx, &[1, -1, (dec.heads * dec.head_width) as i64])?;
                             let out = self.make_linear(&layer.self_o)?.forward(s, ctx)?;
-                            Ok((out, pres_k, pres_v))
+                            Ok((out, present))
                         })?;
                         let x1 = lscope.add(&x, &sa_out)?;
 
@@ -1295,14 +1275,9 @@ impl NonCausalEncoder {
                                 k = RmsNorm::new(self.param(kn)?, dec.epsilon, DataType::Float32)?
                                     .forward(s, k)?;
                             }
-                            let ctx = s.onnx(
-                                "Attention",
-                                &[(&q).into(), (&k).into(), (&v).into()],
-                                &[
-                                    ("is_causal", Attribute::Int(0)),
-                                    ("scale", Attribute::Float(dec.attention_scale)),
-                                ],
-                            )?;
+                            let bank = s.read_only_kv(&k, &v)?;
+                            let ctx =
+                                s.kv_cross_attention_scaled(&q, &bank, dec.attention_scale)?;
                             let ctx = s.onnx(
                                 "Transpose",
                                 &[(&ctx).into()],
@@ -1320,10 +1295,10 @@ impl NonCausalEncoder {
                             self.apply_ffn(fscope, &layer.ffn, ffn_in)
                         })?;
                         let next_x = lscope.add(&x2, &ffn_out)?;
-                        Ok((next_x, pres_k, pres_v))
+                        Ok((next_x, present))
                     })?;
             x = next_x;
-            present_kv.push((pres_k, pres_v));
+            present_kv.push(present);
         }
 
         let logits = graph.ops().with_scope("decoder/head", |scope| {
@@ -1331,14 +1306,14 @@ impl NonCausalEncoder {
             self.make_linear(&dec.output)?.forward(scope, normed)
         })?;
         graph.output("logits", &logits)?;
-        for (i, (pk, pv)) in present_kv.iter().enumerate() {
-            graph.output(&format!("present.{i}.key"), pk)?;
-            graph.output(&format!("present.{i}.value"), pv)?;
+        for (past, present) in past_kv.iter().zip(&present_kv) {
+            graph.kv_output(past, present)?;
         }
-        let built_graph = graph.finish()?;
+        let (built_graph, state_groups) = graph.finish_component()?.into_parts();
         let source_bindings: Vec<TensorBinding> = self.def.tensors.values().cloned().collect();
         Ok(BuiltT5DecoderModel {
             graph: built_graph,
+            state_groups,
             source_bindings,
             input_vocab: self.def.input_vocab,
             output_vocab: dec.output_vocab,

@@ -1,4 +1,4 @@
-//! Textual representation of ONNX models (ONNX_RS §5).
+//! Textual representation of ONNX models.
 //!
 //! Implements both directions of the readable format: [`to_text`] renders an
 //! owned model and [`from_text`] reconstructs one. Weight and tensor payloads

@@ -3,7 +3,7 @@
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
-    component::GraphArtifact,
+    component::ComponentArtifact,
     nn,
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
@@ -338,7 +338,7 @@ impl Module for EmbeddingAssembler {
 /// Public component ABI binding, separate from reusable module computation.
 pub struct EmbeddingTask;
 impl EmbeddingTask {
-    pub fn build(self, module: &EmbeddingAssembler, limits: Limits) -> Result<GraphArtifact> {
+    pub fn build(self, module: &EmbeddingAssembler, limits: Limits) -> Result<ComponentArtifact> {
         let mut graph = GraphBuilder::new(limits);
         let tokens = graph.symbol("text_tokens")?;
         let ids = graph.input("token_ids", DataType::Int64, vec![1.into(), tokens])?;
@@ -389,10 +389,7 @@ impl EmbeddingTask {
         graph.output("position_ids", &outputs.positions)?;
         let next_offset = graph.ops().reshape_to(&outputs.next_offset, &[1])?;
         graph.output("next_position", &next_offset)?;
-        Ok(GraphArtifact {
-            graph: graph.finish()?,
-            source_bindings: vec![module.lookup.table.binding().clone()],
-        })
+        graph.finish_component()
     }
 }
 #[derive(Clone)]
@@ -422,13 +419,10 @@ impl Module for EmptyFeatures {
 }
 pub struct EmptyFeaturesTask;
 impl EmptyFeaturesTask {
-    pub fn build(self, module: &EmptyFeatures, limits: Limits) -> Result<GraphArtifact> {
+    pub fn build(self, module: &EmptyFeatures, limits: Limits) -> Result<ComponentArtifact> {
         let mut graph = GraphBuilder::new(limits);
         let features = module.forward(&mut graph.ops(), ())?;
         graph.output("features", &features)?;
-        Ok(GraphArtifact {
-            graph: graph.finish()?,
-            source_bindings: vec![],
-        })
+        graph.finish_component()
     }
 }

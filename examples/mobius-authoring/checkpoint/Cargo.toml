@@ -1,0 +1,18 @@
+[package]
+name = "mobius-checkpoint-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+anyhow = "1"
+nxrt-ir = { version = "=0.1.0-dev.9", registry = "mobius-conformance" }
+nxrt-loader = { version = "=0.1.0-dev.9", registry = "mobius-conformance" }
+nxrt-memory-api = { version = "=0.1.0-dev.9", registry = "mobius-conformance" }
+nxrt-mobius = { version = "=0.1.0-dev.9", registry = "mobius-conformance" }
+onnx-transformers-importer = { version = "=0.1.0-dev.9", registry = "mobius-conformance" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[workspace]

@@ -51,34 +51,6 @@ pub fn model_graph_info(graph: &Graph) -> Result<ModelGraphInfo> {
         outputs: ports(graph.outputs())?,
     })
 }
-/// Transitional recipe oracle: declaration-only bytes inspection, never weight I/O.
-pub fn model_graph_info_from_bytes(
-    bytes: &[u8],
-    limits: &nxrt_loader::OnnxLoadLimits,
-) -> Result<ModelGraphInfo> {
-    use nxrt_loader::proto::onnx::{tensor_shape_proto, type_proto};
-    let declarations = nxrt_loader::declared_graph_ports(bytes, limits)?;
-    let ports = |ports: Vec<nxrt_loader::DeclaredPort>| -> Result<Vec<GraphTensorInfo>> {
-        ports.into_iter().map(|port| {
-            let tensor=match port.declared_type.as_ref().and_then(|ty|ty.value.as_ref()) {
-                Some(type_proto::Value::TensorType(tensor))=>tensor,
-                _=>return Err(MobiusError::InvalidArgument(format!("graph I/O {:?} is not a dense tensor type; supply an authored tensor contract",port.name))),
-            };
-            let dtype=DataType::from_onnx(tensor.elem_type).filter(|dtype|*dtype!=DataType::Undefined).ok_or_else(||MobiusError::InvalidArgument(format!("graph I/O {:?} dtype {} is unsupported; supply a declared dense dtype",port.name,tensor.elem_type)))?;
-            let shape=tensor.shape.as_ref().ok_or_else(||MobiusError::InvalidArgument(format!("graph I/O {:?} has unknown rank; declare a tensor shape",port.name)))?;
-            let dimensions=shape.dim.iter().map(|dim|match dim.value.as_ref() {
-                Some(tensor_shape_proto::dimension::Value::DimValue(value)) if *value>=0=>usize::try_from(*value).map(Some).map_err(|_|MobiusError::InvalidArgument(format!("graph I/O {:?} dimension {value} exceeds the host index range",port.name))),
-                _=>Ok(None),
-            }).collect::<Result<Vec<_>>>()?;
-            Ok(GraphTensorInfo {name:port.name,dtype:dtype_name(dtype).to_owned(),dimensions})
-        }).collect()
-    };
-    Ok(ModelGraphInfo {
-        inputs: ports(declarations.inputs)?,
-        outputs: ports(declarations.outputs)?,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

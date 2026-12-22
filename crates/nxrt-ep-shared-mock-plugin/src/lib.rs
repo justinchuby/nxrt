@@ -24,7 +24,7 @@
 //!
 //! **This proves shared-EP ownership, workspace plumbing, and teardown
 //! ordering. It proves nothing about CUDA correctness or device memory.**
-//! See `docs/CUDA_EP_STATUS.md` and issue #768.
+//! See issue #768.
 //!
 //! # Falsification design
 //!

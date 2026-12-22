@@ -40,21 +40,19 @@ impl BuiltModel {
     }
     /// Tokenizer artifacts, actual resolved special tokens and source labels are
     /// supplied separately by the Engine's prepared tokenizer/source product.
-    pub fn metadata_facts(&self) -> serde_json::Map<String, serde_json::Value> {
-        serde_json::Map::from_iter([
-            (
-                "schema_version".into(),
-                serde_json::json!(nxrt_metadata::SUPPORTED_SCHEMA_VERSION.to_string()),
-            ),
-            (
-                "model".into(),
-                serde_json::json!({"max_sequence_length":self.max_sequence_length,"vocab_size":self.output_vocab}),
-            ),
-        ])
+    pub fn metadata_facts(&self) -> nxrt_metadata::InferenceMetadata {
+        let mut metadata = nxrt_metadata::InferenceMetadata::default();
+        metadata.schema_version = Some(nxrt_metadata::SUPPORTED_SCHEMA_VERSION.to_string());
+        metadata.model = Some(nxrt_metadata::ModelCapabilities {
+            max_sequence_length: Some(self.max_sequence_length),
+            vocab_size: Some(self.output_vocab),
+            ..Default::default()
+        });
+        metadata
     }
 }
 
-pub(crate) fn head_major_decoder_abi(
+pub(crate) fn head_major_decoder_io(
     sequence_source: nxrt_metadata::SequenceInputKind,
     cache_bindings: &[nxrt_metadata::DecoderStatePort],
 ) -> nxrt_metadata::DecoderAbi {
@@ -83,20 +81,6 @@ pub(crate) fn head_major_decoder_abi(
                 .collect(),
         ),
         aliasing: Some(StateAliasing::Forbidden),
-        state_groups: if cache_bindings.is_empty() {
-            Vec::new()
-        } else {
-            let mut group =
-                super::state_ports::group("decoder_kv".into(), cache_bindings.to_vec(), true);
-            // Match the existing canonical raw-Dense fallback, while retaining
-            // explicit original layer ordinals and actual typed port contracts.
-            group.update = None;
-            group.reuse = nxrt_metadata::StateReuse {
-                prefix_reusable: true,
-                evictable_prefix: true,
-            };
-            vec![group]
-        },
         ..DecoderAbi::default()
     }
 }

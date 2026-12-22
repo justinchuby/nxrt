@@ -363,7 +363,7 @@ fn run_transposed(dtype: FloatDType, label: &str, m: usize, k: usize, n: usize) 
 /// The bias is deliberately non-zero and non-uniform. A zero bias would make
 /// this row indistinguishable from `MatMul` even if the epilogue were dropped
 /// entirely, which is the kind of control that cannot detect the thing it
-/// exists to detect (ledger §25).
+/// exists to detect.
 fn run_fused_bias(dtype: FloatDType, label: &str, m: usize, k: usize, n: usize) {
     let b_values = floats(k * n, 0.3);
     let bias_values = floats(n, 2.7);

@@ -1,5 +1,4 @@
-//! The runtime-level [`Communicator`] abstraction
-//! (`docs/distributed/DISTRIBUTED_RUNTIME.md` §3.1).
+//! The runtime-level [`Communicator`] abstraction.
 //!
 //! The [`InProcessCommunicator`](crate::InProcessCommunicator) is the
 //! single-process correctness oracle: it implements every method, deterministic

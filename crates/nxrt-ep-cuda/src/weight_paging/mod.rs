@@ -6,9 +6,9 @@
 //! This is the CUDA implementation of the [`LazyDeviceWeightBinder`] seam that
 //! Phase 3a stubbed out with [`Phase3aHostOnlyBinder`]. It copies only the
 //! selected external-data region bytes (resolved through [`MmapRegionSource`]),
-//! never a full host expansion, so it upholds the WEIGHT_OFFLOAD §9 invariant
+//! never a full host expansion, so it upholds the weight-offload invariant
 //! that residency never allocates an unbudgeted full expert/model expansion and
-//! keeps compressed blocks in VRAM (§7.3). The copied bytes are the exact
+//! keeps compressed blocks in VRAM. The copied bytes are the exact
 //! canonical backing bytes, so an offloaded weight is byte-identical to the
 //! resident-weight path — offload is an optimization, never an output change.
 //!

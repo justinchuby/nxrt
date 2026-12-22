@@ -1110,6 +1110,7 @@ pub(crate) mod paired_q8 {
         projections: [Geometry; 3],
         writers: [Spec; 2],
         conv_shape: usize,
+        corridor: Option<crate::recurrent_region::corridor::Boundary>,
     }
 
     pub(crate) struct Fuse;
@@ -1129,7 +1130,10 @@ pub(crate) mod paired_q8 {
             &self,
             g: &Graph,
         ) -> graph_rewrite::Result<Vec<DeviceClosedReplacement>> {
-            if !g.subgraphs().is_empty() || g.inputs().len() != 3 || g.outputs().len() != 3 {
+            let corridor = crate::recurrent_region::corridor::prove(g);
+            if !g.subgraphs().is_empty()
+                || (corridor.is_none() && (g.inputs().len() != 3 || g.outputs().len() != 3))
+            {
                 return Ok(Vec::new());
             }
             let session = MatchSession::new(g)?;
@@ -1143,7 +1147,7 @@ pub(crate) mod paired_q8 {
                 },
             )?;
             for matched in candidates {
-                if let Some(replacement) = nominate(g, &session, &matched) {
+                if let Some(replacement) = nominate(g, &session, &matched, corridor.as_ref()) {
                     return Ok(vec![replacement]);
                 }
             }
@@ -1163,6 +1167,7 @@ pub(crate) mod paired_q8 {
         g: &Graph,
         session: &MatchSession<'_>,
         m: &Match<'_>,
+        corridor: Option<&crate::recurrent_region::corridor::Boundary>,
     ) -> Option<DeviceClosedReplacement> {
         let get = |name| m.value(name).ok().flatten().map(|value| value.id());
         let conv = producer(g, get("filtered")?)?;
@@ -1281,7 +1286,7 @@ pub(crate) mod paired_q8 {
         }
         let ext = [matched_prologue.activation, get("history")?, get("matrix")?];
         let outputs = [*y, get("next_history")?, get("next_matrix")?];
-        if g.inputs() != ext || g.outputs() != outputs {
+        if corridor.is_none() && (g.inputs() != ext || g.outputs() != outputs) {
             return None;
         }
         let mut ids = matched_prologue.nodes.into_iter().collect::<Vec<_>>();
@@ -1290,7 +1295,8 @@ pub(crate) mod paired_q8 {
         ids.extend([rms.id(), gate.id(), reshape.id(), out.id()]);
         let unique: HashSet<_> = ids.iter().copied().collect();
         if unique.len() != ids.len()
-            || ids.len() != g.num_nodes()
+            || (corridor.is_none() && ids.len() != g.num_nodes())
+            || corridor.is_some_and(|c| !c.accepts(g, session, &ids, ext, outputs))
             || session.first_escaping_use(&ids, &outputs).is_some()
         {
             return None;
@@ -1384,6 +1390,7 @@ pub(crate) mod paired_q8 {
             dimensions: [hidden, channels, value_heads, d_v, history],
             shapes,
             literals,
+            corridor: corridor.cloned(),
             projections: [
                 projection(qkvz.node)?,
                 projection(ba.node)?,
@@ -1438,6 +1445,17 @@ pub(crate) mod paired_q8 {
 
     pub(crate) fn matches(node: &Node) -> bool {
         node.domain() == DOMAIN && node.op_type == OP
+    }
+
+    pub(crate) fn corridor(g: &Graph) -> Option<&crate::recurrent_region::corridor::Boundary> {
+        let mut proofs = g.nodes().values().filter_map(|n| {
+            if !matches(n) || !g.owns_required_runtime_artifact(n) {
+                return None;
+            }
+            n.runtime_artifact::<Plan>()?.corridor.as_ref()
+        });
+        let proof = proofs.next()?;
+        proofs.next().is_none().then_some(proof)
     }
 
     pub(crate) struct Compiled(Arc<Plan>, Recorder);
@@ -1547,6 +1565,15 @@ pub(crate) mod paired_q8 {
         fn owned_i64_shape_inputs(&self) -> &[OwnedI64Shape] {
             &self.0.literals
         }
+        fn recurrent_ffn_route(
+            &self,
+        ) -> Option<nxrt_ep_api::device_recording::RecurrentFfnRouteV1> {
+            Some(nxrt_ep_api::device_recording::RecurrentFfnRouteV1 {
+                paired: self.paired_recurrent_route()?,
+                ffn_width: self.0.corridor.as_ref()?.ffn_width,
+            })
+        }
+
         fn paired_recurrent_route(&self) -> Option<PairedRecurrentRouteV1> {
             self.1.supports_replay().then_some(self.1.route)
         }

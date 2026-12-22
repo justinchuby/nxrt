@@ -1,4 +1,4 @@
-//! Strided-view access helpers shared by the CPU kernels (`docs/architecture/ORT2.md` §5).
+//! Strided-view access helpers shared by the CPU kernels.
 //!
 //! Every kernel input arrives as a [`TensorView`](nxrt_ep_api::TensorView)
 //! that may be **non-contiguous** — a transposed weight, a broadcast bias, a

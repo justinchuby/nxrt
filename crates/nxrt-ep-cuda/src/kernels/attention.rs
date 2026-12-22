@@ -1,5 +1,4 @@
-//! Scaled-dot-product / grouped-query **attention** on the GPU
-//! (`docs/architecture/ORT2.md` §13 + §15.5).
+//! Scaled-dot-product / grouped-query **attention** on the GPU.
 //!
 //! Multi-token prefill uses an NVRTC-compiled tiled online-softmax kernel that
 //! keeps score tiles and softmax state in SRAM/registers. It does not allocate
@@ -430,7 +429,7 @@ impl BlasSoftmaxScratch {
     }
 }
 
-/// Factory for [`AttentionKernel`]; reads the §13.3 binding attributes.
+/// Factory for [`AttentionKernel`]; reads the binding attributes.
 ///
 /// Attributes (model-agnostic — all runtime data, RULES.md #2):
 /// * `num_heads` (int, **required**) — number of query heads.
@@ -496,7 +495,7 @@ enum AttentionMode {
 }
 
 impl AttentionKernel {
-    /// Direct constructor (the testable §13.3-style entry point, independent of
+    /// Direct constructor (the testable entry point, independent of
     /// the not-yet-wired fusion pass). `num_kv_heads` must divide `num_heads`.
     pub fn new(
         runtime: Arc<CudaRuntime>,
@@ -723,7 +722,7 @@ impl AttentionKernel {
         // #757: keep capture admission truthful. The fused path is capture-safe;
         // the cuBLASLt/softmax path performs an unconditional trailing synchronize (see
         // `run_attention_blas_softmax`, allowlisted in capture_sync_contract.rs) and
-        // must be refused during capture. §736 governs the cuBLASLt/softmax scratch for
+        // must be refused during capture. #736 governs the cuBLASLt/softmax scratch for
         // admission, but that does not make the sync capture-safe.
         self.last_call_capture_safe.store(fused, Ordering::Relaxed);
         if !fused && self.runtime.is_capturing()? {
@@ -1072,7 +1071,7 @@ mod tests {
 
     #[test]
     fn blas_softmax_scratch_layout_matches_byte_formula() {
-        // Regression guard (§736): planning and execution size the governed
+        // Regression guard (#736): planning and execution size the governed
         // cuBLASLt/softmax scratch through this exact helper, so pin its formula. The
         // scores blob is `batch·heads·sq·sk·elem` padded up to the cuBLASLt
         // alignment, followed by the fixed cuBLASLt workspace.

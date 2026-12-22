@@ -241,7 +241,7 @@ fn require_cuda() -> CudaExecutionProvider {
 
 /// `(label, K, N)` for the attention + MLP projections the decode/prefill path
 /// actually hits. GLM-4-9B: hidden 4096, q_hidden 4096, kv_hidden 256, FFN
-/// intermediate ~13696 (`docs/research/speculative-capture-feasibility.md`).
+/// intermediate ~13696.
 /// Qwen2.5-1.5B: gate/up K=1536,N=8960 and down K=8960,N=1536
 /// (`kernels/matmul_nbits.rs` qwen dims guard). All K are multiples of 128, so
 /// every `block_size ∈ {16,32,64,128}` divides them.

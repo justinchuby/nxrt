@@ -7,7 +7,7 @@
 //! - Prefix sharing via radix trie
 //! - Rewind/checkpoint operations for speculative decoding
 //!
-//! ## Sliding-window attention (SWA) & attention sinks (DESIGN §40)
+//! ## Sliding-window attention (SWA) & attention sinks
 //!
 //! Window-bounded KV retention is supported on the paged cache via
 //! [`paged_cache::PagedKvCache::apply_sliding_window`] (contiguous window) and
@@ -18,8 +18,8 @@
 //! **token-exactly**. Both keep O(1)/token cost.
 //!
 //! Not handled here (deferred to Mobius/ORT, see `.squad/decisions`): hybrid
-//! per-layer attention patterns (§40.3) needing per-layer KV buffers, and
-//! feeding discontinuous `position_ids` into a contiguous ORT graph (§40.8).
+//! per-layer attention patterns needing per-layer KV buffers, and
+//! feeding discontinuous `position_ids` into a contiguous ORT graph.
 
 pub mod backing_store;
 pub mod connector;
@@ -200,7 +200,7 @@ pub enum KvViewKind {
     PhysicallyContiguous,
 }
 
-/// KV cache operations trait (from spec §4c).
+/// KV cache operations trait.
 pub trait KvCacheOps {
     /// Truncate cache to position. O(pages_removed).
     fn rewind_to(&mut self, seq: SequenceId, position: usize) -> Result<(), KvError>;

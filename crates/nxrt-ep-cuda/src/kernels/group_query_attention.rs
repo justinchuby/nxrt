@@ -833,7 +833,7 @@ const PREP_HALF_MODULE: &str = "group_query_attention_prep_half_v4";
 const BLOCK: u32 = 256;
 /// Device-pointer alignment for the governed GQA session-persistent composite
 /// workspace and every sub-buffer carved from it (packed Q/K/V staging,
-/// BSH↔BNSH transpose scratch, and the f32 reference score matrix, §736).
+/// BSH↔BNSH transpose scratch, and the f32 reference score matrix, #736).
 const GQA_SCORES_ALIGN: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1348,7 +1348,7 @@ impl GqaWorkspaceLayout {
 
 /// Carve a `CUdeviceptr` for the `[offset, offset + bytes)` sub-range of an
 /// executor-prepared composite workspace. A view that cannot cover the range is
-/// a deterministic error (the governed-slot shortfall contract, §736) rather
+/// a deterministic error (the governed-slot shortfall contract, #736) rather
 /// than a silent under-allocation.
 fn gqa_carve(view: WorkspaceView, offset: usize, bytes: usize, what: &str) -> Result<CUdeviceptr> {
     let end = offset.checked_add(bytes).ok_or_else(|| {
@@ -2560,7 +2560,7 @@ impl GroupQueryAttentionKernel {
             };
             (module, prep_src_owned.as_str())
         };
-        // Governed session-persistent composite workspace layout (§736). Planning
+        // Governed session-persistent composite workspace layout (#736). Planning
         // (`workspace_requirement`) and execution size packed Q/K/V staging,
         // BSH↔BNSH transpose scratch, and the f32 reference score matrix through
         // this identical helper, using the same route flags, so their offsets
@@ -3392,7 +3392,7 @@ impl GroupQueryAttentionKernel {
         Ok(())
     }
 
-    /// Prepare-only planning (#747, §736): report the governed session-persistent
+    /// Prepare-only planning (#747, #736): report the governed session-persistent
     /// composite workspace — packed Q/K/V projection staging, BSH↔BNSH
     /// transpose scratch, complete reference/general-half attention scratch, and
     /// omitted KV destinations — so the executor reserves it before request admission. Auto planning
@@ -4246,7 +4246,7 @@ mod tests {
     #[test]
     fn reference_scores_bytes_matches_score_count_formula() {
         // Planning and execution size the governed score buffer through this
-        // exact helper (§736), so pin its formula: `batch·heads·q_seq·kv` f32
+        // exact helper (#736), so pin its formula: `batch·heads·q_seq·kv` f32
         // scores. A degenerate geometry still reserves one element, matching the
         // kernel's historical `score_count.max(1) * 4`.
         let (batch, heads, q_seq, kv) = (2usize, 4usize, 8usize, 130usize);

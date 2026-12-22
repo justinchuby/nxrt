@@ -1,6 +1,5 @@
 //! CUDA operator kernels keyed by op type and domain. Kernels use runtime
 //! shapes and node attributes, not model-specific constants.
-//! See `docs/execution/CUDA_COVERAGE.md` for supported operators and backends.
 
 use std::sync::Arc;
 
@@ -168,7 +167,7 @@ use pointwise::{
 /// * **Elementwise binary (NumPy broadcasting)** — `Add`, `Sub`, `Mul`, `Div`,
 ///   `Pow`, `Min`, `Max`, via f32/f16/bf16 NVRTC kernels.
 /// * **Attention** — the SDPA/GQA baseline (`com.microsoft` domain; cuBLAS
-///   batched GEMM + NVRTC softmax), the §13.3 binding a cuDNN-fused SDPA /
+///   batched GEMM + NVRTC softmax), the binding a cuDNN-fused SDPA /
 ///   FlashAttention-3 shim drops in behind.
 /// * **Softmax** — cuDNN `cudnnSoftmaxForward` (f32/f16/bf16; legacy
 ///   coerce-to-2D at opset ≤ 12, per-axis at opset ≥ 13), with f32 NVRTC fallback.
@@ -217,9 +216,6 @@ use pointwise::{
 /// * **ArgMax / ArgMin** — axis reduction to `Int64` indices (f32/f16/bf16)
 ///   honouring `keepdims` and `select_last_index`, matched to the CPU EP
 ///   `selection.rs` tie-breaking.
-///
-/// See `docs/execution/CUDA_COVERAGE.md` for the full op → backend mapping matrix and the
-/// prioritised list of remaining / custom-kernel ops.
 pub const CUDA_COVERED_OPS: &[&str] = &[
     // ai.onnx.ml registrations in the base registry.
     "ArrayFeatureExtractor",
@@ -716,8 +712,8 @@ pub fn cuda_supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [Da
         ("GatherBlockQuantized", _) => CUDA_GATHER_QUANT_DTYPES,
 
         // Attention family: f16/bf16 Q/K/V + Int32 seqlens.
-        // `PackedMultiHeadAttention` is deliberately absent — see the non-gap
-        // note in `docs/execution/CUDA_COVERAGE.md`. It had an arm here while
+        // `PackedMultiHeadAttention` is deliberately absent (a documented
+        // non-gap). It had an arm here while
         // having no factory and no `CUDA_COVERED_OPS` entry, which is the
         // five-place registration contract half-wired: harmless today because
         // this function is only reached for ops the EP actually claims, but it
@@ -967,7 +963,7 @@ pub(crate) fn register_standalone_kernels(reg: &mut OpRegistry, runtime: Arc<Cud
 }
 
 /// Like [`build_cuda_registry`] but threads a shared [`CsaMetrics`] telemetry
-/// surface (§8) into the CSA factory so the owning EP can read per-layer CSA
+/// surface into the CSA factory so the owning EP can read per-layer CSA
 /// observability after execution, and a shared
 /// [`RouteTelemetrySourceRegistry`](qmoe::RouteTelemetrySourceRegistry) into the
 /// `QMoE` factory so the EP owns the live route-telemetry producer sources for
@@ -2113,7 +2109,7 @@ pub(crate) fn build_cuda_registry_for_contract(
         }),
     );
 
-    // ── CUDA Wave 2 — transformer-critical ops (see docs/execution/CUDA_COVERAGE.md) ──
+    // ── CUDA Wave 2 — transformer-critical ops ──
 
     // Softmax (cuDNN, with f32 NVRTC fallback). Legacy coerce-to-2D at opset
     // ≤ 12, per-axis at opset ≥ 13.
@@ -3006,8 +3002,6 @@ mod tests {
     /// `pkg.nxrt._private::PackedVarlenAttention` for packed sequences). The real
     /// Qwen3.5-0.8B hybrid decode graph places on CUDA with zero declines, and
     /// the only producer anywhere in the repo is a synthetic CPU-EP fixture.
-    /// See the non-gap write-up in `docs/execution/CUDA_COVERAGE.md`, which
-    /// records the exact condition that would flip this decision.
     ///
     /// This checks both halves of the registration state, because half-wiring
     /// is the failure this file is prone to: an op present in one of the five

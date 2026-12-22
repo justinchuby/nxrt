@@ -191,7 +191,7 @@ pub struct ServeArgs {
     #[arg(long, default_value = "2")]
     pub model_downloads: std::num::NonZeroUsize,
 
-    /// Node-level identifier reported by GET /v1/status for the cluster router (§34.8).
+    /// Node-level identifier reported by GET /v1/status for the cluster router.
     /// Model-agnostic: it names this server process, not any model.
     /// Falls back to NXRT_NODE_ID, then to the hostname or a generated id.
     #[arg(long, env = "NXRT_NODE_ID")]
