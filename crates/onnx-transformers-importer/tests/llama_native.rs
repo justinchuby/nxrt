@@ -30,6 +30,7 @@ mod oracle {
         reason = "These tests use only the dense subset of the shared scalar oracle."
     )]
     include!("../../onnx-gguf-importer/tests/support/gguf_decoder_oracle.rs");
+    include!("../../onnx-gguf-importer/tests/support/stablelm_source.rs");
 
     pub fn gguf(fixture: &Fixture) -> Vec<u8> {
         let u32_fact = |name: &str, value: usize| {
@@ -335,6 +336,7 @@ fn hf_key(gguf: &str) -> String {
         "token_embd.weight" => EMBEDDING.into(),
         "output.weight" => HEAD_KEY.into(),
         "output_norm.weight" => "model.norm.weight".into(),
+        "output_norm.bias" => "model.norm.bias".into(),
         name => {
             let fields: Vec<_> = name.split('.').collect();
             if let Some(role) = match fields[2] {
@@ -574,7 +576,11 @@ fn check_trace(
         for role in ["key", "value"] {
             cache.insert(
                 format!("past_key_values.{layer}.{role}"),
-                Tensor::zeros(DataType::Float32, vec![1, fixture.kv_heads, 0, HEAD]).unwrap(),
+                Tensor::zeros(
+                    DataType::Float32,
+                    vec![1, fixture.kv_heads, 0, fixture.head_dims[layer]],
+                )
+                .unwrap(),
             );
         }
     }
@@ -604,7 +610,9 @@ fn check_trace(
             let mut values = out.to_vec_f32();
             let expected = &reference[&name];
             if name.starts_with("present.") {
-                assert_eq!(out.shape, [1, fixture.kv_heads, after, HEAD], "{name}");
+                let layer: usize = name.split('.').nth(1).unwrap().parse().unwrap();
+                let width = fixture.head_dims[layer];
+                assert_eq!(out.shape, [1, fixture.kv_heads, after, width], "{name}");
                 // Feed back the unmodified cache. Only normalize the compared K basis.
                 cache.insert(name.replacen("present.", "past_key_values.", 1), out);
                 if hf_basis && name.ends_with(".key") {
@@ -618,7 +626,7 @@ fn check_trace(
                 let width = if name == "logits" {
                     fixture.vocab
                 } else {
-                    HIDDEN
+                    fixture.hidden
                 };
                 assert_eq!(out.shape, [1, count, width], "{name}");
                 near(&values, &expected[before * width..], &name);
@@ -1458,6 +1466,89 @@ fn qwen3_moe_preserves_mixed_routing_schedule_and_optional_renormalization() {
         invalid["mlp_only_layers"] = json!([2]);
         write_config(root.path(), &invalid);
         reject(root.path(), "invalid or repeated layer 2");
+    }
+}
+
+#[test]
+fn stablelm_matches_partial_rope_and_affine_sequential_and_parallel_residuals() {
+    for parallel in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut fixture = oracle::Fixture::stablelm(parallel, false);
+        fixture.rotary_width = Some(if parallel { 4 } else { 2 });
+        let mut config = config();
+        config["model_type"] = json!("stablelm");
+        config["architectures"] = json!(["StableLmForCausalLM"]);
+        config["hidden_size"] = json!(fixture.hidden);
+        config["intermediate_size"] = json!(2 * fixture.hidden);
+        config["use_qkv_bias"] = json!(true);
+        config["use_parallel_residual"] = json!(parallel);
+        config["layer_norm_eps"] = json!(1e-5);
+        config.as_object_mut().unwrap().remove("rms_norm_eps");
+        if parallel {
+            config["rope_parameters"] = json!({
+                "rope_type": "default", "rope_theta": 10000., "partial_rotary_factor": 0.5
+            });
+        }
+        let dtype = if parallel {
+            "F32"
+        } else {
+            config["torch_dtype"] = json!("float16");
+            for value in fixture.weights.values_mut().flatten() {
+                *value = half::f16::from_f32(*value).to_f32();
+            }
+            "F16"
+        };
+        let tensors = hf_tensors(&fixture, false, dtype);
+        let windows = write_checkpoint(root.path(), &config, &tensors, parallel);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(
+            &imported,
+            &tensors,
+            &windows,
+            &admission,
+            if parallel { 2 } else { 1 },
+            false,
+        );
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        let mut unsupported = config.clone();
+        unsupported["qk_layernorm"] = json!(true);
+        write_config(root.path(), &unsupported);
+        reject(root.path(), "individual per-head");
+        if !parallel {
+            let mut invalid = config;
+            invalid["partial_rotary_factor"] = json!(0.375);
+            write_config(root.path(), &invalid);
+            reject(root.path(), "give rotary width 3");
+            let partial: Vec<_> = tensors
+                .iter()
+                .filter(|tensor| tensor.name != "model.norm.bias")
+                .collect();
+            invalid
+                .as_object_mut()
+                .unwrap()
+                .remove("partial_rotary_factor");
+            drop(imported.weights);
+            write_config(root.path(), &invalid);
+            write_shard(&root.path().join(SINGLE), &partial);
+            reject(root.path(), "model.norm.bias");
+        }
     }
 }
 

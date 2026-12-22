@@ -248,6 +248,13 @@ impl Roles<'_> {
         })
     }
 
+    fn affine_layer_norm(&mut self, path: &str, width: usize) -> Result<NormalizationWeights> {
+        Ok(NormalizationWeights::Affine {
+            scale: self.take(&format!("{path}.weight"), &[width])?,
+            bias: Some(self.take(&format!("{path}.bias"), &[width])?),
+        })
+    }
+
     fn linear(
         &mut self,
         path: &str,
@@ -316,6 +323,7 @@ fn definition(
     };
     let output_norm = match geometry.normalization {
         config::Normalization::PreLayerWithoutAffine => NormalizationWeights::NonAffine,
+        config::Normalization::PreAffineLayer => roles.affine_layer_norm("model.norm", hidden)?,
         _ => roles.norm(NORM, hidden)?,
     };
     let mut layers = Vec::with_capacity(config.num_hidden_layers);
@@ -355,6 +363,16 @@ fn definition(
                     Some(NormalizationWeights::NonAffine),
                     None,
                     Some(NormalizationWeights::NonAffine),
+                    None,
+                ),
+                config::Normalization::PreAffineLayer => (
+                    Some(roles.affine_layer_norm(&path("input_layernorm"), hidden)?),
+                    None,
+                    if geometry.parallel_residual {
+                        None
+                    } else {
+                        Some(roles.affine_layer_norm(&path("post_attention_layernorm"), hidden)?)
+                    },
                     None,
                 ),
             };
@@ -433,7 +451,11 @@ fn definition(
             }
         };
         layers.push(DenseLayerDefinition {
-            residual: ResidualKind::Sequential,
+            residual: if geometry.parallel_residual {
+                ResidualKind::ParallelSharedNorm
+            } else {
+                ResidualKind::Sequential
+            },
             attention: AttentionDefinition::Causal(Box::new(CausalAttentionDefinition {
                 qkv_clip: geometry.qkv_clip,
                 norm: attention_norm,
@@ -455,7 +477,7 @@ fn definition(
                 },
                 query_heads: config.num_attention_heads,
                 kv_heads: geometry.kv_heads,
-                rotary_width: Some(geometry.head_dim),
+                rotary_width: Some(geometry.rotary_width),
                 declared_key_width: Some(geometry.head_dim),
                 declared_value_width: Some(geometry.head_dim),
             })),
@@ -476,7 +498,8 @@ fn definition(
         attention_softcap: None,
         final_softcap: None,
         normalization: match geometry.normalization {
-            config::Normalization::PreLayerWithoutAffine => NormalizationKind::Layer,
+            config::Normalization::PreLayerWithoutAffine
+            | config::Normalization::PreAffineLayer => NormalizationKind::Layer,
             _ => NormalizationKind::Rms,
         },
         embedding_gain: geometry.gains.embedding,
