@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Enforce caller and export constraints. Run explicit strict conversion and required ingress lowering before placement. Pass the caller’s optimization limit to each private candidate; the provider’s own hook runs at every level. Never convert on behalf of a provider or ask which versions it implements. Keep basic folding and dead-node cleanup out of shared ingress so every provider sees the same source during placement. Plan heterogeneous placement in source IDs before preparing extracted partitions.
+- Enforce caller and export constraints. Run explicit strict conversion and required ingress lowering before placement. Pass the caller’s optimization limit to each private candidate. Never convert on behalf of a provider. Keep basic folding and dead-node cleanup out of shared ingress so every provider sees the same source during placement. Plan heterogeneous placement in source IDs before preparing extracted partitions.
 - Native ONNX session construction, provider ordering, mixed placement/execution, sibling funding, and `EpContext` caching and export. Selected graph building and dispatch live in `nxrt-executor`; tensor and binding ownership lives in `nxrt-tensor`.
 - First-party plugin discovery and explicit provider configuration in `plugin_interop`. Keep provider options out of the shared ABI.
 - Validate caller-declared varying boundary axes and retain them through graph preparation; their resolution and interpretation for replay use the final graph.
@@ -14,7 +14,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Dependency boundary
 - Load GPU providers through the plugin ABI. Keep `nxrt-ep-cuda` and `nxrt-ep-amdgpu` out of production and build dependencies. Direct Rust kernel tests belong in dev-dependencies.
-- Runtime orchestration layer; depends downward on `ir`, `loader`, `shape-inference`, `optimizer`, `onnx-std` (conversion and private graph preparation), `cost-model`, `memory*`, `ep-api` and registered built-in EPs. Must never depend on `onnx-genai-*`.
+- Runtime orchestration layer; depends downward on `ir`, `loader`, `shape-inference`, `optimizer`, `onnx-std` (conversion and private graph preparation), `cost-model`, `memory*`, `ep-api`, and registered built-in EPs. Must never depend on `onnx-genai-*`.
 
 ## Graph preparation
 - Follow the [EP graph preparation plan](../../docs/architecture/EP_GRAPH_PREPARATION.md). Keep provider-specific normalization, opset targets and fusion choices out of session policy. Preserve source identities for competing providers. Give each ordered probe a fresh candidate. Keep plugin claims independent of the fallback provider’s native optimizations.

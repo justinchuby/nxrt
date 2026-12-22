@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Invoke the selected provider’s `optimize_graph` directly before capability checks, at every optimization level. Decline an ordered probe when it reports `OptimizerError::RequiredRewrite`; every other error fails the build. Preserve the CUDA fallback source before optimization or weight derivation and restore it before invoking the replacement provider.
+- Invoke the selected provider’s `optimize_graph` directly before capability checks, at every optimization level. Preserve the CUDA fallback source before optimization or weight derivation and restore it before invoking the replacement provider.
 - Provider-facing graph preparation shared by selected and mixed native execution: operator coverage facts, bounded ONNX IR function legalization, and restoration of compiled EP contexts for caller-selected providers.
 - The selected runtime's immutable graph and initializer backing. Graph-kernel preparation and rebind evidence use that exact source and its graph-owned node.
 - Compiled-runtime state ownership and its typed failures: logical node-state inventories, semantic addresses shared by shape plans, and the private provider artifact transaction, readiness, and captured use leases.

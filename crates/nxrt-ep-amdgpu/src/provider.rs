@@ -7,6 +7,7 @@ use nxrt_ep_api::{
     Cost, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, GraphKernelRequest,
     GraphKernelScope, Kernel, KernelMatch, NodeRunState, Result, WorkspacePlanning,
 };
+use nxrt_ep_ops::current_node::route;
 use nxrt_ep_ops::gather::device as gather_spec;
 use nxrt_ep_ops::ml_features::device as ml_features;
 use nxrt_ep_ops::ml_linear::device as linear_spec;
@@ -360,7 +361,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         graph: &mut nxrt_ir::Graph,
         ctx: &nxrt_ir::graph_rewrite::PassContext,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
-        nxrt_ep_ops::optimize::standard(graph, ctx, self)
+        nxrt_ep_ops::optimize::fold_and_fuse(graph, ctx)
     }
 
     fn allows_weight_subgraph_precomputation(&self) -> bool {
@@ -853,6 +854,15 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 "AMD masked Flash graph-only factory admits only closed masked FP16-cache Attention regions",
             );
         }
+        if let Some(matched) = route(
+            node,
+            opset,
+            self.name(),
+            |node, opset| self.supports_op(node, opset, shapes, input_dtypes, layouts),
+            KernelMatch::unsupported,
+        ) {
+            return matched;
+        }
         if linear_spec::matches(node) {
             if let Err(error) = &self.hiprtc {
                 return KernelMatch::unsupported(format!(
@@ -1158,6 +1168,15 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         node: &Node,
         opset: u64,
     ) -> Result<Option<Box<dyn NodeRunState>>> {
+        if let Some(state) = route(
+            node,
+            opset,
+            self.name(),
+            |node, opset| self.create_node_run_state(node, opset),
+            |reason| Err(EpError::KernelFailed(reason)),
+        ) {
+            return state;
+        }
         if attention::matches(node) {
             attention::Spec::parse(node, opset)?;
         } else if rms_norm::matches(node) {
@@ -1204,6 +1223,15 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
     ) -> Result<Box<dyn Kernel>> {
         if self.masked_flash_graph {
             return Err(EpError::KernelFailed("AMD masked Flash graph-only factory must compile a closed masked FP16-cache Attention region; it never creates eager kernels".into()));
+        }
+        if let Some(kernel) = route(
+            node,
+            opset,
+            self.name(),
+            |node, opset| self.get_kernel(node, shapes, opset),
+            |reason| Err(EpError::KernelFailed(reason)),
+        ) {
+            return kernel;
         }
         if gather_spec::matches(node) {
             return Ok(Box::new(gather::Gather::new(

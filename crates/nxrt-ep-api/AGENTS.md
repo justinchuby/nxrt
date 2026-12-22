@@ -4,7 +4,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Owns
 - Consume shared Rust wire types from nxrt-api. Keep official header comparison and ORT runtime loading out of the provider interface.
-- Define the no-op default of `ExecutionProvider::optimize_graph` and shared capability probes for converted nodes and placement. The host always calls the hook on the EP's private graph. The EP runs its own rewrites there. The caller’s optimization limit binds only optional rewrites; an EP converts versions it cannot execute itself and reports a failure as `OptimizerError::RequiredRewrite`. Keep weight precomputation a separate opt-in and keep concrete optimizers and ONNX schema tooling out of the trait layer.
+- Define the no-op default of `ExecutionProvider::optimize_graph` and shared capability probes for converted nodes and placement. The host always calls the hook on the EP's private graph; the EP converts versions itself and runs its own rewrites within the caller’s optimization limit. Keep weight precomputation a separate opt-in and keep concrete optimizers and ONNX schema tooling out of the trait layer.
 - Core Execution Provider contract: `ExecutionProvider`, `Kernel`, `KernelFactory`, `TensorView`/`TensorMut`, workspace/resource traits, and inbound ORT EP C ABI bridge.
 - Shared Host tensor access through `TensorView` and `TensorMut`, including strided views, byte-backed storage, broadcast, tiling, permutation, slicing, concatenation, and shape-only copies.
 

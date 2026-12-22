@@ -9,6 +9,7 @@ use nxrt_ep_api::{
     GraphKernelScope, Kernel, KernelFactory, KernelMatch, Result, TensorMut, TensorView,
     WorkspacePlanning, resources::ExecutionResources,
 };
+use nxrt_ep_ops::current_node::{CurrentNode, current_node, route};
 use nxrt_ep_ops::tensor_metadata::TensorMetadataQuery;
 use nxrt_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape};
 use nxrt_memory_api::DeviceAllocator;
@@ -1096,7 +1097,8 @@ impl DriftProvider {
 }
 
 /// Whole-partition and tensor-body compilation implement only the current
-/// standard ONNX revision, so each private region is converted first.
+/// standard ONNX revision, so each private region is converted first. Per-node
+/// admission and kernels convert one node at a time with [`route`].
 fn current_opset(graph: &nxrt_ir::Graph) -> Result<std::borrow::Cow<'_, nxrt_ir::Graph>> {
     nxrt_ep_ops::optimize::current_opset(graph, "ml_drift")
         .map(nxrt_ep_ops::optimize::CurrentOpset::into_graph)
@@ -1209,16 +1211,19 @@ impl ExecutionProvider for DriftProvider {
     }
 
     fn claim_graph(&self, graph: &nxrt_ir::Graph) -> Result<Vec<nxrt_ir::NodeId>> {
+        // Graph ops exist only at the current opset; legacy nodes run through
+        // the per-node path, which converts them privately.
         let mut claims: Vec<_> = graph
             .nodes()
             .values()
             .filter(|node| {
-                registry::GraphOp::resolve(
-                    graph,
-                    node,
-                    graph.effective_opset(node).unwrap_or(0),
-                    || self.backend.supports_whole_graph(),
-                )
+                let opset = graph.effective_opset(node).unwrap_or(0);
+                matches!(
+                    current_node(node, opset, self.name()),
+                    CurrentNode::Unchanged
+                ) && registry::GraphOp::resolve(graph, node, opset, || {
+                    self.backend.supports_whole_graph()
+                })
                 .is_some()
             })
             .map(|node| node.id())
@@ -1284,6 +1289,15 @@ impl ExecutionProvider for DriftProvider {
             })?;
             return compiler.compile(request, Arc::new(self.control_flow_leaf()), shapes, opset);
         }
+        if let Some(kernel) = route(
+            request.node,
+            opset,
+            self.name(),
+            |node, opset| self.get_kernel(node, shapes, opset),
+            |reason| Err(EpError::KernelFailed(reason)),
+        ) {
+            return kernel;
+        }
         let op = registry::GraphOp::resolve(request.graph, request.node, opset,
             || self.backend.supports_whole_graph(),
         ).ok_or_else(|| EpError::KernelFailed(format!(
@@ -1301,6 +1315,15 @@ impl ExecutionProvider for DriftProvider {
         dtypes: &[DataType],
         _layouts: &[TensorLayout],
     ) -> KernelMatch {
+        if let Some(matched) = route(
+            node,
+            opset,
+            self.name(),
+            |node, opset| self.supports_op(node, opset, shapes, dtypes, _layouts),
+            KernelMatch::unsupported,
+        ) {
+            return matched;
+        }
         let host_bytes = constant_bytes(node, opset).or_else(|| {
             TensorMetadataQuery::for_node(node, opset)
                 .map(|_| nxrt_ep_api::structural_input_bytes(shapes, dtypes))
@@ -2120,6 +2143,15 @@ impl ExecutionProvider for DriftProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if let Some(kernel) = route(
+            node,
+            opset,
+            self.name(),
+            |node, opset| self.get_kernel(node, shapes, opset),
+            |reason| Err(EpError::KernelFailed(reason)),
+        ) {
+            return kernel;
+        }
         if let Some(arithmetic) = bitwise::word_arithmetic(node, opset) {
             return Ok(elementwise::prepare_word_arithmetic(
                 Arc::clone(&self.backend),

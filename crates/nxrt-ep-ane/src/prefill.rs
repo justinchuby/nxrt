@@ -29,6 +29,7 @@ use half::f16;
 use nxrt_ep_api::{
     self as ep, ExecutionProvider, Kernel, KernelMatch, Result, TensorMut, TensorView, tensor::host,
 };
+use nxrt_ep_ops::current_node::route;
 use nxrt_ir::packed_matmul::{HALF_OP, half_metadata, half_output_dtype};
 use nxrt_ir::{
     Attribute, DataType, DeviceId, DeviceType, Graph, Node, Shape, TensorLayout,
@@ -2335,14 +2336,6 @@ impl Kernel for Projection {
 }
 
 impl ExecutionProvider for MixedPrecisionProvider {
-    fn optimize_graph(
-        &self,
-        graph: &mut nxrt_ir::Graph,
-        _: &nxrt_ir::graph_rewrite::PassContext,
-    ) -> nxrt_ir::graph_rewrite::Result<()> {
-        nxrt_ep_ops::optimize::require_current_opset(graph, self.name())
-    }
-
     fn name(&self) -> &str {
         "ane-mixed"
     }
@@ -2368,6 +2361,15 @@ impl ExecutionProvider for MixedPrecisionProvider {
         self.host.workspace_preparation_context()
     }
     fn weight_delivery(&self, n: &Node, v: u64) -> ep::NodeWeightDelivery {
+        if let Some(delivery) = route(
+            n,
+            v,
+            self.name(),
+            |n, v| self.weight_delivery(n, v),
+            |_| ep::NodeWeightDelivery::Resident,
+        ) {
+            return delivery;
+        }
         self.host.weight_delivery(&residual::host_node(n), v)
     }
     fn prepare_static_constants(
@@ -2377,6 +2379,15 @@ impl ExecutionProvider for MixedPrecisionProvider {
         flags: &[bool],
         values: &[Option<ep::KernelConstantInput<'_>>],
     ) -> Result<Option<Arc<dyn std::any::Any + Send + Sync>>> {
+        if let Some(prepared) = route(
+            n,
+            v,
+            self.name(),
+            |n, v| self.prepare_static_constants(n, v, flags, values),
+            |reason| Err(error(reason)),
+        ) {
+            return prepared;
+        }
         match residual::host_node(n) {
             std::borrow::Cow::Borrowed(n) => {
                 self.host.prepare_static_constants(n, v, flags, values)
@@ -2390,6 +2401,15 @@ impl ExecutionProvider for MixedPrecisionProvider {
         }
     }
     fn create_node_run_state(&self, n: &Node, v: u64) -> Result<Option<Box<dyn ep::NodeRunState>>> {
+        if let Some(state) = route(
+            n,
+            v,
+            self.name(),
+            |n, v| self.create_node_run_state(n, v),
+            |reason| Err(error(reason)),
+        ) {
+            return state;
+        }
         self.host.create_node_run_state(&residual::host_node(n), v)
     }
     fn supports_op(
@@ -2407,6 +2427,15 @@ impl ExecutionProvider for MixedPrecisionProvider {
                 required_input_layouts: None,
                 output_layouts: vec![TensorLayout::contiguous()],
             };
+        }
+        if let Some(matched) = route(
+            n,
+            v,
+            self.name(),
+            |n, v| self.supports_op(n, v, s, d, l),
+            KernelMatch::unsupported,
+        ) {
+            return matched;
         }
         if let Some(count) = residual::projection_inputs(n) {
             if d.get(count..n.inputs().len()).is_none_or(|suffix| {
@@ -2724,6 +2753,15 @@ impl ExecutionProvider for MixedPrecisionProvider {
         self.host.get_graph_kernel(req, shapes, v)
     }
     fn get_kernel(&self, n: &Node, s: &[Vec<usize>], v: u64) -> Result<Box<dyn Kernel>> {
+        if let Some(kernel) = route(
+            n,
+            v,
+            self.name(),
+            |n, v| self.get_kernel(n, s, v),
+            |reason| Err(error(reason)),
+        ) {
+            return kernel;
+        }
         self.host.get_kernel(n, s, v)
     }
     fn allocate(&self, size: usize, alignment: usize) -> Result<ep::DeviceBuffer> {

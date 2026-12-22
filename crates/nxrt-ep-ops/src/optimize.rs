@@ -115,12 +115,25 @@ pub fn standard(graph: &mut Graph, ctx: &PassContext, ep: &dyn ExecutionProvider
         return Ok(());
     }
     upgrade(graph, ctx, ep);
+    fold_and_fuse_valid(graph, ctx)
+}
+
+/// Fold and fuse at the authored versions. A provider that converts each node
+/// privately calls this instead of [`standard`].
+pub fn fold_and_fuse(graph: &mut Graph, ctx: &PassContext) -> Result<()> {
+    if ctx.required_only() || graph.validate().is_err() {
+        return Ok(());
+    }
+    fold_and_fuse_valid(graph, ctx)
+}
+
+fn fold_and_fuse_valid(graph: &mut Graph, ctx: &PassContext) -> Result<()> {
     // Leave invalid candidates intact so the host can report the original
     // typed error or try another provider before folding hides a bad operand.
     if nxrt_loader::validate_native_operators(graph).is_err() {
         return Ok(());
     }
-    fold_and_fuse(graph, ctx)
+    run_folding(graph, ctx)
 }
 
 /// Fold and fuse a partition whose standard-domain nodes already execute at
@@ -137,11 +150,11 @@ pub fn standard_for_partition<T>(
     if nxrt_loader::validate_native_operators(&graph).is_err() {
         return Ok(None);
     }
-    fold_and_fuse(&mut graph, ctx)?;
+    run_folding(&mut graph, ctx)?;
     Ok(lower(&graph))
 }
 
-fn fold_and_fuse(graph: &mut Graph, ctx: &PassContext) -> Result<()> {
+fn run_folding(graph: &mut Graph, ctx: &PassContext) -> Result<()> {
     let passes = if ctx.folding_only() {
         nxrt_optimizer::default_passes()
     } else {
