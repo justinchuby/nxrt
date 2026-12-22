@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use nxrt_ir::{DataType, Graph, Node, NodeId, WeightRef, static_shape};
 use nxrt_loader::{
-    KeyedWeightFile, Model, WeightStore, bind_graph_keyed_weights,
-    encoder::encode_model_with_external_data,
+    KeyedWeightFile, LoaderError, Model, WeightStore, bind_graph_keyed_weights,
+    encoder::encode_model_with_external_data, load_model_bytes_with_weights, proto::decode_model,
 };
 use nxrt_metadata::{
     BatchLayout, ComponentPorts, InferenceMetadata, MetadataBuilder, WorkflowBuilder,
@@ -143,6 +143,79 @@ fn classifier_matches_in_memory_and_directory_with_original_safetensors() {
         );
         let actual = evaluate(&mut directory_session(&model_path), &input);
         assert_eq!(actual.to_vec_f32(), stateless_linear::expected(bias));
+    }
+}
+
+#[test]
+fn external_data_export_requires_distinct_destination_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::create_dir(root.join("nested")).unwrap();
+    let mut files = Vec::new();
+    let mut locations = BTreeMap::new();
+    for (parameter, location) in
+        stateless_linear::parameters(true).zip(["weights.bin", "./nested//weights.bin"])
+    {
+        let path = root.join(location);
+        std::fs::write(&path, stateless_linear::safetensors_from([parameter])).unwrap();
+        locations.insert(path.canonicalize().unwrap(), location.to_owned());
+        files.push(KeyedWeightFile::safetensors(path));
+    }
+
+    let limits = Default::default();
+    let (graph, store) =
+        bind_graph_keyed_weights(stateless_linear::graph(true), &files, None, &limits).unwrap();
+    assert_eq!(graph.initializers().len(), locations.len());
+    let model = Model::new(&graph).with_weights(&store);
+    for (first, second) in [
+        ("weights.bin", "./weights.bin"),
+        ("nested/weights.bin", "nested//./weights.bin"),
+        #[cfg(windows)]
+        ("nested/weights.bin", r"nested\weights.bin"),
+    ] {
+        let aliases = locations
+            .keys()
+            .cloned()
+            .zip([first.to_owned(), second.to_owned()])
+            .collect();
+        let error = encode_model_with_external_data(&model, &aliases).unwrap_err();
+        assert!(matches!(
+            error,
+            LoaderError::GraphBuild(message)
+                if message.contains("same package path")
+                    && message.contains(&format!("{first:?}"))
+                    && message.contains(&format!("{second:?}"))
+        ));
+    }
+
+    let encoded = encode_model_with_external_data(&model, &locations).unwrap();
+    let proto = decode_model(&encoded, &limits).unwrap().graph.unwrap();
+    let (reopened, reopened_store) =
+        load_model_bytes_with_weights(&encoded, root, &limits).unwrap();
+    assert_eq!(reopened.initializers().len(), locations.len());
+    for (&id, weight) in graph.initializers() {
+        let name = graph.value(id).name.as_ref().unwrap();
+        let tensor = proto.initializer.iter().find(|t| &t.name == name).unwrap();
+        let (source, offset, length) = store.external_backing_location(weight).unwrap();
+        assert!(tensor.raw_data.is_empty());
+        assert!(
+            tensor
+                .external_data
+                .iter()
+                .any(|entry| entry.key == "location" && entry.value == locations[&source])
+        );
+        let reopened_weight = reopened
+            .initializers()
+            .iter()
+            .find_map(|(&id, weight)| {
+                (reopened.value(id).name.as_ref() == Some(name)).then_some(weight)
+            })
+            .unwrap();
+        assert_eq!(
+            reopened_store.external_backing_location(reopened_weight),
+            Some((source, offset, length))
+        );
+        assert_eq!(reopened_store.bytes(reopened_weight), store.bytes(weight));
     }
 }
 
