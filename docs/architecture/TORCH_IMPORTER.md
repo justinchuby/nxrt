@@ -108,6 +108,8 @@ When `stateful_io` is non-empty (or `ImportOptions::metadata_policy == MetadataP
 
 Lowering rules are ported directly from `torch-onnx` (`_ir_builder.py`, `_promotion.py`, and `_torchlib/ops/`) into safe Rust targeting ONNX IR 14 / opset 29 native operators, with zero `com.microsoft` emissions. Dense `aten.linear.default` resolves arguments and lossless floating-point operand widening here, then uses `nxrt_mobius::functional::linear` on the same graph. It retains `[out, in]` weight storage and emits two-input `Gemm` with `transB=1`, followed by `Add` for broadcastable bias that does not expand the projection. Export vector, batched-weight, or complex projections as explicit operations; decomposed and scaled `addmm` are not folded into this path.
 
+`aten.rms_norm.default` resolves the normalization axes, epsilon, mixed-precision casts, and shape-derived unit scale in the importer. It uses `nxrt_mobius::functional::rms_norm` for the standard node; Float64 retains an explicit Float64 decomposition rather than using the node's default Float32 stash. LayerNorm retains separate lowering for its live statistics and FX-declared output types.
+
 - **Core, Prims, SymOps, Factories, Embedding, Normalization, and Neural Network Ops:**
   - `symops` (`src/ops/symops.rs`): `torch.sym_*`, `aten.sym_size`, Python `operator.*`, `math.*`.
   - `prims` (`src/ops/prims.rs`): `prims.*` elementwise, reductions, casts, `broadcast_in_dim`, `reshape`, `transpose`, `var`, `iota`.

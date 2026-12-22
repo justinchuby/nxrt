@@ -30,7 +30,9 @@ versions may require source changes.
 Implement `Module` for your own blocks; callers build their own topology and
 own public ports. A module keeps `Parameter` descriptors, not live `Value`s.
 Use `nn::Linear` for parameter-backed projections or `functional::linear`
-when the operands have already been bound in the caller's graph.
+when the operands have already been bound in the caller's graph. Likewise,
+`nn::RmsNorm` binds its scale, while `functional::rms_norm` takes a resolved
+scale and emits the standard ONNX node after validating known geometry.
 
 ```rust
 use nxrt_mobius::{
