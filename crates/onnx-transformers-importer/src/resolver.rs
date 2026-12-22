@@ -110,7 +110,7 @@ pub(super) fn select<'a>(
     let handlers = resolvers
         .and_then(|registry| registry.handlers.get(&identity.model_type))
         .with_context(|| format!(
-            "model_type {:?} is not supported; use a granite, llama, mistral, mixtral, olmo2, qwen2, or qwen3 checkpoint or register an explicit data-only architecture resolver",
+            "model_type {:?} is not supported; use a supported Granite, Llama, Mistral, Mixtral, OLMo, or Qwen checkpoint or register an explicit data-only architecture resolver",
             identity.model_type
         ))?;
     let revision = identity.nxrt_config_revision.with_context(|| {

@@ -2,7 +2,8 @@
 
 Build a portable ONNX opset-29 decoder from a **local** Transformers
 `GraniteForCausalLM`, `LlamaForCausalLM`, `MistralForCausalLM`, `MixtralForCausalLM`,
-`Olmo2ForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5), or `Qwen3ForCausalLM`
+`OlmoForCausalLM`, `Olmo2ForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
+or `Qwen3ForCausalLM`
 checkpoint. Supply `config.json` and exactly one of
 `model.safetensors` or `model.safetensors.index.json` with its original shards.
 The loader confines and retains each immutable source file and validates every
@@ -18,7 +19,7 @@ let graph = imported.model.graph;
 let weights = imported.weights; // Keep with the graph; owns the original byte windows.
 ```
 
-These profiles require a SiLU-gated MLP, RMSNorm, causal attention
+These profiles require a SiLU-gated MLP, causal attention
 (including GQA), and unscaled full-head split-half RoPE. Llama and Mistral
 attention are bias-free. Qwen2 retains its Q/K/V biases; Qwen3 requires an explicit `head_dim`,
 retains the declared attention biases, and normalizes Q and K per head before RoPE.
@@ -35,6 +36,8 @@ these byte ranges intact and exports top-k routing with standard ONNX. The
 legacy per-expert layout and auxiliary router-logit outputs are not admitted.
 OLMo 2 normalizes each whole Q/K projection before splitting heads, and applies
 RMSNorm to both branch outputs before adding their residuals.
+Original OLMo uses weightless centered LayerNorm instead and applies optional
+Q/K/V clipping before RoPE.
 Projections retain Transformers' `[output, input]` rows even for square matrices;
 GGUF's adjacent-pair Q/K basis is not used. The model uses the same Mobius dense
 decoder as GGUF. It has `input_ids`, `position_ids` and append-only logical K/V

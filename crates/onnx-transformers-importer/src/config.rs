@@ -8,6 +8,7 @@ pub(crate) enum Architecture {
     Llama,
     Mistral,
     Mixtral,
+    Olmo,
     Olmo2,
     Qwen2,
     Qwen3,
@@ -20,6 +21,7 @@ impl Architecture {
             "llama" => Some(Self::Llama),
             "mistral" => Some(Self::Mistral),
             "mixtral" => Some(Self::Mixtral),
+            "olmo" => Some(Self::Olmo),
             "olmo2" => Some(Self::Olmo2),
             "qwen2" => Some(Self::Qwen2),
             "qwen3" => Some(Self::Qwen3),
@@ -33,6 +35,7 @@ impl Architecture {
             Self::Llama => "LlamaForCausalLM",
             Self::Mistral => "MistralForCausalLM",
             Self::Mixtral => "MixtralForCausalLM",
+            Self::Olmo => "OlmoForCausalLM",
             Self::Olmo2 => "Olmo2ForCausalLM",
             Self::Qwen2 => "Qwen2ForCausalLM",
             Self::Qwen3 => "Qwen3ForCausalLM",
@@ -56,7 +59,8 @@ pub(crate) struct Config {
     pub vocab_size: usize,
     pub max_position_embeddings: usize,
     hidden_act: String,
-    pub rms_norm_eps: f32,
+    rms_norm_eps: Option<f32>,
+    clip_qkv: Option<f32>,
     rope_theta: Option<f64>,
     rope_parameters: Option<RopeParameters>,
     rope_scaling: Option<IgnoredAny>,
@@ -121,7 +125,9 @@ pub(crate) struct Geometry {
     pub qkv_bias: bool,
     pub output_bias: bool,
     pub qk_norm: QkNorm,
-    pub post_norm: bool,
+    pub normalization: Normalization,
+    pub epsilon: f32,
+    pub qkv_clip: Option<f32>,
     pub mlp_bias: bool,
     pub layer_windows: Vec<Option<usize>>,
     pub gains: Gains,
@@ -132,6 +138,12 @@ pub(crate) enum QkNorm {
     None,
     PerHead,
     FullProjection,
+}
+
+pub(crate) enum Normalization {
+    PreRms,
+    PostRms,
+    PreLayerWithoutAffine,
 }
 
 pub(crate) struct Experts {
@@ -219,7 +231,10 @@ impl Config {
             Ok(width)
         };
         match architecture {
-            Architecture::Granite | Architecture::Llama | Architecture::Olmo2 => {
+            Architecture::Granite
+            | Architecture::Llama
+            | Architecture::Olmo
+            | Architecture::Olmo2 => {
                 ensure!(
                     self.use_sliding_window.is_none()
                         && self.sliding_window.is_none()
@@ -302,7 +317,9 @@ impl Config {
         );
         let all_attention_bias = self.attention_bias.unwrap_or(false);
         let (qkv_bias, output_bias, qk_norm) = match architecture {
-            Architecture::Granite => (all_attention_bias, all_attention_bias, QkNorm::None),
+            Architecture::Granite | Architecture::Olmo => {
+                (all_attention_bias, all_attention_bias, QkNorm::None)
+            }
             Architecture::Olmo2 => (
                 all_attention_bias,
                 all_attention_bias,
@@ -348,11 +365,35 @@ impl Config {
             "partial_rotary_factor {:?} is unsupported; use a full-head RoPE checkpoint",
             self.partial_rotary_factor
         );
-        ensure!(
-            self.rms_norm_eps.is_finite() && self.rms_norm_eps > 0.,
-            "rms_norm_eps={} must be finite and positive; restore the original normalization epsilon",
-            self.rms_norm_eps
-        );
+        let (normalization, epsilon) = if matches!(architecture, Architecture::Olmo) {
+            ensure!(
+                self.rms_norm_eps.is_none(),
+                "{class} uses non-affine LayerNorm with epsilon 1e-5; remove rms_norm_eps from the original OLMo profile"
+            );
+            (Normalization::PreLayerWithoutAffine, 1e-5)
+        } else {
+            let epsilon = self.rms_norm_eps.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "rms_norm_eps is missing for {class}; declare the original RMSNorm epsilon"
+                )
+            })?;
+            ensure!(
+                epsilon.is_finite() && epsilon > 0.,
+                "rms_norm_eps={epsilon} must be finite and positive; restore the original normalization epsilon"
+            );
+            let placement = if matches!(architecture, Architecture::Olmo2) {
+                Normalization::PostRms
+            } else {
+                Normalization::PreRms
+            };
+            (placement, epsilon)
+        };
+        if let Some(limit) = self.clip_qkv {
+            ensure!(
+                matches!(architecture, Architecture::Olmo) && limit.is_finite() && limit >= 0.,
+                "clip_qkv={limit} is supported only for OLMo with a finite, nonnegative bound; restore the original attention config"
+            );
+        }
         for (field, value) in [
             ("hidden_size", self.hidden_size),
             ("intermediate_size", self.intermediate_size),
@@ -431,7 +472,9 @@ impl Config {
             qkv_bias,
             output_bias,
             qk_norm,
-            post_norm: matches!(architecture, Architecture::Olmo2),
+            normalization,
+            epsilon,
+            qkv_clip: self.clip_qkv,
             mlp_bias: self.mlp_bias,
             layer_windows: self.layer_windows(architecture)?,
             gains: self.gains(architecture)?,
