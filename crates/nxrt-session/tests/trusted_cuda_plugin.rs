@@ -1533,7 +1533,7 @@ fn governed_cuda_plugin_lowers_legacy_reduce_mean() -> Result<(), Box<dyn std::e
     source.add_input(x);
     source.add_output(y);
     let input = Tensor::from_f32(&[2, 3], &[-6., -2., 2., 1., 2., 6.])?;
-    check_legacy_cuda_region_against_cpu(source, input, 0.0)
+    check_legacy_cuda_region_against_cpu(source, input, 0.0).map(|_| ())
 }
 
 #[test]
@@ -1552,26 +1552,44 @@ fn governed_cuda_plugin_lowers_legacy_non_last_axis_softmax()
     source.add_input(x);
     source.add_output(y);
     let input = Tensor::from_f32(&[2, 2, 2], &[0., 1., 2., 3., 3., 0., -1., 1.])?;
-    check_legacy_cuda_region_against_cpu(source, input, 1.0e-6)
+    let actual = check_legacy_cuda_region_against_cpu(source, input, 1.0e-6)?;
+    // Softmax-11 normalizes all four trailing elements together, not just
+    // the two elements along axis 1. Check independently of conversion.
+    for (actual, expected) in
+        actual[..4]
+            .iter()
+            .zip([0.032058604, 0.08714432, 0.23688282, 0.6439143])
+    {
+        assert!(
+            (actual - expected).abs() <= 1.0e-6,
+            "legacy first row: {actual} != {expected}"
+        );
+    }
+    Ok(())
 }
 
 fn check_legacy_cuda_region_against_cpu(
     source: Graph,
     input: Tensor,
     tolerance: f32,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition};
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::LeaseLedger;
 
     let opset = source.opset_import("");
     let ports = source.inputs().to_vec();
+    let output_shape = source.value(source.outputs()[0]).shape().to_vec();
     let mut cpu = InferenceSession::from_graph(source.clone())?;
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
     let session = governed_legacy_session(source, ledger.clone(), PluginDeviceGeometry::Static)?;
     assert!(session.execution_provider_fallback_report().is_none());
     assert_eq!(session.graph().opset_import(""), opset);
     assert_eq!(session.graph().inputs(), ports);
+    assert_eq!(
+        session.graph().value(session.graph().outputs()[0]).shape(),
+        output_shape
+    );
     assert!(session.graph().initializers().is_empty());
     assert_eq!(session.graph().num_nodes(), 1);
     assert!(
@@ -1596,8 +1614,8 @@ fn check_legacy_cuda_region_against_cpu(
         panic!("expected a single requested host result");
     };
     let expected = cpu.run(&[("x", &input)])?.remove(0);
-    let actual = Tensor::from_raw(DataType::Float32, expected.shape.clone(), bytes)?;
-    for (actual, expected) in actual.to_vec_f32().into_iter().zip(expected.to_vec_f32()) {
+    let actual = Tensor::from_raw(DataType::Float32, expected.shape.clone(), bytes)?.to_vec_f32();
+    for (actual, expected) in actual.iter().zip(expected.to_vec_f32()) {
         assert!(
             (actual - expected).abs() <= tolerance,
             "{actual} != {expected} within {tolerance}"
@@ -1611,7 +1629,7 @@ fn check_legacy_cuda_region_against_cpu(
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert_eq!(ledger.used(Tier::Device), 0);
-    Ok(())
+    Ok(actual)
 }
 
 fn governed_legacy_session(

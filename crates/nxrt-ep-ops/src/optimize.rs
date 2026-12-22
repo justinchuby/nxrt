@@ -326,6 +326,28 @@ mod tests {
         assert_eq!(literal.data, [2_i64, 3, 4].map(i64::to_le_bytes).concat());
         assert_eq!(source.opset_import(""), Some(11));
         assert!(source.initializers().is_empty());
+
+        let rows = source.intern_symbol("rows");
+        for value in [x, y] {
+            source.value_mut(value).set_shape(vec![
+                nxrt_ir::Dim::Symbolic(rows),
+                nxrt_ir::Dim::Static(3),
+                nxrt_ir::Dim::Static(4),
+            ]);
+        }
+        let symbolic = current_opset(&source, "shape proof test")
+            .unwrap()
+            .into_graph_with_static_shape_literals();
+        let restore = symbolic
+            .nodes()
+            .values()
+            .find(|node| node.op_type == "Reshape")
+            .unwrap();
+        let shape_input = restore.inputs()[1].unwrap();
+        assert!(!symbolic.initializers().contains_key(&shape_input));
+        let producer = symbolic.value(shape_input).producer().unwrap();
+        assert_eq!(symbolic.node(producer).op_type, "Shape");
+        assert_ne!(producer, authored);
     }
 
     #[test]
