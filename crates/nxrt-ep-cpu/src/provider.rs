@@ -696,6 +696,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         graph: &mut nxrt_ir::Graph,
         ctx: &nxrt_ir::graph_rewrite::PassContext,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
+        nxrt_ep_ops::optimize::require_current_opset(graph, self.name())?;
         nxrt_ep_ops::optimize::standard(graph, ctx, self)
     }
 

@@ -51,6 +51,14 @@ the full test matrix, doctests, wheel and release packaging, including
 vendored notice staging. Bazel builds Python extension libraries against the
 workspace stable ABI. The CLI and engine tests use checked-in tiny models.
 
+The modern GGUF architecture fixtures generate their own tiny models and run
+prefill and decode on the native CPU backend. The target is opt-in and excluded
+from `bazelisk test //...`. To run just the DeepSeek MLA fixture:
+
+```sh
+bazelisk test //:onnx-gguf-importer-modern-architectures --test_arg=--exact --test_arg=deepseek2_mla_direct_and_lowrank_split_kv_b_execute
+```
+
 ## Windows
 
 Use a short checkout path such as `C:\src\nxrt`. Enable Developer Mode for

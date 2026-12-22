@@ -18,8 +18,7 @@ use std::os::raw::c_void;
 use crate::engine::{MlxError, NodeDesc, Src, TensorRef, TranslationContext, mlx_dtype_from_onnx};
 use crate::mlx::{Array, VectorArray};
 use crate::registry::{
-    ClaimResult, K_ANY_OPSET, NodeView, OpRegistration, OpRegistry, is_mlx_cpu_float, is_mlx_float,
-    is_movable,
+    ClaimResult, NodeView, OpRegistration, OpRegistry, is_mlx_cpu_float, is_mlx_float, is_movable,
 };
 use crate::sys::mlx;
 use crate::sys::ort;
@@ -923,31 +922,15 @@ fn grid_sample_claim(node: &NodeView) -> ClaimResult {
         x.shape,
         g.shape
     );
+    let mode = node.string_attr("mode", "linear");
     require!(
-        node.since_version() >= 20 || x.shape.len() == 4,
-        "opset 16 GridSample only defines 2D sampling"
-    );
-    let legacy = node.since_version() < 20;
-    let mode = node.string_attr("mode", if legacy { "bilinear" } else { "linear" });
-    require!(
-        mode == "nearest"
-            || if legacy {
-                mode == "bilinear" || mode == "bicubic"
-            } else {
-                mode == "linear" || mode == "cubic"
-            },
+        mode == "nearest" || { mode == "linear" || mode == "cubic" },
         "invalid GridSample mode {mode:?} for schema {}",
         node.since_version()
     );
     require!(
         mode == "nearest" || is_mlx_cpu_float(x.dtype),
         "non-floating linear/cubic interpolation has no agreed intermediate/cast contract"
-    );
-    require!(
-        node.since_version() >= 22
-            || (x.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
-                && g.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16),
-        "bfloat16 GridSample requires opset 22"
     );
     let padding = node.string_attr("padding_mode", "zeros");
     require!(
@@ -1618,11 +1601,7 @@ impl RoiAlignParams {
                 .strings
                 .get("coordinate_transformation_mode")
                 .map(String::as_str)
-                .unwrap_or(if n.since_version < 16 {
-                    "output_half_pixel"
-                } else {
-                    "half_pixel"
-                })
+                .unwrap_or("half_pixel")
                 == "half_pixel",
             max: n.strings.get("mode").is_some_and(|mode| mode == "max"),
         };
@@ -2140,11 +2119,7 @@ fn roi_align_claim(node: &NodeView) -> ClaimResult {
         _ => deny!("missing tensor type/shape info on an input or the output"),
     };
     require!(
-        is_mlx_cpu_float(x.dtype)
-            && out.dtype == x.dtype
-            && r.dtype == x.dtype
-            && (x.dtype != 16 || node.since_version() >= 22)
-            && b.dtype == 7,
+        is_mlx_cpu_float(x.dtype) && out.dtype == x.dtype && r.dtype == x.dtype && b.dtype == 7,
         "X/rois/output must share float16/float32/float64 (bfloat16 since opset 22), batch_indices must be int64; got {} / {} / {} -> {}",
         crate::registry::ort_dtype_name(x.dtype),
         crate::registry::ort_dtype_name(r.dtype),
@@ -2209,17 +2184,9 @@ fn roi_align_claim(node: &NodeView) -> ClaimResult {
         .is_some_and(|size| size <= i32::MAX as i64),
         "output grid and sampling ratio product must fit int32"
     );
-    let ctm = node.string_attr(
-        "coordinate_transformation_mode",
-        if node.since_version() < 16 {
-            "output_half_pixel"
-        } else {
-            "half_pixel"
-        },
-    );
+    let ctm = node.string_attr("coordinate_transformation_mode", "half_pixel");
     require!(
-        (ctm == "half_pixel" || ctm == "output_half_pixel")
-            && (node.since_version() >= 16 || ctm == "output_half_pixel"),
+        ctm == "half_pixel" || ctm == "output_half_pixel",
         "coordinate_transformation_mode must be \"half_pixel\" or \"output_half_pixel\", got {ctm:?}"
     );
     require!(
@@ -2799,10 +2766,8 @@ fn shapeless(
 ) {
     registry.register_shapeless(OpRegistration {
         semantic_state: crate::registry::SemanticState::Unknown,
-        domain: "",
+        domain: crate::registry::OpDomain::Onnx,
         op_type,
-        min_opset: K_ANY_OPSET,
-        max_opset: K_ANY_OPSET,
         handler,
         claim,
     });
@@ -2818,10 +2783,8 @@ fn shape_keyed(
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type,
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler,
             claim,
         },
@@ -2833,10 +2796,8 @@ pub fn register_vision(registry: &mut OpRegistry) {
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "GridSample",
-            min_opset: 16,
-            max_opset: K_ANY_OPSET,
             handler: grid_sample_op,
             claim: grid_sample_claim,
         },
@@ -2845,10 +2806,8 @@ pub fn register_vision(registry: &mut OpRegistry) {
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "AffineGrid",
-            min_opset: 20,
-            max_opset: K_ANY_OPSET,
             handler: affine_grid_op,
             claim: affine_grid_claim,
         },
@@ -2864,10 +2823,8 @@ pub fn register_vision(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "RoiAlign",
-            min_opset: 10,
-            max_opset: K_ANY_OPSET,
             handler: roi_align_op,
             claim: roi_align_claim,
         },
@@ -2951,7 +2908,7 @@ mod roi_align_tests {
             NodeDesc::new(
                 "RoiAlign".into(),
                 "".into(),
-                22,
+                29,
                 CompileShapeSafety::EagerOnly {
                     reason: "unit test",
                 },

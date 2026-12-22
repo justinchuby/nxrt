@@ -2,7 +2,7 @@
 
 use super::host_scan::{layout as host_layout, read_live};
 use crate::engine::{MlxError, NodeDesc, TranslationContext, dim_i32};
-use crate::registry::{ClaimResult, K_ANY_OPSET, NodeView, OpRegistration, OpRegistry, is_movable};
+use crate::registry::{ClaimResult, NodeView, OpRegistration, OpRegistry, is_movable};
 use crate::sys::{mlx, ort};
 use crate::{deny, require};
 
@@ -87,10 +87,6 @@ fn nonzero_claim(node: &NodeView) -> ClaimResult {
         "NonZero: complex/string forms remain unimplemented; expected real numeric or bool input"
     );
     require!(
-        node.since_version() >= 13 || input.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
-        "NonZero: bfloat16 requires schema 13"
-    );
-    require!(
         output.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
         "NonZero requires int64 output"
     );
@@ -101,10 +97,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_eager(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "NonZero",
-            min_opset: 9,
-            max_opset: K_ANY_OPSET,
             handler: nonzero_op,
             claim: nonzero_claim,
         },
@@ -188,7 +182,7 @@ mod tests {
         let mut node = NodeDesc::new(
             "NonZero".into(),
             "".into(),
-            13,
+            29,
             CompileShapeSafety::EagerOnly {
                 reason: "host scan with data-dependent cardinality",
             },

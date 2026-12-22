@@ -29,6 +29,17 @@ pub enum OptimizerError {
     /// A fusion could not be applied safely (e.g. malformed match).
     #[error("fusion '{0}' could not be applied")]
     Fusion(String),
+
+    /// A provider could not establish a rewrite it needs to execute the graph.
+    /// This is independent of the caller's limits on optional rewrites.
+    #[error(
+        "provider '{provider}' requires {requirement}, but preparing the graph failed: {source}"
+    )]
+    RequiredRewrite {
+        provider: String,
+        requirement: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 }
 
 impl From<Vec<GraphError>> for OptimizerError {
@@ -59,6 +70,7 @@ enum RewriteLimit {
     Unrestricted,
     PreserveOpsets,
     FoldingOnly,
+    RequiredOnly,
 }
 
 /// Shared, read-only context threaded through every pass.
@@ -143,12 +155,27 @@ impl PassContext {
     /// This also pins versions regardless of the order of caller constraints.
     #[must_use]
     pub fn with_folding_only(mut self) -> Self {
-        self.limit = RewriteLimit::FoldingOnly;
+        if self.limit != RewriteLimit::RequiredOnly {
+            self.limit = RewriteLimit::FoldingOnly;
+        }
         self
     }
 
     pub fn folding_only(&self) -> bool {
         self.limit == RewriteLimit::FoldingOnly
+    }
+
+    /// Forbid every optional rewrite, including folding and version changes.
+    /// A provider still applies the rewrites it needs to execute the graph.
+    /// This also pins versions regardless of the order of caller constraints.
+    #[must_use]
+    pub fn with_required_only(mut self) -> Self {
+        self.limit = RewriteLimit::RequiredOnly;
+        self
+    }
+
+    pub fn required_only(&self) -> bool {
+        self.limit == RewriteLimit::RequiredOnly
     }
 
     /// Attach the resolver that exposes inline or externally mapped initializer

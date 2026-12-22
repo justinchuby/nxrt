@@ -20,7 +20,7 @@ libloading.workspace = true
 mldrift-sys = { package = "nxrt-mldrift-sys", path = "../nxrt-mldrift-sys" }
 rustfft.workspace = true
 nxrt-ep-api.workspace = true
-nxrt-ep-ops = { workspace = true, features = ["image-decoder"] }
+nxrt-ep-ops = { workspace = true, features = ["image-decoder", "onnx-passes"] }
 nxrt-ir.workspace = true
 nxrt-memory-api.workspace = true
 nxrt-memory-governor.workspace = true

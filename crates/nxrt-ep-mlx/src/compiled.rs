@@ -926,14 +926,12 @@ fn host_int_tensor(
                 return Ok(None);
             };
             let rank = shape.len() as i64;
-            let axes = if node.since_version >= 13 {
+            let axes = {
                 match input(1)? {
                     Some((axes, _)) => Some(axes),
                     None if node.inputs.get(1).is_none_or(|t| t.name.is_empty()) => None,
                     None => return Ok(None),
                 }
-            } else {
-                node.int_arrays.get("axes").cloned()
             };
             let axes: Vec<usize> = match axes {
                 Some(axes) if !axes.is_empty() => {
@@ -3278,7 +3276,7 @@ mod shape_inference_tests {
         let mut node = NodeDesc::new(
             op_type.to_string(),
             String::new(),
-            14,
+            29,
             CompileShapeSafety::ShapeKeyedOnly { reason },
         );
         node.inputs = vec![input("data", Src::CtxInput), input("axis", axis_source)];
@@ -3290,7 +3288,7 @@ mod shape_inference_tests {
         let mut node = NodeDesc::new(
             "Attention".to_string(),
             String::new(),
-            23,
+            29,
             CompileShapeSafety::Shapeless,
         );
         node.inputs = ["q", "k", "v", "mask"]
@@ -3341,7 +3339,7 @@ mod shape_inference_tests {
             NodeDesc::new(
                 "CumSum".to_string(),
                 String::new(),
-                14,
+                29,
                 CompileShapeSafety::ShapeKeyedOnly {
                     reason: crate::registry::MLX_SCAN_SHAPE_REASON,
                 },
@@ -3349,7 +3347,7 @@ mod shape_inference_tests {
             NodeDesc::new(
                 "CumProd".to_string(),
                 String::new(),
-                26,
+                29,
                 CompileShapeSafety::ShapeKeyedOnly {
                     reason: crate::registry::MLX_SCAN_SHAPE_REASON,
                 },
@@ -3357,7 +3355,7 @@ mod shape_inference_tests {
             NodeDesc::new(
                 "Slice".to_string(),
                 String::new(),
-                14,
+                29,
                 CompileShapeSafety::ShapeKeyedOnly {
                     reason: crate::registry::MLX_SLICE_SHAPE_REASON,
                 },
@@ -3385,7 +3383,7 @@ mod shape_inference_tests {
             node_compile_shape_safety(&NodeDesc::new(
                 "Add".to_string(),
                 String::new(),
-                14,
+                29,
                 CompileShapeSafety::Shapeless,
             ))
             .allows_shapeless()
@@ -3394,7 +3392,7 @@ mod shape_inference_tests {
             &[NodeDesc::new(
                 "CumSum".to_string(),
                 String::new(),
-                14,
+                29,
                 CompileShapeSafety::ShapeKeyedOnly {
                     reason: crate::registry::MLX_SCAN_SHAPE_REASON,
                 },
@@ -3405,7 +3403,7 @@ mod shape_inference_tests {
             &[NodeDesc::new(
                 "CumSum".to_string(),
                 String::new(),
-                14,
+                29,
                 CompileShapeSafety::ShapeKeyedOnly {
                     reason: crate::registry::MLX_SCAN_SHAPE_REASON,
                 },
@@ -3432,7 +3430,7 @@ mod shape_inference_tests {
         let mut node = NodeDesc::new(
             "ConstantOfShape".to_string(),
             String::new(),
-            23,
+            29,
             CompileShapeSafety::ShapeKeyedOnly {
                 reason: "runtime fill shape requires shape/value guards",
             },
@@ -3458,7 +3456,7 @@ mod shape_inference_tests {
         let mut node = NodeDesc::new(
             "AffineGrid".to_string(),
             String::new(),
-            20,
+            29,
             CompileShapeSafety::ShapeKeyedOnly {
                 reason: "host-generated homogeneous grid",
             },
@@ -3488,7 +3486,7 @@ mod shape_inference_tests {
         let mut node = NodeDesc::new(
             "MaxUnpool".to_string(),
             String::new(),
-            22,
+            29,
             CompileShapeSafety::ShapeKeyedOnly {
                 reason: "host-validated indices and output shape",
             },
@@ -3515,7 +3513,7 @@ mod shape_inference_tests {
         let mut node = NodeDesc::new(
             "Col2Im".to_string(),
             String::new(),
-            18,
+            29,
             CompileShapeSafety::ShapeKeyedOnly {
                 reason: "host-read image and block shapes",
             },
@@ -3541,7 +3539,7 @@ mod shape_inference_tests {
         let mut node = NodeDesc::new(
             "TensorScatter".to_string(),
             String::new(),
-            24,
+            29,
             CompileShapeSafety::ShapeKeyedOnly {
                 reason: crate::registry::MLX_SLICE_SHAPE_REASON,
             },
@@ -3611,7 +3609,7 @@ mod shape_inference_tests {
             let mut node = NodeDesc::new(
                 op.to_string(),
                 String::new(),
-                20,
+                29,
                 CompileShapeSafety::ShapeKeyedOnly {
                     reason: "host-read signal controls",
                 },
@@ -3641,7 +3639,7 @@ mod shape_inference_tests {
         let mut mel = NodeDesc::new(
             "MelWeightMatrix".to_string(),
             String::new(),
-            17,
+            29,
             CompileShapeSafety::ShapeKeyedOnly {
                 reason: "host-computed weights",
             },
@@ -3698,7 +3696,7 @@ mod shape_inference_tests {
         let mut reshape = NodeDesc::new(
             "Reshape".to_string(),
             String::new(),
-            14,
+            29,
             CompileShapeSafety::Shapeless,
         );
         reshape.inputs = vec![input("data", Src::CtxInput), input("shape", Src::CtxInput)];
@@ -3733,7 +3731,7 @@ mod shape_inference_tests {
             let mut parameterized = NodeDesc::new(
                 op.to_string(),
                 String::new(),
-                14,
+                29,
                 CompileShapeSafety::Shapeless,
             );
             parameterized.inputs = vec![
@@ -3760,7 +3758,7 @@ mod shape_inference_tests {
             let mut node = NodeDesc::new(
                 op.to_string(),
                 String::new(),
-                22,
+                29,
                 CompileShapeSafety::ShapeKeyedOnly {
                     reason: crate::registry::MLX_SLICE_SHAPE_REASON,
                 },
