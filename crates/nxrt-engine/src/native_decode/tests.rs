@@ -741,6 +741,8 @@ fn dflash_accepted_prefix_rewind_keeps_packed_and_half_append_rows() -> anyhow::
         assert!(!session.supports_dflash2_target());
         session.declare_target_verification(nxrt_metadata::TargetVerification::PrefixEquivalent)?;
         assert!(session.supports_dflash2_target());
+        let scope = session.fixture_state_scope(8)?;
+        session.bind_semantic_payload_scope(scope)?;
         Ok(session)
     };
 
