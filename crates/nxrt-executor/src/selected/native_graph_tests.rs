@@ -469,6 +469,106 @@ fn selected_host_regions_decline_stateful_nested_bodies() {
 }
 
 #[test]
+fn selected_host_regions_decline_internal_optional_with_invalid_arity() {
+    use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
+
+    let weights = Arc::new(WeightStore::new());
+    let cpu = provider(weights.clone());
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, present, y] = ["x", "present", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Bool, static_shape([])));
+    graph.add_input(x);
+    graph.add_output(y);
+    let malformed = graph.insert_node(Node::new(
+        NodeId(0),
+        "OptionalHasElement",
+        vec![Some(x), Some(x)],
+        vec![present],
+    ));
+    graph.insert_node(Node::new(NodeId(0), "Not", vec![Some(present)], vec![y]));
+    let compiler = NativeGraphCompiler::new(weights, Default::default());
+    let leaf = cpu.fork_for_native_execution().unwrap();
+    let offers = compiler
+        .claim_host_regions(
+            &graph,
+            leaf.as_ref(),
+            &[],
+            TensorBodyOutputStorage::KernelOwned,
+        )
+        .unwrap();
+    assert!(
+        offers
+            .iter()
+            .all(|offer| !offer.node_ids.contains(&malformed))
+    );
+}
+
+#[test]
+fn selected_host_regions_decline_malformed_or_string_sequence_temporaries() {
+    use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
+
+    let weights = Arc::new(WeightStore::new());
+    let cpu = provider(weights.clone());
+    let compiler = NativeGraphCompiler::new(weights, Default::default());
+    for (malformed, expected) in [
+        (true, "one named output"),
+        (false, "string tensor elements"),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let seq = graph.create_named_value("temporary", DataType::Undefined, vec![]);
+        let result = graph.create_named_value("result", DataType::Int64, static_shape([]));
+        graph.add_output(result);
+        let mut empty = Node::new(NodeId(0), "SequenceEmpty", vec![], vec![seq]);
+        let nodes = if malformed {
+            let empty = graph.insert_node(empty);
+            let malformed = graph.insert_node(
+                Node::new(NodeId(0), "SequenceLength", vec![Some(seq)], vec![])
+                    .with_outputs(vec![None]),
+            );
+            let len = graph.insert_node(Node::new(
+                NodeId(0),
+                "SequenceLength",
+                vec![Some(seq)],
+                vec![result],
+            ));
+            vec![empty, malformed, len]
+        } else {
+            empty.attributes.insert(
+                "dtype".into(),
+                Attribute::Int(i64::from(DataType::String.to_onnx())),
+            );
+            let empty = graph.insert_node(empty);
+            let len = graph.insert_node(Node::new(
+                NodeId(0),
+                "SequenceLength",
+                vec![Some(seq)],
+                vec![result],
+            ));
+            vec![empty, len]
+        };
+        let Err(error) = compiler.compile_host_region(
+            TensorBodyRequest {
+                initializer_resolver: None,
+                execution_resources: None,
+                output_storage: TensorBodyOutputStorage::KernelOwned,
+                scope: GraphKernelScope::Unscoped,
+                graph: &graph,
+                nodes: &nodes,
+                inputs: &[],
+                outputs: graph.outputs(),
+            },
+            cpu.fork_for_native_execution().unwrap(),
+            &nxrt_ir::graph_rewrite::PassContext::new(),
+        ) else {
+            panic!("managed body must fail its tensor and signature admission checks");
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[test]
 fn selected_host_regions_decline_packed_child_captures() {
     use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
 
