@@ -173,9 +173,19 @@ pub struct Linear {
     weight: Parameter,
     bias: Option<Parameter>,
     dtype: DataType,
+    orientation: WeightOrientation,
 }
 impl Linear {
     pub fn new(weight: Parameter, bias: Option<Parameter>, dtype: DataType) -> Result<Self> {
+        Self::with_orientation(weight, bias, dtype, WeightOrientation::OutputInput)
+    }
+
+    pub(crate) fn with_orientation(
+        weight: Parameter,
+        bias: Option<Parameter>,
+        dtype: DataType,
+        orientation: WeightOrientation,
+    ) -> Result<Self> {
         compute_dtype(dtype)?;
         weight.validate_geometry()?;
         if let Some(bias) = &bias {
@@ -184,19 +194,27 @@ impl Linear {
         let shape = &weight.binding().logical_shape;
         if shape.len() != 2 || shape.contains(&0) {
             return Err(invalid(format!(
-                "linear weight {:?} has actual logical shape {shape:?}; expected positive [output,input] dimensions; correct the original projection geometry",
-                weight.binding().name
+                "linear weight {:?} has actual logical shape {shape:?}; expected positive rank-two dimensions in {orientation:?} order; correct the original projection geometry",
+                weight.binding().name,
             )));
         }
+        if orientation == WeightOrientation::InputOutput && weight.binding().packed_format.is_some()
+        {
+            return Err(invalid(format!(
+                "linear weight {:?} cannot use input-major axes with packed storage; supply an unpacked original matrix",
+                weight.binding().name,
+            )));
+        }
+        let output = shape[Self::output_axis(orientation)];
         if let Some(bias) = &bias
-            && bias.binding().logical_shape != [shape[0]]
+            && bias.binding().logical_shape != [output]
         {
             return Err(invalid(format!(
                 "linear weight {:?} has actual logical shape {shape:?}, but bias {:?} has actual logical shape {:?}; expected one bias value per projection output feature, shape [{}]; supply the original bias matching this weight's output width",
                 weight.binding().name,
                 bias.binding().name,
                 bias.binding().logical_shape,
-                shape[0]
+                output
             )));
         }
         Ok(Self {
@@ -205,6 +223,7 @@ impl Linear {
             weight,
             bias,
             dtype,
+            orientation,
         })
     }
     /// Multiply the projection output by a single-element tensor before the bias.
@@ -242,10 +261,16 @@ impl Linear {
         op.onnx("Clip", &[(&x).into(), (&lo).into(), (&hi).into()], &[])
     }
     pub fn input_width(&self) -> usize {
-        self.weight.binding().logical_shape[1]
+        self.weight.binding().logical_shape[1 - Self::output_axis(self.orientation)]
     }
     pub fn output_width(&self) -> usize {
-        self.weight.binding().logical_shape[0]
+        self.weight.binding().logical_shape[Self::output_axis(self.orientation)]
+    }
+    fn output_axis(orientation: WeightOrientation) -> usize {
+        match orientation {
+            WeightOrientation::OutputInput => 0,
+            WeightOrientation::InputOutput => 1,
+        }
     }
 }
 impl Module for Linear {
@@ -264,16 +289,9 @@ impl Module for Linear {
             .map(|bias| read_parameter(op, bias, self.dtype))
             .transpose()?;
         let output = match &self.output_scale {
-            None => functional::linear(
-                op,
-                &input,
-                &weight,
-                bias.as_ref(),
-                WeightOrientation::OutputInput,
-            )?,
+            None => functional::linear(op, &input, &weight, bias.as_ref(), self.orientation)?,
             Some(scale) => {
-                let projection =
-                    functional::linear(op, &input, &weight, None, WeightOrientation::OutputInput)?;
+                let projection = functional::linear(op, &input, &weight, None, self.orientation)?;
                 let scale = read_parameter(op, scale, self.dtype)?;
                 let scaled = op.mul(&projection, &scale)?;
                 match &bias {

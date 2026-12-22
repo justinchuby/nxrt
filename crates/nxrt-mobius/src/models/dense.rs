@@ -7,6 +7,7 @@ use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::{LinearWeights, TensorBinding},
+    functional::WeightOrientation,
     nn::{
         self, Activation, ChunkedAttentionMask, ExpertActivation, ExpertGateUp, ExpertGroupRouting,
         ExpertLinear, ExpertWeightPlacement, GatedMlp, LayerNorm, Linear, Mlp, Projection3,
@@ -230,6 +231,8 @@ pub enum EmbeddingNormalization {
 #[derive(Clone, Debug, Default)]
 pub struct DenseModelExtensions {
     pub embedding_norm: Option<EmbeddingNormalization>,
+    /// Original unpacked projections stored as `[input,output]`, even when square.
+    pub input_major_projections: BTreeSet<String>,
     /// Round only the embedding multiplier to the original embedding dtype before Float32 compute.
     pub round_embedding_gain_to_storage: bool,
     /// Epsilon of the attention and feed-forward post-sublayer norms when it
@@ -569,43 +572,13 @@ pub struct ResolvedDenseModel {
     final_softcap: Option<f32>,
     weights: DenseWeights,
     tensors: BTreeMap<String, TensorBinding>,
+    input_major_projections: BTreeSet<String>,
 }
 fn shape<'a>(tensors: &'a BTreeMap<String, TensorBinding>, key: &str) -> Result<&'a [usize]> {
     tensors
         .get(key)
         .map(|t| t.logical_shape.as_slice())
         .ok_or_else(|| invalid(key, "required semantic tensor role has no source binding"))
-}
-fn linear_shape(
-    tensors: &BTreeMap<String, TensorBinding>,
-    linear: &LinearWeights,
-    used: &mut BTreeSet<String>,
-) -> Result<(usize, usize)> {
-    let dims = shape(tensors, &linear.weight)?;
-    require(
-        &linear.weight,
-        dims.len() == 2,
-        "projection must be a rank-two matrix",
-    )?;
-    used.insert(linear.weight.clone());
-    if let Some(bias) = &linear.bias {
-        require(
-            bias,
-            shape(tensors, bias)? == [dims[0]],
-            "bias must have one value for each projection output feature",
-        )?;
-        used.insert(bias.clone());
-    }
-    if let Some(scale) = &linear.scale {
-        output_scale_parameter(tensors, linear, scale)?;
-        require(
-            scale,
-            shape(tensors, scale)?.iter().product::<usize>() == 1,
-            "projection output scale must hold exactly one value",
-        )?;
-        used.insert(scale.clone());
-    }
-    Ok((dims[0], dims[1]))
 }
 pub(crate) fn source_parameter(
     tensors: &BTreeMap<String, TensorBinding>,
@@ -627,21 +600,37 @@ pub(crate) fn source_affine(
     role: &LinearWeights,
     used: &mut BTreeSet<String>,
 ) -> Result<Linear> {
-    let mut linear = Linear::new(
+    bind_affine(tensors, role, WeightOrientation::OutputInput, used)
+}
+
+fn bind_affine(
+    tensors: &BTreeMap<String, TensorBinding>,
+    role: &LinearWeights,
+    orientation: WeightOrientation,
+    used: &mut BTreeSet<String>,
+) -> Result<Linear> {
+    let linear = build_affine(tensors, role, orientation)?;
+    used.insert(role.weight.clone());
+    used.extend(role.bias.iter().chain(&role.scale).cloned());
+    Ok(linear)
+}
+
+fn build_affine(
+    tensors: &BTreeMap<String, TensorBinding>,
+    role: &LinearWeights,
+    orientation: WeightOrientation,
+) -> Result<Linear> {
+    let mut linear = Linear::with_orientation(
         source_parameter(tensors, &role.weight)?,
         role.bias
             .as_ref()
             .map(|name| source_parameter(tensors, name))
             .transpose()?,
         DataType::Float32,
+        orientation,
     )?;
     if let Some(scale) = &role.scale {
         linear = linear.with_output_scale(output_scale_parameter(tensors, role, scale)?)?;
-        used.insert(scale.clone());
-    }
-    used.insert(role.weight.clone());
-    if let Some(bias) = &role.bias {
-        used.insert(bias.clone());
     }
     Ok(linear)
 }
@@ -689,18 +678,29 @@ pub fn source_projection(
     weights: &QkvWeights,
     used: &mut BTreeSet<String>,
 ) -> Result<Projection3> {
+    source_projection_with(tensors, weights, used, |w, used| {
+        source_affine(tensors, w, used)
+    })
+}
+
+fn source_projection_with(
+    tensors: &BTreeMap<String, TensorBinding>,
+    weights: &QkvWeights,
+    used: &mut BTreeSet<String>,
+    mut affine: impl FnMut(&LinearWeights, &mut BTreeSet<String>) -> Result<Linear>,
+) -> Result<Projection3> {
     match weights {
         QkvWeights::Separate { query, key, value } => Projection3::separate(
-            source_affine(tensors, query, used)?,
-            source_affine(tensors, key, used)?,
-            source_affine(tensors, value, used)?,
+            affine(query, used)?,
+            affine(key, used)?,
+            affine(value, used)?,
         ),
         QkvWeights::Fused {
             projection,
             widths,
             output_biases,
         } => {
-            let projection = source_affine(tensors, projection, used)?;
+            let projection = affine(projection, used)?;
             let biases = match output_biases {
                 None => None,
                 Some([query, key, value]) => {
@@ -724,10 +724,23 @@ pub(crate) fn feed_forward(
     hidden: usize,
     used: &mut BTreeSet<String>,
 ) -> Result<(FeedForwardModule, usize)> {
+    feed_forward_with(tensors, role, activation, hidden, used, |w, used| {
+        source_affine(tensors, w, used)
+    })
+}
+
+fn feed_forward_with(
+    tensors: &BTreeMap<String, TensorBinding>,
+    role: &FeedForwardWeights,
+    activation: Activation,
+    hidden: usize,
+    used: &mut BTreeSet<String>,
+    mut affine: impl FnMut(&LinearWeights, &mut BTreeSet<String>) -> Result<Linear>,
+) -> Result<(FeedForwardModule, usize)> {
     match role {
         FeedForwardWeights::Plain { up, down } => {
-            let up = source_affine(tensors, up, used)?;
-            let down = source_affine(tensors, down, used)?;
+            let up = affine(up, used)?;
+            let down = affine(down, used)?;
             require(
                 "plain MLP residual",
                 up.input_width() == hidden && down.output_width() == hidden,
@@ -740,16 +753,15 @@ pub(crate) fn feed_forward(
             ))
         }
         FeedForwardWeights::Gated { gate_up, down } => {
-            let down = source_affine(tensors, down, used)?;
+            let down = affine(down, used)?;
             let width = down.input_width();
             let pair = match gate_up {
-                GateUpWeights::Separate { gate, up } => crate::nn::ProjectionPair::separate(
-                    source_affine(tensors, gate, used)?,
-                    source_affine(tensors, up, used)?,
-                )?,
+                GateUpWeights::Separate { gate, up } => {
+                    crate::nn::ProjectionPair::separate(affine(gate, used)?, affine(up, used)?)?
+                }
                 GateUpWeights::Concatenated { projection } => {
                     crate::nn::ProjectionPair::concatenated(
-                        source_affine(tensors, projection, used)?,
+                        affine(projection, used)?,
                         [width, width],
                     )?
                 }
@@ -770,16 +782,15 @@ pub(crate) fn feed_forward(
             sub_norm_epsilon,
             down,
         } => {
-            let down = source_affine(tensors, down, used)?;
+            let down = affine(down, used)?;
             let width = down.input_width();
             let pair = match gate_up {
-                GateUpWeights::Separate { gate, up } => crate::nn::ProjectionPair::separate(
-                    source_affine(tensors, gate, used)?,
-                    source_affine(tensors, up, used)?,
-                )?,
+                GateUpWeights::Separate { gate, up } => {
+                    crate::nn::ProjectionPair::separate(affine(gate, used)?, affine(up, used)?)?
+                }
                 GateUpWeights::Concatenated { projection } => {
                     crate::nn::ProjectionPair::concatenated(
-                        source_affine(tensors, projection, used)?,
+                        affine(projection, used)?,
                         [width, width],
                     )?
                 }
@@ -803,7 +814,7 @@ pub(crate) fn feed_forward(
             ))
         }
         FeedForwardWeights::Routed(weights) => {
-            let router = source_affine(tensors, &weights.router, used)?;
+            let router = affine(&weights.router, used)?;
             let gate = ExpertLinear::new(source_parameter(tensors, &weights.gate)?)?;
             let up = ExpertLinear::new(source_parameter(tensors, &weights.up)?)?;
             let down = ExpertLinear::new(source_parameter(tensors, &weights.down)?)?;
@@ -831,7 +842,7 @@ pub(crate) fn feed_forward(
             Ok((FeedForwardModule::Routed(Box::new(module)), width))
         }
         FeedForwardWeights::RoutedCustom(weights) => {
-            let router = source_affine(tensors, &weights.router, used)?;
+            let router = affine(&weights.router, used)?;
             let up_bias = weights
                 .up_bias
                 .as_deref()
@@ -893,12 +904,12 @@ pub(crate) fn feed_forward(
             let latent_down = weights
                 .latent_down
                 .as_ref()
-                .map(|w| source_affine(tensors, w, used))
+                .map(|w| affine(w, used))
                 .transpose()?;
             let latent_up = weights
                 .latent_up
                 .as_ref()
-                .map(|w| source_affine(tensors, w, used))
+                .map(|w| affine(w, used))
                 .transpose()?;
             let routed = RoutedMlp::with_full_options(
                 router,
@@ -914,10 +925,10 @@ pub(crate) fn feed_forward(
                 latent_up,
             )?;
             if let Some(shared) = &weights.shared {
-                let shared_up = source_affine(tensors, &shared.up, used)?;
-                let shared_down = source_affine(tensors, &shared.down, used)?;
+                let shared_up = affine(&shared.up, used)?;
+                let shared_down = affine(&shared.down, used)?;
                 let shared_gated = if let Some(shared_gate) = &shared.gate {
-                    let shared_gate = source_affine(tensors, shared_gate, used)?;
+                    let shared_gate = affine(shared_gate, used)?;
                     let pair = crate::nn::ProjectionPair::separate(shared_gate, shared_up)?;
                     Some(GatedMlp::with_options(
                         pair,
@@ -953,8 +964,8 @@ pub(crate) fn feed_forward(
                         RoutedWithShared::ungated(routed, gated, DataType::Float32)?
                     }
                 } else {
-                    let shared_up = source_affine(tensors, &shared.up, used)?;
-                    let shared_down = source_affine(tensors, &shared.down, used)?;
+                    let shared_up = affine(&shared.up, used)?;
+                    let shared_down = affine(&shared.down, used)?;
                     let plain = Mlp::new(shared_up, shared_down, shared.activation)?;
                     RoutedWithShared::ungated_plain(routed, plain, DataType::Float32)?
                 };
@@ -972,8 +983,8 @@ pub(crate) fn feed_forward(
             beta,
             eps,
         } => {
-            let up = source_affine(tensors, up, used)?;
-            let down = source_affine(tensors, down, used)?;
+            let up = affine(up, used)?;
+            let down = affine(down, used)?;
             require(
                 "xIELU MLP residual",
                 up.input_width() == hidden && down.output_width() == hidden,
@@ -1268,7 +1279,17 @@ pub fn resolve_with_model_extensions(
         post_norm_epsilon.is_finite() && post_norm_epsilon > 0.0,
         &format!("expected a finite positive epsilon, got {post_norm_epsilon}"),
     )?;
-    let (output_vocab, output_width) = linear_shape(&def.tensors, &def.weights.output, &mut used)?;
+    let input_major_projections = model_extensions.input_major_projections;
+    let mut used_input_major = BTreeSet::new();
+    let mut bind_projection = |role: &LinearWeights, used: &mut BTreeSet<String>| {
+        let orientation = weight_orientation(&input_major_projections, role);
+        if orientation == WeightOrientation::InputOutput {
+            used_input_major.insert(role.weight.clone());
+        }
+        bind_affine(&def.tensors, role, orientation, used)
+    };
+    let output = bind_projection(&def.weights.output, &mut used)?;
+    let (output_vocab, output_width) = (output.output_width(), output.input_width());
     require(
         "output projection",
         output_width == def.hidden && output_vocab <= input_vocab,
@@ -1292,12 +1313,13 @@ pub fn resolve_with_model_extensions(
                         &mut used,
                     )?;
                 }
-                let (mlp, width) = feed_forward(
+                let (mlp, width) = feed_forward_with(
                     &def.tensors,
                     &weights,
                     def.activation,
                     def.hidden,
                     &mut used,
+                    &mut bind_projection,
                 )?;
                 require(
                     "declared feed forward",
@@ -1343,7 +1365,8 @@ pub fn resolve_with_model_extensions(
                     qh > 0 && kh > 0 && qh % kh == 0,
                     "query/KV heads must be positive and integrally grouped",
                 )?;
-                let projection = source_projection(&def.tensors, &w.qkv, &mut used)?;
+                let projection =
+                    source_projection_with(&def.tensors, &w.qkv, &mut used, &mut bind_projection)?;
                 let [q, k, v] = projection.output_widths();
                 let qi = projection.input_width();
                 require(
@@ -1487,7 +1510,8 @@ pub fn resolve_with_model_extensions(
                     used.insert(sinks.clone());
                 }
                 if let Some(gate) = &ext.attn_gate {
-                    let (go, gi) = linear_shape(&def.tensors, gate, &mut used)?;
+                    let gate = bind_projection(gate, &mut used)?;
+                    let (go, gi) = (gate.output_width(), gate.input_width());
                     require(
                         "attention gate",
                         gi == def.hidden && (go == q_val || go == qh),
@@ -1605,7 +1629,8 @@ pub fn resolve_with_model_extensions(
                             .is_none_or(|n| n == value_width),
                     "declared head geometry differs from source projections",
                 )?;
-                let (o, oi) = linear_shape(&def.tensors, &attention.output, &mut used)?;
+                let output = bind_projection(&attention.output, &mut used)?;
+                let (o, oi) = (output.output_width(), output.input_width());
                 require(
                     "attention output",
                     o == def.hidden && oi == q_val,
@@ -1729,7 +1754,8 @@ pub fn resolve_with_model_extensions(
                         layer.residual
                     ),
                 )?;
-                let (rows, columns) = linear_shape(&def.tensors, &projection, &mut used)?;
+                let module = bind_projection(&projection, &mut used)?;
+                let (rows, columns) = (module.output_width(), module.input_width());
                 require(
                     &projection.weight,
                     rows == def.hidden && columns == def.hidden,
@@ -1800,6 +1826,12 @@ pub fn resolve_with_model_extensions(
             "initializer has no semantic role in the selected dense topology",
         )?;
     }
+    if let Some(key) = input_major_projections.difference(&used_input_major).next() {
+        return Err(invalid(
+            key,
+            "input-major orientation does not name a dense projection role; declare it on an original rank-two linear weight",
+        ));
+    }
     Ok(ResolvedDenseModel {
         normalization: def.normalization,
         embedding_norm: model_extensions.embedding_norm,
@@ -1820,6 +1852,7 @@ pub fn resolve_with_model_extensions(
         final_softcap: def.final_softcap,
         weights: def.weights,
         tensors: def.tensors,
+        input_major_projections,
     })
 }
 
@@ -1880,16 +1913,23 @@ fn normalization_with_epsilon(
         )?)),
     }
 }
-fn affine(c: &ResolvedDenseModel, binding: &LinearWeights) -> Result<Linear> {
-    let linear = Linear::new(
-        parameter(c, &binding.weight)?,
-        binding.bias.as_ref().map(|n| parameter(c, n)).transpose()?,
-        DataType::Float32,
-    )?;
-    match &binding.scale {
-        Some(scale) => linear.with_output_scale(parameter(c, scale)?),
-        None => Ok(linear),
+fn weight_orientation(
+    input_major: &BTreeSet<String>,
+    binding: &LinearWeights,
+) -> WeightOrientation {
+    if input_major.contains(&binding.weight) {
+        WeightOrientation::InputOutput
+    } else {
+        WeightOrientation::OutputInput
     }
+}
+
+fn affine(c: &ResolvedDenseModel, binding: &LinearWeights) -> Result<Linear> {
+    build_affine(
+        &c.tensors,
+        binding,
+        weight_orientation(&c.input_major_projections, binding),
+    )
 }
 #[derive(Clone)]
 pub struct Rotary {

@@ -1,6 +1,7 @@
 //! A local, data-only Transformers frontend for supported causal decoders.
 mod config;
 mod encoder;
+mod gpt2;
 mod registry;
 mod resolver;
 mod t5;
@@ -76,7 +77,7 @@ pub struct ImportedCheckpoint {
 struct DecoderDefinition {
     model: DenseDefinition,
     attention_extensions: BTreeMap<usize, LayerAttentionExtensions>,
-    round_embedding_gain_to_storage: bool,
+    model_extensions: DenseModelExtensions,
 }
 
 /// Build and bind an opset-29 decoder from a local immutable checkpoint.
@@ -124,10 +125,7 @@ fn import_checkpoint_impl(
         16_384,
         BTreeMap::new(),
         definition.attention_extensions,
-        DenseModelExtensions {
-            round_embedding_gain_to_storage: definition.round_embedding_gain_to_storage,
-            ..DenseModelExtensions::default()
-        },
+        definition.model_extensions,
     )
     .context("resolve Mobius decoder roles; check the original config and parameter geometry")?;
     let module = dense::DenseDecoder::new(resolved, options.graph_limits.max_inline_bytes)
@@ -656,6 +654,9 @@ fn definition(
     Ok(DecoderDefinition {
         model,
         attention_extensions,
-        round_embedding_gain_to_storage: geometry.gains.round_embedding_gain_to_storage,
+        model_extensions: DenseModelExtensions {
+            round_embedding_gain_to_storage: geometry.gains.round_embedding_gain_to_storage,
+            ..Default::default()
+        },
     })
 }

@@ -2,7 +2,7 @@
 
 Build a portable ONNX opset-29 decoder from a **local** Transformers
 `Exaone4ForCausalLM`, `GemmaForCausalLM`, `Gemma2ForCausalLM`, `Gemma3ForCausalLM`,
-`GraniteForCausalLM`, `LlamaForCausalLM`,
+`GPT2LMHeadModel`, `GraniteForCausalLM`, `LlamaForCausalLM`,
 `MistralForCausalLM`, `MixtralForCausalLM`,
 `OlmoForCausalLM`, `Olmo2ForCausalLM`, `PhiForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
 `Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`, `SmolLM3ForCausalLM`,
@@ -22,7 +22,14 @@ let graph = imported.model.graph;
 let weights = imported.weights; // Keep with the graph; owns the original byte windows.
 ```
 
-These profiles use causal attention (including GQA) and split-half RoPE,
+GPT-2 uses learned absolute positions, fused Q/K/V, affine LayerNorm, and
+the original biased Conv1D projections. Its native `[input, output]` weights
+remain mapped in their original order and use `Gemm` without transposing the
+weight. Both bare and `transformer.` tensor namespaces are supported. Standard
+causal masking replaces legacy serialized mask buffers. Cross-attention,
+layer-index scaling, and reordered upcast attention are not admitted.
+
+The other decoder profiles use causal attention (including GQA) and split-half RoPE,
 with a SiLU-gated MLP except where noted. Llama and Mistral
 attention are bias-free. Qwen2 retains its Q/K/V biases; Qwen3 requires an explicit `head_dim`,
 retains the declared attention biases, and normalizes Q and K per head before RoPE.
@@ -71,8 +78,8 @@ attention and logits caps. Null caps remain disabled.
 Text-only Gemma 3 additionally applies offset RMSNorm to each Q/K head and
 supports independent default or linear RoPE for full and sliding layers.
 Multimodal Gemma 3 checkpoints are not admitted by this text profile.
-Projections retain Transformers' `[output, input]` rows even for square matrices;
-GGUF's adjacent-pair Q/K basis is not used. The model uses the same Mobius dense
+Outside GPT-2, projections retain Transformers' `[output, input]` rows even
+for square matrices; GGUF's adjacent-pair Q/K basis is not used. The model uses the same Mobius dense
 decoder as GGUF. It has `input_ids`, `position_ids` and append-only logical K/V
 ports, and returns `logits`, `last_hidden_state`, and the next K/V. Raw K tensors
 from the two frontends use different rotary bases; do not exchange them.
@@ -97,8 +104,10 @@ Declare the built-in key and its source policies in `src/registry.rs`. Keep
 shared shape and dtype admission in `src/config.rs`; attention windows,
 normalization and gains, rotary parameters, and expert routing each have a
 separate module under `src/config/`. Reuse the existing policies where the
-checkpoint semantics match. Keep tensor roles in the importer and graph lowering
-in Mobius. The same registry reserves built-in keys from custom registration.
+checkpoint semantics match. When a family has a materially different source
+schema, register its preparation function in `CAUSAL_PREPARERS` instead.
+Keep tensor roles in the importer and graph lowering in Mobius. The same
+registry reserves all built-in keys from custom registration.
 
 ## Feature extraction
 

@@ -8,10 +8,12 @@ use serde::{Deserialize, de::IgnoredAny};
 use crate::{
     DecoderDefinition,
     config::{Config, Geometry},
-    registry::{built_in, encoder, encoder_decoder},
+    registry::{built_in, causal_prepare, encoder, encoder_decoder},
 };
 
 type ResolveDense = dyn Fn(&[u8], CheckpointTensors<'_>) -> Result<DenseDefinition> + Send + Sync;
+pub(crate) type PreparedDecoder =
+    Box<dyn FnOnce(&AdmittedSafeTensors) -> Result<DecoderDefinition>>;
 
 /// Read-only tensor directory. A resolver cannot replace the admitted owner or
 /// reinterpret its storage; it supplies topology and semantic role bindings.
@@ -49,6 +51,7 @@ impl ArchitectureResolvers {
     ) -> Result<()> {
         ensure!(
             built_in(model_type).is_none()
+                && causal_prepare(model_type).is_none()
                 && encoder(model_type).is_none()
                 && encoder_decoder(model_type).is_none()
                 && !model_type.is_empty()
@@ -84,6 +87,7 @@ pub(super) struct Selected<'a>(Choice<'a>);
 
 enum Choice<'a> {
     BuiltIn(Box<Config>, Geometry, Option<nxrt_ir::DataType>),
+    Prepared(PreparedDecoder),
     Registered {
         identity: Identity,
         resolve: &'a ResolveDense,
@@ -117,6 +121,9 @@ pub(super) fn select<'a>(
             .declared_dtype()
             .with_context(|| format!("resolve {class} config.json precision"))?;
         return Ok(Selected(Choice::BuiltIn(Box::new(config), geometry, dtype)));
+    }
+    if let Some(prepare) = causal_prepare(&identity.model_type) {
+        return prepare(bytes).map(|prepared| Selected(Choice::Prepared(prepared)));
     }
     ensure!(
         encoder(&identity.model_type).is_none(),
@@ -160,6 +167,7 @@ impl Selected<'_> {
             Choice::BuiltIn(config, geometry, dtype) => {
                 return super::definition(*config, geometry, dtype, source);
             }
+            Choice::Prepared(prepared) => return prepared(source),
             Choice::Registered { identity, resolve } => (identity, resolve),
         };
         let lookup = source.tensors().collect::<BTreeMap<_, _>>();
@@ -188,7 +196,7 @@ impl Selected<'_> {
         Ok(DecoderDefinition {
             model: definition,
             attention_extensions: BTreeMap::new(),
-            round_embedding_gain_to_storage: false,
+            model_extensions: Default::default(),
         })
     }
 }

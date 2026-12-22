@@ -24,6 +24,9 @@ use std::{
     },
 };
 
+#[path = "support/gpt2_native.rs"]
+mod gpt2;
+
 mod oracle {
     #![allow(
         dead_code,

@@ -1,0 +1,344 @@
+use super::{Admission, SourceTensor, near, reject, session, write_checkpoint, write_config};
+use nxrt_ir::{Attribute, DataType};
+use nxrt_session::Tensor;
+use onnx_transformers_importer::{ImportOptions, import_checkpoint};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
+
+const HIDDEN: usize = 6;
+const INNER: usize = 7;
+const HEADS: usize = 2;
+const WIDTH: usize = HIDDEN / HEADS;
+const LAYERS: usize = 2;
+const VOCAB: usize = 8;
+const CONTEXT: usize = 10;
+const EPS: f32 = 1e-5;
+
+type Weights = BTreeMap<String, Vec<f32>>;
+
+fn config() -> Value {
+    json!({
+        "model_type":"gpt2", "architectures":["GPT2LMHeadModel"],
+        "n_embd":HIDDEN, "n_inner":INNER, "n_head":HEADS, "n_layer":LAYERS,
+        "n_positions":CONTEXT, "n_ctx":CONTEXT, "vocab_size":VOCAB,
+        "activation_function":"gelu_new", "layer_norm_epsilon":EPS, "dtype":"float32"
+    })
+}
+
+fn fixture(prefix: &str, tied: bool) -> (Weights, Vec<SourceTensor>) {
+    let mut weights = Weights::new();
+    let mut tensors = Vec::new();
+    let mut seed = 0xa39e98bdu32;
+    let mut write = |name: String, shape: &[usize], values: Option<Vec<f32>>| {
+        let values = values.unwrap_or_else(|| {
+            (0..shape.iter().product())
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 24) as f32 * (0.75 / 255.) - 0.375
+                })
+                .collect()
+        });
+        tensors.push(SourceTensor {
+            name: if name == "lm_head.weight" {
+                name.clone()
+            } else {
+                format!("{prefix}{name}")
+            },
+            shape: shape.to_vec(),
+            bytes: values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            dtype: "F32",
+        });
+        weights.insert(name, values);
+    };
+    write("wte.weight".into(), &[VOCAB, HIDDEN], None);
+    write("wpe.weight".into(), &[CONTEXT, HIDDEN], None);
+    if !tied {
+        write("lm_head.weight".into(), &[VOCAB, HIDDEN], None);
+    }
+    for i in 0..LAYERS {
+        let stem = format!("h.{i}");
+        for norm in ["ln_1", "ln_2"] {
+            write(
+                format!("{stem}.{norm}.weight"),
+                &[HIDDEN],
+                Some(vec![1.; HIDDEN]),
+            );
+            write(format!("{stem}.{norm}.bias"), &[HIDDEN], None);
+        }
+        for (role, input, output) in [
+            ("attn.c_attn", HIDDEN, 3 * HIDDEN),
+            ("attn.c_proj", HIDDEN, HIDDEN),
+            ("mlp.c_fc", HIDDEN, INNER),
+            ("mlp.c_proj", INNER, HIDDEN),
+        ] {
+            write(format!("{stem}.{role}.weight"), &[input, output], None);
+            write(format!("{stem}.{role}.bias"), &[output], None);
+        }
+        if prefix.is_empty() {
+            let mask = (0..CONTEXT * CONTEXT)
+                .map(|p| if p % CONTEXT <= p / CONTEXT { 1. } else { 0. })
+                .collect();
+            write(
+                format!("{stem}.attn.bias"),
+                &[1, 1, CONTEXT, CONTEXT],
+                Some(mask),
+            );
+        }
+    }
+    write("ln_f.weight".into(), &[HIDDEN], Some(vec![1.; HIDDEN]));
+    write("ln_f.bias".into(), &[HIDDEN], None);
+    (weights, tensors)
+}
+
+fn norm(w: &Weights, role: &str, x: &[f32]) -> Vec<f32> {
+    let mean = x.iter().sum::<f32>() / HIDDEN as f32;
+    let denom = (x.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / HIDDEN as f32 + EPS).sqrt();
+    let gain = &w[&format!("{role}.weight")];
+    let bias = &w[&format!("{role}.bias")];
+    x.iter()
+        .enumerate()
+        .map(|(i, x)| (x - mean) / denom * gain[i] + bias[i])
+        .collect()
+}
+
+fn input_major(w: &Weights, role: &str, x: &[f32]) -> Vec<f32> {
+    let bias = &w[&format!("{role}.bias")];
+    let matrix = &w[&format!("{role}.weight")];
+    (0..bias.len())
+        .map(|n| {
+            bias[n]
+                + x.iter()
+                    .enumerate()
+                    .map(|(k, x)| x * matrix[k * bias.len() + n])
+                    .sum::<f32>()
+        })
+        .collect()
+}
+
+fn reference(
+    w: &Weights,
+    ids: &[i64],
+    positions: &[i64],
+    tied: bool,
+    scale: f32,
+) -> BTreeMap<String, Vec<f32>> {
+    let mut x: Vec<Vec<f32>> = ids
+        .iter()
+        .zip(positions)
+        .map(|(&id, &pos)| {
+            (0..HIDDEN)
+                .map(|d| {
+                    w["wte.weight"][id as usize * HIDDEN + d]
+                        + w["wpe.weight"][pos as usize * HIDDEN + d]
+                })
+                .collect()
+        })
+        .collect();
+    let mut out = BTreeMap::new();
+    for i in 0..LAYERS {
+        let stem = format!("h.{i}");
+        let qkv = x
+            .iter()
+            .map(|x| {
+                input_major(
+                    w,
+                    &format!("{stem}.attn.c_attn"),
+                    &norm(w, &format!("{stem}.ln_1"), x),
+                )
+            })
+            .collect::<Vec<_>>();
+        for (role, field) in [("key", 1), ("value", 2)] {
+            out.insert(
+                format!("present.{i}.{role}"),
+                (0..HEADS)
+                    .flat_map(|h| {
+                        let offset = field * HIDDEN + h * WIDTH;
+                        qkv.iter()
+                            .flat_map(move |row| row[offset..offset + WIDTH].iter().copied())
+                    })
+                    .collect(),
+            );
+        }
+        for t in 0..x.len() {
+            let mut context = [0.; HIDDEN];
+            for h in 0..HEADS {
+                let off = h * WIDTH;
+                let window = &qkv[..=t];
+                let scores: Vec<_> = window
+                    .iter()
+                    .map(|row| {
+                        scale
+                            * (off..off + WIDTH)
+                                .map(|d| qkv[t][d] * row[HIDDEN + d])
+                                .sum::<f32>()
+                    })
+                    .collect();
+                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let sum: f32 = scores.iter().map(|v| (v - max).exp()).sum();
+                for d in off..off + WIDTH {
+                    context[d] = window
+                        .iter()
+                        .zip(&scores)
+                        .map(|(row, s)| row[2 * HIDDEN + d] * ((s - max).exp() / sum))
+                        .sum();
+                }
+            }
+            let attn = input_major(w, &format!("{stem}.attn.c_proj"), &context);
+            x[t].iter_mut().zip(attn).for_each(|(a, b)| *a += b);
+            let n = norm(w, &format!("{stem}.ln_2"), &x[t]);
+            let mut up = input_major(w, &format!("{stem}.mlp.c_fc"), &n);
+            up.iter_mut().for_each(|y| {
+                *y *= 0.5
+                    * (1.
+                        + ((2. / std::f32::consts::PI).sqrt() * (*y + 0.044715 * y.powi(3)))
+                            .tanh());
+            });
+            let down = input_major(w, &format!("{stem}.mlp.c_proj"), &up);
+            x[t].iter_mut().zip(down).for_each(|(a, b)| *a += b);
+        }
+    }
+    let final_rows: Vec<_> = x.iter().map(|x| norm(w, "ln_f", x)).collect();
+    let head = if tied { "wte.weight" } else { "lm_head.weight" };
+    out.insert(
+        "logits".into(),
+        final_rows
+            .iter()
+            .flat_map(|x| {
+                w[head]
+                    .chunks_exact(HIDDEN)
+                    .map(move |row| row.iter().zip(x).map(|(v, x)| v * x).sum())
+            })
+            .collect(),
+    );
+    out.insert(
+        "last_hidden_state".into(),
+        final_rows.into_iter().flatten().collect(),
+    );
+    out
+}
+
+#[test]
+fn gpt2_uses_original_conv1d_axes_and_learned_positions_with_cached_decode() {
+    for (prefix, tied) in [("", true), ("transformer.", false)] {
+        let root = tempfile::tempdir().unwrap();
+        let (w, tensors) = fixture(prefix, tied);
+        let mut config = config();
+        config["tie_word_embeddings"] = json!(tied);
+        config["scale_attn_weights"] = json!(tied);
+        let windows = write_checkpoint(root.path(), &config, &tensors, !tied);
+        let imported = import_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            ImportOptions {
+                context_limit: NonZeroUsize::new(8),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, n)| n.is_default_domain() && n.op_type != "RotaryEmbedding")
+        );
+        assert_eq!(
+            graph
+                .nodes()
+                .iter()
+                .filter(|(_, n)| {
+                    n.op_type == "Gemm"
+                        && n.attr("transB").and_then(Attribute::as_int).unwrap_or(0) == 0
+                })
+                .count(),
+            4 * LAYERS
+        );
+        let position = format!("{prefix}wpe.weight");
+        assert!(
+            imported
+                .model
+                .source_bindings
+                .iter()
+                .any(|b| b.name == position && b.storage_shape == [CONTEXT, HIDDEN])
+        );
+        for tensor in &tensors {
+            let bound = imported.weights.named_initializer(&tensor.name);
+            if tensor.name.ends_with(".attn.bias") {
+                assert!(bound.is_none());
+                continue;
+            }
+            let bound = bound.unwrap_or_else(|| panic!("missing {}", tensor.name));
+            let weight = bound.weight();
+            assert_eq!(weight.dims(), tensor.shape);
+            assert_eq!(imported.weights.bytes(weight).unwrap(), tensor.bytes);
+            let (_, offset, len) = imported.weights.external_mmap_provenance(weight).unwrap();
+            assert_eq!((offset, len), (windows[&tensor.name].1, tensor.bytes.len()));
+        }
+        let ids = [2, 5, 1, 2];
+        let pos = [1, 3, 4, 6];
+        let scale = if tied { 1. / (WIDTH as f32).sqrt() } else { 1. };
+        let expected = reference(&w, &ids, &pos, tied, scale);
+        let different_pos = reference(&w, &ids, &[0, 1, 2, 3], tied, scale);
+        assert!(
+            expected["logits"]
+                .iter()
+                .zip(&different_pos["logits"])
+                .any(|(a, b)| (a - b).abs() > 0.01)
+        );
+        for optimization in ["none", "all"] {
+            let mut sess = session(graph.clone(), imported.weights.clone(), optimization);
+            let names: Vec<_> = sess.outputs().iter().map(|p| p.name.clone()).collect();
+            let mut past = BTreeMap::new();
+            for i in 0..LAYERS {
+                for role in ["key", "value"] {
+                    past.insert(
+                        format!("past_key_values.{i}.{role}"),
+                        Tensor::zeros(DataType::Float32, vec![1, HEADS, 0, WIDTH]).unwrap(),
+                    );
+                }
+            }
+            for (start, end) in [(0, 2), (2, 3), (3, 4)] {
+                let input = Tensor::from_i64(&[1, end - start], &ids[start..end]).unwrap();
+                let positions = Tensor::from_i64(&[1, end - start], &pos[start..end]).unwrap();
+                let mut feeds = vec![("input_ids", &input), ("position_ids", &positions)];
+                feeds.extend(past.iter().map(|(key, value)| (key.as_str(), value)));
+                let outputs = sess.run(&feeds).unwrap();
+                assert_eq!(outputs.len(), 2 + 2 * LAYERS);
+                for (name, tensor) in names.iter().zip(outputs) {
+                    let actual = tensor.to_vec_f32();
+                    if name.starts_with("present.") {
+                        let prefix: Vec<_> = expected[name]
+                            .chunks_exact(ids.len() * WIDTH)
+                            .flat_map(|head| head[..end * WIDTH].iter().copied())
+                            .collect();
+                        assert_eq!(tensor.shape, [1, HEADS, end, WIDTH]);
+                        near(&actual, &prefix, name);
+                        past.insert(name.replacen("present.", "past_key_values.", 1), tensor);
+                    } else {
+                        let width = if name == "logits" { VOCAB } else { HIDDEN };
+                        assert_eq!(tensor.shape, [1, end - start, width]);
+                        near(&actual, &expected[name][start * width..end * width], name);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn gpt2_rejects_transposed_storage_and_unsupported_attention_modes() {
+    let root = tempfile::tempdir().unwrap();
+    let (_, mut tensors) = fixture("", true);
+    let mut config = config();
+    let weight = tensors
+        .iter_mut()
+        .find(|t| t.name == "h.0.attn.c_attn.weight")
+        .unwrap();
+    weight.shape.swap(0, 1);
+    write_checkpoint(root.path(), &config, &tensors, false);
+    reject(root.path(), "h.0.attn.c_attn.weight");
+    config["scale_attn_by_inverse_layer_idx"] = json!(true);
+    write_config(root.path(), &config);
+    reject(root.path(), "scale_attn_by_inverse_layer_idx=true");
+}

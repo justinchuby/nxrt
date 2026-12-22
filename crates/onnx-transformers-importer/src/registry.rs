@@ -3,7 +3,11 @@ use crate::config::{
     ResidualPolicy, RopeLayers, RopePolicy, ScorePolicy, WindowPolicy,
 };
 use crate::encoder::{EncoderTask, PreparedEncoder, bert, distilbert, roberta};
-use crate::t5::{self, PreparedEncoderDecoder};
+use crate::{
+    gpt2,
+    resolver::PreparedDecoder,
+    t5::{self, PreparedEncoderDecoder},
+};
 use anyhow::Result;
 use std::num::NonZeroUsize;
 
@@ -256,6 +260,17 @@ pub(crate) fn built_in(model_type: &str) -> Option<&'static ModelProfile> {
         .find(|profile| profile.model_type == model_type)
 }
 
+type CausalPrepare = fn(&[u8]) -> Result<PreparedDecoder>;
+
+const CAUSAL_PREPARERS: &[(&str, CausalPrepare)] = &[("gpt2", gpt2::prepare)];
+
+pub(crate) fn causal_prepare(model_type: &str) -> Option<CausalPrepare> {
+    CAUSAL_PREPARERS
+        .iter()
+        .find(|(key, _)| *key == model_type)
+        .map(|(_, prepare)| *prepare)
+}
+
 type EncoderPrepare = fn(&[u8], EncoderTask) -> Result<PreparedEncoder>;
 
 pub(crate) struct EncoderProfile {
@@ -341,7 +356,11 @@ mod tests {
                     .is_err()
             );
         }
-        for &(key, _) in ENCODER_DECODERS {
+        for key in ENCODER_DECODERS
+            .iter()
+            .map(|(key, _)| *key)
+            .chain(CAUSAL_PREPARERS.iter().map(|(key, _)| *key))
+        {
             assert!(keys.insert(key), "duplicate {key}");
             assert!(
                 resolvers
