@@ -2266,9 +2266,11 @@ explicit strict conversion and [eligible contrib lowering](MICROSOFT_DOMAIN_LOWE
 before placement. Each ordered provider gets its own candidate. Mixed placement
 assigns source nodes first and prepares private partitions afterward.
 
-Rust providers choose portable passes through `ExecutionProvider::optimize_graph`.
+Rust providers choose portable passes through `ExecutionProvider::optimize_graph`,
+which the host always calls on the provider's candidate.
 The default hook leaves the candidate unchanged. `PassContext` supplies
-initializer access and constraints on folding, version changes and serialization.
+initializer access and constraints on optional folding, version changes and
+serialization.
 CPU, CUDA and AMD GPU call `nxrt_ep_ops::optimize::standard`. See the
 [session options and Rust example](EP_GRAPH_PREPARATION.md) for the level
 matrix and fallback rules.

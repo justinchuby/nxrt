@@ -23,8 +23,7 @@ use super::kv_cache::{self, QuantizedCache};
 use crate::engine::{MlxError, NodeDesc, Src, TranslationContext};
 use crate::mlx::{Array, VectorArray};
 use crate::registry::{
-    ClaimResult, CompileShapeSafety, K_ANY_OPSET, NodeView, OpRegistration, OpRegistry,
-    is_mlx_float,
+    ClaimResult, CompileShapeSafety, NodeView, OpRegistration, OpRegistry, is_mlx_float,
 };
 use crate::sys::mlx;
 use crate::sys::ort;
@@ -413,41 +412,6 @@ fn causal_window_mask(
     let neg = ctx.scalar_f32(f32::NEG_INFINITY);
     let neg = ctx.astype(neg, dt)?;
     ctx.where_(allow, zero, neg)
-}
-
-/// The ONNX causal mask, with any supplied `attn_mask` folded into it.
-///
-/// ONNX `Attention` applies `is_causal` *and* `attn_mask` when both are given,
-/// and both are expressible as one additive array, so they are combined rather
-/// than sent through two dispatches:
-///
-/// * a float mask is additive already, so the two are added — `-inf` from either
-///   side wins, and `0 + 0` leaves an attended position attended;
-/// * a bool mask means "true = attend", so it becomes `0`/`-inf` first.
-///
-/// Neither side ever contributes `+inf`, so no addition can produce `NaN`.
-fn combined_causal_mask(
-    ctx: &mut TranslationContext,
-    q_len: i32,
-    k_len: i32,
-    past_seq: i32,
-    dt: mlx::mlx_dtype,
-    mask: Option<mlx::mlx_array>,
-) -> Result<mlx::mlx_array, MlxError> {
-    let causal = causal_mask_topleft(ctx, q_len, k_len, past_seq, dt)?;
-    let Some(mask) = mask else {
-        return Ok(causal);
-    };
-    let additive = if ctx.dtype_of(mask) == mlx::mlx_dtype__MLX_BOOL {
-        let zero = ctx.scalar_f32(0.0);
-        let zero = ctx.astype(zero, dt)?;
-        let neg = ctx.scalar_f32(f32::NEG_INFINITY);
-        let neg = ctx.astype(neg, dt)?;
-        ctx.where_(mask, zero, neg)?
-    } else {
-        ctx.astype(mask, dt)?
-    };
-    ctx.add(causal, additive)
 }
 
 /// GQA eager SDPA over the attended keys `[0, k_len)`, with the queries at positions
@@ -1894,8 +1858,6 @@ fn attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxErr
         (kh4, vh4)
     };
 
-    let scale = attr_scale(n, hd_q);
-    let causal = attr_int(n, "is_causal", 0) != 0;
     let mask = if present(n, 3) {
         Some(ctx.resolve(&n.inputs[3])?)
     } else {
@@ -1904,36 +1866,9 @@ fn attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxErr
 
     let k_len = ctx.shape_of(present_k)[2];
     let past_len = k_len - ctx.shape_of(kh4)[2];
-    let special_form = present(n, 6)
-        || n.since_version >= 25
-        || n.floats.get("softcap").copied().unwrap_or(0.0) != 0.0
-        || (n.outputs.len() > 3 && !n.outputs[3].name.is_empty())
-        || attr_int(n, "left_window_size", -1) >= 0
-        || attr_int(n, "right_window_size", -1) >= 0
-        || n.ints.contains_key("softmax_precision")
-        || ctx.dtype_of(vh4) != dt;
-    let attn = if special_form {
-        attention_qk_output_op(
-            ctx, n, qh4, present_k, present_v, b, qh, kvh, s, k_len, hd_q, hd_v, past_len, dt, mask,
-        )?
-    } else {
-        // A single current key follows all past keys, so this query can attend every key.
-        // Do not capture a host-sized all-zero causal mask in the shapeless decode closure.
-        let all_keys_visible = s == 1 && past_len == k_len - 1;
-        let mask = if causal && !all_keys_visible {
-            // MLX's built-in causal mode is lower-right aligned; ONNX aligns to the actual past.
-            Some(combined_causal_mask(ctx, s, k_len, past_len, dt, mask)?)
-        } else {
-            mask.map(|mask| mask_as_additive(ctx, mask, dt))
-                .transpose()?
-        };
-        let out = sdpa_dispatch(ctx, qh4, present_k, present_v, scale, false, mask, dt)?;
-        match mask {
-            // MLX SDPA does not implement ONNX's fully-masked-row zero-output contract.
-            Some(mask) => attention_zero_fully_masked_rows(ctx, out, mask)?,
-            None => out,
-        }
-    };
+    let attn = attention_qk_output_op(
+        ctx, n, qh4, present_k, present_v, b, qh, kvh, s, k_len, hd_q, hd_v, past_len, dt, mask,
+    )?;
 
     if is3d {
         // [B,qh,S,hd_v] -> [B,S,qh*hd_v].
@@ -3074,7 +3009,6 @@ const GQA_BIAS_COMPILE_REASON: &str =
     "attention-bias GroupQueryAttention emits MLX Slice and its bias semantics are eager-only";
 const ATTENTION_COMPOSED_COMPILE_REASON: &str =
     "Attention v24/v25 logits or dynamic mask form uses composed MLX operations and is eager-only";
-const ATTENTION_CAUSAL_SHAPE_REASON: &str = "causal Attention requires proven single-query/single-current-key geometry for shapeless decode";
 
 fn group_query_attention_compile_shape_safety_for(
     claimable: bool,
@@ -3141,64 +3075,6 @@ fn group_query_attention_compile_shape_safety(node: &NodeView) -> CompileShapeSa
     )
 }
 
-fn attention_requires_composed_path(node: &NodeView) -> bool {
-    node.since_version() >= 25
-        || node.input_present(6)
-        || node.output_present(3)
-        || node.float_attr("softcap", 0.0) != 0.0
-        || node.int_attr("left_window_size", -1) >= 0
-        || node.int_attr("right_window_size", -1) >= 0
-        || node.has_attr("softmax_precision")
-        || matches!((dtype_of(node, 0), dtype_of(node, 2)), (Some(q), Some(v)) if q != v)
-}
-
-fn attention_compile_shape_safety_for(
-    claimable: bool,
-    composed: bool,
-    causal: bool,
-    single_query_key: bool,
-) -> CompileShapeSafety {
-    if !claimable || composed {
-        CompileShapeSafety::EagerOnly {
-            reason: ATTENTION_COMPOSED_COMPILE_REASON,
-        }
-    } else if causal && !single_query_key {
-        CompileShapeSafety::ShapeKeyedOnly {
-            reason: ATTENTION_CAUSAL_SHAPE_REASON,
-        }
-    } else {
-        CompileShapeSafety::Shapeless
-    }
-}
-
-fn attention_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
-    let head = node.input_info(0).and_then(|q| match q.shape.as_slice() {
-        [_, _, _, d] if *d > 0 => Some(*d),
-        [_, _, hidden] if *hidden > 0 && node.int_attr("q_num_heads", 0) > 0 => {
-            Some(*hidden / node.int_attr("q_num_heads", 0))
-        }
-        _ => None,
-    });
-    if attention_claim(node).is_ok()
-        && !attention_requires_composed_path(node)
-        && head.is_none_or(|d| (32..64).contains(&d))
-    {
-        return CompileShapeSafety::ShapeKeyedOnly {
-            reason: "short-head Attention may pad to a fused SDPA width using live geometry",
-        };
-    }
-    attention_compile_shape_safety_for(
-        attention_claim(node).is_ok(),
-        attention_requires_composed_path(node),
-        node.int_attr("is_causal", 0) != 0,
-        [0, 1].into_iter().all(|index| {
-            node.input_info(index).is_some_and(|info| {
-                matches!(info.shape.len(), 3 | 4) && info.shape[info.shape.len() - 2] == 1
-            })
-        }),
-    )
-}
-
 /// Q/K and output 0 use Attention's T1; V is T2 and may be a different MLX float dtype.
 fn check_qkv_float(node: &NodeView) -> Option<ort::ONNXTensorElementDataType> {
     if node.num_inputs() < 3 || node.num_outputs() == 0 {
@@ -3255,7 +3131,7 @@ fn check_kv_cache(
 ///
 /// A mask alongside `is_causal` is accepted: ONNX applies both, and both reduce
 /// to one additive array, so the two are folded together before dispatch (see
-/// [`combined_causal_mask`]). This is the same trick `gqa_eager_sdpa` already
+/// the explicit mask). This is the same trick `gqa_eager_sdpa` already
 /// uses for Gemma3n's `attention_bias`.
 ///
 /// Declining the combination instead is expensive out of proportion to the op:
@@ -3289,11 +3165,7 @@ fn attention_mask_is_broadcastable(
     let target = [b, h, q, k];
     let skip = target.len() - mask.shape.len();
     mask.shape.iter().enumerate().all(|(i, &dim)| {
-        attention_mask_dimension_is_compatible(
-            dim,
-            target[skip + i],
-            node.since_version() >= 25 && skip + i == 3,
-        )
+        attention_mask_dimension_is_compatible(dim, target[skip + i], skip + i == 3)
     })
 }
 
@@ -3316,8 +3188,7 @@ fn mlx_softmax_precision(precision: Option<i64>) -> Option<mlx::mlx_dtype> {
     }
 }
 
-/// Attention (ai.onnx, opset 23-28). Fast SDPA is retained for the legacy form; v24/v25 features
-/// requiring logits, nonpad/window masks, or a requested QK output take an explicit composed path.
+/// The standard Attention lowering handles windows, nonpad masks and optional logits.
 fn attention_claim(node: &NodeView) -> ClaimResult {
     let qd = match check_qkv_float(node) {
         Some(qd) => qd,
@@ -3421,8 +3292,7 @@ fn attention_claim(node: &NodeView) -> ClaimResult {
             "K and V head and sequence dimensions must match"
         );
         require!(
-            node.since_version() < 25
-                || (!node.has_attr("q_num_heads") && !node.has_attr("kv_num_heads")),
+            !node.has_attr("q_num_heads") && !node.has_attr("kv_num_heads"),
             "q_num_heads and kv_num_heads must be absent for rank-4 inputs"
         );
         (qh, kvh, qshape[0], qshape[2], kshape[2])
@@ -3987,31 +3857,22 @@ fn mrotary_embedding_claim(node: &NodeView) -> ClaimResult {
 
 fn shapeless(
     registry: &mut OpRegistry,
-    domain: &'static str,
     op_type: &'static str,
-    min_opset: i32,
-    max_opset: i32,
     handler: crate::registry::OpHandler,
     claim: crate::registry::ClaimPredicate,
 ) {
     registry.register_shapeless(OpRegistration {
         semantic_state: crate::registry::SemanticState::Unknown,
-        domain,
+        domain: crate::registry::OpDomain::Other("com.microsoft"),
         op_type,
-        min_opset,
-        max_opset,
         handler,
         claim,
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn shape_keyed(
     registry: &mut OpRegistry,
-    domain: &'static str,
     op_type: &'static str,
-    min_opset: i32,
-    max_opset: i32,
     handler: crate::registry::OpHandler,
     claim: crate::registry::ClaimPredicate,
     reason: &'static str,
@@ -4019,10 +3880,8 @@ fn shape_keyed(
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain,
+            domain: crate::registry::OpDomain::Other("com.microsoft"),
             op_type,
-            min_opset,
-            max_opset,
             handler,
             claim,
         },
@@ -5204,10 +5063,7 @@ fn paged_attention_claim(node: &NodeView) -> ClaimResult {
 pub fn register_attention(registry: &mut OpRegistry) {
     shape_keyed(
         registry,
-        "com.microsoft",
         "PagedAttention",
-        K_ANY_OPSET,
-        K_ANY_OPSET,
         paged_attention_op,
         paged_attention_claim,
         "emits MLX Slice and Scatter, which lack Primitive::output_shapes in MLX 0.32.2",
@@ -5217,55 +5073,39 @@ pub fn register_attention(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "com.microsoft",
+            domain: crate::registry::OpDomain::named("com.microsoft"),
             op_type: "GroupQueryAttention",
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler: group_query_attention_op,
             claim: group_query_attention_claim,
         },
         group_query_attention_compile_shape_safety,
     );
-    // Attention entered ai.onnx at opset 23; v24 adds nonpad lengths and v25 adds logits,
-    // windows, softcap, and softmax precision. Legacy SDPA remains shapeless; composed forms are
-    // deliberately eager so dynamic decode never captures a first-call shape.
-    registry.register_shape_classified(
+    registry.register_eager(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "Attention",
-            min_opset: 23,
-            max_opset: K_ANY_OPSET,
             handler: attention_op,
             claim: attention_claim,
         },
-        attention_compile_shape_safety,
+        ATTENTION_COMPOSED_COMPILE_REASON,
     );
     shape_keyed(
         registry,
-        "com.microsoft",
         "Attention",
-        K_ANY_OPSET,
-        K_ANY_OPSET,
         ms_attention_op,
         ms_attention_claim,
         crate::registry::MLX_SLICE_SHAPE_REASON,
     );
     shapeless(
         registry,
-        "com.microsoft",
         "MultiHeadAttention",
-        K_ANY_OPSET,
-        K_ANY_OPSET,
         multihead_attention_op,
         multihead_attention_claim,
     );
     shape_keyed(
         registry,
-        "com.microsoft",
         "PackedMultiHeadAttention",
-        K_ANY_OPSET,
-        K_ANY_OPSET,
         packed_multihead_attention_op,
         packed_multihead_attention_claim,
         crate::registry::MLX_SLICE_SHAPE_REASON,
@@ -5274,10 +5114,8 @@ pub fn register_attention(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "RotaryEmbedding",
-            min_opset: 23,
-            max_opset: K_ANY_OPSET,
             handler: rotary_embedding_op,
             claim: rotary_embedding_claim,
         },
@@ -5286,10 +5124,8 @@ pub fn register_attention(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "com.microsoft",
+            domain: crate::registry::OpDomain::named("com.microsoft"),
             op_type: "RotaryEmbedding",
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler: rotary_embedding_op,
             claim: rotary_embedding_claim,
         },
@@ -5298,10 +5134,8 @@ pub fn register_attention(registry: &mut OpRegistry) {
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "com.microsoft",
+            domain: crate::registry::OpDomain::named("com.microsoft"),
             op_type: "MRotaryEmbedding",
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler: mrotary_embedding_op,
             claim: mrotary_embedding_claim,
         },
@@ -5321,8 +5155,7 @@ fn elide_paged_sdpa_mask(nq: i32, causal: bool, window: i32, fp16: bool) -> bool
 #[cfg(test)]
 mod tests {
     use super::{
-        ATTENTION_COMPOSED_COMPILE_REASON, GQA_BIAS_COMPILE_REASON, GQA_SLIDING_COMPILE_REASON,
-        GQA_UNSUPPORTED_COMPILE_REASON, attention_compile_shape_safety_for,
+        GQA_BIAS_COMPILE_REASON, GQA_SLIDING_COMPILE_REASON, GQA_UNSUPPORTED_COMPILE_REASON,
         attention_mask_dimension_is_compatible, elide_paged_sdpa_mask,
         group_query_attention_compile_shape_safety_for, mlx_softmax_precision, pad_short_sdpa_head,
         paged_sdpa, use_fp16_paged_sdpa,
@@ -5387,36 +5220,6 @@ mod tests {
                 reason: GQA_UNSUPPORTED_COMPILE_REASON
             },
             "invalid or unsupported GQA forms must never be classified shapeless"
-        );
-    }
-
-    #[test]
-    fn attention_v25_composed_forms_stay_eager_and_legacy_decode_stays_shapeless() {
-        assert_eq!(
-            attention_compile_shape_safety_for(true, false, true, true),
-            CompileShapeSafety::Shapeless,
-            "the pre-v25 fast-SDPA form must retain dynamic decode replay"
-        );
-        assert_eq!(
-            attention_compile_shape_safety_for(true, true, true, true),
-            CompileShapeSafety::EagerOnly {
-                reason: ATTENTION_COMPOSED_COMPILE_REASON
-            },
-            "nonpad, window, softcap, QK-output, or mixed-T1/T2 forms must not capture a first-call shape"
-        );
-    }
-
-    #[test]
-    fn causal_attention_cannot_capture_unproven_query_key_alignment() {
-        assert_eq!(
-            attention_compile_shape_safety_for(true, false, true, false),
-            CompileShapeSafety::ShapeKeyedOnly {
-                reason: super::ATTENTION_CAUSAL_SHAPE_REASON
-            }
-        );
-        assert_eq!(
-            attention_compile_shape_safety_for(true, false, false, false),
-            CompileShapeSafety::Shapeless
         );
     }
 

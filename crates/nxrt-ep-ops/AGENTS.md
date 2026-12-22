@@ -4,6 +4,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Owns
 - With the optional `onnx-passes` feature, provide reusable EP-side upgrades and standard optimizations. Check changed nodes against the invoking provider, retain source versions on decline and keep folding before and after fusion. For basic optimization run only constant folding and dead-node elimination on the selected candidate.
+- Opset 29 conversion helpers: `require_current_opset` for native CPU, `current_opset` for region-compiling EPs and `current_node` for per-node EPs.
 - Shared private `pkg.nxrt._private` operator registrations and portable contracts for private and standard ONNX operators such as `Unique`, `Resize`/`Upsample`, and descriptor-only `Shape`/`Size`.
 - Shared native claim-time guards for operator capabilities implemented by multiple EPs, including GroupNormalization accumulation precision.
 - Checked `Gather` indexing and host lookups of rank-one integer metadata tables.

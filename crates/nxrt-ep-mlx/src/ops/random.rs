@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 use crate::engine::{MlxError, NodeDesc, TranslationContext, dim_i32, mlx_dtype_from_onnx};
 use crate::mlx::{Array, VectorArray};
 use crate::registry::{
-    ClaimPredicate, ClaimResult, CompileShapeSafety, K_ANY_OPSET, NodeView, OpHandler,
-    OpRegistration, OpRegistry, is_mlx_cpu_float, is_mlx_supported,
+    ClaimPredicate, ClaimResult, CompileShapeSafety, NodeView, OpHandler, OpRegistration,
+    OpRegistry, is_mlx_cpu_float, is_mlx_supported,
 };
 use crate::sys::mlx;
 use crate::sys::ort;
@@ -236,9 +236,7 @@ fn random_shape_claim(node: &NodeView, normal: bool) -> ClaimResult {
     };
     require!(
         is_random_float(out.dtype)
-            || (normal
-                && node.since_version() >= 22
-                && out.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16),
+            || (normal && out.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16),
         "output dtype must be float32 or float16 (also bfloat16 for Normal since schema 22), got {}",
         crate::registry::ort_dtype_name(out.dtype)
     );
@@ -288,11 +286,8 @@ fn random_uniform_claim(node: &NodeView) -> ClaimResult {
     random_shape_claim(node, false)
 }
 
-fn random_like_input_supported(node: &NodeView, dtype: ort::ONNXTensorElementDataType) -> bool {
+fn random_like_input_supported(dtype: ort::ONNXTensorElementDataType) -> bool {
     use ort::*;
-    if dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 && node.since_version() < 22 {
-        return false;
-    }
     is_mlx_supported(dtype)
         || dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE
         || dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING
@@ -316,15 +311,13 @@ fn random_like_claim(node: &NodeView, normal: bool) -> ClaimResult {
         _ => deny!("missing tensor type/shape info on input or output"),
     };
     require!(
-        random_like_input_supported(node, inp.dtype),
+        random_like_input_supported(inp.dtype),
         "input dtype {} is not legal for this RandomLike schema",
         crate::registry::ort_dtype_name(inp.dtype)
     );
     require!(
         is_random_float(out.dtype)
-            || (normal
-                && node.since_version() >= 22
-                && out.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16),
+            || (normal && out.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16),
         "output dtype must be float32 or float16 (also bfloat16 for Normal since schema 22), got {}",
         crate::registry::ort_dtype_name(out.dtype)
     );
@@ -392,8 +385,7 @@ fn bernoulli_claim(node: &NodeView) -> ClaimResult {
     require!(
         is_random_float(inp.dtype)
             || inp.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE
-            || (node.since_version() >= 22
-                && inp.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16),
+            || (inp.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16),
         "probability input dtype must be float32, float16, float64, or bfloat16 since opset 22, got {}",
         crate::registry::ort_dtype_name(inp.dtype)
     );
@@ -742,16 +734,13 @@ fn einsum_claim(node: &NodeView) -> ClaimResult {
 fn shapeless(
     registry: &mut OpRegistry,
     op_type: &'static str,
-    min_opset: i32,
     handler: OpHandler,
     claim: ClaimPredicate,
 ) {
     registry.register_shapeless(OpRegistration {
         semantic_state: crate::registry::SemanticState::Unknown,
-        domain: "",
+        domain: crate::registry::OpDomain::Onnx,
         op_type,
-        min_opset,
-        max_opset: K_ANY_OPSET,
         handler,
         claim,
     });
@@ -790,17 +779,14 @@ fn random_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
 fn shape_keyed(
     registry: &mut OpRegistry,
     op_type: &'static str,
-    min_opset: i32,
     handler: OpHandler,
     claim: ClaimPredicate,
 ) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type,
-            min_opset,
-            max_opset: K_ANY_OPSET,
             handler,
             claim,
         },
@@ -812,40 +798,30 @@ pub fn register(registry: &mut OpRegistry) {
     shape_keyed(
         registry,
         "RandomNormal",
-        1,
         random_normal_op,
         random_normal_claim,
     );
     shape_keyed(
         registry,
         "RandomNormalLike",
-        1,
         random_normal_like_op,
         random_normal_like_claim,
     );
     shape_keyed(
         registry,
         "RandomUniform",
-        1,
         random_uniform_op,
         random_uniform_claim,
     );
     shape_keyed(
         registry,
         "RandomUniformLike",
-        1,
         random_uniform_like_op,
         random_uniform_like_claim,
     );
-    shape_keyed(registry, "Bernoulli", 15, bernoulli_op, bernoulli_claim);
-    shape_keyed(
-        registry,
-        "Multinomial",
-        7,
-        multinomial_op,
-        multinomial_claim,
-    );
-    shapeless(registry, "Einsum", 12, einsum_op, einsum_claim);
+    shape_keyed(registry, "Bernoulli", bernoulli_op, bernoulli_claim);
+    shape_keyed(registry, "Multinomial", multinomial_op, multinomial_claim);
+    shapeless(registry, "Einsum", einsum_op, einsum_claim);
 }
 
 #[cfg(test)]

@@ -11,10 +11,10 @@ pub use hidden::{
 };
 pub use rng::{PhiloxSeed, RngState};
 pub use sequence::{
-    ConvHistory, ConvHistorySpec, LinearAttentionInputs, LinearAttentionOptions,
+    ConvHistory, ConvHistorySpec, GatedDeltaState, LinearAttentionInputs, LinearAttentionOptions,
     LinearAttentionOutput, LinearAttentionUpdate, RecurrentState, RecurrentStateSpec, StateNames,
 };
-pub(crate) use sequence::{ModelReplacement, ModelSlot};
+pub(crate) use sequence::{CoordinateHistory, ModelReplacement, ModelSlot};
 pub(crate) use sequence::{emit_causal_conv, emit_linear_attention, history_width};
 pub use window::{WindowOutput, WindowSpec, WindowState, WindowTail};
 
@@ -71,11 +71,15 @@ struct Edge<const N: usize> {
 
 impl<const N: usize> Edge<N> {
     fn successor(&self, values: [Value; N]) -> Self {
-        Self {
+        self.with_values(values, false)
+    }
+
+    fn with_values<const M: usize>(&self, values: [Value; M], is_input: bool) -> Edge<M> {
+        Edge {
             declaration: self.declaration,
             anchor: self.anchor.clone(),
             values,
-            is_input: false,
+            is_input,
         }
     }
 }
@@ -309,6 +313,13 @@ impl GraphBuilder {
             return Err(invalid(format!(
                 "incompatible or stale feedback for group {:?}; bind its original input to a successor from the same declaration",
                 decl.group.name
+            )));
+        }
+        if decl.group.ports.len() != N {
+            return Err(invalid(format!(
+                "state group {:?} requires all {} feedback ports; bind its complete state tuple together",
+                decl.group.name,
+                decl.group.ports.len()
             )));
         }
         let names: Vec<_> = decl.group.ports.iter().map(|p| p.output.clone()).collect();
@@ -801,7 +812,7 @@ impl OpBuilder<'_> {
     ) -> Result<(Value, PendingCausalKv, Option<Value>)> {
         self.builder.check_write(&past.edge)?;
         let retention = match past.update {
-            KvUpdate::Append => None,
+            KvUpdate::Append | KvUpdate::UnboundedAppend => None,
             KvUpdate::Local { .. } => {
                 let name = &self.builder.check_edge(&past.edge)?.group.name;
                 Some(window.ok_or_else(|| {
@@ -813,7 +824,7 @@ impl OpBuilder<'_> {
             update => {
                 let name = &self.builder.check_edge(&past.edge)?.group.name;
                 return Err(invalid(format!(
-                    "KV group {name:?} declares {update:?}; causal Attention feedback requires bounded append or local KV"
+                    "KV group {name:?} declares {update:?}; causal Attention feedback requires append or local KV"
                 )));
             }
         };
@@ -1066,7 +1077,7 @@ fn append_component(op: &mut OpBuilder<'_>, past: &Value, current: &Value) -> Re
     )
 }
 
-pub(crate) fn indexed_component(
+fn indexed_component(
     op: &mut OpBuilder<'_>,
     past: &Value,
     update: &Value,
@@ -1082,7 +1093,7 @@ pub(crate) fn indexed_component(
     )
 }
 
-pub(crate) fn read_components(
+fn read_components(
     op: &mut OpBuilder<'_>,
     query: &Value,
     key: &Value,

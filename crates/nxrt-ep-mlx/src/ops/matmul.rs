@@ -9,9 +9,7 @@
 
 use super::host_scan::{layout, read_live};
 use crate::engine::{MlxError, NodeDesc, Src, TranslationContext, dim_i32};
-use crate::registry::{
-    ClaimResult, K_ANY_OPSET, NodeView, OpRegistration, OpRegistry, is_mlx_cpu_float,
-};
+use crate::registry::{ClaimResult, NodeView, OpRegistration, OpRegistry, is_mlx_cpu_float};
 use crate::sys::{mlx, ort};
 use crate::{deny, require};
 
@@ -641,22 +639,20 @@ pub(super) fn gemm_epilogue(
     } else {
         mm
     };
-    if present(n, 2) && (n.since_version < 29 || beta != 0.0) {
+    if present(n, 2) && (beta != 0.0) {
         let mut c = ctx.resolve(&n.inputs[2])?;
-        if n.since_version >= 29 {
-            let shape = ctx.shape_of(y);
-            let cshape = ctx.shape_of(c);
-            if cshape.len() > shape.len()
-                || !cshape
-                    .iter()
-                    .rev()
-                    .zip(shape.iter().rev())
-                    .all(|(&c, &y)| c == 1 || c == y)
-            {
-                return Err(format!(
-                    "Gemm-29: C shape {cshape:?} cannot broadcast to output {shape:?}; reshape C to a suffix compatible with Y"
-                ));
-            }
+        let shape = ctx.shape_of(y);
+        let cshape = ctx.shape_of(c);
+        if cshape.len() > shape.len()
+            || !cshape
+                .iter()
+                .rev()
+                .zip(shape.iter().rev())
+                .all(|(&c, &y)| c == 1 || c == y)
+        {
+            return Err(format!(
+                "Gemm-29: C shape {cshape:?} cannot broadcast to output {shape:?}; reshape C to a suffix compatible with Y"
+            ));
         }
         if beta != 1.0 {
             let s = scalar_like(ctx, beta, dt)?;
@@ -664,7 +660,7 @@ pub(super) fn gemm_epilogue(
         }
         y = ctx.binary(mlx::mlx_add, y, c)?;
     }
-    if n.since_version >= 29 && ctx.size_of(y) == 0 {
+    if ctx.size_of(y) == 0 {
         y = ctx.zeros(&ctx.shape_of(y), dt)?;
     }
     Ok(y)
@@ -712,7 +708,7 @@ fn gemm_claim(node: &NodeView) -> ClaimResult {
         _ => deny!("missing tensor type/shape info on an input or the output"),
     };
     require!(
-        (is_mlx_cpu_float(a.dtype) || node.since_version() >= 29 && integer_gemm_dtype(a.dtype))
+        (is_mlx_cpu_float(a.dtype) || integer_gemm_dtype(a.dtype))
             && b.dtype == a.dtype
             && out.dtype == a.dtype,
         "A/B/output must share one floating dtype, or opset-29 int32/uint32/int64/uint64; got {}, {} -> {}",
@@ -725,9 +721,8 @@ fn gemm_claim(node: &NodeView) -> ClaimResult {
         integer_gemm_scale(node.float_attr("beta", 1.0), "beta")?;
     }
     require!(
-        (a.shape.len() == 2 || node.since_version() >= 29 && !a.shape.is_empty())
-            && b.shape.len() == 2,
-        "Gemm requires rank-2 B and rank-2 A before opset 29, rank >= 1 A from opset 29 (got {} and {})",
+        (!a.shape.is_empty()) && b.shape.len() == 2,
+        "Gemm requires rank-2 B and rank >= 1 A (got {} and {})",
         a.shape.len(),
         b.shape.len()
     );
@@ -796,10 +791,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_eager(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "GroupedMatMul",
-            min_opset: 29,
-            max_opset: 29,
             handler: grouped_matmul_op,
             claim: grouped_claim,
         },
@@ -808,10 +801,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_eager(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "com.microsoft",
+            domain: crate::registry::OpDomain::Exact("com.microsoft", 1),
             op_type: "Inverse",
-            min_opset: 1,
-            max_opset: 1,
             handler: inverse_op,
             claim: inverse_claim,
         },
@@ -820,10 +811,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_eager(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "com.microsoft",
+            domain: crate::registry::OpDomain::Exact("com.microsoft", 1),
             op_type: "CDist",
-            min_opset: 1,
-            max_opset: 1,
             handler: cdist_op,
             claim: cdist_claim,
         },
@@ -832,10 +821,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "com.microsoft",
+            domain: crate::registry::OpDomain::Exact("com.microsoft",1),
             op_type: "FusedMatMul",
-            min_opset: 1,
-            max_opset: 1,
             handler: fused_matmul_op,
             claim: fused_matmul_claim,
         },
@@ -843,20 +830,16 @@ pub fn register(registry: &mut OpRegistry) {
     );
     registry.register_shapeless(OpRegistration {
         semantic_state: crate::registry::SemanticState::Stateless,
-        domain: "",
+        domain: crate::registry::OpDomain::Onnx,
         op_type: "MatMul",
-        min_opset: K_ANY_OPSET,
-        max_opset: K_ANY_OPSET,
         handler: matmul_op,
         claim: matmul_claim,
     });
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "Gemm",
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler: gemm_op,
             claim: gemm_claim,
         },
@@ -864,12 +847,10 @@ pub fn register(registry: &mut OpRegistry) {
             crate::registry::CompileShapeSafety::EagerOnly {
                 reason: "integer Gemm uses checked live host accumulation without narrowing integer operands",
             }
-        } else if node.since_version() >= 29 {
+        } else {
             crate::registry::CompileShapeSafety::ShapeKeyedOnly {
                 reason: "Gemm-29 specializes empty-result materialization on live output extents",
             }
-        } else {
-            crate::registry::CompileShapeSafety::Shapeless
         },
     );
 }
@@ -928,7 +909,7 @@ mod tests {
                 reason: INVERSE_EAGER_REASON,
             },
         );
-        let mut parent = NodeDesc::new("If".into(), "".into(), 21, CompileShapeSafety::Shapeless);
+        let mut parent = NodeDesc::new("If".into(), "".into(), 29, CompileShapeSafety::Shapeless);
         for op in ["If", "Loop", "Scan"] {
             parent.op_type = op.into();
             parent.subgraphs = vec![SubgraphDesc {
@@ -1433,7 +1414,7 @@ mod schema_contract_tests {
             );
             bind_float(&mut ctx, "w", &[2, 2], &[1., 2., 3., 4.]);
             bind_float(&mut ctx, "bias", &[2], &[0.5, -0.5]);
-            let mut gemm = node("Gemm", &["x", "w", "bias"], 29);
+            let mut gemm = node("Gemm", &["x", "w", "bias"]);
             gemm.ints.insert("transA".into(), 1);
             crate::registry::translate(&mut ctx, &gemm).unwrap();
             assert_output(
@@ -1477,7 +1458,7 @@ mod schema_contract_tests {
             );
             bind_float(&mut ctx, "bias", &[2, 2], &[0.5, -0.5, 1., -1.]);
             bind_indices(&mut ctx, &[2, 2], &[1, 0, 0, 1], true);
-            let mut grouped = node("GroupedMatMul", &["x", "w", "indices", "bias"], 29);
+            let mut grouped = node("GroupedMatMul", &["x", "w", "indices", "bias"]);
             grouped.ints.insert("transB".into(), -1);
             crate::registry::translate(&mut ctx, &grouped).unwrap();
             assert_output(

@@ -6,7 +6,10 @@ use std::borrow::Cow;
 use nxrt_ir::{Attribute, DataType, ValueId};
 use nxrt_mobius::{
     builder::Operator,
-    functional::{self, ActivationOps, GeluApproximation, LinearOps, WeightOrientation},
+    functional::{
+        self, ActivationOps, GeluApproximation, LinearOps, SdpaLayout, SdpaOps, SdpaOptions,
+        SdpaScale, WeightOrientation,
+    },
 };
 use nxrt_shape_inference::TypeInfo;
 
@@ -695,21 +698,18 @@ enum AttentionMask {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn native_attention_mask(
+fn native_sdpa_layout(
     ctx: &LoweringCtx<'_, '_>,
     q: ValueId,
     k: ValueId,
     v: ValueId,
     attn_mask: Option<ValueId>,
     dropout_p: f64,
-    scale: Option<f64>,
     is_causal: bool,
     enable_gqa: bool,
     need_logsumexp: bool,
-) -> Option<AttentionMask> {
-    // Route zero, negative, and non-finite `scale` away from native `Attention` (the native CPU
-    // kernel treats `scale == 0` as "use default scale" and uses `sqrt(scale)`).
-    if need_logsumexp || dropout_p != 0.0 || scale.is_some_and(|s| !(s > 0.0 && s.is_finite())) {
+) -> Option<(SdpaLayout, AttentionMask)> {
+    if need_logsumexp || dropout_p != 0.0 {
         return None;
     }
     let (Some(qs), Some(ks), Some(vs)) = (
@@ -746,7 +746,13 @@ fn native_attention_mask(
         // A per-slice mask would align with the ONNX head axis instead.
         return (!enable_gqa
             && attn_mask.is_none_or(|m| ctx.builder.rank(m).is_some_and(|r| r <= 2)))
-        .then_some(mask);
+        .then_some((
+            SdpaLayout::Packed {
+                query_heads: 1,
+                kv_heads: 1,
+            },
+            mask,
+        ));
     }
     // Head geometry: K and V must have identical head counts; Q heads must match (MHA) or be a
     // positive multiple of KV heads (GQA/MQA when enable_gqa=true).
@@ -777,7 +783,7 @@ fn native_attention_mask(
     {
         return None;
     }
-    Some(mask)
+    Some((SdpaLayout::ExplicitHeads, mask))
 }
 
 fn lower_linear(ctx: &mut LoweringCtx<'_, '_>) -> Result<ValueId> {
@@ -896,6 +902,31 @@ impl ActivationOps for IrBuilder<'_> {
     }
 }
 
+impl SdpaOps for IrBuilder<'_> {
+    type Value = ValueId;
+
+    fn emit_sdpa(
+        &mut self,
+        operator: Operator<'_>,
+        inputs: &[&ValueId],
+        attributes: &[(&str, Attribute)],
+    ) -> nxrt_mobius::Result<ValueId> {
+        for &input in inputs {
+            if self.graph.try_value(*input).is_none() {
+                return Err(nxrt_mobius::MobiusError::InvalidArgument(format!(
+                    "Attention input {input:?} is not bound in the current graph; resolve it in the active source scope"
+                )));
+            }
+        }
+        Ok(self.emit1(
+            operator.name,
+            inputs.iter().map(|&&value| Some(value)).collect(),
+            self.dtype(*inputs[0]),
+            attributes.to_vec(),
+        ))
+    }
+}
+
 fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
     let q = ctx.tensor_arg("query", 0)?;
     let k = ctx.tensor_arg("key", 1)?;
@@ -964,19 +995,21 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
     let dt = ctx.builder.dtype(q);
 
     // Emit native Attention for independent 3D slices and 4D MHA/GQA/MQA
-    // (without repeating K/V for GQA).
-    if let Some(mask) = native_attention_mask(
-        ctx,
-        q,
-        k,
-        v,
-        attn_mask,
-        dropout_p,
-        scale,
-        is_causal,
-        enable_gqa,
-        need_logsumexp,
-    ) {
+    // (without repeating K/V for GQA). Check the narrowed ONNX FLOAT, not the
+    // source Float64: underflow would select the kernel's default scale.
+    if let Ok(native_scale) = scale.map(|s| SdpaScale::new(s as f32)).transpose()
+        && let Some((layout, mask)) = native_sdpa_layout(
+            ctx,
+            q,
+            k,
+            v,
+            attn_mask,
+            dropout_p,
+            is_causal,
+            enable_gqa,
+            need_logsumexp,
+        )
+    {
         let attn_mask = if matches!(mask, AttentionMask::UpperLeft) {
             let rows = ctx.builder.shape(q, Some(-2), Some(-1));
             let cols = ctx.builder.shape(k, Some(-2), Some(-1));
@@ -986,24 +1019,19 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
         } else {
             attn_mask
         };
-        let mut attrs = vec![(
-            "is_causal",
-            Attribute::Int(i64::from(matches!(mask, AttentionMask::Causal))),
-        )];
-        if ctx.builder.rank(q) == Some(3) {
-            attrs.extend([
-                ("q_num_heads", Attribute::Int(1)),
-                ("kv_num_heads", Attribute::Int(1)),
-            ]);
-        }
-        if let Some(sc) = scale {
-            attrs.push(("scale", Attribute::Float(sc as f32)));
-        }
-        let mut inputs = vec![Some(q), Some(k), Some(v)];
-        if let Some(mask) = attn_mask {
-            inputs.push(Some(mask));
-        }
-        let y = ctx.builder.emit1("Attention", inputs, dt, attrs);
+        let y = functional::sdpa(
+            ctx.builder,
+            &q,
+            &k,
+            &v,
+            SdpaOptions {
+                layout,
+                mask: attn_mask.as_ref(),
+                scale: native_scale,
+                right_aligned_causal: Some(matches!(mask, AttentionMask::Causal)),
+            },
+        )
+        .map_err(|error| ctx.err(error.to_string()))?;
         return Ok(vec![y]);
     }
 

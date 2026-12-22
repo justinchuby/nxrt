@@ -22,8 +22,11 @@ include growing and indexed KV, read-only encoder KV, LinearAttention with
 optional per-step matrices, chronological causal convolution history, forward
 RNN/GRU/LSTM carries, raw caller-owned Philox blocks, and single-stream audio
 framing. Fixed KV write offsets control `TensorScatter`, while separately
-declared valid lengths control which keys attention reads. LSTM H and C are
-bound together. No stateful component can export the experimental
+declared valid lengths control which keys attention reads. Standard sequential
+gated-delta layers bind the causal-convolution history and grouped Float32
+LinearAttention matrix successors as one replacement group, including an empty
+history for kernel width one. LSTM H and C are bound together. No stateful
+component can export the experimental
 `pkg.nxrt.state` wire profile yet.
 
 Audio framing starts at sample zero with fixed positive width and hop

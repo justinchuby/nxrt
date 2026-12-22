@@ -5,6 +5,7 @@ use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::{LinearWeights, TensorBinding},
+    functional::rms_norm,
     models::dense::{NormalizationKind, QkvWeights, Rotary, RotaryFactors, RotaryLayout},
     nn::{
         Activation, ExpertActivation, ExpertGateUp, ExpertLinear, LayerNorm, Linear, RmsNorm,
@@ -696,14 +697,7 @@ impl NonCausalEncoder {
                                 &[],
                                 &[("value", Attribute::Tensor(ones_td))],
                             )?;
-                            v = ascope.onnx(
-                                "RMSNormalization",
-                                &[(&v).into(), (&ones_val).into()],
-                                &[
-                                    ("axis", Attribute::Int(-1)),
-                                    ("epsilon", Attribute::Float(*epsilon)),
-                                ],
-                            )?;
+                            v = rms_norm(ascope, &v, &ones_val, -1, *epsilon)?;
                         }
                     }
 
