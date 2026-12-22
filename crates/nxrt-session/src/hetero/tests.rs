@@ -43,6 +43,7 @@ struct AcceleratorEp {
     must_not_probe: Vec<&'static str>,
     probes: Option<ProbeLog>,
     host_model_paths: Option<ModelPathLog>,
+    host_buffer_fallback: Option<Arc<dyn ExecutionProvider>>,
     claim_only: Vec<&'static str>,
     device_sized: Vec<&'static str>,
     unavailable_kernel: bool,
@@ -59,6 +60,7 @@ impl AcceleratorEp {
             must_not_probe: Vec::new(),
             probes: None,
             host_model_paths: None,
+            host_buffer_fallback: None,
             claim_only: Vec::new(),
             device_sized: Vec::new(),
             unavailable_kernel: false,
@@ -203,6 +205,12 @@ impl ExecutionProvider for AcceleratorEp {
 }
 
 impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
+    fn shares_host_buffers_with(&self, fallback: &Arc<dyn ExecutionProvider>) -> bool {
+        self.host_buffer_fallback
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, fallback))
+    }
+
     fn compile_selected_host_region(
         &self,
         _: &Graph,
@@ -608,6 +616,46 @@ fn compiled_host_split_passes_the_source_path_to_discovery_and_compile() {
         *paths.lock().unwrap(),
         [Some(model_path.clone()), Some(model_path)],
     );
+}
+
+#[test]
+fn shared_host_boundary_requires_the_same_fallback_instance_at_build() {
+    let cpu = cpu_slot(1);
+    let mut host = AcceleratorEp::new(vec!["Add"]);
+    host.device = cpu.provider.device_id();
+    host.host_model_paths = Some(ModelPathLog::default());
+    host.host_buffer_fallback = Some(cpu.provider.clone());
+    let host = ProviderPlacement {
+        ep: EpId(0),
+        provider: Arc::new(host),
+    };
+    let mut graph = primitive_add_relu_graph();
+    graph.set_opset_import("", 29);
+    let weights = Arc::new(WeightStore::new());
+    let limits = OnnxLoadLimits::default();
+    let shared = plan_automatic_host_split(
+        &graph,
+        &[host.clone(), cpu.clone()],
+        &weights,
+        &limits,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(shared.transfers.is_empty());
+
+    let replacement = cpu_slot(1);
+    assert_eq!(replacement.provider.device_id(), cpu.provider.device_id());
+    assert!(!Arc::ptr_eq(&replacement.provider, &cpu.provider));
+    let providers = [host, replacement];
+    let copied = plan_automatic_host_split(&graph, &providers, &weights, &limits, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(copied.transfers.len(), 1);
+    let Err(error) = execute(&shared, &graph, &weights, &providers, &[], &limits) else {
+        panic!("replacing a provider must invalidate the old Host allocator proof");
+    };
+    assert!(error.to_string().contains("lost its allocator proof"));
 }
 
 fn op_count(graph: &Graph, op: &str) -> usize {
