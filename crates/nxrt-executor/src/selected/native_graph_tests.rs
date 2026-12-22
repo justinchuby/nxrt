@@ -1269,6 +1269,47 @@ fn borrowed_tensor_body_declines_outputs_without_a_direct_write_contract() {
 }
 
 #[test]
+fn selected_host_body_declines_packed_kernel_owned_outputs() {
+    use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
+
+    let cpu = provider(Arc::new(WeightStore::new()));
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let rows = graph.intern_symbol("rows");
+    let shape = vec![Dim::Symbolic(rows)];
+    let x = graph.create_named_value("x", DataType::Float32, shape.clone());
+    let y = graph.create_named_value("y", DataType::Uint4, shape);
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![y]);
+    cast.attributes.insert(
+        "to".into(),
+        Attribute::Int(i64::from(DataType::Uint4.to_onnx())),
+    );
+    let node = graph.insert_node(cast);
+    let Err(error) = NativeGraphCompiler::default().compile_host_region(
+        TensorBodyRequest {
+            initializer_resolver: None,
+            execution_resources: None,
+            output_storage: TensorBodyOutputStorage::KernelOwned,
+            scope: GraphKernelScope::Unscoped,
+            graph: &graph,
+            nodes: &[node],
+            inputs: &[x],
+            outputs: &[y],
+        },
+        cpu.fork_for_native_execution().unwrap(),
+    ) else {
+        panic!("packed output must decline before a kernel-owned body is compiled");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("kernel-owned Host outputs must be byte-addressable")
+    );
+}
+
+#[test]
 fn borrowed_tensor_body_materializes_views_and_refuses_overlapping_ports() {
     let cpu = provider(Arc::new(WeightStore::new()));
     let mut graph = Graph::new();

@@ -2,8 +2,8 @@
 
 use super::{CpuExecutionContext, CpuExecutionProvider};
 use nxrt_ep_api::{
-    EpError, ExecutionProvider, GraphKernelScope, HostRegionCompiler, Kernel, Result,
-    SourceRegionClaim, TensorBodyOutputStorage, TensorBodyRequest, TensorMut, TensorView,
+    EpError, ExecutionProvider, GraphKernelScope, HostRegionCompiler, Kernel, KernelSizedOutput,
+    Result, SourceRegionClaim, TensorBodyOutputStorage, TensorBodyRequest, TensorMut, TensorView,
     abi::OrtGraphView,
     resources::{ExecutionResources, KernelExecutionContext},
 };
@@ -24,6 +24,7 @@ pub(super) struct CompiledRegion {
     outputs: Vec<ValueId>,
     body: Arc<Mutex<Box<dyn Kernel>>>,
     execution_resources: Option<Arc<ExecutionResources>>,
+    output_storage: TensorBodyOutputStorage,
 }
 
 impl CompiledRegion {
@@ -35,6 +36,12 @@ impl CompiledRegion {
                 "compiled CPU region no longer uses its original prepared resource envelope; rebuild from the source graph with the current resources".into(),
             )),
         }
+    }
+
+    fn body(&self) -> Result<std::sync::MutexGuard<'_, Box<dyn Kernel>>> {
+        self.body.lock().map_err(|_| EpError::KernelFailed(
+            "compiled CPU region was poisoned by an earlier panic; rebuild the selected region before running it again".into(),
+        ))
     }
 }
 
@@ -69,9 +76,14 @@ impl CpuExecutionProvider {
         &self,
         graph: &Graph,
         retained: &[&[NodeId]],
+        output_storage: TensorBodyOutputStorage,
     ) -> Result<Vec<SourceRegionClaim>> {
-        self.region_compiler()?
-            .claim_host_regions(graph, self.compiler_leaf()?.as_ref(), retained)
+        self.region_compiler()?.claim_host_regions(
+            graph,
+            self.compiler_leaf()?.as_ref(),
+            retained,
+            output_storage,
+        )
     }
 
     fn region_compiler(&self) -> Result<&dyn nxrt_ep_api::GraphKernelCompiler> {
@@ -144,21 +156,33 @@ impl CpuExecutionProvider {
         let view = nxrt_ir::GraphView::new(graph, &cache);
         let boundary = OrtGraphView::new(&view);
         let mut covered = HashSet::new();
-        let mut selected = Vec::new();
-        for offer in self
-            .discover_compiled_regions(graph, &[])
-            .map_err(failure)?
-        {
-            if offer.node_ids.iter().any(|id| covered.contains(id)) {
-                continue;
+        let mut selected: Vec<(SourceRegionClaim, TensorBodyOutputStorage)> = Vec::new();
+        for storage in [
+            TensorBodyOutputStorage::CallerProvided,
+            TensorBodyOutputStorage::KernelOwned,
+        ] {
+            let retained: Vec<_> = selected
+                .iter()
+                .map(|(offer, _)| offer.node_ids.as_slice())
+                .collect();
+            let offers = self
+                .discover_compiled_regions(graph, &retained, storage)
+                .map_err(failure)?;
+            for offer in offers {
+                if offer.node_ids.iter().any(|id| covered.contains(id)) {
+                    continue;
+                }
+                if !boundary.exact_source_ports(&offer) {
+                    return Err(decline(
+                        "CPU compiler did not offer exactly the escaping source boundary; supply all and only the region's external inputs and escaping outputs".into(),
+                    ));
+                }
+                covered.extend(offer.node_ids.iter().copied());
+                selected.push((offer, storage));
             }
-            if !boundary.exact_source_ports(&offer) {
-                return Err(decline(
-                    "CPU compiler did not offer exactly the escaping source boundary; supply all and only the region's external inputs and escaping outputs".into(),
-                ));
+            if covered.len() == graph.num_nodes() {
+                break;
             }
-            covered.extend(offer.node_ids.iter().copied());
-            selected.push(offer);
         }
         if let Some((id, node)) = graph.nodes().iter().find(|(id, _)| !covered.contains(id)) {
             return Err(decline(format!(
@@ -166,24 +190,18 @@ impl CpuExecutionProvider {
                 id.0, node.name, node.op_type,
             )));
         }
-        if !boundary
-            .source_regions_are_schedulable(selected.iter().map(|offer| offer.node_ids.as_slice()))
-        {
+        if !boundary.source_regions_are_schedulable(
+            selected.iter().map(|(offer, _)| offer.node_ids.as_slice()),
+        ) {
             return Err(decline(
                 "the selected CPU regions do not form an acyclic cover; select a schedulable set of source regions".into(),
             ));
         }
         let replacements = selected
             .into_iter()
-            .map(|offer| {
+            .map(|(offer, storage)| {
                 let node = self
-                    .compile_selected_host_region(
-                        graph,
-                        &offer,
-                        initializers,
-                        context.model_path(),
-                        execution_resources,
-                    )
+                    .compile_host_body(graph, &offer, initializers, execution_resources, storage)
                     .map_err(failure)?;
                 Ok((offer.node_ids, node))
             })
@@ -198,16 +216,14 @@ impl CpuExecutionProvider {
         *graph = prepared;
         Ok(())
     }
-}
 
-impl HostRegionCompiler for CpuExecutionProvider {
-    fn compile_selected_host_region(
+    fn compile_host_body(
         &self,
         graph: &Graph,
         claim: &SourceRegionClaim,
         initializers: &dyn InitializerResolver,
-        _model_path: Option<&Path>,
         execution_resources: Option<&Arc<ExecutionResources>>,
+        output_storage: TensorBodyOutputStorage,
     ) -> Result<Node> {
         let compiler = self.region_compiler()?;
         let leaf = self.compiler_leaf()?;
@@ -226,11 +242,11 @@ impl HostRegionCompiler for CpuExecutionProvider {
                 claim.node_ids,
             )));
         }
-        let body = compiler.compile_tensor_body(
+        let body = compiler.compile_host_region(
             TensorBodyRequest {
                 initializer_resolver: Some(initializers),
                 execution_resources,
-                output_storage: TensorBodyOutputStorage::CallerProvided,
+                output_storage,
                 scope: GraphKernelScope::Unscoped,
                 graph,
                 nodes: &claim.node_ids,
@@ -239,10 +255,16 @@ impl HostRegionCompiler for CpuExecutionProvider {
             },
             leaf,
         )?;
-        if body.has_kernel_sized_outputs() || body.uses_workspace() {
-            return Err(EpError::KernelFailed(
-                "compiled CPU region requires kernel-owned outputs or a parent workspace; compile a Host body with caller-provided outputs and its own executor workspace".into(),
-            ));
+        let kernel_owned = output_storage == TensorBodyOutputStorage::KernelOwned;
+        if body.has_kernel_sized_outputs() != kernel_owned
+            || (kernel_owned
+                && body.kernel_sized_output_policy()
+                    != nxrt_ep_api::KernelSizedOutputPolicy::HostOwned)
+            || body.uses_workspace()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "compiled CPU region did not preserve its {output_storage:?} output contract or requests parent workspace; compile the selected storage mode with its own executor workspace"
+            )));
         }
         let mut node = Node::new(
             NodeId(0),
@@ -259,8 +281,28 @@ impl HostRegionCompiler for CpuExecutionProvider {
             outputs: claim.output_values.clone(),
             body: Arc::new(Mutex::new(body)),
             execution_resources: execution_resources.cloned(),
+            output_storage,
         }));
         Ok(node)
+    }
+}
+
+impl HostRegionCompiler for CpuExecutionProvider {
+    fn compile_selected_host_region(
+        &self,
+        graph: &Graph,
+        claim: &SourceRegionClaim,
+        initializers: &dyn InitializerResolver,
+        _model_path: Option<&Path>,
+        execution_resources: Option<&Arc<ExecutionResources>>,
+    ) -> Result<Node> {
+        self.compile_host_body(
+            graph,
+            claim,
+            initializers,
+            execution_resources,
+            TensorBodyOutputStorage::CallerProvided,
+        )
     }
 }
 
@@ -280,11 +322,21 @@ impl Kernel for CompiledRegion {
         context: KernelExecutionContext<'_>,
     ) -> Result<()> {
         self.check_resources(context.resources())?;
-        self.body
-            .lock()
-            .map_err(|_| EpError::KernelFailed(
-                "compiled CPU region was poisoned by an earlier panic; rebuild the selected region before running it again".into(),
-            ))?
-            .execute_in_context(inputs, outputs, context)
+        self.body()?.execute_in_context(inputs, outputs, context)
+    }
+
+    fn has_kernel_sized_outputs(&self) -> bool {
+        self.output_storage == TensorBodyOutputStorage::KernelOwned
+    }
+
+    fn execute_kernel_sized(
+        &self,
+        inputs: &[TensorView],
+        requested: &[bool],
+        context: KernelExecutionContext<'_>,
+    ) -> Result<Vec<Option<KernelSizedOutput>>> {
+        self.check_resources(context.resources())?;
+        self.body()?
+            .execute_kernel_sized(inputs, requested, context)
     }
 }

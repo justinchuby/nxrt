@@ -19,6 +19,18 @@ enum PreparedGraph {
     Ready(Box<Graph>),
     Declined(String),
 }
+
+#[derive(Clone, Copy)]
+struct BodyOutputContract {
+    storage: TensorBodyOutputStorage,
+    selected_host_region: bool,
+}
+
+impl BodyOutputContract {
+    fn requires_scoped_host_proof(self) -> bool {
+        self.selected_host_region || self.storage == TensorBodyOutputStorage::CallerProvided
+    }
+}
 impl Default for NativeGraphCompiler {
     fn default() -> Self {
         Self::new(Arc::new(WeightStore::new()), Default::default())
@@ -278,6 +290,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         graph: &Graph,
         leaf_provider: &dyn ExecutionProvider,
         retained: &[&[NodeId]],
+        output_storage: TensorBodyOutputStorage,
     ) -> nxrt_ep_api::Result<Vec<SourceRegionClaim>> {
         let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
             EpError::KernelFailed(format!(
@@ -292,7 +305,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         let mut offers = Vec::new();
         for candidate in candidates {
             let claim = SourceRegionClaim::from(candidate);
-            if self.admits_host_region(graph, leaf_provider, &claim)? {
+            if self.admits_host_region(graph, leaf_provider, &claim, output_storage)? {
                 offers.push(claim);
             } else if claim.node_ids.len() > 1 {
                 for id in claim.node_ids {
@@ -304,7 +317,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
                     })?;
                     let singleton =
                         SourceRegionClaim::from_membership(&view, &[index], |node| node == index);
-                    if self.admits_host_region(graph, leaf_provider, &singleton)? {
+                    if self.admits_host_region(graph, leaf_provider, &singleton, output_storage)? {
                         offers.push(singleton);
                     }
                 }
@@ -342,7 +355,10 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         self.compile_program(
             graph,
             request.inputs,
-            TensorBodyOutputStorage::KernelOwned,
+            BodyOutputContract {
+                storage: TensorBodyOutputStorage::KernelOwned,
+                selected_host_region: false,
+            },
             leaf_provider,
             &format!("native graph node #{}", request.node.id().0),
             request.execution_resources,
@@ -354,10 +370,33 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         request: TensorBodyRequest<'_>,
         leaf_provider: Arc<dyn ExecutionProvider>,
     ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
+        self.compile_body(request, leaf_provider, false)
+    }
+
+    fn compile_host_region(
+        &self,
+        request: TensorBodyRequest<'_>,
+        leaf_provider: Arc<dyn ExecutionProvider>,
+    ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
+        self.compile_body(request, leaf_provider, true)
+    }
+}
+
+impl NativeGraphCompiler {
+    fn compile_body(
+        &self,
+        request: TensorBodyRequest<'_>,
+        leaf_provider: Arc<dyn ExecutionProvider>,
+        selected_host_region: bool,
+    ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
         if !leaf_provider.device_id().is_host_accessible() {
             return Err(EpError::KernelFailed("native tensor-body compilation requires a host-accessible provider; use a device tensor-body compiler for device execution".into()));
         }
-        let graph = match self.prepare_tensor_body(&request, leaf_provider.as_ref())? {
+        let output = BodyOutputContract {
+            storage: request.output_storage,
+            selected_host_region,
+        };
+        let graph = match self.prepare_tensor_body(&request, leaf_provider.as_ref(), output)? {
             PreparedGraph::Ready(graph) => *graph,
             PreparedGraph::Declined(reason) => {
                 return Err(EpError::KernelFailed(format!(
@@ -369,20 +408,18 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         self.compile_program(
             graph,
             &boundary,
-            request.output_storage,
+            output,
             leaf_provider,
             "native tensor body",
             request.execution_resources,
         )
     }
-}
-
-impl NativeGraphCompiler {
     fn admits_host_region(
         &self,
         graph: &Graph,
         leaf: &dyn ExecutionProvider,
         claim: &SourceRegionClaim,
+        output_storage: TensorBodyOutputStorage,
     ) -> nxrt_ep_api::Result<bool> {
         if claim.output_values.is_empty()
             || claim
@@ -401,15 +438,19 @@ impl NativeGraphCompiler {
         let request = TensorBodyRequest {
             initializer_resolver: None,
             execution_resources: None,
-            output_storage: TensorBodyOutputStorage::CallerProvided,
+            output_storage,
             scope: GraphKernelScope::Unscoped,
             graph,
             nodes: &claim.node_ids,
             inputs: &claim.input_values,
             outputs: &claim.output_values,
         };
+        let output = BodyOutputContract {
+            storage: output_storage,
+            selected_host_region: true,
+        };
         Ok(matches!(
-            self.prepare_tensor_body(&request, leaf)?,
+            self.prepare_tensor_body(&request, leaf, output)?,
             PreparedGraph::Ready(_)
         ))
     }
@@ -418,10 +459,13 @@ impl NativeGraphCompiler {
         &self,
         request: &TensorBodyRequest<'_>,
         leaf: &dyn ExecutionProvider,
+        output: BodyOutputContract,
     ) -> nxrt_ep_api::Result<PreparedGraph> {
         let mut graph = request.isolate()?;
-        if request.output_storage == TensorBodyOutputStorage::CallerProvided {
-            if let Err(reason) = Self::validate_caller_outputs(&graph, leaf, "native tensor body") {
+        if output.requires_scoped_host_proof() {
+            if let Err(reason) =
+                Self::validate_scoped_host_body(&graph, leaf, output.storage, "native tensor body")
+            {
                 return Ok(PreparedGraph::Declined(reason.to_string()));
             }
             let lowered = match leaf.lower_closed_region(&graph) {
@@ -458,23 +502,27 @@ impl NativeGraphCompiler {
                 }
                 graph = lowered;
             }
-            if let Err(reason) =
-                Self::validate_caller_outputs(&graph, leaf, "lowered native tensor body")
-            {
+            if let Err(reason) = Self::validate_scoped_host_body(
+                &graph,
+                leaf,
+                output.storage,
+                "lowered native tensor body",
+            ) {
                 return Ok(PreparedGraph::Declined(reason.to_string()));
             }
         }
         self.prepare_program(graph, leaf)
     }
 
-    fn validate_caller_outputs(
+    fn validate_scoped_host_body(
         graph: &Graph,
         provider: &dyn ExecutionProvider,
+        storage: TensorBodyOutputStorage,
         context: &str,
     ) -> nxrt_ep_api::Result<()> {
         let decline = |reason| {
             EpError::KernelFailed(format!(
-                "{context} cannot borrow caller outputs: {reason}; use kernel-owned Host outputs"
+                "{context} cannot use {storage:?} scoped Host execution: {reason}"
             ))
         };
         if provider.synchronous_host_workspace().is_none() {
@@ -502,6 +550,19 @@ impl NativeGraphCompiler {
             return Err(decline(
                 "the compiled body has a stateful random stream".into(),
             ));
+        }
+        if storage == TensorBodyOutputStorage::KernelOwned {
+            if graph.outputs().iter().any(|&id| {
+                graph
+                    .value(id)
+                    .tensor_dtype()
+                    .is_none_or(|dtype| dtype.byte_size() == 0)
+            }) {
+                return Err(decline(
+                    "kernel-owned Host outputs must be byte-addressable".into(),
+                ));
+            }
+            return Ok(());
         }
         for &id in graph.outputs() {
             let value = graph.value(id);
@@ -538,12 +599,12 @@ impl NativeGraphCompiler {
         &self,
         mut graph: Graph,
         input_boundary: &[Option<ValueId>],
-        output_storage: TensorBodyOutputStorage,
+        output: BodyOutputContract,
         leaf_provider: Arc<dyn ExecutionProvider>,
         context: &str,
         execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
     ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
-        if output_storage == TensorBodyOutputStorage::CallerProvided
+        if output.requires_scoped_host_proof()
             && let Some(expected) = execution_resources
             && !Arc::ptr_eq(
                 &expected.bind_initializer_sources(self.weights.retained_external_mappings())?,
@@ -551,7 +612,7 @@ impl NativeGraphCompiler {
             )
         {
             return Err(EpError::KernelFailed(format!(
-                "{context} needs additional initializer sources outside its caller's resource envelope; bind the source mappings before compiling caller-owned Host outputs",
+                "{context} needs additional initializer sources outside its caller's resource envelope; bind the source mappings before compiling scoped Host regions",
             )));
         }
         let output_slots = graph.outputs().len();
@@ -591,8 +652,13 @@ impl NativeGraphCompiler {
         if executor.execution_provider_fallback_report().is_some() {
             return Err(EpError::KernelFailed("native graph compilation changed execution providers; decline this claim instead of switching resource contexts".into()));
         }
-        if output_storage == TensorBodyOutputStorage::CallerProvided {
-            Self::validate_caller_outputs(&executor.graph, executor.ep.as_ref(), context)?;
+        if output.requires_scoped_host_proof() {
+            Self::validate_scoped_host_body(
+                &executor.graph,
+                executor.ep.as_ref(),
+                output.storage,
+                context,
+            )?;
         }
         // The child's initializer catalog is derived without changing the
         // caller's prepared envelope, which remains the invocation contract.
@@ -602,7 +668,7 @@ impl NativeGraphCompiler {
             inputs,
             input_boundary.len(),
             output_slots,
-            output_storage,
+            output.storage,
         )?))
     }
 }

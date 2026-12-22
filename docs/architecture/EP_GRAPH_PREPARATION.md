@@ -248,9 +248,12 @@ region without changing the source graph. Governed execution lends the
 outer executor's prepared resource envelope to the compiled body; binding
 the same initializer sources again preserves that envelope's identity.
 An ordinary Native session can select this provider when it compiles a
-complete Host cover. Incomplete covers or portable export requests decline
-before any source nodes are replaced. The default CPU provider does not
-yet opt in.
+complete Host cover. It prefers caller-sized regions, then offers remaining
+byte-addressable numeric regions with kernel-owned outputs so sizes can vary per
+invocation using the existing Native shape and dispatch rules. Mixed Host
+placement continues to require caller-sized outputs.
+Incomplete covers or portable export requests decline before any source
+nodes are replaced. The default CPU provider does not yet opt in.
 
 For example, implement this method on a concrete Rust EP to use the same
 pipeline as native CPU under both enabled levels.
