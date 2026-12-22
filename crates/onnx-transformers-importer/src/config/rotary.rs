@@ -12,6 +12,12 @@ pub(crate) enum RopePolicy {
     Partial { default: f64 },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum RopeLayers {
+    All,
+    PeriodicNoPe { default_every: usize },
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RopeParameters {
@@ -26,6 +32,37 @@ pub(super) struct RopeParameters {
 }
 
 impl Config {
+    pub(super) fn layers_without_rotary(&self, profile: &ModelProfile) -> Result<Vec<usize>> {
+        let RopeLayers::PeriodicNoPe { default_every } = profile.rope_layers else {
+            ensure!(
+                self.no_rope_layers.is_none() && self.no_rope_layer_interval.is_none(),
+                "per-layer NoPE fields are not supported for {}; restore its original rotary config",
+                profile.class
+            );
+            return Ok(Vec::new());
+        };
+        if let Some(layers) = &self.no_rope_layers {
+            ensure!(
+                layers.len() == self.num_hidden_layers && layers.iter().all(|&flag| flag <= 1),
+                "no_rope_layers must contain {} flags (0 skips RoPE, 1 uses RoPE); restore the original layer schedule",
+                self.num_hidden_layers
+            );
+            return Ok(layers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &flag)| (flag == 0).then_some(i))
+                .collect());
+        }
+        let every = self.no_rope_layer_interval.unwrap_or(default_every);
+        ensure!(
+            every > 0,
+            "no_rope_layer_interval=0 is invalid; declare a positive interval or explicit no_rope_layers"
+        );
+        Ok((0..self.num_hidden_layers)
+            .filter(|&i| (i + 1).is_multiple_of(every))
+            .collect())
+    }
+
     fn rotary_factors(&self, profile: &ModelProfile) -> Result<RotaryFactors> {
         let (field, params) = match (&self.rope_parameters, &self.rope_scaling) {
             (Some(_), Some(_)) => anyhow::bail!(

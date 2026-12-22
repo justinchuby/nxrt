@@ -8,6 +8,7 @@ pub(crate) enum AttentionBias {
     DeclaredAll,
     RequiredQkv,
     ExplicitQkv,
+    Unified,
 }
 
 #[derive(Clone, Copy)]
@@ -22,7 +23,7 @@ pub(crate) enum WindowPolicy {
     Full,
     Uniform { required: bool },
     OptInGlobal,
-    OptInPerLayer,
+    OptInPerLayer { derive_for_nope: bool },
     LocalRope,
 }
 
@@ -44,6 +45,14 @@ impl Config {
                 (false, false)
             }
             AttentionBias::DeclaredAll => (all_attention_bias, all_attention_bias),
+            AttentionBias::Unified => {
+                ensure!(
+                    self.attention_bias.is_none(),
+                    "attention_bias is not used by {class}; declare projection biases with use_bias"
+                );
+                let bias = self.use_bias.unwrap_or(true);
+                (bias, bias)
+            }
             AttentionBias::RequiredQkv => {
                 ensure!(
                     self.attention_bias != Some(false),
@@ -65,7 +74,11 @@ impl Config {
         })
     }
 
-    pub(super) fn attention_windows(&self, profile: &ModelProfile) -> Result<WindowSchedule> {
+    pub(super) fn attention_windows(
+        &self,
+        profile: &ModelProfile,
+        no_rope: Vec<usize>,
+    ) -> Result<WindowSchedule> {
         let class = profile.class;
         let configured_window = self.sliding_window.flatten();
         ensure!(
@@ -144,7 +157,7 @@ impl Config {
                 };
                 vec![width; self.num_hidden_layers]
             }
-            WindowPolicy::OptInPerLayer => {
+            WindowPolicy::OptInPerLayer { derive_for_nope } => {
                 let enabled = self.use_sliding_window.unwrap_or(false);
                 let layers = self.declared_layer_windows(class, |index| {
                     ensure!(
@@ -159,6 +172,14 @@ impl Config {
                 match layers {
                     Some(layers) => layers,
                     None if !enabled => vec![None; self.num_hidden_layers],
+                    None if derive_for_nope => {
+                        let width = configured_window.map(window).transpose()?;
+                        let mut widths = vec![None; self.num_hidden_layers];
+                        for &index in &no_rope {
+                            widths[index] = width;
+                        }
+                        widths
+                    }
                     None => anyhow::bail!(
                         "use_sliding_window=true for {class} requires explicit layer_types; export the resolved per-layer full_attention/sliding_attention schedule"
                     ),
@@ -173,7 +194,7 @@ impl Config {
                     .filter_map(|(i, width)| width.is_none().then_some(i))
                     .collect()
             } else {
-                Vec::new()
+                no_rope
             };
         Ok(WindowSchedule {
             widths,
