@@ -88,6 +88,9 @@ struct Port {
     layer: Option<usize>,
     batch_axis: Option<usize>,
     initial: Option<LiteralValue>,
+    /// Axis whose initial extent is zero, e.g. the append axis of a KV cache.
+    /// The literal initializer starts empty there whether or not it is bounded.
+    empty_axis: Option<usize>,
     growth: Option<(usize, NonZeroUsize, &'static str)>,
 }
 
@@ -221,7 +224,7 @@ impl GraphBuilder {
             };
             let initializer = port.initial.clone().map(|value| {
                 let mut initial = contract.clone();
-                if let Some((axis, _, _)) = port.growth {
+                if let Some(axis) = port.growth.map(|(axis, _, _)| axis).or(port.empty_axis) {
                     initial.shape[axis] = TensorDimension::Fixed(0);
                 }
                 DecoderStateInitializer {
@@ -610,8 +613,10 @@ impl GraphBuilder {
             role: (!matches!(update, KvUpdate::Local { roles: false })).then_some(role),
             layer: Some(layer),
             batch_axis: Some(0),
-            initial: (update != KvUpdate::UnboundedAppend)
-                .then_some(LiteralValue::Scalar(ScalarValue::Float(0.))),
+            // Every append history starts empty along its sequence axis; a
+            // missing bound changes recurrence, not the initial value.
+            initial: Some(LiteralValue::Scalar(ScalarValue::Float(0.))),
+            empty_axis: append.then_some(2),
             growth: bounded.then_some((2, spec.capacity, maximum_name)),
         };
         let mut declaration = group(
