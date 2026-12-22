@@ -590,6 +590,44 @@ fn check_kernel(moe: bool, merged: bool, fused_experts: bool, kernel: usize) {
                 assert!(g.ports.iter().all(|p| p.maximum_extent == Some(6)));
             }
         }
+        let graph = &built.graph;
+        for (i, _) in SCHEDULE.iter().enumerate().filter(|(_, delta)| **delta) {
+            let group = &built.decoder.state_groups[i];
+            assert_eq!(group.name, format!("sequential.{i}.gdn"));
+            assert_eq!(group.kind, nxrt_metadata::StateKind::Recurrent);
+            assert_eq!(group.aliasing, nxrt_metadata::StateAliasing::Forbidden);
+            assert_eq!(group.update, Some(nxrt_metadata::StateUpdate::Replace));
+            assert!(group.capabilities.snapshot && group.capabilities.fork);
+            assert_eq!(group.ports.len(), 2);
+            let named = |ports: &[nxrt_ir::ValueId], name: &str| {
+                ports
+                    .iter()
+                    .copied()
+                    .find(|&id| graph.value(id).name.as_deref() == Some(name))
+                    .unwrap()
+            };
+            for (port, (role, op, dims)) in group.ports.iter().zip([
+                ("gdn_conv", "CausalConvWithState", vec![1, 40, kernel - 1]),
+                ("gdn_recurrent", "LinearAttention", vec![1, 6, 4, 4]),
+            ]) {
+                assert_eq!(port.input, format!("past_state.{i}.{role}"));
+                assert_eq!(port.output, format!("present_state.{i}.{role}"));
+                assert_eq!(port.layer, Some(i));
+                assert_eq!(port.contract.dtype, "float32");
+                assert_eq!(
+                    port.contract.shape,
+                    dims.into_iter()
+                        .map(|n| nxrt_metadata::TensorDimension::Fixed(n as i64))
+                        .collect::<Vec<_>>(),
+                );
+                let past = named(graph.inputs(), &port.input);
+                let present = named(graph.outputs(), &port.output);
+                let producer = graph.node(graph.value(present).producer().unwrap());
+                assert_eq!(producer.op_type, op);
+                assert_eq!(producer.inputs()[3], Some(past));
+                assert_eq!(producer.outputs()[1], Some(present));
+            }
+        }
         InferenceSession::builder()
             .model_graph_with_keyed_weights(
                 built.graph,
