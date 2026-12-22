@@ -797,13 +797,14 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
             &self,
             request: TensorBodyRequest<'_>,
             leaf: Arc<dyn ExecutionProvider>,
+            pass_context: &nxrt_ir::graph_rewrite::PassContext,
         ) -> EpResult<Box<dyn Kernel>> {
             if self.attempts.fetch_add(1, Ordering::SeqCst) == 1 {
                 return Err(nxrt_ep_api::EpError::KernelFailed(
                     "second CPU region failed to compile".into(),
                 ));
             }
-            self.native.compile_host_region(request, leaf)
+            self.native.compile_host_region(request, leaf, pass_context)
         }
     }
 
@@ -1019,6 +1020,48 @@ fn selected_linked_cpu_preserves_kernel_owned_mode_when_shape_resolution_succeed
             let actual = selected.run(&[("x", &input)]).unwrap();
             assert_eq!(actual[0].shape, [len]);
             assert_eq!(actual[0].to_vec_f32(), vec![-2.; len]);
+        }
+    }
+}
+
+#[test]
+fn selected_linked_cpu_publishes_constant_outputs_used_inside_region() {
+    let weights = weights();
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Int64, static_shape([2]));
+    let extent = graph.create_named_value("extent", DataType::Int64, static_shape([1]));
+    let sum = graph.create_named_value("sum", DataType::Int64, static_shape([2]));
+    graph.add_input(x);
+    graph.add_output(extent);
+    graph.add_output(sum);
+    graph.insert_node(Node::new(NodeId(0), "Shape", vec![Some(x)], vec![extent]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(extent)],
+        vec![sum],
+    ));
+    for level in ["none", "basic", "all"] {
+        let mut selected = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_provider(linked_compile_only_cpu(&weights, OnnxLoadLimits::default()))
+            .option("optimization", level)
+            .build()
+            .unwrap();
+        assert_eq!(selected.graph().num_nodes(), 1);
+        assert!(
+            selected
+                .graph()
+                .nodes()
+                .values()
+                .all(Node::requires_runtime_artifact)
+        );
+        for data in [[15_i64, -20], [-1, 21]] {
+            let input = Tensor::from_i64(&[2], &data).unwrap();
+            let actual = selected.run(&[("x", &input)]).unwrap();
+            assert_eq!(actual[0].to_vec_i64(), [2]);
+            assert_eq!(actual[1].to_vec_i64(), data.map(|value| value + 2));
         }
     }
 }
