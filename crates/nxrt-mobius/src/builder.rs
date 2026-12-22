@@ -1,6 +1,10 @@
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 //! Value-oriented modeling, with task-only named ports and source parameters.
-use crate::{MobiusError, Result, component::TensorBinding};
+use crate::{
+    MobiusError, Result,
+    component::TensorBinding,
+    functional::{self, SdpaLayout, SdpaOptions, SdpaScale},
+};
 use nxrt_ir::{
     AI_ONNX_DOMAIN, Attribute, DataType, Dim, Graph, Node, NodeId, Shape, SymbolConstraints,
     TARGET_ONNX_OPSET as ONNX_OPSET, TensorData, ValueId, WeightRef,
@@ -1362,14 +1366,21 @@ impl OpBuilder<'_> {
         heads: i64,
         scale: Option<f32>,
     ) -> Result<Value> {
-        let mut attrs = vec![
-            ("q_num_heads", Attribute::Int(heads)),
-            ("kv_num_heads", Attribute::Int(heads)),
-        ];
-        if let Some(scale) = scale {
-            attrs.push(("scale", Attribute::Float(scale)));
-        }
-        self.onnx("Attention", &[q.into(), k.into(), v.into()], &attrs)
+        functional::sdpa(
+            self,
+            q,
+            k,
+            v,
+            SdpaOptions {
+                layout: SdpaLayout::Packed {
+                    query_heads: heads,
+                    kv_heads: heads,
+                },
+                mask: None,
+                scale: scale.map(SdpaScale::new).transpose()?,
+                right_aligned_causal: None,
+            },
+        )
     }
     pub fn matmul(&mut self, x: &Value, y: &Value) -> Result<Value> {
         self.op(Operator::onnx("MatMul"), &[x.into(), y.into()], &[])

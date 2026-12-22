@@ -1,8 +1,10 @@
 //! Portable operations over values already bound in the caller's graph.
 
 mod activation;
+mod attention;
 
 pub use activation::{ActivationOps, GeluApproximation, gelu, silu};
+pub use attention::{SdpaLayout, SdpaOps, SdpaOptions, SdpaScale, sdpa};
 
 use std::borrow::Cow;
 
