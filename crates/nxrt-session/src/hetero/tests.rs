@@ -1024,6 +1024,57 @@ fn selected_linked_cpu_preserves_kernel_owned_mode_when_shape_resolution_succeed
 }
 
 #[test]
+fn selected_linked_cpu_resizes_nonzero_coordinate_outputs() {
+    let weights = weights();
+    let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 3]));
+    let count = graph.intern_symbol("count");
+    let y = graph.create_named_value(
+        "y",
+        DataType::Int64,
+        vec![nxrt_ir::Dim::Static(2), nxrt_ir::Dim::Symbolic(count)],
+    );
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.insert_node(Node::new(NodeId(0), "NonZero", vec![Some(x)], vec![y]));
+    let mut selected = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights)
+        .execution_provider(cpu)
+        .build()
+        .unwrap();
+    assert!(
+        selected
+            .graph()
+            .nodes()
+            .values()
+            .all(Node::requires_runtime_artifact)
+    );
+
+    let cases: [([f32; 6], &[i64]); 3] = [
+        ([0., -2., 3., 4., 0., -6.], &[0, 0, 1, 1, 1, 2, 0, 2]),
+        ([-0.; 6], &[]),
+        ([0., 0., 3., 0., 0., -6.], &[0, 1, 2, 2]),
+    ];
+    let mut retained = None;
+    for (iteration, (input, coordinates)) in cases.into_iter().enumerate() {
+        let input = Tensor::from_f32(&[2, 3], &input).unwrap();
+        let feeds = [("x", &input)];
+        let actual = selected.run(&feeds).unwrap();
+        assert_eq!(actual[0].shape, [2, coordinates.len() / 2]);
+        assert_eq!(actual[0].to_vec_i64(), coordinates);
+        assert_byte_identical(&actual, &reference(&graph, &feeds));
+        if iteration == 0 {
+            retained = actual.into_iter().next();
+        }
+    }
+    let retained = retained.unwrap();
+    assert_eq!(retained.shape, [2, 4]);
+    assert_eq!(retained.to_vec_i64(), cases[0].1);
+}
+
+#[test]
 fn linked_cpu_offers_regions_around_retained_and_unconvertible_nodes() {
     let weights = weights();
     let limits = OnnxLoadLimits::default();

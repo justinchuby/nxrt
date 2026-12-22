@@ -2778,7 +2778,9 @@ pub(crate) fn build_cpu_registry_with_resources(
     rec.register(
         OpKey::new("NonZero", "", 9),
         nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(selection::NonZeroFactory),
+        Box::new(selection::NonZeroFactory {
+            native_output: standalone,
+        }),
     );
     rec.register(
         OpKey::new("Hardmax", "", 13),
