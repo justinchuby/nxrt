@@ -13,6 +13,7 @@ pub(crate) enum Architecture {
     Qwen2,
     Qwen3,
     Qwen3Moe,
+    StableLm,
 }
 
 impl Architecture {
@@ -27,6 +28,7 @@ impl Architecture {
             "qwen2" => Some(Self::Qwen2),
             "qwen3" => Some(Self::Qwen3),
             "qwen3_moe" => Some(Self::Qwen3Moe),
+            "stablelm" => Some(Self::StableLm),
             _ => None,
         }
     }
@@ -42,6 +44,7 @@ impl Architecture {
             Self::Qwen2 => "Qwen2ForCausalLM",
             Self::Qwen3 => "Qwen3ForCausalLM",
             Self::Qwen3Moe => "Qwen3MoeForCausalLM",
+            Self::StableLm => "StableLmForCausalLM",
         }
     }
 }
@@ -63,12 +66,16 @@ pub(crate) struct Config {
     pub max_position_embeddings: usize,
     hidden_act: String,
     rms_norm_eps: Option<f32>,
+    layer_norm_eps: Option<f32>,
     clip_qkv: Option<f32>,
     rope_theta: Option<f64>,
     rope_parameters: Option<RopeParameters>,
     rope_scaling: Option<IgnoredAny>,
-    partial_rotary_factor: Option<f32>,
+    partial_rotary_factor: Option<f64>,
     attention_bias: Option<bool>,
+    use_qkv_bias: Option<bool>,
+    use_parallel_residual: Option<bool>,
+    qk_layernorm: Option<bool>,
     use_sliding_window: Option<bool>,
     #[serde(default, deserialize_with = "present_window")]
     sliding_window: Option<Option<usize>>,
@@ -109,6 +116,8 @@ pub(crate) struct Config {
     _use_cache: Option<IgnoredAny>,
     #[serde(rename = "attention_dropout")]
     _attention_dropout: Option<IgnoredAny>,
+    #[serde(rename = "hidden_dropout")]
+    _hidden_dropout: Option<IgnoredAny>,
     #[serde(rename = "initializer_range")]
     _initializer_range: Option<IgnoredAny>,
 }
@@ -122,6 +131,7 @@ fn present_window<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Option<u
 struct RopeParameters {
     rope_type: String,
     rope_theta: f64,
+    partial_rotary_factor: Option<f64>,
 }
 
 pub(crate) struct Geometry {
@@ -130,12 +140,14 @@ pub(crate) struct Geometry {
     pub query_width: usize,
     pub kv_width: usize,
     pub rope_theta: f64,
+    pub rotary_width: usize,
     pub qkv_bias: bool,
     pub output_bias: bool,
     pub qk_norm: QkNorm,
     pub normalization: Normalization,
     pub epsilon: f32,
     pub qkv_clip: Option<f32>,
+    pub parallel_residual: bool,
     pub mlp_bias: bool,
     pub layer_windows: Vec<Option<usize>>,
     pub gains: Gains,
@@ -152,6 +164,7 @@ pub(crate) enum Normalization {
     PreRms,
     PostRms,
     PreLayerWithoutAffine,
+    PreAffineLayer,
 }
 
 #[derive(Clone, Copy)]
@@ -313,7 +326,8 @@ impl Config {
             Architecture::Granite
             | Architecture::Llama
             | Architecture::Olmo
-            | Architecture::Olmo2 => {
+            | Architecture::Olmo2
+            | Architecture::StableLm => {
                 ensure!(
                     self.use_sliding_window.is_none()
                         && self.sliding_window.is_none()
@@ -401,12 +415,12 @@ impl Config {
             self.architectures
                 .as_ref()
                 .is_none_or(|names| names.as_slice() == [class]),
-            "architectures {:?} do not match model_type; use a dense {class} checkpoint",
+            "architectures {:?} do not match model_type; use a {class} checkpoint",
             self.architectures
         );
         ensure!(
             self.hidden_act == "silu",
-            "hidden_act {:?} is not supported; use a dense {class} checkpoint declaring 'silu'",
+            "hidden_act {:?} is not supported; use a {class} checkpoint declaring 'silu'",
             self.hidden_act
         );
         let all_attention_bias = self.attention_bias.unwrap_or(false);
@@ -441,7 +455,27 @@ impl Config {
                 (all_attention_bias, all_attention_bias, QkNorm::PerHead)
             }
             Architecture::Qwen3Moe => (all_attention_bias, all_attention_bias, QkNorm::PerHead),
+            Architecture::StableLm => {
+                ensure!(
+                    self.attention_bias.is_none(),
+                    "attention_bias is not used by {class}; declare Q/K/V biases with use_qkv_bias"
+                );
+                ensure!(
+                    !self.qk_layernorm.unwrap_or(false),
+                    "qk_layernorm=true for {class} requires individual per-head Q/K norm weights, which are not supported; supply a profile without Q/K LayerNorm"
+                );
+                (self.use_qkv_bias.unwrap_or(false), false, QkNorm::None)
+            }
         };
+        let stablelm = matches!(architecture, Architecture::StableLm);
+        ensure!(
+            stablelm
+                || (self.use_qkv_bias.is_none()
+                    && self.use_parallel_residual.is_none()
+                    && self.qk_layernorm.is_none()
+                    && self.layer_norm_eps.is_none()),
+            "StableLM normalization, bias, and residual fields are unsupported for {class}; restore the original {class} config"
+        );
         ensure!(
             !self.mlp_bias || matches!(architecture, Architecture::Granite),
             "mlp_bias=true is unsupported; supply a bias-free {class} MLP checkpoint"
@@ -453,12 +487,7 @@ impl Config {
         );
         ensure!(
             self.rope_scaling.is_none(),
-            "rope_scaling is unsupported; supply a {class} checkpoint with unscaled full-head rotary embeddings"
-        );
-        ensure!(
-            self.partial_rotary_factor.unwrap_or(1.) == 1.,
-            "partial_rotary_factor {:?} is unsupported; use a full-head RoPE checkpoint",
-            self.partial_rotary_factor
+            "rope_scaling is unsupported; supply a {class} checkpoint with unscaled rotary embeddings"
         );
         let (normalization, epsilon) = if matches!(architecture, Architecture::Olmo) {
             ensure!(
@@ -466,6 +495,17 @@ impl Config {
                 "{class} uses non-affine LayerNorm with epsilon 1e-5; remove rms_norm_eps from the original OLMo profile"
             );
             (Normalization::PreLayerWithoutAffine, 1e-5)
+        } else if stablelm {
+            ensure!(
+                self.rms_norm_eps.is_none(),
+                "{class} uses affine LayerNorm; declare layer_norm_eps instead of rms_norm_eps"
+            );
+            let epsilon = self.layer_norm_eps.unwrap_or(1e-5);
+            ensure!(
+                epsilon.is_finite() && epsilon > 0.,
+                "layer_norm_eps={epsilon} must be finite and positive; restore the original LayerNorm epsilon"
+            );
+            (Normalization::PreAffineLayer, epsilon)
         } else {
             let epsilon = self.rms_norm_eps.ok_or_else(|| {
                 anyhow::anyhow!(
@@ -510,6 +550,7 @@ impl Config {
         let kv_heads = self.num_key_value_heads.unwrap_or(match architecture {
             Architecture::Mistral | Architecture::Mixtral => 8,
             Architecture::Qwen3Moe => 4,
+            Architecture::StableLm => 32,
             _ => self.num_attention_heads,
         });
         ensure!(
@@ -530,13 +571,13 @@ impl Config {
         };
         ensure!(
             head_dim > 0 && head_dim.is_multiple_of(2),
-            "head_dim={head_dim} must be positive and even for full-head RoPE; restore the checkpoint's head_dim"
+            "head_dim={head_dim} must be positive and even for this rotary decoder; restore the checkpoint's head_dim"
         );
         let rotary = self.rope_parameters.as_ref();
         if let Some(rope) = rotary {
             ensure!(
                 rope.rope_type == "default",
-                "rope_parameters.rope_type={:?} is unsupported; use unscaled 'default' full-head RoPE",
+                "rope_parameters.rope_type={:?} is unsupported; use unscaled 'default' RoPE",
                 rope.rope_type
             );
             ensure!(
@@ -559,18 +600,49 @@ impl Config {
                 "{heads} heads of head_dim={head_dim} overflow the projection width; restore the original head geometry"
             ))
         };
+        let nested_factor = rotary.and_then(|rope| rope.partial_rotary_factor);
+        ensure!(
+            self.partial_rotary_factor
+                .zip(nested_factor)
+                .is_none_or(|(a, b)| a == b),
+            "partial_rotary_factor disagrees with rope_parameters.partial_rotary_factor; provide consistent source configuration"
+        );
+        let factor = nested_factor
+            .or(self.partial_rotary_factor)
+            .unwrap_or(if stablelm { 0.25 } else { 1. });
+        ensure!(
+            factor.is_finite() && factor > 0. && factor <= 1. && (stablelm || factor == 1.),
+            "partial_rotary_factor={factor} is unsupported for {class}; supply the original admitted rotary geometry"
+        );
+        let rotary_width = if factor == 1. {
+            head_dim
+        } else {
+            (head_dim as f64 * factor) as usize
+        };
+        ensure!(
+            rotary_width > 0 && rotary_width.is_multiple_of(2),
+            "partial_rotary_factor={factor} and head_dim={head_dim} give rotary width {rotary_width}; supply an even, nonzero rotating prefix"
+        );
+        let query_width = width(self.num_attention_heads)?;
+        ensure!(
+            !stablelm || query_width == self.hidden_size,
+            "{class} query width {query_width} must equal hidden_size={}; restore the original head geometry",
+            self.hidden_size
+        );
         Ok(Geometry {
             kv_heads,
             head_dim,
-            query_width: width(self.num_attention_heads)?,
+            query_width,
             kv_width: width(kv_heads)?,
             rope_theta,
+            rotary_width,
             qkv_bias,
             output_bias,
             qk_norm,
             normalization,
             epsilon,
             qkv_clip: self.clip_qkv,
+            parallel_residual: self.use_parallel_residual.unwrap_or(false),
             mlp_bias: self.mlp_bias,
             layer_windows: self.layer_windows(architecture)?,
             gains: self.gains(architecture)?,
