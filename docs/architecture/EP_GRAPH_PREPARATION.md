@@ -172,6 +172,10 @@ and existing Native session paths while migrating the default graph provider.
 Before switching that default, preserve managed strings, dynamic and mutable
 ports, control-flow state, and caller-owned resources across the new boundary.
 
+CUDA releases provisional capture pins and permits another recording only
+after the owning thread settles the active recording. A stale token or
+an abort of an idle slot cannot disturb another owner's active capture.
+
 `ExecutionProvider::optimize_graph` receives a private mutable graph and an
 IR pass context. The host calls it for every candidate at every optimization
 level. The default implementation leaves the graph unchanged.
