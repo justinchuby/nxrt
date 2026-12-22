@@ -4134,33 +4134,7 @@ pub(crate) fn persistence_mode_from_raw(raw: Option<&str>) -> PersistenceMode {
     }
 }
 
-/// Default when [`PERSISTENT_POOL_ENV`] is unset. `true` (the historical
-/// default) builds the persistent SPMD pool; a host that never enters an SPMD
-/// decode scope sets this to `false`.
-static PERSISTENT_POOL_DEFAULT: AtomicBool = AtomicBool::new(true);
-
-/// Opt this process out of (or back into) the persistent SPMD decode pool when
-/// [`PERSISTENT_POOL_ENV`] is unset.
-///
-/// The pool only pays off for a host that drives decode *inside* an SPMD scope
-/// (`nxrt-engine`'s native decode loop): resident workers, one barrier
-/// per projection, no fork/join. A host that never enters such a scope -- the
-/// plugin EP, where ONNX Runtime owns the graph and the threads -- gets only
-/// the costs of resident workers competing with ORT's own intra-op pool.
-/// The plugin therefore defaults this pool off; a host driving native SPMD
-/// scopes can explicitly request it. This policy does not claim that a Rayon,
-/// task-runtime or ORT host-pool width is the persistent pool's worker count.
-///
-/// An explicit `PERSISTENT_POOL_ENV` setting always wins. Must be called before
-/// the first [`pools()`] query; afterwards the built layout is fixed for the
-/// process. `Relaxed` is sufficient because the only supported caller writes
-/// this during library initialization, before the host has created a session or
-/// spawned the threads that read it -- that handoff is the synchronisation.
-pub fn set_persistent_decode_pool_default(enabled: bool) {
-    PERSISTENT_POOL_DEFAULT.store(enabled, Ordering::Relaxed);
-}
-
-/// Resolve the persistence mode from the raw env value and the process default.
+/// Resolve the persistence mode from the raw env value and the caller's default.
 /// An explicit setting always wins; the default only decides the unset case.
 /// Pure so the precedence is unit-tested without env races.
 pub(crate) fn resolve_persistence_mode(
@@ -4175,10 +4149,20 @@ pub(crate) fn resolve_persistence_mode(
 }
 
 fn persistence_mode() -> PersistenceMode {
+    persistence_mode_with_default(true)
+}
+
+fn persistence_mode_with_default(default_enabled: bool) -> PersistenceMode {
     resolve_persistence_mode(
         std::env::var(PERSISTENT_POOL_ENV).ok().as_deref(),
-        PERSISTENT_POOL_DEFAULT.load(Ordering::Relaxed),
+        default_enabled,
     )
+}
+
+/// A foreign host already owns the worker budget. Allow its unscoped kernels
+/// to use the persistent pool only when the caller explicitly opts in.
+pub(crate) fn foreign_unscoped_pool_enabled() -> bool {
+    pool_mode_builds(persistence_mode_with_default(false))
 }
 
 /// Whether a persistence mode **builds** the persistent SPMD pool. Both `On`

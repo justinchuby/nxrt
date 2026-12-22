@@ -199,7 +199,21 @@ impl KernelFactory for AffineFactory {
     }
 }
 
-pub(super) struct PackedFactory;
+pub(super) struct PackedFactory {
+    use_unscoped_pool: bool,
+}
+
+impl PackedFactory {
+    pub(super) fn new(standalone: bool) -> Self {
+        Self {
+            use_unscoped_pool: standalone || crate::decode_spmd::foreign_unscoped_pool_enabled(),
+        }
+    }
+
+    fn packed(&self, node: &Node) -> Result<Packed> {
+        Packed::from_node(node, self.use_unscoped_pool)
+    }
+}
 
 impl KernelFactory for PackedFactory {
     fn unsupported_reason(
@@ -209,7 +223,7 @@ impl KernelFactory for PackedFactory {
         _: &[nxrt_ir::Shape],
         _: &[DataType],
     ) -> Option<String> {
-        Packed::from_node(node).err().map(|error| error.to_string())
+        self.packed(node).err().map(|error| error.to_string())
     }
 
     fn expert_program(
@@ -237,7 +251,7 @@ impl KernelFactory for PackedFactory {
             .and_then(|id| graph.try_value(id))
             .is_some_and(|value| value.dtype() != DataType::Float32)
             || metadata.dtype() != DataType::Float32;
-        if Packed::from_node(node)?.integer.is_some()
+        if self.packed(node)?.integer.is_some()
             || metadata.shape().contains(&0)
             || per_route
             || non_f32
@@ -262,7 +276,7 @@ impl KernelFactory for PackedFactory {
     }
 
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        Ok(Box::new(Packed::from_node(node)?))
+        Ok(Box::new(self.packed(node)?))
     }
 }
 
@@ -283,6 +297,7 @@ mod packed_host_tests {
             skip_minus_one: false,
             metadata: Metadata::from_node(&node).unwrap(),
             integer: None,
+            use_unscoped_pool: true,
         }
     }
     #[test]
@@ -383,7 +398,7 @@ mod hybrid_empty_projection_tests {
         for shape in [[0, 2, 32], [2, 0, 32], [2, 2, 0]] {
             let node = node(shape);
             assert!(
-                PackedFactory
+                PackedFactory::new(true)
                     .expert_program(&Graph::new(), &node)
                     .unwrap()
                     .is_none()
@@ -391,7 +406,7 @@ mod hybrid_empty_projection_tests {
         }
         for shape in [[0, 2, 32], [2, 0, 32]] {
             let node = node(shape);
-            let kernel = PackedFactory.create(&node, &[]).unwrap();
+            let kernel = PackedFactory::new(true).create(&node, &[]).unwrap();
             let x = Owned::f32(&[0, 32], &[]);
             let w = Owned::u8(&[0], &[]);
             let indices = Owned::i64(&[0, 2], &[]);
@@ -406,7 +421,7 @@ mod hybrid_empty_projection_tests {
     fn zero_k_or_empty_bank_still_rejects_live_invalid_routes_before_publication() {
         for (shape, k) in [([2, 2, 0], 0usize), ([0, 2, 32], 32usize)] {
             let node = node(shape);
-            let kernel = PackedFactory.create(&node, &[]).unwrap();
+            let kernel = PackedFactory::new(true).create(&node, &[]).unwrap();
             let x = Owned::f32(&[1, k], &vec![1.; k]);
             let w = Owned::u8(&[0], &[]);
             let indices = Owned::i64(&[1, 1], &[9]);
@@ -420,7 +435,7 @@ mod hybrid_empty_projection_tests {
             assert_eq!(y.to_f32(), [42., 42.]);
         }
         let node = node([2, 2, 0]);
-        let kernel = PackedFactory.create(&node, &[]).unwrap();
+        let kernel = PackedFactory::new(true).create(&node, &[]).unwrap();
         let x = Owned::f32(&[1, 0], &[]);
         let w = Owned::u8(&[0], &[]);
         let indices = Owned::i64(&[1, 1], &[1]);
