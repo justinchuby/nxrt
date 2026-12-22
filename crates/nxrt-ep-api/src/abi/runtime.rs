@@ -86,6 +86,8 @@ impl PluginRuntime {
                 .then(|| unsafe { CStr::from_ptr(ptr) }.to_str().ok())
                 .flatten()
         });
+        // Governed Native factories use compiled regions, whether they use
+        // the configured entry point or the legacy governed entry point.
         let session_options = library
             .session_options
             .clone()
@@ -94,7 +96,10 @@ impl PluginRuntime {
                 super::STAGED_DEVICE_PARTITIONS,
                 library.execution == super::PluginExecution::StagedDevice,
             )
-            .with_native_marker(super::NATIVE_COMPILE_ONLY, library.native_compile_only);
+            .with_native_marker(
+                super::NATIVE_COMPILE_ONLY,
+                library.governed_device.is_some(),
+            );
         // SAFETY: the aligned arrays, immutable options and EP out-pointer
         // remain live for this synchronous CreateEp call.
         let mut ep = ptr::null_mut();

@@ -337,7 +337,7 @@ impl PluginLibrary {
     pub unsafe fn open_native(spec: &NativePluginSpec) -> Result<Self> {
         // SAFETY: the caller chooses and trusts the native image. Only the
         // unsafe spec constructors can select the Device contracts below.
-        let mut library =
+        let library =
             unsafe { Self::open(spec.library()) }?.with_session_config(spec.options.clone());
         if spec.require_configured_factory
             && library
@@ -354,7 +354,6 @@ impl PluginLibrary {
                 ),
             });
         }
-        library.native_compile_only = spec.require_configured_factory;
         let (library, factory) = match spec.profile() {
             NativePluginProfile::Host(_) => return Ok(library),
             NativePluginProfile::StagedDevice(factory) => {
@@ -383,7 +382,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn configured_governed_symbolic_spec_selects_native_compile_only() {
+    fn configured_governed_symbolic_spec_requires_configured_factory() {
         use nxrt_memory_api::DeviceKey;
         use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
         use std::sync::Arc;

@@ -49,11 +49,14 @@ impl ImmutableI64Operand {
     }
 
     pub fn for_graph(&self, graph: &Graph, node: &Node, slot: usize) -> Option<&[i64]> {
-        (self.matches_node(node, slot)
+        (self.slot == slot && self.still_bound_in(graph, node)).then_some(self.values.as_slice())
+    }
+
+    pub fn still_bound_in(&self, graph: &Graph, node: &Node) -> bool {
+        self.matches_node(node, self.slot)
             && graph.is_constant_initializer(self.value)
             && matches!(graph.initializers().get(&self.value), Some(WeightRef::Inline(literal))
-                if Arc::ptr_eq(literal, &self.literal)))
-        .then_some(self.values.as_slice())
+                if Arc::ptr_eq(literal, &self.literal))
     }
 }
 
