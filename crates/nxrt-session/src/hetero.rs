@@ -40,7 +40,7 @@ use nxrt_loader::OnnxLoadLimits;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use nxrt_ep_api::abi::{NativeLeafRegionOffers, OrtGraphView};
 use nxrt_ep_api::{
@@ -71,11 +71,26 @@ enum ProducerlessSource<'input, 'weight> {
     Initializer(&'weight WeightRef),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PartitionExecution {
     Extracted,
-    CompiledHost,
+    CompiledHost(SelectedHostOffer),
 }
+
+#[derive(Clone, Debug)]
+struct SelectedHostOffer {
+    ep: EpId,
+    provider: Weak<dyn ExecutionProvider>,
+    claim: SourceRegionClaim,
+}
+
+impl PartialEq for SelectedHostOffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.ep == other.ep && self.provider.ptr_eq(&other.provider) && self.claim == other.claim
+    }
+}
+
+impl Eq for SelectedHostOffer {}
 
 /// A selected region executed as one unit.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +108,39 @@ pub struct Partition {
     /// Boundary values leaving the partition (graph outputs or values consumed
     /// by later partitions).
     pub outputs: Vec<ValueId>,
+}
+
+impl Partition {
+    pub(crate) fn selected_source_offer(
+        &self,
+        provider: &Arc<dyn ExecutionProvider>,
+    ) -> Result<Option<&SourceRegionClaim>> {
+        let PartitionExecution::CompiledHost(offer) = &self.execution else {
+            return Ok(None);
+        };
+        if self.ep != offer.ep
+            || self.device != provider.device_id()
+            || !offer.provider.ptr_eq(&Arc::downgrade(provider))
+        {
+            return Err(SessionError::Internal(format!(
+                "selected Host region on EpId({}) no longer uses its offering provider; rebuild the placement cover for '{}'",
+                offer.ep.0,
+                provider.name(),
+            )));
+        }
+        let mut members = offer.claim.node_ids.clone();
+        members.sort_unstable_by_key(|node| node.0);
+        if self.nodes != members
+            || self.inputs != offer.claim.input_values
+            || self.outputs != offer.claim.output_values
+        {
+            return Err(SessionError::Internal(format!(
+                "selected Host region on EpId({}) no longer matches its offered members or ordered ports; rebuild the placement cover",
+                offer.ep.0,
+            )));
+        }
+        Ok(Some(&offer.claim))
+    }
 }
 
 /// A single cross-provider materialization the executor must perform before the
@@ -186,6 +234,16 @@ fn partition_from_offer(slot: &ProviderPlacement, claim: SourceRegionClaim) -> P
         inputs: claim.input_values,
         outputs: claim.output_values,
     }
+}
+
+fn compiled_host_partition(slot: &ProviderPlacement, claim: SourceRegionClaim) -> Partition {
+    let mut partition = partition_from_offer(slot, claim.clone());
+    partition.execution = PartitionExecution::CompiledHost(SelectedHostOffer {
+        ep: slot.ep,
+        provider: Arc::downgrade(&slot.provider),
+        claim,
+    });
+    partition
 }
 
 /// Kahn topological sort of the partition DAG, deterministic by
@@ -417,7 +475,7 @@ pub(crate) fn plan_automatic_host_split(
     let regions = discover_host_region_cover(graph, providers, weights, limits, model_path, true)?;
     if !regions
         .iter()
-        .any(|region| region.execution == PartitionExecution::CompiledHost)
+        .any(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
         || !regions
             .iter()
             .any(|region| region.execution == PartitionExecution::Extracted)
@@ -489,9 +547,7 @@ pub fn plan_with_selected_host_regions(
                 ),
             });
         }
-        let mut region = partition_from_offer(slot, claim);
-        region.execution = PartitionExecution::CompiledHost;
-        regions.push(region);
+        regions.push(compiled_host_partition(slot, claim));
     }
     let leaf_providers: Vec<_> = providers
         .iter()
@@ -652,9 +708,7 @@ fn select_priority_regions<'a>(
                     covered.insert(*id);
                     declines.remove(id);
                 }
-                let mut region = partition_from_offer(slot, offer.clone());
-                region.execution = PartitionExecution::CompiledHost;
-                regions.push(region);
+                regions.push(compiled_host_partition(slot, offer.clone()));
             }
             for id in graph.nodes().keys().filter(|id| !covered.contains(id)) {
                 declines.entry(id).or_default().push((
@@ -1201,6 +1255,7 @@ fn extract_subgraph(parent: &Graph, partition: &Partition) -> SubgraphExtraction
 fn extract_compiled_host_region(
     source: &Graph,
     partition: &Partition,
+    claim: &SourceRegionClaim,
     provider: &dyn ExecutionProvider,
     weights: &WeightStore,
     model_path: Option<&Path>,
@@ -1212,21 +1267,16 @@ fn extract_compiled_host_region(
         ))
     })?;
     let mut graph = source
-        .isolate_region(&partition.nodes, &partition.inputs, &partition.outputs)
+        .isolate_region(&claim.node_ids, &claim.input_values, &claim.output_values)
         .map_err(|error| {
             SessionError::Internal(format!(
                 "cannot isolate the selected Host region on '{}': {error}",
                 provider.name()
             ))
         })?;
-    let claim = SourceRegionClaim {
-        node_ids: partition.nodes.clone(),
-        input_values: partition.inputs.clone(),
-        output_values: partition.outputs.clone(),
-    };
     let node = compiler.compile_selected_host_region(
         source,
-        &claim,
+        claim,
         &nxrt_executor::WeightStoreInitializerResolver(weights),
         model_path,
     )?;
@@ -1434,14 +1484,27 @@ impl HeterogeneousExecutor {
             }
         }
 
+        let bound_partitions = plan
+            .partitions
+            .iter()
+            .map(|part| {
+                let provider = provider_by_ep.get(&part.ep).ok_or_else(|| {
+                    SessionError::Internal(format!(
+                        "heterogeneous plan references missing EpId({}); rebuild the cover with the configured providers",
+                        part.ep.0,
+                    ))
+                })?;
+                Ok((provider, part.selected_source_offer(provider)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
         // Validate every extracted leaf before building or running a partition.
         // This is also the first-slice alias gate: a kernel that may return a
         // zero-copy view cannot target independently owned boundary storage.
-        let compiled_nodes: HashSet<_> = plan
-            .partitions
+        let compiled_nodes: HashSet<_> = bound_partitions
             .iter()
-            .filter(|part| part.execution == PartitionExecution::CompiledHost)
-            .flat_map(|part| part.nodes.iter().copied())
+            .filter_map(|(_, offer)| *offer)
+            .flat_map(|offer| offer.node_ids.iter().copied())
             .collect();
         for (&node_id, &ep) in &plan.node_placement {
             if compiled_nodes.contains(&node_id) {
@@ -1545,18 +1608,13 @@ impl HeterogeneousExecutor {
         }
 
         let mut partition_executors = Vec::with_capacity(plan.partitions.len());
-        for partition in &plan.partitions {
-            let provider = provider_by_ep.get(&partition.ep).ok_or_else(|| {
-                SessionError::Internal(format!(
-                    "heterogeneous plan references missing EpId({})",
-                    partition.ep.0
-                ))
-            })?;
-            let extraction = match partition.execution {
-                PartitionExecution::Extracted => extract_subgraph(&graph, partition),
-                PartitionExecution::CompiledHost => extract_compiled_host_region(
+        for (partition, (provider, offer)) in plan.partitions.iter().zip(bound_partitions) {
+            let extraction = match offer {
+                None => extract_subgraph(&graph, partition),
+                Some(offer) => extract_compiled_host_region(
                     &graph,
                     partition,
+                    offer,
                     provider.as_ref(),
                     weights,
                     plan.host_model_path.as_deref(),
@@ -1567,8 +1625,7 @@ impl HeterogeneousExecutor {
                 Arc::clone(weights),
                 Arc::clone(provider),
                 crate::SessionRuntimePolicy::default()
-                    .with_require_cuda(partition.execution == PartitionExecution::Extracted
-                        && provider.device_type() == DeviceType::Cuda)
+                    .with_require_cuda(offer.is_none() && provider.device_type() == DeviceType::Cuda)
                     .with_log_growing_symbols(log_growing_symbols),
                 preparation,
                 false,

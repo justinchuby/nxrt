@@ -1322,11 +1322,15 @@ impl GraphKernelClaims {
 /// One graph-backed region offered by a provider before preparation. Node and
 /// value IDs are relative to the source graph. The caller supplies provider
 /// identity; the provider supplies its ordered runtime ports.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceRegionClaim {
     pub node_ids: Vec<NodeId>,
     pub input_values: Vec<ValueId>,
     pub output_values: Vec<ValueId>,
+    /// Ordered work for this offer's private lowering, not the source nodes.
+    /// `None` means unknown. An empty slice certifies no kernel work.
+    /// Costing metadata never changes admission or the ordered ports.
+    pub lowered_work: Option<Arc<[nxrt_cost_model::KernelStructure]>>,
 }
 
 /// Compile an already selected Host offer without claiming unrelated nodes.
@@ -1458,6 +1462,7 @@ impl SourceRegionClaim {
             node_ids: nodes.iter().map(|&node| view.node_id(node)).collect(),
             input_values: inputs,
             output_values: outputs,
+            lowered_work: None,
         }
     }
 }
@@ -3544,6 +3549,7 @@ mod tests {
             node_ids: vec![first, second],
             input_values: vec![input],
             output_values: vec![output, midpoint],
+            lowered_work: None,
         };
         assert!(claim.validate_source_ids(&graph).is_ok());
         assert_eq!(claim.output_values, [output, midpoint]);

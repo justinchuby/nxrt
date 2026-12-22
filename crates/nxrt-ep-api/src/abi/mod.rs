@@ -449,6 +449,7 @@ impl From<SubgraphClaim> for crate::SourceRegionClaim {
             node_ids: claim.node_ids,
             input_values: claim.input_values,
             output_values: claim.output_values,
+            lowered_work: None,
         }
     }
 }
