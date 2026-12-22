@@ -4,6 +4,7 @@ use serde::{Deserialize, Deserializer, de::IgnoredAny};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Architecture {
+    Granite,
     Llama,
     Mistral,
     Qwen2,
@@ -13,6 +14,7 @@ pub(crate) enum Architecture {
 impl Architecture {
     pub fn from_model_type(name: &str) -> Option<Self> {
         match name {
+            "granite" => Some(Self::Granite),
             "llama" => Some(Self::Llama),
             "mistral" => Some(Self::Mistral),
             "qwen2" => Some(Self::Qwen2),
@@ -23,6 +25,7 @@ impl Architecture {
 
     pub fn class(self) -> &'static str {
         match self {
+            Self::Granite => "GraniteForCausalLM",
             Self::Llama => "LlamaForCausalLM",
             Self::Mistral => "MistralForCausalLM",
             Self::Qwen2 => "Qwen2ForCausalLM",
@@ -58,6 +61,10 @@ pub(crate) struct Config {
     sliding_window: Option<Option<usize>>,
     max_window_layers: Option<usize>,
     layer_types: Option<Vec<String>>,
+    embedding_multiplier: Option<f32>,
+    residual_multiplier: Option<f32>,
+    logits_scaling: Option<f32>,
+    attention_multiplier: Option<f32>,
     #[serde(default)]
     mlp_bias: bool,
     #[serde(default)]
@@ -103,10 +110,54 @@ pub(crate) struct Geometry {
     pub qkv_bias: bool,
     pub output_bias: bool,
     pub qk_norm: bool,
+    pub mlp_bias: bool,
     pub layer_windows: Vec<Option<usize>>,
+    pub gains: Gains,
+}
+
+pub(crate) struct Gains {
+    pub embedding: f32,
+    pub residual: f32,
+    pub logits: f32,
+    pub attention: Option<f32>,
 }
 
 impl Config {
+    fn gains(&self, architecture: Architecture) -> Result<Gains> {
+        let fields = [
+            ("embedding_multiplier", self.embedding_multiplier),
+            ("residual_multiplier", self.residual_multiplier),
+            ("logits_scaling", self.logits_scaling),
+            ("attention_multiplier", self.attention_multiplier),
+        ];
+        let granite = matches!(architecture, Architecture::Granite);
+        for (field, value) in fields {
+            if let Some(value) = value {
+                ensure!(
+                    granite,
+                    "{field} is not part of {}; restore the original config without Granite scaling fields",
+                    architecture.class()
+                );
+                ensure!(
+                    value.is_finite(),
+                    "{field}={value} is not finite; declare the original finite Granite coefficient"
+                );
+            }
+        }
+        let divisor = self.logits_scaling.unwrap_or(1.);
+        let logits = divisor.recip();
+        ensure!(
+            divisor != 0. && logits.is_finite(),
+            "logits_scaling={divisor} must have a finite Float32 reciprocal; restore the original nonzero Granite divisor"
+        );
+        Ok(Gains {
+            embedding: self.embedding_multiplier.unwrap_or(1.),
+            residual: self.residual_multiplier.unwrap_or(1.),
+            logits,
+            attention: granite.then(|| self.attention_multiplier.unwrap_or(1.)),
+        })
+    }
+
     fn layer_windows(&self, architecture: Architecture) -> Result<Vec<Option<usize>>> {
         let class = architecture.class();
         let configured_window = self.sliding_window.flatten();
@@ -118,13 +169,13 @@ impl Config {
             Ok(width)
         };
         match architecture {
-            Architecture::Llama => {
+            Architecture::Granite | Architecture::Llama => {
                 ensure!(
                     self.use_sliding_window.is_none()
                         && self.sliding_window.is_none()
                         && self.max_window_layers.is_none()
                         && self.layer_types.is_none(),
-                    "sliding-window fields and layer_types are unsupported for Llama; supply the original dense Llama configuration"
+                    "sliding-window fields and layer_types are unsupported for {class}; supply the original dense full-attention config"
                 );
                 Ok(vec![None; self.num_hidden_layers])
             }
@@ -197,6 +248,7 @@ impl Config {
         );
         let all_attention_bias = self.attention_bias.unwrap_or(false);
         let (qkv_bias, output_bias, qk_norm) = match architecture {
+            Architecture::Granite => (all_attention_bias, all_attention_bias, false),
             Architecture::Llama | Architecture::Mistral => {
                 ensure!(
                     !all_attention_bias,
@@ -220,7 +272,7 @@ impl Config {
             }
         };
         ensure!(
-            !self.mlp_bias,
+            !self.mlp_bias || matches!(architecture, Architecture::Granite),
             "mlp_bias=true is unsupported; supply a bias-free {class} MLP checkpoint"
         );
         ensure!(
@@ -320,7 +372,9 @@ impl Config {
             qkv_bias,
             output_bias,
             qk_norm,
+            mlp_bias: self.mlp_bias,
             layer_windows: self.layer_windows(architecture)?,
+            gains: self.gains(architecture)?,
         })
     }
 

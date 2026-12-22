@@ -355,10 +355,25 @@ fn definition(
             finish: FinishDefinition::FeedForward {
                 weights: Box::new(FeedForwardWeights::Gated {
                     gate_up: GateUpWeights::Separate {
-                        gate: roles.linear(&path("mlp.gate_proj"), intermediate, hidden, false)?,
-                        up: roles.linear(&path("mlp.up_proj"), intermediate, hidden, false)?,
+                        gate: roles.linear(
+                            &path("mlp.gate_proj"),
+                            intermediate,
+                            hidden,
+                            geometry.mlp_bias,
+                        )?,
+                        up: roles.linear(
+                            &path("mlp.up_proj"),
+                            intermediate,
+                            hidden,
+                            geometry.mlp_bias,
+                        )?,
                     },
-                    down: roles.linear(&path("mlp.down_proj"), hidden, intermediate, false)?,
+                    down: roles.linear(
+                        &path("mlp.down_proj"),
+                        hidden,
+                        intermediate,
+                        geometry.mlp_bias,
+                    )?,
                 }),
                 norm: Some(roles.norm(&key("post_attention_layernorm"), hidden)?),
                 post_norm: None,
@@ -375,9 +390,9 @@ fn definition(
         attention_softcap: None,
         final_softcap: None,
         normalization: NormalizationKind::Rms,
-        embedding_gain: 1.,
-        residual_gain: 1.,
-        logits_gain: 1.,
+        embedding_gain: geometry.gains.embedding,
+        residual_gain: geometry.gains.residual,
+        logits_gain: geometry.gains.logits,
         activation: Activation::Silu,
         hidden,
         max_sequence_length: config.max_position_embeddings,
@@ -390,7 +405,7 @@ fn definition(
             factors: RotaryFactors::None,
             cos_sin_scale: 1.,
         },
-        attention_scale: None,
+        attention_scale: geometry.gains.attention,
         weights: DenseWeights {
             embedding,
             output_norm,

@@ -103,6 +103,28 @@ mod oracle {
         fixture
     }
 
+    pub fn granite(bias: bool) -> Fixture {
+        let mut fixture = super::fixture();
+        fixture.rotary_split_half = true;
+        if bias {
+            let hidden = fixture.hidden;
+            for layer in 0..super::LAYERS {
+                for (role, width) in [
+                    ("attn_q", hidden),
+                    ("attn_k", HEAD),
+                    ("attn_v", HEAD),
+                    ("attn_output", hidden),
+                    ("ffn_gate", 2 * hidden),
+                    ("ffn_up", 2 * hidden),
+                    ("ffn_down", hidden),
+                ] {
+                    fixture.add(format!("blk.{layer}.{role}.bias"), &[width], false);
+                }
+            }
+        }
+        fixture
+    }
+
     const HEAD: usize = super::HEAD;
 }
 
@@ -999,6 +1021,84 @@ fn rejects_invalid_or_ambiguous_window_profiles() {
     qwen["layer_types"] = json!(["full_attention", "unknown_attention"]);
     write_config(root.path(), &qwen);
     reject(root.path(), "layer_types[1]");
+}
+
+#[test]
+fn granite_preserves_declared_gains_and_projection_biases() {
+    for bias in [false, true] {
+        let mut config = config();
+        config["model_type"] = json!("granite");
+        config["architectures"] = json!(["GraniteForCausalLM"]);
+        let mut fixture = oracle::granite(bias);
+        fixture.attention_scale = Some(1.);
+        if bias {
+            config["attention_bias"] = json!(true);
+            config["mlp_bias"] = json!(true);
+            config["embedding_multiplier"] = json!(2.5);
+            config["attention_multiplier"] = json!(0.21);
+            config["residual_multiplier"] = json!(0.35);
+            config["logits_scaling"] = json!(4.0);
+            fixture.embedding_gain = 2.5;
+            fixture.attention_scale = Some(0.21);
+            fixture.residual_gain = 0.35;
+            fixture.logits_gain = 0.25;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let tensors = hf_tensors(&fixture, false, "F32");
+        let windows = write_checkpoint(root.path(), &config, &tensors, bias);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(
+            &imported,
+            &tensors,
+            &windows,
+            &admission,
+            if bias { 2 } else { 1 },
+            false,
+        );
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        if bias {
+            let bias_key = "model.layers.0.mlp.down_proj.bias";
+            let partial: Vec<_> = tensors.iter().filter(|t| t.name != bias_key).collect();
+            let indices = root.path().join(INDEX);
+            drop(imported.weights);
+            fs::remove_file(indices).unwrap();
+            write_shard(&root.path().join(SINGLE), &partial);
+            reject(root.path(), bias_key);
+        }
+    }
+}
+
+#[test]
+fn rejects_invalid_or_misplaced_granite_scaling() {
+    let root = tempfile::tempdir().unwrap();
+    let mut invalid = config();
+    invalid["attention_multiplier"] = json!(0.25);
+    write_config(root.path(), &invalid);
+    reject(root.path(), "without Granite scaling fields");
+    invalid["model_type"] = json!("granite");
+    invalid["architectures"] = json!(["GraniteForCausalLM"]);
+    for divisor in [0., 1e-40] {
+        invalid["logits_scaling"] = json!(divisor);
+        write_config(root.path(), &invalid);
+        reject(root.path(), "finite Float32 reciprocal");
+    }
 }
 
 #[test]
