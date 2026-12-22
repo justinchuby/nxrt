@@ -4,12 +4,17 @@ use super::{
         AbsoluteEncoder, LayerRoles, SharedLayerGroups, hidden_states_head, omit, qualified,
     },
     checkpoint_head,
+    classification::{ClassifierRoles, label_count, token_classifier},
     masked_lm::MaskedLmRoles,
 };
 use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
-use nxrt_mobius::{models::encoder::EncoderPositions, nn::Activation};
+use nxrt_mobius::{
+    models::encoder::{ClassifierActivation, EncoderPositions},
+    nn::Activation,
+};
 use serde::{Deserialize, de::IgnoredAny};
+use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,12 +42,17 @@ struct Config {
     gap_size: Option<usize>,
     net_structure_type: Option<usize>,
     num_memory_blocks: Option<usize>,
+    num_labels: Option<usize>,
+    id2label: Option<BTreeMap<usize, String>>,
+    label2id: Option<BTreeMap<String, usize>>,
     #[serde(rename = "_name_or_path")]
     _name_or_path: Option<IgnoredAny>,
     #[serde(rename = "attention_probs_dropout_prob")]
     _attention_probs_dropout_prob: Option<IgnoredAny>,
     #[serde(rename = "classifier_dropout_prob")]
     _classifier_dropout_prob: Option<IgnoredAny>,
+    #[serde(rename = "problem_type")]
+    _problem_type: Option<IgnoredAny>,
     #[serde(rename = "hidden_dropout_prob")]
     _hidden_dropout_prob: Option<IgnoredAny>,
     #[serde(rename = "initializer_range")]
@@ -75,17 +85,21 @@ const HEAD: MaskedLmRoles = MaskedLmRoles {
     decoder_weight: "predictions.decoder.weight",
     decoder_biases: &["predictions.bias", "predictions.decoder.bias"],
 };
+const CLASSIFIER: ClassifierRoles = ClassifierRoles {
+    transform: "pooler",
+    output: "classifier",
+    activation: ClassifierActivation::Tanh,
+};
 
 pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
     let c: Config = serde_json::from_slice(bytes)
         .context("read ALBERT config.json; supply the original data-only ALBERT config")?;
     let head = checkpoint_head(c.architectures.as_deref(), "Albert")?;
-    ensure!(
-        matches!(head, CheckpointHead::Base | CheckpointHead::MaskedLanguage)
-            && matches!(task, EncoderTask::Features | EncoderTask::MaskedLanguage),
-        "ALBERT import supports feature extraction and masked-language logits; supply an AlbertModel or AlbertForMaskedLM checkpoint and select a matching task"
-    );
     task.validate_checkpoint(head, "ALBERT")?;
+    let labels = head
+        .uses_label_mapping()
+        .then(|| label_count(c.num_labels, c.id2label.as_ref(), c.label2id.as_ref()))
+        .transpose()?;
     ensure!(
         c.position_embedding_type
             .as_deref()
@@ -175,17 +189,36 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
     Ok(Box::new(move |source| {
         let definition =
             encoder.definition(source, dtype, &LAYERS, |roles, prefix, embedding| {
-                let pooler = qualified(prefix, "pooler");
+                let pooler = qualified(prefix, CLASSIFIER.transform);
                 let hidden = encoder.hidden;
-                omit(roles, &format!("{pooler}.weight"), &[hidden, hidden])?;
-                omit(roles, &format!("{pooler}.bias"), &[hidden])?;
-                if task == EncoderTask::MaskedLanguage {
-                    HEAD.bind(roles, source, &encoder, embedding, tied, activation)
-                } else {
-                    if head == CheckpointHead::MaskedLanguage {
-                        HEAD.omit(roles, &encoder)?;
+                if head != CheckpointHead::SequenceClassification {
+                    omit(roles, &format!("{pooler}.weight"), &[hidden, hidden])?;
+                    omit(roles, &format!("{pooler}.bias"), &[hidden])?;
+                }
+                match head {
+                    CheckpointHead::MaskedLanguage if task == EncoderTask::MaskedLanguage => {
+                        HEAD.bind(roles, source, &encoder, embedding, tied, activation)
                     }
-                    Ok(hidden_states_head(hidden))
+                    CheckpointHead::MaskedLanguage => {
+                        HEAD.omit(roles, &encoder)?;
+                        Ok(hidden_states_head(hidden))
+                    }
+                    CheckpointHead::TokenClassification => token_classifier(
+                        roles,
+                        hidden,
+                        labels.context("resolve the ALBERT token label count")?,
+                        task,
+                    ),
+                    CheckpointHead::Base => Ok(hidden_states_head(hidden)),
+                    CheckpointHead::SequenceClassification => {
+                        let labels = labels.context("resolve the ALBERT sequence label count")?;
+                        if task == EncoderTask::SequenceClassification {
+                            CLASSIFIER.bind(roles, &pooler, hidden, labels)
+                        } else {
+                            CLASSIFIER.omit(roles, &pooler, hidden, labels)?;
+                            Ok(hidden_states_head(hidden))
+                        }
+                    }
                 }
             })?;
         Ok((definition, EncoderPositions::SequenceOrder))

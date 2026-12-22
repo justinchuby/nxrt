@@ -4,9 +4,11 @@ use super::{
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
-    ImportOptions, import_encoder_checkpoint, import_masked_lm_checkpoint,
+    ImportOptions, ImportedEncoderCheckpoint, import_encoder_checkpoint,
+    import_masked_lm_checkpoint, import_sequence_classification_checkpoint,
+    import_token_classification_checkpoint,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 const EMBED: usize = 3;
@@ -52,7 +54,7 @@ fn albert_weights() -> Weights {
 }
 
 fn source_name(name: &str, inner: usize) -> String {
-    if name.starts_with("predictions.") {
+    if name.starts_with("predictions.") || name.starts_with("classifier.") {
         return name.into();
     }
     let Some((index, role)) = name
@@ -75,15 +77,20 @@ fn source_name(name: &str, inner: usize) -> String {
     )
 }
 
-#[test]
-fn albert_projects_narrow_embeddings_and_reuses_layers_in_group_order() {
-    let weights = albert_weights();
-    let ids = [2, 1, 4, 3];
-    let types = [1, 0, 0, 1];
-    let keep = [1, 0, 1, 1];
+fn config(class: &str, depth: usize, groups: usize, inner: usize) -> Value {
+    json!({
+        "model_type": "albert", "architectures": [class],
+        "embedding_size": EMBED, "hidden_size": HIDDEN, "intermediate_size": INTERMEDIATE,
+        "num_hidden_layers": depth, "num_hidden_groups": groups, "inner_group_num": inner,
+        "num_attention_heads": HEADS, "vocab_size": VOCAB, "max_position_embeddings": POSITIONS,
+        "type_vocab_size": 2, "hidden_act": "gelu_new", "layer_norm_eps": EPSILON,
+        "dtype": "float32", "down_scale_factor": 1, "num_memory_blocks": 0,
+    })
+}
+
+fn reference_inputs(weights: &Weights, ids: &[i64], types: &[i64]) -> Vec<Vec<f32>> {
     let row = |name: &str, i| &weights[name].values[i * EMBED..(i + 1) * EMBED];
-    let initial: Vec<_> = ids
-        .iter()
+    ids.iter()
         .enumerate()
         .map(|(i, &id)| {
             let x = add(
@@ -94,22 +101,76 @@ fn albert_projects_narrow_embeddings_and_reuses_layers_in_group_order() {
                 row("embeddings.position_embeddings.weight", i),
             );
             linear(
-                &weights,
+                weights,
                 PROJECTION,
-                &norm(&weights, "embeddings.LayerNorm", &x, EPSILON),
+                &norm(weights, "embeddings.LayerNorm", &x, EPSILON),
             )
         })
-        .collect();
+        .collect()
+}
+
+fn check_native(
+    imported: &ImportedEncoderCheckpoint,
+    ids: &[i64],
+    types: &[i64],
+    keep: &[i64],
+    output_shape: &[usize],
+    expected: &[f32],
+) {
+    assert_eq!(imported.model.graph.opset_import(""), Some(29));
+    assert!(
+        imported
+            .model
+            .graph
+            .nodes()
+            .values()
+            .all(|n| n.is_default_domain())
+    );
+    let shape = [1, ids.len()];
+    let input_ids = Tensor::from_i64(&shape, ids).unwrap();
+    let attention_mask = Tensor::from_i64(&shape, keep).unwrap();
+    let token_type_ids = Tensor::from_i64(&shape, types).unwrap();
+    for optimization in ["none", "all"] {
+        let mut session = InferenceSession::builder()
+            .model_graph(imported.model.graph.clone(), imported.weights.clone())
+            .device(DevicePreference::Cpu)
+            .option("optimization", optimization)
+            .build()
+            .unwrap();
+        let outputs = session
+            .run(&[
+                ("input_ids", &input_ids),
+                ("attention_mask", &attention_mask),
+                ("token_type_ids", &token_type_ids),
+            ])
+            .unwrap();
+        let [output] = outputs.as_slice() else {
+            panic!("expected a single ALBERT output")
+        };
+        assert_eq!(output.shape, output_shape);
+        let actual = output.to_vec_f32();
+        assert_eq!(actual.len(), expected.len());
+        for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (a - b).abs() < 4e-4,
+                "{}[{i}]: Native={a} scalar={b}",
+                imported.model.output_name
+            );
+        }
+    }
+}
+
+#[test]
+fn albert_projects_narrow_embeddings_and_reuses_layers_in_group_order() {
+    let weights = albert_weights();
+    let ids = [2, 1, 4, 3];
+    let types = [1, 0, 0, 1];
+    let keep = [1, 0, 1, 1];
+    let row = |name: &str, i| &weights[name].values[i * EMBED..(i + 1) * EMBED];
+    let initial = reference_inputs(&weights, &ids, &types);
     for (groups, inner, depth, order) in [(2, 1, 4, [0, 0, 1, 1]), (1, 2, 2, [0, 1, 0, 1])] {
         let root = tempfile::tempdir().unwrap();
-        let cfg = json!({
-            "model_type": "albert", "architectures": ["AlbertForMaskedLM"],
-            "embedding_size": EMBED, "hidden_size": HIDDEN, "intermediate_size": INTERMEDIATE,
-            "num_hidden_layers": depth, "num_hidden_groups": groups, "inner_group_num": inner,
-            "num_attention_heads": HEADS, "vocab_size": VOCAB, "max_position_embeddings": POSITIONS,
-            "type_vocab_size": 2, "hidden_act": "gelu_new", "layer_norm_eps": EPSILON,
-            "dtype": "float32", "down_scale_factor": 1, "num_memory_blocks": 0,
-        });
+        let cfg = config("AlbertForMaskedLM", depth, groups, inner);
         write_mapped_checkpoint(
             root.path(),
             &weights,
@@ -156,15 +217,6 @@ fn albert_projects_narrow_embeddings_and_reuses_layers_in_group_order() {
             ),
             (mlm, logits, VOCAB, "logits"),
         ] {
-            assert_eq!(imported.model.graph.opset_import(""), Some(29));
-            assert!(
-                imported
-                    .model
-                    .graph
-                    .nodes()
-                    .values()
-                    .all(|n| n.is_default_domain())
-            );
             assert_eq!(imported.model.output_name, output_name);
             assert!(
                 imported
@@ -204,37 +256,153 @@ fn albert_projects_narrow_embeddings_and_reuses_layers_in_group_order() {
                         .is_some()
                 );
             }
-            for optimization in ["none", "all"] {
-                let mut session = InferenceSession::builder()
-                    .model_graph(imported.model.graph.clone(), imported.weights.clone())
-                    .device(DevicePreference::Cpu)
-                    .option("optimization", optimization)
-                    .build()
-                    .unwrap();
-                let shape = [1, ids.len()];
-                let input_ids = Tensor::from_i64(&shape, &ids).unwrap();
-                let attention_mask = Tensor::from_i64(&shape, &keep).unwrap();
-                let token_type_ids = Tensor::from_i64(&shape, &types).unwrap();
-                let outputs = session
-                    .run(&[
-                        ("input_ids", &input_ids),
-                        ("attention_mask", &attention_mask),
-                        ("token_type_ids", &token_type_ids),
-                    ])
-                    .unwrap();
-                let [output] = outputs.as_slice() else {
-                    panic!("expected a single ALBERT output")
-                };
-                assert_eq!(output.shape, [1, ids.len(), output_width]);
-                let actual = output.to_vec_f32();
-                assert_eq!(actual.len(), expected.len());
-                for (i, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
-                    assert!(
-                        (a - b).abs() < 4e-4,
-                        "{output_name}[{i}]: Native={a} scalar={b}"
-                    );
-                }
+            check_native(
+                &imported,
+                &ids,
+                &types,
+                &keep,
+                &[1, ids.len(), output_width],
+                &expected,
+            );
+        }
+    }
+}
+
+#[test]
+fn albert_classifiers_preserve_original_pooling_and_raw_label_order() {
+    let ids = [2, 1, 4, 3];
+    let types = [1, 0, 0, 1];
+    let keep = [1, 0, 1, 1];
+    let labels = 3;
+    for sequence in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let mut weights = albert_weights();
+        weights.retain(|name, _| !name.starts_with("predictions."));
+        for (role, out, seed) in [("pooler", HIDDEN, 3), ("classifier", labels, 9)] {
+            if role == "pooler" && !sequence {
+                continue;
             }
+            for (suffix, shape) in [("weight", vec![out, HIDDEN]), ("bias", vec![out])] {
+                let values = (0..shape.iter().product())
+                    .map(|i| ((i * 13 + seed * 3) % 17) as f32 * 0.06 - 0.43)
+                    .collect();
+                weights.insert(format!("{role}.{suffix}"), SourceTensor { shape, values });
+            }
+        }
+        let class = if sequence {
+            "AlbertForSequenceClassification"
+        } else {
+            "AlbertForTokenClassification"
+        };
+        let import = |path: &std::path::Path| {
+            let admission = Arc::new(Admission);
+            if sequence {
+                import_sequence_classification_checkpoint(path, admission, ImportOptions::default())
+            } else {
+                import_token_classification_checkpoint(path, admission, ImportOptions::default())
+            }
+        };
+        let mut cfg = config(class, 2, 1, 2);
+        cfg["id2label"] = json!({"0": "end", "1": "begin", "2": "inside"});
+        cfg["label2id"] = json!({"end": 0, "begin": 1, "inside": 2});
+        write_mapped_checkpoint(
+            root.path(),
+            &weights,
+            &cfg,
+            |name| Some(source_name(name, 2)),
+            &[],
+        );
+        let hidden = reference_blocks(
+            &weights,
+            reference_inputs(&weights, &ids, &types),
+            &keep,
+            EPSILON,
+            tanh_gelu,
+            [0, 1, 0, 1],
+        );
+        let (expected, output_shape) = if sequence {
+            let pooled = linear(&weights, "pooler", &hidden[0])
+                .into_iter()
+                .map(f32::tanh)
+                .collect::<Vec<_>>();
+            (linear(&weights, "classifier", &pooled), vec![1, labels])
+        } else {
+            (
+                hidden
+                    .iter()
+                    .flat_map(|x| linear(&weights, "classifier", x))
+                    .collect(),
+                vec![1, ids.len(), labels],
+            )
+        };
+        let imported = import(root.path()).unwrap_or_else(|error| panic!("{error:#}"));
+        assert_eq!(imported.model.output_name, "logits");
+        for key in [
+            "classifier.weight",
+            "classifier.bias",
+            "pooler.weight",
+            "pooler.bias",
+        ] {
+            let name = source_name(key, 2);
+            if let Some(tensor) = weights.get(key) {
+                let bound = imported.weights.named_initializer(&name).unwrap();
+                assert_eq!(bound.weight().dims(), tensor.shape);
+                assert_eq!(
+                    imported.weights.bytes(bound.weight()).unwrap(),
+                    tensor
+                        .values
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>()
+                );
+                assert!(
+                    imported
+                        .weights
+                        .external_mmap_provenance(bound.weight())
+                        .is_some()
+                );
+            } else {
+                assert!(imported.weights.named_initializer(&name).is_none());
+            }
+        }
+        check_native(&imported, &ids, &types, &keep, &output_shape, &expected);
+        let features =
+            import_encoder_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+                .unwrap_or_else(|error| panic!("{error:#}"));
+        assert!(
+            features
+                .weights
+                .named_initializer("classifier.weight")
+                .is_none()
+        );
+        assert!(
+            features
+                .weights
+                .named_initializer("albert.pooler.weight")
+                .is_none()
+        );
+        check_native(
+            &features,
+            &ids,
+            &types,
+            &keep,
+            &[1, ids.len(), HIDDEN],
+            &hidden.into_iter().flatten().collect::<Vec<_>>(),
+        );
+        if sequence {
+            let invalid = tempfile::tempdir().unwrap();
+            cfg["label2id"]["end"] = json!(2);
+            write_mapped_checkpoint(
+                invalid.path(),
+                &weights,
+                &cfg,
+                |name| Some(source_name(name, 2)),
+                &[],
+            );
+            let error = import(invalid.path())
+                .err()
+                .expect("ALBERT must reject conflicting label maps before binding");
+            assert!(format!("{error:#}").contains("label2id must be a one-to-one mapping"));
         }
     }
 }

@@ -246,9 +246,10 @@ original tensor it aliases.
 `logits` for the supported `ForSequenceClassification` architectures. It
 keeps the original first-token pooling transform, activation and classifier
 projection, and validates the checkpoint's label count and index mappings.
+ALBERT uses its original pooler followed by tanh.
 
 `import_token_classification_checkpoint` selects `ForTokenClassification`
-checkpoints for the same four families. It applies the original classifier
+checkpoints for ALBERT, BERT, DistilBERT, RoBERTa, and XLM-R. It applies the original classifier
 directly to each encoder row and returns raw Float32 `[1, sequence, num_labels]`
 `logits` in checkpoint label order. The attention mask controls key visibility;
 it does not zero the logits at masked token positions. Feature extraction
