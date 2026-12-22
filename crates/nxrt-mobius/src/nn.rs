@@ -2,6 +2,7 @@
 use crate::{
     MobiusError, Result,
     builder::{Input, Module, OpBuilder, Parameter, Value},
+    functional::{self, WeightOrientation},
 };
 use nxrt_ir::{Attribute, DataType};
 
@@ -88,7 +89,7 @@ fn unpacked_parameter_view(
     binding: &crate::component::TensorBinding,
     raw: Value,
 ) -> Result<Value> {
-    if !binding.has_redundant_storage_axes() {
+    if binding.storage_shape == binding.logical_shape {
         return Ok(raw);
     }
     let dimensions = binding
@@ -265,15 +266,30 @@ impl Module for Linear {
             None => input,
         };
         let weight = read_parameter(op, &self.weight, self.dtype)?;
-        let mut output = op.matmul_transposed_rhs(&input, &weight)?;
-        if let Some(scale) = &self.output_scale {
-            let scale = read_parameter(op, scale, self.dtype)?;
-            output = op.mul(&output, &scale)?;
-        }
-        if let Some(bias) = &self.bias {
-            let bias = read_parameter(op, bias, self.dtype)?;
-            output = op.add(&output, &bias)?;
-        }
+        let bias = self
+            .bias
+            .as_ref()
+            .map(|bias| read_parameter(op, bias, self.dtype))
+            .transpose()?;
+        let output = match &self.output_scale {
+            None => functional::linear(
+                op,
+                &input,
+                &weight,
+                bias.as_ref(),
+                WeightOrientation::OutputInput,
+            )?,
+            Some(scale) => {
+                let projection =
+                    functional::linear(op, &input, &weight, None, WeightOrientation::OutputInput)?;
+                let scale = read_parameter(op, scale, self.dtype)?;
+                let scaled = op.mul(&projection, &scale)?;
+                match &bias {
+                    Some(bias) => op.add(&scaled, bias)?,
+                    None => scaled,
+                }
+            }
+        };
         match self.bounds.as_deref() {
             Some([_, _, lo, hi]) => self.clip(op, output, lo, hi),
             None => Ok(output),
@@ -788,7 +804,7 @@ impl Module for XIeluMlp {
 }
 
 mod routed;
-pub(crate) use routed::{
+pub use routed::{
     ExpertActivation, ExpertGroupRouting, ExpertGroupScoring, ExpertWeightPlacement, RouterScore,
 };
 pub use routed::{

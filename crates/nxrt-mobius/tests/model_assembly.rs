@@ -1,0 +1,554 @@
+#[path = "support/stateless_linear.rs"]
+mod stateless_linear;
+
+use std::{collections::BTreeMap, path::Path, sync::Arc};
+
+use nxrt_ir::{DataType, Graph, Node, NodeId, WeightRef, static_shape};
+use nxrt_loader::{
+    KeyedWeightFile, Model, WeightStore, bind_graph_keyed_weights,
+    encoder::encode_model_with_external_data,
+};
+use nxrt_metadata::{
+    BatchLayout, ComponentPorts, InferenceMetadata, MetadataBuilder, WorkflowBuilder,
+    WorkflowEmitMode, WorkflowInputSource, WorkflowOutputRole,
+};
+use nxrt_mobius::{
+    assembly::{ModelArtifact, ModelAssembly, ModelComponent, tensor_contract},
+    builder::{GraphBuilder, Limits},
+    component::ComponentArtifact,
+};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+
+const COMPONENTS: [&str; 3] = ["encoder", "denoiser", "vae"];
+
+fn bind_linear(path: &Path, bias: bool) -> (Graph, Arc<WeightStore>) {
+    std::fs::write(path, stateless_linear::safetensors(bias)).unwrap();
+    bind_graph_keyed_weights(
+        stateless_linear::graph(bias),
+        &[KeyedWeightFile::safetensors(path)],
+        None,
+        &Default::default(),
+    )
+    .unwrap()
+}
+
+fn external_locations(
+    component: &ModelComponent<WeightStore>,
+    package_location: &str,
+) -> BTreeMap<std::path::PathBuf, String> {
+    component
+        .component()
+        .graph()
+        .initializers()
+        .values()
+        .filter_map(|weight| {
+            component
+                .weights()
+                .external_backing_location(weight)
+                .map(|(original, _, _)| (original, package_location.to_string()))
+        })
+        .collect()
+}
+
+fn materialize(
+    component: &ModelComponent<WeightStore>,
+    output: &Path,
+    locations: &BTreeMap<std::path::PathBuf, String>,
+) {
+    let model = Model::new(component.component().graph()).with_weights(component.weights());
+    std::fs::write(
+        output,
+        encode_model_with_external_data(&model, locations).unwrap(),
+    )
+    .unwrap();
+}
+
+fn evaluate(session: &mut InferenceSession, input: &Tensor) -> Tensor {
+    let mut results = session.run(&[("x", input)]).unwrap();
+    assert_eq!(results.len(), 1);
+    let result = results.remove(0);
+    result
+}
+
+fn memory_session(component: &ModelComponent<WeightStore>) -> InferenceSession {
+    InferenceSession::builder()
+        .model_graph(
+            component.component().graph().clone(),
+            Arc::clone(component.weights()),
+        )
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap()
+}
+
+fn directory_session(path: &Path) -> InferenceSession {
+    InferenceSession::builder()
+        .model(path)
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn classifier_matches_in_memory_and_directory_with_original_safetensors() {
+    for bias in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("linear.safetensors");
+        let (graph, owner) = bind_linear(&source, bias);
+        let weak = Arc::downgrade(&owner);
+        let authored = stateless_linear::component(bias);
+        let remap = authored
+            .graph()
+            .inputs()
+            .iter()
+            .chain(authored.graph().outputs())
+            .chain(authored.parameters().keys())
+            .map(|&id| (id, id))
+            .collect();
+        let candidate = authored.rebind_graph(graph, &remap).unwrap();
+        assert_eq!(candidate.parameters().len(), if bias { 2 } else { 1 });
+        let model = ModelAssembly::new("classifier", candidate, owner)
+            .finish()
+            .unwrap();
+        assert!(model.metadata().is_none());
+        assert!(model.assets().is_empty());
+        let component = model.single().unwrap();
+        assert!(weak.upgrade().is_some());
+        let input = Tensor::from_f32(&[2, 3], &stateless_linear::INPUT).unwrap();
+        let actual = evaluate(&mut memory_session(component), &input);
+        assert_eq!(actual.shape, [2, 4]);
+        assert_eq!(actual.to_vec_f32(), stateless_linear::expected(bias));
+        drop(actual);
+
+        let model_path = directory.path().join("classifier.onnx");
+        let locations = external_locations(component, "linear.safetensors");
+        assert_eq!(locations.len(), 1);
+        let unsafe_location = external_locations(component, "../linear.safetensors");
+        let export = Model::new(component.component().graph()).with_weights(component.weights());
+        assert!(encode_model_with_external_data(&export, &unsafe_location).is_err());
+        assert!(encode_model_with_external_data(&export, &BTreeMap::new()).is_err());
+        materialize(component, &model_path, &locations);
+        drop(model);
+        assert!(weak.upgrade().is_none());
+        let reopened = nxrt_loader::load_model(&model_path, &Default::default()).unwrap();
+        assert!(
+            reopened
+                .initializers()
+                .values()
+                .all(|weight| matches!(weight, WeightRef::External { .. }))
+        );
+        assert_eq!(
+            std::fs::read(&source).unwrap(),
+            stateless_linear::safetensors(bias)
+        );
+        let actual = evaluate(&mut directory_session(&model_path), &input);
+        assert_eq!(actual.to_vec_f32(), stateless_linear::expected(bias));
+    }
+}
+
+fn bias_stage(op: &str, bias: WeightRef) -> Graph {
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), nxrt_ir::TARGET_ONNX_OPSET);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 4]));
+    graph.add_input(x);
+    let b = graph.create_named_value("shared_bias", DataType::Float32, static_shape([4]));
+    graph.set_initializer(b, bias);
+    let y = graph.create_named_value("out", DataType::Float32, static_shape([2, 4]));
+    graph.insert_node(Node::new(NodeId(0), op, vec![Some(x), Some(b)], vec![y]));
+    graph.add_output(y);
+    graph
+}
+
+fn passthrough(width: usize) -> Graph {
+    let mut builder = GraphBuilder::new(Limits {
+        max_nodes: 1,
+        max_inline_bytes: 0,
+    });
+    let input = builder
+        .input("x", DataType::Float32, static_shape([2, width]))
+        .unwrap();
+    builder.output("out", &input).unwrap();
+    builder.finish().unwrap()
+}
+
+fn workflow(graphs: [&Graph; 3]) -> InferenceMetadata {
+    let ports = |graph: &Graph| ComponentPorts {
+        inputs: [(
+            "x".into(),
+            tensor_contract(graph, graph.inputs()[0], BatchLayout::Shared).unwrap(),
+        )]
+        .into(),
+        outputs: [(
+            "out".into(),
+            tensor_contract(graph, graph.outputs()[0], BatchLayout::Shared).unwrap(),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let mut workflow = WorkflowBuilder::new()
+        .application_input("features", "features", ports(graphs[0]).inputs["x"].clone())
+        .output(
+            "image",
+            WorkflowOutputRole::Tensor,
+            ports(graphs[2]).outputs["out"].clone(),
+        );
+    for ((name, graph), (input, output)) in COMPONENTS.into_iter().zip(graphs).zip([
+        ("features", "encoded"),
+        ("encoded", "denoised"),
+        ("denoised", "pixels"),
+    ]) {
+        workflow = workflow
+            .onnx_component(name, format!("{name}.onnx"), ports(graph))
+            .invoke(
+                name,
+                [("x".into(), input.into())].into(),
+                [("out".into(), output.into())].into(),
+            );
+    }
+    MetadataBuilder::new()
+        .workflow(
+            workflow
+                .emit("image", "pixels", WorkflowEmitMode::Replace)
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .unwrap()
+}
+
+fn assemble(
+    graphs: [Graph; 3],
+    owner: &Arc<WeightStore>,
+    metadata: InferenceMetadata,
+) -> nxrt_mobius::Result<ModelArtifact<WeightStore>> {
+    let [encoder, denoiser, vae] = graphs;
+    ModelAssembly::new(
+        COMPONENTS[0],
+        ComponentArtifact::from_graph(encoder),
+        Arc::clone(owner),
+    )
+    .component(
+        COMPONENTS[1],
+        ComponentArtifact::from_graph(denoiser),
+        Arc::clone(owner),
+    )?
+    .component(
+        COMPONENTS[2],
+        ComponentArtifact::from_graph(vae),
+        Arc::clone(owner),
+    )?
+    .metadata(metadata)?
+    .finish()
+}
+
+#[test]
+fn three_component_workflow_reopens_without_cache_or_duplicate_weight_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let original = directory.path().join("weights.safetensors");
+    let (encoder, owner) = bind_linear(&original, true);
+    let bias = owner.named_initializer("bias").unwrap();
+    let denoiser = bias_stage("Add", bias.weight().clone());
+    let vae = bias_stage("Sub", bias.weight().clone());
+    let metadata = workflow([&encoder, &denoiser, &vae]);
+    let model = assemble([encoder, denoiser, vae], &owner, metadata).unwrap();
+    assert!(model.single().is_none());
+    assert_eq!(owner.retained_external_mappings().count(), 1);
+    let mut input = Tensor::from_f32(&[2, 3], &stateless_linear::INPUT).unwrap();
+    let locations = external_locations(model.component("encoder").unwrap(), "weights.safetensors");
+    assert_eq!(locations.len(), 1);
+    let encoded = stateless_linear::expected(true);
+    let denoised = [-2., 1., 13., 11.5, 5., 10., -6., -15.5];
+    let stages = COMPONENTS.into_iter().zip([encoded, denoised, encoded]);
+    for (name, expected) in stages.clone() {
+        let component = model.component(name).unwrap();
+        assert!(Arc::ptr_eq(&owner, component.weights()));
+        for weight in component
+            .component()
+            .graph()
+            .initializers()
+            .values()
+            .filter(|w| w.dims() == [4])
+        {
+            owner
+                .validate_shared_backing(bias.weight(), component.weights(), weight)
+                .unwrap();
+        }
+        materialize(
+            component,
+            &directory.path().join(format!("{name}.onnx")),
+            &locations,
+        );
+        input = evaluate(&mut memory_session(component), &input);
+        assert_eq!(input.to_vec_f32(), expected, "in-memory {name}");
+    }
+    let metadata_path = directory.path().join("inference_metadata.json");
+    let value = serde_json::to_value(model.metadata().unwrap()).unwrap();
+    std::fs::write(&metadata_path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    drop(model);
+    drop(owner);
+    drop(bias);
+
+    let reopened = nxrt_metadata::load_metadata(&metadata_path).unwrap();
+    assert_eq!(serde_json::to_value(&reopened).unwrap(), value);
+    let mut input = Tensor::from_f32(&[2, 3], &stateless_linear::INPUT).unwrap();
+    for (name, expected) in stages {
+        input = evaluate(
+            &mut directory_session(&directory.path().join(format!("{name}.onnx"))),
+            &input,
+        );
+        assert_eq!(input.to_vec_f32(), expected, "reopened {name}");
+    }
+    assert_eq!(
+        std::fs::read(&original).unwrap(),
+        stateless_linear::safetensors(true)
+    );
+}
+
+#[test]
+fn rejects_stale_ports_missing_owners_duplicate_components_and_bad_links() {
+    let directory = tempfile::tempdir().unwrap();
+    let (encoder, owner) = bind_linear(&directory.path().join("weights.safetensors"), true);
+    let bias = owner.named_initializer("bias").unwrap();
+    let good = || bias_stage("Add", bias.weight().clone());
+    let bad = passthrough(5);
+    let metadata = workflow([&encoder, &bad, &good()]);
+    assert!(
+        assemble([encoder.clone(), bad, good()], &owner, metadata)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("incompatible dimensions at axis 1")
+    );
+
+    let bad = passthrough(5);
+    let mut metadata = workflow([&encoder, &bad, &good()]);
+    let components = &mut metadata.pipeline.as_mut().unwrap().workflow.components;
+    for (component, direction, port) in [
+        ("encoder", false, "out"),
+        ("denoiser", true, "x"),
+        ("denoiser", false, "out"),
+        ("vae", true, "x"),
+    ] {
+        let ports = &mut components.get_mut(component).unwrap().ports;
+        let ports = if direction {
+            &mut ports.inputs
+        } else {
+            &mut ports.outputs
+        };
+        ports.get_mut(port).unwrap().shape[1] = nxrt_metadata::TensorDimension::Any;
+    }
+    let error = assemble([encoder.clone(), bad, good()], &owner, metadata)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("encoder.out to denoiser.x with incompatible dimensions at axis 1: 4 -> 5")
+    );
+
+    let mut metadata = workflow([&encoder, &good(), &good()]);
+    metadata
+        .pipeline
+        .as_mut()
+        .unwrap()
+        .workflow
+        .inputs
+        .get_mut("features")
+        .unwrap()
+        .source = WorkflowInputSource::Artifact {
+        path: "features.dat".into(),
+    };
+    assert!(
+        assemble([encoder.clone(), good(), good()], &owner, metadata)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("missing asset \"features.dat\"")
+    );
+
+    let component = || ComponentArtifact::from_graph(encoder.clone());
+    assert!(
+        ModelAssembly::new("encoder", component(), Arc::clone(&owner))
+            .component("encoder", component(), Arc::clone(&owner))
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("duplicate component")
+    );
+    assert!(
+        ModelAssembly::new("encoder", component(), Arc::new(WeightStore::new()))
+            .finish()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("exact immutable window")
+    );
+    assert!(
+        ModelAssembly::new(
+            "encoder",
+            ComponentArtifact::from_graph(stateless_linear::graph(true)),
+            Arc::clone(&owner),
+        )
+        .finish()
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("has no resolved source")
+    );
+
+    let mut renamed = encoder.clone();
+    let output = renamed.outputs()[0];
+    renamed.value_mut(output).set_name(Some("scores".into()));
+    assert!(
+        component()
+            .rebind_graph(renamed.clone(), &BTreeMap::new())
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("removed the binding")
+    );
+    let remap = encoder
+        .inputs()
+        .iter()
+        .chain(encoder.outputs())
+        .map(|&id| (id, id))
+        .collect();
+    let rebound = component().rebind_graph(renamed, &remap).unwrap();
+    assert_eq!(
+        rebound.graph().value(output).name.as_deref(),
+        Some("scores")
+    );
+
+    let mut collapsed = encoder.clone();
+    let input = encoder.inputs()[0];
+    collapsed.set_outputs(vec![input]);
+    let remap = BTreeMap::from([(input, input), (output, input)]);
+    assert!(
+        component()
+            .rebind_graph(collapsed, &remap)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("merged distinct public values")
+    );
+
+    let stale = workflow([&encoder, &good(), &good()]);
+    assert!(
+        assemble([rebound.into_parts().0, good(), good()], &owner, stale)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("output inventory disagrees")
+    );
+}
+
+#[test]
+fn graph_scoped_role_rejects_an_identical_value_id_from_another_builder() {
+    let build = || {
+        let mut builder = GraphBuilder::new(Limits {
+            max_nodes: 1,
+            max_inline_bytes: 0,
+        });
+        let value = builder
+            .input("input", DataType::Int64, static_shape([1, 2]))
+            .unwrap();
+        builder.output("out", &value).unwrap();
+        (builder.finish_component().unwrap(), value)
+    };
+    let (mut component, input) = build();
+    let (_, foreign_input) = build();
+    let role = nxrt_metadata::PortRole::TokenIds;
+    assert!(component.declare_role(&foreign_input, role).is_err());
+    component.declare_role(&input, role).unwrap();
+    assert!(component.declare_role(&input, role).is_err());
+}
+
+#[test]
+fn standalone_metadata_checks_tokenizer_assets_without_a_workflow() {
+    let metadata = MetadataBuilder::new()
+        .package(nxrt_metadata::PackageFacts {
+            tokenizer: Some(nxrt_metadata::TokenizerFacts {
+                algorithm: None,
+                vocab_size: None,
+                byte_level: false,
+                artifacts: vec![nxrt_metadata::schema::TokenizerArtifact {
+                    location: "tokenizer.json".into(),
+                    format: nxrt_metadata::TokenizerArtifactFormat::HuggingFaceJson,
+                }],
+                special_tokens: None,
+            }),
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    let build = || {
+        let graph = bias_stage(
+            "Add",
+            WeightRef::Inline(
+                nxrt_ir::TensorData::from_raw(DataType::Float32, vec![4], vec![0; 16]).into(),
+            ),
+        );
+        ModelAssembly::new(
+            "one",
+            ComponentArtifact::from_graph(graph),
+            Arc::new(WeightStore::new()),
+        )
+        .metadata(metadata.clone())
+        .unwrap()
+    };
+    assert!(
+        build()
+            .finish()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("tokenizer requires missing asset \"tokenizer.json\"")
+    );
+    let artifact = build()
+        .asset("tokenizer.json", b"{}".to_vec().into())
+        .unwrap()
+        .finish()
+        .unwrap();
+    assert!(artifact.metadata().unwrap().pipeline.is_none());
+    assert!(artifact.single().is_some());
+}
+
+#[test]
+fn explicit_random_state_is_not_given_a_legacy_zero_seed() {
+    let mut builder = GraphBuilder::new(Limits {
+        max_nodes: 512,
+        max_inline_bytes: 4096,
+    });
+    let input = builder
+        .rng_input("random", "rng_input", "rng_next")
+        .unwrap();
+    let (samples, next) = builder.ops().rng_draw_block(&input).unwrap();
+    builder.output("samples", &samples).unwrap();
+    builder.rng_output(&input, &next).unwrap();
+    let component = builder.finish_component().unwrap();
+    let decoder = nxrt_metadata::DecoderAbi {
+        state_groups: component.state_groups().to_vec(),
+        ..Default::default()
+    };
+    let error = nxrt_mobius::metadata::declare_decoder_metadata(
+        decoder,
+        0,
+        &component.graph_info().unwrap(),
+        nxrt_metadata::ComponentImplementation::Graph,
+        InferenceMetadata::default(),
+        &nxrt_metadata::TokenFacts::default(),
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("rng_input"));
+    assert!(
+        error
+            .to_string()
+            .contains("explicit caller or graph initializer")
+    );
+    let model = ModelAssembly::new("random", component, Arc::new(WeightStore::new()))
+        .finish()
+        .unwrap();
+    let port = &model.single().unwrap().component().state_groups()[0].ports[0];
+    assert!(port.initializer.is_none());
+    assert!(model.metadata().is_none());
+}

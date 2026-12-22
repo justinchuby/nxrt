@@ -73,6 +73,12 @@ impl InvocationGraph {
         self.replay.is_some()
     }
 
+    pub(crate) fn matches_submission(&self, binding: ReplaySubmission) -> bool {
+        self.replay
+            .as_ref()
+            .is_some_and(|replay| replay.binding == binding)
+    }
+
     fn new(
         kernel: &Arc<HipKernel>,
         graph_api: GraphApi,

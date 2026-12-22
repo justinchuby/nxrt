@@ -1,5 +1,4 @@
-//! ONNX `Mod` (`docs/execution/CUDA_COVERAGE.md`): elementwise remainder with NumPy
-//! right-aligned broadcasting.
+//! ONNX `Mod`: elementwise remainder with NumPy right-aligned broadcasting.
 //!
 //! `fmod=0` rounds the quotient down; `fmod=1` truncates it. Mod-28 permits
 //! float floor remainder. An integer zero divisor yields 0, as on CPU.

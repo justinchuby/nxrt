@@ -2,7 +2,7 @@
 //! Shared typed dense causal topology, independent of input container/name scheme.
 //! Causal sequential topology with explicit normalization, feed-forward and local-window
 //! structure; original-parameter modules and declared-pairing RoPE are shared.
-use super::decoder::{BuiltModel, head_major_decoder_abi};
+use super::decoder::{BuiltModel, head_major_decoder_io};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -13,9 +13,13 @@ use crate::{
         RmsNorm, RoutedMlp, RoutedWithShared, RouterScore, Routing, SlidingWindowMask, Softcap,
         WindowInputs, XIeluAlpha, XIeluMlp,
     },
+    state::KvSpec,
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 
 fn invalid(field: &str, detail: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("dense model role {field:?}: {detail}"))
@@ -102,7 +106,7 @@ pub enum QueryKeyNorm {
     },
 }
 #[derive(Clone, Debug)]
-pub(crate) enum SingleHeadLayerNorm {
+pub enum SingleHeadLayerNorm {
     Query { scale: String, epsilon: f32 },
     Key { scale: String, epsilon: f32 },
 }
@@ -179,7 +183,7 @@ pub enum XIeluAlphaSource {
     Scalar(f32),
 }
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) enum LayerRotary {
+pub enum LayerRotary {
     #[default]
     Default,
     /// Disable RoPE on this layer (NoPE layers: Cohere2, SmolLM3, Llama4, Exaone4).
@@ -192,12 +196,12 @@ pub(crate) enum LayerRotary {
     },
 }
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct AttentionTempTuning {
+pub struct AttentionTempTuning {
     pub scale: f32,
     pub floor_scale: f32,
 }
 #[derive(Clone, Debug, Default)]
-pub(crate) struct LayerAttentionExtensions {
+pub struct LayerAttentionExtensions {
     pub rotary: LayerRotary,
     pub temp_tuning: Option<AttentionTempTuning>,
     pub post_rotary_qk_norm_epsilon: Option<f32>,
@@ -211,14 +215,14 @@ pub(crate) struct LayerAttentionExtensions {
     pub attn_gate: Option<LinearWeights>,
 }
 #[derive(Clone, Debug)]
-pub(crate) enum EmbeddingNormalization {
+pub enum EmbeddingNormalization {
     /// Normalize with the model normalization kind and these original weights.
     Weights(NormalizationWeights),
     /// Weightless RMS normalization with the model epsilon.
     UnitRms,
 }
 #[derive(Clone, Debug, Default)]
-pub(crate) struct DenseModelExtensions {
+pub struct DenseModelExtensions {
     pub embedding_norm: Option<EmbeddingNormalization>,
     /// Epsilon of the attention and feed-forward post-sublayer norms when it
     /// differs from the model epsilon.
@@ -626,7 +630,7 @@ fn validate_norm_bias(
     }
     Ok(())
 }
-pub(crate) fn source_projection(
+pub fn source_projection(
     tensors: &BTreeMap<String, TensorBinding>,
     weights: &QkvWeights,
     used: &mut BTreeSet<String>,
@@ -994,7 +998,7 @@ pub fn resolve(
         BTreeMap::new(),
     )
 }
-pub(crate) fn resolve_with_single_head_layer_norms(
+pub fn resolve_with_single_head_layer_norms(
     def: DenseDefinition,
     max_layers: usize,
     max_tensors: usize,
@@ -1008,7 +1012,7 @@ pub(crate) fn resolve_with_single_head_layer_norms(
         BTreeMap::new(),
     )
 }
-pub(crate) fn resolve_with_extensions(
+pub fn resolve_with_extensions(
     def: DenseDefinition,
     max_layers: usize,
     max_tensors: usize,
@@ -1024,7 +1028,7 @@ pub(crate) fn resolve_with_extensions(
         DenseModelExtensions::default(),
     )
 }
-pub(crate) fn resolve_with_model_extensions(
+pub fn resolve_with_model_extensions(
     def: DenseDefinition,
     max_layers: usize,
     max_tensors: usize,
@@ -1145,8 +1149,10 @@ pub(crate) fn resolve_with_model_extensions(
         )?;
         require(
             name,
-            t.packed_format.is_some() || t.logical_shape == t.storage_shape,
-            "unpacked logical and physical weight geometry must agree",
+            t.packed_format.is_some()
+                || t.logical_shape == t.storage_shape
+                || t.has_redundant_storage_axes(),
+            "unpacked logical and physical weight geometry must agree up to leading unit storage axes",
         )?;
     }
     let mut used = BTreeSet::new();
@@ -1154,7 +1160,10 @@ pub(crate) fn resolve_with_model_extensions(
     require(
         &def.weights.embedding,
         embedding.len() == 2 && embedding[1] == def.hidden,
-        "embedding dimensions disagree with hidden width",
+        &format!(
+            "embedding logical shape {embedding:?} must be [vocab, {}]; unit padding axes are removed, other extra axes are not",
+            def.hidden
+        ),
     )?;
     let input_vocab = embedding[0];
     used.insert(def.weights.embedding.clone());
@@ -1765,7 +1774,7 @@ fn affine(c: &ResolvedDenseModel, binding: &LinearWeights) -> Result<Linear> {
     }
 }
 #[derive(Clone)]
-pub(crate) struct Rotary {
+pub struct Rotary {
     frequencies: TensorData,
     factors: Option<Parameter>,
     cos_sin_scale: f32,
@@ -1775,7 +1784,7 @@ pub(crate) struct Rotary {
     sections: Option<[usize; 3]>,
 }
 impl Rotary {
-    pub(crate) fn new(
+    pub fn new(
         width: usize,
         base: f64,
         scale: f32,
@@ -2983,7 +2992,7 @@ impl DenseDecoder {
         self.max_sequence_length
     }
 
-    pub(crate) fn set_rotary_sections(&mut self, sections: [usize; 3]) -> Result<()> {
+    pub fn set_rotary_sections(&mut self, sections: [usize; 3]) -> Result<()> {
         require(
             "MRoPE position contract",
             self.learned_position.is_none() && !self.position_history && !self.blocks.is_empty(),
@@ -3026,7 +3035,7 @@ impl DenseDecoder {
     }
     /// Declared original factor roles; executable GGUF admission scans these
     /// against its canonical complete source group before graph publication.
-    pub(crate) fn rotary_factor_bindings(&self) -> Vec<&TensorBinding> {
+    pub fn rotary_factor_bindings(&self) -> Vec<&TensorBinding> {
         let mut bindings = Vec::new();
         for block in &self.blocks {
             if let AttentionModule::Causal(causal) = &block.attention
@@ -3445,7 +3454,7 @@ impl Module for DenseForward<'_> {
 }
 
 impl DenseDecoder {
-    pub(crate) fn is_dense_causal(&self) -> bool {
+    pub fn is_dense_causal(&self) -> bool {
         !self.blocks.is_empty()
             && self.blocks.iter().all(|block| {
                 matches!(block.attention, AttentionModule::Causal(_))
@@ -3718,6 +3727,16 @@ impl CausalLMTask {
         )
         .map(|(model, _)| model)
     }
+    /// Build fixed-capacity attention, returning graph-local post-block residuals.
+    pub fn build_fixed_with_residuals(
+        self,
+        module: &DenseDecoder,
+        limits: Limits,
+        logits_indices: Option<&str>,
+    ) -> Result<(BuiltModel, Vec<nxrt_ir::ValueId>)> {
+        self.build_profile(module, limits, logits_indices, None, true)
+    }
+
     pub(crate) fn build_profile(
         self,
         module: &DenseDecoder,
@@ -3819,18 +3838,17 @@ impl CausalLMTask {
         } else {
             None
         };
-        let (position_history, history_group) = if module.position_history {
-            let (value, group) =
-                super::state_ports::position_history(&mut graph, batch, past, capacity.get())?;
+        let (position_history, history_state) = if module.position_history {
+            let state = graph.coordinate_history(batch, past, capacity)?;
             (
-                Some(PositionHistory::new(&graph.ops(), value)?),
-                Some(group),
+                Some(PositionHistory::new(&graph.ops(), state.value().clone())?),
+                Some(state),
             )
         } else {
             (None, None)
         };
         let mut caches = Vec::new();
-        let mut cache_bindings = Vec::new();
+        let mut cache_states = Vec::new();
         for &i in &module.cache_layers {
             let AttentionModule::Causal(layer) = &module.blocks[i].attention else {
                 return Err(invalid(
@@ -3838,101 +3856,30 @@ impl CausalLMTask {
                     format!("original source layer {i} is not its validated causal cache owner"),
                 ));
             };
-            if fixed {
-                use super::state_ports::{PortMode, port};
-                let shape = [
-                    1,
-                    layer.kv_heads as i64,
-                    capacity.get() as i64,
-                    layer.width as i64,
-                ];
-                let (key, mut k) = port(
-                    &mut graph,
-                    i,
-                    "key",
-                    &shape,
-                    DataType::Float32,
-                    PortMode::Fixed(0),
-                )?;
-                let (value, mut v) = port(
-                    &mut graph,
-                    i,
-                    "value",
-                    &shape,
-                    DataType::Float32,
-                    PortMode::Fixed(0),
-                )?;
-                k.role = Some(nxrt_metadata::StatePortRole::Key);
-                v.role = Some(nxrt_metadata::StatePortRole::Value);
-                cache_bindings.extend([k, v]);
-                caches.push(KvValues { key, value });
-                continue;
-            }
-            let key_name = format!("past_key_values.{i}.key");
-            let value_name = format!("past_key_values.{i}.value");
-            let key_shape = vec![batch, layer.kv_heads.into(), past, layer.width.into()];
-            let value_shape = vec![batch, layer.kv_heads.into(), past, layer.value_width.into()];
-            let key = graph.input(&key_name, DataType::Float32, key_shape)?;
-            let value = graph.input(&value_name, DataType::Float32, value_shape)?;
+            let positive = |size| {
+                NonZeroUsize::new(size).ok_or_else(|| {
+                    invalid(
+                        "cache geometry",
+                        format!("source layer {i} must have positive KV head counts and widths"),
+                    )
+                })
+            };
+            let shape = KvSpec {
+                batch,
+                heads: positive(layer.kv_heads)?,
+                key_width: positive(layer.width)?,
+                value_width: positive(layer.value_width)?,
+                capacity,
+            };
+            let name = format!("decoder_kv.{i}");
+            let cache = if fixed {
+                graph.indexed_kv_input(&name, i, shape, nxrt_metadata::StateAliasing::Permitted)?
+            } else {
+                graph.decoder_kv_input(&name, i, shape, past, bounded_append)?
+            };
+            let [key, value] = cache.operands().clone();
             caches.push(KvValues { key, value });
-            for (input, output, role, width) in [
-                (
-                    key_name,
-                    format!("present.{i}.key"),
-                    nxrt_metadata::StatePortRole::Key,
-                    layer.width,
-                ),
-                (
-                    value_name,
-                    format!("present.{i}.value"),
-                    nxrt_metadata::StatePortRole::Value,
-                    layer.value_width,
-                ),
-            ] {
-                use nxrt_metadata::{
-                    DecoderStateInitializer, DecoderStateInitializerOrigin, LiteralValue,
-                    ScalarValue, ShapeRecurrence, TensorContract, TensorDimension,
-                };
-                let contract = TensorContract {
-                    dtype: "float32".into(),
-                    shape: vec![
-                        TensorDimension::Symbol("batch".into()),
-                        TensorDimension::Fixed(layer.kv_heads as i64),
-                        TensorDimension::Symbol("past_tokens".into()),
-                        TensorDimension::Fixed(width as i64),
-                    ],
-                    optional: false,
-                    batch_layout: nxrt_metadata::BatchLayout::RequestAligned { axis: 0 },
-                    padding: Vec::new(),
-                };
-                let initializer = bounded_append.then(|| {
-                    let mut seed = contract.clone();
-                    seed.shape[2] = TensorDimension::Fixed(0);
-                    DecoderStateInitializer {
-                        origin: DecoderStateInitializerOrigin::Literal,
-                        contract: seed,
-                        value: LiteralValue::Scalar(ScalarValue::Float(0.)),
-                    }
-                });
-                cache_bindings.push(nxrt_metadata::DecoderStatePort {
-                    input,
-                    output,
-                    role: Some(role),
-                    layer: Some(i),
-                    batch_axis: Some(0),
-                    contract,
-                    initializer,
-                    recurrence: if bounded_append {
-                        ShapeRecurrence::Bounded {
-                            axis: 2,
-                            max: "package.decoder_kv.maximum".into(),
-                        }
-                    } else {
-                        ShapeRecurrence::Invariant
-                    },
-                    maximum_extent: bounded_append.then_some(capacity.get()),
-                });
-            }
+            cache_states.push(cache);
         }
         let mut residuals = Vec::new();
         let result = lowered.forward_with_inputs(
@@ -3954,24 +3901,48 @@ impl CausalLMTask {
             .collect::<Result<Vec<_>>>()?;
         graph.output("logits", &result.logits)?;
         graph.output("last_hidden_state", &result.hidden)?;
-        for (ports, cache) in cache_bindings.chunks_exact(2).zip(result.caches) {
-            graph.output(&ports[0].output, &cache.key)?;
-            graph.output(&ports[1].output, &cache.value)?;
+        if cache_states.len() != result.caches.len() {
+            return Err(invalid(
+                "cache participants",
+                "forward must return one K/V pair per declared source layer",
+            ));
         }
-        let mut decoder = head_major_decoder_abi(self.options.sequence_source, &cache_bindings);
-        if bounded_append {
-            decoder.state_groups[0].update = Some(nxrt_metadata::StateUpdate::Append);
+        for (state, cache) in cache_states.iter().zip(result.caches) {
+            graph.bind_causal_kv(state, cache.key, cache.value)?;
         }
-        if fixed {
-            let mut group = super::state_ports::group("decoder_kv".into(), cache_bindings, false);
-            group.kind = nxrt_metadata::StateKind::FullAttention;
-            group.layout = "head_major_bnsh".into();
-            group.aliasing = nxrt_metadata::StateAliasing::Permitted;
-            decoder.state_groups = vec![group];
+        if let Some(state) = &history_state {
+            let history = result.position_history.ok_or_else(||invalid("position history","position-ordered task lost its actual output; retain the same declared history participant"))?;
+            graph.replace_model_state(state, history.value().clone())?;
         }
-        if !fixed && history_group.is_none() {
-            declare_sliding_groups(&mut decoder, module);
-        }
+        let (graph, groups) = graph.finish_component()?.into_parts();
+        let mut groups = groups.into_iter();
+        let history_group = if history_state.is_some() {
+            Some(groups.next().ok_or_else(|| {
+                invalid(
+                    "position history",
+                    "the finalized component lost its coordinate carry",
+                )
+            })?)
+        } else {
+            None
+        };
+        let mut cache_group = groups.next().map(|mut first| {
+            first.name = "decoder_kv".into();
+            first.ports.extend(groups.flat_map(|group| group.ports));
+            if !fixed && !module.position_history {
+                first.reuse = nxrt_metadata::StateReuse {
+                    prefix_reusable: true,
+                    evictable_prefix: true,
+                };
+            }
+            first
+        });
+        let mut decoder = head_major_decoder_io(
+            self.options.sequence_source,
+            cache_group
+                .as_ref()
+                .map_or(&[], |group| group.ports.as_slice()),
+        );
         decoder.logits_indices_input = logits_indices_input.map(str::to_owned);
         decoder.attention_mask_input = attention_mask_input.map(str::to_owned);
         if let [layer] = module.cache_layers.as_slice()
@@ -3979,31 +3950,31 @@ impl CausalLMTask {
             && matches!(attention.mask, ResolvedCausalMask::PrefixWindow(_))
         {
             decoder.kv_ownership = Some(nxrt_metadata::KvOwnership::Owned);
-            let group = &mut decoder.state_groups[0];
+            let group = cache_group.as_mut().ok_or_else(|| {
+                invalid(
+                    "cache participants",
+                    "prefix-window attention requires a declared K/V pair",
+                )
+            })?;
             group.kind = nxrt_metadata::StateKind::SlidingAttention;
             group.update = Some(nxrt_metadata::StateUpdate::Append);
         }
+        decoder.state_groups.extend(cache_group);
+        if !fixed && history_group.is_none() {
+            declare_sliding_groups(&mut decoder, module);
+        }
         if let Some(group) = history_group {
-            let history = result.position_history.ok_or_else(||invalid("position history","position-ordered task lost its actual output; retain the same declared history participant"))?;
-            graph.output("present_position_history", history.value())?;
             decoder.state_pairs = Some(vec![nxrt_metadata::LoopStatePair {
                 input: "past_position_history".into(),
                 output: "present_position_history".into(),
             }]);
-            // A coordinate replacement must roll back/fork with the full state;
-            // KV-only prefix reuse cannot reconstruct its actual values.
-            for kv in &mut decoder.state_groups {
-                kv.reuse.prefix_reusable = false;
-                kv.reuse.evictable_prefix = false;
-                kv.capabilities.rollback_positions = None;
-            }
             decoder.state_groups.push(group);
         }
         Ok((
             BuiltModel {
                 input_embedding: module.input_embedding.binding().clone(),
                 decoder,
-                graph: graph.finish()?,
+                graph,
                 source_bindings: module.source_bindings.clone(),
                 input_vocab: module.input_vocab,
                 output_vocab: module.output_vocab,
@@ -4338,7 +4309,7 @@ mod tests {
             )
         };
         let model = build(definition())?;
-        let metadata = crate::metadata::decoder_metadata(
+        let metadata = crate::metadata::declare_decoder_metadata(
             model.decoder_abi(),
             0,
             &model.graph_info()?,
@@ -4348,8 +4319,7 @@ mod tests {
                 eos_token_id: vec![2],
                 ..Default::default()
             },
-        )?
-        .into_metadata();
+        )?;
         let group = &metadata
             .decoder_io()
             .expect("authored decoder workflow")

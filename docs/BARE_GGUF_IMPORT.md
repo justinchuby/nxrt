@@ -2,7 +2,8 @@
 
 Native GGUF import opens an immutable GGUF source and builds an executable
 typed graph with canonical inference metadata in memory. Shared
-Rust builders live in `nxrt-mobius`; GGUF is an input frontend. This path
+Rust builders live in `nxrt-mobius`; `onnx-gguf-importer` translates admitted
+source roles into those builders. This path
 uses neither a generated ONNX file nor a writable conversion-cache directory.
 Ordinary ONNX/package resolution retains its existing confinement rules.
 
@@ -113,13 +114,13 @@ Audio-only companions may use scoped and legacy unscoped names for distinct
 projector slots, but duplicate aliases for the same slot are rejected.
 
 To reproduce the opt-in CPU frontend fixture, run
-`python crates/nxrt-mobius/tests/fixtures/run_qwen2a_encoded_contract.py`.
+`python crates/onnx-gguf-importer/tests/fixtures/run_qwen2a_encoded_contract.py`.
 It verifies two pinned upstream JSON files and a 512 KiB projector header
 range, then tests an encoded WAV through mel preprocessing and checks the
 original projector's graph geometry. It does not run projector weights,
 splice embeddings, or enable encoded-audio serving. Normal tests stay offline.
 
-For standalone decoder verification, `nxrt_mobius::gguf::build_mrope` lowers
+For standalone decoder verification, `onnx_gguf_importer::build_mrope` lowers
 declared `qwen2vl.rope.dimension_sections` into an explicit INT64
 `[3, batch, tokens]` position input ordered as temporal, height, width. The
 caller supplies the rotary continuation coordinate independently of the
@@ -169,7 +170,7 @@ The published Muse Glimmer 1.5 `mmproj` files declare
 legacy `muse-glimmer` projector; neither name aliases the other. The ordinary
 paired-image path (`clip::build`/`clip::resolve`) refuses it, because its
 images and videos need per-rectangle graphs. Use
-`nxrt_mobius::gguf::clip::resolve_media_projector` instead; it returns `None`
+`onnx_gguf_importer::clip::resolve_media_projector` instead; it returns `None`
 for fixed-square selectors. It follows llama.cpp
 b13581 (`models/muse-glimmer.cpp`, `mtmd-image.cpp`, `mtmd-helper.cpp`):
 
@@ -248,7 +249,7 @@ Without `--video-codec-dir`, images and text still work, and video requests
 fail with an error naming the flag.
 
 **Status:** the projector graph is exercised by a synthetic scalar oracle
-(`crates/nxrt-mobius/tests/gguf_muse_glimmer_vision.rs`). Preprocessing is
+(`crates/onnx-gguf-importer/tests/gguf_muse_glimmer_vision.rs`). Preprocessing is
 covered by Pillow 13 Lanczos reference values and the sampling, grid and
 FFmpeg frame-accounting unit tests. The Engine, CLI and HTTP binding builds
 under Bazel (`//:nxrt`, `//:nxrt-server-bin`), and the wired

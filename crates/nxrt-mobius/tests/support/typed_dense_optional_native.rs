@@ -1,3 +1,5 @@
+use nxrt_metadata::ShapeRecurrence;
+
 // Authored finite matrices make the optional-stage residual formula independent
 // and explicit. This tests stage/ABI semantics, not a replacement attention oracle.
 fn set(f: &mut oracle::Fixture, name: String, shape: &[usize], values: Vec<f32>) {
@@ -256,13 +258,19 @@ fn canonical_seed_contracts(
     abi: &nxrt_metadata::DecoderAbi,
 ) {
     let graph = nxrt_mobius::io::model_graph_info(&built.graph).unwrap();
-    let facts=serde_json::json!({"schema_version":nxrt_metadata::SUPPORTED_SCHEMA_VERSION.to_string(),"model":{"max_sequence_length":6}}).as_object().unwrap().clone();
+    let facts = nxrt_metadata::MetadataBuilder::new()
+        .model(nxrt_metadata::ModelCapabilities {
+            max_sequence_length: Some(6),
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
     let tokens = nxrt_metadata::TokenFacts {
         eos_token_id: vec![3],
         ..Default::default()
     };
     let make = |abi| {
-        nxrt_mobius::metadata::decoder_metadata(
+        nxrt_mobius::metadata::declare_decoder_metadata(
             abi,
             0,
             &graph,
@@ -271,17 +279,16 @@ fn canonical_seed_contracts(
             &tokens,
         )
         .unwrap()
-        .into_metadata()
         .pipeline
         .unwrap()
         .workflow
     };
-    let typed = make(abi.clone());
+    let typed_workflow = make(abi.clone());
     let mut legacy = abi.clone();
     legacy.state_groups.clear();
-    let old = make(legacy);
-    let typed = nxrt_metadata::decoder_abi(&typed, "decoder").unwrap();
-    let old = nxrt_metadata::decoder_abi(&old, "decoder").unwrap();
+    let old_workflow = make(legacy);
+    let typed = nxrt_metadata::decoder_abi(&typed_workflow, "decoder").unwrap();
+    let old = nxrt_metadata::decoder_abi(&old_workflow, "decoder").unwrap();
     assert_eq!(typed.kv_inputs, old.kv_inputs);
     assert_eq!(typed.kv_outputs, old.kv_outputs);
     let actual = &typed.state_groups[0];
@@ -290,8 +297,25 @@ fn canonical_seed_contracts(
     assert_eq!(actual.sequence_axis, previous.sequence_axis);
     assert_eq!(actual.layout, previous.layout);
     assert_eq!(actual.aliasing, previous.aliasing);
-    assert_eq!(actual.update, previous.update);
-    assert_eq!(actual.reuse, previous.reuse);
+    use nxrt_metadata::{StateReuse, StateUpdate, state_plan::resolve_state_plan};
+    assert_eq!(actual.update, Some(StateUpdate::Append));
+    assert!(previous.update.is_none());
+    let typed_plan = resolve_state_plan(&typed_workflow);
+    let legacy_plan = resolve_state_plan(&old_workflow);
+    let reused = StateReuse {
+        prefix_reusable: true,
+        evictable_prefix: true,
+    };
+    for (plan, name) in [(&typed_plan, &actual.name), (&legacy_plan, &previous.name)] {
+        let (_, group) = plan
+            .groups()
+            .find(|(key, _)| *key == name.as_str())
+            .unwrap();
+        assert_eq!(group.update, StateUpdate::Append);
+        assert_eq!(group.reuse, reused);
+    }
+    assert_eq!(actual.reuse, reused);
+    assert_eq!(previous.reuse, reused);
     assert_eq!(actual.capabilities, previous.capabilities);
     assert_eq!(
         actual.ports.iter().map(|p| p.layer).collect::<Vec<_>>(),
@@ -304,8 +328,13 @@ fn canonical_seed_contracts(
     );
     for (a, b) in actual.ports.iter().zip(&previous.ports) {
         assert_eq!(a.batch_axis, b.batch_axis);
-        assert_eq!(a.recurrence, b.recurrence);
-        assert_eq!(a.maximum_extent, b.maximum_extent);
+        assert!(matches!(
+            a.recurrence,
+            ShapeRecurrence::Bounded { axis: 2, .. }
+        ));
+        assert_eq!(a.maximum_extent, Some(built.max_sequence_length));
+        assert_eq!(b.recurrence, ShapeRecurrence::Invariant);
+        assert_eq!(b.maximum_extent, None);
         let (a, b) = (
             a.initializer.as_ref().unwrap(),
             b.initializer.as_ref().unwrap(),
@@ -321,15 +350,16 @@ fn canonical_seed_contracts(
         for axis in [1, 3] {
             assert_eq!(a.contract.shape[axis], b.contract.shape[axis]);
         }
-        // No new literal tensor or batch=1 promise was introduced. Symbolic
-        // batch/append axes retain the existing canonical default seed path.
+        // The typed bounded profile starts empty without a batch=1 promise.
         assert!(!matches!(
             a.contract.shape[0],
             nxrt_metadata::TensorDimension::Fixed(_)
         ));
-        assert!(
-            !matches!(a.contract.shape[2],nxrt_metadata::TensorDimension::Fixed(n) if n>0)
+        assert_eq!(
+            a.contract.shape[2],
+            nxrt_metadata::TensorDimension::Fixed(0)
         );
+        assert!(!matches!(b.contract.shape[2], nxrt_metadata::TensorDimension::Fixed(n) if n > 0));
     }
 }
 #[test]
@@ -435,7 +465,8 @@ fn optional_dense_stages_keep_sparse_original_cache_ids_and_match_full_native_ar
                         },
                     )
                     .unwrap();
-                    let built=runtime_cache::apply(built,dtype);let abi = built.decoder_abi();
+                    let built = runtime_cache::apply(built, dtype);
+                    let abi = built.decoder_abi();
                     if !embeds {
                         canonical_seed_contracts(&built, &abi);
                     }
@@ -453,8 +484,22 @@ fn optional_dense_stages_keep_sparse_original_cache_ids_and_match_full_native_ar
                             "past_key_values.3.value"
                         ]
                     );
-                    assert!(ports.iter().all(|p| p.initializer.is_none()
-                        && p.recurrence == nxrt_metadata::ShapeRecurrence::Invariant));
+                    for port in ports {
+                        if embeds {
+                            assert!(port.initializer.is_none());
+                            assert_eq!(port.recurrence, ShapeRecurrence::Invariant);
+                        } else {
+                            assert_eq!(port.maximum_extent, Some(built.max_sequence_length));
+                            assert!(matches!(
+                                port.recurrence,
+                                ShapeRecurrence::Bounded { axis: 2, .. }
+                            ));
+                            assert_eq!(
+                                port.initializer.as_ref().unwrap().contract.shape[2],
+                                nxrt_metadata::TensorDimension::Fixed(0)
+                            );
+                        }
+                    }
                     assert!(
                         abi.state_groups[0].reuse.prefix_reusable
                             && abi.state_groups[0].reuse.evictable_prefix
@@ -583,4 +628,5 @@ fn optional_dense_stages_keep_sparse_original_cache_ids_and_match_full_native_ar
     assert_eq!(std::fs::read(path).unwrap(), bytes);
 }
 
-#[path="runtime_cache.rs"] mod runtime_cache;
+#[path = "runtime_cache.rs"]
+mod runtime_cache;

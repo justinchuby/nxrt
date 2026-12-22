@@ -1,5 +1,5 @@
 //! `LocalTieredConnector` — the default, ships-by-default KV connector
-//! (DESIGN §38.5.1, milestone "K2").
+//! (milestone "K2").
 //!
 //! Provides GPU→CPU tiered KV storage with chunk-hash prefix lookup on a single
 //! node, with no external daemon. It is a **bridge**, not a re-implementation:
@@ -148,7 +148,7 @@ struct Interior {
     backing_store: Option<Box<dyn KvBackingStore>>,
 }
 
-/// Default single-node tiered KV connector (DESIGN §38.5.1).
+/// Default single-node tiered KV connector.
 ///
 /// See the [module docs](self) for the bridge design and lock discipline.
 pub struct LocalTieredConnector {

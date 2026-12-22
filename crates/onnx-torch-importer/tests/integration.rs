@@ -7,6 +7,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
+use std::num::NonZeroU32;
 
 use common::native_cpu_session;
 use nxrt_ir::DataType;
@@ -15,7 +16,8 @@ use nxrt_metadata::{
     LiteralValue, ScalarValue, ShapeRecurrence, StateAliasing, StateKind, StateManagement,
     StateReleaseBoundary, WorkflowStateScope, parse_metadata,
 };
-use nxrt_session::Tensor;
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use onnx_torch_importer::extensions::TorchLowerings;
 use onnx_torch_importer::promotion::{
     PromotionKind, PromotionOperand, ScalarCategory, promote_operands,
 };
@@ -182,6 +184,156 @@ fn assert_close(actual: &[f32], expected: &[f32], atol: f32) {
     }
 }
 
+fn custom_gate_pt2(result_shape: &[i64]) -> Vec<u8> {
+    let tensors = [
+        json!({"as_tensor": {"name": "gate"}}),
+        json!({"as_tensor": {"name": "up"}}),
+    ];
+    let result = json!({"as_tensor": {"name": "out"}});
+    let ep = wrap_ep(
+        json!({
+            "inputs": tensors, "outputs": [result],
+            "nodes": [{
+                "target": "torch.ops.acme.gated.default", "name": "acme_gate",
+                "inputs": [
+                    {"name":"gate","arg":tensors[0],"kind":1},
+                    {"name":"up","arg":tensors[1],"kind":1}
+                ],
+                "outputs":[result]
+            }],
+            "tensor_values":{"gate":dense_meta(7,&[2]),"up":dense_meta(7,&[2]),"out":dense_meta(7,result_shape)}
+        }),
+        json!({
+            "input_specs":[{"user_input":{"arg":tensors[0]}},{"user_input":{"arg":tensors[1]}}],
+            "output_specs":[{"user_output":{"arg":result}}]
+        }),
+        Some(vec!["gate", "up"]),
+    );
+    let mut archive = Pt2FixtureBuilder::new("");
+    archive.add_model("model", &ep, &json!({"config":{}}), &json!({"config":{}}));
+    archive.build()
+}
+
+#[test]
+fn scoped_torch_lowering_reopens_portable_graph_for_native_cpu() {
+    let one = NonZeroU32::MIN;
+    let mut hooks = TorchLowerings::default();
+    hooks
+        .register_pure("acme.gated.default", one, |ops, inputs| {
+            let gate = ops.silu(inputs[0].value.clone())?;
+            Ok(vec![ops.mul(&gate, &inputs[1].value)?])
+        })
+        .unwrap();
+    let options = ImportOptions {
+        optimize: false,
+        ..Default::default()
+    };
+    let source = custom_gate_pt2(&[2]);
+    assert!(matches!(
+        import_pt2_bytes(&source, &options),
+        Err(ImportError::UnsupportedOps(_))
+    ));
+    let program = hooks.import_bytes(&source, &options, one).unwrap();
+    for (name, count) in [("Swish", 1), ("Mul", 1)] {
+        assert_eq!(
+            program
+                .graph
+                .nodes()
+                .values()
+                .filter(|node| node.op_type == name)
+                .count(),
+            count
+        );
+    }
+    assert!(
+        program
+            .graph
+            .nodes()
+            .values()
+            .all(|node| node.is_default_domain())
+    );
+    assert!(program.inference_metadata.is_none());
+    let bytes = nxrt_loader::encode_model(&program.to_onnx_model()).unwrap();
+    drop((program, hooks, source));
+    let mut session = InferenceSession::builder()
+        .model_bytes(bytes)
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap();
+    let a = Tensor::from_f32(&[2], &[-1., 2.]).unwrap();
+    let b = Tensor::from_f32(&[2], &[3., 4.]).unwrap();
+    let out = session.run(&[("gate", &a), ("up", &b)]).unwrap();
+    assert_eq!(out[0].dtype, DataType::Float32);
+    assert_eq!(out[0].shape, [2]);
+    assert_close(
+        &out[0].to_vec_f32(),
+        &[-3. / (1. + 1_f32.exp()), 8. / (1. + (-2_f32).exp())],
+        1e-6,
+    );
+}
+
+#[test]
+fn scoped_torch_lowering_rejects_bad_dispatch_and_contracts() {
+    let one = NonZeroU32::MIN;
+    let two = NonZeroU32::new(2).unwrap();
+    let mut hooks = TorchLowerings::default();
+    let target = "acme.gated.default";
+    let lower = |_: &mut onnx_torch_importer::extensions::PureTensorOps<'_>,
+                 values: &[onnx_torch_importer::extensions::TensorOperand<'_>]| {
+        Ok(vec![values[0].value.clone()])
+    };
+    assert!(
+        hooks
+            .register_pure("aten.relu.default", one, lower)
+            .is_err()
+    );
+    hooks.register_pure(target, one, lower).unwrap();
+    assert!(
+        hooks
+            .register_pure(target, one, lower)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate")
+    );
+    let source = custom_gate_pt2(&[2]);
+    let options = ImportOptions::default();
+    assert!(
+        hooks
+            .import_bytes(&source, &options, two)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("revision 2")
+    );
+    assert!(
+        hooks
+            .import_bytes(&custom_gate_pt2(&[3]), &options, one)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("expected Float32")
+    );
+
+    let mut other = nxrt_mobius::builder::GraphBuilder::new(nxrt_mobius::builder::Limits {
+        max_nodes: 1,
+        max_inline_bytes: 0,
+    });
+    let foreign = other
+        .input("foreign", DataType::Float32, nxrt_ir::static_shape([2]))
+        .unwrap();
+    hooks
+        .register_pure(target, two, move |_, _| Ok(vec![foreign.clone()]))
+        .unwrap();
+    assert!(
+        hooks
+            .import_bytes(&source, &options, two)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("different graph")
+    );
+}
+
 #[test]
 fn archive_prefix_multi_model_and_selection_errors() {
     // Build a simple identity model shared under two names in a bare-root archive.
@@ -270,6 +422,427 @@ fn archive_prefix_multi_model_and_selection_errors() {
         imported.graph.opset_imports().get(""),
         Some(&DEFAULT_IMPORT_OPSET_VERSION)
     );
+}
+
+#[test]
+fn dense_linear_opset29_preserves_parameters_and_native_results() {
+    // Same asymmetric case as Mobius's stateless_linear fixture.
+    let input = Tensor::from_f32(&[2, 3], &[2., -1., 3., -3., 4., 1.]).unwrap();
+    let weight = f32_bytes_le(&[1., 2., -1., -2., 1., 3., 0., -3., 2., 4., -1., 1.]);
+    let bias = f32_bytes_le(&[0.5, -1.5, 2., -0.25]);
+    for (with_bias, expected) in [
+        (false, [-3., 4., 9., 12., 4., 13., -10., -15.]),
+        (true, [-2.5, 2.5, 11., 11.75, 4.5, 11.5, -8., -15.25]),
+    ] {
+        let mut builder = Pt2FixtureBuilder::new("package/");
+        let mut inputs = vec![json!({"as_tensor": {"name": "x"}})];
+        let mut specs = vec![json!({"user_input": {"arg": inputs[0]}})];
+        let mut args = vec![json!({"name": "input", "arg": inputs[0], "kind": 1})];
+        let mut tensors = json!({"x": dense_meta(7, &[2, 3]), "out": dense_meta(7, &[2, 4])});
+        let mut config = json!({});
+        let parameters = [("weight", &[4, 3][..], &weight)]
+            .into_iter()
+            .chain(with_bias.then_some(("bias", &[4][..], &bias)));
+        for (name, shape, bytes) in parameters {
+            let arg = json!({"as_tensor": {"name": name}});
+            inputs.push(arg.clone());
+            args.push(json!({"name": name, "arg": arg, "kind": 1}));
+            specs.push(json!({"parameter": {"arg": {"name": name}, "parameter_name": name}}));
+            let meta = dense_meta(7, shape);
+            tensors[name] = meta.clone();
+            config[name] = json!({
+                "path_name": name, "is_param": true, "use_pickle": false, "tensor_meta": meta,
+            });
+            builder.add_bytes(&format!("data/weights/{name}"), bytes.clone());
+        }
+        let ep = wrap_ep(
+            json!({
+                "inputs": inputs,
+                "outputs": [{"as_tensor": {"name": "out"}}],
+                "nodes": [{
+                    "target": "torch.ops.aten.linear.default", "inputs": args,
+                    "outputs": [{"as_tensor": {"name": "out"}}], "metadata": {}, "name": "linear"
+                }],
+                "tensor_values": tensors,
+                "sym_int_values": {},
+                "sym_bool_values": {}
+            }),
+            json!({
+                "input_specs": specs,
+                "output_specs": [{"user_output": {"arg": {"as_tensor": {"name": "out"}}}}]
+            }),
+            Some(vec!["x"]),
+        );
+        builder.add_model(
+            "model",
+            &ep,
+            &json!({"config": config}),
+            &json!({"config": {}}),
+        );
+        let pt2 = builder.build();
+
+        for (optimize, session_optimization) in [(false, "none"), (true, "all")] {
+            let imported = import_pt2_bytes(
+                &pt2,
+                &ImportOptions {
+                    optimize,
+                    ..ImportOptions::default()
+                },
+            )
+            .unwrap();
+            assert!(imported.stateful_io.is_empty());
+            assert!(imported.inference_metadata.is_none());
+            let graph = &imported.graph;
+            assert_eq!(graph.opset_import(""), Some(29));
+            if !optimize {
+                assert_eq!(graph.nodes().len(), 1 + usize::from(with_bias));
+                assert_eq!(graph.initializers().len(), 1 + usize::from(with_bias));
+                let &[x] = graph.inputs() else {
+                    panic!("expected only x")
+                };
+                let &[y] = graph.outputs() else {
+                    panic!("expected only out")
+                };
+                assert_eq!(graph.value(x).name.as_deref(), Some("x"));
+                assert_eq!(graph.value(y).name.as_deref(), Some("output_0_out"));
+                let last = graph.node(graph.value(y).producer().unwrap());
+                let gemm = if with_bias {
+                    assert_eq!(last.op_type, "Add");
+                    assert!(last.is_default_domain());
+                    let &[Some(projected), Some(b)] = last.inputs() else {
+                        panic!("expected Add of the projection and bias");
+                    };
+                    assert_eq!(graph.value(b).name.as_deref(), Some("bias"));
+                    let b = graph.initializer(b).unwrap();
+                    assert_eq!((b.dtype(), b.dims()), (DataType::Float32, &[4][..]));
+                    assert_eq!(imported.weights.bytes(b), Some(bias.as_slice()));
+                    graph.node(graph.value(projected).producer().unwrap())
+                } else {
+                    last
+                };
+                assert_eq!(graph.effective_opset(gemm), Some(29));
+                assert_eq!(nxrt_ir::gemm::projection_trans_b(graph, gemm), Some(true));
+                let &[Some(a), Some(w)] = gemm.inputs() else {
+                    panic!("expected Gemm with only activation and weight");
+                };
+                assert_eq!(a, x);
+                assert_eq!(graph.value(w).name.as_deref(), Some("weight"));
+                let w = graph.initializer(w).unwrap();
+                assert_eq!((w.dtype(), w.dims()), (DataType::Float32, &[4, 3][..]));
+                assert_eq!(imported.weights.bytes(w), Some(weight.as_slice()));
+            }
+            let mut session = InferenceSession::builder()
+                .model_graph(imported.graph, imported.weights)
+                .device(DevicePreference::Cpu)
+                .option("optimization", session_optimization)
+                .build()
+                .unwrap();
+            let outputs = session.run(&[("x", &input)]).unwrap();
+            let [output] = outputs.as_slice() else {
+                panic!("expected only out")
+            };
+            assert_eq!(output.shape, [2, 4]);
+            assert_eq!(output.dtype, DataType::Float32);
+            assert_eq!(output.to_vec_f32(), expected);
+        }
+        let always = import_pt2_bytes(
+            &pt2,
+            &ImportOptions {
+                metadata_policy: MetadataPolicy::Always,
+                artifact_name: Some("classifier.onnx".into()),
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+        let metadata = always.inference_metadata.as_ref().unwrap();
+        let workflow = &metadata.pipeline.as_ref().unwrap().workflow;
+        assert!(workflow.state.is_empty());
+        assert_eq!(
+            workflow.components["model"].implementation,
+            nxrt_metadata::ComponentImplementation::Onnx {
+                artifact: "classifier.onnx".into(),
+            },
+        );
+        assert!(
+            workflow.components["model"]
+                .ports
+                .outputs
+                .contains_key("output_0_out")
+        );
+        let embedded = always
+            .to_onnx_model()
+            .metadata
+            .metadata_props
+            .into_iter()
+            .find_map(|(name, value)| (name == "nxrt.inference_metadata").then_some(value))
+            .unwrap();
+        let parsed = parse_metadata(&embedded, Some("json")).unwrap();
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap(),
+            serde_json::to_value(metadata).unwrap()
+        );
+    }
+}
+
+fn projection_fixture(
+    target: &str,
+    args: &[Value],
+    input_meta: &[(&str, Value)],
+    output_meta: Value,
+) -> Vec<u8> {
+    let tensor = |name| json!({"as_tensor":{"name":name}});
+    let inputs: Vec<_> = input_meta.iter().map(|(name, _)| tensor(*name)).collect();
+    let specs: Vec<_> = inputs
+        .iter()
+        .map(|arg| json!({"user_input":{"arg":arg}}))
+        .collect();
+    let mut meta: serde_json::Map<_, _> = input_meta
+        .iter()
+        .cloned()
+        .map(|(name, meta)| (name.to_owned(), meta))
+        .collect();
+    meta.insert("out".into(), output_meta);
+    let ep = wrap_ep(
+        json!({
+            "inputs": inputs, "outputs": [tensor("out")],
+            "nodes": [{
+                "target": target, "inputs": args, "outputs": [tensor("out")],
+                "metadata": {}, "name": "projection"
+            }],
+            "tensor_values": meta, "sym_int_values": {}, "sym_bool_values": {},
+        }),
+        json!({
+            "input_specs": specs,
+            "output_specs": [{"user_output":{"arg":tensor("out")}}],
+        }),
+        Some(input_meta.iter().map(|(name, _)| *name).collect()),
+    );
+    let mut fixture = Pt2FixtureBuilder::new("package/");
+    fixture.add_model("model", &ep, &json!({"config":{}}), &json!({"config":{}}));
+    fixture.build()
+}
+
+fn projection_arg(name: &str, value: &str) -> Value {
+    json!({"name":name,"arg":{"as_tensor":{"name":value}},"kind":1})
+}
+
+fn f16_input(shape: &[usize], values: &[f32]) -> Tensor {
+    let bytes: Vec<_> = values
+        .iter()
+        .flat_map(|&v| half::f16::from_f32(v).to_bits().to_ne_bytes())
+        .collect();
+    Tensor::from_raw(DataType::Float16, shape.to_vec(), &bytes).unwrap()
+}
+
+#[test]
+fn dense_linear_symbolic_runtime_weights_widen_before_projection_and_bias_add() {
+    let symbolic = |meta: &mut Value, axis, name| {
+        meta["sizes"][axis] = json!({"as_expr":{"expr_str":format!("Symbol('{name}')")}});
+    };
+    let mut x = dense_meta(7, &[1, 1, 3]);
+    let mut w = dense_meta(6, &[2, 3]);
+    let mut b = dense_meta(6, &[2]);
+    let mut out = dense_meta(7, &[1, 1, 2]);
+    symbolic(&mut x, 1usize, "sequence");
+    symbolic(&mut x, 2usize, "features");
+    symbolic(&mut w, 0usize, "outputs");
+    symbolic(&mut w, 1usize, "features");
+    symbolic(&mut b, 0usize, "outputs");
+    symbolic(&mut out, 1usize, "sequence");
+    symbolic(&mut out, 2usize, "outputs");
+    let pt2 = projection_fixture(
+        "torch.ops.aten.linear.default",
+        &[
+            projection_arg("input", "x"),
+            projection_arg("weight", "w"),
+            projection_arg("bias", "b"),
+        ],
+        &[("x", x), ("w", w), ("b", b)],
+        out,
+    );
+    let imported = import_pt2_bytes(
+        &pt2,
+        &ImportOptions {
+            optimize: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let graph = &imported.graph;
+    let &[xid, wid, bid] = graph.inputs() else {
+        panic!("expected runtime x, w and b")
+    };
+    let y = graph.value(graph.outputs()[0]);
+    assert_eq!(
+        y.shape(),
+        [
+            graph.value(xid).shape()[0],
+            graph.value(xid).shape()[1],
+            graph.value(wid).shape()[0],
+        ]
+    );
+    assert!(graph.initializers().is_empty());
+    assert_eq!(graph.nodes().len(), 4);
+    let add = graph.node(y.producer().unwrap());
+    assert_eq!(add.op_type, "Add");
+    let &[Some(projected), Some(bias)] = add.inputs() else {
+        panic!("expected separate Add")
+    };
+    let gemm = graph.node(graph.value(projected).producer().unwrap());
+    assert_eq!(nxrt_ir::gemm::projection_trans_b(graph, gemm), Some(true));
+    let &[Some(input), Some(weight)] = gemm.inputs() else {
+        panic!("expected bias-free Gemm")
+    };
+    assert_eq!(input, xid);
+    for (cast, original) in [(weight, wid), (bias, bid)] {
+        let value = graph.value(cast);
+        assert_eq!(value.dtype(), DataType::Float32);
+        let cast = graph.node(value.producer().unwrap());
+        assert_eq!(cast.op_type, "Cast");
+        assert_eq!(cast.inputs(), [Some(original)]);
+        assert_eq!(graph.value(original).dtype(), DataType::Float16);
+    }
+
+    let mut session = native_cpu_session(imported);
+    let x = Tensor::from_f32(&[1, 2, 3], &[1., 2., 3., -1., -2., -3.]).unwrap();
+    let w = f16_input(&[2, 3], &[1., 2., 3., 4., 5., 6.]);
+    let b = f16_input(&[2], &[0.5, -1.5]);
+    let result = session.run(&[("x", &x), ("w", &w), ("b", &b)]).unwrap();
+    assert_eq!(result[0].shape, [1, 2, 2]);
+    assert_eq!(result[0].to_vec_f32(), [14.5, 30.5, -13.5, -33.5]);
+}
+
+#[test]
+fn dense_linear_keeps_half_precision_rounding_before_bias() {
+    let pt2 = projection_fixture(
+        "torch.ops.aten.linear.default",
+        &[
+            projection_arg("input", "x"),
+            projection_arg("weight", "w"),
+            projection_arg("bias", "b"),
+        ],
+        &[
+            ("x", dense_meta(6, &[1, 2])),
+            ("w", dense_meta(6, &[1, 2])),
+            ("b", dense_meta(6, &[])),
+        ],
+        dense_meta(6, &[1, 1]),
+    );
+    let x = f16_input(&[1, 2], &[1., 1.]);
+    let w = f16_input(&[1, 2], &[1., 1. / 2048.]);
+    let b = f16_input(&[], &[-1.]);
+    for (optimize, session_optimization) in [(false, "none"), (true, "all")] {
+        let imported = import_pt2_bytes(
+            &pt2,
+            &ImportOptions {
+                optimize,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut session = InferenceSession::builder()
+            .model_graph(imported.graph, imported.weights)
+            .device(DevicePreference::Cpu)
+            .option("optimization", session_optimization)
+            .build()
+            .unwrap();
+        let result = session.run(&[("x", &x), ("w", &w), ("b", &b)]).unwrap();
+        // Gemm rounds the tie to 1 before Add subtracts 1. An epilogue
+        // that instead added bias to the wide accumulation would return 2^-11.
+        assert_eq!(result[0].dtype, DataType::Float16);
+        assert_eq!(result[0].as_bytes(), [0, 0]);
+    }
+}
+
+#[test]
+fn dense_linear_refuses_non_equivalent_source_operands() {
+    for (x, w, b, message) in [
+        (
+            dense_meta(7, &[3]),
+            dense_meta(7, &[3]),
+            None,
+            "weight has rank 1",
+        ),
+        (
+            dense_meta(7, &[3]),
+            dense_meta(7, &[1, 2, 3]),
+            None,
+            "weight has rank 3",
+        ),
+        (
+            dense_meta(10, &[3]),
+            dense_meta(10, &[2, 3]),
+            None,
+            "complex Linear",
+        ),
+        (
+            dense_meta(6, &[3]),
+            dense_meta(7, &[2, 3]),
+            None,
+            "implicit lossy cast",
+        ),
+        (
+            dense_meta(7, &[3]),
+            dense_meta(7, &[1, 3]),
+            Some(dense_meta(7, &[2])),
+            "without expanding",
+        ),
+    ] {
+        let mut args = vec![projection_arg("input", "x"), projection_arg("weight", "w")];
+        let mut meta = vec![("x", x), ("w", w)];
+        if let Some(b) = b {
+            args.push(projection_arg("bias", "b"));
+            meta.push(("b", b));
+        }
+        let pt2 = projection_fixture(
+            "torch.ops.aten.linear.default",
+            &args,
+            &meta,
+            dense_meta(7, &[2]),
+        );
+        let error = import_pt2_bytes(&pt2, &ImportOptions::default())
+            .err()
+            .expect("non-equivalent operand must fail");
+        let error = error.to_string();
+        assert!(
+            error.contains("aten.linear.default") && error.contains(message),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn dense_linear_does_not_absorb_scaled_addmm() {
+    let pt2 = projection_fixture(
+        "torch.ops.aten.addmm.default",
+        &[
+            projection_arg("input", "b"),
+            projection_arg("mat1", "x"),
+            projection_arg("mat2", "w"),
+            json!({"name":"beta","arg":{"as_float":0.5},"kind":1}),
+            json!({"name":"alpha","arg":{"as_float":2.0},"kind":1}),
+        ],
+        &[
+            ("x", dense_meta(7, &[1, 3])),
+            ("w", dense_meta(7, &[3, 2])),
+            ("b", dense_meta(7, &[2])),
+        ],
+        dense_meta(7, &[1, 2]),
+    );
+    let imported = import_pt2_bytes(
+        &pt2,
+        &ImportOptions {
+            optimize: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let graph = &imported.graph;
+    let node = graph.node(graph.value(graph.outputs()[0]).producer().unwrap());
+    assert_eq!(node.op_type, "Gemm");
+    assert_eq!(node.inputs().len(), 3);
+    assert_eq!(node.attr("alpha").unwrap().as_float(), Some(2.0));
+    assert_eq!(node.attr("beta").unwrap().as_float(), Some(0.5));
 }
 
 #[test]
@@ -1017,6 +1590,50 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
         .state_service
         .groups["recurrent_carry"];
     assert_eq!(h_group.aliasing, StateAliasing::Permitted);
+
+    let disabled = import_pt2_bytes(
+        &bytes,
+        &ImportOptions {
+            metadata_policy: MetadataPolicy::Never,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(disabled.inference_metadata.is_none());
+    assert!(disabled.metadata_json.is_none());
+    assert_eq!(disabled.stateful_io[0].output_name, "state_out_acc");
+    assert!(disabled.initial_state_tensors()[0].1.is_some());
+
+    let conflict = import_pt2_bytes(
+        &bytes,
+        &ImportOptions {
+            state_hints: [
+                (
+                    "acc".into(),
+                    StateHint {
+                        aliasing: Some(StateAliasing::Forbidden),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "state_in_acc".into(),
+                    StateHint {
+                        aliasing: Some(StateAliasing::Permitted),
+                        ..Default::default()
+                    },
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        },
+    );
+    assert!(
+        conflict
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("conflicting hints")
+    );
 }
 
 #[test]

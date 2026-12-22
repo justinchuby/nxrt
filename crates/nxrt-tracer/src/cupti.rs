@@ -1,12 +1,12 @@
-//! CUPTI GPU kernel collector — Activity API path (§48.8.3 / §49), behind the
+//! CUPTI GPU kernel collector — Activity API path, behind the
 //! `cupti` cargo feature.
 //!
 //! CUPTI (the CUDA Profiling Tools Interface) is **dlopen'd at runtime**, never
-//! linked. That is the whole point of §48.8.10's "CUPTI as dlopen" decision: a
+//! linked. That is the whole point of the "CUPTI as dlopen" decision: a
 //! wheel built with this feature still loads and runs on a machine that has no
 //! NVIDIA driver, no `libcupti.so`, or an AMD GPU — the collector simply reports
 //! [`available`](CuptiProfiler::available) `== false` and produces an empty
-//! record set, never a panic or a link error (§48.8.10 "Provider unavailable →
+//! record set, never a panic or a link error ("Provider unavailable →
 //! graceful skip").
 //!
 //! ## What this module implements (Phase 1)
@@ -24,19 +24,19 @@
 //! * [`CuptiFactory`] — a graceful factory whose
 //!   [`try_create`](CuptiFactory::try_create) returns `Ok(None)` when CUPTI is
 //!   unavailable (so a caller that requested `"cupti"` on a non-NVIDIA box is
-//!   silently skipped rather than failed), matching the §48.8.4 factory shape.
+//!   silently skipped rather than failed), matching the collector factory shape.
 //!
 //! ## What is deferred to Phase 2 (documented stubs)
 //!
 //! * [`GpuKernelMetrics`] / [`CuptiMetric`] — the CUPTI Profiling API (PM
 //!   counters: occupancy, roofline, warp-stall reasons) needs kernel *replay*
-//!   and device props. The types are declared per §49.3 but their collection is
+//!   and device props. The types are declared per the design but their collection is
 //!   a stub ([`CuptiProfiler::collect_metrics`] returns a clear "not yet"
 //!   error).
 //! * Executor correlation wiring — [`CuptiProfiler::correlate`] is the public
-//!   entry point the CUDA EP will call with a real CUDA correlation id
-//!   (§49.4). Until that lands, kernel records are captured with
-//!   `node_id == None` unless an event already carries a `correlation_id`.
+//!   entry point the CUDA EP will call with a real CUDA correlation id.
+//!   Until that lands, kernel records are captured with `node_id == None`
+//!   unless an event already carries a `correlation_id`.
 //!
 //! ## Safety
 //!
@@ -87,7 +87,7 @@ const CUPTI_ERROR_MAX_LIMIT_REACHED: u32 = 12;
 
 /// Required alignment of an activity buffer (`ACTIVITY_RECORD_ALIGNMENT`).
 const ACTIVITY_RECORD_ALIGNMENT: usize = 8;
-/// Size of each activity buffer handed to CUPTI (§49.3 used 8 × 1 MiB; a single
+/// Size of each activity buffer handed to CUPTI (the design used 8 × 1 MiB; a single
 /// larger buffer is simpler and fine for Phase 1).
 const ACTIVITY_BUFFER_SIZE: usize = 8 * 1024 * 1024;
 
@@ -511,7 +511,7 @@ struct CuptiActivityKernelPrefix {
     name: *const c_char,
 }
 
-// --- Public data model (§49.3) -----------------------------------------------
+// --- Public data model -------------------------------------------------------
 
 /// Correlation from a CUDA correlation id back to the runtime op that launched
 /// the kernel.
@@ -523,7 +523,7 @@ pub struct KernelCorrelation {
     pub op_type: String,
 }
 
-/// One GPU kernel execution record drained from the CUPTI Activity API (§49.3).
+/// One GPU kernel execution record drained from the CUPTI Activity API.
 #[derive(Debug, Clone)]
 pub struct GpuKernelRecord {
     /// Correlation back to the runtime op dispatch, if the launching op
@@ -559,8 +559,8 @@ pub struct GpuKernelRecord {
     pub achieved_occupancy: Option<f32>,
 }
 
-/// Hardware performance metrics from the CUPTI Profiling API / PM sampling
-/// (§49.3). **Phase 2 stub**: the type is declared per the design, but its
+/// Hardware performance metrics from the CUPTI Profiling API / PM sampling.
+/// **Phase 2 stub**: the type is declared per the design, but its
 /// collection ([`CuptiProfiler::collect_metrics`]) is not implemented — PM
 /// counters require kernel replay and device configuration.
 #[derive(Debug, Clone)]
@@ -586,7 +586,7 @@ pub struct GpuKernelMetrics {
     pub l2_hit_rate: f32,
 }
 
-/// A hardware metric requestable from the CUPTI Profiling API (§49.3).
+/// A hardware metric requestable from the CUPTI Profiling API.
 /// **Phase 2**: paired with [`GpuKernelMetrics`]; collection is not yet wired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CuptiMetric {
@@ -612,7 +612,7 @@ pub enum CuptiMetric {
 /// `extern "C"` function pointer with no user-data argument, so the drained
 /// records and the CUPTI entry points must be reachable through a global.
 struct SharedState {
-    /// Correlation map: CUDA correlation id → launching node/op (§49.3).
+    /// Correlation map: CUDA correlation id → launching node/op.
     correlations: Mutex<HashMap<u32, KernelCorrelation>>,
     /// Kernel records drained from completed activity buffers.
     records: Mutex<Vec<GpuKernelRecord>>,
@@ -809,7 +809,7 @@ unsafe fn cstr_to_string(ptr: *const c_char) -> String {
 
 // --- CuptiProfiler -----------------------------------------------------------
 
-/// A CUPTI profiling session wrapping the Activity API (§49.3).
+/// A CUPTI profiling session wrapping the Activity API.
 ///
 /// Construct with [`CuptiProfiler::new`], which dlopen's `libcupti` and reports
 /// [`available`](CuptiProfiler::available). All methods are safe no-ops (or
@@ -827,11 +827,11 @@ impl CuptiProfiler {
     ///
     /// Never fails on a machine without CUPTI: it returns a profiler with
     /// [`available`](CuptiProfiler::available) `== false` (graceful
-    /// degradation, §48.8.10).
+    /// degradation).
     ///
     /// # Errors
     ///
-    /// Currently infallible; returns [`Result`] to match §49.3 and to leave
+    /// Currently infallible; returns [`Result`] to match the designed signature and to leave
     /// room for future initialization that can fail.
     pub fn new() -> Result<Self> {
         let api = CuptiApi::load();
@@ -874,7 +874,7 @@ impl CuptiProfiler {
         self.available
     }
 
-    /// Start Activity-API tracing (the low-overhead mode, §49.6).
+    /// Start Activity-API tracing (the low-overhead mode).
     ///
     /// Enables the kernel/memcpy/memset activity kinds and registers the buffer
     /// callbacks. This is an **explicit tracing request**: if CUPTI is
@@ -979,7 +979,7 @@ impl CuptiProfiler {
         Ok(records)
     }
 
-    /// Register a kernel-launch correlation (called from EP dispatch, §49.4).
+    /// Register a kernel-launch correlation (called from EP dispatch).
     ///
     /// Maps a CUDA `correlation_id` to the launching runtime node so drained
     /// kernel records can be tied back to their op.
@@ -1056,7 +1056,7 @@ fn check(op: &'static str, status: u32) -> Result<()> {
 
 // --- CuptiCollector ----------------------------------------------------------
 
-/// A [`TraceCollector`] that captures GPU kernel activity via CUPTI (§48.8.3).
+/// A [`TraceCollector`] that captures GPU kernel activity via CUPTI.
 ///
 /// On each compute *Begin* event it registers an op→kernel correlation (when the
 /// event carries the needed ids); on [`flush`](TraceCollector::flush) it stops
@@ -1064,7 +1064,7 @@ fn check(op: &'static str, status: u32) -> Result<()> {
 /// [`gpu_records`](CuptiCollector::gpu_records).
 ///
 /// Merging those records into the Perfetto trace as `gpu.stream*` tracks is
-/// **Phase 2** (executor wiring, §49.4) — Phase 1 captures and exposes them.
+/// **Phase 2** (executor wiring) — Phase 1 captures and exposes them.
 pub struct CuptiCollector {
     profiler: CuptiProfiler,
     drained: Mutex<Vec<GpuKernelRecord>>,
@@ -1110,7 +1110,7 @@ impl CuptiCollector {
             .clone()
     }
 
-    /// The underlying profiler, for direct correlation registration (§49.4).
+    /// The underlying profiler, for direct correlation registration.
     #[must_use]
     pub fn profiler(&self) -> &CuptiProfiler {
         &self.profiler
@@ -1132,7 +1132,7 @@ impl TraceCollector for CuptiCollector {
         // Register a correlation on kernel dispatch (compute Begin). We can only
         // do so if the event already carries both the runtime node id and the
         // CUDA correlation id; supplying the latter is the Phase-2 executor
-        // wiring point (§49.4). Absent it, the kernel is still recorded, just
+        // wiring point. Absent it, the kernel is still recorded, just
         // without an op correlation.
         if event.cat != "compute" || event.ph != TracePhase::Begin {
             return;
@@ -1157,12 +1157,12 @@ impl TraceCollector for CuptiCollector {
 
 // --- CuptiFactory ------------------------------------------------------------
 
-/// A graceful factory for [`CuptiCollector`] (§48.8.4).
+/// A graceful factory for [`CuptiCollector`].
 ///
 /// The crate has no collector *registry* yet (that is a later phase), so this is
 /// a standalone factory: [`try_create`](CuptiFactory::try_create) returns
 /// `Ok(None)` when CUPTI is unavailable — the "provider unavailable → graceful
-/// skip" contract from §48.8.10 — and `Ok(Some(collector))` otherwise, ready to
+/// skip" contract — and `Ok(Some(collector))` otherwise, ready to
 /// add to a [`CompositeCollector`](crate::CompositeCollector).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CuptiFactory;

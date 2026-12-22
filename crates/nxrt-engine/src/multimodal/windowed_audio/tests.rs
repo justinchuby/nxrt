@@ -35,7 +35,7 @@ fn original_omni_structural_audio_preserves_prepared_token_boundary() -> anyhow:
         format: nxrt_metadata::TokenizerArtifactFormat::GgufVocabulary,
     }
     .load_from_gguf_source(&source)?;
-    let thinker = nxrt_mobius::gguf::CompanionModelConfig::parse(
+    let thinker = onnx_gguf_importer::CompanionModelConfig::parse(
         &std::fs::read(directory.join("config.json"))?,
         "original Omni thinker",
         1 << 20,

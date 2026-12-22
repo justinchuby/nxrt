@@ -1,4 +1,4 @@
-//! `Relu`: elementwise `max(0, x)` for floating tensors (`docs/architecture/ORT2.md` §4.4).
+//! `Relu`: elementwise `max(0, x)` for floating tensors.
 //!
 //! Dispatch priority:
 //! 1. Zero-copy NEON SIMD (aarch64, contiguous f32)

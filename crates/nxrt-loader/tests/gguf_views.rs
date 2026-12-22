@@ -2,7 +2,7 @@ use nxrt_loader::{GgufMetadataValue, gguf_views};
 mod wire {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/build_gguf_lora.rs"
+        "/../onnx-gguf-importer/tests/support/build_gguf_lora.rs"
     ));
 }
 fn facts() -> Vec<wire::Fact> {

@@ -1,4 +1,4 @@
-//! Automatic trace diagnosis and roofline analysis (§46.6 / §49.5).
+//! Automatic trace diagnosis and roofline analysis.
 //!
 //! Reading a raw trace is expensive and error-prone, so this module turns a
 //! collected timeline into **answers**: it scans the [`TraceEvent`] stream the
@@ -13,7 +13,7 @@
 //!
 //! ## Fitting the crate's real data model
 //!
-//! The §49.5 design sketch analyses a `GpuKernelMetrics` value with
+//! The roofline design sketch analyses a `GpuKernelMetrics` value with
 //! `flop_count_hp` / `duration_ns` fields. The crate's *actual*
 //! [`GpuKernelMetrics`](crate::cupti::GpuKernelMetrics) is a `cupti`-gated
 //! Phase-2 **stub** with a different shape (occupancy / DRAM bytes, no FLOP
@@ -58,7 +58,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 // =============================================================================
-// Roofline analysis (§49.5)
+// Roofline analysis
 // =============================================================================
 
 /// The numeric precision a kernel executed at, selecting which device FLOP
@@ -136,7 +136,7 @@ impl KernelSample {
     }
 }
 
-/// How a kernel is limited, per the roofline model (§49.5).
+/// How a kernel is limited, per the roofline model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BoundType {
     /// Arithmetic intensity above the ridge point → limited by FLOP throughput.
@@ -155,7 +155,7 @@ pub enum BoundType {
 }
 
 impl BoundType {
-    /// A short lowercase label matching the §49.7 CLI (`"compute-bound"`, …).
+    /// A short lowercase label matching the CLI (`"compute-bound"`, …).
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
@@ -174,7 +174,7 @@ impl fmt::Display for BoundType {
     }
 }
 
-/// The result of classifying one kernel against the device roofline (§49.5).
+/// The result of classifying one kernel against the device roofline.
 ///
 /// [`arithmetic_intensity`](RooflineResult::arithmetic_intensity),
 /// [`achieved_tflops`](RooflineResult::achieved_tflops), and
@@ -204,7 +204,7 @@ pub struct RooflineResult {
 }
 
 /// Automatically classify kernels as compute-, memory-, or launch-bound and
-/// suggest how to improve them (§49.5).
+/// suggest how to improve them.
 ///
 /// The device ceilings are constructor parameters, so the same analyzer works
 /// for any GPU. Use [`RooflineAnalyzer::h100`] for a ready-made example, or
@@ -341,7 +341,7 @@ impl RooflineAnalyzer {
                 "Insufficient metrics to place '{}' on the roofline ({missing}). This is expected \
                  until GPU FLOP/byte counters are collected. Fix: attach FLOP and byte estimates \
                  to the span's Args (Args::flops/Args::bytes), or profile in CUPTI `metrics` mode \
-                 (§49.6) to capture them.",
+                 to capture them.",
                 s.kernel_name,
             )),
         }
@@ -428,7 +428,7 @@ impl RooflineAnalyzer {
 }
 
 /// Default launch-overhead threshold (nanoseconds): kernels shorter than this
-/// are launch-bound (§49.5).
+/// are launch-bound.
 pub const DEFAULT_LAUNCH_THRESHOLD_NS: u64 = 5_000;
 
 /// Default efficiency fraction below which tuning suggestions are emitted.
@@ -449,7 +449,7 @@ fn describe_missing(flops: bool, bytes: bool, dur: bool) -> String {
 }
 
 /// Render a set of [`RooflineResult`]s as a human-readable report matching the
-/// §49.7 CLI (`MatMul_0 : AI=128.5 compute-bound efficiency=72% → …`).
+/// CLI (`MatMul_0 : AI=128.5 compute-bound efficiency=72% → …`).
 #[must_use]
 pub fn render_roofline_report(results: &[RooflineResult]) -> String {
     if results.is_empty() {
@@ -483,10 +483,10 @@ pub fn render_roofline_report(results: &[RooflineResult]) -> String {
 }
 
 // =============================================================================
-// Automatic diagnosis (§46.6)
+// Automatic diagnosis
 // =============================================================================
 
-/// How serious a [`DiagnosedIssue`] is (§46.6).
+/// How serious a [`DiagnosedIssue`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
     /// Informational — worth knowing, not necessarily a problem.
@@ -509,7 +509,7 @@ impl Severity {
     }
 }
 
-/// The category of a diagnosed problem (§46.6).
+/// The category of a diagnosed problem.
 ///
 /// The variants marked *live* are derivable from the [`TraceEvent`] stream the
 /// crate collects today; the *hook* variants need data (GPU PM counters,
@@ -538,7 +538,7 @@ pub enum IssueCategory {
     NumericalDivergence,
 }
 
-/// One automatically diagnosed problem (§46.6).
+/// One automatically diagnosed problem.
 ///
 /// Extends the design sketch with [`root_cause`](DiagnosedIssue::root_cause) and
 /// [`evidence_summary`](DiagnosedIssue::evidence_summary) so every issue can
@@ -564,7 +564,7 @@ pub struct DiagnosedIssue {
 }
 
 impl DiagnosedIssue {
-    /// Render this issue in the §46.6 CLI style (icon + headline, then
+    /// Render this issue in the CLI style (icon + headline, then
     /// `Evidence:` / `Root cause:` / `Fix:` lines).
     #[must_use]
     pub fn render(&self) -> String {
@@ -579,7 +579,7 @@ impl DiagnosedIssue {
     }
 }
 
-/// The result of scanning a trace for problems (§46.6).
+/// The result of scanning a trace for problems.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AutoDiagnosis {
     /// Every issue found, most severe first.
@@ -635,7 +635,7 @@ impl AutoDiagnosis {
         detect_memory_thrashing(events, cfg, &mut issues);
         detect_prefetch_stall(events, &mut issues);
         detect_missed_fastpath(events, &mut issues);
-        // TODO(§46.6): SuboptimalPlacement needs weight-tier/hotness metadata
+        // TODO: SuboptimalPlacement needs weight-tier/hotness metadata
         // and NumericalDivergence needs a reference run — neither is present in
         // the trace stream yet. See `detect_suboptimal_placement` /
         // `detect_numerical_divergence` hooks below.
@@ -655,7 +655,7 @@ impl AutoDiagnosis {
         self.issues.is_empty()
     }
 
-    /// Render the full report in the §46.6 CLI style. When nothing is wrong,
+    /// Render the full report in the CLI style. When nothing is wrong,
     /// says so warmly rather than printing an empty string (RULES.md #1).
     #[must_use]
     pub fn report(&self) -> String {
@@ -1106,7 +1106,7 @@ fn fastpath_fix(reason: &str, candidate: &str) -> (Severity, String) {
 
 /// Report — from a kernel or EP — that an **optimized kernel existed** for an op
 /// but was **not** selected, so [`AutoDiagnosis`] can surface a
-/// [`MissedFastPath`](IssueCategory::MissedFastPath) issue (§46.6).
+/// [`MissedFastPath`](IssueCategory::MissedFastPath) issue.
 ///
 /// This is the one-call emission API kernel authors should use at the point
 /// they decide to fall back. It emits an instant `"fastpath"` event named after
@@ -1142,7 +1142,7 @@ fn fastpath_fix(reason: &str, candidate: &str) -> (Severity, String) {
 ///
 /// # Follow-up seams (real emission sites still to wire)
 ///
-/// The tracer is not yet threaded into the CPU/CUDA kernels (§48.5), so the
+/// The tracer is not yet threaded into the CPU/CUDA kernels, so the
 /// concrete fallback points below should call this helper once a `TraceContext`
 /// is available to them:
 ///

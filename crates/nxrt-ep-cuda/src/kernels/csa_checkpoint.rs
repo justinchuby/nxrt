@@ -1,5 +1,5 @@
-//! B7 — stream-ordered CSA checkpoint/restore (D6, §4.6) + observability
-//! metrics (§8).
+//! B7 — stream-ordered CSA checkpoint/restore (D6) + observability
+//! metrics.
 //!
 //! ## Checkpoint / restore
 //!
@@ -22,7 +22,7 @@
 //!
 //! [`restore_prefix`]: CsaCheckpoint::restore_prefix
 //!
-//! ## Metrics (§8)
+//! ## Metrics
 //!
 //! [`CsaMetrics`] is the shared telemetry surface threaded from the EP into every
 //! CSA kernel (instance state on the provider, not a process global). Kernels
@@ -43,7 +43,7 @@ use nxrt_ep_api::{
 
 use crate::provider::CudaExecutionProvider;
 
-/// The five logical CSA cursors (D6, §4.6). Every cursor is a bounded scalar
+/// The five logical CSA cursors (D6). Every cursor is a bounded scalar
 /// derived from the sequence cursor and the compression ratio, so capturing them
 /// is a pure host-side length snapshot with no device sync.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -420,7 +420,7 @@ impl Drop for CsaCheckpointJournal<'_> {
     }
 }
 
-/// Per-layer attention execution mode (§8 "attention mode per layer").
+/// Per-layer attention execution mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CsaAttentionMode {
     /// Host-staged oracle path (diagnostic fallback, D7).
@@ -430,7 +430,7 @@ pub enum CsaAttentionMode {
     Device,
 }
 
-/// One decode's worth of §8 observability for a single CSA layer.
+/// One decode's worth of observability for a single CSA layer.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CsaLayerMetrics {
     /// Attention mode taken this decode.
@@ -452,7 +452,7 @@ pub struct CsaLayerMetrics {
     pub decode_count: u64,
 }
 
-/// Shared CSA telemetry surface (§8). Instance state threaded from the EP into
+/// Shared CSA telemetry surface. Instance state threaded from the EP into
 /// every CSA kernel — not a process-wide global. Cheap host-side struct/atomic
 /// updates only, so recording never issues a device op on the captured stream.
 #[derive(Debug, Default)]
@@ -480,7 +480,7 @@ impl CsaMetrics {
         entry.decode_count = decode_count;
     }
 
-    /// Increment the speculative rollback counter (§8 "rollback counts").
+    /// Increment the speculative rollback counter.
     pub fn record_rollback(&self) {
         self.rollback_count.fetch_add(1, Ordering::Relaxed);
     }

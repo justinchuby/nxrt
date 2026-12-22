@@ -1,5 +1,4 @@
-//! `Where(cond, x, y)`: elementwise select with numpy-style broadcasting
-//! (`docs/architecture/ORT2.md` §4.4).
+//! `Where(cond, x, y)`: elementwise select with numpy-style broadcasting.
 //!
 //! `cond` is a `Bool` tensor; `x` and `y` share the output dtype. The three
 //! operands broadcast together to the output shape. Selection copies raw

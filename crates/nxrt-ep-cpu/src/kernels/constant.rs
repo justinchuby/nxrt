@@ -1,5 +1,4 @@
-//! `Constant`: materialize a compile-time constant tensor from an attribute
-//! (`docs/architecture/ORT2.md` §4.4).
+//! `Constant`: materialize a compile-time constant tensor from an attribute.
 //!
 //! Handles tensor-valued `value` (including packed numeric tensors) and the
 //! numeric `value_float`, `value_floats`, `value_int`, and `value_ints` forms.

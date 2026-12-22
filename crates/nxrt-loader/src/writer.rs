@@ -1,4 +1,4 @@
-//! `com.microsoft::EPContext` **dump / writer path** (§55.4) — the inverse of
+//! `com.microsoft::EPContext` **dump / writer path** — the inverse of
 //! the load path in [`crate::epcontext`].
 //!
 //! After the session partitions a graph and an EP compiles a claimed subgraph,
@@ -6,19 +6,19 @@
 //! result here. This module:
 //!
 //! 1. builds one `com.microsoft::EPContext` [`Node`] per compiled partition,
-//!    carrying the §55.2 attributes (`source`, `ep_sdk_version`,
+//!    carrying the EPContext attributes (`source`, `ep_sdk_version`,
 //!    `partition_name`, `main_context`, `embed_mode`, `ep_cache_context`);
 //! 2. handles `embed_mode`: inline the compiled blob into the `ep_cache_context`
 //!    STRING attribute (byte-exact, via the byte-preserving IR string attr), or
 //!    write it to an external sidecar `.bin` next to the output model and store
-//!    the **relative** path (mirroring the §19.2 external-data convention so the
-//!    produced model round-trips through the §55.3 load path);
+//!    the **relative** path (mirroring the external-data convention so the
+//!    produced model round-trips through the load path);
 //! 3. **replaces** each partition's nodes with its single EPContext node, wiring
 //!    the partition's boundary inputs/outputs to the node's variadic i/o; and
 //! 4. serialises the resulting model to `<orig_stem>_ctx.onnx` (or an explicit
 //!    output path) via the [`crate::encoder`] seam.
 //!
-//! ## Model-agnostic (§55.6 HARD RULE)
+//! ## Model-agnostic (HARD RULE)
 //!
 //! Nothing here hardcodes a vendor/op/model name. The EPContext op-type/domain
 //! come from the shared constants in [`crate::epcontext`]; every `source` key,
@@ -37,7 +37,7 @@ use crate::LoaderError;
 use crate::encoder::{Model, encode_model};
 use crate::epcontext::{EP_CONTEXT_OP, MS_DOMAIN, attr};
 
-/// Configuration for the EPContext dump path (§55.4).
+/// Configuration for the EPContext dump path.
 ///
 /// A follow-up wires the `SessionBuilder` / C-API options
 /// `ep.context_enable` / `ep.context_file_path` / `ep.context_embed_mode` to
@@ -63,7 +63,7 @@ impl Default for EpContextDumpConfig {
         Self {
             enable: false,
             file_path: None,
-            // §55.2 default: embed the payload inline.
+            // Default: embed the payload inline.
             embed_mode: 1,
         }
     }
@@ -71,14 +71,14 @@ impl Default for EpContextDumpConfig {
 
 impl EpContextDumpConfig {
     /// Whether `embed_mode` selects the external-file form (`0`). Every other
-    /// value (including the §55.2 default `1`) embeds inline — the same
+    /// value (including the default `1`) embeds inline — the same
     /// fail-closed decode the load path uses ([`crate::EmbedMode`]).
     fn is_external(&self) -> bool {
         self.embed_mode == 0
     }
 }
 
-/// One EP-compiled partition to serialise into an `EPContext` node (§55.4).
+/// One EP-compiled partition to serialise into an `EPContext` node.
 ///
 /// This is the **model-agnostic** input to the writer: the loader does not
 /// depend on `nxrt-ep-api`, so the session maps its runtime `EpContext`
@@ -86,7 +86,7 @@ impl EpContextDumpConfig {
 /// supplied by the caller — no vendor name is baked in.
 #[derive(Clone, Copy, Debug)]
 pub struct EpContextPartition<'a> {
-    /// `source` attribute — the EP's own dispatch key (§55.6). Never hardcoded.
+    /// `source` attribute — the EP's own dispatch key. Never hardcoded.
     pub source: &'a str,
     /// `ep_sdk_version` attribute — the SDK/toolchain version (from the runtime
     /// context's `ep_version`). Empty ⇒ the attribute is omitted.
@@ -106,7 +106,7 @@ pub struct EpContextPartition<'a> {
 }
 
 /// Dump `model` to a `*_ctx.onnx` context-cache model, replacing each compiled
-/// `partition`'s subgraph with a single `com.microsoft::EPContext` node (§55.4).
+/// `partition`'s subgraph with a single `com.microsoft::EPContext` node.
 ///
 /// Returns the path the context model was written to.
 ///
@@ -115,7 +115,7 @@ pub struct EpContextPartition<'a> {
 /// * For `embed_mode = 0` each partition's blob is written to a sidecar
 ///   `<ctx_stem>_p{index}_<source>_<partition>.bin` **next to the output model**
 ///   and the node stores that filename as a **relative** path (resolved back
-///   relative to the model dir by the §55.3 load path). The partition **index**
+///   relative to the model dir by the load path). The partition **index**
 ///   makes the filename injective: two partitions with different identities can
 ///   never alias the same file even when their sanitised components collide.
 ///
@@ -127,7 +127,7 @@ pub struct EpContextPartition<'a> {
 /// Two partitions may legitimately share the same `source` and
 /// `partition_name` (a single EP can emit multiple compiled primary
 /// partitions, including multiple unnamed ones). The per-partition index in
-/// the sidecar filename keeps their blobs distinct, and the §55.3 consume path
+/// the sidecar filename keeps their blobs distinct, and the consume path
 /// loads each `main_context=1` node independently, so such duplicates are not
 /// rejected here.
 ///
@@ -275,7 +275,7 @@ fn prepare_partition<'a>(
     })
 }
 
-/// Compute a partition's boundary tensors (§55.4): the variadic inputs/outputs
+/// Compute a partition's boundary tensors: the variadic inputs/outputs
 /// the replacement EPContext node must carry.
 ///
 /// * **Inputs** — values a covered node consumes that are produced *outside* the
@@ -357,10 +357,10 @@ fn resolve_output_path(orig_path: &Path, config: &EpContextDumpConfig) -> PathBu
     dir.join(format!("{stem}_ctx.onnx"))
 }
 
-/// Sidecar `.bin` filename for an external blob (§55.4):
+/// Sidecar `.bin` filename for an external blob:
 /// `<ctx_stem>_p{index}_<source>_<partition>.bin`, with `source`/`partition`
 /// sanitised to filesystem-safe characters. Returned as a bare filename
-/// (relative to the model dir, per the §55.3 external-path policy).
+/// (relative to the model dir, per the load path's external-path policy).
 ///
 /// The `index` (the partition's position within this dump call) is an
 /// **injective** disambiguator: [`sanitize_component`] is non-injective (it maps

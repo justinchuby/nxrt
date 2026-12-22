@@ -750,7 +750,7 @@ fn build_selected_for_session(
 }
 
 /// Build the decode-specialized *inlined-body* sibling of this executor
-/// (Inc-1b PR-2, `cohaagen-27b-inc1b-design.md` §1). Runs
+/// (Inc-1b PR-2). Runs
 /// [`inline_single_trip_scan_bodies`](nxrt_ir::inline_single_trip_scan_bodies)
 /// over this executor's graph, re-resolves interior shapes with Permissive
 /// inference (exactly as `ChildExecutor::compile` does), and builds a second

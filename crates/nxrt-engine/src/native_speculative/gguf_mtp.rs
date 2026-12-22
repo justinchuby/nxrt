@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 
-use nxrt_mobius::gguf as mobius_gguf;
 use nxrt_session::Tensor;
+use onnx_gguf_importer as gguf;
 
 use crate::TokenId;
 use crate::engine::{EngineResourceGovernor, GgufImportPolicy};
@@ -76,7 +76,7 @@ impl GgufMtpRunner {
 
         let plan = policy.kv_storage_plan();
         plan.uniform_scalar("the GGUF MTP sidecar")?;
-        let options = mobius_gguf::BuildOptions {
+        let options = gguf::BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit,
             max_layers: onnx_load_limits.expanded_nodes.get(),

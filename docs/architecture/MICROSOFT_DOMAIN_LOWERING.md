@@ -15,7 +15,7 @@ Execution Providers (see [`RULES.md`](../../RULES.md) §2 and
    - Never add new operators to `com.microsoft`.
    - Never extend existing `com.microsoft` operator schemas.
    - Never emit `com.microsoft` nodes from importers (`onnx-torch-importer`,
-     `nxrt-mobius`) or device-independent optimization passes.
+     `onnx-gguf-importer`) or device-independent optimization passes.
 
 2. **Pre-EP lowering to standard ONNX.**
    With `optimization=all`, session ingress runs

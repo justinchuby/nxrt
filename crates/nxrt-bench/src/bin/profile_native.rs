@@ -1257,7 +1257,7 @@ fn fused_tokens(prompt_tokens: &[u32], batch: usize) -> Vec<u32> {
 /// Because every row sees identical inputs from an identical (empty) initial KV
 /// state, all `N` output rows must be byte-identical every step (a cross-row
 /// corruption guard, the #892 detector) and row 0 must equal the batch-1 stream
-/// (the batch-N row-identity guard the scoping doc §3.8 asks for). Token *values*
+/// (the batch-N row-identity guard). Token *values*
 /// are content-arbitrary (a real per-sequence prompt needs the stage 2c seeding
 /// caller), but the weight/page/capture counters are content-invariant (#884),
 /// so they are the trustworthy batch-N measurement.

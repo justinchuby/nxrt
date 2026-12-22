@@ -1,4 +1,4 @@
-//! The [`Kernel`] trait and kernel-match / cost types (§4.2).
+//! The [`Kernel`] trait and kernel-match / cost types.
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -77,9 +77,9 @@ pub struct KernelConstantInput<'a> {
     pub immutable_owner: Option<ImmutableConstantOwner>,
 }
 
-/// A cost estimate for running a kernel, consumed by the placement cost model
-/// (`docs/architecture/ORT2.md` §6). All time fields are in **microseconds**; a fuller model
-/// (roofline, calibration) lands in `nxrt-cost-model` (Phase 2).
+/// A cost estimate for running a kernel, consumed by the placement cost model.
+/// All time fields are in **microseconds**; a fuller model (roofline,
+/// calibration) lands in `nxrt-cost-model` (Phase 2).
 ///
 /// The struct is `#[non_exhaustive]`: the Phase-2 cost model may add fields
 /// (e.g. energy, occupancy) without breaking EP crates. Construct it via
@@ -88,9 +88,9 @@ pub struct KernelConstantInput<'a> {
 ///
 /// The three time components (`compute_us`, `memory_us`, `transfer_us`) map onto
 /// the design's *compute*, *memory-traffic*, and *layout/transfer* estimates;
-/// `launch_us` captures fixed dispatch latency (§6.2 `launch_overhead`) and
+/// `launch_us` captures fixed dispatch latency (`launch_overhead`) and
 /// `bytes_moved` carries the raw memory-traffic figure a roofline model needs
-/// (§6.3, mirroring the design `Cost::memory_bytes`).
+/// (mirroring the design `Cost::memory_bytes`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Cost {
@@ -516,7 +516,7 @@ macro_rules! require {
 
 /// A zero-copy **view output**: a kernel's declaration that one of its outputs
 /// is a strided view aliasing one of its inputs' buffers, rather than freshly
-/// computed bytes (`docs/architecture/ORT2.md` §5.4, lazy PyTorch-style views).
+/// computed bytes (lazy PyTorch-style views).
 ///
 /// The `shape` / `strides` / `byte_offset` describe the output tensor relative
 /// to the **same base pointer** as the referenced input view (i.e. relative to
@@ -1477,7 +1477,7 @@ pub fn check_arity(
     Ok(())
 }
 
-/// A kernel ready to execute a specific op with specific shapes (§4.2).
+/// A kernel ready to execute a specific op with specific shapes.
 pub trait Kernel: Send + KernelType {
     /// Optional synchronous, workspace-free composition of a single output
     /// with an equal-shape left addend: `output = addend + kernel(inputs)`.

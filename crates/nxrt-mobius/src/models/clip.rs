@@ -8,7 +8,7 @@
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
-    component::{GraphArtifact, LinearWeights, TensorBinding},
+    component::{ComponentArtifact, LinearWeights, TensorBinding},
     nn::{self, Activation, LayerNorm, Linear, Mlp, RmsNorm},
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
@@ -254,7 +254,7 @@ pub struct ResolvedClip {
 }
 
 pub struct BuiltClip {
-    pub artifact: GraphArtifact,
+    pub artifact: ComponentArtifact,
     /// Source-declared pixel dimensions as `(width, height)`; symbolic graphs
     /// accept the admitted per-request dimensions instead.
     pub pixel_dimensions: (usize, usize),
@@ -2531,7 +2531,6 @@ pub struct ClipModel {
     patch_size: usize,
     patch_rows: usize,
     projected: usize,
-    source_bindings: Vec<TensorBinding>,
     row_break: Option<Parameter>,
 }
 
@@ -2873,7 +2872,6 @@ impl ClipModel {
             patch_size: d.patch_size,
             patch_rows: c.output_tokens,
             projected: c.projected,
-            source_bindings: d.tensors.values().cloned().collect(),
             row_break: d.row_break.as_ref().map(|k| parameter(d, k)).transpose()?,
         })
     }
@@ -2893,7 +2891,7 @@ impl ClipModel {
         )
     }
 
-    pub(crate) fn mlp_spatial_merge(&self) -> Option<usize> {
+    pub fn mlp_spatial_merge(&self) -> Option<usize> {
         match &self.projector {
             ProjectorModule::Mlp { spatial_merge, .. } => Some(*spatial_merge),
             _ => None,
@@ -3275,10 +3273,7 @@ impl VisionTask {
             graph.output("patch_features", &features.patch_features)?;
         }
         Ok(BuiltClip {
-            artifact: GraphArtifact {
-                graph: graph.finish()?,
-                source_bindings: model.source_bindings.clone(),
-            },
+            artifact: graph.finish_component()?,
             pixel_dimensions,
             patch_size: model.patch_size,
             patch_rows: model.patch_rows,

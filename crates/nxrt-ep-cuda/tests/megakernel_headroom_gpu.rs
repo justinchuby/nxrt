@@ -3,7 +3,7 @@
 //! This is a **throwaway measurement harness**, not a shipped code path. It is
 //! deliberately isolated in the test binary: nothing here is wired into the
 //! executor, the capture pipeline, or any kernel dispatch. It exists to answer
-//! one decision-support question for `docs/research/dense-decode-megakernel-feasibility.md`:
+//! one decision-support question for the dense-decode megakernel feasibility study:
 //!
 //!   At M=1 decode, how much of the ~21 ms/token wall time is *recoverable* by
 //!   collapsing the ~2568-node serial launch chain into a fused/persistent
@@ -820,7 +820,7 @@ extern "C" __global__ void coop_noop(int* p) {
 // dequant used on BOTH sides, so the recovered *fraction*, the grid.sync
 // barrier cost, and the achieved occupancy are apples-to-apples even though the
 // absolute ms is not the production f16 split-K dp4a kernel's absolute ms
-// (same caveat as P1.5 §6.1). Also measures the standalone grid.sync barrier
+// (same caveat as P1.5). Also measures the standalone grid.sync barrier
 // cost, the fixed per-seam overhead the projection must pay.
 //
 // Throwaway `#[ignore]`; not wired into any dispatch path.
@@ -1368,7 +1368,7 @@ fn megakernel_multicta_mlp_probe() {
 }
 
 // ===========================================================================
-// §8 — Glue node-collapse UNDER CUDA-GRAPH REPLAY (the real production path).
+// Glue node-collapse UNDER CUDA-GRAPH REPLAY (the real production path).
 //
 // The #898 megakernel NO-GO's mechanism (1) was: "CUDA-graph replay already
 // removes the per-launch overhead." Glue node-collapse (Batty, optimizer.rs)

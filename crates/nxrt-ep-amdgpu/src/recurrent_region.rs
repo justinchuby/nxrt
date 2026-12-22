@@ -15,8 +15,10 @@ use crate::{
     rms_norm,
 };
 
+pub(crate) mod corridor;
+pub(crate) mod paired_recording;
 mod proof;
-pub(crate) use proof::{Fuse, matches, spec};
+pub(crate) use proof::{Fuse, matches, paired_q8, spec};
 
 pub(crate) const SOURCE: &str = concat!(include_str!("recurrent_region.hip"), "\0");
 const THREADS: u32 = 128;

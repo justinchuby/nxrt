@@ -1859,7 +1859,7 @@ fn ratio4_five_output_fused_attention_falls_back_to_host_oracle_bit_exact() {
         let layer = ep
             .csa_metrics()
             .layer(graph.node(node).id().0 as u64)
-            .expect("5-output decode must record §8 metrics");
+            .expect("5-output decode must record metrics");
         assert_eq!(
             layer.mode,
             CsaAttentionMode::Host,
@@ -2633,7 +2633,7 @@ fn download_device(ep: &CudaExecutionProvider, buffer: &DeviceBuffer, len: usize
     host
 }
 
-/// B7 — the core speculative-rollback correctness proof (D6, §4.6).
+/// B7 — the core speculative-rollback correctness proof (D6).
 ///
 /// Establishes an accepted prefix of 13 tokens (prefill 12 + one decode), takes a
 /// stream-ordered checkpoint of the bounded carry state, drafts one more token
@@ -2757,7 +2757,7 @@ fn ratio4_speculative_rollback_restores_accepted_prefix_bit_exact() {
     assert_eq!(
         metrics.rollback_count(),
         rollbacks_before + 1,
-        "restore must record a rollback in the §8 metrics"
+        "restore must record a rollback in the metrics"
     );
 
     // The device carry buffers and cursor scalar are back at the accepted prefix.
@@ -3038,8 +3038,8 @@ fn ratio4_speculative_rollback_discards_completed_block_bit_exact() {
     ep.deallocate(seq_scalar).unwrap();
 }
 
-/// B7 — greedy-token bit-identity across a draft/verify/correct sequence
-/// (§10-Q14). The greedy next token is `argmax(Y)`; after a checkpoint, a
+/// B7 — greedy-token bit-identity across a draft/verify/correct sequence.
+/// The greedy next token is `argmax(Y)`; after a checkpoint, a
 /// speculative draft, and a `restore_prefix`, the continuation's `Y` — and thus
 /// its argmax greedy token — must be bit-identical to a non-speculative decode
 /// and to the independent CPU oracle.
@@ -3156,7 +3156,7 @@ fn ratio4_greedy_token_bit_identity_across_draft_verify_correct() {
     ep.deallocate(index_carry).unwrap();
 }
 
-/// B7 — the §8 observability metrics must be populated on the shared telemetry
+/// B7 — the observability metrics must be populated on the shared telemetry
 /// surface after a default (device-path) decode: attention mode Device, the five
 /// cursor lengths, device output bytes, and staging bytes avoided.
 #[cfg_attr(
@@ -3195,7 +3195,7 @@ fn ratio4_device_default_populates_observability_metrics() {
     let layer = ep
         .csa_metrics()
         .layer(layer_id)
-        .expect("device decode must record §8 metrics for the layer");
+        .expect("device decode must record metrics for the layer");
     assert_eq!(
         layer.mode,
         CsaAttentionMode::Device,

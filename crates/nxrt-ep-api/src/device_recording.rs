@@ -35,6 +35,102 @@ pub struct RecurrentReplaceRouteV1 {
     pub recurrent_geometry: [usize; 3],
 }
 
+/// Exact one-entry retained paired-projection recurrent route. The version
+/// fixes activation/result to port 0 and history/matrix pairs to ports 1/2.
+#[doc(hidden)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PairedRecurrentRouteV1 {
+    pub hidden: usize,
+    pub channels: usize,
+    pub heads: usize,
+    pub head_width: usize,
+    pub history: usize,
+}
+
+/// Fixed optional certificate for the enclosing four-egress grouped recording.
+/// Only the exact recorded paired entry plus the surrounding FFN can issue it.
+#[doc(hidden)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecurrentFfnRouteV1 {
+    pub paired: PairedRecurrentRouteV1,
+    pub ffn_width: usize,
+}
+
+impl RecurrentFfnRouteV1 {
+    pub const ROUTED: usize = 8;
+    pub const PAIRED_ENTRY: usize = 1;
+    pub const LOAN_OFFSET: usize = 2;
+
+    pub fn routed_widths(self) -> Option<[usize; Self::ROUTED]> {
+        let h = self.paired.hidden;
+        let f = self.ffn_width;
+        (self.paired.workspace(1).is_some() && f > 0 && f.is_multiple_of(32))
+            .then_some([h, h, h, h, f, f, f, h])
+    }
+
+    pub fn ordinary_slot(slot: usize) -> usize {
+        if slot < Self::LOAN_OFFSET {
+            slot
+        } else {
+            slot + PairedRecurrentRouteV1::RANGES
+        }
+    }
+}
+
+impl PairedRecurrentRouteV1 {
+    pub const RANGES: usize = 8;
+    pub const ALIGNMENT: usize = 64;
+
+    /// Ordered dense FP32 destinations, retaining their true logical layout.
+    pub fn workspace(self, rows: usize) -> Option<[Vec<usize>; Self::RANGES]> {
+        let Self {
+            hidden,
+            channels,
+            heads,
+            head_width,
+            ..
+        } = self;
+        let values = heads.checked_mul(head_width)?;
+        if rows == 0
+            || hidden == 0
+            || values == 0
+            || channels != values.checked_mul(3)?
+            || !hidden.is_multiple_of(32)
+            || !values.is_multiple_of(32)
+        {
+            return None;
+        }
+        let shapes = [
+            vec![1, rows, channels.checked_add(values)?],
+            vec![1, rows, heads.checked_mul(2)?],
+            vec![1, channels, rows],
+            vec![1, rows, heads, head_width],
+            vec![1, rows, heads],
+            vec![1, rows, heads],
+            vec![1, channels, rows],
+            vec![1, rows, heads, head_width],
+        ];
+        if shapes.iter().any(|shape| {
+            nxrt_ir::checked_expected_bytes(nxrt_ir::DataType::Float32, shape)
+                .is_none_or(|bytes| bytes > isize::MAX as usize)
+        }) {
+            return None;
+        }
+        Some(shapes)
+    }
+}
+
+/// One private, ordered Device loan. This is passed only within the Rust
+/// adapter and is not an ORT output or a plugin wire descriptor.
+#[doc(hidden)]
+pub struct PairedRecurrentLoan<'a> {
+    pub slot: usize,
+    pub submission: ReplaySubmission,
+    pub tensor: TensorMut<'a>,
+}
+
 /// Physical capacity derives from a compiled boundary input's element count
 /// and the actual typed intermediate. The slot is the compiled buffer sink.
 #[repr(C)]
@@ -154,9 +250,40 @@ pub struct OwnedI64Shape {
 pub const OWNED_I64_SHAPE_OPERAND_LIMIT: usize = 16;
 pub const OWNED_I64_SHAPE_ELEMENT_LIMIT: usize = 5;
 
-/// This kernel can record into a partition graph without an eager execution,
-/// reading device payloads, or requiring per-entry workspace.
+/// This kernel can record into a partition graph without eager execution or
+/// reading device payloads. Only the exact private paired route admits loans.
 pub trait DeviceRecordingKernel {
+    #[doc(hidden)]
+    fn paired_recurrent_route(&self) -> Option<PairedRecurrentRouteV1> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn recurrent_ffn_route(&self) -> Option<RecurrentFfnRouteV1> {
+        None
+    }
+
+    /// Append the exact paired recurrent region using all eight prepared loans.
+    ///
+    /// # Safety
+    /// Views belong to the exact active retained submission; their Native
+    /// owners are pinned through its fence or quarantine. Do not retain views
+    /// or enqueue here.
+    #[doc(hidden)]
+    unsafe fn record_paired_recurrent(
+        &self,
+        _recording: &mut dyn DeviceRecording,
+        _submission: ReplaySubmission,
+        _inputs: &[TensorView<'_>],
+        _outputs: &mut [TensorMut<'_>],
+        _workspace: &mut [PairedRecurrentLoan<'_>; PairedRecurrentRouteV1::RANGES],
+    ) -> Result<()> {
+        Err(EpError::KernelFailed(
+            "recorder has no certified paired recurrent workspace; compile the exact private route"
+                .into(),
+        ))
+    }
+
     /// Kernel-relative input requiring an immutable rank-zero INT64 zero in
     /// the compiled Weight route. The adapter verifies its exact borrowed
     /// initializer before publishing the recording; no value is exposed here.

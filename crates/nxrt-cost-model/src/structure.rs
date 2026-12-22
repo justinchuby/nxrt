@@ -256,7 +256,7 @@ mod opt_dtype_serde {
 
 /// An estimated cost: wall time plus the memory traffic it accounts for.
 ///
-/// This is the §6.3 `Cost { time, memory_bytes }`. It is produced *only* by
+/// This is the `Cost { time, memory_bytes }`. It is produced *only* by
 /// combining a [`KernelStructure`] with a device's rates, so it never contains
 /// a fabricated constant — if a rate is missing the model returns `None` and no
 /// `Cost` is produced at all.

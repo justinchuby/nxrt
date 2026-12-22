@@ -39,9 +39,7 @@
 //!   --test chained_speculative_real_evidence -- --nocapture
 //! ```
 //!
-//! Both directories are ordinary Hugging Face snapshots; see
-//! `docs/genai/CHAINED_SPECULATIVE_EVIDENCE.md` for the revisions this was
-//! recorded against and how to fetch them.
+//! Both directories are ordinary Hugging Face snapshots.
 
 use std::path::PathBuf;
 

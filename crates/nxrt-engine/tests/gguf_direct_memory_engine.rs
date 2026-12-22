@@ -20,7 +20,7 @@ use std::{
 mod oracle {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/gguf_decoder_oracle.rs"
+        "/../onnx-gguf-importer/tests/support/gguf_decoder_oracle.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -1173,7 +1173,7 @@ fn qwen3moe_prepared_native_owners_cancel_after_forward_and_retry_without_public
 mod qwen4_fixture {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/qwen4exp_fixture.rs"
+        "/../onnx-gguf-importer/tests/support/qwen4exp_fixture.rs"
     ));
 }
 
@@ -1478,7 +1478,7 @@ fn starcoder2_prepared_native_owners_cancel_after_forward_and_retry_without_publ
 mod qwen4_mixed_fixture {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/qwen4exp_mixed_fixture.rs"
+        "/../onnx-gguf-importer/tests/support/qwen4exp_mixed_fixture.rs"
     ));
 }
 

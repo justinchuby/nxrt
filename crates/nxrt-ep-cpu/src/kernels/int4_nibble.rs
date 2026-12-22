@@ -532,8 +532,7 @@ pub(crate) fn nibble_outputs(
 /// `packed.len()` and re-branches on `group` on every call. At
 /// `block_size = 32` a block is a single 16-byte group -- about ten uops -- so
 /// that bookkeeping is amortized over nothing and dominates. Deciding it once
-/// per output range instead is worth 1.62x on the decode loop at 1-4 threads;
-/// see `docs/benchmarks/2026-08-21-int4-acc4-execution-regime.md`.
+/// per output range instead is worth 1.62x on the decode loop at 1-4 threads.
 ///
 /// **Why raw pointers rather than slices.** Two safe formulations were built
 /// and measured against this one on the real decode loop at one thread, and

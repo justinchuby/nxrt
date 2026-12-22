@@ -106,6 +106,49 @@ pub struct ProgramSignature {
     pub num_tensor_constants: usize,
 }
 
+impl ProgramSignature {
+    /// Validate the published signature after rewrites, even with metadata disabled.
+    pub(crate) fn bind_final_graph(&mut self, graph: &Graph) -> Result<()> {
+        let port = |id, name: &str, ids: &[ValueId]| {
+            graph.try_value(id)
+                .filter(|value| ids.contains(&id) && value.name.as_deref() == Some(name))
+                .ok_or_else(|| ImportError::GraphValidation(format!(
+                    "PT2 port {name:?} lost its graph binding {id:?}; preserve its identity through rewrites or explicitly remap the program signature"
+                )))
+        };
+        for (ports, ids) in [
+            (&mut self.user_inputs, graph.inputs()),
+            (&mut self.user_outputs, graph.outputs()),
+        ] {
+            for binding in ports {
+                let value = port(binding.value_id, &binding.name, ids)?;
+                binding.dtype = value.dtype();
+                binding.shape = value.shape().to_vec();
+            }
+        }
+        let mut inputs = HashSet::new();
+        let mut outputs = HashSet::new();
+        for pair in &mut self.state_pairs {
+            let input = port(pair.input_value, &pair.input_name, graph.inputs())?;
+            let output = port(pair.output_value, &pair.output_name, graph.outputs())?;
+            if !inputs.insert(pair.input_value)
+                || !outputs.insert(pair.output_value)
+                || input.dtype() != output.dtype()
+                || input.rank() != output.rank()
+                || pair.has_initial_tensor != graph.initializer(pair.input_value).is_some()
+            {
+                return Err(ImportError::GraphValidation(format!(
+                    "PT2 mutation {:?} has duplicate ports, incompatible dtype/rank, or changed initializer presence at {:?} -> {:?}; preserve exactly one feedback edge and its original initializer",
+                    pair.fqn, pair.input_name, pair.output_name
+                )));
+            }
+            pair.dtype = input.dtype();
+            pair.shape = input.shape().to_vec();
+        }
+        Ok(())
+    }
+}
+
 /// Pending state output binding resolved once lowering produces the output FX value.
 #[derive(Debug, Clone)]
 pub(crate) struct PendingStateOutput {

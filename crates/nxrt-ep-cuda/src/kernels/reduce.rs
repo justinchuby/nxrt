@@ -1,5 +1,4 @@
-//! GPU **reductions** over arbitrary axes with `keepdims`
-//! (`docs/execution/CUDA_COVERAGE.md`, "Normalization & softmax" / reduce rows).
+//! GPU **reductions** over arbitrary axes with `keepdims`.
 //!
 //! `ReduceSum` and `ReduceMean` prefer the typed NVRTC block reduction, which
 //! does f32/fp16/bf16 IO with f32 register accumulation in a single

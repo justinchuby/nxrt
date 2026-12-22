@@ -1,4 +1,4 @@
-//! JSON Lines serialization (§48.3).
+//! JSON Lines serialization.
 //!
 //! One [`TraceEvent`] JSON object per line. Unlike the Chrome array format,
 //! JSONL is append-streamable and trivially `grep`/`jq`-able, which is why the

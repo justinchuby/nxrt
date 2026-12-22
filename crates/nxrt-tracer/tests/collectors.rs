@@ -1,4 +1,4 @@
-//! Integration tests for the collector architecture (§48.2 / §48.8.1):
+//! Integration tests for the collector architecture:
 //! `NoopCollector`, `MemoryCollector`, `FileCollector`, and the
 //! `CompositeCollector` fan-out.
 

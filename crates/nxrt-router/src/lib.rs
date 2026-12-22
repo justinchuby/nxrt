@@ -1,7 +1,7 @@
 //! # nxrt-router
 //!
 //! A lightweight, **model-agnostic**, session-aware router for nxrt
-//! inference clusters (see `docs/architecture/DESIGN.md` §34).
+//! inference clusters.
 //!
 //! The router sits behind a standard load balancer (Nginx/Envoy) and in front
 //! of a fleet of inference nodes. It makes smart routing decisions that a
@@ -31,7 +31,7 @@
 //! - [`proxy`] is the model-agnostic reverse proxy (buffers the request to
 //!   extract session id + prefix hash, streams the response back).
 //! - [`api`] serves the `/router/*` endpoints and falls through to the proxy.
-//! - [`metrics`] renders the §34.12 Prometheus exposition.
+//! - [`metrics`] renders the Prometheus exposition.
 //! - [`state`] holds the shared [`router::Router`] behind an `Arc<Mutex>`.
 
 pub mod api;

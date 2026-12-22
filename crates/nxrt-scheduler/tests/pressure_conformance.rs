@@ -688,7 +688,7 @@ fn campaign_arithmetic_boundaries() {
     assert_conformant(&config, &collector);
 }
 
-/// The §5.3.1 "two devices under pressure" scenario.
+/// The "two devices under pressure" scenario.
 #[test]
 fn campaign_two_devices_under_pressure() {
     // capacity 24; both devices hold 12 reclaimable each; free starts at 0.

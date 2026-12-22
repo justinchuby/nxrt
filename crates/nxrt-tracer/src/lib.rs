@@ -1,7 +1,7 @@
 //! # `nxrt-tracer`
 //!
 //! Unified, pure-Rust tracing for the ORT 2.0 runtime. It implements the
-//! **`TraceCollector` collector architecture** from `docs/architecture/ORT2.md` §48: code is
+//! **`TraceCollector` collector architecture**: code is
 //! annotated **once** through a shared [`TraceContext`], and *which* backends
 //! consume those events is a configuration choice expressed as a
 //! [`TraceCollector`] (or a [`CompositeCollector`] fan-out to several at once).
@@ -9,7 +9,7 @@
 //! It is a **foundational** crate, like [`nxrt-ir`]: safe Rust with no
 //! dependency on the ORT / genai stack, so any layer (runtime executor, EPs, or
 //! the genai engine) can adopt it and share the exact same [`TraceContext`] type
-//! and one timeline (§48.2).
+//! and one timeline.
 //!
 //! `unsafe` is denied rather than forbidden, and confined to two places:
 //!
@@ -28,7 +28,7 @@
 //!
 //! ## Architecture
 //!
-//! * [`TraceContext`] — the shared context (§48.3): a monotonic
+//! * [`TraceContext`] — the shared context: a monotonic
 //!   [`TraceClock`], a [`TraceSessionId`], an output [`collector`](TraceCollector),
 //!   a default [`TraceFormat`], and a [`TraceVerbosity`]. Clone-shared (all
 //!   `Arc`-backed) so multiple layers record into one sink;
@@ -108,11 +108,10 @@
 //! ## Scope (Phase 2)
 //!
 //! This crate ships the standalone collector architecture + Chrome/JSONL/
-//! Perfetto export, the `cupti` GPU-kernel collector (Activity-API path,
-//! §48.8.3/§49), and the `itt` VTune/Inspector collector (§48.8.2). It is
-//! intentionally **not** wired into the session executor yet (§48.5); the
-//! OpenTelemetry backend is declared but deferred, and CUPTI PM-counter metrics
-//! (§49.3) are a documented Phase-2 stub.
+//! Perfetto export, the `cupti` GPU-kernel collector (Activity-API path), and
+//! the `itt` VTune/Inspector collector. It is intentionally **not** wired into
+//! the session executor yet; the OpenTelemetry backend is declared but
+//! deferred, and CUPTI PM-counter metrics are a documented Phase-2 stub.
 //!
 //! [`nxrt-ir`]: https://docs.rs/nxrt-ir
 
