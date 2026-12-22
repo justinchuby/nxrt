@@ -28,7 +28,7 @@ pub use nxrt_ep_api::capability::{
 /// Assign every node to the highest-priority provider that supports it.
 ///
 /// Returns an error naming the first node no provider can run, so placement
-/// fails before any execution (design invariant §6.7).
+/// fails before any execution.
 pub fn assign_nodes(
     graph: &Graph,
     providers: &[ProviderPlacement],

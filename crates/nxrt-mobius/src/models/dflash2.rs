@@ -15,13 +15,14 @@
 //!    emitting only `cand_vals [1, B, K]`, `cand_ids [1, B, K]`, and
 //!    `gate [1, B, rank]` (~9 KiB readback).
 
+use std::collections::BTreeMap;
+
 use nxrt_ir::{Attribute, DataType, Graph, TensorData};
 
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::TensorBinding,
-    gguf::dflash::{DFlash2ConvRoles, DFlash2Facts, DFlash2Metadata},
     nn::{Activation, Linear, RmsNorm, read_parameter, read_parameter_rows},
 };
 
@@ -29,9 +30,272 @@ fn invalid(msg: impl Into<String>) -> MobiusError {
     MobiusError::InvalidArgument(msg.into())
 }
 
-fn projection(facts: &DFlash2Facts, weight: &TensorBinding) -> Result<Linear> {
+#[derive(Clone, Debug, PartialEq)]
+pub struct DFlash2Metadata {
+    pub num_layers: usize,
+    pub hidden_size: usize,
+    pub ffn_size: usize,
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub rope_dim: usize,
+    pub rope_base: f64,
+    pub rms_epsilon: f32,
+    pub block_size: usize,
+    pub conv_kernel_size: usize,
+    pub conv_group_size: usize,
+    pub selector_rank: usize,
+    pub selector_top_k: usize,
+    pub logit_scale: f32,
+    pub sliding_window: usize,
+    pub causal_attn: bool,
+    pub mask_token_id: u32,
+    pub vocab_size: usize,
+    pub target_layers: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DFlash2ConvRoles {
+    pub base: TensorBinding,
+    pub proj: TensorBinding,
+}
+
+#[derive(Clone, Debug)]
+pub struct DFlash2LayerRoles {
+    pub attn_norm: TensorBinding,
+    pub attn_q: TensorBinding,
+    pub attn_k: TensorBinding,
+    pub attn_v: TensorBinding,
+    pub attn_output: TensorBinding,
+    pub attn_q_norm: TensorBinding,
+    pub attn_k_norm: TensorBinding,
+    pub attn_conv: Option<DFlash2ConvRoles>,
+    pub ffn_norm: TensorBinding,
+    pub ffn_gate: TensorBinding,
+    pub ffn_up: TensorBinding,
+    pub ffn_down: TensorBinding,
+    pub ffn_conv: Option<DFlash2ConvRoles>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DFlash2Roles {
+    pub token_embd: TensorBinding,
+    pub output_head: TensorBinding,
+    pub fc: TensorBinding,
+    pub enc_output_norm: TensorBinding,
+    pub output_norm: TensorBinding,
+    pub selector_hidden: TensorBinding,
+    pub selector_predecessor: TensorBinding,
+    pub selector_successor: TensorBinding,
+    pub layers: Vec<DFlash2LayerRoles>,
+    /// Scalar F32 output multipliers keyed by the projection weight they scale
+    /// (for example NVFP4 `<role>.scale`).
+    pub output_scales: BTreeMap<String, TensorBinding>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DFlash2Facts {
+    metadata: DFlash2Metadata,
+    roles: DFlash2Roles,
+}
+
+impl DFlash2Facts {
+    pub fn new(metadata: DFlash2Metadata, roles: DFlash2Roles) -> Result<Self> {
+        use super::proposal_facts::{head_geometry, weight_shape, width_product};
+        let m = &metadata;
+        let h = m.hidden_size;
+        let family = "DFlash2";
+        let (q, kv) = head_geometry(
+            family,
+            m.num_heads,
+            m.num_kv_heads,
+            m.head_dim,
+            m.rope_dim,
+            m.rope_base,
+            m.rms_epsilon,
+        )?;
+        if m.num_layers == 0 || m.num_layers != roles.layers.len() {
+            return Err(invalid(format!(
+                "DFlash2 declares {} layers but binds {}; supply exactly one role set per layer",
+                m.num_layers,
+                roles.layers.len()
+            )));
+        }
+        if !(2..=16).contains(&m.block_size)
+            || m.sliding_window == 0
+            || i64::try_from(m.sliding_window).is_err()
+        {
+            return Err(invalid(format!(
+                "DFlash2 block size {} or window {} is unsupported; supply 2..=16 positions and a positive int64 window",
+                m.block_size, m.sliding_window
+            )));
+        }
+        if m.conv_group_size == 0 || !h.is_multiple_of(m.conv_group_size) {
+            return Err(invalid(format!(
+                "DFlash2 convolution group size {} must divide hidden size {h}",
+                m.conv_group_size
+            )));
+        }
+        if !(1..=64).contains(&m.selector_top_k)
+            || m.selector_top_k > m.vocab_size
+            || m.mask_token_id as usize >= m.vocab_size
+            || !m.logit_scale.is_finite()
+        {
+            return Err(invalid(format!(
+                "DFlash2 selector top-k {}, mask token {} or logit scale {} is invalid for vocabulary {}; use 1..=64 candidates within the vocabulary, an in-range ID and finite scale",
+                m.selector_top_k, m.mask_token_id, m.logit_scale, m.vocab_size
+            )));
+        }
+        let enc = width_product(family, "encoder width", &[m.target_layers.len(), h])?;
+        let conv = width_product(
+            family,
+            "convolution projection width",
+            &[2, m.conv_kernel_size, h / m.conv_group_size],
+        )?;
+        let r = &roles;
+        for (binding, shape) in [
+            (&r.token_embd, vec![m.vocab_size, h]),
+            (&r.output_head, vec![m.vocab_size, h]),
+            (&r.fc, vec![h, enc]),
+            (&r.enc_output_norm, vec![h]),
+            (&r.output_norm, vec![h]),
+            (&r.selector_hidden, vec![m.selector_rank, h]),
+            (&r.selector_predecessor, vec![m.vocab_size, m.selector_rank]),
+            (&r.selector_successor, vec![m.vocab_size, m.selector_rank]),
+        ] {
+            weight_shape(family, binding, &shape)?;
+        }
+        for l in &r.layers {
+            for (binding, shape) in [
+                (&l.attn_norm, vec![h]),
+                (&l.attn_q, vec![q, h]),
+                (&l.attn_k, vec![kv, h]),
+                (&l.attn_v, vec![kv, h]),
+                (&l.attn_output, vec![h, q]),
+                (&l.attn_q_norm, vec![m.head_dim]),
+                (&l.attn_k_norm, vec![m.head_dim]),
+                (&l.ffn_norm, vec![h]),
+                (&l.ffn_gate, vec![m.ffn_size, h]),
+                (&l.ffn_up, vec![m.ffn_size, h]),
+                (&l.ffn_down, vec![h, m.ffn_size]),
+            ] {
+                weight_shape(family, binding, &shape)?;
+            }
+            for c in [&l.attn_conv, &l.ffn_conv].into_iter().flatten() {
+                weight_shape(family, &c.base, &[2, m.conv_kernel_size, h])?;
+                weight_shape(family, &c.proj, &[conv, h])?;
+            }
+        }
+        let projections: Vec<&TensorBinding> = [&r.fc, &r.output_head, &r.selector_hidden]
+            .into_iter()
+            .chain(r.layers.iter().flat_map(|l| {
+                [
+                    &l.attn_q,
+                    &l.attn_k,
+                    &l.attn_v,
+                    &l.attn_output,
+                    &l.ffn_gate,
+                    &l.ffn_up,
+                    &l.ffn_down,
+                ]
+                .into_iter()
+                .chain(
+                    [&l.attn_conv, &l.ffn_conv]
+                        .into_iter()
+                        .flatten()
+                        .map(|c| &c.proj),
+                )
+            }))
+            .collect();
+        for (weight, scale) in &r.output_scales {
+            if !projections.iter().any(|p| &p.name == weight) {
+                return Err(invalid(format!(
+                    "DFlash2 output scale {:?} names {weight:?}, which is not a bound projection; remove the scale or bind its projection",
+                    scale.name
+                )));
+            }
+            if scale.storage_dtype != DataType::Float32 || scale.packed_format.is_some() {
+                return Err(invalid(format!(
+                    "DFlash2 output scale {:?} must be plain F32, got {:?}; supply a single F32 multiplier",
+                    scale.name, scale.storage_dtype
+                )));
+            }
+            weight_shape(family, scale, &[1])?;
+        }
+        Ok(Self { metadata, roles })
+    }
+
+    fn inject_bindings(&self) -> Vec<TensorBinding> {
+        let r = &self.roles;
+        distinct_bindings(
+            r.with_scales(
+                [&r.fc, &r.enc_output_norm].into_iter().chain(
+                    r.layers
+                        .iter()
+                        .flat_map(|l| [&l.attn_k, &l.attn_v, &l.attn_k_norm]),
+                ),
+            ),
+        )
+    }
+
+    fn draft_bindings(&self) -> Vec<TensorBinding> {
+        let r = &self.roles;
+        distinct_bindings(
+            r.with_scales(
+                [
+                    &r.token_embd,
+                    &r.output_head,
+                    &r.output_norm,
+                    &r.selector_hidden,
+                ]
+                .into_iter()
+                .chain(r.layers.iter().flat_map(|l| {
+                    [
+                        &l.attn_norm,
+                        &l.attn_q,
+                        &l.attn_k,
+                        &l.attn_v,
+                        &l.attn_output,
+                        &l.attn_q_norm,
+                        &l.attn_k_norm,
+                        &l.ffn_norm,
+                        &l.ffn_gate,
+                        &l.ffn_up,
+                        &l.ffn_down,
+                    ]
+                    .into_iter()
+                    .chain(
+                        [&l.attn_conv, &l.ffn_conv]
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|c| [&c.base, &c.proj]),
+                    )
+                })),
+            ),
+        )
+    }
+}
+
+fn distinct_bindings<'a>(bindings: impl Iterator<Item = &'a TensorBinding>) -> Vec<TensorBinding> {
+    let mut by_name = BTreeMap::new();
+    for b in bindings {
+        by_name.entry(&b.name).or_insert(b);
+    }
+    by_name.into_values().cloned().collect()
+}
+
+impl DFlash2Roles {
+    fn with_scales<'a>(
+        &'a self,
+        bindings: impl Iterator<Item = &'a TensorBinding>,
+    ) -> impl Iterator<Item = &'a TensorBinding> {
+        bindings.flat_map(|b| std::iter::once(b).chain(self.output_scales.get(&b.name)))
+    }
+}
+
+fn projection(roles: &DFlash2Roles, weight: &TensorBinding) -> Result<Linear> {
     let linear = Linear::new(Parameter::new(weight.clone()), None, DataType::Float32)?;
-    match facts.output_scales.get(&weight.name) {
+    match roles.output_scales.get(&weight.name) {
         Some(scale) => linear.with_output_scale(Parameter::new(scale.clone())),
         None => Ok(linear),
     }
@@ -210,6 +474,7 @@ fn build_dflash2_conv(
 
 fn build_inject_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
     let m = &facts.metadata;
+    let facts = &facts.roles;
     let enc_in = m.target_layers.len() * m.hidden_size;
     let mut graph = GraphBuilder::new(limits);
     let seq = graph.symbol("inject_tokens")?;
@@ -268,6 +533,7 @@ fn build_inject_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
 
 fn build_draft_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
     let m = &facts.metadata;
+    let facts = &facts.roles;
     let b = m.block_size as i64;
     let q_width = (m.num_heads * m.head_dim) as i64;
     let kq_scale = 1.0f32 / (m.head_dim as f32).sqrt();
@@ -522,7 +788,6 @@ pub fn build_dflash2_models(facts: &DFlash2Facts, limits: Limits) -> Result<Buil
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gguf::dflash::DFlash2LayerRoles;
 
     fn b_f32(name: &str, shape: &[usize]) -> TensorBinding {
         TensorBinding {
@@ -557,9 +822,6 @@ mod tests {
             mask_token_id: 63,
             vocab_size: 64,
             target_layers: vec![4, 8],
-            shared_token_embd: true,
-            shared_output_head: true,
-            shared_tied_output_head: false,
         };
         let mut layers = Vec::new();
         for i in 0..2 {
@@ -585,9 +847,7 @@ mod tests {
                 }),
             });
         }
-        let facts = DFlash2Facts {
-            output_scales: Default::default(),
-            metadata,
+        let roles = DFlash2Roles {
             token_embd: b_f32("token_embd.weight", &[64, 32]),
             output_head: b_f32("output.weight", &[64, 32]),
             fc: b_f32("fc.weight", &[32, 64]),
@@ -597,7 +857,29 @@ mod tests {
             selector_predecessor: b_f32("selector_predecessor.weight", &[64, 16]),
             selector_successor: b_f32("selector_successor.weight", &[64, 16]),
             layers,
+            output_scales: Default::default(),
         };
+        let mut bad = metadata.clone();
+        bad.num_layers += 1;
+        let err = DFlash2Facts::new(bad, roles.clone()).unwrap_err();
+        assert!(err.to_string().contains("one role set per layer"));
+        let mut stray = roles.clone();
+        stray.output_scales.insert(
+            "blk.0.attn_norm.weight".into(),
+            b_f32("blk.0.attn_norm.scale", &[1]),
+        );
+        let err = DFlash2Facts::new(metadata.clone(), stray).unwrap_err();
+        assert!(err.to_string().contains("not a bound projection"));
+        let mut scaled = roles.clone();
+        scaled.output_scales.insert(
+            "blk.0.attn_k.weight".into(),
+            b_f32("blk.0.attn_k.scale", &[1]),
+        );
+        let scaled = DFlash2Facts::new(metadata.clone(), scaled).unwrap();
+        for bindings in [scaled.inject_bindings(), scaled.draft_bindings()] {
+            assert!(bindings.iter().any(|b| b.name == "blk.0.attn_k.scale"));
+        }
+        let facts = DFlash2Facts::new(metadata, roles).unwrap();
         let limits = Limits {
             max_nodes: 4096,
             max_inline_bytes: 1 << 20,

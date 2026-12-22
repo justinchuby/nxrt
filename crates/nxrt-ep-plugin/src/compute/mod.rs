@@ -22,6 +22,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nxrt_api as ort;
+use nxrt_ep_api::device_recording::{
+    PairedRecurrentLoan, PairedRecurrentRouteV1, RecurrentFfnRouteV1,
+};
 use nxrt_ep_api::kernel::validate_kernel_sized_outputs;
 use nxrt_ep_api::kernel::{
     Kernel, KernelSizedOutput, KernelSizedOutputMetadata, KernelSizedOutputPolicy, OutputMetadata,
@@ -424,6 +427,51 @@ struct ComputeStateCache {
     wide_scratch: WideScratch,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecurrentFfnBacking {
+    Input(usize),
+    Weight(usize),
+    Routed(usize),
+    Output(usize),
+    Loan(usize),
+}
+
+fn bind_recurrent_ffn_range(
+    ranges: &mut Vec<(RecurrentFfnBacking, std::ops::Range<usize>)>,
+    kind: RecurrentFfnBacking,
+    start: usize,
+    len: usize,
+) -> Result<(), String> {
+    // The existing empty K=1 history view has no accessible bytes.
+    if len == 0 {
+        return Ok(());
+    }
+    let end = start
+        .checked_add(len)
+        .filter(|_| start != 0)
+        .ok_or_else(|| {
+            format!("Compute: recurrent/FFN {kind:?} has an unaddressable {len}-byte range")
+        })?;
+    for (prior, range) in ranges.iter() {
+        if *prior == kind {
+            return if range.start == start && range.end == end {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Compute: recurrent/FFN {kind:?} changed while recording"
+                ))
+            };
+        }
+        if start < range.end && range.start < end {
+            return Err(format!(
+                "Compute: recurrent/FFN {kind:?} overlaps live {prior:?}"
+            ));
+        }
+    }
+    ranges.push((kind, start..end));
+    Ok(())
+}
+
 struct ComputeStateInner {
     workspace: crate::workspace::WorkspaceLane,
     cache: ComputeStateCache,
@@ -567,6 +615,153 @@ impl ExportedComputeInfo {
         let routing = self.routing.as_ref()?;
         self.device_recording
             .then_some(routing.num_intermediate_buffers)
+    }
+
+    /// Certify just the closed paired recurrent + packed FFN route. This is
+    /// deliberately not an allowance for arbitrary variable Buffer sinks.
+    #[doc(hidden)]
+    pub fn recurrent_ffn_route(&self) -> Option<RecurrentFfnRouteV1> {
+        let [_, paired, _, _, _, _, _, _] = self.entries.as_slice() else {
+            return None;
+        };
+        let certificate = paired.kernel.device_recording()?.recurrent_ffn_route()?;
+        if !self.device_recording
+            || self
+                .entries
+                .iter()
+                .any(|e| e.kernel.device_recording().is_none())
+        {
+            return None;
+        }
+        let routing = self.routing.as_ref()?;
+        if routing.num_intermediate_buffers != RecurrentFfnRouteV1::ROUTED {
+            return None;
+        }
+        use NodeInputSource::{Buffer as B, Ort as I, Weight as W};
+        use NodeOutputSink::{Buffer as D, Ort as O};
+        let [pre, rec, post, gate, up, mix, down, end] = routing.input_sources.as_slice() else {
+            return None;
+        };
+        let (
+            [I(0), W(pre_scale)],
+            [B(0), I(1), I(2), W(q), W(b), W(o), recurrent @ ..],
+            [I(0), B(1), W(post_scale)],
+            [B(3), W(g)],
+            [B(3), W(u)],
+            [B(4), B(5)],
+            [B(6), W(d)],
+            [B(2), B(7), W(end_scale)],
+        ) = (
+            pre.as_slice(),
+            rec.as_slice(),
+            post.as_slice(),
+            gate.as_slice(),
+            up.as_slice(),
+            mix.as_slice(),
+            down.as_slice(),
+            end.as_slice(),
+        )
+        else {
+            return None;
+        };
+        if recurrent.iter().any(|value| !matches!(value, W(_))) {
+            return None;
+        }
+        let immutable = [pre_scale, q, b, o, post_scale, g, u, d, end_scale];
+        if immutable
+            .iter()
+            .enumerate()
+            .any(|(i, id)| immutable[..i].contains(id))
+        {
+            return None;
+        }
+        let [pre, rec, post, gate, up, mix, down, end] = routing.output_sinks.as_slice() else {
+            return None;
+        };
+        if !matches!(
+            (
+                pre.as_slice(),
+                rec.as_slice(),
+                post.as_slice(),
+                gate.as_slice(),
+                up.as_slice(),
+                mix.as_slice(),
+                down.as_slice(),
+                end.as_slice()
+            ),
+            (
+                [D(0)],
+                [D(1), O(2), O(3)],
+                [D(2), D(3)],
+                [D(4)],
+                [D(5)],
+                [D(6)],
+                [D(7)],
+                [O(1), O(0)]
+            )
+        ) || self
+            .entries
+            .iter()
+            .zip([1, 3, 2, 1, 1, 1, 1, 2])
+            .any(|(entry, count)| {
+                entry.output_dtypes.len() != count
+                    || entry
+                        .output_dtypes
+                        .iter()
+                        .any(|dtype| *dtype != DataType::Float32)
+            })
+        {
+            return None;
+        }
+        certificate.routed_widths()?;
+        Some(certificate)
+    }
+
+    /// Certify only the exact three-port one-entry route; do not expose routing.
+    #[doc(hidden)]
+    pub fn paired_recurrent_route(&self) -> Option<PairedRecurrentRouteV1> {
+        let [entry] = self.entries.as_slice() else {
+            return None;
+        };
+        let routing = self.routing.as_ref()?;
+        let [inputs] = routing.input_sources.as_slice() else {
+            return None;
+        };
+        let [outputs] = routing.output_sinks.as_slice() else {
+            return None;
+        };
+        let [
+            NodeInputSource::Ort(0),
+            NodeInputSource::Ort(1),
+            NodeInputSource::Ort(2),
+            NodeInputSource::Weight(wq),
+            NodeInputSource::Weight(wb),
+            NodeInputSource::Weight(wo),
+            owned @ ..,
+        ] = inputs.as_slice()
+        else {
+            return None;
+        };
+        if !self.device_recording
+            || routing.num_intermediate_buffers != 0
+            || !matches!(
+                outputs.as_slice(),
+                [
+                    NodeOutputSink::Ort(0),
+                    NodeOutputSink::Ort(1),
+                    NodeOutputSink::Ort(2)
+                ]
+            )
+            || wq == wb
+            || wq == wo
+            || wb == wo
+            || owned
+                .iter()
+                .any(|source| !matches!(source, NodeInputSource::Weight(_)))
+        {
+            return None;
+        }
+        entry.kernel.device_recording()?.paired_recurrent_route()
     }
 
     /// A provider-certified entry whose intermediate preserves the element
@@ -2458,6 +2653,10 @@ unsafe extern "C" fn compute_execute(
         let api_ref = unsafe { &*api };
         let mut replay_scratch = None;
         let mut replay_scratch_requests = 0;
+        let mut active_replay = None;
+        let paired_route = exported.paired_recurrent_route();
+        let recurrent_ffn = exported.recurrent_ffn_route();
+        let mut recurrent_ffn_ranges = Vec::new();
         if exported.device_recording {
             if exported.routing.is_none() {
                 return fail_status(
@@ -2486,6 +2685,19 @@ unsafe extern "C" fn compute_execute(
                     "Compute: a retained recorder requires the exact active Native plan and stream before each replay; recreate the Device plan",
                 );
             }
+            if exported.entries.iter().any(|entry| {
+                entry
+                    .kernel
+                    .device_recording()
+                    .and_then(|kernel| kernel.paired_recurrent_route())
+                    .is_some()
+            }) && ((paired_route.is_none() && recurrent_ffn.is_none()) || replay.is_none())
+            {
+                return fail_status(
+                    "Compute: paired recurrent recording requires the certified one-entry retained route and active Native submission; prepare the exact composed plan",
+                );
+            }
+            active_replay = replay;
             if let Some(binding) = replay {
                 match unsafe {
                     nxrt_ep_api::abi::device_submission::ReplayScratchAllocator::discover(
@@ -3582,7 +3794,11 @@ unsafe extern "C" fn compute_execute(
                                     if let Some(replay) = &replay_scratch {
                                         replay.allocate(
                                             mem_info,
-                                            buf_idx,
+                                            if recurrent_ffn.is_some() {
+                                                RecurrentFfnRouteV1::ordinary_slot(buf_idx)
+                                            } else {
+                                                buf_idx
+                                            },
                                             dtype.to_onnx(),
                                             byte_len,
                                         )
@@ -3738,10 +3954,162 @@ unsafe extern "C" fn compute_execute(
                                 "Compute: aggregate recording encountered an uncertified entry; recompile the strict Device plan",
                             );
                         };
+                        if recurrent_ffn.is_some() {
+                            use RecurrentFfnBacking as Backing;
+                            if sources.len() != kernel_inputs.len()
+                                || sinks.len() != all_output_views.len()
+                            {
+                                return fail_status(
+                                    "Compute: incomplete recurrent/FFN entry bindings",
+                                );
+                            }
+                            for (source, view) in sources.iter().zip(kernel_inputs.iter()) {
+                                let kind = match source {
+                                    NodeInputSource::Ort(slot) => Backing::Input(*slot),
+                                    NodeInputSource::Weight(slot) => Backing::Weight(*slot),
+                                    NodeInputSource::Buffer(slot) => Backing::Routed(*slot),
+                                    _ => {
+                                        return fail_status(
+                                            "Compute: unexpected recurrent/FFN input route",
+                                        );
+                                    }
+                                };
+                                if let Err(error) = bind_recurrent_ffn_range(
+                                    &mut recurrent_ffn_ranges,
+                                    kind,
+                                    view.data_ptr::<c_void>().addr(),
+                                    view.byte_size(),
+                                ) {
+                                    return fail_status(&error);
+                                }
+                            }
+                            for (sink, view) in sinks.iter().zip(all_output_views.iter_mut()) {
+                                let kind = match sink {
+                                    NodeOutputSink::Ort(slot) => Backing::Output(*slot),
+                                    NodeOutputSink::Buffer(slot) => Backing::Routed(*slot),
+                                    _ => {
+                                        return fail_status(
+                                            "Compute: unexpected recurrent/FFN output route",
+                                        );
+                                    }
+                                };
+                                if let Err(error) = bind_recurrent_ffn_range(
+                                    &mut recurrent_ffn_ranges,
+                                    kind,
+                                    view.data_ptr_mut::<c_void>().addr(),
+                                    view.byte_size(),
+                                ) {
+                                    return fail_status(&error);
+                                }
+                            }
+                        }
                         let _probe = crate::dispatch_probe::Phase::KernelInvoke.enter();
                         // SAFETY: Native certified this exact context. All routed
                         // buffers and the recording state survive its fence or quarantine.
-                        unsafe { kernel.record(recording, &kernel_inputs, all_output_views) }
+                        let local_route = paired_route.or_else(|| {
+                            recurrent_ffn
+                                .filter(|_| node_idx == RecurrentFfnRouteV1::PAIRED_ENTRY)
+                                .map(|p| p.paired)
+                        });
+                        if let Some(route) = local_route {
+                            let loan_offset = if recurrent_ffn.is_some() {
+                                RecurrentFfnRouteV1::LOAN_OFFSET
+                            } else {
+                                0
+                            };
+                            let (Some(loan), Some(binding), Some(mem_info)) =
+                                (&replay_scratch, active_replay, intermediate_scratch)
+                            else {
+                                return fail_status(
+                                    "Compute: paired recurrent workspace has no active exact Device loan; prepare the composed route",
+                                );
+                            };
+                            let Some(&[1, rows, hidden]) =
+                                kernel_inputs.first().map(|view| view.shape)
+                            else {
+                                return fail_status(
+                                    "Compute: paired recurrent workspace needs the actual compiled activation rows",
+                                );
+                            };
+                            let Some(shapes) =
+                                route.workspace(rows).filter(|_| hidden == route.hidden)
+                            else {
+                                return fail_status(
+                                    "Compute: paired recurrent workspace geometry differs from the compiled extent",
+                                );
+                            };
+                            let mut strides = Vec::with_capacity(shapes.len());
+                            let mut addresses = Vec::with_capacity(shapes.len());
+                            for (slot, shape) in shapes.iter().enumerate() {
+                                let Some(bytes) =
+                                    nxrt_ir::checked_expected_bytes(DataType::Float32, shape)
+                                else {
+                                    return fail_status(
+                                        "Compute: paired recurrent workspace byte count overflows",
+                                    );
+                                };
+                                strides.push(match contiguous_strides(shape) {
+                                    Ok(strides) => strides,
+                                    Err(error) => return fail_status(&error),
+                                });
+                                match unsafe {
+                                    loan.allocate(
+                                        mem_info,
+                                        slot + loan_offset,
+                                        DataType::Float32.to_onnx(),
+                                        bytes,
+                                    )
+                                } {
+                                    Ok(pointer)
+                                        if !pointer.is_null()
+                                            && pointer.addr().is_multiple_of(
+                                                PairedRecurrentRouteV1::ALIGNMENT,
+                                            ) =>
+                                    {
+                                        if recurrent_ffn.is_some()
+                                            && let Err(error) = bind_recurrent_ffn_range(
+                                                &mut recurrent_ffn_ranges,
+                                                RecurrentFfnBacking::Loan(slot),
+                                                pointer.addr(),
+                                                bytes,
+                                            )
+                                        {
+                                            return fail_status(&error);
+                                        }
+                                        addresses.push(pointer);
+                                        replay_scratch_requests += 1;
+                                    }
+                                    Ok(_) => {
+                                        return fail_status(
+                                            "Compute: paired recurrent workspace allocation violates its compiled alignment",
+                                        );
+                                    }
+                                    Err(error) => return fail_status(&error),
+                                }
+                            }
+                            let mut views = std::array::from_fn(|slot| PairedRecurrentLoan {
+                                slot,
+                                submission: binding,
+                                tensor: TensorMut::new(
+                                    DevicePtrMut(addresses[slot].cast()),
+                                    DataType::Float32,
+                                    &shapes[slot],
+                                    &strides[slot],
+                                    kernel_inputs[0].device,
+                                ),
+                            });
+                            unsafe {
+                                kernel.record_paired_recurrent(
+                                    recording,
+                                    binding,
+                                    &kernel_inputs,
+                                    all_output_views,
+                                    &mut views,
+                                )
+                            }
+                        } else {
+                            unsafe { kernel.record(recording, &kernel_inputs, all_output_views) }
+                        }
                     } else {
                         let plans = match exported.workspace_plan_cache(node_idx) {
                             Some(plans) => plans,
@@ -4391,9 +4759,14 @@ unsafe extern "C" fn compute_execute(
         if status.is_null()
             && let Some(recording) = device_recording.as_deref_mut()
         {
-            if replay_scratch.is_some()
-                && exported.replay_scratch_count() != Some(replay_scratch_requests)
-            {
+            let expected_scratch = if recurrent_ffn.is_some() {
+                Some(PairedRecurrentRouteV1::RANGES + RecurrentFfnRouteV1::ROUTED)
+            } else if paired_route.is_some() {
+                Some(PairedRecurrentRouteV1::RANGES)
+            } else {
+                exported.replay_scratch_count()
+            };
+            if replay_scratch.is_some() && expected_scratch != Some(replay_scratch_requests) {
                 return fail_status(
                     "Compute: retained recording did not acquire the complete compiled scratch route; do not enqueue the incomplete graph",
                 );

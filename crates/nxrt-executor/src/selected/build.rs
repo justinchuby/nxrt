@@ -1827,7 +1827,7 @@ impl Executor {
             let node = graph.node(nid);
             // EPContext nodes are pre-compiled: they bypass placement and were
             // already restored through their owning EP by the session's
-            // consume path (§55.3). They must never be resolved as ordinary
+            // consume path. They must never be resolved as ordinary
             // kernels — the CPU EP has no `EPContext` kernel — so skip them
             // here.
             if nxrt_loader::is_ep_context_op(&node.op_type, node.domain()) {
@@ -3134,7 +3134,7 @@ impl Executor {
             .is_some_and(|policy| policy.decode_freeze_safe_mask)
     }
 
-    /// The compiled graph, retained for the §55.4 EPContext dump path: the
+    /// The compiled graph, retained for the EPContext dump path: the
     /// exporter needs the (post-optimize) graph to serialise a `*_ctx.onnx`
     /// context-cache model with compiled partitions spliced out.
     pub fn graph(&self) -> &Graph {
@@ -3187,7 +3187,7 @@ impl Executor {
     }
 
     /// Warmup: re-touch the shape-keyed cache for the compiled plan so the first
-    /// real `run` sees only cache hits (§11.3). Only meaningful for fully-static
+    /// real `run` sees only cache hits. Only meaningful for fully-static
     /// graphs, whose plan shapes are known at build; symbolic graphs cannot be
     /// pre-compiled without a concrete shape and warm up on their first `run`.
     pub fn warmup(&mut self) -> Result<()> {

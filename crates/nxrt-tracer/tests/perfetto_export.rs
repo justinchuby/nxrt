@@ -1,4 +1,4 @@
-//! Integration test for Perfetto protobuf export (§48.7). Compiled only with
+//! Integration test for Perfetto protobuf export. Compiled only with
 //! the `perfetto` feature.
 //!
 //! Validates that the exporter produces **non-empty, valid** `Trace` protobuf

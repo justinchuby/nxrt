@@ -1,8 +1,8 @@
-//! Extensible model checker / validator (ONNX_RS §8).
+//! Extensible model checker / validator.
 //!
-//! The architecture mirrors §8.1: a [`ValidationRule`] trait, a [`Severity`] /
+//! The architecture is: a [`ValidationRule`] trait, a [`Severity`] /
 //! [`Violation`] model, and an [`OnnxChecker`] registry that runs an ordered set
-//! of rules and can be extended with custom ones (§8.3). The built-in rules
+//! of rules and can be extended with custom ones. The built-in rules
 //! include schema-driven node conformance (see [`rules`]).
 //!
 //! Note: the runtime [`nxrt_loader`] already rejects many malformed
@@ -25,7 +25,7 @@ pub use rules::{
 use crate::model::Model;
 use crate::schema::SchemaRegistry;
 
-/// Severity of a [`Violation`] (ONNX_RS §8.1).
+/// Severity of a [`Violation`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
     /// Model is invalid per the ONNX spec.
@@ -36,7 +36,7 @@ pub enum Severity {
     Info,
 }
 
-/// Where a [`Violation`] was found (ONNX_RS §8.1).
+/// Where a [`Violation`] was found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ViolationLocation {
     /// The model as a whole.
@@ -93,7 +93,7 @@ impl Default for ValidationContext {
     }
 }
 
-/// A rule that checks one aspect of a model (ONNX_RS §8.1).
+/// A rule that checks one aspect of a model.
 pub trait ValidationRule: Send + Sync {
     /// Unique identifier for enable/disable (e.g. `"ir.opset_import_present"`).
     fn id(&self) -> &str;
@@ -105,7 +105,7 @@ pub trait ValidationRule: Send + Sync {
     fn check(&self, model: &Model, ctx: &ValidationContext) -> Vec<Violation>;
 }
 
-/// The outcome of running a checker (ONNX_RS §8.2).
+/// The outcome of running a checker.
 #[derive(Clone, Debug, Default)]
 pub struct ValidationResult {
     /// All violations found, in rule order.
@@ -123,11 +123,11 @@ impl ValidationResult {
     }
 }
 
-/// The standard, extensible checker (ONNX_RS §8.2).
+/// The standard, extensible checker.
 ///
 /// Construct with [`OnnxChecker::new`] for the built-in rule set, or
 /// [`OnnxChecker::empty`] to build a custom set from scratch. Add organisation-
-/// specific rules with [`OnnxChecker::add_rule`] (§8.3) and turn individual
+/// specific rules with [`OnnxChecker::add_rule`] and turn individual
 /// rules off with [`OnnxChecker::disable_rule`].
 pub struct OnnxChecker {
     rules: Vec<Box<dyn ValidationRule>>,
@@ -175,7 +175,7 @@ impl OnnxChecker {
         checker
     }
 
-    /// Register a custom rule (ONNX_RS §8.3).
+    /// Register a custom rule.
     pub fn add_rule<R: ValidationRule + 'static>(&mut self, rule: R) {
         self.rules.push(Box::new(rule));
     }

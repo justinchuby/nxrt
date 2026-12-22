@@ -1369,8 +1369,7 @@ fn sdpa_f32_simd_impl<const WINDOWED: bool>(
 /// `kv_seq > 8192` already costs at least `8192 * (head_size + v_head_size)`
 /// MACs, so one allocation is a rounding error against it. Retention only ever
 /// mattered for the many-short-rows case, which is prefill, and prefill
-/// `kv_seq` is under the cap on every production shape measured in
-/// `docs/benchmarks/2026-08-22-sdpa-fanout.md`.
+/// `kv_seq` is under the cap on every production shape measured.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
 const MAX_RETAINED_ROW_SCORES: usize = 8192;
 

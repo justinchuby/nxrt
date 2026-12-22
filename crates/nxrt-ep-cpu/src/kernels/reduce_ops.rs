@@ -1,6 +1,6 @@
 //! Additional CPU reduction kernels: `ReduceSum`, `ReduceMax`, `ReduceMin`,
 //! `ReduceProd`, `ReduceSumSquare`, `ReduceL1`, `ReduceL2`, `ReduceLogSum`, and
-//! `ReduceLogSumExp` (`docs/architecture/ORT2.md` §4.4).
+//! `ReduceLogSumExp`.
 //!
 //! These complement [`reduce::ReduceMeanKernel`](super::reduce) and share its
 //! reduce-walk structure, but add support for the **modern input signature**:
@@ -1525,6 +1525,18 @@ enum ReduceOp {
 }
 
 impl ReduceOp {
+    /// The storage-width integer reduction with the same semantics, if any.
+    fn as_integer(self) -> Option<super::integer_reduce::IntegerReduce> {
+        use super::integer_reduce::IntegerReduce;
+        match self {
+            ReduceOp::Sum => Some(IntegerReduce::Sum),
+            ReduceOp::Prod => Some(IntegerReduce::Prod),
+            ReduceOp::Max => Some(IntegerReduce::Max),
+            ReduceOp::Min => Some(IntegerReduce::Min),
+            _ => None,
+        }
+    }
+
     fn as_contiguous(self) -> ContiguousReduceOp {
         match self {
             ReduceOp::Sum => ContiguousReduceOp::Sum,
@@ -1650,13 +1662,18 @@ impl Kernel for ReduceKernel {
         if matches!(self.op, ReduceOp::Max | ReduceOp::Min) && inputs[0].dtype == DataType::Bool {
             return self.execute_bool(inputs, &mut outputs[0]);
         }
-        if matches!(inputs[0].dtype, DataType::Int64 | DataType::Int32)
-            && matches!(
-                self.op,
-                ReduceOp::Sum | ReduceOp::Max | ReduceOp::Min | ReduceOp::Prod
-            )
+        if super::integer_reduce::is_integer(inputs[0].dtype)
+            && let Some(op) = self.op.as_integer()
         {
-            return self.execute_integer(inputs, &mut outputs[0]);
+            let reduce = self.resolve_axes(inputs, inputs[0].shape.len())?;
+            let _ = self.keepdims;
+            return super::integer_reduce::execute(
+                self.op.name(),
+                op,
+                &inputs[0],
+                &reduce,
+                &mut outputs[0],
+            );
         }
         if inputs[0].dtype == DataType::Float64 {
             return self.execute_f64(inputs, &mut outputs[0]);
@@ -1945,117 +1962,6 @@ impl ReduceKernel {
             }
         }
         Ok(reduce)
-    }
-
-    /// Reduce an integer tensor without leaving the integer domain.
-    ///
-    /// The general path widens to `f32`, which silently rounds any magnitude
-    /// past 2^24 and rejects integer dtypes outright. ONNX defines
-    /// `ReduceSum`/`ReduceMax`/`ReduceMin`/`ReduceProd` over the integer types,
-    /// and callers use them on things like token counts and patch grid extents
-    /// where an off-by-rounding answer is worse than no answer.
-    ///
-    /// Accumulation happens in `i64` regardless of the input width; the result
-    /// is narrowed to whatever the output view declares.
-    fn execute_integer(&self, inputs: &[TensorView], output: &mut TensorMut) -> Result<()> {
-        let in_shape = inputs[0].shape;
-        let rank = in_shape.len();
-        let reduce = self.resolve_axes(inputs, rank)?;
-        let kept_shape = (0..rank)
-            .filter(|&axis| !reduce[axis])
-            .map(|axis| in_shape[axis])
-            .collect::<Vec<_>>();
-        let in_len = nxrt_ir::checked_numel(in_shape).ok_or_else(|| {
-            EpError::KernelFailed(format!(
-                "{}: input shape {in_shape:?} overflows element count; reduce tensor dimensions",
-                self.op.name()
-            ))
-        })?;
-        let kept = nxrt_ir::checked_numel(&kept_shape).ok_or_else(|| {
-            EpError::KernelFailed(format!(
-                "{}: output shape {kept_shape:?} overflows element count; reduce tensor dimensions",
-                self.op.name()
-            ))
-        })?;
-        if !matches!(output.dtype, DataType::Int64 | DataType::Int32) {
-            return Err(EpError::KernelFailed(format!(
-                "{}: integer reduction output must be Int64 or Int32, got {:?}",
-                self.op.name(),
-                output.dtype
-            )));
-        }
-        if kept == 0 {
-            let _ = self.keepdims;
-            inputs[0].validate().map_err(|e| {
-                EpError::KernelFailed(format!("{}: invalid X view: {e}", self.op.name()))
-            })?;
-            if !inputs[0].device.is_host_accessible() {
-                return Err(EpError::KernelFailed(format!(
-                    "{}: X on {:?} is not Host-accessible",
-                    self.op.name(),
-                    inputs[0].device
-                )));
-            }
-            return write_dense_bytes(output, &[]);
-        }
-        let x = to_dense_i64(&inputs[0])?;
-        let in_strides = compute_contiguous_strides(in_shape)?;
-        let kept_strides = compute_contiguous_strides(&kept_shape)?;
-        let seed = match self.op {
-            ReduceOp::Sum => 0,
-            ReduceOp::Prod => 1,
-            ReduceOp::Max => i64::MIN,
-            ReduceOp::Min => i64::MAX,
-            _ => unreachable!("integer reduction is only valid for Sum/Max/Min/Prod"),
-        };
-        let mut acc = vec![seed; kept];
-        if in_len > 0 {
-            let mut index = vec![0; rank];
-            loop {
-                let mut input_offset = 0;
-                let mut output_offset = 0;
-                let mut kept_axis = 0;
-                for axis in 0..rank {
-                    input_offset += in_strides[axis] as usize * index[axis];
-                    if !reduce[axis] {
-                        output_offset += kept_strides[kept_axis] as usize * index[axis];
-                        kept_axis += 1;
-                    }
-                }
-                let value = x[input_offset];
-                let slot = &mut acc[output_offset];
-                *slot = match self.op {
-                    ReduceOp::Sum => slot.wrapping_add(value),
-                    ReduceOp::Prod => slot.wrapping_mul(value),
-                    ReduceOp::Max => (*slot).max(value),
-                    ReduceOp::Min => (*slot).min(value),
-                    _ => unreachable!("integer reduction is only valid for Sum/Max/Min/Prod"),
-                };
-                if !next_index(in_shape, &mut index) {
-                    break;
-                }
-            }
-        }
-        let _ = self.keepdims;
-        let bytes = match output.dtype {
-            DataType::Int64 => acc
-                .iter()
-                .take(kept)
-                .flat_map(|value| value.to_le_bytes())
-                .collect::<Vec<_>>(),
-            DataType::Int32 => acc
-                .iter()
-                .take(kept)
-                .flat_map(|value| (*value as i32).to_le_bytes())
-                .collect::<Vec<_>>(),
-            other => {
-                return Err(EpError::KernelFailed(format!(
-                    "{}: integer reduction output must be Int64 or Int32, got {other:?}",
-                    self.op.name()
-                )));
-            }
-        };
-        write_dense_bytes(output, &bytes)
     }
 
     fn execute_bool(&self, inputs: &[TensorView], output: &mut TensorMut) -> Result<()> {
@@ -2966,7 +2872,8 @@ mod tests {
         .execute(&[empty_i64.view()], &mut [wrong_f32.view_mut()])
         .unwrap_err();
         assert!(
-            err.to_string().contains("Int64 or Int32"),
+            err.to_string()
+                .contains("must equal integer input dtype Int64"),
             "empty integer reduction must reject Float32 output: {err}"
         );
     }

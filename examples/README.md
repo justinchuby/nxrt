@@ -1,5 +1,10 @@
 # Examples
 
+## Mobius Rust authoring
+
+[`mobius-authoring/`](mobius-authoring/) contains two registry-only authoring
+crates and an independent Native CPU reader for portable ONNX output.
+
 ## Omnimodal World Model Studio
 
 [`world-model/index.html`](world-model/index.html) is a self-contained browser

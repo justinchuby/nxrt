@@ -1,5 +1,5 @@
 //! Session → node affinity table with optional JSON persistence and migration
-//! accounting (see `docs/architecture/DESIGN.md` §34.4 and §34.6).
+//! accounting.
 //!
 //! Pure and unit-testable: no async, no I/O beyond explicit `save`/`load`.
 
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::node::NodeId;
 
 /// Session → node affinity table. Keeps a running log of migration events for
-/// observability (§34.12 metrics feed off this).
+/// observability (metrics feed off this).
 #[derive(Debug, Clone, Default)]
 pub struct SessionMap {
     map: HashMap<String, NodeId>,
@@ -33,7 +33,7 @@ pub struct MigrationEvent {
     pub reprefill_tokens: u64,
 }
 
-/// Why a session migrated off its affinity node (§34.6).
+/// Why a session migrated off its affinity node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MigrationReason {
@@ -111,7 +111,7 @@ impl SessionMap {
         &self.migrations
     }
 
-    /// Number of pinned sessions (exposed for the §34.12 metric).
+    /// Number of pinned sessions (exposed as a metric).
     pub fn len(&self) -> usize {
         self.map.len()
     }

@@ -1,4 +1,4 @@
-//! User-facing resource ceilings for the scheduler (DESIGN.md §26.11).
+//! User-facing resource ceilings for the scheduler.
 //!
 //! The governor resolves vendor-neutral capacity limits and derives the hot-tier
 //! KV budget consumed by [`ByteBudget`]. Engine-owned eviction/offload is not
@@ -340,7 +340,7 @@ pub struct ResolvedLimits {
     pub disk_spill_bytes: Option<u64>,
 }
 
-/// Engine eviction tiers, in the order required by DESIGN.md §26.11.2.
+/// Engine eviction tiers, in the required order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvictionTier {
     BackgroundKv,
@@ -508,7 +508,7 @@ pub enum ResourceError {
         reason: String,
     },
 
-    // ── Ticketed non-blocking pressure protocol (HostGovernor, §5.3.1) ──
+    // ── Ticketed non-blocking pressure protocol (HostGovernor) ─────────
     #[error(
         "host page request is invalid: {reason}; request a non-zero extent no larger than the \
          reclaimable host budget"

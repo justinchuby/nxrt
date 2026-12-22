@@ -669,7 +669,7 @@ impl EngineResourceGovernor {
         // ONNX external-data blob), so the KV budget is derived from what is
         // actually left rather than from the whole ceiling.
         //
-        // TODO(RULES.md #2, §26.11.4): the remaining reservations still read
+        // TODO(RULES.md #2): the remaining reservations still read
         // zero — activations and runtime overhead need runtime instrumentation,
         // and device capacity needs a vendor-neutral EP-backed query to replace
         // the provisional constants below.
@@ -1076,7 +1076,7 @@ impl EngineResourceGovernor {
         if !self.allow_runtime_override {
             return Err(EngineGovernorError::RuntimeOverrideDisabled);
         }
-        // TODO(§26.11.2): execute the returned priority/offload/eviction order
+        // TODO: execute the returned priority/offload/eviction order
         // across live engine sessions when the outcome reports an overage.
         let outcome = self.inner.set_vram_limit(limit)?;
         let authority = self.memory.device_authority();

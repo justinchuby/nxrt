@@ -137,6 +137,26 @@ config_setting(
 )
 
 rust_test(
+    name = "nxrt-mobius-model-assembly",
+    size = "small",
+    srcs = [
+        "crates/nxrt-mobius/tests/model_assembly.rs",
+        "crates/nxrt-mobius/tests/support/stateless_linear.rs",
+    ],
+    crate_root = "crates/nxrt-mobius/tests/model_assembly.rs",
+    edition = "2024",
+    deps = [
+        ":nxrt-ir",
+        ":nxrt-loader",
+        ":nxrt-metadata",
+        ":nxrt-mobius",
+        ":nxrt-session",
+        "@crates//:serde_json",
+        "@crates//:tempfile",
+    ],
+)
+
+rust_test(
     name = "nxrt-cli-prompt-harness",
     size = "small",
     srcs = ["crates/nxrt-cli/tests/prompt_e2e.rs"],

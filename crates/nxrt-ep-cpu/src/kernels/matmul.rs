@@ -1,11 +1,9 @@
 //! `MatMul`: numpy-style matrix multiplication for floating-point tensors,
-//! including batched and broadcast leading dimensions and 1-D vector operands
-//! (`docs/architecture/ORT2.md` §4.4).
+//! including batched and broadcast leading dimensions and 1-D vector operands.
 //!
 //! ## Perf seam (Phase-1.5)
 //!
-//! The 2-D tile GEMM ([`gemm_with_backend`]) consumes an explicitly resolved [`CpuBackend`]
-//! (`docs/architecture/ORT2.md` §25.2):
+//! The 2-D tile GEMM ([`gemm_with_backend`]) consumes an explicitly resolved [`CpuBackend`]:
 //!
 //! * **Generic** (default fallback, always compiled, offline): a blocked,
 //!   register-tiled, rayon-parallelized pure-Rust f32 GEMM ([`gemm_generic`]).
@@ -20,6 +18,8 @@
 //! backend-agnostic; only the inner 2-D tile GEMM changes. The session also
 //! marks graph-initializer inputs so this kernel can safely prepack constants.
 
+#[path = "integer_projection.rs"]
+pub(crate) mod integer;
 #[path = "wide_projection.rs"]
 pub(crate) mod wide;
 
@@ -2666,6 +2666,8 @@ impl Kernel for MatMulKernel {
         check_arity("MatMul", inputs, outputs, 2, 2, 1)?;
         let requirement = if wide::required(inputs, outputs) {
             wide::workspace(inputs, outputs, true)?
+        } else if integer::required(inputs, outputs) {
+            integer::workspace(inputs, outputs)?
         } else {
             let geom = matmul_geometry(&inputs[0], &inputs[1])?;
             self.result_plan(inputs, outputs, &geom, self.backend)?
@@ -2878,6 +2880,8 @@ impl MatMulKernel {
         check_arity("MatMul", inputs, outputs, 2, 2, 1)?;
         let requirement = if wide::required(inputs, outputs) {
             wide::workspace(inputs, outputs, true)?
+        } else if integer::required(inputs, outputs) {
+            integer::workspace(inputs, outputs)?
         } else {
             let geom = matmul_geometry(&inputs[0], &inputs[1])?;
             self.result_plan(inputs, outputs, &geom, backend)?
@@ -2916,6 +2920,9 @@ impl MatMulKernel {
         if super::matmul::wide::required(inputs, outputs) {
             return super::matmul::wide::matmul("MatMul", inputs, outputs, false, workspace)
                 .map(|_| None);
+        }
+        if integer::required(inputs, outputs) {
+            return integer::matmul(inputs, outputs, workspace).map(|_| None);
         }
 
         // F64 consumed the original views above; the resolved backend only
@@ -3101,7 +3108,6 @@ impl MatMulKernel {
         // strip) plus the widening work and a fork/join over strips that one
         // row of A cannot amortise. So there is nothing to retune: a
         // decode-specialised GEBP that skips packing B is this GEMV.
-        // `docs/benchmarks/2026-08-21-half-decode-gebp-retired.md` has the matrix.
         //
         // A *batched* `m == 1` half MatMul still reaches the GEBP through
         // `try_matmul_half_into`, because the batch guard below keeps it off this
@@ -3545,8 +3551,7 @@ fn bnns_half_dense_into(
 /// `m == 1` is *not* settled by it. A non-batched half decode never arrives
 /// here at all -- the GEMV in `try_matmul` takes it at every weight, because
 /// the panel this kernel packs is reused across rows of `A` and at `m == 1`
-/// there is one row (`docs/benchmarks/2026-08-21-half-decode-gebp-retired.md`;
-/// the handover this doc used to cite was measured a 1.3x-5.0x loss at 8
+/// there is one row (the handover this doc used to cite was measured a 1.3x-5.0x loss at 8
 /// threads). What still arrives at `m == 1` is a *batched* half MatMul, which
 /// the GEMV declines and whose only other destination is the row-blocked
 /// GEMM -- so this gate keeps accepting it.
@@ -7164,6 +7169,44 @@ mod tests {
     }
 
     #[test]
+    fn float_matmul_handles_zero_sized_dimensions_for_every_float_type() {
+        for dtype in [
+            DataType::Float32,
+            DataType::Float64,
+            DataType::Float16,
+            DataType::BFloat16,
+        ] {
+            for (a_shape, b_shape, y_shape) in [
+                // K = 0: every output element is an empty sum and must be +0.
+                (vec![2, 3, 0], vec![0, 4], vec![2, 3, 4]),
+                (vec![0], vec![0], vec![]),
+                (vec![0], vec![0, 5], vec![5]),
+                (vec![0, 3], vec![3, 4], vec![0, 4]),
+                (vec![2, 3], vec![3, 0], vec![2, 0]),
+                (vec![0, 2, 3], vec![3, 4], vec![0, 2, 4]),
+            ] {
+                let operand = |shape: &[usize]| {
+                    let mut owned = Owned::zeros(dtype, shape);
+                    owned.bytes.iter_mut().for_each(|byte| *byte = 0x3c);
+                    owned
+                };
+                let (a, b) = (operand(&a_shape), operand(&b_shape));
+                let mut out = Owned::zeros(dtype, &y_shape);
+                // All-ones bytes are NaN in every float type: unwritten fails.
+                out.bytes.iter_mut().for_each(|byte| *byte = 0xff);
+                MatMulKernel::default()
+                    .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
+                    .unwrap_or_else(|e| panic!("{dtype:?} {a_shape:?}x{b_shape:?}: {e}"));
+                assert!(
+                    out.bytes.iter().all(|&byte| byte == 0),
+                    "{dtype:?} {a_shape:?} x {b_shape:?}: {:?}",
+                    out.bytes
+                );
+            }
+        }
+    }
+
+    #[test]
     fn matmul_2x3_times_3x2() {
         // A = [[1,2,3],[4,5,6]], B = [[7,8],[9,10],[11,12]]
         // C = [[58,64],[139,154]]
@@ -8102,17 +8145,6 @@ mod tests {
     }
 
     #[test]
-    fn matmul_rejects_integer_dtype_with_rule1() {
-        let a = Owned::i32(&[2, 2], &[1, 2, 3, 4]);
-        let b = Owned::i32(&[2, 2], &[1, 0, 0, 1]);
-        let mut out = Owned::zeros(nxrt_ir::DataType::Int32, &[2, 2]);
-        let err = MatMulKernel::default()
-            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
-            .unwrap_err();
-        assert!(format!("{err}").contains("WHAT"));
-    }
-
-    #[test]
     fn unresolved_nt_keeps_the_portable_nn_backend_available() {
         assert!(NtGemm::resolve(CpuBackend::Generic).is_none());
         let mut result = [0.; 4];
@@ -8524,8 +8556,6 @@ mod tests {
     /// mechanism is not tuning: the GEBP earns its packing by reusing a `B`
     /// panel across rows of `A`, and at `m == 1` `m_panels` is 1, so every
     /// panel is consumed once and none of the packing is repaid.
-    /// `docs/benchmarks/2026-08-21-half-decode-gebp-retired.md` has the
-    /// matrix.
     ///
     /// Asserted by *execution* rather than by asking a predicate, because the
     /// predicate is what was deleted. The counter is incremented by the GEMV
@@ -8713,8 +8743,7 @@ mod tests {
     /// 1024x1024 is the smallest weight the prefill GEBP accepts, and this
     /// assertion has now been inverted twice: first to the GEBP on a 32-thread
     /// interleaved measurement, then back to the GEMV when the same production
-    /// harness was run at 8 threads and across `k`
-    /// (`docs/benchmarks/2026-08-21-half-decode-gebp-retired.md`). The second
+    /// harness was run at 8 threads and across `k`. The second
     /// inversion is the durable one -- it has a mechanism behind it rather
     /// than a ratio: the GEBP's packing is repaid by reuse across rows of `A`,
     /// and `m == 1` has one row.

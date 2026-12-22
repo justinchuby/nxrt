@@ -14,7 +14,7 @@ use std::{collections::BTreeMap, path::Path};
 mod oracle {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/support/gguf_decoder_oracle.rs"
+        "/../onnx-gguf-importer/tests/support/gguf_decoder_oracle.rs"
     ));
 }
 

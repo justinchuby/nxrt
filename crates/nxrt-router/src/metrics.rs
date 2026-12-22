@@ -1,4 +1,4 @@
-//! Prometheus metrics for the router (see `docs/architecture/DESIGN.md` §34.12).
+//! Prometheus metrics for the router.
 //!
 //! Following the inference server's convention, metrics are a hand-rolled
 //! atomic/`Mutex` registry rendered to Prometheus text exposition — the repo
@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use crate::router::{Router, RoutingDecision};
 use crate::session_map::MigrationReason;
 
-/// Stringly label for a [`RoutingDecision`] (the §34.12 `decision` label).
+/// Stringly label for a [`RoutingDecision`] (the `decision` label).
 pub fn decision_label(decision: RoutingDecision) -> &'static str {
     match decision {
         RoutingDecision::Affinity => "affinity",
@@ -57,7 +57,7 @@ impl Metrics {
     }
 
     /// Render the full Prometheus exposition. Reads the live router snapshot for
-    /// the derived counters/gauges (§34.12). The caller passes an already-locked
+    /// the derived counters/gauges. The caller passes an already-locked
     /// `&Router` so metrics never take the router lock themselves.
     pub fn encode(&self, router: &Router) -> String {
         let mut out = String::with_capacity(2048);

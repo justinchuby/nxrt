@@ -89,7 +89,7 @@ impl ExpertLinear {
     pub fn with_bias(bank: Parameter, bias: Option<Parameter>) -> Result<Self> {
         Self::with_bias_and_scale(bank, bias, None)
     }
-    pub(crate) fn with_bias_and_scale(
+    pub fn with_bias_and_scale(
         bank: Parameter,
         bias: Option<Parameter>,
         scale: Option<Parameter>,
@@ -399,7 +399,7 @@ impl RoutedMlp {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn with_full_options(
+    pub fn with_full_options(
         router: Linear,
         gate_up: ExpertGateUp,
         down: ExpertLinear,

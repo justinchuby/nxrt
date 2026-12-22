@@ -281,7 +281,7 @@ pub struct SparseTensorData {
 /// A reference to initializer (weight) data.
 ///
 /// Small weights may be inlined; large weights are memory-mapped from an
-/// external file at load time (see `docs/architecture/ORT2.md` §12). The IR only stores the
+/// external file at load time. The IR only stores the
 /// *reference*; the loader/`nxrt-memory` crate performs the mmap.
 /// Metadata-only graph snapshots preserve initializer identity as `Unresolved`
 /// until their source owner supplies an inline payload or an external file range.

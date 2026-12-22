@@ -1,10 +1,14 @@
 //! Lowering for neural network, activation, pooling, padding, upsampling, and attention ATen ops
 //! (ported from `torch-onnx/_torchlib/ops/nn.py`, `neural.py`, and `residual.py`).
 
+use std::borrow::Cow;
+
 use nxrt_ir::{Attribute, DataType, ValueId};
+use nxrt_mobius::functional::{self, LinearOps, WeightOrientation};
+use nxrt_shape_inference::TypeInfo;
 
 use super::{DispatchOutcome, LoweringCtx};
-use crate::error::Result;
+use crate::{builder::IrBuilder, error::Result};
 
 pub fn supports(target: &str) -> bool {
     matches!(
@@ -341,22 +345,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
                 ))
             }
         }
-        "aten.linear.default" => {
-            let input = ctx.tensor_arg("input", 0)?;
-            let weight = ctx.tensor_arg("weight", 1)?;
-            let bias = ctx.opt_tensor_arg("bias", 2)?;
-            let dt = ctx.builder.dtype(input);
-            let w = ctx.builder.cast(weight, dt);
-            let mm = ctx.builder.gemm(input, w, None, 1.0, 1.0, false, true);
-            let out = match bias {
-                Some(b) => {
-                    let b = ctx.builder.cast(b, dt);
-                    ctx.builder.add(mm, b)
-                }
-                None => mm,
-            };
-            Ok(vec![out])
-        }
+        "aten.linear.default" => lower_linear(ctx).map(|out| vec![out]),
         "aten.avg_pool1d.default" | "aten.avg_pool2d.default" | "aten.avg_pool3d.default" => {
             let spatial = if target.contains("1d") {
                 1
@@ -789,6 +778,93 @@ fn native_attention_mask(
         return None;
     }
     Some(mask)
+}
+
+fn lower_linear(ctx: &mut LoweringCtx<'_, '_>) -> Result<ValueId> {
+    let input = ctx.tensor_arg("input", 0)?;
+    let weight = ctx.tensor_arg("weight", 1)?;
+    let bias = ctx.opt_tensor_arg("bias", 2)?;
+    for (name, value) in [("input", input), ("weight", weight)]
+        .into_iter()
+        .chain(bias.map(|bias| ("bias", bias)))
+    {
+        if ctx.builder.is_sequence(value) {
+            return Err(ctx.err(format!(
+                "Linear {name} is a tensor sequence; select a dense tensor before Linear"
+            )));
+        }
+    }
+    match ctx.builder.rank(weight) {
+        Some(2) => (),
+        Some(rank) => {
+            return Err(ctx.err(format!(
+                "Linear weight has rank {rank}, expected rank 2 [output, input]; export vector or batched projections as explicit matmul and bias operations"
+            )));
+        }
+        None => {
+            return Err(ctx.err(
+                "Linear weight rank is unknown; export rank-2 [output, input] weight metadata or decompose the source projection",
+            ));
+        }
+    }
+    let compute = ctx.builder.dtype(input);
+    let mut compute_operand = |name, value| {
+        let storage = ctx.builder.dtype(value);
+        match (storage, compute) {
+            (from, to) if from == to => Ok(value),
+            (
+                DataType::Float16 | DataType::BFloat16,
+                DataType::Float32 | DataType::Float64,
+            )
+            | (DataType::Float32, DataType::Float64) => Ok(ctx.builder.cast(value, compute)),
+            _ => Err(ctx.err(format!(
+                "Linear {name} has type {storage:?} but input computes in {compute:?}; export an explicit conversion or dequantization instead of relying on an implicit lossy cast"
+            ))),
+        }
+    };
+    let weight = compute_operand("weight", weight)?;
+    let bias = bias.map(|bias| compute_operand("bias", bias)).transpose()?;
+    functional::linear(
+        &mut TorchLinear(ctx.builder),
+        &input,
+        &weight,
+        bias.as_ref(),
+        WeightOrientation::OutputInput,
+    )
+    .map_err(|error| ctx.err(error.to_string()))
+}
+
+struct TorchLinear<'a, 'g>(&'a mut IrBuilder<'g>);
+
+impl LinearOps for TorchLinear<'_, '_> {
+    type Value = ValueId;
+
+    fn linear_type(&self, value: &ValueId) -> nxrt_mobius::Result<Option<Cow<'_, TypeInfo>>> {
+        self.0.graph.try_value(*value).ok_or_else(|| {
+            nxrt_mobius::MobiusError::InvalidArgument(format!(
+                "Linear value {value:?} is not bound in the current graph; resolve it in the active source scope"
+            ))
+        })?;
+        Ok(self.0.known_shape(*value).map(|shape| {
+            Cow::Owned(TypeInfo::new(
+                self.0.dtype(*value),
+                shape.iter().copied().map(Into::into).collect(),
+            ))
+        }))
+    }
+
+    fn linear_gemm(
+        &mut self,
+        input: &ValueId,
+        weight: &ValueId,
+        trans_b: bool,
+    ) -> nxrt_mobius::Result<ValueId> {
+        Ok(self.0.gemm(*input, *weight, None, 1.0, 1.0, false, trans_b))
+    }
+
+    fn linear_add(&mut self, projection: &ValueId, bias: &ValueId) -> nxrt_mobius::Result<ValueId> {
+        Ok(self.0.add(*projection, *bias))
+    }
 }
 
 fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {

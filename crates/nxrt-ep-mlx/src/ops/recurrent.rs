@@ -1,5 +1,5 @@
 //! Recurrent op handlers (ai.onnx opset-17+): RNN, GRU, LSTM. Faithful port of the C++
-//! `ops/recurrent.cc` (see docs/OP_ARCHITECTURE.md §5).
+//! `ops/recurrent.cc`.
 //!
 //! Shape-keyed unrolling: RNN/GRU/LSTM are SINGLE nodes carrying weight inputs W/R/(B)/(P) and a
 //! `hidden_size` attribute; the recurrence runs over the sequence axis of X ([S, B, I]). The concrete

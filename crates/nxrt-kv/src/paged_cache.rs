@@ -495,7 +495,7 @@ impl PagedKvCache {
 
     /// Sink-aware sliding window: retain a pinned prefix of attention-sink
     /// tokens *and* the most recent `window_size` tokens, evicting the pages in
-    /// between (StreamingLLM, DESIGN §40.4).
+    /// between (StreamingLLM).
     ///
     /// Sink retention is page-granular: the first `ceil(sink_tokens/page_size)`
     /// pages are pinned and never evicted. The retained set becomes the disjoint
@@ -505,7 +505,7 @@ impl PagedKvCache {
     ///
     /// The absolute positions of the two runs are discontinuous; RoPE models
     /// remain correct because each token's positional embedding derives from its
-    /// absolute position, not its buffer index (DESIGN §40.8). Feeding these
+    /// absolute position, not its buffer index. Feeding these
     /// discontinuous positions into a contiguous ORT past/present graph requires
     /// explicit `position_ids` support and is out of scope here — see the crate
     /// docs for the runtime boundary.

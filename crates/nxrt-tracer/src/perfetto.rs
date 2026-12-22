@@ -1,4 +1,4 @@
-//! Perfetto native protobuf export (§48.7 / §48.8.6), behind the `perfetto`
+//! Perfetto native protobuf export, behind the `perfetto`
 //! cargo feature.
 //!
 //! Perfetto ingests the standard `perfetto.protos.Trace` message. Rather than
@@ -23,8 +23,8 @@
 //!
 //! ## Deferred (not yet emitted)
 //!
-//! Counter tracks (§48.3 counters), flow events / arrows (§48.4), interned data
-//! (string/category interning for size), GPU kernel tracks (§49), and custom
+//! Counter tracks, flow events / arrows, interned data
+//! (string/category interning for size), GPU kernel tracks, and custom
 //! clock snapshots. These are additive and can be layered on without changing
 //! the covered subset. Chrome JSON export remains the fuller-fidelity path for
 //! `args`, which the `TrackEvent` subset here does not carry.

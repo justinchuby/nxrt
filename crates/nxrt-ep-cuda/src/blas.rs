@@ -1,4 +1,4 @@
-//! cuBLASLt GEMM plumbing for the CUDA EP (`docs/architecture/ORT2.md` §15.3).
+//! cuBLASLt GEMM plumbing for the CUDA EP.
 //!
 //! This module owns the single hardest correctness detail in the crate: the
 //! **row-major ONNX ↔ column-major cuBLAS** mapping. Everything about the
@@ -13,7 +13,7 @@
 //! Phase-1 bar is *"GPU MatMul matches the CPU reference"*, a silent ~1e-3
 //! relative error on the f32 path is a correctness regression, not an
 //! optimisation. So we drop to cudarc's `result`/`sys` layer (explicitly
-//! sanctioned by §15.2) and request full-precision `CUBLAS_COMPUTE_32F`. The
+//! sanctioned) and request full-precision `CUBLAS_COMPUTE_32F`. The
 //! safe layer's RAII structure is mirrored here so descriptors are always freed,
 //! even on the error path.
 //!

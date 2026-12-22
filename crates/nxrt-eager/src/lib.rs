@@ -1,6 +1,6 @@
 //! # `nxrt-eager`
 //!
-//! Eager (single-op) execution for the ORT 2.0 runtime (`docs/execution/EAGER.md`).
+//! Eager (single-op) execution for the ORT 2.0 runtime.
 //! Dispatch individual ONNX ops to execution-provider kernels **without building
 //! a graph** — a PyTorch-style experience with ONNX op semantics.
 //!
@@ -16,20 +16,20 @@
 //!   [`DataType`](nxrt_ir::DataType),
 //!   [`Attribute`](nxrt_ir::Attribute), …) from `nxrt-ir`.
 //!
-//! ## Phase-1 scope (`docs/execution/EAGER.md`)
+//! ## Phase-1 scope
 //!
 //! Implemented: [`EagerContext`], [`EagerContext::dispatch`] (single-op CPU
 //! dispatch), the [`DomainRegistry`](domain::DomainRegistry), opset resolution
 //! ([`opset`]), and the internal compiled-kernel cache.
 //!
 //! DEFERRED (each is flagged at its hook point):
-//! * PyO3 / Python bindings (§11), including the `Tensor` single→tensor /
-//!   multi→tuple sugar and `ops.*` typed wrappers (§4.1).
-//! * Subgraph ops `If`/`Loop`/`Scan` (§7).
-//! * The opset context-manager / `nxrt.device()` context (§5.3, §2.2).
+//! * PyO3 / Python bindings, including the `Tensor` single→tensor /
+//!   multi→tuple sugar and `ops.*` typed wrappers.
+//! * Subgraph ops `If`/`Loop`/`Scan`.
+//! * The opset context-manager / `nxrt.device()` context.
 //! * GPU/CUDA EP dispatch and implicit cross-device transfer.
-//! * Kernel-provided shape-inference fallback (§9.2).
-//! * DLPack / numpy interop (§3).
+//! * Kernel-provided shape-inference fallback.
+//! * DLPack / numpy interop.
 
 mod cache;
 mod dispatch;
@@ -54,11 +54,10 @@ pub use opset::{LATEST_ONNX_OPSET, resolve_opset};
 pub use tensor::Tensor;
 use workspace::SynchronousProvider;
 
-/// Default compiled-kernel cache capacity (`docs/execution/EAGER.md` §13: per-process LRU,
-/// 4096).
+/// Default compiled-kernel cache capacity (per-process LRU, 4096).
 const DEFAULT_CACHE_CAPACITY: usize = 4096;
 
-/// The process-wide eager execution context (`docs/execution/EAGER.md` §10.1).
+/// The process-wide eager execution context.
 ///
 /// Manages the available EPs, the domain registry, per-op shape inference, the
 /// compiled-kernel cache, and the default device. It is thread-safe via internal
@@ -72,28 +71,27 @@ pub struct EagerContext {
     pub(crate) cache: Mutex<KernelCache>,
     /// Domain registry (standard + custom).
     pub(crate) domains: RwLock<DomainRegistry>,
-    /// Per-op output shape/dtype inference (§9).
+    /// Per-op output shape/dtype inference.
     pub(crate) inference: InferenceRegistry,
-    /// Default device for ops with no inputs (`docs/execution/EAGER.md` §4.3 case 3).
+    /// Default device for ops with no inputs.
     pub(crate) default_device: DeviceId,
 }
 
-/// Auto-detect the available execution providers (`docs/execution/EAGER.md` §10.1
-/// `detect_available_eps`).
+/// Auto-detect the available execution providers.
 ///
 /// Phase-1 registers the synchronous CPU provider. Registration carries the
 /// completion witness once; dispatch never infers it from a provider/device name.
 /// Future asynchronous registration needs an explicit workspace completion and
 /// retirement contract before it may enter this execution path.
 fn detect_available_eps() -> Result<Vec<SynchronousProvider>> {
-    // DEFERRED (EAGER.md §4.3 / §2.2): GPU/CUDA EP discovery + auto-transfer.
+    // DEFERRED: GPU/CUDA EP discovery + auto-transfer.
     let mut cpu = CpuExecutionProvider::new()?;
     cpu.initialize(&EpConfig::default())?;
     Ok(vec![SynchronousProvider::cpu(cpu)])
 }
 
 impl EagerContext {
-    /// Initialize a context with auto-detected devices (`docs/execution/EAGER.md` §10.1).
+    /// Initialize a context with auto-detected devices.
     pub fn new() -> Result<Self> {
         let eps = detect_available_eps()?;
         let default_device = eps
@@ -109,13 +107,12 @@ impl EagerContext {
         })
     }
 
-    /// The default device for input-less ops (`docs/execution/EAGER.md` §4.3).
+    /// The default device for input-less ops.
     pub fn default_device(&self) -> DeviceId {
         self.default_device
     }
 
-    /// Register (or update) a custom domain's default opset (`docs/execution/EAGER.md`
-    /// §6.1 `register_domain`).
+    /// Register (or update) a custom domain's default opset.
     pub fn register_domain(&self, domain: &str, default_opset: u64) {
         self.domains
             .write()
@@ -123,8 +120,7 @@ impl EagerContext {
             .register(domain, default_opset);
     }
 
-    /// All registered domains and their default opsets (`docs/execution/EAGER.md` §6.1
-    /// `domains()`).
+    /// All registered domains and their default opsets.
     pub fn domains(&self) -> Vec<(String, u64)> {
         self.domains
             .read()
@@ -141,7 +137,7 @@ impl EagerContext {
     }
 
     /// Resolve the single target device from `inputs`; mixed devices are an
-    /// error (`docs/execution/EAGER.md` §1.6 / §4.3, Design Decision).
+    /// error.
     pub(crate) fn resolve_device(&self, inputs: &[&Tensor]) -> Result<DeviceId> {
         let devices: Vec<DeviceId> = inputs.iter().map(|t| t.device()).collect();
         resolve_device_from_ids(&devices, self.default_device)
@@ -155,7 +151,7 @@ impl EagerContext {
     }
 }
 
-/// Resolve a single device from a list of input devices (`docs/execution/EAGER.md` §4.3):
+/// Resolve a single device from a list of input devices:
 /// no inputs → `default`; all on one device → that device; otherwise a
 /// [`EagerError::MixedDeviceInputs`] error.
 ///
@@ -180,8 +176,7 @@ pub(crate) fn resolve_device_from_ids(devices: &[DeviceId], default: DeviceId) -
 
 static GLOBAL_CONTEXT: OnceLock<EagerContext> = OnceLock::new();
 
-/// Get or lazily initialize the process-global eager context (`docs/execution/EAGER.md`
-/// §10.2).
+/// Get or lazily initialize the process-global eager context.
 pub fn global_context() -> &'static EagerContext {
     GLOBAL_CONTEXT.get_or_init(|| EagerContext::new().expect("failed to initialize eager context"))
 }
@@ -232,7 +227,7 @@ mod tests {
     fn resolve_device_mixed_is_error() {
         // Fabricated CPU + CUDA device ids exercise the mixed-device guard even
         // though only a CPU EP exists (a real cross-device tensor is infeasible
-        // CPU-only), per docs/execution/EAGER.md §1.6.
+        // CPU-only).
         use nxrt_ir::DeviceType;
         let cpu = DeviceId::cpu();
         let cuda = DeviceId::new(DeviceType::Cuda, 0);

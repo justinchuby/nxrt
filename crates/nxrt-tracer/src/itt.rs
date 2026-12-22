@@ -1,4 +1,4 @@
-//! Intel ITT (VTune / Inspector) collector (§48.8.2), behind the `itt` cargo
+//! Intel ITT (VTune / Inspector) collector, behind the `itt` cargo
 //! feature.
 //!
 //! This bridges the crate's [`TraceEvent`](crate::TraceEvent)s into Intel
@@ -9,7 +9,7 @@
 //! microarchitectural analysis those tools capture. When nothing is attached,
 //! every ITT call resolves to the static `ittnotify` stub and does nothing, so
 //! the collector is **inert and allocation-light**, never a crash or a slowdown
-//! (§48.8.10 "provider unavailable → graceful skip").
+//! ("provider unavailable → graceful skip").
 //!
 //! ## Binding path: the safe `ittapi` crate (no `unsafe` here)
 //!
@@ -43,7 +43,7 @@
 //! Callers that want ITT tasks with true VTune durations should emit `Begin`/
 //! `End` pairs around the live work.
 //!
-//! ## Note on the §48.8.2 sketch
+//! ## Note on the design sketch
 //!
 //! The design sketch shows a `DashMap<String, StringHandle>` string-handle cache
 //! and an `ittapi::marker` call. Neither maps onto `ittapi` 0.5: its
@@ -82,7 +82,7 @@ const ITT_COLLECTOR_ENV_VARS: [&str; 2] = ["INTEL_LIBITTNOTIFY64", "INTEL_LIBITT
 /// is attached to this process.
 ///
 /// This is what the [`IttFactory`] checks to decide between producing a live
-/// collector and gracefully skipping (`Ok(None)`, §48.8.4). The check is the
+/// collector and gracefully skipping (`Ok(None)`). The check is the
 /// presence of the collector's `INTEL_LIBITTNOTIFY{64,32}` environment variable,
 /// which is how an ITT collector injects itself — the same signal `ittnotify`
 /// itself uses to switch from stubs to the real implementation.
@@ -135,7 +135,7 @@ thread_local! {
     static TASK_STACK: RefCell<Vec<Task<'static>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A [`TraceCollector`] that bridges events into Intel ITT annotations (§48.8.2).
+/// A [`TraceCollector`] that bridges events into Intel ITT annotations.
 ///
 /// Construct one with [`IttCollector::new`]; it is always safe to build and use,
 /// whether or not an ITT collector is attached (see the [module docs](crate::itt)
@@ -218,13 +218,13 @@ impl TraceCollector for IttCollector {
     }
 }
 
-/// A graceful factory for [`IttCollector`] (§48.8.4).
+/// A graceful factory for [`IttCollector`].
 ///
 /// Mirrors [`CuptiFactory`](crate::cupti::CuptiFactory): the crate has no
 /// collector *registry* yet, so this is a standalone factory whose
 /// [`try_create`](IttFactory::try_create) returns `Ok(None)` when no ITT
-/// collector is attached — the "provider unavailable → graceful skip" contract
-/// (§48.8.10) — and `Ok(Some(collector))` otherwise, ready to add to a
+/// collector is attached — the "provider unavailable → graceful skip"
+/// contract — and `Ok(Some(collector))` otherwise, ready to add to a
 /// [`CompositeCollector`](crate::CompositeCollector).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct IttFactory;
@@ -239,7 +239,7 @@ impl IttFactory {
     ///
     /// # Errors
     ///
-    /// Currently infallible; returns [`Result`] to match the §48.8.4 factory
+    /// Currently infallible; returns [`Result`] to match the factory
     /// shape and to leave room for initialization that can fail later.
     pub fn try_create(&self) -> Result<Option<Box<dyn TraceCollector>>> {
         self.try_create_in(DEFAULT_ITT_DOMAIN)

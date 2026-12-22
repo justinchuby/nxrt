@@ -520,6 +520,40 @@ pub struct PreparedDeviceInvocation {
 }
 
 impl PreparedDeviceInvocation {
+    /// Prepare an explicitly certified one-entry paired recurrent recorder.
+    #[doc(hidden)]
+    pub fn prepare_paired_recurrent_for_turns(
+        &self,
+        maximum_extents: &HashMap<nxrt_ir::SymbolId, usize>,
+        authored: &[super::AuthoredRecurrentReplace<'_>; 2],
+        backing_limit: usize,
+    ) -> Result<super::PreparedDeviceReplay> {
+        super::device::prepare_paired_recurrent(
+            &self.kernel.shared,
+            &self.host_slots,
+            maximum_extents,
+            authored,
+            backing_limit,
+        )
+    }
+
+    /// Prepare the exact compiled recurrent/FFN enclosing route.
+    #[doc(hidden)]
+    pub fn prepare_recurrent_ffn_for_turns(
+        &self,
+        maximum_extents: &HashMap<nxrt_ir::SymbolId, usize>,
+        authored: &[super::AuthoredRecurrentReplace<'_>; 2],
+        backing_limit: usize,
+    ) -> Result<super::PreparedDeviceReplay> {
+        super::device::prepare_recurrent_ffn(
+            &self.kernel.shared,
+            &self.host_slots,
+            maximum_extents,
+            authored,
+            backing_limit,
+        )
+    }
+
     /// Prepare the explicitly authorized replacement-only recurrent cut.
     /// Authored declarations must originate from the trusted decoder metadata,
     /// not from a guessed shape or from plugin route descriptors.

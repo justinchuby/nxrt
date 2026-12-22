@@ -1,4 +1,4 @@
-//! Tree-structured speculative decoding core (DESIGN §3.5, `Topology::Tree`).
+//! Tree-structured speculative decoding core (`Topology::Tree`).
 //!
 //! The linear speculative path drafts a single chain of `K` tokens and verifies
 //! it in one target forward pass. Tree speculation generalises the *shape* of the

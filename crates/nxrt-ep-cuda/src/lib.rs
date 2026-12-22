@@ -28,8 +28,6 @@
 //!   sort/grouping phase, an 8-byte count D2H, and direct device
 //!   materialization into dynamically allocated ORT outputs.
 //!
-//! The full op → backend mapping matrix, remaining coverage, and the
-//! prioritised custom-kernel candidate list live in `docs/execution/CUDA_COVERAGE.md`.
 //! Unsupported operator cases return an actionable [`nxrt_ep_api::EpError`].
 //!
 //! No `.cu` sources and no `nvcc`/`build.rs` compile step exist in this crate:
@@ -37,7 +35,7 @@
 //! needs no CUDA toolkit — the driver, cuBLASLt, cuFFT, and NVRTC are `dlopen`'d at
 //! runtime (the attention softmax is compiled from a CUDA-C string at runtime).
 //!
-//! ## Model-agnostic hard rule (§15.1)
+//! ## Model-agnostic hard rule
 //!
 //! Kernels are shape-driven and dtype-parameterized; attention dims
 //! (`num_heads`, `num_kv_heads`, `head_dim`, `causal`, `scale`) are runtime data

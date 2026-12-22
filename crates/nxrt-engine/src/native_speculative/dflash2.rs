@@ -20,8 +20,8 @@ use anyhow::{Context, bail};
 use half::{bf16, f16};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::AdmittedWeightSource;
-use nxrt_mobius::gguf as mobius_gguf;
 use nxrt_session::{DevicePreference, InferenceSession, KeyedWeightFile, Tensor};
+use onnx_gguf_importer as gguf;
 
 use crate::TokenId;
 use crate::engine::{EngineResourceGovernor, GgufImportPolicy};
@@ -297,7 +297,7 @@ fn allocate_ctx_kv_tensor(dtype: DataType, shape: &[usize]) -> anyhow::Result<Te
 
 pub(crate) struct DFlash2Runner {
     path: PathBuf,
-    metadata: mobius_gguf::dflash::DFlash2Metadata,
+    metadata: nxrt_mobius::models::dflash2::DFlash2Metadata,
     trunk_tap_slots: Vec<usize>,
     trunk_tap_width: usize,
     taps_already_ordered: bool,
@@ -381,7 +381,7 @@ impl DFlash2Runner {
         let (key_dtype, value_dtype) = key.scalar().zip(value.scalar()).with_context(|| {
             format!("DFlash2 sliding K/V requires scalar storage, got K={}/V={}; set floating-point sliding cache types", key.name(), value.name())
         })?;
-        let options = mobius_gguf::BuildOptions {
+        let options = gguf::BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit: None,
             max_layers: onnx_load_limits.expanded_nodes.get(),
@@ -389,8 +389,8 @@ impl DFlash2Runner {
             max_nodes: onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: policy.graph_bytes.get(),
         };
-        let mut built =
-            mobius_gguf::build_dflash2_sidecar(&dflash_group, trunk_group.as_ref(), options)
+        let (mut built, aliases) =
+            gguf::build_dflash2_sidecar(&dflash_group, trunk_group.as_ref(), options)
                 .with_context(|| format!("build DFlash2 graphs from '{}'", path.display()))?;
         let trunk_tap_slots = bind_tap_slots(&built.metadata.target_layers, trunk_tap_layers)
             .with_context(|| format!("bind DFlash2 sidecar '{}' to target", path.display()))?;
@@ -477,7 +477,7 @@ impl DFlash2Runner {
             draft_keyed.push(kf);
         }
         if let Some(tg) = &trunk_group {
-            let tied_head_ordinal = if built.metadata.shared_tied_output_head {
+            let tied_head_ordinal = if aliases.shared_tied_output_head {
                 tg.index().tensor_sources.get("token_embd.weight").copied()
             } else {
                 None
@@ -554,8 +554,8 @@ impl DFlash2Runner {
             block_size = m.block_size,
             swa = m.sliding_window,
             target_layers = ?m.target_layers,
-            shared_embd = m.shared_token_embd,
-            shared_head = m.shared_output_head,
+            shared_embd = aliases.shared_token_embd,
+            shared_head = aliases.shared_output_head,
             "loaded DFlash2 parallel block-diffusion sidecar into proposer pool"
         );
 
@@ -580,7 +580,7 @@ impl DFlash2Runner {
         &self.path
     }
 
-    pub(crate) fn metadata(&self) -> &mobius_gguf::dflash::DFlash2Metadata {
+    pub(crate) fn metadata(&self) -> &nxrt_mobius::models::dflash2::DFlash2Metadata {
         &self.metadata
     }
 

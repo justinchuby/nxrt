@@ -1098,7 +1098,7 @@ mod reference {
     }
 
     // ---------------------------------------------------------------------------
-    // Connector KV payload <-> runner-KV conversion (DESIGN §38, K4)
+    // Connector KV payload <-> runner-KV conversion
     // ---------------------------------------------------------------------------
 
     /// One layer's exported past K/V as owned host floats plus their ORT shapes.

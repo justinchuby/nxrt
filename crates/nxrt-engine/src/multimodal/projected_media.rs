@@ -12,10 +12,6 @@ use anyhow::{Context, ensure};
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::DataType;
 use nxrt_loader::{KeyedWeightFile, OnnxLoadLimits};
-use nxrt_mobius::gguf::{
-    BuiltModel,
-    clip::{FramePairLabel, ResolvedMediaProjector},
-};
 use nxrt_model_io::{
     ChatMessage, ChatRole, ChatTemplate, TemplateContent, TemplateContentPart, TemplateLimits,
     TokenizationOptions, Tokenizer, Value,
@@ -27,6 +23,10 @@ use nxrt_preprocess::{
     },
 };
 use nxrt_session::Tensor;
+use onnx_gguf_importer::{
+    BuiltModel,
+    clip::{FramePairLabel, ResolvedMediaProjector},
+};
 use std::{borrow::Cow, num::NonZeroUsize, sync::Arc};
 
 /// Scores and softmax workspace budget for one projector graph. Dense global
@@ -165,14 +165,14 @@ impl ProjectedMediaWorker {
         decoder_weights: &[KeyedWeightFile],
         config: &crate::EngineConfig,
     ) -> anyhow::Result<Option<Self>> {
-        let options = nxrt_mobius::gguf::clip::BuildOptions {
+        let options = onnx_gguf_importer::clip::BuildOptions {
             max_layers: config.onnx_load_limits.expanded_nodes.get(),
             max_tensors: config.gguf_import.max_fact_values.get(),
             max_nodes: config.onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: config.gguf_import.graph_bytes.get(),
         };
         let Some(vision) =
-            nxrt_mobius::gguf::clip::resolve_media_projector(&group.index().index, options)?
+            onnx_gguf_importer::clip::resolve_media_projector(&group.index().index, options)?
         else {
             return Ok(None);
         };

@@ -169,8 +169,8 @@ pub const CHUNK_PERMUTATION_ENV: &str = "NXRT_CPU_DECODE_CHUNK_PERMUTATION";
 /// (`wake_frac` 0.022 at blocktime 0, 0.014 at 500 us), and the pre-registered
 /// `WAKE-BOUND` verdict does **not** fire at either blocktime.
 ///
-/// Nor is the throughput half a cliff. `docs/performance/CPU_MATMUL_ASSIGNMENT.md`
-/// already records removing the ramp as throughput-neutral at t=16 -- ratio
+/// Nor is the throughput half a cliff. Removing the ramp is
+/// already recorded as throughput-neutral at t=16 -- ratio
 /// 0.9960 against a **5.24% A/A null**, which is the control that makes it a
 /// result -- and my own unprofiled paired A/B agrees at t=2 (0.996, range
 /// [0.960, 1.013] over 7 paired reps). At t=8 and t=16 my ratios straddle 1.0
@@ -188,8 +188,7 @@ pub const CHUNK_PERMUTATION_ENV: &str = "NXRT_CPU_DECODE_CHUNK_PERMUTATION";
 /// [`DEFAULT_BLOCKTIME`] needs the gap-distribution and concurrent-session arms
 /// of #2071 and #1395's gap-aware harness; a reader reaching for this comment
 /// as a reason not to re-measure should not find one. Corrected data and
-/// method: #2245, and
-/// `docs/benchmarks/2026-08-26-acc0-w16-baseline-correction.md` once it lands.
+/// method: #2245.
 ///
 /// The behavioural half is asserted mechanically, without timing, by
 /// `an_idle_gap_far_longer_than_the_blocktime_parks_the_workers` and the
@@ -4699,8 +4698,7 @@ const DISPATCHER_RESERVED_CPUS: usize = DEFAULT_SERVICE_CPUS_PER_NUMA_NODE;
 /// An earlier 6-launch run scored 1.1910 and ACCEPT; it did not replicate. The
 /// mechanism is also unproven -- the migration counter says the unpinned
 /// dispatcher moves at most once per launch, which is far too little to explain
-/// anything, so whatever this does is not "it stops migrating". See
-/// `docs/benchmarks/2026-08-24-acc0-dispatcher-placement.md`.
+/// anything, so whatever this does is not "it stops migrating".
 ///
 /// The second is that binding the dispatching thread is not free of
 /// consequence: it is the session thread, so it keeps that affinity after the
@@ -5116,7 +5114,7 @@ fn report_spmd_fallback(message: &str) {
 /// so callers can inspect it via [`decode_path_label`]. Emitted as
 /// `tracing::debug!` when the `tracing` feature is enabled (visible to any
 /// subscriber at `debug` level or below), or gated behind `NXRT_CALIB_DEBUG`
-/// otherwise. See `docs/architecture/ERROR_AND_LOGGING_CONVENTIONS.md` for level guidance.
+/// otherwise.
 fn report_pool_built(mode: PersistenceMode) {
     let label = match mode {
         // The fixed and stealing schedules both use this native executor.
@@ -8885,8 +8883,8 @@ mod tests {
     /// below saturation `min(total, allowed - 1) == total` because
     /// `total <= allowed - 1`; at and above saturation both give `allowed - 1`.
     ///
-    /// That equality is what makes every `taskset`-pinned benchmark in
-    /// `docs/performance/CPU_MATMUL_ASSIGNMENT.md` comparable across #1729 --
+    /// That equality is what makes every `taskset`-pinned CPU matmul benchmark
+    /// comparable across #1729 --
     /// the pool has the same number of workers on the same CPUs before and
     /// after. It is asserted because it was very nearly got wrong the other
     /// way: the post-#1729 formula is easy to read as a change at saturation,

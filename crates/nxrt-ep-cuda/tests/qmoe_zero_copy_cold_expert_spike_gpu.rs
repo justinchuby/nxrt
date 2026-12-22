@@ -206,7 +206,6 @@ const DEEPSEEK_V2_LITE_WIDE: QmoeShape = QmoeShape {
 /// `num_experts_per_tok=4` -- Qwen1.5-MoE-A2.7B `config.json`
 /// (https://huggingface.co/Qwen/Qwen1.5-MoE-A2.7B/blob/main/config.json).
 /// This is the exact fixture repo docs refer to as `qwen15-moe-qmoe` (see
-/// `docs/benchmarks/2026-08-18-moe-per-expert-dispatch-seam-design.md`,
 /// `.squad/decisions/inbox/roy-a-prime-downgraded-provisional-cycle7.md`);
 /// per Fact Checker review this shape must be measured explicitly rather
 /// than only its DeepSeek-V2-Lite-shaped cousin, since it is the specific

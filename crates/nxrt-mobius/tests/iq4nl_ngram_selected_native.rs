@@ -25,7 +25,7 @@ use std::{
 };
 #[allow(dead_code)] // The canonical GGUF emitter also contains adapter helpers.
 mod wire {
-    include!("support/build_gguf_lora.rs");
+    include!("../../onnx-gguf-importer/tests/support/build_gguf_lora.rs");
 }
 const ROWS: usize = 8192;
 const WIDTH: usize = 128;

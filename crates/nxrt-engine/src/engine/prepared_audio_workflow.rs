@@ -3,15 +3,11 @@
 use anyhow::{Context, Result};
 use nxrt_ir::Graph;
 use nxrt_metadata::*;
-use nxrt_mobius::{
-    gguf::{
-        BuiltModel,
-        omni::{MaskGitReveal, OmniSemantics},
-    },
-    models::{
-        audio_codec::BuiltAudioCodec, causal_audio::BuiltCausalAudio, depthformer::BuiltDepthformer,
-    },
+use nxrt_mobius::models::{
+    audio_codec::BuiltAudioCodec, causal_audio::BuiltCausalAudio, decoder::BuiltModel,
+    depthformer::BuiltDepthformer,
 };
+use onnx_gguf_importer::omni::{MaskGitReveal, OmniSemantics};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn tensor(dtype: &str, shape: &[i64]) -> TensorContract {
@@ -803,16 +799,16 @@ pub(super) fn build(
         ),
         (
             "encoder",
-            &encoder.artifact.graph,
-            encoder.state_groups.as_slice(),
+            encoder.artifact.graph(),
+            encoder.artifact.state_groups(),
         ),
         (
             "codec",
-            &codec.artifact.graph,
-            codec.state_groups.as_slice(),
+            codec.artifact.graph(),
+            codec.artifact.state_groups(),
         ),
-        ("depthformer", &depth.pass.graph, &[][..]),
-        ("feedback", &depth.feedback.graph, &[][..]),
+        ("depthformer", depth.pass.graph(), &[][..]),
+        ("feedback", depth.feedback.graph(), &[][..]),
         ("embedding", embedding, &[][..]),
         ("text_head", text_head, &[][..]),
     ] {

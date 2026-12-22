@@ -4,10 +4,13 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Owns
 - Pure-Rust (`#![forbid(unsafe_code)]`) PyTorch `.pt2` archive importer lowering ExportedProgram graphs into opset-29 `nxrt-ir::Graph`, keyed weights, and optional metadata.
+- Source arguments, compute casts and diagnostics for `aten.linear.default`; delegate dense projection geometry and emission to Mobius.
+- PT2 mutation origin, literal defaults, hints, and metadata publication policy. Validate program bindings after the last rewrite, then pass the graph, original owner and canonical declaration through Mobius assembly.
+- Scoped lowering of explicitly registered pure tensor source operators into portable standard ONNX. Never dispatch them at runtime.
 
 ## Does not own
 - Runtime session execution, EP compilation, or emitting `com.microsoft` ops (Rule 2).
 - CLI argument handling or session wiring; the `onnx-torch-importer` binary lives in `nxrt-cli`.
 
 ## Dependency boundary
-- Frontend importer; depends downward on `nxrt-ir`, `nxrt-loader`, `nxrt-shape-inference`, `nxrt-optimizer`, and `nxrt-metadata`. `nxrt-session` is a development dependency for native CPU execution tests only.
+- Frontend importer; depends downward on `nxrt-ir`, `nxrt-loader`, `nxrt-shape-inference`, `nxrt-optimizer`, `nxrt-metadata`, and the `nxrt-mobius` graph construction library. `nxrt-session` is a development dependency for native CPU execution tests only.
