@@ -5,6 +5,9 @@ use nxrt_ir::{Attribute, DataType, DeviceId, Graph, Node, NodeId, static_shape};
 use nxrt_loader::{Model, encode_model};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 
+#[path = "support/cpu_claim.rs"]
+mod cpu_claim;
+
 const SHAPE: [usize; 4] = [1, 2, 2, 2];
 const X: [f32; 8] = [1.0, 1.0, 3.0, 3.0, -2.0, -2.0, 2.0, 2.0];
 const SCALE: [f32; 2] = [2.0, 0.5];
@@ -33,7 +36,7 @@ fn float_bytes(dtype: DataType, values: &[f32]) -> Vec<u8> {
     }
 }
 
-fn model(opset: u64, dtype: DataType) -> Vec<u8> {
+fn graph(opset: u64, dtype: DataType) -> Graph {
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), opset);
     let x = graph.create_named_value("X", dtype, static_shape(SHAPE));
@@ -53,7 +56,11 @@ fn model(opset: u64, dtype: DataType) -> Vec<u8> {
     graph.add_input(bias);
     graph.insert_node(node);
     graph.add_output(y);
-    encode_model(&Model::new(&graph)).expect("encode InstanceNormalization model")
+    graph
+}
+
+fn model(opset: u64, dtype: DataType) -> Vec<u8> {
+    encode_model(&Model::new(&graph(opset, dtype))).expect("encode InstanceNormalization model")
 }
 
 fn inputs(dtype: DataType) -> [(&'static str, Tensor); 3] {
@@ -113,16 +120,8 @@ fn run_golden(opset: u64, dtype: DataType, device: DevicePreference, expected_de
 
 #[test]
 fn instance_normalization_v21_rejects_bf16() {
-    let result = InferenceSession::builder()
-        .model_bytes(model(21, DataType::BFloat16))
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
-        .build();
-    let error = match result {
-        Ok(_) => panic!("InstanceNormalization-21 must reject BF16"),
-        Err(error) => error,
-    };
-    let message = error.to_string();
+    let message = cpu_claim::first_decline(&graph(21, DataType::BFloat16))
+        .expect("InstanceNormalization-21 must reject BF16");
     assert!(message.contains("InstanceNormalization"), "{message}");
     assert!(message.contains("BFloat16"), "{message}");
 }

@@ -124,7 +124,7 @@ fn build_selected(
         environment,
         SelectedBuildOptions {
             allow_weight_precomputation: true,
-            pass_context: None,
+            pass_context: nxrt_ir::graph_rewrite::PassContext::new().with_required_only(),
             require_cuda,
             ordered_probe: false,
             preserve_single_opset: false,

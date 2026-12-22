@@ -189,7 +189,7 @@ fn run_vision_case(
             built
                 .model
                 .artifact
-                .graph
+                .graph()
                 .nodes()
                 .values()
                 .any(|n| n.op_type == "Shape"
@@ -1342,7 +1342,7 @@ fn vision_mmproj_families_execute_on_native_cpu() {
             built
                 .model
                 .artifact
-                .graph
+                .graph()
                 .model_functions
                 .keys()
                 .any(|f| f.domain == "pkg.gguf"),

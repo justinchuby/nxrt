@@ -9,7 +9,8 @@ use std::{
 };
 
 use nxrt_ir::{
-    Attribute, TARGET_ONNX_OPSET, WeightRef, graph_rewrite::InitializerResolver, is_default_domain,
+    Attribute, TARGET_ONNX_OPSET, TensorData, WeightRef, graph_rewrite::InitializerResolver,
+    is_default_domain,
 };
 use nxrt_metadata::extensions::{
     ExtensionConsumerSupport, ExtensionId, ExtensionSurface, admit_exact,
@@ -54,8 +55,13 @@ pub struct HostLimits {
     pub source_bytes: usize,
     pub probe_bytes: usize,
     pub spec_bytes: usize,
+    /// Aggregate nodes and inline constant payloads across the output graphs.
+    /// The byte limit counts packed tensor data and raw string element bytes,
+    /// including the equivalent scalar/list forms of ONNX `Constant`. It does
+    /// not count ordinary operator options, graph structure, or external weights.
     pub graph: Limits,
     pub asset_bytes: usize,
+    /// Encoded JSON bytes of the assembled typed metadata, if present.
     pub metadata_bytes: usize,
 }
 
@@ -376,6 +382,10 @@ fn check_size(label: &str, actual: usize, max: usize) -> Result<()> {
     Ok(())
 }
 
+fn tensor_payload_chunks(tensor: &TensorData) -> impl Iterator<Item = usize> + '_ {
+    std::iter::once(tensor.data.len()).chain(tensor.strings.iter().map(Vec::len))
+}
+
 fn check_artifact<W>(artifact: &ModelArtifact<W>, limits: HostLimits) -> Result<()> {
     let standard = InferenceRegistry::default_registry();
     let mut pending = artifact
@@ -384,16 +394,26 @@ fn check_artifact<W>(artifact: &ModelArtifact<W>, limits: HostLimits) -> Result<
         .collect::<Vec<_>>();
     let mut nodes = 0usize;
     let mut inline = 0usize;
+    let max_inline = limits.graph.max_inline_bytes;
+    let mut charge_inline = |bytes: usize| -> Result<()> {
+        inline = inline
+            .checked_add(bytes)
+            .filter(|&total| total <= max_inline)
+            .ok_or_else(|| {
+                reject(format!(
+                    "aggregate inline constant bytes exceed import limit {max_inline}; reduce the constant payload or raise the host limit"
+                ))
+            })?;
+        Ok(())
+    };
     let assets = artifact
         .assets()
         .values()
         .fold(0usize, |total, bytes| total.saturating_add(bytes.len()));
     check_size("asset bytes", assets, limits.asset_bytes)?;
     if let Some(metadata) = artifact.metadata() {
-        let bytes = serde_json::to_vec(metadata).map_err(|error| {
-            reject(format!("cannot encode assembled metadata for admission: {error}; supply serializable typed metadata"))
-        })?;
-        check_size("metadata bytes", bytes.len(), limits.metadata_bytes)?;
+        crate::metadata::check_json_size(metadata, limits.metadata_bytes)
+            .map_err(|error| reject(format!("metadata bytes: {error}")))?;
     }
     while let Some((graph, inherited_opset)) = pending.pop() {
         let opset = graph.opset_import("").or(inherited_opset);
@@ -406,7 +426,7 @@ fn check_artifact<W>(artifact: &ModelArtifact<W>, limits: HostLimits) -> Result<
         }
         for weight in graph.initializers().values() {
             if let WeightRef::Inline(tensor) = weight {
-                inline = inline.saturating_add(tensor.data.len());
+                tensor_payload_chunks(tensor).try_for_each(&mut charge_inline)?;
             }
         }
         pending.extend(graph.subgraphs().values().map(|body| (body, opset)));
@@ -426,32 +446,50 @@ fn check_artifact<W>(artifact: &ModelArtifact<W>, limits: HostLimits) -> Result<
                     node.op_type
                 )));
             }
-            for attribute in node.attributes.values() {
+            for (name, attribute) in &node.attributes {
                 match attribute {
                     Attribute::Graph(body) => pending.push((body.as_ref(), opset)),
                     Attribute::Graphs(bodies) => {
                         pending.extend(bodies.iter().map(|body| (body, opset)))
                     }
-                    Attribute::Tensor(tensor) => inline = inline.saturating_add(tensor.data.len()),
+                    Attribute::Tensor(tensor) => {
+                        tensor_payload_chunks(tensor).try_for_each(&mut charge_inline)?;
+                    }
                     Attribute::Tensors(tensors) => {
-                        for tensor in tensors {
-                            inline = inline.saturating_add(tensor.data.len());
-                        }
+                        tensors
+                            .iter()
+                            .flat_map(tensor_payload_chunks)
+                            .try_for_each(&mut charge_inline)?;
                     }
                     Attribute::SparseTensor(_) | Attribute::SparseTensors(_) => {
                         return Err(reject(
                             "portable import host v1 does not account for sparse constant attributes; lower them before host admission or use direct assembly",
                         ));
                     }
+                    _ if node.op_type == "Constant" => match (name.as_str(), attribute) {
+                        ("value_int", Attribute::Int(value)) => charge_inline(size_of_val(value))?,
+                        ("value_float", Attribute::Float(value)) => {
+                            charge_inline(size_of_val(value))?;
+                        }
+                        ("value_ints", Attribute::Ints(values)) => {
+                            charge_inline(size_of_val(values.as_slice()))?;
+                        }
+                        ("value_floats", Attribute::Floats(values)) => {
+                            charge_inline(size_of_val(values.as_slice()))?;
+                        }
+                        ("value_string", Attribute::String(value)) => charge_inline(value.len())?,
+                        ("value_strings", Attribute::Strings(values)) => {
+                            values
+                                .iter()
+                                .map(Vec::len)
+                                .try_for_each(&mut charge_inline)?;
+                        }
+                        _ => {}
+                    },
                     _ => {}
                 }
             }
         }
-        check_size(
-            "aggregate inline constant bytes",
-            inline,
-            limits.graph.max_inline_bytes,
-        )?;
     }
     Ok(())
 }
@@ -517,4 +555,107 @@ fn admit_input(descriptor: Descriptor, schema: Schema, bytes: &[u8]) -> Result<V
         )?;
     }
     Ok(ValidatedInput { schema, bytes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::component::ComponentArtifact;
+    use nxrt_ir::{DataType, Dim, Graph, Node, NodeId, Shape};
+    use nxrt_loader::WeightStore;
+    use std::sync::Arc;
+
+    fn constant_graph(name: &str, attr: Attribute, dtype: DataType, shape: Shape) -> Graph {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", TARGET_ONNX_OPSET);
+        let output = graph.create_named_value("constant", dtype, shape);
+        let mut node = Node::new(NodeId(0), "Constant", vec![], vec![output]);
+        node.attributes.insert(name.into(), attr);
+        graph.insert_node(node);
+        graph.set_outputs(vec![output]);
+        graph
+    }
+
+    fn string_tensor(strings: Vec<Vec<u8>>) -> TensorData {
+        TensorData {
+            name: None,
+            dtype: DataType::String,
+            dims: vec![strings.len()],
+            data: Vec::new().into(),
+            strings: strings.into(),
+        }
+    }
+
+    fn assert_inline_limit(graph: Graph, max_nodes: usize, bytes: usize) {
+        let artifact = ModelAssembly::new(
+            "model",
+            ComponentArtifact::from_graph(graph),
+            Arc::new(WeightStore::new()),
+        )
+        .finish()
+        .unwrap();
+        let mut limits = HostLimits {
+            source_bytes: 0,
+            probe_bytes: 0,
+            spec_bytes: 0,
+            graph: Limits {
+                max_nodes,
+                max_inline_bytes: bytes,
+            },
+            asset_bytes: 0,
+            metadata_bytes: 0,
+        };
+        check_artifact(&artifact, limits).unwrap();
+        limits.graph.max_inline_bytes -= 1;
+        let error = check_artifact(&artifact, limits).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("aggregate inline constant bytes"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn budgets_tensor_and_alternate_constant_payloads() {
+        use Attribute::*;
+        use DataType::{Float32, Int64};
+        let string = DataType::String;
+        let one = vec![Dim::Static(1)];
+        let two = vec![Dim::Static(2)];
+        for (name, attr, dtype, shape, bytes) in [
+            (
+                "value",
+                Tensor(string_tensor(vec![b"a".to_vec(), b"\xc3\xa9".to_vec()])),
+                string,
+                two.clone(),
+                3,
+            ),
+            ("value_string", String(b"cat".to_vec()), string, vec![], 3),
+            (
+                "value_strings",
+                Strings(vec![b"a".to_vec(), b"bc".to_vec()]),
+                string,
+                two.clone(),
+                3,
+            ),
+            ("value_int", Int(1), Int64, vec![], 8),
+            ("value_float", Float(1.0), Float32, vec![], 4),
+            ("value_ints", Ints(vec![1, 2]), Int64, two.clone(), 16),
+            ("value_floats", Floats(vec![1.0, 2.0]), Float32, two, 8),
+        ] {
+            let mut graph = constant_graph(name, attr, dtype, shape);
+            let initializer = graph.create_named_value("initializer", string, one.clone());
+            graph.set_initializer(
+                initializer,
+                WeightRef::Inline(Arc::new(string_tensor(vec![b"hi".to_vec()]))),
+            );
+            let output = graph.create_named_value("joined", string, one.clone());
+            let mut node = Node::new(NodeId(0), "Concat", vec![Some(initializer)], vec![output]);
+            node.attributes.insert("axis".into(), Int(0));
+            graph.insert_node(node);
+            graph.add_output(output);
+            assert_inline_limit(graph, 2, bytes + 2);
+        }
+    }
 }

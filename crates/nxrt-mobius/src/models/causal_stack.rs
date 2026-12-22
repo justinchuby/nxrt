@@ -1,8 +1,5 @@
 //! Shared bounded causal hybrid stack for streaming audio components.
-use super::{
-    dense::KvValues,
-    lfm3::{Attention, Layer, Mixer, ShortConv},
-};
+use super::lfm3::{Attention, Layer, Mixer, ShortConv};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Module, OpBuilder, Value},
@@ -15,14 +12,14 @@ enum State<'a> {
 }
 
 pub(super) enum StackSuccessor {
-    Attention(KvCache, KvValues),
+    Attention(KvCache, KvCache),
     Conv(ConvHistory, ConvHistory),
 }
 
 impl StackSuccessor {
     pub(super) fn bind(self, graph: &mut GraphBuilder) -> Result<()> {
         match self {
-            Self::Attention(past, next) => graph.bind_causal_kv(&past, next.key, next.value),
+            Self::Attention(past, next) => graph.kv_output(&past, &next),
             Self::Conv(past, next) => graph.conv_history_output(&past, &next),
         }
     }
@@ -97,9 +94,7 @@ impl<'a> BoundLayers<'a> {
             let normalized = layer.pre_mixer.forward(op, x.clone())?;
             let (mut y, present) = match state {
                 State::Attention(attention, past) => {
-                    let [key, value] = past.operands().clone();
-                    let (y, kv) =
-                        attention.forward(op, normalized, positions, KvValues { key, value })?;
+                    let (y, kv) = attention.forward(op, normalized, positions, &past)?;
                     (y, StackSuccessor::Attention(past, kv))
                 }
                 State::Conv(conv, past) => {
