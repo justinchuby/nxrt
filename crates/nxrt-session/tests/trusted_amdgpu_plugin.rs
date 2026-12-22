@@ -101,6 +101,17 @@ fn discovered_rocm_plugin_executes_matmul_with_resident_reuse()
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_pointwise_refuses_unfunded_device_io_and_releases_leases()
 -> Result<(), Box<dyn std::error::Error>> {
+    check_governed_rocm_pointwise(false)
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_pointwise_seals_initializer_weights_at_compile()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_governed_rocm_pointwise(true)
+}
+
+fn check_governed_rocm_pointwise(with_weights: bool) -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
 
     use nxrt_ep_api::abi::GovernedDeviceMemory;
@@ -118,31 +129,73 @@ fn governed_rocm_pointwise_refuses_unfunded_device_io_and_releases_leases()
     let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
     graph.add_input(x);
     graph.add_output(y);
-    graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(x)], vec![y]));
+    if with_weights {
+        let bias = graph.create_named_value("bias", DataType::Float32, static_shape([4]));
+        let scale = graph.create_named_value("scale", DataType::Float32, static_shape([4]));
+        for (id, values) in [(bias, [1_f32; 4]), (scale, [2_f32; 4])] {
+            graph.set_initializer(
+                id,
+                nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+                    DataType::Float32,
+                    vec![4],
+                    values.map(f32::to_le_bytes).concat(),
+                ))),
+            );
+        }
+        let scaled = graph.create_value(DataType::Float32, static_shape([4]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Mul",
+            vec![Some(x), Some(scale)],
+            vec![scaled],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(scaled), Some(bias)],
+            vec![y],
+        ));
+    } else {
+        graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(x)], vec![y]));
+    }
 
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 0, 0, 0);
-    let governor = Arc::new(LedgerGovernor::new(ledger.clone()));
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
         Default::default(),
     )?);
-    // SAFETY: this test loads the matching first-party ROCm Device plugin.
-    let spec = unsafe {
-        StrictDevicePluginSpec::new_configured(
-            discover_amdgpu_plugin_library()?,
-            None,
-            "amdgpu_ep",
-            DeviceType::Rocm,
-            Default::default(),
-            GovernedDeviceMemory::new(0, governor)?,
-            PluginDeviceGeometry::Static,
-        )
-    }?;
-    let session = InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .execution_provider(Arc::new(PluginExecutionProvider::new(spec, cpu)?))
-        .option("optimization", "none")
-        .option("opset_conversion", "none")
-        .build()?;
+    let build = || -> Result<InferenceSession, Box<dyn std::error::Error>> {
+        // SAFETY: this test loads the matching first-party ROCm Device plugin.
+        let spec = unsafe {
+            StrictDevicePluginSpec::new_configured(
+                discover_amdgpu_plugin_library()?,
+                None,
+                "amdgpu_ep",
+                DeviceType::Rocm,
+                Default::default(),
+                GovernedDeviceMemory::new(0, Arc::new(LedgerGovernor::new(ledger.clone())))?,
+                PluginDeviceGeometry::Static,
+            )
+        }?;
+        Ok(InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .execution_provider(Arc::new(PluginExecutionProvider::new(spec, cpu.clone())?))
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+            .build()?)
+    };
+    if with_weights {
+        let Err(error) = build() else {
+            panic!("zero Device budget must deny sealed weights during Compile");
+        };
+        assert!(
+            format!("{error:#}").contains("Device initializer binding"),
+            "{error:#}"
+        );
+        assert_eq!(ledger.used(Tier::Device), 0);
+        ledger.set_limit(Tier::Device, 1024);
+    }
+    let session = build()?;
+    assert_eq!(session.graph().inputs(), [x]);
     assert!(session.execution_provider_fallback_report().is_none());
     let artifact = session
         .graph()
@@ -156,21 +209,35 @@ fn governed_rocm_pointwise_refuses_unfunded_device_io_and_releases_leases()
         .kernel()
         .prepare_device_invocation(&[PluginOutputDisposition::Host])?;
     let bytes = [-3_f32, 2., -1., 5.].map(f32::to_ne_bytes).concat();
-    let Err(error) = invocation.upload_input(0, &bytes, None) else {
-        panic!("zero Device budget must deny the input allocation");
-    };
-    assert!(error.to_string().contains("allocator"), "{error}");
-    assert_eq!(ledger.used(Tier::Device), 0);
-
-    ledger.set_limit(Tier::Device, 1024);
+    let weight_charge = ledger.used(Tier::Device);
+    if with_weights {
+        assert!(
+            weight_charge >= 32,
+            "both initializers must be charged before invocation"
+        );
+        assert!(invocation.upload_input(1, &bytes, None).is_err());
+    } else {
+        let Err(error) = invocation.upload_input(0, &bytes, None) else {
+            panic!("zero Device budget must deny the input allocation");
+        };
+        assert!(error.to_string().contains("allocator"), "{error}");
+        assert_eq!(ledger.used(Tier::Device), 0);
+        ledger.set_limit(Tier::Device, 1024);
+    }
     let input = invocation.upload_input(0, &bytes, None)?;
-    assert!(ledger.used(Tier::Device) >= bytes.len() as u64);
+    assert!(ledger.used(Tier::Device) >= weight_charge + bytes.len() as u64);
     let outputs = invocation.run(vec![PluginDeviceInput::Resident(&input)], None)?;
     let [PluginDeviceOutput::Host(result)] = outputs.as_slice() else {
         panic!("expected an explicitly read-back HIP output");
     };
-    assert_eq!(result, &[3_f32, 2., 1., 5.].map(f32::to_ne_bytes).concat());
+    let expected = if with_weights {
+        [-5_f32, 5., -1., 11.]
+    } else {
+        [3_f32, 2., 1., 5.]
+    };
+    assert_eq!(result, &expected.map(f32::to_ne_bytes).concat());
     drop(input);
+    assert_eq!(ledger.used(Tier::Device), weight_charge);
     drop(invocation);
     drop(session);
     assert_eq!(ledger.used(Tier::Device), 0);
