@@ -98,8 +98,8 @@ pub struct Partition {
 /// A single cross-provider materialization the executor must perform before the
 /// destination partition runs. Deduplicated by `(value, to_ep)`: a value that
 /// fans out to several partitions on the same destination provider is one
-/// transfer. Two providers on the same physical device still require distinct
-/// owned realizations.
+/// transfer. Sharing a device ID alone does not permit borrowing the producer's
+/// allocation across providers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Transfer {
     /// The boundary value being moved.
@@ -132,6 +132,33 @@ pub struct HeterogeneousPlan {
     pub legalized_graph: Option<Arc<Graph>>,
     // The absolute source model path seen during Host capability discovery.
     host_model_path: Option<PathBuf>,
+    shared_host_boundary: Option<SharedHostBoundary>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SharedHostBoundary {
+    host: EpId,
+    fallback: EpId,
+}
+
+impl SharedHostBoundary {
+    fn between(host: &ProviderPlacement, fallback: &ProviderPlacement) -> Option<Self> {
+        let device = host.provider.device_id();
+        (device.is_host_accessible()
+            && device == fallback.provider.device_id()
+            && host
+                .provider
+                .host_region_compiler()?
+                .shares_host_buffers_with(&fallback.provider))
+        .then_some(Self {
+            host: host.ep,
+            fallback: fallback.ep,
+        })
+    }
+
+    fn covers(self, from: EpId, to: EpId) -> bool {
+        (from == self.host && to == self.fallback) || (from == self.fallback && to == self.host)
+    }
 }
 
 fn provider_partitions(
@@ -399,6 +426,16 @@ pub(crate) fn plan_automatic_host_split(
     }
     let mut plan = plan_selected_regions(graph.clone(), true, regions)?;
     plan.host_model_path = model_path.map(Path::to_path_buf);
+    if let [host, fallback] = providers
+        && let Some(shared) = SharedHostBoundary::between(host, fallback)
+    {
+        let before = plan.transfers.len();
+        plan.transfers
+            .retain(|transfer| !shared.covers(transfer.from_ep, transfer.to_ep));
+        if plan.transfers.len() != before {
+            plan.shared_host_boundary = Some(shared);
+        }
+    }
     Ok(Some(plan))
 }
 
@@ -892,6 +929,7 @@ fn plan_selected_regions(
         node_placement,
         legalized_graph: retain_source.then(|| Arc::new(planned_graph)),
         host_model_path: None,
+        shared_host_boundary: None,
     })
 }
 
@@ -1034,8 +1072,13 @@ pub fn placement_summary(
         fallback_ops.into_iter().collect::<Vec<_>>().join(", ")
     };
 
+    let sharing = if plan.shared_host_boundary.is_some() {
+        "; borrowing shared Host boundaries"
+    } else {
+        ""
+    };
     format!(
-        "{} partition(s) across {} device(s); {ep_counts}; {} cross-provider transfer(s); \
+        "{} partition(s) across {} device(s); {ep_counts}; {} cross-provider transfer(s){sharing}; \
          ops forced onto a fallback provider: {fallback}",
         plan.partitions.len(),
         per_ep.len(),
@@ -1306,7 +1349,7 @@ impl Drop for ResidentValue {
 
 struct PartitionExecutor {
     partition: Partition,
-    input_feeds: Vec<(ValueId, String)>,
+    input_feeds: Vec<(ValueId, String, EpId)>,
     output_values: Vec<ValueId>,
     executor: Executor,
 }
@@ -1316,8 +1359,9 @@ struct PartitionExecutor {
 /// Every partition is an ordinary [`Executor`] on its assigned EP. Boundary
 /// storage is allocated through that EP, transferred exactly once per planned
 /// `(value, destination EP)` realization, and released by the allocating EP
-/// after the value's last consuming partition. CUDA graph capture and persistent
-/// external bindings are intentionally rejected by the parent executor.
+/// after the value's last consuming partition. Verified shared Host boundaries
+/// borrow the producer's allocation without a transfer. CUDA graph capture and
+/// persistent external bindings are intentionally rejected by the parent executor.
 pub(crate) struct HeterogeneousExecutor {
     graph: Arc<Graph>,
     weights: Arc<WeightStore>,
@@ -1374,6 +1418,21 @@ impl HeterogeneousExecutor {
             .iter()
             .map(|slot| (slot.ep, Arc::clone(&slot.provider)))
             .collect();
+
+        if let Some(shared) = plan.shared_host_boundary {
+            let host = providers.iter().find(|slot| slot.ep == shared.host);
+            let fallback = providers.iter().find(|slot| slot.ep == shared.fallback);
+            if host
+                .zip(fallback)
+                .and_then(|(host, fallback)| SharedHostBoundary::between(host, fallback))
+                != Some(shared)
+            {
+                return Err(SessionError::Internal(format!(
+                    "Host boundary sharing between EpId({}) and EpId({}) lost its allocator proof; replan with the configured CPU fallback",
+                    shared.host.0, shared.fallback.0,
+                )));
+            }
+        }
 
         // Validate every extracted leaf before building or running a partition.
         // This is also the first-slice alias gate: a kernel that may return a
@@ -1532,7 +1591,25 @@ impl HeterogeneousExecutor {
             )))?;
             partition_executors.push(PartitionExecutor {
                 partition: partition.clone(),
-                input_feeds: extraction.input_feeds,
+                input_feeds: extraction
+                    .input_feeds
+                    .into_iter()
+                    .map(|(value, name)| {
+                        let resident_ep = plan
+                            .shared_host_boundary
+                            .and_then(|shared| {
+                                graph
+                                    .value(value)
+                                    .producer()
+                                    .and_then(|producer| {
+                                        plan.node_placement.get(&producer).copied()
+                                    })
+                                    .filter(|&producer_ep| shared.covers(producer_ep, partition.ep))
+                            })
+                            .unwrap_or(partition.ep);
+                        (value, name, resident_ep)
+                    })
+                    .collect(),
                 output_values: extraction.output_values,
                 executor,
             });
@@ -1617,7 +1694,12 @@ impl HeterogeneousExecutor {
                 value.0
             ))
         })?;
-        let from_ep = self.plan.node_placement[&producer];
+        let from_ep = *self.plan.node_placement.get(&producer).ok_or_else(|| {
+            SessionError::Internal(format!(
+                "producer node #{} of boundary value #{} has no selected provider; replan placement",
+                producer.0, value.0,
+            ))
+        })?;
         let transfer = self
             .plan
             .transfers
@@ -1808,17 +1890,17 @@ impl HeterogeneousExecutor {
             let input_feeds = self.partitions[partition_index].input_feeds.clone();
             let output_values = self.partitions[partition_index].output_values.clone();
 
-            for &(value, _) in &input_feeds {
+            for &(value, _, resident_ep) in &input_feeds {
                 if self.graph.value(value).producer().is_some()
                     && self.graph.value(value).dtype() != DataType::String
-                    && self.materialize_on(value, ep, &mut residents)?
+                    && self.materialize_on(value, resident_ep, &mut residents)?
                 {
                     self.last_transfer_count += 1;
                 }
             }
 
             let mut normal_inputs = Vec::new();
-            for (value, name) in &input_feeds {
+            for (value, name, _) in &input_feeds {
                 if self.graph.value(*value).producer().is_none() {
                     match self.producerless_source(*value, &input_by_value)? {
                         ProducerlessSource::ExternalInput(tensor) => {
@@ -1862,16 +1944,16 @@ impl HeterogeneousExecutor {
             let child = &mut self.partitions[partition_index].executor;
             let mut bindings: Vec<DeviceIoBinding> =
                 Vec::with_capacity(input_feeds.len() + output_residents.len());
-            for (value, name) in &input_feeds {
+            for (value, name, resident_ep) in &input_feeds {
                 if self.graph.value(*value).producer().is_none()
                     || self.graph.value(*value).dtype() == DataType::String
                 {
                     continue;
                 }
-                let resident = residents.get(&(*value, ep)).ok_or_else(|| {
+                let resident = residents.get(&(*value, *resident_ep)).ok_or_else(|| {
                     SessionError::Internal(format!(
-                        "value {} was not materialized on EpId({})",
-                        value.0, ep.0
+                        "input value {} for EpId({}) is not resident on planned EpId({})",
+                        value.0, ep.0, resident_ep.0,
                     ))
                 })?;
                 let spec = ExternalMemorySpec::input(
@@ -1883,9 +1965,9 @@ impl HeterogeneousExecutor {
                     resident.buffer().as_ptr().cast_mut(),
                     resident.buffer().len(),
                 );
-                // SAFETY: `resident` owns the allocation through the complete
-                // child run; the borrowed binding is dropped before liveness can
-                // release that resident, and no other writer exists.
+                // SAFETY: `resident` owns the allocation through the synchronous
+                // child run. Cross-provider borrows require the verified shared
+                // Host allocator, and liveness releases only after bindings drop.
                 bindings.push(unsafe { child.device_binding_from_external_memory(spec)? });
             }
             for (value, resident) in &output_residents {

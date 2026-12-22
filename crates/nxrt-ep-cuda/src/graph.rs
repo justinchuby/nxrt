@@ -131,13 +131,24 @@ impl Drop for CapturedGraph {
     }
 }
 
-pub(crate) struct RecordedCudaExecutable(Arc<CapturedGraph>);
+pub(crate) struct RecordedCudaSegments(Box<[Arc<CapturedGraph>]>);
 
-impl RecordedCudaExecutable {
-    pub(crate) fn replay(&self) -> Result<()> {
+impl RecordedCudaSegments {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn replay_segment(&self, index: usize) -> Result<()> {
         self.0
+            .get(index)
+            .ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "CUDA detached graph segment {index} is outside its {} recorded segments",
+                    self.len(),
+                ))
+            })?
             .launch()
-            .map_err(|error| driver_err("launch retained CUDA graph executable", error))
+            .map_err(|error| driver_err("launch retained CUDA graph segment", error))
     }
 }
 
@@ -241,19 +252,21 @@ unsafe impl Send for CudaGraphLifecycle {}
 unsafe impl Sync for CudaGraphLifecycle {}
 
 impl CudaGraphLifecycle {
-    pub(crate) fn into_single_executable(
+    pub(crate) fn into_recorded_segments(
         self,
         token: DeviceGraphToken,
-    ) -> Result<RecordedCudaExecutable> {
+    ) -> Result<RecordedCudaSegments> {
         let installed = self.replay.into_inner();
         if let Some(set) = installed
             && set.token == token
-            && let [executable] = set.segments.as_slice()
+            && !set.segments.is_empty()
         {
-            return Ok(RecordedCudaExecutable(Arc::clone(executable)));
+            return Ok(RecordedCudaSegments(
+                set.segments.clone().into_boxed_slice(),
+            ));
         }
         Err(EpError::KernelFailed(
-            "CUDA detached recording did not install exactly one executable for its token; discard the recording and rebuild it".into(),
+            "CUDA detached recording did not install segments for its token; discard the recording and rebuild it".into(),
         ))
     }
 
@@ -879,54 +892,100 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
 
     #[test]
     #[cfg(feature = "gpu-tests")]
-    fn detached_recordings_replay_and_retire_independently() {
+    fn detached_segment_sets_replay_and_retire_independently() {
         let runtime = runtime().expect("CUDA device required with gpu-tests");
         let function = runtime.nvrtc_function(MODULE, SOURCE, "add_one").unwrap();
         let size = std::mem::size_of::<f32>();
         let input = runtime.alloc_raw(size).unwrap();
         let intermediate = runtime.alloc_raw(size).unwrap();
+        let seam = runtime.alloc_raw(size).unwrap();
         let output = runtime.alloc_raw(size).unwrap();
-        // SAFETY: this scalar fits exactly in the live input allocation.
-        unsafe { runtime.htod(bytes(&[3.0]), input).unwrap() };
-        let pin = Arc::new(());
-        let weak = Arc::downgrade(&pin);
-        let first = runtime
-            .record_detached_graph(vec![DeviceGraphResource::new(1, pin)], || {
+        let independent_input = runtime.alloc_raw(size).unwrap();
+        let independent_output = runtime.alloc_raw(size).unwrap();
+        // SAFETY: each scalar fits exactly in its live input allocation.
+        unsafe {
+            runtime.htod(bytes(&[3.0]), input).unwrap();
+            runtime.htod(bytes(&[9.0]), independent_input).unwrap();
+        }
+        let pins = [Arc::new(()), Arc::new(())];
+        let weak = pins.each_ref().map(Arc::downgrade);
+        let [first_pin, second_pin] = pins;
+        let mut recorder = runtime.detached_graph_recorder();
+        recorder
+            .record_segment(vec![DeviceGraphResource::new(1, first_pin)], || {
                 launch_add_one(&runtime, &function, input, intermediate, 1);
                 Ok(())
             })
             .unwrap();
-        let failure = runtime.record_detached_graph(Vec::new(), || {
-            Err(EpError::KernelFailed("injected recording failure".into()))
-        });
-        assert!(
-            failure
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("injected recording failure")
-        );
-        let second = runtime
-            .record_detached_graph(Vec::new(), || {
-                launch_add_one(&runtime, &function, intermediate, output, 1);
+        recorder
+            .record_segment(vec![DeviceGraphResource::new(2, second_pin)], || {
+                launch_add_one(&runtime, &function, seam, output, 1);
                 Ok(())
             })
             .unwrap();
-        first.replay().unwrap();
+        let first = recorder.finish().unwrap();
+        assert!(first.replay().is_err());
+        assert!(first.replay_segment(2).is_err());
+
+        let unfinished_pin = Arc::new(());
+        let unfinished_weak = Arc::downgrade(&unfinished_pin);
+        let mut unfinished = runtime.detached_graph_recorder();
+        unfinished
+            .record_segment(vec![DeviceGraphResource::new(3, unfinished_pin)], || {
+                launch_add_one(&runtime, &function, input, intermediate, 1);
+                Ok(())
+            })
+            .unwrap();
+        let failure = unfinished.record_segment(Vec::new(), || {
+            Err(EpError::KernelFailed("injected segment failure".into()))
+        });
+        assert!(
+            failure
+                .expect_err("the unfinished sequence must be discarded")
+                .to_string()
+                .contains("injected segment failure")
+        );
+        assert!(unfinished.finish().is_err());
+        assert!(unfinished_weak.upgrade().is_none());
+        assert!(weak.iter().all(|pin| pin.upgrade().is_some()));
+
+        let second = runtime
+            .record_detached_graph(Vec::new(), || {
+                launch_add_one(
+                    &runtime,
+                    &function,
+                    independent_input,
+                    independent_output,
+                    1,
+                );
+                Ok(())
+            })
+            .unwrap();
+        first.replay_segment(0).unwrap();
         second.replay().unwrap();
+        launch_add_one(&runtime, &function, intermediate, seam, 1);
+        first.replay_segment(1).unwrap();
         drop(first);
-        assert!(weak.upgrade().is_none());
-        assert_eq!(read_f32(&runtime, output, 1), [5.0]);
-        // SAFETY: no graph will write this intermediate concurrently.
-        unsafe { runtime.htod(bytes(&[10.0]), intermediate).unwrap() };
+        assert!(weak.iter().all(|pin| pin.upgrade().is_none()));
+        assert_eq!(read_f32(&runtime, output, 1), [6.0]);
+        assert_eq!(read_f32(&runtime, independent_output, 1), [10.0]);
+        // SAFETY: the previous run completed and this input is still live.
+        unsafe { runtime.htod(bytes(&[10.0]), independent_input).unwrap() };
         second.replay().unwrap();
         drop(second);
-        assert_eq!(read_f32(&runtime, output, 1), [11.0]);
-        // SAFETY: both executables have retired before freeing their buffers.
+        assert_eq!(read_f32(&runtime, independent_output, 1), [11.0]);
+        // SAFETY: all recordings have retired before freeing their buffers.
         unsafe {
-            runtime.free_raw(input).unwrap();
-            runtime.free_raw(intermediate).unwrap();
-            runtime.free_raw(output).unwrap();
+            for pointer in [
+                input,
+                intermediate,
+                seam,
+                output,
+                independent_input,
+                independent_output,
+            ] {
+                runtime.free_raw(pointer).unwrap();
+            }
         }
     }
 
