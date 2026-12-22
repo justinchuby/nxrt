@@ -1,11 +1,10 @@
-//! The owned, device-aware [`Tensor`] the eager engine dispatches over
-//! (`docs/execution/EAGER.md` §3, §10.1).
+//! The owned, device-aware [`Tensor`] the eager engine dispatches over.
 //!
 //! This mirrors the owned tensor in `nxrt-session` (`src/tensor.rs`):
 //! a thin owner over an [`nxrt_ep_api::DeviceBuffer`] plus the IR
 //! vocabulary ([`DataType`], [`TensorLayout`], shape). It is duplicated here
 //! rather than shared because the eager crate must not depend on the session
-//! crate (see `docs/execution/EAGER.md` §12 crate layout). When the tensor type is hoisted
+//! crate. When the tensor type is hoisted
 //! into a shared `onnx-runtime-tensor` crate (the design's open question), both
 //! this crate and the session collapse onto it.
 //!
@@ -16,8 +15,8 @@
 //! access funnels through [`host_bytes`] / [`write_host`], which assert host
 //! accessibility, so the rest of the crate is safe Rust over the EP contract.
 //!
-//! DLPack / numpy interop (`docs/execution/EAGER.md` §3) is DEFERRED — those are binding
-//! concerns handled by the (also DEFERRED) PyO3 layer (§11).
+//! DLPack / numpy interop is DEFERRED — those are binding
+//! concerns handled by the (also DEFERRED) PyO3 layer.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -96,7 +95,7 @@ fn write_host(buffer: &mut DeviceBuffer, src: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// An owned, device-aware tensor (`docs/execution/EAGER.md` §3).
+/// An owned, device-aware tensor.
 ///
 /// Owns the [`DeviceBuffer`] that holds its elements and the EP that must free
 /// it. On Phase-1 CPU the buffer is a host allocation, so [`Tensor::as_bytes`]
@@ -149,7 +148,7 @@ impl Tensor {
     /// Allocate a zero-initialized tensor of `shape`/`dtype` using `allocator`.
     ///
     /// Used by dispatch to materialise output tensors before kernel execution
-    /// (`docs/execution/EAGER.md` §10.1 step 6), and to seed the fixed-size recurrent
+    /// (step 6), and to seed the fixed-size recurrent
     /// states of hybrid decoders.
     ///
     /// Zeroes the buffer in place. Building a zeroed `Vec` and copying it in
@@ -320,7 +319,7 @@ impl Drop for Tensor {
     fn drop(&mut self) {
         if let Some(buffer) = self.buffer.take() {
             // `DeviceBuffer` has no `Drop`; the owning EP must free it exactly
-            // once (ep-api §4.4 invariant #2). A failed free leaks, never
+            // once. A failed free leaks, never
             // double-frees, so we swallow the error.
             let _ = self.allocator.deallocate(buffer);
         }

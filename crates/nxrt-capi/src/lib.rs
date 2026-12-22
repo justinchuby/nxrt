@@ -1,13 +1,13 @@
 //! # `nxrt-capi`
 //!
-//! The C ABI layer for the ORT 2.0 runtime (see `docs/architecture/ORT2.md` §21). This is
+//! The C ABI layer for the ORT 2.0 runtime. This is
 //! Phase 1, **Tier 1**: a clean, direct `extern "C"` surface (`nxrt_*` names)
 //! that lets a C caller load a model, build input tensors, run inference, and
 //! read outputs back. It is a thin marshalling layer over
 //! [`nxrt_session`] — nothing here is model-, op-, or shape-specific.
 //!
 //! Phase 1 deliberately does **not** reproduce upstream ORT's `OrtApi` vtable
-//! (that is Phase 2's `OrtGetApiBase`, §21.2). There are no backward-compat
+//! (that is Phase 2's `OrtGetApiBase`). There are no backward-compat
 //! shims.
 //!
 //! ## Safety model
@@ -37,10 +37,10 @@ use std::ptr;
 use nxrt_session::{InferenceSession, SessionBuilder, SessionError, Tensor};
 
 // ---------------------------------------------------------------------------
-// Status codes (§22)
+// Status codes
 // ---------------------------------------------------------------------------
 
-/// ORT-compatible status code for the C API layer (`docs/architecture/ORT2.md` §22).
+/// ORT-compatible status code for the C API layer.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OrtErrorCode {
@@ -115,7 +115,7 @@ fn guard<F: FnOnce() -> FfiResult>(f: F) -> *mut OrtStatus {
     }
 }
 
-/// Map a [`SessionError`] to the closest ORT status code (§22).
+/// Map a [`SessionError`] to the closest ORT status code.
 fn map_session_error(err: &SessionError) -> OrtErrorCode {
     use nxrt_session::SessionError as E;
     match err {
@@ -320,7 +320,7 @@ pub unsafe extern "C" fn nxrt_release_session(session: *mut OrtSession) {
 }
 
 // ---------------------------------------------------------------------------
-// OrtSessionOptions — string key/value session configuration (§21.4 / §55.5)
+// OrtSessionOptions — string key/value session configuration
 // ---------------------------------------------------------------------------
 
 /// Opaque session-options handle: an ordered bag of string key/value config
@@ -328,7 +328,7 @@ pub unsafe extern "C" fn nxrt_release_session(session: *mut OrtSession) {
 /// `AddSessionConfigEntry`) and consumed by [`nxrt_create_session_with_options`].
 ///
 /// This is the C-API path by which ORT tooling sets the `ep.context_*` options
-/// (§21.4) that drive the EPContext dump: the entries are forwarded verbatim to
+/// that drive the EPContext dump: the entries are forwarded verbatim to
 /// [`SessionBuilder::option`], so their parsing/validation lives in one place
 /// (the session layer) and the C API adds no divergent option logic.
 #[derive(Default)]
@@ -379,7 +379,7 @@ pub unsafe extern "C" fn nxrt_release_session_options(options: *mut OrtSessionOp
 /// surfaces then as `InvalidArgument` (mirroring [`SessionBuilder::build`]).
 ///
 /// The `ep.context_enable` / `ep.context_file_path` / `ep.context_embed_mode`
-/// keys (§21.4) reach the session's EPContext dump config this way.
+/// keys reach the session's EPContext dump config this way.
 ///
 /// # Safety
 /// * `options` must be a non-null, unreleased handle from
@@ -426,7 +426,7 @@ pub unsafe extern "C" fn nxrt_add_session_config_entry(
 }
 
 /// Create a session from an on-disk model path, applying the string key/value
-/// config entries in `options` (§21.4 / §55.5). Each entry is forwarded to
+/// config entries in `options`. Each entry is forwarded to
 /// [`SessionBuilder::option`], so option parsing/validation is the session
 /// layer's (an unknown key or bad value fails here as `InvalidArgument`).
 ///

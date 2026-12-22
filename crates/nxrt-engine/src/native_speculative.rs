@@ -1828,7 +1828,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
 
         if draft.is_empty() {
             // No proposal: fall back to a single plain greedy step. Worst case
-            // is "no regression", never a slowdown (design §10).
+            // is "no regression", never a slowdown.
             let token =
                 self.select_target_token(&mut base_logits, state, prompt_tokens, options, chain)?;
             state.clock.resume_work();

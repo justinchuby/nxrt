@@ -28,16 +28,16 @@ use serde_json::{Map, Value};
 pub const ARG_SOURCE: &str = "source";
 
 /// Trace-arg key naming the optimized kernel that *could* have run for an op
-/// but was not selected — the "missed fast path" contract (§46.6). See
+/// but was not selected — the "missed fast path" contract. See
 /// [`Args::missed_fastpath`].
 pub const ARG_OPTIMIZED_CANDIDATE: &str = "optimized_candidate";
 
-/// Trace-arg key carrying **why** an optimized fast path was rejected (§46.6).
+/// Trace-arg key carrying **why** an optimized fast path was rejected.
 /// See [`Args::missed_fastpath`].
 pub const ARG_FASTPATH_REJECTED_REASON: &str = "fastpath_rejected_reason";
 
 /// Trace-arg key naming the fallback kernel that actually ran when a fast path
-/// was rejected (§46.6). See [`Args::missed_fastpath`].
+/// was rejected. See [`Args::missed_fastpath`].
 pub const ARG_CHOSEN_KERNEL: &str = "chosen_kernel";
 
 /// Trace-arg key carrying the numeric graph node id that rejected capture.
@@ -112,7 +112,7 @@ impl Args {
     }
 
     /// Record that an **optimized kernel existed** for this op but was **not**
-    /// selected (the "missed fast path" contract, §46.6).
+    /// selected (the "missed fast path" contract).
     ///
     /// `candidate` names the optimized kernel that *could* have run (e.g.
     /// `"FlashAttention"`, `"FusedSDPA"`, `"SIMD GEMM"`); `reason` says **why**

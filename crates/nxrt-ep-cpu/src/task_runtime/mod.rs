@@ -6,8 +6,7 @@
 //!
 //! Before this module every parallel CPU kernel called `rayon` directly — 198
 //! fan-out sites across the CPU EP and the native session. That has two costs
-//! the ORT A/B grid measures directly (see
-//! `docs/benchmarks/2026-08-15-cpu-ep-vs-ort-attention-moe.md` §26):
+//! the ORT A/B grid measures directly:
 //!
 //! 1. **Park latency.** Rayon parks its workers between regions. An isolated
 //!    elementwise region measured 67 µs back-to-back and **226 µs** when the

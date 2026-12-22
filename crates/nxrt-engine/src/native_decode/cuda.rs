@@ -1452,7 +1452,7 @@ impl NativeDecodeSession {
                 // `route_inline` is true — i.e. the model has an inlineable
                 // single-trip recurrent `Scan` and a sibling was built). It binds the identical persistent device
                 // KV/state bindings, so recurrent-state continuity across the
-                // prefill→decode boundary is preserved (design §3). The main
+                // prefill→decode boundary is preserved. The main
                 // exec's capture machine stays dormant on decode, so the shared
                 // EP's single graph slot + capture-error latch are owned solely by
                 // the sibling.
@@ -1992,7 +1992,7 @@ impl NativeDecodeSession {
             // capture state machine so the inlined body folds into a replayed
             // device graph (flag-gated via `route_inline`). It binds the identical
             // persistent device KV/state bindings, so recurrent-state continuity
-            // across the prefill→decode boundary is preserved (design §3). The
+            // across the prefill→decode boundary is preserved. The
             // greedy token is read with the same device-argmax kernel the captured
             // path uses, so tie-breaking is byte-identical and the full logits
             // never round-trip to the host.
@@ -2562,8 +2562,7 @@ impl DecodeCudaState {
     /// physical byte layout — and the capacity-independent fixed per-token stride
     /// that lets it grow without moving data — is expressed by the growth/commit
     /// geometry (`kv_growth_byte_layout`, `apply_vmm_growth`,
-    /// `build_grown_buffers`), not by permuting this shape. See
-    /// `docs/memory/MEMORY_ARCHITECTURE.md`, "KV layout and residency".
+    /// `build_grown_buffers`), not by permuting this shape.
     pub(crate) fn persistent_state_shapes(
         name: &str,
         dtype: DataType,

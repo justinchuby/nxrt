@@ -1,4 +1,4 @@
-//! Pluggable external KV-cache connector abstraction (DESIGN §38).
+//! Pluggable external KV-cache connector abstraction.
 //!
 //! This module defines the [`KvCacheConnector`] trait and its associated key /
 //! value types so external KV stores (LMCache, Mooncake, InfiniStore, Redis, or
@@ -25,7 +25,7 @@ use std::time::Duration;
 use crate::{Device, PageId, StateStorageDisposition, TokenId};
 
 /// Default token-chunk size (tokens per cached chunk), matching the design's
-/// recommended `page_size == chunk_size` alignment (DESIGN §38.8).
+/// recommended `page_size == chunk_size` alignment.
 ///
 /// This is only a *default*; the chunk size is always a parameter to
 /// [`chunk_tokens`] and is carried in [`ConnectorCapabilities::max_chunk_tokens`].
@@ -57,7 +57,7 @@ pub enum ConnectorError {
 pub type ConnectorResult<T> = Result<T, ConnectorError>;
 
 // ---------------------------------------------------------------------------
-// Key types (DESIGN §38.4)
+// Key types
 // ---------------------------------------------------------------------------
 
 /// Identifies a cached KV segment by token content hash.
@@ -108,7 +108,7 @@ pub enum KvCacheIsolation {
     SharedDomain(String),
 }
 
-/// Where the KV for a key currently lives (DESIGN §38.4).
+/// Where the KV for a key currently lives.
 #[derive(Clone, Debug, PartialEq)]
 pub enum KvCacheLocation {
     /// On this node's GPU — can be used immediately, zero load cost.
@@ -163,7 +163,7 @@ impl KvPayloadDtype {
     };
 }
 
-/// Real, owned host KV bytes for one cached chunk (DESIGN §38.4, milestone K4).
+/// Real, owned host KV bytes for one cached chunk (milestone K4).
 ///
 /// This replaces the K1–K3 size-only placeholder: a connector now carries the
 /// *actual* KV so it can be reused across sessions/nodes. It is deliberately
@@ -255,7 +255,7 @@ impl KvPayload {
     }
 }
 
-/// Data handed to a connector to store externally (DESIGN §38.4).
+/// Data handed to a connector to store externally.
 #[derive(Clone, Debug)]
 pub struct KvStoreEntry {
     pub key: KvCacheKey,
@@ -269,8 +269,7 @@ pub struct KvStoreEntry {
     pub disposition: StateStorageDisposition,
 }
 
-/// KV data retrieved from external storage, ready to be injected by the engine
-/// (DESIGN §38.4).
+/// KV data retrieved from external storage, ready to be injected by the engine.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FetchedKv {
     pub key: KvCacheKey,
@@ -285,8 +284,7 @@ pub struct FetchedKv {
     pub transfer_time: Duration,
 }
 
-/// What a connector supports, so the scheduler knows what is possible
-/// (DESIGN §38.4).
+/// What a connector supports, so the scheduler knows what is possible.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectorCapabilities {
     /// Supports cross-node sharing (not just local offload).
@@ -301,7 +299,7 @@ pub struct ConnectorCapabilities {
     pub compression: Vec<CompressionFormat>,
 }
 
-/// Storage priority for a stored entry (DESIGN §38.4).
+/// Storage priority for a stored entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CachePriority {
     /// System prompt, shared by many sessions — keep as long as possible.
@@ -312,7 +310,7 @@ pub enum CachePriority {
     Opportunistic,
 }
 
-/// Compression format for stored KV (DESIGN §38.4).
+/// Compression format for stored KV.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CompressionFormat {
     /// No compression.
@@ -337,11 +335,11 @@ pub enum ConnectorHealth {
 }
 
 // ---------------------------------------------------------------------------
-// Token chunking + stable hashing (DESIGN §38.8)
+// Token chunking + stable hashing
 // ---------------------------------------------------------------------------
 
 /// A fixed-size (except possibly the last) chunk of tokens plus its cumulative
-/// prefix hash, the unit of external caching (DESIGN §38.8).
+/// prefix hash, the unit of external caching.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenChunk {
     /// Chunk index within the sequence (for ordering).
@@ -413,7 +411,7 @@ pub fn hash_tokens(tokens: &[TokenId]) -> u64 {
     fnv1a_absorb_tokens(FNV_OFFSET_BASIS, tokens)
 }
 
-/// Split a token sequence into fixed-size chunks for caching (DESIGN §38.8).
+/// Split a token sequence into fixed-size chunks for caching.
 ///
 /// The last chunk may be smaller than `chunk_size` and is stored as-is.
 /// `chunk_size` is always a parameter (default [`DEFAULT_CHUNK_SIZE`]); it is
@@ -448,7 +446,7 @@ pub fn chunk_tokens(token_ids: &[TokenId], chunk_size: usize) -> Vec<TokenChunk>
 }
 
 // ---------------------------------------------------------------------------
-// Core trait (DESIGN §38.3)
+// Core trait
 // ---------------------------------------------------------------------------
 
 /// External KV cache storage interface.
@@ -503,7 +501,7 @@ pub trait KvCacheConnector: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
-// NullConnector (DESIGN §38.5.3)
+// NullConnector
 // ---------------------------------------------------------------------------
 
 /// No external storage: KV lives only in the local GPU paged cache.

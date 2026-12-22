@@ -131,7 +131,7 @@ pub struct Engine {
     pub(crate) speculative_mode: SpeculativeMode,
     /// Diagnostics from the most recent generation call.
     pub(crate) last_speculative_stats: SpeculativeStats,
-    /// Optional distributed KV connector bridge (DESIGN §38, K3). Inert when
+    /// Optional distributed KV connector bridge. Inert when
     /// configured as `Null` (the default), preserving in-process-only behavior.
     pub(crate) connector: ConnectorBridge,
     pub(crate) external_kv_request: Option<Arc<ExternalKvRequest>>,

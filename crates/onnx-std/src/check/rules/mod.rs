@@ -1,10 +1,10 @@
-//! Built-in validation rules (ONNX_RS §8.2).
+//! Built-in validation rules.
 //!
 //! * [`MissingOpsetImportRule`] — every operator domain used by a node must have
-//!   a matching `opset_import` (§8.2 "IR rules").
-//! * [`DuplicateValueNameRule`] — no two values may share a name (§8.2
-//!   "structural rules": unique value names / single producer).
-//! * [`GraphAcyclicRule`] — the dataflow graph must be acyclic (§8.2).
+//!   a matching `opset_import` (an IR rule).
+//! * [`DuplicateValueNameRule`] — no two values may share a name (a
+//!   structural rule: unique value names / single producer).
+//! * [`GraphAcyclicRule`] — the dataflow graph must be acyclic.
 //! * [`SchemaNodeConformsRule`] — nodes match their resolved operator schema.
 //! * [`InputOutputDeclaredRule`] — graph inputs and outputs are named, live values.
 //! * [`NoUnconnectedNodesRule`] — node inputs resolve to graph sources or producers.

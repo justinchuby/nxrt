@@ -19,8 +19,7 @@
 //! 12-47 GB/s against a measured 75.8 GB/s host bandwidth, because accumulating
 //! straight into `acc` cost two more memory operations per FMA than the weight
 //! load itself.  Reaching 79-86% of the roofline took the register tiling
-//! described on [`TILE`].  See
-//! `docs/benchmarks/2026-08-19-f16-decode-gemv-register-tile.md`.
+//! described on [`TILE`].
 //!
 //! # Why it reads `B` in `[K, N]` order rather than transposing
 //!

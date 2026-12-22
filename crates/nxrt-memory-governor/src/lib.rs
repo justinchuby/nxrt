@@ -28,8 +28,8 @@
 //!
 //! ## Where this sits
 //!
-//! `docs/memory/MEMORY_ARCHITECTURE.md` is the canonical design. This crate implements
-//! a slice of its Layer 3: the vocabulary a lease is expressed in, and a
+//! This crate implements a slice of the memory architecture's Layer 3: the
+//! vocabulary a lease is expressed in, and a
 //! self-contained ledger for callers that have no governor.
 //!
 //! It exists as a separate crate for a layering reason that survives that

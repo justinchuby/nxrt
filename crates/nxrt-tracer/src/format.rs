@@ -1,8 +1,8 @@
-//! Trace output [`TraceFormat`] and [`TraceVerbosity`] (§48.2 / §48.3).
+//! Trace output [`TraceFormat`] and [`TraceVerbosity`].
 
 use std::fmt;
 
-/// The wire format a trace is serialized to (§48.3).
+/// The wire format a trace is serialized to.
 ///
 /// A [`TraceContext`](crate::TraceContext) carries a default format; individual
 /// export helpers ([`chrome`](crate::chrome), [`jsonl`](crate::jsonl),
@@ -22,8 +22,8 @@ pub enum TraceFormat {
 }
 
 impl TraceFormat {
-    /// A short, stable, lowercase name (matches the backend/registry key in
-    /// §48.8.4 and the `--trace-format` CLI value in §48.6).
+    /// A short, stable, lowercase name (matches the backend/registry key and
+    /// the `--trace-format` CLI value).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -50,11 +50,11 @@ impl fmt::Display for TraceFormat {
     }
 }
 
-/// How much detail a trace captures (§48.2).
+/// How much detail a trace captures.
 ///
 /// Ordered from least to most detail: `Decisions < Ops < Full`. A higher level
 /// includes everything a lower one would. This drives future event filtering
-/// once the executor is wired in (§48.5); it is stored on the
+/// once the executor is wired in; it is stored on the
 /// [`TraceContext`](crate::TraceContext) today so callers can set intent, and
 /// consumers can honor it as instrumentation lands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]

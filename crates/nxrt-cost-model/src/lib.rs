@@ -1,5 +1,4 @@
-//! Placement cost model for the ORT 2.0 runtime (`docs/architecture/ORT2.md`
-//! §6).
+//! Placement cost model for the ORT 2.0 runtime.
 //!
 //! # The organising principle
 //!
@@ -20,7 +19,7 @@
 //!   [`TransferProfile`].
 //!
 //! This crate owns the rate side and the formulas that combine the two. It
-//! deliberately does **not** implement §7's ILP placement — that is a separate
+//! deliberately does **not** implement ILP placement — that is a separate
 //! issue that depends on this crate existing first.
 //!
 //! # Two non-negotiable invariants

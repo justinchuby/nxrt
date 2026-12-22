@@ -1,6 +1,6 @@
 //! Named owners for the three kinds of state a workflow runtime holds.
 //!
-//! `docs/architecture/SESSION_CONCURRENCY.md` §3 classifies everything
+//! The session-concurrency design classifies everything
 //! reachable from a session handle into exactly one of three kinds, and states
 //! that the classification *is* the design. Until now the classification lived
 //! only in that document: [`super::WorkflowRuntime`] held the compiled plan, the
@@ -12,10 +12,10 @@
 //!
 //! | Category | Owner | Rule |
 //! |---|---|---|
-//! | §3.1 immutable plan | [`WorkflowPlan`] | frozen at load, shareable behind `Arc` — and `Send + Sync` because it is frozen, not because a lock guards it |
-//! | §3.2 backend handles | [`WorkerBackend`] | sessions and Native components, owned by exactly one thread |
-//! | §3.2 storage under §3.3 access | [`WorkerRuntimeState`] | bindings, allocators, device values, caches, counters and session cells the owning worker mutates |
-//! | §3.3 per-execution | [`WorkflowPass`] | created when a pass starts, destroyed when it ends |
+//! | Immutable plan | [`WorkflowPlan`] | frozen at load, shareable behind `Arc` — and `Send + Sync` because it is frozen, not because a lock guards it |
+//! | Backend handles | [`WorkerBackend`] | sessions and Native components, owned by exactly one thread |
+//! | Worker storage under single-worker access | [`WorkerRuntimeState`] | bindings, allocators, device values, caches, counters and session cells the owning worker mutates |
+//! | Per-execution | [`WorkflowPass`] | created when a pass starts, destroyed when it ends |
 //!
 //! Nothing here changes what the runtime does. At `W = 1` there is still one
 //! worker and one thread; what changes is that a second worker can no longer be
@@ -43,7 +43,7 @@ use super::{WorkflowRuntime, adapters};
 
 /// Makes the struct that holds it structurally `!Send` and `!Sync`.
 ///
-/// §3.2's rule is that backend handles are "owned by exactly one worker, never
+/// The ownership rule is that backend handles are "owned by exactly one worker, never
 /// referenced from another thread". A rule like that is worth what the compiler
 /// will enforce of it, and today most of these types are *incidentally* thread
 /// bound: `RefCell` is `!Sync`, `Rc` is neither. Incidental is not a contract —
@@ -57,7 +57,7 @@ pub(crate) type ThreadBound = PhantomData<*const ()>;
 
 /// Fails to compile if `$type` implements every trait listed.
 ///
-/// The `!Send`/`!Sync` half of §3.2 cannot be written as an ordinary assertion,
+/// The `!Send`/`!Sync` half of that rule cannot be written as an ordinary assertion,
 /// because there is no `T: !Send` bound to test. Two blanket impls that overlap
 /// exactly when the type does implement the traits turn it into an inference
 /// ambiguity, which *is* a compile error. Nothing is evaluated at run time; the
@@ -98,7 +98,7 @@ pub(crate) use {assert_impl_all, assert_not_impl_all};
 /// itself because a key has to be hashable and total.
 pub(crate) type EmbeddingTableKey = (String, String, i32, Option<u32>);
 
-/// The immutable half of a loaded package (§3.1).
+/// The immutable half of a loaded package.
 ///
 /// The declared workflow, its compiled graph, the properties derived from that
 /// graph once at load, the memory strategy plan and the resolved backend. None
@@ -139,11 +139,11 @@ pub(crate) struct WorkflowPlan {
     pub(crate) speculative: Option<nxrt_metadata::SpeculativeContract>,
 }
 
-// §3.1: "shared by every worker behind `Arc`, never mutated after load. These
+// "Shared by every worker behind `Arc`, never mutated after load. These
 // are `Sync` because they are frozen, not because a lock guards them."
 assert_impl_all!(WorkflowPlan: Send, Sync);
 
-/// The backend handles one worker owns (§3.2).
+/// The backend handles one worker owns.
 ///
 pub(crate) struct WorkerBackend {
     /// Component sessions and the package directory they were loaded from.
@@ -151,13 +151,12 @@ pub(crate) struct WorkerBackend {
     /// Fused multi-component subgraphs, each owning its own `Arc<Session>`.
     /// Native (pure-Rust) component sessions, present only when the engine was
     /// built for `EngineDecodeBackend::Native`. The universal interpreter drives
-    /// these through the same seam it uses for ORT sessions; see
-    /// `docs/architecture/NATIVE_WORKFLOW_BACKEND.md`.
+    /// these through the same seam it uses for ORT sessions.
     pub(crate) native_components: Option<Rc<RefCell<super::native_component::NativeComponentSet>>>,
     pub(crate) thread_bound: ThreadBound,
 }
 
-// §3.2: backend handles never cross a thread boundary, and are not shared.
+// Backend handles never cross a thread boundary, and are not shared.
 assert_not_impl_all!(WorkerBackend: Send);
 assert_not_impl_all!(WorkerBackend: Sync);
 
@@ -219,8 +218,8 @@ pub(crate) type ScalarLiteralKey = (nxrt_model_io::DataType, Vec<u8>, Vec<i64>);
 /// Worker-local map of shared immutable scalar broadcast literals.
 pub(crate) type ScalarLiteralCache = HashMap<ScalarLiteralKey, Arc<nxrt_model_io::Value>>;
 
-/// Everything one worker mutates while it executes a plan (§3.2 storage under
-/// §3.3 access discipline).
+/// Everything one worker mutates while it executes a plan (worker-owned
+/// storage under single-worker access discipline).
 ///
 /// Every field here was a field of [`super::WorkflowRuntime`]. Gathering them
 /// buys three things the flat list could not:
@@ -257,9 +256,9 @@ pub(crate) struct WorkerRuntimeState {
     pub(crate) shared_initializers: RefCell<HashMap<(String, String), Rc<nxrt_model_io::Value>>>,
     /// Session-scoped workflow cells, keyed by `(session id, cell)`.
     ///
-    /// Per-session state living on the owning worker: §3.2 storage under §3.3
-    /// access discipline, which is exactly what §3.3 says a conversation cell
-    /// is.
+    /// Per-session state living on the owning worker: worker-owned storage under
+    /// single-worker access discipline, which is exactly what a conversation
+    /// cell is.
     pub(crate) session_state:
         RefCell<super::session_tables::SessionTable<(String, String), super::WorkflowStateValue>>,
     /// Durable effect cursors. Their payloads remain in the workflow's SSA
@@ -295,7 +294,7 @@ pub(crate) struct WorkerRuntimeState {
     /// exclusive, so this is what makes that true rather than assumed — a
     /// second concurrent turn is refused with a name, not silently lost.
     ///
-    /// This is the *inner* lease of §4.2: it covers one worker's own passes.
+    /// This is the *inner* session lease: it covers one worker's own passes.
     /// The routing-layer lease that covers the decode-core path too is Phase 2
     /// and is not in this state.
     pub(crate) session_leases: RefCell<HashSet<String>>,
@@ -333,7 +332,7 @@ pub(crate) struct WorkerRuntimeState {
     pub(crate) thread_bound: ThreadBound,
 }
 
-// §3.2/§3.3: worker state is owned by one thread. `Rc` already makes this true
+// Worker state is owned by one thread. `Rc` already makes this true
 // today; the assertion is what keeps it true after the next refactor.
 assert_not_impl_all!(WorkerRuntimeState: Send);
 assert_not_impl_all!(WorkerRuntimeState: Sync);

@@ -1,4 +1,4 @@
-//! Session-side `com.microsoft::EPContext` **consume path** tests (§55.3).
+//! Session-side `com.microsoft::EPContext` **consume path** tests.
 //!
 //! These exercise the session dispatch entry point
 //! [`nxrt_session::load_ep_context_nodes`]: building the `source`-keyed
@@ -40,7 +40,7 @@ struct MockCompiledEp {
     keys: Vec<String>,
     /// Bytes received by each `load_context` call, in order.
     loaded: Mutex<Vec<Vec<u8>>>,
-    /// Compiled blob returned by `save_context` (the §55.4 dump path).
+    /// Compiled blob returned by `save_context` (the dump path).
     save_blob: Vec<u8>,
     /// SDK/toolchain version returned by `save_context`.
     save_version: String,
@@ -48,7 +48,7 @@ struct MockCompiledEp {
 
 impl MockCompiledEp {
     fn new() -> Self {
-        // Keys come from "config", not hardcoded in dispatch logic (§55.6).
+        // Keys come from "config", not hardcoded in dispatch logic.
         Self {
             keys: vec!["MOCK".to_string()],
             loaded: Mutex::new(Vec::new()),
@@ -57,7 +57,7 @@ impl MockCompiledEp {
         }
     }
 
-    /// A compiled EP that "compiles" a partition into `blob` (used by the §55.4
+    /// A compiled EP that "compiles" a partition into `blob` (used by the
     /// dump round-trip). `save_context` returns exactly these bytes.
     fn compiling(blob: &[u8], version: &str) -> Self {
         Self {
@@ -133,7 +133,7 @@ impl ExecutionProvider for MockCompiledEp {
         Ok(())
     }
 
-    // --- EPContext contract (§55) ---
+    // --- EPContext contract ---
 
     fn context_source_keys(&self) -> Vec<String> {
         self.keys.clone()
@@ -267,7 +267,7 @@ fn external_mode_round_trip_loads_file_bytes() {
             ("embed_mode", i_attr(0)),
             ("main_context", i_attr(1)),
             ("source", s_attr("MOCK")),
-            // Path is relative to the model dir (§55.3), stored as a string.
+            // Path is relative to the model dir, stored as a string.
             ("ep_cache_context", s_attr("ctx_blob.bin")),
         ],
     );
@@ -312,7 +312,7 @@ fn unclaimed_source_surfaces_no_ep_for_context() {
     assert!(mock.loaded().is_empty(), "no context restored on failure");
 }
 
-/// `main_context` dedup + reference resolution (§55.3):
+/// `main_context` dedup + reference resolution:
 /// * two primaries with an identical payload → the bytes are loaded once, and
 /// * a `main_context=0` reference resolves against its primary by
 ///   (`source`, `partition_name`) with **no** second blob load.
@@ -405,7 +405,7 @@ fn dangling_reference_is_an_error() {
 }
 
 /// Two EPs declaring the same `source` key is a configuration error propagated
-/// from the ep-api registry builder (reject-duplicate-key, §55.6).
+/// from the ep-api registry builder (reject-duplicate-key).
 #[test]
 fn duplicate_source_key_across_eps_is_rejected() {
     let (mut g, x) = graph_with_input();
@@ -460,7 +460,7 @@ fn session_build_rejects_unclaimed_ep_context_node() {
     );
 }
 
-// ── §55.4 DUMP / WRITER round-trip (the money test) ───────────────────────────
+// ── DUMP / WRITER round-trip (the money test) ─────────────────────────────────
 
 /// A real two-`Relu` partition `X → Relu → H → Relu → Y` (no EPContext yet), plus
 /// the ids of the two nodes that form the partition the writer will replace.
@@ -690,7 +690,7 @@ fn dump_disabled_config_is_a_no_op() {
     assert!(entries.is_empty(), "disabled config writes no files at all");
 }
 
-// ── §21.4 / §55.5 end-to-end through the public builder ───────────────────────
+// ── EPContext options end-to-end through the public builder ───────────────────
 
 /// End-to-end via the public `SessionBuilder`: the `ep.context_*` options are
 /// parsed into the session's dump config, and `export_ep_context` — driven by a

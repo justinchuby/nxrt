@@ -1,5 +1,4 @@
-//! Data-movement ops: `Flatten`, `Squeeze`, and `Trilu`
-//! (`docs/architecture/ORT2.md` §4.4).
+//! Data-movement ops: `Flatten`, `Squeeze`, and `Trilu`.
 //!
 //! `Flatten` and `Squeeze` only change a tensor's *shape*, never its row-major
 //! element order, and the runtime pre-allocates the output with the target

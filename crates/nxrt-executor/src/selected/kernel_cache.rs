@@ -16,7 +16,7 @@ pub(crate) static PREBIND_FAST_PATH_TEST_HITS: std::sync::atomic::AtomicUsize =
 pub(crate) static PREBIND_FALLBACK_TEST_HITS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Cache key for a compiled kernel (§11.1). Keyed by the concrete node and its
+/// Cache key for a compiled kernel. Keyed by the concrete node and its
 /// **resolved** (concrete) input shapes and cold shape facts. Attributes are
 /// fixed per node; changed shapes or binding-derived facts compile a distinct
 /// kernel, including capacity pinning that leaves concrete shapes unchanged.
@@ -815,7 +815,7 @@ impl ShapeEvolutionClassifier {
     }
 }
 
-/// Observable kernel-cache statistics (§11.1) — enough to prove reuse in tests.
+/// Observable kernel-cache statistics — enough to prove reuse in tests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheStats {
     /// Distinct compiled entries currently held.
@@ -1148,7 +1148,7 @@ impl CachedKernel {
     }
 }
 
-/// Shape-keyed kernel cache (§11.1). Owns the compiled kernels for the session.
+/// Shape-keyed kernel cache. Owns the compiled kernels for the session.
 #[derive(Default)]
 pub(crate) struct KernelCache {
     pub(super) entries: FastMap<KernelKey, CachedKernel>,

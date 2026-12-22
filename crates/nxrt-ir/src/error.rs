@@ -1,10 +1,10 @@
-//! Error types for the IR crate (see `docs/architecture/ORT2.md` §22 and §3.3).
+//! Error types for the IR crate.
 //!
 //! The IR uses two error types:
 //! * [`GraphError`] — a single structural defect found while validating or
 //!   ordering a [`Graph`](crate::Graph).
 //! * [`IrError`] — the crate-level error returned by fallible IR operations,
-//!   a subset of the runtime's top-level `Error` (§22) restricted to what the
+//!   a subset of the runtime's top-level `Error` restricted to what the
 //!   IR itself can produce.
 
 use crate::node::NodeId;

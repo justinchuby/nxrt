@@ -1,5 +1,5 @@
 //! Backend buffer-ownership lease registry
-//! (`docs/distributed/DISTRIBUTED_RUNTIME.md` §3.1, refined against
+//! (refined against
 //! `specs/tla/BufferOwnership.tla` and `specs/tla/REFINEMENT.md`).
 //!
 //! # The invariant
@@ -32,9 +32,9 @@ use nxrt_protocol_trace::{
     ProtocolEvent, ProtocolSourceId, ProtocolTraceEvent, ProtocolTraceSink,
 };
 
-/// The complete read/write lease set for one transport operation
-/// (`docs/distributed/DISTRIBUTED_RUNTIME.md` §3.1). Read/read aliasing is legal; a write
-/// lease conflicts with every other read or write lease on the same physical
+/// The complete read/write lease set for one transport operation. Read/read
+/// aliasing is legal; a write lease conflicts with every other read or write
+/// lease on the same physical
 /// allocation. An in-place operation lists its allocation in both sets and
 /// therefore acquires it exclusively.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

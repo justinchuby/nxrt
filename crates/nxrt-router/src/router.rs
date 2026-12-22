@@ -1,4 +1,4 @@
-//! Core routing logic (see `docs/architecture/DESIGN.md` §34.4 and §34.5).
+//! Core routing logic.
 //!
 //! [`Router::route`] is a **pure decision function** over the current node
 //! snapshot: given a [`RouteRequest`] it returns the chosen [`NodeId`] (or
@@ -17,8 +17,8 @@ use crate::session_map::{MigrationReason, SessionMap};
 
 use std::collections::HashSet;
 
-/// KV-usage ceiling above which a node stops accepting prefix co-location
-/// (design §34.5). Distinct from the affinity `overload_threshold` so we keep a
+/// KV-usage ceiling above which a node stops accepting prefix co-location.
+/// Distinct from the affinity `overload_threshold` so we keep a
 /// little headroom for prefix sharing.
 const PREFIX_KV_THRESHOLD: f32 = 0.85;
 
@@ -33,7 +33,7 @@ pub struct RouteRequest {
     pub system_prompt_hash: Option<u64>,
 }
 
-/// How a routing decision was reached (feeds the §34.12 `decision` label).
+/// How a routing decision was reached (feeds the `decision` metric label).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutingDecision {
     /// Routed to the session's existing affinity node.
@@ -210,7 +210,7 @@ impl Router {
     ///
     /// For [`RoutingPolicy::Weighted`] the session's current affinity node
     /// receives a score reduction of `affinity_weight`, making it "stickier"
-    /// under moderate load (§34.5).  The bonus is withheld when the affinity
+    /// under moderate load.  The bonus is withheld when the affinity
     /// node is at or above `overload_threshold` so a saturated node cannot win
     /// solely because of affinity.  Unhealthy and draining nodes are always
     /// excluded.
@@ -240,7 +240,7 @@ impl Router {
             .map(|n| n.id.clone())
     }
 
-    /// Lower is better. Scoring depends on policy (§34.5).
+    /// Lower is better. Scoring depends on policy.
     fn load_score(&self, node: &NodeState) -> f32 {
         let normalized_queue = node.queue_depth as f32 / 10.0;
         match &self.policy {
@@ -334,8 +334,8 @@ impl Router {
     /// [`MigrationReason::Rebalance`] migration for each session actually moved
     /// and returns the number moved.
     ///
-    /// Scope: this is the minimal operator-triggered reassignment described in
-    /// §34.7. It reassigns affinity in the router's own table; the affected
+    /// Scope: this is the minimal operator-triggered reassignment. It reassigns
+    /// affinity in the router's own table; the affected
     /// sessions re-prefill lazily on their next request (the node fleet is not
     /// notified out-of-band).
     pub fn rebalance(&mut self) -> usize {

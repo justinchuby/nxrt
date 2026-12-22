@@ -1,4 +1,4 @@
-//! Initializer weight resolution: inline data and external `mmap` (§19.2, §12).
+//! Initializer weight resolution: inline data and external `mmap`.
 //!
 //! Turns each `TensorProto` initializer into an [`nxrt_ir::WeightRef`]
 //! descriptor that the IR stores. Inline tensors keep their bytes; external

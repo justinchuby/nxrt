@@ -1,9 +1,8 @@
 //! # `nxrt-ep-api`
 //!
-//! The Execution Provider (EP) interface for the ORT 2.0 runtime
-//! (see `docs/architecture/ORT2.md` §4). Every backend — CPU, CUDA, MLX, or a legacy ORT
-//! plugin loaded via `dlopen` — implements the same [`ExecutionProvider`]
-//! trait; only the loading mechanism differs.
+//! The Execution Provider (EP) interface for the ORT 2.0 runtime. Every
+//! backend — CPU, CUDA, MLX, or a legacy ORT plugin loaded via `dlopen` —
+//! implements the same [`ExecutionProvider`] trait; only the loading mechanism differs.
 //!
 //! Traits and types share the [`nxrt_ir`] contract across concrete
 //! backends. The native ORT plugin bridge implements graph claim/compile,
@@ -13,7 +12,7 @@
 //! * [`provider`] — [`ExecutionProvider`], [`EpConfig`], device buffers/fences.
 //! * [`kernel`] — [`Kernel`] trait, [`KernelMatch`], [`Cost`].
 //! * [`registry`] — [`OpRegistry`], [`OpKey`], [`KernelFactory`], [`EpRegistry`].
-//! * [`epcontext`] — [`EpContext`] runtime form + `source`-keyed [`EpContextRegistry`] (§55).
+//! * [`epcontext`] — [`EpContext`] runtime form + `source`-keyed [`EpContextRegistry`].
 //! * [`tensor`] — [`TensorView`] / [`TensorMut`] zero-copy device views.
 //! * [`weight`] — capability-negotiated lazy [`WeightHandle`] delivery.
 //! * [`abi`] — native Host for ORT plugin graph/compile/compute and configuration APIs.
@@ -162,7 +161,7 @@ mod error {
     pub type Result<T> = std::result::Result<T, EpError>;
 
     /// Errors produced by execution providers and kernels (subset of the
-    /// runtime top-level `Error`, `docs/architecture/ORT2.md` §22).
+    /// runtime top-level `Error`).
     #[derive(Debug, thiserror::Error)]
     pub enum EpError {
         #[error("no EP handler for {domain}::{op_type} at opset {opset} on any available device")]

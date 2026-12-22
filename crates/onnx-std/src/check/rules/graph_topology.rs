@@ -9,7 +9,7 @@ use super::{node_label, node_violation, normalize_domain, value_label};
 use crate::model::Model;
 
 /// Every operator domain referenced by a node must be declared in
-/// `opset_imports` (ONNX_RS §8.2, IR rule `OpsetImportPresentRule`).
+/// `opset_imports` (IR rule `OpsetImportPresentRule`).
 pub struct MissingOpsetImportRule;
 
 impl ValidationRule for MissingOpsetImportRule {
@@ -39,7 +39,7 @@ impl ValidationRule for MissingOpsetImportRule {
 }
 
 /// No two distinct values may carry the same (non-empty) name — ONNX graphs are
-/// SSA, so a name identifies a unique edge (ONNX_RS §8.2 `UniqueValueNamesRule`).
+/// SSA, so a name identifies a unique edge (`UniqueValueNamesRule`).
 pub struct DuplicateValueNameRule;
 
 impl ValidationRule for DuplicateValueNameRule {
@@ -56,8 +56,8 @@ impl ValidationRule for DuplicateValueNameRule {
     }
 }
 
-/// Graph inputs and outputs must reference live, named values (ONNX_RS §8.2
-/// `InputOutputDeclaredRule`). The shared IR always carries dtype and shape for
+/// Graph inputs and outputs must reference live, named values
+/// (`InputOutputDeclaredRule`). The shared IR always carries dtype and shape for
 /// a live value, so liveness plus a non-empty ONNX name establishes declaration.
 pub struct InputOutputDeclaredRule;
 
@@ -76,7 +76,7 @@ impl ValidationRule for InputOutputDeclaredRule {
 }
 
 /// Every present node input must have a source, and every named node output must
-/// be consumed, exported, or captured by a subgraph (ONNX_RS §8.2).
+/// be consumed, exported, or captured by a subgraph.
 pub struct NoUnconnectedNodesRule;
 
 impl ValidationRule for NoUnconnectedNodesRule {
@@ -331,7 +331,7 @@ fn check_graph_duplicate_names(graph: &Graph, rule_id: &str) -> Vec<Violation> {
     violations
 }
 
-/// The dataflow graph must be acyclic (ONNX_RS §8.2 `GraphAcyclicRule`). Wraps
+/// The dataflow graph must be acyclic (`GraphAcyclicRule`). Wraps
 /// the IR's own topological-order check.
 pub struct GraphAcyclicRule;
 

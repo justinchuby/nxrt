@@ -1,5 +1,5 @@
 //! Ticketed non-blocking pressure protocol for machine-wide host memory
-//! (`docs/memory/MEMORY_ARCHITECTURE.md` §5.3.1, refined against
+//! (refined against
 //! `specs/tla/PressureProtocol.tla` and `specs/tla/REFINEMENT.md`).
 //!
 //! # The invariant
@@ -42,7 +42,7 @@ use nxrt_protocol_trace::{
 use crate::governor::ResourceError;
 
 /// Arbitration rounds before a waiting request becomes mature and is ordered
-/// ahead of non-matured work (§5.3.1 rule 3).
+/// ahead of non-matured work.
 const AGING_CAP: u64 = 8;
 const DEFAULT_MAILBOX_CAPACITY: usize = 1024;
 
@@ -114,7 +114,7 @@ pub struct HostAllocation {
     pub pinned: bool,
 }
 
-/// The state of a pressure ticket (`docs/memory/MEMORY_ARCHITECTURE.md` §5.3.1).
+/// The state of a pressure ticket.
 #[derive(Debug)]
 pub enum PressureState {
     /// Waiting for capacity.
@@ -266,8 +266,7 @@ struct CancelCommand {
 }
 
 /// Lossless non-blocking cancellation mailbox with one pre-reserved slot per
-/// live request, so `Drop` never allocates or discards under backpressure
-/// (§5.3.1 rule 5).
+/// live request, so `Drop` never allocates or discards under backpressure.
 #[derive(Debug)]
 struct CancelMailbox {
     queue: VecDeque<CancelCommand>,

@@ -1,13 +1,12 @@
 //! # `nxrt-loader`
 //!
-//! Loads ONNX models from disk into the [`nxrt_ir::Graph`] IR
-//! (see `docs/architecture/ORT2.md` §19).
+//! Loads ONNX models from disk into the [`nxrt_ir::Graph`] IR.
 //!
 //! Pipeline ([`load_model`] / [`load_model_with_weights`]):
 //! 1. [`proto`] — decode the ONNX protobuf (`prost` types generated from the
 //!    vendored `onnx.proto3`) into a `ModelProto`.
 //! 2. [`graph_builder`] — build an [`nxrt_ir::Graph`] (nodes, values,
-//!    symbolic dim interning, opset imports), upholding the §3.5 invariants.
+//!    symbolic dim interning, opset imports), upholding the graph invariants.
 //! 3. [`weights`] — resolve inline and external initializer data (external
 //!    files are memory-mapped into a [`WeightStore`]).
 //! 4. Static/symbolic shape inference via
