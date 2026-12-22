@@ -20,6 +20,96 @@ The reviewed PyPI reference is ONNXScript 0.7.2, with module realization in
 Rust preserves that separation without reproducing Python reflection,
 attribute interception, dynamic module registries or a tracing DSL.
 
+## Authoring from another Rust crate
+
+These authoring APIs target `nxrt-mobius = "=0.1.0-dev.9"` and the same
+revision of `nxrt-ir` and any importer crate you use. Keep the versions in
+lockstep. They are Rust source APIs, not a native plugin ABI. Pre-release
+versions may require source changes.
+
+Implement `Module` for your own blocks; callers build their own topology and
+own public ports. A module keeps `Parameter` descriptors, not live `Value`s.
+Use `nn::Linear` for parameter-backed projections or `functional::linear`
+when the operands have already been bound in the caller's graph.
+
+```rust
+use nxrt_mobius::{
+    Result,
+    builder::{Module, OpBuilder, Value},
+    nn::{Activation, Linear},
+};
+
+struct GatedBlock { gate: Linear, up: Linear, down: Linear }
+
+impl Module for GatedBlock {
+    type Inputs = Value;
+    type Outputs = Value;
+
+    fn forward(&self, op: &mut OpBuilder<'_>, x: Value) -> Result<Value> {
+        let gate = self.gate.forward(op, x.clone())?;
+        let gate = Activation::Silu.forward(op, gate)?;
+        let up = self.up.forward(op, x)?;
+        let mixed = op.mul(&gate, &up)?;
+        self.down.forward(op, mixed)
+    }
+}
+```
+
+In the task, create inputs with `GraphBuilder`, call `forward`, bind outputs
+and finish the graph. Use `ComponentArtifact` for its declaration and pass
+the original admitted weight owner into `ModelAssembly::finish` after the
+last rewrite. A stateless standard ONNX graph needs neither decoder metadata
+nor the author's module at execution time.
+
+- **New Transformers architecture:** register a trusted resolver with
+  `ArchitectureResolvers::register` for a non-built-in `model_type` and an
+  exact positive `nxrt_config_revision`, then pass it to
+  `import_checkpoint_with_resolvers`. The resolver receives bounded
+  `config.json` bytes and read-only admitted tensor facts, and returns a
+  `DenseDefinition`. It must decode its own strict config schema. The
+  frontend verifies every returned binding against the original storage.
+  V1 supports dense causal topology on the existing local SafeTensors
+  layout; it does not allow overriding Llama or loading `auto_map` code.
+- **New PT2 operator:** call `extensions::TorchLowerings::register_pure` with
+  an exact `namespace.op.overload` and a host-selected source revision.
+  For example, return `vec![ops.mul(&ops_result, &inputs[1].value)?]` after
+  obtaining `ops_result = ops.silu(inputs[0].value.clone())?`. Use
+  `TorchLowerings::import_bytes` with that revision. V1 accepts top-level
+  tensor-only operators and exposes a bounded set of pure elementwise ops.
+  It rejects foreign handles and result arity, dtype, or symbolic shape
+  mismatches. Built-in namespaces, attributes, control-flow bodies, complex
+  tensors, aliasing/mutation, random operators, and effect tokens are not
+  part of this hook contract.
+
+Register only linked, trusted code; a model cannot discover, download or
+load an implementation. A source resolver or lowering identity never implies
+runtime semantic support. Typed required semantics go through
+`nxrt-metadata`'s existing consumer admission; device execution uses the
+separate EP claim/compile and plugin interfaces.
+
+When an application must select implementations at runtime, `import_host` is
+optional. Register a `SourceImporter` and, independently, any `ModelFactory`.
+The app supplies its admitted byte slice, source schema and cancellation flag.
+Auto selection probes only the bounded header for handlers of that schema and
+reports no match or ambiguity. Explicit selection skips probes, not schema
+and source validation. The host checks a factory's schema before its
+callback decodes the spec. Both adapters produce a `ModelAssembly` with
+caller-owned weights; neither owns package materialization. Provenance
+records the selected implementation versions and semantic options for use
+alongside the source identity in a cache key.
+
+The host cannot sandbox linked code or bound the memory it allocates
+internally. It limits admitted bytes, forwards graph construction limits, and
+checks aggregate emitted graph/inline/asset/metadata sizes before returning
+the result. This host accepts recognized default-domain operators through
+opset 29, including in nested graphs. That is not an EP support guarantee.
+V1 does not accept sparse constants, model-local functions or additional
+runtime semantic requirements. Direct assembly is independent of that policy.
+
+The [registry conformance examples](../../examples/mobius-authoring/README.md)
+use the versioned APIs from two separate crates, then reopen ONNX in an
+independent Native-only reader.
+
 ## Layers
 
 1. **Input frontends** resolve container facts into validated semantic geometry
@@ -88,6 +178,30 @@ for individual handles, wrappers, module fields or names. Graph/source
 identity, actual backing ownership, cancellation and output commit semantics
 remain separate correctness requirements.
 
+## Final model assembly
+
+Finish graph rewrites before publication. `ComponentArtifact` retains the local
+state contract and references to its own ports and parameters. A rewrite that
+replaces public values must supply its old-to-new mapping to `rebind_graph`;
+the new component rejects handles from the original builder. A frontend that
+starts with existing ONNX may adopt its final IR without changing its opset.
+
+`ModelAssembly::finish` binds the components to one typed
+`InferenceMetadata` declaration, checks port inventories and tensor contracts,
+and retains the original initializer owners supplied by the frontend. Direct
+SSA links cannot connect incompatible fixed graph extents, even when the
+portable declarations leave those axes unconstrained. A plain
+stateless graph needs neither a workflow nor metadata. PT2 continues to declare
+source-specific mutations and defaults; `Never` omits metadata, not the
+mutation signature or original initializer. Engine workflow preparation submits
+its final graph interfaces and typed workflow to the same metadata finalizer.
+
+Assembly does not open files, serialize an ONNX model, or select an execution
+provider. A separate directory writer can use the retained owner to encode
+relative ONNX external-data references without copying initializer payloads
+inline. Package selection, ZIP and compiled-cache policy are separate from
+portable assembly.
+
 ## Implementation and acceptance
 
 [`builder.rs`](../../crates/nxrt-mobius/src/builder.rs) owns Value identity,
@@ -127,7 +241,7 @@ checks 15 logits/full-KV arrays over prefill and two cached steps, maximum
 absolute error `1.1920928955078125e-6`; independent NumPy supplies all 18 arrays,
 including hidden state. The same-original-GGUF Native golden test also passed
 within that historical 86-test cohort, checking all committed reference arrays. See
-[provenance](../../crates/nxrt-mobius/tests/fixtures/QWEN3MOE_PROVENANCE.md).
+[provenance](../../crates/onnx-gguf-importer/tests/fixtures/QWEN3MOE_PROVENANCE.md).
 
 The shared primitives follow pinned
 [Qwen4 modeling equations](https://github.com/huggingface/transformers/blob/08641c5b43aff7e606734299c606e3a62171bc5f/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py)
@@ -138,7 +252,7 @@ composes these modules with canonical I64/nonzero state seeds and bounded
 replacement. Separate actual Native backbone and GGUF Task exports compare all
 50 whole/chunk output arrays each against the same-source independent NumPy
 reference. The committed Task golden checks dtype, full shape and every value;
-see [provenance](../../crates/nxrt-mobius/tests/fixtures/qwen4/PROVENANCE.md).
+see [provenance](../../crates/onnx-gguf-importer/tests/fixtures/qwen4/PROVENANCE.md).
 
 Builder facts retain partially known shape vectors, integer truncating division
 and unchanged Pad axes. Query shape relations use real graph operations; no
@@ -148,7 +262,7 @@ view during computation.
 
 StarCoder2 has bounded original-GGUF Native CPU and Engine acceptance, with
 same-source HF/NumPy output/cache comparisons; see its
-[original-source receipt](../../crates/nxrt-mobius/tests/fixtures/starcoder2/receipt.json).
+[original-source receipt](../../crates/onnx-gguf-importer/tests/fixtures/starcoder2/receipt.json).
 Later merged authored-F32 contracts include
 [Phi-2 projection layouts](../validation/2026-12-05-phi2/),
 [Gemma2 and explicit configuration companions](../validation/2026-12-05-gemma2/),

@@ -18,7 +18,7 @@
 //! selected on a GPU-less host, so no session could be created at all. These
 //! tests therefore prove **shared-EP ownership, workspace plumbing, routed
 //! subgraph intermediates and teardown ordering**. They prove nothing about
-//! CUDA correctness or device memory; see `docs/CUDA_EP_STATUS.md` and #768.
+//! CUDA correctness or device memory; see #768.
 //!
 //! # Counter observability
 //!

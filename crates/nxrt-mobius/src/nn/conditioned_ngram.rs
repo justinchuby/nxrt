@@ -138,6 +138,11 @@ impl ConditionedNGram {
     pub fn token_history_width(&self) -> usize {
         self.lookup.history_length()
     }
+
+    pub(crate) fn boundary_token_id(&self) -> i64 {
+        self.lookup.boundary_token_id()
+    }
+
     pub fn convolution_history_width(&self) -> usize {
         self.convolution.history_width()
     }

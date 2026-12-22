@@ -1,4 +1,4 @@
-//! The [`TraceCollector`] trait and the built-in collectors (§48.2 / §48.8).
+//! The [`TraceCollector`] trait and the built-in collectors.
 //!
 //! A collector is the output sink a [`TraceContext`](crate::TraceContext) emits
 //! into. The runtime and genai layers annotate code once; *which* backends are
@@ -7,8 +7,8 @@
 //!
 //! ## `emit(&self, event: &TraceEvent)` — by reference, on purpose
 //!
-//! The §48.3 sketch showed `fn emit(&self, event: TraceEvent)` (by value), but
-//! the §48.8.1 [`CompositeCollector`] sketch takes `&TraceEvent`. We reconcile
+//! The original sketch showed `fn emit(&self, event: TraceEvent)` (by value), but
+//! the [`CompositeCollector`] sketch takes `&TraceEvent`. We reconcile
 //! the two in favor of **by reference**: a single event must fan out to N
 //! backends, and passing `&TraceEvent` lets [`CompositeCollector`] hand the
 //! *same* event to every collector with **zero clones on the fan-out path**.
@@ -49,7 +49,7 @@ pub trait TraceCollector: Send + Sync {
     fn flush(&self) -> Result<()>;
 }
 
-/// A zero-overhead collector that discards every event (§48.2).
+/// A zero-overhead collector that discards every event.
 ///
 /// This is the default sink for [`TraceContext::noop`](crate::TraceContext::noop):
 /// [`emit`](TraceCollector::emit) is an empty function the optimizer can inline
@@ -67,7 +67,7 @@ impl TraceCollector for NoopCollector {
     }
 }
 
-/// A collector that captures events into an in-memory [`Vec`] (§48.2).
+/// A collector that captures events into an in-memory [`Vec`].
 ///
 /// Intended for programmatic access and tests: after emitting, read the events
 /// back with [`events`](MemoryCollector::events) or export them via the
@@ -221,7 +221,7 @@ impl TraceCollector for MemoryCollector {
 }
 
 /// A collector that writes captured events to a file in a chosen
-/// [`TraceFormat`] (§48.2).
+/// [`TraceFormat`].
 ///
 /// Events are **buffered in memory** as they are emitted and the complete
 /// document is written to the target path on [`flush`](TraceCollector::flush)
@@ -324,7 +324,7 @@ impl TraceCollector for FileCollector {
     }
 }
 
-/// Fan-out collector: emit one event to many backends at once (§48.8.1).
+/// Fan-out collector: emit one event to many backends at once.
 ///
 /// This is how "multiple tools simultaneously" (e.g. a Chrome JSON file *and* a
 /// Perfetto file, or a live ITT feed *and* an on-disk trace) is expressed. The

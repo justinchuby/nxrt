@@ -1,4 +1,4 @@
-//! Op → kernel-factory registry and the EP registry (§4.3, §4.6).
+//! Op → kernel-factory registry and the EP registry.
 
 use std::collections::HashMap;
 #[cfg(feature = "ort-bridge")]
@@ -139,7 +139,7 @@ pub trait KernelFactory: Send + Sync {
     fn create(&self, node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>>;
 }
 
-/// Maps `(op_type, domain, opset)` → kernel factory (§4.3).
+/// Maps `(op_type, domain, opset)` → kernel factory.
 #[derive(Default)]
 pub struct OpRegistry {
     entries: HashMap<OpKey, (WorkspacePlanning, Box<dyn KernelFactory>)>,
@@ -451,7 +451,7 @@ mod tests {
     }
 }
 
-/// Ordered set of execution providers with a priority list (§4.6).
+/// Ordered set of execution providers with a priority list.
 #[derive(Default)]
 pub struct EpRegistry {
     eps: Vec<Box<dyn ExecutionProvider>>,

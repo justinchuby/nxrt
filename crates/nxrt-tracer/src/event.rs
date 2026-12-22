@@ -1,9 +1,9 @@
-//! The unified trace event model (§48.3).
+//! The unified trace event model.
 //!
 //! [`TraceEvent`] is the single event type both the runtime and genai layers
 //! record. On the wire it serializes to the
 //! [Chrome Trace Event Format](https://docs.google.com/document/d/1CvAClvFfyA5R-PhYUmn5OOQtYMH4h6I0nSsKchNAySU/preview)
-//! object shape (the exact form in `docs/architecture/ORT2.md` §17.2), so a
+//! object shape, so a
 //! [`ChromeJson`](crate::TraceFormat::ChromeJson) or
 //! [`Jsonl`](crate::TraceFormat::Jsonl) export is just a serialization of these
 //! events, and the [`perfetto`](crate::perfetto) exporter maps the same fields
@@ -90,7 +90,7 @@ impl<'de> Deserialize<'de> for TracePhase {
 /// traces round-trip through `serde_json`.
 ///
 /// Note: data-dependency (`flow_id`) and GPU-kernel correlation (`node_id`)
-/// fields from §48.4 / §49 are intentionally **not** modelled yet — those land
+/// fields are intentionally **not** modelled yet — those land
 /// with the executor-wiring and CUPTI phases.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TraceEvent {

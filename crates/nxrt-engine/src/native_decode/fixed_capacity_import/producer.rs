@@ -1,11 +1,11 @@
 //! Producer-only proof: both graphs are built from one admitted source and one
 //! set of build inputs except for the context ceiling.
 #[cfg(test)]
-#[path = "../../../../nxrt-mobius/tests/support/admitted_gguf_source.rs"]
+#[path = "../../../../onnx-gguf-importer/tests/support/admitted_gguf_source.rs"]
 mod admitted_source;
 #[cfg(test)]
 #[allow(dead_code)]
-#[path = "../../../../nxrt-mobius/tests/support/qwen4exp_fixture.rs"]
+#[path = "../../../../onnx-gguf-importer/tests/support/qwen4exp_fixture.rs"]
 mod fixture;
 #[path = "logical_attention_prefix.rs"]
 mod logical_prefix;
@@ -18,13 +18,11 @@ use nxrt_metadata::SequenceInputKind;
 use nxrt_metadata::{
     ShapeRecurrence, StateAliasing, StateKind, StatePortRole, StateUpdate, TensorDimension,
 };
-use nxrt_mobius::{
-    builder::Limits,
-    gguf::{self, BuildOptions},
-    models::decoder::BuiltModel,
-};
+use nxrt_mobius::{builder::Limits, models::decoder::BuiltModel};
 #[cfg(test)]
 use nxrt_session::{DevicePreference, InferenceSession};
+use onnx_gguf_importer as gguf;
+use onnx_gguf_importer::BuildOptions;
 use std::num::NonZeroUsize;
 
 #[cfg(test)]

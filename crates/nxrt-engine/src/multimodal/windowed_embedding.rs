@@ -3,11 +3,10 @@
 pub(crate) fn build_windowed_embedding(
     table: nxrt_mobius::component::TensorBinding,
     limits: nxrt_mobius::builder::Limits,
-) -> nxrt_mobius::Result<nxrt_mobius::component::GraphArtifact> {
+) -> nxrt_mobius::Result<nxrt_mobius::component::ComponentArtifact> {
     use nxrt_ir::{Attribute, DataType};
     use nxrt_mobius::{
         builder::{GraphBuilder, Input, Module, Parameter},
-        component::GraphArtifact,
         models::embedding::{FeatureSpan, FeatureSplice, SpliceInputs, TokenEmbedding},
     };
 
@@ -103,8 +102,5 @@ pub(crate) fn build_windowed_embedding(
     graph.output("inputs_embeds", &embeddings)?;
     graph.output("position_ids", &positions)?;
     graph.output("next_position", &next)?;
-    Ok(GraphArtifact {
-        graph: graph.finish()?,
-        source_bindings: vec![table],
-    })
+    graph.finish_component()
 }

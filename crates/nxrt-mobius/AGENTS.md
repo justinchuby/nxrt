@@ -5,20 +5,19 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## Owns
 - Proposal head graph options and default port names. Signature inspection consumes graph I/O directly. Keep executor state in nxrt-decode.
 - MTP and EAGLE-3 graph recognition, target hidden-output precedence, port binding, cache geometry and model-specific translation into generic speculative contracts. Read typed IR port declarations without constructing a session.
-- Typed ONNX opset-29 model graph construction, architecture recipes, and GGUF-to-ONNX frontend lowering into `Graph` + `InferenceMetadata`.
+- Typed ONNX opset-29 model graph construction and source-neutral architecture topology.
+- Source-neutral functional model operations over values in the caller's graph, including dense Linear. Frontends own source argument interpretation and compute casts; modules own parameter binding and clipping.
+- Graph-local state declarations, portable lowering, and validation of a component's actual feedback ports. Keep source pairing and aliases out of model facts; keep state storage and publication outside construction.
+- Final validation of portable model contracts against supplied graphs and original immutable weight owners. Model assembly does not discover or materialize assets.
+- Optional app-local selection of trusted Rust assembly adapters over bounded caller-owned bytes. No concrete source parsing, discovery, filesystem access or runtime plugin admission.
 - Declaring explicit `StateAliasing` on fixed-capacity KV groups emitted into `InferenceMetadata` (checked by `.github/scripts/verify_hotpath_invariants.py`).
 
 ## Does not own
-- Inference execution, decode loops, KV scheduling, EP kernels, or emitting `com.microsoft` ops (Rule 2).
+- Source-container parsing, weight-role interpretation, inference execution, decode loops, KV scheduling, EP kernels, or emitting `com.microsoft` ops (Rule 2).
 
 ## Dependency boundary
-- Model-graph builder/importer; production dependencies flow downward to `nxrt-ir`, `nxrt-loader`, `nxrt-shape-inference`, and `nxrt-metadata`. Must not add production dependencies on `nxrt-session` or EPs (`[dev-dependencies]` may use them for end-to-end tests).
-
-For GGUF speculative companions, keep model pairing and hidden-layer selection
-in `gguf::speculative`. EAGLE-3 projection order, vocabulary mapping and
-shared weight aliases belong in `gguf::eagle3`. Operate on admitted source
-groups and typed graph facts. The caller retains file and execution ownership.
+- Model-graph builder; production dependencies flow downward to `nxrt-ir`, `nxrt-shape-inference`, and `nxrt-metadata`. Do not add production dependencies on loaders, frontend importers, sessions, or EPs. Tests may use loaders, sessions and EPs.
 
 ## KV storage boundary
 
-Emit a single logical Float32 K/V graph for each bare GGUF topology. Declare key and value roles, shapes, update modes and bounds, including local windows. Keep physical cache choices, scaling and storage casts out of builders, headers and recipes. Preserve explicitly authored external ONNX types.
+Emit a single logical Float32 K/V graph for each native decoder topology. Declare key and value roles, shapes, update modes and bounds, including local windows. Keep physical cache choices, scaling and storage casts out of builders. Preserve explicitly authored external ONNX types.

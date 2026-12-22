@@ -44,6 +44,8 @@ struct Opened {
     member: PathBuf,
     label: String,
     file: File,
+    #[cfg(not(any(unix, windows)))]
+    metadata_cursor: std::sync::Mutex<()>,
     stamp: Stamp,
 }
 /// Only open_confined can create this source-root/member proof. It opens a
@@ -150,6 +152,8 @@ impl OpenedWeightSource {
             member,
             label: logical_label.into(),
             file,
+            #[cfg(not(any(unix, windows)))]
+            metadata_cursor: std::sync::Mutex::new(()),
             stamp: Stamp::of(&opened),
         })))
     }
@@ -170,6 +174,44 @@ impl OpenedWeightSource {
     }
     pub(crate) fn file(&self) -> &File {
         &self.0.file
+    }
+    /// Read a small confined manifest, never more than the caller's byte limit.
+    pub fn read_metadata(&self, max_bytes: usize) -> Result<Vec<u8>, LoaderError> {
+        let len = usize::try_from(self.length())
+            .ok()
+            .filter(|&len| len <= max_bytes)
+            .ok_or_else(|| {
+                self.validation_error(format!(
+                    "metadata has {} bytes, exceeding the {max_bytes}-byte limit; supply a bounded manifest",
+                    self.length()
+                ))
+            })?;
+        self.verify_unchanged()?;
+        let mut bytes = vec![0; len];
+        self.read_metadata_bytes(&mut bytes).map_err(|source| {
+            LoaderError::OpenedSourceValidation {
+                label: self.logical_label().into(),
+                source: Box::new(source),
+            }
+        })?;
+        self.verify_unchanged()?;
+        Ok(bytes)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn read_metadata_bytes(&self, bytes: &mut [u8]) -> std::io::Result<()> {
+        read_source_block(self.file(), bytes, 0)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn read_metadata_bytes(&self, bytes: &mut [u8]) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let _cursor = self.0.metadata_cursor.lock().map_err(|_| {
+            std::io::Error::other("metadata reader is unavailable; reopen the source and retry")
+        })?;
+        let mut file = self.file();
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(bytes)
     }
     /// Opened-file length/mtime/identity detect ordinary content modification,
     /// not hostile writes that restore timestamps. ctime/nlink are intentionally
@@ -222,7 +264,7 @@ impl OpenedWeightSource {
             for offset in (0..length).step_by(HASH_BLOCK_BYTES) {
                 check(&mut checkpoint)?;
                 let block = &mut buffer[..(length - offset).min(HASH_BLOCK_BYTES)];
-                read_digest_block(self.file(), block, offset as u64).map_err(|source| {
+                read_source_block(self.file(), block, offset as u64).map_err(|source| {
                     LoaderError::OpenedSourceValidation {
                         label: self.logical_label().into(),
                         source: Box::new(source),
@@ -246,14 +288,14 @@ impl OpenedWeightSource {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn read_digest_block(file: &std::fs::File, block: &mut [u8], offset: u64) -> std::io::Result<()> {
+#[cfg(unix)]
+fn read_source_block(file: &std::fs::File, block: &mut [u8], offset: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.read_exact_at(block, offset)
 }
 
 #[cfg(windows)]
-fn read_digest_block(
+fn read_source_block(
     file: &std::fs::File,
     mut block: &mut [u8],
     mut offset: u64,
@@ -264,9 +306,7 @@ fn read_digest_block(
             Ok(0) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
-                    format!(
-                        "weight source ended at byte {offset} while hashing; restore the complete file"
-                    ),
+                    format!("weight source ended at byte {offset}; restore the complete file"),
                 ));
             }
             Ok(n) => {

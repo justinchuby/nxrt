@@ -1,5 +1,4 @@
-//! `Unsqueeze`: insert size-1 dimensions at the positions named by `axes`
-//! (`docs/architecture/ORT2.md` §4.4).
+//! `Unsqueeze`: insert size-1 dimensions at the positions named by `axes`.
 //!
 //! Two axis-signature forms are supported:
 //! * **Legacy (opset ≤ 12):** `axes` is an **attribute**.

@@ -16,8 +16,7 @@
 //!
 //! What this module is *not*: it does not run two turns, does not shard an
 //! engine, and does not make anything concurrent. It decides which turns are
-//! allowed to start, and refuses the rest by name. See
-//! `docs/architecture/SESSION_CONCURRENCY.md` §4.2 and §4.2.1.
+//! allowed to start, and refuses the rest by name.
 
 use std::{
     collections::HashSet,

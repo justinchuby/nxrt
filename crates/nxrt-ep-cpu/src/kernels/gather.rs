@@ -1,5 +1,5 @@
-//! `Gather`: index fixed-width `data` along `axis` with an integer `indices` tensor
-//! (`docs/architecture/ORT2.md` §4.4). Output shape is
+//! `Gather`: index fixed-width `data` along `axis` with an integer `indices` tensor.
+//! Output shape is
 //! `data.shape[:axis] ++ indices.shape ++ data.shape[axis+1:]`.
 
 use std::borrow::Cow;

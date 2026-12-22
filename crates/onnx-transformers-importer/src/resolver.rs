@@ -1,0 +1,168 @@
+use std::{collections::BTreeMap, num::NonZeroU32};
+
+use anyhow::{Context, Result, ensure};
+use nxrt_loader::{AdmittedSafeTensors, KeyedTensorMetadata};
+use nxrt_mobius::models::dense::DenseDefinition;
+use serde::{Deserialize, de::IgnoredAny};
+
+type ResolveDense = dyn Fn(&[u8], CheckpointTensors<'_>) -> Result<DenseDefinition> + Send + Sync;
+
+/// Read-only tensor directory. A resolver cannot replace the admitted owner or
+/// reinterpret its storage; it supplies topology and semantic role bindings.
+#[derive(Clone, Copy)]
+pub struct CheckpointTensors<'a>(&'a BTreeMap<&'a str, &'a KeyedTensorMetadata>);
+
+impl<'a> CheckpointTensors<'a> {
+    pub fn iter(self) -> impl Iterator<Item = (&'a str, &'a KeyedTensorMetadata)> {
+        self.0.iter().map(|(&key, &metadata)| (key, metadata))
+    }
+
+    pub fn get(self, name: &str) -> Option<&'a KeyedTensorMetadata> {
+        self.0.get(name).copied()
+    }
+}
+
+/// Local Transformers dense-architecture registrations. Populate before
+/// sharing by immutable reference; only trusted, linked Rust code may register.
+#[derive(Default)]
+pub struct ArchitectureResolvers {
+    handlers: BTreeMap<String, BTreeMap<NonZeroU32, Box<ResolveDense>>>,
+}
+
+impl ArchitectureResolvers {
+    /// Register a `model_type` and an exact `nxrt_config_revision`. The
+    /// resolver must decode its own strict schema from the bounded config bytes.
+    pub fn register(
+        &mut self,
+        model_type: &str,
+        revision: NonZeroU32,
+        resolver: impl Fn(&[u8], CheckpointTensors<'_>) -> Result<DenseDefinition>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<()> {
+        ensure!(
+            model_type != "llama"
+                && !model_type.is_empty()
+                && model_type
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+            "cannot register Transformers model_type {model_type:?}; use a non-built-in lowercase identifier containing letters, digits or underscores"
+        );
+        let revisions = self.handlers.entry(model_type.to_owned()).or_default();
+        let std::collections::btree_map::Entry::Vacant(entry) = revisions.entry(revision) else {
+            anyhow::bail!(
+                "duplicate Transformers resolver {model_type:?} revision {revision}; register it once"
+            );
+        };
+        entry.insert(Box::new(resolver));
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct Identity {
+    model_type: String,
+    nxrt_config_revision: Option<NonZeroU32>,
+    #[serde(default, deserialize_with = "present")]
+    auto_map: bool,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
+    IgnoredAny::deserialize(input).map(|_| true)
+}
+
+pub(super) struct Selected<'a>(Choice<'a>);
+
+enum Choice<'a> {
+    BuiltIn(
+        Box<super::config::Config>,
+        super::config::Geometry,
+        Option<nxrt_ir::DataType>,
+    ),
+    Registered {
+        identity: Identity,
+        resolve: &'a ResolveDense,
+    },
+}
+
+pub(super) fn select<'a>(
+    bytes: &[u8],
+    resolvers: Option<&'a ArchitectureResolvers>,
+) -> Result<Selected<'a>> {
+    let identity: Identity = serde_json::from_slice(bytes)
+        .context("read model_type and nxrt_config_revision from the original config.json")?;
+    ensure!(
+        !identity.auto_map,
+        "config.json contains auto_map; supply a data-only checkpoint without custom code discovery"
+    );
+    if identity.model_type == "llama" {
+        let config: super::config::Config = serde_json::from_slice(bytes).context(
+            "supply a supported built-in Llama config, without custom code or unknown fields",
+        )?;
+        let geometry = config.geometry().context("resolve Llama config.json")?;
+        let dtype = config
+            .declared_dtype()
+            .context("resolve Llama config.json precision")?;
+        return Ok(Selected(Choice::BuiltIn(Box::new(config), geometry, dtype)));
+    }
+    let handlers = resolvers
+        .and_then(|registry| registry.handlers.get(&identity.model_type))
+        .with_context(|| format!(
+            "model_type {:?} is not supported; use a built-in dense 'llama' checkpoint or register an explicit data-only architecture resolver",
+            identity.model_type
+        ))?;
+    let revision = identity.nxrt_config_revision.with_context(|| {
+        format!(
+            "model_type {:?} requires a positive nxrt_config_revision in config.json",
+            identity.model_type
+        )
+    })?;
+    let resolve = handlers.get(&revision).with_context(|| format!(
+        "model_type {:?} has no resolver for config revision {revision}; use one of {:?} or supply a matching resolver",
+        identity.model_type, handlers.keys().collect::<Vec<_>>()
+    ))?;
+    Ok(Selected(Choice::Registered {
+        identity,
+        resolve: resolve.as_ref(),
+    }))
+}
+
+impl Selected<'_> {
+    pub(super) fn definition(
+        self,
+        bytes: &[u8],
+        source: &AdmittedSafeTensors,
+    ) -> Result<DenseDefinition> {
+        let (identity, resolve) = match self.0 {
+            Choice::BuiltIn(config, geometry, dtype) => {
+                return super::definition(*config, geometry, dtype, source);
+            }
+            Choice::Registered { identity, resolve } => (identity, resolve),
+        };
+        let lookup = source.tensors().collect::<BTreeMap<_, _>>();
+        let tensors = CheckpointTensors(&lookup);
+        let definition = resolve(bytes, tensors).with_context(|| {
+            format!(
+                "resolve Transformers model_type {:?} config revision {:?}",
+                identity.model_type, identity.nxrt_config_revision
+            )
+        })?;
+        for (key, binding) in &definition.tensors {
+            let actual = lookup.get(key.as_str()).with_context(|| format!(
+                "resolver bound absent SafeTensors key {key:?}; restore the checkpoint or correct its role binding"
+            ))?;
+            ensure!(
+                binding.name == *key
+                    && actual.dtype == binding.storage_dtype
+                    && actual.shape == binding.storage_shape
+                    && actual.shape == binding.logical_shape
+                    && binding.packed_format.is_none(),
+                "resolver binding {key:?} disagrees with original SafeTensors {:?} {:?}; bind the exact key, dtype and shape without packed reinterpretation",
+                actual.dtype,
+                actual.shape
+            );
+        }
+        Ok(definition)
+    }
+}

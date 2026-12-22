@@ -12,12 +12,9 @@ use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::DataType;
 use nxrt_loader::{AdmittedGgufGroup, GgufMetadataValue, KeyedWeightFile, OnnxLoadLimits};
 use nxrt_metadata::{SequenceInputKind, TokenizerArtifactFormat};
+use nxrt_mobius::models::decoder::BuiltModel;
 use nxrt_mobius::{
     builder::{Limits, Parameter},
-    gguf::{
-        self, BuildOptions,
-        clip::{self, ImageInterpolation, ResolvedWindowedVision},
-    },
     models::embedding::{EmbeddingAssembler, EmbeddingTask, SequenceAssembly},
 };
 use nxrt_model_io::{
@@ -26,6 +23,11 @@ use nxrt_model_io::{
 };
 use nxrt_preprocess::image::{Interpolation, MAX_IMAGE_PIXELS, Normalization, PlannedEncodedImage};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use onnx_gguf_importer as gguf;
+use onnx_gguf_importer::{
+    BuildOptions,
+    clip::{self, ImageInterpolation, ResolvedWindowedVision},
+};
 use std::{
     borrow::Cow,
     num::{NonZeroU64, NonZeroUsize},
@@ -445,8 +447,13 @@ impl WindowedImageSession {
             limits,
         )?;
         let weights = decoder.keyed_files();
-        let embeddings = cpu_session(embedding.graph, weights.clone(), &cpu, options.load_limits)
-            .context("load the windowed image embedding splice")?;
+        let embeddings = cpu_session(
+            embedding.into_parts().0,
+            weights.clone(),
+            &cpu,
+            options.load_limits,
+        )
+        .context("load the windowed image embedding splice")?;
         let decoder = cpu_session(built.graph, weights, &cpu, options.load_limits)
             .context("load the windowed image decoder")?;
         Ok(Self {
@@ -486,7 +493,7 @@ impl WindowedImagePreparation {
         vision: ResolvedWindowedVision,
         delimiters: ImagePromptTokens,
         options: WindowedImageOptions,
-        built: &gguf::BuiltModel,
+        built: &BuiltModel,
     ) -> anyhow::Result<(Self, Vec<CachePort>)> {
         ensure!(
             [delimiters.start, delimiters.placeholder, delimiters.end]
@@ -516,7 +523,7 @@ impl WindowedImagePreparation {
     }
 }
 
-pub(super) fn windowed_kv_bytes_per_row(built: &gguf::BuiltModel) -> anyhow::Result<usize> {
+pub(super) fn windowed_kv_bytes_per_row(built: &BuiltModel) -> anyhow::Result<usize> {
     windowed_cache_ports(built).map(|(_, bytes)| bytes)
 }
 
@@ -549,7 +556,7 @@ pub(super) fn windowed_kv_peak(
     Ok(running.max(capture))
 }
 
-fn windowed_cache_ports(built: &gguf::BuiltModel) -> anyhow::Result<(Vec<CachePort>, usize)> {
+fn windowed_cache_ports(built: &BuiltModel) -> anyhow::Result<(Vec<CachePort>, usize)> {
     let abi = &built.decoder;
     let (Some(kv_inputs), Some(kv_outputs)) = (&abi.kv_inputs, &abi.kv_outputs) else {
         anyhow::bail!("windowed media decoder must declare original append key/value ports");
@@ -628,7 +635,7 @@ impl WindowedImageWorker {
         options: WindowedImageOptions,
         kv_tier: nxrt_memory_api::Tier,
         delimiters: ImagePromptTokens,
-        built: &gguf::BuiltModel,
+        built: &BuiltModel,
     ) -> anyhow::Result<Self> {
         let vision = resolve_vision(projector, options.build)?;
         let (preparation, _) = WindowedImagePreparation::new(vision, delimiters, options, built)?;
@@ -1056,9 +1063,13 @@ impl WindowedImagePreparation {
         )?;
         let pixels = Tensor::from_f32(&shape, &pixel_values)?;
         drop(pixel_values);
-        let mut projector =
-            cpu_session(projector.artifact.graph, weights.to_vec(), cpu, load_limits)
-                .context("load the exact-rectangle CPU projector")?;
+        let mut projector = cpu_session(
+            projector.artifact.into_parts().0,
+            weights.to_vec(),
+            cpu,
+            load_limits,
+        )
+        .context("load the exact-rectangle CPU projector")?;
         let features = run_one(
             &mut projector,
             &[("pixel_values", &pixels)],

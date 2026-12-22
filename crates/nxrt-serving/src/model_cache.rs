@@ -1830,7 +1830,7 @@ mod split_gguf_role_tests {
     mod wire {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../nxrt-mobius/tests/support/build_gguf_lora.rs"
+            "/../onnx-gguf-importer/tests/support/build_gguf_lora.rs"
         ));
     }
     fn members() -> [Vec<u8>; 3] {

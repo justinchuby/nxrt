@@ -4,9 +4,9 @@
 use nxrt_engine::multimodal::positions::{MropeCursor, MropePositions, MropeSpan};
 use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use nxrt_mobius::gguf::{self, BuildOptions};
 use nxrt_preprocess::image::ImageGridPlan;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use onnx_gguf_importer::{self as gguf, BuildOptions};
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 #[allow(
@@ -16,7 +16,7 @@ use std::{num::NonZeroUsize, path::Path, sync::Arc};
 mod oracle {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/gguf_decoder_oracle.rs"
+        "/../onnx-gguf-importer/tests/support/gguf_decoder_oracle.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -156,7 +156,7 @@ fn qwen2vl_mrope_prefill_logits_and_kv_continuation_match_scalar_reference() {
         |group, weights, policy| {
             let built = gguf::build_mrope(group, opts()).unwrap();
             let ordinary = gguf::build(group, opts()).unwrap();
-            let position_shape = |model: &gguf::BuiltModel| {
+            let position_shape = |model: &nxrt_mobius::models::decoder::BuiltModel| {
                 model
                     .graph_info()
                     .unwrap()

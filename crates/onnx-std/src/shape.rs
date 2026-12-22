@@ -1,4 +1,4 @@
-//! Symbolic shape inference over the shared runtime IR (ONNX_RS §9).
+//! Symbolic shape inference over the shared runtime IR.
 //!
 //! This module is a thin standard-library wrapper around
 //! [`nxrt_shape_inference`]. It does not duplicate operator rules:

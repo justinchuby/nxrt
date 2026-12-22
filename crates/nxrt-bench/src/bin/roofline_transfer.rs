@@ -2,8 +2,8 @@
 //!
 //! This is the device-link companion to `roofline_bandwidth` (which measures
 //! host DRAM). It measures the *machine-specific* rate that
-//! `docs/architecture/ORT2.md` §6.2 `TransferProfile` needs — `latency_base`
-//! and `bandwidth` — for the host<->device PCIe/NVLink link, so the cost model
+//! the cost model's `TransferProfile` needs — `latency_base` and `bandwidth` —
+//! for the host<->device PCIe/NVLink link, so the cost model
 //! never has to hardcode a link constant (issue #995).
 //!
 //! It reports the four regimes that actually differ on real hardware and that
@@ -392,8 +392,8 @@ fn main() -> Result<()> {
     let stream = ctx.default_stream();
 
     // Sample the pstate before the sweep so the operator knows whether these
-    // rates are decode-representative or a parked-GPU under-estimate (§6.2
-    // MeasuredLinkState). See `query_pstate` for why this matters.
+    // rates are decode-representative or a parked-GPU under-estimate
+    // (MeasuredLinkState). See `query_pstate` for why this matters.
     let pstate_before = query_pstate(args.device);
     let link_state = match pstate_before.as_deref() {
         Some(p) if pstate_is_parked(p) => "parked",

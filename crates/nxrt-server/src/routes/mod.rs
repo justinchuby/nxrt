@@ -200,7 +200,7 @@ pub(crate) struct HealthResponse {
     model: String,
 }
 
-/// Node-status contract polled by the cluster router (§34.8) every 1-2s.
+/// Node-status contract polled by the cluster router every 1-2s.
 ///
 /// Field honesty: values are populated from generic runtime state where a getter
 /// exists (`queue_depth`, `active_sessions`, `healthy`, `node_id`). Metrics the
@@ -226,7 +226,7 @@ pub(crate) struct NodeStatus {
     workers: Vec<WorkerStatusInfo>,
 }
 
-/// Per-session detail entry in [`NodeStatus::sessions`] (§34.8).
+/// Per-session detail entry in [`NodeStatus::sessions`].
 #[derive(Debug, Serialize)]
 pub(crate) struct SessionStatus {
     id: String,

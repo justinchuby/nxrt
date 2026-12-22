@@ -12,8 +12,7 @@
     clippy::err_expect,
     clippy::clone_on_copy
 )]
-//! On-GPU integration test for the cuBLASLt/softmax SDPA/GQA attention kernel
-//! (`docs/architecture/ORT2.md` §13 + §15.5).
+//! On-GPU integration test for the cuBLASLt/softmax SDPA/GQA attention kernel.
 //!
 //! Gated on a real device: CPU-only CI reports these as ignored unless
 //! `gpu-tests` is enabled. Feature-enabled runs fail loudly if CUDA cannot run.

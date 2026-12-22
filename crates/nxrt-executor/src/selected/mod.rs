@@ -10,7 +10,7 @@
 //! callers. The fixed Host graph compiler uses this same executor and supplies
 //! its own selected recursive build.
 //!
-//! ## Symbolic → concrete shape resolution (§3.2, §11)
+//! ## Symbolic → concrete shape resolution
 //!
 //! Real models carry *symbolic* input dims (e.g. `batch`, `max_seq_len`): the
 //! loader produces a [`Shape`] whose dims are a mix of [`Dim::Static`] and

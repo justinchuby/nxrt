@@ -286,7 +286,7 @@ fn decode_inline_sibling_is_byte_exact_with_scan_and_preserves_state() {
 /// prefill runs on the main (Scan) exec into an in-place `past_state ==
 /// present_state` device binding; single-token decode steps then run on the
 /// decode-inline sibling against that same binding. The result must match an
-/// all-main-exec reference bit-for-bit, proving continuity (design §3).
+/// all-main-exec reference bit-for-bit, proving continuity.
 #[test]
 fn decode_inline_sibling_preserves_persistent_state_across_prefill_handoff() {
     const W: usize = 3;

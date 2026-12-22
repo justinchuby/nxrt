@@ -1,4 +1,4 @@
-//! The [`ExecutionProvider`] trait and its supporting types (§4.1).
+//! The [`ExecutionProvider`] trait and its supporting types.
 
 use std::any::Any;
 use std::ffi::c_void;
@@ -641,7 +641,7 @@ impl BufferRetirement {
 /// * Dropping a `DeviceBuffer` without passing it to `deallocate` **leaks** the
 ///   allocation (a bound buffer instead quarantines it, so the bytes stay
 ///   accounted for). It can never *double-free*, which is the memory-safety
-///   property we prioritize (plan §4.4).
+///   property we prioritize.
 /// * The session layer owns the discipline of pairing every `allocate` with
 ///   exactly one `deallocate`. Higher layers may wrap this handle in an
 ///   RAII/`Arc` type that calls back into the EP; that policy lives above the
@@ -1179,7 +1179,7 @@ impl std::ops::DerefMut for WorkspaceAllocation {
 // prevented one layer up by `&`/`&mut` aliasing on `TensorView`/`TensorMut` and
 // by the scheduler, not by this type. If a future EP wires a genuinely
 // thread-affine allocator, it must wrap the handle in a non-`Send` owner rather
-// than weaken this invariant (plan §4.4 flags this for a dedicated review when
+// than weaken this invariant (this is flagged for a dedicated review when
 // ep-cpu lands real memory).
 unsafe impl Send for DeviceBuffer {}
 // SAFETY: `&DeviceBuffer` grants no interior mutability — it can only produce a
@@ -1628,7 +1628,7 @@ impl WorkspaceUpgradeAttempts {
     }
 }
 
-/// The core EP interface. Every backend crate implements this (§4.1).
+/// The core EP interface. Every backend crate implements this.
 pub trait ExecutionProvider: Send + Sync {
     /// Rewrite this private native candidate before kernel selection. The
     /// default preserves the source. Providers run their own passes here,
@@ -3193,7 +3193,7 @@ pub trait ExecutionProvider: Send + Sync {
     }
 
     /// The `EPContext` node `source` key(s) this EP accepts for compiled-context
-    /// dispatch (`docs/architecture/ORT2.md` §55.6). The keys come from the EP's own
+    /// dispatch. The keys come from the EP's own
     /// config/data — **never** hardcoded in loader/session dispatch. An empty
     /// list (the default) means the EP does not participate in `EPContext`
     /// (e.g. the pure-Rust CPU EP has no compile step).
@@ -3202,7 +3202,7 @@ pub trait ExecutionProvider: Send + Sync {
     }
 
     /// Produce the runtime [`EpContext`] for this EP's freshly compiled subgraph
-    /// (the §55.4 dump path calls this). Default: unsupported — an EP with no
+    /// (the EPContext dump path calls this). Default: unsupported — an EP with no
     /// compile step returns [`EpError::UnsupportedContext`].
     fn save_context(&self) -> Result<EpContext> {
         Err(EpError::UnsupportedContext {
@@ -3211,7 +3211,7 @@ pub trait ExecutionProvider: Send + Sync {
     }
 
     /// Restore this EP from a runtime [`EpContext`], skipping convert+compile
-    /// (the §55.3 load path calls this). Default: unsupported — an EP that does
+    /// (the EPContext load path calls this). Default: unsupported — an EP that does
     /// not consume `EPContext` returns [`EpError::UnsupportedContext`].
     fn load_context(&self, ctx: &EpContext) -> Result<()> {
         let _ = ctx;

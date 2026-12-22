@@ -1,4 +1,4 @@
-//! Whole-layer prefill double-buffering primitive (FreeToken §3.1 derived).
+//! Whole-layer prefill double-buffering primitive (derived from FreeToken).
 //!
 //! This is the smallest reviewable generalization of the CUDA EP's existing
 //! *single-slot* ahead-of-need prefetch
@@ -23,7 +23,7 @@
 //!   generation, transfer failure, OOM, cancellation, teardown-with-in-flight,
 //!   capture rejection, leak/accounting) is exercised without a GPU.
 //!
-//! # Contract (matches `roy-freetoken-qstar-prefill-design.md` §5)
+//! # Contract
 //!
 //! * **Single authority.** The two slots draw their staging from the *same*
 //!   pinned pool the decode residency owns; the capacity gate is the same

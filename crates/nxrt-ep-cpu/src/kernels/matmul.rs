@@ -3108,7 +3108,6 @@ impl MatMulKernel {
         // strip) plus the widening work and a fork/join over strips that one
         // row of A cannot amortise. So there is nothing to retune: a
         // decode-specialised GEBP that skips packing B is this GEMV.
-        // `docs/benchmarks/2026-08-21-half-decode-gebp-retired.md` has the matrix.
         //
         // A *batched* `m == 1` half MatMul still reaches the GEBP through
         // `try_matmul_half_into`, because the batch guard below keeps it off this
@@ -3552,8 +3551,7 @@ fn bnns_half_dense_into(
 /// `m == 1` is *not* settled by it. A non-batched half decode never arrives
 /// here at all -- the GEMV in `try_matmul` takes it at every weight, because
 /// the panel this kernel packs is reused across rows of `A` and at `m == 1`
-/// there is one row (`docs/benchmarks/2026-08-21-half-decode-gebp-retired.md`;
-/// the handover this doc used to cite was measured a 1.3x-5.0x loss at 8
+/// there is one row (the handover this doc used to cite was measured a 1.3x-5.0x loss at 8
 /// threads). What still arrives at `m == 1` is a *batched* half MatMul, which
 /// the GEMV declines and whose only other destination is the row-blocked
 /// GEMM -- so this gate keeps accepting it.
@@ -8558,8 +8556,6 @@ mod tests {
     /// mechanism is not tuning: the GEBP earns its packing by reusing a `B`
     /// panel across rows of `A`, and at `m == 1` `m_panels` is 1, so every
     /// panel is consumed once and none of the packing is repaid.
-    /// `docs/benchmarks/2026-08-21-half-decode-gebp-retired.md` has the
-    /// matrix.
     ///
     /// Asserted by *execution* rather than by asking a predicate, because the
     /// predicate is what was deleted. The counter is incremented by the GEMV
@@ -8747,8 +8743,7 @@ mod tests {
     /// 1024x1024 is the smallest weight the prefill GEBP accepts, and this
     /// assertion has now been inverted twice: first to the GEBP on a 32-thread
     /// interleaved measurement, then back to the GEMV when the same production
-    /// harness was run at 8 threads and across `k`
-    /// (`docs/benchmarks/2026-08-21-half-decode-gebp-retired.md`). The second
+    /// harness was run at 8 threads and across `k`. The second
     /// inversion is the durable one -- it has a mechanism behind it rather
     /// than a ratio: the GEBP's packing is repaid by reuse across rows of `A`,
     /// and `m == 1` has one row.

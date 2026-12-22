@@ -2,27 +2,36 @@
 use super::{
     dense::KvValues,
     lfm3::{Attention, Layer, Mixer, ShortConv},
-    state_ports::{PortMode, group, port},
 };
 use crate::{
-    Result,
+    MobiusError, Result,
     builder::{GraphBuilder, Module, OpBuilder, Value},
+    state::{ConvHistory, KvCache, StateNames},
 };
-use nxrt_ir::DataType;
-use nxrt_metadata::DecoderStateGroup;
 
 enum State<'a> {
-    Attention(&'a Attention, KvValues),
-    Conv(&'a ShortConv, Value),
+    Attention(&'a Attention, KvCache),
+    Conv(&'a ShortConv, ConvHistory),
 }
 
-type StackOutputs = (Value, Vec<(String, Value)>, Vec<DecoderStateGroup>);
+pub(super) enum StackSuccessor {
+    Attention(KvCache, KvValues),
+    Conv(ConvHistory, ConvHistory),
+}
+
+impl StackSuccessor {
+    pub(super) fn bind(self, graph: &mut GraphBuilder) -> Result<()> {
+        match self {
+            Self::Attention(past, next) => graph.bind_causal_kv(&past, next.key, next.value),
+            Self::Conv(past, next) => graph.conv_history_output(&past, &next),
+        }
+    }
+}
 
 pub(crate) struct BoundLayers<'a> {
     layers: &'a [Layer],
     states: Vec<State<'a>>,
     hidden: usize,
-    pub(crate) groups: Vec<DecoderStateGroup>,
 }
 
 impl<'a> BoundLayers<'a> {
@@ -34,57 +43,46 @@ impl<'a> BoundLayers<'a> {
         prefix: &str,
     ) -> Result<Self> {
         let mut states = Vec::new();
-        let mut groups = Vec::new();
         for (i, layer) in layers.iter().enumerate() {
             let ordinal = offset + i;
-            let (state, ports) = match &layer.mixer {
+            let name = format!("{prefix}.{i}");
+            let state = match &layer.mixer {
                 Mixer::Attention(attention) => {
-                    let window = attention
-                        .window
-                        .as_ref()
-                        .expect("resolved bounded causal window");
-                    let shape = [1, attention.kv_heads as i64, 0, attention.head_width as i64];
-                    let mut make = |role| {
-                        port(
-                            graph,
-                            ordinal,
-                            role,
-                            &shape,
-                            DataType::Float32,
-                            PortMode::Bounded {
-                                axis: 2,
-                                name: "audio_past_tokens",
-                                max: window.width(),
-                            },
-                        )
-                    };
-                    let (key, k) = make("key")?;
-                    let (value, v) = make("value")?;
-                    (
-                        State::Attention(attention, KvValues { key, value }),
-                        vec![k, v],
-                    )
+                    let window = attention.window.as_ref().ok_or_else(|| {
+                        MobiusError::InvalidArgument(format!(
+                            "streaming audio layer {ordinal} needs a bounded attention window"
+                        ))
+                    })?;
+                    let past = graph.symbol("audio_past_tokens")?;
+                    let cache = graph.local_kv_input(
+                        &name,
+                        ordinal,
+                        attention.cache_spec(window.width())?,
+                        past,
+                        false,
+                    )?;
+                    State::Attention(attention, cache)
                 }
                 Mixer::ShortConv(conv) => {
-                    let (past, p) = port(
+                    let history = conv.conv.declare_history(
                         graph,
-                        ordinal,
-                        "shortconv",
-                        &[1, hidden as i64, conv.conv.history_width() as i64],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
+                        StateNames {
+                            group: &name,
+                            input: &format!("past_state.{ordinal}.shortconv"),
+                            output: &format!("present_state.{ordinal}.shortconv"),
+                        },
+                        1.into(),
+                        Some(ordinal),
                     )?;
-                    (State::Conv(conv, past), vec![p])
+                    State::Conv(conv, history)
                 }
             };
-            groups.push(group(format!("{prefix}.{i}"), ports, false));
             states.push(state);
         }
         Ok(Self {
             layers,
             states,
             hidden,
-            groups,
         })
     }
 
@@ -93,26 +91,23 @@ impl<'a> BoundLayers<'a> {
         op: &mut OpBuilder<'_>,
         mut x: Value,
         positions: &Value,
-    ) -> Result<StackOutputs> {
+    ) -> Result<(Value, Vec<StackSuccessor>)> {
         let mut outputs = Vec::new();
-        for ((layer, state), g) in self.layers.iter().zip(self.states).zip(&self.groups) {
+        for (layer, state) in self.layers.iter().zip(self.states) {
             let normalized = layer.pre_mixer.forward(op, x.clone())?;
             let (mut y, present) = match state {
                 State::Attention(attention, past) => {
-                    let (y, kv) = attention.forward(op, normalized, positions, past)?;
-                    (y, vec![kv.key, kv.value])
+                    let [key, value] = past.operands().clone();
+                    let (y, kv) =
+                        attention.forward(op, normalized, positions, KvValues { key, value })?;
+                    (y, StackSuccessor::Attention(past, kv))
                 }
                 State::Conv(conv, past) => {
-                    let (y, past) = conv.forward(op, normalized, past, self.hidden)?;
-                    (y, vec![past])
+                    let (y, next) = conv.forward(op, normalized, &past, self.hidden)?;
+                    (y, StackSuccessor::Conv(past, next))
                 }
             };
-            outputs.extend(
-                g.ports
-                    .iter()
-                    .zip(present)
-                    .map(|(p, v)| (p.output.clone(), v)),
-            );
+            outputs.push(present);
             if let Some((norm, _)) = &layer.sandwich {
                 y = norm.forward(op, y)?;
             }
@@ -124,6 +119,6 @@ impl<'a> BoundLayers<'a> {
             }
             x = op.add(&x, &y)?;
         }
-        Ok((x, outputs, self.groups))
+        Ok((x, outputs))
     }
 }

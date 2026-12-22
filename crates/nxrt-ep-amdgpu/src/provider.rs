@@ -442,7 +442,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 continue;
             }
             if self.masked_flash_aggregate && rms_norm::matches(node) {
-                rms_norm::replay_spec(graph, node, opset)?;
+                corridor_ingress(graph, node, opset)?;
                 claims.push(node.id());
                 continue;
             }
@@ -467,7 +467,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 continue;
             }
             if self.masked_flash_aggregate && residual_rms::matches(node) {
-                residual_rms::replay_spec(graph, node, opset)?;
+                corridor_residual(graph, node, opset)?;
                 claims.push(node.id());
                 continue;
             }
@@ -647,7 +647,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             )?));
         }
         if self.masked_flash_aggregate && rms_norm::matches(request.node) {
-            let spec = rms_norm::replay_spec(request.graph, request.node, opset)?;
+            let spec = corridor_ingress(request.graph, request.node, opset)?;
             let kernel = self.hip_kernel(&self.rms_norm_module, rms_norm::SOURCE, c"rms_norm")?;
             return Ok(Box::new(RmsNorm {
                 spec,
@@ -708,7 +708,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             }));
         }
         if self.masked_flash_aggregate && residual_rms::matches(request.node) {
-            let (spec, width) = residual_rms::replay_spec(request.graph, request.node, opset)?;
+            let (spec, width) = corridor_residual(request.graph, request.node, opset)?;
             let kernel = self.hip_kernel(
                 &self.residual_rms_module,
                 residual_rms::SOURCE,
@@ -1518,4 +1518,22 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         let _guard = self.hip.select()?;
         self.hip.synchronize_selected()
     }
+}
+
+fn corridor_ingress(graph: &Graph, node: &Node, opset: u64) -> Result<rms_norm::Spec> {
+    if let Some(proof) = crate::recurrent_region::paired_q8::corridor(graph)
+        && let Some(spec) = proof.ingress_spec(graph, node)?
+    {
+        return Ok(spec);
+    }
+    rms_norm::replay_spec(graph, node, opset)
+}
+
+fn corridor_residual(graph: &Graph, node: &Node, opset: u64) -> Result<(rms_norm::Spec, usize)> {
+    if let Some(proof) = crate::recurrent_region::paired_q8::corridor(graph)
+        && let Some(spec) = proof.residual_spec(graph, node, opset)?
+    {
+        return Ok(spec);
+    }
+    residual_rms::replay_spec(graph, node, opset)
 }

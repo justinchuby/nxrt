@@ -327,6 +327,17 @@ mod tests {
             head_width: 16,
             history: 3,
         };
+        check_loan_refusals(route);
+        check_loan_refusals(PairedRecurrentRouteV1 {
+            hidden: 1024,
+            channels: 6144,
+            heads: 16,
+            head_width: 128,
+            history: 3,
+        });
+    }
+
+    fn check_loan_refusals(route: PairedRecurrentRouteV1) {
         let submission = ReplaySubmission {
             stream: 7,
             plan: 1,
@@ -337,7 +348,9 @@ mod tests {
         let strides = shapes
             .each_ref()
             .map(|shape| nxrt_ir::compute_contiguous_strides(shape).unwrap());
-        let mut storage = [[0f32; 384]; PairedRecurrentRouteV1::RANGES];
+        let mut storage = shapes
+            .each_ref()
+            .map(|shape| vec![0f32; shape.iter().product()]);
         let mut loans = storage
             .each_mut()
             .into_iter()
@@ -383,6 +396,9 @@ mod tests {
             assert!(validate_loans(submission, &shapes, &loans).is_err());
         }
         loans[4].submission = submission;
+        loans[4].tensor.shape = &shapes[0];
+        assert!(validate_loans(submission, &shapes, &loans).is_err());
+        loans[4].tensor.shape = &shapes[4];
         loans[4].tensor.absent = true;
         assert!(validate_loans(submission, &shapes, &loans).is_err());
     }

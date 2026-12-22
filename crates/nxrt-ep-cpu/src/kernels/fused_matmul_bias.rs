@@ -1,6 +1,5 @@
 //! `com.microsoft::FusedMatMulBias`: the optimizer's fusion of `MatMul(A, B)`
-//! followed by a broadcasting `Add(_, bias)` into a single node
-//! (`docs/architecture/ORT2.md` §18.2).
+//! followed by a broadcasting `Add(_, bias)` into a single node.
 //!
 //! `Y = MatMul(A, B) + bias`, where the matmul follows full numpy semantics
 //! (batched, broadcast leading dims, 1-D operand promotion) and `bias` is
@@ -502,8 +501,8 @@ mod route_tests {
             half_decode_transposed_calls(),
             1,
             "and must reach it through the transposed [N, K] layout: the \
-             in-place [K, N] walk crosses a page every p and is the 1.56-2.98x \
-             penalty §25 measured"
+             in-place [K, N] walk crosses a page every p and costs a measured \
+             1.56-2.98x"
         );
     }
 

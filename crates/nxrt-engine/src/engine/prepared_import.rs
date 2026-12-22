@@ -70,14 +70,14 @@ pub struct ImageInputContract {
 #[derive(Debug, Clone, Copy)]
 enum ImageFeatureGeometry {
     Fixed(usize),
-    Unpadded(nxrt_mobius::gguf::clip::UnpaddedImageContract),
+    Unpadded(onnx_gguf_importer::clip::UnpaddedImageContract),
 }
 
 impl ImageInputContract {
     pub(super) fn paired(
         feature_positions: usize,
         context_limit: usize,
-        unpadded: Option<nxrt_mobius::gguf::clip::UnpaddedImageContract>,
+        unpadded: Option<onnx_gguf_importer::clip::UnpaddedImageContract>,
     ) -> Self {
         Self {
             encoded_input: "image.encoded",
@@ -1157,7 +1157,7 @@ pub(crate) struct PreparedImport {
     pub(super) effective_context: usize,
     /// Ordered trunk layer indices actually exported in `hidden_tap_features`.
     pub(crate) exported_tap_layers: Vec<usize>,
-    build_options: nxrt_mobius::gguf::BuildOptions,
+    build_options: onnx_gguf_importer::BuildOptions,
     pub(super) onnx_load_limits: nxrt_loader::OnnxLoadLimits,
     // Placement is resolved once against the actual preparation options. A
     // later worker must not re-probe a changed environment or accelerator.
@@ -1200,7 +1200,7 @@ impl PreparedImport {
     ) -> anyhow::Result<Self> {
         let path = selection.anchor();
         use nxrt_metadata::TokenizerArtifactFormat;
-        use nxrt_mobius::gguf;
+        use onnx_gguf_importer as gguf;
         use sha2::{Digest, Sha256};
         ensure!(
             config.decode_backend == EngineDecodeBackend::Native,
@@ -1520,7 +1520,7 @@ impl PreparedImport {
         };
         let windowed_audio_recipe = single_window_audio
             .map(|limit| {
-                use nxrt_mobius::gguf::audio_mmproj::Qwen2aWindowRecipe;
+                use onnx_gguf_importer::audio_mmproj::Qwen2aWindowRecipe;
                 let companion = companion_group
                     .as_ref()
                     .context("missing admitted audio projector")?;
@@ -1792,7 +1792,7 @@ impl PreparedImport {
                 || config.draft_model.is_some()
                 || config.speculative_pool.needs_verify_traces()
                 || std::env::var_os("NXRT_EXPORT_VERIFY_TRACES").is_some());
-        use nxrt_mobius::gguf::speculative;
+        use onnx_gguf_importer::speculative;
         let mut union_taps: Vec<usize> = Vec::new();
         if valid_tokens.is_some()
             && let Some(trunk_layers) = module.hybrid_trunk_layers()
@@ -1846,7 +1846,7 @@ impl PreparedImport {
                     valid_tokens,
                     fixed_qsa,
                     fixed_sparse_qsa,
-                    gguf::HybridExportExtras {
+                    nxrt_mobius::models::hybrid_causal::HybridExportExtras {
                         export_mtp_hidden,
                         hidden_tap_layers,
                         export_verify_trajectories,
@@ -1888,52 +1888,46 @@ impl PreparedImport {
         // This sealed product already owns the actual header-derived tokenizer.
         // There is no package-relative tokenizer artifact to materialize or
         // reopen: omit artifacts rather than inventing a source.gguf filename.
-        let mut package = serde_json::json!({"tokenizer":{
-            "vocab_size":tokenizer_vocab,
-            "byte_level":byte_level,
-            "special_tokens":tokenizer_product.facts,
-        }});
+        let mut package = nxrt_metadata::PackageFacts {
+            tokenizer: Some(nxrt_metadata::TokenizerFacts {
+                algorithm: None,
+                vocab_size: Some(tokenizer_vocab),
+                byte_level,
+                artifacts: Vec::new(),
+                special_tokens: Some(tokenizer_product.facts.clone()),
+            }),
+            ..Default::default()
+        };
         if let Some(protocol) = chat_template.as_ref().and_then(|template| {
             nxrt_metadata::ToolProtocol::from_chat_template_source(
                 template.tool_source().unwrap_or_else(|| template.source()),
             )
         }) {
             let (identity, version) = protocol.declaration();
-            package["tool_protocol"] = serde_json::json!({
-                "identity": identity,
-                "version": version,
+            package.tool_protocol = Some(nxrt_metadata::ToolProtocolDeclaration {
+                identity: identity.into(),
+                version: version.into(),
             });
         }
-        facts.insert("package".into(), package);
+        facts.package = Some(package);
         // This is a newly generated admitted IR product, not a file workflow.
         // Its actual keyed source travels in the prepared capability; declaring
         // a relative graph_weights path here would invent a second file source.
-        facts.insert(
-            "schema_version".into(),
-            serde_json::json!(nxrt_metadata::SUPPORTED_SCHEMA_VERSION.to_string()),
-        );
         checkpoint(ModelLoadPhase::ParseMetadata)?;
         // A paired InputsEmbeds graph cannot be published as a bare decoder
         // ABI. Its actual producer/ports/workflow are completed by attach below.
         // No discarded TokenIds graph or fabricated graph-info is constructed.
-        let (metadata, metadata_document) = if config.mmproj.is_some() {
-            let document = serde_json::Value::Object(facts);
-            let metadata = serde_json::from_value::<InferenceMetadata>(document.clone())
-                .context("stage typed paired source facts before complete workflow assembly")?;
-            (metadata, document)
+        let metadata = if config.mmproj.is_some() {
+            facts
         } else {
             // Direct GGUF causal decoders (dense & hybrid Qwen4/LFM3/etc.) are
             // strictly causal and prefix-equivalent for batched verification.
-            if let Some(model_obj) = facts
-                .entry("model")
-                .or_insert_with(|| serde_json::json!({}))
-                .as_object_mut()
-            {
-                model_obj
-                    .entry("target_verification")
-                    .or_insert_with(|| serde_json::json!("prefix_equivalent"));
-            }
-            let metadata = nxrt_mobius::metadata::decoder_metadata(
+            facts
+                .model
+                .as_mut()
+                .context("built decoder lost its model capabilities")?
+                .target_verification = nxrt_metadata::TargetVerification::PrefixEquivalent;
+            let declaration = nxrt_mobius::metadata::declare_decoder_metadata(
                 product.decoder_abi(),
                 0,
                 &product.graph_info()?,
@@ -1941,9 +1935,13 @@ impl PreparedImport {
                 facts,
                 &tokenizer_product.facts,
             )?;
-            metadata.check_json_size(policy.metadata_bytes.get())?;
-            let document = metadata.document().clone();
-            (metadata.into_metadata(), document)
+            let metadata = nxrt_mobius::assembly::finalize_metadata(
+                declaration,
+                [("decoder", &product.graph)],
+                |_| false,
+            )?;
+            nxrt_mobius::metadata::check_json_size(&metadata, policy.metadata_bytes.get())?;
+            metadata
         };
         let adapter_product = if config.startup_lora.is_empty() {
             None
@@ -1970,7 +1968,7 @@ impl PreparedImport {
         for &ordinal in &group.index().source_order {
             crate::state_identity::part(&mut hash, &sources[ordinal].digest());
         }
-        crate::state_identity::canonical(&mut hash, &metadata_document)?;
+        crate::state_identity::canonical(&mut hash, &serde_json::to_value(&metadata)?)?;
         let identity: [u8; 32] = hash.finalize().into();
         checkpoint(ModelLoadPhase::ParseMetadata)?;
         let directory = ModelDirectory {
@@ -2055,7 +2053,6 @@ impl PreparedImport {
                 super::prepared_image::attach_windowed_audio(
                     &mut imported,
                     product,
-                    metadata_document,
                     worker,
                     config,
                 )?;
@@ -2083,7 +2080,6 @@ impl PreparedImport {
                 super::prepared_image::attach_windowed_image(
                     &mut imported,
                     product,
-                    metadata_document,
                     worker,
                     config,
                 )?;
@@ -2094,7 +2090,6 @@ impl PreparedImport {
                     gguf::MmprojFrontend::Vision => super::prepared_image::attach(
                         &mut imported,
                         product,
-                        metadata_document,
                         &group,
                         config,
                         control,
@@ -2102,7 +2097,6 @@ impl PreparedImport {
                     gguf::MmprojFrontend::Audio => super::prepared_image::attach_audio(
                         &mut imported,
                         product,
-                        metadata_document,
                         &group,
                         config,
                         control,
@@ -2111,7 +2105,6 @@ impl PreparedImport {
                         super::prepared_image::attach_vision_and_audio(
                             &mut imported,
                             product,
-                            metadata_document,
                             &group,
                             config,
                             control,
@@ -2120,7 +2113,6 @@ impl PreparedImport {
                     gguf::MmprojFrontend::RealtimeAudio => super::prepared_audio::attach(
                         &mut imported,
                         product,
-                        metadata_document,
                         &group,
                         &parsed_configs,
                         options,

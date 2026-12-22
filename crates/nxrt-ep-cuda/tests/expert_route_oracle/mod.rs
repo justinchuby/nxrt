@@ -67,14 +67,14 @@ pub fn cpu_dedup(routes: &[i32], num_experts: i32, capacity: usize) -> (Vec<i32>
     (distinct, overflow, poison)
 }
 
-/// The §3 boundary consumer/validator. Runs on the host, at a safe boundary,
+/// The boundary consumer/validator. Runs on the host, at a safe boundary,
 /// against a record already copied back. Any failure → whole-bank (fail closed).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
     /// Trustworthy: the hot-set is the routed bitmap words.
     HotSet(Vec<u32>),
-    /// Fail closed to the whole-bank proof, carrying the reason (design §3 /
-    /// design-discipline "carry the reason").
+    /// Fail closed to the whole-bank proof, carrying the reason
+    /// (design-discipline "carry the reason").
     WholeBank(String),
 }
 

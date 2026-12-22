@@ -1,5 +1,5 @@
 // Legacy direct-recipe fixture source; production-route tests use bare source instead.
-use nxrt_mobius::graph_recipe::{
+use crate::graph_recipe::{
     LLAMA_DENSE_GRAPH_RECIPE,
     gguf_facts::{FactLimits, FactSelection, gguf_graph_facts},
     render_graph_recipe_into,

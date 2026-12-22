@@ -12,7 +12,7 @@ use std::sync::Arc;
 mod oracle {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/gguf_decoder_oracle.rs"
+        "/../onnx-gguf-importer/tests/support/gguf_decoder_oracle.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -79,7 +79,7 @@ fn paired_original_gguf_image_executes_full_chain_changes_scores_and_cancel_retr
     let decoder = root.path().join("decoder");
     let projector = root.path().join("companion");
     let source = oracle::Fixture::new(4, vec![4, 4]).bare_container();
-    let clip = include_bytes!("../../nxrt-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf");
+    let clip = include_bytes!("../../onnx-gguf-importer/tests/fixtures/clip_mlp_legacy_f32.gguf");
     std::fs::write(&decoder, &source)?;
     std::fs::write(&projector, clip)?;
     let config = EngineConfig {
@@ -250,7 +250,7 @@ fn paired_public_image_request_rejects_a_full_physical_context_before_forward() 
     )?;
     std::fs::write(
         &projector,
-        include_bytes!("../../nxrt-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf"),
+        include_bytes!("../../onnx-gguf-importer/tests/fixtures/clip_mlp_legacy_f32.gguf"),
     )?;
     let engine = Engine::from_dir(
         &decoder,
