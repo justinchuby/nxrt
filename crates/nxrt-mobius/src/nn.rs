@@ -169,6 +169,7 @@ pub(crate) fn read_flattened_parameter_rows(
 #[derive(Clone)]
 pub struct Linear {
     bounds: Option<Box<[Parameter; 4]>>,
+    output_scale: Option<Parameter>,
     weight: Parameter,
     bias: Option<Parameter>,
     dtype: DataType,
@@ -200,10 +201,25 @@ impl Linear {
         }
         Ok(Self {
             bounds: None,
+            output_scale: None,
             weight,
             bias,
             dtype,
         })
+    }
+    /// Multiply the projection output by a single-element tensor before the bias.
+    pub(crate) fn with_output_scale(mut self, scale: Parameter) -> Result<Self> {
+        scale.validate_geometry()?;
+        let shape = &scale.binding().logical_shape;
+        if shape.iter().product::<usize>() != 1 {
+            return Err(invalid(format!(
+                "linear weight {:?} has output scale {:?} with actual logical shape {shape:?}; expected a single Float32 value; supply the original per-tensor scale",
+                self.weight.binding().name,
+                scale.binding().name
+            )));
+        }
+        self.output_scale = Some(scale);
+        Ok(self)
     }
     /// Apply scalar bounds before and after a projection in compute dtype.
     pub(crate) fn with_bounds(mut self, bounds: [Parameter; 4]) -> Self {
@@ -247,13 +263,25 @@ impl Module for Linear {
             .as_ref()
             .map(|bias| read_parameter(op, bias, self.dtype))
             .transpose()?;
-        let output = functional::linear(
-            op,
-            &input,
-            &weight,
-            bias.as_ref(),
-            WeightOrientation::OutputInput,
-        )?;
+        let output = match &self.output_scale {
+            None => functional::linear(
+                op,
+                &input,
+                &weight,
+                bias.as_ref(),
+                WeightOrientation::OutputInput,
+            )?,
+            Some(scale) => {
+                let projection =
+                    functional::linear(op, &input, &weight, None, WeightOrientation::OutputInput)?;
+                let scale = read_parameter(op, scale, self.dtype)?;
+                let scaled = op.mul(&projection, &scale)?;
+                match &bias {
+                    Some(bias) => op.add(&scaled, bias)?,
+                    None => scaled,
+                }
+            }
+        };
         match self.bounds.as_deref() {
             Some([_, _, lo, hi]) => self.clip(op, output, lo, hi),
             None => Ok(output),

@@ -1491,6 +1491,96 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_plugin_lowers_legacy_region_privately() -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::{
+        GovernedDeviceMemory, PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition,
+    };
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+
+    let mut source = Graph::new();
+    source.set_opset_import("", 11);
+    let x = source.create_named_value("x", DataType::Float32, static_shape([2]));
+    let expanded = source.create_named_value("expanded", DataType::Float32, static_shape([1, 2]));
+    let y = source.create_named_value("y", DataType::Float32, static_shape([1, 2]));
+    source.add_input(x);
+    source.add_output(y);
+    let mut unsqueeze = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
+    unsqueeze
+        .attributes
+        .insert("axes".into(), nxrt_ir::Attribute::Ints(vec![0]));
+    source.insert_node(unsqueeze);
+    source.insert_node(Node::new(NodeId(0), "Relu", vec![Some(expanded)], vec![y]));
+
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let governor = Arc::new(LedgerGovernor::new(ledger.clone()));
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    // SAFETY: the hardware runner supplies a trusted, ABI-matched Device plugin.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new_configured(
+            cuda_plugin_path()?,
+            None,
+            "cuda_ep",
+            DeviceType::Cuda,
+            Default::default(),
+            GovernedDeviceMemory::new(0, governor)?,
+            PluginDeviceGeometry::Static,
+        )
+    }?;
+    let session = InferenceSession::builder()
+        .model_graph(source, Default::default())
+        .execution_provider(Arc::new(PluginExecutionProvider::new(spec, cpu)?))
+        .option("optimization", "none")
+        .option("opset_conversion", "none")
+        .build()?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(session.graph().opset_import(""), Some(11));
+    assert!(session.graph().initializers().is_empty());
+    assert_eq!(session.graph().num_nodes(), 1);
+    let artifact = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("one CUDA artifact must cover Unsqueeze and Relu");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    assert!(
+        ledger.used(Tier::Device) > 0,
+        "converted axes are funded on device"
+    );
+
+    let invocation = artifact
+        .kernel()
+        .prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    for (input, expected) in [([-3_f32, 2.], [0_f32, 2.]), ([4., -1.], [4., 0.])] {
+        let input = input.map(f32::to_ne_bytes).concat();
+        let resident = invocation.upload_input(0, &input, None)?;
+        let outputs = invocation.run(vec![PluginDeviceInput::Resident(&resident)], None)?;
+        let [PluginDeviceOutput::Host(bytes)] = outputs.as_slice() else {
+            panic!("expected one explicitly read-back output");
+        };
+        assert_eq!(bytes, &expected.map(f32::to_ne_bytes).concat());
+    }
+    drop(invocation);
+    drop(session);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while ledger.used(Tier::Device) != 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        ledger.used(Tier::Device),
+        0,
+        "private device storage must retire"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_plugin_denies_then_runs_with_host_funding()
 -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::GovernedDeviceMemory;

@@ -44,6 +44,7 @@ pub(super) fn fixed_port(
         layer: None,
         batch_axis,
         initial: initial.map(LiteralValue::Scalar),
+        empty_axis: None,
         growth: None,
     }
 }

@@ -214,9 +214,19 @@ pub struct LayerAttentionExtensions {
     pub sinks: Option<String>,
     pub attn_gate: Option<LinearWeights>,
 }
+#[derive(Clone, Debug)]
+pub enum EmbeddingNormalization {
+    /// Normalize with the model normalization kind and these original weights.
+    Weights(NormalizationWeights),
+    /// Weightless RMS normalization with the model epsilon.
+    UnitRms,
+}
 #[derive(Clone, Debug, Default)]
 pub struct DenseModelExtensions {
-    pub embedding_norm: Option<NormalizationWeights>,
+    pub embedding_norm: Option<EmbeddingNormalization>,
+    /// Epsilon of the attention and feed-forward post-sublayer norms when it
+    /// differs from the model epsilon.
+    pub post_norm_epsilon: Option<f32>,
 }
 #[derive(Clone, Debug)]
 pub enum GateUpWeights {
@@ -488,7 +498,8 @@ struct DenseLayer {
 #[derive(Clone, Debug)]
 pub struct ResolvedDenseModel {
     normalization: NormalizationKind,
-    embedding_norm: Option<NormalizationWeights>,
+    embedding_norm: Option<EmbeddingNormalization>,
+    post_norm_epsilon: f32,
     embedding_gain: f32,
     residual_gain: f32,
     logits_gain: f32,
@@ -531,6 +542,15 @@ fn linear_shape(
         )?;
         used.insert(bias.clone());
     }
+    if let Some(scale) = &linear.scale {
+        output_scale_parameter(tensors, linear, scale)?;
+        require(
+            scale,
+            shape(tensors, scale)?.iter().product::<usize>() == 1,
+            "projection output scale must hold exactly one value",
+        )?;
+        used.insert(scale.clone());
+    }
     Ok((dims[0], dims[1]))
 }
 pub(crate) fn source_parameter(
@@ -553,7 +573,7 @@ pub(crate) fn source_affine(
     role: &LinearWeights,
     used: &mut BTreeSet<String>,
 ) -> Result<Linear> {
-    let linear = Linear::new(
+    let mut linear = Linear::new(
         source_parameter(tensors, &role.weight)?,
         role.bias
             .as_ref()
@@ -561,11 +581,32 @@ pub(crate) fn source_affine(
             .transpose()?,
         DataType::Float32,
     )?;
+    if let Some(scale) = &role.scale {
+        linear = linear.with_output_scale(output_scale_parameter(tensors, role, scale)?)?;
+        used.insert(scale.clone());
+    }
     used.insert(role.weight.clone());
     if let Some(bias) = &role.bias {
         used.insert(bias.clone());
     }
     Ok(linear)
+}
+fn output_scale_parameter(
+    tensors: &BTreeMap<String, TensorBinding>,
+    role: &LinearWeights,
+    scale: &str,
+) -> Result<Parameter> {
+    let parameter = source_parameter(tensors, scale)?;
+    let binding = parameter.binding();
+    require(
+        scale,
+        binding.storage_dtype == DataType::Float32 && binding.packed_format.is_none(),
+        &format!(
+            "output scale for projection {:?} is stored as {:?} (packed format {:?}); expected one unpacked Float32 value",
+            role.weight, binding.storage_dtype, binding.packed_format
+        ),
+    )?;
+    Ok(parameter)
 }
 fn validate_norm_bias(
     tensors: &BTreeMap<String, TensorBinding>,
@@ -1108,8 +1149,10 @@ pub fn resolve_with_model_extensions(
         )?;
         require(
             name,
-            t.packed_format.is_some() || t.logical_shape == t.storage_shape,
-            "unpacked logical and physical weight geometry must agree",
+            t.packed_format.is_some()
+                || t.logical_shape == t.storage_shape
+                || t.has_redundant_storage_axes(),
+            "unpacked logical and physical weight geometry must agree up to leading unit storage axes",
         )?;
     }
     let mut used = BTreeSet::new();
@@ -1117,7 +1160,10 @@ pub fn resolve_with_model_extensions(
     require(
         &def.weights.embedding,
         embedding.len() == 2 && embedding[1] == def.hidden,
-        "embedding dimensions disagree with hidden width",
+        &format!(
+            "embedding logical shape {embedding:?} must be [vocab, {}]; unit padding axes are removed, other extra axes are not",
+            def.hidden
+        ),
     )?;
     let input_vocab = embedding[0];
     used.insert(def.weights.embedding.clone());
@@ -1133,9 +1179,15 @@ pub fn resolve_with_model_extensions(
         def.hidden,
         &mut used,
     )?;
-    if let Some(slot) = &model_extensions.embedding_norm {
+    if let Some(EmbeddingNormalization::Weights(slot)) = &model_extensions.embedding_norm {
         validate_normalization_slot(&def.tensors, def.normalization, slot, def.hidden, &mut used)?;
     }
+    let post_norm_epsilon = model_extensions.post_norm_epsilon.unwrap_or(def.epsilon);
+    require(
+        "post-sublayer normalization epsilon",
+        post_norm_epsilon.is_finite() && post_norm_epsilon > 0.0,
+        &format!("expected a finite positive epsilon, got {post_norm_epsilon}"),
+    )?;
     let (output_vocab, output_width) = linear_shape(&def.tensors, &def.weights.output, &mut used)?;
     require(
         "output projection",
@@ -1645,6 +1697,7 @@ pub fn resolve_with_model_extensions(
     Ok(ResolvedDenseModel {
         normalization: def.normalization,
         embedding_norm: model_extensions.embedding_norm,
+        post_norm_epsilon,
         embedding_gain: def.embedding_gain,
         residual_gain: def.residual_gain,
         logits_gain: def.logits_gain,
@@ -1674,6 +1727,13 @@ fn normalization(
     c: &ResolvedDenseModel,
     slot: &NormalizationWeights,
 ) -> Result<NormalizationModule> {
+    normalization_with_epsilon(c, slot, c.epsilon)
+}
+fn normalization_with_epsilon(
+    c: &ResolvedDenseModel,
+    slot: &NormalizationWeights,
+    epsilon: f32,
+) -> Result<NormalizationModule> {
     let (scale, bias) = match slot {
         NormalizationWeights::NonAffine => {
             require(
@@ -1682,7 +1742,7 @@ fn normalization(
                 "resolved non-affine slot requires centered LayerNorm; rebuild a valid typed definition",
             )?;
             return Ok(NormalizationModule::Layer(LayerNorm::without_affine(
-                c.epsilon,
+                epsilon,
                 DataType::Float32,
             )?));
         }
@@ -1691,23 +1751,27 @@ fn normalization(
     match c.normalization {
         NormalizationKind::Rms => Ok(NormalizationModule::Rms(RmsNorm::new(
             scale,
-            c.epsilon,
+            epsilon,
             DataType::Float32,
         )?)),
         NormalizationKind::Layer => Ok(NormalizationModule::Layer(LayerNorm::new(
             scale,
             bias.map(|n| parameter(c, n)).transpose()?,
-            c.epsilon,
+            epsilon,
             DataType::Float32,
         )?)),
     }
 }
 fn affine(c: &ResolvedDenseModel, binding: &LinearWeights) -> Result<Linear> {
-    Linear::new(
+    let linear = Linear::new(
         parameter(c, &binding.weight)?,
         binding.bias.as_ref().map(|n| parameter(c, n)).transpose()?,
         DataType::Float32,
-    )
+    )?;
+    match &binding.scale {
+        Some(scale) => linear.with_output_scale(parameter(c, scale)?),
+        None => Ok(linear),
+    }
 }
 #[derive(Clone)]
 pub struct Rotary {
@@ -3120,6 +3184,11 @@ impl DenseDecoder {
                 .map(|norm| normalization(&c, norm))
                 .transpose()
         };
+        let post_slot = |slot: &Option<NormalizationWeights>| {
+            slot.as_ref()
+                .map(|norm| normalization_with_epsilon(&c, norm, c.post_norm_epsilon))
+                .transpose()
+        };
         let mut blocks = Vec::new();
         let mut cache_layers = Vec::new();
         let mut position_history = false;
@@ -3304,7 +3373,7 @@ impl DenseDecoder {
                         },
                         attention_norm: slot(&weights.norm)?,
                         attention_sub_norm: slot(&causal.extensions.attention_sub_norm)?,
-                        attention_post_norm: slot(&weights.post_norm)?,
+                        attention_post_norm: post_slot(&weights.post_norm)?,
                         attention_softcap: c.attention_softcap,
                         qkv: causal.projection.clone(),
                         output: affine(&c, &weights.output)?,
@@ -3376,7 +3445,7 @@ impl DenseDecoder {
                 } => AttentionModule::Projection {
                     norm: slot(norm)?,
                     projection: affine(&c, projection)?,
-                    post_norm: slot(post_norm)?,
+                    post_norm: post_slot(post_norm)?,
                 },
                 ResolvedAttention::Absent => AttentionModule::Absent,
             };
@@ -3394,7 +3463,7 @@ impl DenseDecoder {
                     mlp,
                 } => FinishModule::FeedForward {
                     norm: slot(norm)?,
-                    post_norm: slot(post_norm)?,
+                    post_norm: post_slot(post_norm)?,
                     mlp: mlp.as_ref().clone(),
                 },
                 ResolvedFinish::PreserveInput => FinishModule::PreserveInput,
@@ -3411,7 +3480,13 @@ impl DenseDecoder {
         Ok(Self {
             logits_gain: c.logits_gain,
             input_embedding: parameter(&c, &c.weights.embedding)?,
-            embedding_norm: slot(&c.embedding_norm)?,
+            embedding_norm: match &c.embedding_norm {
+                None => None,
+                Some(EmbeddingNormalization::Weights(norm)) => Some(normalization(&c, norm)?),
+                Some(EmbeddingNormalization::UnitRms) => {
+                    Some(NormalizationModule::WeightlessRms(c.epsilon))
+                }
+            },
             learned_position: match &c.position {
                 PositionEncoding::LearnedAbsolute { embedding } => {
                     Some(nn::LearnedAbsolutePosition::new(parameter(&c, embedding)?)?)
@@ -4163,6 +4238,7 @@ mod tests {
         LinearWeights {
             weight: tensor(tensors, key, &[rows, cols]),
             bias: None,
+            scale: None,
         }
     }
     fn definition() -> DenseDefinition {
@@ -4478,14 +4554,27 @@ mod tests {
             attention.attr("left_window_size"),
             Some(Attribute::Int(7))
         ));
-        assert!(
-            group
-                .ports
-                .iter()
-                .all(|port| port.recurrence == ShapeRecurrence::Invariant
-                    && port.maximum_extent.is_none()
-                    && port.initializer.is_none())
-        );
+        assert!(group.ports.iter().all(|port| {
+            port.recurrence == ShapeRecurrence::Invariant
+                && port.maximum_extent.is_none()
+                && port
+                    .initializer
+                    .as_ref()
+                    .is_some_and(|seed| seed.contract.shape[2] == TensorDimension::Fixed(0))
+        }));
+        // A windowed history is unbounded but still starts empty, so it
+        // publishes through the same decoder metadata product as the CLI import.
+        crate::metadata::declare_decoder_metadata(
+            windowed.decoder_abi(),
+            0,
+            &windowed.graph_info()?,
+            nxrt_metadata::ComponentImplementation::Graph,
+            windowed.metadata_facts(),
+            &nxrt_metadata::TokenFacts {
+                eos_token_id: vec![2],
+                ..Default::default()
+            },
+        )?;
         Ok(())
     }
 

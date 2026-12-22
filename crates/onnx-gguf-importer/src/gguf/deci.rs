@@ -262,6 +262,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
                     projection: LinearWeights {
                         weight: format!("{stem}.attn_output.weight"),
                         bias: None,
+                        scale: None,
                     },
                     post_norm: None,
                 }
