@@ -10,6 +10,7 @@ pub(crate) enum RopePolicy {
     Default,
     WavelengthRamp,
     Partial { default: f64 },
+    GlobalLocal { global: f64, local: f64 },
 }
 
 #[derive(Clone, Copy)]
@@ -29,6 +30,28 @@ pub(super) struct RopeParameters {
     low_freq_factor: Option<f64>,
     high_freq_factor: Option<f64>,
     original_max_position_embeddings: Option<NonZeroUsize>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum RopeConfig {
+    Flat(RopeParameters),
+    ByAttention(AttentionRope),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AttentionRope {
+    full_attention: Option<RopeParameters>,
+    sliding_attention: Option<RopeParameters>,
+}
+
+pub(super) struct RotaryGeometry {
+    pub base: f64,
+    pub scale: f32,
+    pub width: usize,
+    pub factors: RotaryFactors,
+    pub local: Option<(f64, f32)>,
 }
 
 impl Config {
@@ -63,14 +86,27 @@ impl Config {
             .collect())
     }
 
-    fn rotary_factors(&self, profile: &ModelProfile) -> Result<RotaryFactors> {
-        let (field, params) = match (&self.rope_parameters, &self.rope_scaling) {
+    fn flat_rope(&self) -> Result<Option<(&'static str, &RopeParameters)>> {
+        match (&self.rope_parameters, &self.rope_scaling) {
             (Some(_), Some(_)) => anyhow::bail!(
                 "config declares both rope_parameters and rope_scaling; keep one original rotary declaration"
             ),
-            (Some(params), None) => ("rope_parameters", params),
-            (None, Some(params)) => ("rope_scaling", params),
-            (None, None) => return Ok(RotaryFactors::None),
+            (Some(RopeConfig::Flat(params)), None) => Ok(Some(("rope_parameters", params))),
+            (Some(RopeConfig::ByAttention(_)), None) => anyhow::bail!(
+                "per-attention rope_parameters are not supported for this profile; restore the original flat rotary config"
+            ),
+            (None, Some(params)) => Ok(Some(("rope_scaling", params))),
+            (None, None) => Ok(None),
+        }
+    }
+
+    fn rotary_factors(
+        &self,
+        profile: &ModelProfile,
+        spec: Option<(&str, &RopeParameters)>,
+    ) -> Result<RotaryFactors> {
+        let Some((field, params)) = spec else {
+            return Ok(RotaryFactors::None);
         };
         match params.rope_type.as_str() {
             "default" if field == "rope_parameters" => {
@@ -112,13 +148,18 @@ impl Config {
         }
     }
 
-    pub(super) fn rotary(
-        &self,
-        profile: &ModelProfile,
-        head_dim: usize,
-    ) -> Result<(f64, usize, RotaryFactors)> {
-        let factors = self.rotary_factors(profile)?;
-        let rotary = self.rope_parameters.as_ref().or(self.rope_scaling.as_ref());
+    pub(super) fn rotary(&self, profile: &ModelProfile, head_dim: usize) -> Result<RotaryGeometry> {
+        if let RopePolicy::GlobalLocal { global, local } = profile.rope {
+            return self.global_local_rotary(global, local, head_dim);
+        }
+        ensure!(
+            self.rope_local_base_freq.is_none(),
+            "rope_local_base_freq is not part of {}; restore its original rotary configuration",
+            profile.class
+        );
+        let spec = self.flat_rope()?;
+        let factors = self.rotary_factors(profile, spec)?;
+        let rotary = spec.map(|(_, params)| params);
         let nested_theta = rotary.and_then(|rope| rope.rope_theta);
         if let Some(theta) = nested_theta {
             ensure!(
@@ -163,6 +204,84 @@ impl Config {
             width > 0 && width.is_multiple_of(2),
             "partial_rotary_factor={factor} and head_dim={head_dim} give rotary width {width}; supply an even, nonzero rotating prefix"
         );
-        Ok((theta, width, factors))
+        Ok(RotaryGeometry {
+            base: theta,
+            scale: 1.,
+            width,
+            factors,
+            local: None,
+        })
+    }
+
+    fn global_local_rotary(&self, global: f64, local: f64, width: usize) -> Result<RotaryGeometry> {
+        ensure!(
+            self.partial_rotary_factor.is_none_or(|factor| factor == 1.),
+            "partial_rotary_factor is unsupported for dual rotary profiles; use the full head width"
+        );
+        let (full, sliding) = match (&self.rope_parameters, &self.rope_scaling) {
+            (None, full) => (full.as_ref(), None),
+            (Some(RopeConfig::ByAttention(params)), None) => (
+                params.full_attention.as_ref(),
+                params.sliding_attention.as_ref(),
+            ),
+            _ => anyhow::bail!(
+                "declare either legacy rope_scaling or per-attention rope_parameters with full_attention and sliding_attention"
+            ),
+        };
+        let regime = |field, params: Option<&RopeParameters>, legacy: Option<f64>, default| {
+            let theta = params.and_then(|p| p.rope_theta);
+            ensure!(
+                legacy.zip(theta).is_none_or(|(a, b)| a == b),
+                "{field}.rope_theta conflicts with the legacy rotary base; restore the original profile"
+            );
+            let base = theta.or(legacy).unwrap_or(default);
+            ensure!(
+                base.is_finite() && base >= 1.,
+                "{field}.rope_theta={base} must be finite and at least 1"
+            );
+            let Some(params) = params else {
+                return Ok((base, 1.));
+            };
+            ensure!(
+                params
+                    .partial_rotary_factor
+                    .is_none_or(|factor| factor == 1.)
+                    && params.low_freq_factor.is_none()
+                    && params.high_freq_factor.is_none()
+                    && params.original_max_position_embeddings.is_none(),
+                "{field} supports only full-width default or linear RoPE; restore the admitted parameters"
+            );
+            match params.rope_type.as_str() {
+                "default" if params.factor.is_none() => Ok((base, 1.)),
+                "linear" => {
+                    let factor = params
+                        .factor
+                        .with_context(|| format!("{field}.factor is required for linear RoPE"))?
+                        as f32;
+                    ensure!(
+                        factor.is_finite() && factor >= 1.,
+                        "{field}.factor={factor} must be finite and at least 1 for linear RoPE"
+                    );
+                    Ok((base, factor))
+                }
+                kind => anyhow::bail!(
+                    "{field}.rope_type={kind:?} is unsupported with these values; use default or linear RoPE"
+                ),
+            }
+        };
+        let (base, scale) = regime("full_attention", full, self.rope_theta, global)?;
+        let local = regime(
+            "sliding_attention",
+            sliding,
+            self.rope_local_base_freq,
+            local,
+        )?;
+        Ok(RotaryGeometry {
+            base,
+            scale,
+            width,
+            factors: RotaryFactors::None,
+            local: Some(local),
+        })
     }
 }

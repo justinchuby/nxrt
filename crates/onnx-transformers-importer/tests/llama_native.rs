@@ -209,6 +209,22 @@ mod oracle {
         fixture
     }
 
+    pub fn gemma3(nested: bool) -> Fixture {
+        let mut fixture = gemma2(true);
+        fixture.per_head_qk_norm = true;
+        fixture.attention_softcap = None;
+        fixture.final_softcap = None;
+        fixture.rotary_layer_parameters =
+            Some(vec![(10000., if nested { 3. } else { 1. }), (1000000., 2.)]);
+        fixture.layer_windows = Some(vec![Some(2), None]);
+        for layer in 0..super::LAYERS {
+            for role in ["attn_q_norm", "attn_k_norm"] {
+                fixture.add(format!("blk.{layer}.{role}.weight"), &[HEAD], false);
+            }
+        }
+        fixture
+    }
+
     pub fn mixtral() -> Fixture {
         let mut fixture = super::fixture();
         fixture.rotary_split_half = true;
@@ -2101,14 +2117,7 @@ fn gemma2_matches_sandwich_norm_alternating_windows_and_independent_caps() {
     for explicit in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let mut fixture = oracle::gemma2(explicit);
-        let tensors = hf_tensors_with_keys(&fixture, false, "F32", |key| {
-            let name = hf_key(key);
-            if key.ends_with(".ffn_norm.weight") {
-                name.replace(".post_attention_layernorm.", ".pre_feedforward_layernorm.")
-            } else {
-                name
-            }
-        });
+        let tensors = hf_tensors_with_keys(&fixture, false, "F32", gemma_sandwich_key);
         for (key, values) in &mut fixture.weights {
             if key.contains("norm") {
                 for value in values {
@@ -2163,6 +2172,84 @@ fn gemma2_matches_sandwich_norm_alternating_windows_and_independent_caps() {
             config["final_logit_softcapping"] = json!(0);
             write_config(root.path(), &config);
             reject(root.path(), "finite and positive, or null");
+        }
+    }
+}
+
+fn gemma_sandwich_key(key: &str) -> String {
+    let name = hf_key(key);
+    if key.ends_with(".ffn_norm.weight") {
+        name.replace(".post_attention_layernorm.", ".pre_feedforward_layernorm.")
+    } else {
+        name
+    }
+}
+
+#[test]
+fn gemma3_text_preserves_independent_global_and_local_rope_and_original_qk_scales() {
+    for nested in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut fixture = oracle::gemma3(nested);
+        let tensors = hf_tensors_with_keys(&fixture, false, "F32", gemma_sandwich_key);
+        for (key, values) in &mut fixture.weights {
+            if key.contains("norm") {
+                for value in values {
+                    *value += 1.;
+                }
+            }
+        }
+        let mut config = config();
+        config["model_type"] = json!("gemma3_text");
+        config["architectures"] = json!(["Gemma3ForCausalLM"]);
+        config["hidden_act"] = json!("gelu_pytorch_tanh");
+        config["head_dim"] = json!(HEAD);
+        config["sliding_window"] = json!(2);
+        config["cache_implementation"] = json!("hybrid");
+        config["query_pre_attn_scalar"] = json!(25.);
+        config.as_object_mut().unwrap().remove("rope_theta");
+        if nested {
+            config["layer_types"] = json!(["sliding_attention", "full_attention"]);
+            config["rope_parameters"] = json!({
+                "full_attention": {"rope_type": "linear", "factor": 2., "rope_theta": 1000000.},
+                "sliding_attention": {"rope_type": "linear", "factor": 3., "rope_theta": 10000.},
+            });
+        } else {
+            config["rope_scaling"] = json!({"rope_type": "linear", "factor": 2.});
+            config["rope_local_base_freq"] = json!(10000.);
+            config["sliding_window_pattern"] = json!(2);
+        }
+        let windows = write_checkpoint(root.path(), &config, &tensors, nested);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(
+            &imported,
+            &tensors,
+            &windows,
+            &admission,
+            if nested { 2 } else { 1 },
+            false,
+        );
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        if nested {
+            config["rope_parameters"]["sliding_attention"]["factor"] = json!(0);
+            write_config(root.path(), &config);
+            reject(root.path(), "sliding_attention.factor=0");
         }
     }
 }

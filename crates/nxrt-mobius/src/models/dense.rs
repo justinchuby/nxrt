@@ -92,6 +92,12 @@ pub enum QueryKeyNorm {
         key: String,
         epsilon: f32,
     },
+    PerHeadOffsetRms {
+        query: String,
+        key: String,
+        epsilon: f32,
+        offset: f32,
+    },
     /// Head-specific [heads,width] scales, centered feature normalization.
     PerHeadLayer {
         query: String,
@@ -1357,6 +1363,12 @@ pub fn resolve_with_model_extensions(
                     query,
                     key,
                     epsilon,
+                }
+                | QueryKeyNorm::PerHeadOffsetRms {
+                    query,
+                    key,
+                    epsilon,
+                    ..
                 } = &w.query_key_norm
                 {
                     require(
@@ -1364,6 +1376,13 @@ pub fn resolve_with_model_extensions(
                         epsilon.is_finite() && *epsilon > 0.,
                         "per-head RMS epsilon must be finite and positive",
                     )?;
+                    if let QueryKeyNorm::PerHeadOffsetRms { offset, .. } = &w.query_key_norm {
+                        require(
+                            "query/key RMS scale offset",
+                            offset.is_finite(),
+                            "per-head RMS offset must be finite",
+                        )?;
+                    }
                     for role in [query, key] {
                         require(
                             role,
@@ -1519,12 +1538,25 @@ pub fn resolve_with_model_extensions(
                             query,
                             key,
                             epsilon,
+                        }
+                        | QueryKeyNorm::PerHeadOffsetRms {
+                            query,
+                            key,
+                            epsilon,
+                            ..
                         } => {
                             require(
                                 "post-rotary query/key norm epsilon",
                                 epsilon.is_finite() && *epsilon > 0.,
                                 "post-rotary per-head RMS epsilon must be finite and positive",
                             )?;
+                            if let QueryKeyNorm::PerHeadOffsetRms { offset, .. } = post_qk {
+                                require(
+                                    "post-rotary query/key RMS scale offset",
+                                    offset.is_finite(),
+                                    "per-head RMS offset must be finite",
+                                )?;
+                            }
                             for role in [query, key] {
                                 require(
                                     role,
@@ -2486,6 +2518,27 @@ struct QueryKeyNormalizer {
     query: Option<NormalizationModule>,
     key: Option<NormalizationModule>,
 }
+
+fn per_head_rms_pair(
+    model: &ResolvedDenseModel,
+    query: &str,
+    key: &str,
+    epsilon: f32,
+    offset: f32,
+) -> Result<QueryKeyNormalizer> {
+    let norm = |name| -> Result<NormalizationModule> {
+        Ok(NormalizationModule::Rms(
+            RmsNorm::new(parameter(model, name)?, epsilon, DataType::Float32)?
+                .with_scale_offset(offset)?,
+        ))
+    };
+    Ok(QueryKeyNormalizer {
+        extent: NormalizationExtent::HeadFeatures,
+        query: Some(norm(query)?),
+        key: Some(norm(key)?),
+    })
+}
+
 impl QueryKeyNormalizer {
     fn forward(
         &self,
@@ -3464,19 +3517,13 @@ impl DenseDecoder {
                             query,
                             key,
                             epsilon,
-                        } => Some(QueryKeyNormalizer {
-                            extent: NormalizationExtent::HeadFeatures,
-                            query: Some(NormalizationModule::Rms(RmsNorm::new(
-                                parameter(&c, query)?,
-                                *epsilon,
-                                DataType::Float32,
-                            )?)),
-                            key: Some(NormalizationModule::Rms(RmsNorm::new(
-                                parameter(&c, key)?,
-                                *epsilon,
-                                DataType::Float32,
-                            )?)),
-                        }),
+                        } => Some(per_head_rms_pair(&c, query, key, *epsilon, 0.)?),
+                        QueryKeyNorm::PerHeadOffsetRms {
+                            query,
+                            key,
+                            epsilon,
+                            offset,
+                        } => Some(per_head_rms_pair(&c, query, key, *epsilon, *offset)?),
                         QueryKeyNorm::None | QueryKeyNorm::PerHeadLayer { .. } => {
                             per_head_layer_scales(
                                 &weights.query_key_norm,
@@ -3572,19 +3619,13 @@ impl DenseDecoder {
                                 query,
                                 key,
                                 epsilon,
-                            }) => Some(QueryKeyNormalizer {
-                                extent: NormalizationExtent::HeadFeatures,
-                                query: Some(NormalizationModule::Rms(RmsNorm::new(
-                                    parameter(&c, query)?,
-                                    *epsilon,
-                                    DataType::Float32,
-                                )?)),
-                                key: Some(NormalizationModule::Rms(RmsNorm::new(
-                                    parameter(&c, key)?,
-                                    *epsilon,
-                                    DataType::Float32,
-                                )?)),
-                            }),
+                            }) => Some(per_head_rms_pair(&c, query, key, *epsilon, 0.)?),
+                            Some(QueryKeyNorm::PerHeadOffsetRms {
+                                query,
+                                key,
+                                epsilon,
+                                offset,
+                            }) => Some(per_head_rms_pair(&c, query, key, *epsilon, *offset)?),
                             Some(QueryKeyNorm::FullRms {
                                 query,
                                 key,

@@ -170,7 +170,7 @@ impl Selected<'_> {
         }
         Ok(DecoderDefinition {
             model: definition,
-            layers_without_rotary: Vec::new(),
+            attention_extensions: BTreeMap::new(),
             round_embedding_gain_to_storage: false,
         })
     }

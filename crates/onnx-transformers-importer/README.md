@@ -1,7 +1,8 @@
 # onnx-transformers-importer
 
 Build a portable ONNX opset-29 decoder from a **local** Transformers
-`Exaone4ForCausalLM`, `GemmaForCausalLM`, `Gemma2ForCausalLM`, `GraniteForCausalLM`, `LlamaForCausalLM`,
+`Exaone4ForCausalLM`, `GemmaForCausalLM`, `Gemma2ForCausalLM`, `Gemma3ForCausalLM`,
+`GraniteForCausalLM`, `LlamaForCausalLM`,
 `MistralForCausalLM`, `MixtralForCausalLM`,
 `OlmoForCausalLM`, `Olmo2ForCausalLM`, `PhiForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
 `Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`, `SmolLM3ForCausalLM`,
@@ -67,6 +68,9 @@ embedding multiplier to the original embedding dtype before Float32 compute.
 Gemma 2 reuses these rules and additionally keeps its pre- and post-branch
 normalization, alternating local attention, query scale, and independent
 attention and logits caps. Null caps remain disabled.
+Text-only Gemma 3 additionally applies offset RMSNorm to each Q/K head and
+supports independent default or linear RoPE for full and sliding layers.
+Multimodal Gemma 3 checkpoints are not admitted by this text profile.
 Projections retain Transformers' `[output, input]` rows even for square matrices;
 GGUF's adjacent-pair Q/K basis is not used. The model uses the same Mobius dense
 decoder as GGUF. It has `input_ids`, `position_ids` and append-only logical K/V
