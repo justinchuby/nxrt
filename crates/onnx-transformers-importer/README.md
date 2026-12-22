@@ -1,8 +1,8 @@
 # onnx-transformers-importer
 
 Build a portable ONNX opset-29 decoder from a **local** Transformers
-`LlamaForCausalLM`, `MistralForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
-or `Qwen3ForCausalLM`
+`GraniteForCausalLM`, `LlamaForCausalLM`, `MistralForCausalLM`,
+`Qwen2ForCausalLM` (including Qwen2.5), or `Qwen3ForCausalLM`
 checkpoint. Supply `config.json` and exactly one of
 `model.safetensors` or `model.safetensors.index.json` with its original shards.
 The loader confines and retains each immutable source file and validates every
@@ -26,6 +26,9 @@ Mistral requires an explicit `sliding_window`: a positive width for all layers
 or `null` for full attention. Qwen can mix full and sliding attention with
 `use_sliding_window: true`, a positive `sliding_window`, and an explicit
 `layer_types` schedule. An unannotated legacy Qwen window schedule is rejected.
+Granite retains declared attention and MLP biases. Its embedding and residual
+multipliers, attention score scale, and inverse logits divisor are represented
+in the shared graph.
 Projections retain Transformers' `[output, input]` rows even for square matrices;
 GGUF's adjacent-pair Q/K basis is not used. The model uses the same Mobius dense
 decoder as GGUF. It has `input_ids`, `position_ids` and append-only logical K/V
