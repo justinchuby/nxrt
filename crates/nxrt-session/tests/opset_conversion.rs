@@ -45,6 +45,7 @@ impl nxrt_ep_api::ExecutionProvider for ReluVersionProvider {
         graph: &mut Graph,
         ctx: &nxrt_ir::graph_rewrite::PassContext,
         _: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
+        _: nxrt_ep_api::GraphPreparationScope,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
         if self.optimize {
             nxrt_ep_ops::optimize::standard(graph, ctx, self)?;
@@ -3294,6 +3295,7 @@ impl nxrt_ep_api::ExecutionProvider for OptimizingProvider {
         _: &mut Graph,
         _: &nxrt_ir::graph_rewrite::PassContext,
         _: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
+        _: nxrt_ep_api::GraphPreparationScope,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
         if self.fail_in_ep_pass {
             return Ok(());

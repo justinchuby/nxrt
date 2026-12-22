@@ -443,18 +443,19 @@ fn selected_host_regions_decline_stateful_nested_bodies() {
     graph.add_output(independent);
     let compiler = NativeGraphCompiler::new(weights, Default::default());
     let leaf = cpu.fork_for_native_execution().unwrap();
-    let offer = |graph: &Graph| {
+    let offer = |graph: &Graph, scope| {
         compiler
             .claim_host_regions(
                 graph,
                 leaf.as_ref(),
                 &[],
                 TensorBodyOutputStorage::KernelOwned,
+                scope,
             )
             .unwrap()
     };
     assert!(
-        offer(&graph)
+        offer(&graph, GraphKernelScope::Unscoped)
             .iter()
             .any(|offer| offer.node_ids.contains(&node))
     );
@@ -463,9 +464,37 @@ fn selected_host_regions_decline_stateful_nested_bodies() {
         .unwrap();
     let last = body.value(body.outputs()[0]).producer().unwrap();
     body.node_mut(last).set_op_type("RandomUniformLike");
-    let offers = offer(&graph);
+    let sample = graph.create_named_value("sample", DataType::Float32, static_shape([2]));
+    graph.add_output(sample);
+    let top_level_random = graph.insert_node(Node::new(
+        NodeId(0),
+        "RandomUniformLike",
+        vec![Some(graph.inputs()[0])],
+        vec![sample],
+    ));
+    let offers = offer(&graph, GraphKernelScope::Unscoped);
     assert!(!offers.is_empty(), "the independent Relu remains eligible");
-    assert!(offers.iter().all(|offer| !offer.node_ids.contains(&node)));
+    assert!(offers.iter().all(|offer| {
+        !offer.node_ids.contains(&node) && !offer.node_ids.contains(&top_level_random)
+    }));
+
+    use nxrt_ep_api::executor_artifacts::{
+        ExecutorArtifactGeneration, ExecutorArtifactProviderId, ExecutorInstanceId,
+    };
+    let scoped = offer(
+        &graph,
+        GraphKernelScope::Executor {
+            provider: ExecutorArtifactProviderId::from_raw(1),
+            executor: ExecutorInstanceId::from_raw(1),
+            generation: ExecutorArtifactGeneration::from_raw(1),
+        },
+    );
+    assert!(
+        scoped
+            .iter()
+            .any(|offer| offer.node_ids.contains(&top_level_random))
+    );
+    assert!(scoped.iter().all(|offer| !offer.node_ids.contains(&node)));
 }
 
 #[test]
@@ -495,6 +524,7 @@ fn selected_host_regions_decline_internal_optional_with_invalid_arity() {
             leaf.as_ref(),
             &[],
             TensorBodyOutputStorage::KernelOwned,
+            GraphKernelScope::Unscoped,
         )
         .unwrap();
     assert!(
@@ -607,6 +637,7 @@ fn selected_host_regions_decline_packed_child_captures() {
             leaf.as_ref(),
             &[],
             TensorBodyOutputStorage::KernelOwned,
+            GraphKernelScope::Unscoped,
         )
         .unwrap();
     assert!(offers.iter().all(|offer| !offer.node_ids.contains(&owner)));
