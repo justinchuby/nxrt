@@ -697,6 +697,28 @@ fn fused_add_relu_model_bytes() -> Vec<u8> {
 }
 
 #[test]
+fn partition_assembly_keeps_assignments_without_leaf_admission() {
+    let graph = build_chain(&["Relu", "Abs", "Neg"]);
+    let nodes = graph.topological_order().unwrap();
+    let boundary = graph.node(nodes[1]).output_values().next().unwrap();
+    let providers = vec![accel_slot(0, vec![]), cpu_slot(1)];
+    let placement = HashMap::from([
+        (nodes[0], EpId(0)),
+        (nodes[1], EpId(0)),
+        (nodes[2], EpId(1)),
+    ]);
+
+    let plan = plan_assigned(graph, false, &providers, placement).unwrap();
+    assert_eq!(plan.partitions.len(), 2);
+    assert_eq!(plan.partitions[0].nodes, nodes[..2]);
+    assert_eq!(plan.partitions[0].outputs, [boundary]);
+    assert_eq!(plan.partitions[1].nodes, nodes[2..]);
+    assert_eq!(plan.partitions[1].inputs, [boundary]);
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(plan.transfers[0].value, boundary);
+}
+
+#[test]
 fn pure_cpu_single_partition() {
     // Accelerator supports nothing; every node lands on the CPU EP as one
     // partition, with no cross-device transfers.
