@@ -67,7 +67,9 @@ use crate::dynamic_library::{CudaLibrary, require, wheel_cuda_include_paths};
 use crate::error::{driver_err, nvrtc_err};
 #[cfg(feature = "gpu-tests")]
 pub use crate::graph::CapturedGraphBenchmark;
-use crate::graph::{CaptureCompletion, CaptureFinish, CudaGraphLifecycle, RecordedCudaSegments};
+use crate::graph::{
+    CaptureCompletion, CaptureFinish, CudaGraphLifecycle, RecordedCudaSegments, ReplayInstallation,
+};
 use crate::kernel_cache;
 use nxrt_cuda_memory::capture_gate;
 
@@ -972,6 +974,26 @@ impl RawCudaFunction {
 pub(crate) struct CudaRecordedGraph {
     segments: RecordedCudaSegments,
     runtime: Arc<CudaRuntime>,
+}
+
+struct CudaOwnedGraphExecutable {
+    installation: Arc<ReplayInstallation>,
+    runtime: Arc<CudaRuntime>,
+}
+
+impl nxrt_ep_api::DeviceGraphExecutable for CudaOwnedGraphExecutable {
+    fn is_live(&self) -> bool {
+        self.installation.is_live()
+    }
+
+    fn segment_count(&self) -> usize {
+        self.installation.segment_count()
+    }
+
+    fn replay_segment(&self, index: usize) -> Result<()> {
+        let _launch = self.runtime.graph_use.admit_replay()?;
+        self.installation.replay_segment(index)
+    }
 }
 
 impl CudaRecordedGraph {
@@ -2867,6 +2889,24 @@ impl CudaRuntime {
             Some(graph) => graph.has_executable(token),
             None => Ok(false),
         }
+    }
+
+    pub(crate) fn retain_owned_graph_executable(
+        self: &Arc<Self>,
+        token: DeviceGraphToken,
+    ) -> Result<Arc<dyn nxrt_ep_api::DeviceGraphExecutable>> {
+        let graph = self
+            .owned_graph(token.owner(), token.slot())
+            .ok_or_else(|| {
+                EpError::KernelFailed(
+                    "cuda_ep: cannot retain a retired CUDA graph installation; capture it again"
+                        .into(),
+                )
+            })?;
+        Ok(Arc::new(CudaOwnedGraphExecutable {
+            installation: graph.seal(token)?,
+            runtime: Arc::clone(self),
+        }))
     }
 
     /// Start capture directly on the stream without installing a lifecycle
