@@ -162,6 +162,12 @@ Their small numerical fixtures do not establish real-weight parity for every
 LLAMA/Qwen2/Qwen3 variant or every quantization format. Unsupported architecture fields and
 state/topology variants must continue to fail explicitly.
 
+Standard LFM3 text and the shared streaming audio stack also bind typed
+successors from `Attention`. Full LFM3 attention feeds back both present
+tensors directly. Local attention computes context from the full present pair,
+then feeds back only the newest window on axis 2. The slice uses the attention
+window width even when the declared text cache bound is smaller.
+
 Qwen3's [Native primitive tests](../../crates/onnx-gguf-importer/tests/qwen3_native.rs)
 exercise F32/representative Q4 and F32/F16/BF16 KV, including actual execution of
 a structurally valid wrong-no-QK-normalization graph that must disagree. The

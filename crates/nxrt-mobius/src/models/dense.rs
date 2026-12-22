@@ -2036,6 +2036,31 @@ pub(crate) fn causal_attention(
     Ok((context, cache.into_tensors()?))
 }
 
+pub(crate) fn causal_attention_with_state(
+    op: &mut OpBuilder<'_>,
+    query: Value,
+    key: Value,
+    value: Value,
+    cache: &KvCache,
+    options: CausalAttentionOptions<'_>,
+) -> Result<(Value, KvCache)> {
+    let (context, cache) = causal_attention_with_cache(
+        op,
+        query,
+        key,
+        value,
+        DenseCache::Declared(cache.clone()),
+        options,
+    )?;
+    match cache {
+        DenseCache::Declared(next) => Ok((context, next)),
+        DenseCache::Tensors(_) => Err(invalid(
+            "cache participant",
+            "declared KV must return typed feedback from its Attention operation",
+        )),
+    }
+}
+
 fn causal_attention_with_cache(
     op: &mut OpBuilder<'_>,
     query: Value,
@@ -2053,10 +2078,8 @@ fn causal_attention_with_cache(
         mask,
     } = options;
     let (query, scale) = op.attention_scale(query, scale)?;
-    let (window, left_window_size, is_causal) = match mask {
-        CausalAttentionMask::AppendOrder { mask, window } => {
-            (mask.cloned(), window.map(SlidingWindowMask::left_extent), 1)
-        }
+    let (mask, window, is_causal) = match mask {
+        CausalAttentionMask::AppendOrder { mask, window } => (mask.cloned(), window, 1),
         CausalAttentionMask::PositionOrder {
             window,
             mask,
@@ -2074,7 +2097,7 @@ fn causal_attention_with_cache(
             // local window also imposed append causality on the original mask.
             (
                 Some(position.into_value()),
-                window.map(SlidingWindowMask::left_extent),
+                window,
                 i64::from(window.is_some()),
             )
         }
@@ -2110,8 +2133,8 @@ fn causal_attention_with_cache(
         ("q_num_heads", Attribute::Int(query_heads as i64)),
         ("kv_num_heads", Attribute::Int(kv_heads as i64)),
     ];
-    if let Some(left) = left_window_size {
-        attributes.push(("left_window_size", Attribute::Int(left)));
+    if let Some(window) = window {
+        attributes.push(("left_window_size", Attribute::Int(window.left_extent())));
     }
     if let Some(scale) = scale {
         attributes.push(("scale", Attribute::Float(scale)));
@@ -2127,16 +2150,22 @@ fn causal_attention_with_cache(
     }
     let qkv = [&query, &key, &value];
     let (mut context, cache, scores) = match cache {
-        DenseCache::Append(past) => {
-            let (context, next, scores) =
-                op.kv_append_attention(&past, qkv, window.as_ref(), &attributes, sinks.is_some())?;
-            (context, DenseCache::Append(next), scores)
+        DenseCache::Declared(past) => {
+            let (context, next, scores) = op.kv_causal_attention(
+                &past,
+                qkv,
+                mask.as_ref(),
+                &attributes,
+                sinks.is_some(),
+                window,
+            )?;
+            (context, DenseCache::Declared(next), scores)
         }
         DenseCache::Tensors(past) => {
             let (context, [key, value], scores) = op.attention_with_past(
                 qkv,
                 [&past.key, &past.value],
-                window.as_ref(),
+                mask.as_ref(),
                 &attributes,
                 sinks.is_some(),
             )?;
@@ -2278,13 +2307,13 @@ pub struct KvValues {
     pub value: Value,
 }
 enum DenseCache {
-    Append(KvCache),
+    Declared(KvCache),
     Tensors(KvValues),
 }
 impl DenseCache {
     fn operands(&self) -> [&Value; 2] {
         match self {
-            Self::Append(cache) => {
+            Self::Declared(cache) => {
                 let [key, value] = cache.operands();
                 [key, value]
             }
@@ -2295,9 +2324,9 @@ impl DenseCache {
     fn into_tensors(self) -> Result<KvValues> {
         match self {
             Self::Tensors(values) => Ok(values),
-            Self::Append(_) => Err(invalid(
+            Self::Declared(_) => Err(invalid(
                 "cache participant",
-                "a declared append successor cannot be returned as an external tensor pair; bind it to its original declaration",
+                "declared KV cannot be returned as an external tensor pair; bind its successor to its original declaration",
             )),
         }
     }
@@ -3816,7 +3845,7 @@ impl CausalLMTask {
                 graph.decoder_kv_input(&name, i, shape, past, bounded_append)?
             };
             let input = if bounded_append {
-                DenseCache::Append(cache.clone())
+                DenseCache::Declared(cache.clone())
             } else {
                 let [key, value] = cache.operands().clone();
                 DenseCache::Tensors(KvValues { key, value })
@@ -3852,7 +3881,7 @@ impl CausalLMTask {
         }
         for (state, cache) in cache_states.iter().zip(result.caches) {
             match cache {
-                DenseCache::Append(next) => graph.kv_output(state, &next)?,
+                DenseCache::Declared(next) => graph.kv_output(state, &next)?,
                 DenseCache::Tensors(values) if !bounded_append => {
                     graph.bind_causal_kv(state, values.key, values.value)?;
                 }

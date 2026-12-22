@@ -413,7 +413,7 @@ impl IndexedSparseAttention {
             match cache {
                 IndexedAttentionCache::Declared(past) => {
                     let (context, next, _) =
-                        op.kv_append_attention(&past, qkv, mask, &attrs, false)?;
+                        op.kv_causal_attention(&past, qkv, mask, &attrs, false, None)?;
                     (context, IndexedAttentionCache::Declared(next))
                 }
                 IndexedAttentionCache::Tensors([past_key, past_value]) => {

@@ -22,6 +22,7 @@ use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, OpBuilder, Value},
     component::ComponentArtifact,
+    nn::SlidingWindowMask,
 };
 use nxrt_ir::{Attribute, DataType, Dim, Shape, ValueId};
 use nxrt_metadata::{
@@ -737,26 +738,45 @@ impl OpBuilder<'_> {
         })
     }
 
-    /// Append through Attention's own past/present ports, without a separate
-    /// concatenation or read. Only the operator's present outputs can advance
-    /// this declaration.
-    pub(crate) fn kv_append_attention(
+    /// Advance through Attention's own past/present ports. Local state keeps
+    /// the attention window tail (not the capacity bound) after the full read.
+    pub(crate) fn kv_causal_attention(
         &mut self,
         past: &KvCache,
         qkv: [&Value; 3],
         mask: Option<&Value>,
         attributes: &[(&str, Attribute)],
         scores: bool,
+        window: Option<&SlidingWindowMask>,
     ) -> Result<(Value, KvCache, Option<Value>)> {
         self.builder.check_write(&past.edge)?;
-        if past.update != KvUpdate::Append {
-            return Err(invalid(
-                "Attention append requires bounded append KV; use the operation for the declared update",
-            ));
-        }
+        let retention = match past.update {
+            KvUpdate::Append => None,
+            KvUpdate::Local { .. } => {
+                let name = &self.builder.check_edge(&past.edge)?.group.name;
+                Some(window.ok_or_else(|| {
+                    invalid(format!(
+                        "local KV group {name:?} requires its attention window"
+                    ))
+                })?)
+            }
+            update => {
+                let name = &self.builder.check_edge(&past.edge)?.group.name;
+                return Err(invalid(format!(
+                    "KV group {name:?} declares {update:?}; causal Attention feedback requires bounded append or local KV"
+                )));
+            }
+        };
         let [key, value] = past.operands();
-        let (context, present, scores) =
+        let (context, [key, value], scores) =
             self.attention_with_past(qkv, [key, value], mask, attributes, scores)?;
+        let present = match retention {
+            Some(window) => [
+                window.retain_cache(self, &key)?,
+                window.retain_cache(self, &value)?,
+            ],
+            None => [key, value],
+        };
         Ok((
             context,
             KvCache {
