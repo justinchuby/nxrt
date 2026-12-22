@@ -7,7 +7,7 @@
 //! Moshi, and CogVLM.
 use super::dense::{
     bindings, integer, layer_integer, number, optional_layer_integer, projection, rms_epsilon,
-    scalar,
+    scalar, trim_padded_role_ranks,
 };
 use super::{BuildOptions, projection as qkv_projection};
 use crate::component::{LinearWeights, TensorBinding};
@@ -1202,6 +1202,7 @@ pub(super) fn resolve(
     let context = scalar(index, &key("context_length"))?;
     let epsilon = norm_epsilon(index, p, profile.normalization)?;
     let mut tensors = bindings(index);
+    trim_padded_role_ranks(&mut tensors);
     drop_input_scales(&mut tensors)?;
     let tensors = tensors;
     let mut rope = parse_rope(index, p, context, &tensors, profile.default_rope_base)?;

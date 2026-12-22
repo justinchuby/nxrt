@@ -34,6 +34,13 @@ mod recurrent {
     use nxrt_ir::{Attribute, Dim, Graph, NodeId, TensorData, ValueId, WeightRef};
     use std::{collections::HashSet, path::PathBuf};
 
+    mod paired {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/qwen35_paired_recurrent.rs"
+        ));
+    }
+
     fn collect(
         graph: &Graph,
         value: ValueId,

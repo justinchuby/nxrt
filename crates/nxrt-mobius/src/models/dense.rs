@@ -1145,8 +1145,10 @@ pub(crate) fn resolve_with_model_extensions(
         )?;
         require(
             name,
-            t.packed_format.is_some() || t.logical_shape == t.storage_shape,
-            "unpacked logical and physical weight geometry must agree",
+            t.packed_format.is_some()
+                || t.logical_shape == t.storage_shape
+                || t.has_redundant_storage_axes(),
+            "unpacked logical and physical weight geometry must agree up to leading unit storage axes",
         )?;
     }
     let mut used = BTreeSet::new();
@@ -1154,7 +1156,10 @@ pub(crate) fn resolve_with_model_extensions(
     require(
         &def.weights.embedding,
         embedding.len() == 2 && embedding[1] == def.hidden,
-        "embedding dimensions disagree with hidden width",
+        &format!(
+            "embedding logical shape {embedding:?} must be [vocab, {}]; unit padding axes are removed, other extra axes are not",
+            def.hidden
+        ),
     )?;
     let input_vocab = embedding[0];
     used.insert(def.weights.embedding.clone());

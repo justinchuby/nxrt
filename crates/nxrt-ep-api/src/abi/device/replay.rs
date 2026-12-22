@@ -1,7 +1,7 @@
 use super::{super::device_submission::ActiveIndexSeal, *};
 use crate::device_recording::{
-    REPLAY_INDEX_LIMIT, RecurrentReplaceRouteV1, ReplayIndexSeal, ReplayIndexSpec,
-    ReplayScratchSpec, ReplayStatePair, ReplaySubmission,
+    PairedRecurrentRouteV1, REPLAY_INDEX_LIMIT, RecurrentReplaceRouteV1, ReplayIndexSeal,
+    ReplayIndexSpec, ReplayScratchSpec, ReplayStatePair, ReplaySubmission,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -88,15 +88,32 @@ struct TypedScratch {
     source: usize,
     dtype: DataType,
     trailing_width: usize,
+    paired: Option<(PairedRecurrentRouteV1, usize)>,
 }
 
 impl TypedScratch {
     fn resolve(&self, inputs: &[TensorSpec]) -> Result<TensorSpec> {
         let input = &inputs[self.source];
-        let mut shape = input.shape.clone();
-        if self.trailing_width != 0 {
-            shape.push(self.trailing_width);
-        }
+        let shape = if let Some((route, slot)) = self.paired {
+            let &[1, rows, hidden] = input.shape.as_slice() else {
+                return Err(kernel_error(
+                    "paired recurrent workspace requires [1, rows, hidden] activation",
+                ));
+            };
+            if hidden != route.hidden {
+                return Err(kernel_error(
+                    "paired recurrent workspace activation width differs from its compiled route",
+                ));
+            }
+            route.workspace(rows).and_then(|shapes| shapes.into_iter().nth(slot))
+                .ok_or_else(|| kernel_error("paired recurrent workspace extent is not addressable; reduce logical row capacity"))?
+        } else {
+            let mut shape = input.shape.clone();
+            if self.trailing_width != 0 {
+                shape.push(self.trailing_width);
+            }
+            shape
+        };
         let len = checked_expected_bytes(self.dtype, &shape)
             .filter(|&bytes| bytes != 0 && bytes <= isize::MAX as usize)
             .ok_or_else(|| kernel_error(format!(
@@ -814,6 +831,144 @@ pub(super) fn prepare_recurrent_replace_authorized(
     )
 }
 
+type QueryPairedRecurrentV1 =
+    unsafe extern "C" fn(*const ort::OrtNodeComputeInfo, *mut PairedRecurrentRouteV1) -> u8;
+
+pub(in crate::abi) fn prepare_paired_recurrent(
+    shared: &Arc<PluginKernelShared>,
+    host_slots: &[usize],
+    maximum_extents: &HashMap<SymbolId, usize>,
+    authored: &[AuthoredRecurrentReplace<'_>; 2],
+    backing_limit: usize,
+) -> Result<PreparedDeviceReplay> {
+    require_replay_partition(shared)?;
+    let unsupported = || {
+        kernel_error(
+            "compiled Device image does not authorize the exact paired recurrent workspace; select the composed recorder",
+        )
+    };
+    // SAFETY: The optional symbol and ComputeInfo belong to the same pinned image.
+    let query = unsafe {
+        shared
+            .runtime
+            .lib
+            .library()
+            .get::<QueryPairedRecurrentV1>(b"nxrt_query_paired_recurrent_device_v1\0")
+    }
+    .map_err(|_| unsupported())?;
+    let mut route = PairedRecurrentRouteV1::default();
+    // SAFETY: `route` is writable for this exact query version.
+    if unsafe { query(shared.info, &mut route) } != 1 {
+        return Err(unsupported());
+    }
+    let Some(DeviceContract::Explicit(template)) = shared.device_contract.as_ref() else {
+        return Err(unsupported());
+    };
+    let invalid = || {
+        kernel_error(
+            "invalid paired recurrent boundary: bind public FP32 [1, rows, hidden] activation and result, and exact invariant history/matrix pairs",
+        )
+    };
+    let [x, _, _] = template.inputs.as_slice() else {
+        return Err(invalid());
+    };
+    let [y, _, _] = template.outputs.as_slice() else {
+        return Err(invalid());
+    };
+    let &[Dim::Static(1), Dim::Symbolic(rows), Dim::Static(hidden)] = x.dims.as_slice() else {
+        return Err(invalid());
+    };
+    if host_slots != [0]
+        || hidden != route.hidden
+        || x.dtype != DataType::Float32
+        || y.dtype != x.dtype
+        || y.dims != x.dims
+        || maximum_extents.len() != 1
+        || maximum_extents
+            .get(&rows)
+            .and_then(|&extent| route.workspace(extent))
+            .is_none()
+    {
+        return Err(invalid());
+    }
+    let pairs = [
+        ReplayStatePair {
+            past: 1,
+            present: 1,
+        },
+        ReplayStatePair {
+            past: 2,
+            present: 2,
+        },
+    ];
+    require_typed_replace(
+        template,
+        &authored[0],
+        pairs[0],
+        RecurrentReplaceRole::ConvolutionHistory,
+        &[1, route.channels, route.history],
+    )?;
+    require_typed_replace(
+        template,
+        &authored[1],
+        pairs[1],
+        RecurrentReplaceRole::GatedDeltaMatrix,
+        &[1, route.heads, route.head_width, route.head_width],
+    )?;
+    let empty_output = (route.history == 0).then_some(1);
+    let capacity = template.resolve_boundary(maximum_extents, true, empty_output)?;
+    let mut layout = ReplayLayout::new(capacity, &[(1, 1), (2, 2)], host_slots)?;
+    layout.replace = Some(RecurrentReplaceLayout { empty_output });
+    let scratch = (0..PairedRecurrentRouteV1::RANGES)
+        .map(|slot| TypedScratch {
+            source: 0,
+            dtype: DataType::Float32,
+            trailing_width: 0,
+            paired: Some((route, slot)),
+        })
+        .collect();
+    prepare_layout(
+        shared,
+        host_slots,
+        layout,
+        scratch,
+        [None; REPLAY_INDEX_LIMIT],
+        ReplayMode::Turn { backing_limit },
+    )
+}
+
+fn require_typed_replace(
+    template: &PartitionTemplate,
+    state: &AuthoredRecurrentReplace<'_>,
+    pair: ReplayStatePair,
+    role: RecurrentReplaceRole,
+    dims: &[usize],
+) -> Result<()> {
+    let exact = |port: &TensorShape| {
+        port.dtype == DataType::Float32
+            && port
+                .dims
+                .iter()
+                .map(|dim| dim.as_static())
+                .eq(dims.iter().copied().map(Some))
+    };
+    if state.pair != pair
+        || state.role != role
+        || state.shape != dims
+        || state.dtype != DataType::Float32
+        || !state.invariant_replace
+        || !state.forbid_aliasing
+        || state.literal_fp32_seed.map(f32::to_bits) != Some(0)
+        || !exact(&template.inputs[pair.past])
+        || !exact(&template.outputs[pair.present])
+    {
+        return Err(kernel_error(format!(
+            "recurrent {role:?} carry {pair:?} requires matching authored invariant FP32 Replace ports {dims:?}, forbidden aliasing and a literal +0 seed"
+        )));
+    }
+    Ok(())
+}
+
 fn resolve_recurrent_replace_layout(
     template: &PartitionTemplate,
     host_slots: &[usize],
@@ -885,28 +1040,7 @@ fn resolve_recurrent_replace_layout(
             &[1, heads, key_width, value_width][..],
         ),
     ] {
-        let exact = |port: &TensorShape| {
-            port.dtype == DataType::Float32
-                && port
-                    .dims
-                    .iter()
-                    .map(|dim| dim.as_static())
-                    .eq(dims.iter().copied().map(Some))
-        };
-        if state.pair != pair
-            || state.role != role
-            || state.shape != dims
-            || state.dtype != DataType::Float32
-            || !state.invariant_replace
-            || !state.forbid_aliasing
-            || state.literal_fp32_seed.map(f32::to_bits) != Some(0)
-            || !exact(&template.inputs[pair.past])
-            || !exact(&template.outputs[pair.present])
-        {
-            return Err(kernel_error(format!(
-                "recurrent {role:?} carry {pair:?} requires matching authored invariant FP32 Replace ports {dims:?}, forbidden aliasing and a literal +0 seed"
-            )));
-        }
+        require_typed_replace(template, state, pair, role, dims)?;
     }
     let empty_output = (history == 0).then_some(route.convolution.present);
     let capacity = template.resolve_boundary(maximum_extents, true, empty_output)?;
@@ -1090,7 +1224,7 @@ fn resolve_compact_layout(
             .filter(|dtype| dtype.byte_size() != 0 && !matches!(dtype, DataType::Undefined | DataType::String));
         match dtype {
             Some(dtype) if spec.slot == order
-                && layout.carry.get(spec.source_input) == Some(&None) =>                 Ok(TypedScratch { source: spec.source_input, dtype, trailing_width: spec.trailing_width }),
+                && layout.carry.get(spec.source_input) == Some(&None) =>                 Ok(TypedScratch { source: spec.source_input, dtype, trailing_width: spec.trailing_width, paired: None }),
             _ => Err(kernel_error(format!(
                 "invalid retained scratch descriptor {spec:?}; use the complete ordered typed route sized from its non-carried source inputs"
             ))),

@@ -1,5 +1,5 @@
-//! CPU kernels for the Phase-1 BERT-on-CPU correctness milestone (`docs/architecture/ORT2.md`
-//! §4.4). One [`nxrt_ep_api::Kernel`] per ONNX op, keyed purely by op type — there are **no**
+//! CPU kernels for the Phase-1 BERT-on-CPU correctness milestone. One
+//! [`nxrt_ep_api::Kernel`] per ONNX op, keyed purely by op type — there are **no**
 //! model-specific shapes or names anywhere in this crate; BERT is only the
 //! validation target.
 //!
@@ -7,7 +7,7 @@
 //!
 //! These are straightforward, **correct** pure-Rust kernels — the ops other than
 //! the GEMM hot spot use naive loops with no FFI or `cc` build dependency. The
-//! MatMul GEMM went through the Phase-1.5 perf pass (`docs/architecture/ORT2.md` §25.2): its
+//! MatMul GEMM went through the Phase-1.5 perf pass: its
 //! default backend is a blocked, register-tiled, rayon-parallelized pure-Rust
 //! kernel. Every kernel sits behind the
 //! [`nxrt_ep_api::Kernel`] trait, so backends swap in **without touching the EP contract or
@@ -791,6 +791,48 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
     }
 }
 
+/// Bind `$T` to the Rust integer type stored by `$dtype` and evaluate `$body`.
+/// Non-integer dtypes return an actionable unsupported-dtype error for `$op`.
+macro_rules! dispatch_integer {
+    ($dtype:expr, $op:expr, $T:ident => $body:expr) => {{
+        match $dtype {
+            nxrt_ir::DataType::Int8 => {
+                type $T = i8;
+                $body
+            }
+            nxrt_ir::DataType::Int16 => {
+                type $T = i16;
+                $body
+            }
+            nxrt_ir::DataType::Int32 => {
+                type $T = i32;
+                $body
+            }
+            nxrt_ir::DataType::Int64 => {
+                type $T = i64;
+                $body
+            }
+            nxrt_ir::DataType::Uint8 => {
+                type $T = u8;
+                $body
+            }
+            nxrt_ir::DataType::Uint16 => {
+                type $T = u16;
+                $body
+            }
+            nxrt_ir::DataType::Uint32 => {
+                type $T = u32;
+                $body
+            }
+            nxrt_ir::DataType::Uint64 => {
+                type $T = u64;
+                $body
+            }
+            other => Err($crate::dtype::unsupported_dtype($op, other)),
+        }
+    }};
+}
+
 pub mod activations;
 pub mod add;
 pub(crate) mod affine_bank;
@@ -855,6 +897,7 @@ pub mod identity;
 pub mod index_share;
 pub mod indexing;
 pub(crate) mod int4_nibble;
+mod integer_reduce;
 pub mod is_inf;
 pub mod is_nan;
 pub mod layernorm;

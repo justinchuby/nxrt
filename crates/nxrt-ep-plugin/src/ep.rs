@@ -1108,7 +1108,7 @@ pub(super) fn plugin_bitshift_is_admissible(
     !is_standard_bitshift(node) || node_passes_dtype_filter(node, graph, entries)
 }
 
-fn verified_owned_packed_call(
+pub(super) fn verified_owned_packed_call(
     node: &nxrt_ir::Node,
     graph: &nxrt_ir::Graph,
     owned: &[nxrt_ir::ValueId],
@@ -1650,8 +1650,14 @@ fn ep_compile_inner(
         } else {
             None
         };
-        let (device_rewrite_graph, device_graph_kernels) = device_rewrite
-            .map(|rewrite| (Some(rewrite.graph), rewrite.graph_kernels))
+        let (device_rewrite_graph, device_graph_kernels, packed_bindings) = device_rewrite
+            .map(|rewrite| {
+                (
+                    Some(rewrite.graph),
+                    rewrite.graph_kernels,
+                    rewrite.packed_bindings,
+                )
+            })
             .unwrap_or_default();
         let optimized = if owns_initializers {
             Ok(device_rewrite_graph
@@ -2073,6 +2079,7 @@ fn ep_compile_inner(
         let mut initializer_slots = std::collections::HashMap::new();
         let mut proved_weights = Vec::new();
         let mut proved_shapes = Vec::new();
+        let mut proved_packed = Vec::new();
         if owns_initializers {
             let result = unsafe {
                 reader.with_weight_bytes(graph_ptr, &owned_initializers, |weights| {
@@ -2083,6 +2090,12 @@ fn ep_compile_inner(
                     proved_shapes = shape_operands
                         .iter()
                         .map(|operand| operand.verify(&weights))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    proved_packed = packed_bindings
+                        .iter()
+                        .map(|binding| {
+                            binding.verify_compile(source, ir_graph, &owned_initializers, &weights)
+                        })
                         .collect::<Result<Vec<_>, _>>()?;
                     bound_initializers = crate::weights::BoundWeights::bind_partition_initializers(
                         &exported.ep,
@@ -2119,6 +2132,21 @@ fn ep_compile_inner(
         }
         for (operand, weight) in shape_operands.iter().zip(proved_shapes) {
             if let Err(reason) = operand.target.verify_route(&routing, weight) {
+                cleanup_partial_infos(out_infos, i);
+                return fail_status(&format!("Compile: subgraph {i}: {reason}"));
+            }
+        }
+        for (binding, weight) in packed_bindings.iter().zip(proved_packed) {
+            let result = view
+                .nodes()
+                .position(|node| view.node_id(node) == binding.replacement)
+                .filter(|_| device_graph_kernels.contains(&binding.replacement))
+                .ok_or_else(|| format!(
+                    "packed binding is missing rewritten Device entry #{}; recompile the exact region",
+                    binding.replacement.0,
+                ))
+                .and_then(|entry| binding.verify_route(&routing, entry, weight));
+            if let Err(reason) = result {
                 cleanup_partial_infos(out_infos, i);
                 return fail_status(&format!("Compile: subgraph {i}: {reason}"));
             }

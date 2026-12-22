@@ -1019,61 +1019,93 @@ fn muse_glimmer_matches_reference_graph_on_native_cpu() {
     let error = resolve_error(&b.facts, &no_post_norm, "no-post-norm.gguf");
     assert!(error.contains("blk.1.post_ffw_norm.weight"), "{error}");
 
-    let bytes = wire::container(&b.facts, &b.tensors);
-    let fname = "muse-glimmer.gguf";
-    std::fs::write(dir.path().join(fname), &bytes).unwrap();
-    let source = OpenedWeightSource::open_confined(dir.path(), fname, fname)
-        .unwrap()
-        .admit_and_map(policy.clone(), || Ok(()))
-        .unwrap();
-    let group =
-        AdmittedGgufGroup::from_sources(std::slice::from_ref(&source), 1, bytes.len(), || Ok(()))
-            .unwrap();
-    let built = gguf::resolve(&group, default_opts(), None)
-        .expect("resolve muse-glimmer")
-        .build(SequenceInputKind::TokenIds, default_limits())
-        .expect("build muse-glimmer");
-    let graph = built.graph;
-    let logits_idx = graph
-        .outputs()
+    // Some exporters write every tensor at GGML rank 4; GGML's trailing unit
+    // dims are leading axes in this builder's outermost-first order.
+    let padded: Vec<_> = b
+        .tensors
         .iter()
-        .position(|&v| graph.value(v).name.as_deref() == Some("logits"))
-        .expect("logits output");
-    let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::gguf_source(source)])
-        .external_weight_mapping_admission(policy)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
-        .build()
-        .expect("session");
+        .map(|(name, kind, dims, data)| {
+            let mut padded_dims = vec![1; 4 - dims.len()];
+            padded_dims.extend(dims);
+            (name.clone(), *kind, padded_dims, data.clone())
+        })
+        .collect();
+    let mut real_extra_axis = b.tensors.clone();
+    let embd = real_extra_axis
+        .iter_mut()
+        .find(|(name, ..)| name == "token_embd.weight")
+        .unwrap();
+    embd.2 = vec![2, (vocab / 2) as u64, h as u64];
+    let error = resolve_error(&b.facts, &real_extra_axis, "extra-axis.gguf");
+    assert!(
+        error.contains("embedding logical shape [2, 5, 8]"),
+        "{error}"
+    );
+
     let ids: Vec<i64> = tokens.iter().map(|&t| t as i64).collect();
     let positions: Vec<i64> = (0..tokens.len() as i64).collect();
-    let mut feeds = BTreeMap::new();
-    feeds.insert(
-        "input_ids".to_string(),
-        Tensor::from_i64(&[1, tokens.len()], &ids).unwrap(),
-    );
-    feeds.insert(
-        "position_ids".to_string(),
-        Tensor::from_i64(&[1, tokens.len()], &positions).unwrap(),
-    );
-    for layer in 0..swa.len() {
-        for kind in ["key", "value"] {
-            feeds.insert(
-                format!("past_key_values.{layer}.{kind}"),
-                Tensor::from_f32(&[1, kh, 0, d], &[]).unwrap(),
+    let run = |tensors: &[(String, u32, Vec<u64>, Vec<u8>)], fname: &str| -> Vec<f32> {
+        let bytes = wire::container(&b.facts, tensors);
+        std::fs::write(dir.path().join(fname), &bytes).unwrap();
+        let source = OpenedWeightSource::open_confined(dir.path(), fname, fname)
+            .unwrap()
+            .admit_and_map(policy.clone(), || Ok(()))
+            .unwrap();
+        let group =
+            AdmittedGgufGroup::from_sources(std::slice::from_ref(&source), 1, bytes.len(), || {
+                Ok(())
+            })
+            .unwrap();
+        let built = gguf::resolve(&group, default_opts(), None)
+            .unwrap_or_else(|e| panic!("resolve {fname}: {e}"))
+            .build(SequenceInputKind::TokenIds, default_limits())
+            .unwrap_or_else(|e| panic!("build {fname}: {e}"));
+        let graph = built.graph;
+        let logits_idx = graph
+            .outputs()
+            .iter()
+            .position(|&v| graph.value(v).name.as_deref() == Some("logits"))
+            .expect("logits output");
+        let mut session = InferenceSession::builder()
+            .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::gguf_source(source)])
+            .external_weight_mapping_admission(policy.clone())
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .expect("session");
+        let mut feeds = BTreeMap::new();
+        feeds.insert(
+            "input_ids".to_string(),
+            Tensor::from_i64(&[1, tokens.len()], &ids).unwrap(),
+        );
+        feeds.insert(
+            "position_ids".to_string(),
+            Tensor::from_i64(&[1, tokens.len()], &positions).unwrap(),
+        );
+        for layer in 0..swa.len() {
+            for kind in ["key", "value"] {
+                feeds.insert(
+                    format!("past_key_values.{layer}.{kind}"),
+                    Tensor::from_f32(&[1, kh, 0, d], &[]).unwrap(),
+                );
+            }
+        }
+        let refs: Vec<(&str, &Tensor)> = feeds.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        session.run(&refs).expect("prefill")[logits_idx].to_vec_f32()
+    };
+    for (tensors, fname) in [
+        (&b.tensors, "muse-glimmer.gguf"),
+        (&padded, "muse-glimmer-rank4.gguf"),
+    ] {
+        let logits = run(tensors, fname);
+        assert_eq!(logits.len(), expected.len());
+        for (i, (&actual, &want)) in logits.iter().zip(&expected).enumerate() {
+            assert!(
+                (f64::from(actual) - want).abs() <= 1e-4 * (1.0 + want.abs()),
+                "{fname} logit {i} (token {}, id {}): Native {actual} vs reference {want}",
+                i / vocab,
+                i % vocab
             );
         }
-    }
-    let refs: Vec<(&str, &Tensor)> = feeds.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    let logits = session.run(&refs).expect("prefill")[logits_idx].to_vec_f32();
-    assert_eq!(logits.len(), expected.len());
-    for (i, (&actual, &want)) in logits.iter().zip(&expected).enumerate() {
-        assert!(
-            (f64::from(actual) - want).abs() <= 1e-4 * (1.0 + want.abs()),
-            "logit {i} (token {}, id {}): Native {actual} vs reference {want}",
-            i / vocab,
-            i % vocab
-        );
     }
 }
