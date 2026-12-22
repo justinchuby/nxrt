@@ -488,6 +488,46 @@ fn selected_host_loop_checks_actual_scan_extent_before_publication() {
 }
 
 #[test]
+fn complete_flat_string_offer_is_not_a_tensor_region_offer() {
+    use nxrt_ep_api::{GraphKernelCompiler, HostRegionSearch, TensorBodyOutputStorage};
+
+    let weights = Arc::new(WeightStore::new());
+    let cpu = provider(weights.clone());
+    let leaf = cpu.fork_for_native_execution().unwrap();
+    let compiler = NativeGraphCompiler::new(weights, Default::default());
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 20);
+    let x = graph.create_named_value("x", DataType::String, static_shape([2]));
+    let z = graph.create_named_value("z", DataType::String, static_shape([2]));
+    graph.add_input(x);
+    graph.add_output(z);
+    let node = graph.insert_node(Node::new(
+        NodeId(0),
+        "StringConcat",
+        vec![Some(x), Some(x)],
+        vec![z],
+    ));
+    let claim = |graph: &Graph, search| {
+        compiler
+            .claim_host_regions(
+                graph,
+                leaf.as_ref(),
+                &[],
+                TensorBodyOutputStorage::KernelOwned,
+                GraphKernelScope::Unscoped,
+                search,
+            )
+            .unwrap()
+    };
+    let offers = claim(&graph, HostRegionSearch::CompleteGraph);
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].node_ids, [node]);
+    assert!(claim(&graph, HostRegionSearch::Cover).is_empty());
+    graph.remove_output(0);
+    assert!(claim(&graph, HostRegionSearch::CompleteGraph).is_empty());
+}
+
+#[test]
 fn complete_unscoped_random_offer_can_only_build_a_root_program() {
     use nxrt_ep_api::executor_artifacts::{
         ExecutorArtifactGeneration, ExecutorArtifactProviderId, ExecutorInstanceId,

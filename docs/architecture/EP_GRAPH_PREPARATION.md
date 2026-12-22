@@ -299,8 +299,9 @@ remain part of the session interface. It adopts the compiled executor as the
 session root instead of wrapping it as an opaque node, preserving graph inspection,
 bindings, and sibling executors. If the offer lacks coverage, the original
 standalone single-provider build runs unchanged; the root probe does not
-try partial regions. Explicit providers, in-memory graphs, managed graphs,
-and export builds are unchanged.
+try partial regions. Flat root programs also support managed string tensor
+ports through the ordinary executor. Strings in nested graphs, container
+ports, explicit providers, in-memory graphs, and export builds are unchanged.
 
 For example, implement this method on a concrete Rust EP to use the same
 pipeline as native CPU under both enabled levels.
