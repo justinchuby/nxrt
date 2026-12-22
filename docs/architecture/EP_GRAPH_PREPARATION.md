@@ -244,8 +244,10 @@ The linked CPU provider can opt in to compile-only Host region placement
 with `CpuExecutionProvider::with_host_region_compiler`. It exposes selected
 region artifacts to the executor, not its leaf registry. The private CPU
 fork shares the original worker and allocation context and upgrades the
-region without changing the source graph. This route is explicit and
-unscoped; the default CPU provider does not yet opt in.
+region without changing the source graph. Governed execution lends the
+outer executor's prepared resource envelope to the compiled body; binding
+the same initializer sources again preserves that envelope's identity.
+This route is explicit; the default CPU provider does not yet opt in.
 
 For example, implement this method on a concrete Rust EP to use the same
 pipeline as native CPU under both enabled levels.

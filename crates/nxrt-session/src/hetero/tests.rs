@@ -230,6 +230,7 @@ impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
         claim: &SourceRegionClaim,
         _: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
         model_path: Option<&Path>,
+        _: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
     ) -> EpResult<Node> {
         self.compiled_host_claims
             .lock()
@@ -707,7 +708,7 @@ fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
     let mut artifact = cpu
         .host_region_compiler()
         .unwrap()
-        .compile_selected_host_region(&graph, &claim, &resolver, None)
+        .compile_selected_host_region(&graph, &claim, &resolver, None, None)
         .unwrap();
     let other = linked_compile_only_cpu(&weights, limits);
     let Err(error) = other.get_kernel(&artifact, &[], 1) else {
@@ -767,6 +768,88 @@ fn linked_cpu_offers_regions_around_retained_and_unconvertible_nodes() {
             [nodes[0], nodes[2]],
         );
     }
+}
+
+#[test]
+fn linked_cpu_host_body_uses_the_callers_governed_resource_envelope() {
+    use nxrt_ep_api::resources::{ExecutionResources, ResourceDomain};
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::{
+        HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+    };
+
+    let manager = ProcessMemoryManager::new().unwrap();
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        1 << 20,
+        0,
+    )));
+    let memory = CpuMemoryResources::default()
+        .with_buffer_memory(CpuBufferMemory::governed(&manager, books.clone()).unwrap())
+        .unwrap()
+        .with_workspace_pool(HostWorkspacePool::governed(&manager, books.clone()).unwrap())
+        .unwrap();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(memory)
+            .unwrap()
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                limits,
+            ))),
+    );
+    let domain = cpu.resource_domain().unwrap().clone();
+    let scopes = Arc::new(ExecutionResources::new(domain, Vec::new()).unwrap());
+    let providers = [ProviderPlacement {
+        ep: EpId(0),
+        provider: cpu,
+    }];
+    let graph = primitive_add_relu_graph();
+    let plan = plan_with_host_region_discovery(&graph, &providers, &weights, &limits).unwrap();
+    assert_eq!(plan.partitions.len(), 1);
+    assert!(matches!(
+        plan.partitions[0].execution,
+        PartitionExecution::CompiledHost(_)
+    ));
+    let wrong =
+        Arc::new(ExecutionResources::new(ResourceDomain::new(&manager), Vec::new()).unwrap());
+    let Err(error) = HeterogeneousExecutor::build(
+        plan.clone(),
+        &graph,
+        &weights,
+        &providers,
+        Some(wrong),
+        &limits,
+    ) else {
+        panic!("governed Host region must reject a foreign resource domain");
+    };
+    assert!(error.to_string().contains("different model domains"));
+
+    let mut executor = HeterogeneousExecutor::build(
+        plan,
+        &graph,
+        &weights,
+        &providers,
+        Some(scopes.clone()),
+        &limits,
+    )
+    .unwrap();
+    for (input, expected) in [
+        ([-1., 2., -3., 5.], [0., 0., 7., 0.]),
+        ([2., 4., 0., 21.], [3., 1., 10., 1.]),
+    ] {
+        let input = Tensor::from_f32(&[4], &input).unwrap();
+        let actual = executor.run(&[("x", &input)]).unwrap();
+        assert_eq!(actual[0].to_vec_f32(), expected);
+    }
+    drop(executor);
+    drop(providers);
+    drop(scopes);
+    assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
 }
 
 #[test]

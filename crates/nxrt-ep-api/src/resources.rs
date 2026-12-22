@@ -387,6 +387,25 @@ impl ExecutionResources {
             sources: self.sources.merged_mappings(&self.domain, mappings)?,
         })
     }
+
+    /// Validate and bind mapped sources without replacing the caller's
+    /// resource envelope when every source is already bound. Nested compilers
+    /// and executors then borrow the same scopes and immutable source owners.
+    pub fn bind_initializer_sources<
+        M: nxrt_memory_api::source_mapping::ImmutableSourceMapping + 'static,
+    >(
+        self: &Arc<Self>,
+        mappings: impl IntoIterator<Item = M>,
+    ) -> Result<Arc<Self>> {
+        let updated = self.with_initializer_sources(mappings)?;
+        // The merge only adds entries, and has checked equal identities
+        // against the original backing and funding receipt before dedup.
+        if updated.sources.len() == self.sources.len() {
+            Ok(Arc::clone(self))
+        } else {
+            Ok(Arc::new(updated))
+        }
+    }
     pub fn input_source(
         &self,
         input: &crate::TensorView<'_>,
