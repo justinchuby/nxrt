@@ -568,7 +568,7 @@ impl NonCausalEncoder {
         let max_seq = context_limit.map_or(self.def.context, |l| self.def.context.min(l.get()));
         let mut graph = GraphBuilder::new(limits);
         let seq_sym = graph.symbol("sequence")?;
-        let token_shape = vec![1usize.into(), seq_sym.clone()];
+        let token_shape = vec![1usize.into(), seq_sym];
         let (seq_port, raw_embeds) = match sequence_source {
             nxrt_metadata::SequenceInputKind::TokenIds => {
                 let ids = graph.input("input_ids", DataType::Int64, token_shape.clone())?;
@@ -1250,7 +1250,7 @@ impl NonCausalEncoder {
         let enc_hidden = graph.input(
             "encoder_hidden_states",
             DataType::Float32,
-            vec![1usize.into(), enc_seq_sym.clone(), self.def.hidden.into()],
+            vec![1usize.into(), enc_seq_sym, self.def.hidden.into()],
         )?;
         let encoder_key_mask = if options.encoder_attention_mask {
             let input = graph.input(

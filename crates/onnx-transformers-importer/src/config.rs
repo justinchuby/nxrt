@@ -453,9 +453,7 @@ pub(super) fn declared_dtype(
         .transpose()?;
     ensure!(
         dtype.zip(torch_dtype).is_none_or(|(a, b)| a == b),
-        "dtype {:?} disagrees with torch_dtype {:?}; declare the original storage dtype consistently",
-        dtype_name,
-        torch_dtype_name
+        "dtype {dtype_name:?} disagrees with torch_dtype {torch_dtype_name:?}; declare the original storage dtype consistently"
     );
     Ok(dtype.or(torch_dtype))
 }
