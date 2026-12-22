@@ -208,6 +208,7 @@ pub(super) fn parse_rope(
                     orig_ctx,
                     beta_fast,
                     beta_slow,
+                    correction_range: dense::YarnCorrectionRange::FrequencyBands,
                 },
                 cos_sin_scale,
                 yarn_mscale,
@@ -291,7 +292,9 @@ fn attach_qkv_scales(tensors: &BTreeMap<String, TensorBinding>, qkv: &mut QkvWei
                 attach_output_scale(tensors, linear);
             }
         }
-        QkvWeights::Fused { projection, .. } => attach_output_scale(tensors, projection),
+        QkvWeights::Fused { projection, .. } | QkvWeights::Grouped { projection, .. } => {
+            attach_output_scale(tensors, projection)
+        }
     }
 }
 
@@ -318,7 +321,9 @@ fn attach_ffn_scales(tensors: &BTreeMap<String, TensorBinding>, ffn: &mut FeedFo
             attach_gate_up_scales(tensors, gate_up);
             attach_output_scale(tensors, down);
         }
-        FeedForwardWeights::Routed(_) | FeedForwardWeights::RoutedCustom(_) => {}
+        FeedForwardWeights::Routed(_)
+        | FeedForwardWeights::RoutedCustom(_)
+        | FeedForwardWeights::RoutedSplit { .. } => {}
     }
 }
 
@@ -695,10 +700,10 @@ pub(super) fn resolve_dense_ffn(
         return FeedForwardWeights::XIelu {
             up: projection(tensors, &format!("{stem}.ffn_up")),
             down: projection(tensors, &format!("{stem}.ffn_down")),
-            alpha_p: dense::XIeluAlphaSource::Tensor(alpha_p),
-            alpha_n: dense::XIeluAlphaSource::Tensor(alpha_n),
-            beta: 0.5,
-            eps: -1e-6,
+            alpha_p: dense::XIeluScalarSource::Tensor(alpha_p),
+            alpha_n: dense::XIeluScalarSource::Tensor(alpha_n),
+            beta: dense::XIeluScalarSource::Scalar(0.5),
+            eps: dense::XIeluScalarSource::Scalar(-1e-6),
         };
     }
     let gate_key = format!("{stem}.ffn_gate.weight");
@@ -1547,10 +1552,10 @@ pub(super) fn resolve(
             FeedForwardWeights::XIelu {
                 up: projection(&tensors, &format!("{stem}.ffn_up")),
                 down: projection(&tensors, &format!("{stem}.ffn_down")),
-                alpha_p: dense::XIeluAlphaSource::Scalar(xielu.alpha_p[i]),
-                alpha_n: dense::XIeluAlphaSource::Scalar(xielu.alpha_n[i]),
-                beta: xielu.beta[i],
-                eps: xielu.eps[i],
+                alpha_p: dense::XIeluScalarSource::Scalar(xielu.alpha_p[i]),
+                alpha_n: dense::XIeluScalarSource::Scalar(xielu.alpha_n[i]),
+                beta: dense::XIeluScalarSource::Scalar(xielu.beta[i]),
+                eps: dense::XIeluScalarSource::Scalar(xielu.eps[i]),
             }
         } else {
             let resolved = resolve_dense_ffn(&tensors, &stem);
@@ -1621,6 +1626,7 @@ pub(super) fn resolve(
             },
         });
         extensions.push(LayerAttentionExtensions {
+            qkv_clip_after_qk_norm: false,
             rotary: layer_rotary,
             temp_tuning: if is_nope { temp_tuning } else { None },
             post_rotary_qk_norm_epsilon: None,
@@ -1629,6 +1635,7 @@ pub(super) fn resolve(
             attention_sub_norm: attn_sub_norm,
             attention_value_scale: None,
             loop_post_norm: None,
+            attention_residual_norm: None,
             router_from_block_input: false,
             sinks,
             attn_gate,

@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, num::NonZeroU32};
+use std::{
+    collections::BTreeMap,
+    num::{NonZeroU32, NonZeroUsize},
+};
 
 use anyhow::{Context, Result, ensure};
 use nxrt_loader::{AdmittedSafeTensors, KeyedTensorMetadata};
@@ -7,11 +10,13 @@ use serde::{Deserialize, de::IgnoredAny};
 
 use crate::{
     DecoderDefinition,
-    config::{Config, Geometry},
-    registry::{built_in, encoder},
+    config::Config,
+    registry::{built_in, causal_prepare, encoder, encoder_decoder},
 };
 
 type ResolveDense = dyn Fn(&[u8], CheckpointTensors<'_>) -> Result<DenseDefinition> + Send + Sync;
+pub(crate) type PreparedDecoder =
+    Box<dyn FnOnce(&AdmittedSafeTensors) -> Result<DecoderDefinition>>;
 
 /// Read-only tensor directory. A resolver cannot replace the admitted owner or
 /// reinterpret its storage; it supplies topology and semantic role bindings.
@@ -49,7 +54,9 @@ impl ArchitectureResolvers {
     ) -> Result<()> {
         ensure!(
             built_in(model_type).is_none()
+                && causal_prepare(model_type).is_none()
                 && encoder(model_type).is_none()
+                && encoder_decoder(model_type).is_none()
                 && !model_type.is_empty()
                 && model_type
                     .bytes()
@@ -82,7 +89,7 @@ fn present<'de, D: serde::Deserializer<'de>>(input: D) -> Result<bool, D::Error>
 pub(super) struct Selected<'a>(Choice<'a>);
 
 enum Choice<'a> {
-    BuiltIn(Box<Config>, Geometry, Option<nxrt_ir::DataType>),
+    Prepared(PreparedDecoder),
     Registered {
         identity: Identity,
         resolve: &'a ResolveDense,
@@ -101,6 +108,7 @@ pub(super) fn checkpoint_identity(bytes: &[u8]) -> Result<Identity> {
 
 pub(super) fn select<'a>(
     bytes: &[u8],
+    context_limit: Option<NonZeroUsize>,
     resolvers: Option<&'a ArchitectureResolvers>,
 ) -> Result<Selected<'a>> {
     let identity = checkpoint_identity(bytes)?;
@@ -115,11 +123,21 @@ pub(super) fn select<'a>(
         let dtype = config
             .declared_dtype()
             .with_context(|| format!("resolve {class} config.json precision"))?;
-        return Ok(Selected(Choice::BuiltIn(Box::new(config), geometry, dtype)));
+        return Ok(Selected(Choice::Prepared(Box::new(move |source| {
+            super::definition(config, geometry, dtype, source)
+        }))));
+    }
+    if let Some(prepare) = causal_prepare(&identity.model_type) {
+        return prepare(bytes, context_limit).map(|prepared| Selected(Choice::Prepared(prepared)));
     }
     ensure!(
         encoder(&identity.model_type).is_none(),
         "model_type {:?} is a feature encoder, not a causal decoder; use import_encoder_checkpoint",
+        identity.model_type
+    );
+    ensure!(
+        encoder_decoder(&identity.model_type).is_none(),
+        "model_type {:?} requires encoder and decoder graphs; use import_encoder_decoder_checkpoint",
         identity.model_type
     );
     let handlers = resolvers
@@ -151,9 +169,7 @@ impl Selected<'_> {
         source: &AdmittedSafeTensors,
     ) -> Result<DecoderDefinition> {
         let (identity, resolve) = match self.0 {
-            Choice::BuiltIn(config, geometry, dtype) => {
-                return super::definition(*config, geometry, dtype, source);
-            }
+            Choice::Prepared(prepared) => return prepared(source),
             Choice::Registered { identity, resolve } => (identity, resolve),
         };
         let lookup = source.tensors().collect::<BTreeMap<_, _>>();
@@ -182,7 +198,7 @@ impl Selected<'_> {
         Ok(DecoderDefinition {
             model: definition,
             attention_extensions: BTreeMap::new(),
-            round_embedding_gain_to_storage: false,
+            model_extensions: Default::default(),
         })
     }
 }

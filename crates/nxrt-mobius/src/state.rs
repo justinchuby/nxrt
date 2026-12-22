@@ -1055,9 +1055,25 @@ impl OpBuilder<'_> {
         query: &Value,
         bank: &KvBank,
         scale: f32,
+        key_mask: Option<&Value>,
     ) -> Result<Value> {
         self.validate_kv_query(query, &bank.key)?;
-        read_components_scaled(self, query, &bank.key, &bank.value, None, Some(scale))
+        if let Some(mask) = key_mask {
+            let key = rank4(self, &bank.key, "encoder key")?;
+            if !self.type_info(mask)?.is_some_and(|t| {
+                t.dtype == DataType::Bool
+                    && t.rank() == 4
+                    && t.shape[0] == key.shape[0]
+                    && t.shape[1].as_const() == Some(1)
+                    && t.shape[2].as_const() == Some(1)
+                    && t.shape[3] == key.shape[2]
+            }) {
+                return Err(invalid(
+                    "cross-attention key mask must be Bool [batch, 1, 1, encoder_sequence]",
+                ));
+            }
+        }
+        read_components_scaled(self, query, &bank.key, &bank.value, key_mask, Some(scale))
     }
 
     fn kv_read(

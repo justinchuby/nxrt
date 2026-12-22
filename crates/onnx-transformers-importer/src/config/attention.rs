@@ -1,4 +1,5 @@
 use super::Config;
+use super::rotary::RopeLayers;
 use crate::registry::ModelProfile;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -7,6 +8,8 @@ use serde::Deserialize;
 pub(crate) enum AttentionBias {
     Forbidden,
     DeclaredAll,
+    DeclaredQkv { default: bool },
+    QkvBiasField,
     RequiredQkv,
     RequiredAll,
     ExplicitQkv,
@@ -19,6 +22,13 @@ pub(crate) enum QkNorm {
     PerHead,
     PerHeadOffset(f32),
     FullProjection,
+    PerHeadLayer,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClipQkv {
+    Forbidden,
+    BeforeNorm,
+    AfterNorm,
 }
 
 #[derive(Clone, Copy)]
@@ -121,6 +131,10 @@ impl Config {
     pub(super) fn projection_biases(&self, profile: &ModelProfile) -> Result<(bool, bool)> {
         let class = profile.class;
         let all_attention_bias = self.attention_bias.unwrap_or(false);
+        ensure!(
+            profile.attention_bias == AttentionBias::QkvBiasField || self.qkv_bias.is_none(),
+            "qkv_bias is not part of {class}; restore its original attention config"
+        );
         Ok(match profile.attention_bias {
             AttentionBias::Forbidden => {
                 ensure!(
@@ -130,6 +144,16 @@ impl Config {
                 (false, false)
             }
             AttentionBias::DeclaredAll => (all_attention_bias, all_attention_bias),
+            AttentionBias::DeclaredQkv { default } => {
+                (self.attention_bias.unwrap_or(default), false)
+            }
+            AttentionBias::QkvBiasField => {
+                ensure!(
+                    self.attention_bias.is_none(),
+                    "attention_bias is not used by {class}; declare its Q/K/V biases with qkv_bias"
+                );
+                (self.qkv_bias.unwrap_or(true), false)
+            }
             AttentionBias::Unified => {
                 ensure!(
                     self.attention_bias.is_none(),
@@ -319,16 +343,17 @@ impl Config {
                 }
             }
         };
-        let layers_without_rotary =
-            if matches!(profile.windows, WindowPolicy::LocalRope) && configured_window.is_some() {
-                widths
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, width)| width.is_none().then_some(i))
-                    .collect()
-            } else {
-                no_rope
-            };
+        let layers_without_rotary = if matches!(profile.rope_layers, RopeLayers::SlidingOnly)
+            || (matches!(profile.windows, WindowPolicy::LocalRope) && configured_window.is_some())
+        {
+            widths
+                .iter()
+                .enumerate()
+                .filter_map(|(i, width)| width.is_none().then_some(i))
+                .collect()
+        } else {
+            no_rope
+        };
         Ok(WindowSchedule {
             widths,
             layers_without_rotary,

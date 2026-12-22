@@ -266,6 +266,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
         }
         PositionEncoding::LearnedAbsolute {
             embedding: "position_embd.weight".into(),
+            index_offset: 0,
         }
     } else {
         PositionEncoding::None

@@ -1,10 +1,16 @@
 use crate::config::{
-    AffineEpsilon, AttentionBias, ExpertPolicy, FeedForwardPolicy, MlpBias, Normalization, QkNorm,
-    ResidualPolicy, RopeLayers, RopePolicy, ScorePolicy, WindowPolicy,
+    AffineEpsilon, AttentionBias, ClipQkv, ExpertPolicy, FeedForwardPolicy, MlpBias, Normalization,
+    QkNorm, ResidualPolicy, RopeLayers, RopePolicy, ScorePolicy, WindowPolicy,
 };
-use crate::encoder::{PreparedEncoder, bert};
+use crate::encoder::{EncoderTask, PreparedEncoder, albert, bert, distilbert, roberta};
+use crate::{
+    bloom, falcon, gpt, gpt_neo, gpt_neox, mpt, opt,
+    resolver::PreparedDecoder,
+    t5::{self, PreparedEncoderDecoder},
+};
 use anyhow::Result;
-use nxrt_mobius::models::encoder::EncoderRequestPorts;
+use nxrt_mobius::models::dense::RotaryLayout;
+use std::num::NonZeroUsize;
 
 /// Source-side policies for one built-in checkpoint class. Lowering remains in Mobius.
 pub(crate) struct ModelProfile {
@@ -17,17 +23,22 @@ pub(crate) struct ModelProfile {
     pub scores: ScorePolicy,
     pub experts: ExpertPolicy,
     pub rope: RopePolicy,
+    pub rotary_layout: RotaryLayout,
+    pub default_rope_base: f64,
     pub rope_layers: RopeLayers,
     pub default_kv_heads: Option<usize>,
     pub default_head_dim: Option<usize>,
     pub require_head_dim: bool,
-    pub clip_qkv: bool,
+    pub clip_qkv: ClipQkv,
     pub granite_gains: bool,
+    pub default_logit_scale: Option<f32>,
     pub storage_embedding_scale: bool,
     pub mlp_bias: MlpBias,
     pub feed_forward: FeedForwardPolicy,
+    pub default_hidden_act: bool,
     pub residual: ResidualPolicy,
     pub admits_qk_layernorm_flag: bool,
+    pub admits_legacy_pre_norm_flags: bool,
     pub tensor_roles: TensorRoles,
     pub tied_head_by_default: bool,
     pub pretraining_tp_is_metadata: bool,
@@ -37,8 +48,28 @@ pub(crate) struct ModelProfile {
 pub(crate) struct TensorRoles {
     pub attention_output: &'static str,
     pub final_norm: &'static str,
+    pub attention_input_norm: &'static str,
+    pub ffn_input_norm: &'static str,
     pub head_bias: bool,
+    pub fused_qkv: Option<&'static str>,
+    pub fused_gate_up: Option<&'static str>,
 }
+
+const DENSE_TENSOR_ROLES: TensorRoles = TensorRoles {
+    attention_output: "self_attn.o_proj",
+    final_norm: "model.norm",
+    attention_input_norm: "input_layernorm",
+    ffn_input_norm: "post_attention_layernorm",
+    head_bias: false,
+    fused_qkv: None,
+    fused_gate_up: None,
+};
+const GEMMA_SANDWICH: Normalization = Normalization::SandwichRms {
+    offset: Some(1.),
+    post_attention: "post_attention_layernorm",
+    pre_ffn: "pre_feedforward_layernorm",
+    post_ffn: "post_feedforward_layernorm",
+};
 
 impl ModelProfile {
     const fn dense(model_type: &'static str, class: &'static str) -> Self {
@@ -52,29 +83,91 @@ impl ModelProfile {
             scores: ScorePolicy::Default,
             experts: ExpertPolicy::None,
             rope: RopePolicy::Default,
+            rotary_layout: RotaryLayout::SplitHalves,
+            default_rope_base: 10_000.,
             rope_layers: RopeLayers::All,
             default_kv_heads: None,
             default_head_dim: None,
             require_head_dim: false,
-            clip_qkv: false,
+            clip_qkv: ClipQkv::Forbidden,
             granite_gains: false,
+            default_logit_scale: None,
             storage_embedding_scale: false,
             mlp_bias: MlpBias::Forbidden,
             feed_forward: FeedForwardPolicy::GatedSilu,
+            default_hidden_act: false,
             residual: ResidualPolicy::Sequential,
             admits_qk_layernorm_flag: false,
-            tensor_roles: TensorRoles {
-                attention_output: "self_attn.o_proj",
-                final_norm: "model.norm",
-                head_bias: false,
-            },
+            admits_legacy_pre_norm_flags: false,
+            tensor_roles: DENSE_TENSOR_ROLES,
             tied_head_by_default: false,
             pretraining_tp_is_metadata: false,
+        }
+    }
+    const fn cohere(model_type: &'static str, class: &'static str) -> Self {
+        Self {
+            normalization: Normalization::PreScaleLayer(AffineEpsilon::LayerNormEps),
+            attention_bias: AttentionBias::DeclaredAll,
+            rotary_layout: RotaryLayout::AdjacentPairs,
+            default_logit_scale: Some(0.0625),
+            residual: ResidualPolicy::ParallelShared,
+            tied_head_by_default: true,
+            default_hidden_act: true,
+            ..Self::dense(model_type, class)
+        }
+    }
+    const fn glm(model_type: &'static str, class: &'static str) -> Self {
+        Self {
+            attention_bias: AttentionBias::DeclaredQkv { default: true },
+            rope: RopePolicy::Partial { default: 0.5 },
+            rotary_layout: RotaryLayout::AdjacentPairs,
+            default_kv_heads: Some(2),
+            default_hidden_act: true,
+            tensor_roles: TensorRoles {
+                fused_gate_up: Some("mlp.gate_up_proj"),
+                ..DENSE_TENSOR_ROLES
+            },
+            ..Self::dense(model_type, class)
         }
     }
 }
 
 static BUILT_INS: &[ModelProfile] = &[
+    ModelProfile {
+        attention_bias: AttentionBias::DeclaredAll,
+        qk_norm: QkNorm::PerHead,
+        rope: RopePolicy::WavelengthRamp,
+        feed_forward: FeedForwardPolicy::XIelu,
+        default_hidden_act: true,
+        admits_legacy_pre_norm_flags: true,
+        tensor_roles: TensorRoles {
+            attention_input_norm: "attention_layernorm",
+            ffn_input_norm: "feedforward_layernorm",
+            ..DENSE_TENSOR_ROLES
+        },
+        ..ModelProfile::dense("apertus", "ApertusForCausalLM")
+    },
+    ModelProfile {
+        attention_bias: AttentionBias::DeclaredAll,
+        mlp_bias: MlpBias::Declared,
+        feed_forward: FeedForwardPolicy::PlainReluSquared,
+        default_hidden_act: true,
+        rope: RopePolicy::Yarn,
+        ..ModelProfile::dense("arcee", "ArceeForCausalLM")
+    },
+    ModelProfile {
+        qk_norm: QkNorm::PerHeadLayer,
+        default_rope_base: 500_000.,
+        ..ModelProfile::cohere("cohere", "CohereForCausalLM")
+    },
+    ModelProfile {
+        windows: WindowPolicy::Periodic {
+            default_width: 4096,
+            default_every: 4,
+        },
+        rope_layers: RopeLayers::SlidingOnly,
+        ..ModelProfile::cohere("cohere2", "Cohere2ForCausalLM")
+    },
     ModelProfile {
         qk_norm: QkNorm::PerHead,
         normalization: Normalization::PostRms,
@@ -95,7 +188,7 @@ static BUILT_INS: &[ModelProfile] = &[
     },
     ModelProfile {
         attention_bias: AttentionBias::DeclaredAll,
-        normalization: Normalization::SandwichOffsetRms(1.),
+        normalization: GEMMA_SANDWICH,
         windows: WindowPolicy::Periodic {
             default_width: 4096,
             default_every: 2,
@@ -114,7 +207,7 @@ static BUILT_INS: &[ModelProfile] = &[
     },
     ModelProfile {
         attention_bias: AttentionBias::DeclaredAll,
-        normalization: Normalization::SandwichOffsetRms(1.),
+        normalization: GEMMA_SANDWICH,
         qk_norm: QkNorm::PerHeadOffset(1.),
         windows: WindowPolicy::Periodic {
             default_width: 4096,
@@ -129,6 +222,7 @@ static BUILT_INS: &[ModelProfile] = &[
         rope: RopePolicy::GlobalLocal {
             global: 1_000_000.,
             local: 10_000.,
+            full_yarn: false,
         },
         default_kv_heads: Some(4),
         default_head_dim: Some(256),
@@ -136,11 +230,35 @@ static BUILT_INS: &[ModelProfile] = &[
         tied_head_by_default: true,
         ..ModelProfile::dense("gemma3_text", "Gemma3ForCausalLM")
     },
+    ModelProfile::glm("glm", "GlmForCausalLM"),
+    ModelProfile {
+        normalization: Normalization::SandwichRms {
+            offset: None,
+            post_attention: "post_self_attn_layernorm",
+            pre_ffn: "post_attention_layernorm",
+            post_ffn: "post_mlp_layernorm",
+        },
+        ..ModelProfile::glm("glm4", "Glm4ForCausalLM")
+    },
     ModelProfile {
         attention_bias: AttentionBias::DeclaredAll,
         granite_gains: true,
         mlp_bias: MlpBias::Declared,
         ..ModelProfile::dense("granite", "GraniteForCausalLM")
+    },
+    ModelProfile {
+        attention_bias: AttentionBias::DeclaredAll,
+        granite_gains: true,
+        default_hidden_act: true,
+        experts: ExpertPolicy::Granite { shared: false },
+        ..ModelProfile::dense("granitemoe", "GraniteMoeForCausalLM")
+    },
+    ModelProfile {
+        attention_bias: AttentionBias::DeclaredAll,
+        granite_gains: true,
+        default_hidden_act: true,
+        experts: ExpertPolicy::Granite { shared: true },
+        ..ModelProfile::dense("granitemoeshared", "GraniteMoeSharedForCausalLM")
     },
     ModelProfile {
         rope: RopePolicy::WavelengthRamp,
@@ -152,6 +270,18 @@ static BUILT_INS: &[ModelProfile] = &[
         ..ModelProfile::dense("mistral", "MistralForCausalLM")
     },
     ModelProfile {
+        normalization: Normalization::PreOffsetLayer {
+            epsilon: AffineEpsilon::NormEpsilon,
+            offset: 1.,
+        },
+        attention_bias: AttentionBias::DeclaredAll,
+        rope: RopePolicy::Partial { default: 0.5 },
+        mlp_bias: MlpBias::Declared,
+        feed_forward: FeedForwardPolicy::PlainReluSquared,
+        default_hidden_act: true,
+        ..ModelProfile::dense("nemotron", "NemotronForCausalLM")
+    },
+    ModelProfile {
         windows: WindowPolicy::Uniform { required: false },
         experts: ExpertPolicy::Mixtral,
         default_kv_heads: Some(8),
@@ -160,7 +290,7 @@ static BUILT_INS: &[ModelProfile] = &[
     ModelProfile {
         attention_bias: AttentionBias::DeclaredAll,
         normalization: Normalization::PreLayerWithoutAffine,
-        clip_qkv: true,
+        clip_qkv: ClipQkv::BeforeNorm,
         ..ModelProfile::dense("olmo", "OlmoForCausalLM")
     },
     ModelProfile {
@@ -168,6 +298,28 @@ static BUILT_INS: &[ModelProfile] = &[
         qk_norm: QkNorm::FullProjection,
         normalization: Normalization::PostRms,
         ..ModelProfile::dense("olmo2", "Olmo2ForCausalLM")
+    },
+    ModelProfile {
+        attention_bias: AttentionBias::DeclaredAll,
+        qk_norm: QkNorm::FullProjection,
+        normalization: Normalization::PostRms,
+        windows: WindowPolicy::Periodic {
+            default_width: 4096,
+            default_every: 4,
+        },
+        rope: RopePolicy::GlobalLocal {
+            global: 500_000.,
+            local: 500_000.,
+            full_yarn: true,
+        },
+        ..ModelProfile::dense("olmo3", "Olmo3ForCausalLM")
+    },
+    ModelProfile {
+        attention_bias: AttentionBias::DeclaredAll,
+        qk_norm: QkNorm::FullProjection,
+        experts: ExpertPolicy::Olmoe,
+        clip_qkv: ClipQkv::AfterNorm,
+        ..ModelProfile::dense("olmoe", "OlmoeForCausalLM")
     },
     ModelProfile {
         attention_bias: AttentionBias::RequiredAll,
@@ -185,8 +337,20 @@ static BUILT_INS: &[ModelProfile] = &[
             attention_output: "self_attn.dense",
             final_norm: "model.final_layernorm",
             head_bias: true,
+            ..DENSE_TENSOR_ROLES
         },
         ..ModelProfile::dense("phi", "PhiForCausalLM")
+    },
+    ModelProfile {
+        windows: WindowPolicy::Uniform { required: false },
+        rope: RopePolicy::DefaultWithTrainingContext,
+        default_hidden_act: true,
+        tensor_roles: TensorRoles {
+            fused_qkv: Some("self_attn.qkv_proj"),
+            fused_gate_up: Some("mlp.gate_up_proj"),
+            ..DENSE_TENSOR_ROLES
+        },
+        ..ModelProfile::dense("phi3", "Phi3ForCausalLM")
     },
     ModelProfile {
         attention_bias: AttentionBias::RequiredQkv,
@@ -194,6 +358,16 @@ static BUILT_INS: &[ModelProfile] = &[
             derive_for_nope: false,
         },
         ..ModelProfile::dense("qwen2", "Qwen2ForCausalLM")
+    },
+    ModelProfile {
+        attention_bias: AttentionBias::QkvBiasField,
+        windows: WindowPolicy::OptInPerLayer {
+            derive_for_nope: false,
+        },
+        experts: ExpertPolicy::Qwen { shared: true },
+        default_kv_heads: Some(16),
+        default_hidden_act: true,
+        ..ModelProfile::dense("qwen2_moe", "Qwen2MoeForCausalLM")
     },
     ModelProfile {
         attention_bias: AttentionBias::DeclaredAll,
@@ -208,7 +382,7 @@ static BUILT_INS: &[ModelProfile] = &[
         attention_bias: AttentionBias::DeclaredAll,
         qk_norm: QkNorm::PerHead,
         windows: WindowPolicy::OptInGlobal,
-        experts: ExpertPolicy::Qwen,
+        experts: ExpertPolicy::Qwen { shared: false },
         default_kv_heads: Some(4),
         ..ModelProfile::dense("qwen3_moe", "Qwen3MoeForCausalLM")
     },
@@ -255,27 +429,85 @@ pub(crate) fn built_in(model_type: &str) -> Option<&'static ModelProfile> {
         .find(|profile| profile.model_type == model_type)
 }
 
-type EncoderPrepare = fn(&[u8]) -> Result<PreparedEncoder>;
+type CausalPrepare = fn(&[u8], Option<NonZeroUsize>) -> Result<PreparedDecoder>;
+
+const CAUSAL_PREPARERS: &[(&str, CausalPrepare)] = &[
+    ("bloom", bloom::prepare),
+    ("gpt2", |bytes, _| gpt::prepare_gpt2(bytes)),
+    ("gpt_neo", |bytes, _| gpt_neo::prepare(bytes)),
+    ("gptj", |bytes, _| gpt::prepare_gptj(bytes)),
+    ("gpt_bigcode", |bytes, _| gpt::prepare_bigcode(bytes)),
+    ("gpt_neox", |bytes, _| gpt_neox::prepare(bytes)),
+    ("falcon", |bytes, _| falcon::prepare(bytes)),
+    ("mpt", |bytes, _| mpt::prepare(bytes)),
+    ("opt", |bytes, _| opt::prepare(bytes)),
+];
+
+pub(crate) fn causal_prepare(model_type: &str) -> Option<CausalPrepare> {
+    CAUSAL_PREPARERS
+        .iter()
+        .find(|(key, _)| *key == model_type)
+        .map(|(_, prepare)| *prepare)
+}
+
+type EncoderPrepare = fn(&[u8], EncoderTask) -> Result<PreparedEncoder>;
 
 pub(crate) struct EncoderProfile {
     model_type: &'static str,
     pub prepare: EncoderPrepare,
-    pub ports: EncoderRequestPorts,
+    pub attention_mask: bool,
+    pub token_type_ids: bool,
 }
 
-static ENCODERS: &[EncoderProfile] = &[EncoderProfile {
-    model_type: "bert",
-    prepare: bert::prepare,
-    ports: EncoderRequestPorts {
+static ENCODERS: &[EncoderProfile] = &[
+    EncoderProfile {
+        model_type: "albert",
+        prepare: albert::prepare,
         attention_mask: true,
         token_type_ids: true,
     },
-}];
+    EncoderProfile {
+        model_type: "bert",
+        prepare: bert::prepare,
+        attention_mask: true,
+        token_type_ids: true,
+    },
+    EncoderProfile {
+        model_type: "distilbert",
+        prepare: distilbert::prepare,
+        attention_mask: true,
+        token_type_ids: false,
+    },
+    EncoderProfile {
+        model_type: "roberta",
+        prepare: roberta::prepare,
+        attention_mask: true,
+        token_type_ids: true,
+    },
+    EncoderProfile {
+        model_type: "xlm-roberta",
+        prepare: roberta::prepare_xlm,
+        attention_mask: true,
+        token_type_ids: true,
+    },
+];
 
 pub(crate) fn encoder(model_type: &str) -> Option<&'static EncoderProfile> {
     ENCODERS
         .iter()
         .find(|profile| profile.model_type == model_type)
+}
+
+type EncoderDecoderPrepare = fn(&[u8], Option<NonZeroUsize>) -> Result<PreparedEncoderDecoder>;
+
+const ENCODER_DECODERS: &[(&str, EncoderDecoderPrepare)] =
+    &[("t5", t5::prepare), ("mt5", t5::prepare_mt5)];
+
+pub(crate) fn encoder_decoder(model_type: &str) -> Option<EncoderDecoderPrepare> {
+    ENCODER_DECODERS
+        .iter()
+        .find(|(key, _)| *key == model_type)
+        .map(|(_, prepare)| *prepare)
 }
 
 #[cfg(test)]
@@ -303,6 +535,18 @@ mod tests {
             let key = profile.model_type;
             assert!(keys.insert(key), "duplicate {key}");
             assert!(encoder(key).is_some());
+            assert!(
+                resolvers
+                    .register(key, NonZeroU32::MIN, |_, _| unreachable!())
+                    .is_err()
+            );
+        }
+        for key in ENCODER_DECODERS
+            .iter()
+            .map(|(key, _)| *key)
+            .chain(CAUSAL_PREPARERS.iter().map(|(key, _)| *key))
+        {
+            assert!(keys.insert(key), "duplicate {key}");
             assert!(
                 resolvers
                     .register(key, NonZeroU32::MIN, |_, _| unreachable!())

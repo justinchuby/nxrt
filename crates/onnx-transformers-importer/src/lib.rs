@@ -1,8 +1,18 @@
 //! A local, data-only Transformers frontend for supported causal decoders.
+mod alibi;
+mod bloom;
 mod config;
 mod encoder;
+mod falcon;
+mod gpt;
+mod gpt_decoder;
+mod gpt_neo;
+mod gpt_neox;
+mod mpt;
+mod opt;
 mod registry;
 mod resolver;
+mod t5;
 
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
@@ -18,10 +28,11 @@ use nxrt_mobius::{
         decoder::{BuiltModel, TaskOptions},
         dense::{
             self, AttentionDefinition, CausalAttentionDefinition, CausalMaskPolicy,
-            DenseDefinition, DenseLayerDefinition, DenseModelExtensions, DenseWeights,
-            FeedForwardWeights, FinishDefinition, GateUpWeights, LayerAttentionExtensions,
-            LayerRotary, NormalizationKind, NormalizationWeights, PositionEncoding, QkvWeights,
-            QueryKeyNorm, ResidualKind, RotaryLayout, RoutedCustomWeights,
+            DenseDefinition, DenseLayerDefinition, DenseModelExtensions, DenseSharedWeights,
+            DenseWeights, FeedForwardWeights, FinishDefinition, GateUpWeights,
+            LayerAttentionExtensions, LayerRotary, NormalizationKind, NormalizationWeights,
+            PositionEncoding, QkvWeights, QueryKeyNorm, ResidualKind, RoutedCustomWeights,
+            SplitExpertWeights, XIeluScalarSource,
         },
     },
     nn::{
@@ -35,8 +46,12 @@ use serde::{
 };
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
-pub use encoder::{ImportedEncoderCheckpoint, import_encoder_checkpoint};
+pub use encoder::{
+    ImportedEncoderCheckpoint, import_encoder_checkpoint, import_masked_lm_checkpoint,
+    import_sequence_classification_checkpoint, import_token_classification_checkpoint,
+};
 pub use resolver::{ArchitectureResolvers, CheckpointTensors};
+pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint};
 
 const CONFIG: &str = "config.json";
 const SINGLE: &str = "model.safetensors";
@@ -71,7 +86,7 @@ pub struct ImportedCheckpoint {
 struct DecoderDefinition {
     model: DenseDefinition,
     attention_extensions: BTreeMap<usize, LayerAttentionExtensions>,
-    round_embedding_gain_to_storage: bool,
+    model_extensions: DenseModelExtensions,
 }
 
 /// Build and bind an opset-29 decoder from a local immutable checkpoint.
@@ -105,12 +120,13 @@ fn import_checkpoint_impl(
     resolvers: Option<&ArchitectureResolvers>,
 ) -> Result<ImportedCheckpoint> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    let resolve = resolver::select(&bytes, resolvers).with_context(|| {
-        format!(
-            "select architecture from {CONFIG} in {}",
-            directory.display()
-        )
-    })?;
+    let resolve =
+        resolver::select(&bytes, options.context_limit, resolvers).with_context(|| {
+            format!(
+                "select architecture from {CONFIG} in {}",
+                directory.display()
+            )
+        })?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let definition = resolve.definition(&bytes, &source)?;
     let resolved = dense::resolve_with_model_extensions(
@@ -119,10 +135,7 @@ fn import_checkpoint_impl(
         16_384,
         BTreeMap::new(),
         definition.attention_extensions,
-        DenseModelExtensions {
-            round_embedding_gain_to_storage: definition.round_embedding_gain_to_storage,
-            ..DenseModelExtensions::default()
-        },
+        definition.model_extensions,
     )
     .context("resolve Mobius decoder roles; check the original config and parameter geometry")?;
     let module = dense::DenseDecoder::new(resolved, options.graph_limits.max_inline_bytes)
@@ -313,6 +326,19 @@ impl Roles<'_> {
         })
     }
 
+    fn offset_layer_norm(
+        &mut self,
+        path: &str,
+        width: usize,
+        offset: f32,
+    ) -> Result<NormalizationWeights> {
+        Ok(NormalizationWeights::OffsetLayer {
+            scale: self.take(&format!("{path}.weight"), &[width])?,
+            bias: Some(self.take(&format!("{path}.bias"), &[width])?),
+            offset,
+        })
+    }
+
     fn offset_rms_norm(
         &mut self,
         key: &str,
@@ -323,6 +349,18 @@ impl Roles<'_> {
             scale: self.take(key, &[width])?,
             offset,
         })
+    }
+
+    fn rms_with_offset(
+        &mut self,
+        key: &str,
+        width: usize,
+        offset: Option<f32>,
+    ) -> Result<NormalizationWeights> {
+        match offset {
+            Some(offset) => self.offset_rms_norm(key, width, offset),
+            None => self.norm(key, width),
+        }
     }
 
     fn linear(
@@ -378,14 +416,21 @@ fn definition(
     };
     let output_norm = match geometry.normalization {
         config::Normalization::PreLayerWithoutAffine => NormalizationWeights::NonAffine,
-        config::Normalization::PreOffsetRms(offset)
-        | config::Normalization::SandwichOffsetRms(offset) => roles.offset_rms_norm(
+        config::Normalization::PreOffsetRms(offset) => roles.offset_rms_norm(
+            &format!("{}.weight", geometry.tensor_roles.final_norm),
+            hidden,
+            offset,
+        )?,
+        config::Normalization::SandwichRms { offset, .. } => roles.rms_with_offset(
             &format!("{}.weight", geometry.tensor_roles.final_norm),
             hidden,
             offset,
         )?,
         config::Normalization::PreAffineLayer(_) => {
             roles.affine_layer_norm(geometry.tensor_roles.final_norm, hidden)?
+        }
+        config::Normalization::PreOffsetLayer { offset, .. } => {
+            roles.offset_layer_norm(geometry.tensor_roles.final_norm, hidden, offset)?
         }
         _ => roles.norm(
             &format!("{}.weight", geometry.tensor_roles.final_norm),
@@ -416,6 +461,17 @@ fn definition(
                 key: roles.take(&key("self_attn.k_norm"), &[kv])?,
                 epsilon: geometry.epsilon,
             },
+            config::QkNorm::PerHeadLayer => QueryKeyNorm::PerHeadLayer {
+                query: roles.take(
+                    &key("self_attn.q_norm"),
+                    &[config.num_attention_heads, geometry.head_dim],
+                )?,
+                key: roles.take(
+                    &key("self_attn.k_norm"),
+                    &[geometry.kv_heads, geometry.head_dim],
+                )?,
+                epsilon: geometry.epsilon,
+            },
         };
         let (attention_norm, attention_post_norm, ffn_norm, ffn_post_norm) = match geometry
             .normalization
@@ -427,9 +483,9 @@ fn definition(
                 Some(roles.norm(&key("post_feedforward_layernorm"), hidden)?),
             ),
             config::Normalization::PreRms => (
-                Some(roles.norm(&key("input_layernorm"), hidden)?),
+                Some(roles.norm(&key(geometry.tensor_roles.attention_input_norm), hidden)?),
                 None,
-                Some(roles.norm(&key("post_attention_layernorm"), hidden)?),
+                Some(roles.norm(&key(geometry.tensor_roles.ffn_input_norm), hidden)?),
                 None,
             ),
             config::Normalization::PreOffsetRms(offset) => (
@@ -438,11 +494,16 @@ fn definition(
                 Some(roles.offset_rms_norm(&key("post_attention_layernorm"), hidden, offset)?),
                 None,
             ),
-            config::Normalization::SandwichOffsetRms(offset) => (
-                Some(roles.offset_rms_norm(&key("input_layernorm"), hidden, offset)?),
-                Some(roles.offset_rms_norm(&key("post_attention_layernorm"), hidden, offset)?),
-                Some(roles.offset_rms_norm(&key("pre_feedforward_layernorm"), hidden, offset)?),
-                Some(roles.offset_rms_norm(&key("post_feedforward_layernorm"), hidden, offset)?),
+            config::Normalization::SandwichRms {
+                offset,
+                post_attention,
+                pre_ffn,
+                post_ffn,
+            } => (
+                Some(roles.rms_with_offset(&key("input_layernorm"), hidden, offset)?),
+                Some(roles.rms_with_offset(&key(post_attention), hidden, offset)?),
+                Some(roles.rms_with_offset(&key(pre_ffn), hidden, offset)?),
+                Some(roles.rms_with_offset(&key(post_ffn), hidden, offset)?),
             ),
             config::Normalization::PreLayerWithoutAffine => (
                 Some(NormalizationWeights::NonAffine),
@@ -460,79 +521,257 @@ fn definition(
                 },
                 None,
             ),
+            config::Normalization::PreOffsetLayer { offset, .. } => (
+                Some(roles.offset_layer_norm(&path("input_layernorm"), hidden, offset)?),
+                None,
+                Some(roles.offset_layer_norm(&path("post_attention_layernorm"), hidden, offset)?),
+                None,
+            ),
+            config::Normalization::PreScaleLayer(_) => (
+                Some(roles.norm(&key("input_layernorm"), hidden)?),
+                None,
+                if geometry.parallel_residual {
+                    None
+                } else {
+                    Some(roles.norm(&key("post_attention_layernorm"), hidden)?)
+                },
+                None,
+            ),
         };
         let experts = geometry.layer_experts[i];
         let feed_forward = if let Some(experts) = experts {
-            let gate_up = path("mlp.experts.gate_up_proj");
-            let width = experts.intermediate.checked_mul(2).context(
-                "expert intermediate width overflows the gate/up bank width; restore the original expert geometry",
-            )?;
-            if [
-                "block_sparse_moe.gate.weight",
-                "mlp.experts.0.gate_proj.weight",
-            ]
-            .iter()
-            .any(|role| roles.source.contains_key(path(role).as_str()))
-            {
-                anyhow::bail!(
-                    "checkpoint layer {i} uses the legacy per-expert layout; supply the current grouped SafeTensors layout with original {gate_up}"
-                );
-            }
-            FeedForwardWeights::RoutedCustom(Box::new(RoutedCustomWeights {
-                router: roles.linear(&path("mlp.gate"), experts.count, hidden, false)?,
-                gate: None,
-                gate_bias: None,
-                gate_up_fused: true,
-                up: roles.take(&gate_up, &[experts.count, width, hidden])?,
-                up_bias: None,
-                down: roles.take(
-                    &path("mlp.experts.down_proj"),
-                    &[experts.count, hidden, experts.intermediate],
-                )?,
-                down_bias: None,
-                experts: experts.count,
-                routing: Routing {
-                    selected: experts.selected,
-                    normalization: if experts.renormalize {
-                        SelectedNormalization::Sum {
-                            floor: f32::MIN_POSITIVE,
-                        }
-                    } else {
-                        SelectedNormalization::None
-                    },
-                    output_scale: 1.,
+            let (bank, split, score) = match experts.layout {
+                config::ExpertLayout::Standard(layout) => {
+                    let prefix = layout.prefix();
+                    let split = (layout.router() != "mlp.gate"
+                        && roles
+                            .source
+                            .contains_key(path(&format!("{}.weight", layout.router())).as_str()))
+                        || layout.roles().iter().any(|role| {
+                            roles
+                                .source
+                                .contains_key(path(&format!("{prefix}.0.{role}.weight")).as_str())
+                        });
+                    (
+                        [
+                            "mlp.gate",
+                            "mlp.experts.gate_up_proj",
+                            "mlp.experts.down_proj",
+                        ],
+                        split.then_some(layout),
+                        RouterScore::Softmax,
+                    )
+                }
+                config::ExpertLayout::GraniteBanks => {
+                    let old = [
+                        "block_sparse_moe.router.layer",
+                        "block_sparse_moe.input_linear.weight",
+                        "block_sparse_moe.output_linear.weight",
+                    ];
+                    let current = [
+                        "block_sparse_moe.router",
+                        "block_sparse_moe.experts.gate_up_proj",
+                        "block_sparse_moe.experts.down_proj",
+                    ];
+                    let has = |[router, up, down]: [&str; 3]| {
+                        [format!("{router}.weight"), up.into(), down.into()]
+                            .iter()
+                            .any(|name| roles.source.contains_key(path(name).as_str()))
+                    };
+                    let legacy = has(old);
+                    ensure!(
+                        !legacy || !has(current),
+                        "Granite MoE layer {i} mixes legacy and current bank names; restore one original bank layout"
+                    );
+                    (
+                        if legacy { old } else { current },
+                        None,
+                        RouterScore::TopKSoftmax,
+                    )
+                }
+            };
+            let [router_key, gate_up, down] = bank.map(path);
+            let routing = Routing {
+                selected: experts.selected,
+                normalization: if experts.renormalize {
+                    SelectedNormalization::Sum {
+                        floor: f32::MIN_POSITIVE,
+                    }
+                } else {
+                    SelectedNormalization::None
                 },
-                score: RouterScore::Softmax,
-                selection_bias: None,
-                group_routing: None,
-                weight_placement: ExpertWeightPlacement::Output,
-                activation: ExpertActivation::Gated(Activation::Silu),
-                shared: None,
-                latent_down: None,
-                latent_up: None,
-            }))
-        } else if let config::FeedForwardPolicy::PlainGeluTanh { up, down, .. } =
-            geometry.feed_forward
-        {
+                output_scale: 1.,
+            };
+            let shared = match experts.shared {
+                None => None,
+                Some(layout) => {
+                    use config::SharedExpertLayout::{Concatenated, SigmoidGate};
+                    let (width, gate, up, down, scalar_gate) = match layout {
+                        Concatenated(width) => {
+                            let doubled = width.checked_mul(2).context(
+                                "shared_intermediate_size overflows the gate/up projection width; restore the original shared MLP geometry",
+                            )?;
+                            (
+                                width,
+                                None,
+                                roles.linear(
+                                    &path("shared_mlp.input_linear"),
+                                    doubled,
+                                    hidden,
+                                    false,
+                                )?,
+                                "shared_mlp.output_linear",
+                                None,
+                            )
+                        }
+                        SigmoidGate(width) => (
+                            width,
+                            Some(roles.linear(
+                                &path("mlp.shared_expert.gate_proj"),
+                                width,
+                                hidden,
+                                false,
+                            )?),
+                            roles.linear(
+                                &path("mlp.shared_expert.up_proj"),
+                                width,
+                                hidden,
+                                false,
+                            )?,
+                            "mlp.shared_expert.down_proj",
+                            Some(roles.take(&key("mlp.shared_expert_gate"), &[1, hidden])?),
+                        ),
+                    };
+                    Some(DenseSharedWeights {
+                        gate,
+                        up,
+                        down: roles.linear(&path(down), hidden, width, false)?,
+                        scalar_gate,
+                        activation: Activation::Silu,
+                        sum_scale: 1.,
+                        swiglu_clamp: None,
+                    })
+                }
+            };
+            if let Some(split_layout) = split {
+                ensure!(
+                    !roles.source.contains_key(gate_up.as_str())
+                        && !roles.source.contains_key(down.as_str()),
+                    "checkpoint layer {i} mixes grouped and split expert weights; restore one original layout"
+                );
+                let width = experts.intermediate;
+                let expert_prefix = split_layout.prefix();
+                let [gate_role, up_role, down_role] = split_layout.roles();
+                let weights = (0..experts.count)
+                    .map(|expert| {
+                        let stem = path(&format!("{expert_prefix}.{expert}"));
+                        Ok(SplitExpertWeights {
+                            gate: roles
+                                .take(&format!("{stem}.{gate_role}.weight"), &[width, hidden])?,
+                            up: roles
+                                .take(&format!("{stem}.{up_role}.weight"), &[width, hidden])?,
+                            down: roles
+                                .take(&format!("{stem}.{down_role}.weight"), &[hidden, width])?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                FeedForwardWeights::RoutedSplit {
+                    router: roles.linear(
+                        &path(split_layout.router()),
+                        experts.count,
+                        hidden,
+                        false,
+                    )?,
+                    experts: weights,
+                    routing,
+                    shared: shared.map(Box::new),
+                }
+            } else {
+                let width = experts.intermediate.checked_mul(2).context(
+                    "expert intermediate width overflows the gate/up bank width; restore the original expert geometry",
+                )?;
+                FeedForwardWeights::RoutedCustom(Box::new(RoutedCustomWeights {
+                    router: roles.linear(&router_key, experts.count, hidden, false)?,
+                    gate: None,
+                    gate_bias: None,
+                    gate_up_fused: true,
+                    up: roles.take(&gate_up, &[experts.count, width, hidden])?,
+                    up_bias: None,
+                    down: roles.take(&down, &[experts.count, hidden, experts.intermediate])?,
+                    down_bias: None,
+                    experts: experts.count,
+                    routing,
+                    score,
+                    selection_bias: None,
+                    group_routing: None,
+                    weight_placement: ExpertWeightPlacement::Output,
+                    activation: ExpertActivation::Gated(Activation::Silu),
+                    shared,
+                    latent_down: None,
+                    latent_up: None,
+                }))
+            }
+        } else if matches!(geometry.feed_forward, config::FeedForwardPolicy::XIelu) {
+            let up = roles.linear(
+                &path("mlp.up_proj"),
+                intermediate,
+                hidden,
+                geometry.mlp_bias,
+            )?;
+            let down = roles.linear(
+                &path("mlp.down_proj"),
+                hidden,
+                intermediate,
+                geometry.mlp_bias,
+            )?;
+            let mut coefficient = |name, shape| {
+                roles
+                    .take(&path(name), shape)
+                    .map(XIeluScalarSource::Tensor)
+            };
+            FeedForwardWeights::XIelu {
+                up,
+                down,
+                alpha_p: coefficient("mlp.act_fn.alpha_p", &[1])?,
+                alpha_n: coefficient("mlp.act_fn.alpha_n", &[1])?,
+                beta: coefficient("mlp.act_fn.beta", &[])?,
+                eps: coefficient("mlp.act_fn.eps", &[])?,
+            }
+        } else if let Some((up, down)) = geometry.feed_forward.plain_roles() {
             FeedForwardWeights::Plain {
                 up: roles.linear(&path(up), intermediate, hidden, geometry.mlp_bias)?,
                 down: roles.linear(&path(down), hidden, intermediate, geometry.mlp_bias)?,
             }
         } else {
             FeedForwardWeights::Gated {
-                gate_up: GateUpWeights::Separate {
-                    gate: roles.linear(
-                        &path("mlp.gate_proj"),
-                        intermediate,
-                        hidden,
-                        geometry.mlp_bias,
-                    )?,
-                    up: roles.linear(
-                        &path("mlp.up_proj"),
-                        intermediate,
-                        hidden,
-                        geometry.mlp_bias,
-                    )?,
+                gate_up: match geometry.tensor_roles.fused_gate_up {
+                    Some(role) => {
+                        let rows = intermediate.checked_mul(2).context(
+                            "intermediate_size overflows fused gate/up rows; restore the original model geometry",
+                        )?;
+                        GateUpWeights::Concatenated {
+                            projection: roles.linear(
+                                &path(role),
+                                rows,
+                                hidden,
+                                geometry.mlp_bias,
+                            )?,
+                        }
+                    }
+                    None => GateUpWeights::Separate {
+                        gate: roles.linear(
+                            &path("mlp.gate_proj"),
+                            intermediate,
+                            hidden,
+                            geometry.mlp_bias,
+                        )?,
+                        up: roles.linear(
+                            &path("mlp.up_proj"),
+                            intermediate,
+                            hidden,
+                            geometry.mlp_bias,
+                        )?,
+                    },
                 },
                 down: roles.linear(
                     &path("mlp.down_proj"),
@@ -552,15 +791,27 @@ fn definition(
                 qkv_clip: geometry.qkv_clip,
                 norm: attention_norm,
                 post_norm: attention_post_norm,
-                qkv: QkvWeights::Separate {
-                    query: roles.linear(&path("self_attn.q_proj"), q, hidden, geometry.qkv_bias)?,
-                    key: roles.linear(&path("self_attn.k_proj"), kv, hidden, geometry.qkv_bias)?,
-                    value: roles.linear(
-                        &path("self_attn.v_proj"),
-                        kv,
-                        hidden,
-                        geometry.qkv_bias,
-                    )?,
+                qkv: match geometry.tensor_roles.fused_qkv {
+                    Some(role) => {
+                        let rows = kv.checked_mul(2).and_then(|kv| q.checked_add(kv)).context(
+                            "attention widths overflow fused Q/K/V rows; restore the original head geometry",
+                        )?;
+                        QkvWeights::Fused {
+                            projection: roles.linear(&path(role), rows, hidden, geometry.qkv_bias)?,
+                            widths: [q, kv, kv],
+                            output_biases: None,
+                        }
+                    }
+                    None => QkvWeights::Separate {
+                        query: roles.linear(&path("self_attn.q_proj"), q, hidden, geometry.qkv_bias)?,
+                        key: roles.linear(&path("self_attn.k_proj"), kv, hidden, geometry.qkv_bias)?,
+                        value: roles.linear(
+                            &path("self_attn.v_proj"),
+                            kv,
+                            hidden,
+                            geometry.qkv_bias,
+                        )?,
+                    },
                 },
                 output: roles.linear(
                     &path(geometry.tensor_roles.attention_output),
@@ -596,7 +847,9 @@ fn definition(
         final_softcap: geometry.scores.final_cap,
         normalization: match geometry.normalization {
             config::Normalization::PreLayerWithoutAffine
-            | config::Normalization::PreAffineLayer(_) => NormalizationKind::Layer,
+            | config::Normalization::PreAffineLayer(_)
+            | config::Normalization::PreScaleLayer(_)
+            | config::Normalization::PreOffsetLayer { .. } => NormalizationKind::Layer,
             _ => NormalizationKind::Rms,
         },
         embedding_gain: geometry.gains.embedding,
@@ -610,9 +863,9 @@ fn definition(
         position: PositionEncoding::Rotary {
             base: geometry.rope_theta,
             scale: geometry.rope_scale,
-            layout: RotaryLayout::SplitHalves,
+            layout: geometry.rotary_layout,
             factors: geometry.rotary_factors,
-            cos_sin_scale: 1.,
+            cos_sin_scale: geometry.rotary_cos_sin_scale,
         },
         attention_scale: geometry.scores.scale.or(geometry.gains.attention),
         weights: DenseWeights {
@@ -636,6 +889,8 @@ fn definition(
                     scale,
                     use_model_factors: false,
                 }
+            } else if geometry.qkv_clip_after_qk_norm {
+                LayerRotary::Default
             } else {
                 return None;
             };
@@ -643,6 +898,7 @@ fn definition(
                 i,
                 LayerAttentionExtensions {
                     rotary,
+                    qkv_clip_after_qk_norm: geometry.qkv_clip_after_qk_norm,
                     ..LayerAttentionExtensions::default()
                 },
             ))
@@ -651,6 +907,9 @@ fn definition(
     Ok(DecoderDefinition {
         model,
         attention_extensions,
-        round_embedding_gain_to_storage: geometry.gains.round_embedding_gain_to_storage,
+        model_extensions: DenseModelExtensions {
+            round_embedding_gain_to_storage: geometry.gains.round_embedding_gain_to_storage,
+            ..Default::default()
+        },
     })
 }
