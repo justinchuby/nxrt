@@ -83,7 +83,18 @@ typedef struct NxrtDeviceGraphApiV1 {
   struct OrtStatus *(*has_graph)(struct OrtEpFactory *factory, uint64_t owner,
                                  uint32_t slot, uint64_t generation,
                                  uint8_t *has_out);
+  /* Optional complete tail. Retain the factory until releasing the handle. */
+  struct OrtStatus *(*retain_executable)(struct OrtEpFactory *factory,
+                                        uint64_t owner, uint32_t slot,
+                                        uint64_t generation, void **executable_out);
+  size_t (*executable_segment_count)(const void *executable);
+  struct OrtStatus *(*replay_executable_segment)(const void *executable,
+                                                 size_t segment_index);
+  void (*release_executable)(void *executable);
 } NxrtDeviceGraphApiV1;
+
+#define NXRT_DEVICE_GRAPH_API_V1_BASE_SIZE \
+  ((uint32_t)offsetof(NxrtDeviceGraphApiV1, retain_executable))
 
 typedef struct NxrtDeviceRuntimeApiV1 {
   uint32_t struct_size;
