@@ -59,9 +59,15 @@ pub fn component(with_bias: bool) -> ComponentArtifact {
 }
 
 pub fn safetensors(with_bias: bool) -> Vec<u8> {
+    safetensors_from(parameters(with_bias))
+}
+
+pub fn safetensors_from<'a>(
+    parameters: impl IntoIterator<Item = (&'a str, &'a [usize], &'a [f32])>,
+) -> Vec<u8> {
     let mut header = serde_json::Map::new();
     let mut data = Vec::new();
-    for (name, shape, values) in parameters(with_bias) {
+    for (name, shape, values) in parameters {
         let start = data.len();
         data.extend(values.iter().flat_map(|x| x.to_le_bytes()));
         header.insert(

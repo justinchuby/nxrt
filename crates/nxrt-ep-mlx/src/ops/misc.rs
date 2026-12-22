@@ -11,8 +11,8 @@ use std::os::raw::c_void;
 use crate::engine::{MlxError, NodeDesc, Src, TensorRef, TranslationContext};
 use crate::mlx::VectorArray;
 use crate::registry::{
-    ClaimPredicate, ClaimResult, K_ANY_OPSET, NodeView, OpHandler, OpRegistration, OpRegistry,
-    SlotInfo, ValueKind, is_mlx_float, is_mlx_supported, is_movable, is_signed_integer,
+    ClaimPredicate, ClaimResult, NodeView, OpHandler, OpRegistration, OpRegistry, SlotInfo,
+    ValueKind, is_mlx_float, is_mlx_supported, is_movable, is_signed_integer,
 };
 use crate::sys::mlx;
 use crate::sys::ort;
@@ -642,73 +642,6 @@ fn trilu_claim(node: &NodeView) -> ClaimResult {
 }
 
 // =============================================================================================
-// Scatter (deprecated, opset 9/10) — alias of ScatterElements (reduction=none): put_along_axis.
-// =============================================================================================
-fn scatter_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
-    let data = ctx.resolve(&n.inputs[0])?;
-    let indices = ctx.resolve(&n.inputs[1])?;
-    let updates = ctx.resolve(&n.inputs[2])?;
-    let rank = ctx.ndim(data) as i32;
-    let mut axis = n.ints.get("axis").copied().unwrap_or(0) as i32;
-    if axis < 0 {
-        axis += rank;
-    }
-    let dim = ctx.dim(data, axis);
-
-    let idx = ctx.astype(indices, I32)?;
-    let zero = ctx.scalar_i32(0);
-    let neg = ctx.binary(mlx::mlx_less, idx, zero)?;
-    let dim_s = ctx.scalar_i32(dim);
-    let wrapped = ctx.add(idx, dim_s)?;
-    let norm = ctx.emit(|res, s| unsafe { mlx::mlx_where(res, neg, wrapped, idx, s) })?;
-    let r =
-        ctx.emit(|res, s| unsafe { mlx::mlx_put_along_axis(res, data, norm, updates, axis, s) })?;
-    let cont = ctx.contiguous(r)?;
-    ctx.bind(&n.outputs[0], cont);
-    Ok(())
-}
-
-fn scatter_claim(node: &NodeView) -> ClaimResult {
-    require!(
-        node.num_inputs() == 3 && node.num_outputs() == 1,
-        "expects 3 inputs and 1 output, got {}in/{}out",
-        node.num_inputs(),
-        node.num_outputs()
-    );
-    let (data, indices, updates, out) = match (
-        node.input_info(0),
-        node.input_info(1),
-        node.input_info(2),
-        node.output_info(0),
-    ) {
-        (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
-        _ => deny!("missing tensor type/shape info on an input or the output"),
-    };
-    if !static_tensor(&data)
-        || !static_tensor(&indices)
-        || !static_tensor(&updates)
-        || !static_tensor(&out)
-    {
-        deny!("all input and output shapes must be static");
-    }
-    require!(
-        is_mlx_float(data.dtype)
-            && is_int_index(indices.dtype)
-            && updates.dtype == data.dtype
-            && out.dtype == data.dtype,
-        "data/updates/output must share a float dtype and indices must be int32/int64"
-    );
-    require!(
-        !data.shape.is_empty()
-            && indices.shape == updates.shape
-            && indices.shape.len() == data.shape.len()
-            && out.shape == data.shape,
-        "data must be non-scalar; indices/updates ranks and shapes must match; output must match data"
-    );
-    Ok(())
-}
-
-// =============================================================================================
 // Det — matrix determinant of the last two (square) dims. Host-computed in double.
 // =============================================================================================
 fn det_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
@@ -1178,50 +1111,21 @@ fn sce_loss_claim(node: &NodeView) -> ClaimResult {
 fn shapeless(
     registry: &mut OpRegistry,
     op_type: &'static str,
-    min_opset: i32,
-    max_opset: i32,
     handler: OpHandler,
     claim: ClaimPredicate,
 ) {
     registry.register_shapeless(OpRegistration {
         semantic_state: crate::registry::SemanticState::Unknown,
-        domain: "",
+        domain: crate::registry::OpDomain::Onnx,
         op_type,
-        min_opset,
-        max_opset,
         handler,
         claim,
     });
 }
 
-fn shape_keyed(
-    registry: &mut OpRegistry,
-    op_type: &'static str,
-    min_opset: i32,
-    max_opset: i32,
-    handler: OpHandler,
-    claim: ClaimPredicate,
-    reason: &'static str,
-) {
-    registry.register_shape_keyed(
-        OpRegistration {
-            semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "",
-            op_type,
-            min_opset,
-            max_opset,
-            handler,
-            claim,
-        },
-        reason,
-    );
-}
-
 fn eager(
     registry: &mut OpRegistry,
     op_type: &'static str,
-    min_opset: i32,
-    max_opset: i32,
     handler: OpHandler,
     claim: ClaimPredicate,
     reason: &'static str,
@@ -1229,10 +1133,8 @@ fn eager(
     registry.register_eager(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type,
-            min_opset,
-            max_opset,
             handler,
             claim,
         },
@@ -1244,8 +1146,6 @@ pub fn register(registry: &mut OpRegistry) {
     eager(
         registry,
         "SequenceLength",
-        11,
-        K_ANY_OPSET,
         sequence_length_op,
         sequence_claim,
         "conservatively reads live sequence metadata from the ORT kernel context",
@@ -1253,8 +1153,6 @@ pub fn register(registry: &mut OpRegistry) {
     eager(
         registry,
         "SequenceAt",
-        11,
-        K_ANY_OPSET,
         sequence_at_op,
         sequence_claim,
         "conservatively copies live sequence elements from the ORT kernel context",
@@ -1262,8 +1160,6 @@ pub fn register(registry: &mut OpRegistry) {
     eager(
         registry,
         "ConcatFromSequence",
-        11,
-        K_ANY_OPSET,
         concat_from_sequence_op,
         sequence_claim,
         "conservatively copies live sequence elements from the ORT kernel context",
@@ -1272,53 +1168,19 @@ pub fn register(registry: &mut OpRegistry) {
     // They have no RNG, runtime input, mutable cache or external semantic state.
     registry.register_shapeless(OpRegistration {
         semantic_state: crate::registry::SemanticState::Stateless,
-        domain: "",
+        domain: crate::registry::OpDomain::Onnx,
         op_type: "Constant",
-        min_opset: K_ANY_OPSET,
-        max_opset: K_ANY_OPSET,
         handler: constant_op,
         claim: constant_claim,
     });
-    shapeless(
-        registry,
-        "TfIdfVectorizer",
-        9,
-        K_ANY_OPSET,
-        tfidf_op,
-        tfidf_claim,
-    );
-    shapeless(
-        registry,
-        "OneHot",
-        9,
-        K_ANY_OPSET,
-        one_hot_op,
-        one_hot_claim,
-    );
-    shapeless(registry, "Trilu", 14, K_ANY_OPSET, trilu_op, trilu_claim);
-    shape_keyed(
-        registry,
-        "Scatter",
-        9,
-        10,
-        scatter_op,
-        scatter_claim,
-        crate::registry::MLX_SCATTER_SHAPE_REASON,
-    );
-    shapeless(registry, "Det", K_ANY_OPSET, K_ANY_OPSET, det_op, det_claim);
-    shapeless(
-        registry,
-        "Optional",
-        15,
-        K_ANY_OPSET,
-        container_output_op,
-        optional_claim,
-    );
+    shapeless(registry, "TfIdfVectorizer", tfidf_op, tfidf_claim);
+    shapeless(registry, "OneHot", one_hot_op, one_hot_claim);
+    shapeless(registry, "Trilu", trilu_op, trilu_claim);
+    shapeless(registry, "Det", det_op, det_claim);
+    shapeless(registry, "Optional", container_output_op, optional_claim);
     eager(
         registry,
         "OptionalHasElement",
-        K_ANY_OPSET,
-        K_ANY_OPSET,
         optional_has_element_op,
         optional_has_element_claim,
         "reads optional presence from the ORT kernel context at execution time",
@@ -1326,24 +1188,18 @@ pub fn register(registry: &mut OpRegistry) {
     shapeless(
         registry,
         "OptionalGetElement",
-        K_ANY_OPSET,
-        K_ANY_OPSET,
         optional_get_element_op,
         optional_get_element_claim,
     );
     shapeless(
         registry,
         "NegativeLogLikelihoodLoss",
-        K_ANY_OPSET,
-        K_ANY_OPSET,
         nll_loss_op,
         nll_loss_claim,
     );
     shapeless(
         registry,
         "SoftmaxCrossEntropyLoss",
-        K_ANY_OPSET,
-        K_ANY_OPSET,
         sce_loss_op,
         sce_loss_claim,
     );

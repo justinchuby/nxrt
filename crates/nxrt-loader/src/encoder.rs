@@ -271,20 +271,29 @@ pub fn encode_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
 }
 
 /// Encode without materializing admitted external weights inline. The caller
-/// supplies package-relative locations for the original canonical backing
-/// files and is responsible for making those exact bytes available there.
-/// This function does not open or copy the backing files.
+/// supplies lexically distinct package-relative locations for the original
+/// canonical backing files and must make those exact bytes available there.
+/// This function preserves the supplied spellings and does not resolve
+/// filesystem aliases, open, or copy the backing files.
 pub fn encode_model_with_external_data(
     model: &Model,
     locations: &std::collections::BTreeMap<PathBuf, String>,
 ) -> Result<Vec<u8>, LoaderError> {
-    let unique = locations
-        .values()
-        .collect::<std::collections::BTreeSet<_>>();
-    if unique.len() != locations.len() {
-        return Err(LoaderError::GraphBuild(
-            "multiple original external files share one package location; choose distinct locations to retain each original byte range".into(),
-        ));
+    let mut destinations = HashMap::new();
+    for location in locations.values() {
+        // The shared base makes any leading `.` interior, where PathBuf ignores it.
+        let destination =
+            crate::pathsafe::guarded_join(Path::new("."), location).map_err(|reason| {
+                LoaderError::ExternalDataPath {
+                    path: location.clone(),
+                    reason,
+                }
+            })?;
+        if let Some(other) = destinations.insert(destination, location) {
+            return Err(LoaderError::GraphBuild(format!(
+                "external-data locations {other:?} and {location:?} refer to the same package path; choose distinct locations to retain each original file's byte ranges"
+            )));
+        }
     }
     let weights = model.weights.ok_or_else(|| LoaderError::GraphBuild(
         "external-data export requires an admitted WeightStore; attach the original backing owner to the model".into()
@@ -1226,12 +1235,6 @@ fn encode_weight(
                     "external initializer {name:?} backing {} has no package location; supply a relative member for the original source",
                     backing.display()
                 )))?;
-                crate::pathsafe::guarded_join(Path::new("."), location).map_err(|reason| {
-                    LoaderError::ExternalDataPath {
-                        path: location.clone(),
-                        reason,
-                    }
-                })?;
                 return Ok(TensorProto {
                     name,
                     data_type: dtype.to_onnx(),

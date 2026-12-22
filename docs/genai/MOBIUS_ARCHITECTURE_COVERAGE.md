@@ -145,6 +145,12 @@ states and KV values across prefill and cached decode. See
 [`python_dense_native.rs`](../../crates/onnx-gguf-importer/tests/python_dense_native.rs)
 (the same committed GGUF bytes as the Python oracle), and
 [`shared_dense_safetensors_native.rs`](../../crates/nxrt-mobius/tests/shared_dense_safetensors_native.rs).
+Dense tasks carry their graph-local KV declaration through the op that
+produces the actual successor: opset-29 `Attention` for growing caches and
+`TensorScatter` with permitted aliasing for fixed-capacity caches. Typed
+feedback does not add a bound or trim to legacy growing profiles. Coordinate
+masks read the same Int32 `Concat` successor that the task exports as position
+history. Standalone forwards still accept caller-managed tensors.
 Qwen2 additionally has [split-half/bias Native tests](../../crates/onnx-gguf-importer/tests/qwen2_native.rs)
 and [same-GGUF Python provenance](../../crates/onnx-gguf-importer/tests/fixtures/QWEN2_PROVENANCE.md).
 Actual Python Mobius and independent NumPy agree on 15 logits/KV comparisons
@@ -158,6 +164,12 @@ claim Qwen2 CLI acceptance.
 Their small numerical fixtures do not establish real-weight parity for every
 LLAMA/Qwen2/Qwen3 variant or every quantization format. Unsupported architecture fields and
 state/topology variants must continue to fail explicitly.
+
+Standard LFM3 text and the shared streaming audio stack also bind typed
+successors from `Attention`. Full LFM3 attention feeds back both present
+tensors directly. Local attention computes context from the full present pair,
+then feeds back only the newest window on axis 2. The slice uses the attention
+window width even when the declared text cache bound is smaller.
 
 Qwen3's [Native primitive tests](../../crates/onnx-gguf-importer/tests/qwen3_native.rs)
 exercise F32/representative Q4 and F32/F16/BF16 KV, including actual execution of

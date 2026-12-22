@@ -10,8 +10,8 @@ use std::io::{Cursor, Write};
 use std::num::NonZeroU32;
 
 use common::native_cpu_session;
-use nxrt_ir::DataType;
-use nxrt_loader::{OnnxLoadLimits, load_model_ir};
+use nxrt_ir::{Attribute, DataType, Graph, TensorData, WeightRef};
+use nxrt_loader::{OnnxLoadLimits, WeightStore, load_model_ir};
 use nxrt_metadata::{
     LiteralValue, ScalarValue, ShapeRecurrence, StateAliasing, StateKind, StateManagement,
     StateReleaseBoundary, WorkflowStateScope, parse_metadata,
@@ -584,7 +584,7 @@ fn dense_linear_opset29_preserves_parameters_and_native_results() {
     }
 }
 
-fn projection_fixture(
+fn single_node_fixture(
     target: &str,
     args: &[Value],
     input_meta: &[(&str, Value)],
@@ -607,7 +607,7 @@ fn projection_fixture(
             "inputs": inputs, "outputs": [tensor("out")],
             "nodes": [{
                 "target": target, "inputs": args, "outputs": [tensor("out")],
-                "metadata": {}, "name": "projection"
+                "metadata": {}, "name": "operation"
             }],
             "tensor_values": meta, "sym_int_values": {}, "sym_bool_values": {},
         }),
@@ -622,8 +622,568 @@ fn projection_fixture(
     fixture.build()
 }
 
-fn projection_arg(name: &str, value: &str) -> Value {
+fn tensor_arg(name: &str, value: &str) -> Value {
     json!({"name":name,"arg":{"as_tensor":{"name":value}},"kind":1})
+}
+
+fn grouped_conv_fixture(strides: &[i64], weight: &[i64], bias: &[i64], groups: i64) -> Vec<u8> {
+    single_node_fixture(
+        "torch.ops.aten.conv2d.default",
+        &[
+            tensor_arg("input", "x"),
+            tensor_arg("weight", "w"),
+            tensor_arg("bias", "b"),
+            json!({"name":"stride","arg":{"as_ints":strides},"kind":1}),
+            json!({"name":"padding","arg":{"as_ints":[0,1]},"kind":1}),
+            json!({"name":"dilation","arg":{"as_ints":[1,2]},"kind":1}),
+            json!({"name":"groups","arg":{"as_int":groups},"kind":1}),
+        ],
+        &[
+            ("x", dense_meta(7, &[4, 2, 4])),
+            ("w", dense_meta(7, weight)),
+            ("b", dense_meta(7, bias)),
+        ],
+        dense_meta(7, &[4, 1, 2]),
+    )
+}
+
+#[test]
+fn shared_forward_conv_preserves_raw_onnx_and_native_results() {
+    use nxrt_mobius::{
+        builder::{GraphBuilder, Limits},
+        functional::{ConvGeometry, conv},
+    };
+
+    let imported = import_pt2_bytes(
+        &grouped_conv_fixture(&[1, 2], &[4, 2, 2, 2], &[4], 2),
+        &ImportOptions {
+            optimize: false,
+            ..ImportOptions::default()
+        },
+    )
+    .unwrap();
+    let authored = |pads_begin: &[i64], with_bias: bool| {
+        let mut graph = GraphBuilder::new(Limits {
+            max_nodes: 4,
+            max_inline_bytes: 0,
+        });
+        let x = graph
+            .input("x", DataType::Float32, nxrt_ir::static_shape([1, 4, 2, 4]))
+            .unwrap();
+        let w = graph
+            .input("w", DataType::Float32, nxrt_ir::static_shape([4, 2, 2, 2]))
+            .unwrap();
+        let bias = with_bias.then(|| {
+            graph
+                .input("b", DataType::Float32, nxrt_ir::static_shape([4]))
+                .unwrap()
+        });
+        let y = conv(
+            &mut graph.ops(),
+            &x,
+            &w,
+            bias.as_ref(),
+            ConvGeometry {
+                strides: &[1, 2],
+                dilations: &[1, 2],
+                pads_begin,
+                pads_end: &[0, 1],
+                groups: 2,
+            },
+        )
+        .unwrap();
+        graph.output("out", &y).unwrap();
+        graph.finish().unwrap()
+    };
+    let symmetric = authored(&[0, 1], true);
+    let asymmetric = authored(&[0, 0], false);
+    for (graph, wrapped, pads, input_count) in [
+        (&imported.graph, true, [0, 1, 0, 1], 3),
+        (&symmetric, false, [0, 1, 0, 1], 3),
+        (&asymmetric, false, [0, 0, 0, 1], 2),
+    ] {
+        let conv = graph
+            .nodes()
+            .values()
+            .find(|node| node.op_type == "Conv")
+            .unwrap();
+        assert!(conv.is_default_domain());
+        assert_eq!(graph.effective_opset(conv), Some(29));
+        assert_eq!(conv.inputs().len(), input_count);
+        assert!(conv.inputs().iter().all(Option::is_some));
+        assert_eq!(conv.attributes.len(), 4);
+        assert_eq!(conv.attributes["group"].as_int(), Some(2));
+        assert_eq!(conv.attributes["strides"].as_ints(), Some(&[1, 2][..]));
+        assert_eq!(conv.attributes["dilations"].as_ints(), Some(&[1, 2][..]));
+        assert_eq!(conv.attributes["pads"].as_ints(), Some(pads.as_slice()));
+        if wrapped {
+            let producer = graph.value(conv.inputs()[0].unwrap()).producer().unwrap();
+            assert_eq!(graph.node(producer).op_type, "Unsqueeze");
+            let output = graph.outputs()[0];
+            let squeeze = graph.node(graph.value(output).producer().unwrap());
+            assert_eq!(squeeze.op_type, "Squeeze");
+            assert_eq!(squeeze.inputs()[0], conv.outputs()[0]);
+        }
+    }
+
+    let x: Vec<_> = (1..=32).map(|n| n as f32).collect();
+    let unbatched = Tensor::from_f32(&[4, 2, 4], &x).unwrap();
+    let batched = Tensor::from_f32(&[1, 4, 2, 4], &x).unwrap();
+    let w = Tensor::from_f32(
+        &[4, 2, 2, 2],
+        &[
+            1., 2., 3., 4., 0., 0., 0., 0., 0., 0., 0., 0., -1., 1., 2., -2., 1., 0., 0., 1., 0.,
+            1., 1., 0., 0., 1., -1., 0., 1., 0., 0., -1.,
+        ],
+    )
+    .unwrap();
+    let b = Tensor::from_f32(&[4], &[1., -2., 3., -4.]).unwrap();
+    // The top-left output is 2*2 + 4*6 + 1 when left-padded; without
+    // left padding or bias it is 1 + 2*3 + 3*5 + 4*7.
+    let expected = [29., 61., -20., -4., 51., 103., -16., -12.];
+    let torch = native_cpu_session(imported)
+        .run(&[("x", &unbatched), ("w", &w), ("b", &b)])
+        .unwrap();
+    assert_eq!(torch[0].shape, [4, 1, 2]);
+    assert_eq!(torch[0].dtype, DataType::Float32);
+    assert_eq!(torch[0].to_vec_f32(), expected);
+    for (graph, bias, expected) in [
+        (symmetric, Some(&b), expected),
+        (asymmetric, None, [50., 24., -2., 19., 96., 50., -8., 4.]),
+    ] {
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, std::sync::Arc::new(nxrt_loader::WeightStore::new()))
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let mut inputs = vec![("x", &batched), ("w", &w)];
+        inputs.extend(bias.map(|b| ("b", b)));
+        let outputs = session.run(&inputs).unwrap();
+        assert_eq!(outputs[0].shape, [1, 4, 1, 2]);
+        assert_eq!(outputs[0].dtype, DataType::Float32);
+        assert_eq!(outputs[0].to_vec_f32(), expected);
+    }
+}
+
+#[test]
+fn shared_forward_conv_rejects_invalid_geometry() {
+    let options = ImportOptions {
+        optimize: false,
+        ..ImportOptions::default()
+    };
+    for (strides, weight, bias, groups, detail) in [
+        (
+            &[1, 2, 3][..],
+            [4, 2, 2, 2],
+            [4],
+            2,
+            "strides must have 2 entries",
+        ),
+        (
+            &[1, 0][..],
+            [4, 2, 2, 2],
+            [4],
+            2,
+            "strides must have 2 entries >= 1",
+        ),
+        (&[1, 2][..], [4, 2, 2, 2], [4], 0, "groups must be positive"),
+        (
+            &[1, 2][..],
+            [4, 1, 2, 2],
+            [4],
+            2,
+            "incompatible with groups=2",
+        ),
+        (
+            &[1, 2][..],
+            [3, 2, 2, 2],
+            [3],
+            2,
+            "incompatible with groups=2",
+        ),
+        (
+            &[1, 2][..],
+            [4, 2, 2, 2],
+            [3],
+            2,
+            "bias shape [3] must be [M]",
+        ),
+    ] {
+        let error = import_pt2_bytes(
+            &grouped_conv_fixture(strides, &weight, &bias, groups),
+            &options,
+        )
+        .err()
+        .expect("reject invalid forward Conv geometry")
+        .to_string();
+        assert!(
+            error.contains("forward Conv") && error.contains(detail),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn shared_forward_conv_defers_unknown_input_and_bias_ranks() {
+    let tensor = |name| json!({"as_tensor":{"name":name}});
+    let inputs = [tensor("x"), tensor("w"), tensor("b")];
+    let specs: Vec<_> = inputs
+        .iter()
+        .map(|arg| json!({"user_input":{"arg":arg}}))
+        .collect();
+    let ep = wrap_ep(
+        json!({
+            "inputs": inputs, "outputs": [tensor("out")],
+            "nodes": [
+                {"target":"torch.ops.aten.neg.default","name":"neg_x",
+                 "inputs":[tensor_arg("self","x")],"outputs":[tensor("neg_x")],"metadata":{}},
+                {"target":"torch.ops.aten.neg.default","name":"neg_b",
+                 "inputs":[tensor_arg("self","b")],"outputs":[tensor("neg_b")],"metadata":{}},
+                {"target":"torch.ops.aten.conv1d.default","name":"conv",
+                 "inputs":[tensor_arg("input","neg_x"),tensor_arg("weight","w"),
+                           tensor_arg("bias","neg_b")],
+                 "outputs":[tensor("out")],"metadata":{}},
+            ],
+            "tensor_values": {
+                "x":dense_meta(7,&[1,1,3]), "w":dense_meta(7,&[1,1,2]),
+                "b":dense_meta(5,&[1]), "out":dense_meta(7,&[1,1,2]),
+            },
+            "sym_int_values": {}, "sym_bool_values": {},
+        }),
+        json!({"input_specs":specs,"output_specs":[{"user_output":{"arg":tensor("out")}}]}),
+        Some(vec!["x", "w", "b"]),
+    );
+    let mut fixture = Pt2FixtureBuilder::new("package/");
+    fixture.add_model("model", &ep, &json!({"config":{}}), &json!({"config":{}}));
+    let imported = import_pt2_bytes(
+        &fixture.build(),
+        &ImportOptions {
+            optimize: false,
+            ..ImportOptions::default()
+        },
+    )
+    .unwrap();
+    // Neither Neg output has FX shape metadata. X is already batched, and the
+    // bias still needs its source Cast before inference resolves the ranks.
+    let graph = &imported.graph;
+    let conv = graph
+        .nodes()
+        .values()
+        .find(|node| node.op_type == "Conv")
+        .unwrap();
+    for (slot, expected_op) in [(0, "Neg"), (2, "Cast")] {
+        let producer = graph
+            .value(conv.inputs()[slot].unwrap())
+            .producer()
+            .unwrap();
+        assert_eq!(graph.node(producer).op_type, expected_op);
+    }
+    let x = Tensor::from_f32(&[1, 1, 3], &[1., 2., 3.]).unwrap();
+    let w = Tensor::from_f32(&[1, 1, 2], &[2., 3.]).unwrap();
+    let b = Tensor::from_i64(&[1], &[4]).unwrap();
+    let outputs = native_cpu_session(imported)
+        .run(&[("x", &x), ("w", &w), ("b", &b)])
+        .unwrap();
+    assert_eq!(outputs[0].shape, [1, 1, 2]);
+    assert_eq!(outputs[0].to_vec_f32(), [-12., -17.]);
+}
+
+#[test]
+fn shared_sdpa_preserves_raw_onnx_and_native_rank_geometry() {
+    use nxrt_mobius::{
+        builder::{GraphBuilder, Limits},
+        functional::{SdpaLayout, SdpaOptions, SdpaScale, sdpa},
+    };
+
+    let options = ImportOptions {
+        optimize: false,
+        ..ImportOptions::default()
+    };
+    for (shapes, output_shape, layout, enable_gqa) in [
+        (
+            [&[2, 1, 1][..], &[2, 3, 1], &[2, 3, 2]],
+            &[2, 1, 2][..],
+            SdpaLayout::Packed {
+                query_heads: 1,
+                kv_heads: 1,
+            },
+            false,
+        ),
+        (
+            [&[1, 2, 1, 1][..], &[1, 1, 3, 1], &[1, 1, 3, 2]],
+            &[1, 2, 1, 2][..],
+            SdpaLayout::ExplicitHeads,
+            true,
+        ),
+    ] {
+        let names = ["q", "k", "v", "mask"];
+        let shapes = [shapes[0], shapes[1], shapes[2], &[1, 3]];
+        let meta = |shape: &[usize]| {
+            dense_meta(7, &shape.iter().map(|&dim| dim as i64).collect::<Vec<_>>())
+        };
+        let input_meta: Vec<_> = names.into_iter().zip(shapes.map(meta)).collect();
+        let fixture = single_node_fixture(
+            "torch.ops.aten.scaled_dot_product_attention.default",
+            &[
+                tensor_arg("query", "q"),
+                tensor_arg("key", "k"),
+                tensor_arg("value", "v"),
+                tensor_arg("attn_mask", "mask"),
+                json!({"name":"scale", "arg":{"as_float":0.25}, "kind":2}),
+                json!({"name":"enable_gqa", "arg":{"as_bool":enable_gqa}, "kind":2}),
+            ],
+            &input_meta,
+            meta(output_shape),
+        );
+        let imported = import_pt2_bytes(&fixture, &options).unwrap();
+        let mut graph = GraphBuilder::new(Limits {
+            max_nodes: 4,
+            max_inline_bytes: 0,
+        });
+        let [q, k, v, mask] = std::array::from_fn(|i| {
+            graph
+                .input(
+                    names[i],
+                    DataType::Float32,
+                    nxrt_ir::static_shape(shapes[i].iter().copied()),
+                )
+                .unwrap()
+        });
+        let out = sdpa(
+            &mut graph.ops(),
+            &q,
+            &k,
+            &v,
+            SdpaOptions {
+                layout,
+                mask: Some(&mask),
+                scale: Some(SdpaScale::new(0.25).unwrap()),
+                right_aligned_causal: None,
+            },
+        )
+        .unwrap();
+        graph.output("out", &out).unwrap();
+        let graph = graph.finish().unwrap();
+        for (g, causal_attr) in [(&imported.graph, Some(0)), (&graph, None)] {
+            let node = g
+                .nodes()
+                .values()
+                .find(|n| n.op_type == "Attention")
+                .unwrap();
+            assert!(node.is_default_domain());
+            assert_eq!(g.effective_opset(node), Some(29));
+            let inputs: Vec<_> = g.inputs().iter().copied().map(Some).collect();
+            assert_eq!(node.inputs(), inputs);
+            assert_eq!(node.outputs().len(), 1);
+            assert!(node.outputs()[0].is_some());
+            assert_eq!(node.attr("scale").and_then(Attribute::as_float), Some(0.25));
+            assert_eq!(
+                node.attr("is_causal").and_then(Attribute::as_int),
+                causal_attr
+            );
+            let heads = matches!(layout, SdpaLayout::Packed { .. }).then_some(1);
+            for name in ["q_num_heads", "kv_num_heads"] {
+                assert_eq!(node.attr(name).and_then(Attribute::as_int), heads);
+            }
+        }
+
+        let mut keys = vec![0.0, 2.0, 4.0];
+        let mut values = vec![2.0, 6.0, 100.0, 100.0, 6.0, 2.0];
+        if !enable_gqa {
+            keys.extend_from_within(..);
+            values.extend_from_within(..);
+        }
+        let input_data = [
+            Tensor::from_f32(shapes[0], &[1.0, -1.0]).unwrap(),
+            Tensor::from_f32(shapes[1], &keys).unwrap(),
+            Tensor::from_f32(shapes[2], &values).unwrap(),
+            Tensor::from_f32(shapes[3], &[0.0, f32::NEG_INFINITY, 0.0]).unwrap(),
+        ];
+        let inputs: Vec<_> = names.into_iter().zip(&input_data).collect();
+        let authored = InferenceSession::builder()
+            .model_graph(graph, std::sync::Arc::new(WeightStore::new()))
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        for mut session in [authored, native_cpu_session(imported)] {
+            let outputs = session.run(&inputs).unwrap();
+            let [out] = outputs.as_slice() else {
+                panic!("expected exactly one stateless attention output");
+            };
+            assert_eq!(out.shape, output_shape);
+            assert_eq!(out.dtype, DataType::Float32);
+            // The unmasked logits are [0, 1] and [0, -1]; V rows are [2, 6] and [6, 2].
+            assert_close(
+                &out.to_vec_f32(),
+                &[4.9242344, 3.0757656, 3.0757656, 4.9242344],
+                1e-6,
+            );
+        }
+    }
+}
+
+#[test]
+fn sdpa_scale_outside_positive_f32_uses_torch_math_fallback() {
+    for (scale, operand) in [(1e-46_f64, 1e23_f32), (1e40, 1e-20)] {
+        let fixture = single_node_fixture(
+            "torch.ops.aten.scaled_dot_product_attention.default",
+            &[
+                tensor_arg("query", "q"),
+                tensor_arg("key", "k"),
+                tensor_arg("value", "v"),
+                json!({"name":"scale", "arg":{"as_float":scale}, "kind":2}),
+            ],
+            &[
+                ("q", dense_meta(7, &[1, 1, 1])),
+                ("k", dense_meta(7, &[1, 2, 1])),
+                ("v", dense_meta(7, &[1, 2, 1])),
+            ],
+            dense_meta(7, &[1, 1, 1]),
+        );
+        let imported = import_pt2_bytes(
+            &fixture,
+            &ImportOptions {
+                optimize: false,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !imported
+                .graph
+                .nodes()
+                .values()
+                .any(|n| n.op_type == "Attention"),
+            "scale {scale} must not narrow to zero or infinity in Attention"
+        );
+        let q = Tensor::from_f32(&[1, 1, 1], &[operand]).unwrap();
+        let k = Tensor::from_f32(&[1, 2, 1], &[0.0, operand]).unwrap();
+        let v = Tensor::from_f32(&[1, 2, 1], &[2.0, 6.0]).unwrap();
+        let output = native_cpu_session(imported)
+            .run(&[("q", &q), ("k", &k), ("v", &v)])
+            .unwrap();
+        // The source scale times operand squared is approximately 1.
+        assert_close(&output[0].to_vec_f32(), &[4.9242344], 1e-6);
+    }
+}
+
+#[test]
+fn shared_activations_preserve_raw_onnx_and_native_results() {
+    use nxrt_mobius::{
+        builder::{GraphBuilder, Limits, Module},
+        nn::Activation,
+    };
+
+    let options = ImportOptions {
+        optimize: false,
+        ..ImportOptions::default()
+    };
+    let fixture = |target, approximation: Option<&str>, dtype| {
+        let mut args = vec![tensor_arg("self", "x")];
+        if let Some(approximation) = approximation {
+            args.push(json!({
+                "name":"approximate", "arg":{"as_string":approximation}, "kind":2
+            }));
+        }
+        single_node_fixture(
+            target,
+            &args,
+            &[("x", dense_meta(dtype, &[4]))],
+            dense_meta(7, &[4]),
+        )
+    };
+    let input = Tensor::from_f32(&[4], &[-2.5, -1.0, 0.5, 2.0]).unwrap();
+    for (target, approximation, activation, op_type, expected) in [
+        (
+            "torch.ops.aten.silu.default",
+            None,
+            Activation::Silu,
+            "Swish",
+            [-0.18964545, -0.26894142, 0.31122968, 1.7615942],
+        ),
+        (
+            "torch.ops.aten.gelu.default",
+            None,
+            Activation::GeluErf,
+            "Gelu",
+            [-0.01552416, -0.15865526, 0.34573123, 1.9544997],
+        ),
+        (
+            "torch.ops.aten.gelu.default",
+            Some("tanh"),
+            Activation::GeluTanh,
+            "Gelu",
+            [-0.01508427, -0.15880801, 0.345714, 1.9545977],
+        ),
+    ] {
+        let imported = import_pt2_bytes(&fixture(target, approximation, 7), &options).unwrap();
+        let mut graph = GraphBuilder::new(Limits {
+            max_nodes: 4,
+            max_inline_bytes: 0,
+        });
+        let x = graph
+            .input("x", DataType::Float32, nxrt_ir::static_shape([4]))
+            .unwrap();
+        let out = activation.forward(&mut graph.ops(), x).unwrap();
+        graph.output("out", &out).unwrap();
+        let graph = graph.finish().unwrap();
+        for g in [&imported.graph, &graph] {
+            let node = g
+                .nodes()
+                .values()
+                .find(|node| node.op_type == op_type)
+                .unwrap();
+            assert!(node.is_default_domain());
+            assert_eq!(g.effective_opset(node), Some(29));
+            if op_type == "Swish" {
+                assert_eq!(node.attributes["alpha"].as_float(), Some(1.0));
+            } else {
+                assert_eq!(
+                    node.attributes["approximate"].as_str(),
+                    Some(approximation.unwrap_or("none"))
+                );
+            }
+        }
+        let mut authored = InferenceSession::builder()
+            .model_graph(graph, std::sync::Arc::new(nxrt_loader::WeightStore::new()))
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let a = authored.run(&[("x", &input)]).unwrap();
+        let b = native_cpu_session(imported).run(&[("x", &input)]).unwrap();
+        for outputs in [&a, &b] {
+            let [value] = outputs.as_slice() else {
+                panic!("expected exactly one activation output");
+            };
+            assert_eq!(value.shape, [4]);
+            assert_eq!(value.dtype, DataType::Float32);
+            assert_close(&value.to_vec_f32(), &expected, 1e-6);
+        }
+        assert_eq!(a[0].as_bytes(), b[0].as_bytes());
+    }
+
+    let error = import_pt2_bytes(
+        &fixture("torch.ops.aten.gelu.default", Some("unsupported"), 7),
+        &options,
+    )
+    .err()
+    .expect("reject an unsupported approximation");
+    assert!(
+        error
+            .to_string()
+            .contains("GELU approximate=\"unsupported\"")
+    );
+
+    let imported =
+        import_pt2_bytes(&fixture("torch.ops.aten.silu.default", None, 5), &options).unwrap();
+    let input = Tensor::from_i64(&[4], &[-2, -1, 0, 2]).unwrap();
+    let outputs = native_cpu_session(imported).run(&[("x", &input)]).unwrap();
+    assert_eq!(outputs[0].dtype, DataType::Float32);
+    assert_close(
+        &outputs[0].to_vec_f32(),
+        &[-0.23840584, -0.26894142, 0.0, 1.7615942],
+        1e-6,
+    );
 }
 
 fn f16_input(shape: &[usize], values: &[f32]) -> Tensor {
@@ -632,6 +1192,478 @@ fn f16_input(shape: &[usize], values: &[f32]) -> Tensor {
         .flat_map(|&v| half::f16::from_f32(v).to_bits().to_ne_bytes())
         .collect();
     Tensor::from_raw(DataType::Float16, shape.to_vec(), &bytes).unwrap()
+}
+
+fn rms_norm_fixture(dtype: i32, scale_dtype: Option<i32>, eps: Option<f32>) -> Vec<u8> {
+    let mut args = vec![
+        tensor_arg("input", "x"),
+        json!({"name":"normalized_shape","arg":{"as_ints":[3]},"kind":1}),
+    ];
+    let mut inputs = vec![("x", dense_meta(dtype, &[2, 3]))];
+    if let Some(scale_dtype) = scale_dtype {
+        args.push(tensor_arg("weight", "scale"));
+        inputs.push(("scale", dense_meta(scale_dtype, &[3])));
+    }
+    if let Some(eps) = eps {
+        args.push(json!({"name":"eps","arg":{"as_float":eps},"kind":1}));
+    }
+    single_node_fixture(
+        "torch.ops.aten.rms_norm.default",
+        &args,
+        &inputs,
+        dense_meta(dtype, &[2, 3]),
+    )
+}
+
+fn rms_norm_node(graph: &Graph, epsilon: f32) -> &nxrt_ir::Node {
+    let node = graph
+        .nodes()
+        .values()
+        .find(|node| node.op_type == "RMSNormalization")
+        .unwrap();
+    assert!(node.is_default_domain());
+    assert_eq!(graph.effective_opset(node), Some(29));
+    assert_eq!(node.attr("axis").and_then(Attribute::as_int), Some(-1));
+    assert_eq!(
+        node.attr("epsilon").and_then(Attribute::as_float),
+        Some(epsilon)
+    );
+    assert!(node.attr("stash_type").is_none());
+    assert_eq!(node.outputs().len(), 1);
+    node
+}
+
+#[test]
+fn rms_norm_shared_opset29_and_native_results() {
+    use nxrt_mobius::{
+        builder::{GraphBuilder, Limits, Module, Parameter},
+        component::TensorBinding,
+        nn::RmsNorm,
+    };
+
+    let eps = 0.125;
+    let input = [2., -1., 3., -3., 4., 1.];
+    let scale = [0.5, 2., -1.5];
+    let expected: Vec<_> = input
+        .chunks_exact(3)
+        .flat_map(|row| {
+            let denom = (row.iter().map(|x| x * x).sum::<f32>() / 3. + eps).sqrt();
+            row.iter().zip(scale).map(move |(&x, w)| x / denom * w)
+        })
+        .collect();
+    let x_tensor = Tensor::from_f32(&[2, 3], &input).unwrap();
+    let scale_tensor = Tensor::from_f32(&[3], &scale).unwrap();
+
+    let torch = import_pt2_bytes(
+        &rms_norm_fixture(7, Some(7), Some(eps)),
+        &ImportOptions {
+            optimize: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let torch_node = rms_norm_node(&torch.graph, eps);
+    let &[x_id, scale_id] = torch.graph.inputs() else {
+        panic!("expected runtime input and scale")
+    };
+    assert_eq!(torch_node.inputs(), &[Some(x_id), Some(scale_id)]);
+    let torch_out = native_cpu_session(torch)
+        .run(&[("x", &x_tensor), ("scale", &scale_tensor)])
+        .unwrap();
+
+    let mut mobius = GraphBuilder::new(Limits {
+        max_nodes: 8,
+        max_inline_bytes: 64,
+    });
+    let x = mobius
+        .input("x", DataType::Float32, vec![2.into(), 3.into()])
+        .unwrap();
+    let scale_parameter = Parameter::new(TensorBinding {
+        name: "scale".into(),
+        storage_dtype: DataType::Float32,
+        storage_shape: vec![3],
+        logical_shape: vec![3],
+        packed_format: None,
+    });
+    let y = RmsNorm::new(scale_parameter, eps, DataType::Float32)
+        .unwrap()
+        .forward(&mut mobius.ops(), x)
+        .unwrap();
+    mobius.output("y", &y).unwrap();
+    let mut mobius = mobius.finish().unwrap();
+    let node = rms_norm_node(&mobius, eps);
+    let &[Some(x), Some(w)] = node.inputs() else {
+        panic!("expected RMSNormalization of input and original scale")
+    };
+    assert_eq!(mobius.inputs(), &[x]);
+    assert_eq!(mobius.value(w).name.as_deref(), Some("scale"));
+    assert!(matches!(
+        mobius.initializer(w),
+        Some(WeightRef::Unresolved { .. })
+    ));
+    mobius.set_initializer(
+        w,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float32, vec![3], f32_bytes_le(&scale)).into(),
+        ),
+    );
+    let mobius_out = InferenceSession::builder()
+        .model_graph(mobius, WeightStore::new().into())
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap()
+        .run(&[("x", &x_tensor)])
+        .unwrap();
+
+    for output in [&torch_out[0], &mobius_out[0]] {
+        assert_eq!(
+            (output.dtype, output.shape.as_slice()),
+            (DataType::Float32, &[2, 3][..])
+        );
+        assert_close(&output.to_vec_f32(), &expected, 1e-6);
+    }
+}
+
+#[test]
+fn rms_norm_torch_keeps_dynamic_unit_scale_and_mixed_precision() {
+    for scale_dtype in [None, Some(7)] {
+        let dtype = if scale_dtype.is_some() { 6 } else { 7 };
+        let torch = import_pt2_bytes(
+            &rms_norm_fixture(dtype, scale_dtype, None),
+            &ImportOptions {
+                optimize: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let node = rms_norm_node(&torch.graph, f32::EPSILON);
+        let &[Some(input), Some(scale)] = node.inputs() else {
+            panic!("expected input and scale")
+        };
+        let producer = |id| torch.graph.node(torch.graph.value(id).producer().unwrap());
+        assert_eq!(torch.graph.value(input).dtype(), DataType::Float32);
+        assert_eq!(torch.graph.value(scale).dtype(), DataType::Float32);
+        if scale_dtype.is_some() {
+            assert_eq!(producer(input).op_type, "Cast");
+            let &[_, w] = torch.graph.inputs() else {
+                panic!("expected runtime input and scale")
+            };
+            assert_eq!(scale, w);
+            let y = torch.graph.outputs()[0];
+            assert_eq!(torch.graph.value(y).dtype(), DataType::Float16);
+            assert_eq!(producer(y).op_type, "Cast");
+            assert_eq!(producer(y).inputs(), node.outputs());
+        } else {
+            let ones = producer(scale);
+            assert_eq!(ones.op_type, "ConstantOfShape");
+            let shape = producer(ones.inputs()[0].unwrap());
+            assert_eq!(shape.op_type, "Shape");
+            assert_eq!(shape.attr("start").and_then(Attribute::as_int), Some(-1));
+        }
+    }
+}
+
+fn import_native_layer_norm(affine: bool, epsilon: f32) -> onnx_torch_importer::ImportedProgram {
+    let tensor = |name| json!({"as_tensor":{"name":name}});
+    let (norm_shape, stats_shape, stats_dtype) = if affine {
+        (&[3][..], &[2, 1][..], 7)
+    } else {
+        (&[2, 3][..], &[1, 1][..], 6)
+    };
+    let mut args = vec![
+        tensor_arg("input", "x"),
+        json!({"name":"normalized_shape","arg":{"as_ints":norm_shape},"kind":1}),
+    ];
+    let mut names = vec!["x"];
+    let mut meta = json!({
+        "x": dense_meta(6, &[2, 3]),
+        "y": dense_meta(6, &[2, 3]),
+        "mean": dense_meta(stats_dtype, stats_shape),
+        "rstd": dense_meta(stats_dtype, stats_shape),
+    });
+    if affine {
+        names.extend(["scale", "bias"]);
+        args.extend([tensor_arg("weight", "scale"), tensor_arg("bias", "bias")]);
+        meta["scale"] = dense_meta(7, &[3]);
+        meta["bias"] = dense_meta(7, &[3]);
+    }
+    args.push(json!({"name":"eps","arg":{"as_float":epsilon},"kind":1}));
+    let inputs: Vec<_> = names.iter().copied().map(tensor).collect();
+    let outputs = [tensor("y"), tensor("mean"), tensor("rstd")];
+    let ep = wrap_ep(
+        json!({
+            "inputs": inputs, "outputs": outputs,
+            "nodes": [{
+                "target": "torch.ops.aten.native_layer_norm.default",
+                "inputs": args, "outputs": outputs, "metadata": {}, "name": "norm"
+            }],
+            "tensor_values": meta, "sym_int_values": {}, "sym_bool_values": {},
+        }),
+        json!({
+            "input_specs": inputs.iter().map(|arg| json!({"user_input":{"arg":arg}})).collect::<Vec<_>>(),
+            "output_specs": outputs.iter().map(|arg| json!({"user_output":{"arg":arg}})).collect::<Vec<_>>(),
+        }),
+        Some(names),
+    );
+    let mut fixture = Pt2FixtureBuilder::new("package/");
+    fixture.add_model("model", &ep, &json!({"config":{}}), &json!({"config":{}}));
+    import_pt2_bytes(
+        &fixture.build(),
+        &ImportOptions {
+            optimize: false,
+            fuse_standard_ops: false,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn layer_norm_node(graph: &Graph, axis: i64, epsilon: f32) -> &nxrt_ir::Node {
+    let node = graph
+        .nodes()
+        .values()
+        .find(|node| node.op_type == "LayerNormalization")
+        .unwrap();
+    assert!(node.is_default_domain());
+    assert_eq!(graph.effective_opset(node), Some(29));
+    assert_eq!(node.attr("axis").and_then(Attribute::as_int), Some(axis));
+    assert_eq!(
+        node.attr("epsilon").and_then(Attribute::as_float),
+        Some(epsilon)
+    );
+    assert!(node.attr("stash_type").is_none());
+    node
+}
+
+#[test]
+fn layer_norm_shared_opset29_and_native_results() {
+    use nxrt_mobius::{
+        builder::{GraphBuilder, Limits, Module, Parameter},
+        component::TensorBinding,
+        nn::LayerNorm,
+    };
+
+    let epsilon = 0.25;
+    let input = [1., 3., 5., 4., 4., 4.];
+    let scale = [-1.5, 2., 0.5];
+    let bias = [0.25, -0.5, 1.25];
+    let rstd = (8.0_f32 / 3. + epsilon).sqrt().recip();
+    let expected = [3. * rstd + 0.25, -0.5, rstd + 1.25, 0.25, -0.5, 1.25];
+
+    let torch = import_native_layer_norm(true, epsilon);
+    let graph = &torch.graph;
+    let node = layer_norm_node(graph, -1, epsilon);
+    let &[x, w, b] = graph.inputs() else {
+        panic!("expected Torch inputs x, scale, and bias")
+    };
+    let &[Some(x_run), Some(scale_id), Some(bias_id)] = node.inputs() else {
+        panic!("expected LayerNormalization inputs X, Scale, and B")
+    };
+    assert_eq!((scale_id, bias_id), (w, b));
+    let producer = |id| graph.node(graph.value(id).producer().unwrap());
+    assert_eq!(producer(x_run).op_type, "Cast");
+    assert_eq!(producer(x_run).inputs(), &[Some(x)]);
+    let &[Some(y_run), Some(mean), Some(inv_std)] = node.outputs() else {
+        panic!("expected all three standard normalization outputs")
+    };
+    for id in [x_run, y_run, mean, inv_std] {
+        assert_eq!(graph.value(id).dtype(), DataType::Float32);
+    }
+    let y = graph.outputs()[0];
+    assert_eq!(graph.outputs(), &[y, mean, inv_std]);
+    assert_eq!(producer(y).op_type, "Cast");
+    assert_eq!(producer(y).inputs(), &[Some(y_run)]);
+
+    let w_tensor = Tensor::from_f32(&[3], &scale).unwrap();
+    let b_tensor = Tensor::from_f32(&[3], &bias).unwrap();
+    let torch_out = native_cpu_session(torch)
+        .run(&[
+            ("x", &f16_input(&[2, 3], &input)),
+            ("scale", &w_tensor),
+            ("bias", &b_tensor),
+        ])
+        .unwrap();
+    assert_eq!(torch_out.len(), 3);
+    assert_eq!(torch_out[0].dtype, DataType::Float16);
+    assert_eq!(torch_out[0].shape, [2, 3]);
+    assert_eq!(
+        torch_out[0].as_bytes(),
+        f16_input(&[2, 3], &expected).as_bytes()
+    );
+    assert_eq!(torch_out[1].shape, [2, 1]);
+    assert_eq!(torch_out[2].shape, [2, 1]);
+    assert_close(&torch_out[1].to_vec_f32(), &[3., 4.], 1e-6);
+    assert_close(&torch_out[2].to_vec_f32(), &[rstd, 2.], 1e-6);
+
+    let mut mobius = GraphBuilder::new(Limits {
+        max_nodes: 8,
+        max_inline_bytes: 64,
+    });
+    let x = mobius
+        .input("x", DataType::Float32, vec![2.into(), 3.into()])
+        .unwrap();
+    let parameter = |name: &str| {
+        Parameter::new(TensorBinding {
+            name: name.into(),
+            storage_dtype: DataType::Float32,
+            storage_shape: vec![3],
+            logical_shape: vec![3],
+            packed_format: None,
+        })
+    };
+    let y = LayerNorm::new(
+        parameter("scale"),
+        Some(parameter("bias")),
+        epsilon,
+        DataType::Float32,
+    )
+    .unwrap()
+    .forward(&mut mobius.ops(), x)
+    .unwrap();
+    mobius.output("y", &y).unwrap();
+    let mut mobius = mobius.finish().unwrap();
+    let node = layer_norm_node(&mobius, -1, epsilon);
+    assert_eq!(node.outputs().len(), 1);
+    let &[Some(x), Some(w), Some(b)] = node.inputs() else {
+        panic!("expected Mobius LayerNormalization with original affine parameters")
+    };
+    assert_eq!(mobius.inputs(), &[x]);
+    for (id, name, values) in [(w, "scale", scale), (b, "bias", bias)] {
+        assert_eq!(mobius.value(id).name.as_deref(), Some(name));
+        assert!(matches!(
+            mobius.initializer(id),
+            Some(WeightRef::Unresolved { .. })
+        ));
+        mobius.set_initializer(
+            id,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float32, vec![3], f32_bytes_le(&values)).into(),
+            ),
+        );
+    }
+    let mobius_out = InferenceSession::builder()
+        .model_graph(mobius, WeightStore::new().into())
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap()
+        .run(&[("x", &Tensor::from_f32(&[2, 3], &input).unwrap())])
+        .unwrap();
+    assert_eq!(mobius_out[0].shape, [2, 3]);
+    let mobius_y = mobius_out[0].to_vec_f32();
+    assert_close(&mobius_y, &expected, 1e-6);
+    assert_eq!(
+        torch_out[0].as_bytes(),
+        f16_input(&[2, 3], &mobius_y).as_bytes()
+    );
+}
+
+#[test]
+fn layer_norm_torch_keeps_shape_derived_scale_and_fx_stat_casts() {
+    let torch = import_native_layer_norm(false, 0.25);
+    let graph = &torch.graph;
+    let node = layer_norm_node(graph, -2, 0.25);
+    let &[Some(x), Some(unit)] = node.inputs() else {
+        panic!("expected unit scale with no bias input")
+    };
+    assert_eq!(graph.inputs(), &[x]);
+    let producer = |id| graph.node(graph.value(id).producer().unwrap());
+    let ones = producer(unit);
+    assert_eq!(ones.op_type, "ConstantOfShape");
+    let shape = producer(ones.inputs()[0].unwrap());
+    assert_eq!(shape.op_type, "Shape");
+    assert_eq!(shape.inputs(), &[Some(x)]);
+    assert_eq!(shape.attr("start").and_then(Attribute::as_int), Some(-2));
+    let &[Some(y), Some(mean), Some(rstd)] = node.outputs() else {
+        panic!("expected all three standard normalization outputs")
+    };
+    assert_eq!(graph.outputs()[0], y);
+    assert_eq!(graph.outputs().len(), 3);
+    for (&out, saved) in graph.outputs()[1..].iter().zip([mean, rstd]) {
+        assert_eq!(graph.value(saved).dtype(), DataType::Float32);
+        assert_eq!(graph.value(out).dtype(), DataType::Float16);
+        assert_eq!(producer(out).op_type, "Cast");
+        assert_eq!(producer(out).inputs(), &[Some(saved)]);
+    }
+}
+
+#[test]
+fn rms_norm_shared_geometry_rejects_nonbroadcastable_scale() {
+    let pt2 = single_node_fixture(
+        "torch.ops.aten.rms_norm.default",
+        &[
+            tensor_arg("input", "x"),
+            json!({"name":"normalized_shape","arg":{"as_ints":[3]},"kind":1}),
+            tensor_arg("weight", "scale"),
+        ],
+        &[
+            ("x", dense_meta(7, &[2, 3])),
+            ("scale", dense_meta(7, &[2])),
+        ],
+        dense_meta(7, &[2, 3]),
+    );
+    let error = import_pt2_bytes(&pt2, &ImportOptions::default())
+        .err()
+        .expect("scale would not broadcast into the activation");
+    let message = error.to_string();
+    assert!(
+        message.contains("scale shape [2] cannot broadcast into input shape [2, 3]"),
+        "{message}"
+    );
+}
+
+#[test]
+fn rms_norm_torch_double_stays_outside_the_float_stash() {
+    let torch = import_pt2_bytes(
+        &rms_norm_fixture(8, None, None),
+        &ImportOptions {
+            optimize: false,
+            fuse_standard_ops: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !torch
+            .graph
+            .nodes()
+            .values()
+            .any(|node| node.op_type == "RMSNormalization")
+    );
+    assert!(
+        torch
+            .graph
+            .nodes()
+            .values()
+            .any(|node| node.op_type == "ReduceMean")
+    );
+    // The large row would overflow a Float32 stash; the small row is sensitive
+    // to the Float64 default epsilon.
+    let x = [3e19_f64, -4e19, 2e19, 1e-8, -2e-8, 3e-8];
+    let bytes: Vec<_> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let input = Tensor::from_raw(DataType::Float64, vec![2, 3], &bytes).unwrap();
+    let mut session = InferenceSession::builder()
+        .model_graph(torch.graph, torch.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let outputs = session.run(&[("x", &input)]).unwrap();
+    assert_eq!(outputs[0].dtype, DataType::Float64);
+    let expected = x.chunks_exact(3).flat_map(|row| {
+        let denom = (row.iter().map(|x| x * x).sum::<f64>() / 3. + f64::EPSILON).sqrt();
+        row.iter().map(move |&x| x / denom)
+    });
+    assert_eq!(outputs[0].as_bytes().len(), 8 * x.len());
+    for (bytes, expected) in outputs[0]
+        .as_bytes()
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(expected)
+    {
+        let actual = f64::from_le_bytes(*bytes);
+        assert!((actual - expected).abs() <= 1e-14, "{actual} != {expected}");
+    }
 }
 
 #[test]
@@ -650,12 +1682,12 @@ fn dense_linear_symbolic_runtime_weights_widen_before_projection_and_bias_add() 
     symbolic(&mut b, 0usize, "outputs");
     symbolic(&mut out, 1usize, "sequence");
     symbolic(&mut out, 2usize, "outputs");
-    let pt2 = projection_fixture(
+    let pt2 = single_node_fixture(
         "torch.ops.aten.linear.default",
         &[
-            projection_arg("input", "x"),
-            projection_arg("weight", "w"),
-            projection_arg("bias", "b"),
+            tensor_arg("input", "x"),
+            tensor_arg("weight", "w"),
+            tensor_arg("bias", "b"),
         ],
         &[("x", x), ("w", w), ("b", b)],
         out,
@@ -714,12 +1746,12 @@ fn dense_linear_symbolic_runtime_weights_widen_before_projection_and_bias_add() 
 
 #[test]
 fn dense_linear_keeps_half_precision_rounding_before_bias() {
-    let pt2 = projection_fixture(
+    let pt2 = single_node_fixture(
         "torch.ops.aten.linear.default",
         &[
-            projection_arg("input", "x"),
-            projection_arg("weight", "w"),
-            projection_arg("bias", "b"),
+            tensor_arg("input", "x"),
+            tensor_arg("weight", "w"),
+            tensor_arg("bias", "b"),
         ],
         &[
             ("x", dense_meta(6, &[1, 2])),
@@ -788,13 +1820,13 @@ fn dense_linear_refuses_non_equivalent_source_operands() {
             "without expanding",
         ),
     ] {
-        let mut args = vec![projection_arg("input", "x"), projection_arg("weight", "w")];
+        let mut args = vec![tensor_arg("input", "x"), tensor_arg("weight", "w")];
         let mut meta = vec![("x", x), ("w", w)];
         if let Some(b) = b {
-            args.push(projection_arg("bias", "b"));
+            args.push(tensor_arg("bias", "b"));
             meta.push(("b", b));
         }
-        let pt2 = projection_fixture(
+        let pt2 = single_node_fixture(
             "torch.ops.aten.linear.default",
             &args,
             &meta,
@@ -813,12 +1845,12 @@ fn dense_linear_refuses_non_equivalent_source_operands() {
 
 #[test]
 fn dense_linear_does_not_absorb_scaled_addmm() {
-    let pt2 = projection_fixture(
+    let pt2 = single_node_fixture(
         "torch.ops.aten.addmm.default",
         &[
-            projection_arg("input", "b"),
-            projection_arg("mat1", "x"),
-            projection_arg("mat2", "w"),
+            tensor_arg("input", "b"),
+            tensor_arg("mat1", "x"),
+            tensor_arg("mat2", "w"),
             json!({"name":"beta","arg":{"as_float":0.5},"kind":1}),
             json!({"name":"alpha","arg":{"as_float":2.0},"kind":1}),
         ],
@@ -4034,6 +5066,172 @@ fn sdpa_zero_scale_split_scale_causal_plus_mask_and_efficient_lse_rejection() {
     assert!(
         msg.contains("logsumexp") && msg.contains("32-element"),
         "unexpected error: {msg}"
+    );
+}
+
+#[test]
+fn embedding_shared_opset29_and_native_results() {
+    use nxrt_mobius::{
+        builder::{GraphBuilder, Limits, Module, Parameter},
+        component::TensorBinding,
+        models::embedding::TokenEmbedding,
+    };
+
+    fn gather(graph: &Graph) -> &nxrt_ir::Node {
+        let node = graph
+            .nodes()
+            .values()
+            .find(|node| node.op_type == "Gather")
+            .unwrap();
+        assert!(node.is_default_domain());
+        assert_eq!(graph.effective_opset(node), Some(29));
+        assert_eq!(node.attr("axis").and_then(Attribute::as_int), Some(0));
+        let rows = graph.value(node.outputs()[0].unwrap());
+        assert_eq!(rows.tensor_dtype(), Some(DataType::Float16));
+        assert_eq!(rows.shape(), &[2.into(), 2.into(), 2.into()]);
+        node
+    }
+
+    let table = f16_input(&[3, 2], &[1., -2., 3., 4., -5., 6.]);
+    let expected = [-5., 6., 1., -2., 3., 4., -5., 6.];
+    let expected_half = f16_input(&[2, 2, 2], &expected);
+    let ids = [2, 0, 1, 2];
+    let ids64 = Tensor::from_i64(&[2, 2], &ids.map(i64::from)).unwrap();
+    let ids32 = Tensor::from_raw(
+        DataType::Int32,
+        vec![2, 2],
+        &ids.map(i32::to_ne_bytes).concat(),
+    )
+    .unwrap();
+    let ids16 = Tensor::from_raw(
+        DataType::Int16,
+        vec![2, 2],
+        &ids.map(|i| (i as i16).to_ne_bytes()).concat(),
+    )
+    .unwrap();
+
+    for (source_dtype, indices, gather_dtype) in [
+        (4, &ids32, DataType::Int32),
+        (5, &ids64, DataType::Int64),
+        (3, &ids16, DataType::Int64),
+    ] {
+        let torch = import_pt2_bytes(
+            &single_node_fixture(
+                "torch.ops.aten.embedding.default",
+                &[tensor_arg("weight", "table"), tensor_arg("indices", "ids")],
+                &[
+                    ("table", dense_meta(6, &[3, 2])),
+                    ("ids", dense_meta(source_dtype, &[2, 2])),
+                ],
+                dense_meta(6, &[2, 2, 2]),
+            ),
+            &ImportOptions {
+                optimize: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let node = gather(&torch.graph);
+        assert_eq!(node.inputs()[0], Some(torch.graph.inputs()[0]));
+        let index = node.inputs()[1].unwrap();
+        assert_eq!(torch.graph.value(index).dtype(), gather_dtype);
+        assert_eq!(index == torch.graph.inputs()[1], source_dtype != 3);
+
+        let output = native_cpu_session(torch)
+            .run(&[("table", &table), ("ids", indices)])
+            .unwrap();
+        assert_eq!(output[0].dtype, DataType::Float16);
+        assert_eq!(output[0].shape, [2, 2, 2]);
+        assert_eq!(output[0].as_bytes(), expected_half.as_bytes());
+    }
+
+    let mut mobius = GraphBuilder::new(Limits {
+        max_nodes: 8,
+        max_inline_bytes: 64,
+    });
+    let input = mobius
+        .input("ids", DataType::Int64, vec![2.into(), 2.into()])
+        .unwrap();
+    let parameter = Parameter::new(TensorBinding {
+        name: "table".into(),
+        storage_dtype: DataType::Float16,
+        storage_shape: vec![3, 2],
+        logical_shape: vec![3, 2],
+        packed_format: None,
+    });
+    let rows = TokenEmbedding::new(parameter)
+        .unwrap()
+        .forward(&mut mobius.ops(), input)
+        .unwrap();
+    mobius.output("rows", &rows).unwrap();
+    let mut mobius = mobius.finish().unwrap();
+    let node = gather(&mobius);
+    let &[Some(weight), Some(index)] = node.inputs() else {
+        panic!("expected Gather of the original table and indices");
+    };
+    assert_eq!(mobius.inputs(), &[index]);
+    assert_eq!(mobius.value(weight).name.as_deref(), Some("table"));
+    let cast = mobius
+        .nodes()
+        .values()
+        .find(|node| node.op_type == "Cast")
+        .unwrap();
+    assert_eq!(cast.inputs(), node.outputs());
+    assert_eq!(cast.outputs()[0], Some(mobius.outputs()[0]));
+    mobius.set_initializer(
+        weight,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float16, vec![3, 2], table.as_bytes().to_vec()).into(),
+        ),
+    );
+    let output = InferenceSession::builder()
+        .model_graph(mobius, WeightStore::new().into())
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap()
+        .run(&[("ids", &ids64)])
+        .unwrap();
+    assert_eq!(output[0].dtype, DataType::Float32);
+    assert_eq!(output[0].shape, [2, 2, 2]);
+    assert_eq!(output[0].to_vec_f32(), expected);
+}
+
+#[test]
+fn embedding_shared_geometry_uses_a_row_axis_not_a_matrix_requirement() {
+    use nxrt_mobius::{
+        builder::{GraphBuilder, Limits},
+        functional::embedding,
+    };
+
+    let mut graph = GraphBuilder::new(Limits {
+        max_nodes: 2,
+        max_inline_bytes: 0,
+    });
+    let table = graph
+        .input(
+            "table",
+            DataType::Float32,
+            vec![4.into(), 2.into(), 3.into()],
+        )
+        .unwrap();
+    let scalar = graph.input("scalar", DataType::Float32, vec![]).unwrap();
+    let index = graph.input("index", DataType::Int32, vec![]).unwrap();
+    let mut op = graph.ops();
+    let error = embedding(&mut op, &scalar, &index).unwrap_err();
+    assert!(error.to_string().contains("embedding table has rank 0"));
+    let float_index = op.cast(&index, DataType::Float32).unwrap();
+    let error = embedding(&mut op, &table, &float_index).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("supply Int32 or Int64 row indices")
+    );
+    let row = embedding(&mut op, &table, &index).unwrap();
+    graph.output("row", &row).unwrap();
+    let graph = graph.finish().unwrap();
+    assert_eq!(
+        graph.value(graph.outputs()[0]).shape(),
+        &[2.into(), 3.into()]
     );
 }
 

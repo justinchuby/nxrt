@@ -8,6 +8,8 @@ use nxrt_ir::{Attribute, DataType, DeviceId, Graph, Node, NodeId, static_shape};
 use nxrt_loader::{Model, encode_model};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 
+#[path = "support/cpu_claim.rs"]
+mod cpu_claim;
 struct Case {
     name: &'static str,
     dtype: DataType,
@@ -70,7 +72,7 @@ fn cases() -> [Case; 3] {
     ]
 }
 
-fn model(case: &Case, opset: u64) -> Vec<u8> {
+fn graph(case: &Case, opset: u64) -> Graph {
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), opset);
     let x = graph.create_named_value("X", case.dtype, static_shape(case.shape));
@@ -84,7 +86,11 @@ fn model(case: &Case, opset: u64) -> Vec<u8> {
     graph.add_input(x);
     graph.insert_node(node);
     graph.add_output(y);
-    encode_model(&Model::new(&graph)).expect("encode LpPool model")
+    graph
+}
+
+fn model(case: &Case, opset: u64) -> Vec<u8> {
+    encode_model(&Model::new(&graph(case, opset))).expect("encode LpPool model")
 }
 
 fn tensor(case: &Case) -> Tensor {
@@ -178,14 +184,7 @@ fn lp_pool_v22_cpu_matches_onnx_reference() {
 #[test]
 fn lp_pool_v18_cpu_rejects_bf16() {
     let [case, ..] = cases();
-    let err = InferenceSession::builder()
-        .model_bytes(model(&case, 18))
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
-        .build()
-        .err()
-        .expect("opset 18 must decline BF16");
-    let detail = err.to_string();
+    let detail = cpu_claim::first_decline(&graph(&case, 18)).expect("opset 18 must decline BF16");
     assert!(
         detail.contains("LpPool") && detail.contains("BF16"),
         "{detail}"

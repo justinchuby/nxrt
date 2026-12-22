@@ -2,6 +2,9 @@ use nxrt_ir::onnx::{TypeProto, type_proto};
 use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, ValueId, static_shape};
 use nxrt_session::{InferenceSession, Tensor};
 
+#[path = "support/cpu_claim.rs"]
+mod cpu_claim;
+
 fn graph(opset: u64) -> Graph {
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), opset);
@@ -191,7 +194,7 @@ fn absent_get_reports_the_input_and_guard() {
 }
 
 #[test]
-fn opset_15_rejects_direct_tensor_get() {
+fn opset_15_tensor_get_is_admitted_only_after_conversion() {
     let mut g = graph(15);
     let input = g.create_named_value("x", DataType::Int64, static_shape([2]));
     g.add_input(input);
@@ -204,14 +207,18 @@ fn opset_15_rejects_direct_tensor_get() {
         None,
     );
     g.add_output(value);
-    let message = InferenceSession::builder()
+    let message = cpu_claim::first_decline(&g).expect("opset 15 must reject a tensor operand");
+    assert!(
+        message.contains("OptionalGetElement") && message.contains("opset 15"),
+        "{message}"
+    );
+    // The provider's required conversion makes the tensor operand legal.
+    let session = InferenceSession::builder()
         .model_graph(g, Default::default())
-        .option("opset_conversion", "off")
+        .option("opset_conversion", "none")
         .build()
-        .err()
-        .expect("opset 15 must reject a tensor operand without conversion")
-        .to_string();
-    assert!(message.contains("before opset 18"), "{message}");
+        .unwrap();
+    assert_eq!(session.graph().opset_import(""), Some(29));
 }
 
 #[test]

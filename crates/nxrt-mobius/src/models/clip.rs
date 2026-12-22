@@ -9,6 +9,7 @@ use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::{ComponentArtifact, LinearWeights, TensorBinding},
+    functional::rms_norm_inline_scale,
     nn::{self, Activation, LayerNorm, Linear, Mlp, RmsNorm},
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
@@ -984,14 +985,7 @@ fn unit_rms(op: &mut OpBuilder<'_>, x: Value, width: usize, epsilon: f32) -> Res
         vec![width],
         1f32.to_le_bytes().repeat(width),
     );
-    op.onnx(
-        "RMSNormalization",
-        &[(&x).into(), Input::Tensor(&scale)],
-        &[
-            ("axis", Attribute::Int(-1)),
-            ("epsilon", Attribute::Float(epsilon)),
-        ],
-    )
+    rms_norm_inline_scale(op, &x, &scale, epsilon)
 }
 
 #[derive(Clone)]
