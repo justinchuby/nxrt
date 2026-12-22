@@ -38,9 +38,26 @@ type Result<T> = std::result::Result<T, PreparationError>;
 /// independent of optional optimization. Never publish a partially converted
 /// candidate.
 pub fn require_current_opset(graph: &mut Graph) -> std::result::Result<(), ConvertError> {
+    if let Some(converted) = current_opset(graph)? {
+        *graph = converted.graph;
+    }
+    Ok(())
+}
+
+/// A provider's private copy of a source scope at the current standard opset.
+pub struct CurrentOpset {
+    pub graph: Graph,
+    /// The source node of each node the conversion added to the top-level
+    /// scope. Every other top-level node keeps its source ID.
+    pub origins: BTreeMap<NodeId, NodeId>,
+}
+
+/// Convert a private copy of `source` as [`require_current_opset`] does.
+/// `None` means `source` already executes at the current opset.
+pub fn current_opset(source: &Graph) -> std::result::Result<Option<CurrentOpset>, ConvertError> {
     let domain = OpsetDomain::Standard;
-    if !has_opset_domain_nodes(graph, domain) {
-        return Ok(());
+    if !has_opset_domain_nodes(source, domain) {
+        return Ok(None);
     }
     static CONVERTER: std::sync::LazyLock<VersionConverter> = std::sync::LazyLock::new(|| {
         let mut converter = VersionConverter::for_runtime();
@@ -49,37 +66,49 @@ pub fn require_current_opset(graph: &mut Graph) -> std::result::Result<(), Conve
     });
     // Declarations that no executable node reaches, such as the catalog the
     // loader keeps after inlining, are retained as authored for export.
-    let parked = park_unreachable_functions(graph);
-    let converted = CONVERTER.convert_domain_graph_candidate(graph, domain, domain.latest());
-    let outcome = match converted {
-        Ok((candidate, report)) if report.is_success() => Ok(candidate),
-        Ok((_, report)) => Err(ConvertError::Rejected {
-            diagnostics: report.diagnostics(),
-        }),
-        Err(error) => Err(error),
+    let parked = unreachable_functions(source);
+    let stripped;
+    let input = if parked.is_empty() {
+        source
+    } else {
+        let mut graph = source.clone();
+        for key in &parked {
+            graph.model_functions.remove(key);
+        }
+        stripped = graph;
+        &stripped
     };
-    match outcome {
-        Ok(Some(mut candidate)) => {
-            candidate.model_functions.extend(parked);
-            *graph = candidate;
-            Ok(())
-        }
-        Ok(None) => {
-            graph.model_functions.extend(parked);
-            Ok(())
-        }
-        Err(error) => {
-            graph.model_functions.extend(parked);
-            Err(error)
-        }
+    let (candidate, report) =
+        CONVERTER.convert_domain_graph_candidate(input, domain, domain.latest())?;
+    if !report.is_success() {
+        return Err(ConvertError::Rejected {
+            diagnostics: report.diagnostics(),
+        });
     }
+    let Some(mut graph) = candidate else {
+        return Ok(None);
+    };
+    let origins = report
+        .changed_nodes
+        .iter()
+        .filter(|change| {
+            change.node_id != change.source_node
+                && change
+                    .resolve_scope(&graph)
+                    .is_some_and(|scope| std::ptr::eq(scope, &graph))
+        })
+        .map(|change| (change.node_id, change.source_node))
+        .collect();
+    for key in parked {
+        let function = source.model_functions[&key].clone();
+        graph.model_functions.insert(key, function);
+    }
+    Ok(Some(CurrentOpset { graph, origins }))
 }
 
-/// Remove and return the model functions that no node of the executable
-/// graph, including its nested bodies and reachable functions, calls.
-fn park_unreachable_functions(
-    graph: &mut Graph,
-) -> std::collections::HashMap<nxrt_ir::ModelFunctionKey, nxrt_ir::ModelFunction> {
+/// The model functions that no node of the executable graph, including its
+/// nested bodies and reachable functions, calls.
+fn unreachable_functions(graph: &Graph) -> Vec<nxrt_ir::ModelFunctionKey> {
     fn visit(
         scope: &Graph,
         catalog: &std::collections::HashMap<nxrt_ir::ModelFunctionKey, nxrt_ir::ModelFunction>,
@@ -109,7 +138,7 @@ fn park_unreachable_functions(
     }
 
     if graph.model_functions.is_empty() {
-        return Default::default();
+        return Vec::new();
     }
     let mut reached = BTreeSet::new();
     let mut pending = Vec::new();
@@ -124,15 +153,11 @@ fn park_unreachable_functions(
             );
         }
     }
-    let unreachable: Vec<_> = graph
+    graph
         .model_functions
         .keys()
         .filter(|key| !reached.contains(*key))
         .cloned()
-        .collect();
-    unreachable
-        .into_iter()
-        .filter_map(|key| graph.model_functions.remove_entry(&key))
         .collect()
 }
 
@@ -492,21 +517,15 @@ pub fn has_opset_domain_nodes(graph: &nxrt_ir::Graph, domain: OpsetDomain) -> bo
             .any(|function| has_opset_domain_nodes(&function.body, domain))
 }
 
-/// Recompute inferred facts on a private candidate. A failed refresh keeps the
-/// graph as it was, because data-dependent errors belong to execution.
-pub fn refresh_shapes(graph: &mut Graph) {
+/// Refresh inferred facts after a folding pass. Return whether another
+/// iteration can now evaluate a Shape node with fully known geometry.
+pub fn refresh_after_folding(graph: &mut Graph, nodes_before: usize) -> bool {
     if let Ok(refreshed) = GraphPipeline::new(graph)
         .infer_shapes()
         .and_then(|pipeline| pipeline.finish())
     {
         *graph = refreshed.into_graph();
     }
-}
-
-/// Refresh inferred facts after a folding pass. Return whether another
-/// iteration can now evaluate a Shape node with fully known geometry.
-pub fn refresh_after_folding(graph: &mut Graph, nodes_before: usize) -> bool {
-    refresh_shapes(graph);
     // Shape inference can resolve a runtime tensor's geometry after its
     // shape arguments were folded. Revisit Shape consumers of those facts.
     graph.num_nodes() < nodes_before

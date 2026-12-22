@@ -2,13 +2,16 @@
 //! retains its original placement, slot order and shape-replay graph.
 
 use super::{GraphSidecars, collect_attributes};
-use crate::engine::NodeDesc;
+use crate::engine::{InitData, NodeDesc};
 use crate::ort_graph::{OrtGraphSnapshot, ValueTypeKind};
 use crate::registry::{CompileShapeSafety, NodeView, claim_decision, node_uses_float64};
 use crate::sys::ort;
 use nxrt_ep_api::abi::with_ort_graph;
-use nxrt_ir::{Attribute, DataType, Graph, TensorData, ValueId, graph_rewrite::PassContext};
+use nxrt_ir::{
+    Attribute, DataType, Graph, TensorData, ValueId, WeightRef, graph_rewrite::PassContext,
+};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub(super) fn partition(
     api: &ort::OrtApi,
@@ -97,9 +100,28 @@ fn candidate(
     {
         return None;
     }
+    if source.nodes.keys().any(|id| {
+        bindings
+            .nodes
+            .get(id)
+            .is_none_or(|&raw| node_uses_float64(&NodeView::new(api, raw)))
+    }) {
+        return None;
+    }
+    attributed(api, source, bindings, false)
+}
+
+/// Copy `source` into an nxrt graph with its node attributes. Weights become
+/// graph inputs so no rewrite can freeze an override, read a mapped expert
+/// bank or copy a model-sized initializer. `embed_literals` keeps short
+/// literals as inline initializers so claim checks can still read them.
+fn attributed(
+    api: &ort::OrtApi,
+    source: &OrtGraphSnapshot,
+    bindings: &GraphSidecars,
+    embed_literals: bool,
+) -> Option<Graph> {
     let mut graph = source.ir.clone();
-    // Treat source weights as opaque parameters. Folding cannot freeze an
-    // override, read a mapped expert bank or copy a model-sized initializer.
     let inputs = graph.inputs().iter().copied().collect::<HashSet<_>>();
     let mut weights = source
         .initializers
@@ -109,15 +131,15 @@ fn candidate(
         .collect::<Vec<_>>();
     weights.sort_unstable();
     for id in weights {
-        bindings.initializers.get(&id)?;
-        graph.add_input(id);
+        let data = bindings.initializers.get(&id)?;
+        match literal(data).filter(|_| embed_literals) {
+            Some(tensor) => graph.set_initializer(id, WeightRef::Inline(Arc::new(tensor))),
+            None => graph.add_input(id),
+        }
     }
     for (&id, metadata) in &source.nodes {
         let raw = *bindings.nodes.get(&id)?;
         let view = NodeView::new(api, raw);
-        if node_uses_float64(&view) {
-            return None;
-        }
         let mut node = graph.node_mut(id);
         let count = view.num_attributes()?;
         if count != 0 {
@@ -137,6 +159,92 @@ fn candidate(
         }
     }
     Some(graph)
+}
+
+/// A short fixed-width literal copied out of the borrowed source bytes.
+fn literal(data: &InitData) -> Option<TensorData> {
+    const MAX_ELEMENTS: usize = 64;
+    let dtype = DataType::from_onnx(data.dtype as i32)?;
+    let width = dtype.byte_size();
+    if width == 0 || data.count > MAX_ELEMENTS || (data.data.is_null() && data.count != 0) {
+        return None;
+    }
+    let dims = data
+        .shape
+        .iter()
+        .map(|&dim| usize::try_from(dim).ok())
+        .collect::<Option<Vec<_>>>()?;
+    if dims.iter().product::<usize>() != data.count {
+        return None;
+    }
+    let bytes = if data.count == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: capture bounds `data` to `count` elements of `dtype`, and the
+        // sidecars keep it alive for this call.
+        unsafe { std::slice::from_raw_parts(data.data.cast::<u8>(), data.count * width) }.to_vec()
+    };
+    Some(TensorData::from_raw(dtype, dims, bytes))
+}
+
+/// Run `lower` on a private copy of `source` at the current standard ONNX
+/// revision, which is the only one MLX lowers. The converted partition still
+/// takes the optional fusion path. Partitions with control flow or non-tensor
+/// values are not converted.
+pub(super) fn current<T>(
+    api: &ort::OrtApi,
+    source: &OrtGraphSnapshot,
+    bindings: &GraphSidecars,
+    lower: impl FnOnce(
+        &ort::OrtApi,
+        &OrtGraphSnapshot,
+        &GraphSidecars,
+        &nxrt_ep_ops::optimize::CurrentOpset<'_>,
+    ) -> Result<T, String>,
+) -> Result<T, String> {
+    let target = nxrt_ir::TARGET_ONNX_OPSET;
+    if !source.subgraphs.is_empty()
+        || source
+            .values
+            .values()
+            .any(|v| v.type_kind != ValueTypeKind::Tensor)
+    {
+        return Err(format!(
+            "MLX converts only flat tensor partitions to opset {target}; convert models with control flow or sequence values to opset {target} before loading"
+        ));
+    }
+    let graph = attributed(api, source, bindings, true).ok_or_else(|| {
+        format!("MLX could not read the attributes or weights of this partition to convert it to opset {target}")
+    })?;
+    let inputs = graph.inputs().to_vec();
+    let current =
+        nxrt_ep_ops::optimize::current_opset(&graph, "mlx").map_err(|error| error.to_string())?;
+    with_ort_graph(current.graph(), |local, raw| {
+        // SAFETY: with_ort_graph owns the live graph and matching API here.
+        let rewritten = unsafe { OrtGraphSnapshot::from_ort(local, raw) }?;
+        if !same_boundary(source, &inputs, &rewritten) {
+            return Err(format!(
+                "opset {target} conversion changed partition input or output metadata"
+            ));
+        }
+        // SAFETY: the only initializers in this projection are short literals.
+        let mut sidecars =
+            unsafe { GraphSidecars::capture(local, raw, &rewritten, &HashMap::new()) }?;
+        for (&id, data) in &bindings.initializers {
+            if graph.is_initializer(id) {
+                continue;
+            }
+            let name = &source.values[&id].name;
+            let Some(&slot) = rewritten.value_by_name.get(name) else {
+                continue;
+            };
+            if sidecars.initializers.insert(slot, data.clone()).is_some() {
+                return Err(format!("opset {target} conversion shadowed weight {name}"));
+            }
+        }
+        lower(local, &rewritten, &sidecars, &current)
+    })
+    .flatten()
 }
 
 fn copy_attributes(desc: NodeDesc, attrs: &mut HashMap<String, Attribute>) -> Option<()> {

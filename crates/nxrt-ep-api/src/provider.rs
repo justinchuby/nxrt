@@ -1634,8 +1634,9 @@ pub trait ExecutionProvider: Send + Sync {
     /// default preserves the source. The host always calls this with the
     /// provider's own private graph, even when optional optimization is
     /// disabled. Providers run their own passes here, respecting the source
-    /// boundary, and upgrade whatever they need in order to execute, so the
-    /// host never learns which operator versions they understand.
+    /// boundary. A provider converts whatever it needs in order to execute,
+    /// here or privately inside its claim and compile methods, so the host
+    /// never learns which operator versions it understands.
     /// `ctx` limits only optional rewrites such as fusion, folding and
     /// opportunistic upgrades, never a rewrite the provider requires. When
     /// `ctx.folding_only()` holds, optional work is limited to folding

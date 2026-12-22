@@ -1051,15 +1051,59 @@ fn region_defaults() -> onnx_std::canonical::Canonicalization {
     }
 }
 
-impl ExecutionProvider for DriftProvider {
-    fn optimize_graph(
-        &self,
-        graph: &mut nxrt_ir::Graph,
-        _: &nxrt_ir::graph_rewrite::PassContext,
-    ) -> nxrt_ir::graph_rewrite::Result<()> {
-        nxrt_ep_ops::optimize::require_current_opset(graph, self.name())
+impl DriftProvider {
+    /// Whole-partition admission for a partition already at the current
+    /// standard ONNX revision.
+    fn admits_current_partition(&self, graph: &nxrt_ir::Graph) -> bool {
+        let trace = std::env::var_os("NXRT_DRIFT_METAL_TIMING").is_some();
+        if !whole_partition_enabled() {
+            return false;
+        }
+        if !drift::graph::admits_source_on_backend(graph, || self.backend.supports_whole_graph()) {
+            if trace && graph.nodes().len() > 20 {
+                eprintln!(
+                    "drift-admits-whole-rejected stage=admits_source nodes={} detail={}",
+                    graph.nodes().len(),
+                    drift::graph::diagnose_source_rejection(graph)
+                );
+            }
+            return false;
+        }
+        if whole_partition_strict() {
+            return true;
+        }
+        if !self.backend.supports_whole_graph() {
+            if trace && graph.nodes().len() > 20 {
+                eprintln!(
+                    "drift-admits-whole-rejected stage=backend_supports_whole_graph nodes={}",
+                    graph.nodes().len()
+                );
+            }
+            return false;
+        }
+        if !drift::graph::admits_default_whole_partition(graph) {
+            if trace && graph.nodes().len() > 20 {
+                eprintln!(
+                    "drift-admits-whole-rejected stage=admits_default_whole_partition nodes={} detail={}",
+                    graph.nodes().len(),
+                    drift::graph::diagnose_default_rejection(graph)
+                );
+            }
+            return false;
+        }
+        true
     }
+}
 
+/// Whole-partition and tensor-body compilation implement only the current
+/// standard ONNX revision, so each private region is converted first.
+fn current_opset(graph: &nxrt_ir::Graph) -> Result<std::borrow::Cow<'_, nxrt_ir::Graph>> {
+    nxrt_ep_ops::optimize::current_opset(graph, "ml_drift")
+        .map(nxrt_ep_ops::optimize::CurrentOpset::into_graph)
+        .map_err(|e| EpError::KernelFailed(e.to_string()))
+}
+
+impl ExecutionProvider for DriftProvider {
     fn name(&self) -> &str {
         "ml_drift"
     }
@@ -1186,50 +1230,17 @@ impl ExecutionProvider for DriftProvider {
     }
 
     fn admits_whole_partition(&self, graph: &nxrt_ir::Graph) -> bool {
-        let trace = std::env::var_os("NXRT_DRIFT_METAL_TIMING").is_some();
-        if !whole_partition_enabled() {
-            return false;
-        }
-        if !drift::graph::admits_source_on_backend(graph, || self.backend.supports_whole_graph()) {
-            if trace && graph.nodes().len() > 20 {
-                eprintln!(
-                    "drift-admits-whole-rejected stage=admits_source nodes={} detail={}",
-                    graph.nodes().len(),
-                    drift::graph::diagnose_source_rejection(graph)
-                );
-            }
-            return false;
-        }
-        if whole_partition_strict() {
-            return true;
-        }
-        if !self.backend.supports_whole_graph() {
-            if trace && graph.nodes().len() > 20 {
-                eprintln!(
-                    "drift-admits-whole-rejected stage=backend_supports_whole_graph nodes={}",
-                    graph.nodes().len()
-                );
-            }
-            return false;
-        }
-        if !drift::graph::admits_default_whole_partition(graph) {
-            if trace && graph.nodes().len() > 20 {
-                eprintln!(
-                    "drift-admits-whole-rejected stage=admits_default_whole_partition nodes={} detail={}",
-                    graph.nodes().len(),
-                    drift::graph::diagnose_default_rejection(graph)
-                );
-            }
-            return false;
-        }
-        true
+        current_opset(graph).is_ok_and(|graph| self.admits_current_partition(&graph))
     }
 
     fn compile_claimed_partition(&self, graph: &nxrt_ir::Graph) -> Result<Option<Box<dyn Kernel>>> {
-        if !self.admits_whole_partition(graph) {
+        let Ok(graph) = current_opset(graph) else {
+            return Ok(None);
+        };
+        if !self.admits_current_partition(&graph) {
             return Ok(None);
         }
-        match self.prepare_graph(graph, None, GraphKernelScope::Unscoped) {
+        match self.prepare_graph(&graph, None, GraphKernelScope::Unscoped) {
             Ok(kernel) => Ok(Some(kernel)),
             Err(err) if whole_partition_strict() => Err(err),
             Err(err) => {
@@ -1254,6 +1265,7 @@ impl ExecutionProvider for DriftProvider {
             ));
         }
         let graph = request.isolate()?;
+        let graph = current_opset(&graph)?;
         self.prepare_graph(&graph, request.execution_resources, request.scope)
     }
 

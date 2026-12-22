@@ -140,27 +140,34 @@ pub(crate) unsafe fn get_capability(
             metadata.domain == "com.microsoft" && metadata.op_type == "MatMulNBits"
         });
 
+        let claim = |view: &NodeView| {
+            native_candidate_claim(native_q8_attention_graph, &view.op_type(), || {
+                crate::ops::shape::tile_payload_dtype(view).map(|_| ())
+            })
+            .map_or_else(|| claimable(view), |decision| decision.is_ok())
+        };
+        let legacy = |node_id: &nxrt_ir::NodeId| {
+            let metadata = &snapshot.nodes[node_id];
+            metadata.domain.is_empty()
+                && metadata.since_version != nxrt_ir::TARGET_ONNX_OPSET as i32
+        };
+        // MLX lowers only the current revision. Legacy nodes are judged on a
+        // private converted copy; the host still sees the source graph.
+        let current_claims = if !in_cf_body && node_order.iter().any(legacy) {
+            crate::plan_builder::current_opset_claims(api, graph, &snapshot, claim)
+        } else {
+            HashSet::new()
+        };
         let mut supported: Vec<bool> = node_order
             .iter()
             .map(|&node_id| {
                 if in_cf_body {
                     return false;
                 }
-                let metadata = &snapshot.nodes[&node_id];
-                if metadata.domain.is_empty()
-                    && metadata.since_version != nxrt_ir::TARGET_ONNX_OPSET as i32
-                {
-                    return false;
+                if legacy(&node_id) {
+                    return current_claims.contains(&node_id);
                 }
-                let view = NodeView::new(ort_api, raw_nodes_by_id[&node_id]);
-                if let Some(decision) =
-                    native_candidate_claim(native_q8_attention_graph, &view.op_type(), || {
-                        crate::ops::shape::tile_payload_dtype(&view).map(|_| ())
-                    })
-                {
-                    return decision.is_ok();
-                }
-                claimable(&view)
+                claim(&NodeView::new(ort_api, raw_nodes_by_id[&node_id]))
             })
             .collect();
         let float64: Vec<bool> = node_order

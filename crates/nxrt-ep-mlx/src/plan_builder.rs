@@ -71,9 +71,21 @@ pub(crate) unsafe fn build_plan(
             immutable_sources,
         )
     };
-    let nodes = match optimize::partition(api, &snapshot, &sidecars, lower) {
-        Some(nodes) => nodes,
-        None => lower(api, &snapshot, &sidecars)?,
+    let legacy = snapshot.nodes.values().any(|metadata| {
+        metadata.domain.is_empty() && metadata.since_version != nxrt_ir::TARGET_ONNX_OPSET as i32
+    });
+    let nodes = if legacy {
+        optimize::current(api, &snapshot, &sidecars, |api, graph, bindings, _| {
+            match optimize::partition(api, graph, bindings, lower) {
+                Some(nodes) => Ok(nodes),
+                None => lower(api, graph, bindings),
+            }
+        })?
+    } else {
+        match optimize::partition(api, &snapshot, &sidecars, lower) {
+            Some(nodes) => nodes,
+            None => lower(api, &snapshot, &sidecars)?,
+        }
     };
 
     let has_control_flow = any_control_flow(&nodes);
@@ -119,6 +131,47 @@ pub(crate) unsafe fn build_plan(
         raw_node_count,
         has_control_flow,
     })
+}
+
+/// Source nodes of `graph` that MLX can execute once a private copy is
+/// converted to the current standard ONNX revision. A node is claimed only
+/// when `claims` accepts every node converted from it.
+///
+/// # Safety
+/// `graph` is a live ORT graph described by `snapshot` for this call.
+pub(crate) unsafe fn current_opset_claims(
+    api: &ort::OrtApi,
+    graph: *const ort::OrtGraph,
+    snapshot: &OrtGraphSnapshot,
+    claims: impl Fn(&NodeView) -> bool,
+) -> HashSet<NodeId> {
+    let sidecars = match unsafe { GraphSidecars::capture(api, graph, snapshot, &HashMap::new()) } {
+        Ok(sidecars) => sidecars,
+        Err(reason) => {
+            log::debug!("MLX cannot read the graph to convert it: {reason}");
+            return HashSet::new();
+        }
+    };
+    optimize::current(
+        api,
+        snapshot,
+        &sidecars,
+        |local, rewritten, bindings, current| {
+            let claimed = bindings
+                .nodes
+                .iter()
+                .filter(|(_, raw)| claims(&NodeView::new(local, **raw)))
+                .filter_map(|(id, _)| {
+                    u32::try_from(rewritten.nodes[id].ort_node_id)
+                        .ok()
+                        .map(NodeId)
+                })
+                .collect::<Vec<_>>();
+            Ok(current.source_claims(claimed).into_iter().collect())
+        },
+    )
+    .inspect_err(|reason| log::debug!("MLX declined legacy ONNX nodes: {reason}"))
+    .unwrap_or_default()
 }
 
 fn fence_live_shape_values(plan: &mut Plan) {

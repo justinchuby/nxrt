@@ -126,19 +126,22 @@ moved basic folding into the same hook.
 | --- | --- |
 | Native CPU | Convert the standard domain to opset 29 unconditionally, then call `nxrt_ep_ops::optimize::standard` for per-domain conversion, folding and portable fusions. Refresh inferred facts through `GraphPipeline`. |
 | Native CUDA and AMD GPU | Call the `standard` helper and separately allow accelerator weight precomputation. CUDA fallback restores the pre-rewrite graph and runs the replacement provider’s own optimization code. |
-| Drift and ANE | Their in-process providers convert the standard domain to opset 29 in the hook through `nxrt_ep_ops::optimize::require_current_opset`. As plugins they follow the external plugin rule below. Match GGUF and projection patterns before applying literal attribute defaults to the private region. The Drift plugin checks the resulting executable partition against the original boundary. |
+| Drift, ANE and MLX | Receive the source graph like every other provider. Each converts a private copy to opset 29 with `nxrt_ep_ops::optimize::current_opset` inside its own claim and compile entry points and maps claims back to source nodes, so a decomposition is never split. Drift's per-node kernels still read the source opset. Match GGUF and projection patterns before applying literal attribute defaults to the private region. The Drift plugin checks the resulting executable partition against the original boundary. |
 | QNN and providers using the default hook | Keep source versions and topology for their own matching and compilation. A provider can still request custom passes. |
-| External plugin | No new C ABI dependency and no declared capability. The host probes the plugin's own claims. It adopts the converted candidate only when the plugin then claims strictly more of the source nodes and loses none; any plugin that reads every version keeps the source form. Preserve the existing composite contract for dedicated fallback boundary passes. Keep fallback compute fusions after plugin claims. Never inherit the fallback's native optimization passes. |
+| External plugin | No new C ABI dependency and no declared capability. The host hands every plugin the source graph and never converts on its behalf; a plugin that implements fewer versions converts privately, as Drift, ANE and MLX do. Preserve the existing composite contract for dedicated fallback boundary passes. Keep fallback compute fusions after plugin claims. Never inherit the fallback's native optimization passes. |
 | Ordered and heterogeneous placement | Give each ordered probe an independent source candidate. A provider that cannot prepare its candidate reports `OptimizerError::RequiredRewrite` and the probe moves to the next provider. Plan mixed placement in source IDs and prepare extracted partitions after assignment. Copy IR and domain imports into each scope. |
 
 `ExecutionProvider::optimize_graph` receives a private mutable graph and an
 IR pass context. The host calls it for every candidate at every optimization
 level. The default implementation leaves the graph unchanged.
 An EP that wants only version conversion can call
-`nxrt_ep_ops::optimize::upgrade(graph, ctx, self)`. An EP that implements
-only the current revision calls `nxrt_ep_ops::optimize::require_current_opset`
-instead, which ignores the caller's limits because the EP cannot execute
-without it. The optional `onnx-passes` feature in `nxrt-ep-ops` supplies the
+`nxrt_ep_ops::optimize::upgrade(graph, ctx, self)`. A per-node EP, whose
+nodes the host plans individually, that implements only the current revision
+calls `nxrt_ep_ops::optimize::require_current_opset` instead, which ignores
+the caller's limits because the EP cannot execute without it. An EP that
+compiles claimed regions converts a private copy inside `claim_graph`,
+`admits_whole_partition` or `compile_claimed_partition` with
+`nxrt_ep_ops::optimize::current_opset` and needs no hook. The optional `onnx-passes` feature in `nxrt-ep-ops` supplies the
 shared native helpers.
 
 For example, implement this method on a concrete Rust EP to use the same

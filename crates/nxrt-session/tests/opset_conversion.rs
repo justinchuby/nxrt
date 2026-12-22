@@ -3248,20 +3248,13 @@ fn required_conversion_checks_unselected_bodies_and_keeps_failure_atomic() {
     }
 }
 
-enum Behavior {
-    /// Claims a node only where the predicate holds, then probes the current version.
-    Probe(fn(&Graph, &Node) -> bool),
-    /// Cannot prepare any candidate.
-    Declines,
-}
-
+/// A provider that cannot prepare any candidate.
 struct OptimizingProvider {
     inner: ReluVersionProvider,
-    behavior: Behavior,
 }
 
 impl OptimizingProvider {
-    fn new(behavior: Behavior) -> Arc<Self> {
+    fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: ReluVersionProvider {
                 cpu: Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
@@ -3270,7 +3263,6 @@ impl OptimizingProvider {
                 max_opset: 29,
                 optimize: false,
             },
-            behavior,
         })
     }
 }
@@ -3278,35 +3270,14 @@ impl OptimizingProvider {
 impl nxrt_ep_api::ExecutionProvider for OptimizingProvider {
     fn optimize_graph(
         &self,
-        graph: &mut Graph,
-        ctx: &nxrt_ir::graph_rewrite::PassContext,
+        _: &mut Graph,
+        _: &nxrt_ir::graph_rewrite::PassContext,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
-        match self.behavior {
-            Behavior::Probe(_) => nxrt_ep_ops::optimize::upgrade_when_claims_grow(graph, ctx, self),
-            Behavior::Declines => {
-                return Err(nxrt_ir::graph_rewrite::OptimizerError::RequiredRewrite {
-                    provider: self.name().into(),
-                    requirement: "a graph this test provider can read".into(),
-                    source: "test provider declines every graph".into(),
-                });
-            }
-        }
-        Ok(())
-    }
-    fn claim_source_graph(
-        &self,
-        graph: &Graph,
-        _: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
-    ) -> nxrt_ep_api::Result<Vec<NodeId>> {
-        let Behavior::Probe(claims) = self.behavior else {
-            return Ok(Vec::new());
-        };
-        Ok(graph
-            .nodes()
-            .iter()
-            .filter(|(_, node)| claims(graph, node))
-            .map(|(id, _)| id)
-            .collect())
+        Err(nxrt_ir::graph_rewrite::OptimizerError::RequiredRewrite {
+            provider: self.name().into(),
+            requirement: "a graph this test provider can read".into(),
+            source: "test provider declines every graph".into(),
+        })
     }
     fn name(&self) -> &str {
         "optimizing-test"
@@ -3372,86 +3343,9 @@ impl nxrt_ep_api::ExecutionProvider for OptimizingProvider {
     }
 }
 
-fn reads_current_version_only(graph: &Graph, node: &Node) -> bool {
-    graph.effective_opset(node) == Some(29)
-}
-
-fn reads_every_version(_: &Graph, _: &Node) -> bool {
-    true
-}
-
-fn reads_legacy_versions_only(graph: &Graph, node: &Node) -> bool {
-    graph.effective_opset(node).is_some_and(|opset| opset < 29)
-}
-
-/// Like a plugin that declines an operand whose rank it cannot see.
-fn reads_current_version_with_known_ranks(graph: &Graph, node: &Node) -> bool {
-    graph.effective_opset(node) == Some(29)
-        && node.input_values().all(|input| {
-            graph
-                .try_value(input)
-                .is_some_and(|value| value.rank().is_some())
-        })
-}
-
-#[test]
-fn claim_probe_sees_inferred_ranks_on_converted_helpers() {
-    let mut graph = Graph::new();
-    graph.set_opset_import("", 11);
-    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 3, 4]));
-    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 3, 4]));
-    graph.add_input(x);
-    graph.add_output(y);
-    let mut softmax = Node::new(NodeId(0), "Softmax", vec![Some(x)], vec![y]);
-    softmax.attributes.insert("axis".into(), Attribute::Int(1));
-    graph.insert_node(softmax);
-
-    // Softmax-11 over axis 1 becomes Flatten, Softmax and Reshape, whose
-    // intermediate values only gain a rank from shape inference.
-    let session = InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .execution_provider(OptimizingProvider::new(Behavior::Probe(
-            reads_current_version_with_known_ranks,
-        )))
-        .build()
-        .unwrap();
-    assert_eq!(session.graph().opset_import(""), Some(29));
-}
-
-#[test]
-fn claim_probe_adopts_the_current_version_only_when_claims_grow() {
-    for (claims, want_opset) in [
-        (reads_current_version_only as fn(&Graph, &Node) -> bool, 29),
-        (reads_every_version, 11),
-        (reads_legacy_versions_only, 11),
-    ] {
-        // The probe is the provider's own requirement, so no caller limit applies.
-        for (level, policy) in [("all", "auto"), ("none", "none")] {
-            let provider = OptimizingProvider::new(Behavior::Probe(claims));
-            let mut session = InferenceSession::builder()
-                .model_graph(relu_graph(), Default::default())
-                .execution_provider(provider)
-                .option("optimization", level)
-                .option("opset_conversion", policy)
-                .build()
-                .unwrap();
-            assert_eq!(
-                session.graph().opset_import(""),
-                Some(want_opset),
-                "{level}/{policy}"
-            );
-            let x = Tensor::from_f32(&[2], &[-1.0, 2.0]).unwrap();
-            assert_eq!(
-                session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
-                &[0.0, 2.0]
-            );
-        }
-    }
-}
-
 #[test]
 fn required_rewrite_failure_declines_only_an_ordered_probe() {
-    let declined = || OptimizingProvider::new(Behavior::Declines);
+    let declined = || OptimizingProvider::new();
     let error = InferenceSession::builder()
         .model_graph(relu_graph(), Default::default())
         .execution_provider(declined())

@@ -5,7 +5,7 @@ MIL lowering and synchronous IOSurface execution on Apple Silicon macOS.
 No model format handling, session policy, or peer EP dependencies.
 Production dependencies flow down to ep-plugin, ep-api, ep-ops, ir and the ANE binding.
 
-Convert the standard domain to the current opset in the provider hook, then match that graph directly. Keep the host provider’s optimization passes out of ANE admission.
+Convert a private copy of each partition to the current standard opset with `nxrt_ep_ops::optimize::current_opset` inside admission and compilation, then match that graph directly. Keep the host provider’s optimization passes out of ANE admission.
 The in-process provider owns shape-specific ANE placement for packed projections,
 using the supplied host provider for its allocation domain and remaining work.
 Shared packed codecs belong to nxrt-quantization and memory contracts to nxrt-memory-api.

@@ -455,17 +455,6 @@ impl nxrt_ep_api::Kernel for TensorBodyKernel {
 }
 
 impl ExecutionProvider for PluginExecutionProvider {
-    // A plugin owns its operator versions. Probe whether it claims more of the
-    // graph at the current version, and otherwise keep the source form.
-    fn optimize_graph(
-        &self,
-        graph: &mut Graph,
-        ctx: &nxrt_ir::graph_rewrite::PassContext,
-    ) -> nxrt_ir::graph_rewrite::Result<()> {
-        nxrt_ep_ops::optimize::upgrade_when_claims_grow(graph, ctx, self);
-        Ok(())
-    }
-
     fn weight_delivery(&self, node: &Node, opset: u64) -> nxrt_ep_api::NodeWeightDelivery {
         if is_plugin_fused(node) {
             nxrt_ep_api::NodeWeightDelivery::Resident

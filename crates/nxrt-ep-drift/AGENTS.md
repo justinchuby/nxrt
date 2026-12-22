@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Match GGUF and projection patterns before `region_defaults` supplies literal ONNX attributes for region fusion. The in-process hook converts the standard domain to the current opset. Keep physical input/output counts because kernel selection can depend on arity.
+- Match GGUF and projection patterns before `region_defaults` supplies literal ONNX attributes for region fusion. Whole-partition admission and compilation and tensor-body compilation convert a private copy to the current standard opset with `nxrt_ep_ops::optimize::current_opset`. Keep physical input/output counts because kernel selection can depend on arity.
 - MLDrift-backed graph-compiling dynamic plugin EP (`metal` / `opencl` / `opengl_es` / `webgpu`) lowering claimed ONNX subgraphs to MLDrift executables.
 - Drift-owned ordinary Host backing shared with its control-flow and portable compact-row leaves.
 - The EP may select graph regions and rewrite, fuse, lower, or compile them in its claim/compile path rather than interpret them op by op. Reuse shared IR/optimizer mechanisms for common patterns; keep provider-specific optimizations out of the generic runtime.
