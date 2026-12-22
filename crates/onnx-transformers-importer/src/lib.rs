@@ -314,7 +314,10 @@ fn definition(
             .linear("lm_head", vocab, hidden, false)
             .context("tie_word_embeddings=false requires an independent lm_head.weight")?
     };
-    let output_norm = roles.norm(NORM, hidden)?;
+    let output_norm = match geometry.normalization {
+        config::Normalization::PreLayerWithoutAffine => NormalizationWeights::NonAffine,
+        _ => roles.norm(NORM, hidden)?,
+    };
     let mut layers = Vec::with_capacity(config.num_hidden_layers);
     for i in 0..config.num_hidden_layers {
         let path = |role: &str| format!("model.layers.{i}.{role}");
@@ -326,29 +329,35 @@ fn definition(
             config::QkNorm::PerHead => QueryKeyNorm::PerHeadRms {
                 query: roles.take(&key("self_attn.q_norm"), &[geometry.head_dim])?,
                 key: roles.take(&key("self_attn.k_norm"), &[geometry.head_dim])?,
-                epsilon: config.rms_norm_eps,
+                epsilon: geometry.epsilon,
             },
             config::QkNorm::FullProjection => QueryKeyNorm::FullRms {
                 query: roles.take(&key("self_attn.q_norm"), &[q])?,
                 key: roles.take(&key("self_attn.k_norm"), &[kv])?,
-                epsilon: config.rms_norm_eps,
+                epsilon: geometry.epsilon,
             },
         };
-        let (attention_norm, attention_post_norm, ffn_norm, ffn_post_norm) = if geometry.post_norm {
-            (
-                None,
-                Some(roles.norm(&key("post_attention_layernorm"), hidden)?),
-                None,
-                Some(roles.norm(&key("post_feedforward_layernorm"), hidden)?),
-            )
-        } else {
-            (
-                Some(roles.norm(&key("input_layernorm"), hidden)?),
-                None,
-                Some(roles.norm(&key("post_attention_layernorm"), hidden)?),
-                None,
-            )
-        };
+        let (attention_norm, attention_post_norm, ffn_norm, ffn_post_norm) =
+            match geometry.normalization {
+                config::Normalization::PostRms => (
+                    None,
+                    Some(roles.norm(&key("post_attention_layernorm"), hidden)?),
+                    None,
+                    Some(roles.norm(&key("post_feedforward_layernorm"), hidden)?),
+                ),
+                config::Normalization::PreRms => (
+                    Some(roles.norm(&key("input_layernorm"), hidden)?),
+                    None,
+                    Some(roles.norm(&key("post_attention_layernorm"), hidden)?),
+                    None,
+                ),
+                config::Normalization::PreLayerWithoutAffine => (
+                    Some(NormalizationWeights::NonAffine),
+                    None,
+                    Some(NormalizationWeights::NonAffine),
+                    None,
+                ),
+            };
         let feed_forward = if let Some(experts) = &geometry.experts {
             let gate_up = path("mlp.experts.gate_up_proj");
             let width = intermediate.checked_mul(2).context(
@@ -418,7 +427,7 @@ fn definition(
         layers.push(DenseLayerDefinition {
             residual: ResidualKind::Sequential,
             attention: AttentionDefinition::Causal(Box::new(CausalAttentionDefinition {
-                qkv_clip: None,
+                qkv_clip: geometry.qkv_clip,
                 norm: attention_norm,
                 post_norm: attention_post_norm,
                 qkv: QkvWeights::Separate {
@@ -458,7 +467,10 @@ fn definition(
     Ok(DenseDefinition {
         attention_softcap: None,
         final_softcap: None,
-        normalization: NormalizationKind::Rms,
+        normalization: match geometry.normalization {
+            config::Normalization::PreLayerWithoutAffine => NormalizationKind::Layer,
+            _ => NormalizationKind::Rms,
+        },
         embedding_gain: geometry.gains.embedding,
         residual_gain: geometry.gains.residual,
         logits_gain: geometry.gains.logits,
@@ -466,7 +478,7 @@ fn definition(
         hidden,
         max_sequence_length: config.max_position_embeddings,
         declared_input_vocab: Some(vocab),
-        epsilon: config.rms_norm_eps,
+        epsilon: geometry.epsilon,
         position: PositionEncoding::Rotary {
             base: geometry.rope_theta,
             scale: 1.,

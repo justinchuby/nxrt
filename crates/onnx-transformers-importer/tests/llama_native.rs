@@ -1320,6 +1320,77 @@ fn olmo2_normalizes_full_qk_projections_and_both_residual_branches() {
 }
 
 #[test]
+fn original_olmo_preserves_weightless_layer_norm_and_pre_rotary_clipping() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config();
+    config["model_type"] = json!("olmo");
+    config["architectures"] = json!(["OlmoForCausalLM"]);
+    config["clip_qkv"] = json!(0.22);
+    config["tie_word_embeddings"] = json!(true);
+    config.as_object_mut().unwrap().remove("rms_norm_eps");
+
+    let mut fixture = fixture();
+    fixture.rotary_split_half = true;
+    fixture.layer_norm = true;
+    fixture.non_affine_norm = true;
+    fixture.qkv_clip = Some(0.22);
+    fixture
+        .wire
+        .retain(|(name, ..)| !name.contains("norm") && name != "output.weight");
+    fixture
+        .weights
+        .retain(|name, _| !name.contains("norm") && name != "output.weight");
+    let tensors = hf_tensors(&fixture, false, "F32");
+    let windows = write_checkpoint(root.path(), &config, &tensors, false);
+    let admission = Arc::new(Admission::default());
+    let imported = import(root.path(), admission.clone());
+    assert_original(&imported, &tensors, &windows, &admission, 1, true);
+    let graph = imported.model.graph;
+    assert_eq!(graph.opset_import(""), Some(29));
+    assert!(
+        graph
+            .nodes()
+            .iter()
+            .all(|(_, node)| node.is_default_domain())
+    );
+    assert!(
+        imported
+            .weights
+            .named_initializer("model.norm.weight")
+            .is_none()
+    );
+    let mut wrong = fixture.clone();
+    wrong.qkv_clip_after_rotary_control = true;
+    let ids = [1, 3, 2, 5, 4];
+    let expected = fixture.reference(&ids, 1., 1);
+    let wrong = wrong.reference(&ids, 1., 1);
+    assert!(
+        expected["present.0.key"]
+            .iter()
+            .zip(&wrong["present.0.key"])
+            .any(|(a, b)| (a - b).abs() > 0.001),
+        "the fixture must detect clipping after RoPE",
+    );
+    for optimization in ["none", "all"] {
+        check_trace(
+            graph.clone(),
+            imported.weights.clone(),
+            optimization,
+            &fixture,
+            false,
+        );
+    }
+    let mut invalid = config.clone();
+    invalid["clip_qkv"] = json!(-0.2);
+    write_config(root.path(), &invalid);
+    reject(root.path(), "finite, nonnegative bound");
+    invalid = config;
+    invalid["rms_norm_eps"] = json!(1e-5);
+    write_config(root.path(), &invalid);
+    reject(root.path(), "uses non-affine LayerNorm");
+}
+
+#[test]
 fn rejects_unsupported_configuration_and_original_tensor_contracts() {
     let root = tempfile::tempdir().unwrap();
     let tensors = hf_tensors(&fixture(), true, "F32");
