@@ -343,7 +343,9 @@ fn definition(
                 },
                 output: roles.linear(&path("self_attn.o_proj"), hidden, q, geometry.output_bias)?,
                 query_key_norm,
-                mask: CausalMaskPolicy::AppendOrder { window: None },
+                mask: CausalMaskPolicy::AppendOrder {
+                    window: geometry.layer_windows[i],
+                },
                 query_heads: config.num_attention_heads,
                 kv_heads: geometry.kv_heads,
                 rotary_width: Some(geometry.head_dim),
