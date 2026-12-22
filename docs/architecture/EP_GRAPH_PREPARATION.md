@@ -132,10 +132,10 @@ moved basic folding into the same hook.
 | Ordered and heterogeneous placement | Give each ordered probe an independent source candidate. A provider that cannot prepare its candidate reports `OptimizerError::RequiredRewrite` and the probe moves to the next provider. Priority assignment stops probing at the first supporting EP. Group assigned source nodes into convex partitions without rechecking EP eligibility. The selected partitions must cover each source node exactly once; their membership determines node ownership. Prepare each extracted partition with its IR, domain imports and ordered ports intact. |
 
 The configured CUDA Device plugin can privately lower a closed tensor
-region before leaf admission. Ranked symbolic ports are supported when output
-symbols are bound by inputs and the region uses metadata-shaped leaf kernels.
-Discovery and compile check the same boundary and
-run the lowered kernels through the existing partition runner. The provider
+region before leaf admission. Ranked symbolic ports require caller-supplied
+extents, input-bound output symbols, and leaf kernels whose output shapes do
+not require tensor payloads. Discovery and compile check the same boundary
+and run the lowered kernels through the existing partition runner. The provider
 retains unchanged immutable source initializers and seals them together with
 conversion-introduced literals at compile time. Neither becomes a caller port.
 
