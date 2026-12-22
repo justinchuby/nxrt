@@ -633,25 +633,6 @@ impl HipDevice {
             return Ok(());
         }
 
-        /// The ranges must be live, disjoint Device buffers on this HIP stream
-        /// until the caller establishes completion, even if enqueue fails.
-        pub(crate) unsafe fn enqueue_device_copy(
-            &self,
-            src: *const c_void,
-            dst: Handle,
-            bytes: usize,
-        ) -> Result<()> {
-            if bytes == 0 {
-                return Ok(());
-            }
-            let _guard = self.select()?;
-            // SAFETY: the caller keeps the checked device ranges live until completion.
-            let status = unsafe {
-                (self.api.memcpy_async)(dst, src, bytes, CopyKind::DeviceToDevice, self.stream())
-            };
-            self.api
-                .check(status, "HIP region device-to-device copy", self.ordinal)
-        }
         let _guard = self.select().map_err(CopyFailure::Settled)?;
         let status = unsafe { (self.api.memcpy_async)(dst, src, bytes, kind, self.stream()) };
         let enqueue = self.api.check(status, "hipMemcpyAsync", self.ordinal);
@@ -664,6 +645,26 @@ impl HipDevice {
                 }
             })),
         }
+    }
+
+    /// The ranges must be live, disjoint Device buffers on this HIP stream
+    /// until the caller establishes completion, even if enqueue fails.
+    pub(crate) unsafe fn enqueue_device_copy(
+        &self,
+        src: *const c_void,
+        dst: Handle,
+        bytes: usize,
+    ) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let _guard = self.select()?;
+        // SAFETY: the caller keeps the checked device ranges live until completion.
+        let status = unsafe {
+            (self.api.memcpy_async)(dst, src, bytes, CopyKind::DeviceToDevice, self.stream())
+        };
+        self.api
+            .check(status, "HIP region device-to-device copy", self.ordinal)
     }
 
     pub(crate) fn synchronize_selected(&self) -> Result<()> {

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{ffi::c_void, sync::Arc};
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use nxrt_ir::{DataType, DeviceId, Dim, Graph, Node, TensorData, ValueId, WeightRef};
@@ -146,50 +146,12 @@ impl Kernel for Unsqueeze {
             ));
         }
 
-        #[cfg(test)]
-        mod tests {
-            use super::*;
-            use nxrt_ir::{NodeId, static_shape};
-
-            #[test]
-            fn axes_proof_rejects_replaced_storage_and_wrong_output_shape() {
-                let mut graph = Graph::new();
-                let input = graph.create_value(DataType::Float32, static_shape([2]));
-                let axes = graph.create_value(DataType::Int64, static_shape([1]));
-                let output = graph.create_value(DataType::Float32, static_shape([1, 2]));
-                let initializer = || {
-                    WeightRef::Inline(Arc::new(TensorData::from_raw(
-                        DataType::Int64,
-                        vec![1],
-                        0_i64.to_le_bytes().to_vec(),
-                    )))
-                };
-                graph.set_initializer(axes, initializer());
-                let node = graph.insert_node(Node::new(
-                    NodeId(0),
-                    "Unsqueeze",
-                    vec![Some(input), Some(axes)],
-                    vec![output],
-                ));
-                let proof = AxesProof::from_graph(&graph, graph.node(node)).unwrap();
-                graph.set_initializer(axes, initializer());
-                assert!(
-                    proof
-                        .check(&graph, graph.node(node))
-                        .unwrap_err()
-                        .to_string()
-                        .contains("storage changed")
-                );
-                graph.value_mut(output).set_shape(static_shape([2, 1]));
-                assert!(AxesProof::from_graph(&graph, graph.node(node)).is_err());
-            }
-        }
         data.validate()?;
         axes.validate()?;
         output.validate()?;
         let bytes = data.byte_size();
-        let src = data.data_ptr();
-        let dst = output.data_ptr_mut();
+        let src = data.data_ptr::<c_void>();
+        let dst = output.data_ptr_mut::<c_void>();
         if overlaps(src.addr(), bytes, dst.addr(), bytes) {
             return Err(invalid("bind disjoint data and output buffers"));
         }
@@ -200,5 +162,44 @@ impl Kernel for Unsqueeze {
 
     fn uses_workspace(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ir::{NodeId, static_shape};
+
+    #[test]
+    fn axes_proof_rejects_replaced_storage_and_wrong_output_shape() {
+        let mut graph = Graph::new();
+        let input = graph.create_value(DataType::Float32, static_shape([2]));
+        let axes = graph.create_value(DataType::Int64, static_shape([1]));
+        let output = graph.create_value(DataType::Float32, static_shape([1, 2]));
+        let initializer = || {
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![1],
+                0_i64.to_le_bytes().to_vec(),
+            )))
+        };
+        graph.set_initializer(axes, initializer());
+        let node = graph.insert_node(Node::new(
+            NodeId(0),
+            "Unsqueeze",
+            vec![Some(input), Some(axes)],
+            vec![output],
+        ));
+        let proof = AxesProof::from_graph(&graph, graph.node(node)).unwrap();
+        graph.set_initializer(axes, initializer());
+        assert!(
+            proof
+                .check(&graph, graph.node(node))
+                .unwrap_err()
+                .to_string()
+                .contains("storage changed")
+        );
+        graph.value_mut(output).set_shape(static_shape([2, 1]));
+        assert!(AxesProof::from_graph(&graph, graph.node(node)).is_err());
     }
 }
