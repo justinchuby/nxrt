@@ -398,6 +398,7 @@ pub enum RotaryFactors {
         long: String,
         original_context: std::num::NonZeroUsize,
     },
+    WavelengthRamp(WavelengthRamp),
     /// YaRN per-frequency interpolation/extrapolation ramp (`llama.cpp` `ggml_rope_yarn`).
     #[doc(hidden)]
     Yarn {
@@ -409,9 +410,52 @@ pub enum RotaryFactors {
 impl RotaryFactors {
     pub fn source_keys(&self) -> Vec<&str> {
         match self {
-            Self::None | Self::Yarn { .. } => vec![],
+            Self::None | Self::Yarn { .. } | Self::WavelengthRamp(_) => vec![],
             Self::Static { source } => vec![source],
             Self::ContextSelected { short, long, .. } => vec![short, long],
+        }
+        /// Smoothly transition from stretched low frequencies to unchanged high frequencies.
+        #[derive(Clone, Copy, Debug)]
+        pub struct WavelengthRamp {
+            original_context: std::num::NonZeroUsize,
+            low: f64,
+            high: f64,
+            stretch: f64,
+        }
+
+        impl WavelengthRamp {
+            pub fn new(
+                original_context: std::num::NonZeroUsize,
+                low: f64,
+                high: f64,
+                stretch: f64,
+            ) -> Result<Self> {
+                require(
+                    "rotary wavelength ramp",
+                    low.is_finite()
+                        && high.is_finite()
+                        && stretch.is_finite()
+                        && low > 0.
+                        && high > low
+                        && stretch >= 1.,
+                    &format!(
+                        "low={low}, high={high}, stretch={stretch}; require finite coefficients with 0 < low < high and stretch >= 1"
+                    ),
+                )?;
+                Ok(Self {
+                    original_context,
+                    low,
+                    high,
+                    stretch,
+                })
+            }
+
+            fn apply(self, frequency: f64) -> f64 {
+                let rotations =
+                    frequency * (self.original_context.get() as f64 / std::f64::consts::TAU);
+                let blend = ((rotations - self.low) / (self.high - self.low)).clamp(0., 1.);
+                frequency * (blend + (1. - blend) / self.stretch)
+            }
         }
     }
 }
@@ -1792,6 +1836,31 @@ impl Rotary {
         factors: Option<Parameter>,
         cos_sin_scale: f32,
     ) -> Result<Self> {
+        Self::with_frequency_map(width, base, scale, layout, factors, cos_sin_scale, |f| f)
+    }
+
+    pub(crate) fn new_wavelength_ramp(
+        width: usize,
+        base: f64,
+        scale: f32,
+        layout: RotaryLayout,
+        ramp: WavelengthRamp,
+        cos_sin_scale: f32,
+    ) -> Result<Self> {
+        Self::with_frequency_map(width, base, scale, layout, None, cos_sin_scale, |f| {
+            ramp.apply(f)
+        })
+    }
+
+    fn with_frequency_map(
+        width: usize,
+        base: f64,
+        scale: f32,
+        layout: RotaryLayout,
+        factors: Option<Parameter>,
+        cos_sin_scale: f32,
+        map: impl Fn(f64) -> f64,
+    ) -> Result<Self> {
         if !(width > 0
             && width.is_multiple_of(2)
             && i64::try_from(width).is_ok()
@@ -1831,10 +1900,10 @@ impl Rotary {
                     format!("allocate bounded numeric scratch: {e}"),
                 )
             })?;
-        frequencies.extend(
-            (0..width / 2)
-                .flat_map(|f| (base.powf(-2. * f as f64 / width as f64) as f32).to_le_bytes()),
-        );
+        frequencies
+            .extend((0..width / 2).flat_map(|f| {
+                (map(base.powf(-2. * f as f64 / width as f64)) as f32).to_le_bytes()
+            }));
         Ok(Self {
             frequencies: TensorData::from_raw(DataType::Float32, vec![width / 2], frequencies),
             factors,
@@ -2592,6 +2661,7 @@ struct RotarySpec {
 enum RotaryFactorParameters {
     None,
     Static(Parameter),
+    WavelengthRamp(WavelengthRamp),
     ContextSelected {
         short: Parameter,
         long: Parameter,
@@ -2622,6 +2692,16 @@ impl RotarySpec {
         let selected = match &self.factors {
             RotaryFactorParameters::None => None,
             RotaryFactorParameters::Static(source) => Some(source.clone()),
+            RotaryFactorParameters::WavelengthRamp(ramp) => {
+                return Rotary::new_wavelength_ramp(
+                    self.width,
+                    self.base,
+                    self.scale,
+                    self.layout,
+                    *ramp,
+                    self.cos_sin_scale,
+                );
+            }
             RotaryFactorParameters::ContextSelected {
                 short,
                 long,
@@ -3206,7 +3286,9 @@ impl DenseDecoder {
                 && let Some(rotary) = &causal.rotary
             {
                 match &rotary.factors {
-                    RotaryFactorParameters::None | RotaryFactorParameters::Yarn { .. } => {}
+                    RotaryFactorParameters::None
+                    | RotaryFactorParameters::Yarn { .. }
+                    | RotaryFactorParameters::WavelengthRamp(_) => {}
                     RotaryFactorParameters::Static(source) => bindings.push(source.binding()),
                     RotaryFactorParameters::ContextSelected { short, long, .. } => {
                         bindings.push(short.binding());
@@ -3284,6 +3366,9 @@ impl DenseDecoder {
                             } else {
                                 let f = match factors {
                                     RotaryFactors::None => RotaryFactorParameters::None,
+                                    RotaryFactors::WavelengthRamp(ramp) => {
+                                        RotaryFactorParameters::WavelengthRamp(*ramp)
+                                    }
                                     RotaryFactors::Static { source } => {
                                         RotaryFactorParameters::Static(parameter(&c, source)?)
                                     }

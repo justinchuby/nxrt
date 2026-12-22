@@ -722,6 +722,15 @@ impl NonCausalEncoder {
                             } else {
                                 let rotary = if let Some(y) = yarn {
                                     Rotary::new_yarn(*rotary_width, *base, *scale, *y, *layout)?
+                                } else if let RotaryFactors::WavelengthRamp(ramp) = factors {
+                                    Rotary::new_wavelength_ramp(
+                                        *rotary_width,
+                                        *base,
+                                        *scale,
+                                        *layout,
+                                        *ramp,
+                                        *cos_sin_scale,
+                                    )?
                                 } else {
                                     let f_param = match factors {
                                         RotaryFactors::Static { source } => {

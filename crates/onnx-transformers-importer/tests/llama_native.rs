@@ -1553,6 +1553,82 @@ fn stablelm_matches_partial_rope_and_affine_sequential_and_parallel_residuals() 
 }
 
 #[test]
+fn llama3_rotary_scales_low_and_middle_bands_in_both_source_schemas() {
+    let mut fixture = fixture();
+    fixture.rotary_split_half = true;
+    let context = 256.;
+    let stretch = 8.;
+    let low = 1.;
+    let high = 4.;
+    let wavelengths = (0..HEAD / 2)
+        .map(|pair| std::f32::consts::TAU * 10000f32.powf(2. * pair as f32 / HEAD as f32))
+        .collect::<Vec<_>>();
+    let divisors = wavelengths
+        .into_iter()
+        .map(|wavelength| {
+            if wavelength < context / high {
+                1.
+            } else if wavelength > context / low {
+                stretch
+            } else {
+                let unchanged = (context / wavelength - low) / (high - low);
+                (unchanged + (1. - unchanged) / stretch).recip()
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!((divisors[0], divisors[2]), (1., 8.));
+    assert!((1. ..8.).contains(&divisors[1]));
+    fixture.rotary_frequency_factors = Some(divisors);
+
+    let tensors = hf_tensors(&fixture, false, "F32");
+    for field in ["rope_scaling", "rope_parameters"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = config();
+        cfg["max_position_embeddings"] = json!(1024);
+        cfg[field] = json!({
+            "rope_type": "llama3", "factor": stretch, "low_freq_factor": low,
+            "high_freq_factor": high, "original_max_position_embeddings": context as usize
+        });
+        if field == "rope_parameters" {
+            cfg.as_object_mut().unwrap().remove("rope_theta");
+            cfg[field]["rope_theta"] = json!(10000.);
+        }
+        let windows = write_checkpoint(root.path(), &cfg, &tensors, false);
+        let admission = Arc::new(Admission::default());
+        let imported = import_checkpoint(
+            root.path(),
+            admission.clone(),
+            ImportOptions {
+                context_limit: std::num::NonZeroUsize::new(16),
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap_or_else(|error| panic!("{error:#}"));
+        assert_original(&imported, &tensors, &windows, &admission, 1, false);
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        cfg[field]["high_freq_factor"] = json!(0.5);
+        write_config(root.path(), &cfg);
+        reject(root.path(), "0 < low < high");
+    }
+}
+
+#[test]
 fn rejects_unsupported_configuration_and_original_tensor_contracts() {
     let root = tempfile::tempdir().unwrap();
     let tensors = hf_tensors(&fixture(), true, "F32");

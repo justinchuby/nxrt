@@ -1,6 +1,8 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
+use nxrt_mobius::models::dense::{RotaryFactors, WavelengthRamp};
 use serde::{Deserialize, Deserializer, de::IgnoredAny};
+use std::num::NonZeroUsize;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Architecture {
@@ -70,7 +72,7 @@ pub(crate) struct Config {
     clip_qkv: Option<f32>,
     rope_theta: Option<f64>,
     rope_parameters: Option<RopeParameters>,
-    rope_scaling: Option<IgnoredAny>,
+    rope_scaling: Option<RopeParameters>,
     partial_rotary_factor: Option<f64>,
     attention_bias: Option<bool>,
     use_qkv_bias: Option<bool>,
@@ -129,9 +131,14 @@ fn present_window<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Option<u
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RopeParameters {
+    #[serde(alias = "type")]
     rope_type: String,
-    rope_theta: f64,
+    rope_theta: Option<f64>,
     partial_rotary_factor: Option<f64>,
+    factor: Option<f64>,
+    low_freq_factor: Option<f64>,
+    high_freq_factor: Option<f64>,
+    original_max_position_embeddings: Option<NonZeroUsize>,
 }
 
 pub(crate) struct Geometry {
@@ -141,6 +148,7 @@ pub(crate) struct Geometry {
     pub kv_width: usize,
     pub rope_theta: f64,
     pub rotary_width: usize,
+    pub rotary_factors: RotaryFactors,
     pub qkv_bias: bool,
     pub output_bias: bool,
     pub qk_norm: QkNorm,
@@ -183,6 +191,55 @@ pub(crate) struct Gains {
 }
 
 impl Config {
+    fn rotary_factors(&self, architecture: Architecture) -> Result<RotaryFactors> {
+        let (field, params) = match (&self.rope_parameters, &self.rope_scaling) {
+            (Some(_), Some(_)) => anyhow::bail!(
+                "config declares both rope_parameters and rope_scaling; keep one original rotary declaration"
+            ),
+            (Some(params), None) => ("rope_parameters", params),
+            (None, Some(params)) => ("rope_scaling", params),
+            (None, None) => return Ok(RotaryFactors::None),
+        };
+        match params.rope_type.as_str() {
+            "default" if field == "rope_parameters" => {
+                ensure!(
+                    params.factor.is_none()
+                        && params.low_freq_factor.is_none()
+                        && params.high_freq_factor.is_none()
+                        && params.original_max_position_embeddings.is_none(),
+                    "{field}.rope_type='default' cannot use scaling fields; restore the original rotary declaration"
+                );
+                Ok(RotaryFactors::None)
+            }
+            "llama3" if matches!(architecture, Architecture::Llama) => {
+                let context = params.original_max_position_embeddings.with_context(|| {
+                    format!("{field}.original_max_position_embeddings is required for llama3 RoPE; declare the original pretraining context")
+                })?;
+                ensure!(
+                    context.get() <= self.max_position_embeddings,
+                    "{field}.original_max_position_embeddings={context} exceeds max_position_embeddings={}; restore the original context lengths",
+                    self.max_position_embeddings
+                );
+                let required = |value: Option<f64>, name| {
+                    value.with_context(|| format!("{field}.{name} is required for llama3 RoPE; restore the original frequency scaling parameters"))
+                };
+                Ok(RotaryFactors::WavelengthRamp(
+                    WavelengthRamp::new(
+                        context,
+                        required(params.low_freq_factor, "low_freq_factor")?,
+                        required(params.high_freq_factor, "high_freq_factor")?,
+                        required(params.factor, "factor")?,
+                    )
+                    .with_context(|| format!("resolve {field} for llama3 RoPE"))?,
+                ))
+            }
+            rope_type => anyhow::bail!(
+                "{field}.rope_type={rope_type:?} is unsupported for {}; use admitted default or Llama 3 RoPE parameters",
+                architecture.class()
+            ),
+        }
+    }
+
     fn layer_experts(&self, architecture: Architecture) -> Result<Vec<Option<Experts>>> {
         let class = architecture.class();
         let qwen_fields = self.num_experts.is_some()
@@ -485,10 +542,7 @@ impl Config {
             "pretraining_tp {:?} is unsupported; supply a checkpoint declaring unsplit dense projections (pretraining_tp=1)",
             self.pretraining_tp
         );
-        ensure!(
-            self.rope_scaling.is_none(),
-            "rope_scaling is unsupported; supply a {class} checkpoint with unscaled rotary embeddings"
-        );
+        let rotary_factors = self.rotary_factors(architecture)?;
         let (normalization, epsilon) = if matches!(architecture, Architecture::Olmo) {
             ensure!(
                 self.rms_norm_eps.is_none(),
@@ -573,24 +627,17 @@ impl Config {
             head_dim > 0 && head_dim.is_multiple_of(2),
             "head_dim={head_dim} must be positive and even for this rotary decoder; restore the checkpoint's head_dim"
         );
-        let rotary = self.rope_parameters.as_ref();
-        if let Some(rope) = rotary {
+        let rotary = self.rope_parameters.as_ref().or(self.rope_scaling.as_ref());
+        let nested_theta = rotary.and_then(|rope| rope.rope_theta);
+        if let Some(theta) = nested_theta {
             ensure!(
-                rope.rope_type == "default",
-                "rope_parameters.rope_type={:?} is unsupported; use unscaled 'default' RoPE",
-                rope.rope_type
-            );
-            ensure!(
-                self.rope_theta.is_none_or(|theta| theta == rope.rope_theta),
+                self.rope_theta.is_none_or(|top| top == theta),
                 "rope_theta={:?} disagrees with rope_parameters.rope_theta={}; provide consistent source configuration",
                 self.rope_theta,
-                rope.rope_theta
+                theta
             );
         }
-        let rope_theta = rotary
-            .map(|rope| rope.rope_theta)
-            .or(self.rope_theta)
-            .unwrap_or(10000.);
+        let rope_theta = nested_theta.or(self.rope_theta).unwrap_or(10000.);
         ensure!(
             rope_theta.is_finite() && rope_theta >= 1.,
             "rope_theta={rope_theta} must be finite and at least 1 for unscaled RoPE; restore the checkpoint's original base"
@@ -636,6 +683,7 @@ impl Config {
             kv_width: width(kv_heads)?,
             rope_theta,
             rotary_width,
+            rotary_factors,
             qkv_bias,
             output_bias,
             qk_norm,

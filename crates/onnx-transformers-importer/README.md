@@ -20,7 +20,7 @@ let weights = imported.weights; // Keep with the graph; owns the original byte w
 ```
 
 These profiles require a SiLU-gated MLP, causal attention
-(including GQA), and unscaled split-half RoPE. Llama and Mistral
+(including GQA), and split-half RoPE. Llama and Mistral
 attention are bias-free. Qwen2 retains its Q/K/V biases; Qwen3 requires an explicit `head_dim`,
 retains the declared attention biases, and normalizes Q and K per head before RoPE.
 Mistral requires an explicit `sliding_window`: a positive width for all layers
@@ -43,6 +43,9 @@ Q/K/V clipping before RoPE.
 StableLM retains affine LayerNorm, optional Q/K/V biases, partial RoPE, and
 the declared sequential or shared-normalization parallel residual. Its
 optional individual per-head Q/K LayerNorm weights are not admitted yet.
+Llama `llama3` RoPE (as used in Llama 3.1/3.2) is accepted in either
+`rope_scaling` or `rope_parameters`. The exporter derives the three frequency
+bands from the source configuration, independently of any runtime context cap.
 Projections retain Transformers' `[output, input]` rows even for square matrices;
 GGUF's adjacent-pair Q/K basis is not used. The model uses the same Mobius dense
 decoder as GGUF. It has `input_ids`, `position_ids` and append-only logical K/V
@@ -59,5 +62,6 @@ an explicit `lm_head.weight` is only accepted if its stored bytes are identical.
 Untied checkpoints require the head as an independent key.
 
 Unsupported config or tensor fields fail closed. This frontend does not fetch
-from the Hub, run custom model code, load tokenizers, or support scaled RoPE,
-quantization, adapters, multimodal variants, or unlisted architectures.
+from the Hub, run custom model code, load tokenizers, or support other RoPE
+scaling profiles, quantization, adapters, multimodal variants, or unlisted
+architectures.
