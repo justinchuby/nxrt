@@ -414,49 +414,48 @@ impl RotaryFactors {
             Self::Static { source } => vec![source],
             Self::ContextSelected { short, long, .. } => vec![short, long],
         }
-        /// Smoothly transition from stretched low frequencies to unchanged high frequencies.
-        #[derive(Clone, Copy, Debug)]
-        pub struct WavelengthRamp {
-            original_context: std::num::NonZeroUsize,
-            low: f64,
-            high: f64,
-            stretch: f64,
-        }
+    }
+}
+/// Smoothly transition from stretched low frequencies to unchanged high frequencies.
+#[derive(Clone, Copy, Debug)]
+pub struct WavelengthRamp {
+    original_context: std::num::NonZeroUsize,
+    low: f64,
+    high: f64,
+    stretch: f64,
+}
 
-        impl WavelengthRamp {
-            pub fn new(
-                original_context: std::num::NonZeroUsize,
-                low: f64,
-                high: f64,
-                stretch: f64,
-            ) -> Result<Self> {
-                require(
-                    "rotary wavelength ramp",
-                    low.is_finite()
-                        && high.is_finite()
-                        && stretch.is_finite()
-                        && low > 0.
-                        && high > low
-                        && stretch >= 1.,
-                    &format!(
-                        "low={low}, high={high}, stretch={stretch}; require finite coefficients with 0 < low < high and stretch >= 1"
-                    ),
-                )?;
-                Ok(Self {
-                    original_context,
-                    low,
-                    high,
-                    stretch,
-                })
-            }
+impl WavelengthRamp {
+    pub fn new(
+        original_context: std::num::NonZeroUsize,
+        low: f64,
+        high: f64,
+        stretch: f64,
+    ) -> Result<Self> {
+        require(
+            "rotary wavelength ramp",
+            low.is_finite()
+                && high.is_finite()
+                && stretch.is_finite()
+                && low > 0.
+                && high > low
+                && stretch >= 1.,
+            &format!(
+                "low={low}, high={high}, stretch={stretch}; require finite coefficients with 0 < low < high and stretch >= 1"
+            ),
+        )?;
+        Ok(Self {
+            original_context,
+            low,
+            high,
+            stretch,
+        })
+    }
 
-            fn apply(self, frequency: f64) -> f64 {
-                let rotations =
-                    frequency * (self.original_context.get() as f64 / std::f64::consts::TAU);
-                let blend = ((rotations - self.low) / (self.high - self.low)).clamp(0., 1.);
-                frequency * (blend + (1. - blend) / self.stretch)
-            }
-        }
+    fn apply(self, frequency: f64) -> f64 {
+        let rotations = frequency * (self.original_context.get() as f64 / std::f64::consts::TAU);
+        let blend = ((rotations - self.low) / (self.high - self.low)).clamp(0., 1.);
+        frequency * (blend + (1. - blend) / self.stretch)
     }
 }
 #[derive(Clone, Debug)]
