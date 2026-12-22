@@ -3,7 +3,7 @@
 Build a portable ONNX opset-29 decoder from a **local** Transformers
 `Exaone4ForCausalLM`, `GraniteForCausalLM`, `LlamaForCausalLM`, `MistralForCausalLM`, `MixtralForCausalLM`,
 `OlmoForCausalLM`, `Olmo2ForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
-`Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`, or `StableLmForCausalLM`
+`Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`, `SmolLM3ForCausalLM`, or `StableLmForCausalLM`
 checkpoint. Supply `config.json` and exactly one of
 `model.safetensors` or `model.safetensors.index.json` with its original shards.
 The loader confines and retains each immutable source file and validates every
@@ -50,6 +50,9 @@ EXAONE 4 also accepts `llama3` RoPE and keeps its per-head Q/K and branch-output
 RMSNorms. For hybrid attention, declare `sliding_window` and explicit
 `layer_types`; the local layers rotate, and the global layers do not. With
 `sliding_window: null`, all layers use full attention with RoPE.
+SmolLM3 uses `no_rope_layers` (`0` skips RoPE, `1` enables it) or
+`no_rope_layer_interval`. If no explicit `layer_types` are supplied, an
+enabled sliding window applies only to its NoPE layers.
 Projections retain Transformers' `[output, input]` rows even for square matrices;
 GGUF's adjacent-pair Q/K basis is not used. The model uses the same Mobius dense
 decoder as GGUF. It has `input_ids`, `position_ids` and append-only logical K/V

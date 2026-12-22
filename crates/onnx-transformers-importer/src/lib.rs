@@ -323,7 +323,7 @@ fn definition(
     let vocab = config.vocab_size;
     let intermediate = config.intermediate_size;
     let embedding = roles.take(EMBEDDING, &[vocab, hidden])?;
-    let output = if config.tie_word_embeddings {
+    let output = if geometry.tied_head {
         if roles.source.contains_key(HEAD) {
             roles.take(HEAD, &[vocab, hidden])?;
             ensure!(

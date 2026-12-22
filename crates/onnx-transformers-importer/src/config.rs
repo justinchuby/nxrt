@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer, de::IgnoredAny};
 
 pub(crate) use attention::{AttentionBias, QkNorm, WindowPolicy};
 pub(crate) use normalization::{Gains, Normalization};
-pub(crate) use rotary::RopePolicy;
+pub(crate) use rotary::{RopeLayers, RopePolicy};
 pub(crate) use routing::{ExpertPolicy, Experts};
 
 /// Shared causal checkpoint schema. The selected profile rejects fields that
@@ -39,6 +39,8 @@ pub(crate) struct Config {
     rope_parameters: Option<RopeParameters>,
     rope_scaling: Option<RopeParameters>,
     partial_rotary_factor: Option<f64>,
+    no_rope_layers: Option<Vec<u8>>,
+    no_rope_layer_interval: Option<usize>,
     attention_bias: Option<bool>,
     use_qkv_bias: Option<bool>,
     use_parallel_residual: Option<bool>,
@@ -65,8 +67,7 @@ pub(crate) struct Config {
     router_jitter_noise: Option<f32>,
     #[serde(default)]
     mlp_bias: bool,
-    #[serde(default)]
-    pub tie_word_embeddings: bool,
+    tie_word_embeddings: Option<bool>,
     pretraining_tp: Option<usize>,
     torch_dtype: Option<String>,
     dtype: Option<String>,
@@ -110,6 +111,7 @@ pub(crate) struct Geometry {
     pub qkv_clip: Option<f32>,
     pub parallel_residual: bool,
     pub mlp_bias: bool,
+    pub tied_head: bool,
     pub layer_windows: Vec<Option<usize>>,
     pub layers_without_rotary: Vec<usize>,
     pub gains: Gains,
@@ -149,8 +151,9 @@ impl Config {
             !self.mlp_bias || profile.mlp_bias,
             "mlp_bias=true is unsupported; supply a bias-free {class} MLP checkpoint"
         );
+        let tp = self.pretraining_tp.unwrap_or(1);
         ensure!(
-            self.pretraining_tp.unwrap_or(1) == 1,
+            tp == 1 || (profile.pretraining_tp_is_metadata && tp > 0),
             "pretraining_tp {:?} is unsupported; supply a checkpoint declaring unsplit dense projections (pretraining_tp=1)",
             self.pretraining_tp
         );
@@ -214,7 +217,8 @@ impl Config {
             self.hidden_size
         );
         let (rope_theta, rotary_width, rotary_factors) = self.rotary(profile, head_dim)?;
-        let windows = self.attention_windows(profile)?;
+        let no_rope = self.layers_without_rotary(profile)?;
+        let windows = self.attention_windows(profile, no_rope)?;
         Ok(Geometry {
             kv_heads,
             head_dim,
@@ -231,6 +235,9 @@ impl Config {
             qkv_clip: self.clip_qkv,
             parallel_residual: self.use_parallel_residual.unwrap_or(false),
             mlp_bias: self.mlp_bias,
+            tied_head: self
+                .tie_word_embeddings
+                .unwrap_or(profile.tied_head_by_default),
             layer_windows: windows.widths,
             layers_without_rotary: windows.layers_without_rotary,
             gains: self.gains(profile)?,

@@ -1717,6 +1717,75 @@ fn exaone4_keeps_rotary_on_sliding_layers_and_nope_on_hybrid_global_layers() {
 }
 
 #[test]
+fn smollm3_resolves_nope_and_local_masks_without_conflating_them() {
+    for explicit in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut fixture = fixture();
+        fixture.rotary_split_half = true;
+        fixture.layers_without_rotary = vec![if explicit { 0 } else { 1 }];
+        fixture.layer_windows = Some(vec![None, Some(2)]);
+        fixture.wire.retain(|(name, ..)| name != "output.weight");
+        fixture.weights.remove("output.weight");
+        let mut config = config();
+        config["model_type"] = json!("smollm3");
+        config["architectures"] = json!(["SmolLM3ForCausalLM"]);
+        config["pretraining_tp"] = json!(2);
+        config["use_sliding_window"] = json!(true);
+        config["sliding_window"] = json!(2);
+        config
+            .as_object_mut()
+            .unwrap()
+            .remove("tie_word_embeddings");
+        if explicit {
+            config["no_rope_layers"] = json!([0, 1]);
+            config["layer_types"] = json!(["full_attention", "sliding_attention"]);
+        } else {
+            config["no_rope_layer_interval"] = json!(2);
+        }
+        let tensors = hf_tensors(&fixture, false, "F32");
+        let windows = write_checkpoint(root.path(), &config, &tensors, false);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(&imported, &tensors, &windows, &admission, 1, true);
+        assert!(imported.weights.named_initializer(HEAD_KEY).is_none());
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        assert_eq!(
+            graph
+                .nodes()
+                .iter()
+                .filter(|(_, node)| node.op_type == "RotaryEmbedding")
+                .count(),
+            2,
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        if explicit {
+            config["no_rope_layers"] = json!([0, 2]);
+            write_config(root.path(), &config);
+            reject(root.path(), "flags (0 skips RoPE, 1 uses RoPE)");
+        } else {
+            config["no_rope_layer_interval"] = json!(0);
+            write_config(root.path(), &config);
+            reject(root.path(), "no_rope_layer_interval=0");
+        }
+    }
+}
+
+#[test]
 fn rejects_unsupported_configuration_and_original_tensor_contracts() {
     let root = tempfile::tempdir().unwrap();
     let tensors = hf_tensors(&fixture(), true, "F32");
