@@ -110,6 +110,24 @@ The [registry conformance examples](../../examples/mobius-authoring/README.md)
 use the versioned APIs from two separate crates, then reopen ONNX in an
 independent Native-only reader.
 
+### Where new formats plug in
+
+- **MLX checkpoints:** Start with a checkpoint adapter that resolves configuration,
+  parameter roles, storage layout, and quantization. Reuse an existing Mobius
+  topology when those facts describe the same computation. Keep original
+  weight dtypes, byte ranges, and tied storage; express logical transposes and
+  views in the graph. Add a storage codec only if the existing loader cannot
+  represent the source encoding.
+- **TFLite graphs:** Lower existing graph values through a graph frontend, like
+  PT2. Resolve source layout, padding, fused activations, and quantization before
+  calling shared functional ops. Share a lowering only when the observable
+  results, including rounding and any additional outputs, agree.
+
+Neither path needs a source-format switch in the runtime. An importer should
+return a precise diagnostic when it cannot express the source semantics; an
+execution provider still selects implementations from the resulting graph and
+its declared contracts. These are extension points, not support for either format.
+
 ## Layers
 
 1. **Input frontends** resolve container facts into validated semantic geometry
