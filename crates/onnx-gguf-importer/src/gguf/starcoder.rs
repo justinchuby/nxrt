@@ -200,6 +200,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
         }
         .into(),
         bias: None,
+        scale: None,
     };
     let token_shape = tensors
         .get("token_embd.weight")
