@@ -515,19 +515,57 @@ fn definition(
         };
         let experts = geometry.layer_experts[i];
         let feed_forward = if let Some(experts) = experts {
-            let gate_up = path("mlp.experts.gate_up_proj");
-            let split_layout = experts.split_layout;
-            let expert_prefix = split_layout.prefix();
-            let [gate_role, up_role, down_role] = split_layout.roles();
-            let split = (split_layout.router() != "mlp.gate"
-                && roles
-                    .source
-                    .contains_key(path(&format!("{}.weight", split_layout.router())).as_str()))
-                || [gate_role, up_role, down_role].iter().any(|role| {
-                    roles
-                        .source
-                        .contains_key(path(&format!("{expert_prefix}.0.{role}.weight")).as_str())
-                });
+            let (bank, split, score) = match experts.layout {
+                config::ExpertLayout::Standard(layout) => {
+                    let prefix = layout.prefix();
+                    let split = (layout.router() != "mlp.gate"
+                        && roles
+                            .source
+                            .contains_key(path(&format!("{}.weight", layout.router())).as_str()))
+                        || layout.roles().iter().any(|role| {
+                            roles
+                                .source
+                                .contains_key(path(&format!("{prefix}.0.{role}.weight")).as_str())
+                        });
+                    (
+                        [
+                            "mlp.gate",
+                            "mlp.experts.gate_up_proj",
+                            "mlp.experts.down_proj",
+                        ],
+                        split.then_some(layout),
+                        RouterScore::Softmax,
+                    )
+                }
+                config::ExpertLayout::GraniteBanks => {
+                    let old = [
+                        "block_sparse_moe.router.layer",
+                        "block_sparse_moe.input_linear.weight",
+                        "block_sparse_moe.output_linear.weight",
+                    ];
+                    let current = [
+                        "block_sparse_moe.router",
+                        "block_sparse_moe.experts.gate_up_proj",
+                        "block_sparse_moe.experts.down_proj",
+                    ];
+                    let has = |[router, up, down]: [&str; 3]| {
+                        [format!("{router}.weight"), up.into(), down.into()]
+                            .iter()
+                            .any(|name| roles.source.contains_key(path(name).as_str()))
+                    };
+                    let legacy = has(old);
+                    ensure!(
+                        !legacy || !has(current),
+                        "Granite MoE layer {i} mixes legacy and current bank names; restore one original bank layout"
+                    );
+                    (
+                        if legacy { old } else { current },
+                        None,
+                        RouterScore::TopKSoftmax,
+                    )
+                }
+            };
+            let [router_key, gate_up, down] = bank.map(path);
             let routing = Routing {
                 selected: experts.selected,
                 normalization: if experts.renormalize {
@@ -539,15 +577,15 @@ fn definition(
                 },
                 output_scale: 1.,
             };
-            if split {
+            if let Some(split_layout) = split {
                 ensure!(
                     !roles.source.contains_key(gate_up.as_str())
-                        && !roles
-                            .source
-                            .contains_key(path("mlp.experts.down_proj").as_str()),
+                        && !roles.source.contains_key(down.as_str()),
                     "checkpoint layer {i} mixes grouped and split expert weights; restore one original layout"
                 );
                 let width = experts.intermediate;
+                let expert_prefix = split_layout.prefix();
+                let [gate_role, up_role, down_role] = split_layout.roles();
                 let weights = (0..experts.count)
                     .map(|expert| {
                         let stem = path(&format!("{expert_prefix}.{expert}"));
@@ -576,20 +614,17 @@ fn definition(
                     "expert intermediate width overflows the gate/up bank width; restore the original expert geometry",
                 )?;
                 FeedForwardWeights::RoutedCustom(Box::new(RoutedCustomWeights {
-                    router: roles.linear(&path("mlp.gate"), experts.count, hidden, false)?,
+                    router: roles.linear(&router_key, experts.count, hidden, false)?,
                     gate: None,
                     gate_bias: None,
                     gate_up_fused: true,
                     up: roles.take(&gate_up, &[experts.count, width, hidden])?,
                     up_bias: None,
-                    down: roles.take(
-                        &path("mlp.experts.down_proj"),
-                        &[experts.count, hidden, experts.intermediate],
-                    )?,
+                    down: roles.take(&down, &[experts.count, hidden, experts.intermediate])?,
                     down_bias: None,
                     experts: experts.count,
                     routing,
-                    score: RouterScore::Softmax,
+                    score,
                     selection_bias: None,
                     group_routing: None,
                     weight_placement: ExpertWeightPlacement::Output,

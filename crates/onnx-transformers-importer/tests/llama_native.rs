@@ -63,6 +63,9 @@ mod olmoe;
 #[path = "support/split_moe_native.rs"]
 mod split_moe;
 
+#[path = "support/granite_moe_native.rs"]
+mod granite_moe;
+
 mod oracle {
     #![allow(
         dead_code,

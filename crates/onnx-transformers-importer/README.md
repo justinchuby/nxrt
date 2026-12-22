@@ -5,7 +5,7 @@ Build a portable ONNX opset-29 decoder from a **local** Transformers
 `Exaone4ForCausalLM`, `FalconForCausalLM`, `GemmaForCausalLM`, `Gemma2ForCausalLM`, `Gemma3ForCausalLM`,
 `GPT2LMHeadModel`, `GPTBigCodeForCausalLM`, `GPTJForCausalLM`, `GPTNeoForCausalLM`,
 `GPTNeoXForCausalLM` (including Pythia),
-`GraniteForCausalLM`, `LlamaForCausalLM`,
+`GraniteForCausalLM`, `GraniteMoeForCausalLM`, `LlamaForCausalLM`,
 `MistralForCausalLM`, `MixtralForCausalLM`, `MptForCausalLM`, `NemotronForCausalLM`,
 `OlmoForCausalLM`, `Olmo2ForCausalLM`, `Olmo3ForCausalLM`, `OlmoeForCausalLM`, `OPTForCausalLM`,
 `PhiForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
@@ -87,6 +87,9 @@ or `null` for full attention. Qwen can mix full and sliding attention with
 Granite retains declared attention and MLP biases. Its embedding and residual
 multipliers, attention score scale, and inverse logits divisor are represented
 in the shared graph.
+Granite MoE keeps the same gains, accepts published `input_linear`/`output_linear`
+expert banks and newer grouped banks, and applies softmax only after selecting
+the top router logits.
 Mixtral and Qwen3 MoE support the current Transformers grouped expert layout: `mlp.gate.weight`,
 `mlp.experts.gate_up_proj`, and `mlp.experts.down_proj` in each layer. It keeps
 these byte ranges intact and exports top-k routing with standard ONNX. The

@@ -16,7 +16,7 @@ pub(crate) use attention::{
 };
 pub(crate) use normalization::{AffineEpsilon, Gains, Normalization};
 pub(crate) use rotary::{RopeLayers, RopePolicy};
-pub(crate) use routing::{ExpertPolicy, Experts};
+pub(crate) use routing::{ExpertLayout, ExpertPolicy, Experts};
 
 /// Shared causal checkpoint schema. The selected profile rejects fields that
 /// belong to another architecture; unknown source fields always fail closed.

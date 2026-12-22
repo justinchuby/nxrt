@@ -191,6 +191,13 @@ static BUILT_INS: &[ModelProfile] = &[
         ..ModelProfile::dense("granite", "GraniteForCausalLM")
     },
     ModelProfile {
+        attention_bias: AttentionBias::DeclaredAll,
+        granite_gains: true,
+        default_hidden_act: true,
+        experts: ExpertPolicy::Granite,
+        ..ModelProfile::dense("granitemoe", "GraniteMoeForCausalLM")
+    },
+    ModelProfile {
         rope: RopePolicy::WavelengthRamp,
         ..ModelProfile::dense("llama", "LlamaForCausalLM")
     },
