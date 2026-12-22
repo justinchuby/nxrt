@@ -83,6 +83,19 @@ impl<'a> CurrentOpset<'a> {
         }
     }
 
+    /// Materialize static shape operands introduced by conversion. Only the
+    /// added helpers are eligible; optional authored folding stays separate.
+    pub fn into_graph_with_static_shape_literals(mut self) -> std::borrow::Cow<'a, Graph> {
+        if let Some(converted) = &mut self.converted {
+            let helpers = converted
+                .origins
+                .iter()
+                .filter_map(|(&id, &origin)| (id != origin).then_some(id));
+            nxrt_optimizer::ConstantFolding::fold_static_shapes(&mut converted.graph, helpers);
+        }
+        self.into_graph()
+    }
+
     /// Translate claims on [`Self::graph`] to source nodes. A source node is
     /// claimed only when every node converted from it is claimed, so a claim
     /// never splits one decomposition between providers.
@@ -266,6 +279,54 @@ fn upgrade_with(
 mod tests {
     use super::*;
     use nxrt_ir::{DataType, Node, static_shape};
+
+    #[test]
+    fn static_shape_literals_only_fold_conversion_helpers() {
+        let mut source = Graph::new();
+        source.set_opset_import("", 11);
+        let x = source.create_named_value("x", DataType::Float32, static_shape([2, 3, 4]));
+        let y = source.create_named_value("y", DataType::Float32, static_shape([2, 3, 4]));
+        let shape = source.create_value(DataType::Int64, static_shape([3]));
+        let shape_output = source.create_value(DataType::Int64, static_shape([3]));
+        source.add_input(x);
+        source.add_output(y);
+        source.add_output(shape_output);
+        source.insert_node(Node::new(NodeId(0), "Softmax", vec![Some(x)], vec![y]));
+        let authored =
+            source.insert_node(Node::new(NodeId(0), "Shape", vec![Some(x)], vec![shape]));
+        source.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(shape)],
+            vec![shape_output],
+        ));
+
+        let lowered = current_opset(&source, "shape proof test")
+            .unwrap()
+            .into_graph_with_static_shape_literals();
+        assert_eq!(lowered.node(authored).op_type, "Shape");
+        assert_eq!(
+            lowered
+                .nodes()
+                .values()
+                .filter(|node| node.op_type == "Shape")
+                .count(),
+            1
+        );
+        assert!(!lowered.initializers().contains_key(&shape));
+        let restore = lowered
+            .nodes()
+            .values()
+            .find(|node| node.op_type == "Reshape")
+            .unwrap();
+        let shape_input = restore.inputs()[1].unwrap();
+        let nxrt_ir::WeightRef::Inline(literal) = &lowered.initializers()[&shape_input] else {
+            panic!("the restore shape must come from an inline literal");
+        };
+        assert_eq!(literal.data, [2_i64, 3, 4].map(i64::to_le_bytes).concat());
+        assert_eq!(source.opset_import(""), Some(11));
+        assert!(source.initializers().is_empty());
+    }
 
     #[test]
     fn source_claims_never_split_a_decomposition() {

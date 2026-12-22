@@ -168,7 +168,8 @@ impl CudaExecutionProvider {
 impl ExecutionProvider for CudaExecutionProvider {
     fn lower_closed_region(&self, source: &Graph) -> nxrt_ir::graph_rewrite::Result<Option<Graph>> {
         let std::borrow::Cow::Owned(mut graph) =
-            nxrt_ep_ops::optimize::current_opset(source, self.name())?.into_graph()
+            nxrt_ep_ops::optimize::current_opset(source, self.name())?
+                .into_graph_with_static_shape_literals()
         else {
             return Ok(None);
         };
