@@ -5,7 +5,7 @@ use crate::{
     builder::{GraphBuilder, Input, Limits, Module, Value},
     component::TensorBinding,
     models::{decoder::BuiltModel, hybrid::*},
-    nn::Linear,
+    nn::{IndexedAttentionCache, Linear},
     state::{GatedDeltaState, KvCache, KvSpec, ModelReplacement, ModelSlot},
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
@@ -94,26 +94,29 @@ impl IndexedBinding {
         Ok(Self { cache, index })
     }
 
-    pub(super) fn operands(
+    pub(super) fn state(
         &self,
         unused_index: impl FnOnce() -> Result<(Value, Value)>,
     ) -> Result<IndexedState> {
-        let [key, value] = self.cache.operands().clone();
         let (pooled_keys, tail) = if let Some((pool, tail)) = &self.index {
             (pool.value().clone(), tail.value().clone())
         } else {
             unused_index()?
         };
         Ok(IndexedState {
-            key,
-            value,
+            cache: IndexedAttentionCache::Declared(self.cache.clone()),
             pooled_keys,
             tail,
         })
     }
 
     pub(super) fn bind(self, graph: &mut GraphBuilder, state: IndexedState) -> Result<()> {
-        graph.bind_causal_kv(&self.cache, state.key, state.value)?;
+        let IndexedAttentionCache::Declared(next) = state.cache else {
+            return Err(invalid(
+                "indexed attention must return the successor of its declared KV feedback edge",
+            ));
+        };
+        graph.kv_output(&self.cache, &next)?;
         if let Some((pool, tail)) = self.index {
             graph.replace_model_state(&pool, state.pooled_keys)?;
             graph.replace_model_state(&tail, state.tail)?;
@@ -345,7 +348,7 @@ impl HybridCausalLMTask {
                         context,
                         profile,
                     )?;
-                    let state = binding.operands(|| {
+                    let state = binding.state(|| {
                         // The all-visible profile has no live indexer state.
                         // These shape witnesses are pruned from the executable.
                         let pooled_keys = graph.ops().constant(&TensorData::from_raw(
@@ -362,7 +365,7 @@ impl HybridCausalLMTask {
                         Ok((pooled_keys, tail))
                     })?;
                     if !fixed_kv {
-                        first_key.get_or_insert_with(|| state.key.clone());
+                        first_key.get_or_insert_with(|| state.cache.operands()[0].clone());
                     }
                     (
                         MixerState::Indexed(state),

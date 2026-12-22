@@ -14,7 +14,7 @@ pub use sequence::{
     ConvHistory, ConvHistorySpec, GatedDeltaState, LinearAttentionInputs, LinearAttentionOptions,
     LinearAttentionOutput, LinearAttentionUpdate, RecurrentState, RecurrentStateSpec, StateNames,
 };
-pub(crate) use sequence::{ModelReplacement, ModelSlot};
+pub(crate) use sequence::{CoordinateHistory, ModelReplacement, ModelSlot};
 pub(crate) use sequence::{emit_causal_conv, emit_linear_attention, history_width};
 pub use window::{WindowOutput, WindowSpec, WindowState, WindowTail};
 
@@ -762,7 +762,7 @@ impl OpBuilder<'_> {
     ) -> Result<(Value, KvCache, Option<Value>)> {
         self.builder.check_write(&past.edge)?;
         let retention = match past.update {
-            KvUpdate::Append => None,
+            KvUpdate::Append | KvUpdate::UnboundedAppend => None,
             KvUpdate::Local { .. } => {
                 let name = &self.builder.check_edge(&past.edge)?.group.name;
                 Some(window.ok_or_else(|| {
@@ -774,7 +774,7 @@ impl OpBuilder<'_> {
             update => {
                 let name = &self.builder.check_edge(&past.edge)?.group.name;
                 return Err(invalid(format!(
-                    "KV group {name:?} declares {update:?}; causal Attention feedback requires bounded append or local KV"
+                    "KV group {name:?} declares {update:?}; causal Attention feedback requires append or local KV"
                 )));
             }
         };
@@ -847,6 +847,51 @@ impl OpBuilder<'_> {
         self.kv_control(start, &batch, "write offsets")?;
         let key = indexed_component(self, pk, key, start)?;
         let value = indexed_component(self, pv, value, start)?;
+        Ok(KvCache {
+            edge: past.edge.successor([key, value]),
+            ..past.clone()
+        })
+    }
+
+    /// Write one physical slot per query row, not a contiguous slice at a start
+    /// offset. The caller supplies in-bounds positions for each batch lane.
+    pub(crate) fn kv_indexed_update_positions(
+        &mut self,
+        past: &KvCache,
+        key: &Value,
+        value: &Value,
+        positions: &Value,
+    ) -> Result<KvCache> {
+        self.kv_write_check(past, key, value, KvUpdate::Indexed)?;
+        let current = rank4(self, key, "indexed KV updates")?;
+        if current.shape != rank4(self, value, "indexed KV values")?.shape {
+            return Err(invalid(
+                "indexed KV physical positions share one index grid; match key and value update shapes",
+            ));
+        }
+        if !self.type_info(positions)?.is_some_and(|ty| {
+            ty.dtype == DataType::Int64
+                && ty.rank() == 2
+                && ty.shape[0] == current.shape[0]
+                && ty.shape[1] == current.shape[2]
+        }) {
+            return Err(invalid(
+                "indexed KV physical positions require Int64 [batch, query] matching the updates",
+            ));
+        }
+        let positions = self.onnx("Unsqueeze", &[positions.into(), Input::Ints(&[1, 3])], &[])?;
+        let shape = self.shape(key)?;
+        let indices = self.onnx("Expand", &[(&positions).into(), (&shape).into()], &[])?;
+        let scatter = |op: &mut Self, past: &Value, current: &Value| {
+            op.onnx(
+                "ScatterElements",
+                &[past.into(), (&indices).into(), current.into()],
+                &[("axis", Attribute::Int(2))],
+            )
+        };
+        let [pk, pv] = past.operands();
+        let key = scatter(self, pk, key)?;
+        let value = scatter(self, pv, value)?;
         Ok(KvCache {
             edge: past.edge.successor([key, value]),
             ..past.clone()
@@ -1033,7 +1078,7 @@ fn append_component(op: &mut OpBuilder<'_>, past: &Value, current: &Value) -> Re
     )
 }
 
-pub(crate) fn indexed_component(
+fn indexed_component(
     op: &mut OpBuilder<'_>,
     past: &Value,
     update: &Value,
@@ -1049,7 +1094,7 @@ pub(crate) fn indexed_component(
     )
 }
 
-pub(crate) fn read_components(
+fn read_components(
     op: &mut OpBuilder<'_>,
     query: &Value,
     key: &Value,

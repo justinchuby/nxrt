@@ -7,7 +7,7 @@ use crate::{
     nn::{
         ConditionedNGram, ConditionedNGramInputs, GatedDeltaMixer, GatedDeltaMixerConfig,
         GatedDeltaMixerWeights, GatedResidual, GroupedRmsNorm, HeadwiseGateProjection,
-        IndexedSparseAttention, IndexedSparseAttentionConfig, IndexedSparseAttentionInputs, Linear,
+        IndexedAttentionCache, IndexedSparseAttention, IndexedSparseAttentionConfig, Linear,
         PooledKeyIndexer, PooledKeyIndexerConfig, PooledKeyIndexerInputs, PooledKeyIndexerWeights,
         RoutedWithShared, ScaleConvention, StreamGeometry, StreamMixer, read_parameter_rows,
     },
@@ -238,21 +238,17 @@ impl IndexedMixer {
                     op, positions, capacity,
                 )?),
             };
-            let [context, key, value] = self.attention.forward_fixed(
+            let (context, cache) = self.attention.forward_fixed(
                 op,
-                &query,
-                &key,
-                &value,
-                &state.key,
-                &state.value,
+                [&query, &key, &value],
+                state.cache.declared()?,
                 positions,
                 mask,
             )?;
             (
                 context,
                 IndexedState {
-                    key,
-                    value,
+                    cache: IndexedAttentionCache::Declared(cache),
                     ..state
                 },
                 None,
@@ -260,29 +256,23 @@ impl IndexedMixer {
         } else {
             let attention = self.attention.forward_with_context(
                 op,
-                IndexedSparseAttentionInputs {
-                    indexer: PooledKeyIndexerInputs {
-                        hidden,
-                        cos: cos.clone(),
-                        sin: sin.clone(),
-                        boundary_counts: counts.clone(),
-                        tail: state.tail,
-                        pooled_keys: state.pooled_keys,
-                    },
-                    query,
-                    key,
-                    value,
-                    past_key: state.key,
-                    past_value: state.value,
+                PooledKeyIndexerInputs {
+                    hidden,
+                    cos: cos.clone(),
+                    sin: sin.clone(),
+                    boundary_counts: counts.clone(),
+                    tail: state.tail,
+                    pooled_keys: state.pooled_keys,
                 },
+                [&query, &key, &value],
+                state.cache,
                 contiguous_context,
                 fixed_positions,
             )?;
             (
                 attention.context,
                 IndexedState {
-                    key: attention.present_key,
-                    value: attention.present_value,
+                    cache: attention.cache,
                     pooled_keys: attention.indexer_keys,
                     tail: attention.indexer_tail,
                 },
@@ -345,8 +335,8 @@ impl HybridMixer {
     }
 }
 pub struct IndexedState {
-    pub key: Value,
-    pub value: Value,
+    /// Task-declared feedback, or caller-owned K/V for standalone append graphs.
+    pub cache: IndexedAttentionCache,
     pub pooled_keys: Value,
     pub tail: Value,
 }
@@ -620,7 +610,8 @@ impl HybridBackbone {
                     op.type_info(matrix)?;
                 }
                 MixerState::Indexed(s) => {
-                    for v in [&s.key, &s.value, &s.pooled_keys, &s.tail] {
+                    let [key, value] = s.cache.operands();
+                    for v in [key, value, &s.pooled_keys, &s.tail] {
                         op.type_info(v)?;
                     }
                 }
@@ -691,13 +682,9 @@ impl HybridBackbone {
                 }
                 (Mixer::Indexed(module), MixerState::Indexed(state)) => {
                     let c = module.config;
-                    tensor(&state.key, DataType::Float32, 4, Some(c.head_width as i64))?;
-                    tensor(
-                        &state.value,
-                        DataType::Float32,
-                        4,
-                        Some(c.head_width as i64),
-                    )?;
+                    let [key, value] = state.cache.operands();
+                    tensor(key, DataType::Float32, 4, Some(c.head_width as i64))?;
+                    tensor(value, DataType::Float32, 4, Some(c.head_width as i64))?;
                     tensor(
                         &state.pooled_keys,
                         DataType::Float32,
@@ -710,8 +697,8 @@ impl HybridBackbone {
                         3,
                         Some((c.indexer.head_width + 2 * c.rotary_width) as i64),
                     )?;
-                    let key = op.type_info(&state.key)?.expect("validated");
-                    let value = op.type_info(&state.value)?.expect("validated");
+                    let key = op.type_info(key)?.expect("validated");
+                    let value = op.type_info(value)?.expect("validated");
                     let tail = op.type_info(&state.tail)?.expect("validated");
                     if key.shape != value.shape
                         || key.shape[1].as_const() != Some(c.kv_heads as i64)

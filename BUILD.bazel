@@ -219,6 +219,28 @@ rust_test(
 )
 
 rust_test(
+    name = "onnx-gguf-importer-modern-architectures",
+    size = "small",
+    srcs = [
+        "crates/onnx-gguf-importer/tests/modern_gguf_architectures.rs",
+        "crates/onnx-gguf-importer/tests/support/build_gguf_lora.rs",
+    ],
+    crate_root = "crates/onnx-gguf-importer/tests/modern_gguf_architectures.rs",
+    edition = "2024",
+    tags = ["manual"],
+    deps = [
+        ":nxrt-ir",
+        ":nxrt-loader",
+        ":nxrt-memory-api",
+        ":nxrt-metadata",
+        ":nxrt-mobius",
+        ":nxrt-session",
+        ":onnx-gguf-importer",
+        "@crates//:tempfile",
+    ],
+)
+
+rust_test(
     name = "nxrt-engine-speculative-harness",
     size = "small",
     srcs = ["crates/nxrt-engine/tests/native_speculative_driver.rs"],

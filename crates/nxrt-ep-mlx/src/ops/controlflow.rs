@@ -23,8 +23,8 @@ use crate::engine::{
 };
 use crate::ops::{gated_delta_scan, host_scan, selective_scan};
 use crate::registry::{
-    ClaimPredicate, ClaimResult, GraphView, K_ANY_OPSET, NodeView, OpHandler, OpRegistration,
-    OpRegistry, ValueKind, is_movable,
+    ClaimPredicate, ClaimResult, GraphView, NodeView, OpHandler, OpRegistration, OpRegistry,
+    ValueKind, is_movable,
 };
 use crate::sys::mlx;
 use crate::sys::ort;
@@ -750,10 +750,8 @@ fn shapeless(
 ) {
     registry.register_shapeless(OpRegistration {
         semantic_state,
-        domain: "",
+        domain: crate::registry::OpDomain::Onnx,
         op_type,
-        min_opset: K_ANY_OPSET,
-        max_opset: K_ANY_OPSET,
         handler,
         claim,
     });
@@ -769,10 +767,8 @@ fn shape_keyed(
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type,
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler,
             claim,
         },

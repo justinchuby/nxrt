@@ -2,14 +2,13 @@
 //! ArgMin, CumSum, CumProd, Hardmax and (multi-output) TopK. Faithful port of the C++ `ops/reduction.cc` +
 //! `ops/reduction2.cc` + the ArgMin/ArgMax handlers from `ops/math.cc`.
 //!
-//! Both opset forms are handled: axes as the legacy INTS attribute (opset-13) AND as the opset-18
-//! `axes` INPUT tensor (read at translate time via `RawHost`), plus `keepdims` and
+//! Read optional axes from input 1 and honor keepdims and
 //! `noop_with_empty_axes`. Zero-size inputs are handled ON MLX (Max/Min/LogSumExp fill a
 //! correctly-shaped identity array instead of calling the aborting kernel).
 
 use crate::engine::{MlxError, NodeDesc, Src, TranslationContext};
 use crate::registry::{
-    ClaimResult, CompileShapeSafety, K_ANY_OPSET, NodeView, OpRegistration, OpRegistry, is_float64,
+    ClaimResult, CompileShapeSafety, NodeView, OpRegistration, OpRegistry, is_float64,
     is_mlx_cpu_float, is_mlx_float, is_mlx_numeric,
 };
 use crate::sys::mlx;
@@ -59,7 +58,7 @@ fn read_axes(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<Vec<i64>, Mlx
     if has_axes_input(n) {
         return ctx.read_ints_eval(&n.inputs[1]);
     }
-    Ok(n.int_arrays.get("axes").cloned().unwrap_or_default())
+    Ok(Vec::new())
 }
 
 pub(super) fn normalize_axes(axes: &[i64], rank: i32) -> Result<Vec<i32>, MlxError> {
@@ -447,12 +446,7 @@ fn hardmax_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError
     let x = ctx.resolve(&n.inputs[0])?;
     let shape = ctx.shape_of(x);
     let rank = shape.len() as i32;
-    let legacy = n.since_version < 13;
-    let mut axis = n
-        .ints
-        .get("axis")
-        .copied()
-        .unwrap_or(if legacy { 1 } else { -1 }) as i32;
+    let mut axis = n.ints.get("axis").copied().unwrap_or(-1) as i32;
     if axis < 0 {
         axis += rank;
     }
@@ -460,13 +454,7 @@ fn hardmax_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError
         return Err("MLX Hardmax axis is out of range".to_string());
     }
 
-    let (input, hardmax_axis, hardmax_dim) = if legacy {
-        let outer = shape[..axis as usize].iter().product();
-        let inner = shape[axis as usize..].iter().product();
-        (ctx.reshape(x, &[outer, inner])?, 1, inner)
-    } else {
-        (x, axis, shape[axis as usize])
-    };
+    let (input, hardmax_axis, hardmax_dim) = { (x, axis, shape[axis as usize]) };
     if hardmax_dim <= 0 {
         return Err("MLX Hardmax requires a non-empty selected axis".to_string());
     }
@@ -479,12 +467,7 @@ fn hardmax_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError
     let indices = ctx.reshape(indices, &index_shape)?;
     let selected = ctx.binary(mlx::mlx_equal, indices, maxima)?;
     let selected = ctx.astype(selected, ctx.dtype_of(x))?;
-    let out = if legacy {
-        let reshaped = ctx.reshape(selected, &shape)?;
-        ctx.contiguous(reshaped)?
-    } else {
-        selected
-    };
+    let out = { selected };
     ctx.bind(&n.outputs[0], out);
     Ok(())
 }
@@ -868,12 +851,7 @@ fn topk_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         return Err("MLX TopK axis is out of range".to_string());
     }
     let axis = axis as i32;
-    let k64 = if n.since_version < 10 {
-        n.ints
-            .get("k")
-            .copied()
-            .ok_or("TopK: missing k attribute")?
-    } else {
+    let k64 = {
         let values = ctx.read_ints_eval(&n.inputs[1])?;
         if values.len() != 1 {
             return Err("TopK: K must contain exactly one value".to_string());
@@ -935,7 +913,6 @@ fn reduction_claim(node: &NodeView, float_only: bool) -> ClaimResult {
         _ => deny!("missing tensor type/shape info on input or output"),
     };
     let bool_extrema = matches!(node.op_type().as_str(), "ReduceMax" | "ReduceMin")
-        && node.since_version() >= 20
         && x.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
     require!(
         x.dtype == out.dtype,
@@ -980,10 +957,10 @@ fn reduction_claim(node: &NodeView, float_only: bool) -> ClaimResult {
             axes.shape.len()
         );
     }
-    let (present, axes) = node.ints_attr("axes");
+    let axes = node.read_const_int64(1).unwrap_or_default();
     require!(
-        !present || axes_are_valid(&axes, x.shape.len() as i64),
-        "axes attribute {:?} contains an out-of-range or duplicate axis for rank {}",
+        axes_are_valid(&axes, x.shape.len() as i64),
+        "axes input {:?} contains an out-of-range or duplicate axis for rank {}",
         axes,
         x.shape.len()
     );
@@ -1251,8 +1228,7 @@ fn hardmax_claim(node: &NodeView) -> ClaimResult {
         crate::registry::ort_dtype_name(input.dtype),
         crate::registry::ort_dtype_name(output.dtype)
     );
-    let legacy = node.since_version() < 13;
-    let mut axis = node.int_attr("axis", if legacy { 1 } else { -1 });
+    let mut axis = node.int_attr("axis", -1);
     let raw_axis = axis;
     if axis < 0 {
         axis += input.shape.len() as i64;
@@ -1262,13 +1238,7 @@ fn hardmax_claim(node: &NodeView) -> ClaimResult {
         "axis {raw_axis} is out of range for rank {}",
         input.shape.len()
     );
-    if legacy {
-        require!(
-            input.shape.iter().all(|&dim| dim > 0),
-            "legacy Hardmax flattening requires all dimensions to be known and positive, got {:?}",
-            input.shape
-        );
-    } else {
+    {
         require!(
             input.shape[axis as usize] > 0,
             "selected axis must have a known positive dimension, got {}",
@@ -1279,9 +1249,8 @@ fn hardmax_claim(node: &NodeView) -> ClaimResult {
 }
 
 fn topk_claim(node: &NodeView) -> ClaimResult {
-    let legacy = node.since_version() < 10;
     require!(
-        node.num_inputs() == if legacy { 1 } else { 2 } && node.num_outputs() == 2,
+        node.num_inputs() == { 2 } && node.num_outputs() == 2,
         "invalid TopK input/output count: {}in/{}out",
         node.num_inputs(),
         node.num_outputs()
@@ -1306,18 +1275,16 @@ fn topk_claim(node: &NodeView) -> ClaimResult {
         "indices output must be int64, got {}",
         crate::registry::ort_dtype_name(indices.dtype)
     );
-    if !legacy {
-        let k = match node.input_info(1) {
-            Some(k) => k,
-            None => deny!("missing K tensor"),
-        };
-        require!(
-            k.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
-                && k.shape.len() == 1
-                && (k.shape[0] == 1 || k.shape[0] < 0),
-            "K must be an int64 tensor of shape [1]"
-        );
-    }
+    let k = match node.input_info(1) {
+        Some(k) => k,
+        None => deny!("missing K tensor"),
+    };
+    require!(
+        k.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+            && k.shape.len() == 1
+            && (k.shape[0] == 1 || k.shape[0] < 0),
+        "K must be an int64 tensor of shape [1]"
+    );
     let mut axis = node.int_attr("axis", -1);
     let raw_axis = axis;
     if axis < 0 {
@@ -1338,11 +1305,7 @@ fn topk_claim(node: &NodeView) -> ClaimResult {
         sorted == 0 || sorted == 1,
         "sorted must be 0 or 1 (got {sorted})"
     );
-    let known_k = if legacy {
-        Some(vec![node.int_attr("k", 0)])
-    } else {
-        node.read_const_int64(1)
-    };
+    let known_k = { node.read_const_int64(1) };
     if let Some(k) = known_k {
         let extent = x.shape[axis as usize];
         require!(
@@ -1354,7 +1317,7 @@ fn topk_claim(node: &NodeView) -> ClaimResult {
 }
 
 fn topk_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
-    if (node.since_version() < 10 || node.is_const_int64(1))
+    if (node.is_const_int64(1))
         && node
             .input_info(0)
             .is_some_and(|x| x.shape.iter().all(|&d| d > 0))
@@ -1370,16 +1333,13 @@ fn topk_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
 fn shapeless(
     registry: &mut OpRegistry,
     op_type: &'static str,
-    min_opset: i32,
     handler: crate::registry::OpHandler,
     claim: crate::registry::ClaimPredicate,
 ) {
     registry.register_shapeless(OpRegistration {
         semantic_state: crate::registry::SemanticState::Stateless,
-        domain: "",
+        domain: crate::registry::OpDomain::Onnx,
         op_type,
-        min_opset,
-        max_opset: K_ANY_OPSET,
         handler,
         claim,
     });
@@ -1388,7 +1348,6 @@ fn shapeless(
 fn shape_keyed(
     registry: &mut OpRegistry,
     op_type: &'static str,
-    min_opset: i32,
     handler: crate::registry::OpHandler,
     claim: crate::registry::ClaimPredicate,
     reason: &'static str,
@@ -1396,10 +1355,8 @@ fn shape_keyed(
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type,
-            min_opset,
-            max_opset: K_ANY_OPSET,
             handler,
             claim,
         },
@@ -1416,10 +1373,8 @@ fn register_reduction(
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type,
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler,
             claim,
         },
@@ -1453,12 +1408,11 @@ pub fn register(registry: &mut OpRegistry) {
         reduce_logsumexp_op,
         reduce_float_claim,
     );
-    shapeless(registry, "ArgMax", K_ANY_OPSET, argmax_op, argminmax_claim);
-    shapeless(registry, "ArgMin", K_ANY_OPSET, argmin_op, argminmax_claim);
+    shapeless(registry, "ArgMax", argmax_op, argminmax_claim);
+    shapeless(registry, "ArgMin", argmin_op, argminmax_claim);
     shape_keyed(
         registry,
         "CumSum",
-        11,
         cumsum_op,
         cumsum_claim,
         crate::registry::MLX_SCAN_SHAPE_REASON,
@@ -1466,7 +1420,6 @@ pub fn register(registry: &mut OpRegistry) {
     shape_keyed(
         registry,
         "LogCumSumExp",
-        29,
         logcumsumexp_op,
         logcumsumexp_claim,
         crate::registry::MLX_SCAN_SHAPE_REASON,
@@ -1474,19 +1427,16 @@ pub fn register(registry: &mut OpRegistry) {
     shape_keyed(
         registry,
         "CumProd",
-        26,
         cumprod_op,
         cumprod_claim,
         crate::registry::MLX_SCAN_SHAPE_REASON,
     );
-    shapeless(registry, "Hardmax", K_ANY_OPSET, hardmax_op, hardmax_claim);
+    shapeless(registry, "Hardmax", hardmax_op, hardmax_claim);
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "TopK",
-            min_opset: 1,
-            max_opset: K_ANY_OPSET,
             handler: topk_op,
             claim: topk_claim,
         },
@@ -1629,7 +1579,7 @@ mod schema_contract_tests {
                 stream.as_raw(),
                 &crate::resources::OperationResources::UNMANAGED,
             );
-            let mut scan = node("LogCumSumExp", &["x"], 29);
+            let mut scan = node("LogCumSumExp", &["x"]);
             scan.ints.insert("axis".into(), 0);
             if dtype == mlx::mlx_dtype__MLX_FLOAT64 {
                 let values = [2f64.powi(40), 2f64.powi(40)];
@@ -2063,7 +2013,7 @@ mod fast_topk_tests {
         ctx.seed("x".into(), x);
         ctx.seed("k".into(), k_arr);
 
-        let mut n = node("TopK", &["x", "k"], 11);
+        let mut n = node("TopK", &["x", "k"]);
         n.ints.insert("axis".into(), -1);
         n.ints.insert("largest".into(), 1);
         n.outputs = vec![
@@ -2386,7 +2336,7 @@ mod fast_topk_tests {
                 owned: Some(k_owned),
             }),
         };
-        let mut n = node("TopK", &[], 11);
+        let mut n = node("TopK", &[]);
         n.compile_shape_safety = CompileShapeSafety::ShapeKeyedOnly {
             reason: "TopK shape-keyed compile test",
         };

@@ -399,10 +399,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "pkg.onnax",
+            domain: crate::registry::OpDomain::Exact("pkg.onnax",1),
             op_type: "AttentionVJP",
-            min_opset: 1,
-            max_opset: 1,
             handler: translate,
             claim,
         },
