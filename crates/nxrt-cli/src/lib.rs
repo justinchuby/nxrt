@@ -314,6 +314,12 @@ struct AttachmentArgs {
     /// declares an `input_features` audio input.
     #[arg(long = "audio", value_name = "PATH")]
     audio: Vec<PathBuf>,
+
+    /// Encoded video file (e.g. MP4) sent with the prompt. May be provided
+    /// multiple times. Requires a GGUF decoder with a video-capable `--mmproj`
+    /// and `--video-codec-dir`; images precede videos, then the text.
+    #[arg(long = "video", value_name = "PATH")]
+    videos: Vec<PathBuf>,
 }
 
 #[derive(Debug, Args)]

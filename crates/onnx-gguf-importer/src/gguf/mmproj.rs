@@ -68,6 +68,7 @@ const SUPPORTED_VISION_PROJECTORS: &[&str] = &[
     "minimax_m3",
     "granite4_vision",
     "muse-glimmer",
+    "muse-glimmer-1.5",
     "sensenova_u1",
     "cohere2v",
     "inkling2v",

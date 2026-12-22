@@ -24,6 +24,8 @@ pub enum Interpolation {
     Bicubic,
     /// Pillow a=-0.5 antialiased uint8 separable 22-bit resampling.
     PillowBicubic,
+    /// Pillow a=3 antialiased uint8 separable 22-bit Lanczos resampling.
+    PillowLanczos,
     Bilinear,
     Lanczos3,
 }

@@ -323,6 +323,163 @@ fn attach_windowed_span(
     )
 }
 
+/// Per-input media projection: the worker supplies one contiguous Float32
+/// feature block and its insertion row; the ordinary splice keeps sequential
+/// 1D positions.
+pub(super) fn attach_projected_media(
+    imported: &mut PreparedImport,
+    decoder: nxrt_mobius::models::decoder::BuiltModel,
+    worker: crate::multimodal::projected_media::ProjectedMediaWorker,
+    config: &EngineConfig,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        decoder.decoder.sequence_source == Some(SequenceInputKind::InputsEmbeds),
+        "per-input media projection requires the already built InputsEmbeds task; load the decoder with its mmproj"
+    );
+    let hidden = decoder.input_embedding.logical_shape[1];
+    let limits = nxrt_mobius::builder::Limits {
+        max_nodes: config.onnx_load_limits.expanded_nodes.get(),
+        max_inline_bytes: config.gguf_import.graph_bytes.get(),
+    };
+    let embedding_module = embedding::EmbeddingAssembler::new(
+        nxrt_mobius::builder::Parameter::new(decoder.input_embedding.clone()),
+        embedding::SequenceAssembly::InsertDynamicFeatures,
+    )?;
+    let embedding = embedding::EmbeddingTask.build(&embedding_module, limits)?;
+    let graph_info = decoder.graph_info()?;
+    let graph_contracts = graph_info
+        .inputs
+        .iter()
+        .chain(&graph_info.outputs)
+        .map(|port| Ok((port.name.clone(), contract(port, true)?)))
+        .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
+    let producer = nxrt_metadata::decoder_workflow::EmbeddingProducer {
+        name: "embedding".into(),
+        component: component(
+            embedding.graph(),
+            "input_preparation",
+            &["token_ids", "inputs_embeds", "position_ids"],
+        )?,
+        token_input: "token_ids".into(),
+        iteration_input: Some("iteration".into()),
+        embeddings_output: "inputs_embeds".into(),
+        inputs: BTreeMap::from([
+            ("position_offset".into(), "image.position".into()),
+            ("insert_at".into(), "image.insert_at".into()),
+            ("features".into(), "image.features".into()),
+        ]),
+        outputs: BTreeMap::from([
+            ("inputs_embeds".into(), "image.embeddings".into()),
+            ("position_ids".into(), "image.positions".into()),
+            ("next_position".into(), "image.next_position".into()),
+        ]),
+        decoder_inputs: BTreeMap::from([("position_ids".into(), "position_ids".into())]),
+    };
+    let mut workflow = nxrt_metadata::decoder_workflow::decoder_workflow_with_embedding_producer(
+        &decoder.decoder_abi(),
+        nxrt_metadata::ComponentImplementation::Graph,
+        &nxrt_metadata::decoder_workflow::DecoderFacts {
+            max_sequence_length: Some(decoder.max_sequence_length),
+            port_contracts: graph_contracts,
+        },
+        producer,
+    )?;
+    workflow.inputs.remove("application.position_ids");
+    let scalar = TensorContract {
+        dtype: "int64".into(),
+        shape: vec![TensorDimension::Fixed(1)],
+        optional: false,
+        batch_layout: BatchLayout::Shared,
+        padding: vec![],
+    };
+    let features = TensorContract {
+        dtype: "float32".into(),
+        shape: vec![
+            TensorDimension::Any,
+            TensorDimension::Fixed(
+                i64::try_from(hidden).context("decoder width exceeds INT64 contracts")?,
+            ),
+        ],
+        optional: false,
+        batch_layout: BatchLayout::Shared,
+        padding: vec![],
+    };
+    workflow.inputs.insert(
+        "image.zero".into(),
+        WorkflowInput {
+            contract: scalar.clone(),
+            role: SemanticInputRole::Opaque,
+            source: WorkflowInputSource::Literal,
+            required: false,
+            default: Some(LiteralValue::Scalar(ScalarValue::Integer(0))),
+            present_as: None,
+            externally_suppliable: false,
+            prompt_template: None,
+        },
+    );
+    workflow.inputs.insert(
+        "image.features".into(),
+        application("image.features", features, false),
+    );
+    workflow.inputs.insert(
+        "image.insert_at".into(),
+        application("image.insert_at", scalar.clone(), false),
+    );
+    workflow.state.insert(
+        "image.position".into(),
+        WorkflowStateCell {
+            contract: scalar,
+            class: WorkflowStateClass::Semantic,
+            scope: WorkflowStateScope::Invocation,
+            initializer: "image.zero".into(),
+            recurrence: ShapeRecurrence::Invariant,
+            management: StateManagement::Workflow,
+            release_boundary: None,
+            service_group: None,
+            session: None,
+        },
+    );
+    let carried = workflow
+        .steps
+        .iter_mut()
+        .find_map(|step| match step {
+            WorkflowStep::Loop { carried, .. } => Some(carried),
+            _ => None,
+        })
+        .context("media decoder lost its declared generation loop")?;
+    carried.push(WorkflowCarry {
+        cell: "image.position".into(),
+        initial: None,
+        next: "image.next_position".into(),
+    });
+    let graphs = BTreeMap::from([
+        (
+            "embedding".into(),
+            NativeComponentGraph {
+                graph: embedding.into_parts().0,
+                weights: imported.keyed_files.clone(),
+            },
+        ),
+        (
+            "decoder".into(),
+            NativeComponentGraph {
+                graph: decoder.graph.clone(),
+                weights: imported.keyed_files.clone(),
+            },
+        ),
+    ]);
+    finish_paired_workflow(
+        imported,
+        decoder.graph,
+        workflow,
+        graphs,
+        serde_json::Map::new(),
+        config,
+    )?;
+    imported.projected_media = Some(worker);
+    Ok(())
+}
+
 fn build_audio_preprocessing(
     audio: &onnx_gguf_importer::audio_mmproj::AudioContract,
     mel_contract: &TensorContract,

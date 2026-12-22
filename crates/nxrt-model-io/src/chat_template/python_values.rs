@@ -287,8 +287,66 @@ impl Rewriter<'_> {
         output.push_str(suffix);
         output
     }
+    // A parenthesized operand's span can start at its opening `(` yet end
+    // before the matching `)`. Widen over the grouping parentheses so every
+    // replacement is balanced.
+    fn span(&self, expr: &Expr<'_>) -> Span {
+        let mut span = expression_span(expr);
+        let (mut start, mut end) = (span.start_offset as usize, span.end_offset as usize);
+        let Some(text) = self.source.get(start..end) else {
+            return span;
+        };
+        let (mut open, mut close) = (0usize, 0usize);
+        let (mut quote, mut escaped) = (None, false);
+        for byte in text.bytes() {
+            if let Some(delimiter) = quote {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == delimiter {
+                    quote = None;
+                }
+                continue;
+            }
+            match byte {
+                b'\'' | b'"' => quote = Some(byte),
+                b'(' => open += 1,
+                b')' if open > 0 => open -= 1,
+                b')' => close += 1,
+                _ => {}
+            }
+        }
+        let bytes = self.source.as_bytes();
+        while open > 0 {
+            while bytes.get(end).is_some_and(u8::is_ascii_whitespace) {
+                end += 1;
+            }
+            if bytes.get(end) != Some(&b')') {
+                return span;
+            }
+            end += 1;
+            open -= 1;
+        }
+        while close > 0 {
+            while start > 0 && bytes[start - 1].is_ascii_whitespace() {
+                start -= 1;
+            }
+            if start == 0 || bytes[start - 1] != b'(' {
+                return span;
+            }
+            start -= 1;
+            close -= 1;
+        }
+        let (Ok(start), Ok(end)) = (u32::try_from(start), u32::try_from(end)) else {
+            return span;
+        };
+        span.start_offset = start;
+        span.end_offset = end;
+        span
+    }
     fn edit(&self, expr: &Expr<'_>) -> Edit {
-        let span = expression_span(expr);
+        let span = self.span(expr);
         Edit {
             start: span.start_offset as usize,
             end: span.end_offset as usize,
@@ -386,9 +444,9 @@ impl Rewriter<'_> {
                     Expr::GetItem(_) | Expr::GetAttr(_) => unreachable!("handled above"),
                 }
                 if edits.is_empty() {
-                    self.slice(expression_span(expr)).to_owned()
+                    self.slice(self.span(expr)).to_owned()
                 } else {
-                    self.apply(expression_span(expr), edits)
+                    self.apply(self.span(expr), edits)
                 }
             }
         }
@@ -533,5 +591,19 @@ mod tests {
             .unwrap();
         assert_eq!(rendered, "7|False");
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn attribute_of_parenthesized_conditional_stays_balanced() {
+        let mut env = Environment::new();
+        install(&mut env);
+        let original = "{%- set d = (m.function if m.function is defined else m).defer_loading -%}{{ d }}|{{ ({'k': m.x ~ ')'}).k }}";
+        let source = normalize(original, env.syntax().clone()).unwrap();
+        env.add_template("test", &source).unwrap();
+        let template = env.get_template("test").unwrap();
+        let nested = minijinja::context!(m => minijinja::context!(x => "a", function => minijinja::context!(defer_loading => true)));
+        assert_eq!(template.render(nested).unwrap(), "True|a)");
+        let flat = minijinja::context!(m => minijinja::context!(x => "b", defer_loading => false));
+        assert_eq!(template.render(flat).unwrap(), "False|b)");
     }
 }

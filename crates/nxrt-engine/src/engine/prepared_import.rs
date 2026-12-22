@@ -550,6 +550,49 @@ impl PreparedModel {
         )
     }
 
+    /// Media kinds this model's per-input media projector declares, or `None`
+    /// when no such projector was paired with the decoder.
+    pub fn projected_media_capabilities(
+        &self,
+    ) -> Option<crate::multimodal::projected_media::MediaInputCapabilities> {
+        self.import()
+            .and_then(|imported| imported.projected_media.as_ref())
+            .map(crate::multimodal::projected_media::ProjectedMediaWorker::capabilities)
+    }
+
+    /// Render typed text, image and video parts with the original template.
+    /// Supply the encoded attachments in
+    /// [`PreparedMediaChatPrompt::media_kinds`] order when generating.
+    ///
+    /// [`PreparedMediaChatPrompt::media_kinds`]: crate::multimodal::projected_media::PreparedMediaChatPrompt::media_kinds
+    pub fn prepare_media_chat_prompt(
+        self: &Arc<Self>,
+        messages: &[nxrt_model_io::ChatMessage],
+        limits: nxrt_model_io::TemplateLimits,
+    ) -> anyhow::Result<crate::multimodal::projected_media::PreparedMediaChatPrompt> {
+        let imported = self
+            .import()
+            .context("media chat requires the original GGUF decoder and its mmproj")?;
+        let worker = imported
+            .projected_media
+            .as_ref()
+            .context("media chat requires a decoder paired with an mmproj that declares per-input image and video projection")?;
+        let template = imported
+            .chat_template
+            .as_ref()
+            .context("media chat requires the original decoder-owned chat template")?;
+        let (tokens, slots, rendered) =
+            worker.prepare_chat_prompt(template, &imported.tokenizer, messages, limits)?;
+        Ok(
+            crate::multimodal::projected_media::PreparedMediaChatPrompt {
+                model: Arc::clone(self),
+                tokens,
+                slots,
+                rendered,
+            },
+        )
+    }
+
     pub fn model_directory(&self) -> &ModelDirectory {
         &self.directory
     }
@@ -1149,6 +1192,7 @@ pub(crate) struct PreparedImport {
     pub(super) audio_geometry: Option<PreparedAudioGeometry>,
     pub(super) windowed_image: Option<crate::multimodal::windowed_image::WindowedImageWorker>,
     pub(super) windowed_audio: Option<crate::multimodal::windowed_audio::WindowedAudioWorker>,
+    pub(super) projected_media: Option<crate::multimodal::projected_media::ProjectedMediaWorker>,
     fixed_attention: bool,
     pub(super) residuals: Vec<nxrt_ir::ValueId>,
     kv_storage: super::KvStoragePlan,
@@ -1660,6 +1704,7 @@ impl PreparedImport {
                 audio_geometry: None,
                 windowed_image: None,
                 windowed_audio: None,
+                projected_media: None,
                 adapter_product: None,
                 directory,
                 metadata,
@@ -1743,6 +1788,7 @@ impl PreparedImport {
                 audio_geometry: None,
                 windowed_image: None,
                 windowed_audio: None,
+                projected_media: None,
                 adapter_product: None,
                 directory,
                 metadata,
@@ -2014,6 +2060,7 @@ impl PreparedImport {
             audio_geometry: None,
             windowed_image: None,
             windowed_audio: None,
+            projected_media: None,
             adapter_product,
             directory,
             metadata,
@@ -2087,13 +2134,29 @@ impl PreparedImport {
                 match frontend
                     .context("ordinary paired GGUF load lost its admitted mmproj frontend")?
                 {
-                    gguf::MmprojFrontend::Vision => super::prepared_image::attach(
-                        &mut imported,
-                        product,
-                        &group,
-                        config,
-                        control,
-                    )?,
+                    gguf::MmprojFrontend::Vision => {
+                        match crate::multimodal::projected_media::ProjectedMediaWorker::for_declared_projector(
+                            &group,
+                            &imported.tokenizer,
+                            &product,
+                            &imported.keyed_files,
+                            config,
+                        )? {
+                            Some(worker) => super::prepared_image::attach_projected_media(
+                                &mut imported,
+                                product,
+                                worker,
+                                config,
+                            )?,
+                            None => super::prepared_image::attach(
+                                &mut imported,
+                                product,
+                                &group,
+                                config,
+                                control,
+                            )?,
+                        }
+                    }
                     gguf::MmprojFrontend::Audio => super::prepared_image::attach_audio(
                         &mut imported,
                         product,

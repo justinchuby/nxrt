@@ -136,6 +136,11 @@ pub struct EngineArgs {
     /// The Engine validates its complete graph and source contract at load time.
     #[arg(long, env = "LLAMA_ARG_MMPROJ", value_name = "FILE")]
     pub mmproj: Option<std::path::PathBuf>,
+    /// Directory containing `ffmpeg` and `ffprobe` (FFmpeg 5.1 or newer) for
+    /// encoded video input on a video-capable mmproj. Without it, video
+    /// requests fail with an actionable error; images and text still work.
+    #[arg(long, value_name = "DIR", requires = "mmproj")]
+    pub video_codec_dir: Option<std::path::PathBuf>,
     /// Speculative strategy. Other upstream strategies need their own execution participants.
     #[arg(long = "spec-type", value_enum)]
     pub spec_type: Option<SpeculationType>,
@@ -356,6 +361,7 @@ impl EngineArgs {
             config.gguf_import.windowed_image_max_peak_kv_bytes =
                 self.gguf_windowed_image_max_peak_kv_bytes;
         }
+        config.video_codec_dir = self.video_codec_dir.clone();
         if let Some(storage) = self.gguf_kv_storage {
             config.gguf_import.kv_storage = storage;
         }
