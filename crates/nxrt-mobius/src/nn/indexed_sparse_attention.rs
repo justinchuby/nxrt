@@ -2,13 +2,13 @@
 use super::grouped_selection::{GroupSelectionInputs, GroupedCausalSelection};
 use super::rank_to_physical::{RankToPhysical, RankToPhysicalInputs};
 use super::{
-    CompressionQueryBoundaries, CompressionQueryInputs, PooledKeyIndexer, PooledKeyIndexerInputs,
-    invalid,
+    CompressionQueryBoundaries, CompressionQueryInputs, IndexerStepInputs, PooledKeyIndexer,
+    PooledKeyIndexerInputs, invalid,
 };
 use crate::{
     Result,
     builder::{Input, Module, OpBuilder, Value},
-    state::KvCache,
+    state::{KvCache, QsaIndexHistory},
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
 #[derive(Clone, Copy, Debug)]
@@ -81,8 +81,7 @@ pub(crate) struct IndexedAttentionResult {
     pub cache: IndexedAttentionCache,
     pub physical_indices: Value,
     pub visibility: Value,
-    pub indexer_keys: Value,
-    pub indexer_tail: Value,
+    pub index: QsaIndexHistory,
     pub indexer_raw_groups: Value,
     pub indexer_raw_states: Value,
     pub query_counts: Value,
@@ -144,7 +143,7 @@ impl Module for IndexedSparseAttention {
     fn forward(&self, op: &mut OpBuilder<'_>, input: Self::Inputs) -> Result<Self::Outputs> {
         let result = self.forward_with_context(
             op,
-            input.indexer,
+            input.indexer.into(),
             [&input.query, &input.key, &input.value],
             IndexedAttentionCache::Tensors([input.past_key, input.past_value]),
             None,
@@ -157,8 +156,8 @@ impl Module for IndexedSparseAttention {
             present_value,
             physical_indices: result.physical_indices,
             visibility: result.visibility,
-            indexer_keys: result.indexer_keys,
-            indexer_tail: result.indexer_tail,
+            indexer_keys: result.index.pool.value().clone(),
+            indexer_tail: result.index.tail.value().clone(),
             indexer_raw_groups: result.indexer_raw_groups,
             indexer_raw_states: result.indexer_raw_states,
             query_counts: result.query_counts,
@@ -227,7 +226,7 @@ impl IndexedSparseAttention {
     pub(crate) fn forward_with_context(
         &self,
         op: &mut OpBuilder<'_>,
-        indexer: PooledKeyIndexerInputs,
+        indexer: IndexerStepInputs,
         qkv @ [query, key, value]: [&Value; 3],
         cache: IndexedAttentionCache,
         contiguous_context: Option<(usize, &Value)>,
@@ -244,8 +243,8 @@ impl IndexedSparseAttention {
             &indexer.cos,
             &indexer.sin,
             &indexer.boundary_counts,
-            &indexer.tail,
-            &indexer.pooled_keys,
+            indexer.tail.value(),
+            indexer.pooled_keys.value(),
             query,
             key,
             value,
@@ -428,8 +427,10 @@ impl IndexedSparseAttention {
             cache,
             physical_indices: physical,
             visibility,
-            indexer_keys: indexed.pooled_keys,
-            indexer_tail: indexed.tail,
+            index: QsaIndexHistory {
+                pool: indexed.pooled_keys,
+                tail: indexed.tail,
+            },
             indexer_raw_groups: indexed.raw_groups,
             indexer_raw_states: indexed.raw_states,
             query_counts: boundaries.query_counts,
