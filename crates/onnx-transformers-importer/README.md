@@ -103,11 +103,13 @@ in Mobius. The same registry reserves built-in keys from custom registration.
 ## Feature extraction
 
 `import_encoder_checkpoint` exports the encoder trunk from local `BertModel`,
-`BertForMaskedLM`, `DistilBertModel`, and `DistilBertForMaskedLM` checkpoints,
+`BertForMaskedLM`, `DistilBertModel`, `DistilBertForMaskedLM`, `RobertaModel`,
+`RobertaForMaskedLM`, `XLMRobertaModel`, and `XLMRobertaForMaskedLM` checkpoints,
 without their pooler or language model head. Their opset-29 graphs take
 batch-one Int64 `input_ids` and `attention_mask` (nonzero marks a visible key).
-BERT additionally takes `token_type_ids`; DistilBERT has no segment input.
-Positions follow sequence order using the original position table. Both
-profiles return Float32 `hidden_states`. As with the decoder importer, an
+BERT and RoBERTa-family graphs additionally take `token_type_ids`; DistilBERT
+has no segment input. Positions use the original table. RoBERTa and XLM-R
+count non-padding tokens from `pad_token_id + 1` independently of the mask.
+All profiles return Float32 `hidden_states`. As with the decoder importer, an
 original Float32 checkpoint requires an explicit `dtype` or `torch_dtype`
 declaration.

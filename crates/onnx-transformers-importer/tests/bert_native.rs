@@ -211,15 +211,18 @@ fn linear(weights: &Weights, name: &str, x: &[f32]) -> Vec<f32> {
 }
 
 fn reference(weights: &Weights, ids: &[i64], types: &[i64], keep: &[i64]) -> Vec<f32> {
-    reference_encoder(weights, ids, Some(types), keep, EPSILON, |s| {
-        0.5 * s * (1. + ((2. / std::f32::consts::PI).sqrt() * (s + 0.044715 * s.powi(3))).tanh())
-    })
+    reference_encoder(weights, ids, Some(types), None, keep, EPSILON, tanh_gelu)
+}
+
+fn tanh_gelu(s: f32) -> f32 {
+    0.5 * s * (1. + ((2. / std::f32::consts::PI).sqrt() * (s + 0.044715 * s.powi(3))).tanh())
 }
 
 fn reference_encoder(
     weights: &Weights,
     ids: &[i64],
     types: Option<&[i64]>,
+    positions: Option<&[usize]>,
     keep: &[i64],
     epsilon: f32,
     activation: impl Fn(f32) -> f32,
@@ -230,7 +233,10 @@ fn reference_encoder(
         .enumerate()
         .map(|(i, &token)| {
             let word = row("embeddings.word_embeddings.weight", token as usize);
-            let position = row("embeddings.position_embeddings.weight", i);
+            let position = row(
+                "embeddings.position_embeddings.weight",
+                positions.map_or(i, |positions| positions[i]),
+            );
             let embedding = if let Some(types) = types {
                 let segment = row("embeddings.token_type_embeddings.weight", types[i] as usize);
                 add(&add(word, segment), position)
@@ -413,8 +419,8 @@ fn distilbert_extracts_masked_hidden_states_without_segment_inputs() {
     }
     let ids = [2, 1, 4];
     let mask = [1, 1, 0];
-    let expected = reference_encoder(&weights, &ids, None, &mask, 1e-12, gelu_exact);
-    let unmasked = reference_encoder(&weights, &ids, None, &[1; 3], 1e-12, gelu_exact);
+    let expected = reference_encoder(&weights, &ids, None, None, &mask, 1e-12, gelu_exact);
+    let unmasked = reference_encoder(&weights, &ids, None, None, &[1; 3], 1e-12, gelu_exact);
     assert!(
         expected
             .iter()
@@ -454,6 +460,151 @@ fn distilbert_extracts_masked_hidden_states_without_segment_inputs() {
                 got.is_finite() && (got - want).abs() < 0.00015,
                 "{optimization} hidden[{index}]: {got} vs {want}"
             );
+        }
+    }
+}
+
+#[test]
+fn roberta_profiles_count_non_padding_tokens_independently_of_the_attention_mask() {
+    let weights = weights();
+    let ids = [2, 1, 3, 4, 1];
+    let types = [0, 0, 1, 0, 0];
+    let mask = [1, 0, 0, 1, 0];
+    let positions = [2, 1, 3, 4, 1];
+    let expected = reference_encoder(
+        &weights,
+        &ids,
+        Some(&types),
+        Some(&positions),
+        &mask,
+        EPSILON,
+        tanh_gelu,
+    );
+    for (control, wrong_positions) in [
+        ("sequence-order positions", [0, 1, 2, 3, 4]),
+        ("positions derived from the attention mask", [2, 1, 1, 3, 1]),
+    ] {
+        let wrong = reference_encoder(
+            &weights,
+            &ids,
+            Some(&types),
+            Some(&wrong_positions),
+            &mask,
+            EPSILON,
+            tanh_gelu,
+        );
+        assert!(
+            expected
+                .iter()
+                .zip(wrong)
+                .any(|(a, b)| (a - b).abs() > 0.001),
+            "fixture must detect {control}"
+        );
+    }
+
+    for (model_type, class, masked_lm) in [
+        ("roberta", "RobertaModel", false),
+        ("xlm-roberta", "XLMRobertaForMaskedLM", true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = config(false);
+        config["model_type"] = json!(model_type);
+        config["architectures"] = json!([class]);
+        config["pad_token_id"] = json!(1);
+        let heads: &[(&str, &[usize], &[f32])] = if masked_lm {
+            &[("lm_head.bias", &[VOCAB], &[0.; VOCAB])]
+        } else {
+            &[("pooler.dense.bias", &[HIDDEN], &[0.; HIDDEN])]
+        };
+        write_mapped_checkpoint(
+            root.path(),
+            &weights,
+            &config,
+            |key| {
+                Some(if masked_lm {
+                    format!("roberta.{key}")
+                } else {
+                    key.to_owned()
+                })
+            },
+            heads,
+        );
+        let imported =
+            import_encoder_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+                .unwrap_or_else(|error| panic!("{error:#}"));
+        assert_eq!(imported.model.max_sequence_length, POSITIONS - 2);
+        assert!(imported.weights.named_initializer("lm_head.bias").is_none());
+        assert!(
+            imported
+                .weights
+                .named_initializer("pooler.dense.bias")
+                .is_none()
+        );
+        let position_key = if masked_lm {
+            "roberta.embeddings.position_embeddings.weight"
+        } else {
+            "embeddings.position_embeddings.weight"
+        };
+        let bound = imported.weights.named_initializer(position_key).unwrap();
+        let bytes = weights["embeddings.position_embeddings.weight"]
+            .values
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>();
+        assert_eq!(imported.weights.bytes(bound.weight()).unwrap(), bytes);
+        assert!(
+            imported
+                .weights
+                .external_mmap_provenance(bound.weight())
+                .is_some()
+        );
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        assert_eq!(
+            graph
+                .nodes()
+                .iter()
+                .filter(|(_, node)| node.op_type == "CumSum")
+                .count(),
+            1
+        );
+        let ids = Tensor::from_i64(&[1, 5], &ids).unwrap();
+        let mask = Tensor::from_i64(&[1, 5], &mask).unwrap();
+        let types = Tensor::from_i64(&[1, 5], &types).unwrap();
+        for optimization in ["none", "all"] {
+            let mut session = InferenceSession::builder()
+                .model_graph(graph.clone(), imported.weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", optimization)
+                .build()
+                .unwrap();
+            let outputs = session
+                .run(&[
+                    ("input_ids", &ids),
+                    ("attention_mask", &mask),
+                    ("token_type_ids", &types),
+                ])
+                .unwrap();
+            assert_eq!(outputs.len(), 1);
+            assert_eq!(outputs[0].dtype, DataType::Float32);
+            assert_eq!(outputs[0].shape, [1, 5, HIDDEN]);
+            for (index, (got, want)) in outputs[0]
+                .to_vec_f32()
+                .into_iter()
+                .zip(&expected)
+                .enumerate()
+            {
+                assert!(
+                    got.is_finite() && (got - want).abs() < 0.00015,
+                    "{model_type} {optimization} hidden[{index}]: {got} vs {want}"
+                );
+            }
         }
     }
 }

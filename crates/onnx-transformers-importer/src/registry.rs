@@ -2,9 +2,8 @@ use crate::config::{
     AffineEpsilon, AttentionBias, ExpertPolicy, FeedForwardPolicy, MlpBias, Normalization, QkNorm,
     ResidualPolicy, RopeLayers, RopePolicy, ScorePolicy, WindowPolicy,
 };
-use crate::encoder::{PreparedEncoder, bert, distilbert};
+use crate::encoder::{PreparedEncoder, bert, distilbert, roberta};
 use anyhow::Result;
-use nxrt_mobius::models::encoder::EncoderRequestPorts;
 
 /// Source-side policies for one built-in checkpoint class. Lowering remains in Mobius.
 pub(crate) struct ModelProfile {
@@ -260,25 +259,34 @@ type EncoderPrepare = fn(&[u8]) -> Result<PreparedEncoder>;
 pub(crate) struct EncoderProfile {
     model_type: &'static str,
     pub prepare: EncoderPrepare,
-    pub ports: EncoderRequestPorts,
+    pub attention_mask: bool,
+    pub token_type_ids: bool,
 }
 
 static ENCODERS: &[EncoderProfile] = &[
     EncoderProfile {
         model_type: "bert",
         prepare: bert::prepare,
-        ports: EncoderRequestPorts {
-            attention_mask: true,
-            token_type_ids: true,
-        },
+        attention_mask: true,
+        token_type_ids: true,
     },
     EncoderProfile {
         model_type: "distilbert",
         prepare: distilbert::prepare,
-        ports: EncoderRequestPorts {
-            attention_mask: true,
-            token_type_ids: false,
-        },
+        attention_mask: true,
+        token_type_ids: false,
+    },
+    EncoderProfile {
+        model_type: "roberta",
+        prepare: roberta::prepare,
+        attention_mask: true,
+        token_type_ids: true,
+    },
+    EncoderProfile {
+        model_type: "xlm-roberta",
+        prepare: roberta::prepare_xlm,
+        attention_mask: true,
+        token_type_ids: true,
     },
 ];
 

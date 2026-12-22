@@ -1,6 +1,7 @@
 mod absolute;
 pub(crate) mod bert;
 pub(crate) mod distilbert;
+pub(crate) mod roberta;
 
 use crate::{
     CONFIG, ImportOptions, open_checkpoint_weights, read_checkpoint_metadata, registry, resolver,
@@ -8,11 +9,13 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use nxrt_loader::{AdmittedSafeTensors, WeightStore, bind_graph_keyed_weights};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_mobius::models::encoder::{BuiltEncoderModel, EncoderDefinition, NonCausalEncoder};
+use nxrt_mobius::models::encoder::{
+    BuiltEncoderModel, EncoderDefinition, EncoderPositions, EncoderRequestPorts, NonCausalEncoder,
+};
 use std::{path::Path, sync::Arc};
 
 pub(crate) type PreparedEncoder =
-    Box<dyn FnOnce(&AdmittedSafeTensors) -> Result<EncoderDefinition>>;
+    Box<dyn FnOnce(&AdmittedSafeTensors) -> Result<(EncoderDefinition, EncoderPositions)>>;
 
 pub struct ImportedEncoderCheckpoint {
     pub model: BuiltEncoderModel,
@@ -21,7 +24,7 @@ pub struct ImportedEncoderCheckpoint {
 
 /// Build a batch-one feature encoder, without a classifier, pooler, or language-model head.
 /// The request supplies `input_ids`, `attention_mask`, and `token_type_ids` when used by the
-/// model. Position IDs follow sequence order. The graph and store retain original SafeTensors mappings.
+/// model. Position IDs follow the source profile. The graph and store retain original SafeTensors mappings.
 pub fn import_encoder_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
@@ -42,11 +45,19 @@ pub fn import_encoder_checkpoint(
         source.tensors().count() <= 16_384,
         "encoder checkpoint exceeds the 16384-tensor limit; select a supported encoder"
     );
-    let definition = resolve(&source)?;
+    let (definition, positions) = resolve(&source)?;
     let module = NonCausalEncoder::new(definition, options.graph_limits.max_inline_bytes)
         .context("construct the Mobius feature encoder; verify source weights and graph limits")?;
     let mut model = module
-        .build_with_token_ports(profile.ports, options.context_limit, options.graph_limits)
+        .build_with_token_ports(
+            EncoderRequestPorts {
+                attention_mask: profile.attention_mask,
+                token_type_ids: profile.token_type_ids,
+                positions,
+            },
+            options.context_limit,
+            options.graph_limits,
+        )
         .context("build the feature encoder; verify original tensor roles and geometry")?;
     let (graph, weights) = bind_graph_keyed_weights(
         model.graph,

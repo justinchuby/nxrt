@@ -1,12 +1,15 @@
 use super::{
     PreparedEncoder,
-    absolute::{AbsoluteEncoder, LayerRoles, omit, qualified},
+    absolute::{AbsoluteEncoder, BERT_LAYERS, omit, qualified},
 };
 use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
 use nxrt_loader::AdmittedSafeTensors;
-use nxrt_mobius::{models::encoder::EncoderDefinition, nn::Activation};
+use nxrt_mobius::{
+    models::encoder::{EncoderDefinition, EncoderPositions},
+    nn::Activation,
+};
 use serde::{Deserialize, de::IgnoredAny};
 
 #[derive(Deserialize)]
@@ -114,6 +117,7 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedEncoder> {
     let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
     Ok(Box::new(move |source| {
         definition(config, activation, dtype, masked_lm, source)
+            .map(|definition| (definition, EncoderPositions::SequenceOrder))
     }))
 }
 
@@ -127,58 +131,45 @@ fn definition(
     let hidden = config.hidden_size;
     AbsoluteEncoder {
         namespace: "bert",
+        weight_prefix: "bert",
         hidden,
         intermediate: config.intermediate_size,
         layers: config.num_hidden_layers,
         heads: config.num_attention_heads,
         vocab: config.vocab_size,
         positions: config.max_position_embeddings,
+        context: config.max_position_embeddings,
         token_types: Some(config.type_vocab_size),
         epsilon: config.layer_norm_eps,
         activation,
     }
-    .definition(
-        set,
-        dtype,
-        &LayerRoles {
-            root: "encoder.layer",
-            query: "attention.self.query",
-            key: "attention.self.key",
-            value: "attention.self.value",
-            attention_output: "attention.output.dense",
-            attention_norm: "attention.output.LayerNorm",
-            ffn_up: "intermediate.dense",
-            ffn_down: "output.dense",
-            ffn_norm: "output.LayerNorm",
-        },
-        |roles, prefix| {
-            if masked_lm {
-                for (name, shape) in [
-                    (
-                        "cls.predictions.transform.dense.weight",
-                        &[hidden, hidden][..],
-                    ),
-                    ("cls.predictions.transform.dense.bias", &[hidden][..]),
-                    ("cls.predictions.transform.LayerNorm.weight", &[hidden][..]),
-                    ("cls.predictions.transform.LayerNorm.bias", &[hidden][..]),
-                    (
-                        "cls.predictions.decoder.weight",
-                        &[config.vocab_size, hidden][..],
-                    ),
-                    ("cls.predictions.decoder.bias", &[config.vocab_size][..]),
-                    ("cls.predictions.bias", &[config.vocab_size][..]),
-                ] {
-                    omit(roles, name, shape)?;
-                }
-            } else {
-                omit(
-                    roles,
-                    &qualified(prefix, "pooler.dense.weight"),
-                    &[hidden, hidden],
-                )?;
-                omit(roles, &qualified(prefix, "pooler.dense.bias"), &[hidden])?;
+    .definition(set, dtype, &BERT_LAYERS, |roles, prefix| {
+        if masked_lm {
+            for (name, shape) in [
+                (
+                    "cls.predictions.transform.dense.weight",
+                    &[hidden, hidden][..],
+                ),
+                ("cls.predictions.transform.dense.bias", &[hidden][..]),
+                ("cls.predictions.transform.LayerNorm.weight", &[hidden][..]),
+                ("cls.predictions.transform.LayerNorm.bias", &[hidden][..]),
+                (
+                    "cls.predictions.decoder.weight",
+                    &[config.vocab_size, hidden][..],
+                ),
+                ("cls.predictions.decoder.bias", &[config.vocab_size][..]),
+                ("cls.predictions.bias", &[config.vocab_size][..]),
+            ] {
+                omit(roles, name, shape)?;
             }
-            Ok(())
-        },
-    )
+        } else {
+            omit(
+                roles,
+                &qualified(prefix, "pooler.dense.weight"),
+                &[hidden, hidden],
+            )?;
+            omit(roles, &qualified(prefix, "pooler.dense.bias"), &[hidden])?;
+        }
+        Ok(())
+    })
 }

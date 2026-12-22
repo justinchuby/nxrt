@@ -4,7 +4,7 @@ use super::{
 };
 use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
-use nxrt_mobius::nn::Activation;
+use nxrt_mobius::{models::encoder::EncoderPositions, nn::Activation};
 use serde::{Deserialize, de::IgnoredAny};
 
 #[derive(Deserialize)]
@@ -96,12 +96,14 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedEncoder> {
         let vocab = config.vocab_size;
         AbsoluteEncoder {
             namespace: "distilbert",
+            weight_prefix: "distilbert",
             hidden,
             intermediate: config.hidden_dim,
             layers: config.n_layers,
             heads: config.n_heads,
             vocab,
             positions: config.max_position_embeddings,
+            context: config.max_position_embeddings,
             token_types: None,
             epsilon: 1e-12,
             activation,
@@ -136,5 +138,6 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedEncoder> {
                 Ok(())
             },
         )
+        .map(|definition| (definition, EncoderPositions::SequenceOrder))
     }))
 }

@@ -254,6 +254,17 @@ pub struct EncoderRequestPorts {
     pub attention_mask: bool,
     /// Accept Int64 [1, sequence] `token_type_ids` instead of using segment zero.
     pub token_type_ids: bool,
+    /// Indexing rule for an original absolute position embedding table.
+    pub positions: EncoderPositions,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub enum EncoderPositions {
+    #[default]
+    SequenceOrder,
+    /// Padding uses its own row. Positions of other tokens start at pad_id + 1
+    /// and do not advance across padding tokens, regardless of the attention mask.
+    PaddingOffset { pad_id: i64 },
 }
 
 pub struct BuiltT5DecoderModel {
@@ -496,6 +507,24 @@ impl NonCausalEncoder {
                 "token_type_ids requires an original token-type embedding table; supply the source binding or omit the input port",
             ));
         }
+        if let EncoderPositions::PaddingOffset { pad_id } = ports.positions {
+            let rows = self
+                .def
+                .position_embedding
+                .as_ref()
+                .and_then(|name| self.def.tensors.get(name))
+                .and_then(|binding| binding.logical_shape.first());
+            if sequence_source != nxrt_metadata::SequenceInputKind::TokenIds
+                || !usize::try_from(pad_id)
+                    .ok()
+                    .zip(rows)
+                    .is_some_and(|(pad, rows)| pad < *rows)
+            {
+                return Err(bad(format!(
+                    "pad-offset positions require input_ids and a valid padding row; pad_id={pad_id}, position rows={rows:?}"
+                )));
+            }
+        }
         let max_seq = context_limit.map_or(self.def.context, |l| self.def.context.min(l.get()));
         let mut graph = GraphBuilder::new(limits);
         let seq_sym = graph.symbol("sequence")?;
@@ -614,8 +643,24 @@ impl NonCausalEncoder {
                 }
                 if let Some(pos_key) = &self.def.position_embedding {
                     let pos_param = self.param(pos_key)?;
+                    let indices = match ports.positions {
+                        EncoderPositions::SequenceOrder => positions_2d.clone(),
+                        EncoderPositions::PaddingOffset { pad_id } => {
+                            let is_pad = scope.onnx(
+                                "Equal",
+                                &[(&seq_port).into(), Input::I64(pad_id)],
+                                &[],
+                            )?;
+                            let valid = scope.onnx("Not", &[(&is_pad).into()], &[])?;
+                            let steps = scope.cast(&valid, DataType::Int64)?;
+                            let counts =
+                                scope.onnx("CumSum", &[(&steps).into(), Input::I64(1)], &[])?;
+                            let indices = scope.mul(&counts, &steps)?;
+                            scope.onnx("Add", &[(&indices).into(), Input::I64(pad_id)], &[])?
+                        }
+                    };
                     let pos_emb =
-                        read_parameter_rows(scope, &pos_param, &positions_2d, DataType::Float32)?;
+                        read_parameter_rows(scope, &pos_param, &indices, DataType::Float32)?;
                     emb = scope.add(&emb, &pos_emb)?;
                 }
                 if let Some(norm) = &self.def.embedding_norm {

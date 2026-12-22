@@ -26,14 +26,28 @@ pub(super) struct LayerRoles {
     pub ffn_norm: &'static str,
 }
 
+pub(super) const BERT_LAYERS: LayerRoles = LayerRoles {
+    root: "encoder.layer",
+    query: "attention.self.query",
+    key: "attention.self.key",
+    value: "attention.self.value",
+    attention_output: "attention.output.dense",
+    attention_norm: "attention.output.LayerNorm",
+    ffn_up: "intermediate.dense",
+    ffn_down: "output.dense",
+    ffn_norm: "output.LayerNorm",
+};
+
 pub(super) struct AbsoluteEncoder {
     pub namespace: &'static str,
+    pub weight_prefix: &'static str,
     pub hidden: usize,
     pub intermediate: usize,
     pub layers: usize,
     pub heads: usize,
     pub vocab: usize,
     pub positions: usize,
+    pub context: usize,
     pub token_types: Option<usize>,
     pub epsilon: f32,
     pub activation: Activation,
@@ -48,7 +62,7 @@ impl AbsoluteEncoder {
         omit_task_head: impl FnOnce(&mut Roles<'_>, &str) -> Result<()>,
     ) -> Result<EncoderDefinition> {
         const WORDS: &str = "embeddings.word_embeddings.weight";
-        let prefixed_words = format!("{}.{WORDS}", self.namespace);
+        let prefixed_words = format!("{}.{WORDS}", self.weight_prefix);
         let bare = set.tensors().any(|(name, _)| name == WORDS);
         let prefixed = set.tensors().any(|(name, _)| name == prefixed_words);
         ensure!(
@@ -56,7 +70,7 @@ impl AbsoluteEncoder {
             "{} requires exactly one original embedding key ({WORDS} or {prefixed_words}); restore a single encoder namespace",
             self.namespace
         );
-        let prefix = if prefixed { self.namespace } else { "" };
+        let prefix = if prefixed { self.weight_prefix } else { "" };
         let key = |role: &str| qualified(prefix, role);
         let mut roles = Roles::new(set, &key(WORDS), dtype)?;
         let hidden = self.hidden;
@@ -127,7 +141,7 @@ impl AbsoluteEncoder {
         Ok(EncoderDefinition {
             arch: self.namespace.into(),
             hidden,
-            context: self.positions,
+            context: self.context,
             input_vocab: self.vocab,
             embedding,
             embedding_scale: 1.,
