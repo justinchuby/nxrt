@@ -1903,31 +1903,47 @@ mod cuda_ext_hooks {
         let Some(reg) = reg else {
             return Ok(false);
         };
+        {
+            let ep = reg
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            let active = reg
+                .graph_pins
+                .lock()
+                .map_err(|_| "CUDA plugin graph pin table poisoned".to_owned())?
+                .active_capture
+                .as_ref()
+                .map(|(token, _)| *token);
+            if let Some(token) = active {
+                settle_factory_capture(&reg, ep.as_ref(), token, CaptureFinish::Abort)?;
+            } else if reg.owned_capture_active.load(Ordering::Acquire) {
+                return Err("CUDA plugin cannot prove the factory capture has settled".into());
+            }
+        }
+
+        // Wait for unrelated capture without holding any factory lock. A
+        // thread that is itself capturing cannot wait or synchronize here.
+        let _section =
+            nxrt_cuda_memory::capture_gate::synchronizing_section().ok_or_else(|| {
+                "CUDA plugin cannot synchronize factory teardown on a capturing thread".to_owned()
+            })?;
         let ep = reg
             .ep
             .lock()
             .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
-        let active = reg
-            .graph_pins
-            .lock()
-            .map_err(|_| "CUDA plugin graph pin table poisoned".to_owned())?
-            .active_capture
-            .as_ref()
-            .map(|(token, _)| *token);
-        if let Some(token) = active {
-            settle_factory_capture(&reg, ep.as_ref(), token, CaptureFinish::Abort)?;
-        } else if reg.owned_capture_active.load(Ordering::Acquire) {
-            return Err("CUDA plugin cannot prove the factory capture has settled".into());
-        }
-
-        let _section = nxrt_cuda_memory::capture_gate::try_synchronizing_outside_capture()
-            .ok_or_else(|| "CUDA plugin cannot synchronize factory teardown during an active or pending capture".to_owned())?;
         {
             let mut pins = reg
                 .graph_pins
                 .lock()
                 .map_err(|_| "CUDA plugin graph pin table poisoned".to_owned())?;
-            let mut owners = std::collections::HashSet::new();
+            if pins.active_capture.is_some() {
+                return Err(
+                    "CUDA plugin cannot release a factory while another caller is recording".into(),
+                );
+            }
+            // Only installed tokens own captured buffers. Empty lifecycle
+            // records from a settled abort are dropped with the factory.
             for key @ (owner, slot, generation) in
                 pins.installed.keys().copied().collect::<Vec<_>>()
             {
@@ -1935,11 +1951,6 @@ mod cuda_ext_hooks {
                 ep.reset_owned_device_graph(token)
                     .map_err(|error| error.to_string())?;
                 pins.installed.remove(&key);
-                owners.insert(token.owner());
-            }
-            for owner in owners {
-                ep.retire_owned_device_graphs(owner)
-                    .map_err(|error| error.to_string())?;
             }
             ep.sync().map_err(|error| error.to_string())?;
             release_factory_buffers(ep.as_ref(), &mut pins.deferred_buffers)?;
@@ -1996,22 +2007,16 @@ mod cuda_ext_hooks {
                 .ep
                 .lock()
                 .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
-            {
-                let pins = reg
-                    .graph_pins
-                    .lock()
-                    .map_err(|_| "CUDA plugin graph pin table poisoned".to_owned())?;
-                if pins.active_capture.is_some() {
-                    return Err("CUDA plugin cannot begin a graph capture until the factory's current recording settles".into());
-                }
-            }
-            let minted = guard
-                .begin_owned_device_graph_capture(owner, slot, previous, &[], Vec::new())
-                .map_err(|e| e.to_string())?;
             let mut pins = reg
                 .graph_pins
                 .lock()
                 .map_err(|_| "CUDA plugin graph pin table poisoned".to_owned())?;
+            if pins.active_capture.is_some() {
+                return Err("CUDA plugin cannot begin a graph capture until the factory's current recording settles".into());
+            }
+            let minted = guard
+                .begin_owned_device_graph_capture(owner, slot, previous, &[], Vec::new())
+                .map_err(|e| e.to_string())?;
             // Earlier installed pins remain live across continuation segments.
             pins.active_capture = Some((minted, std::collections::HashSet::new()));
             reg.owned_capture_active.store(true, Ordering::Release);

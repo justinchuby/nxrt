@@ -20,10 +20,16 @@ mod legacy_ml_classifier;
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_EP_LIB"]
 fn cuda_factory_rejected_finish_keeps_capture_and_provisional_buffer_pins()
 -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::GovernedDeviceMemory;
     use nxrt_ep_api::{DeviceGraphOwner, DeviceGraphSlot};
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
     use nxrt_session::plugin_interop::cuda::CudaPluginFactoryHandle;
 
-    let factory = CudaPluginFactoryHandle::open(0, None, None)?;
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let governor = Arc::new(LedgerGovernor::new(ledger.clone()));
+    let factory =
+        CudaPluginFactoryHandle::open(0, None, Some(GovernedDeviceMemory::new(0, governor)?))?;
     let expected = [1, 3, 5, 7, 9, 11, 13, 15];
     let mut source = factory.allocate(expected.len(), 16)?;
     let mut destination = factory.allocate(expected.len(), 16)?;
@@ -45,8 +51,6 @@ fn cuda_factory_rejected_finish_keeps_capture_and_provisional_buffer_pins()
     });
 
     // The initiating thread still owns the recording and its buffer pins.
-    // The issued source can be dropped, but the captured copy still needs it.
-    drop(source);
     factory.end_owned_device_graph_capture(token)?;
     for rejected in [end, abort] {
         assert!(
@@ -57,12 +61,33 @@ fn cuda_factory_rejected_finish_keeps_capture_and_provisional_buffer_pins()
         );
     }
 
+    // Deallocation after settlement must defer while the installed graph
+    // can still read this source.
+    drop(source);
     factory.replay_owned_device_graph_segment(token, 0)?;
     let mut actual = [0; 8];
     factory.copy_to_host(&destination, &mut actual)?;
     assert_eq!(actual, expected);
     assert!(factory.reset_owned_device_graph(token)?);
-    factory.retire_owned_device_graphs(owner)?;
+
+    // Teardown must retire an installed generation even if the same owner
+    // has an unfinished first capture in its other slot.
+    let mut source = factory.allocate(expected.len(), 16)?;
+    factory.copy_from_host(&expected, &mut source)?;
+    let token = factory.begin_owned_device_graph_capture(owner, DeviceGraphSlot::Primary, None)?;
+    factory.copy_device_to_device(&source, 0, &mut destination, 0, expected.len())?;
+    factory.end_owned_device_graph_capture(token)?;
+    drop(source);
+    drop(destination);
+    let _unfinished =
+        factory.begin_owned_device_graph_capture(owner, DeviceGraphSlot::Verify, None)?;
+    assert!(ledger.used(Tier::Device) > 0);
+    drop(factory);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while ledger.used(Tier::Device) != 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(ledger.used(Tier::Device), 0);
     Ok(())
 }
 
