@@ -111,15 +111,12 @@ fn to_binding(name: &str, t: &GgufTensorMetadata) -> Result<TensorBinding> {
     })
 }
 
+/// DFlash roles carry exact expected dimensions (including a true rank-3
+/// convolution), so trim only to that rank and then require an exact match
+/// instead of using the decoder's name-based role-rank table.
 fn with_role_shape(mut binding: TensorBinding, expected: &[usize]) -> Result<TensorBinding> {
-    // GGUF lists dimensions innermost first; exported outer unit axes become
-    // leading axes here. Keep the original keyed storage declaration.
-    let distinct = binding.logical_shape.len().saturating_sub(expected.len());
-    if binding.logical_shape.get(distinct..) != Some(expected)
-        || binding.logical_shape[..distinct]
-            .iter()
-            .any(|&axis| axis != 1)
-    {
+    binding.trim_leading_singletons(expected.len());
+    if binding.logical_shape != expected {
         return Err(invalid(
             &binding.name,
             format!(
@@ -128,7 +125,6 @@ fn with_role_shape(mut binding: TensorBinding, expected: &[usize]) -> Result<Ten
             ),
         ));
     }
-    binding.logical_shape.drain(..distinct);
     Ok(binding)
 }
 
@@ -699,27 +695,27 @@ impl DFlash2Facts {
                 add(&conv.proj);
             }
         }
-
-        #[cfg(test)]
-        mod tests {
-            use super::*;
-
-            #[test]
-            fn normalize_outer_padding_without_squeezing_real_role_axes() -> Result<()> {
-                let binding = TensorBinding {
-                    name: "blk.0.attn_conv_base".into(),
-                    storage_dtype: DataType::Float32,
-                    storage_shape: vec![1, 2, 1, 32],
-                    logical_shape: vec![1, 2, 1, 32],
-                    packed_format: None,
-                };
-                let normalized = with_role_shape(binding.clone(), &[2, 1, 32])?;
-                assert_eq!(normalized.storage_shape, [1, 2, 1, 32]);
-                assert_eq!(normalized.logical_shape, [2, 1, 32]);
-                assert!(with_role_shape(binding, &[2, 32]).is_err());
-                Ok(())
-            }
-        }
         by_name.into_values().collect()
+    }
+}
+
+#[cfg(test)]
+mod role_shape_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_outer_padding_without_squeezing_real_role_axes() -> Result<()> {
+        let binding = TensorBinding {
+            name: "blk.0.attn_conv_base".into(),
+            storage_dtype: DataType::Float32,
+            storage_shape: vec![1, 2, 1, 32],
+            logical_shape: vec![1, 2, 1, 32],
+            packed_format: None,
+        };
+        let normalized = with_role_shape(binding.clone(), &[2, 1, 32])?;
+        assert_eq!(normalized.storage_shape, [1, 2, 1, 32]);
+        assert_eq!(normalized.logical_shape, [2, 1, 32]);
+        assert!(with_role_shape(binding, &[2, 32]).is_err());
+        Ok(())
     }
 }
