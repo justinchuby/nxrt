@@ -658,7 +658,7 @@ fn rms_norm_fixture(dtype: i32, scale_dtype: Option<i32>, eps: Option<f32>) -> V
 fn rms_norm_node(graph: &Graph, epsilon: f32) -> &nxrt_ir::Node {
     let node = graph
         .nodes()
-        .iter()
+        .values()
         .find(|node| node.op_type == "RMSNormalization")
         .unwrap();
     assert!(node.is_default_domain());
@@ -843,14 +843,14 @@ fn rms_norm_torch_double_stays_outside_the_float_stash() {
         !torch
             .graph
             .nodes()
-            .iter()
+            .values()
             .any(|node| node.op_type == "RMSNormalization")
     );
     assert!(
         torch
             .graph
             .nodes()
-            .iter()
+            .values()
             .any(|node| node.op_type == "ReduceMean")
     );
     // The large row would overflow a Float32 stash; the small row is sensitive
