@@ -985,6 +985,7 @@ use kernel_cache::*;
 pub(crate) use kernel_cache::{PREBIND_FALLBACK_TEST_HITS, PREBIND_FAST_PATH_TEST_HITS};
 mod dynamic_shapes;
 mod geometry;
+pub(crate) use dynamic_shapes::bind_shape_symbols;
 use dynamic_shapes::*;
 use geometry::*;
 mod workspace_reuse;

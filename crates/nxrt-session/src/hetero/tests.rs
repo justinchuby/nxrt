@@ -1025,10 +1025,16 @@ fn selected_linked_cpu_preserves_kernel_owned_mode_when_shape_resolution_succeed
 
 #[test]
 fn selected_linked_cpu_resizes_nonzero_coordinate_outputs() {
+    for opset in [13, 29] {
+        check_linked_cpu_nonzero(opset);
+    }
+}
+
+fn check_linked_cpu_nonzero(opset: u64) {
     let weights = weights();
     let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
     let mut graph = Graph::new();
-    graph.set_opset_import("", 29);
+    graph.set_opset_import("", opset);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 3]));
     let count = graph.intern_symbol("count");
     let y = graph.create_named_value(
@@ -1044,6 +1050,11 @@ fn selected_linked_cpu_resizes_nonzero_coordinate_outputs() {
         .execution_provider(cpu)
         .build()
         .unwrap();
+    assert_eq!(selected.graph().opset_import(""), Some(opset));
+    assert_eq!(
+        selected.graph().value(y).tensor_shape(),
+        graph.value(y).tensor_shape()
+    );
     assert!(
         selected
             .graph()
@@ -1072,6 +1083,63 @@ fn selected_linked_cpu_resizes_nonzero_coordinate_outputs() {
     let retained = retained.unwrap();
     assert_eq!(retained.shape, [2, 4]);
     assert_eq!(retained.to_vec_i64(), cases[0].1);
+}
+
+#[test]
+fn selected_linked_cpu_declines_unchecked_symbols_across_regions() {
+    let weights = weights();
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 13);
+    let counts = [
+        graph.intern_symbol("count_x"),
+        graph.intern_symbol("count_y"),
+    ];
+    let mut outputs = Vec::new();
+    for (name, count) in ["x", "y"].into_iter().zip(counts) {
+        let input = graph.create_named_value(name, DataType::Float32, static_shape([2, 3]));
+        let output = graph.create_named_value(
+            format!("{name}_indices"),
+            DataType::Int64,
+            vec![2.into(), count.into()],
+        );
+        graph.add_input(input);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "NonZero",
+            vec![Some(input)],
+            vec![output],
+        ));
+        outputs.push(output);
+    }
+    let build = |graph| {
+        crate::InferenceSession::builder()
+            .model_graph(graph, weights.clone())
+            .execution_provider(linked_compile_only_cpu(&weights, OnnxLoadLimits::default()))
+            .build()
+    };
+    let mut selected = build(graph.clone()).unwrap();
+    assert_eq!(selected.graph().num_nodes(), 2);
+    assert!(
+        selected
+            .graph()
+            .nodes()
+            .values()
+            .all(Node::requires_runtime_artifact)
+    );
+    let x = Tensor::from_f32(&[2, 3], &[1., 0., 0., 0., 0., 0.]).unwrap();
+    let y = Tensor::from_f32(&[2, 3], &[1., 2., 3., 0., 0., 0.]).unwrap();
+    let actual = selected.run(&[("x", &x), ("y", &y)]).unwrap();
+    assert_eq!(actual[0].shape, [2, 1]);
+    assert_eq!(actual[1].shape, [2, 3]);
+
+    graph
+        .value_mut(outputs[1])
+        .set_shape(vec![2.into(), counts[0].into()]);
+    let Err(error) = build(graph) else {
+        panic!("one region must not validate a symbol shared with another region");
+    };
+    assert!(error.to_string().contains("is not covered"), "{error}");
 }
 
 #[test]

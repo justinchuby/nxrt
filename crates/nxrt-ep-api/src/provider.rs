@@ -3441,10 +3441,13 @@ pub trait ExecutionProvider: Send + Sync {
     }
 
     /// Optionally lower a closed source region privately for a shared runner.
-    /// Keep the exact external ports; new internal values may include owned
-    /// literals. Admission and compilation apply the same lowering without
-    /// allocating device resources during discovery. This does not select a
-    /// provider, and `None` leaves ordinary compilation in charge.
+    /// Keep the exact external contract; new internal values may include
+    /// owned literals. A selected Host runner that owns its results may use
+    /// different private output symbols if it validates actual geometry
+    /// against the original ports before publication. Admission and
+    /// compilation apply the same lowering without allocating device
+    /// resources during discovery. This does not select a provider, and
+    /// `None` leaves ordinary compilation in charge.
     fn lower_closed_region(
         &self,
         _source: &Graph,
