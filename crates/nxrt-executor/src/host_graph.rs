@@ -1,13 +1,19 @@
 //! Synchronous Host graph kernel calls through a compiled selected runtime.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 use nxrt_ep_api::{
     EpError, HostTensorRef, Kernel, KernelSizedOutput, TensorBodyOutputStorage, TensorMut,
     TensorView, resources::KernelExecutionContext,
 };
+use nxrt_ir::{Dim, Graph, Shape, SymbolConstraints, SymbolId, ValueId};
 use nxrt_tensor::Tensor;
 use smallvec::SmallVec;
+
+use crate::selected::bind_shape_symbols;
 
 /// The selected runtime accepts invocation-scoped loans and completes before returning.
 pub trait ScopedHostGraph: Send + 'static {
@@ -29,6 +35,84 @@ pub struct NativeGraphKernel<E> {
     input_slots: usize,
     output_slots: usize,
     output_storage: TensorBodyOutputStorage,
+    source_shapes: Option<Box<SourceHostShapes>>,
+}
+
+/// Source-side geometry for a kernel-owned boundary with differently inferred
+/// private output symbols. Neither view replaces the other.
+pub(crate) struct SourceHostShapes {
+    inputs: Vec<Option<Shape>>,
+    outputs: Vec<Option<Shape>>,
+    constraints: HashMap<SymbolId, SymbolConstraints>,
+}
+
+impl SourceHostShapes {
+    pub(crate) fn new(graph: &Graph, inputs: &[ValueId], outputs: &[ValueId]) -> Self {
+        let shapes = |ports: &[ValueId]| {
+            ports
+                .iter()
+                .map(|&id| graph.value(id).tensor_shape().cloned())
+                .collect::<Vec<_>>()
+        };
+        let inputs = shapes(inputs);
+        let outputs = shapes(outputs);
+        let constraints = inputs
+            .iter()
+            .chain(&outputs)
+            .flatten()
+            .flatten()
+            .filter_map(|dim| match dim {
+                Dim::Symbolic(symbol) => Some((*symbol, graph.symbol_constraints.get(symbol)?)),
+                Dim::Static(_) => None,
+            })
+            .filter(|(_, constraint)| {
+                constraint.min.is_some()
+                    || constraint.max.is_some()
+                    || constraint.divisible_by.is_some()
+            })
+            .map(|(symbol, constraint)| (symbol, constraint.clone()))
+            .collect();
+        Self {
+            inputs,
+            outputs,
+            constraints,
+        }
+    }
+
+    fn validate(&self, inputs: &[TensorView<'_>], outputs: &[Tensor]) -> nxrt_ep_api::Result<()> {
+        let mut bindings = HashMap::new();
+        let input_shapes = self
+            .inputs
+            .iter()
+            .zip(inputs.iter().map(|view| view.shape))
+            .enumerate()
+            .map(|(slot, (shape, actual))| ("input", slot, shape, actual));
+        let output_shapes = self
+            .outputs
+            .iter()
+            .zip(outputs.iter().map(|tensor| tensor.shape.as_slice()))
+            .enumerate()
+            .map(|(slot, (shape, actual))| ("output", slot, shape, actual));
+        for (port, slot, declared, actual) in input_shapes.chain(output_shapes) {
+            if let Some(declared) = declared
+                && bind_shape_symbols(declared, actual, &mut bindings).is_none()
+            {
+                return Err(EpError::KernelFailed(format!(
+                    "compiled Host {port} slot {slot} shape {actual:?} violates source shape {declared:?} or a shared dimension; provide inputs and a lowering that preserve the source boundary"
+                )));
+            }
+        }
+        for (symbol, constraint) in &self.constraints {
+            if let Some(actual) = bindings.get(symbol)
+                && !constraint.accepts(*actual)
+            {
+                return Err(EpError::KernelFailed(format!(
+                    "compiled Host boundary extent {actual} violates source symbol {symbol:?} constraint {constraint:?}; provide inputs and a lowering that respect the declared extent bounds"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 impl<E: ScopedHostGraph> NativeGraphKernel<E> {
     pub fn new(
@@ -51,7 +135,24 @@ impl<E: ScopedHostGraph> NativeGraphKernel<E> {
             input_slots,
             output_slots,
             output_storage,
+            source_shapes: None,
         })
+    }
+
+    pub(crate) fn with_source_shapes(
+        mut self,
+        source_shapes: SourceHostShapes,
+    ) -> nxrt_ep_api::Result<Self> {
+        if self.output_storage != TensorBodyOutputStorage::KernelOwned
+            || source_shapes.inputs.len() != self.input_slots
+            || source_shapes.outputs.len() != self.output_slots
+        {
+            return Err(EpError::KernelFailed(
+                "source shape validation needs a matching kernel-owned Host boundary; preserve its complete ordered input and output slots".into(),
+            ));
+        }
+        self.source_shapes = Some(Box::new(source_shapes));
+        Ok(self)
     }
 
     fn lock_execution(&self) -> nxrt_ep_api::Result<MutexGuard<'_, E>> {
@@ -170,6 +271,9 @@ impl<E: ScopedHostGraph> Kernel for NativeGraphKernel<E> {
                     .into(),
             ));
         }
+        if let Some(source_shapes) = &self.source_shapes {
+            source_shapes.validate(values, &outputs)?;
+        }
         outputs
             .into_iter()
             .zip(requested)
@@ -246,5 +350,68 @@ mod tests {
         assert_eq!(output.bytes.as_ref(), &[3, 5]);
         assert_eq!(output.bytes.as_ref().as_ptr().cast(), original);
         assert!(execute(false).unwrap()[0].is_none());
+    }
+
+    #[test]
+    fn private_symbols_cannot_bypass_source_host_shape_validation() {
+        use nxrt_ep_api::{DeviceId, DevicePtr};
+
+        let mut source = Graph::new();
+        let rows = source.intern_symbol("rows");
+        let columns = source.intern_symbol("columns");
+        source.symbol_constraints.get_mut(&columns).unwrap().max = Some(3);
+        let input = source.create_named_value("input", DataType::Uint8, vec![rows.into()]);
+        let output = source.create_named_value(
+            "output",
+            DataType::Uint8,
+            vec![rows.into(), columns.into(), 2.into()],
+        );
+        let tensor = |shape: [usize; 3]| {
+            Tensor::from_raw(
+                DataType::Uint8,
+                shape.to_vec(),
+                &vec![7; shape.iter().product()],
+            )
+            .unwrap()
+        };
+        let graph = NativeGraphKernel::new(
+            Outputs(VecDeque::from([
+                tensor([2, 1, 2]),
+                tensor([1, 1, 1]),
+                tensor([1, 4, 2]),
+                tensor([1, 3, 2]),
+                tensor([2, 0, 2]),
+            ])),
+            None,
+            vec![("input".into(), 0)],
+            1,
+            1,
+            TensorBodyOutputStorage::KernelOwned,
+        )
+        .unwrap()
+        .with_source_shapes(SourceHostShapes::new(&source, &[input], &[output]))
+        .unwrap();
+        let bytes = [1_u8, 2];
+        let run = |extent| {
+            let shape = [extent];
+            let view = TensorView::new(
+                DevicePtr(bytes.as_ptr().cast()),
+                DataType::Uint8,
+                &shape,
+                &[1],
+                DeviceId::cpu(),
+            );
+            graph.execute_kernel_sized(&[view], &[true], KernelExecutionContext::new(None, None))
+        };
+
+        for expected in ["output slot 0", "output slot 0", "symbol"] {
+            let error = run(1).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        for (extent, ncols) in [(1, 3), (2, 0)] {
+            let output = run(extent).unwrap().pop().flatten().unwrap();
+            assert_eq!(output.shape, [extent, ncols, 2]);
+            assert_eq!(output.bytes.len(), extent * ncols * 2);
+        }
     }
 }

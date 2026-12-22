@@ -254,8 +254,14 @@ An ordinary Native session can select this provider when it compiles a
 complete Host cover. It prefers caller-sized regions, then offers remaining
 byte-addressable numeric regions with kernel-owned outputs so sizes can vary per
 invocation using Native shape and dispatch rules. Native CPU `NonZero` can
-publish its actual `INT64` coordinate extent through that path. Mixed Host
-placement continues to require caller-sized outputs.
+publish its actual `INT64` coordinate extent through that path. If private
+lowering infers different symbols for a kernel-owned output, the Host runner
+checks the actual result against the original ordered port shapes, including
+shared dimensions and declared bounds, before publication. A claim declines
+this relaxation if any changed source symbol also needs validation outside its
+ports. Caller-provided outputs and Device regions still require their existing
+exact boundary proofs.
+Mixed Host placement continues to require caller-sized outputs.
 Incomplete covers or portable export requests decline before any source
 nodes are replaced. The default CPU provider does not yet opt in.
 
