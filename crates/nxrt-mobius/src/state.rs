@@ -822,6 +822,51 @@ impl OpBuilder<'_> {
         })
     }
 
+    /// Write one physical slot per query row, not a contiguous slice at a start
+    /// offset. The caller supplies in-bounds positions for each batch lane.
+    pub(crate) fn kv_indexed_update_positions(
+        &mut self,
+        past: &KvCache,
+        key: &Value,
+        value: &Value,
+        positions: &Value,
+    ) -> Result<KvCache> {
+        self.kv_write_check(past, key, value, KvUpdate::Indexed)?;
+        let current = rank4(self, key, "indexed KV updates")?;
+        if current.shape != rank4(self, value, "indexed KV values")?.shape {
+            return Err(invalid(
+                "indexed KV physical positions share one index grid; match key and value update shapes",
+            ));
+        }
+        if !self.type_info(positions)?.is_some_and(|ty| {
+            ty.dtype == DataType::Int64
+                && ty.rank() == 2
+                && ty.shape[0] == current.shape[0]
+                && ty.shape[1] == current.shape[2]
+        }) {
+            return Err(invalid(
+                "indexed KV physical positions require Int64 [batch, query] matching the updates",
+            ));
+        }
+        let positions = self.onnx("Unsqueeze", &[positions.into(), Input::Ints(&[1, 3])], &[])?;
+        let shape = self.shape(key)?;
+        let indices = self.onnx("Expand", &[(&positions).into(), (&shape).into()], &[])?;
+        let scatter = |op: &mut Self, past: &Value, current: &Value| {
+            op.onnx(
+                "ScatterElements",
+                &[past.into(), (&indices).into(), current.into()],
+                &[("axis", Attribute::Int(2))],
+            )
+        };
+        let [pk, pv] = past.operands();
+        let key = scatter(self, pk, key)?;
+        let value = scatter(self, pv, value)?;
+        Ok(KvCache {
+            edge: past.edge.successor([key, value]),
+            ..past.clone()
+        })
+    }
+
     /// Read a specific version with standard Attention. The caller supplies any
     /// causal/window mask and guarantees visibility of a key per query row.
     pub fn kv_attention(
