@@ -193,27 +193,44 @@ pub unsafe fn copy_concat(
                 };
             }
         } else {
+            // Copy the longest row-major suffix at or after the concat axis as
+            // one run. Size-1 axes never step, so their strides are ignored:
+            // a row slice such as [1, S, H] of a [1, B, H] tensor is still one
+            // dense slab per outer row.
+            let mut split = rank;
+            let mut run = 1usize;
+            while split > axis {
+                let dim = input.shape[split - 1];
+                if dim > 1 && input.strides[split - 1] != run as i64 {
+                    break;
+                }
+                split -= 1;
+                run *= dim;
+            }
+            let run_bytes = run * width;
+            let runs = checked_numel(&input.shape[axis..split]).expect("prefix of checked slab");
             let src = input.data_ptr::<u8>();
             for row in 0..outer {
                 let start = element_offset(row, &input.shape[..axis], &input.strides[..axis]);
-                for index in 0..extent {
-                    for column in 0..inner {
-                        let offset = start
-                            + index as i64 * input.strides[axis]
-                            + element_offset(
-                                column,
-                                &input.shape[axis + 1..],
-                                &input.strides[axis + 1..],
-                            );
-                        let from = (offset * width as i64) as isize;
-                        let to = ((row * shape[axis] + prefix + index) * inner + column) * width;
-                        // SAFETY: the strided source span is within the live
-                        // allocation and disjoint from the output. Each
-                        // logical input lane maps to exactly one output lane.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(src.offset(from), dst.add(to), width)
-                        };
-                    }
+                let slab = (row * shape[axis] + prefix) * inner_bytes;
+                for index in 0..runs {
+                    let offset = start
+                        + element_offset(
+                            index,
+                            &input.shape[axis..split],
+                            &input.strides[axis..split],
+                        );
+                    let from = (offset * width as i64) as isize;
+                    // SAFETY: the strided source run is within the live
+                    // allocation and disjoint from the output. Runs are dense
+                    // in the source and map to disjoint output lanes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src.offset(from),
+                            dst.add(slab + index * run_bytes),
+                            run_bytes,
+                        )
+                    };
                 }
             }
         }
@@ -235,7 +252,7 @@ fn element_offset(mut flat: usize, shape: &[usize], strides: &[i64]) -> i64 {
 mod tests {
     use super::*;
     use crate::{DeviceId, DevicePtr, DevicePtrMut};
-    use nxrt_ir::DataType;
+    use nxrt_ir::{DataType, compute_contiguous_strides};
 
     #[test]
     fn concat_snapshots_later_overlapping_inputs_before_the_first_slab() {
@@ -265,6 +282,90 @@ mod tests {
         // and output lie within storage; the copy permits overlap.
         unsafe { copy_concat(0, &inputs, &mut [output(ptr)]) }.unwrap();
         assert_eq!(storage, [7, 8, 2, 1, -99]);
+    }
+
+    #[test]
+    fn strided_inputs_copy_dense_runs_and_match_reference() {
+        let cpu = DeviceId::cpu();
+        let storage: Vec<i32> = (0..96).collect();
+        let read = |base: usize, strides: &[i64], index: &[usize]| {
+            let offset: i64 = index.iter().zip(strides).map(|(&i, &s)| i as i64 * s).sum();
+            storage[(base as i64 + offset) as usize]
+        };
+        // (axis, first element offset, first shape/strides, second shape) with
+        // a dense second input.
+        type Case = (i64, usize, [usize; 3], [i64; 3], [usize; 3]);
+        let cases: [Case; 7] = [
+            // [1, 3, 4] row slice of a [1, 6, 4] tensor: unit-axis stride differs.
+            (1, 0, [1, 3, 4], [24, 4, 1], [1, 2, 4]),
+            // Row-strided rows: each [3, 4] slab row skips 4 elements.
+            (1, 0, [2, 3, 4], [32, 8, 1], [2, 1, 4]),
+            // Transposed inner axes: only single elements are dense.
+            (2, 0, [2, 3, 4], [12, 1, 3], [2, 3, 2]),
+            // Inner run dense, middle axis strided.
+            (2, 0, [2, 3, 2], [24, 8, 1], [2, 3, 1]),
+            // Reversed innermost axis: a negative stride is never a dense run.
+            (1, 3, [2, 3, 4], [12, 4, -1], [2, 1, 4]),
+            // Broadcast middle axis: a zero stride on a non-singleton axis.
+            (1, 0, [2, 3, 4], [4, 0, 1], [2, 2, 4]),
+            // A singleton inside the suffix carries an arbitrary stride.
+            (1, 0, [2, 3, 1], [12, 1, 99], [2, 2, 1]),
+        ];
+        for (axis, base, first_shape, first_strides, second_shape) in cases {
+            let ax = axis as usize;
+            let second: Vec<i32> = (1000..1000 + second_shape.iter().product::<usize>() as i32)
+                .collect();
+            let second_strides = compute_contiguous_strides(&second_shape).unwrap();
+            let mut out_shape = first_shape;
+            out_shape[ax] += second_shape[ax];
+            let mut got = vec![-1_i32; out_shape.iter().product()];
+            let out_strides = compute_contiguous_strides(&out_shape).unwrap();
+            let inputs = [
+                TensorView::new(
+                    DevicePtr(storage.as_ptr().cast()),
+                    DataType::Int32,
+                    &first_shape,
+                    &first_strides,
+                    cpu,
+                )
+                .with_byte_offset(base * size_of::<i32>()),
+                TensorView::new(
+                    DevicePtr(second.as_ptr().cast()),
+                    DataType::Int32,
+                    &second_shape,
+                    &second_strides,
+                    cpu,
+                ),
+            ];
+            let output = TensorMut::new(
+                DevicePtrMut(got.as_mut_ptr().cast()),
+                DataType::Int32,
+                &out_shape,
+                &out_strides,
+                cpu,
+            );
+            // SAFETY: every view addresses live, disjoint vectors.
+            unsafe { copy_concat(axis, &inputs, &mut [output]) }.unwrap();
+            let mut expected = Vec::with_capacity(got.len());
+            for a in 0..out_shape[0] {
+                for b in 0..out_shape[1] {
+                    for c in 0..out_shape[2] {
+                        let mut index = [a, b, c];
+                        expected.push(if index[ax] < first_shape[ax] {
+                            read(base, &first_strides, &index)
+                        } else {
+                            index[ax] -= first_shape[ax];
+                            second[index
+                                .iter()
+                                .zip(&second_strides)
+                                .map(|(&i, &s)| i * s as usize)
+                                .sum::<usize>()]
+                        });
+                    }
+                }
+            }
+            assert_eq!(got, expected, "axis {axis} {first_shape:?} {first_strides:?}");
+        }
     }
 
     #[test]
