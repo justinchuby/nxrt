@@ -367,7 +367,8 @@ fn definition(
     };
     let output_norm = match geometry.normalization {
         config::Normalization::PreLayerWithoutAffine => NormalizationWeights::NonAffine,
-        config::Normalization::PreOffsetRms(offset) => roles.offset_rms_norm(
+        config::Normalization::PreOffsetRms(offset)
+        | config::Normalization::SandwichOffsetRms(offset) => roles.offset_rms_norm(
             &format!("{}.weight", geometry.tensor_roles.final_norm),
             hidden,
             offset,
@@ -419,6 +420,12 @@ fn definition(
                 None,
                 Some(roles.offset_rms_norm(&key("post_attention_layernorm"), hidden, offset)?),
                 None,
+            ),
+            config::Normalization::SandwichOffsetRms(offset) => (
+                Some(roles.offset_rms_norm(&key("input_layernorm"), hidden, offset)?),
+                Some(roles.offset_rms_norm(&key("post_attention_layernorm"), hidden, offset)?),
+                Some(roles.offset_rms_norm(&key("pre_feedforward_layernorm"), hidden, offset)?),
+                Some(roles.offset_rms_norm(&key("post_feedforward_layernorm"), hidden, offset)?),
             ),
             config::Normalization::PreLayerWithoutAffine => (
                 Some(NormalizationWeights::NonAffine),
@@ -568,8 +575,8 @@ fn definition(
         );
     }
     let model = DenseDefinition {
-        attention_softcap: None,
-        final_softcap: None,
+        attention_softcap: geometry.scores.attention_cap,
+        final_softcap: geometry.scores.final_cap,
         normalization: match geometry.normalization {
             config::Normalization::PreLayerWithoutAffine
             | config::Normalization::PreAffineLayer(_) => NormalizationKind::Layer,
@@ -590,7 +597,7 @@ fn definition(
             factors: geometry.rotary_factors,
             cos_sin_scale: 1.,
         },
-        attention_scale: geometry.gains.attention,
+        attention_scale: geometry.scores.scale.or(geometry.gains.attention),
         weights: DenseWeights {
             embedding,
             output_norm,

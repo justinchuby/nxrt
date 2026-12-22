@@ -1,6 +1,6 @@
 use crate::config::{
     AffineEpsilon, AttentionBias, ExpertPolicy, FeedForwardPolicy, MlpBias, Normalization, QkNorm,
-    ResidualPolicy, RopeLayers, RopePolicy, WindowPolicy,
+    ResidualPolicy, RopeLayers, RopePolicy, ScorePolicy, WindowPolicy,
 };
 
 /// Source-side policies for one built-in checkpoint class. Lowering remains in Mobius.
@@ -11,6 +11,7 @@ pub(crate) struct ModelProfile {
     pub normalization: Normalization,
     pub attention_bias: AttentionBias,
     pub windows: WindowPolicy,
+    pub scores: ScorePolicy,
     pub experts: ExpertPolicy,
     pub rope: RopePolicy,
     pub rope_layers: RopeLayers,
@@ -45,6 +46,7 @@ impl ModelProfile {
             normalization: Normalization::PreRms,
             attention_bias: AttentionBias::Forbidden,
             windows: WindowPolicy::Full,
+            scores: ScorePolicy::Default,
             experts: ExpertPolicy::None,
             rope: RopePolicy::Default,
             rope_layers: RopeLayers::All,
@@ -87,6 +89,24 @@ static BUILT_INS: &[ModelProfile] = &[
         storage_embedding_scale: true,
         tied_head_by_default: true,
         ..ModelProfile::dense("gemma", "GemmaForCausalLM")
+    },
+    ModelProfile {
+        attention_bias: AttentionBias::DeclaredAll,
+        normalization: Normalization::SandwichOffsetRms(1.),
+        windows: WindowPolicy::Alternating {
+            default_width: 4096,
+        },
+        scores: ScorePolicy::Softcapped {
+            query_scalar: 256.,
+            attention_cap: 50.,
+            final_cap: 30.,
+        },
+        feed_forward: FeedForwardPolicy::GatedGeluTanh,
+        default_kv_heads: Some(4),
+        default_head_dim: Some(256),
+        storage_embedding_scale: true,
+        tied_head_by_default: true,
+        ..ModelProfile::dense("gemma2", "Gemma2ForCausalLM")
     },
     ModelProfile {
         attention_bias: AttentionBias::DeclaredAll,
