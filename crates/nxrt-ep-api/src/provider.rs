@@ -1638,6 +1638,14 @@ pub type HostRootBuildResult = std::result::Result<
     Box<dyn std::error::Error + Send + Sync>,
 >;
 
+/// Whether discovery should attempt partial regions for this Host invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostRegionSearch {
+    Cover,
+    /// Only prepare a candidate if one region covers the complete source.
+    CompleteGraph,
+}
+
 /// Optional whole-graph compiler injected by the host runtime. The provider
 /// supplies an owned leaf execution context; a compiler must never reconstruct
 /// allocators, workspace domains or memory authorities from configuration.
@@ -1664,6 +1672,7 @@ pub trait GraphKernelCompiler: Send + Sync {
         _retained: &[&[NodeId]],
         _output_storage: TensorBodyOutputStorage,
         _scope: GraphKernelScope,
+        _search: HostRegionSearch,
     ) -> Result<Vec<SourceRegionClaim>> {
         Ok(Vec::new())
     }

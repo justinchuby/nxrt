@@ -4,7 +4,7 @@ use super::*;
 use crate::host_graph::SourceHostShapes;
 use crate::{NativeGraphKernel, ScopedHostGraph};
 use nxrt_ep_api::{
-    GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, SourceRegionClaim,
+    GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, HostRegionSearch, SourceRegionClaim,
     TensorBodyOutputStorage, TensorBodyRequest, abi::OrtGraphView, capability::is_optional_op,
     resources::ExecutionResources,
 };
@@ -340,6 +340,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         retained: &[&[NodeId]],
         output_storage: TensorBodyOutputStorage,
         scope: GraphKernelScope,
+        search: HostRegionSearch,
     ) -> nxrt_ep_api::Result<Vec<SourceRegionClaim>> {
         let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
             EpError::KernelFailed(format!(
@@ -354,6 +355,27 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             let node = view.node(index);
             allow_random || !nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
         })?;
+        if search == HostRegionSearch::CompleteGraph {
+            let mut candidates = candidates.into_iter();
+            let Some(candidate) = candidates.next() else {
+                return Ok(Vec::new());
+            };
+            if candidate.node_ids.len() != graph.num_nodes() || candidates.next().is_some() {
+                return Ok(Vec::new());
+            }
+            let claim = SourceRegionClaim::from(candidate);
+            return if self.admits_host_region(
+                graph,
+                leaf_provider,
+                &claim,
+                output_storage,
+                scope,
+            )? {
+                Ok(vec![claim])
+            } else {
+                Ok(Vec::new())
+            };
+        }
         let mut offers = Vec::new();
         let mut fallback = Vec::new();
         let mut mixed_regimes = HashSet::new();
@@ -545,19 +567,14 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         leaf_provider: Arc<dyn ExecutionProvider>,
         pass_context: &PassContext,
     ) -> nxrt_ep_api::HostRootBuildResult {
-        if request
-            .graph
-            .overridable_initializer_inputs()
-            .next()
-            .is_some()
-        {
-            return Ok(None);
-        }
+        let members: HashSet<_> = request.nodes.iter().copied().collect();
         if request.scope != GraphKernelScope::Unscoped
             || request.execution_resources.is_some()
             || request.inputs != request.graph.inputs()
             || request.outputs != request.graph.outputs()
-            || request.nodes.len() != request.graph.num_nodes()
+            || request.nodes.len() != members.len()
+            || request.graph.num_nodes() != members.len()
+            || !request.graph.nodes().keys().all(|id| members.contains(&id))
             || request.output_storage != TensorBodyOutputStorage::KernelOwned
         {
             return Err(EpError::KernelFailed(
@@ -565,13 +582,22 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             ).into());
         }
         let output = BodyOutputContract::for_request(&request, true);
-        let PreparedGraph::Ready { graph, .. } =
-            self.prepare_tensor_body(&request, leaf_provider.as_ref(), output)?
-        else {
+        if let Err(reason) = Self::validate_scoped_host_body(
+            request.graph,
+            leaf_provider.as_ref(),
+            output,
+            false,
+            "root Host program",
+        ) {
+            tracing::trace!(provider = leaf_provider.name(), %reason, "declining root Host program");
             return Ok(None);
-        };
+        }
+        // A root program owns the session's whole ONNX interface, including
+        // mutable initializer defaults. Region isolation would turn those
+        // defaults into required runtime operands and infer against a
+        // different graph than the standalone CPU path.
         let executor = Executor::build_fixed_host_graph(
-            *graph,
+            request.graph.clone(),
             self.weights.clone(),
             leaf_provider,
             None,
@@ -582,7 +608,14 @@ impl GraphKernelCompiler for NativeGraphCompiler {
                 ..Default::default()
             },
         )?;
-        if !Self::preserves_source_ports(request.graph, &executor.graph, output) {
+        if request.inputs != executor.graph.inputs()
+            || request.outputs != executor.graph.outputs()
+            || request
+                .inputs
+                .iter()
+                .chain(request.outputs)
+                .any(|&id| request.graph.value(id).name != executor.graph.value(id).name)
+        {
             return Err(RuntimeError::UnsupportedModel {
                 reason: "whole CPU compilation changed the root source ports; preserve the model's declared I/O".into(),
             }.into());

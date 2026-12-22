@@ -179,10 +179,15 @@ fn whole_host_compilation_preserves_private_leaf_and_default_boundaries() {
             &context,
         )
         .unwrap();
-    assert!(
-        program.is_none(),
-        "root isolation must not erase a runtime default"
+    let mut executor = Executor::adopt_native_host_program(program.unwrap()).unwrap();
+    assert!(executor.graph.is_initializer(default));
+    assert_eq!(executor.run(&[]).unwrap()[0].to_vec_f32(), [-3.]);
+    let replacement = Tensor::from_f32(&[1], &[9.]).unwrap();
+    assert_eq!(
+        executor.run(&[("default", &replacement)]).unwrap()[0].to_vec_f32(),
+        [-9.]
     );
+    assert_eq!(executor.run(&[]).unwrap()[0].to_vec_f32(), [-3.]);
 
     let facade = CpuExecutionProvider::initialized_with_resources(Default::default())
         .unwrap()
@@ -508,6 +513,7 @@ fn selected_host_regions_decline_stateful_nested_bodies() {
                 &[],
                 TensorBodyOutputStorage::KernelOwned,
                 scope,
+                nxrt_ep_api::HostRegionSearch::Cover,
             )
             .unwrap()
     };
@@ -582,6 +588,7 @@ fn selected_host_regions_decline_internal_optional_with_invalid_arity() {
             &[],
             TensorBodyOutputStorage::KernelOwned,
             GraphKernelScope::Unscoped,
+            nxrt_ep_api::HostRegionSearch::Cover,
         )
         .unwrap();
     assert!(
@@ -695,6 +702,7 @@ fn selected_host_regions_decline_packed_child_captures() {
             &[],
             TensorBodyOutputStorage::KernelOwned,
             GraphKernelScope::Unscoped,
+            nxrt_ep_api::HostRegionSearch::Cover,
         )
         .unwrap();
     assert!(offers.iter().all(|offer| !offer.node_ids.contains(&owner)));
