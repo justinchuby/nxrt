@@ -1,11 +1,15 @@
 use crate::{
     Roles,
     config::declared_dtype,
-    learned_decoder::{LearnedDecoder, Projections, omit_legacy_attention_buffers},
+    gpt_decoder::{GptDecoder, Position, Projections, omit_legacy_attention_buffers},
     resolver::PreparedDecoder,
 };
 use anyhow::{Context, Result, ensure};
-use nxrt_mobius::{component::LinearWeights, models::dense::QkvWeights, nn::Activation};
+use nxrt_mobius::{
+    component::LinearWeights,
+    models::dense::{QkvWeights, ResidualKind},
+    nn::Activation,
+};
 use serde::{Deserialize, de::IgnoredAny};
 use std::collections::BTreeSet;
 
@@ -25,6 +29,9 @@ struct Config {
     n_positions: usize,
     n_ctx: Option<usize>,
     n_inner: Option<usize>,
+    rotary: Option<bool>,
+    #[serde(default, deserialize_with = "rotary_dim")]
+    rotary_dim: Option<Option<usize>>,
     vocab_size: usize,
     activation_function: Option<String>,
     layer_norm_epsilon: f32,
@@ -49,6 +56,8 @@ struct Config {
     _pad_token_id: Option<IgnoredAny>,
     #[serde(rename = "initializer_range")]
     _initializer_range: Option<IgnoredAny>,
+    #[serde(rename = "gradient_checkpointing")]
+    _gradient_checkpointing: Option<IgnoredAny>,
     #[serde(rename = "resid_pdrop")]
     _resid_pdrop: Option<IgnoredAny>,
     #[serde(rename = "summary_activation")]
@@ -65,24 +74,51 @@ struct Config {
     _task_specific_params: Option<IgnoredAny>,
     #[serde(rename = "transformers_version")]
     _transformers_version: Option<IgnoredAny>,
+    #[serde(rename = "tokenizer_class")]
+    _tokenizer_class: Option<IgnoredAny>,
     #[serde(rename = "use_cache")]
     _use_cache: Option<IgnoredAny>,
 }
 
-pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedDecoder> {
-    let config: Config = serde_json::from_slice(bytes)
-        .context("read GPT-2 config.json; supply the original data-only GPT2LMHeadModel config")?;
+fn rotary_dim<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<usize>>, D::Error> {
+    Option::deserialize(input).map(Some)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Gpt2,
+    GptJ,
+}
+
+pub(crate) fn prepare_gpt2(bytes: &[u8]) -> Result<PreparedDecoder> {
+    prepare(bytes, Family::Gpt2)
+}
+
+pub(crate) fn prepare_gptj(bytes: &[u8]) -> Result<PreparedDecoder> {
+    prepare(bytes, Family::GptJ)
+}
+
+fn prepare(bytes: &[u8], family: Family) -> Result<PreparedDecoder> {
+    let (name, class) = match family {
+        Family::Gpt2 => ("GPT-2", "GPT2LMHeadModel"),
+        Family::GptJ => ("GPT-J", "GPTJForCausalLM"),
+    };
+    let config: Config = serde_json::from_slice(bytes).with_context(|| {
+        format!("read {name} config.json; supply the original data-only {class} config")
+    })?;
     ensure!(
         config
             .architectures
             .as_ref()
-            .is_none_or(|a| a.as_slice() == ["GPT2LMHeadModel"]),
-        "GPT-2 causal import requires GPT2LMHeadModel, got {:?}",
+            .is_none_or(|a| a.as_slice() == [class]),
+        "{name} causal import requires {class}, got {:?}",
         config.architectures
     );
     ensure!(
         config.n_ctx.is_none_or(|ctx| ctx == config.n_positions),
-        "GPT-2 n_ctx={:?} disagrees with n_positions={}; restore the original attention context",
+        "{name} n_ctx={:?} disagrees with n_positions={}; restore the original attention context",
         config.n_ctx,
         config.n_positions
     );
@@ -95,33 +131,30 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedDecoder> {
     ] {
         ensure!(
             value > 0 && i64::try_from(value).is_ok(),
-            "GPT-2 {field}={value} must be positive and fit ONNX Int64"
+            "{name} {field}={value} must be positive and fit ONNX Int64"
         );
     }
     ensure!(
         config.n_layer <= 512,
-        "GPT-2 n_layer={} exceeds the 512-layer import limit",
+        "{name} n_layer={} exceeds the 512-layer import limit",
         config.n_layer
     );
     ensure!(
         config.n_embd.is_multiple_of(config.n_head),
-        "GPT-2 n_embd={} must be divisible by n_head={}; restore the original MHA dimensions",
+        "{name} n_embd={} must be divisible by n_head={}; restore the original MHA dimensions",
         config.n_embd,
         config.n_head
     );
-    let qkv = config
-        .n_embd
-        .checked_mul(3)
-        .filter(|&n| i64::try_from(n).is_ok())
-        .context("GPT-2 3*n_embd exceeds ONNX Int64; restore the original QKV dimensions")?;
     let inner = config
         .n_inner
         .or_else(|| config.n_embd.checked_mul(4))
         .filter(|&n| n > 0 && i64::try_from(n).is_ok())
-        .context("GPT-2 n_inner (default 4*n_embd) must be positive and fit ONNX Int64")?;
+        .with_context(|| {
+            format!("{name} n_inner (default 4*n_embd) must be positive and fit ONNX Int64")
+        })?;
     ensure!(
         config.layer_norm_epsilon.is_finite() && config.layer_norm_epsilon > 0.,
-        "GPT-2 layer_norm_epsilon={} must be finite and positive; restore the original epsilon",
+        "{name} layer_norm_epsilon={} must be finite and positive; restore the original epsilon",
         config.layer_norm_epsilon
     );
     for (key, enabled) in [
@@ -134,7 +167,7 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedDecoder> {
     ] {
         ensure!(
             enabled != Some(true),
-            "GPT-2 {key}=true is not supported; use a checkpoint without that attention extension"
+            "{name} {key}=true is not supported; use a checkpoint without that attention extension"
         );
     }
     let activation = match config.activation_function.as_deref().unwrap_or("gelu_new") {
@@ -142,12 +175,37 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedDecoder> {
         "gelu" => Activation::GeluErf,
         "relu" => Activation::Relu,
         other => anyhow::bail!(
-            "GPT-2 activation_function={other:?} is unsupported; supply a GELU or ReLU checkpoint"
+            "{name} activation_function={other:?} is unsupported; supply a GELU or ReLU checkpoint"
         ),
     };
     let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
-    let decoder = LearnedDecoder {
-        family: "GPT-2",
+    let (position, residual) = match family {
+        Family::Gpt2 => {
+            ensure!(
+                config.rotary != Some(true) && config.rotary_dim.is_none(),
+                "GPT-2 uses learned positions; restore a GPT2LMHeadModel config without rotary dimensions"
+            );
+            (Position::Learned, ResidualKind::Sequential)
+        }
+        Family::GptJ => {
+            ensure!(
+                config.rotary != Some(false) && config.scale_attn_weights != Some(false),
+                "GPT-J requires rotary positions and head-width attention scaling; restore the original config"
+            );
+            let head_width = config.n_embd / config.n_head;
+            let width = config.rotary_dim.unwrap_or(Some(64)).unwrap_or(head_width);
+            ensure!(
+                width > 0 && width <= head_width && width.is_multiple_of(2),
+                "GPT-J rotary_dim={width} must be positive, even, and at most head width {head_width}; restore the original rotary prefix"
+            );
+            (
+                Position::AdjacentRotary { width },
+                ResidualKind::ParallelSharedNorm,
+            )
+        }
+    };
+    let decoder = GptDecoder {
+        family: name,
         hidden: config.n_embd,
         heads: config.n_head,
         layers: config.n_layer,
@@ -156,9 +214,37 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedDecoder> {
         inner,
         epsilon: config.layer_norm_epsilon,
         activation,
-        tied: config.tie_word_embeddings.unwrap_or(true),
+        tied: config.tie_word_embeddings.unwrap_or(family == Family::Gpt2),
+        head_bias: family == Family::GptJ,
+        position,
+        residual,
         attention_scale: (config.scale_attn_weights == Some(false)).then_some(1.),
     };
+    if family == Family::GptJ {
+        return Ok(Box::new(move |source| {
+            decoder.bind(dtype, source, |roles, stem, _| {
+                let attn = format!("{stem}.attn");
+                let hidden = decoder.hidden;
+                omit_legacy_attention_buffers(roles, &attn, decoder.positions)?;
+                Ok(Projections {
+                    qkv: QkvWeights::Separate {
+                        query: roles.linear(&format!("{attn}.q_proj"), hidden, hidden, false)?,
+                        key: roles.linear(&format!("{attn}.k_proj"), hidden, hidden, false)?,
+                        value: roles.linear(&format!("{attn}.v_proj"), hidden, hidden, false)?,
+                    },
+                    output: roles.linear(&format!("{attn}.out_proj"), hidden, hidden, false)?,
+                    up: roles.linear(&format!("{stem}.mlp.fc_in"), inner, hidden, true)?,
+                    down: roles.linear(&format!("{stem}.mlp.fc_out"), hidden, inner, true)?,
+                    window: None,
+                })
+            })
+        }));
+    }
+    let qkv = decoder
+        .hidden
+        .checked_mul(3)
+        .filter(|&n| i64::try_from(n).is_ok())
+        .context("GPT-2 3*n_embd exceeds ONNX Int64; restore the original QKV dimensions")?;
     Ok(Box::new(move |source| {
         let hidden = decoder.hidden;
         let mut input_major_projections = BTreeSet::new();

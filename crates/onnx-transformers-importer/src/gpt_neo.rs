@@ -1,10 +1,13 @@
 use crate::{
     config::declared_dtype,
-    learned_decoder::{LearnedDecoder, Projections, omit_legacy_attention_buffers},
+    gpt_decoder::{GptDecoder, Position, Projections, omit_legacy_attention_buffers},
     resolver::PreparedDecoder,
 };
 use anyhow::{Context, Result, ensure};
-use nxrt_mobius::{models::dense::QkvWeights, nn::Activation};
+use nxrt_mobius::{
+    models::dense::{QkvWeights, ResidualKind},
+    nn::Activation,
+};
 use serde::{Deserialize, de::IgnoredAny};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -173,7 +176,7 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedDecoder> {
     };
     let windows = config.windows()?;
     let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
-    let decoder = LearnedDecoder {
+    let decoder = GptDecoder {
         family: "GPT-Neo",
         hidden: config.hidden_size,
         heads: config.num_heads,
@@ -184,6 +187,9 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedDecoder> {
         epsilon: config.layer_norm_epsilon,
         activation,
         tied: config.tie_word_embeddings.unwrap_or(true),
+        head_bias: false,
+        position: Position::Learned,
+        residual: ResidualKind::Sequential,
         attention_scale: Some(1.0),
     };
     Ok(Box::new(move |source| {

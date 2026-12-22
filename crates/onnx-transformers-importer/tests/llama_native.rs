@@ -27,6 +27,9 @@ use std::{
 #[path = "support/learned_decoder_native.rs"]
 mod learned_decoder;
 
+#[path = "support/gptj_native.rs"]
+mod gptj;
+
 mod oracle {
     #![allow(
         dead_code,
@@ -181,6 +184,29 @@ mod oracle {
             fixture.wire.retain(|(name, ..)| name != "output.weight");
             let embedding = fixture.weights["token_embd.weight"].clone();
             fixture.weights.insert("output.weight".into(), embedding);
+        }
+        fixture
+    }
+
+    pub fn gptj(tied: bool) -> Fixture {
+        let mut fixture = phi(tied);
+        fixture.rotary_split_half = false;
+        if tied {
+            fixture.rotary_width = None;
+        }
+        fixture.kv_heads = fixture.hidden / fixture.head_dims[0];
+        let hidden = fixture.hidden;
+        for layer in 0..super::LAYERS {
+            for role in ["attn_q", "attn_k", "attn_v", "attn_output"] {
+                let name = format!("blk.{layer}.{role}.bias");
+                fixture.wire.retain(|(key, ..)| key != &name);
+                fixture.weights.remove(&name);
+            }
+            for role in ["attn_k", "attn_v"] {
+                let name = format!("blk.{layer}.{role}.weight");
+                fixture.wire.retain(|(key, ..)| key != &name);
+                fixture.add(name, &[hidden, hidden], false);
+            }
         }
         fixture
     }

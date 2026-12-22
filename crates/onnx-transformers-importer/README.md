@@ -2,7 +2,7 @@
 
 Build a portable ONNX opset-29 decoder from a **local** Transformers
 `Exaone4ForCausalLM`, `GemmaForCausalLM`, `Gemma2ForCausalLM`, `Gemma3ForCausalLM`,
-`GPT2LMHeadModel`, `GPTNeoForCausalLM`, `GraniteForCausalLM`, `LlamaForCausalLM`,
+`GPT2LMHeadModel`, `GPTJForCausalLM`, `GPTNeoForCausalLM`, `GraniteForCausalLM`, `LlamaForCausalLM`,
 `MistralForCausalLM`, `MixtralForCausalLM`,
 `OlmoForCausalLM`, `Olmo2ForCausalLM`, `PhiForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
 `Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`, `SmolLM3ForCausalLM`,
@@ -35,6 +35,11 @@ use `window_size` keys including the current token; global layers can attend
 to the full prefix. The portable graph returns append-only K/V for both.
 `attention_types` must expand to `num_layers`, and any saved
 `attention_layers` must match that expansion.
+
+GPT-J rotates adjacent feature pairs in the declared head prefix, leaving
+the remaining features unchanged. It shares one pre-normalized token state
+between parallel attention and MLP branches. The logits bias is independent
+of whether `lm_head.weight` is tied to the input embedding.
 
 The remaining decoder profiles use causal attention (including GQA) and split-half RoPE,
 with a SiLU-gated MLP except where noted. Llama and Mistral

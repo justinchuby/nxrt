@@ -7,13 +7,19 @@ use nxrt_mobius::{
     models::dense::{
         AttentionDefinition, CausalAttentionDefinition, CausalMaskPolicy, DenseDefinition,
         DenseLayerDefinition, DenseWeights, FeedForwardWeights, FinishDefinition,
-        NormalizationKind, PositionEncoding, QkvWeights, QueryKeyNorm, ResidualKind,
+        NormalizationKind, PositionEncoding, QkvWeights, QueryKeyNorm, ResidualKind, RotaryFactors,
+        RotaryLayout,
     },
     nn::Activation,
 };
 use std::collections::BTreeMap;
 
-pub(super) struct LearnedDecoder {
+pub(super) enum Position {
+    Learned,
+    AdjacentRotary { width: usize },
+}
+
+pub(super) struct GptDecoder {
     pub family: &'static str,
     pub hidden: usize,
     pub heads: usize,
@@ -24,6 +30,9 @@ pub(super) struct LearnedDecoder {
     pub epsilon: f32,
     pub activation: Activation,
     pub tied: bool,
+    pub head_bias: bool,
+    pub position: Position,
+    pub residual: ResidualKind,
     pub attention_scale: Option<f32>,
 }
 
@@ -35,7 +44,7 @@ pub(super) struct Projections {
     pub window: Option<usize>,
 }
 
-impl LearnedDecoder {
+impl GptDecoder {
     pub(super) fn bind(
         &self,
         dtype: Option<DataType>,
@@ -64,7 +73,25 @@ impl LearnedDecoder {
         let embedding_key = format!("{prefix}wte.weight");
         let mut roles = Roles::new(source, &embedding_key, dtype)?;
         let embedding = roles.take(&embedding_key, &[vocab, hidden])?;
-        let position = roles.take(&format!("{prefix}wpe.weight"), &[self.positions, hidden])?;
+        let (position, rotary_width) = match self.position {
+            Position::Learned => (
+                PositionEncoding::LearnedAbsolute {
+                    embedding: roles
+                        .take(&format!("{prefix}wpe.weight"), &[self.positions, hidden])?,
+                },
+                None,
+            ),
+            Position::AdjacentRotary { width } => (
+                PositionEncoding::Rotary {
+                    base: 10_000.,
+                    scale: 1.,
+                    layout: RotaryLayout::AdjacentPairs,
+                    factors: RotaryFactors::None,
+                    cos_sin_scale: 1.,
+                },
+                Some(width),
+            ),
+        };
         let head = if self.tied {
             if roles.source.contains_key(HEAD) {
                 roles.take(HEAD, &[vocab, hidden])?;
@@ -78,6 +105,10 @@ impl LearnedDecoder {
         } else {
             roles.take(HEAD, &[vocab, hidden])?
         };
+        let head_bias = self
+            .head_bias
+            .then(|| roles.take("lm_head.bias", &[vocab]))
+            .transpose()?;
         let head_width = hidden / self.heads;
         let mut layers = Vec::with_capacity(self.layers);
         for i in 0..self.layers {
@@ -90,7 +121,7 @@ impl LearnedDecoder {
                 window,
             } = projections(&mut roles, &stem, i)?;
             layers.push(DenseLayerDefinition {
-                residual: ResidualKind::Sequential,
+                residual: self.residual,
                 attention: AttentionDefinition::Causal(Box::new(CausalAttentionDefinition {
                     qkv_clip: None,
                     norm: Some(roles.affine_layer_norm(&format!("{stem}.ln_1"), hidden)?),
@@ -101,13 +132,15 @@ impl LearnedDecoder {
                     mask: CausalMaskPolicy::AppendOrder { window },
                     query_heads: self.heads,
                     kv_heads: self.heads,
-                    rotary_width: None,
+                    rotary_width,
                     declared_key_width: Some(head_width),
                     declared_value_width: Some(head_width),
                 })),
                 finish: FinishDefinition::FeedForward {
                     weights: Box::new(FeedForwardWeights::Plain { up, down }),
-                    norm: Some(roles.affine_layer_norm(&format!("{stem}.ln_2"), hidden)?),
+                    norm: (self.residual != ResidualKind::ParallelSharedNorm)
+                        .then(|| roles.affine_layer_norm(&format!("{stem}.ln_2"), hidden))
+                        .transpose()?,
                     post_norm: None,
                     declared_width: Some(self.inner),
                 },
@@ -132,16 +165,14 @@ impl LearnedDecoder {
                 max_sequence_length: self.positions,
                 declared_input_vocab: Some(vocab),
                 epsilon: self.epsilon,
-                position: PositionEncoding::LearnedAbsolute {
-                    embedding: position,
-                },
+                position,
                 attention_scale: self.attention_scale,
                 weights: DenseWeights {
                     embedding,
                     output_norm,
                     output: LinearWeights {
                         weight: head,
-                        bias: None,
+                        bias: head_bias,
                         scale: None,
                     },
                 },
