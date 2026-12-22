@@ -6,9 +6,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use nxrt_loader::{AdmittedSafeTensors, WeightStore, bind_graph_keyed_weights};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_mobius::models::encoder::{
-    BuiltEncoderModel, EncoderDefinition, EncoderRequestPorts, NonCausalEncoder,
-};
+use nxrt_mobius::models::encoder::{BuiltEncoderModel, EncoderDefinition, NonCausalEncoder};
 use std::{path::Path, sync::Arc};
 
 pub(crate) type PreparedEncoder =
@@ -29,13 +27,13 @@ pub fn import_encoder_checkpoint(
 ) -> Result<ImportedEncoderCheckpoint> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let identity = resolver::checkpoint_identity(&bytes)?;
-    let prepare = registry::encoder(&identity.model_type).with_context(|| {
+    let profile = registry::encoder(&identity.model_type).with_context(|| {
         format!(
             "model_type {:?} is not a supported feature encoder; supply a documented encoder checkpoint",
             identity.model_type
         )
     })?;
-    let resolve = prepare(&bytes)
+    let resolve = (profile.prepare)(&bytes)
         .with_context(|| format!("resolve encoder config in {}", directory.display()))?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     ensure!(
@@ -46,14 +44,7 @@ pub fn import_encoder_checkpoint(
     let module = NonCausalEncoder::new(definition, options.graph_limits.max_inline_bytes)
         .context("construct the Mobius feature encoder; verify source weights and graph limits")?;
     let mut model = module
-        .build_with_token_ports(
-            EncoderRequestPorts {
-                attention_mask: true,
-                token_type_ids: true,
-            },
-            options.context_limit,
-            options.graph_limits,
-        )
+        .build_with_token_ports(profile.ports, options.context_limit, options.graph_limits)
         .context("build the feature encoder; verify original tensor roles and geometry")?;
     let (graph, weights) = bind_graph_keyed_weights(
         model.graph,

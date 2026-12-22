@@ -19,8 +19,6 @@ struct Admission;
 #[derive(Debug)]
 struct Lease;
 
-impl ExternalMappingLease for Lease {}
-
 impl ExternalMappingAdmission for Admission {
     fn reserve(
         &self,
