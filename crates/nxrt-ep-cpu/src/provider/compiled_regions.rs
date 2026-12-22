@@ -17,6 +17,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 
 const COMPILED_REGION: &str = "CompiledCpuRegion";
+const WRONG_OWNER: &str = "compiled CPU region no longer uses its original provider context; select that provider or recompile the source region";
 
 #[derive(Clone)]
 pub(super) struct CompiledRegion {
@@ -59,22 +60,22 @@ impl CompiledRegion {
             "compiled CPU region was poisoned by an earlier panic; rebuild the selected region before running it again".into(),
         ))
     }
-}
+    fn is_node(node: &Node) -> bool {
+        node.domain() == RUNTIME_DOMAIN && node.op_type == COMPILED_REGION
+    }
 
-impl CpuExecutionProvider {
-    pub(super) fn compiled_region<'a>(&self, node: &'a Node) -> Result<Option<&'a CompiledRegion>> {
-        if node.domain() != RUNTIME_DOMAIN || node.op_type != COMPILED_REGION {
+    fn from_node(node: &Node) -> Result<Option<&Self>> {
+        if !Self::is_node(node) {
             return Ok(None);
         }
         let artifact = node.runtime_artifact::<CompiledRegion>().ok_or_else(|| {
             EpError::KernelFailed("compiled CPU region has no in-process artifact; select and compile an original source region".into())
         })?;
-        if !artifact.owner.ptr_eq(&Arc::downgrade(&self.context))
-            || !node
-                .inputs()
-                .iter()
-                .copied()
-                .eq(artifact.inputs.iter().copied().map(Some))
+        if !node
+            .inputs()
+            .iter()
+            .copied()
+            .eq(artifact.inputs.iter().copied().map(Some))
             || !node
                 .outputs()
                 .iter()
@@ -82,10 +83,24 @@ impl CpuExecutionProvider {
                 .eq(artifact.outputs.iter().copied().map(Some))
         {
             return Err(EpError::KernelFailed(
-                "compiled CPU region no longer uses its original provider context or ordered ports; recompile the selected source region".into(),
+                "compiled CPU region no longer uses its original ordered ports; recompile the selected source region".into(),
             ));
         }
         Ok(Some(artifact))
+    }
+
+    fn belongs_to(&self, context: &Arc<CpuExecutionContext>) -> bool {
+        self.owner.ptr_eq(&Arc::downgrade(context))
+    }
+}
+
+impl CpuExecutionProvider {
+    pub(super) fn compiled_region<'a>(&self, node: &'a Node) -> Result<Option<&'a CompiledRegion>> {
+        let artifact = CompiledRegion::from_node(node)?;
+        if artifact.is_some_and(|region| !region.belongs_to(&self.context)) {
+            return Err(EpError::KernelFailed(WRONG_OWNER.into()));
+        }
+        Ok(artifact)
     }
 
     pub(super) fn discover_compiled_regions(
@@ -129,9 +144,9 @@ impl CpuExecutionProvider {
             provider: self.name().into(),
             reason,
         };
-        let failure = |error| OptimizerError::RequiredRewrite {
+        let failure = |operation, error| OptimizerError::ProviderOperationFailed {
             provider: self.name().into(),
-            requirement: "compiling the selected Host cover".into(),
+            operation,
             source: Box::new(error),
         };
         if context.requires_serializable_graph() {
@@ -142,35 +157,43 @@ impl CpuExecutionProvider {
         }
         let scope = preparation.artifacts;
         graph.validate()?;
-        if preparation.inherits_node_state
-            && graph.nodes().values().any(|node| {
-                nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
-                    || node
-                        .runtime_artifact::<CompiledRegion>()
-                        .is_some_and(CompiledRegion::has_local_state)
-            })
-        {
-            return Err(decline(
-                "compiled CPU random regions cannot replace streams in an inherited logical state inventory; use ordinary Native CPU for this child scope".into(),
-            ));
-        }
+        let inherited_state = "compiled CPU random regions cannot replace streams in an inherited logical state inventory; use ordinary Native CPU for this child scope";
         if graph
             .nodes()
             .values()
-            .any(|node| node.has_runtime_artifact())
+            .any(|node| CompiledRegion::is_node(node) || node.has_runtime_artifact())
         {
+            let mut artifacts = Vec::new();
+            for node in graph.nodes().values() {
+                if let Some(artifact) = CompiledRegion::from_node(node).map_err(|error| {
+                    failure(
+                        format!("checking compiled Host node #{}", node.id().0),
+                        error,
+                    )
+                })? {
+                    artifacts.push(artifact);
+                }
+            }
+            if artifacts.len() != graph.num_nodes() {
+                return Err(decline(
+                    "the graph mixes source nodes with compiled artifacts; prepare one closed CPU cover from the original source"
+                        .into(),
+                ));
+            }
+            if preparation.inherits_node_state
+                && artifacts.iter().any(|artifact| artifact.has_local_state())
+            {
+                return Err(decline(inherited_state.into()));
+            }
             let names: HashSet<_> = graph
                 .values()
                 .values()
                 .filter_map(|value| value.name.as_deref())
                 .collect();
-            for node in graph.nodes().values() {
-                let Some(artifact) = self.compiled_region(node).map_err(failure)? else {
-                    return Err(decline(
-                        "the graph mixes source nodes with compiled artifacts; prepare one closed CPU cover from the original source"
-                            .into(),
-                    ));
-                };
+            for artifact in artifacts {
+                if !artifact.belongs_to(&self.context) {
+                    return Err(decline(WRONG_OWNER.into()));
+                }
                 artifact
                     .check_resources(execution_resources.map(Arc::as_ref))
                     .map_err(|error| decline(error.to_string()))?;
@@ -189,6 +212,14 @@ impl CpuExecutionProvider {
             }
             return Ok(());
         }
+        if preparation.inherits_node_state
+            && graph
+                .nodes()
+                .values()
+                .any(|node| nxrt_ep_api::random::is_native_only(&node.op_type, node.domain()))
+        {
+            return Err(decline(inherited_state.into()));
+        }
         if graph.nodes().is_empty() {
             return Ok(());
         }
@@ -201,7 +232,7 @@ impl CpuExecutionProvider {
                     "cannot prepare compile-only CPU: {error}; provide a valid source graph"
                 ))
             })
-            .map_err(failure)?;
+            .map_err(|error| failure("reading the source Host graph".into(), error))?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
         let boundary = OrtGraphView::new(&view);
         let mut covered = HashSet::new();
@@ -216,7 +247,7 @@ impl CpuExecutionProvider {
                 .collect();
             let offers = self
                 .discover_compiled_regions(graph, &retained, storage, scope)
-                .map_err(failure)?;
+                .map_err(|error| failure(format!("discovering {storage:?} Host offers"), error))?;
             for offer in offers {
                 if offer.node_ids.iter().any(|id| covered.contains(id)) {
                     continue;
@@ -259,7 +290,12 @@ impl CpuExecutionProvider {
                         storage,
                         Some((context, scope)),
                     )
-                    .map_err(failure)?;
+                    .map_err(|error| {
+                        failure(
+                            format!("compiling selected Host nodes {:?}", offer.node_ids),
+                            error,
+                        )
+                    })?;
                 retained_initializers.extend(retained);
                 Ok((offer.node_ids, node))
             })

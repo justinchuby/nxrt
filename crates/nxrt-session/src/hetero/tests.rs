@@ -817,9 +817,10 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
             native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), Default::default()),
             attempts: attempts.clone(),
         }));
-    let preparation = nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(
-        Arc::new(nxrt_executor::WeightStoreInitializerResolver(weights)),
-    );
+    let preparation =
+        nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(Arc::new(
+            nxrt_executor::WeightStoreInitializerResolver(weights.clone()),
+        ));
     for (ops, preparation, reason) in [
         (
             ["Relu", "RandomUniformLike"],
@@ -879,6 +880,131 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
             .values()
             .all(|node| !node.has_runtime_artifact())
     );
+
+    attempts.store(0, Ordering::SeqCst);
+    let providers = crate::ExecutionProviderOrder::new(Arc::new(cpu))
+        .then(crate::session_build::auto_detect_cpu_ep().unwrap());
+    let mut strings = Graph::new();
+    strings.set_opset_import("", 29);
+    let input = strings.create_named_value("text", DataType::String, static_shape([1]));
+    let output = strings.create_named_value("result", DataType::String, static_shape([1]));
+    strings.add_input(input);
+    strings.add_output(output);
+    strings.insert_node(Node::new(
+        NodeId(0),
+        "StringConcat",
+        vec![Some(input), Some(input)],
+        vec![output],
+    ));
+    let mut fallback = crate::InferenceSession::builder()
+        .model_graph(strings, weights.clone())
+        .execution_providers(providers.clone())
+        .build()
+        .unwrap();
+    let text = Tensor::from_strings(vec![1], vec!["coverage decline".into()]).unwrap();
+    let outputs = fallback.run(&[("text", &text)]).unwrap();
+    assert_eq!(
+        outputs[0].as_strings().unwrap(),
+        ["coverage declinecoverage decline"]
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 0);
+
+    let result = crate::InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(providers)
+        .build();
+    let Err(error) = result else {
+        panic!("failure compiling an accepted region must not fall through to the next provider");
+    };
+    assert!(
+        matches!(
+            &error,
+            SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderOperationFailed {
+                operation, source, ..
+            }) if operation.contains("compiling selected Host nodes")
+                && matches!(source.downcast_ref::<nxrt_ep_api::EpError>(),
+                    Some(nxrt_ep_api::EpError::KernelFailed(message))
+                        if message == "second CPU region failed to compile")
+        ),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("second CPU region failed to compile"),
+        "{error}"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn compile_only_cpu_rejects_malformed_artifacts_before_declining_the_owner() {
+    let weights = weights();
+    let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    for (name, op) in [("a", "Abs"), ("b", "Neg")] {
+        let input = graph.create_named_value(name, DataType::Float32, static_shape([2]));
+        let output = graph.create_value(DataType::Float32, static_shape([2]));
+        graph.add_input(input);
+        graph.add_output(output);
+        graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]));
+    }
+    let selected = crate::InferenceSession::builder()
+        .model_graph(graph, weights.clone())
+        .execution_provider(cpu.clone())
+        .build()
+        .unwrap();
+    let provider_order = crate::ExecutionProviderOrder::new(linked_compile_only_cpu(
+        &weights,
+        OnnxLoadLimits::default(),
+    ))
+    .then(cpu);
+    for missing in [false, true] {
+        let mut malformed = selected.graph().clone();
+        let nodes: Vec<_> = malformed.nodes().keys().collect();
+        if missing {
+            for id in nodes {
+                let old = malformed.node(id);
+                let mut stripped = Node::new(
+                    id,
+                    old.op_type.clone(),
+                    old.inputs().to_vec(),
+                    old.output_values().collect(),
+                );
+                stripped.set_domain(old.domain());
+                stripped.version = old.version;
+                malformed.replace_node(id, stripped);
+            }
+        } else {
+            let id = *nodes.last().unwrap();
+            let mut changed = malformed.node(id).clone();
+            changed.set_inputs(vec![]);
+            malformed.replace_node(id, changed);
+        }
+        let Err(error) = crate::InferenceSession::builder()
+            .model_graph(malformed, weights.clone())
+            .execution_providers(provider_order.clone())
+            .build()
+        else {
+            panic!("a malformed CPU artifact cannot enter ordered placement");
+        };
+        assert!(
+            matches!(
+                &error,
+                SessionError::Optimize(
+                    nxrt_ir::graph_rewrite::OptimizerError::ProviderOperationFailed { .. }
+                )
+            ),
+            "{error}"
+        );
+        let expected = if missing {
+            "no in-process artifact"
+        } else {
+            "original ordered ports"
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+    }
 }
 
 #[test]
@@ -1533,7 +1659,16 @@ fn selected_linked_cpu_retains_initializer_backing_without_runtime_weight_slots(
             reused.set_initializer(unrelated, weight(vec![100, 101]));
             reused.add_output(unrelated);
             let input = Tensor::from_raw(DataType::Uint8, vec![2], &[10, 20]).unwrap();
-            let actual = build(reused.clone())
+            let order = crate::ExecutionProviderOrder::new(linked_compile_only_cpu(
+                &weights,
+                OnnxLoadLimits::default(),
+            ))
+            .then(cpu.clone());
+            let actual = crate::InferenceSession::builder()
+                .model_graph(reused.clone(), weights.clone())
+                .execution_providers(order)
+                .option("optimization", level)
+                .build()
                 .unwrap()
                 .run(&[("x", &input)])
                 .unwrap();

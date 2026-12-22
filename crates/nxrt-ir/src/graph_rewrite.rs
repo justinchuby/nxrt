@@ -34,6 +34,15 @@ pub enum OptimizerError {
     #[error("provider '{provider}' declined the graph: {reason}")]
     ProviderDeclined { provider: String, reason: String },
 
+    /// A provider operation failed. Placement must surface the error rather
+    /// than treating it as missing coverage.
+    #[error("provider '{provider}' failed while {operation}: {source}")]
+    ProviderOperationFailed {
+        provider: String,
+        operation: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
     /// A provider could not establish a rewrite it needs to execute the graph.
     /// This is independent of the caller's limits on optional rewrites.
     #[error(
