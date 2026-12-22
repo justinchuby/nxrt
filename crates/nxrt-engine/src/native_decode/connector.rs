@@ -21,6 +21,7 @@ fn data_type(component: KvElement) -> DataType {
 
 // A chunk has one pair of encodings. Never reinterpret a heterogeneous
 // layer as layer zero, even when two encodings have the same byte width.
+// Connector payloads carry scalar elements, so packed block rows have none.
 fn encoding(model: &KvModelInfo) -> Option<KvPayloadDtype> {
     let component = |name: &str| {
         Some(
@@ -34,6 +35,7 @@ fn encoding(model: &KvModelInfo) -> Option<KvPayloadDtype> {
                 KvStorageType::Float16 => KvElement::F16,
                 KvStorageType::BFloat16 => KvElement::BF16,
                 KvStorageType::Float8E4M3Fn => KvElement::Fp8E4M3Fn,
+                KvStorageType::PackedRows => return None,
             },
         )
     };

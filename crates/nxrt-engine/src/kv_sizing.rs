@@ -12,6 +12,9 @@ pub(crate) enum KvStorageType {
     Float16,
     BFloat16,
     Float8E4M3Fn,
+    /// Encoded block rows (`uint8`): the declared last axis already counts
+    /// bytes, so each declared element is one stored byte.
+    PackedRows,
 }
 
 impl KvStorageType {
@@ -19,7 +22,7 @@ impl KvStorageType {
         let width = match self {
             Self::Float32 => 4,
             Self::Float16 | Self::BFloat16 => 2,
-            Self::Float8E4M3Fn => 1,
+            Self::Float8E4M3Fn | Self::PackedRows => 1,
         };
         elements
             .checked_mul(width)
