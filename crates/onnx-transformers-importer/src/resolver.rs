@@ -5,7 +5,11 @@ use nxrt_loader::{AdmittedSafeTensors, KeyedTensorMetadata};
 use nxrt_mobius::models::dense::DenseDefinition;
 use serde::{Deserialize, de::IgnoredAny};
 
-use crate::config::{Architecture, Config, Geometry};
+use crate::{
+    DecoderDefinition,
+    config::{Config, Geometry},
+    registry::built_in,
+};
 
 type ResolveDense = dyn Fn(&[u8], CheckpointTensors<'_>) -> Result<DenseDefinition> + Send + Sync;
 
@@ -44,7 +48,7 @@ impl ArchitectureResolvers {
         + 'static,
     ) -> Result<()> {
         ensure!(
-            Architecture::from_model_type(model_type).is_none()
+            built_in(model_type).is_none()
                 && !model_type.is_empty()
                 && model_type
                     .bytes()
@@ -94,13 +98,13 @@ pub(super) fn select<'a>(
         !identity.auto_map,
         "config.json contains auto_map; supply a data-only checkpoint without custom code discovery"
     );
-    if let Some(architecture) = Architecture::from_model_type(&identity.model_type) {
-        let class = architecture.class();
+    if let Some(profile) = built_in(&identity.model_type) {
+        let class = profile.class;
         let config: Config = serde_json::from_slice(bytes).with_context(|| {
             format!("supply a supported {class} config, without custom code or unknown fields")
         })?;
         let geometry = config
-            .geometry(architecture)
+            .geometry(profile)
             .with_context(|| format!("resolve {class} config.json"))?;
         let dtype = config
             .declared_dtype()
@@ -110,7 +114,7 @@ pub(super) fn select<'a>(
     let handlers = resolvers
         .and_then(|registry| registry.handlers.get(&identity.model_type))
         .with_context(|| format!(
-            "model_type {:?} is not supported; use a supported Granite, Llama, Mistral, Mixtral, OLMo, Qwen, or StableLM checkpoint or register an explicit data-only architecture resolver",
+            "model_type {:?} is not supported; use a documented built-in architecture or register an explicit data-only architecture resolver",
             identity.model_type
         ))?;
     let revision = identity.nxrt_config_revision.with_context(|| {
@@ -134,7 +138,7 @@ impl Selected<'_> {
         self,
         bytes: &[u8],
         source: &AdmittedSafeTensors,
-    ) -> Result<DenseDefinition> {
+    ) -> Result<DecoderDefinition> {
         let (identity, resolve) = match self.0 {
             Choice::BuiltIn(config, geometry, dtype) => {
                 return super::definition(*config, geometry, dtype, source);
@@ -164,6 +168,9 @@ impl Selected<'_> {
                 actual.shape
             );
         }
-        Ok(definition)
+        Ok(DecoderDefinition {
+            model: definition,
+            layers_without_rotary: Vec::new(),
+        })
     }
 }

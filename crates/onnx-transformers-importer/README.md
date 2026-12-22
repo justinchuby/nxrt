@@ -1,7 +1,7 @@
 # onnx-transformers-importer
 
 Build a portable ONNX opset-29 decoder from a **local** Transformers
-`GraniteForCausalLM`, `LlamaForCausalLM`, `MistralForCausalLM`, `MixtralForCausalLM`,
+`Exaone4ForCausalLM`, `GraniteForCausalLM`, `LlamaForCausalLM`, `MistralForCausalLM`, `MixtralForCausalLM`,
 `OlmoForCausalLM`, `Olmo2ForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
 `Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`, or `StableLmForCausalLM`
 checkpoint. Supply `config.json` and exactly one of
@@ -20,7 +20,7 @@ let weights = imported.weights; // Keep with the graph; owns the original byte w
 ```
 
 These profiles require a SiLU-gated MLP, causal attention
-(including GQA), and unscaled split-half RoPE. Llama and Mistral
+(including GQA), and split-half RoPE. Llama and Mistral
 attention are bias-free. Qwen2 retains its Q/K/V biases; Qwen3 requires an explicit `head_dim`,
 retains the declared attention biases, and normalizes Q and K per head before RoPE.
 Mistral requires an explicit `sliding_window`: a positive width for all layers
@@ -43,6 +43,13 @@ Q/K/V clipping before RoPE.
 StableLM retains affine LayerNorm, optional Q/K/V biases, partial RoPE, and
 the declared sequential or shared-normalization parallel residual. Its
 optional individual per-head Q/K LayerNorm weights are not admitted yet.
+Llama `llama3` RoPE (as used in Llama 3.1/3.2) is accepted in either
+`rope_scaling` or `rope_parameters`. The exporter derives the three frequency
+bands from the source configuration, independently of any runtime context cap.
+EXAONE 4 also accepts `llama3` RoPE and keeps its per-head Q/K and branch-output
+RMSNorms. For hybrid attention, declare `sliding_window` and explicit
+`layer_types`; the local layers rotate, and the global layers do not. With
+`sliding_window: null`, all layers use full attention with RoPE.
 Projections retain Transformers' `[output, input]` rows even for square matrices;
 GGUF's adjacent-pair Q/K basis is not used. The model uses the same Mobius dense
 decoder as GGUF. It has `input_ids`, `position_ids` and append-only logical K/V
@@ -59,5 +66,15 @@ an explicit `lm_head.weight` is only accepted if its stored bytes are identical.
 Untied checkpoints require the head as an independent key.
 
 Unsupported config or tensor fields fail closed. This frontend does not fetch
-from the Hub, run custom model code, load tokenizers, or support scaled RoPE,
-quantization, adapters, multimodal variants, or unlisted architectures.
+from the Hub, run custom model code, load tokenizers, or support other RoPE
+scaling profiles, quantization, adapters, multimodal variants, or unlisted
+architectures.
+
+## Adding a decoder profile
+
+Declare the built-in key and its source policies in `src/registry.rs`. Keep
+shared shape and dtype admission in `src/config.rs`; attention windows,
+normalization and gains, rotary parameters, and expert routing each have a
+separate module under `src/config/`. Reuse the existing policies where the
+checkpoint semantics match. Keep tensor roles in the importer and graph lowering
+in Mobius. The same registry reserves built-in keys from custom registration.

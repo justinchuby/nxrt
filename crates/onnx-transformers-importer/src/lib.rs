@@ -1,5 +1,6 @@
 //! A local, data-only Transformers frontend for supported causal decoders.
 mod config;
+mod registry;
 mod resolver;
 
 use anyhow::{Context, Result, ensure};
@@ -17,9 +18,9 @@ use nxrt_mobius::{
         dense::{
             self, AttentionDefinition, CausalAttentionDefinition, CausalMaskPolicy,
             DenseDefinition, DenseLayerDefinition, DenseWeights, FeedForwardWeights,
-            FinishDefinition, GateUpWeights, NormalizationKind, NormalizationWeights,
-            PositionEncoding, QkvWeights, QueryKeyNorm, ResidualKind, RotaryFactors, RotaryLayout,
-            RoutedCustomWeights,
+            FinishDefinition, GateUpWeights, LayerAttentionExtensions, LayerRotary,
+            NormalizationKind, NormalizationWeights, PositionEncoding, QkvWeights, QueryKeyNorm,
+            ResidualKind, RotaryLayout, RoutedCustomWeights,
         },
     },
     nn::{
@@ -64,6 +65,11 @@ impl Default for ImportOptions {
 pub struct ImportedCheckpoint {
     pub model: BuiltModel,
     pub weights: Arc<WeightStore>,
+}
+
+struct DecoderDefinition {
+    model: DenseDefinition,
+    layers_without_rotary: Vec<usize>,
 }
 
 /// Build and bind an opset-29 decoder from a local immutable checkpoint.
@@ -149,9 +155,24 @@ fn import_checkpoint_impl(
             )
         })?;
     let definition = resolve.definition(&bytes, &source)?;
-    let resolved = dense::resolve(definition, 512, 16_384).context(
-        "resolve Mobius decoder roles; check the original config and parameter geometry",
-    )?;
+    let attention = definition
+        .layers_without_rotary
+        .into_iter()
+        .map(|index| {
+            (
+                index,
+                LayerAttentionExtensions {
+                    rotary: LayerRotary::None,
+                    ..LayerAttentionExtensions::default()
+                },
+            )
+        })
+        .collect();
+    let resolved =
+        dense::resolve_with_extensions(definition.model, 512, 16_384, BTreeMap::new(), attention)
+            .context(
+            "resolve Mobius decoder roles; check the original config and parameter geometry",
+        )?;
     let module = dense::DenseDecoder::new(resolved, options.graph_limits.max_inline_bytes)
         .context("construct Mobius dense decoder within the graph limits")?;
     let mut model = dense::CausalLMTask {
@@ -277,7 +298,7 @@ fn definition(
     geometry: config::Geometry,
     declared_dtype: Option<DataType>,
     set: &AdmittedSafeTensors,
-) -> Result<DenseDefinition> {
+) -> Result<DecoderDefinition> {
     let source = set.tensors().collect::<BTreeMap<_, _>>();
     let dtype = source
         .get(EMBEDDING)
@@ -494,7 +515,7 @@ fn definition(
             "unexpected checkpoint tensor {key:?}; restore the exact declared architecture without extra layers, projection biases, aliases, rotary factors, or quantization tensors"
         );
     }
-    Ok(DenseDefinition {
+    let model = DenseDefinition {
         attention_softcap: None,
         final_softcap: None,
         normalization: match geometry.normalization {
@@ -514,7 +535,7 @@ fn definition(
             base: geometry.rope_theta,
             scale: 1.,
             layout: RotaryLayout::SplitHalves,
-            factors: RotaryFactors::None,
+            factors: geometry.rotary_factors,
             cos_sin_scale: 1.,
         },
         attention_scale: geometry.gains.attention,
@@ -525,5 +546,9 @@ fn definition(
         },
         layers,
         tensors: roles.bindings,
+    };
+    Ok(DecoderDefinition {
+        model,
+        layers_without_rotary: geometry.layers_without_rotary,
     })
 }
