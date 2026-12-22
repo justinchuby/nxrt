@@ -18,6 +18,78 @@ mod legacy_ml_classifier;
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_EP_LIB"]
+fn cuda_factory_sealed_executable_replays_exact_segments() -> Result<(), Box<dyn std::error::Error>>
+{
+    use nxrt_ep_api::{DeviceGraphOwner, DeviceGraphSlot};
+    use nxrt_session::plugin_interop::cuda::CudaPluginFactoryHandle;
+
+    let factory = CudaPluginFactoryHandle::open(0, None, None)?;
+    let owner = DeviceGraphOwner::new();
+    let slot = DeviceGraphSlot::Primary;
+    let input = [3u8; 8];
+    let seam = [7u8; 8];
+    let mut source = factory.allocate(input.len(), 16)?;
+    let mut intermediate = factory.allocate(input.len(), 16)?;
+    let mut output = factory.allocate(input.len(), 16)?;
+    factory.copy_from_host(&input, &mut source)?;
+
+    let token = factory.begin_owned_device_graph_capture(owner, slot, None)?;
+    factory.copy_device_to_device(&source, 0, &mut intermediate, 0, input.len())?;
+    factory.end_owned_device_graph_capture(token)?;
+    assert_eq!(
+        factory.begin_owned_device_graph_capture(owner, slot, Some(token))?,
+        token
+    );
+    factory.copy_device_to_device(&intermediate, 0, &mut output, 0, input.len())?;
+    factory.end_owned_device_graph_capture(token)?;
+
+    let sealed = factory
+        .retain_owned_device_graph_executable(token)?
+        .expect("CUDA executable tail");
+    assert_eq!(sealed.segment_count(), 2);
+    assert!(sealed.replay_segment(2).is_err());
+    assert!(
+        factory
+            .begin_owned_device_graph_capture(owner, slot, Some(token))
+            .expect_err("cannot extend a sealed executable")
+            .to_string()
+            .contains("sealed")
+    );
+    sealed.replay_segment(0)?;
+    let mut actual = [0; 8];
+    factory.copy_to_host(&intermediate, &mut actual)?;
+    assert_eq!(actual, input);
+    factory.copy_from_host(&seam, &mut intermediate)?;
+    sealed.replay_segment(1)?;
+    factory.copy_to_host(&output, &mut actual)?;
+    assert_eq!(actual, seam);
+
+    assert!(factory.reset_owned_device_graph(token)?);
+    assert!(!sealed.is_live());
+    let replacement = factory.begin_owned_device_graph_capture(owner, slot, None)?;
+    assert_ne!(replacement, token);
+    factory.copy_device_to_device(&source, 0, &mut output, 0, input.len())?;
+    factory.end_owned_device_graph_capture(replacement)?;
+    assert!(
+        sealed
+            .replay_segment(0)
+            .expect_err("stale handle must stay revoked")
+            .to_string()
+            .contains("not installed")
+    );
+    let next = factory
+        .retain_owned_device_graph_executable(replacement)?
+        .unwrap();
+    next.replay_segment(0)?;
+    factory.copy_to_host(&output, &mut actual)?;
+    assert_eq!(actual, input);
+    assert!(factory.reset_owned_device_graph(replacement)?);
+    factory.retire_owned_device_graphs(owner)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_EP_LIB"]
 fn cuda_factory_rejected_finish_keeps_capture_and_provisional_buffer_pins()
 -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::{DeviceGraphOwner, DeviceGraphSlot};

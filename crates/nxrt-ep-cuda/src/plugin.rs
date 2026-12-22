@@ -1605,7 +1605,7 @@ mod cuda_ext_hooks {
 
     use std::sync::atomic::Ordering;
 
-    use super::{FACTORY_EPS, RegisteredFactory, panic_to_fail_status};
+    use super::{FACTORY_EPS, RegisteredFactory, SharedEpHandle, panic_to_fail_status};
 
     fn lookup_factory(factory: *mut ort::OrtEpFactory) -> Result<RegisteredFactory, String> {
         if factory.is_null() {
@@ -1635,6 +1635,10 @@ mod cuda_ext_hooks {
             })
             .flatten()
             .unwrap_or(0);
+        fail_status_for_host(host_api, message)
+    }
+
+    fn fail_status_for_host(host_api: usize, message: &str) -> *mut ort::OrtStatus {
         if host_api != 0 {
             let api = host_api as *const ort::OrtApi;
             if let Some(create_status) = unsafe { (*api).CreateStatus } {
@@ -2217,36 +2221,177 @@ mod cuda_ext_hooks {
         }
     }
 
+    struct FactoryGraphExecutable {
+        executable: std::sync::Arc<dyn nxrt_ep_api::DeviceGraphExecutable>,
+        ep: SharedEpHandle,
+        token: DeviceGraphToken,
+        host_api: usize,
+    }
+
+    unsafe extern "C" fn graph_retain_executable(
+        factory: *mut ort::OrtEpFactory,
+        owner: u64,
+        slot: u32,
+        generation: u64,
+        executable_out: *mut *mut c_void,
+    ) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(|| -> Result<(), String> {
+            if executable_out.is_null() {
+                return Err("graph_retain_executable: executable_out must be non-null".into());
+            }
+            // SAFETY: the caller supplies a writable slot for the opaque handle.
+            unsafe { executable_out.write(std::ptr::null_mut()) };
+            let token = decode_token(owner, slot, generation)?;
+            let reg = lookup_factory(factory)?;
+            let _guard = reg
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            let executable = reg
+                .runtime
+                .retain_owned_graph_executable(token)
+                .map_err(|error| error.to_string())?;
+            let handle = Box::new(FactoryGraphExecutable {
+                executable,
+                ep: reg.ep.clone(),
+                token,
+                host_api: reg.api,
+            });
+            // SAFETY: this transfers the only Box owner to release_executable.
+            unsafe { executable_out.write(Box::into_raw(handle).cast()) };
+            Ok(())
+        }) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(message)) => factory_fail_status(factory, &message),
+            Err(_) => factory_fail_status(factory, "CUDA plugin graph_retain_executable panicked"),
+        }
+    }
+
+    unsafe extern "C" fn graph_executable_segment_count(executable: *const c_void) -> usize {
+        std::panic::catch_unwind(|| {
+            // SAFETY: the caller holds this exact handle live for the callback.
+            unsafe { executable.cast::<FactoryGraphExecutable>().as_ref() }
+                .map_or(0, |handle| handle.executable.segment_count())
+        })
+        .unwrap_or(0)
+    }
+
+    unsafe extern "C" fn graph_replay_executable_segment(
+        executable: *const c_void,
+        index: usize,
+    ) -> *mut ort::OrtStatus {
+        // SAFETY: the caller holds this exact handle live for the callback.
+        let Some(handle) = (unsafe { executable.cast::<FactoryGraphExecutable>().as_ref() }) else {
+            return panic_to_fail_status(
+                "graph_replay_executable_segment: executable must be non-null",
+            );
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let guard = handle
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            let provider = guard
+                .as_any()
+                .and_then(|ep| ep.downcast_ref::<crate::CudaExecutionProvider>())
+                .ok_or_else(|| "CUDA graph executable lost its originating provider".to_owned())?;
+            provider
+                .replay_graph_with_validation(
+                    handle.token,
+                    || Ok(handle.executable.is_live()),
+                    || handle.executable.replay_segment(index),
+                )
+                .map_err(|error| error.to_string())
+        })) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(message)) => fail_status_for_host(handle.host_api, &message),
+            Err(_) => fail_status_for_host(
+                handle.host_api,
+                "CUDA plugin graph_replay_executable_segment panicked",
+            ),
+        }
+    }
+
+    unsafe extern "C" fn graph_release_executable(executable: *mut c_void) {
+        if !executable.is_null()
+            && std::panic::catch_unwind(|| {
+                // SAFETY: Release consumes the unique handle from retain_executable.
+                drop(unsafe { Box::from_raw(executable.cast::<FactoryGraphExecutable>()) });
+            })
+            .is_err()
+        {
+            eprintln!(
+                "CUDA plugin executable release panicked; discard the handle and recreate the factory"
+            );
+        }
+    }
+
     pub(super) unsafe extern "C" fn query_device_graph_api(out: *mut NxrtDeviceGraphApiV1) -> i32 {
         std::panic::catch_unwind(|| {
             if out.is_null() {
                 return -1;
             }
             let expected = std::mem::size_of::<NxrtDeviceGraphApiV1>() as u32;
+            let base = nxrt_ep_api::abi::extensions::DEVICE_GRAPH_API_V1_BASE_SIZE;
             let caller_size = unsafe { std::ptr::addr_of!((*out).struct_size).read() };
             let caller_ver = unsafe { std::ptr::addr_of!((*out).version).read() };
-            if caller_size < expected
+            if caller_size < base
                 || caller_ver != nxrt_ep_api::abi::extensions::EP_EXTENSIONS_VERSION
             {
                 return -2;
             }
+            let size = if caller_size >= expected {
+                expected
+            } else {
+                base
+            };
+            let table = NxrtDeviceGraphApiV1 {
+                struct_size: size,
+                version: nxrt_ep_api::abi::extensions::EP_EXTENSIONS_VERSION,
+                begin_capture: Some(graph_begin_capture),
+                end_capture: Some(graph_end_capture),
+                abort_capture: Some(graph_abort_capture),
+                replay: Some(graph_replay),
+                replay_segment: Some(graph_replay_segment),
+                reset: Some(graph_reset),
+                retire_owner: Some(graph_retire_owner),
+                has_graph: Some(graph_has_graph),
+                retain_executable: Some(graph_retain_executable),
+                executable_segment_count: Some(graph_executable_segment_count),
+                replay_executable_segment: Some(graph_replay_executable_segment),
+                release_executable: Some(graph_release_executable),
+            };
+            // SAFETY: the negotiated prefix fits the caller's writable buffer.
             unsafe {
-                out.write(NxrtDeviceGraphApiV1 {
-                    struct_size: expected,
-                    version: nxrt_ep_api::abi::extensions::EP_EXTENSIONS_VERSION,
-                    begin_capture: Some(graph_begin_capture),
-                    end_capture: Some(graph_end_capture),
-                    abort_capture: Some(graph_abort_capture),
-                    replay: Some(graph_replay),
-                    replay_segment: Some(graph_replay_segment),
-                    reset: Some(graph_reset),
-                    retire_owner: Some(graph_retire_owner),
-                    has_graph: Some(graph_has_graph),
-                });
+                std::ptr::copy_nonoverlapping(
+                    std::ptr::from_ref(&table).cast::<u8>(),
+                    out.cast::<u8>(),
+                    size as usize,
+                );
             }
             0
         })
         .unwrap_or(-3)
+    }
+
+    #[test]
+    fn graph_api_negotiates_an_unsplit_executable_tail() {
+        let base = nxrt_ep_api::abi::extensions::DEVICE_GRAPH_API_V1_BASE_SIZE;
+        let full = std::mem::size_of::<NxrtDeviceGraphApiV1>() as u32;
+        for size in [base, full - 1, full] {
+            let mut table = NxrtDeviceGraphApiV1 {
+                struct_size: size,
+                ..Default::default()
+            };
+            // SAFETY: the fixture supplies initialized, writable header and table storage.
+            assert_eq!(unsafe { query_device_graph_api(&mut table) }, 0);
+            assert!(table.replay.is_some());
+            assert_eq!(table.struct_size, if size == full { full } else { base });
+            assert_eq!(table.retain_executable.is_some(), size == full);
+            assert_eq!(table.executable_segment_count.is_some(), size == full);
+            assert_eq!(table.replay_executable_segment.is_some(), size == full);
+            assert_eq!(table.release_executable.is_some(), size == full);
+        }
     }
 
     #[test]
@@ -2306,6 +2451,40 @@ mod cuda_ext_hooks {
                 bytes.len(),
             ));
             check(graph_end_capture(factory, owner, primary, generation));
+            let mut executable = std::ptr::null_mut();
+            check(graph_retain_executable(
+                factory,
+                owner,
+                primary,
+                generation,
+                &mut executable,
+            ));
+            let key = executable as usize;
+            // Hold the process gate without recording driver work, so even a
+            // blocking regression can be released before joining the worker.
+            let capture = nxrt_cuda_memory::capture_gate::CaptureExclusion::acquire();
+            let (send, receive) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let status = graph_replay_executable_segment(key as *const c_void, 0);
+                let result = nxrt_ep_api::abi::check_host_status(
+                    std::path::Path::new("CUDA factory fixture"),
+                    "replay behind capture",
+                    status,
+                )
+                .map_err(|error| error.to_string());
+                send.send(result).unwrap();
+            });
+            let rejected = receive.recv_timeout(std::time::Duration::from_secs(5));
+            drop(capture);
+            worker.join().unwrap();
+            graph_release_executable(executable);
+            assert!(
+                rejected
+                    .expect("replay must return without waiting behind capture")
+                    .expect_err("capture excludes executable replay")
+                    .contains("capture is active or pending")
+            );
+
             check(rt_deallocate(factory, source, bytes.len(), 16));
             check(rt_deallocate(factory, destination, bytes.len(), 16));
             check(graph_begin_capture(

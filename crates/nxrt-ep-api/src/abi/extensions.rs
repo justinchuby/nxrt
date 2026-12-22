@@ -328,7 +328,30 @@ pub struct NxrtDeviceGraphApiV1 {
             has_out: *mut u8,
         ) -> *mut ort::OrtStatus,
     >,
+    /// Seal an exact installation and return a retained opaque executable.
+    /// The factory must stay live until the executable is released.
+    pub retain_executable: Option<
+        unsafe extern "C" fn(
+            factory: *mut ort::OrtEpFactory,
+            owner: u64,
+            slot: u32,
+            generation: u64,
+            executable_out: *mut *mut c_void,
+        ) -> *mut ort::OrtStatus,
+    >,
+    /// Returns zero after reset revokes the installation.
+    pub executable_segment_count: Option<unsafe extern "C" fn(executable: *const c_void) -> usize>,
+    pub replay_executable_segment: Option<
+        unsafe extern "C" fn(executable: *const c_void, index: usize) -> *mut ort::OrtStatus,
+    >,
+    /// Consume the handle. No calls may use it after release.
+    pub release_executable: Option<unsafe extern "C" fn(executable: *mut c_void)>,
 }
+
+/// Byte size of the original token-only graph table. The executable tail is
+/// present only when the caller can receive all of its callbacks.
+pub const DEVICE_GRAPH_API_V1_BASE_SIZE: u32 =
+    std::mem::offset_of!(NxrtDeviceGraphApiV1, retain_executable) as u32;
 
 impl Default for NxrtDeviceGraphApiV1 {
     fn default() -> Self {
@@ -343,6 +366,10 @@ impl Default for NxrtDeviceGraphApiV1 {
             reset: None,
             retire_owner: None,
             has_graph: None,
+            retain_executable: None,
+            executable_segment_count: None,
+            replay_executable_segment: None,
+            release_executable: None,
         }
     }
 }
