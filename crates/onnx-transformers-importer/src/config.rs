@@ -431,30 +431,31 @@ impl Config {
     }
 
     pub fn declared_dtype(&self) -> Result<Option<DataType>> {
-        let parse = |field, name: &str| match name {
-            "float32" => Ok(DataType::Float32),
-            "float16" => Ok(DataType::Float16),
-            "bfloat16" => Ok(DataType::BFloat16),
-            _ => anyhow::bail!(
-                "{field}={name:?} is unsupported; choose original float16, bfloat16 or explicitly declared float32 weights"
-            ),
-        };
-        let dtype = self
-            .dtype
-            .as_deref()
-            .map(|name| parse("dtype", name))
-            .transpose()?;
-        let torch_dtype = self
-            .torch_dtype
-            .as_deref()
-            .map(|name| parse("torch_dtype", name))
-            .transpose()?;
-        ensure!(
-            dtype.zip(torch_dtype).is_none_or(|(a, b)| a == b),
-            "dtype {:?} disagrees with torch_dtype {:?}; declare the original storage dtype consistently",
-            self.dtype,
-            self.torch_dtype
-        );
-        Ok(dtype.or(torch_dtype))
+        declared_dtype(self.dtype.as_deref(), self.torch_dtype.as_deref())
     }
+}
+
+pub(super) fn declared_dtype(
+    dtype_name: Option<&str>,
+    torch_dtype_name: Option<&str>,
+) -> Result<Option<DataType>> {
+    let parse = |field, name: &str| match name {
+        "float32" => Ok(DataType::Float32),
+        "float16" => Ok(DataType::Float16),
+        "bfloat16" => Ok(DataType::BFloat16),
+        _ => anyhow::bail!(
+            "{field}={name:?} is unsupported; choose original float16, bfloat16 or explicitly declared float32 weights"
+        ),
+    };
+    let dtype = dtype_name.map(|name| parse("dtype", name)).transpose()?;
+    let torch_dtype = torch_dtype_name
+        .map(|name| parse("torch_dtype", name))
+        .transpose()?;
+    ensure!(
+        dtype.zip(torch_dtype).is_none_or(|(a, b)| a == b),
+        "dtype {:?} disagrees with torch_dtype {:?}; declare the original storage dtype consistently",
+        dtype_name,
+        torch_dtype_name
+    );
+    Ok(dtype.or(torch_dtype))
 }

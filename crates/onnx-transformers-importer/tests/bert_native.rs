@@ -1,0 +1,417 @@
+use nxrt_ir::DataType;
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use onnx_transformers_importer::{ImportOptions, import_checkpoint, import_encoder_checkpoint};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
+
+const HIDDEN: usize = 4;
+const INTERMEDIATE: usize = 6;
+const HEADS: usize = 2;
+const LAYERS: usize = 2;
+const VOCAB: usize = 5;
+const POSITIONS: usize = 8;
+const EPSILON: f32 = 1e-5;
+
+#[derive(Debug)]
+struct Admission;
+
+#[derive(Debug)]
+struct Lease;
+
+impl ExternalMappingLease for Lease {}
+
+impl ExternalMappingAdmission for Admission {
+    fn reserve(
+        &self,
+        _path: &Path,
+        _bytes: u64,
+    ) -> Result<Box<dyn ExternalMappingLease>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Box::new(Lease))
+    }
+}
+
+struct SourceTensor {
+    shape: Vec<usize>,
+    values: Vec<f32>,
+}
+
+type Weights = BTreeMap<String, SourceTensor>;
+
+fn weights() -> Weights {
+    let mut weights = BTreeMap::new();
+    let mut add = |name: String, shape: &[usize], scale: bool| {
+        let seed = weights.len();
+        let values = (0..shape.iter().product())
+            .map(|i| {
+                let value = ((i * 13 + seed * 11) % 29) as f32 * 0.023 - 0.31;
+                if scale { value + 1. } else { value }
+            })
+            .collect();
+        assert!(
+            weights
+                .insert(
+                    name,
+                    SourceTensor {
+                        shape: shape.to_vec(),
+                        values
+                    }
+                )
+                .is_none()
+        );
+    };
+    add(
+        "embeddings.word_embeddings.weight".into(),
+        &[VOCAB, HIDDEN],
+        false,
+    );
+    add(
+        "embeddings.token_type_embeddings.weight".into(),
+        &[2, HIDDEN],
+        false,
+    );
+    add(
+        "embeddings.position_embeddings.weight".into(),
+        &[POSITIONS, HIDDEN],
+        false,
+    );
+    add("embeddings.LayerNorm.weight".into(), &[HIDDEN], true);
+    add("embeddings.LayerNorm.bias".into(), &[HIDDEN], false);
+    for layer in 0..LAYERS {
+        for (role, out, input) in [
+            ("attention.self.query", HIDDEN, HIDDEN),
+            ("attention.self.key", HIDDEN, HIDDEN),
+            ("attention.self.value", HIDDEN, HIDDEN),
+            ("attention.output.dense", HIDDEN, HIDDEN),
+            ("intermediate.dense", INTERMEDIATE, HIDDEN),
+            ("output.dense", HIDDEN, INTERMEDIATE),
+        ] {
+            add(
+                format!("encoder.layer.{layer}.{role}.weight"),
+                &[out, input],
+                false,
+            );
+            add(format!("encoder.layer.{layer}.{role}.bias"), &[out], false);
+        }
+        for role in ["attention.output.LayerNorm", "output.LayerNorm"] {
+            add(
+                format!("encoder.layer.{layer}.{role}.weight"),
+                &[HIDDEN],
+                true,
+            );
+            add(
+                format!("encoder.layer.{layer}.{role}.bias"),
+                &[HIDDEN],
+                false,
+            );
+        }
+    }
+    weights
+}
+
+fn write_checkpoint(root: &Path, weights: &Weights, masked_lm: bool, config: &Value) {
+    fs::write(
+        root.join("config.json"),
+        serde_json::to_vec(config).unwrap(),
+    )
+    .unwrap();
+    let mut header = serde_json::Map::new();
+    let mut body = Vec::new();
+    let mut append = |key: String, shape: &[usize], values: &[f32]| {
+        let start = body.len();
+        body.extend(values.iter().flat_map(|x| x.to_le_bytes()));
+        header.insert(
+            key,
+            json!({"dtype":"F32","shape":shape,"data_offsets":[start,body.len()]}),
+        );
+    };
+    for (key, tensor) in weights {
+        let key = if masked_lm {
+            format!("bert.{key}")
+        } else {
+            key.clone()
+        };
+        append(key, &tensor.shape, &tensor.values);
+    }
+    if masked_lm {
+        append("cls.predictions.bias".into(), &[VOCAB], &[0.; VOCAB]);
+    } else {
+        append("pooler.dense.bias".into(), &[HIDDEN], &[0.; HIDDEN]);
+        append(
+            "pooler.dense.weight".into(),
+            &[HIDDEN, HIDDEN],
+            &[0.; HIDDEN * HIDDEN],
+        );
+    }
+    let mut header = serde_json::to_vec(&header).unwrap();
+    header.resize(header.len().next_multiple_of(8), b' ');
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend(header);
+    bytes.extend(body);
+    fs::write(root.join("model.safetensors"), bytes).unwrap();
+}
+
+fn config(masked_lm: bool) -> Value {
+    json!({
+        "model_type":"bert", "architectures":[if masked_lm {"BertForMaskedLM"} else {"BertModel"}],
+        "hidden_size":HIDDEN, "intermediate_size":INTERMEDIATE,
+        "num_hidden_layers":LAYERS, "num_attention_heads":HEADS, "vocab_size":VOCAB,
+        "max_position_embeddings":POSITIONS, "type_vocab_size":2,
+        "hidden_act":"gelu_pytorch_tanh", "layer_norm_eps":EPSILON, "torch_dtype":"float32"
+    })
+}
+
+fn add(left: &[f32], right: &[f32]) -> Vec<f32> {
+    left.iter().zip(right).map(|(a, b)| a + b).collect()
+}
+
+fn norm(weights: &Weights, name: &str, x: &[f32]) -> Vec<f32> {
+    let mean = x.iter().sum::<f32>() / x.len() as f32;
+    let variance = x.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / x.len() as f32;
+    let scale = &weights[&format!("{name}.weight")].values;
+    let bias = &weights[&format!("{name}.bias")].values;
+    x.iter()
+        .enumerate()
+        .map(|(i, x)| scale[i] * ((x - mean) / (variance + EPSILON).sqrt()) + bias[i])
+        .collect()
+}
+
+fn linear(weights: &Weights, name: &str, x: &[f32]) -> Vec<f32> {
+    let rows = &weights[&format!("{name}.weight")].values;
+    let bias = &weights[&format!("{name}.bias")].values;
+    rows.chunks_exact(x.len())
+        .zip(bias)
+        .map(|(row, bias)| row.iter().zip(x).map(|(w, x)| w * x).sum::<f32>() + bias)
+        .collect()
+}
+
+fn reference(weights: &Weights, ids: &[i64], types: &[i64], keep: &[i64]) -> Vec<f32> {
+    let row = |table: &str, row: usize| &weights[table].values[row * HIDDEN..(row + 1) * HIDDEN];
+    let mut state: Vec<_> = ids
+        .iter()
+        .zip(types)
+        .enumerate()
+        .map(|(i, (&token, &segment))| {
+            let word = row("embeddings.word_embeddings.weight", token as usize);
+            let segment = row("embeddings.token_type_embeddings.weight", segment as usize);
+            let position = row("embeddings.position_embeddings.weight", i);
+            norm(
+                weights,
+                "embeddings.LayerNorm",
+                &add(&add(word, segment), position),
+            )
+        })
+        .collect();
+    for layer in 0..LAYERS {
+        let role = |name| format!("encoder.layer.{layer}.{name}");
+        let projection = |name| {
+            state
+                .iter()
+                .map(|x| linear(weights, &role(name), x))
+                .collect::<Vec<_>>()
+        };
+        let q = projection("attention.self.query");
+        let k = projection("attention.self.key");
+        let v = projection("attention.self.value");
+        let attention: Vec<_> = q
+            .iter()
+            .enumerate()
+            .map(|(token, query)| {
+                let mut attended = [0.; HIDDEN];
+                let width = HIDDEN / HEADS;
+                for head in 0..HEADS {
+                    let start = head * width;
+                    let end = start + width;
+                    let valid = k.iter().enumerate().filter(|(index, _)| keep[*index] != 0);
+                    let scores: Vec<_> = valid
+                        .map(|(index, key)| {
+                            let dot = query[start..end]
+                                .iter()
+                                .zip(&key[start..end])
+                                .map(|(q, k)| q * k)
+                                .sum::<f32>();
+                            (index, dot / (width as f32).sqrt())
+                        })
+                        .collect();
+                    let max = scores
+                        .iter()
+                        .map(|(_, score)| *score)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let denominator = scores
+                        .iter()
+                        .map(|(_, score)| (score - max).exp())
+                        .sum::<f32>();
+                    for (index, score) in scores {
+                        let probability = (score - max).exp() / denominator;
+                        for feature in start..end {
+                            attended[feature] += probability * v[index][feature];
+                        }
+                    }
+                }
+                let branch = linear(weights, &role("attention.output.dense"), &attended);
+                norm(
+                    weights,
+                    &role("attention.output.LayerNorm"),
+                    &add(&state[token], &branch),
+                )
+            })
+            .collect();
+        state = attention
+            .iter()
+            .map(|x| {
+                let mut hidden = linear(weights, &role("intermediate.dense"), x);
+                for value in &mut hidden {
+                    let s = *value;
+                    *value = 0.5
+                        * s
+                        * (1.
+                            + ((2. / std::f32::consts::PI).sqrt() * (s + 0.044715 * s.powi(3)))
+                                .tanh());
+                }
+                let branch = linear(weights, &role("output.dense"), &hidden);
+                norm(weights, &role("output.LayerNorm"), &add(x, &branch))
+            })
+            .collect();
+    }
+    state.into_iter().flatten().collect()
+}
+
+#[test]
+fn bert_extracts_hidden_states_with_padding_and_segment_types() {
+    let weights = weights();
+    let ids = [2, 1, 4];
+    let segments = [0, 1, 1];
+    let mask = [1, 1, 0];
+    let expected = reference(&weights, &ids, &segments, &mask);
+    for alternative in [
+        reference(&weights, &ids, &[0; 3], &mask),
+        reference(&weights, &ids, &segments, &[1; 3]),
+    ] {
+        assert!(
+            expected
+                .iter()
+                .zip(alternative)
+                .any(|(a, b)| (a - b).abs() > 0.001)
+        );
+    }
+    for masked_lm in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        write_checkpoint(root.path(), &weights, masked_lm, &config(masked_lm));
+        let imported =
+            import_encoder_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+                .unwrap_or_else(|error| panic!("{error:#}"));
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        assert_eq!(imported.model.output_name, "hidden_states");
+        assert!(
+            imported
+                .weights
+                .named_initializer("cls.predictions.bias")
+                .is_none()
+        );
+        assert!(
+            imported
+                .weights
+                .named_initializer("pooler.dense.weight")
+                .is_none()
+        );
+        for (key, source) in &weights {
+            let key = if masked_lm {
+                format!("bert.{key}")
+            } else {
+                key.clone()
+            };
+            let bound = imported
+                .weights
+                .named_initializer(&key)
+                .expect("retained source initializer");
+            let expected_bytes = source
+                .values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                imported.weights.bytes(bound.weight()).unwrap(),
+                expected_bytes,
+                "{key}"
+            );
+            assert!(
+                imported
+                    .weights
+                    .external_mmap_provenance(bound.weight())
+                    .is_some(),
+                "{key}"
+            );
+        }
+        let ids = Tensor::from_i64(&[1, 3], &ids).unwrap();
+        let segments = Tensor::from_i64(&[1, 3], &segments).unwrap();
+        let mask = Tensor::from_i64(&[1, 3], &mask).unwrap();
+        for optimization in ["none", "all"] {
+            let mut session = InferenceSession::builder()
+                .model_graph(graph.clone(), imported.weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", optimization)
+                .build()
+                .unwrap();
+            let output = session
+                .run(&[
+                    ("input_ids", &ids),
+                    ("attention_mask", &mask),
+                    ("token_type_ids", &segments),
+                ])
+                .unwrap();
+            assert_eq!(output.len(), 1);
+            assert_eq!(output[0].dtype, DataType::Float32);
+            assert_eq!(output[0].shape, [1, 3, HIDDEN]);
+            for (index, (got, want)) in output[0]
+                .to_vec_f32()
+                .into_iter()
+                .zip(&expected)
+                .enumerate()
+            {
+                assert!(
+                    got.is_finite() && (got - want).abs() < 0.00015,
+                    "{optimization} hidden[{index}]: {got} vs {want}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn bert_rejects_the_wrong_task_and_unsupported_source_contracts() {
+    let root = tempfile::tempdir().unwrap();
+    let weights = weights();
+    write_checkpoint(root.path(), &weights, false, &config(false));
+    let error = import_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+        .err()
+        .expect("BERT is not a causal decoder");
+    assert!(format!("{error:#}").contains("use import_encoder_checkpoint"));
+    for (field, value) in [
+        ("is_decoder", json!(true)),
+        ("position_embedding_type", json!("relative_key")),
+        ("architectures", json!(["BertForSequenceClassification"])),
+        ("auto_map", json!({"AutoModel": "other.Model"})),
+    ] {
+        let mut config = config(false);
+        config[field] = value;
+        write_checkpoint(root.path(), &weights, false, &config);
+        let error =
+            import_encoder_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+                .err()
+                .expect("source semantics must not be changed");
+        let message = format!("{error:#}");
+        let expected = if field == "is_decoder" {
+            "requires bidirectional"
+        } else {
+            field
+        };
+        assert!(message.contains(expected), "{message}");
+    }
+}
