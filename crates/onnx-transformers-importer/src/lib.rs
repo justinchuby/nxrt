@@ -321,14 +321,33 @@ fn definition(
         let key = |role: &str| format!("{}.weight", path(role));
         let q = geometry.query_width;
         let kv = geometry.kv_width;
-        let query_key_norm = if geometry.qk_norm {
-            QueryKeyNorm::PerHeadRms {
+        let query_key_norm = match geometry.qk_norm {
+            config::QkNorm::None => QueryKeyNorm::None,
+            config::QkNorm::PerHead => QueryKeyNorm::PerHeadRms {
                 query: roles.take(&key("self_attn.q_norm"), &[geometry.head_dim])?,
                 key: roles.take(&key("self_attn.k_norm"), &[geometry.head_dim])?,
                 epsilon: config.rms_norm_eps,
-            }
+            },
+            config::QkNorm::FullProjection => QueryKeyNorm::FullRms {
+                query: roles.take(&key("self_attn.q_norm"), &[q])?,
+                key: roles.take(&key("self_attn.k_norm"), &[kv])?,
+                epsilon: config.rms_norm_eps,
+            },
+        };
+        let (attention_norm, attention_post_norm, ffn_norm, ffn_post_norm) = if geometry.post_norm {
+            (
+                None,
+                Some(roles.norm(&key("post_attention_layernorm"), hidden)?),
+                None,
+                Some(roles.norm(&key("post_feedforward_layernorm"), hidden)?),
+            )
         } else {
-            QueryKeyNorm::None
+            (
+                Some(roles.norm(&key("input_layernorm"), hidden)?),
+                None,
+                Some(roles.norm(&key("post_attention_layernorm"), hidden)?),
+                None,
+            )
         };
         let feed_forward = if let Some(experts) = &geometry.experts {
             let gate_up = path("mlp.experts.gate_up_proj");
@@ -400,8 +419,8 @@ fn definition(
             residual: ResidualKind::Sequential,
             attention: AttentionDefinition::Causal(Box::new(CausalAttentionDefinition {
                 qkv_clip: None,
-                norm: Some(roles.norm(&key("input_layernorm"), hidden)?),
-                post_norm: None,
+                norm: attention_norm,
+                post_norm: attention_post_norm,
                 qkv: QkvWeights::Separate {
                     query: roles.linear(&path("self_attn.q_proj"), q, hidden, geometry.qkv_bias)?,
                     key: roles.linear(&path("self_attn.k_proj"), kv, hidden, geometry.qkv_bias)?,
@@ -425,8 +444,8 @@ fn definition(
             })),
             finish: FinishDefinition::FeedForward {
                 weights: Box::new(feed_forward),
-                norm: Some(roles.norm(&key("post_attention_layernorm"), hidden)?),
-                post_norm: None,
+                norm: ffn_norm,
+                post_norm: ffn_post_norm,
                 declared_width: Some(intermediate),
             },
         });

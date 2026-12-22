@@ -2,7 +2,7 @@
 
 Build a portable ONNX opset-29 decoder from a **local** Transformers
 `GraniteForCausalLM`, `LlamaForCausalLM`, `MistralForCausalLM`, `MixtralForCausalLM`,
-`Qwen2ForCausalLM` (including Qwen2.5), or `Qwen3ForCausalLM`
+`Olmo2ForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5), or `Qwen3ForCausalLM`
 checkpoint. Supply `config.json` and exactly one of
 `model.safetensors` or `model.safetensors.index.json` with its original shards.
 The loader confines and retains each immutable source file and validates every
@@ -33,6 +33,8 @@ Mixtral uses the current Transformers grouped expert layout: `mlp.gate.weight`,
 `mlp.experts.gate_up_proj`, and `mlp.experts.down_proj` in each layer. It keeps
 these byte ranges intact and exports top-k routing with standard ONNX. The
 legacy per-expert layout and auxiliary router-logit outputs are not admitted.
+OLMo 2 normalizes each whole Q/K projection before splitting heads, and applies
+RMSNorm to both branch outputs before adding their residuals.
 Projections retain Transformers' `[output, input]` rows even for square matrices;
 GGUF's adjacent-pair Q/K basis is not used. The model uses the same Mobius dense
 decoder as GGUF. It has `input_ids`, `position_ids` and append-only logical K/V

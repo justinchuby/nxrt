@@ -8,6 +8,7 @@ pub(crate) enum Architecture {
     Llama,
     Mistral,
     Mixtral,
+    Olmo2,
     Qwen2,
     Qwen3,
 }
@@ -19,6 +20,7 @@ impl Architecture {
             "llama" => Some(Self::Llama),
             "mistral" => Some(Self::Mistral),
             "mixtral" => Some(Self::Mixtral),
+            "olmo2" => Some(Self::Olmo2),
             "qwen2" => Some(Self::Qwen2),
             "qwen3" => Some(Self::Qwen3),
             _ => None,
@@ -31,6 +33,7 @@ impl Architecture {
             Self::Llama => "LlamaForCausalLM",
             Self::Mistral => "MistralForCausalLM",
             Self::Mixtral => "MixtralForCausalLM",
+            Self::Olmo2 => "Olmo2ForCausalLM",
             Self::Qwen2 => "Qwen2ForCausalLM",
             Self::Qwen3 => "Qwen3ForCausalLM",
         }
@@ -117,11 +120,18 @@ pub(crate) struct Geometry {
     pub rope_theta: f64,
     pub qkv_bias: bool,
     pub output_bias: bool,
-    pub qk_norm: bool,
+    pub qk_norm: QkNorm,
+    pub post_norm: bool,
     pub mlp_bias: bool,
     pub layer_windows: Vec<Option<usize>>,
     pub gains: Gains,
     pub experts: Option<Experts>,
+}
+
+pub(crate) enum QkNorm {
+    None,
+    PerHead,
+    FullProjection,
 }
 
 pub(crate) struct Experts {
@@ -209,7 +219,7 @@ impl Config {
             Ok(width)
         };
         match architecture {
-            Architecture::Granite | Architecture::Llama => {
+            Architecture::Granite | Architecture::Llama | Architecture::Olmo2 => {
                 ensure!(
                     self.use_sliding_window.is_none()
                         && self.sliding_window.is_none()
@@ -292,27 +302,32 @@ impl Config {
         );
         let all_attention_bias = self.attention_bias.unwrap_or(false);
         let (qkv_bias, output_bias, qk_norm) = match architecture {
-            Architecture::Granite => (all_attention_bias, all_attention_bias, false),
+            Architecture::Granite => (all_attention_bias, all_attention_bias, QkNorm::None),
+            Architecture::Olmo2 => (
+                all_attention_bias,
+                all_attention_bias,
+                QkNorm::FullProjection,
+            ),
             Architecture::Llama | Architecture::Mistral | Architecture::Mixtral => {
                 ensure!(
                     !all_attention_bias,
                     "attention_bias=true is unsupported; supply a bias-free {class} attention checkpoint"
                 );
-                (false, false, false)
+                (false, false, QkNorm::None)
             }
             Architecture::Qwen2 => {
                 ensure!(
                     self.attention_bias != Some(false),
                     "attention_bias=false conflicts with Qwen2's required Q/K/V biases; supply the original Qwen2 config and bias tensors"
                 );
-                (true, false, false)
+                (true, false, QkNorm::None)
             }
             Architecture::Qwen3 => {
                 ensure!(
                     self.head_dim.is_some(),
                     "head_dim is required for Qwen3; declare the original explicit attention head width"
                 );
-                (all_attention_bias, all_attention_bias, true)
+                (all_attention_bias, all_attention_bias, QkNorm::PerHead)
             }
         };
         ensure!(
@@ -416,6 +431,7 @@ impl Config {
             qkv_bias,
             output_bias,
             qk_norm,
+            post_norm: matches!(architecture, Architecture::Olmo2),
             mlp_bias: self.mlp_bias,
             layer_windows: self.layer_windows(architecture)?,
             gains: self.gains(architecture)?,
