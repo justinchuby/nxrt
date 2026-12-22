@@ -145,7 +145,7 @@ impl HybridMtpTask {
             IndexedCacheProfile::Append
         };
         let binding = IndexedBinding::declare(&mut graph, "mtp.0", 0, g, context, profile)?;
-        let state = binding.operands(|| {
+        let state = binding.state(|| {
             // Dense all-groups-visible QSA carries no pooled/tail feedback.
             let mut op = graph.ops();
             let pooled = crate::nn::zeros(
@@ -164,7 +164,7 @@ impl HybridMtpTask {
             )?;
             Ok((pooled, tail))
         })?;
-        let first_key = (!fixed_kv).then(|| state.key.clone());
+        let first_key = (!fixed_kv).then(|| state.cache.operands()[0].clone());
 
         let mut op = graph.ops();
         // RoPE cos/sin from position_ids

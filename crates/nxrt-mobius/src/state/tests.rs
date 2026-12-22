@@ -183,7 +183,7 @@ fn kv_causal_attention_matches_direct_attention_graph_and_checks_lineage() -> Re
             } else {
                 (key, value)
             };
-            g.bind_causal_kv(&cache, key, value)?;
+            g.bind(&cache.edge, &cache.edge.successor([key, value]))?;
             (context, scores)
         };
         g.output("context", &context)?;

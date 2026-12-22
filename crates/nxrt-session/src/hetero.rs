@@ -10,9 +10,8 @@
 //!    oracle ([`ExecutionProvider::supports_op`], the same contract the
 //!    GraphView lens / `query_capabilities` projection landed in #76 uses),
 //! 2. **partitions** the placed nodes into deterministic, **convex** claims by
-//!    reusing the landed [`OrtGraphView::query_capabilities`] union-find + Kahn
-//!    acyclicity machinery — one gated capability oracle per provider so each
-//!    provider only claims the nodes it exclusively owns, and
+//!    reusing [`OrtGraphView::partition_selected_nodes`] without re-probing
+//!    provider capability, and
 //! 3. **plans the cross-provider transfers** (H2D / D2H / D2D) that must be
 //!    inserted at partition boundaries, deduplicated so a value that fans out to
 //!    several consumers on the same destination device is transferred once.
@@ -45,15 +44,15 @@ use std::sync::Arc;
 
 use nxrt_ep_api::abi::OrtGraphView;
 use nxrt_ep_api::{
-    DeviceBuffer, DeviceId, DeviceType, EpConfig, EpId, ExecutionProvider, Fence, Kernel,
-    KernelMatch, Result as EpResult, abi::SubgraphClaim, executor_artifacts::ExecutorKernelScope,
+    DeviceBuffer, DeviceId, DeviceType, EpId, ExecutionProvider,
+    executor_artifacts::ExecutorKernelScope,
 };
 pub use nxrt_executor::ProviderPlacement;
 use nxrt_executor::{assign_nodes, legalize_for_placement};
 #[cfg(test)]
 use nxrt_executor::{contains_model_function_calls, expand_model_function_nodes};
 use nxrt_ir::{
-    DataType, Graph, GraphViewCache, Node, NodeId, Shape, TensorLayout, ValueId, WeightRef,
+    DataType, Graph, GraphViewCache, Node, NodeId, TensorLayout, ValueId, WeightRef,
     as_static_shape,
 };
 use nxrt_loader::WeightStore;
@@ -126,110 +125,19 @@ pub struct HeterogeneousPlan {
     pub legalized_graph: Option<Arc<Graph>>,
 }
 
-/// Capability oracle that reports support only for a fixed set of nodes.
-///
-/// Wrapping each real provider in one of these and running the landed
-/// [`OrtGraphView::query_capabilities`] over it yields that provider's convex
-/// claims **restricted to the nodes it exclusively owns**, so overlapping
-/// support across providers (e.g. both CPU and CUDA can run `Add`) collapses to
-/// a single deterministic assignment without re-deriving the convexity logic.
-struct AssignedOracle<'a> {
-    inner: &'a dyn ExecutionProvider,
-    assigned: &'a HashSet<NodeId>,
-}
-
-impl ExecutionProvider for AssignedOracle<'_> {
-    fn workspace_preparation_context(&self) -> nxrt_ep_api::WorkspaceContextReader {
-        self.inner.workspace_preparation_context()
-    }
-
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-    fn device_type(&self) -> DeviceType {
-        self.inner.device_type()
-    }
-    fn device_id(&self) -> DeviceId {
-        self.inner.device_id()
-    }
-    fn initialize(&mut self, _config: &EpConfig) -> EpResult<()> {
-        unreachable!("AssignedOracle is a planning-only capability gate")
-    }
-    fn shutdown(&mut self) -> EpResult<()> {
-        unreachable!("AssignedOracle is a planning-only capability gate")
-    }
-    fn supports_op(
-        &self,
-        op: &Node,
-        opset: u64,
-        shapes: &[Shape],
-        input_dtypes: &[DataType],
-        layouts: &[TensorLayout],
-    ) -> KernelMatch {
-        if self.assigned.contains(&op.id()) {
-            self.inner
-                .supports_op(op, opset, shapes, input_dtypes, layouts)
-        } else {
-            KernelMatch::unsupported("node assigned to another provider")
-        }
-    }
-    fn get_kernel(
-        &self,
-        _op: &Node,
-        _shapes: &[Vec<usize>],
-        _opset: u64,
-    ) -> EpResult<Box<dyn Kernel>> {
-        unreachable!("AssignedOracle is a planning-only capability gate")
-    }
-    fn allocate(&self, _size: usize, _alignment: usize) -> EpResult<DeviceBuffer> {
-        unreachable!("AssignedOracle is a planning-only capability gate")
-    }
-    fn deallocate(&self, _buffer: DeviceBuffer) -> EpResult<()> {
-        unreachable!("AssignedOracle is a planning-only capability gate")
-    }
-    fn copy(&self, _src: &DeviceBuffer, _dst: &mut DeviceBuffer, _size: usize) -> EpResult<()> {
-        unreachable!("AssignedOracle is a planning-only capability gate")
-    }
-    fn copy_async(
-        &self,
-        _src: &DeviceBuffer,
-        _dst: &mut DeviceBuffer,
-        _size: usize,
-    ) -> EpResult<Fence> {
-        unreachable!("AssignedOracle is a planning-only capability gate")
-    }
-    fn sync(&self) -> EpResult<()> {
-        unreachable!("AssignedOracle is a planning-only capability gate")
-    }
-}
-
 fn provider_by_id(providers: &[ProviderPlacement], ep: EpId) -> Option<&ProviderPlacement> {
     providers.iter().find(|slot| slot.ep == ep)
 }
 
-/// Emit convex partitions for one provider by running the landed
-/// `query_capabilities` over a gated oracle.
 fn provider_partitions(
     graph: &Graph,
     cache: &GraphViewCache,
     slot: &ProviderPlacement,
     placement: &HashMap<NodeId, EpId>,
-) -> Result<Vec<Partition>> {
-    let assigned: HashSet<NodeId> = placement
-        .iter()
-        .filter(|&(_, &ep)| ep == slot.ep)
-        .map(|(&node, _)| node)
-        .collect();
-    if assigned.is_empty() {
-        return Ok(Vec::new());
-    }
-    let oracle = AssignedOracle {
-        inner: slot.provider.as_ref(),
-        assigned: &assigned,
-    };
+) -> Vec<Partition> {
     let view = nxrt_ir::GraphView::new(graph, cache);
-    let claims: Vec<SubgraphClaim> = OrtGraphView::new(&view).query_capabilities(&oracle)?;
-    Ok(claims
+    OrtGraphView::new(&view)
+        .partition_selected_nodes(|node| placement.get(&view.node(node).id()) == Some(&slot.ep))
         .into_iter()
         .map(|claim| {
             let mut nodes = claim.node_ids;
@@ -242,7 +150,7 @@ fn provider_partitions(
                 outputs: claim.output_values,
             }
         })
-        .collect())
+        .collect()
 }
 
 /// Kahn topological sort of the partition DAG, deterministic by
@@ -452,18 +360,57 @@ pub(crate) fn plan_assigned(
 
     let mut partitions = Vec::new();
     for slot in providers {
-        partitions.extend(provider_partitions(graph, &cache, slot, &node_placement)?);
+        partitions.extend(provider_partitions(graph, &cache, slot, &node_placement));
     }
+    plan_selected_regions(planned_graph, legalized, partitions)
+}
 
-    // Map every produced value to its producing partition (pre-ordering ids are
-    // fine; the map is rebuilt against the final order below).
+/// Finalize a cover of regions whose provider and ordered ports have already
+/// been resolved by the caller. Validate ownership and schedulability without
+/// changing any selected region's membership or ports.
+fn plan_selected_regions(
+    planned_graph: Graph,
+    legalized: bool,
+    partitions: Vec<Partition>,
+) -> Result<HeterogeneousPlan> {
+    let graph = &planned_graph;
+    let mut node_placement = HashMap::with_capacity(graph.num_nodes());
     let mut value_to_partition = HashMap::new();
     for (index, part) in partitions.iter().enumerate() {
-        for &node in &part.nodes {
-            for out in graph.node(node).output_values() {
+        if part.nodes.is_empty() {
+            return Err(SessionError::Internal(format!(
+                "selected region #{index} on EpId({}) has no source nodes; select a nonempty region",
+                part.ep.0,
+            )));
+        }
+        for &id in &part.nodes {
+            let node = graph.try_node(id).ok_or_else(|| {
+                SessionError::Internal(format!(
+                    "selected region #{index} on EpId({}) names absent source node #{}; select regions on the current graph",
+                    part.ep.0, id.0,
+                ))
+            })?;
+            if let Some(previous) = node_placement.insert(id, part.ep) {
+                return Err(SessionError::Internal(format!(
+                    "selected regions assign source node #{} '{}' more than once (EpId({}) and EpId({})); select disjoint regions",
+                    id.0, node.name, previous.0, part.ep.0,
+                )));
+            }
+            for out in node.output_values() {
                 value_to_partition.insert(out, index);
             }
         }
+    }
+    if node_placement.len() != graph.num_nodes()
+        && let Some((id, node)) = graph
+            .nodes()
+            .iter()
+            .find(|(id, _)| !node_placement.contains_key(id))
+    {
+        return Err(SessionError::Internal(format!(
+            "no selected region covers source node #{} '{}' ({}); select a complete cover before compiling regions",
+            id.0, node.name, node.op_type,
+        )));
     }
 
     let partitions = order_partitions(graph, partitions, &value_to_partition)?;
@@ -684,16 +631,15 @@ pub fn guard_heterogeneous_fallback(
     }
 }
 
-/// Deterministic per-value name used to feed subgraph inputs by name.
+/// Deterministic per-value name used to bind subgraph ports by name.
 fn subgraph_value_name(value: ValueId) -> String {
     format!("hetero_v{}", value.0)
 }
 
 /// Extract one partition as a standalone runnable subgraph.
 ///
-/// Returns the subgraph, the ordered `(parent value, feed name)` pairs for
-/// runtime inputs (boundary inputs that are not initializers), and the ordered
-/// parent output values matching the subgraph's output order.
+/// The executor uses compact local IDs. The input and output mappings remain
+/// in source port order.
 struct SubgraphExtraction {
     graph: Graph,
     input_feeds: Vec<(ValueId, String)>,
@@ -721,8 +667,6 @@ fn extract_subgraph(parent: &Graph, partition: &Partition) -> SubgraphExtraction
             child
         };
 
-    // Boundary inputs: initializers are re-attached, everything else becomes a
-    // named graph input fed from the host value map.
     let mut input_feeds = Vec::new();
     for &v in &partition.inputs {
         let child = get_or_create(&mut sub, &mut remap, v);
@@ -734,7 +678,6 @@ fn extract_subgraph(parent: &Graph, partition: &Partition) -> SubgraphExtraction
         }
     }
 
-    // Recreate each member node with remapped edges, preserving op identity.
     for &node_id in &partition.nodes {
         let node = parent.node(node_id);
         let inputs = node
@@ -757,10 +700,7 @@ fn extract_subgraph(parent: &Graph, partition: &Partition) -> SubgraphExtraction
         sub.insert_node(new_node);
     }
 
-    // Partition outputs become graph outputs, in a deterministic order.
-    let mut output_values = partition.outputs.clone();
-    output_values.sort_unstable_by_key(|v| v.0);
-    for &v in &output_values {
+    for &v in &partition.outputs {
         let child = get_or_create(&mut sub, &mut remap, v);
         sub.add_output(child);
     }
@@ -768,7 +708,7 @@ fn extract_subgraph(parent: &Graph, partition: &Partition) -> SubgraphExtraction
     SubgraphExtraction {
         graph: sub,
         input_feeds,
-        output_values,
+        output_values: partition.outputs.clone(),
     }
 }
 

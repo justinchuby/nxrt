@@ -12,12 +12,17 @@ const ALIGNMENT: usize = 64;
 
 pub(crate) struct WeightPlan {
     pub(crate) slots: HashMap<ValueId, usize>,
-    tensors: Vec<(Arc<TensorData>, usize, Vec<i64>)>,
+    tensors: Vec<(ValueId, Arc<TensorData>, usize, Vec<i64>)>,
     bytes: usize,
 }
 
 impl WeightPlan {
     pub(crate) fn new(original: &Graph, graph: &Graph) -> Result<Self, String> {
+        Self::new_with_source(original, graph, &[])
+    }
+
+    fn new_with_source(original: &Graph, graph: &Graph, owned: &[ValueId]) -> Result<Self, String> {
+        let owned: HashSet<_> = owned.iter().copied().collect();
         let captures = graph.captured_inputs_by_node();
         let used: HashSet<_> = graph
             .nodes()
@@ -38,7 +43,7 @@ impl WeightPlan {
                 // to satisfy the kernel ABI, even when no rewrite changed it.
                 let local_owner =
                     matches!(weight, WeightRef::Inline(_)) && !original.inputs().contains(value);
-                used.contains(value) && (transformed || local_owner)
+                !owned.contains(value) && used.contains(value) && (transformed || local_owner)
             })
             .collect::<Vec<_>>();
         retained.sort_unstable_by_key(|(value, _)| value.0);
@@ -98,7 +103,8 @@ impl WeightPlan {
             let strides = nxrt_ir::compute_contiguous_strides(&tensor.dims)
                 .map_err(|error| format!("fusion initializer {value:?} strides: {error}"))?;
             plan.slots.insert(value, plan.tensors.len());
-            plan.tensors.push((Arc::clone(tensor), offset, strides));
+            plan.tensors
+                .push((value, Arc::clone(tensor), offset, strides));
         }
         Ok(plan)
     }
@@ -118,7 +124,7 @@ impl WeightPlan {
             return Err("fusion weights require synchronous host-to-device upload; provide the EP copier before binding device weights".into());
         }
         let mut descriptors = Vec::with_capacity(self.tensors.len());
-        for (tensor, offset, strides) in self.tensors {
+        for (_, tensor, offset, strides) in self.tensors {
             let backing = arena.buffer.as_mut().expect("retained arena");
             let upload = if device.is_host_accessible() {
                 provider.with(|ep| ep.copy_from_host_at(&tensor.data, backing, offset))
@@ -153,6 +159,81 @@ impl WeightPlan {
             descriptors,
             sealed: None,
         })
+    }
+
+    pub(crate) fn for_device_region(
+        source: &Graph,
+        graph: &Graph,
+        owned: &[ValueId],
+    ) -> Result<Self, String> {
+        let mut plan = Self::new_with_source(source, graph, owned)?;
+        for &id in owned {
+            let unchanged = source
+                .initializers()
+                .get(&id)
+                .zip(graph.initializers().get(&id))
+                .is_some_and(|(before, after)| before == after);
+            let same_metadata =
+                source
+                    .try_value(id)
+                    .zip(graph.try_value(id))
+                    .is_some_and(|(before, after)| {
+                        before.name == after.name
+                            && before.dtype() == after.dtype()
+                            && before.shape() == after.shape()
+                            && before.layout == after.layout
+                            && after.producer().is_none()
+                    });
+            if !unchanged || !same_metadata || !graph.is_constant_initializer(id) {
+                return Err(format!(
+                    "Device lowering changes owned source initializer {id:?}; retain its exact declaration and storage"
+                ));
+            }
+            let slot = plan.slots.len();
+            if plan.slots.insert(id, slot).is_some() {
+                return Err(format!(
+                    "Device initializer {id:?} has two owners; bind it once"
+                ));
+            }
+        }
+        Ok(plan)
+    }
+
+    pub(crate) fn bind_governed<'payload>(
+        &'payload self,
+        provider: &EpHandle,
+        source: Vec<crate::graph_reader::BorrowedWeight<'payload>>,
+    ) -> Result<BoundWeights, String> {
+        use crate::graph_reader::BorrowedWeight;
+        let mut weights: Vec<_> = self
+            .tensors
+            .iter()
+            .map(|(id, tensor, ..)| BorrowedWeight {
+                id: *id,
+                dtype: tensor.dtype,
+                dims: tensor.dims.clone(),
+                bytes: tensor.data.as_slice(),
+            })
+            .chain(source)
+            .collect();
+        weights.sort_unstable_by_key(|weight| self.slots.get(&weight.id).copied());
+        if weights.len() != self.slots.len()
+            || weights
+                .iter()
+                .enumerate()
+                .any(|(slot, weight)| self.slots.get(&weight.id) != Some(&slot))
+        {
+            return Err("Device initializer payloads do not match the admitted routing slots; preserve source IDs and order during Compile".into());
+        }
+        if weights.is_empty() {
+            return Ok(BoundWeights::default());
+        }
+        BoundWeights::bind_partition_initializers(
+            provider,
+            weights,
+            &mut HashMap::new(),
+            DeviceInitializerOwnership::Governed,
+        )
     }
 }
 
@@ -212,9 +293,18 @@ impl BoundWeights {
             }
             DeviceInitializerOwnership::Governed => {}
         }
+        Self::seal(provider, size, &parts, descriptors)
+    }
+
+    fn seal(
+        provider: &EpHandle,
+        size: usize,
+        parts: &[(usize, &[u8])],
+        descriptors: Vec<WeightDescriptor>,
+    ) -> Result<Self, String> {
         let (owner, device) = provider
             .with(|ep| {
-                ep.upload_sealed_constant_parts(size, ALIGNMENT, &parts)
+                ep.upload_sealed_constant_parts(size, ALIGNMENT, parts)
                     .map(|owner| (owner, ep.device_id()))
             })
             .map_err(|error| format!("upload {size}-byte governed initializer arena: {error}"))?;
@@ -395,6 +485,29 @@ mod tests {
     }
 
     #[test]
+    fn device_region_keeps_owned_source_and_private_literal_slots_distinct() {
+        let (_, graph, a, b) = graph_with_weights();
+        let mut source = graph.clone();
+        source.remove_initializer(b);
+        let plan = WeightPlan::for_device_region(&source, &graph, &[a]).unwrap();
+        assert_eq!(plan.slots, HashMap::from([(b, 0), (a, 1)]));
+        assert_eq!(
+            plan.tensors.len(),
+            1,
+            "source payloads must be borrowed only at Compile"
+        );
+        let mut overwritten = graph.clone();
+        overwritten.set_initializer(
+            a,
+            WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![2], vec![0; 8]).into()),
+        );
+        assert!(WeightPlan::for_device_region(&source, &overwritten, &[a]).is_err());
+        let mut overridable = graph.clone();
+        overridable.add_input(a);
+        assert!(WeightPlan::for_device_region(&source, &overridable, &[a]).is_err());
+    }
+
+    #[test]
     fn unchanged_local_owned_constants_receive_backing_but_boundary_defaults_do_not() {
         let (_, mut graph, a, b) = graph_with_weights();
         let plan = WeightPlan::new(&graph, &graph).unwrap();
@@ -430,7 +543,7 @@ mod tests {
             panic!("inline source")
         };
         assert!(
-            Arc::ptr_eq(source, &plan.tensors[a_slot].0),
+            Arc::ptr_eq(source, &plan.tensors[a_slot].1),
             "planning must retain the original descriptor, not clone the tensor"
         );
         let source_lifetime = Arc::downgrade(source);

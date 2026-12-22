@@ -1491,6 +1491,195 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_plugin_lowers_legacy_region_privately() -> Result<(), Box<dyn std::error::Error>> {
+    check_governed_cuda_legacy_region(false, false)
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_plugin_binds_source_weights_and_private_literals()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_governed_cuda_legacy_region(true, false)
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_plugin_reuses_lowered_region_at_two_extents()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_governed_cuda_legacy_region(true, true)
+}
+
+fn check_governed_cuda_legacy_region(
+    with_weights: bool,
+    symbolic: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::{
+        GovernedDeviceMemory, PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition,
+    };
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use std::collections::HashMap;
+
+    let mut source = Graph::new();
+    source.set_opset_import("", 11);
+    let rows = symbolic.then(|| source.intern_symbol("rows"));
+    let mut input_shape = static_shape([2]);
+    if let Some(rows) = rows {
+        input_shape.insert(0, nxrt_ir::Dim::Symbolic(rows));
+    }
+    let mut output_shape = input_shape.clone();
+    output_shape.insert(0, nxrt_ir::Dim::Static(1));
+    let x = source.create_named_value("x", DataType::Float32, input_shape);
+    let expanded = source.create_named_value("expanded", DataType::Float32, output_shape.clone());
+    let y = source.create_named_value("y", DataType::Float32, output_shape.clone());
+    source.add_input(x);
+    source.add_output(y);
+    let mut unsqueeze = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
+    unsqueeze
+        .attributes
+        .insert("axes".into(), nxrt_ir::Attribute::Ints(vec![0]));
+    source.insert_node(unsqueeze);
+    let activated = if with_weights {
+        let activated = source.create_value(DataType::Float32, output_shape.clone());
+        let bias = source.create_named_value("bias", DataType::Float32, static_shape([2]));
+        let scale = source.create_named_value("scale", DataType::Float32, static_shape([2]));
+        for (id, values) in [(bias, [1_f32, -1.]), (scale, [2_f32, 3.])] {
+            source.set_initializer(
+                id,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Float32,
+                    vec![2],
+                    values.map(f32::to_le_bytes).concat(),
+                ))),
+            );
+        }
+        let scaled = source.create_value(DataType::Float32, output_shape);
+        source.insert_node(Node::new(
+            NodeId(0),
+            "Mul",
+            vec![Some(activated), Some(scale)],
+            vec![scaled],
+        ));
+        source.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(scaled), Some(bias)],
+            vec![y],
+        ));
+        activated
+    } else {
+        y
+    };
+    source.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(expanded)],
+        vec![activated],
+    ));
+
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let governor = Arc::new(LedgerGovernor::new(ledger.clone()));
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    // SAFETY: the hardware runner supplies a trusted, ABI-matched Device plugin.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new_configured(
+            cuda_plugin_path()?,
+            None,
+            "cuda_ep",
+            DeviceType::Cuda,
+            Default::default(),
+            GovernedDeviceMemory::new(0, governor)?,
+            if symbolic {
+                PluginDeviceGeometry::Symbolic
+            } else {
+                PluginDeviceGeometry::Static
+            },
+        )
+    }?;
+    let session = InferenceSession::builder()
+        .model_graph(source, Default::default())
+        .execution_provider(Arc::new(PluginExecutionProvider::new(spec, cpu)?))
+        .option("optimization", "none")
+        .option("opset_conversion", "none")
+        .build()?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(session.graph().opset_import(""), Some(11));
+    assert_eq!(session.graph().inputs(), [x]);
+    if !with_weights {
+        assert!(session.graph().initializers().is_empty());
+    }
+    assert_eq!(session.graph().num_nodes(), 1);
+    let artifact = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("one CUDA artifact must cover the complete source region");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    assert!(
+        ledger.used(Tier::Device) > 0,
+        "converted axes are funded on device"
+    );
+
+    let invocation = artifact
+        .kernel()
+        .prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    let cases: [(&[f32], &[f32]); 2] = if symbolic {
+        [
+            (&[-3., 2.], &[1., 5.]),
+            (&[4., -1., 2., 3.], &[9., -1., 5., 8.]),
+        ]
+    } else if with_weights {
+        [(&[-3., 2.], &[1., 5.]), (&[4., -1.], &[9., -1.])]
+    } else {
+        [(&[-3., 2.], &[0., 2.]), (&[4., -1.], &[4., 0.])]
+    };
+    if symbolic {
+        let Err(error) = invocation.upload_input(0, &[0; 8], Some(&HashMap::new())) else {
+            panic!("a symbolic invocation must reject missing extents");
+        };
+        assert!(error.to_string().contains("unresolved symbol"), "{error}");
+    }
+    for (input, expected) in cases {
+        let extents = rows.map(|symbol| HashMap::from([(symbol, input.len() / 2)]));
+        let input: Vec<_> = input.iter().copied().flat_map(f32::to_ne_bytes).collect();
+        let resident = invocation.upload_input(0, &input, extents.as_ref())?;
+        let outputs = invocation.run(
+            vec![PluginDeviceInput::Resident(&resident)],
+            extents.as_ref(),
+        )?;
+        let [PluginDeviceOutput::Host(bytes)] = outputs.as_slice() else {
+            panic!("expected one explicitly read-back output");
+        };
+        assert_eq!(
+            bytes,
+            &expected
+                .iter()
+                .copied()
+                .flat_map(f32::to_ne_bytes)
+                .collect::<Vec<_>>()
+        );
+    }
+    drop(invocation);
+    drop(session);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while ledger.used(Tier::Device) != 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        ledger.used(Tier::Device),
+        0,
+        "private device storage must retire"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_plugin_denies_then_runs_with_host_funding()
 -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::GovernedDeviceMemory;
