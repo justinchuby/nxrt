@@ -2644,23 +2644,34 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
 }
 
 #[test]
-fn extracted_partitions_keep_model_metadata() {
-    let mut graph = Graph::new();
-    let x = graph.create_named_value("x", DataType::Float32, nxrt_ir::static_shape([2]));
-    let y = graph.create_named_value("y", DataType::Float32, nxrt_ir::static_shape([2]));
-    graph.add_input(x);
-    graph.add_output(y);
-    let node = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
+fn extracted_partitions_keep_port_order_and_model_metadata() {
+    let mut graph = build_chain(&["Relu"]);
+    let x = graph.outputs()[0];
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([4]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+    graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(x)], vec![y]));
+    graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(y)], vec![z]));
+    graph.set_outputs(vec![z, y]);
     nxrt_ir::packed_arithmetic::ArithmeticPreference::Q8.stamp_model_metadata(&mut graph);
-    let extraction = extract_subgraph(
-        &graph,
-        &Partition {
-            ep: EpId(0),
-            device: DeviceId::cpu(),
-            nodes: vec![node],
-            inputs: vec![x],
-            outputs: vec![y],
-        },
+    let providers = vec![accel_slot(0, vec!["Abs", "Neg"]), cpu_slot(1)];
+    let placement = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
+    let partition = placement
+        .partitions
+        .iter()
+        .find(|partition| partition.ep == EpId(0))
+        .unwrap();
+    assert_eq!(partition.outputs, [y, z]);
+    let extraction = extract_subgraph(&graph, partition);
+    assert_eq!(extraction.output_values, [y, z]);
+    let extracted = &extraction.graph;
+    let output_names: Vec<_> = extracted
+        .outputs()
+        .iter()
+        .map(|&id| extracted.value(id).name.as_deref().unwrap())
+        .collect();
+    assert_eq!(
+        output_names,
+        [subgraph_value_name(y), subgraph_value_name(z)]
     );
     assert_eq!(
         nxrt_ir::packed_arithmetic::ArithmeticPreference::from_model_metadata(
