@@ -4370,14 +4370,27 @@ mod tests {
         let windowed = build(windowed)?;
         let group = &windowed.decoder.state_groups[0];
         assert!(group.update.is_none());
-        assert!(
-            group
-                .ports
-                .iter()
-                .all(|port| port.recurrence == ShapeRecurrence::Invariant
-                    && port.maximum_extent.is_none()
-                    && port.initializer.is_none())
-        );
+        assert!(group.ports.iter().all(|port| {
+            port.recurrence == ShapeRecurrence::Invariant
+                && port.maximum_extent.is_none()
+                && port
+                    .initializer
+                    .as_ref()
+                    .is_some_and(|seed| seed.contract.shape[2] == TensorDimension::Fixed(0))
+        }));
+        // A windowed history is unbounded but still starts empty, so it
+        // publishes through the same decoder metadata product as the CLI import.
+        crate::metadata::declare_decoder_metadata(
+            windowed.decoder_abi(),
+            0,
+            &windowed.graph_info()?,
+            nxrt_metadata::ComponentImplementation::Graph,
+            windowed.metadata_facts(),
+            &nxrt_metadata::TokenFacts {
+                eos_token_id: vec![2],
+                ..Default::default()
+            },
+        )?;
         Ok(())
     }
 

@@ -486,7 +486,10 @@ fn optional_dense_stages_keep_sparse_original_cache_ids_and_match_full_native_ar
                     );
                     for port in ports {
                         if embeds {
-                            assert!(port.initializer.is_none());
+                            assert_eq!(
+                                port.initializer.as_ref().unwrap().contract.shape[2],
+                                nxrt_metadata::TensorDimension::Fixed(0)
+                            );
                             assert_eq!(port.recurrence, ShapeRecurrence::Invariant);
                         } else {
                             assert_eq!(port.maximum_extent, Some(built.max_sequence_length));
