@@ -1,7 +1,10 @@
 //! Public nn modules: real SafeTensors binding and CPU Native execution.
 //! Source-only candidate: execution must be positively discovered by its runner.
-use nxrt_ir::{DataType, Graph};
-use nxrt_loader::KeyedWeightFile;
+#[path = "support/stateless_linear.rs"]
+mod stateless_linear;
+
+use nxrt_ir::{DataType, Graph, WeightRef};
+use nxrt_loader::{KeyedWeightFile, OnnxLoadLimits, bind_graph_keyed_weights};
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module, Parameter, Value},
     component::TensorBinding,
@@ -328,6 +331,87 @@ fn run(dtype: DataType) {
     drop(store);
     assert_execution(&mut sibling, &fixture); // actual last session owner remains
 }
+#[test]
+fn linear_opset29_keeps_original_external_parameters_and_native_results() {
+    let input = Tensor::from_f32(&[2, 3], &stateless_linear::INPUT).unwrap();
+    for with_bias in [false, true] {
+        let graph = stateless_linear::graph(with_bias);
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(graph.model_metadata_props.is_empty());
+        assert_eq!(graph.nodes().len(), 1 + usize::from(with_bias));
+        assert_eq!(graph.initializers().len(), 1 + usize::from(with_bias));
+        let &[x] = graph.inputs() else {
+            panic!("expected only x")
+        };
+        let &[y] = graph.outputs() else {
+            panic!("expected only out")
+        };
+        assert_eq!(graph.value(x).name.as_deref(), Some("x"));
+        assert_eq!(graph.value(y).name.as_deref(), Some("out"));
+        let last = graph.node(graph.value(y).producer().unwrap());
+        let gemm = if with_bias {
+            assert_eq!(last.op_type, "Add");
+            assert!(last.is_default_domain());
+            let &[Some(projected), Some(bias)] = last.inputs() else {
+                panic!("expected Add of the projection and bias");
+            };
+            assert_eq!(graph.value(bias).name.as_deref(), Some("bias"));
+            assert!(matches!(
+                graph.initializer(bias),
+                Some(WeightRef::Unresolved { .. })
+            ));
+            graph.node(graph.value(projected).producer().unwrap())
+        } else {
+            last
+        };
+        assert_eq!(graph.effective_opset(gemm), Some(29));
+        assert_eq!(nxrt_ir::gemm::projection_trans_b(&graph, gemm), Some(true));
+        let &[Some(a), Some(weight)] = gemm.inputs() else {
+            panic!("expected Gemm with only activation and weight");
+        };
+        assert_eq!(a, x);
+        assert_eq!(graph.value(weight).name.as_deref(), Some("weight"));
+        assert!(matches!(
+            graph.initializer(weight),
+            Some(WeightRef::Unresolved { .. })
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("linear.safetensors");
+        std::fs::write(&path, stateless_linear::safetensors(with_bias)).unwrap();
+        let (graph, store) = bind_graph_keyed_weights(
+            graph,
+            &[KeyedWeightFile::safetensors(&path)],
+            None,
+            &OnnxLoadLimits::default(),
+        )
+        .unwrap();
+        for (name, shape, values) in stateless_linear::parameters(with_bias) {
+            let entry = store.named_initializer(name).unwrap();
+            let weight = entry.weight();
+            let expected: Vec<_> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+            assert_eq!((weight.dtype(), weight.dims()), (DataType::Float32, shape));
+            assert_eq!(entry.bytes(), Some(expected.as_slice()));
+            assert!(store.external_mmap_provenance(weight).is_some());
+        }
+        for optimization in ["none", "all"] {
+            let mut session = InferenceSession::builder()
+                .model_graph(graph.clone(), Arc::clone(&store))
+                .device(DevicePreference::Cpu)
+                .option("optimization", optimization)
+                .build()
+                .unwrap();
+            let outputs = session.run(&[("x", &input)]).unwrap();
+            let [output] = outputs.as_slice() else {
+                panic!("expected only out")
+            };
+            assert_eq!(output.shape, [2, 4]);
+            assert_eq!(output.dtype, DataType::Float32);
+            assert_eq!(output.to_vec_f32(), stateless_linear::expected(with_bias));
+        }
+    }
+}
+
 #[test]
 fn modules_f32_reuse_nonresidual_geometry_and_full_scalar_outputs() {
     run(DataType::Float32);
