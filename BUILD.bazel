@@ -157,6 +157,28 @@ rust_test(
 )
 
 rust_test(
+    name = "nxrt-engine-mobius-assembly-package",
+    size = "small",
+    srcs = [
+        "crates/nxrt-engine/tests/mobius_assembly_package.rs",
+        "crates/nxrt-mobius/tests/support/stateless_linear.rs",
+    ],
+    crate_root = "crates/nxrt-engine/tests/mobius_assembly_package.rs",
+    edition = "2024",
+    deps = [
+        ":nxrt-engine",
+        ":nxrt-ir",
+        ":nxrt-loader",
+        ":nxrt-metadata",
+        ":nxrt-mobius",
+        ":nxrt-model-io",
+        "@crates//:anyhow",
+        "@crates//:serde_json",
+        "@crates//:tempfile",
+    ],
+)
+
+rust_test(
     name = "nxrt-cli-prompt-harness",
     size = "small",
     srcs = ["crates/nxrt-cli/tests/prompt_e2e.rs"],
