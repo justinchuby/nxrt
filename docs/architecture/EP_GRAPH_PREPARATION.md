@@ -262,6 +262,11 @@ this relaxation if any changed source symbol also needs validation outside its
 ports. Caller-provided outputs and Device regions still require their existing
 exact boundary proofs.
 Mixed Host placement continues to require caller-sized outputs.
+For explicitly selected CPU graphs, the private Host body inherits the
+caller's rewrite limits. A constant-folded result retains its output slot and
+is copied from its immutable backing into the verified non-overlapping caller
+buffer before any internal consumer runs. Source initializer operands passed as
+region inputs remain runtime-bound.
 Incomplete covers or portable export requests decline before any source
 nodes are replaced. The default CPU provider does not yet opt in.
 

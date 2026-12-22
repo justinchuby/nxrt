@@ -5,8 +5,9 @@ use crate::host_graph::SourceHostShapes;
 use crate::{NativeGraphKernel, ScopedHostGraph};
 use nxrt_ep_api::{
     GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, SourceRegionClaim,
-    TensorBodyOutputStorage, TensorBodyRequest, abi::OrtGraphView,
+    TensorBodyOutputStorage, TensorBodyRequest, abi::OrtGraphView, resources::ExecutionResources,
 };
+use nxrt_ir::graph_rewrite::PassContext;
 
 /// Compile tensor-boundary native control flow over an explicit immutable source.
 /// The source is retained verbatim; unavailable body-local storage is declined,
@@ -28,6 +29,13 @@ enum PreparedGraph {
 struct BodyOutputContract {
     storage: TensorBodyOutputStorage,
     selected_host_region: bool,
+}
+
+struct HostProgramBuild<'a> {
+    output: BodyOutputContract,
+    label: &'a str,
+    resources: Option<&'a Arc<ExecutionResources>>,
+    pass_context: Option<&'a PassContext>,
 }
 
 impl BodyOutputContract {
@@ -367,13 +375,16 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         Ok(Box::new(self.compile_program(
             graph,
             request.inputs,
-            BodyOutputContract {
-                storage: TensorBodyOutputStorage::KernelOwned,
-                selected_host_region: false,
-            },
             leaf_provider,
-            &format!("native graph node #{}", request.node.id().0),
-            request.execution_resources,
+            HostProgramBuild {
+                output: BodyOutputContract {
+                    storage: TensorBodyOutputStorage::KernelOwned,
+                    selected_host_region: false,
+                },
+                label: &format!("native graph node #{}", request.node.id().0),
+                resources: request.execution_resources,
+                pass_context: None,
+            },
         )?))
     }
 
@@ -382,15 +393,16 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         request: TensorBodyRequest<'_>,
         leaf_provider: Arc<dyn ExecutionProvider>,
     ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
-        self.compile_body(request, leaf_provider, false)
+        self.compile_body(request, leaf_provider, None)
     }
 
     fn compile_host_region(
         &self,
         request: TensorBodyRequest<'_>,
         leaf_provider: Arc<dyn ExecutionProvider>,
+        pass_context: &PassContext,
     ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
-        self.compile_body(request, leaf_provider, true)
+        self.compile_body(request, leaf_provider, Some(pass_context))
     }
 }
 
@@ -399,14 +411,14 @@ impl NativeGraphCompiler {
         &self,
         request: TensorBodyRequest<'_>,
         leaf_provider: Arc<dyn ExecutionProvider>,
-        selected_host_region: bool,
+        pass_context: Option<&PassContext>,
     ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
         if !leaf_provider.device_id().is_host_accessible() {
             return Err(EpError::KernelFailed("native tensor-body compilation requires a host-accessible provider; use a device tensor-body compiler for device execution".into()));
         }
         let output = BodyOutputContract {
             storage: request.output_storage,
-            selected_host_region,
+            selected_host_region: pass_context.is_some(),
         };
         let (graph, check_owned_shapes) =
             match self.prepare_tensor_body(&request, leaf_provider.as_ref(), output)? {
@@ -424,10 +436,13 @@ impl NativeGraphCompiler {
         let kernel = self.compile_program(
             graph,
             &boundary,
-            output,
             leaf_provider,
-            "native tensor body",
-            request.execution_resources,
+            HostProgramBuild {
+                output,
+                label: "native tensor body",
+                resources: request.execution_resources,
+                pass_context,
+            },
         )?;
         let kernel = if check_owned_shapes {
             kernel.with_source_shapes(SourceHostShapes::new(
@@ -490,9 +505,13 @@ impl NativeGraphCompiler {
         let mut graph = request.isolate()?;
         let mut check_owned_shapes = false;
         if output.requires_scoped_host_proof() {
-            if let Err(reason) =
-                Self::validate_scoped_host_body(&graph, leaf, output.storage, "native tensor body")
-            {
+            if let Err(reason) = Self::validate_scoped_host_body(
+                &graph,
+                leaf,
+                output.storage,
+                false,
+                "native tensor body",
+            ) {
                 return Ok(PreparedGraph::Declined(reason.to_string()));
             }
             let lowered = match leaf.lower_closed_region(&graph) {
@@ -529,6 +548,7 @@ impl NativeGraphCompiler {
                 &graph,
                 leaf,
                 output.storage,
+                false,
                 "lowered native tensor body",
             ) {
                 return Ok(PreparedGraph::Declined(reason.to_string()));
@@ -623,6 +643,7 @@ impl NativeGraphCompiler {
         graph: &Graph,
         provider: &dyn ExecutionProvider,
         storage: TensorBodyOutputStorage,
+        allow_folded_outputs: bool,
         context: &str,
     ) -> nxrt_ep_api::Result<()> {
         let decline = |reason| {
@@ -671,7 +692,9 @@ impl NativeGraphCompiler {
         }
         for &id in graph.outputs() {
             let value = graph.value(id);
-            if value.producer().is_none() {
+            if value.producer().is_none()
+                && !(allow_folded_outputs && graph.is_constant_initializer(id))
+            {
                 return Err(decline(format!(
                     "output value#{} has no producing node in the compiled body",
                     id.0,
@@ -704,11 +727,15 @@ impl NativeGraphCompiler {
         &self,
         mut graph: Graph,
         input_boundary: &[Option<ValueId>],
-        output: BodyOutputContract,
         leaf_provider: Arc<dyn ExecutionProvider>,
-        context: &str,
-        execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
+        build: HostProgramBuild<'_>,
     ) -> nxrt_ep_api::Result<NativeGraphKernel<Executor>> {
+        let HostProgramBuild {
+            output,
+            label: context,
+            resources: execution_resources,
+            pass_context,
+        } = build;
         if output.requires_scoped_host_proof()
             && let Some(expected) = execution_resources
             && !Arc::ptr_eq(
@@ -721,6 +748,9 @@ impl NativeGraphCompiler {
             )));
         }
         let output_slots = graph.outputs().len();
+        let selected_ports = output
+            .selected_host_region
+            .then(|| (graph.inputs().to_vec(), graph.outputs().to_vec()));
         let mut inputs = Vec::new();
         for value in graph.inputs().to_vec() {
             let slot = input_boundary.iter().position(|&input| input == Some(value)).ok_or_else(|| EpError::KernelFailed(format!("{context} has no ABI slot for capture {:?} (value#{}); send the complete graph and lexical input boundary", graph.value(value).name, value.0)))?;
@@ -752,16 +782,25 @@ impl NativeGraphCompiler {
             execution_resources.cloned(),
             None,
             &self.load_limits,
+            pass_context,
         )
         .map_err(|error| EpError::KernelFailed(format!("compile {context}: {error}")))?;
         if executor.execution_provider_fallback_report().is_some() {
             return Err(EpError::KernelFailed("native graph compilation changed execution providers; decline this claim instead of switching resource contexts".into()));
+        }
+        if selected_ports.is_some_and(|(inputs, outputs)| {
+            inputs != executor.graph.inputs() || outputs != executor.graph.outputs()
+        }) {
+            return Err(EpError::KernelFailed(format!(
+                "{context} optimization changed the ordered ports; keep the original selected region boundary"
+            )));
         }
         if output.requires_scoped_host_proof() {
             Self::validate_scoped_host_body(
                 &executor.graph,
                 executor.ep.as_ref(),
                 output.storage,
+                pass_context.is_some_and(|context| !context.required_only()),
                 context,
             )?;
         }

@@ -1651,11 +1651,13 @@ pub trait GraphKernelCompiler: Send + Sync {
     }
 
     /// Compile a selected, stateless Host region with the storage contract
-    /// used when offering it. Keep the enclosing resource envelope unchanged.
+    /// used when offering it. Respect the caller's rewrite limits and keep
+    /// the enclosing resource envelope unchanged.
     fn compile_host_region(
         &self,
         request: TensorBodyRequest<'_>,
         leaf_provider: Arc<dyn ExecutionProvider>,
+        _pass_context: &nxrt_ir::graph_rewrite::PassContext,
     ) -> Result<Box<dyn Kernel>> {
         self.compile_tensor_body(request, leaf_provider)
     }

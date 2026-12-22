@@ -472,6 +472,15 @@ impl Executor {
         stage2: Stage2RunState,
         measure_activation_plan: bool,
     ) -> Result<ScopedRunResult> {
+        // A consumer can read a bound output through its external address.
+        // Seed immutable scoped Host results before dispatch, not at collection.
+        if external.disjoint_host_outputs {
+            for (&vid, output) in &external.outputs {
+                if self.graph.is_constant_initializer(vid) {
+                    self.seed_producerless_output(vid, output, external, resolved)?;
+                }
+            }
+        }
         if let Some(result) = self.execute_run_plan(
             mode,
             nested,
@@ -1373,6 +1382,75 @@ impl Executor {
         Ok(None)
     }
 
+    fn seed_producerless_output(
+        &mut self,
+        vid: ValueId,
+        output: &ExternalValue,
+        external: &ExternalBindings<'_>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
+    ) -> Result<()> {
+        let scoped_host = external.disjoint_host_outputs;
+        let external_input = external
+            .inputs
+            .get(&vid)
+            .map(ExternalValue::readable_buffer)
+            .transpose()?;
+        let src = external_input
+            .as_ref()
+            .or_else(|| self.buffers.get(&vid))
+            .or_else(|| {
+                scoped_host
+                    .then(|| self.shared_buffers.get(&vid).map(|owner| owner.buffer()))
+                    .flatten()
+            });
+        let Some(src) = src else {
+            if scoped_host {
+                return Err(RuntimeError::Internal(format!(
+                    "scoped Host output value#{} has no backing; retain its initializer or compile a producing node",
+                    vid.0,
+                )));
+            }
+            return Ok(());
+        };
+        let shape = resolved
+            .get(&vid)
+            .ok_or_else(|| RuntimeError::UnresolvedShape {
+                value: format!("output value#{}", vid.0),
+                op: "<bound output seed>".into(),
+            })?;
+        let dtype = self.value_dtypes[&vid];
+        let size = nxrt_ir::checked_expected_bytes(dtype, shape).ok_or_else(|| {
+            RuntimeError::shape_overflow(format!("output value#{}", vid.0), shape.clone())
+        })?;
+        if scoped_host && !output.accepts_output(dtype, shape, size.max(1)) {
+            return Err(RuntimeError::Internal(format!(
+                "scoped Host output value#{} source has {dtype:?} {shape:?} ({size} bytes), incompatible with bound {:?} {:?} ({} bytes); bind the exact compiled output geometry",
+                vid.0, output.dtype, output.shape, output.len,
+            )));
+        }
+        let mut dst = output.writable_buffer()?;
+        if size > src.len() || size > dst.len() {
+            return Err(RuntimeError::Internal(format!(
+                "output value#{} needs {size} bytes, source has {} and destination {}; provide complete input and output backing",
+                vid.0,
+                src.len(),
+                dst.len()
+            )));
+        }
+        if external
+            .inputs
+            .get(&vid)
+            .and_then(|value| value.strides.as_deref())
+            .is_some_and(|strides| !nxrt_ir::is_contiguous(shape, strides))
+        {
+            let tensor = self.mark_private_tensor(self.value_tensor(vid, resolved, external)?);
+            self.ep.copy_from_host(tensor.as_bytes(), &mut dst)?;
+        } else {
+            self.ep.copy(src, &mut dst, size)?;
+        }
+        Ok(())
+    }
+
     fn collect_run_outputs(
         &mut self,
         external: &ExternalBindings<'_>,
@@ -1407,64 +1485,13 @@ impl Executor {
                 continue;
             }
             if let Some(ext) = external.outputs.get(&vid) {
-                // A graph output with no producing node (e.g. a bare
-                // initializer, or a value `ConstantFolding` collapsed to one
-                // because it has no *node* consumer — only being a graph
-                // output kept it alive) is never visited by node dispatch, so
-                // nothing ever writes through its externally-bound device
-                // pointer. Left alone, a CUDA IO-binding/capture caller reads
-                // back that binding's uninitialized allocation. Seed it here,
-                // every run, from the resident internal buffer — kept alive
-                // for exactly this purpose by `bind_run_inputs` — which is
-                // a cheap, byte-identical copy of already-correct data, not a
-                // recomputation.
                 if self
                     .graph
                     .try_value(vid)
                     .is_some_and(|value| value.producer().is_none())
+                    && !(external.disjoint_host_outputs && self.graph.is_constant_initializer(vid))
                 {
-                    let external_input = external
-                        .inputs
-                        .get(&vid)
-                        .map(ExternalValue::readable_buffer)
-                        .transpose()?;
-                    if let Some(src) = external_input.as_ref().or_else(|| self.buffers.get(&vid)) {
-                        let shape =
-                            resolved
-                                .get(&vid)
-                                .ok_or_else(|| RuntimeError::UnresolvedShape {
-                                    value: format!("output value#{}", vid.0),
-                                    op: "<bound output seed>".into(),
-                                })?;
-                        let size = nxrt_ir::checked_expected_bytes(self.value_dtypes[&vid], shape)
-                            .ok_or_else(|| {
-                                RuntimeError::shape_overflow(
-                                    format!("output value#{}", vid.0),
-                                    shape.clone(),
-                                )
-                            })?;
-                        let mut dst = ext.writable_buffer()?;
-                        if size > src.len() || size > dst.len() {
-                            return Err(RuntimeError::Internal(format!(
-                                "output value#{} needs {size} bytes, source has {} and destination {}; provide complete input and output backing",
-                                vid.0,
-                                src.len(),
-                                dst.len()
-                            )));
-                        }
-                        if external
-                            .inputs
-                            .get(&vid)
-                            .and_then(|value| value.strides.as_deref())
-                            .is_some_and(|strides| !nxrt_ir::is_contiguous(shape, strides))
-                        {
-                            let tensor = self
-                                .mark_private_tensor(self.value_tensor(vid, resolved, external)?);
-                            self.ep.copy_from_host(tensor.as_bytes(), &mut dst)?;
-                        } else {
-                            self.ep.copy(src, &mut dst, size)?;
-                        }
-                    }
+                    self.seed_producerless_output(vid, ext, external, resolved)?;
                 }
                 results.push(None);
                 continue;

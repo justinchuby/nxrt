@@ -906,6 +906,7 @@ fn fixed_host_child_compiler() -> ChildCompiler {
             request.execution_resources,
             Some(request.node_state_scope),
             &request.load_limits,
+            None,
         )
     })
 }
@@ -1031,6 +1032,7 @@ impl Executor {
         execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
         node_state_scope: Option<Arc<NodeStateScope>>,
         limits: &nxrt_loader::OnnxLoadLimits,
+        pass_context: Option<&nxrt_ir::graph_rewrite::PassContext>,
     ) -> Result<Self> {
         // The graph compiler supplies this same host leaf as the fallback context.
         validate_cpu_fallback(ep.as_ref())?;
@@ -1044,12 +1046,17 @@ impl Executor {
                 fallback_ep: Some(ep),
                 node_state_scope,
                 execution_resources,
-                model_path: None,
+                model_path: pass_context
+                    .and_then(|context| context.model_path())
+                    .map(std::path::Path::to_path_buf),
                 shared_weights: None,
             },
             SelectedBuildOptions {
-                allow_weight_precomputation: true,
-                pass_context: nxrt_ir::graph_rewrite::PassContext::new().with_required_only(),
+                allow_weight_precomputation: pass_context
+                    .is_none_or(|context| !context.required_only()),
+                pass_context: pass_context.cloned().unwrap_or_else(|| {
+                    nxrt_ir::graph_rewrite::PassContext::new().with_required_only()
+                }),
                 require_cuda: false,
                 log_growing_symbols: false,
                 ordered_probe: false,
@@ -3534,9 +3541,15 @@ fn fold_constant_weight_subgraphs(
         let mapped = vid_map[&orig];
         sub.add_output(mapped);
     }
-    let Ok(mut sub_exec) =
-        Executor::build_fixed_host_graph(sub, Arc::clone(weights), cpu_ep, None, None, limits)
-    else {
+    let Ok(mut sub_exec) = Executor::build_fixed_host_graph(
+        sub,
+        Arc::clone(weights),
+        cpu_ep,
+        None,
+        None,
+        limits,
+        None,
+    ) else {
         return;
     };
     let Ok(tensors) = sub_exec.run(&[]) else {

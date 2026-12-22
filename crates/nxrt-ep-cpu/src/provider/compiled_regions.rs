@@ -201,7 +201,14 @@ impl CpuExecutionProvider {
             .into_iter()
             .map(|(offer, storage)| {
                 let node = self
-                    .compile_host_body(graph, &offer, initializers, execution_resources, storage)
+                    .compile_host_body(
+                        graph,
+                        &offer,
+                        initializers,
+                        execution_resources,
+                        storage,
+                        context,
+                    )
                     .map_err(failure)?;
                 Ok((offer.node_ids, node))
             })
@@ -224,6 +231,7 @@ impl CpuExecutionProvider {
         initializers: &dyn InitializerResolver,
         execution_resources: Option<&Arc<ExecutionResources>>,
         output_storage: TensorBodyOutputStorage,
+        pass_context: &PassContext,
     ) -> Result<Node> {
         let compiler = self.region_compiler()?;
         let leaf = self.compiler_leaf()?;
@@ -254,6 +262,7 @@ impl CpuExecutionProvider {
                 outputs: &claim.output_values,
             },
             leaf,
+            pass_context,
         )?;
         let kernel_owned = output_storage == TensorBodyOutputStorage::KernelOwned;
         if body.has_kernel_sized_outputs() != kernel_owned
@@ -302,6 +311,7 @@ impl HostRegionCompiler for CpuExecutionProvider {
             initializers,
             execution_resources,
             TensorBodyOutputStorage::CallerProvided,
+            &PassContext::new().with_required_only(),
         )
     }
 }

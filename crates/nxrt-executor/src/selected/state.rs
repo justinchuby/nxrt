@@ -1979,6 +1979,9 @@ pub(super) struct ExternalBindings<'input> {
     pub(super) map_inputs: &'input [(ValueId, &'input nxrt_tensor::map_sequence::MapValue)],
     pub(super) parent_sources: Option<&'input ExternalBindings<'input>>,
     pub(super) lifetime: RunBindingLifetime,
+    /// Granted only after scoped Host output preflight proves every loan is
+    /// disjoint from all inputs and other outputs.
+    pub(super) disjoint_host_outputs: bool,
     pub(super) inputs: FastMap<ValueId, ExternalValue>,
     pub(super) outputs: FastMap<ValueId, ExternalValue>,
     pub(super) compact_tail_full_shapes: HashMap<ValueId, [usize; 4]>,
@@ -2012,6 +2015,7 @@ impl<'input> ExternalBindings<'input> {
         }
         ExternalBindings {
             lifetime: self.lifetime,
+            disjoint_host_outputs: false,
             inputs: self.inputs,
             outputs: self.outputs,
             compact_tail_full_shapes: Default::default(),
