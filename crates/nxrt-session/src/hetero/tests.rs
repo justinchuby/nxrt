@@ -38,6 +38,7 @@ struct AcceleratorEp {
     inner: CpuExecutionProvider,
     allowed: Vec<&'static str>,
     must_not_probe: Vec<&'static str>,
+    probes: Option<Arc<Mutex<Vec<(DeviceId, NodeId)>>>>,
     claim_only: Vec<&'static str>,
     device_sized: Vec<&'static str>,
     unavailable_kernel: bool,
@@ -52,6 +53,7 @@ impl AcceleratorEp {
             inner,
             allowed,
             must_not_probe: Vec::new(),
+            probes: None,
             claim_only: Vec::new(),
             device_sized: Vec::new(),
             unavailable_kernel: false,
@@ -98,6 +100,9 @@ impl ExecutionProvider for AcceleratorEp {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
+        if let Some(probes) = &self.probes {
+            probes.lock().unwrap().push((self.device, op.id()));
+        }
         assert!(
             !self.must_not_probe.contains(&op.op_type.as_str()),
             "lower-priority provider was asked about already selected {}",
@@ -726,12 +731,23 @@ fn partition_assembly_keeps_assignments_without_leaf_admission() {
 }
 
 #[test]
-fn priority_placement_does_not_probe_fallback_for_covered_nodes() {
-    let graph = build_chain(&["Relu", "Abs", "Neg"]);
+fn priority_placement_selects_provider_offers_before_querying_fallback() {
+    let graph = build_chain(&["Neg", "Relu", "Abs", "Neg"]);
+    let nodes = graph.topological_order().unwrap();
+    let probes = Arc::new(Mutex::new(Vec::new()));
+    let mut primary = AcceleratorEp::new(vec!["Relu", "Abs"]);
+    primary.probes = Some(probes.clone());
+    let primary_device = primary.device;
     let mut fallback = AcceleratorEp::new(vec!["Relu", "Abs", "Neg"]);
+    fallback.device.index = 1;
+    fallback.probes = Some(probes.clone());
     fallback.must_not_probe = vec!["Relu", "Abs"];
+    let fallback_device = fallback.device;
     let providers = vec![
-        accel_slot(0, vec!["Relu", "Abs"]),
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: Arc::new(primary),
+        },
         ProviderPlacement {
             ep: EpId(1),
             provider: Arc::new(fallback),
@@ -742,11 +758,23 @@ fn priority_placement_does_not_probe_fallback_for_covered_nodes() {
     else {
         panic!("expected the uncovered Neg to be assigned to the fallback");
     };
-    let nodes = graph.topological_order().unwrap();
-    assert_eq!(plan.partitions[0].nodes, nodes[..2]);
-    assert_eq!(plan.partitions[0].ep, EpId(0));
-    assert_eq!(plan.partitions[1].nodes, nodes[2..]);
-    assert_eq!(plan.partitions[1].ep, EpId(1));
+    assert_eq!(plan.partitions[0].nodes, nodes[..1]);
+    assert_eq!(plan.partitions[0].ep, EpId(1));
+    assert_eq!(plan.partitions[1].nodes, nodes[1..3]);
+    assert_eq!(plan.partitions[1].ep, EpId(0));
+    assert_eq!(plan.partitions[2].nodes, nodes[3..]);
+    assert_eq!(plan.partitions[2].ep, EpId(1));
+    assert_eq!(
+        *probes.lock().unwrap(),
+        [
+            (primary_device, nodes[0]),
+            (primary_device, nodes[1]),
+            (primary_device, nodes[2]),
+            (primary_device, nodes[3]),
+            (fallback_device, nodes[0]),
+            (fallback_device, nodes[3]),
+        ],
+    );
 }
 
 #[test]

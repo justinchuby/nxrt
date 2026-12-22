@@ -19,7 +19,7 @@ use std::sync::{
 };
 
 use nxrt_api as ort;
-use nxrt_ir::{Graph, GraphView, NodeId, NodeIndex, ValueId};
+use nxrt_ir::{Graph, GraphView, Node, NodeId, NodeIndex, ValueId};
 
 use crate::error::{EpError, Result};
 use crate::kernel::{Kernel, KernelMatch};
@@ -451,6 +451,15 @@ impl From<SubgraphClaim> for crate::SourceRegionClaim {
             output_values: claim.output_values,
         }
     }
+}
+
+/// Offers from the native leaf compatibility adapter.
+pub enum NativeLeafRegionOffers {
+    /// Every source node is available and admitted. A homogeneous caller can
+    /// keep the entire graph without building a convex partition schedule.
+    WholeGraph,
+    /// Closed regions formed from the available, admitted nodes.
+    Partial(Vec<crate::SourceRegionClaim>),
 }
 
 /// Result of asking an ORT plugin EP factory whether a cached `EPContext`
@@ -1615,6 +1624,53 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
                 .unwrap_or(0);
             graph_kernel || ep.supports_node(self.view, node, opset).is_supported()
         }))
+    }
+
+    /// Adapt native leaf support into closed source offers for the existing
+    /// mixed executor. Only inspect nodes still available to this provider.
+    /// Graph-backed claims use a different execution path and are not included.
+    pub fn offer_native_leaf_regions(
+        &self,
+        ep: &dyn ExecutionProvider,
+        mut available: impl FnMut(&Node) -> bool,
+        mut host_owned: impl FnMut(&Node) -> bool,
+        mut decline: impl FnMut(NodeId, std::borrow::Cow<'static, str>),
+    ) -> Result<NativeLeafRegionOffers> {
+        let total = self.view.nodes().len();
+        let mut admitted = vec![false; total];
+        let mut count = 0;
+        for index in self.view.nodes() {
+            let node = self.view.node(index);
+            if !available(node) {
+                continue;
+            }
+            if !host_owned(node)
+                && let crate::KernelMatch::Unsupported { reason } =
+                    crate::capability::node_capability(self.view.graph(), node, ep)
+            {
+                decline(node.id(), reason);
+                continue;
+            }
+            admitted[index.as_usize()] = true;
+            count += 1;
+        }
+        if count == total {
+            return Ok(NativeLeafRegionOffers::WholeGraph);
+        }
+        let offers = self.partition_selected_nodes(|node| admitted[node.as_usize()]);
+        let covered = offers
+            .iter()
+            .map(|offer| offer.node_ids.len())
+            .sum::<usize>();
+        if covered != count {
+            return Err(EpError::KernelFailed(format!(
+                "provider '{}' admitted {count} source nodes, but native region grouping covered {covered}; validate the source graph before placement",
+                ep.name(),
+            )));
+        }
+        Ok(NativeLeafRegionOffers::Partial(
+            offers.into_iter().map(Into::into).collect(),
+        ))
     }
 
     /// Partition an already selected node set into deterministic convex groups.
