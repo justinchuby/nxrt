@@ -338,7 +338,7 @@ fn mlx_unselected_rng_branch_and_zero_trip_rng_body_refuse_semantic_inventory() 
 
 #[test]
 #[ignore = "requires actual MLX/Metal control-flow plugin"]
-fn mlx_session_runs_legacy_nested_unsqueeze() {
+fn mlx_converts_nested_unsqueeze_before_claim() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));

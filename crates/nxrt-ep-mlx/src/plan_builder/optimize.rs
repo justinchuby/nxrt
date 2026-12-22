@@ -137,10 +137,50 @@ fn attributed(
             None => graph.add_input(id),
         }
     }
+    copy_nodes(api, source, bindings, &mut graph)?;
+    if embed_literals {
+        copy_bodies(api, source, bindings, &mut graph)?;
+    }
+    Some(graph)
+}
+
+/// Copy each body's attributes and versions into `graph`. Bodies cannot take
+/// lifted weights, so a body initializer must be a short literal.
+fn copy_bodies(
+    api: &ort::OrtApi,
+    source: &OrtGraphSnapshot,
+    bindings: &GraphSidecars,
+    graph: &mut Graph,
+) -> Option<()> {
+    for ((owner, name), child) in &source.subgraphs {
+        let child_bindings = bindings.subgraphs.get(&(*owner, name.clone()))?;
+        let body = graph.subgraph_mut(*owner, &nxrt_ir::GraphAttribute::from(name.clone()))?;
+        for id in child.initializers.keys() {
+            let tensor = literal(child_bindings.initializers.get(id)?)?;
+            body.set_initializer(*id, WeightRef::Inline(Arc::new(tensor)));
+        }
+        copy_nodes(api, child, child_bindings, body)?;
+        copy_bodies(api, child, child_bindings, body)?;
+    }
+    Some(())
+}
+
+/// Copy node attributes, and each node-local version the host reported, into
+/// the matching nodes of `graph`.
+fn copy_nodes(
+    api: &ort::OrtApi,
+    source: &OrtGraphSnapshot,
+    bindings: &GraphSidecars,
+    graph: &mut Graph,
+) -> Option<()> {
     for (&id, metadata) in &source.nodes {
         let raw = *bindings.nodes.get(&id)?;
         let view = NodeView::new(api, raw);
+        let imported = graph.opset_import(&metadata.domain);
         let mut node = graph.node_mut(id);
+        if imported != Some(metadata.since_version as u64) {
+            node.set_version(Some(metadata.since_version.into()));
+        }
         let count = view.num_attributes()?;
         if count != 0 {
             let mut desc = NodeDesc::new(
@@ -158,7 +198,7 @@ fn attributed(
             }
         }
     }
-    Some(graph)
+    Some(())
 }
 
 /// A short fixed-width literal copied out of the borrowed source bytes.
@@ -187,10 +227,10 @@ fn literal(data: &InitData) -> Option<TensorData> {
     Some(TensorData::from_raw(dtype, dims, bytes))
 }
 
-/// Run `lower` on a private copy of `source` at the current standard ONNX
-/// revision, which is the only one MLX lowers. The converted partition still
-/// takes the optional fusion path. Partitions with control flow or non-tensor
-/// values are not converted.
+/// Run `lower` on a private copy of `source`, including its control-flow
+/// bodies, at the current standard ONNX revision, which is the only one MLX
+/// lowers. The converted partition still takes the optional fusion path.
+/// Partitions with non-tensor values are not converted.
 pub(super) fn current<T>(
     api: &ort::OrtApi,
     source: &OrtGraphSnapshot,
@@ -203,18 +243,17 @@ pub(super) fn current<T>(
     ) -> Result<T, String>,
 ) -> Result<T, String> {
     let target = nxrt_ir::TARGET_ONNX_OPSET;
-    if !source.subgraphs.is_empty()
-        || source
-            .values
-            .values()
-            .any(|v| v.type_kind != ValueTypeKind::Tensor)
+    if source
+        .values
+        .values()
+        .any(|v| v.type_kind != ValueTypeKind::Tensor)
     {
         return Err(format!(
-            "MLX converts only flat tensor partitions to opset {target}; convert models with control flow or sequence values to opset {target} before loading"
+            "MLX converts only tensor partitions to opset {target}; convert models with sequence or optional values to opset {target} before loading"
         ));
     }
     let graph = attributed(api, source, bindings, true).ok_or_else(|| {
-        format!("MLX could not read the attributes or weights of this partition to convert it to opset {target}")
+        format!("MLX could not read the attributes or weights of this partition to convert it to opset {target}; control-flow bodies may hold only short literal initializers")
     })?;
     let inputs = graph.inputs().to_vec();
     let current =
@@ -366,6 +405,45 @@ mod tests {
             assert_eq!(bindings.initializers.len(), 1);
         })
         .unwrap();
+    }
+
+    #[test]
+    fn private_conversion_keeps_node_local_versions() {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 3, 4]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 3, 4]));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut softmax = Node::new(NodeId(0), "Softmax", vec![Some(x)], vec![y]);
+        softmax.version = Some(11);
+        let id = graph.insert_node(softmax);
+        with_ort_graph(&graph, |api, raw| {
+            // SAFETY: both captures stay within the projection lifetime.
+            let source = unsafe { OrtGraphSnapshot::from_ort(api, raw) }.unwrap();
+            let bindings =
+                unsafe { GraphSidecars::capture(api, raw, &source, &HashMap::new()) }.unwrap();
+            let copy = attributed(api, &source, &bindings, true).unwrap();
+            let node = copy.nodes().values().next().unwrap();
+            assert_eq!(copy.effective_opset(node), Some(11));
+            let lowered = current(api, &source, &bindings, |_, rewritten, _, current| {
+                assert!(
+                    rewritten.nodes.len() > 1,
+                    "Softmax-11 flattens around axis 1"
+                );
+                assert!(
+                    rewritten
+                        .nodes
+                        .values()
+                        .all(|node| node.since_version == 29)
+                );
+                Ok(current.source_claims(current.graph().nodes().keys()))
+            })
+            .unwrap();
+            assert_eq!(lowered.len(), 1);
+        })
+        .unwrap();
+        assert!(graph.try_node(id).is_some());
     }
 
     #[test]

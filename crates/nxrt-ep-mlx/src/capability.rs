@@ -147,9 +147,7 @@ pub(crate) unsafe fn get_capability(
             .map_or_else(|| claimable(view), |decision| decision.is_ok())
         };
         let legacy = |node_id: &nxrt_ir::NodeId| {
-            let metadata = &snapshot.nodes[node_id];
-            metadata.domain.is_empty()
-                && metadata.since_version != nxrt_ir::TARGET_ONNX_OPSET as i32
+            crate::plan_builder::below_current_opset(&snapshot, *node_id)
         };
         // MLX lowers only the current revision. Legacy nodes are judged on a
         // private converted copy; the host still sees the source graph.

@@ -71,9 +71,10 @@ pub(crate) unsafe fn build_plan(
             immutable_sources,
         )
     };
-    let legacy = snapshot.nodes.values().any(|metadata| {
-        metadata.domain.is_empty() && metadata.since_version != nxrt_ir::TARGET_ONNX_OPSET as i32
-    });
+    let legacy = snapshot
+        .nodes
+        .keys()
+        .any(|&id| below_current_opset(&snapshot, id));
     let nodes = if legacy {
         optimize::current(api, &snapshot, &sidecars, |api, graph, bindings, _| {
             match optimize::partition(api, graph, bindings, lower) {
@@ -131,6 +132,16 @@ pub(crate) unsafe fn build_plan(
         raw_node_count,
         has_control_flow,
     })
+}
+
+/// Whether `node`, or any node in its control-flow bodies, is a standard ONNX
+/// node below the current revision that MLX lowers.
+pub(crate) fn below_current_opset(snapshot: &OrtGraphSnapshot, node: NodeId) -> bool {
+    let metadata = &snapshot.nodes[&node];
+    (metadata.domain.is_empty() && metadata.since_version != nxrt_ir::TARGET_ONNX_OPSET as i32)
+        || snapshot.subgraphs.iter().any(|((owner, _), body)| {
+            *owner == node && body.nodes.keys().any(|&id| below_current_opset(body, id))
+        })
 }
 
 /// Source nodes of `graph` that MLX can execute once a private copy is
