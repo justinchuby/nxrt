@@ -218,7 +218,7 @@ pub fn upgrade(graph: &mut Graph, ctx: &PassContext, ep: &dyn ExecutionProvider)
             claims
                 .entry(std::ptr::from_ref(scope))
                 .or_insert_with(|| {
-                    nxrt_ep_api::SourceRegionClaim::query(ep, scope, initializers)
+                    nxrt_ep_api::SourceRegionClaim::query(ep, scope, initializers, ctx.model_path())
                         .inspect_err(|error| {
                             tracing::warn!(provider = ep.name(), %error, "retaining source ONNX opset");
                         })

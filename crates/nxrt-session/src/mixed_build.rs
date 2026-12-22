@@ -119,7 +119,6 @@ fn automatic_host_fallback(
         || selected.node_state_scope.is_some()
         || selected.execution_resources.is_some()
         || selected.shared_weights.is_some()
-        || selected.model_path.is_some()
     {
         return None;
     }
@@ -200,7 +199,13 @@ fn try_build(
     ];
     let limits = &environment.selected.load_limits;
     let plan = if discover_host {
-        crate::hetero::plan_automatic_host_split(graph, &providers, weights, limits)
+        crate::hetero::plan_automatic_host_split(
+            graph,
+            &providers,
+            weights,
+            limits,
+            environment.selected.model_path.as_deref(),
+        )
     } else {
         crate::hetero::classify_placement(graph, &providers, limits).map(
             |selection| match selection {

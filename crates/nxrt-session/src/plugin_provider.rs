@@ -511,6 +511,7 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
         graph: &Graph,
         claim: &nxrt_ep_api::SourceRegionClaim,
         initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+        model_path: Option<&std::path::Path>,
     ) -> nxrt_ep_api::Result<Node> {
         use nxrt_ep_api::Kernel;
         use nxrt_ep_api::abi::PluginClaimRequirement;
@@ -526,7 +527,7 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
             spec.device_label(),
             self.cpu.clone(),
             PluginClaimRequirement::AllowNoNodes,
-            None,
+            model_path,
             &mut |offers, selected| {
                 if let Some(index) = offers.iter().position(|reported| {
                     reported.node_ids.len() == members.len()
@@ -694,6 +695,7 @@ impl ExecutionProvider for PluginExecutionProvider {
         &self,
         graph: &Graph,
         initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+        model_path: Option<&std::path::Path>,
     ) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::SourceRegionClaim>> {
         let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
             EpError::KernelFailed(format!(
@@ -706,6 +708,8 @@ impl ExecutionProvider for PluginExecutionProvider {
             self.library()?,
             self.identity.spec.registration(),
             Some(initializers),
+            model_path,
+            self.cpu.resource_domain(),
         )?;
         if self.host_region_compiler().is_some() {
             let matcher = self.identity.function_matcher();

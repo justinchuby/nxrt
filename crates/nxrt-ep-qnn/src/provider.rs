@@ -578,6 +578,7 @@ impl ExecutionProvider for QnnExecutionProvider {
         &self,
         graph: &Graph,
         initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+        _model_path: Option<&std::path::Path>,
     ) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::SourceRegionClaim>> {
         let shared = self
             .identity
