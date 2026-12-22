@@ -5,7 +5,7 @@
 //! Per-Layer Embeddings + KV-cache sharing).
 use super::{
     decoder::{BuiltModel, TaskOptions, head_major_decoder_io},
-    dense::{self, CausalAttentionMask, CausalAttentionOptions, KvValues, Rotary},
+    dense::{self, CausalAttentionMask, CausalAttentionOptions, Rotary},
     embedding::TokenEmbedding,
 };
 use crate::{
@@ -17,7 +17,7 @@ use crate::{
         Activation, GatedMlp, Linear, Projection3, RmsNorm, RoutedMlp, SlidingWindowMask, Softcap,
         read_parameter,
     },
-    state::{KvCache, KvSpec},
+    state::{KvBank, KvCache, KvSpec},
 };
 use nxrt_ir::{Attribute, DataType};
 use nxrt_metadata::SequenceInputKind;
@@ -385,7 +385,7 @@ impl Gemma4 {
         };
 
         let mut presents = Vec::new();
-        let mut shared_kv_bank: Vec<Option<KvValues>> = vec![None; self.0.layers.len()];
+        let mut shared_kv_bank: Vec<Option<KvBank>> = vec![None; self.0.layers.len()];
         // Layers after the last KV-producing layer only feed the selected
         // output rows (`gemma4.cpp` selects `inp_out_ids` at the same point),
         // so they run on the output-row suffix instead of the whole chunk.
@@ -417,10 +417,8 @@ impl Gemma4 {
                             let v = norm.forward(op, v)?;
                             op.reshape_to(&v, &[0, 0, -1])
                         };
-                        match (&a.kv, past_kv.as_ref()) {
+                        match (&a.kv, past_kv) {
                             (Gemma4KvSource::Own { qkv, k_norm }, Some(cache)) => {
-                                let [key, value] = cache.operands().clone();
-                                let cache = KvValues { key, value };
                                 let (q_raw, k_raw, v_raw) = match qkv {
                                     Gemma4Qkv::Fused(proj) => {
                                         let p = proj.forward(op, normed.clone())?;
@@ -448,12 +446,12 @@ impl Gemma4 {
                                 let (cos, sin) = a.rotary.phases(op, &layer_positions)?;
                                 let q = a.rotary.rotate(op, &q, &cos, &sin, a.heads)?;
                                 let k = a.rotary.rotate(op, &k, &cos, &sin, a.kv_heads)?;
-                                let (context, present) = dense::causal_attention(
+                                let (context, present) = dense::causal_attention_with_pending_state(
                                     op,
                                     q,
                                     k,
                                     v,
-                                    cache,
+                                    &cache,
                                     CausalAttentionOptions {
                                         query_heads: a.heads,
                                         kv_heads: a.kv_heads,
@@ -467,7 +465,7 @@ impl Gemma4 {
                                     },
                                 )?;
                                 let out = op.with_scope("o_proj", |op| a.out.forward(op, context))?;
-                                Ok((out, Some(present)))
+                                Ok((out, Some((cache, present))))
                             }
                             (
                                 Gemma4KvSource::Shared {
@@ -491,14 +489,13 @@ impl Gemma4 {
                                     &[0, 0, a.heads as i64, a.head_width as i64],
                                 )?;
                                 let q_4d = op.transpose(&q_4d, &[0, 2, 1, 3])?;
-                                let k_4d = src.key.clone();
-                                let v_4d = src.value.clone();
+                                let [k_4d, v_4d] = src.operands();
                                 // The external KV cache is batch one. Shape returns its
                                 // actual retained length as an int64 vector, including
                                 // when a local cache is shorter than the global history.
                                 let valid_len = match &valid_len_1d {
                                     Some(length) => length.clone(),
-                                    None => op.onnx("Shape", &[(&k_4d).into()], &[
+                                    None => op.onnx("Shape", &[k_4d.into()], &[
                                         ("start", Attribute::Int(2)), ("end", Attribute::Int(3))
                                     ])?,
                                 };
@@ -529,8 +526,8 @@ impl Gemma4 {
                                     "Attention",
                                     &[
                                         (&q_4d).into(),
-                                        (&k_4d).into(),
-                                        (&v_4d).into(),
+                                        k_4d.into(),
+                                        v_4d.into(),
                                         Input::Missing,
                                         Input::Missing,
                                         Input::Missing,
@@ -617,19 +614,10 @@ impl Gemma4 {
                     Ok((cur, present_kv))
                 })?;
 
-                if let (Some(kv), Some(cache)) = (out_kv, past_kv) {
-                    // Preserve the untrimmed present K/V for downstream KV-shared layers in
-                    // this forward pass, then bound SWA layers to their sliding window for
-                    // persistent state output (e.g. 1024 tokens vs 32K context).
-                    shared_kv_bank[il] = Some(kv.clone());
-                    let (present_k, present_v) = match (&layer.attn.window, fixed_capacity_kv) {
-                        (Some(window), false) => (
-                            window.retain_cache(op, &kv.key)?,
-                            window.retain_cache(op, &kv.value)?,
-                        ),
-                        _ => (kv.key, kv.value),
-                    };
-                    presents.push((cache, present_k, present_v));
+                if let Some((cache, present)) = out_kv {
+                    // Same-call readers see untrimmed K/V; only local feedback is sliced.
+                    shared_kv_bank[il] = Some(present.bank().clone());
+                    presents.push((cache, present.finish(op)?));
                 }
                 hidden = next_hidden;
                 if prune_after == Some(il)
@@ -682,8 +670,8 @@ impl Gemma4 {
             &hidden
         };
         graph.output("last_hidden_state", last_hidden)?;
-        for (cache, key, value) in presents {
-            graph.bind_causal_kv(&cache, key, value)?;
+        for (cache, next) in presents {
+            graph.kv_output(&cache, &next)?;
         }
         let (graph, mut groups) = graph.finish_component()?.into_parts();
 

@@ -2238,9 +2238,13 @@ fn changed_provider_decline(
         let claimed = source_claims
             .entry((index, std::ptr::from_ref(scope)))
             .or_insert_with(|| {
-                provider
-                    .claim_source_graph(scope, &initializers)
-                    .map(|nodes| nodes.into_iter().collect::<std::collections::HashSet<_>>())
+                nxrt_ep_api::SourceRegionClaim::query(provider, scope, &initializers)
+                    .map(|regions| {
+                        regions
+                            .into_iter()
+                            .flat_map(|region| region.node_ids)
+                            .collect::<std::collections::HashSet<_>>()
+                    })
                     .map_err(|error| error.to_string())
             });
         match claimed {

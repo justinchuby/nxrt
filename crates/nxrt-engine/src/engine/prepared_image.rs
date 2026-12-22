@@ -328,7 +328,7 @@ fn attach_windowed_span(
 /// 1D positions.
 pub(super) fn attach_projected_media(
     imported: &mut PreparedImport,
-    decoder: onnx_gguf_importer::BuiltModel,
+    decoder: nxrt_mobius::models::decoder::BuiltModel,
     worker: crate::multimodal::projected_media::ProjectedMediaWorker,
     config: &EngineConfig,
 ) -> anyhow::Result<()> {
@@ -356,7 +356,7 @@ pub(super) fn attach_projected_media(
     let producer = nxrt_metadata::decoder_workflow::EmbeddingProducer {
         name: "embedding".into(),
         component: component(
-            &embedding.graph,
+            embedding.graph(),
             "input_preparation",
             &["token_ids", "inputs_embeds", "position_ids"],
         )?,
@@ -456,7 +456,7 @@ pub(super) fn attach_projected_media(
         (
             "embedding".into(),
             NativeComponentGraph {
-                graph: embedding.graph,
+                graph: embedding.into_parts().0,
                 weights: imported.keyed_files.clone(),
             },
         ),
