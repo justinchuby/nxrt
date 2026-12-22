@@ -3255,6 +3255,18 @@ pub trait ExecutionProvider: Send + Sync {
         false
     }
 
+    /// Optionally lower a closed source region privately for a shared runner.
+    /// Keep the exact external ports; new internal values may include owned
+    /// literals. Admission and compilation apply the same lowering without
+    /// allocating device resources during discovery. This does not select a
+    /// provider, and `None` leaves ordinary compilation in charge.
+    fn lower_closed_region(
+        &self,
+        _source: &Graph,
+    ) -> nxrt_ir::graph_rewrite::Result<Option<Graph>> {
+        Ok(None)
+    }
+
     /// Optionally compile a claimed partition as one kernel with the graph's
     /// exact input/output order. Dynamic outputs require metadata-only shape
     /// resolution. Returning `None`
