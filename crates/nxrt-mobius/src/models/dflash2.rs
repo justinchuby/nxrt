@@ -88,6 +88,9 @@ pub struct DFlash2Roles {
     pub selector_predecessor: TensorBinding,
     pub selector_successor: TensorBinding,
     pub layers: Vec<DFlash2LayerRoles>,
+    /// Scalar F32 output multipliers keyed by the projection weight they scale
+    /// (for example NVFP4 `<role>.scale`).
+    pub output_scales: BTreeMap<String, TensorBinding>,
 }
 
 #[derive(Clone, Debug)]
@@ -183,40 +186,14 @@ impl DFlash2Facts {
                 weight_shape(family, &c.proj, &[conv, h])?;
             }
         }
-        Ok(Self { metadata, roles })
-    }
-
-    fn inject_bindings(&self) -> Vec<TensorBinding> {
-        let r = &self.roles;
-        distinct_bindings(
-            [&r.fc, &r.enc_output_norm].into_iter().chain(
-                r.layers
-                    .iter()
-                    .flat_map(|l| [&l.attn_k, &l.attn_v, &l.attn_k_norm]),
-            ),
-        )
-    }
-
-    fn draft_bindings(&self) -> Vec<TensorBinding> {
-        let r = &self.roles;
-        distinct_bindings(
-            [
-                &r.token_embd,
-                &r.output_head,
-                &r.output_norm,
-                &r.selector_hidden,
-            ]
+        let projections: Vec<&TensorBinding> = [&r.fc, &r.output_head, &r.selector_hidden]
             .into_iter()
             .chain(r.layers.iter().flat_map(|l| {
                 [
-                    &l.attn_norm,
                     &l.attn_q,
                     &l.attn_k,
                     &l.attn_v,
                     &l.attn_output,
-                    &l.attn_q_norm,
-                    &l.attn_k_norm,
-                    &l.ffn_norm,
                     &l.ffn_gate,
                     &l.ffn_up,
                     &l.ffn_down,
@@ -226,9 +203,75 @@ impl DFlash2Facts {
                     [&l.attn_conv, &l.ffn_conv]
                         .into_iter()
                         .flatten()
-                        .flat_map(|c| [&c.base, &c.proj]),
+                        .map(|c| &c.proj),
                 )
-            })),
+            }))
+            .collect();
+        for (weight, scale) in &r.output_scales {
+            if !projections.iter().any(|p| &p.name == weight) {
+                return Err(invalid(format!(
+                    "DFlash2 output scale {:?} names {weight:?}, which is not a bound projection; remove the scale or bind its projection",
+                    scale.name
+                )));
+            }
+            if scale.storage_dtype != DataType::Float32 || scale.packed_format.is_some() {
+                return Err(invalid(format!(
+                    "DFlash2 output scale {:?} must be plain F32, got {:?}; supply a single F32 multiplier",
+                    scale.name, scale.storage_dtype
+                )));
+            }
+            weight_shape(family, scale, &[1])?;
+        }
+        Ok(Self { metadata, roles })
+    }
+
+    fn inject_bindings(&self) -> Vec<TensorBinding> {
+        let r = &self.roles;
+        distinct_bindings(
+            r.with_scales(
+                [&r.fc, &r.enc_output_norm].into_iter().chain(
+                    r.layers
+                        .iter()
+                        .flat_map(|l| [&l.attn_k, &l.attn_v, &l.attn_k_norm]),
+                ),
+            ),
+        )
+    }
+
+    fn draft_bindings(&self) -> Vec<TensorBinding> {
+        let r = &self.roles;
+        distinct_bindings(
+            r.with_scales(
+                [
+                    &r.token_embd,
+                    &r.output_head,
+                    &r.output_norm,
+                    &r.selector_hidden,
+                ]
+                .into_iter()
+                .chain(r.layers.iter().flat_map(|l| {
+                    [
+                        &l.attn_norm,
+                        &l.attn_q,
+                        &l.attn_k,
+                        &l.attn_v,
+                        &l.attn_output,
+                        &l.attn_q_norm,
+                        &l.attn_k_norm,
+                        &l.ffn_norm,
+                        &l.ffn_gate,
+                        &l.ffn_up,
+                        &l.ffn_down,
+                    ]
+                    .into_iter()
+                    .chain(
+                        [&l.attn_conv, &l.ffn_conv]
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|c| [&c.base, &c.proj]),
+                    )
+                })),
+            ),
         )
     }
 }
@@ -239,6 +282,23 @@ fn distinct_bindings<'a>(bindings: impl Iterator<Item = &'a TensorBinding>) -> V
         by_name.entry(&b.name).or_insert(b);
     }
     by_name.into_values().cloned().collect()
+}
+
+impl DFlash2Roles {
+    fn with_scales<'a>(
+        &'a self,
+        bindings: impl Iterator<Item = &'a TensorBinding>,
+    ) -> impl Iterator<Item = &'a TensorBinding> {
+        bindings.flat_map(|b| std::iter::once(b).chain(self.output_scales.get(&b.name)))
+    }
+}
+
+fn projection(roles: &DFlash2Roles, weight: &TensorBinding) -> Result<Linear> {
+    let linear = Linear::new(Parameter::new(weight.clone()), None, DataType::Float32)?;
+    match roles.output_scales.get(&weight.name) {
+        Some(scale) => linear.with_output_scale(Parameter::new(scale.clone())),
+        None => Ok(linear),
+    }
 }
 
 pub struct BuiltDFlash2Models {
@@ -428,7 +488,7 @@ fn build_inject_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
     let mut op = graph.ops();
     let (cos, sin) = build_rope_cos_sin(&mut op, &positions, m.rope_dim, m.rope_base)?;
 
-    let fc = Linear::new(Parameter::new(facts.fc.clone()), None, DataType::Float32)?;
+    let fc = projection(facts, &facts.fc)?;
     let enc_norm = RmsNorm::new(
         Parameter::new(facts.enc_output_norm.clone()),
         m.rms_epsilon,
@@ -439,16 +499,8 @@ fn build_inject_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
 
     let mut outs = Vec::with_capacity(m.num_layers * 2);
     for (i, layer) in facts.layers.iter().enumerate() {
-        let wk = Linear::new(
-            Parameter::new(layer.attn_k.clone()),
-            None,
-            DataType::Float32,
-        )?;
-        let wv = Linear::new(
-            Parameter::new(layer.attn_v.clone()),
-            None,
-            DataType::Float32,
-        )?;
+        let wk = projection(facts, &layer.attn_k)?;
+        let wv = projection(facts, &layer.attn_v)?;
         let k_norm = RmsNorm::new(
             Parameter::new(layer.attn_k_norm.clone()),
             m.rms_epsilon,
@@ -534,7 +586,7 @@ fn build_draft_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
         let mut x = attn_norm.forward(&mut op, hidden.clone())?;
 
         let attn_dyn = if let Some(DFlash2ConvRoles { base, proj }) = &layer.attn_conv {
-            let proj_lin = Linear::new(Parameter::new(proj.clone()), None, DataType::Float32)?;
+            let proj_lin = projection(facts, proj)?;
             let dyn_val = proj_lin.forward(&mut op, x.clone())?;
             let base_p = Parameter::new(base.clone());
             x = build_dflash2_conv(
@@ -553,26 +605,10 @@ fn build_draft_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
             None
         };
 
-        let wq = Linear::new(
-            Parameter::new(layer.attn_q.clone()),
-            None,
-            DataType::Float32,
-        )?;
-        let wk = Linear::new(
-            Parameter::new(layer.attn_k.clone()),
-            None,
-            DataType::Float32,
-        )?;
-        let wv = Linear::new(
-            Parameter::new(layer.attn_v.clone()),
-            None,
-            DataType::Float32,
-        )?;
-        let wo = Linear::new(
-            Parameter::new(layer.attn_output.clone()),
-            None,
-            DataType::Float32,
-        )?;
+        let wq = projection(facts, &layer.attn_q)?;
+        let wk = projection(facts, &layer.attn_k)?;
+        let wv = projection(facts, &layer.attn_v)?;
+        let wo = projection(facts, &layer.attn_output)?;
         let q_norm = RmsNorm::new(
             Parameter::new(layer.attn_q_norm.clone()),
             m.rms_epsilon,
@@ -662,7 +698,7 @@ fn build_draft_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
         )?;
         let mut h = ffn_norm.forward(&mut op, ffn_inp.clone())?;
         let ffn_dyn = if let Some(DFlash2ConvRoles { base, proj }) = &layer.ffn_conv {
-            let proj_lin = Linear::new(Parameter::new(proj.clone()), None, DataType::Float32)?;
+            let proj_lin = projection(facts, proj)?;
             let dyn_val = proj_lin.forward(&mut op, h.clone())?;
             let base_p = Parameter::new(base.clone());
             h = build_dflash2_conv(
@@ -681,21 +717,9 @@ fn build_draft_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
             None
         };
 
-        let w_gate = Linear::new(
-            Parameter::new(layer.ffn_gate.clone()),
-            None,
-            DataType::Float32,
-        )?;
-        let w_up = Linear::new(
-            Parameter::new(layer.ffn_up.clone()),
-            None,
-            DataType::Float32,
-        )?;
-        let w_down = Linear::new(
-            Parameter::new(layer.ffn_down.clone()),
-            None,
-            DataType::Float32,
-        )?;
+        let w_gate = projection(facts, &layer.ffn_gate)?;
+        let w_up = projection(facts, &layer.ffn_up)?;
+        let w_down = projection(facts, &layer.ffn_down)?;
         let gate_act = w_gate.forward(&mut op, h.clone())?;
         let up_act = w_up.forward(&mut op, h)?;
         let gated = Activation::Silu.gated(&mut op, gate_act, up_act)?;
@@ -725,21 +749,13 @@ fn build_draft_graph(facts: &DFlash2Facts, limits: Limits) -> Result<Graph> {
     // Only positions 1..block_size predict draft tokens; skip projecting row 0 (anchor).
     let pred_h = slice_axis(&mut op, &final_h, 1, b, 1)?;
 
-    let lm_head = Linear::new(
-        Parameter::new(facts.output_head.clone()),
-        None,
-        DataType::Float32,
-    )?;
+    let lm_head = projection(facts, &facts.output_head)?;
     let mut logits = lm_head.forward(&mut op, pred_h.clone())?;
     if (m.logit_scale - 1.0).abs() > f32::EPSILON && m.logit_scale != 0.0 {
         logits = op.onnx("Mul", &[(&logits).into(), Input::F32(m.logit_scale)], &[])?;
     }
 
-    let sel_hidden = Linear::new(
-        Parameter::new(facts.selector_hidden.clone()),
-        None,
-        DataType::Float32,
-    )?;
+    let sel_hidden = projection(facts, &facts.selector_hidden)?;
     let gate = sel_hidden.forward(&mut op, pred_h)?;
 
     let topk_out = op.onnx_multi(
@@ -841,11 +857,28 @@ mod tests {
             selector_predecessor: b_f32("selector_predecessor.weight", &[64, 16]),
             selector_successor: b_f32("selector_successor.weight", &[64, 16]),
             layers,
+            output_scales: Default::default(),
         };
         let mut bad = metadata.clone();
         bad.num_layers += 1;
         let err = DFlash2Facts::new(bad, roles.clone()).unwrap_err();
         assert!(err.to_string().contains("one role set per layer"));
+        let mut stray = roles.clone();
+        stray.output_scales.insert(
+            "blk.0.attn_norm.weight".into(),
+            b_f32("blk.0.attn_norm.scale", &[1]),
+        );
+        let err = DFlash2Facts::new(metadata.clone(), stray).unwrap_err();
+        assert!(err.to_string().contains("not a bound projection"));
+        let mut scaled = roles.clone();
+        scaled.output_scales.insert(
+            "blk.0.attn_k.weight".into(),
+            b_f32("blk.0.attn_k.scale", &[1]),
+        );
+        let scaled = DFlash2Facts::new(metadata.clone(), scaled).unwrap();
+        for bindings in [scaled.inject_bindings(), scaled.draft_bindings()] {
+            assert!(bindings.iter().any(|b| b.name == "blk.0.attn_k.scale"));
+        }
         let facts = DFlash2Facts::new(metadata, roles).unwrap();
         let limits = Limits {
             max_nodes: 4096,

@@ -9,6 +9,23 @@ from revision-bound runtime receipts and full upstream parity.
 
 The CLI and server run Native. Device selection uses `--device`.
 
+### Muse Glimmer 1.5 DFlash-2
+
+The [pinned companion inventory and commands](BARE_GGUF_IMPORT.md#muse-glimmer-15-dflash-2)
+separate original GGUF encodings from runtime evidence. Headers and vocabulary
+were inspected for all five files. Source changes are not generation receipts.
+
+| Sidecar | Original storage handled at import | Native CPU greedy generation, accepted tokens and partial rollback |
+|---|---|---|
+| Unsloth Q4_K_M | Packed K weights and BF16 selectors | Pending, plain and hybrid KV |
+| Unsloth BF16 | BF16 matrices and selectors | Pending, plain and hybrid KV |
+| Unsloth NVFP4 | Packed weights and F32 projection multipliers, BF16 selectors | Pending, plain and hybrid KV |
+| Unsloth Q8_0 | Packed weights and selectors with outer unit axes | Pending, plain and hybrid KV |
+| Meta INT4-Q4_K | Packed K weights and BF16 selectors | Pending, plain and hybrid KV |
+
+Speculation with image or video prompts needs its own parity and acceptance
+receipts; text-only or header checks do not cover it.
+
 Ordinary engine and server tests select Native by default; explicit ORT reference
 tests are kept separate. Native acceptance runs set ORT library paths to missing
 locations so successful execution cannot depend on an installed ORT runtime.

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
-use half::f16;
+use half::{bf16, f16};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::AdmittedWeightSource;
 use nxrt_session::{DevicePreference, InferenceSession, KeyedWeightFile, Tensor};
@@ -33,7 +33,7 @@ const MAX_INJECT_CHUNK: usize = 512;
 const MAX_DFLASH2_KV_RING_BYTES: usize = 512 * 1024 * 1024;
 
 /// Zero-copy mmap-backed row reader for `selector_predecessor.weight` and
-/// `selector_successor.weight` (`[vocab, rank]` in `Q8_0`, `F16`, or `F32`).
+/// `selector_successor.weight` (`[vocab, rank]` in Q8_0, F16, BF16, or F32).
 struct SelectorTable {
     source: AdmittedWeightSource,
     offset: usize,
@@ -45,7 +45,7 @@ struct SelectorTable {
 #[derive(Clone, Copy, Debug)]
 enum SelectorStorage {
     Q8_0 { blocks_per_row: usize },
-    F16,
+    Float16 { bfloat: bool },
     F32,
 }
 
@@ -94,12 +94,17 @@ impl SelectorTable {
                     .context("Q8_0 selector table byte size overflow")?;
                 (SelectorStorage::Q8_0 { blocks_per_row }, row_bytes)
             }
-            (None, DataType::Float16) => {
+            (None, DataType::Float16 | DataType::BFloat16) => {
                 let bytes = vocab_size
                     .checked_mul(rank)
                     .and_then(|n| n.checked_mul(2))
-                    .context("F16 selector table byte size overflow")?;
-                (SelectorStorage::F16, bytes)
+                    .context("16-bit selector table byte size overflow")?;
+                (
+                    SelectorStorage::Float16 {
+                        bfloat: view.dtype == DataType::BFloat16,
+                    },
+                    bytes,
+                )
             }
             (None, DataType::Float32) => {
                 let bytes = vocab_size
@@ -142,12 +147,16 @@ impl SelectorTable {
                 let row = &bytes[token_id * row_bytes..(token_id + 1) * row_bytes];
                 dequantize_q8_0_row(row, blocks_per_row, out);
             }
-            SelectorStorage::F16 => {
+            SelectorStorage::Float16 { bfloat } => {
                 let row_bytes = self.rank * 2;
                 let row = &bytes[token_id * row_bytes..(token_id + 1) * row_bytes];
                 for (dst, chunk) in out.iter_mut().zip(row.chunks_exact(2)) {
                     let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-                    *dst = f16::from_bits(bits).to_f32();
+                    *dst = if bfloat {
+                        bf16::from_bits(bits).to_f32()
+                    } else {
+                        f16::from_bits(bits).to_f32()
+                    };
                 }
             }
             SelectorStorage::F32 => {
@@ -289,6 +298,9 @@ fn allocate_ctx_kv_tensor(dtype: DataType, shape: &[usize]) -> anyhow::Result<Te
 pub(crate) struct DFlash2Runner {
     path: PathBuf,
     metadata: nxrt_mobius::models::dflash2::DFlash2Metadata,
+    trunk_tap_slots: Vec<usize>,
+    trunk_tap_width: usize,
+    taps_already_ordered: bool,
     inject_session: InferenceSession,
     draft_session: InferenceSession,
     /// Pre-allocated SWA ring KV buffers `[1, num_kv_heads, sliding_window, head_dim]`
@@ -308,6 +320,7 @@ impl DFlash2Runner {
     pub(crate) fn load_from_gguf(
         path: &Path,
         trunk_sources: &[AdmittedWeightSource],
+        trunk_tap_layers: &[usize],
         device: crate::NativeDecodeDevice,
         policy: &GgufImportPolicy,
         onnx_load_limits: &nxrt_loader::OnnxLoadLimits,
@@ -344,12 +357,12 @@ impl DFlash2Runner {
                 .index
                 .tensors
                 .contains_key("output.weight");
-        let trunk_group = if needs_trunk {
-            anyhow::ensure!(
-                !trunk_sources.is_empty(),
-                "DFlash2 sidecar '{}' omits token_embd.weight/output.weight and requires an admitted GGUF trunk companion",
-                path.display()
-            );
+        anyhow::ensure!(
+            !needs_trunk || !trunk_sources.is_empty(),
+            "DFlash2 sidecar '{}' omits token_embd.weight/output.weight and requires an admitted GGUF trunk companion",
+            path.display()
+        );
+        let trunk_group = if !trunk_sources.is_empty() {
             Some(
                 nxrt_loader::AdmittedGgufGroup::from_sources(
                     trunk_sources,
@@ -363,10 +376,11 @@ impl DFlash2Runner {
             None
         };
 
-        // DFlash2 SWA KV cache uses F16 (10 MiB total) or F32 (20 MiB total).
-        let (key_dtype, value_dtype) = policy
-            .kv_storage_plan()
-            .uniform_scalar("the DFlash2 sidecar")?;
+        // The drafter computes its own sliding K/V, independent of global target K/V.
+        let (key, value) = policy.kv_storage_plan().sliding;
+        let (key_dtype, value_dtype) = key.scalar().zip(value.scalar()).with_context(|| {
+            format!("DFlash2 sliding K/V requires scalar storage, got K={}/V={}; set floating-point sliding cache types", key.name(), value.name())
+        })?;
         let options = gguf::BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit: None,
@@ -378,6 +392,13 @@ impl DFlash2Runner {
         let (mut built, aliases) =
             gguf::build_dflash2_sidecar(&dflash_group, trunk_group.as_ref(), options)
                 .with_context(|| format!("build DFlash2 graphs from '{}'", path.display()))?;
+        let trunk_tap_slots = bind_tap_slots(&built.metadata.target_layers, trunk_tap_layers)
+            .with_context(|| format!("bind DFlash2 sidecar '{}' to target", path.display()))?;
+        let trunk_tap_width = trunk_tap_layers
+            .len()
+            .checked_mul(built.metadata.hidden_size)
+            .context("DFlash2 target tap width overflows; reduce exported layers")?;
+        let taps_already_ordered = built.metadata.target_layers == trunk_tap_layers;
         for graph in [&mut built.inject_graph, &mut built.draft_graph] {
             policy
                 .packed_activation_arithmetic
@@ -539,6 +560,9 @@ impl DFlash2Runner {
         );
 
         Ok(Self {
+            trunk_tap_slots,
+            trunk_tap_width,
+            taps_already_ordered,
             path: path.to_path_buf(),
             metadata: built.metadata,
             inject_session,
@@ -581,7 +605,7 @@ impl DFlash2Runner {
     pub(crate) fn warmup_pipelines(&mut self, vocab_bound: usize) -> anyhow::Result<()> {
         let swa = self.metadata.sliding_window;
         let max_chunk = self.max_inject_pow2_chunk();
-        let tap_width = self.metadata.target_layers.len() * self.metadata.hidden_size;
+        let tap_width = self.trunk_tap_width;
         let mut width = 1usize;
         while width <= max_chunk {
             let dummy = vec![0.0f32; width * tap_width];
@@ -632,9 +656,10 @@ impl DFlash2Runner {
             return Ok(());
         }
         let tap_width = self.metadata.target_layers.len() * self.metadata.hidden_size;
+        let trunk_width = self.trunk_tap_width;
         anyhow::ensure!(
-            target_features.len() == rows * tap_width,
-            "DFlash2 inject tap feature size mismatch: got {} floats for {rows} rows * {tap_width}",
+            rows.checked_mul(trunk_width) == Some(target_features.len()),
+            "DFlash2 inject tap feature size mismatch: got {} floats for {rows} rows * {trunk_width}",
             target_features.len()
         );
         let swa = self.metadata.sliding_window;
@@ -650,7 +675,23 @@ impl DFlash2Runner {
             let remaining = (rows - offset).min(max_chunk);
             let chunk = 1usize << remaining.ilog2();
             let pos0 = start_pos + offset;
-            let feat_slice = &target_features[offset * tap_width..(offset + chunk) * tap_width];
+            let feat_slice = &target_features[offset * trunk_width..(offset + chunk) * trunk_width];
+            let selected;
+            let feat_slice = if self.taps_already_ordered {
+                feat_slice
+            } else {
+                let width = self.metadata.hidden_size;
+                selected = feat_slice
+                    .chunks_exact(trunk_width)
+                    .flat_map(|row| {
+                        self.trunk_tap_slots
+                            .iter()
+                            .flat_map(move |&slot| &row[slot * width..(slot + 1) * width])
+                    })
+                    .copied()
+                    .collect::<Vec<_>>();
+                &selected
+            };
             let feat_tensor = Tensor::from_f32(&[1, chunk, tap_width], feat_slice)?;
             let pos_vec: Vec<i64> = (0..chunk).map(|i| (pos0 + i) as i64).collect();
             let pos_tensor = Tensor::from_i64(&[1, chunk], &pos_vec)?;
@@ -674,6 +715,7 @@ impl DFlash2Runner {
                 super::kv_rows::write(&mut self.ctx_k[l], &outputs[l * 2], pos0, chunk)?;
                 super::kv_rows::write(&mut self.ctx_v[l], &outputs[l * 2 + 1], pos0, chunk)?;
             }
+
             offset += chunk;
         }
         self.ctx_len = start_pos + rows;
@@ -889,9 +931,25 @@ impl DFlash2Runner {
     }
 }
 
+fn bind_tap_slots(required: &[usize], exported: &[usize]) -> anyhow::Result<Vec<usize>> {
+    required.iter().map(|layer| {
+        exported.iter().position(|candidate| candidate == layer).with_context(|| {
+            format!("DFlash2 requires block-input layer {layer}, but target exports {exported:?}; load the target with the matching sidecar")
+        })
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bind_taps_in_draft_order_and_reject_missing_layers() -> anyhow::Result<()> {
+        assert_eq!(bind_tap_slots(&[8, 2], &[2, 4, 8])?, [2, 0]);
+        let error = bind_tap_slots(&[8, 3], &[2, 4, 8]).unwrap_err();
+        assert!(error.to_string().contains("layer 3"));
+        Ok(())
+    }
 
     #[test]
     fn q8_0_row_dequantization_matches_ggml_layout() {
