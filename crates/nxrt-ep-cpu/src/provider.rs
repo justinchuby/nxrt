@@ -730,7 +730,11 @@ impl ExecutionProvider for CpuExecutionProvider {
         retained: &[&[nxrt_ir::NodeId]],
     ) -> Result<Vec<nxrt_ep_api::SourceRegionClaim>> {
         if self.compile_host_regions {
-            return self.discover_compiled_regions(graph, retained);
+            return self.discover_compiled_regions(
+                graph,
+                retained,
+                nxrt_ep_api::TensorBodyOutputStorage::CallerProvided,
+            );
         }
         nxrt_ep_api::SourceRegionClaim::from_graph_kernels(self, graph)
     }
@@ -777,7 +781,18 @@ impl ExecutionProvider for CpuExecutionProvider {
 
     fn claim_graph(&self, graph: &nxrt_ir::Graph) -> Result<Vec<nxrt_ir::NodeId>> {
         if self.compile_host_regions {
-            return Ok(Vec::new());
+            // Graph-kernel dispatch honors output ownership even when shape
+            // inference happens to resolve every output before the call.
+            let mut claims = Vec::new();
+            for (id, node) in graph.nodes().iter() {
+                if self
+                    .compiled_region(node)?
+                    .is_some_and(Kernel::has_kernel_sized_outputs)
+                {
+                    claims.push(id);
+                }
+            }
+            return Ok(claims);
         }
         let mut claims = match &self.graph_compiler {
             Some(compiler) => {

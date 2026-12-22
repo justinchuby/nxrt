@@ -1645,8 +1645,19 @@ pub trait GraphKernelCompiler: Send + Sync {
         _graph: &Graph,
         _leaf_provider: &dyn ExecutionProvider,
         _retained: &[&[NodeId]],
+        _output_storage: TensorBodyOutputStorage,
     ) -> Result<Vec<SourceRegionClaim>> {
         Ok(Vec::new())
+    }
+
+    /// Compile a selected, stateless Host region with the storage contract
+    /// used when offering it. Keep the enclosing resource envelope unchanged.
+    fn compile_host_region(
+        &self,
+        request: TensorBodyRequest<'_>,
+        leaf_provider: Arc<dyn ExecutionProvider>,
+    ) -> Result<Box<dyn Kernel>> {
+        self.compile_tensor_body(request, leaf_provider)
     }
 
     /// Compile an explicitly requested, no-owner tensor body. This is distinct
