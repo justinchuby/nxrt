@@ -311,7 +311,8 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
         let report = automatic
             .heterogeneous_placement_report()
             .expect("default Host mixed plan");
-        assert!(report.contains("1 cross-provider transfer(s)"));
+        assert!(report.contains("0 cross-provider transfer(s)"));
+        assert!(report.contains("borrowing shared Host boundaries"));
         assert!(report.ends_with("ops forced onto a fallback provider: ai.onnx::Neg"));
     }
     assert_eq!(unsafe { compiled() } - before, 15);
@@ -358,16 +359,16 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
         let report = loaded
             .heterogeneous_placement_report()
             .expect("file-backed Host mixed plan");
-        assert!(report.contains("1 cross-provider transfer(s)"));
+        assert!(report.contains("0 cross-provider transfer(s)"));
+        assert!(report.contains("borrowing shared Host boundaries"));
         assert!(report.ends_with("ops forced onto a fallback provider: ai.onnx::Neg"));
     }
     assert_eq!(unsafe { compiled() } - before, 20);
     let a = Tensor::from_f32(&[129], &[1.; 129])?;
     let b = Tensor::from_f32(&[129], &[2.; 129])?;
-    assert_eq!(
-        loaded.run(&[("a", &a), ("b", &b)])?[0].to_vec_f32(),
-        [-10.; 129]
-    );
+    let outputs = loaded.run(&[("a", &a), ("b", &b)])?;
+    assert_eq!(outputs[0].to_vec_f32(), [-10.; 129]);
+    assert_eq!(outputs[1].to_vec_f32(), [5.; 129]);
     drop(loaded);
     fixture.remove()?;
     Ok(())
@@ -393,10 +394,11 @@ impl FileModel {
               }
               input { name: "a" type { tensor_type { elem_type: 1 shape { dim { dim_value: 129 } } } } }
               input { name: "b" type { tensor_type { elem_type: 1 shape { dim { dim_value: 129 } } } } }
-              output { name: "neg" type { tensor_type { elem_type: 1 shape { dim { dim_value: 129 } } } } }
+              output { name: "product" type { tensor_type { elem_type: 1 shape { dim { dim_value: 129 } } } } }
+              output { name: "sum" type { tensor_type { elem_type: 1 shape { dim { dim_value: 129 } } } } }
               node { op_type: "Add" input: "a" input: "weight" output: "sum" }
-              node { op_type: "Mul" input: "sum" input: "b" output: "product" }
-              node { op_type: "Neg" input: "product" output: "neg" }
+              node { op_type: "Neg" input: "sum" output: "neg" }
+              node { op_type: "Mul" input: "neg" input: "b" output: "product" }
             }
         "#,
         )?;

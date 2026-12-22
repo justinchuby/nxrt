@@ -477,6 +477,10 @@ fn compiled_partition_node(
 }
 
 impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
+    fn shares_host_buffers_with(&self, fallback: &Arc<dyn ExecutionProvider>) -> bool {
+        Arc::ptr_eq(&self.cpu, fallback)
+    }
+
     fn automatic_host_fallback(&self) -> Option<Arc<dyn ExecutionProvider>> {
         let spec = self.spec();
         (matches!(

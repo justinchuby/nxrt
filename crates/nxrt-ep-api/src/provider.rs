@@ -1333,6 +1333,13 @@ pub trait HostRegionCompiler: Send + Sync {
         None
     }
 
+    /// Certify that immutable Host buffers can be borrowed in either direction
+    /// with this exact fallback instance. The allocating provider keeps ownership.
+    /// The allocator relationship must remain stable for the lifetime of the plan.
+    fn shares_host_buffers_with(&self, _fallback: &Arc<dyn ExecutionProvider>) -> bool {
+        false
+    }
+
     /// Apply the provider's configured selection preference after discovery.
     /// This does not change which offers are executable.
     fn prefers_automatic_host_offer(&self, _graph: &Graph, _claim: &SourceRegionClaim) -> bool {

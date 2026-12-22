@@ -259,6 +259,10 @@ part of this opt-in. The ORT and nxrt C ABIs do not change.
 
 ### Host outputs sized during Compute
 
+Host graph kernels borrow their input buffers read-only for the duration of
+Compute. Another partition or a graph output may still read the same storage
+after the call; a kernel must write results only to its output buffers.
+
 For a synchronous Host graph kernel, `KernelContext_GetOutput` can allocate
 a fresh output through the selected provider as soon as the plugin supplies
 concrete dimensions. The plugin still borrows the pointer only for the
