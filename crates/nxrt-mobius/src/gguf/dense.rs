@@ -242,6 +242,45 @@ pub(super) fn bindings(index: &GgufIndex<'_>) -> BTreeMap<String, TensorBinding>
     }
     tensors
 }
+
+/// Expected rank of a GGUF tensor role, independent of its extents: a
+/// one-row projection or one-expert bank keeps that axis.
+fn role_rank(key: &str) -> usize {
+    let mut tail = key.rsplit('.');
+    let extension = tail.next();
+    let role = tail.next().unwrap_or("");
+    if matches!(extension, Some("bias" | "scale" | "input_scale"))
+        || role.ends_with("_norm")
+        || role.ends_with("_read")
+        || role.ends_with("_write")
+        || matches!(
+            role,
+            "ssm_a"
+                | "enorm"
+                | "hnorm"
+                | "attn_sinks"
+                | "rope_freqs"
+                | "rope_factors_long"
+                | "rope_factors_short"
+        )
+    {
+        1
+    } else if role.ends_with("_exps") {
+        3
+    } else {
+        2
+    }
+}
+
+/// GGML treats trailing unit dimensions as absent, and some exporters write
+/// every tensor at rank 4. Drop those padding axes (leading in logical order)
+/// down to each role's rank. Non-unit extra axes are kept for role validation
+/// to reject, and unpacked storage keeps its original declaration.
+pub(super) fn trim_padded_role_ranks(tensors: &mut BTreeMap<String, TensorBinding>) {
+    for (name, tensor) in tensors {
+        tensor.trim_leading_singletons(role_rank(name));
+    }
+}
 pub(super) fn resolve_dense(
     index: &GgufIndex<'_>,
     profile: DenseProfile,
