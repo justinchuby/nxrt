@@ -17,3 +17,4 @@ pub mod audio;
 pub mod batching;
 pub mod image;
 pub mod video;
+pub mod video_input;

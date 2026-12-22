@@ -71,12 +71,15 @@ fn generate_text(
             PromptTemplateSource::Prepared(template) => template.clone(),
         }
     };
+    let user_text = prompt.clone();
     let history = vec![ChatMessage::user(prompt)];
     let prompt = build_turn_prompt(template.as_ref(), &history)?;
     let mut turn = TurnInput {
         prompt,
+        user_text,
         images: args.attachments.images.clone(),
         audio: args.attachments.audio.clone(),
+        videos: args.attachments.videos.clone(),
         options,
         prompt_tokens: None,
         context_limit: None,

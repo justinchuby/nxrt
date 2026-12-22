@@ -163,6 +163,101 @@ The supplied byte slice is bounded before preprocessing;
 this cap is not process RSS accounting. Raw workflow inputs cannot enter this
 route.
 
+### Muse Glimmer 1.5 image and video projectors
+
+The published Muse Glimmer 1.5 `mmproj` files declare
+`clip.projector_type=muse-glimmer-1.5`. This is a separate selector from the
+legacy `muse-glimmer` projector; neither name aliases the other. The ordinary
+paired-image path (`clip::build`/`clip::resolve`) refuses it, because its
+images and videos need per-rectangle graphs. Use
+`onnx_gguf_importer::clip::resolve_media_projector` instead; it returns `None`
+for fixed-square selectors. It follows llama.cpp
+b13581 (`models/muse-glimmer.cpp`, `mtmd-image.cpp`, `mtmd-helper.cpp`):
+
+- **Temporal patch convolution:** two slices, `v.patch_embd.weight` and
+  `v.patch_embd.weight.1`. A still image applies both slices to itself. A
+  video pair applies slice 0 to the earlier frame and slice 1 to the later
+  one.
+- **Positions:** a learned square position table, resized with half-pixel
+  bilinear interpolation to the actual patch grid. This is followed by 2D
+  adjacent-pair RoPE, width first, without the legacy height/width swap.
+- **Attention:** windowed attention over 32×32-patch tiles anchored at the
+  top-left. Every fourth layer and the final layer attend globally.
+  Activations are erf-GELU, even though `clip.use_gelu` is set.
+- **Projector:** a channel-major 2×2 pixel shuffle, then a three-layer
+  erf-GELU MLP (`mm.0`, `mm.1`, `mm.2`). Videos apply 2×2 average pooling
+  before the shuffle.
+- **Image grid:** the aspect-preserving grid of transformers
+  `get_aspect_ratio_preserving_size`, in 28-pixel units, at most 1024 tokens
+  by default (limit 4096). The image is stretched to the grid without padding,
+  using Pillow-compatible Lanczos (`pillow_lanczos`) and mean/std 0.5. An
+  image contributes `(width/28)·(height/28)` rows.
+- **Video grid:** frames use 56-pixel units, at most 256 tokens per frame
+  pair. Each pair contributes `(width/56)·(height/56)` rows.
+- **Video sampling:** 2 fps, rounded down to an even count of 2 to 600
+  frames, using float32 `linspace(...).long()` indices that always include
+  the final frame. A one-frame video duplicates that frame.
+- **Prompt layout:** each pair is preceded by `Time: %.1fs`; every pair after
+  the first is also preceded by `<|vid_frame_separator|>`. The whole video is
+  wrapped in `<|vid_start|>…<|vid_end|>`, and an image in
+  `<|image_start|>…<|image_end|>`.
+
+nxrt links no video codec. `nxrt_preprocess::video_input::FfmpegVideoDecoder`
+runs `ffmpeg` and `ffprobe` (FFmpeg 5.1 or newer, for `-fps_mode`) from one
+explicitly configured directory. It never searches `PATH`. Encoded bytes,
+source frames, frame pixels, sampled frames and wall-clock time are bounded,
+and every failure names the limit or missing executable. Frames are decoded at
+the stored size; they are scaled only for a non-square pixel aspect ratio,
+with the same filter as llama.cpp.
+
+Loading a decoder with a `muse-glimmer-1.5` `mmproj` prepares an explicit
+Native CPU projected-media worker. The projector declares its capability as a
+`ProjectedMediaProfile` (limits, prompt tokens, video pooling and frame-pair
+label); the Engine, CLI and HTTP APIs read that profile and name no model.
+Each image or video is compiled for its exact rectangle and projected on the
+CPU. The interior delimiters and timestamps are
+embedded with the decoder's own token table, and the whole run is spliced as one
+contiguous feature block with sequential positions. Media turns are buffered
+and stateless. They reject sessions, streaming, tools, speculation (including
+DFlash) and retained prefixes. A model loaded this way accepts only these
+entry points, including for text-only turns; ordinary generation is refused
+with an error that names them.
+
+- **Library:** `PreparedModel::projected_media_capabilities()` reports the
+  declared image/video support. Render with
+  `PreparedModel::prepare_media_chat_prompt` using typed
+  `TemplateContentPart::Image` and `TemplateContentPart::Video {}` parts. Then
+  call `Engine::generate_projected_media_cpu` with
+  `EncodedMedia::{Image, Video}` bytes in `media_kinds()` order.
+- **CLI:**
+  `nxrt generate model.gguf "describe" --mmproj mmproj.gguf --image a.png --video clip.mp4 --video-codec-dir <ffmpeg-bin>`.
+  The prompt lists all `--image` files, then all `--video` files, then the
+  text, in one user message.
+- **HTTP:** `nxrt-server … --mmproj mmproj.gguf --video-codec-dir <ffmpeg-bin>`
+  accepts, in any order, within one user message:
+  - `{"type":"image_url","image_url":{"url":…}}`
+  - `{"type":"input_video","input_video":{"data":…}}` (llama.cpp)
+  - `{"type":"video_url","video_url":{"url":…}}`
+
+  Each value is an HTTP(S) URL, a `data:image/…;base64,` or
+  `data:video/…;base64,` URI, or raw base64. All attachments share the
+  20 MB encoded budget. Requests must use `stream=false` and no session.
+  Video parts are rejected unless the loaded mmproj declares video
+  projection.
+
+Without `--video-codec-dir`, images and text still work, and video requests
+fail with an error naming the flag.
+
+**Status:** the projector graph is exercised by a synthetic scalar oracle
+(`crates/onnx-gguf-importer/tests/gguf_muse_glimmer_vision.rs`). Preprocessing is
+covered by Pillow 13 Lanczos reference values and the sampling, grid and
+FFmpeg frame-accounting unit tests. The Engine, CLI and HTTP binding builds
+under Bazel (`//:nxrt`, `//:nxrt-server-bin`), and the wired
+`//:nxrt-cli-prompt` and `//:nxrt-engine-speculative` tests pass. It has not
+yet run against real weights. Real-weight image and video acceptance on the four published
+projectors (Unsloth BF16/Q4_K_M/Q8_0 and Meta INT4) against `llama-mtmd-cli`
+b13581 is still pending.
+
 For one encoded audio span, prepare a separate explicit Native CPU Engine with
 `GgufImportPolicy::single_window_audio_max_peak_kv_bytes`, the original Qwen2A
 `mmproj`, the matching thinker JSON as `hf_config`, and the matching preprocessor
