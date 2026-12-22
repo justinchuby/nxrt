@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
-use nxrt_ep_api::abi::{HostPluginPlacement, NativePluginSpec};
+use nxrt_ep_api::abi::{HostPluginPlacement, NativePluginSpec, is_plugin_fused_node};
 use nxrt_ep_api::{EpId, SourceRegionClaim};
 use nxrt_ep_cpu::CpuExecutionProvider;
-use nxrt_ir::{DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
+use nxrt_ir::graph_rewrite::PassContext;
+use nxrt_ir::onnx::{FunctionProto, NodeProto, OperatorSetIdProto};
+use nxrt_ir::{DataType, Graph, ModelFunction, Node, NodeId, TensorData, WeightRef, static_shape};
 use nxrt_session::hetero::{
     ProviderPlacement, execute, plan_with_host_region_discovery, plan_with_selected_host_regions,
 };
-use nxrt_session::{OnnxLoadLimits, PluginExecutionProvider, Tensor};
+use nxrt_session::{InferenceSession, OnnxLoadLimits, PluginExecutionProvider, Tensor};
 
 struct InlineInitializers;
 
@@ -21,8 +23,8 @@ impl nxrt_ir::graph_rewrite::InitializerResolver for InlineInitializers {
 }
 
 #[test]
-fn selected_host_offer_compiles_once_and_executes_with_a_cpu_region()
--> Result<(), Box<dyn std::error::Error>> {
+fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn std::error::Error>>
+{
     let path = nxrt_ort_testkit::find_plugin_cdylib(env!("CARGO_PKG_NAME"))
         .ok_or("could not locate the shared mock plugin; build nxrt-ep-shared-mock-plugin")?;
     // SAFETY: this test loads the matching workspace mock and its exact counter signature.
@@ -103,6 +105,7 @@ fn selected_host_offer_compiles_once_and_executes_with_a_cpu_region()
     ];
     let limits = OnnxLoadLimits::default();
     let weights = Arc::new(Default::default());
+    let runtime_inputs = [a, b];
     let a = Tensor::from_f32(&[2], &[1., 2.])?;
     let b = Tensor::from_f32(&[2], &[2., 3.])?;
     let inputs = [("a", &a), ("b", &b)];
@@ -169,5 +172,82 @@ fn selected_host_offer_compiles_once_and_executes_with_a_cpu_region()
     assert_eq!(unsafe { compiled() } - before, 5);
     assert_eq!(outputs[0].to_vec_f32(), [-10., -21.]);
     assert_eq!(outputs[1].to_vec_f32(), [3., 5.]);
+
+    let build_exclusive = |graph| {
+        InferenceSession::from_graph_with_provider(
+            graph,
+            weights.clone(),
+            std::path::Path::new("."),
+            providers[0].provider.clone(),
+            None,
+        )
+    };
+    let Err(error) = build_exclusive(graph.clone()) else {
+        panic!("exclusive Host placement must reject the uncovered Neg");
+    };
+    assert!(error.to_string().contains("did not claim node"));
+    assert!(error.to_string().contains("Neg"));
+    assert_eq!(unsafe { compiled() } - before, 5);
+
+    let mut complete = graph.isolate_region(
+        &[first, second, unselected],
+        &[runtime_inputs[0], runtime_inputs[1], weight],
+        &[product, extra],
+    )?;
+    complete.set_inputs(runtime_inputs.to_vec());
+    let outputs = build_exclusive(complete.clone())?.run(&inputs)?;
+    assert_eq!(unsafe { compiled() } - before, 8);
+    assert_eq!(outputs[0].to_vec_f32(), [10., 21.]);
+    assert_eq!(outputs[1].to_vec_f32(), [3., 5.]);
+
+    let mut body = Graph::new();
+    body.set_opset_import("", 29);
+    let x = body.create_named_value("x", DataType::Float32, static_shape([2]));
+    let y = body.create_named_value("y", DataType::Float32, static_shape([2]));
+    body.add_input(x);
+    body.add_output(y);
+    body.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![y]));
+    let function = ModelFunction {
+        declaration: FunctionProto {
+            domain: "test.local".into(),
+            name: "Double".into(),
+            input: vec!["x".into()],
+            output: vec!["y".into()],
+            opset_import: vec![OperatorSetIdProto {
+                domain: String::new(),
+                version: 29,
+            }],
+            node: vec![NodeProto {
+                op_type: "Add".into(),
+                input: vec!["x".into(), "x".into()],
+                output: vec!["y".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        body,
+    };
+    complete.set_opset_import("test.local", 1);
+    let doubled = complete.create_named_value("doubled", DataType::Float32, static_shape([2]));
+    complete.add_output(doubled);
+    let mut call = Node::new(
+        NodeId(0),
+        "Double",
+        vec![Some(runtime_inputs[0])],
+        vec![doubled],
+    );
+    call.set_domain("test.local");
+    complete.insert_node(call);
+    complete.model_functions.insert(function.key(), function);
+    // Keep the call for the plugin to decline; normal ingress would inline it first.
+    for pass in providers[0].provider.custom_passes() {
+        pass.run(&mut complete, &PassContext::new())?;
+    }
+    assert!(complete.nodes().values().all(is_plugin_fused_node));
+    assert_eq!(
+        unsafe { compiled() } - before,
+        12,
+        "only the complete cover after expanding Double should compile"
+    );
     Ok(())
 }
