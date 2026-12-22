@@ -108,6 +108,7 @@ impl ExecutionProvider for Probe {
         &self,
         _: &mut Graph,
         _: &nxrt_ir::graph_rewrite::PassContext,
+        _: Option<&Arc<ExecutionResources>>,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
         if self.record_preparation {
             self.calls.fetch_add(1, Ordering::Relaxed);

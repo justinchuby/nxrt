@@ -30,10 +30,11 @@ fn optimize_candidate(
     graph: &mut Graph,
     ep: &dyn ExecutionProvider,
     options: &SelectedBuildOptions,
+    execution_resources: Option<&Arc<ExecutionResources>>,
 ) -> Result<()> {
     // The provider always runs on its private candidate, even when optional
     // rewrites are disabled, so it can establish the versions it executes.
-    ep.optimize_graph(graph, &options.pass_context)
+    ep.optimize_graph(graph, &options.pass_context, execution_resources)
         .map_err(|error| candidate_preparation_error(error.into(), options.ordered_probe))?;
     if let Err(error) = nxrt_loader::validate_native_operators(graph) {
         // A later provider may support a newer schema for these operands.
@@ -81,6 +82,7 @@ pub(super) fn prepare(
         fallback_ep.as_ref(),
         &load_limits,
         model_path.as_deref(),
+        execution_resources.as_ref(),
         authorize_fallback,
     )?;
     // Placement may change the provider and its graph's initializer inputs.
@@ -131,6 +133,7 @@ fn place_graph(
     fallback_ep: Option<&Arc<dyn ExecutionProvider>>,
     limits: &nxrt_loader::OnnxLoadLimits,
     model_path: Option<&std::path::Path>,
+    execution_resources: Option<&Arc<ExecutionResources>>,
     authorize_fallback: impl FnOnce(FallbackRequest<'_>) -> Result<Arc<dyn ExecutionProvider>>,
 ) -> Result<Option<ExecutionProviderFallbackReport>> {
     let &SelectedBuildOptions {
@@ -148,7 +151,7 @@ fn place_graph(
     // Save the source before any provider-owned work, including weight
     // derivation. A fallback must see the same graph as the first provider.
     let graph_before_ep_passes = (ep.device_type() == DeviceType::Cuda).then(|| graph.clone());
-    optimize_candidate(graph, ep.as_ref(), options)?;
+    optimize_candidate(graph, ep.as_ref(), options, execution_resources)?;
     // Fold pure weight derivations before EP partitioning so they do not
     // allocate accelerator buffers or recompute constant weights on each run.
     if options.allow_weight_precomputation
@@ -227,7 +230,8 @@ fn place_graph(
         artifact_transaction.rebind(Arc::clone(&cpu))?;
         *graph = graph_before_ep_passes;
         *ep = cpu;
-        optimize_candidate(graph, ep.as_ref(), options)?;
+        validate_native_execution_resources(ep.as_ref(), execution_resources.map(Arc::as_ref))?;
+        optimize_candidate(graph, ep.as_ref(), options, execution_resources)?;
         crate::run_ep_scoped_passes(
             graph,
             weights,

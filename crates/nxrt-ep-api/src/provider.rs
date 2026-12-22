@@ -1861,10 +1861,13 @@ pub trait ExecutionProvider: Send + Sync {
     /// constants and removing dead nodes; when `ctx.required_only()` holds,
     /// no optional work is allowed. Report an unsatisfiable requirement with
     /// `OptimizerError::RequiredRewrite`; the host then rejects this candidate.
+    /// A compiler that installs in-process regions must retain the exact
+    /// prepared resource envelope, when present.
     fn optimize_graph(
         &self,
         _graph: &mut Graph,
         _ctx: &nxrt_ir::graph_rewrite::PassContext,
+        _execution_resources: Option<&Arc<crate::resources::ExecutionResources>>,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
         Ok(())
     }

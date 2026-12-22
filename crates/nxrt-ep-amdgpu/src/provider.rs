@@ -410,6 +410,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         &self,
         graph: &mut nxrt_ir::Graph,
         ctx: &nxrt_ir::graph_rewrite::PassContext,
+        _: Option<&std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
         nxrt_ep_ops::optimize::fold_and_fuse(graph, ctx)
     }
