@@ -26,6 +26,23 @@ pub(crate) enum WindowPolicy {
     OptInGlobal,
     OptInPerLayer { derive_for_nope: bool },
     LocalRope,
+    Alternating { default_width: usize },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ScorePolicy {
+    Default,
+    Softcapped {
+        query_scalar: f32,
+        attention_cap: f32,
+        final_cap: f32,
+    },
+}
+
+pub(crate) struct ScoreGeometry {
+    pub scale: Option<f32>,
+    pub attention_cap: Option<f32>,
+    pub final_cap: Option<f32>,
 }
 
 pub(super) struct WindowSchedule {
@@ -34,6 +51,57 @@ pub(super) struct WindowSchedule {
 }
 
 impl Config {
+    pub(super) fn scores(&self, profile: &ModelProfile) -> Result<ScoreGeometry> {
+        let class = profile.class;
+        match profile.scores {
+            ScorePolicy::Default => {
+                ensure!(
+                    self.query_pre_attn_scalar.is_none()
+                        && self.attn_logit_softcapping.is_none()
+                        && self.final_logit_softcapping.is_none(),
+                    "query_pre_attn_scalar and logit soft caps are not supported for {class}; restore its original attention config"
+                );
+                Ok(ScoreGeometry {
+                    scale: None,
+                    attention_cap: None,
+                    final_cap: None,
+                })
+            }
+            ScorePolicy::Softcapped {
+                query_scalar,
+                attention_cap,
+                final_cap,
+            } => {
+                let query = self.query_pre_attn_scalar.unwrap_or(query_scalar);
+                ensure!(
+                    query.is_finite() && query > 0.,
+                    "query_pre_attn_scalar={query} must be finite and positive; restore the original attention scale"
+                );
+                let cap = |value: Option<Option<f32>>, default, field| {
+                    let value = value.unwrap_or(Some(default));
+                    ensure!(
+                        value.is_none_or(|cap| cap.is_finite() && cap > 0.),
+                        "{field}={value:?} must be finite and positive, or null to disable the cap"
+                    );
+                    Ok(value)
+                };
+                Ok(ScoreGeometry {
+                    scale: Some(query.sqrt().recip()),
+                    attention_cap: cap(
+                        self.attn_logit_softcapping,
+                        attention_cap,
+                        "attn_logit_softcapping",
+                    )?,
+                    final_cap: cap(
+                        self.final_logit_softcapping,
+                        final_cap,
+                        "final_logit_softcapping",
+                    )?,
+                })
+            }
+        }
+    }
+
     pub(super) fn projection_biases(&self, profile: &ModelProfile) -> Result<(bool, bool)> {
         let class = profile.class;
         let all_attention_bias = self.attention_bias.unwrap_or(false);
@@ -98,6 +166,35 @@ impl Config {
             Ok(width)
         };
         let widths = match profile.windows {
+            WindowPolicy::Alternating { default_width } => {
+                ensure!(
+                    self.use_sliding_window.is_none() && self.max_window_layers.is_none(),
+                    "{class} does not use Qwen sliding-window fields; declare sliding_window and layer_types"
+                );
+                let width = self
+                    .sliding_window
+                    .unwrap_or(Some(default_width))
+                    .map(window)
+                    .transpose()?;
+                let sliding = |index| {
+                    width.with_context(|| format!(
+                    "layer {index} uses sliding_attention for {class}; declare a positive sliding_window"
+                ))
+                };
+                if let Some(widths) = self.declared_layer_windows(class, sliding)? {
+                    widths
+                } else {
+                    (0..self.num_hidden_layers)
+                        .map(|index| {
+                            if index.is_multiple_of(2) {
+                                sliding(index).map(Some)
+                            } else {
+                                Ok(None)
+                            }
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                }
+            }
             WindowPolicy::LocalRope => {
                 ensure!(
                     self.use_sliding_window.is_none() && self.max_window_layers.is_none(),

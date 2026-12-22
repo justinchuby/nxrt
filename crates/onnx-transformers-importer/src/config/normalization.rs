@@ -6,6 +6,7 @@ use anyhow::{Context, Result, ensure};
 pub(crate) enum Normalization {
     PreRms,
     PreOffsetRms(f32),
+    SandwichOffsetRms(f32),
     PostRms,
     PreLayerWithoutAffine,
     PreAffineLayer(AffineEpsilon),
@@ -52,7 +53,10 @@ impl Config {
                 );
                 Ok(epsilon)
             }
-            Normalization::PreRms | Normalization::PreOffsetRms(_) | Normalization::PostRms => {
+            Normalization::PreRms
+            | Normalization::PreOffsetRms(_)
+            | Normalization::SandwichOffsetRms(_)
+            | Normalization::PostRms => {
                 let epsilon = self.rms_norm_eps.with_context(|| {
                     format!(
                         "rms_norm_eps is missing for {class}; declare the original RMSNorm epsilon"

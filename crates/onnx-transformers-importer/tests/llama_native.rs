@@ -182,6 +182,33 @@ mod oracle {
         fixture
     }
 
+    pub fn gemma2(explicit: bool) -> Fixture {
+        let mut fixture = super::fixture();
+        fixture.rotary_split_half = true;
+        fixture.gelu_tanh = true;
+        fixture.embedding_gain = (fixture.hidden as f64).sqrt() as f32;
+        fixture.post_attention_norm = true;
+        fixture.post_ffn_norm = true;
+        fixture.attention_scale = Some(0.2);
+        fixture.attention_softcap = (!explicit).then_some(0.3);
+        fixture.final_softcap = (!explicit).then_some(0.4);
+        fixture.layer_windows = Some(if explicit {
+            vec![None, Some(2)]
+        } else {
+            vec![Some(2), None]
+        });
+        for layer in 0..super::LAYERS {
+            for role in ["post_attention_norm", "post_ffw_norm"] {
+                fixture.add(
+                    format!("blk.{layer}.{role}.weight"),
+                    &[fixture.hidden],
+                    false,
+                );
+            }
+        }
+        fixture
+    }
+
     pub fn mixtral() -> Fixture {
         let mut fixture = super::fixture();
         fixture.rotary_split_half = true;
@@ -452,6 +479,15 @@ fn hf_key(gguf: &str) -> String {
 // Per head, GGUF interleaves real/imaginary rows; Transformers stores them in halves.
 // The fixture writes native source rows, not a conversion performed by either importer.
 fn hf_tensors(fixture: &oracle::Fixture, permute: bool, dtype: &'static str) -> Vec<SourceTensor> {
+    hf_tensors_with_keys(fixture, permute, dtype, hf_key)
+}
+
+fn hf_tensors_with_keys(
+    fixture: &oracle::Fixture,
+    permute: bool,
+    dtype: &'static str,
+    key_map: impl Fn(&str) -> String,
+) -> Vec<SourceTensor> {
     fixture
         .wire
         .iter()
@@ -486,7 +522,7 @@ fn hf_tensors(fixture: &oracle::Fixture, permute: bool, dtype: &'static str) -> 
                 other => panic!("unexpected fixture dtype {other}"),
             };
             SourceTensor {
-                name: hf_key(key),
+                name: key_map(key),
                 shape: shape.iter().map(|&x| x as usize).collect(),
                 bytes,
                 dtype,
@@ -2057,6 +2093,77 @@ fn gemma_keeps_original_rms_scales_and_rounds_the_embedding_gain_in_graph() {
             root.path(),
             "incompatible with GemmaForCausalLM causal export",
         );
+    }
+}
+
+#[test]
+fn gemma2_matches_sandwich_norm_alternating_windows_and_independent_caps() {
+    for explicit in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut fixture = oracle::gemma2(explicit);
+        let tensors = hf_tensors_with_keys(&fixture, false, "F32", |key| {
+            let name = hf_key(key);
+            if key.ends_with(".ffn_norm.weight") {
+                name.replace(".post_attention_layernorm.", ".pre_feedforward_layernorm.")
+            } else {
+                name
+            }
+        });
+        for (key, values) in &mut fixture.weights {
+            if key.contains("norm") {
+                for value in values {
+                    *value += 1.;
+                }
+            }
+        }
+        let mut config = config();
+        config["model_type"] = json!("gemma2");
+        config["architectures"] = json!(["Gemma2ForCausalLM"]);
+        config["hidden_act"] = json!("gelu_pytorch_tanh");
+        config["head_dim"] = json!(HEAD);
+        config["sliding_window"] = json!(2);
+        config["cache_implementation"] = json!("hybrid");
+        config["query_pre_attn_scalar"] = json!(25.);
+        config["attn_logit_softcapping"] = json!(fixture.attention_softcap);
+        config["final_logit_softcapping"] = json!(fixture.final_softcap);
+        if explicit {
+            config.as_object_mut().unwrap().remove("hidden_act");
+            config["hidden_activation"] = json!("gelu_pytorch_tanh");
+            config["layer_types"] = json!(["full_attention", "sliding_attention"]);
+        }
+        let windows = write_checkpoint(root.path(), &config, &tensors, explicit);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(
+            &imported,
+            &tensors,
+            &windows,
+            &admission,
+            if explicit { 2 } else { 1 },
+            false,
+        );
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        if explicit {
+            config["final_logit_softcapping"] = json!(0);
+            write_config(root.path(), &config);
+            reject(root.path(), "finite and positive, or null");
+        }
     }
 }
 
