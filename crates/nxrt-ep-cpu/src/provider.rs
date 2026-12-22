@@ -751,7 +751,11 @@ impl ExecutionProvider for CpuExecutionProvider {
         &self,
         graph: &mut nxrt_ir::Graph,
         ctx: &nxrt_ir::graph_rewrite::PassContext,
+        execution_resources: Option<&std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
+        if self.compile_host_regions {
+            return self.prepare_compiled_host_graph(graph, ctx, execution_resources);
+        }
         nxrt_ep_ops::optimize::require_current_opset(graph, self.name())?;
         nxrt_ep_ops::optimize::standard(graph, ctx, self)
     }

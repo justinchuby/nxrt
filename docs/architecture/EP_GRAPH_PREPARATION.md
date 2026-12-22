@@ -247,7 +247,10 @@ fork shares the original worker and allocation context and upgrades the
 region without changing the source graph. Governed execution lends the
 outer executor's prepared resource envelope to the compiled body; binding
 the same initializer sources again preserves that envelope's identity.
-This route is explicit; the default CPU provider does not yet opt in.
+An ordinary Native session can select this provider when it compiles a
+complete Host cover. Incomplete covers or portable export requests decline
+before any source nodes are replaced. The default CPU provider does not
+yet opt in.
 
 For example, implement this method on a concrete Rust EP to use the same
 pipeline as native CPU under both enabled levels.
@@ -257,6 +260,7 @@ fn optimize_graph(
     &self,
     graph: &mut nxrt_ir::Graph,
     ctx: &nxrt_ir::graph_rewrite::PassContext,
+    _execution_resources: Option<&std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
 ) -> nxrt_ir::graph_rewrite::Result<()> {
     nxrt_ep_ops::optimize::require_current_opset(graph, self.name())?;
     nxrt_ep_ops::optimize::standard(graph, ctx, self)
