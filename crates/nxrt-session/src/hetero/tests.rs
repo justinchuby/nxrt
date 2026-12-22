@@ -783,6 +783,63 @@ fn priority_placement_selects_provider_offers_before_querying_fallback() {
 }
 
 #[test]
+fn priority_offers_preserve_earlier_regions_without_closing_a_cycle() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 17);
+    let mut value = |name| graph.create_named_value(name, DataType::Float32, static_shape([4]));
+    let (x, a, b, sum, product) = (
+        value("x"),
+        value("a"),
+        value("b"),
+        value("sum"),
+        value("product"),
+    );
+    graph.add_input(x);
+    graph.add_output(sum);
+    graph.add_output(product);
+    let relu = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![a]));
+    let neg = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![b]));
+    let add = graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(a), Some(b)],
+        vec![sum],
+    ));
+    let mul = graph.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(a), Some(b)],
+        vec![product],
+    ));
+    let providers = vec![accel_slot(0, vec!["Relu", "Add"]), cpu_slot(1)];
+    let limits = OnnxLoadLimits::default();
+    let plan = plan(&graph, &providers, &limits).unwrap();
+    let actual: Vec<_> = plan
+        .partitions
+        .iter()
+        .map(|part| (part.ep, part.nodes.as_slice()))
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            (EpId(1), &[neg][..]),
+            (EpId(0), &[relu, add][..]),
+            (EpId(1), &[mul][..])
+        ],
+    );
+    assert_eq!(plan.partitions[1].inputs, [x, b]);
+    assert_eq!(plan.partitions[1].outputs, [a, sum]);
+    let tensor = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let inputs = [("x", &tensor)];
+    let expected = reference(&graph, &inputs);
+    let actual = execute(&plan, &graph, &weights(), &providers, &inputs, &limits).unwrap();
+    assert_eq!(actual.len(), expected.len());
+    for (actual, expected) in actual.iter().zip(&expected) {
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+    }
+}
+
+#[test]
 fn selected_regions_must_cover_each_source_node_once() {
     let graph = build_chain(&["Relu", "Abs"]);
     let nodes = graph.topological_order().unwrap();

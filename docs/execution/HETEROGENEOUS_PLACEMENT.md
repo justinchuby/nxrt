@@ -46,6 +46,9 @@ errors report the node/domain/opset, provider order, and each provider's decline
 reason. Quantized GEMM prefill is no longer a forced CPU case: implemented CUDA
 prefill kernels remain on CUDA, and CPU receives only nodes that the selected
 accelerator provider genuinely declines.
+The native priority adapter keeps already selected regions intact when forming
+later leaf-backed offers. It leaves later regions split if grouping them would
+create a cycle in the selected execution graph.
 
 ### Supported graph subset
 

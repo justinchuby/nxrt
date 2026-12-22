@@ -1625,21 +1625,54 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
     }
 
     /// Adapt native leaf support into closed source offers for the existing
-    /// mixed executor. Only inspect nodes still available to this provider.
-    /// Graph-backed claims use a different execution path and are not included.
-    pub fn offer_native_leaf_regions(
+    /// mixed executor. Keep previously selected regions indivisible and inspect
+    /// only uncovered nodes. Graph-backed claims are not included.
+    pub fn offer_native_leaf_regions<'regions>(
         &self,
         ep: &dyn ExecutionProvider,
-        mut available: impl FnMut(&Node) -> bool,
+        retained: impl IntoIterator<Item = &'regions [NodeId]>,
         mut host_owned: impl FnMut(&Node) -> bool,
         mut decline: impl FnMut(NodeId, std::borrow::Cow<'static, str>),
     ) -> Result<NativeLeafRegionOffers> {
         let total = self.view.nodes().len();
+        let invalid = |reason: &str| {
+            EpError::KernelFailed(format!(
+                "cannot discover native region offers for '{}': retained regions {reason}; select disjoint schedulable regions on the current source graph",
+                ep.name(),
+            ))
+        };
+        let mut covered = None;
+        let mut retained_groups = None;
+        for region in retained {
+            let covered = covered.get_or_insert_with(|| vec![false; total]);
+            let (first, rest) = region
+                .split_first()
+                .ok_or_else(|| invalid("include an empty claim"))?;
+            let mut include = |id| {
+                let index = self
+                    .view
+                    .node_index(id)
+                    .ok_or_else(|| invalid("name an absent source node"))?
+                    .as_usize();
+                if std::mem::replace(&mut covered[index], true) {
+                    return Err(invalid("overlap"));
+                }
+                Ok(index)
+            };
+            let first = include(*first)?;
+            for &id in rest {
+                let partitions = retained_groups.get_or_insert_with(|| UnionFind::new(total));
+                partitions.union(first, include(id)?);
+            }
+        }
         let mut admitted = vec![false; total];
         let mut count = 0;
         for index in self.view.nodes() {
             let node = self.view.node(index);
-            if !available(node) {
+            if covered
+                .as_ref()
+                .is_some_and(|covered| covered[index.as_usize()])
+            {
                 continue;
             }
             if !host_owned(node)
@@ -1655,7 +1688,15 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         if count == total {
             return Ok(NativeLeafRegionOffers::WholeGraph);
         }
-        let offers = self.partition_selected_nodes(|node| admitted[node.as_usize()]);
+        let offers = if count == 0 {
+            Vec::new()
+        } else if let Some(partitions) = retained_groups {
+            let dag = CondensedDag::from_partitions(self.view, partitions)
+                .ok_or_else(|| invalid("form a cyclic partition graph"))?;
+            self.group_claimed_nodes_with_dag(&admitted, dag)
+        } else {
+            self.group_claimed_nodes(&admitted, UnionFind::new(total))
+        };
         let covered = offers
             .iter()
             .map(|offer| offer.node_ids.len())
