@@ -226,8 +226,11 @@ it. Every other EP converts privately and needs no hook for correctness: a
 per-node EP routes each node through `nxrt_ep_ops::current_node::route`, and an
 EP that compiles claimed regions converts a private copy inside `claim_graph`,
 `admits_whole_partition` or `compile_claimed_partition` with
-`nxrt_ep_ops::optimize::current_opset`. The optional `onnx-passes` feature in `nxrt-ep-ops` supplies the
-shared native helpers.
+`nxrt_ep_ops::optimize::current_opset`. It checks inferred facts on the
+converted topology for concrete conflicts with the source ports, even if a
+symbolic refinement prevents publishing those facts under the existing port
+contract. Each provider applies its own admission checks. The optional
+`onnx-passes` feature in `nxrt-ep-ops` supplies the shared native helpers.
 
 CPU plugin factories created for a foreign host leave Native's persistent
 decode-pool default alone. Their unscoped kernels do not use that pool unless
