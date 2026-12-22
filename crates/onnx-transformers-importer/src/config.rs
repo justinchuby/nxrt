@@ -12,6 +12,7 @@ pub(crate) enum Architecture {
     Olmo2,
     Qwen2,
     Qwen3,
+    Qwen3Moe,
 }
 
 impl Architecture {
@@ -25,6 +26,7 @@ impl Architecture {
             "olmo2" => Some(Self::Olmo2),
             "qwen2" => Some(Self::Qwen2),
             "qwen3" => Some(Self::Qwen3),
+            "qwen3_moe" => Some(Self::Qwen3Moe),
             _ => None,
         }
     }
@@ -39,6 +41,7 @@ impl Architecture {
             Self::Olmo2 => "Olmo2ForCausalLM",
             Self::Qwen2 => "Qwen2ForCausalLM",
             Self::Qwen3 => "Qwen3ForCausalLM",
+            Self::Qwen3Moe => "Qwen3MoeForCausalLM",
         }
     }
 }
@@ -76,7 +79,12 @@ pub(crate) struct Config {
     logits_scaling: Option<f32>,
     attention_multiplier: Option<f32>,
     num_local_experts: Option<usize>,
+    num_experts: Option<usize>,
     num_experts_per_tok: Option<usize>,
+    moe_intermediate_size: Option<usize>,
+    decoder_sparse_step: Option<usize>,
+    mlp_only_layers: Option<Vec<usize>>,
+    norm_topk_prob: Option<bool>,
     output_router_logits: Option<bool>,
     router_aux_loss_coef: Option<f32>,
     router_jitter_noise: Option<f32>,
@@ -131,7 +139,7 @@ pub(crate) struct Geometry {
     pub mlp_bias: bool,
     pub layer_windows: Vec<Option<usize>>,
     pub gains: Gains,
-    pub experts: Option<Experts>,
+    pub layer_experts: Vec<Option<Experts>>,
 }
 
 pub(crate) enum QkNorm {
@@ -146,9 +154,12 @@ pub(crate) enum Normalization {
     PreLayerWithoutAffine,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Experts {
     pub count: usize,
     pub selected: usize,
+    pub intermediate: usize,
+    pub renormalize: bool,
 }
 
 pub(crate) struct Gains {
@@ -159,30 +170,98 @@ pub(crate) struct Gains {
 }
 
 impl Config {
-    fn experts(&self, architecture: Architecture) -> Result<Option<Experts>> {
-        if !matches!(architecture, Architecture::Mixtral) {
-            ensure!(
-                self.num_local_experts.is_none()
-                    && self.num_experts_per_tok.is_none()
-                    && self.output_router_logits.is_none()
-                    && self.router_aux_loss_coef.is_none()
-                    && self.router_jitter_noise.is_none(),
-                "expert/router fields are unsupported for {}; restore a dense config without expert settings",
-                architecture.class()
-            );
-            return Ok(None);
-        }
+    fn layer_experts(&self, architecture: Architecture) -> Result<Vec<Option<Experts>>> {
+        let class = architecture.class();
+        let qwen_fields = self.num_experts.is_some()
+            || self.moe_intermediate_size.is_some()
+            || self.decoder_sparse_step.is_some()
+            || self.mlp_only_layers.is_some()
+            || self.norm_topk_prob.is_some();
+        let mixtral_fields = self.num_local_experts.is_some() || self.router_jitter_noise.is_some();
+        let mut schedule = vec![None; self.num_hidden_layers];
+        let (expert_field, count, selected, intermediate, renormalize, step, dense_layers) =
+            match architecture {
+                Architecture::Mixtral => {
+                    ensure!(
+                        !qwen_fields,
+                        "Qwen expert fields are unsupported for {class}; restore num_local_experts and the original Mixtral routing config"
+                    );
+                    (
+                        "num_local_experts",
+                        self.num_local_experts.unwrap_or(8),
+                        self.num_experts_per_tok.unwrap_or(2),
+                        self.intermediate_size,
+                        true,
+                        1,
+                        &[][..],
+                    )
+                }
+                Architecture::Qwen3Moe => {
+                    ensure!(
+                        !mixtral_fields,
+                        "Mixtral expert fields are unsupported for {class}; restore num_experts and the original Qwen3 MoE routing config"
+                    );
+                    (
+                        "num_experts",
+                        self.num_experts.unwrap_or(128),
+                        self.num_experts_per_tok.unwrap_or(8),
+                        self.moe_intermediate_size.unwrap_or(768),
+                        self.norm_topk_prob.unwrap_or(false),
+                        self.decoder_sparse_step.unwrap_or(1),
+                        self.mlp_only_layers.as_deref().unwrap_or(&[]),
+                    )
+                }
+                _ => {
+                    ensure!(
+                        !qwen_fields
+                            && !mixtral_fields
+                            && self.num_experts_per_tok.is_none()
+                            && self.output_router_logits.is_none()
+                            && self.router_aux_loss_coef.is_none(),
+                        "expert/router fields are unsupported for {class}; restore a dense config without expert settings"
+                    );
+                    return Ok(schedule);
+                }
+            };
         ensure!(
             !self.output_router_logits.unwrap_or(false),
-            "output_router_logits=true is unsupported for the Mixtral inference signature; request logits and KV only"
+            "output_router_logits=true is unsupported for the {class} inference signature; request logits and KV only"
         );
-        let count = self.num_local_experts.unwrap_or(8);
-        let selected = self.num_experts_per_tok.unwrap_or(2);
+        ensure!(
+            step > 0,
+            "decoder_sparse_step=0 is invalid for {class}; declare a positive interval"
+        );
+        let mut dense = vec![false; self.num_hidden_layers];
+        for &index in dense_layers {
+            ensure!(
+                index < dense.len() && !dense[index],
+                "mlp_only_layers contains invalid or repeated layer {index} for {class}; declare each dense layer once within num_hidden_layers"
+            );
+            dense[index] = true;
+        }
+        if count == 0 && matches!(architecture, Architecture::Qwen3Moe) {
+            return Ok(schedule);
+        }
         ensure!(
             selected > 0 && selected <= count && i64::try_from(count).is_ok(),
-            "Mixtral num_experts_per_tok={selected} must be positive and at most num_local_experts={count}; restore the original router geometry"
+            "{class} num_experts_per_tok={selected} must be positive and at most {expert_field}={count}; restore the original router geometry"
         );
-        Ok(Some(Experts { count, selected }))
+        ensure!(
+            intermediate > 0,
+            "{class} expert intermediate width must be positive; restore the original expert projection geometry"
+        );
+        let experts = Some(Experts {
+            count,
+            selected,
+            intermediate,
+            renormalize,
+        });
+        for (index, slot) in schedule.iter_mut().enumerate() {
+            if !dense[index] && (index + 1).is_multiple_of(step) {
+                *slot = experts;
+            }
+        }
+        Ok(schedule)
     }
 
     fn gains(&self, architecture: Architecture) -> Result<Gains> {
@@ -261,6 +340,21 @@ impl Config {
                     configured_window
                 };
                 Ok(vec![width.map(window).transpose()?; self.num_hidden_layers])
+            }
+            Architecture::Qwen3Moe => {
+                ensure!(
+                    self.layer_types.is_none(),
+                    "layer_types is unsupported for {class}; use the original global Qwen3 MoE attention config"
+                );
+                let width = if self.use_sliding_window.unwrap_or(false) {
+                    self.sliding_window
+                        .unwrap_or(Some(4096))
+                        .map(window)
+                        .transpose()?
+                } else {
+                    None
+                };
+                Ok(vec![width; self.num_hidden_layers])
             }
             Architecture::Qwen2 | Architecture::Qwen3 => {
                 let enabled = self.use_sliding_window.unwrap_or(false);
@@ -346,6 +440,7 @@ impl Config {
                 );
                 (all_attention_bias, all_attention_bias, QkNorm::PerHead)
             }
+            Architecture::Qwen3Moe => (all_attention_bias, all_attention_bias, QkNorm::PerHead),
         };
         ensure!(
             !self.mlp_bias || matches!(architecture, Architecture::Granite),
@@ -414,6 +509,7 @@ impl Config {
         );
         let kv_heads = self.num_key_value_heads.unwrap_or(match architecture {
             Architecture::Mistral | Architecture::Mixtral => 8,
+            Architecture::Qwen3Moe => 4,
             _ => self.num_attention_heads,
         });
         ensure!(
@@ -478,7 +574,7 @@ impl Config {
             mlp_bias: self.mlp_bias,
             layer_windows: self.layer_windows(architecture)?,
             gains: self.gains(architecture)?,
-            experts: self.experts(architecture)?,
+            layer_experts: self.layer_experts(architecture)?,
         })
     }
 

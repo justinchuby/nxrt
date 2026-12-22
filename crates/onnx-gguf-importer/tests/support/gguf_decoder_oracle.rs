@@ -84,6 +84,8 @@ pub struct Fixture {
     pub full_qk_per_head_control: bool,
     /// Independent routed FFN oracle: (declared experts, selected experts).
     pub routed_experts: Option<(usize, usize)>,
+    pub routed_layers: Option<Vec<usize>>,
+    pub renormalize_routed_weights: bool,
     pub weights: BTreeMap<String, Vec<f32>>,
     pub wire: Vec<wire::Tensor>,
 }
@@ -129,6 +131,8 @@ impl Fixture {
             full_qk_norm: false,
             full_qk_per_head_control: false,
             routed_experts: None,
+            routed_layers: None,
+            renormalize_routed_weights: true,
             weights: BTreeMap::new(),
             wire: vec![],
         };
@@ -205,11 +209,14 @@ impl Fixture {
                 .then(a.cmp(&b))
         });
         ids.truncate(selected);
-        let divisor = ids
-            .iter()
-            .map(|&i| probabilities[i])
-            .sum::<f32>()
-            .max(6.103_515_6e-5);
+        let divisor = if self.renormalize_routed_weights {
+            ids.iter()
+                .map(|&i| probabilities[i])
+                .sum::<f32>()
+                .max(6.103_515_6e-5)
+        } else {
+            1.
+        };
         let gates = &self.weights[&format!("{stem}.ffn_gate_exps.weight")];
         let ups = &self.weights[&format!("{stem}.ffn_up_exps.weight")];
         let downs = &self.weights[&format!("{stem}.ffn_down_exps.weight")];
@@ -525,7 +532,10 @@ impl Fixture {
                         }
                     }
                 };
-                let down = if let Some((experts, selected)) = self.routed_experts {
+                let routed = self
+                    .routed_experts
+                    .filter(|_| self.routed_layers.as_ref().is_none_or(|layers| layers.contains(&layer)));
+                let down = if let Some((experts, selected)) = routed {
                     self.routed_ffn(&n, &stem, experts, selected)
                 } else if self.plain_mlp {
                     let up = self.linear(
