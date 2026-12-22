@@ -1,4 +1,6 @@
+mod absolute;
 pub(crate) mod bert;
+pub(crate) mod distilbert;
 
 use crate::{
     CONFIG, ImportOptions, open_checkpoint_weights, read_checkpoint_metadata, registry, resolver,
@@ -18,8 +20,8 @@ pub struct ImportedEncoderCheckpoint {
 }
 
 /// Build a batch-one feature encoder, without a classifier, pooler, or language-model head.
-/// The request supplies `input_ids`, `attention_mask`, and `token_type_ids`; position IDs
-/// follow sequence order. The returned graph and store retain original SafeTensors mappings.
+/// The request supplies `input_ids`, `attention_mask`, and `token_type_ids` when used by the
+/// model. Position IDs follow sequence order. The graph and store retain original SafeTensors mappings.
 pub fn import_encoder_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,

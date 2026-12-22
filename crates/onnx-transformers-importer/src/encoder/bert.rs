@@ -1,18 +1,12 @@
-use super::PreparedEncoder;
-use crate::{Roles, config::declared_dtype};
+use super::{
+    PreparedEncoder,
+    absolute::{AbsoluteEncoder, LayerRoles, omit, qualified},
+};
+use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
 use nxrt_loader::AdmittedSafeTensors;
-use nxrt_mobius::{
-    models::{
-        dense::{NormalizationKind, QkvWeights},
-        encoder::{
-            EncoderDefinition, EncoderFfn, EncoderHead, EncoderLayerDefinition,
-            EncoderNormPlacement, EncoderPooling, EncoderPosEncoding, EncoderQkNorm, NormSpec,
-        },
-    },
-    nn::Activation,
-};
+use nxrt_mobius::{models::encoder::EncoderDefinition, nn::Activation};
 use serde::{Deserialize, de::IgnoredAny};
 
 #[derive(Deserialize)]
@@ -130,127 +124,61 @@ fn definition(
     masked_lm: bool,
     set: &AdmittedSafeTensors,
 ) -> Result<EncoderDefinition> {
-    const WORDS: &str = "embeddings.word_embeddings.weight";
-    const PREFIXED_WORDS: &str = "bert.embeddings.word_embeddings.weight";
-    let bare = set.tensors().any(|(name, _)| name == WORDS);
-    let prefixed = set.tensors().any(|(name, _)| name == PREFIXED_WORDS);
-    ensure!(
-        bare != prefixed,
-        "BERT requires exactly one original embedding key ({WORDS} or {PREFIXED_WORDS}); restore a single encoder namespace"
-    );
-    let prefix = if prefixed { "bert." } else { "" };
-    let key = |role: &str| format!("{prefix}{role}");
-    let mut roles = Roles::new(set, &key(WORDS), dtype)?;
     let hidden = config.hidden_size;
-    let heads = config.num_attention_heads;
-    let head_width = hidden / heads;
-    let intermediate = config.intermediate_size;
-    let embedding = roles.take(&key(WORDS), &[config.vocab_size, hidden])?;
-    let token_types = roles.take(
-        &key("embeddings.token_type_embeddings.weight"),
-        &[config.type_vocab_size, hidden],
-    )?;
-    let position = roles.take(
-        &key("embeddings.position_embeddings.weight"),
-        &[config.max_position_embeddings, hidden],
-    )?;
-    let norm = |roles: &mut Roles<'_>, path: &str| -> Result<NormSpec> {
-        Ok(NormSpec {
-            kind: NormalizationKind::Layer,
-            weight: roles.take(&format!("{path}.weight"), &[hidden])?,
-            bias: Some(roles.take(&format!("{path}.bias"), &[hidden])?),
-            epsilon: config.layer_norm_eps,
-        })
-    };
-    let embedding_norm = norm(&mut roles, &key("embeddings.LayerNorm"))?;
-    let mut layers = Vec::with_capacity(config.num_hidden_layers);
-    for index in 0..config.num_hidden_layers {
-        let path = |role: &str| key(&format!("encoder.layer.{index}.{role}"));
-        layers.push(EncoderLayerDefinition {
-            heads,
-            kv_heads: heads,
-            head_width,
-            attention_scale: (head_width as f32).sqrt().recip(),
-            qkv: QkvWeights::Separate {
-                query: roles.linear(&path("attention.self.query"), hidden, hidden, true)?,
-                key: roles.linear(&path("attention.self.key"), hidden, hidden, true)?,
-                value: roles.linear(&path("attention.self.value"), hidden, hidden, true)?,
-            },
-            qk_norm: EncoderQkNorm::None,
-            attn_out: roles.linear(&path("attention.output.dense"), hidden, hidden, true)?,
-            positional: EncoderPosEncoding::None,
-            symmetric_window: None,
-            attn_norm: None,
-            attn_post_norm: Some(norm(&mut roles, &path("attention.output.LayerNorm"))?),
-            attn_norm_2: None,
-            ffn_norm: None,
-            ffn_post_norm: Some(norm(&mut roles, &path("output.LayerNorm"))?),
-            ffn_pre_dwconv: None,
-            ffn: EncoderFfn::Plain {
-                up: roles.linear(&path("intermediate.dense"), intermediate, hidden, true)?,
-                down: roles.linear(&path("output.dense"), hidden, intermediate, true)?,
-                activation,
-            },
-            per_layer_embed: None,
-        });
-    }
-
-    // Feature extraction deliberately omits only the task head declared by the checkpoint.
-    let discard = |roles: &mut Roles<'_>, name: &str, shape: &[usize]| -> Result<()> {
-        if roles.source.contains_key(name) {
-            let name = roles.take(name, shape)?;
-            roles.bindings.remove(&name);
-        }
-        Ok(())
-    };
-    if masked_lm {
-        for (name, shape) in [
-            (
-                "cls.predictions.transform.dense.weight",
-                &[hidden, hidden][..],
-            ),
-            ("cls.predictions.transform.dense.bias", &[hidden][..]),
-            ("cls.predictions.transform.LayerNorm.weight", &[hidden][..]),
-            ("cls.predictions.transform.LayerNorm.bias", &[hidden][..]),
-            (
-                "cls.predictions.decoder.weight",
-                &[config.vocab_size, hidden][..],
-            ),
-            ("cls.predictions.decoder.bias", &[config.vocab_size][..]),
-            ("cls.predictions.bias", &[config.vocab_size][..]),
-        ] {
-            discard(&mut roles, name, shape)?;
-        }
-    } else {
-        discard(&mut roles, &key("pooler.dense.weight"), &[hidden, hidden])?;
-        discard(&mut roles, &key("pooler.dense.bias"), &[hidden])?;
-    }
-    if let Some(name) = roles.source.keys().next() {
-        anyhow::bail!(
-            "unexpected BERT tensor {name:?}; restore the exact declared encoder and recognized task head"
-        );
-    }
-    Ok(EncoderDefinition {
-        arch: "bert".into(),
+    AbsoluteEncoder {
+        namespace: "bert",
         hidden,
-        context: config.max_position_embeddings,
-        input_vocab: config.vocab_size,
-        embedding,
-        embedding_scale: 1.,
-        token_embd_proj: None,
-        token_types: Some(token_types),
-        position_embedding: Some(position),
-        embedding_norm: Some(embedding_norm),
-        norm_placement: EncoderNormPlacement::PostNorm,
-        per_layer_input: None,
-        layers,
-        final_norm: None,
-        head: EncoderHead::HiddenStates {
-            projections: Vec::new(),
-            output_dim: hidden,
+        intermediate: config.intermediate_size,
+        layers: config.num_hidden_layers,
+        heads: config.num_attention_heads,
+        vocab: config.vocab_size,
+        positions: config.max_position_embeddings,
+        token_types: Some(config.type_vocab_size),
+        epsilon: config.layer_norm_eps,
+        activation,
+    }
+    .definition(
+        set,
+        dtype,
+        &LayerRoles {
+            root: "encoder.layer",
+            query: "attention.self.query",
+            key: "attention.self.key",
+            value: "attention.self.value",
+            attention_output: "attention.output.dense",
+            attention_norm: "attention.output.LayerNorm",
+            ffn_up: "intermediate.dense",
+            ffn_down: "output.dense",
+            ffn_norm: "output.LayerNorm",
         },
-        pooling: EncoderPooling::None,
-        t5_decoder: None,
-        tensors: roles.bindings,
-    })
+        |roles, prefix| {
+            if masked_lm {
+                for (name, shape) in [
+                    (
+                        "cls.predictions.transform.dense.weight",
+                        &[hidden, hidden][..],
+                    ),
+                    ("cls.predictions.transform.dense.bias", &[hidden][..]),
+                    ("cls.predictions.transform.LayerNorm.weight", &[hidden][..]),
+                    ("cls.predictions.transform.LayerNorm.bias", &[hidden][..]),
+                    (
+                        "cls.predictions.decoder.weight",
+                        &[config.vocab_size, hidden][..],
+                    ),
+                    ("cls.predictions.decoder.bias", &[config.vocab_size][..]),
+                    ("cls.predictions.bias", &[config.vocab_size][..]),
+                ] {
+                    omit(roles, name, shape)?;
+                }
+            } else {
+                omit(
+                    roles,
+                    &qualified(prefix, "pooler.dense.weight"),
+                    &[hidden, hidden],
+                )?;
+                omit(roles, &qualified(prefix, "pooler.dense.bias"), &[hidden])?;
+            }
+            Ok(())
+        },
+    )
 }

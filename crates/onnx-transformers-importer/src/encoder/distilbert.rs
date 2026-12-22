@@ -1,0 +1,140 @@
+use super::{
+    PreparedEncoder,
+    absolute::{AbsoluteEncoder, LayerRoles, omit},
+};
+use crate::config::declared_dtype;
+use anyhow::{Context, Result, ensure};
+use nxrt_mobius::nn::Activation;
+use serde::{Deserialize, de::IgnoredAny};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DistilBertConfig {
+    #[serde(rename = "model_type")]
+    _model_type: String,
+    architectures: Option<Vec<String>>,
+    dim: usize,
+    hidden_dim: usize,
+    n_layers: usize,
+    n_heads: usize,
+    vocab_size: usize,
+    max_position_embeddings: usize,
+    activation: String,
+    dtype: Option<String>,
+    torch_dtype: Option<String>,
+    #[serde(rename = "_name_or_path")]
+    _name_or_path: Option<IgnoredAny>,
+    #[serde(rename = "attention_dropout")]
+    _attention_dropout: Option<IgnoredAny>,
+    #[serde(rename = "dropout")]
+    _dropout: Option<IgnoredAny>,
+    #[serde(rename = "initializer_range")]
+    _initializer_range: Option<IgnoredAny>,
+    #[serde(rename = "pad_token_id")]
+    _pad_token_id: Option<IgnoredAny>,
+    #[serde(rename = "qa_dropout")]
+    _qa_dropout: Option<IgnoredAny>,
+    #[serde(rename = "seq_classif_dropout")]
+    _seq_classif_dropout: Option<IgnoredAny>,
+    // This affects initialization, not the table used in forward.
+    #[serde(rename = "sinusoidal_pos_embds")]
+    _sinusoidal_pos_embds: Option<bool>,
+    #[serde(rename = "tie_weights_")]
+    _tie_weights_legacy: Option<IgnoredAny>,
+    #[serde(rename = "tie_word_embeddings")]
+    _tie_word_embeddings: Option<IgnoredAny>,
+    #[serde(rename = "transformers_version")]
+    _transformers_version: Option<IgnoredAny>,
+}
+
+pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedEncoder> {
+    let config: DistilBertConfig = serde_json::from_slice(bytes)
+        .context("read DistilBERT config.json; supply the original data-only encoder config")?;
+    let masked_lm = match config.architectures.as_deref() {
+        None => false,
+        Some([class]) if class == "DistilBertModel" => false,
+        Some([class]) if class == "DistilBertForMaskedLM" => true,
+        unsupported => anyhow::bail!(
+            "DistilBERT architectures {unsupported:?} are unsupported for feature extraction; supply DistilBertModel or DistilBertForMaskedLM"
+        ),
+    };
+    let activation = match config.activation.as_str() {
+        "gelu" => Activation::GeluErf,
+        "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
+        "relu" => Activation::Relu,
+        value => anyhow::bail!(
+            "activation={value:?} is unsupported for DistilBERT; supply the original GELU or ReLU activation"
+        ),
+    };
+    for (field, value) in [
+        ("dim", config.dim),
+        ("hidden_dim", config.hidden_dim),
+        ("n_layers", config.n_layers),
+        ("n_heads", config.n_heads),
+        ("vocab_size", config.vocab_size),
+        ("max_position_embeddings", config.max_position_embeddings),
+    ] {
+        ensure!(
+            value > 0 && i64::try_from(value).is_ok(),
+            "DistilBERT {field}={value} must be positive and fit ONNX Int64; restore the original dimensions"
+        );
+    }
+    ensure!(
+        config.n_layers <= 512,
+        "DistilBERT n_layers={} exceeds the 512-layer import limit",
+        config.n_layers
+    );
+    ensure!(
+        config.dim.is_multiple_of(config.n_heads),
+        "DistilBERT dim={} must divide evenly across n_heads={}; restore the original head geometry",
+        config.dim,
+        config.n_heads
+    );
+    let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
+    Ok(Box::new(move |source| {
+        let hidden = config.dim;
+        let vocab = config.vocab_size;
+        AbsoluteEncoder {
+            namespace: "distilbert",
+            hidden,
+            intermediate: config.hidden_dim,
+            layers: config.n_layers,
+            heads: config.n_heads,
+            vocab,
+            positions: config.max_position_embeddings,
+            token_types: None,
+            epsilon: 1e-12,
+            activation,
+        }
+        .definition(
+            source,
+            dtype,
+            &LayerRoles {
+                root: "transformer.layer",
+                query: "attention.q_lin",
+                key: "attention.k_lin",
+                value: "attention.v_lin",
+                attention_output: "attention.out_lin",
+                attention_norm: "sa_layer_norm",
+                ffn_up: "ffn.lin1",
+                ffn_down: "ffn.lin2",
+                ffn_norm: "output_layer_norm",
+            },
+            |roles, _| {
+                if masked_lm {
+                    for (name, shape) in [
+                        ("vocab_transform.weight", &[hidden, hidden][..]),
+                        ("vocab_transform.bias", &[hidden][..]),
+                        ("vocab_layer_norm.weight", &[hidden][..]),
+                        ("vocab_layer_norm.bias", &[hidden][..]),
+                        ("vocab_projector.weight", &[vocab, hidden][..]),
+                        ("vocab_projector.bias", &[vocab][..]),
+                    ] {
+                        omit(roles, name, shape)?;
+                    }
+                }
+                Ok(())
+            },
+        )
+    }))
+}

@@ -111,6 +111,40 @@ fn weights() -> Weights {
 }
 
 fn write_checkpoint(root: &Path, weights: &Weights, masked_lm: bool, config: &Value) {
+    let extra: &[(&str, &[usize], &[f32])] = if masked_lm {
+        &[("cls.predictions.bias", &[VOCAB], &[0.; VOCAB])]
+    } else {
+        &[
+            ("pooler.dense.bias", &[HIDDEN], &[0.; HIDDEN]),
+            (
+                "pooler.dense.weight",
+                &[HIDDEN, HIDDEN],
+                &[0.; HIDDEN * HIDDEN],
+            ),
+        ]
+    };
+    write_mapped_checkpoint(
+        root,
+        weights,
+        config,
+        |key| {
+            Some(if masked_lm {
+                format!("bert.{key}")
+            } else {
+                key.to_owned()
+            })
+        },
+        extra,
+    );
+}
+
+fn write_mapped_checkpoint(
+    root: &Path,
+    weights: &Weights,
+    config: &Value,
+    source_name: impl Fn(&str) -> Option<String>,
+    extra: &[(&str, &[usize], &[f32])],
+) {
     fs::write(
         root.join("config.json"),
         serde_json::to_vec(config).unwrap(),
@@ -127,22 +161,12 @@ fn write_checkpoint(root: &Path, weights: &Weights, masked_lm: bool, config: &Va
         );
     };
     for (key, tensor) in weights {
-        let key = if masked_lm {
-            format!("bert.{key}")
-        } else {
-            key.clone()
-        };
-        append(key, &tensor.shape, &tensor.values);
+        if let Some(key) = source_name(key) {
+            append(key, &tensor.shape, &tensor.values);
+        }
     }
-    if masked_lm {
-        append("cls.predictions.bias".into(), &[VOCAB], &[0.; VOCAB]);
-    } else {
-        append("pooler.dense.bias".into(), &[HIDDEN], &[0.; HIDDEN]);
-        append(
-            "pooler.dense.weight".into(),
-            &[HIDDEN, HIDDEN],
-            &[0.; HIDDEN * HIDDEN],
-        );
+    for (name, shape, values) in extra {
+        append((*name).into(), shape, values);
     }
     let mut header = serde_json::to_vec(&header).unwrap();
     header.resize(header.len().next_multiple_of(8), b' ');
@@ -166,14 +190,14 @@ fn add(left: &[f32], right: &[f32]) -> Vec<f32> {
     left.iter().zip(right).map(|(a, b)| a + b).collect()
 }
 
-fn norm(weights: &Weights, name: &str, x: &[f32]) -> Vec<f32> {
+fn norm(weights: &Weights, name: &str, x: &[f32], epsilon: f32) -> Vec<f32> {
     let mean = x.iter().sum::<f32>() / x.len() as f32;
     let variance = x.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / x.len() as f32;
     let scale = &weights[&format!("{name}.weight")].values;
     let bias = &weights[&format!("{name}.bias")].values;
     x.iter()
         .enumerate()
-        .map(|(i, x)| scale[i] * ((x - mean) / (variance + EPSILON).sqrt()) + bias[i])
+        .map(|(i, x)| scale[i] * ((x - mean) / (variance + epsilon).sqrt()) + bias[i])
         .collect()
 }
 
@@ -187,20 +211,33 @@ fn linear(weights: &Weights, name: &str, x: &[f32]) -> Vec<f32> {
 }
 
 fn reference(weights: &Weights, ids: &[i64], types: &[i64], keep: &[i64]) -> Vec<f32> {
+    reference_encoder(weights, ids, Some(types), keep, EPSILON, |s| {
+        0.5 * s * (1. + ((2. / std::f32::consts::PI).sqrt() * (s + 0.044715 * s.powi(3))).tanh())
+    })
+}
+
+fn reference_encoder(
+    weights: &Weights,
+    ids: &[i64],
+    types: Option<&[i64]>,
+    keep: &[i64],
+    epsilon: f32,
+    activation: impl Fn(f32) -> f32,
+) -> Vec<f32> {
     let row = |table: &str, row: usize| &weights[table].values[row * HIDDEN..(row + 1) * HIDDEN];
     let mut state: Vec<_> = ids
         .iter()
-        .zip(types)
         .enumerate()
-        .map(|(i, (&token, &segment))| {
+        .map(|(i, &token)| {
             let word = row("embeddings.word_embeddings.weight", token as usize);
-            let segment = row("embeddings.token_type_embeddings.weight", segment as usize);
             let position = row("embeddings.position_embeddings.weight", i);
-            norm(
-                weights,
-                "embeddings.LayerNorm",
-                &add(&add(word, segment), position),
-            )
+            let embedding = if let Some(types) = types {
+                let segment = row("embeddings.token_type_embeddings.weight", types[i] as usize);
+                add(&add(word, segment), position)
+            } else {
+                add(word, position)
+            };
+            norm(weights, "embeddings.LayerNorm", &embedding, epsilon)
         })
         .collect();
     for layer in 0..LAYERS {
@@ -254,6 +291,7 @@ fn reference(weights: &Weights, ids: &[i64], types: &[i64], keep: &[i64]) -> Vec
                     weights,
                     &role("attention.output.LayerNorm"),
                     &add(&state[token], &branch),
+                    epsilon,
                 )
             })
             .collect();
@@ -262,19 +300,162 @@ fn reference(weights: &Weights, ids: &[i64], types: &[i64], keep: &[i64]) -> Vec
             .map(|x| {
                 let mut hidden = linear(weights, &role("intermediate.dense"), x);
                 for value in &mut hidden {
-                    let s = *value;
-                    *value = 0.5
-                        * s
-                        * (1.
-                            + ((2. / std::f32::consts::PI).sqrt() * (s + 0.044715 * s.powi(3)))
-                                .tanh());
+                    *value = activation(*value);
                 }
                 let branch = linear(weights, &role("output.dense"), &hidden);
-                norm(weights, &role("output.LayerNorm"), &add(x, &branch))
+                norm(
+                    weights,
+                    &role("output.LayerNorm"),
+                    &add(x, &branch),
+                    epsilon,
+                )
             })
             .collect();
     }
     state.into_iter().flatten().collect()
+}
+
+fn distilbert_weight_key(key: &str) -> Option<String> {
+    if key.starts_with("embeddings.token_type_embeddings.") {
+        return None;
+    }
+    let name = key
+        .replace("encoder.layer.", "transformer.layer.")
+        .replace(".attention.self.query.", ".attention.q_lin.")
+        .replace(".attention.self.key.", ".attention.k_lin.")
+        .replace(".attention.self.value.", ".attention.v_lin.")
+        .replace(".attention.output.dense.", ".attention.out_lin.")
+        .replace(".intermediate.dense.", ".ffn.lin1.");
+    if let Some(stem) = name.strip_suffix(".attention.output.LayerNorm.weight") {
+        return Some(format!("{stem}.sa_layer_norm.weight"));
+    }
+    if let Some(stem) = name.strip_suffix(".attention.output.LayerNorm.bias") {
+        return Some(format!("{stem}.sa_layer_norm.bias"));
+    }
+    Some(
+        name.replace(".output.LayerNorm.", ".output_layer_norm.")
+            .replace(".output.dense.", ".ffn.lin2."),
+    )
+}
+
+#[test]
+fn distilbert_extracts_masked_hidden_states_without_segment_inputs() {
+    fn gelu_exact(value: f32) -> f32 {
+        let z = f64::from(value) * std::f64::consts::FRAC_1_SQRT_2;
+        let step = z / 64.;
+        let interior: f64 = (1..64)
+            .map(|i| {
+                let x = f64::from(i) * step;
+                (if i % 2 == 0 { 2. } else { 4. }) * (-x * x).exp()
+            })
+            .sum();
+        let erf = (2. / std::f64::consts::PI.sqrt()) * step * (1. + interior + (-z * z).exp()) / 3.;
+        (0.5 * f64::from(value) * (1. + erf)) as f32
+    }
+    let root = tempfile::tempdir().unwrap();
+    let weights = weights();
+    let config = json!({
+        "model_type":"distilbert","architectures":["DistilBertForMaskedLM"],
+        "dim":HIDDEN, "hidden_dim":INTERMEDIATE, "n_layers":LAYERS, "n_heads":HEADS,
+        "vocab_size":VOCAB, "max_position_embeddings":POSITIONS, "activation":"gelu",
+        "sinusoidal_pos_embds":true, "torch_dtype":"float32"
+    });
+    write_mapped_checkpoint(
+        root.path(),
+        &weights,
+        &config,
+        |key| distilbert_weight_key(key).map(|name| format!("distilbert.{name}")),
+        &[("vocab_projector.bias", &[VOCAB], &[0.; VOCAB])],
+    );
+    let imported =
+        import_encoder_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+            .unwrap_or_else(|error| panic!("{error:#}"));
+    let graph = imported.model.graph;
+    assert_eq!(graph.opset_import(""), Some(29));
+    assert!(
+        graph
+            .nodes()
+            .iter()
+            .all(|(_, node)| node.is_default_domain())
+    );
+    assert!(
+        imported
+            .weights
+            .named_initializer("vocab_projector.bias")
+            .is_none()
+    );
+    for (key, tensor) in &weights {
+        let Some(name) = distilbert_weight_key(key) else {
+            continue;
+        };
+        let key = format!("distilbert.{name}");
+        let bound = imported
+            .weights
+            .named_initializer(&key)
+            .expect("retained original DistilBERT tensor");
+        let bytes = tensor
+            .values
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            imported.weights.bytes(bound.weight()).unwrap(),
+            bytes,
+            "{key}"
+        );
+        assert!(
+            imported
+                .weights
+                .external_mmap_provenance(bound.weight())
+                .is_some(),
+            "{key}"
+        );
+    }
+    let ids = [2, 1, 4];
+    let mask = [1, 1, 0];
+    let expected = reference_encoder(&weights, &ids, None, &mask, 1e-12, gelu_exact);
+    let unmasked = reference_encoder(&weights, &ids, None, &[1; 3], 1e-12, gelu_exact);
+    assert!(
+        expected
+            .iter()
+            .zip(unmasked)
+            .any(|(a, b)| (a - b).abs() > 0.001)
+    );
+    let ids = Tensor::from_i64(&[1, 3], &ids).unwrap();
+    let mask = Tensor::from_i64(&[1, 3], &mask).unwrap();
+    for optimization in ["none", "all"] {
+        let mut session = InferenceSession::builder()
+            .model_graph(graph.clone(), imported.weights.clone())
+            .device(DevicePreference::Cpu)
+            .option("optimization", optimization)
+            .build()
+            .unwrap();
+        assert_eq!(
+            session
+                .inputs()
+                .iter()
+                .map(|port| port.name.as_str())
+                .collect::<Vec<_>>(),
+            ["input_ids", "attention_mask"],
+        );
+        let outputs = session
+            .run(&[("input_ids", &ids), ("attention_mask", &mask)])
+            .unwrap();
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].dtype, DataType::Float32);
+        assert_eq!(outputs[0].shape, [1, 3, HIDDEN]);
+        for (index, (got, want)) in outputs[0]
+            .to_vec_f32()
+            .into_iter()
+            .zip(&expected)
+            .enumerate()
+        {
+            assert!(
+                got.is_finite() && (got - want).abs() < 0.00015,
+                "{optimization} hidden[{index}]: {got} vs {want}"
+            );
+        }
+    }
 }
 
 #[test]

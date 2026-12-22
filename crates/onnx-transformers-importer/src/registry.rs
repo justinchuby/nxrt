@@ -2,7 +2,7 @@ use crate::config::{
     AffineEpsilon, AttentionBias, ExpertPolicy, FeedForwardPolicy, MlpBias, Normalization, QkNorm,
     ResidualPolicy, RopeLayers, RopePolicy, ScorePolicy, WindowPolicy,
 };
-use crate::encoder::{PreparedEncoder, bert};
+use crate::encoder::{PreparedEncoder, bert, distilbert};
 use anyhow::Result;
 use nxrt_mobius::models::encoder::EncoderRequestPorts;
 
@@ -263,14 +263,24 @@ pub(crate) struct EncoderProfile {
     pub ports: EncoderRequestPorts,
 }
 
-static ENCODERS: &[EncoderProfile] = &[EncoderProfile {
-    model_type: "bert",
-    prepare: bert::prepare,
-    ports: EncoderRequestPorts {
-        attention_mask: true,
-        token_type_ids: true,
+static ENCODERS: &[EncoderProfile] = &[
+    EncoderProfile {
+        model_type: "bert",
+        prepare: bert::prepare,
+        ports: EncoderRequestPorts {
+            attention_mask: true,
+            token_type_ids: true,
+        },
     },
-}];
+    EncoderProfile {
+        model_type: "distilbert",
+        prepare: distilbert::prepare,
+        ports: EncoderRequestPorts {
+            attention_mask: true,
+            token_type_ids: false,
+        },
+    },
+];
 
 pub(crate) fn encoder(model_type: &str) -> Option<&'static EncoderProfile> {
     ENCODERS
