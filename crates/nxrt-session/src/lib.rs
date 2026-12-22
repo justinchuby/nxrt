@@ -649,6 +649,9 @@ mod error {
                         rollback,
                     }
                 }
+                error @ E::DeviceGraphCleanupFailed { .. } => {
+                    Self::ExecutionPolicy(Box::new(error))
+                }
                 E::Composition(error) => match error.downcast::<Self>() {
                     Ok(session) => *session,
                     Err(source) => Self::ExecutionPolicy(source),

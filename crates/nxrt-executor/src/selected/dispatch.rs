@@ -703,14 +703,7 @@ impl Executor {
                             )?
                         };
                         self.cap_mut().device_graph_token = Some(token);
-                        // Any early return (`?`) while recording this segment
-                        // must end the stream capture before it propagates —
-                        // otherwise the stream stays wedged in capture mode and
-                        // the caller's `reset_device_graph()` is a no-op (reset
-                        // is rejected while capturing). The guard aborts the
-                        // capture on drop; `disarm()` hands off to the normal
-                        // `end_device_graph_capture()` on the success path.
-                        let mut capture_guard = SegmentCaptureGuard::arm(ep.as_ref(), token);
+                        let capture_guard = SegmentCaptureGuard::arm(ep.as_ref(), token);
                         for pi in seg.start..seg.end {
                             let node_id = self.plan[pi].node_id;
                             if let Err(error) = self.exec_plan_node(
@@ -720,19 +713,16 @@ impl Executor {
                                 external,
                                 OpCaptureTrace::Captured,
                             ) {
-                                // Record which node aborted recording so the
-                                // capture retry loop can quarantine its op-type.
-                                // Drop `capture_guard` explicitly to close the
-                                // wedged stream capture before draining parked
-                                // view-owner buffers and propagating the error.
-                                self.last_capture_failed_node = Some(node_id);
-                                drop(capture_guard);
-                                let _ = self.drain_capture_deferred_frees();
+                                let error = capture_guard.rollback(error);
+                                if !matches!(error, RuntimeError::DeviceGraphCleanupFailed { .. }) {
+                                    self.last_capture_failed_node = Some(node_id);
+                                }
+                                // The outer capture loop retires this attempt
+                                // before retrying or freeing parked buffers.
                                 return Err(error);
                             }
                         }
-                        capture_guard.disarm();
-                        ep.end_owned_device_graph_capture(token)?;
+                        capture_guard.install()?;
                         // Capture is closed: syncs are legal again. Free any
                         // view-owner buffers that `install_view_outputs` parked
                         // while recording (freeing mid-capture is rejected).
