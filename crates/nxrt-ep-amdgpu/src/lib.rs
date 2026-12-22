@@ -64,6 +64,8 @@ mod softmax;
 mod swiglu;
 #[cfg(target_os = "linux")]
 mod tree_ensemble;
+#[cfg(target_os = "linux")]
+mod unsqueeze;
 
 #[cfg(target_os = "linux")]
 pub use provider::AmdGpuExecutionProvider;

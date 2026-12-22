@@ -141,8 +141,11 @@ conversion-introduced literals at compile time. Neither becomes a caller port.
 
 The configured AMD Device plugin can opt into host-governed HIP allocation
 for pointwise graphs. Immutable initializer payloads are sealed in governed
-device storage before compilation publishes an artifact. This profile does
-not admit graph-backed kernels.
+device storage before compilation publishes an artifact. It can privately
+lower a closed legacy region containing `Unsqueeze` when the lowered axes are
+proven immutable. The HIP leaf uses that proof for shape checking and does
+not read axes back at invocation. This profile does not admit graph-backed
+kernels.
 
 Rust source-region discovery checks members and ports against the same source
 graph without reordering them. Offers can overlap; only the selected cover

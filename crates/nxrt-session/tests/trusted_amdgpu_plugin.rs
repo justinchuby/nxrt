@@ -101,17 +101,27 @@ fn discovered_rocm_plugin_executes_matmul_with_resident_reuse()
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_pointwise_refuses_unfunded_device_io_and_releases_leases()
 -> Result<(), Box<dyn std::error::Error>> {
-    check_governed_rocm_pointwise(false)
+    check_governed_rocm_pointwise(false, false)
 }
 
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_pointwise_seals_initializer_weights_at_compile()
 -> Result<(), Box<dyn std::error::Error>> {
-    check_governed_rocm_pointwise(true)
+    check_governed_rocm_pointwise(true, false)
 }
 
-fn check_governed_rocm_pointwise(with_weights: bool) -> Result<(), Box<dyn std::error::Error>> {
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_privately_lowers_legacy_unsqueeze_region() -> Result<(), Box<dyn std::error::Error>>
+{
+    check_governed_rocm_pointwise(false, true)
+}
+
+fn check_governed_rocm_pointwise(
+    with_weights: bool,
+    legacy_region: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
 
     use nxrt_ep_api::abi::GovernedDeviceMemory;
@@ -124,10 +134,16 @@ fn check_governed_rocm_pointwise(with_weights: bool) -> Result<(), Box<dyn std::
     };
 
     let mut graph = Graph::new();
-    graph.set_opset_import("", 29);
+    let opset = if legacy_region { 11 } else { 29 };
+    graph.set_opset_import("", opset);
     let len = if with_weights { (1 << 18) + 4 } else { 4 };
     let x = graph.create_named_value("x", DataType::Float32, static_shape([len]));
-    let y = graph.create_named_value("y", DataType::Float32, static_shape([len]));
+    let output_shape = if legacy_region {
+        static_shape([1, len])
+    } else {
+        static_shape([len])
+    };
+    let y = graph.create_named_value("y", DataType::Float32, output_shape.clone());
     graph.add_input(x);
     graph.add_output(y);
     if with_weights {
@@ -157,7 +173,18 @@ fn check_governed_rocm_pointwise(with_weights: bool) -> Result<(), Box<dyn std::
             vec![y],
         ));
     } else {
-        graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(x)], vec![y]));
+        let data = if legacy_region {
+            let expanded = graph.create_named_value("expanded", DataType::Float32, output_shape);
+            let mut unsqueeze = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
+            unsqueeze
+                .attributes
+                .insert("axes".into(), Attribute::Ints(vec![0]));
+            graph.insert_node(unsqueeze);
+            expanded
+        } else {
+            x
+        };
+        graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(data)], vec![y]));
     }
 
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 0, 0, 0);
@@ -184,12 +211,17 @@ fn check_governed_rocm_pointwise(with_weights: bool) -> Result<(), Box<dyn std::
             .option("opset_conversion", "none")
             .build()?)
     };
-    if with_weights {
+    let sealed_constants = with_weights || legacy_region;
+    if sealed_constants {
         let Err(error) = build() else {
             panic!("zero Device budget must deny sealed weights during Compile");
         };
         assert!(
-            format!("{error:#}").contains("Device initializer binding"),
+            format!("{error:#}").contains(if legacy_region {
+                "fusion weight binding"
+            } else {
+                "Device initializer binding"
+            }),
             "{error:#}"
         );
         assert_eq!(ledger.used(Tier::Device), 0);
@@ -197,6 +229,7 @@ fn check_governed_rocm_pointwise(with_weights: bool) -> Result<(), Box<dyn std::
     }
     let session = build()?;
     assert_eq!(session.graph().inputs(), [x]);
+    assert_eq!(session.graph().opset_import(""), Some(opset));
     assert!(session.execution_provider_fallback_report().is_none());
     assert_eq!(session.graph().num_nodes(), 1);
     let artifact = session
@@ -215,10 +248,15 @@ fn check_governed_rocm_pointwise(with_weights: bool) -> Result<(), Box<dyn std::
         .concat()
         .repeat(len / 4);
     let weight_charge = ledger.used(Tier::Device);
-    if with_weights {
+    if sealed_constants {
+        let minimum = if with_weights {
+            (bytes.len() + 4) as u64
+        } else {
+            8
+        };
         assert!(
-            weight_charge >= (bytes.len() + 4) as u64,
-            "both initializers must be charged before invocation"
+            weight_charge >= minimum,
+            "immutable operands must be charged before invocation"
         );
         assert!(invocation.upload_input(1, &bytes, None).is_err());
     } else {
