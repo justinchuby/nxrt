@@ -284,6 +284,11 @@ ports whose managed result kind is inferred from its producing operator.
 If a whole owned Host offer mixes these temporaries with control flow and
 declines, discovery tries closed flat and control-flow groups before
 singleton offers. It does not split a managed dependency across region ports.
+Selected straight-line tensor regions can own random streams under an exact
+executor scope. They keep stream state across shape changes, but a compiled
+stateful artifact cannot be reused in another executor or replace a stream
+in an inherited logical inventory. Portable state capture does not yet
+include these private streams.
 Incomplete covers or portable export requests decline before any source
 nodes are replaced. The default CPU provider does not yet opt in.
 
@@ -296,6 +301,7 @@ fn optimize_graph(
     graph: &mut nxrt_ir::Graph,
     ctx: &nxrt_ir::graph_rewrite::PassContext,
     _execution_resources: Option<&std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
+    _scope: nxrt_ep_api::GraphPreparationScope,
 ) -> nxrt_ir::graph_rewrite::Result<()> {
     nxrt_ep_ops::optimize::require_current_opset(graph, self.name())?;
     nxrt_ep_ops::optimize::standard(graph, ctx, self)

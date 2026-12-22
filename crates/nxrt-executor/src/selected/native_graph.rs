@@ -30,6 +30,7 @@ enum PreparedGraph {
 struct BodyOutputContract {
     storage: TensorBodyOutputStorage,
     selected_host_region: bool,
+    scoped_random: bool,
 }
 
 struct HostProgramBuild<'a> {
@@ -44,9 +45,26 @@ pub(super) enum TensorProgramPolicy {
     StraightLine,
     PrivateContainers,
     ControlFlow,
+    ScopedRandom,
 }
 
 impl BodyOutputContract {
+    fn for_request(request: &TensorBodyRequest<'_>, selected_host_region: bool) -> Self {
+        let scoped_random = selected_host_region
+            && request.output_storage == TensorBodyOutputStorage::KernelOwned
+            && matches!(request.scope, GraphKernelScope::Executor { .. })
+            && request.nodes.iter().any(|&id| {
+                request.graph.try_node(id).is_some_and(|node| {
+                    nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
+                })
+            });
+        Self {
+            storage: request.output_storage,
+            selected_host_region,
+            scoped_random,
+        }
+    }
+
     fn requires_scoped_host_proof(self) -> bool {
         self.selected_host_region || self.storage == TensorBodyOutputStorage::CallerProvided
     }
@@ -319,6 +337,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         leaf_provider: &dyn ExecutionProvider,
         retained: &[&[NodeId]],
         output_storage: TensorBodyOutputStorage,
+        scope: GraphKernelScope,
     ) -> nxrt_ep_api::Result<Vec<SourceRegionClaim>> {
         let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
             EpError::KernelFailed(format!(
@@ -327,9 +346,11 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         })?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
         let partition = OrtGraphView::new(&view);
+        let allow_random = output_storage == TensorBodyOutputStorage::KernelOwned
+            && matches!(scope, GraphKernelScope::Executor { .. });
         let candidates = partition.partition_remaining_nodes(retained, |index| {
             let node = view.node(index);
-            !nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
+            allow_random || !nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
         })?;
         let mut offers = Vec::new();
         let mut fallback = Vec::new();
@@ -340,7 +361,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         };
         for candidate in candidates {
             let claim = SourceRegionClaim::from(candidate);
-            if self.admits_host_region(graph, leaf_provider, &claim, output_storage)? {
+            if self.admits_host_region(graph, leaf_provider, &claim, output_storage, scope)? {
                 offers.push(claim);
             } else if claim.node_ids.len() > 1 {
                 if output_storage == TensorBodyOutputStorage::KernelOwned
@@ -370,8 +391,13 @@ impl GraphKernelCompiler for NativeGraphCompiler {
                 })?;
                 for candidate in candidates {
                     let claim = SourceRegionClaim::from(candidate);
-                    let admitted =
-                        self.admits_host_region(graph, leaf_provider, &claim, output_storage)?;
+                    let admitted = self.admits_host_region(
+                        graph,
+                        leaf_provider,
+                        &claim,
+                        output_storage,
+                        scope,
+                    )?;
                     if admitted || claim.node_ids.len() == 1 {
                         retried.extend(claim.node_ids.iter().copied());
                     }
@@ -390,7 +416,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             })?;
             let singleton =
                 SourceRegionClaim::from_membership(&view, &[index], |node| node == index);
-            if self.admits_host_region(graph, leaf_provider, &singleton, output_storage)? {
+            if self.admits_host_region(graph, leaf_provider, &singleton, output_storage, scope)? {
                 offers.push(singleton);
             }
         }
@@ -431,6 +457,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
                 output: BodyOutputContract {
                     storage: TensorBodyOutputStorage::KernelOwned,
                     selected_host_region: false,
+                    scoped_random: false,
                 },
                 label: &format!("native graph node #{}", request.node.id().0),
                 resources: request.execution_resources,
@@ -491,10 +518,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             inputs: &runtime,
             ..*request
         };
-        let output = BodyOutputContract {
-            storage: request.output_storage,
-            selected_host_region: true,
-        };
+        let output = BodyOutputContract::for_request(&private, true);
         match self.prepare_tensor_body(&private, leaf_provider, output)? {
             PreparedGraph::Ready { .. } => Ok(retained),
             PreparedGraph::Declined(reason) => {
@@ -524,10 +548,7 @@ impl NativeGraphCompiler {
         if !leaf_provider.device_id().is_host_accessible() {
             return Err(EpError::KernelFailed("native tensor-body compilation requires a host-accessible provider; use a device tensor-body compiler for device execution".into()));
         }
-        let output = BodyOutputContract {
-            storage: request.output_storage,
-            selected_host_region: pass_context.is_some(),
-        };
+        let output = BodyOutputContract::for_request(&request, pass_context.is_some());
         let (graph, check_owned_shapes) =
             match self.prepare_tensor_body(&request, leaf_provider.as_ref(), output)? {
                 PreparedGraph::Ready {
@@ -569,6 +590,7 @@ impl NativeGraphCompiler {
         leaf: &dyn ExecutionProvider,
         claim: &SourceRegionClaim,
         output_storage: TensorBodyOutputStorage,
+        scope: GraphKernelScope,
     ) -> nxrt_ep_api::Result<bool> {
         if claim.output_values.is_empty()
             || claim
@@ -588,16 +610,13 @@ impl NativeGraphCompiler {
             initializer_resolver: None,
             execution_resources: None,
             output_storage,
-            scope: GraphKernelScope::Unscoped,
+            scope,
             graph,
             nodes: &claim.node_ids,
             inputs: &claim.input_values,
             outputs: &claim.output_values,
         };
-        let output = BodyOutputContract {
-            storage: output_storage,
-            selected_host_region: true,
-        };
+        let output = BodyOutputContract::for_request(&request, true);
         Ok(matches!(
             self.prepare_tensor_body(&request, leaf, output)?,
             PreparedGraph::Ready { .. }
@@ -706,10 +725,10 @@ impl NativeGraphCompiler {
         lowered: &Graph,
     ) -> std::result::Result<bool, &'static str> {
         let needs_actual_shapes = !lowered.subgraphs().is_empty()
-            || lowered
-                .nodes()
-                .values()
-                .any(|node| is_container_op(&node.op_type, node.domain()));
+            || lowered.nodes().values().any(|node| {
+                is_container_op(&node.op_type, node.domain())
+                    || nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
+            });
         let input_symbols: HashSet<_> = if needs_actual_shapes {
             request
                 .inputs
@@ -803,7 +822,14 @@ impl NativeGraphCompiler {
                 "the compiled body is not a straight-line tensor program".into(),
             ));
         }
-        let policy = if !graph.subgraphs().is_empty() {
+        let policy = if output.scoped_random {
+            if !graph.subgraphs().is_empty() {
+                return Err(decline(
+                    "executor-local random streams require a straight-line tensor region; separate nested control flow at tensor ports".into(),
+                ));
+            }
+            TensorProgramPolicy::ScopedRandom
+        } else if !graph.subgraphs().is_empty() {
             TensorProgramPolicy::ControlFlow
         } else if output.is_selected_owned() {
             TensorProgramPolicy::PrivateContainers
@@ -942,7 +968,9 @@ impl NativeGraphCompiler {
                         ));
                     }
                 }
-                if nxrt_ep_api::random::is_native_only(&node.op_type, node.domain()) {
+                if policy != TensorProgramPolicy::ScopedRandom
+                    && nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
+                {
                     return Err(format!(
                         "node #{} '{}' has a stateful random stream; use a session path that owns its run state",
                         node.id().0,
