@@ -1,10 +1,11 @@
 use anyhow::{Result, ensure};
 use nxrt_ir::DataType;
-use serde::{Deserialize, de::IgnoredAny};
+use serde::{Deserialize, Deserializer, de::IgnoredAny};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Architecture {
     Llama,
+    Mistral,
     Qwen2,
     Qwen3,
 }
@@ -13,6 +14,7 @@ impl Architecture {
     pub fn from_model_type(name: &str) -> Option<Self> {
         match name {
             "llama" => Some(Self::Llama),
+            "mistral" => Some(Self::Mistral),
             "qwen2" => Some(Self::Qwen2),
             "qwen3" => Some(Self::Qwen3),
             _ => None,
@@ -22,6 +24,7 @@ impl Architecture {
     pub fn class(self) -> &'static str {
         match self {
             Self::Llama => "LlamaForCausalLM",
+            Self::Mistral => "MistralForCausalLM",
             Self::Qwen2 => "Qwen2ForCausalLM",
             Self::Qwen3 => "Qwen3ForCausalLM",
         }
@@ -51,7 +54,8 @@ pub(crate) struct Config {
     partial_rotary_factor: Option<f32>,
     attention_bias: Option<bool>,
     use_sliding_window: Option<bool>,
-    sliding_window: Option<usize>,
+    #[serde(default, deserialize_with = "present_window")]
+    sliding_window: Option<Option<usize>>,
     max_window_layers: Option<usize>,
     layer_types: Option<Vec<String>>,
     #[serde(default)]
@@ -79,6 +83,10 @@ pub(crate) struct Config {
     _initializer_range: Option<IgnoredAny>,
 }
 
+fn present_window<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Option<usize>>, D::Error> {
+    Option::deserialize(input).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RopeParameters {
@@ -95,9 +103,84 @@ pub(crate) struct Geometry {
     pub qkv_bias: bool,
     pub output_bias: bool,
     pub qk_norm: bool,
+    pub layer_windows: Vec<Option<usize>>,
 }
 
 impl Config {
+    fn layer_windows(&self, architecture: Architecture) -> Result<Vec<Option<usize>>> {
+        let class = architecture.class();
+        let configured_window = self.sliding_window.flatten();
+        let window = |width: usize| {
+            ensure!(
+                width > 0 && i64::try_from(width).is_ok(),
+                "sliding_window={width} is invalid for {class}; declare a positive window width representable in ONNX"
+            );
+            Ok(width)
+        };
+        match architecture {
+            Architecture::Llama => {
+                ensure!(
+                    self.use_sliding_window.is_none()
+                        && self.sliding_window.is_none()
+                        && self.max_window_layers.is_none()
+                        && self.layer_types.is_none(),
+                    "sliding-window fields and layer_types are unsupported for Llama; supply the original dense Llama configuration"
+                );
+                Ok(vec![None; self.num_hidden_layers])
+            }
+            Architecture::Mistral => {
+                ensure!(
+                    self.use_sliding_window.is_none()
+                        && self.max_window_layers.is_none()
+                        && self.layer_types.is_none(),
+                    "MistralForCausalLM expects one sliding_window for all layers, not a layer schedule; use the original Mistral config"
+                );
+                let width = self.sliding_window.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "sliding_window is missing for {class}; declare the original window width or null for full attention"
+                    )
+                })?;
+                Ok(vec![width.map(window).transpose()?; self.num_hidden_layers])
+            }
+            Architecture::Qwen2 | Architecture::Qwen3 => {
+                let enabled = self.use_sliding_window.unwrap_or(false);
+                let Some(layers) = &self.layer_types else {
+                    ensure!(
+                        !enabled,
+                        "use_sliding_window=true for {class} requires explicit layer_types; export the resolved per-layer full_attention/sliding_attention schedule"
+                    );
+                    return Ok(vec![None; self.num_hidden_layers]);
+                };
+                ensure!(
+                    layers.len() == self.num_hidden_layers,
+                    "layer_types has {} entries for {} {class} layers; declare one attention type per layer",
+                    layers.len(),
+                    self.num_hidden_layers
+                );
+                layers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, layer)| match layer.as_str() {
+                        "full_attention" => Ok(None),
+                        "sliding_attention" => {
+                            ensure!(
+                                enabled,
+                                "layer_types[{index}]=sliding_attention for {class} requires use_sliding_window=true; restore the resolved source config"
+                            );
+                            let width = configured_window.ok_or_else(|| anyhow::anyhow!(
+                                "layer_types[{index}]=sliding_attention for {class} requires sliding_window; declare the original positive window width"
+                            ))?;
+                            window(width).map(Some)
+                        }
+                        _ => anyhow::bail!(
+                            "layer_types[{index}]={layer:?} is unsupported for {class}; use full_attention or sliding_attention"
+                        ),
+                    })
+                    .collect()
+            }
+        }
+    }
+
     pub fn geometry(&self, architecture: Architecture) -> Result<Geometry> {
         let class = architecture.class();
         ensure!(
@@ -112,31 +195,12 @@ impl Config {
             "hidden_act {:?} is not supported; use a dense {class} checkpoint declaring 'silu'",
             self.hidden_act
         );
-        ensure!(
-            !self.use_sliding_window.unwrap_or(false),
-            "use_sliding_window=true is unsupported; supply a full-attention {class} checkpoint"
-        );
-        ensure!(
-            self.layer_types.as_ref().is_none_or(|layers| {
-                layers.len() == self.num_hidden_layers
-                    && layers.iter().all(|layer| layer == "full_attention")
-            }),
-            "layer_types must declare full_attention for all {} layers; supply a full-attention {class} checkpoint",
-            self.num_hidden_layers
-        );
         let all_attention_bias = self.attention_bias.unwrap_or(false);
         let (qkv_bias, output_bias, qk_norm) = match architecture {
-            Architecture::Llama => {
+            Architecture::Llama | Architecture::Mistral => {
                 ensure!(
                     !all_attention_bias,
-                    "attention_bias=true is unsupported; supply a bias-free Llama attention checkpoint"
-                );
-                ensure!(
-                    self.use_sliding_window.is_none()
-                        && self.sliding_window.is_none()
-                        && self.max_window_layers.is_none()
-                        && self.layer_types.is_none(),
-                    "sliding-window fields and layer_types are unsupported for Llama; supply the original dense Llama configuration"
+                    "attention_bias=true is unsupported; supply a bias-free {class} attention checkpoint"
                 );
                 (false, false, false)
             }
@@ -196,7 +260,10 @@ impl Config {
             "num_hidden_layers={} exceeds this frontend's 512-layer limit; choose a supported checkpoint",
             self.num_hidden_layers
         );
-        let kv_heads = self.num_key_value_heads.unwrap_or(self.num_attention_heads);
+        let kv_heads = self.num_key_value_heads.unwrap_or(match architecture {
+            Architecture::Mistral => 8,
+            _ => self.num_attention_heads,
+        });
         ensure!(
             kv_heads > 0 && self.num_attention_heads.is_multiple_of(kv_heads),
             "num_key_value_heads={kv_heads} must divide num_attention_heads={}; restore the original GQA geometry",
@@ -253,6 +320,7 @@ impl Config {
             qkv_bias,
             output_bias,
             qk_norm,
+            layer_windows: self.layer_windows(architecture)?,
         })
     }
 
