@@ -1122,6 +1122,84 @@ fn selected_linked_cpu_compiles_control_flow_with_private_legacy_bodies() {
 }
 
 #[test]
+fn selected_linked_cpu_keeps_tensor_sequences_and_optionals_private() {
+    let weights = weights();
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let a = graph.create_named_value("a", DataType::Float32, static_shape([2]));
+    let b = graph.create_named_value("b", DataType::Float32, static_shape([3]));
+    let index = graph.create_named_value("index", DataType::Int64, static_shape([]));
+    let extent = graph.intern_symbol("selected_extent");
+    let y = graph.create_named_value("y", DataType::Float32, vec![extent.into()]);
+    let sequence = graph.create_named_value("sequence", DataType::Float32, vec![]);
+    let optional = graph.create_named_value("optional", DataType::Undefined, vec![]);
+    let unwrapped = graph.create_named_value("unwrapped", DataType::Float32, vec![]);
+    graph.set_inputs(vec![a, b, index]);
+    graph.add_output(y);
+    for (op, inputs, output) in [
+        ("SequenceConstruct", vec![Some(a), Some(b)], sequence),
+        ("Optional", vec![Some(sequence)], optional),
+        ("OptionalGetElement", vec![Some(optional)], unwrapped),
+        ("SequenceAt", vec![Some(unwrapped), Some(index)], y),
+    ] {
+        graph.insert_node(Node::new(NodeId(0), op, inputs, vec![output]));
+    }
+
+    let build = |model| {
+        crate::InferenceSession::builder()
+            .model_graph(model, weights.clone())
+            .execution_provider(linked_compile_only_cpu(&weights, OnnxLoadLimits::default()))
+            .build()
+    };
+    let mut selected = build(graph.clone()).unwrap();
+    assert_eq!(selected.graph().num_nodes(), 1);
+    assert!(
+        selected
+            .graph()
+            .nodes()
+            .values()
+            .all(Node::requires_runtime_artifact)
+    );
+    let run = |session: &mut crate::InferenceSession, index, a: [f32; 2], b: [f32; 3]| {
+        let a = Tensor::from_f32(&[2], &a).unwrap();
+        let b = Tensor::from_f32(&[3], &b).unwrap();
+        let index = Tensor::from_i64(&[], &[index]).unwrap();
+        session.run(&[("a", &a), ("b", &b), ("index", &index)])
+    };
+    let retained = run(&mut selected, 0, [1., 2.], [3., 4., 5.]).unwrap();
+    assert_eq!(retained[0].to_vec_f32(), [1., 2.]);
+    assert!(
+        run(&mut selected, 2, [-1., -2.], [-3., -4., -5.])
+            .unwrap_err()
+            .to_string()
+            .contains("SequenceAt")
+    );
+    let next = run(&mut selected, 1, [6., 7.], [8., 9., 10.]).unwrap();
+    assert_eq!(next[0].shape, [3]);
+    assert_eq!(next[0].to_vec_f32(), [8., 9., 10.]);
+    assert_eq!(retained[0].to_vec_f32(), [1., 2.]);
+
+    let mut shared_dimension = graph.clone();
+    shared_dimension.value_mut(a).set_shape(vec![extent.into()]);
+    let mut constrained = build(shared_dimension).unwrap();
+    let Err(error) = run(&mut constrained, 1, [1., 2.], [3., 4., 5.]) else {
+        panic!("SequenceAt must preserve the published output's shared source dimension");
+    };
+    assert!(
+        error.to_string().contains("violates source shape"),
+        "{error}"
+    );
+    let valid = run(&mut constrained, 0, [1., 2.], [3., 4., 5.]).unwrap();
+    assert_eq!(valid[0].shape, [2]);
+
+    graph.add_output(unwrapped);
+    let Err(error) = build(graph) else {
+        panic!("managed output cannot escape through a tensor-only compiled region");
+    };
+    assert!(error.to_string().contains("is not covered"), "{error}");
+}
+
+#[test]
 fn selected_linked_cpu_rebinds_overridable_initializer_defaults() {
     let weights = weights();
     for dynamic in [false, true] {
