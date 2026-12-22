@@ -224,6 +224,8 @@ pub enum EmbeddingNormalization {
 #[derive(Clone, Debug, Default)]
 pub struct DenseModelExtensions {
     pub embedding_norm: Option<EmbeddingNormalization>,
+    /// Round only the embedding multiplier to the original embedding dtype before Float32 compute.
+    pub round_embedding_gain_to_storage: bool,
     /// Epsilon of the attention and feed-forward post-sublayer norms when it
     /// differs from the model epsilon.
     pub post_norm_epsilon: Option<f32>,
@@ -305,6 +307,8 @@ impl Module for FeedForwardModule {
 pub enum NormalizationWeights {
     /// Original affine source roles, never synthetic coefficients.
     Affine { scale: String, bias: Option<String> },
+    /// Add a scalar to the original RMS scale after reading it in compute dtype.
+    OffsetRms { scale: String, offset: f32 },
     /// Execute centered LayerNorm without original affine parameters.
     NonAffine,
 }
@@ -544,6 +548,7 @@ pub struct ResolvedDenseModel {
     embedding_norm: Option<EmbeddingNormalization>,
     post_norm_epsilon: f32,
     embedding_gain: f32,
+    embedding_gain_rounding: Option<DataType>,
     residual_gain: f32,
     logits_gain: f32,
     hidden: usize,
@@ -1019,6 +1024,17 @@ fn validate_normalization_slot(
             used.insert(scale.clone());
             validate_norm_bias(tensors, kind, bias.as_deref(), hidden, used)
         }
+        NormalizationWeights::OffsetRms { scale, offset } => {
+            require(
+                scale,
+                kind == NormalizationKind::Rms
+                    && offset.is_finite()
+                    && shape(tensors, scale)? == [hidden],
+                "offset RMS normalization requires RMSNorm, a finite offset and a vector scale matching the hidden width",
+            )?;
+            used.insert(scale.clone());
+            Ok(())
+        }
         NormalizationWeights::NonAffine => require(
             "non-affine normalization",
             kind == NormalizationKind::Layer,
@@ -1209,6 +1225,21 @@ pub fn resolve_with_model_extensions(
         ),
     )?;
     let input_vocab = embedding[0];
+    let embedding_gain_rounding = if model_extensions.round_embedding_gain_to_storage {
+        let source = &def.tensors[&def.weights.embedding];
+        require(
+            &def.weights.embedding,
+            source.packed_format.is_none()
+                && matches!(
+                    source.storage_dtype,
+                    DataType::Float16 | DataType::BFloat16 | DataType::Float32
+                ),
+            "embedding gain rounding requires original unpacked Float16, BFloat16 or Float32 embeddings",
+        )?;
+        (source.storage_dtype != DataType::Float32).then_some(source.storage_dtype)
+    } else {
+        None
+    };
     used.insert(def.weights.embedding.clone());
     require(
         "input vocabulary",
@@ -1742,6 +1773,7 @@ pub fn resolve_with_model_extensions(
         embedding_norm: model_extensions.embedding_norm,
         post_norm_epsilon,
         embedding_gain: def.embedding_gain,
+        embedding_gain_rounding,
         residual_gain: def.residual_gain,
         logits_gain: def.logits_gain,
         hidden: def.hidden,
@@ -1790,6 +1822,17 @@ fn normalization_with_epsilon(
             )?));
         }
         NormalizationWeights::Affine { scale, bias } => (parameter(c, scale)?, bias.as_deref()),
+        NormalizationWeights::OffsetRms { scale, offset } => {
+            require(
+                "offset RMS normalization",
+                c.normalization == NormalizationKind::Rms,
+                "offset RMS scales require a resolved RMS model",
+            )?;
+            return Ok(NormalizationModule::Rms(
+                RmsNorm::new(parameter(c, scale)?, epsilon, DataType::Float32)?
+                    .with_scale_offset(*offset)?,
+            ));
+        }
     };
     match c.normalization {
         NormalizationKind::Rms => Ok(NormalizationModule::Rms(RmsNorm::new(
@@ -3224,6 +3267,7 @@ pub struct DenseDecoder {
     output: Linear,
     final_softcap: Option<Softcap>,
     gain: f32,
+    gain_rounding: Option<DataType>,
     hidden: usize,
     input_vocab: usize,
     output_vocab: usize,
@@ -3642,6 +3686,7 @@ impl DenseDecoder {
             output: affine(&c, &c.weights.output)?,
             final_softcap: c.final_softcap.map(Softcap::new).transpose()?,
             gain: c.embedding_gain,
+            gain_rounding: c.embedding_gain_rounding,
             hidden: c.hidden,
             input_vocab: c.input_vocab,
             output_vocab: c.output_vocab,
@@ -3869,6 +3914,14 @@ impl DenseForward<'_> {
             .transpose()?;
         let mut hidden = if decoder.gain == 1. {
             input.embeddings
+        } else if let Some(dtype) = decoder.gain_rounding {
+            let rounded = op.onnx(
+                "Cast",
+                &[Input::F32(decoder.gain)],
+                &[("to", Attribute::Int(i64::from(dtype.to_onnx())))],
+            )?;
+            let gain = op.cast(&rounded, DataType::Float32)?;
+            op.mul(&input.embeddings, &gain)?
         } else {
             op.onnx(
                 "Mul",

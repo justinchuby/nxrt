@@ -32,6 +32,8 @@ pub(crate) struct Config {
     pub vocab_size: usize,
     pub max_position_embeddings: usize,
     hidden_act: String,
+    hidden_activation: Option<String>,
+    use_bidirectional_attention: Option<bool>,
     rms_norm_eps: Option<f32>,
     layer_norm_eps: Option<f32>,
     norm_epsilon: Option<f32>,
@@ -134,6 +136,7 @@ pub(crate) struct Geometry {
 #[derive(Clone, Copy)]
 pub(crate) enum FeedForwardPolicy {
     GatedSilu,
+    GatedGeluTanh,
     PlainGeluTanh {
         activation_name: &'static str,
         up: &'static str,
@@ -160,6 +163,7 @@ impl FeedForwardPolicy {
     fn activation_name(self) -> &'static str {
         match self {
             Self::GatedSilu => "silu",
+            Self::GatedGeluTanh => "gelu_pytorch_tanh",
             Self::PlainGeluTanh {
                 activation_name, ..
             } => activation_name,
@@ -169,7 +173,9 @@ impl FeedForwardPolicy {
     pub(crate) fn activation(self) -> nxrt_mobius::nn::Activation {
         match self {
             Self::GatedSilu => nxrt_mobius::nn::Activation::Silu,
-            Self::PlainGeluTanh { .. } => nxrt_mobius::nn::Activation::GeluTanh,
+            Self::GatedGeluTanh | Self::PlainGeluTanh { .. } => {
+                nxrt_mobius::nn::Activation::GeluTanh
+            }
         }
     }
 }
@@ -185,10 +191,22 @@ impl Config {
             self.architectures
         );
         let activation = profile.feed_forward.activation_name();
+        let legacy_tanh = matches!(profile.feed_forward, FeedForwardPolicy::GatedGeluTanh);
         ensure!(
-            self.hidden_act == activation,
+            self.hidden_act == activation || (legacy_tanh && self.hidden_act == "gelu"),
             "hidden_act {:?} is not supported; use a {class} checkpoint declaring {activation:?}",
             self.hidden_act
+        );
+        ensure!(
+            self.hidden_activation
+                .as_deref()
+                .is_none_or(|value| legacy_tanh && value == activation),
+            "hidden_activation {:?} is unsupported for {class}; restore the original {activation:?} activation config",
+            self.hidden_activation
+        );
+        ensure!(
+            !self.use_bidirectional_attention.unwrap_or(false),
+            "use_bidirectional_attention=true is incompatible with {class} causal export; use a causal checkpoint"
         );
         ensure!(
             !profile.require_head_dim || self.head_dim.is_some(),
@@ -327,7 +345,7 @@ impl Config {
             "num_key_value_heads={kv_heads} must divide num_attention_heads={}; restore the original GQA geometry",
             self.num_attention_heads
         );
-        let head_dim = if let Some(width) = self.head_dim {
+        let head_dim = if let Some(width) = self.head_dim.or(profile.default_head_dim) {
             width
         } else {
             ensure!(

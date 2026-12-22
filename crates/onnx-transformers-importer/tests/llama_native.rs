@@ -1966,6 +1966,101 @@ fn phi_preserves_parallel_residual_partial_rope_and_logits_bias() {
 }
 
 #[test]
+fn gemma_keeps_original_rms_scales_and_rounds_the_embedding_gain_in_graph() {
+    for (dtype, name, tied) in [("F32", "float32", false), ("BF16", "bfloat16", true)] {
+        let root = tempfile::tempdir().unwrap();
+        let mut fixture = fixture();
+        fixture.rotary_split_half = true;
+        fixture.gelu_tanh = true;
+        fixture.embedding_gain = (fixture.hidden as f64).sqrt() as f32;
+        for (key, values) in &mut fixture.weights {
+            if key.contains("norm") {
+                for (i, value) in values.iter_mut().enumerate() {
+                    *value = i as f32 * 0.06 - 0.21;
+                }
+            }
+            if tied {
+                for value in values {
+                    *value = half::bf16::from_f32(*value).to_f32();
+                }
+            }
+        }
+        if tied {
+            fixture.embedding_gain = half::bf16::from_f32(fixture.embedding_gain).to_f32();
+            fixture.wire.retain(|(key, ..)| key != "output.weight");
+            fixture.weights.remove("output.weight");
+        }
+        let tensors = hf_tensors(&fixture, false, dtype);
+        for (key, values) in &mut fixture.weights {
+            if key.contains("norm") {
+                for value in values {
+                    *value += 1.;
+                }
+            }
+        }
+        let mut config = config();
+        config["model_type"] = json!("gemma");
+        config["architectures"] = json!(["GemmaForCausalLM"]);
+        config["head_dim"] = json!(HEAD);
+        config["hidden_act"] = json!(if tied { "gelu" } else { "gelu_pytorch_tanh" });
+        config["hidden_activation"] = Value::Null;
+        config["torch_dtype"] = json!(name);
+        if tied {
+            config
+                .as_object_mut()
+                .unwrap()
+                .remove("tie_word_embeddings");
+        }
+        let windows = write_checkpoint(root.path(), &config, &tensors, tied);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(
+            &imported,
+            &tensors,
+            &windows,
+            &admission,
+            if tied { 2 } else { 1 },
+            tied,
+        );
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        assert_eq!(
+            graph
+                .nodes()
+                .iter()
+                .filter(|(_, node)| {
+                    node.op_type == "Cast"
+                        && node.attr("to").and_then(Attribute::as_int)
+                            == Some(i64::from(DataType::BFloat16.to_onnx()))
+                })
+                .count(),
+            usize::from(tied),
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        config["use_bidirectional_attention"] = json!(true);
+        write_config(root.path(), &config);
+        reject(
+            root.path(),
+            "incompatible with GemmaForCausalLM causal export",
+        );
+    }
+}
+
+#[test]
 fn rejects_unsupported_configuration_and_original_tensor_contracts() {
     let root = tempfile::tempdir().unwrap();
     let tensors = hf_tensors(&fixture(), true, "F32");
