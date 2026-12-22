@@ -1,5 +1,9 @@
 //! Portable operations over values already bound in the caller's graph.
 
+mod activation;
+
+pub use activation::{ActivationOps, GeluApproximation, gelu, silu};
+
 use std::borrow::Cow;
 
 use nxrt_ir::{
