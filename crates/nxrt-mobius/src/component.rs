@@ -367,6 +367,17 @@ impl ComponentArtifact {
                     authored.name
                 )));
             }
+            if published.reuse != authored.reuse || published.capabilities != authored.capabilities
+            {
+                return Err(invalid(format_args!(
+                    "{name:?} state group {:?} must publish authored reuse {:?} and capabilities {:?}, workflow declares reuse {:?} and capabilities {:?}",
+                    authored.name,
+                    authored.reuse,
+                    authored.capabilities,
+                    published.reuse,
+                    published.capabilities
+                )));
+            }
             let aliases = published.ports.get(name).ok_or_else(|| {
                 invalid(format_args!(
                     "{name:?} workflow lost port aliases for state group {:?}",
