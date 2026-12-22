@@ -93,13 +93,14 @@ static BUILT_INS: &[ModelProfile] = &[
     ModelProfile {
         attention_bias: AttentionBias::DeclaredAll,
         normalization: Normalization::SandwichOffsetRms(1.),
-        windows: WindowPolicy::Alternating {
+        windows: WindowPolicy::Periodic {
             default_width: 4096,
+            default_every: 2,
         },
         scores: ScorePolicy::Softcapped {
             query_scalar: 256.,
-            attention_cap: 50.,
-            final_cap: 30.,
+            attention_cap: Some(50.),
+            final_cap: Some(30.),
         },
         feed_forward: FeedForwardPolicy::GatedGeluTanh,
         default_kv_heads: Some(4),
@@ -107,6 +108,30 @@ static BUILT_INS: &[ModelProfile] = &[
         storage_embedding_scale: true,
         tied_head_by_default: true,
         ..ModelProfile::dense("gemma2", "Gemma2ForCausalLM")
+    },
+    ModelProfile {
+        attention_bias: AttentionBias::DeclaredAll,
+        normalization: Normalization::SandwichOffsetRms(1.),
+        qk_norm: QkNorm::PerHeadOffset(1.),
+        windows: WindowPolicy::Periodic {
+            default_width: 4096,
+            default_every: 6,
+        },
+        scores: ScorePolicy::Softcapped {
+            query_scalar: 256.,
+            attention_cap: None,
+            final_cap: None,
+        },
+        feed_forward: FeedForwardPolicy::GatedGeluTanh,
+        rope: RopePolicy::GlobalLocal {
+            global: 1_000_000.,
+            local: 10_000.,
+        },
+        default_kv_heads: Some(4),
+        default_head_dim: Some(256),
+        storage_embedding_scale: true,
+        tied_head_by_default: true,
+        ..ModelProfile::dense("gemma3_text", "Gemma3ForCausalLM")
     },
     ModelProfile {
         attention_bias: AttentionBias::DeclaredAll,

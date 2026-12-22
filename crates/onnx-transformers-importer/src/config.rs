@@ -5,9 +5,10 @@ mod routing;
 
 use crate::registry::{ModelProfile, TensorRoles};
 use anyhow::{Result, ensure};
+use attention::WindowPattern;
 use nxrt_ir::DataType;
 use nxrt_mobius::models::dense::RotaryFactors;
-use rotary::RopeParameters;
+use rotary::{RopeConfig, RopeParameters};
 use serde::{Deserialize, Deserializer, de::IgnoredAny};
 
 pub(crate) use attention::{AttentionBias, QkNorm, ScoreGeometry, ScorePolicy, WindowPolicy};
@@ -41,8 +42,9 @@ pub(crate) struct Config {
     mlp_type: Option<String>,
     clip_qkv: Option<f32>,
     rope_theta: Option<f64>,
-    rope_parameters: Option<RopeParameters>,
+    rope_parameters: Option<RopeConfig>,
     rope_scaling: Option<RopeParameters>,
+    rope_local_base_freq: Option<f64>,
     partial_rotary_factor: Option<f64>,
     no_rope_layers: Option<Vec<u8>>,
     no_rope_layer_interval: Option<usize>,
@@ -55,7 +57,7 @@ pub(crate) struct Config {
     #[serde(default, deserialize_with = "present_nullable")]
     sliding_window: Option<Option<usize>>,
     max_window_layers: Option<usize>,
-    sliding_window_pattern: Option<IgnoredAny>,
+    sliding_window_pattern: Option<WindowPattern>,
     layer_types: Option<Vec<String>>,
     embedding_multiplier: Option<f32>,
     residual_multiplier: Option<f32>,
@@ -122,6 +124,8 @@ pub(crate) struct Geometry {
     pub query_width: usize,
     pub kv_width: usize,
     pub rope_theta: f64,
+    pub rope_scale: f32,
+    pub local_rope: Option<(f64, f32)>,
     pub rotary_width: usize,
     pub rotary_factors: RotaryFactors,
     pub qkv_bias: bool,
@@ -223,7 +227,7 @@ impl Config {
             self.cache_implementation
                 .as_deref()
                 .is_none_or(
-                    |value| matches!(profile.windows, WindowPolicy::Alternating { .. })
+                    |value| matches!(profile.windows, WindowPolicy::Periodic { .. })
                         && value == "hybrid"
                 ),
             "cache_implementation {:?} is unsupported for {class}; export the admitted logical KV profile",
@@ -392,7 +396,7 @@ impl Config {
             "{class} query width {query_width} must equal hidden_size={}; restore the original head geometry",
             self.hidden_size
         );
-        let (rope_theta, rotary_width, rotary_factors) = self.rotary(profile, head_dim)?;
+        let rotary = self.rotary(profile, head_dim)?;
         let no_rope = self.layers_without_rotary(profile)?;
         let windows = self.attention_windows(profile, no_rope)?;
         Ok(Geometry {
@@ -400,9 +404,11 @@ impl Config {
             head_dim,
             query_width,
             kv_width: width(kv_heads)?,
-            rope_theta,
-            rotary_width,
-            rotary_factors,
+            rope_theta: rotary.base,
+            rope_scale: rotary.scale,
+            local_rope: rotary.local,
+            rotary_width: rotary.width,
+            rotary_factors: rotary.factors,
             qkv_bias,
             output_bias,
             qk_norm: profile.qk_norm,
