@@ -258,6 +258,69 @@ fn state_binding_rejects_foreign_stale_and_conflicting_edges() {
 }
 
 #[test]
+fn audio_downsample_feedback_preserves_the_raw_tail_and_its_lineage() -> Result<()> {
+    let mut g = builder();
+    let input = g.input("samples", DataType::Float32, vec![1.into(); 4])?;
+    let mut history = |group, input, output, layer, kernel| {
+        g.audio_downsample_history_input(
+            StateNames {
+                group,
+                input,
+                output,
+            },
+            layer,
+            1,
+            1,
+            kernel,
+            2,
+        )
+    };
+    let overlap = history("overlap", "past", "present", 0, 4)?;
+    let empty = history("empty", "past_empty", "present_empty", 1, 2)?;
+    let mut op = g.ops();
+    let (combined, next) = op.audio_downsample_history(&overlap, &input)?;
+    let (_, next_empty) = op.audio_downsample_history(&empty, &input)?;
+    assert!(
+        g.audio_downsample_history_output(&empty, &next)
+            .unwrap_err()
+            .to_string()
+            .contains("same declaration")
+    );
+    g.output("combined", &combined)?;
+    g.audio_downsample_history_output(&overlap, &next)?;
+    g.audio_downsample_history_output(&empty, &next_empty)?;
+    let (graph, _) = g.finish_component()?.into_parts();
+    let output = session(graph)
+        .run(&[
+            (
+                "samples",
+                &Tensor::from_f32(&[1, 1, 1, 1], &[-0.0]).unwrap(),
+            ),
+            (
+                "past",
+                &Tensor::from_f32(&[1, 1, 1, 2], &[1.5, -2.25]).unwrap(),
+            ),
+            (
+                "past_empty",
+                &Tensor::zeros(DataType::Float32, vec![1, 1, 1, 0]).unwrap(),
+            ),
+        ])
+        .unwrap();
+    assert_eq!(output[0].to_vec_f32(), [1.5, -2.25, -0.0]);
+    assert_eq!(
+        output[1]
+            .try_as_slice_f32()
+            .unwrap()
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>(),
+        [(-2.25_f32).to_bits(), (-0.0_f32).to_bits()]
+    );
+    assert_eq!(output[2].shape, [1, 1, 1, 0]);
+    Ok(())
+}
+
+#[test]
 fn kv_guard_rejects_update_larger_than_bound_or_mismatched_tuple() {
     let mut g = builder();
     let past = g.symbol("past").unwrap();
