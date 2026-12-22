@@ -8,8 +8,8 @@ use std::{
 
 use cudarc::driver::{LaunchConfig, PushKernelArg, sys::CUdeviceptr};
 use nxrt_ep_api::{
-    DeviceGraphOwner, DeviceGraphToken, DevicePtr, DevicePtrMut, EpError, Kernel, OutputMetadata,
-    Result, TensorMetadata, TensorMut, TensorView, WorkspaceView,
+    DevicePtr, DevicePtrMut, EpError, Kernel, OutputMetadata, Result, TensorMetadata, TensorMut,
+    TensorView, WorkspaceView,
     device_recording::{DeviceRecording, DeviceRecordingKernel, ReplaySubmission},
 };
 use nxrt_ir::{
@@ -18,7 +18,7 @@ use nxrt_ir::{
     graph_rewrite::{self, ClosedReplacement, OptimizationPass, PassContext},
     pattern::{BoundaryPolicy, MatchBudgetScope, MatchOptions, MatchSession, Pattern},
 };
-use nxrt_memory_api::{MemoryRole, ProviderContextIdentity, QuarantineReason};
+use nxrt_memory_api::{MemoryRole, ProviderContextIdentity};
 
 use crate::{
     error::driver_err,
@@ -26,7 +26,7 @@ use crate::{
         StandardAttentionKernel, supports_recorded_external_prefill,
         supports_recorded_external_singleton_flash,
     },
-    runtime::{CudaRuntime, NativeDeviceAllocation, cuptr},
+    runtime::{CudaRecordedGraph, CudaRuntime, NativeDeviceAllocation, cuptr},
 };
 
 const OP: &str = "FixedPairRecordedAttention";
@@ -584,17 +584,15 @@ impl DeviceRecording for TransitionRecording {
 
 struct RetainedResources {
     latch: Arc<NativeDeviceAllocation>,
-    mask: Arc<NativeDeviceAllocation>,
-    length: Arc<NativeDeviceAllocation>,
-    workspace: Arc<NativeDeviceAllocation>,
+    #[cfg(all(feature = "cuda", feature = "gpu-tests"))]
+    length: CUdeviceptr,
 }
 
 struct Recording {
+    graph: Option<CudaRecordedGraph>,
     runtime: Arc<CudaRuntime>,
-    owner: DeviceGraphOwner,
     stream: NonZeroUsize,
     binding: Option<ReplaySubmission>,
-    token: Option<DeviceGraphToken>,
     endpoints: Option<[CUdeviceptr; 10]>,
     resources: Option<RetainedResources>,
     ready: bool,
@@ -648,11 +646,10 @@ extern "C" __global__ void fixed_pair_append(
 impl Recording {
     fn new(runtime: Arc<CudaRuntime>, stream: NonZeroUsize, _geometry: Geometry) -> Self {
         Self {
+            graph: None,
             runtime,
-            owner: DeviceGraphOwner::new(),
             stream,
             binding: None,
-            token: None,
             endpoints: None,
             resources: None,
             ready: false,
@@ -746,7 +743,7 @@ impl Recording {
             ));
         }
         if let Some(prior) = self.endpoints {
-            if prior != endpoints || self.token.is_none() {
+            if prior != endpoints || self.graph.is_none() {
                 return Err(refuse(
                     "compiled physical endpoints changed within a retained slot",
                 ));
@@ -827,66 +824,57 @@ impl Recording {
             NativeDeviceAllocation::device_graph_resource(&length),
             workspace.workspace_graph_resource()?,
         ];
-        let token =
-            self.runtime
-                .begin_fixed_pair_capture(self.owner, &latch, pins, kernel.context)?;
-        self.token = Some(token);
         let (latch_ptr, mask_ptr, length_ptr) = (latch.ptr(), mask.ptr(), length.ptr());
+        let graph = self
+            .runtime
+            .record_fixed_pair_graph(&latch, pins, kernel.context, || {
+                // SAFETY: the capture pins the exact writable four-byte latch and all
+                // private allocations; Native retains the compiled boundary to the fence.
+                unsafe {
+                    cudarc::driver::result::memset_d8_async(
+                        latch_ptr,
+                        0,
+                        size_of::<u32>(),
+                        self.runtime.stream().cu_stream(),
+                    )
+                }
+                .map_err(|error| driver_err("record fixed append latch reset", error))?;
+                let (h, c, w, rows) = (
+                    g.heads as u64,
+                    g.capacity as u64,
+                    g.width as u64,
+                    g.query_rows as u64,
+                );
+                let mut launch = self.runtime.stream().launch_builder(&function);
+                for slot in [0, 1, 2, 3, 5, 7, 8] {
+                    launch.arg(&endpoints[slot]);
+                }
+                launch
+                    .arg(&mask_ptr)
+                    .arg(&length_ptr)
+                    .arg(&latch_ptr)
+                    .arg(&h)
+                    .arg(&c)
+                    .arg(&w)
+                    .arg(&rows);
+                // SAFETY: endpoint views and types were checked before capture, and
+                // the kernel bounds every load/store by the validated live span.
+                unsafe {
+                    launch.launch(LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(|error| driver_err("record fixed paired cache append", error))?;
+                attention.run(&attention_inputs, output, Some(work))
+            })?;
+        self.graph = Some(graph);
         self.resources = Some(RetainedResources {
             latch,
-            mask,
-            length,
-            workspace,
+            #[cfg(all(feature = "cuda", feature = "gpu-tests"))]
+            length: length_ptr,
         });
-        let result = (|| {
-            // SAFETY: the capture pins the exact writable four-byte latch and all
-            // private allocations; Native retains the compiled boundary to the fence.
-            unsafe {
-                cudarc::driver::result::memset_d8_async(
-                    latch_ptr,
-                    0,
-                    size_of::<u32>(),
-                    self.runtime.stream().cu_stream(),
-                )
-            }
-            .map_err(|error| driver_err("record fixed append latch reset", error))?;
-            let (h, c, w, rows) = (
-                g.heads as u64,
-                g.capacity as u64,
-                g.width as u64,
-                g.query_rows as u64,
-            );
-            let mut launch = self.runtime.stream().launch_builder(&function);
-            for slot in [0, 1, 2, 3, 5, 7, 8] {
-                launch.arg(&endpoints[slot]);
-            }
-            launch
-                .arg(&mask_ptr)
-                .arg(&length_ptr)
-                .arg(&latch_ptr)
-                .arg(&h)
-                .arg(&c)
-                .arg(&w)
-                .arg(&rows);
-            // SAFETY: endpoint views and types were checked before capture, and
-            // the kernel bounds every load/store by the validated live span.
-            unsafe {
-                launch.launch(LaunchConfig {
-                    grid_dim: (1, 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })
-            }
-            .map_err(|error| driver_err("record fixed paired cache append", error))?;
-            attention.run(&attention_inputs, output, Some(work))
-        })();
-        if let Err(error) = result {
-            return match self.runtime.abort_owned_graph_capture(token) {
-                Ok(()) => Err(error),
-                Err(abort) => Err(refuse(format!("{error}; capture abort failed: {abort}"))),
-            };
-        }
-        self.runtime.end_owned_graph_capture(token)?;
         self.endpoints = Some(endpoints);
         self.ready = true;
         Ok(())
@@ -921,11 +909,11 @@ impl DeviceRecording for Recording {
     }
 
     unsafe fn enqueue(&mut self) -> Result<()> {
-        let token = self.token.filter(|_| self.ready).ok_or_else(|| {
+        let graph = self.graph.as_ref().filter(|_| self.ready).ok_or_else(|| {
             refuse("fixed pair must validate one complete recording before enqueue")
         })?;
         self.ready = false;
-        let submitted = self.runtime.replay_owned_graph(token);
+        let submitted = graph.replay();
         self.runtime.drain_for_unmap()?;
         submitted?;
         let latch = &self
@@ -954,7 +942,7 @@ impl DeviceRecording for Recording {
                 endpoints: self
                     .endpoints
                     .expect("successful replay has fixed endpoints"),
-                length: self.resources.as_ref().unwrap().length.ptr(),
+                length: self.resources.as_ref().unwrap().length,
             });
         });
         Ok(())
@@ -1076,38 +1064,6 @@ unsafe extern "C" fn nxrt_cuda_test_audit_fixed_pair(
         })
     });
     u8::from(result.is_ok_and(|result| result.is_some()))
-}
-
-impl Drop for Recording {
-    fn drop(&mut self) {
-        if let Some(token) = self.token.take()
-            && let Err(error) = self.runtime.reset_owned_graph(token)
-        {
-            eprintln!("CUDA fixed pair graph retirement failed: {error}");
-            if let Some(resources) = self.resources.take() {
-                for owner in [
-                    resources.latch,
-                    resources.mask,
-                    resources.length,
-                    resources.workspace,
-                ] {
-                    match Arc::try_unwrap(owner) {
-                        Ok(mut owner) => {
-                            if let Err(error) =
-                                owner.quarantine(QuarantineReason::CompletionUnknown)
-                            {
-                                eprintln!("CUDA fixed pair allocation quarantine failed: {error}");
-                            }
-                        }
-                        Err(owner) => std::mem::forget(owner),
-                    }
-                }
-            }
-        }
-        if let Err(error) = self.runtime.retire_owned_graphs(self.owner) {
-            eprintln!("CUDA fixed pair graph owner retirement failed: {error}");
-        }
-    }
 }
 
 #[repr(C)]
