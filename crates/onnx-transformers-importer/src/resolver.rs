@@ -7,7 +7,7 @@ use serde::{Deserialize, de::IgnoredAny};
 
 use crate::{
     DecoderDefinition,
-    config::{Config, Geometry},
+    config::Config,
     registry::{built_in, causal_prepare, encoder, encoder_decoder},
 };
 
@@ -86,7 +86,6 @@ fn present<'de, D: serde::Deserializer<'de>>(input: D) -> Result<bool, D::Error>
 pub(super) struct Selected<'a>(Choice<'a>);
 
 enum Choice<'a> {
-    BuiltIn(Box<Config>, Geometry, Option<nxrt_ir::DataType>),
     Prepared(PreparedDecoder),
     Registered {
         identity: Identity,
@@ -120,7 +119,9 @@ pub(super) fn select<'a>(
         let dtype = config
             .declared_dtype()
             .with_context(|| format!("resolve {class} config.json precision"))?;
-        return Ok(Selected(Choice::BuiltIn(Box::new(config), geometry, dtype)));
+        return Ok(Selected(Choice::Prepared(Box::new(move |source| {
+            super::definition(config, geometry, dtype, source)
+        }))));
     }
     if let Some(prepare) = causal_prepare(&identity.model_type) {
         return prepare(bytes).map(|prepared| Selected(Choice::Prepared(prepared)));
@@ -164,9 +165,6 @@ impl Selected<'_> {
         source: &AdmittedSafeTensors,
     ) -> Result<DecoderDefinition> {
         let (identity, resolve) = match self.0 {
-            Choice::BuiltIn(config, geometry, dtype) => {
-                return super::definition(*config, geometry, dtype, source);
-            }
             Choice::Prepared(prepared) => return prepared(source),
             Choice::Registered { identity, resolve } => (identity, resolve),
         };

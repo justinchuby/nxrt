@@ -1,7 +1,7 @@
 use super::{Admission, SourceTensor, near, reject, session, write_checkpoint, write_config};
 use nxrt_ir::{Attribute, DataType};
 use nxrt_session::Tensor;
-use onnx_transformers_importer::{ImportOptions, import_checkpoint};
+use onnx_transformers_importer::{ImportOptions, ImportedCheckpoint, import_checkpoint};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
 
@@ -13,6 +13,8 @@ const LAYERS: usize = 2;
 const VOCAB: usize = 8;
 const CONTEXT: usize = 10;
 const EPS: f32 = 1e-5;
+const IDS: [i64; 5] = [2, 5, 1, 2, 6];
+const POSITIONS: [i64; 5] = [1, 3, 4, 5, 6];
 
 type Weights = BTreeMap<String, Vec<f32>>;
 
@@ -121,6 +123,7 @@ fn reference(
     positions: &[i64],
     tied: bool,
     scale: f32,
+    windows: [Option<usize>; LAYERS],
 ) -> BTreeMap<String, Vec<f32>> {
     let mut x: Vec<Vec<f32>> = ids
         .iter()
@@ -135,7 +138,7 @@ fn reference(
         })
         .collect();
     let mut out = BTreeMap::new();
-    for i in 0..LAYERS {
+    for (i, width) in windows.into_iter().enumerate() {
         let stem = format!("h.{i}");
         let qkv = x
             .iter()
@@ -163,7 +166,8 @@ fn reference(
             let mut context = [0.; HIDDEN];
             for h in 0..HEADS {
                 let off = h * WIDTH;
-                let window = &qkv[..=t];
+                let first = width.map_or(0, |w| (t + 1).saturating_sub(w));
+                let window = &qkv[first..=t];
                 let scores: Vec<_> = window
                     .iter()
                     .map(|row| {
@@ -235,7 +239,7 @@ fn gpt2_uses_original_conv1d_axes_and_learned_positions_with_cached_decode() {
             },
         )
         .unwrap_or_else(|e| panic!("{e:#}"));
-        let graph = imported.model.graph;
+        let graph = &imported.model.graph;
         assert_eq!(graph.opset_import(""), Some(29));
         assert!(
             graph
@@ -275,54 +279,16 @@ fn gpt2_uses_original_conv1d_axes_and_learned_positions_with_cached_decode() {
             let (_, offset, len) = imported.weights.external_mmap_provenance(weight).unwrap();
             assert_eq!((offset, len), (windows[&tensor.name].1, tensor.bytes.len()));
         }
-        let ids = [2, 5, 1, 2];
-        let pos = [1, 3, 4, 6];
         let scale = if tied { 1. / (WIDTH as f32).sqrt() } else { 1. };
-        let expected = reference(&w, &ids, &pos, tied, scale);
-        let different_pos = reference(&w, &ids, &[0, 1, 2, 3], tied, scale);
+        let expected = reference(&w, &IDS, &POSITIONS, tied, scale, [None; LAYERS]);
+        let different_pos = reference(&w, &IDS, &[0, 1, 2, 3, 4], tied, scale, [None; LAYERS]);
         assert!(
             expected["logits"]
                 .iter()
                 .zip(&different_pos["logits"])
                 .any(|(a, b)| (a - b).abs() > 0.01)
         );
-        for optimization in ["none", "all"] {
-            let mut sess = session(graph.clone(), imported.weights.clone(), optimization);
-            let names: Vec<_> = sess.outputs().iter().map(|p| p.name.clone()).collect();
-            let mut past = BTreeMap::new();
-            for i in 0..LAYERS {
-                for role in ["key", "value"] {
-                    past.insert(
-                        format!("past_key_values.{i}.{role}"),
-                        Tensor::zeros(DataType::Float32, vec![1, HEADS, 0, WIDTH]).unwrap(),
-                    );
-                }
-            }
-            for (start, end) in [(0, 2), (2, 3), (3, 4)] {
-                let input = Tensor::from_i64(&[1, end - start], &ids[start..end]).unwrap();
-                let positions = Tensor::from_i64(&[1, end - start], &pos[start..end]).unwrap();
-                let mut feeds = vec![("input_ids", &input), ("position_ids", &positions)];
-                feeds.extend(past.iter().map(|(key, value)| (key.as_str(), value)));
-                let outputs = sess.run(&feeds).unwrap();
-                assert_eq!(outputs.len(), 2 + 2 * LAYERS);
-                for (name, tensor) in names.iter().zip(outputs) {
-                    let actual = tensor.to_vec_f32();
-                    if name.starts_with("present.") {
-                        let prefix: Vec<_> = expected[name]
-                            .chunks_exact(ids.len() * WIDTH)
-                            .flat_map(|head| head[..end * WIDTH].iter().copied())
-                            .collect();
-                        assert_eq!(tensor.shape, [1, HEADS, end, WIDTH]);
-                        near(&actual, &prefix, name);
-                        past.insert(name.replacen("present.", "past_key_values.", 1), tensor);
-                    } else {
-                        let width = if name == "logits" { VOCAB } else { HIDDEN };
-                        assert_eq!(tensor.shape, [1, end - start, width]);
-                        near(&actual, &expected[name][start * width..end * width], name);
-                    }
-                }
-            }
-        }
+        assert_trace(imported, &expected);
     }
 }
 
@@ -341,4 +307,202 @@ fn gpt2_rejects_transposed_storage_and_unsupported_attention_modes() {
     config["scale_attn_by_inverse_layer_idx"] = json!(true);
     write_config(root.path(), &config);
     reject(root.path(), "scale_attn_by_inverse_layer_idx=true");
+}
+
+fn assert_trace(imported: ImportedCheckpoint, expected: &BTreeMap<String, Vec<f32>>) {
+    for optimization in ["none", "all"] {
+        let mut sess = session(
+            imported.model.graph.clone(),
+            imported.weights.clone(),
+            optimization,
+        );
+        let names: Vec<_> = sess.outputs().iter().map(|p| p.name.clone()).collect();
+        let mut past = BTreeMap::new();
+        for i in 0..LAYERS {
+            for role in ["key", "value"] {
+                past.insert(
+                    format!("past_key_values.{i}.{role}"),
+                    Tensor::zeros(DataType::Float32, vec![1, HEADS, 0, WIDTH]).unwrap(),
+                );
+            }
+        }
+        for (start, end) in [(0, 3), (3, 4), (4, 5)] {
+            let input = Tensor::from_i64(&[1, end - start], &IDS[start..end]).unwrap();
+            let positions = Tensor::from_i64(&[1, end - start], &POSITIONS[start..end]).unwrap();
+            let mut feeds = vec![("input_ids", &input), ("position_ids", &positions)];
+            feeds.extend(past.iter().map(|(key, value)| (key.as_str(), value)));
+            let outputs = sess.run(&feeds).unwrap();
+            assert_eq!(outputs.len(), 2 + 2 * LAYERS);
+            for (name, tensor) in names.iter().zip(outputs) {
+                let actual = tensor.to_vec_f32();
+                if name.starts_with("present.") {
+                    let prefix: Vec<_> = expected[name]
+                        .chunks_exact(IDS.len() * WIDTH)
+                        .flat_map(|head| head[..end * WIDTH].iter().copied())
+                        .collect();
+                    assert_eq!(tensor.shape, [1, HEADS, end, WIDTH], "{name}");
+                    near(&actual, &prefix, name);
+                    past.insert(name.replacen("present.", "past_key_values.", 1), tensor);
+                } else {
+                    let width = if name == "logits" { VOCAB } else { HIDDEN };
+                    assert_eq!(tensor.shape, [1, end - start, width]);
+                    near(&actual, &expected[name][start * width..end * width], name);
+                }
+            }
+        }
+    }
+}
+
+fn neo_config() -> Value {
+    json!({
+        "model_type":"gpt_neo", "architectures":["GPTNeoForCausalLM"],
+        "hidden_size":HIDDEN, "intermediate_size":INNER, "num_heads":HEADS, "num_layers":LAYERS,
+        "max_position_embeddings":CONTEXT, "vocab_size":VOCAB, "layer_norm_epsilon":EPS, "dtype":"float32",
+        "attention_types":[[["global", "local"], 1]], "attention_layers":["global", "local"],
+        "window_size":2
+    })
+}
+
+#[test]
+fn gpt_neo_keeps_unscaled_attention_and_replays_its_local_cache() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut oracle, mut tensors) = fixture("transformer.", true);
+    for i in 0..LAYERS {
+        let stem = format!("h.{i}");
+        let fused = format!("{stem}.attn.c_attn.weight");
+        let name = format!("transformer.{fused}");
+        let bias = format!("{stem}.attn.c_attn.bias");
+        tensors.retain(|t| t.name != name && t.name != format!("transformer.{bias}"));
+        oracle.get_mut(&bias).unwrap().fill(0.);
+        // Generate the distinct source layout from the oracle's mathematical matrices.
+        for (j, role) in ["q_proj", "k_proj", "v_proj"].iter().enumerate() {
+            let matrix = &oracle[&fused];
+            let vals = (0..HIDDEN).flat_map(|output| {
+                (0..HIDDEN).map(move |input| matrix[input * (3 * HIDDEN) + j * HIDDEN + output])
+            });
+            tensors.push(SourceTensor {
+                name: format!("transformer.{stem}.attn.attention.{role}.weight"),
+                shape: vec![HIDDEN, HIDDEN],
+                dtype: "F32",
+                bytes: vals.flat_map(|v| v.to_le_bytes()).collect(),
+            });
+        }
+        for (role, source_role) in [
+            ("attn.c_proj", "attn.attention.out_proj"),
+            ("mlp.c_fc", "mlp.c_fc"),
+            ("mlp.c_proj", "mlp.c_proj"),
+        ] {
+            let key = format!("{stem}.{role}.weight");
+            let tensor = tensors
+                .iter_mut()
+                .find(|t| t.name == format!("transformer.{key}"))
+                .unwrap();
+            let (inputs, outputs) = (tensor.shape[0], tensor.shape[1]);
+            let matrix = &oracle[&key];
+            tensor.shape.swap(0, 1);
+            tensor.name = format!("transformer.{stem}.{source_role}.weight");
+            tensor.bytes = (0..outputs)
+                .flat_map(|output| (0..inputs).map(move |input| matrix[input * outputs + output]))
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let bias = tensors
+                .iter_mut()
+                .find(|t| t.name == format!("transformer.{stem}.{role}.bias"))
+                .unwrap();
+            bias.name = format!("transformer.{stem}.{source_role}.bias");
+        }
+        tensors.push(SourceTensor {
+            name: format!("transformer.{stem}.attn.attention.masked_bias"),
+            shape: vec![],
+            dtype: "F32",
+            bytes: (-1e9f32).to_le_bytes().to_vec(),
+        });
+        tensors.push(SourceTensor {
+            name: format!("transformer.{stem}.attn.attention.bias"),
+            shape: vec![1, 1, CONTEXT, CONTEXT],
+            dtype: "U8",
+            bytes: (0..CONTEXT * CONTEXT)
+                .map(|p| {
+                    let (q, k) = (p / CONTEXT, p % CONTEXT);
+                    u8::from(k <= q && (i == 0 || q - k < 2))
+                })
+                .collect(),
+        });
+    }
+    write_checkpoint(root.path(), &neo_config(), &tensors, false);
+    let imported = import_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let graph = &imported.model.graph;
+    assert_eq!(graph.opset_import(""), Some(29));
+    assert!(
+        graph
+            .nodes()
+            .iter()
+            .all(|(_, n)| n.is_default_domain() && n.op_type != "RotaryEmbedding")
+    );
+    let windows: Vec<_> = graph
+        .nodes()
+        .iter()
+        .filter(|(_, n)| n.op_type == "Attention")
+        .map(|(_, n)| n.attr("left_window_size").and_then(Attribute::as_int))
+        .collect();
+    assert_eq!(windows, [None, Some(1)]);
+    for tensor in &tensors {
+        let bound = imported.weights.named_initializer(&tensor.name);
+        if tensor.name.ends_with(".masked_bias") || tensor.name.ends_with(".attention.bias") {
+            assert!(bound.is_none());
+            continue;
+        }
+        let bound = bound.unwrap();
+        let weight = bound.weight();
+        assert_eq!(imported.weights.bytes(weight).unwrap(), tensor.bytes);
+        assert!(imported.weights.external_mmap_provenance(weight).is_some());
+    }
+    let windows = [None, Some(2)];
+    let expected = reference(&oracle, &IDS, &POSITIONS, true, 1., windows);
+    let all_global = reference(&oracle, &IDS, &POSITIONS, true, 1., [None; LAYERS]);
+    let scaled = reference(
+        &oracle,
+        &IDS,
+        &POSITIONS,
+        true,
+        1. / (WIDTH as f32).sqrt(),
+        windows,
+    );
+    for wrong in [all_global, scaled] {
+        assert!(
+            expected["logits"]
+                .iter()
+                .zip(&wrong["logits"])
+                .any(|(a, b)| (a - b).abs() > 0.001)
+        );
+    }
+    assert_trace(imported, &expected);
+}
+
+#[test]
+fn gpt_neo_rejects_conflicting_or_unbounded_schedules() {
+    let root = tempfile::tempdir().unwrap();
+    for (key, value, message) in [
+        (
+            "attention_layers",
+            json!(["local", "global"]),
+            "attention_layers disagrees",
+        ),
+        (
+            "attention_types",
+            json!([[["global"], usize::MAX]]),
+            "empty or oversized repetition",
+        ),
+        ("window_size", json!(0), "window_size=0 must be positive"),
+    ] {
+        let mut config = neo_config();
+        config[key] = value;
+        write_config(root.path(), &config);
+        reject(root.path(), message);
+    }
 }

@@ -1,19 +1,13 @@
-use crate::{DecoderDefinition, HEAD, Roles, config::declared_dtype, resolver::PreparedDecoder};
-use anyhow::{Context, Result, ensure};
-use nxrt_ir::DataType;
-use nxrt_loader::AdmittedSafeTensors;
-use nxrt_mobius::{
-    component::LinearWeights,
-    models::dense::{
-        AttentionDefinition, CausalAttentionDefinition, CausalMaskPolicy, DenseDefinition,
-        DenseLayerDefinition, DenseModelExtensions, DenseWeights, FeedForwardWeights,
-        FinishDefinition, NormalizationKind, NormalizationWeights, PositionEncoding, QkvWeights,
-        QueryKeyNorm, ResidualKind,
-    },
-    nn::Activation,
+use crate::{
+    Roles,
+    config::declared_dtype,
+    learned_decoder::{LearnedDecoder, Projections, omit_legacy_attention_buffers},
+    resolver::PreparedDecoder,
 };
+use anyhow::{Context, Result, ensure};
+use nxrt_mobius::{component::LinearWeights, models::dense::QkvWeights, nn::Activation};
 use serde::{Deserialize, de::IgnoredAny};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -152,181 +146,47 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedDecoder> {
         ),
     };
     let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
+    let decoder = LearnedDecoder {
+        family: "GPT-2",
+        hidden: config.n_embd,
+        heads: config.n_head,
+        layers: config.n_layer,
+        positions: config.n_positions,
+        vocab: config.vocab_size,
+        inner,
+        epsilon: config.layer_norm_epsilon,
+        activation,
+        tied: config.tie_word_embeddings.unwrap_or(true),
+        attention_scale: (config.scale_attn_weights == Some(false)).then_some(1.),
+    };
     Ok(Box::new(move |source| {
-        definition(&config, qkv, inner, activation, dtype, source)
-    }))
-}
-
-fn definition(
-    config: &Config,
-    qkv_width: usize,
-    inner: usize,
-    activation: Activation,
-    dtype: Option<DataType>,
-    source: &AdmittedSafeTensors,
-) -> Result<DecoderDefinition> {
-    ensure!(
-        source.tensors().count() <= 16_384,
-        "GPT-2 checkpoint exceeds the 16384-tensor limit; select a supported model"
-    );
-    let prefixed = "transformer.wte.weight";
-    let bare = "wte.weight";
-    let prefix = match (
-        source.tensor_bytes(prefixed).is_some(),
-        source.tensor_bytes(bare).is_some(),
-    ) {
-        (true, false) => "transformer.",
-        (false, true) => "",
-        _ => anyhow::bail!(
-            "GPT-2 must contain exactly one of {prefixed:?} or {bare:?}; restore the original checkpoint namespace"
-        ),
-    };
-    let hidden = config.n_embd;
-    let vocab = config.vocab_size;
-    let embedding_key = format!("{prefix}wte.weight");
-    let mut roles = Roles::new(source, &embedding_key, dtype)?;
-    let embedding = roles.take(&embedding_key, &[vocab, hidden])?;
-    let position = roles.take(
-        &format!("{prefix}wpe.weight"),
-        &[config.n_positions, hidden],
-    )?;
-    let head = if config.tie_word_embeddings.unwrap_or(true) {
-        if roles.source.contains_key(HEAD) {
-            roles.take(HEAD, &[vocab, hidden])?;
-            ensure!(
-                source.tensor_bytes(HEAD) == source.tensor_bytes(&embedding_key),
-                "GPT-2 tied {HEAD} differs from {embedding_key}; restore the original tied checkpoint"
-            );
-            roles.bindings.remove(HEAD);
-        }
-        embedding.clone()
-    } else {
-        roles.take(HEAD, &[vocab, hidden])?
-    };
-
-    let norm = |roles: &mut Roles<'_>, stem: &str| -> Result<NormalizationWeights> {
-        Ok(NormalizationWeights::Affine {
-            scale: roles.take(&format!("{stem}.weight"), &[hidden])?,
-            bias: Some(roles.take(&format!("{stem}.bias"), &[hidden])?),
-        })
-    };
-    let mut input_major_projections = BTreeSet::new();
-    let mut conv1d = |roles: &mut Roles<'_>, stem: &str, input, output| -> Result<LinearWeights> {
-        let weight = roles.take(&format!("{stem}.weight"), &[input, output])?;
-        input_major_projections.insert(weight.clone());
-        Ok(LinearWeights {
-            weight,
-            bias: Some(roles.take(&format!("{stem}.bias"), &[output])?),
-            scale: None,
-        })
-    };
-    let head_width = hidden / config.n_head;
-    let mut layers = Vec::with_capacity(config.n_layer);
-    for i in 0..config.n_layer {
-        let stem = format!("{prefix}h.{i}");
-        omit_legacy_attention_buffers(&mut roles, &format!("{stem}.attn"), config.n_positions)?;
-        layers.push(DenseLayerDefinition {
-            residual: ResidualKind::Sequential,
-            attention: AttentionDefinition::Causal(Box::new(CausalAttentionDefinition {
-                qkv_clip: None,
-                norm: Some(norm(&mut roles, &format!("{stem}.ln_1"))?),
-                post_norm: None,
+        let hidden = decoder.hidden;
+        let mut input_major_projections = BTreeSet::new();
+        let mut conv1d =
+            |roles: &mut Roles<'_>, stem: &str, input, output| -> Result<LinearWeights> {
+                let weight = roles.take(&format!("{stem}.weight"), &[input, output])?;
+                input_major_projections.insert(weight.clone());
+                Ok(LinearWeights {
+                    weight,
+                    bias: Some(roles.take(&format!("{stem}.bias"), &[output])?),
+                    scale: None,
+                })
+            };
+        let mut definition = decoder.bind(dtype, source, |roles, stem, _| {
+            omit_legacy_attention_buffers(roles, &format!("{stem}.attn"), decoder.positions)?;
+            Ok(Projections {
                 qkv: QkvWeights::Fused {
-                    projection: conv1d(
-                        &mut roles,
-                        &format!("{stem}.attn.c_attn"),
-                        hidden,
-                        qkv_width,
-                    )?,
+                    projection: conv1d(roles, &format!("{stem}.attn.c_attn"), hidden, qkv)?,
                     widths: [hidden; 3],
                     output_biases: None,
                 },
-                output: conv1d(&mut roles, &format!("{stem}.attn.c_proj"), hidden, hidden)?,
-                query_key_norm: QueryKeyNorm::None,
-                mask: CausalMaskPolicy::AppendOrder { window: None },
-                query_heads: config.n_head,
-                kv_heads: config.n_head,
-                rotary_width: None,
-                declared_key_width: Some(head_width),
-                declared_value_width: Some(head_width),
-            })),
-            finish: FinishDefinition::FeedForward {
-                weights: Box::new(FeedForwardWeights::Plain {
-                    up: conv1d(&mut roles, &format!("{stem}.mlp.c_fc"), hidden, inner)?,
-                    down: conv1d(&mut roles, &format!("{stem}.mlp.c_proj"), inner, hidden)?,
-                }),
-                norm: Some(norm(&mut roles, &format!("{stem}.ln_2"))?),
-                post_norm: None,
-                declared_width: Some(inner),
-            },
-        });
-    }
-    let output_norm = norm(&mut roles, &format!("{prefix}ln_f"))?;
-    if let Some(name) = roles.source.keys().next() {
-        anyhow::bail!(
-            "unexpected GPT-2 tensor {name:?}; restore the original causal decoder layout"
-        );
-    }
-    Ok(DecoderDefinition {
-        model: DenseDefinition {
-            attention_softcap: None,
-            final_softcap: None,
-            normalization: NormalizationKind::Layer,
-            embedding_gain: 1.,
-            residual_gain: 1.,
-            logits_gain: 1.,
-            activation,
-            hidden,
-            max_sequence_length: config.n_positions,
-            declared_input_vocab: Some(vocab),
-            epsilon: config.layer_norm_epsilon,
-            position: PositionEncoding::LearnedAbsolute {
-                embedding: position,
-            },
-            attention_scale: (config.scale_attn_weights == Some(false)).then_some(1.),
-            weights: DenseWeights {
-                embedding,
-                output_norm,
-                output: LinearWeights {
-                    weight: head,
-                    bias: None,
-                    scale: None,
-                },
-            },
-            layers,
-            tensors: roles.bindings,
-        },
-        attention_extensions: BTreeMap::new(),
-        model_extensions: DenseModelExtensions {
-            input_major_projections,
-            ..Default::default()
-        },
-    })
-}
-
-fn omit_legacy_attention_buffers(roles: &mut Roles<'_>, stem: &str, context: usize) -> Result<()> {
-    // Modern GPT-2 constructs its causal mask; it does not read these legacy buffers.
-    let mask = format!("{stem}.bias");
-    if let Some(tensor) = roles.source.remove(mask.as_str()) {
-        ensure!(
-            tensor.shape == [1, 1, context, context]
-                && matches!(
-                    tensor.dtype,
-                    DataType::Bool | DataType::Uint8 | DataType::Float32
-                ),
-            "GPT-2 legacy {mask} must be Bool, UInt8, or Float32 [1, 1, {context}, {context}]; restore the original causal buffer"
-        );
-    }
-    let masked = format!("{stem}.masked_bias");
-    if let Some(tensor) = roles.source.remove(masked.as_str()) {
-        ensure!(
-            (tensor.shape.is_empty() || tensor.shape == [1])
-                && matches!(
-                    tensor.dtype,
-                    DataType::Float16 | DataType::BFloat16 | DataType::Float32
-                ),
-            "GPT-2 legacy {masked} must be a scalar floating buffer; restore the original mask metadata"
-        );
-    }
-    Ok(())
+                output: conv1d(roles, &format!("{stem}.attn.c_proj"), hidden, hidden)?,
+                up: conv1d(roles, &format!("{stem}.mlp.c_fc"), hidden, inner)?,
+                down: conv1d(roles, &format!("{stem}.mlp.c_proj"), inner, hidden)?,
+                window: None,
+            })
+        })?;
+        definition.model_extensions.input_major_projections = input_major_projections;
+        Ok(definition)
+    }))
 }

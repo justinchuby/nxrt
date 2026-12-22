@@ -2,6 +2,8 @@
 mod config;
 mod encoder;
 mod gpt2;
+mod gpt_neo;
+mod learned_decoder;
 mod registry;
 mod resolver;
 mod t5;

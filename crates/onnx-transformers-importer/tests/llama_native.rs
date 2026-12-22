@@ -24,8 +24,8 @@ use std::{
     },
 };
 
-#[path = "support/gpt2_native.rs"]
-mod gpt2;
+#[path = "support/learned_decoder_native.rs"]
+mod learned_decoder;
 
 mod oracle {
     #![allow(

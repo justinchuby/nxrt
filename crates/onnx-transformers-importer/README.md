@@ -2,7 +2,7 @@
 
 Build a portable ONNX opset-29 decoder from a **local** Transformers
 `Exaone4ForCausalLM`, `GemmaForCausalLM`, `Gemma2ForCausalLM`, `Gemma3ForCausalLM`,
-`GPT2LMHeadModel`, `GraniteForCausalLM`, `LlamaForCausalLM`,
+`GPT2LMHeadModel`, `GPTNeoForCausalLM`, `GraniteForCausalLM`, `LlamaForCausalLM`,
 `MistralForCausalLM`, `MixtralForCausalLM`,
 `OlmoForCausalLM`, `Olmo2ForCausalLM`, `PhiForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
 `Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`, `SmolLM3ForCausalLM`,
@@ -29,7 +29,14 @@ weight. Both bare and `transformer.` tensor namespaces are supported. Standard
 causal masking replaces legacy serialized mask buffers. Cross-attention,
 layer-index scaling, and reordered upcast attention are not admitted.
 
-The other decoder profiles use causal attention (including GQA) and split-half RoPE,
+GPT-Neo also uses learned positions and affine LayerNorm. It preserves
+separate bias-free Q/K/V projections and scale-1 attention. Local layers
+use `window_size` keys including the current token; global layers can attend
+to the full prefix. The portable graph returns append-only K/V for both.
+`attention_types` must expand to `num_layers`, and any saved
+`attention_layers` must match that expansion.
+
+The remaining decoder profiles use causal attention (including GQA) and split-half RoPE,
 with a SiLU-gated MLP except where noted. Llama and Mistral
 attention are bias-free. Qwen2 retains its Q/K/V biases; Qwen3 requires an explicit `head_dim`,
 retains the declared attention biases, and normalizes Q and K per head before RoPE.
