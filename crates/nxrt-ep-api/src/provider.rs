@@ -1516,14 +1516,23 @@ impl SourceRegionClaim {
 
 /// Artifact authority available to a graph compiler. Foreign ORT callbacks
 /// are unscoped; native execution supplies its existing private namespace.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GraphKernelScope {
+    #[default]
     Unscoped,
     Executor {
         provider: ExecutorArtifactProviderId,
         executor: ExecutorInstanceId,
         generation: ExecutorArtifactGeneration,
     },
+}
+
+/// Native graph preparation authority. A graph may own new executor artifacts
+/// while still executing with a logical state inventory inherited from a parent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GraphPreparationScope {
+    pub artifacts: GraphKernelScope,
+    pub inherits_node_state: bool,
 }
 
 /// Whole-graph compilation input for an explicitly claimed node.
@@ -1647,6 +1656,7 @@ pub trait GraphKernelCompiler: Send + Sync {
         _leaf_provider: &dyn ExecutionProvider,
         _retained: &[&[NodeId]],
         _output_storage: TensorBodyOutputStorage,
+        _scope: GraphKernelScope,
     ) -> Result<Vec<SourceRegionClaim>> {
         Ok(Vec::new())
     }
@@ -1892,12 +1902,14 @@ pub trait ExecutionProvider: Send + Sync {
     /// no optional work is allowed. Report an unsatisfiable requirement with
     /// `OptimizerError::RequiredRewrite`; the host then rejects this candidate.
     /// A compiler that installs in-process regions must retain the exact
-    /// prepared resource envelope, when present.
+    /// prepared resource envelope, when present. Stateful regions require an
+    /// executor scope and may not be reused under another scope.
     fn optimize_graph(
         &self,
         _graph: &mut Graph,
         _ctx: &nxrt_ir::graph_rewrite::PassContext,
         _execution_resources: Option<&Arc<crate::resources::ExecutionResources>>,
+        _scope: GraphPreparationScope,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
         Ok(())
     }

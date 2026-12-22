@@ -734,6 +734,7 @@ impl ExecutionProvider for CpuExecutionProvider {
                 graph,
                 retained,
                 nxrt_ep_api::TensorBodyOutputStorage::CallerProvided,
+                nxrt_ep_api::GraphKernelScope::Unscoped,
             );
         }
         nxrt_ep_api::SourceRegionClaim::from_graph_kernels(self, graph)
@@ -756,9 +757,10 @@ impl ExecutionProvider for CpuExecutionProvider {
         graph: &mut nxrt_ir::Graph,
         ctx: &nxrt_ir::graph_rewrite::PassContext,
         execution_resources: Option<&std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
+        preparation: nxrt_ep_api::GraphPreparationScope,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
         if self.compile_host_regions {
-            return self.prepare_compiled_host_graph(graph, ctx, execution_resources);
+            return self.prepare_compiled_host_graph(graph, ctx, execution_resources, preparation);
         }
         nxrt_ep_ops::optimize::require_current_opset(graph, self.name())?;
         nxrt_ep_ops::optimize::standard(graph, ctx, self)
@@ -770,6 +772,22 @@ impl ExecutionProvider for CpuExecutionProvider {
 
     fn supports_overridable_initializer_inputs(&self) -> bool {
         self.graph_compiler.is_none() || self.compile_host_regions
+    }
+
+    fn executor_kernel_scope(
+        &self,
+        node: &Node,
+    ) -> nxrt_ep_api::executor_artifacts::ExecutorKernelScope {
+        use nxrt_ep_api::executor_artifacts::ExecutorKernelScope;
+
+        if node
+            .runtime_artifact::<compiled_regions::CompiledRegion>()
+            .is_some_and(compiled_regions::CompiledRegion::has_local_state)
+        {
+            ExecutorKernelScope::Required
+        } else {
+            ExecutorKernelScope::Unscoped
+        }
     }
 
     fn nested_graph_policy(&self) -> nxrt_ep_api::NestedGraphPolicy {
@@ -828,6 +846,10 @@ impl ExecutionProvider for CpuExecutionProvider {
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
         if self.compile_host_regions {
+            if let Some(region) = self.compiled_region(request.node)? {
+                region.check_scope(request.scope)?;
+                return Ok(Box::new(region.clone()));
+            }
             return self.get_kernel(request.node, shapes, opset);
         }
         if let Some(target) = &self.expert_target
@@ -892,7 +914,12 @@ impl ExecutionProvider for CpuExecutionProvider {
         node: &Node,
         opset: u64,
     ) -> Result<Option<Box<dyn nxrt_ep_api::NodeRunState>>> {
-        if self.compiled_region(node)?.is_some() {
+        if let Some(region) = self.compiled_region(node)? {
+            if region.has_local_state() {
+                return Err(EpError::KernelFailed(
+                    "portable execution state is not available for compiled CPU regions with a private random stream; use ordinary Native CPU for state capture or restore".into(),
+                ));
+            }
             return Ok(None);
         }
         let specialized = specialized_gguf_node(node);
@@ -1328,6 +1355,11 @@ impl ExecutionProvider for CpuExecutionProvider {
 
     fn get_kernel(&self, op: &Node, shapes: &[Vec<usize>], opset: u64) -> Result<Box<dyn Kernel>> {
         if let Some(region) = self.compiled_region(op)? {
+            if region.has_local_state() {
+                return Err(EpError::KernelFailed(
+                    "compiled CPU region owns executor-local state; build its scoped graph kernel instead of using unscoped leaf dispatch".into(),
+                ));
+            }
             return Ok(Box::new(region.clone()));
         }
         if self.compile_host_regions {

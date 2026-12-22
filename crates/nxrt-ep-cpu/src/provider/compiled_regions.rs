@@ -2,8 +2,9 @@
 
 use super::{CpuExecutionContext, CpuExecutionProvider};
 use nxrt_ep_api::{
-    EpError, ExecutionProvider, GraphKernelScope, HostRegionCompiler, Kernel, KernelSizedOutput,
-    Result, SourceRegionClaim, TensorBodyOutputStorage, TensorBodyRequest, TensorMut, TensorView,
+    EpError, ExecutionProvider, GraphKernelScope, GraphPreparationScope, HostRegionCompiler,
+    Kernel, KernelSizedOutput, Result, SourceRegionClaim, TensorBodyOutputStorage,
+    TensorBodyRequest, TensorMut, TensorView,
     abi::OrtGraphView,
     resources::{ExecutionResources, KernelExecutionContext},
 };
@@ -26,9 +27,23 @@ pub(super) struct CompiledRegion {
     body: Arc<Mutex<Box<dyn Kernel>>>,
     execution_resources: Option<Arc<ExecutionResources>>,
     output_storage: TensorBodyOutputStorage,
+    state_scope: Option<GraphKernelScope>,
 }
 
 impl CompiledRegion {
+    pub(super) fn has_local_state(&self) -> bool {
+        self.state_scope.is_some()
+    }
+
+    pub(super) fn check_scope(&self, scope: GraphKernelScope) -> Result<()> {
+        if self.state_scope.is_some_and(|expected| expected != scope) {
+            return Err(EpError::KernelFailed(
+                "compiled CPU region owns mutable state for a different executor scope; build the new session from the original source graph".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn check_resources(&self, resources: Option<&ExecutionResources>) -> Result<()> {
         match (self.execution_resources.as_deref(), resources) {
             (None, None) => Ok(()),
@@ -78,12 +93,14 @@ impl CpuExecutionProvider {
         graph: &Graph,
         retained: &[&[NodeId]],
         output_storage: TensorBodyOutputStorage,
+        scope: GraphKernelScope,
     ) -> Result<Vec<SourceRegionClaim>> {
         self.region_compiler()?.claim_host_regions(
             graph,
             self.compiler_leaf()?.as_ref(),
             retained,
             output_storage,
+            scope,
         )
     }
 
@@ -106,6 +123,7 @@ impl CpuExecutionProvider {
         graph: &mut Graph,
         context: &PassContext,
         execution_resources: Option<&Arc<ExecutionResources>>,
+        preparation: GraphPreparationScope,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
         let decline = |reason| OptimizerError::ProviderDeclined {
             provider: self.name().into(),
@@ -122,7 +140,20 @@ impl CpuExecutionProvider {
                     .into(),
             ));
         }
+        let scope = preparation.artifacts;
         graph.validate()?;
+        if preparation.inherits_node_state
+            && graph.nodes().values().any(|node| {
+                nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
+                    || node
+                        .runtime_artifact::<CompiledRegion>()
+                        .is_some_and(CompiledRegion::has_local_state)
+            })
+        {
+            return Err(decline(
+                "compiled CPU random regions cannot replace streams in an inherited logical state inventory; use ordinary Native CPU for this child scope".into(),
+            ));
+        }
         if graph
             .nodes()
             .values()
@@ -142,6 +173,9 @@ impl CpuExecutionProvider {
                 };
                 artifact
                     .check_resources(execution_resources.map(Arc::as_ref))
+                    .map_err(|error| decline(error.to_string()))?;
+                artifact
+                    .check_scope(scope)
                     .map_err(|error| decline(error.to_string()))?;
                 if let Some(name) = artifact
                     .retained_initializer_names
@@ -181,7 +215,7 @@ impl CpuExecutionProvider {
                 .map(|(offer, _)| offer.node_ids.as_slice())
                 .collect();
             let offers = self
-                .discover_compiled_regions(graph, &retained, storage)
+                .discover_compiled_regions(graph, &retained, storage, scope)
                 .map_err(failure)?;
             for offer in offers {
                 if offer.node_ids.iter().any(|id| covered.contains(id)) {
@@ -223,7 +257,7 @@ impl CpuExecutionProvider {
                         initializers,
                         execution_resources,
                         storage,
-                        Some(context),
+                        Some((context, scope)),
                     )
                     .map_err(failure)?;
                 retained_initializers.extend(retained);
@@ -270,10 +304,11 @@ impl CpuExecutionProvider {
         initializers: &dyn InitializerResolver,
         execution_resources: Option<&Arc<ExecutionResources>>,
         output_storage: TensorBodyOutputStorage,
-        pass_context: Option<&PassContext>,
+        selection: Option<(&PassContext, GraphKernelScope)>,
     ) -> Result<(Node, Vec<ValueId>)> {
         let compiler = self.region_compiler()?;
         let leaf = self.compiler_leaf()?;
+        let scope = selection.map_or(GraphKernelScope::Unscoped, |(_, scope)| scope);
         let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
             EpError::KernelFailed(format!(
                 "cannot compile the selected CPU region: {error}; provide a valid source graph"
@@ -289,17 +324,29 @@ impl CpuExecutionProvider {
                 claim.node_ids,
             )));
         }
+        let has_random = claim.node_ids.iter().copied().any(|id| {
+            let node = graph.node(id);
+            nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
+        });
+        if has_random
+            && (!matches!(scope, GraphKernelScope::Executor { .. })
+                || output_storage != TensorBodyOutputStorage::KernelOwned)
+        {
+            return Err(EpError::KernelFailed(
+                "stateful CPU regions require a selected executor scope and kernel-owned outputs; select an ordinary Native session for unscoped execution".into(),
+            ));
+        }
         let request = TensorBodyRequest {
             initializer_resolver: Some(initializers),
             execution_resources,
             output_storage,
-            scope: GraphKernelScope::Unscoped,
+            scope,
             graph,
             nodes: &claim.node_ids,
             inputs: &claim.input_values,
             outputs: &claim.output_values,
         };
-        let candidates = if pass_context.is_some() {
+        let candidates = if selection.is_some() {
             Self::private_initializer_candidates(graph, claim)
         } else {
             Vec::new()
@@ -340,7 +387,7 @@ impl CpuExecutionProvider {
                 ..request
             },
             leaf,
-            pass_context.unwrap_or(&required_only),
+            selection.map_or(&required_only, |(context, _)| context),
         )?;
         let kernel_owned = output_storage == TensorBodyOutputStorage::KernelOwned;
         if body.has_kernel_sized_outputs() != kernel_owned
@@ -370,6 +417,7 @@ impl CpuExecutionProvider {
             body: Arc::new(Mutex::new(body)),
             execution_resources: execution_resources.cloned(),
             output_storage,
+            state_scope: has_random.then_some(scope),
         }));
         Ok((node, retained))
     }

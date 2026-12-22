@@ -778,9 +778,10 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
             leaf: &dyn ExecutionProvider,
             retained: &[&[NodeId]],
             output_storage: nxrt_ep_api::TensorBodyOutputStorage,
+            scope: nxrt_ep_api::GraphKernelScope,
         ) -> EpResult<Vec<SourceRegionClaim>> {
             self.native
-                .claim_host_regions(graph, leaf, retained, output_storage)
+                .claim_host_regions(graph, leaf, retained, output_storage, scope)
         }
 
         fn compile(
@@ -833,7 +834,7 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
     ] {
         let mut graph = build_chain(&ops);
         let error = cpu
-            .optimize_graph(&mut graph, &preparation, None)
+            .optimize_graph(&mut graph, &preparation, None, Default::default())
             .unwrap_err();
         let nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
             reason: message, ..
@@ -863,7 +864,7 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
         graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]));
     }
     let error = cpu
-        .optimize_graph(&mut graph, &preparation, None)
+        .optimize_graph(&mut graph, &preparation, None, Default::default())
         .unwrap_err();
     assert!(
         error
@@ -1119,6 +1120,101 @@ fn selected_linked_cpu_compiles_control_flow_with_private_legacy_bodies() {
         }
     }
     assert_eq!(first.unwrap().to_vec_f32(), [0., 3.]);
+}
+
+#[test]
+fn selected_linked_cpu_random_streams_belong_to_one_executor() {
+    let weights = weights();
+    let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 22);
+    let rows = graph.intern_symbol("rows");
+    let [x, sample] = ["x", "sample"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, vec![rows.into()]));
+    graph.add_input(x);
+    graph.add_output(sample);
+    let mut random = Node::new(NodeId(0), "RandomUniformLike", vec![Some(x)], vec![sample]);
+    random
+        .attributes
+        .insert("seed".into(), nxrt_ir::Attribute::Float(42.0));
+    graph.insert_node(random);
+
+    let build = |model| {
+        crate::InferenceSession::builder()
+            .model_graph(model, weights.clone())
+            .execution_provider(cpu.clone())
+            .build()
+    };
+    let mut first = build(graph.clone()).unwrap();
+    let mut second = build(graph.clone()).unwrap();
+    let Err(inherited) = crate::session_build::build_logical_child_with_heterogeneous_enabled(
+        graph.clone(),
+        weights.clone(),
+        cpu.clone(),
+        &OnnxLoadLimits::default(),
+    ) else {
+        panic!("private random streams cannot borrow the parent graph's logical state inventory");
+    };
+    assert!(
+        inherited
+            .to_string()
+            .contains("inherited logical state inventory"),
+        "{inherited}"
+    );
+    let mut reference = crate::InferenceSession::builder()
+        .model_graph(graph, weights.clone())
+        .build()
+        .unwrap();
+    assert_eq!(first.graph().num_nodes(), 1);
+    assert!(
+        first
+            .graph()
+            .nodes()
+            .values()
+            .all(Node::requires_runtime_artifact)
+    );
+    let error = first
+        .visit_initial_node_execution_states(|_, _| {
+            panic!("a freshly compiled private stream has no portable inventory")
+        })
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("portable execution state is not available"),
+        "{error}"
+    );
+    let Err(error) = build(first.graph().clone()) else {
+        panic!("one executor's already compiled random body must not enter another executor");
+    };
+    assert!(
+        error.to_string().contains("different executor scope"),
+        "{error}"
+    );
+
+    let mut previous = Vec::new();
+    for len in [2, 5, 2] {
+        let input = Tensor::from_f32(&[len], &vec![0.; len]).unwrap();
+        let feeds = [("x", &input)];
+        let expected = reference.run(&feeds).unwrap();
+        assert_byte_identical(&first.run(&feeds).unwrap(), &expected);
+        assert_byte_identical(&second.run(&feeds).unwrap(), &expected);
+        let samples = expected[0].to_vec_f32();
+        assert_ne!(&samples[..2], &previous[..previous.len().min(2)]);
+        previous = samples;
+    }
+
+    let error = first
+        .visit_node_execution_states(|_, _| {
+            panic!("the opaque private stream has no portable inventory")
+        })
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("portable execution state is not available"),
+        "{error}"
+    );
 }
 
 #[test]
