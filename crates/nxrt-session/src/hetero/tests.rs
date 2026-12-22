@@ -946,6 +946,7 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
             let _ = std::fs::remove_file(self.0.join("whole.onnx"));
             let _ = std::fs::remove_file(self.0.join("split.onnx"));
             let _ = std::fs::remove_file(self.0.join("managed.onnx"));
+            let _ = std::fs::remove_file(self.0.join("string_ports.onnx"));
             let _ = std::fs::remove_file(self.0.join("dynamic.onnx"));
             let _ = std::fs::remove_file(self.0.join("dynamic_split.onnx"));
             let _ = std::fs::remove_dir(&self.0);
@@ -964,6 +965,7 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
     let whole = dir.0.join("whole.onnx");
     let split = dir.0.join("split.onnx");
     let managed = dir.0.join("managed.onnx");
+    let string_ports = dir.0.join("string_ports.onnx");
     let dynamic = dir.0.join("dynamic.onnx");
     let dynamic_split = dir.0.join("dynamic_split.onnx");
     let mut graph = Graph::new();
@@ -1003,6 +1005,30 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
         labels.insert_node(mapper);
     }
     nxrt_loader::write_model(&nxrt_loader::Model::new(&labels), &managed).unwrap();
+    let mut strings = Graph::new();
+    strings.ir_version = Some(8);
+    strings.set_opset_import("", 20);
+    let input = strings.create_named_value("text", DataType::String, static_shape([2]));
+    let output = strings.create_named_value("joined", DataType::String, static_shape([2]));
+    strings.add_input(input);
+    strings.add_output(output);
+    strings.set_initializer(
+        input,
+        nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData {
+            name: Some("text".into()),
+            dtype: DataType::String,
+            dims: vec![2],
+            data: Vec::new().into(),
+            strings: vec![b"red".to_vec(), b"blue".to_vec()].into(),
+        })),
+    );
+    strings.insert_node(Node::new(
+        NodeId(0),
+        "StringConcat",
+        vec![Some(input), Some(input)],
+        vec![output],
+    ));
+    nxrt_loader::write_model(&nxrt_loader::Model::new(&strings), &string_ports).unwrap();
     let mut symbolic = Graph::new();
     symbolic.ir_version = Some(8);
     symbolic.set_opset_import("", 29);
@@ -1095,12 +1121,36 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
         .model(managed)
         .build()
         .unwrap();
-    assert!(!managed.exec.core().adopted_native_host_program());
+    assert!(managed.exec.core().adopted_native_host_program());
     let input = Tensor::from_i64(&[2], &[1, 2]).unwrap();
     assert_eq!(
         managed.run(&[("input", &input)]).unwrap()[0].to_vec_i64(),
         [1, 2]
     );
+    let mut strings = crate::InferenceSession::builder()
+        .model(&string_ports)
+        .build()
+        .unwrap();
+    let mut ordinary_strings = crate::InferenceSession::builder()
+        .model(&string_ports)
+        .execution_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
+        .build()
+        .unwrap();
+    assert!(strings.exec.core().adopted_native_host_program());
+    assert!(!ordinary_strings.exec.core().adopted_native_host_program());
+    let first = strings.run(&[]).unwrap().pop().unwrap();
+    let text = Tensor::from_strings(vec![2], vec!["".into(), "violet".into()]).unwrap();
+    let borrowed = [("text", &text)];
+    for (feeds, expected) in [
+        (borrowed.as_slice(), ["", "violetviolet"]),
+        (&[][..], ["redred", "blueblue"]),
+    ] {
+        let actual = strings.run(feeds).unwrap();
+        let reference = ordinary_strings.run(feeds).unwrap();
+        assert_eq!(actual[0].as_strings().unwrap(), expected);
+        assert_eq!(actual[0].as_strings(), reference[0].as_strings());
+    }
+    assert_eq!(first.as_strings().unwrap(), ["redred", "blueblue"]);
 
     let short = Tensor::from_f32(&[2], &[0., 1.]).unwrap();
     let long = Tensor::from_f32(&[3], &[4., 5., 6.]).unwrap();
