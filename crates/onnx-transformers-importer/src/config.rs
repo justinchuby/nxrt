@@ -37,6 +37,7 @@ pub(crate) struct Config {
     use_bidirectional_attention: Option<bool>,
     rms_norm_eps: Option<f32>,
     layer_norm_eps: Option<f32>,
+    #[serde(alias = "norm_eps")]
     norm_epsilon: Option<f32>,
     norm_type: Option<String>,
     mlp_type: Option<String>,
@@ -155,6 +156,7 @@ pub(crate) enum FeedForwardPolicy {
         up: &'static str,
         down: &'static str,
     },
+    PlainReluSquared,
 }
 
 #[derive(Clone, Copy)]
@@ -180,15 +182,25 @@ impl FeedForwardPolicy {
             Self::PlainGeluTanh {
                 activation_name, ..
             } => activation_name,
+            Self::PlainReluSquared => "relu2",
         }
     }
 
     pub(crate) fn activation(self) -> nxrt_mobius::nn::Activation {
         match self {
             Self::GatedSilu => nxrt_mobius::nn::Activation::Silu,
+            Self::PlainReluSquared => nxrt_mobius::nn::Activation::ReluSquared,
             Self::GatedGeluTanh | Self::PlainGeluTanh { .. } => {
                 nxrt_mobius::nn::Activation::GeluTanh
             }
+        }
+    }
+
+    pub(crate) fn plain_roles(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::PlainGeluTanh { up, down, .. } => Some((up, down)),
+            Self::PlainReluSquared => Some(("mlp.up_proj", "mlp.down_proj")),
+            _ => None,
         }
     }
 }
@@ -205,10 +217,14 @@ impl Config {
         );
         let activation = profile.feed_forward.activation_name();
         let legacy_tanh = matches!(profile.feed_forward, FeedForwardPolicy::GatedGeluTanh);
+        let default_activation =
+            legacy_tanh || matches!(profile.feed_forward, FeedForwardPolicy::PlainReluSquared);
         ensure!(
-            self.hidden_act.as_deref().map_or(legacy_tanh, |value| {
-                value == activation || (legacy_tanh && value == "gelu")
-            }),
+            self.hidden_act
+                .as_deref()
+                .map_or(default_activation, |value| {
+                    value == activation || (legacy_tanh && value == "gelu")
+                }),
             "hidden_act {:?} is not supported; use a {class} checkpoint declaring {activation:?}",
             self.hidden_act
         );
@@ -264,6 +280,10 @@ impl Config {
         if matches!(
             profile.normalization,
             Normalization::PreAffineLayer(AffineEpsilon::NormEpsilon)
+                | Normalization::PreOffsetLayer {
+                    epsilon: AffineEpsilon::NormEpsilon,
+                    ..
+                }
         ) {
             ensure!(
                 self.norm_type

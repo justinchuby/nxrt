@@ -321,6 +321,19 @@ impl Roles<'_> {
         })
     }
 
+    fn offset_layer_norm(
+        &mut self,
+        path: &str,
+        width: usize,
+        offset: f32,
+    ) -> Result<NormalizationWeights> {
+        Ok(NormalizationWeights::OffsetLayer {
+            scale: self.take(&format!("{path}.weight"), &[width])?,
+            bias: Some(self.take(&format!("{path}.bias"), &[width])?),
+            offset,
+        })
+    }
+
     fn offset_rms_norm(
         &mut self,
         key: &str,
@@ -395,6 +408,9 @@ fn definition(
         config::Normalization::PreAffineLayer(_) => {
             roles.affine_layer_norm(geometry.tensor_roles.final_norm, hidden)?
         }
+        config::Normalization::PreOffsetLayer { offset, .. } => {
+            roles.offset_layer_norm(geometry.tensor_roles.final_norm, hidden, offset)?
+        }
         _ => roles.norm(
             &format!("{}.weight", geometry.tensor_roles.final_norm),
             hidden,
@@ -468,6 +484,12 @@ fn definition(
                 },
                 None,
             ),
+            config::Normalization::PreOffsetLayer { offset, .. } => (
+                Some(roles.offset_layer_norm(&path("input_layernorm"), hidden, offset)?),
+                None,
+                Some(roles.offset_layer_norm(&path("post_attention_layernorm"), hidden, offset)?),
+                None,
+            ),
         };
         let experts = geometry.layer_experts[i];
         let feed_forward = if let Some(experts) = experts {
@@ -519,9 +541,7 @@ fn definition(
                 latent_down: None,
                 latent_up: None,
             }))
-        } else if let config::FeedForwardPolicy::PlainGeluTanh { up, down, .. } =
-            geometry.feed_forward
-        {
+        } else if let Some((up, down)) = geometry.feed_forward.plain_roles() {
             FeedForwardWeights::Plain {
                 up: roles.linear(&path(up), intermediate, hidden, geometry.mlp_bias)?,
                 down: roles.linear(&path(down), hidden, intermediate, geometry.mlp_bias)?,
@@ -604,7 +624,8 @@ fn definition(
         final_softcap: geometry.scores.final_cap,
         normalization: match geometry.normalization {
             config::Normalization::PreLayerWithoutAffine
-            | config::Normalization::PreAffineLayer(_) => NormalizationKind::Layer,
+            | config::Normalization::PreAffineLayer(_)
+            | config::Normalization::PreOffsetLayer { .. } => NormalizationKind::Layer,
             _ => NormalizationKind::Rms,
         },
         embedding_gain: geometry.gains.embedding,

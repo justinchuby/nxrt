@@ -5,7 +5,7 @@ Build a portable ONNX opset-29 decoder from a **local** Transformers
 `GPT2LMHeadModel`, `GPTBigCodeForCausalLM`, `GPTJForCausalLM`, `GPTNeoForCausalLM`,
 `GPTNeoXForCausalLM` (including Pythia),
 `GraniteForCausalLM`, `LlamaForCausalLM`,
-`MistralForCausalLM`, `MixtralForCausalLM`,
+`MistralForCausalLM`, `MixtralForCausalLM`, `NemotronForCausalLM`,
 `OlmoForCausalLM`, `Olmo2ForCausalLM`, `OPTForCausalLM`, `PhiForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
 `Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`, `SmolLM3ForCausalLM`,
 `StableLmForCausalLM`, or `Starcoder2ForCausalLM`
@@ -107,6 +107,9 @@ projections, and `sliding_window` controls a uniform local-attention window.
 Phi uses partial RoPE, affine LayerNorm, shared-normalization parallel residuals,
 and a plain `gelu_new` feed-forward layer. Its logits bias remains independent
 when the head shares embedding weights. Optional Q/K LayerNorm is not admitted.
+Dense Nemotron uses partial split-half RoPE and an ungated ReLU-squared MLP.
+The graph adds one to the original LayerNorm scale in storage precision
+before Float32 normalization, without rewriting the checkpoint.
 Gemma uses a tanh-approximated gated GELU (including the original legacy `gelu`
 config spelling). The graph adds one to its stored RMS scales and rounds the
 embedding multiplier to the original embedding dtype before Float32 compute.

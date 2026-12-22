@@ -157,6 +157,17 @@ static BUILT_INS: &[ModelProfile] = &[
         ..ModelProfile::dense("mistral", "MistralForCausalLM")
     },
     ModelProfile {
+        normalization: Normalization::PreOffsetLayer {
+            epsilon: AffineEpsilon::NormEpsilon,
+            offset: 1.,
+        },
+        attention_bias: AttentionBias::DeclaredAll,
+        rope: RopePolicy::Partial { default: 0.5 },
+        mlp_bias: MlpBias::Declared,
+        feed_forward: FeedForwardPolicy::PlainReluSquared,
+        ..ModelProfile::dense("nemotron", "NemotronForCausalLM")
+    },
+    ModelProfile {
         windows: WindowPolicy::Uniform { required: false },
         experts: ExpertPolicy::Mixtral,
         default_kv_heads: Some(8),

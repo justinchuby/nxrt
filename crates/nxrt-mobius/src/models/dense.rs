@@ -332,6 +332,12 @@ impl Module for FeedForwardModule {
 #[derive(Clone, Debug)]
 pub enum NormalizationWeights {
     Identity,
+    /// Add to the original LayerNorm scale in storage precision before using it.
+    OffsetLayer {
+        scale: String,
+        bias: Option<String>,
+        offset: f32,
+    },
     /// Original affine source roles, never synthetic coefficients.
     Affine {
         scale: String,
@@ -1061,7 +1067,15 @@ fn validate_normalization_slot(
 ) -> Result<()> {
     match slot {
         NormalizationWeights::Identity => Ok(()),
-        NormalizationWeights::Affine { scale, bias } => {
+        NormalizationWeights::Affine { scale, bias }
+        | NormalizationWeights::OffsetLayer { scale, bias, .. } => {
+            if let NormalizationWeights::OffsetLayer { offset, .. } = slot {
+                require(
+                    scale,
+                    kind == NormalizationKind::Layer && offset.is_finite(),
+                    "offset LayerNorm requires centered LayerNorm and a finite storage scale offset",
+                )?;
+            }
             require(
                 scale,
                 shape(tensors, scale)? == [hidden],
@@ -1949,6 +1963,21 @@ fn normalization_with_epsilon(
 ) -> Result<NormalizationModule> {
     let (scale, bias) = match slot {
         NormalizationWeights::Identity => return Ok(NormalizationModule::Identity),
+        NormalizationWeights::OffsetLayer {
+            scale,
+            bias,
+            offset,
+        } => {
+            return Ok(NormalizationModule::Layer(
+                LayerNorm::new(
+                    parameter(c, scale)?,
+                    bias.as_ref().map(|name| parameter(c, name)).transpose()?,
+                    epsilon,
+                    DataType::Float32,
+                )?
+                .with_storage_scale_offset(*offset)?,
+            ));
+        }
         NormalizationWeights::NonAffine => {
             require(
                 "non-affine normalization",

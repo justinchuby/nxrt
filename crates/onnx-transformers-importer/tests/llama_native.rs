@@ -42,6 +42,9 @@ mod opt;
 #[path = "support/opt_projected_native.rs"]
 mod opt_projected;
 
+#[path = "support/nemotron_native.rs"]
+mod nemotron;
+
 mod oracle {
     #![allow(
         dead_code,

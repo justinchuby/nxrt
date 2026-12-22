@@ -467,6 +467,7 @@ impl Module for RmsNorm {
 pub struct LayerNorm {
     // None is genuine non-affine normalization; a bias cannot exist alone.
     affine: Option<(Parameter, Option<Parameter>)>,
+    storage_scale_offset: Option<f32>,
     epsilon: f32,
     dtype: DataType,
 }
@@ -502,10 +503,34 @@ impl LayerNorm {
         }
         Ok(Self {
             affine: Some((scale, bias)),
+            storage_scale_offset: None,
             epsilon,
             dtype,
         })
     }
+    pub(crate) fn with_storage_scale_offset(mut self, offset: f32) -> Result<Self> {
+        let Some((scale, _)) = &self.affine else {
+            return Err(invalid(
+                "LayerNorm scale offset requires an original affine scale",
+            ));
+        };
+        let binding = scale.binding();
+        if !offset.is_finite()
+            || binding.packed_format.is_some()
+            || !matches!(
+                binding.storage_dtype,
+                DataType::Float32 | DataType::Float16 | DataType::BFloat16
+            )
+        {
+            return Err(invalid(format!(
+                "LayerNorm scale {:?} needs a finite offset and unpacked floating storage; restore the original scale and offset",
+                binding.name,
+            )));
+        }
+        self.storage_scale_offset = Some(offset);
+        Ok(self)
+    }
+
     pub fn without_affine(epsilon: f32, dtype: DataType) -> Result<Self> {
         compute_dtype(dtype)?;
         if !epsilon.is_finite() || epsilon <= 0. {
@@ -515,6 +540,7 @@ impl LayerNorm {
         }
         Ok(Self {
             affine: None,
+            storage_scale_offset: None,
             epsilon,
             dtype,
         })
@@ -565,7 +591,23 @@ impl Module for LayerNorm {
             return unit_layer_normalize(op, input, self.epsilon, self.dtype);
         };
         validate_layer_norm_input(op, &input, self.dtype)?;
-        let scale = read_parameter(op, scale, self.dtype)?;
+        let scale = if let Some(offset) = self.storage_scale_offset {
+            let storage = scale.binding().storage_dtype;
+            let stored = read_parameter(op, scale, storage)?;
+            let effective = if storage == DataType::Float32 {
+                op.onnx("Add", &[(&stored).into(), Input::F32(offset)], &[])?
+            } else {
+                let offset = op.onnx(
+                    "Cast",
+                    &[Input::F32(offset)],
+                    &[("to", Attribute::Int(i64::from(storage.to_onnx())))],
+                )?;
+                op.add(&stored, &offset)?
+            };
+            op.cast(&effective, self.dtype)?
+        } else {
+            read_parameter(op, scale, self.dtype)?
+        };
         let bias = bias
             .as_ref()
             .map(|b| read_parameter(op, b, self.dtype))

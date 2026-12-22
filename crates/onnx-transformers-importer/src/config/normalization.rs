@@ -10,6 +10,7 @@ pub(crate) enum Normalization {
     PostRms,
     PreLayerWithoutAffine,
     PreAffineLayer(AffineEpsilon),
+    PreOffsetLayer { epsilon: AffineEpsilon, offset: f32 },
 }
 
 #[derive(Clone, Copy)]
@@ -37,7 +38,10 @@ impl Config {
                 );
                 Ok(1e-5)
             }
-            Normalization::PreAffineLayer(source) => {
+            Normalization::PreAffineLayer(source)
+            | Normalization::PreOffsetLayer {
+                epsilon: source, ..
+            } => {
                 let (field, epsilon) = match source {
                     AffineEpsilon::LayerNormEps => ("layer_norm_eps", self.layer_norm_eps),
                     AffineEpsilon::NormEpsilon => ("norm_epsilon", self.norm_epsilon),
