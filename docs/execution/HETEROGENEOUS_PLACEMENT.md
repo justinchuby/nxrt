@@ -18,7 +18,8 @@ Standalone Rust callers can configure initialized native EPs with
 or `InferenceSession::from_graph_with_providers`. Built-in and caller-supplied
 providers use the same `ExecutionProvider` contract. The session does not search
 for additional accelerators. CPU-only and exclusive-provider sessions still
-use a single provider.
+use a single provider. An exclusive Host plugin must cover every node the
+executor does not own before any of its offers are compiled.
 
 The ordered path selects the first configured EP that covers the whole graph,
 including managed strings and the bodies of control-flow nodes executed by the
@@ -49,6 +50,19 @@ accelerator provider genuinely declines.
 The native priority adapter keeps already selected regions intact when forming
 later leaf-backed offers. It leaves later regions split if grouping them would
 create a cycle in the selected execution graph.
+
+For static Host graphs, `hetero::plan_with_selected_host_regions` accepts
+whole offers from providers exposing a Host region compiler, then uses ordinary
+leaf providers for the remaining nodes. It validates the full source cover
+before execution. The mixed executor confirms each selected offer against
+discovery before compiling it, then runs the artifact through the same
+partition executor and transfer plan. Call `hetero::plan_with_host_region_discovery`
+to select whole Host offers in provider priority order instead of supplying
+them explicitly. Discovery uses the original static graph and its weight store,
+without expanding model-local functions. The first compatible offer wins;
+missing boundary ports, overlaps, and cycles leave the affected nodes eligible
+for later offers or leaf providers.
+Default session selection and cost-aware discovery do not use this path yet.
 
 ### Supported graph subset
 

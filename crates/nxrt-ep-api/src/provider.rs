@@ -1319,6 +1319,20 @@ pub struct SourceRegionClaim {
     pub output_values: Vec<ValueId>,
 }
 
+/// Compile an already selected Host offer without claiming unrelated nodes.
+/// The returned node stays in source value coordinates and must carry the
+/// provider's runtime artifact and a local opset if it introduces a new domain.
+/// The existing partition executor owns I/O. Implementations must support
+/// caller-sized outputs with independent storage, not borrowed output views.
+pub trait HostRegionCompiler: Send + Sync {
+    fn compile_selected_host_region(
+        &self,
+        graph: &Graph,
+        claim: &SourceRegionClaim,
+        initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+    ) -> Result<Node>;
+}
+
 impl SourceRegionClaim {
     /// Discover region offers and check that each names live source members
     /// and well-formed ports. Offers may overlap; only selected claims must be
@@ -1341,7 +1355,7 @@ impl SourceRegionClaim {
         Ok(claims)
     }
 
-    fn validate_source_ids(&self, graph: &Graph) -> std::result::Result<(), String> {
+    pub(crate) fn validate_source_ids(&self, graph: &Graph) -> std::result::Result<(), String> {
         if self.node_ids.is_empty() {
             return Err("region has no source nodes".into());
         }
@@ -3262,6 +3276,7 @@ pub trait ExecutionProvider: Send + Sync {
         if claims.0.is_empty() {
             return Ok(Vec::new());
         }
+
         graph.validate().map_err(|error| {
             EpError::KernelFailed(format!(
                 "provider '{}' cannot project source region claims from invalid IR: {error:?}; repair graph dependencies before querying regions",
@@ -3280,6 +3295,15 @@ pub trait ExecutionProvider: Send + Sync {
             .filter(|&node| claims.contains(view.node_id(node)))
             .map(|node| SourceRegionClaim::from_membership(&view, &[node], |member| member == node))
             .collect())
+    }
+
+    /// Optional compiler for closed Host offers that can run with caller-owned
+    /// partition buffers. Its source offers include external initializer
+    /// inputs for extraction, even if the executable privately owns them.
+    /// List alternatives in preference order. Discovery must not compile or
+    /// publish artifacts.
+    fn host_region_compiler(&self) -> Option<&dyn HostRegionCompiler> {
+        None
     }
 
     /// Compile a previously accepted graph-backed node under its executor's

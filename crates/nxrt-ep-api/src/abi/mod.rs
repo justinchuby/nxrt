@@ -949,6 +949,8 @@ pub enum PluginClaimRequirement {
     CompleteTensorBody,
 }
 
+type HostClaimSelector<'a> = dyn FnMut(&[SubgraphClaim], &mut [bool]) + 'a;
+
 impl PluginExecutionPlan {
     /// Load `library_path`, run capability discovery, compile the selected fused
     /// groups, and return the claims plus runnable kernels in the same order.
@@ -1032,10 +1034,10 @@ impl PluginExecutionPlan {
         })
     }
 
-    /// Visit validated Host claims in discovery order, before output sizing
-    /// and `Compile`. Returning `false` leaves the claim uncompiled. Declining
-    /// every offer yields an empty plan; `requirement` still governs discovery
-    /// when the plugin offers nothing.
+    /// Select from all validated Host offers before output sizing and `Compile`.
+    /// The callback marks accepted indices in an initially false mask. Selected
+    /// offers are compiled in discovery order. Declining every offer yields an
+    /// empty plan; `requirement` still governs discovery when there are no offers.
     #[allow(clippy::too_many_arguments)]
     pub fn compile_selected_host_claims<'graph>(
         graph: &'graph Graph,
@@ -1046,13 +1048,13 @@ impl PluginExecutionPlan {
         host_provider: Arc<dyn ExecutionProvider>,
         requirement: PluginClaimRequirement,
         model_path: Option<&Path>,
-        select: &mut dyn FnMut(&SubgraphClaim) -> bool,
+        select: &mut HostClaimSelector<'_>,
     ) -> Result<PluginGraphCompilation<'graph>> {
         if library.execution != PluginExecution::Host
             || requirement == PluginClaimRequirement::CompleteTensorBody
         {
             return Err(EpError::KernelFailed(
-                "claim selection requires a Host plugin graph with fallback; use the complete-claim API for a tensor body or Device invocation".into(),
+                "claim selection requires a Host plugin graph; use the complete-claim API for a tensor body or Device invocation".into(),
             ));
         }
         let (claims, plan) = Self::compile_checked(
@@ -1208,7 +1210,7 @@ impl PluginExecutionPlan {
         requirement: PluginClaimRequirement,
         explicit_extents: bool,
         model_path: Option<&Path>,
-        select_host_claim: Option<&mut dyn FnMut(&SubgraphClaim) -> bool>,
+        select_host_claims: Option<&mut HostClaimSelector<'_>>,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
         if host_provider.device_type() != nxrt_ir::DeviceType::Cpu {
             return Err(EpError::KernelFailed(format!(
@@ -1323,8 +1325,11 @@ impl PluginExecutionPlan {
             });
         }
 
-        if let Some(select) = select_host_claim {
-            claims.retain(select);
+        if let Some(select) = select_host_claims {
+            let mut selected = vec![false; claims.len()];
+            select(&claims, &mut selected);
+            let mut selected = selected.into_iter();
+            claims.retain(|_| selected.next() == Some(true));
             if claims.is_empty() {
                 return Ok((claims, Self::without_claims(runtime)));
             }
@@ -1577,6 +1582,70 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
     /// Wrap an immutable cached graph lens for ABI projection.
     pub fn new(view: &'view GraphView<'graph>) -> Self {
         Self { view }
+    }
+
+    /// Validate the complete boundary of a source offer without changing its
+    /// ordered ports. The mixed Host executor requires initializer inputs to
+    /// remain in the extraction boundary.
+    pub fn closed_source_ports(&self, claim: &crate::SourceRegionClaim) -> bool {
+        if claim.validate_source_ids(self.view.graph()).is_err() {
+            return false;
+        }
+        let Some(nodes) = claim
+            .node_ids
+            .iter()
+            .map(|&id| self.view.node_index(id))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let members: HashSet<_> = nodes.iter().copied().collect();
+        let required = crate::SourceRegionClaim::from_membership(self.view, &nodes, |node| {
+            members.contains(&node)
+        });
+        let inputs: HashSet<_> = claim.input_values.iter().copied().collect();
+        let outputs: HashSet<_> = claim.output_values.iter().copied().collect();
+        inputs.len() == required.input_values.len()
+            && required
+                .input_values
+                .iter()
+                .all(|input| inputs.contains(input))
+            && required
+                .output_values
+                .iter()
+                .all(|output| outputs.contains(output))
+    }
+
+    /// Check a partial cover by contracting each whole region; uncovered
+    /// source nodes stay singleton vertices until a later offer owns them.
+    pub fn source_regions_are_schedulable<'regions>(
+        &self,
+        regions: impl IntoIterator<Item = &'regions [NodeId]>,
+    ) -> bool {
+        let count = self.view.nodes().len();
+        let mut membership = vec![false; count];
+        let mut partitions = UnionFind::new(count);
+        let mut contracted = false;
+        for region in regions {
+            let Some((first, rest)) = region.split_first() else {
+                return false;
+            };
+            let mut include = |id| {
+                let index = self.view.node_index(id)?.as_usize();
+                (!std::mem::replace(&mut membership[index], true)).then_some(index)
+            };
+            let Some(first) = include(*first) else {
+                return false;
+            };
+            for &id in rest {
+                let Some(index) = include(id) else {
+                    return false;
+                };
+                partitions.union(first, index);
+                contracted = true;
+            }
+        }
+        !contracted || CondensedDag::from_partitions(self.view, partitions).is_some()
     }
 
     /// Ask a native Rust EP which subgraphs it can handle.

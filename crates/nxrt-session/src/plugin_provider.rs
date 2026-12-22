@@ -454,7 +454,88 @@ impl nxrt_ep_api::Kernel for TensorBodyKernel {
     }
 }
 
+fn compiled_partition_node(
+    claim: &nxrt_ep_api::abi::SubgraphClaim,
+    artifact: Arc<PluginPartitionArtifact>,
+    device: DeviceType,
+    index: usize,
+) -> Node {
+    let mut node = Node::new(
+        NodeId(0),
+        PLUGIN_FUSED_OP,
+        claim.input_values.iter().copied().map(Some).collect(),
+        claim.output_values.clone(),
+    );
+    let ordinal = artifact.kernel().registered_device_ordinal().unwrap_or(0);
+    node.set_runtime_artifact(artifact);
+    node.set_domain(PLUGIN_FUSED_DOMAIN);
+    node.name = format!("native_plugin_fused_{index}");
+    node.attributes
+        .insert(FUSION_ID_ATTR.to_string(), Attribute::Int(index as i64));
+    node.device = Some(DeviceId::new(device, ordinal));
+    node
+}
+
+impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
+    fn compile_selected_host_region(
+        &self,
+        graph: &Graph,
+        claim: &nxrt_ep_api::SourceRegionClaim,
+        initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+    ) -> nxrt_ep_api::Result<Node> {
+        use nxrt_ep_api::Kernel;
+        use nxrt_ep_api::abi::PluginClaimRequirement;
+
+        let members: HashSet<_> = claim.node_ids.iter().copied().collect();
+        let matcher = self.identity.function_matcher();
+        let spec = self.spec();
+        let compilation = PluginExecutionPlan::compile_selected_host_claims(
+            graph,
+            Some(initializers),
+            self.library()?,
+            spec.registration(),
+            spec.device_label(),
+            self.cpu.clone(),
+            PluginClaimRequirement::AllowNoNodes,
+            None,
+            &mut |offers, selected| {
+                if let Some(index) = offers.iter().position(|reported| {
+                    reported.node_ids.len() == members.len()
+                        && reported.node_ids.iter().copied().collect::<HashSet<_>>() == members
+                        && reported.input_values == claim.input_values
+                        && reported.output_values == claim.output_values
+                        && verified_host_source_members(graph, &reported.node_ids, matcher.as_ref())
+                }) {
+                    selected[index] = true;
+                }
+            },
+        )?;
+        let [reported] = compilation.claims() else {
+            return Err(EpError::KernelFailed(format!(
+                "provider '{}' did not reproduce the selected Host claim for nodes {:?} with its ordered ports; replan placement against the current plugin and graph",
+                self.name(),
+                claim.node_ids,
+            )));
+        };
+        let artifact = compilation.retain_partition(0, self.identity.clone())?;
+        if artifact.kernel().has_kernel_sized_outputs() {
+            return Err(EpError::KernelFailed(format!(
+                "provider '{}' compiled kernel-sized outputs for Host nodes {:?}; mixed execution requires caller-sized outputs",
+                self.name(),
+                claim.node_ids,
+            )));
+        }
+        let mut node = compiled_partition_node(reported, artifact, spec.device_type(), 0);
+        node.version = Some(1);
+        Ok(node)
+    }
+}
+
 impl ExecutionProvider for PluginExecutionProvider {
+    fn host_region_compiler(&self) -> Option<&dyn nxrt_ep_api::HostRegionCompiler> {
+        matches!(self.spec().profile(), NativePluginProfile::Host(_)).then_some(self)
+    }
+
     fn weight_delivery(&self, node: &Node, opset: u64) -> nxrt_ep_api::NodeWeightDelivery {
         if is_plugin_fused(node) {
             nxrt_ep_api::NodeWeightDelivery::Resident
@@ -592,13 +673,18 @@ impl ExecutionProvider for PluginExecutionProvider {
             ))
         })?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
-        nxrt_ep_api::abi::OrtGraphView::new(&view)
-            .query_plugin_capabilities(
-                self.library()?,
-                self.identity.spec.registration(),
-                Some(initializers),
-            )
-            .map(|claims| claims.into_iter().map(Into::into).collect())
+        let mut claims = nxrt_ep_api::abi::OrtGraphView::new(&view).query_plugin_capabilities(
+            self.library()?,
+            self.identity.spec.registration(),
+            Some(initializers),
+        )?;
+        if self.host_region_compiler().is_some() {
+            let matcher = self.identity.function_matcher();
+            claims.retain(|claim| {
+                verified_host_source_members(graph, &claim.node_ids, matcher.as_ref())
+            });
+        }
+        Ok(claims.into_iter().map(Into::into).collect())
     }
 
     fn claim_graph(&self, graph: &Graph) -> nxrt_ep_api::Result<Vec<NodeId>> {
@@ -1016,6 +1102,27 @@ fn verified_model_functions(
             })
 }
 
+fn verified_host_source_members(
+    graph: &Graph,
+    members: &[NodeId],
+    matcher: Option<&PluginFunctionMatcher>,
+) -> bool {
+    members
+        .iter()
+        .all(|&id| verified_model_functions(graph, graph, id, matcher))
+}
+
+fn uncovered_exclusive_nodes<'a>(
+    graph: &'a Graph,
+    covered: &'a HashSet<NodeId>,
+) -> impl Iterator<Item = (NodeId, &'a Node)> + 'a {
+    graph.nodes().iter().filter(|(id, node)| {
+        !is_plugin_fused(node)
+            && !crate::executor::is_container_op(&node.op_type, node.domain())
+            && !covered.contains(id)
+    })
+}
+
 fn has_model_function_catalog(graph: &Graph) -> bool {
     !graph.model_functions.is_empty() || graph.subgraphs().values().any(has_model_function_catalog)
 }
@@ -1130,6 +1237,7 @@ impl OptimizationPass for PluginFusionPass {
                 &*graph
             };
             let mut declined = Vec::new();
+            let mut exclusive_host_coverage = None;
             let compilation = if spec.profile().uses_symbolic_geometry() {
                 // SAFETY: the unsafe strict spec constructor requires this contract.
                 unsafe {
@@ -1144,7 +1252,7 @@ impl OptimizationPass for PluginFusionPass {
                         ctx.model_path(),
                     )
                 }
-            } else if allow_cpu_fallback && !staged_partitions {
+            } else if matches!(spec.profile(), NativePluginProfile::Host(_)) {
                 PluginExecutionPlan::compile_selected_host_claims(
                     plugin_graph,
                     ctx.initializer_resolver(),
@@ -1154,29 +1262,42 @@ impl OptimizationPass for PluginFusionPass {
                     self.cpu.clone(),
                     requirement,
                     ctx.model_path(),
-                    &mut |claim| {
-                        if claim.node_ids.is_empty() {
-                            declined.push(ClaimDecisionAudit {
-                                estimate: ClaimCostEstimate::empty(),
-                                reason: "empty plugin claim".to_string(),
-                            });
-                            return false;
+                    &mut |offers, selected| {
+                        for (claim, select) in offers.iter().zip(selected.iter_mut()) {
+                            if claim.node_ids.is_empty() {
+                                declined.push(ClaimDecisionAudit {
+                                    estimate: ClaimCostEstimate::empty(),
+                                    reason: "empty plugin claim".to_string(),
+                                });
+                                continue;
+                            }
+                            if !verified_host_source_members(graph, &claim.node_ids, self.function_matcher.as_ref()) {
+                                continue;
+                            }
+                            if !allow_cpu_fallback {
+                                *select = true;
+                                continue;
+                            }
+                            let estimate = cost_model.estimate(graph, claim);
+                            *select = estimate.net_score >= min_net_score;
+                            if !*select {
+                                let reason = format!(
+                                    "estimated net score {} is below configured plugin fusion min_net_score={min_net_score}",
+                                    estimate.net_score
+                                );
+                                declined.push(ClaimDecisionAudit { estimate, reason });
+                            }
                         }
-                        if claim.node_ids.iter().any(|&id| {
-                            !verified_model_functions(graph, graph, id, self.function_matcher.as_ref())
-                        }) {
-                            return false;
+                        if !allow_cpu_fallback {
+                            let covered = offers.iter().zip(selected.iter())
+                                .filter(|&(_, &select)| select)
+                                .flat_map(|(claim, _)| claim.node_ids.iter().copied())
+                                .collect();
+                            if uncovered_exclusive_nodes(graph, &covered).next().is_some() {
+                                selected.fill(false);
+                            }
+                            exclusive_host_coverage = Some(covered);
                         }
-                        let estimate = cost_model.estimate(graph, claim);
-                        if estimate.net_score >= min_net_score {
-                            return true;
-                        }
-                        let reason = format!(
-                            "estimated net score {} is below configured plugin fusion min_net_score={min_net_score}",
-                            estimate.net_score
-                        );
-                        declined.push(ClaimDecisionAudit { estimate, reason });
-                        false
                     },
                 )
             } else {
@@ -1211,33 +1332,10 @@ impl OptimizationPass for PluginFusionPass {
                     continue;
                 }
                 let estimate = cost_model.estimate(graph, claim);
-                let mut node = Node::new(
-                    NodeId(0),
-                    PLUGIN_FUSED_OP,
-                    claim.input_values.iter().copied().map(Some).collect(),
-                    claim.output_values.clone(),
-                );
                 let artifact = compilation
                     .retain_partition(index, self.identity.clone())
                     .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
-                let device_index = artifact.kernel().registered_device_ordinal().unwrap_or(0);
-                node.set_runtime_artifact(artifact);
-                node.set_domain(PLUGIN_FUSED_DOMAIN);
-                node.name = format!("native_plugin_fused_{index}");
-                node.attributes
-                    .insert(FUSION_ID_ATTR.to_string(), Attribute::Int(index as i64));
-
-                // Placed on the plugin's device, so a trace attributes this work to
-                // the accelerator that did it. Left unset, the executor records no
-                // device at all and the whole fused subgraph -- which is most of
-                // the model -- shows up unattributed.
-                //
-                // Always set, including for a device label we do not recognise:
-                // that resolves to `Custom(0)`, which says "some device we cannot
-                // name" and is strictly more informative than silence. The kind
-                // comes from package metadata, and the registered ordinal takes
-                // precedence over the Host profile's default trace ordinal.
-                node.device = Some(DeviceId::new(spec.device_type(), device_index));
+                let node = compiled_partition_node(claim, artifact, spec.device_type(), index);
                 groups.push((claim.node_ids.clone(), node));
                 if let Some(ctx_node) = plan.ep_context_nodes().get(index).and_then(Clone::clone) {
                     staged_ep_context.push((claim.clone(), ctx_node));
@@ -1257,10 +1355,12 @@ impl OptimizationPass for PluginFusionPass {
             let compatibility_info = plan.compatibility_info().map(str::to_owned);
             drop(compilation);
             if !allow_cpu_fallback {
-                let covered: HashSet<_> = groups
-                    .iter()
-                    .flat_map(|(ids, _)| ids.iter().copied())
-                    .collect();
+                let covered = exclusive_host_coverage.unwrap_or_else(|| {
+                    groups
+                        .iter()
+                        .flat_map(|(ids, _)| ids.iter().copied())
+                        .collect()
+                });
                 if can_expand_declined_functions {
                     let declined_functions: Vec<NodeId> = graph
                         .nodes()
@@ -1292,11 +1392,7 @@ impl OptimizationPass for PluginFusionPass {
                 annotate_plugin_fusion_decisions(&accepted, &declined, min_net_score);
                 // Optional and sequence values are owned by the native executor.
                 // Their structural operators are never CPU EP fallback.
-                if let Some((id, node)) = graph.nodes().iter().find(|(id, node)| {
-                    !is_plugin_fused(node)
-                        && !crate::executor::is_container_op(&node.op_type, node.domain())
-                        && !covered.contains(id)
-                }) {
+                if let Some((id, node)) = uncovered_exclusive_nodes(graph, &covered).next() {
                     return Err(OptimizerError::Fusion(format!(
                         "plugin {} did not claim node #{} '{}' ({}); CPU fallback is disabled",
                         spec.library().display(),
