@@ -2238,8 +2238,7 @@ fn changed_provider_decline(
         let claimed = source_claims
             .entry((index, std::ptr::from_ref(scope)))
             .or_insert_with(|| {
-                provider
-                    .claim_source_regions(scope, &initializers)
+                nxrt_ep_api::SourceRegionClaim::query(provider, scope, &initializers)
                     .map(|regions| {
                         regions
                             .into_iter()

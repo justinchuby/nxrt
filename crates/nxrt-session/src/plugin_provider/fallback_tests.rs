@@ -223,7 +223,8 @@ fn source_region_adapter_keeps_adjacent_graph_claims_separate() {
 
     let provider = Fallback::new(vec![first, second]);
     let resolver = nxrt_executor::WeightStoreInitializerResolver(nxrt_loader::WeightStore::new());
-    let claims = provider.claim_source_regions(&graph, &resolver).unwrap();
+    let claims =
+        nxrt_ep_api::SourceRegionClaim::query(provider.as_ref(), &graph, &resolver).unwrap();
     assert_eq!(claims.len(), 2);
     assert_eq!(claims[0].node_ids, [first]);
     assert_eq!(claims[0].input_values, graph.inputs());

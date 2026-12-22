@@ -137,6 +137,10 @@ run the lowered kernels through the existing partition runner. The provider
 retains unchanged immutable source initializers and seals them together with
 conversion-introduced literals at compile time. Neither becomes a caller port.
 
+Rust source-region discovery checks members and ports against the same source
+graph without reordering them. Offers can overlap; only the selected cover
+must be disjoint, complete, and schedulable.
+
 `ExecutionProvider::optimize_graph` receives a private mutable graph and an
 IR pass context. The host calls it for every candidate at every optimization
 level. The default implementation leaves the graph unchanged.
