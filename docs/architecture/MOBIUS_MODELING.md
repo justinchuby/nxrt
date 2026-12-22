@@ -67,6 +67,11 @@ the original admitted weight owner into `ModelAssembly::finish` after the
 last rewrite. A stateless standard ONNX graph needs neither decoder metadata
 nor the author's module at execution time.
 
+For bound activation values, `functional::silu` and `functional::gelu` use the
+same standard lowering as Mobius modules and Torch. Pass the desired GELU
+approximation explicitly. Source-specific conversions, such as Torch promoting
+an integral SiLU input, remain in the frontend.
+
 - **New Transformers architecture:** register a trusted resolver with
   `ArchitectureResolvers::register` for a non-built-in `model_type` and an
   exact positive `nxrt_config_revision`, then pass it to
