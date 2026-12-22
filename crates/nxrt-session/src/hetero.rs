@@ -874,11 +874,16 @@ fn select_priority_regions<'a>(
                     ),
                 });
             }
-            let mut offers = SourceRegionClaim::query(
+            let retained: Vec<_> = regions
+                .iter()
+                .map(|region| region.nodes.as_slice())
+                .collect();
+            let mut offers = SourceRegionClaim::query_with_retained_regions(
                 slot.provider.as_ref(),
                 graph,
                 discovery.initializers,
                 discovery.model_path,
+                &retained,
             )?;
             if discovery.automatic {
                 offers.retain(|offer| compiler.prefers_automatic_host_offer(graph, offer));

@@ -125,6 +125,10 @@ impl<E: ScopedHostGraph> NativeGraphKernel<E> {
 }
 
 impl<E: ScopedHostGraph> Kernel for NativeGraphKernel<E> {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> nxrt_ep_api::Result<()> {
         self.execute_in_context(inputs, outputs, KernelExecutionContext::new(None, None))
     }

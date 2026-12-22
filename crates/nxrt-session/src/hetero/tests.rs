@@ -104,6 +104,7 @@ impl ExecutionProvider for AcceleratorEp {
         graph: &Graph,
         _: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
         model_path: Option<&Path>,
+        _: &[&[NodeId]],
     ) -> EpResult<Vec<SourceRegionClaim>> {
         let Some(paths) = &self.host_model_paths else {
             return Ok(Vec::new());
@@ -602,6 +603,170 @@ fn primitive_add_relu_graph() -> Graph {
     graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(sum)], vec![y]));
     graph.add_output(y);
     graph
+}
+
+fn linked_compile_only_cpu(
+    weights: &Arc<WeightStore>,
+    limits: OnnxLoadLimits,
+) -> Arc<CpuExecutionProvider> {
+    Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                limits,
+            ))),
+    )
+}
+
+#[test]
+fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu = linked_compile_only_cpu(&weights, limits);
+    let providers = [ProviderPlacement {
+        ep: EpId(0),
+        provider: cpu.clone(),
+    }];
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 11);
+    let input = graph.create_named_value("input", DataType::Float32, static_shape([4]));
+    let expanded = graph.create_named_value("expanded", DataType::Float32, static_shape([1, 4]));
+    let abs = graph.create_named_value("abs", DataType::Float32, static_shape([1, 4]));
+    let offset = graph.create_named_value("offset", DataType::Float32, static_shape([4]));
+    let result = graph.create_named_value("result", DataType::Float32, static_shape([1, 4]));
+    graph.add_input(input);
+    graph.add_output(result);
+    graph.set_initializer(offset, inline_f32(&[4], &[1., 2., 3., 4.]));
+    let mut expand = Node::new(NodeId(0), "Unsqueeze", vec![Some(input)], vec![expanded]);
+    expand
+        .attributes
+        .insert("axes".into(), Attribute::Ints(vec![0]));
+    let first = graph.insert_node(expand);
+    let second = graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(expanded)], vec![abs]));
+    let third = graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(abs), Some(offset)],
+        vec![result],
+    ));
+    assert!(
+        cpu.get_kernel(graph.node(second), &[vec![1, 4]], 11)
+            .is_err()
+    );
+    assert!(
+        !cpu.supports_op(
+            graph.node(second),
+            11,
+            &[static_shape([1, 4])],
+            &[DataType::Float32],
+            &[]
+        )
+        .is_supported()
+    );
+    assert!(cpu.fork_for_native_execution().is_err());
+    assert!(cpu.registry().is_none());
+
+    let plan = plan_with_host_region_discovery(&graph, &providers, &weights, &limits).unwrap();
+    let [region] = plan.partitions.as_slice() else {
+        panic!("linked compile-only CPU must offer the whole numeric region");
+    };
+    assert!(matches!(
+        region.execution,
+        PartitionExecution::CompiledHost(_)
+    ));
+    assert_eq!(region.nodes, [first, second, third]);
+    assert_eq!(region.inputs, [input, offset]);
+    assert!(plan.transfers.is_empty());
+
+    let mut executor =
+        HeterogeneousExecutor::build(plan, &graph, &weights, &providers, None, &limits).unwrap();
+    for (input, expected) in [
+        ([-1., 2., -3., 4.], [2., 4., 6., 8.]),
+        ([5., -4., 3., -2.], [6., 6., 6., 6.]),
+    ] {
+        let x = Tensor::from_f32(&[4], &input).unwrap();
+        let feeds = [("input", &x)];
+        let actual = executor.run(&feeds).unwrap();
+        assert_eq!(actual[0].shape, [1, 4]);
+        assert_eq!(actual[0].to_vec_f32(), expected);
+        assert_byte_identical(&actual, &reference(&graph, &feeds));
+    }
+    assert_eq!(graph.effective_opset(graph.node(first)), Some(11));
+    assert_eq!(
+        graph.node(first).input_values().collect::<Vec<_>>(),
+        [input]
+    );
+    assert!(graph.node(first).attr("axes").is_some());
+
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let claim = SourceRegionClaim::query(cpu.as_ref(), &graph, &resolver, None)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut artifact = cpu
+        .host_region_compiler()
+        .unwrap()
+        .compile_selected_host_region(&graph, &claim, &resolver, None)
+        .unwrap();
+    let other = linked_compile_only_cpu(&weights, limits);
+    let Err(error) = other.get_kernel(&artifact, &[], 1) else {
+        panic!("another CPU instance must not execute this region artifact");
+    };
+    assert!(error.to_string().contains("original provider context"));
+    artifact.set_inputs(vec![
+        Some(claim.input_values[1]),
+        Some(claim.input_values[0]),
+    ]);
+    let Err(error) = cpu.get_kernel(&artifact, &[], 1) else {
+        panic!("reordering compiled inputs must not reuse the artifact");
+    };
+    assert!(error.to_string().contains("ordered ports"));
+}
+
+#[test]
+fn linked_cpu_offers_regions_around_retained_and_unconvertible_nodes() {
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu = linked_compile_only_cpu(&weights, limits);
+    let mut graph = build_chain(&["Relu", "Neg", "Abs"]);
+    let nodes = graph.topological_order().unwrap();
+    let slots = [
+        accel_slot(0, vec!["Neg"]),
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: cpu.clone(),
+        },
+    ];
+    let plan = plan_with_host_region_discovery(&graph, &slots, &weights, &limits).unwrap();
+    assert_eq!(
+        plan.partitions
+            .iter()
+            .map(|part| part.ep)
+            .collect::<Vec<_>>(),
+        [EpId(1), EpId(0), EpId(1)],
+    );
+    assert_eq!(plan.transfers.len(), 2);
+    let x = Tensor::from_f32(&[4], &[-3., 1., -2., 5.]).unwrap();
+    let feeds = [("x", &x)];
+    let actual = execute(&plan, &graph, &weights, &slots, &feeds, &limits).unwrap();
+    assert_byte_identical(&actual, &reference(&graph, &feeds));
+
+    graph.set_opset_import("", 11);
+    for outside_region in ["UnregisteredOperator", "RandomUniformLike"] {
+        let mut unsupported = graph.node(nodes[1]).clone();
+        unsupported.op_type = outside_region.into();
+        graph.replace_node(nodes[1], unsupported);
+        let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+        let claims = SourceRegionClaim::query(cpu.as_ref(), &graph, &resolver, None).unwrap();
+        assert_eq!(
+            claims
+                .iter()
+                .flat_map(|claim| claim.node_ids.iter().copied())
+                .collect::<Vec<_>>(),
+            [nodes[0], nodes[2]],
+        );
+    }
 }
 
 #[test]

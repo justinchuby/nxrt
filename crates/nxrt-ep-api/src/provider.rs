@@ -1370,6 +1370,35 @@ pub trait HostRegionCompiler: Send + Sync {
 }
 
 impl SourceRegionClaim {
+    /// Project graph-backed node kernels as singleton source regions.
+    pub fn from_graph_kernels(
+        provider: &(impl ExecutionProvider + ?Sized),
+        graph: &Graph,
+    ) -> Result<Vec<Self>> {
+        let claims = GraphKernelClaims::query(provider, graph)?;
+        if claims.0.is_empty() {
+            return Ok(Vec::new());
+        }
+        graph.validate().map_err(|error| {
+            EpError::KernelFailed(format!(
+                "provider '{}' cannot project source region claims from invalid IR: {error:?}; repair graph dependencies before querying regions",
+                provider.name()
+            ))
+        })?;
+        let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
+            EpError::KernelFailed(format!(
+                "provider '{}' cannot project source region claims: {error}; supply a valid source graph",
+                provider.name()
+            ))
+        })?;
+        let view = GraphView::new(graph, &cache);
+        Ok(view
+            .nodes()
+            .filter(|&node| claims.contains(view.node_id(node)))
+            .map(|node| Self::from_membership(&view, &[node], |member| member == node))
+            .collect())
+    }
+
     /// Discover region offers and check that each names live source members
     /// and well-formed ports. Offers may overlap; only selected claims must be
     /// disjoint. The caller must still check boundary coverage and scheduling
@@ -1381,7 +1410,19 @@ impl SourceRegionClaim {
         initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
         model_path: Option<&std::path::Path>,
     ) -> Result<Vec<Self>> {
-        let claims = provider.claim_source_regions(graph, initializers, model_path)?;
+        Self::query_with_retained_regions(provider, graph, initializers, model_path, &[])
+    }
+
+    /// Let the provider propose new regions around indivisible, already
+    /// selected source regions. The host still validates its complete cover.
+    pub fn query_with_retained_regions(
+        provider: &dyn ExecutionProvider,
+        graph: &Graph,
+        initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+        model_path: Option<&std::path::Path>,
+        retained: &[&[NodeId]],
+    ) -> Result<Vec<Self>> {
+        let claims = provider.claim_source_regions(graph, initializers, model_path, retained)?;
         for (index, claim) in claims.iter().enumerate() {
             claim.validate_source_ids(graph).map_err(|reason| {
                 EpError::KernelFailed(format!(
@@ -1430,7 +1471,9 @@ impl SourceRegionClaim {
         Ok(())
     }
 
-    pub(crate) fn from_membership(
+    /// Derive the ordered boundary of a known source node set, including
+    /// external initializer operands and lexical captures.
+    pub fn from_membership(
         view: &GraphView<'_>,
         nodes: &[NodeIndex],
         contains: impl Fn(NodeIndex) -> bool,
@@ -1589,6 +1632,18 @@ pub trait GraphKernelCompiler: Send + Sync {
         graph: &Graph,
         leaf_provider: &dyn ExecutionProvider,
     ) -> Result<Vec<NodeId>>;
+
+    /// Discover closed source-coordinate Host regions for a compile-only
+    /// facade. Use the same private preparation and caller-output admission
+    /// as `compile_tensor_body`. Discovery must not compile or publish artifacts.
+    fn claim_host_regions(
+        &self,
+        _graph: &Graph,
+        _leaf_provider: &dyn ExecutionProvider,
+        _retained: &[&[NodeId]],
+    ) -> Result<Vec<SourceRegionClaim>> {
+        Ok(Vec::new())
+    }
 
     /// Compile an explicitly requested, no-owner tensor body. This is distinct
     /// from claiming a control-flow node; do not manufacture a synthetic owner.
@@ -3315,6 +3370,9 @@ pub trait ExecutionProvider: Send + Sync {
     /// Keep the provider's runtime port order; provider-owned inputs such as
     /// compiled initializers need not be runtime ports.
     /// Discovering a region must not compile it or publish executor artifacts.
+    /// `retained` names prior whole regions the provider can plan around.
+    /// It does not change the supplied source graph or authorize splitting a
+    /// selected region. Providers unable to refine offers may ignore it.
     /// The default treats graph-backed node kernels as singleton regions.
     /// Query consumers use [`SourceRegionClaim::query`] to check source IDs.
     fn claim_source_regions(
@@ -3322,30 +3380,9 @@ pub trait ExecutionProvider: Send + Sync {
         graph: &Graph,
         _initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
         _model_path: Option<&std::path::Path>,
+        _retained: &[&[NodeId]],
     ) -> Result<Vec<SourceRegionClaim>> {
-        let claims = GraphKernelClaims::query(self, graph)?;
-        if claims.0.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        graph.validate().map_err(|error| {
-            EpError::KernelFailed(format!(
-                "provider '{}' cannot project source region claims from invalid IR: {error:?}; repair graph dependencies before querying regions",
-                self.name()
-            ))
-        })?;
-        let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
-            EpError::KernelFailed(format!(
-                "provider '{}' cannot project source region claims: {error}; supply a valid source graph",
-                self.name()
-            ))
-        })?;
-        let view = GraphView::new(graph, &cache);
-        Ok(view
-            .nodes()
-            .filter(|&node| claims.contains(view.node_id(node)))
-            .map(|node| SourceRegionClaim::from_membership(&view, &[node], |member| member == node))
-            .collect())
+        SourceRegionClaim::from_graph_kernels(self, graph)
     }
 
     /// Optional compiler for closed Host offers that can run with caller-owned

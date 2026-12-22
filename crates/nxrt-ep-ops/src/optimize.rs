@@ -48,15 +48,22 @@ pub fn current_opset<'a>(source: &'a Graph, provider: &str) -> Result<CurrentOps
             converted: None,
         });
     }
-    let mut converted = onnx_std::pipeline::current_opset(source).map_err(|error| {
-        OptimizerError::RequiredRewrite {
+    let mut converted = onnx_std::pipeline::current_opset(source).map_err(|error| match error {
+        onnx_std::version::ConvertError::Rejected { .. }
+        | onnx_std::version::ConvertError::DowngradeUnsupported { .. } => {
+            OptimizerError::ProviderDeclined {
+                provider: provider.to_owned(),
+                reason: error.to_string(),
+            }
+        }
+        _ => OptimizerError::RequiredRewrite {
             provider: provider.to_owned(),
             requirement: format!(
                 "the standard ONNX domain at opset {}",
                 OpsetDomain::Standard.latest()
             ),
             source: Box::new(error),
-        }
+        },
     })?;
     // Helpers start without facts; a static-shape compiler needs them.
     if let Some(current) = &mut converted
