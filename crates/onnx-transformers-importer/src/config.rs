@@ -142,12 +142,12 @@ impl FeedForwardPolicy {
             Self::GatedSilu => "silu",
             Self::PlainGeluTanh { .. } => "gelu_pytorch_tanh",
         }
+    }
 
-        pub(crate) fn activation(self) -> nxrt_mobius::nn::Activation {
-            match self {
-                Self::GatedSilu => nxrt_mobius::nn::Activation::Silu,
-                Self::PlainGeluTanh { .. } => nxrt_mobius::nn::Activation::GeluTanh,
-            }
+    pub(crate) fn activation(self) -> nxrt_mobius::nn::Activation {
+        match self {
+            Self::GatedSilu => nxrt_mobius::nn::Activation::Silu,
+            Self::PlainGeluTanh { .. } => nxrt_mobius::nn::Activation::GeluTanh,
         }
     }
 }

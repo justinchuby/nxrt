@@ -454,7 +454,6 @@ fn definition(
             FeedForwardWeights::Plain {
                 up: roles.linear(&path(up), intermediate, hidden, geometry.mlp_bias)?,
                 down: roles.linear(&path(down), hidden, intermediate, geometry.mlp_bias)?,
-                activation: geometry.feed_forward.activation(),
             }
         } else {
             FeedForwardWeights::Gated {
