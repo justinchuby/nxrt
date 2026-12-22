@@ -1,7 +1,7 @@
 //! Standard pre-norm sequential decoder with typed attention/recurrent carries.
 //! No family names, lexical hash inputs, stream mixers or invented parameters.
-//! Decoder short-convolution feedback binds the successor of a graph-local
-//! `ConvHistory`; prefill-only decision graphs do not export that state.
+//! Decoder short-convolution and gated-delta feedback bind the successors of
+//! graph-local state. Prefill-only decision graphs do not export that state.
 use super::{
     decoder::{BuiltModel, TaskOptions},
     dense::{
@@ -9,18 +9,20 @@ use super::{
         RotaryLayout,
     },
 };
-use crate::state::{ConvHistory, KvCache, KvSpec, ModelReplacement, ModelSlot, StateNames};
+use crate::state::{
+    ConvHistory, GatedDeltaState, KvCache, KvSpec, ModelReplacement, ModelSlot, StateNames,
+};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::{LinearWeights, TensorBinding},
     nn::{
         Activation, CausalDepthwiseConv, ExpertGateUp, ExpertLinear, GatedDeltaMixer,
-        GatedDeltaMixerConfig, GatedDeltaMixerInputs, GatedDeltaMixerWeights,
-        HeadwiseGateProjection, Linear, Mamba1Mixer, Mamba1MixerConfig, Mamba1MixerInputs,
-        Mamba1MixerWeights, Mamba2Mixer, Mamba2MixerConfig, Mamba2MixerInputs, Mamba2MixerWeights,
-        Projection3, ProjectionPairWeights, RmsNorm, RoutedMlp, RoutedWithShared, RouterScore,
-        Routing, ShortConvActivation, ShortConvInputs, SlidingWindowMask, Softcap, read_parameter,
+        GatedDeltaMixerConfig, GatedDeltaMixerWeights, HeadwiseGateProjection, Linear, Mamba1Mixer,
+        Mamba1MixerConfig, Mamba1MixerInputs, Mamba1MixerWeights, Mamba2Mixer, Mamba2MixerConfig,
+        Mamba2MixerInputs, Mamba2MixerWeights, Projection3, ProjectionPairWeights, RmsNorm,
+        RoutedMlp, RoutedWithShared, RouterScore, Routing, ShortConvActivation, ShortConvInputs,
+        SlidingWindowMask, Softcap, read_parameter,
     },
 };
 use nxrt_ir::{Attribute, DataType};
@@ -334,6 +336,8 @@ pub enum CarryKind {
         value_width: usize,
     },
     ShortConv,
+    GatedDelta,
+    /// Mamba state, not the grouped LinearAttention recurrence.
     Delta {
         channels: usize,
         history: usize,
@@ -357,6 +361,8 @@ pub enum Carry {
     Kv(KvValues),
     /// `None` runs a self-contained prefill from implicit zero history and discards the carry.
     ShortConv(Option<ConvHistory>),
+    /// `None` runs a self-contained prefill from explicit zero state and discards the carry.
+    GatedDelta(Option<GatedDeltaState>),
     Delta {
         convolution: Value,
         recurrent: Value,
@@ -1174,24 +1180,6 @@ impl SequentialHybrid {
                         ));
                     }
                     let convolution = parameter(&w.convolution, &mut used)?;
-                    let shape = &convolution.binding().logical_shape;
-                    if !matches!(shape.as_slice(),[_,k] if *k>0)
-                        && !matches!(shape.as_slice(),[_,1,k] if *k>0)
-                    {
-                        return Err(bad(
-                            "GDN original convolution requires positive [channels,kernel] or depthwise [channels,1,kernel] geometry; retain the original depthwise kernel",
-                        ));
-                    }
-                    let carry = CarryKind::Delta {
-                        channels: shape[0],
-                        history: *shape
-                            .last()
-                            .ok_or_else(|| bad("validated convolution kernel absent"))?
-                            - 1,
-                        heads: config.core.value_heads,
-                        key_width: config.core.key_width,
-                        value_width: config.core.value_width,
-                    };
                     let m = GatedDeltaMixer::new(
                         *config,
                         GatedDeltaMixerWeights {
@@ -1204,7 +1192,7 @@ impl SequentialHybrid {
                             output: parameter(&w.output, &mut used)?,
                         },
                     )?;
-                    (Some(Mixer::Delta(Box::new(m))), carry)
+                    (Some(Mixer::Delta(Box::new(m))), CarryKind::GatedDelta)
                 }
                 Some(MixerSources::Mla(m)) => {
                     if m.heads == 0
@@ -1755,6 +1743,7 @@ impl SequentialHybrid {
                         ));
                     }
                 }
+                (CarryKind::GatedDelta, Carry::GatedDelta(_)) => {}
                 (
                     CarryKind::Delta {
                         channels,
@@ -1896,31 +1885,18 @@ impl SequentialHybrid {
                                         })?;
                                         (b, Carry::ShortConv(st))
                                     }
-                                    (
-                                        Mixer::Delta(m),
-                                        Carry::Delta {
-                                            convolution,
-                                            recurrent,
-                                        },
-                                    ) => {
-                                        let y = op.with_scope("linear_attn", |op| {
-                                            m.forward(
-                                                op,
-                                                GatedDeltaMixerInputs {
-                                                    hidden: normalized,
-                                                    convolution_history: Some(convolution),
-                                                    recurrent_state: Some(recurrent),
-                                                },
-                                            )
-                                        })?;
-                                        (
-                                            y.output,
-                                            Carry::Delta {
-                                                convolution: y.convolution_history,
-                                                recurrent: y.recurrent_state,
-                                            },
-                                        )
-                                    }
+                                    (Mixer::Delta(m), Carry::GatedDelta(state)) => op
+                                        .with_scope("linear_attn", |op| match state {
+                                            Some(state) => {
+                                                let (output, next) =
+                                                    m.forward_with_state(op, normalized, &state)?;
+                                                Ok((output, Carry::GatedDelta(Some(next))))
+                                            }
+                                            None => Ok((
+                                                m.forward_zero_prefill(op, normalized, 1)?,
+                                                Carry::GatedDelta(None),
+                                            )),
+                                        })?,
                                     (
                                         Mixer::Mamba1(m),
                                         Carry::Delta {
@@ -2173,6 +2149,7 @@ impl SequentialHybrid {
             None,
             Kv(KvCache),
             ShortConv(ConvHistory),
+            GatedDelta(GatedDeltaState),
             Delta(ModelReplacement<2>),
             Parallel(KvCache, ModelReplacement<2>),
         }
@@ -2185,6 +2162,7 @@ impl SequentialHybrid {
                         Carry::Kv(KvValues { key, value })
                     }
                     Self::ShortConv(history) => Carry::ShortConv(Some(history.clone())),
+                    Self::GatedDelta(state) => Carry::GatedDelta(Some(state.clone())),
                     Self::Delta(state) => {
                         let [convolution, recurrent] = state.values().clone();
                         Carry::Delta {
@@ -2212,6 +2190,9 @@ impl SequentialHybrid {
                     }
                     (Self::ShortConv(past), Carry::ShortConv(Some(next))) => {
                         graph.conv_history_output(&past, &next)
+                    }
+                    (Self::GatedDelta(past), Carry::GatedDelta(Some(next))) => {
+                        graph.gated_delta_state_output(&past, &next)
                     }
                     (
                         Self::Delta(past),
@@ -2302,6 +2283,29 @@ impl SequentialHybrid {
                         },
                         1.into(),
                         Some(i),
+                    )?)
+                }
+                CarryKind::GatedDelta => {
+                    let Some(Mixer::Delta(mixer)) = &layer.mixer else {
+                        return Err(bad(format!(
+                            "layer {i} declares gated-delta state without a gated-delta mixer"
+                        )));
+                    };
+                    Binding::GatedDelta(mixer.declare_state(
+                        &mut graph,
+                        &format!("sequential.{i}.gdn"),
+                        [
+                            (
+                                &format!("past_state.{i}.gdn_conv"),
+                                &format!("present_state.{i}.gdn_conv"),
+                            ),
+                            (
+                                &format!("past_state.{i}.gdn_recurrent"),
+                                &format!("present_state.{i}.gdn_recurrent"),
+                            ),
+                        ],
+                        Some(i),
+                        1.into(),
                     )?)
                 }
                 CarryKind::Delta {
@@ -2459,6 +2463,7 @@ impl SequentialHybrid {
                     carries.push(Carry::Kv(KvValues { key, value }));
                 }
                 CarryKind::ShortConv => carries.push(Carry::ShortConv(None)),
+                CarryKind::GatedDelta => carries.push(Carry::GatedDelta(None)),
                 CarryKind::Delta {
                     channels,
                     history,

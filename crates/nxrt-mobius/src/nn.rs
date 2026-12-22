@@ -124,11 +124,7 @@ pub(crate) fn read_parameter_rows(
         let raw = op.parameter(parameter)?;
         unpacked_parameter_view(op, binding, raw)?
     };
-    let rows = op.onnx(
-        "Gather",
-        &[(&table).into(), indices.into()],
-        &[("axis", Attribute::Int(0))],
-    )?;
+    let rows = functional::embedding(op, &table, indices)?;
     if binding.packed_format.is_none() && binding.storage_dtype != dtype {
         op.cast(&rows, dtype)
     } else {
@@ -162,11 +158,7 @@ pub(crate) fn read_flattened_parameter_rows(
         &[(&raw).into()],
         &[("axis", Attribute::Int(rank as i64 - 1))],
     )?;
-    let rows = op.onnx(
-        "Gather",
-        &[(&table).into(), indices.into()],
-        &[("axis", Attribute::Int(0))],
-    )?;
+    let rows = functional::embedding(op, &table, indices)?;
     if parameter.binding().packed_format.is_none() && parameter.binding().storage_dtype != dtype {
         op.cast(&rows, dtype)
     } else {

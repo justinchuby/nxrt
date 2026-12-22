@@ -1,9 +1,11 @@
 //! Portable operations over values already bound in the caller's graph.
 
 mod activation;
+mod attention;
 mod conv;
 
 pub use activation::{ActivationOps, GeluApproximation, gelu, silu};
+pub use attention::{SdpaLayout, SdpaOps, SdpaOptions, SdpaScale, sdpa};
 pub use conv::{ConvGeometry, ConvOps, conv};
 
 use std::borrow::Cow;
@@ -191,6 +193,49 @@ impl LinearOps for OpBuilder<'_> {
     fn linear_add(&mut self, projection: &Value, bias: &Value) -> Result<Value> {
         self.add(projection, bias)
     }
+}
+
+/// Tensor facts and typed Gather emission for [`embedding`] in one opset-29 graph.
+pub trait EmbeddingOps {
+    type Value;
+
+    /// Return the known rank and element type independently. Reject unbound values.
+    fn embedding_facts(&self, value: &Self::Value) -> Result<(Option<usize>, Option<DataType>)>;
+
+    /// Emit standard Gather, preserving the table element type.
+    fn embedding_gather(
+        &mut self,
+        table: &Self::Value,
+        indices: &Self::Value,
+        axis: i64,
+    ) -> Result<Self::Value>;
+}
+
+/// Select rows along axis zero of a resolved table of rank at least one.
+///
+/// The result has shape `indices.shape + table.shape[1..]` and the table's
+/// element type. The caller binds storage and resolves indices to Int32 or
+/// Int64; this operation does not insert casts or decode parameter storage.
+pub fn embedding<G: EmbeddingOps>(
+    graph: &mut G,
+    table: &G::Value,
+    indices: &G::Value,
+) -> Result<G::Value> {
+    let (rank, _) = graph.embedding_facts(table)?;
+    if rank == Some(0) {
+        return Err(MobiusError::InvalidArgument(
+            "embedding table has rank 0; supply a tensor with a row axis".into(),
+        ));
+    }
+    let (_, dtype) = graph.embedding_facts(indices)?;
+    if let Some(dtype) = dtype
+        && !matches!(dtype, DataType::Int32 | DataType::Int64)
+    {
+        return Err(MobiusError::InvalidArgument(format!(
+            "embedding indices have element type {dtype:?}; supply Int32 or Int64 row indices"
+        )));
+    }
+    graph.embedding_gather(table, indices, 0)
 }
 
 /// Shape facts and node emission for [`rms_norm`] in the caller's opset-29 graph.

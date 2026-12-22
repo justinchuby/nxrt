@@ -45,6 +45,12 @@ bias shape and emits one standard ONNX `Conv`. Unknown ranks and symbolic
 extents can be refined later. Operand conversion, padding policy and streaming
 state stay with the caller.
 
+Use `functional::embedding` to select rows of an already resolved tensor
+with Int32 or Int64 indices. It preserves the full index shape followed by
+the table's trailing dimensions, in the table's dtype. Parameter-backed
+lookup keeps storage decisions outside this operation: packed tables decode
+before Gather, and plain tables gather before any compute cast.
+
 ```rust
 use nxrt_mobius::{
     Result,
@@ -78,6 +84,13 @@ For bound activation values, `functional::silu` and `functional::gelu` use the
 same standard lowering as Mobius modules and Torch. Pass the desired GELU
 approximation explicitly. Source-specific conversions, such as Torch promoting
 an integral SiLU input, remain in the frontend.
+
+For bound query, key, and value tensors, `functional::sdpa` emits one standard
+ONNX Attention output. Specify packed rank-3 head counts or explicit rank-4
+heads, an optional mask or bias, and a resolved positive scale or the ONNX
+default. ONNX causal masking is right-aligned; other alignments require an
+explicit mask. Layout transforms, signed scaling, and KV state stay outside
+this stateless operation.
 
 - **New Transformers architecture:** register a trusted resolver with
   `ArchitectureResolvers::register` for a non-built-in `model_type` and an

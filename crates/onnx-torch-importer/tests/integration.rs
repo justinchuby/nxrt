@@ -889,6 +889,185 @@ fn shared_forward_conv_defers_unknown_input_and_bias_ranks() {
 }
 
 #[test]
+fn shared_sdpa_preserves_raw_onnx_and_native_rank_geometry() {
+    use nxrt_mobius::{
+        builder::{GraphBuilder, Limits},
+        functional::{SdpaLayout, SdpaOptions, SdpaScale, sdpa},
+    };
+
+    let options = ImportOptions {
+        optimize: false,
+        ..ImportOptions::default()
+    };
+    for (shapes, output_shape, layout, enable_gqa) in [
+        (
+            [&[2, 1, 1][..], &[2, 3, 1], &[2, 3, 2]],
+            &[2, 1, 2][..],
+            SdpaLayout::Packed {
+                query_heads: 1,
+                kv_heads: 1,
+            },
+            false,
+        ),
+        (
+            [&[1, 2, 1, 1][..], &[1, 1, 3, 1], &[1, 1, 3, 2]],
+            &[1, 2, 1, 2][..],
+            SdpaLayout::ExplicitHeads,
+            true,
+        ),
+    ] {
+        let names = ["q", "k", "v", "mask"];
+        let shapes = [shapes[0], shapes[1], shapes[2], &[1, 3]];
+        let meta = |shape: &[usize]| {
+            dense_meta(7, &shape.iter().map(|&dim| dim as i64).collect::<Vec<_>>())
+        };
+        let input_meta: Vec<_> = names.into_iter().zip(shapes.map(meta)).collect();
+        let fixture = single_node_fixture(
+            "torch.ops.aten.scaled_dot_product_attention.default",
+            &[
+                tensor_arg("query", "q"),
+                tensor_arg("key", "k"),
+                tensor_arg("value", "v"),
+                tensor_arg("attn_mask", "mask"),
+                json!({"name":"scale", "arg":{"as_float":0.25}, "kind":2}),
+                json!({"name":"enable_gqa", "arg":{"as_bool":enable_gqa}, "kind":2}),
+            ],
+            &input_meta,
+            meta(output_shape),
+        );
+        let imported = import_pt2_bytes(&fixture, &options).unwrap();
+        let mut graph = GraphBuilder::new(Limits {
+            max_nodes: 4,
+            max_inline_bytes: 0,
+        });
+        let [q, k, v, mask] = std::array::from_fn(|i| {
+            graph
+                .input(
+                    names[i],
+                    DataType::Float32,
+                    nxrt_ir::static_shape(shapes[i].iter().copied()),
+                )
+                .unwrap()
+        });
+        let out = sdpa(
+            &mut graph.ops(),
+            &q,
+            &k,
+            &v,
+            SdpaOptions {
+                layout,
+                mask: Some(&mask),
+                scale: Some(SdpaScale::new(0.25).unwrap()),
+                right_aligned_causal: None,
+            },
+        )
+        .unwrap();
+        graph.output("out", &out).unwrap();
+        let graph = graph.finish().unwrap();
+        for (g, causal_attr) in [(&imported.graph, Some(0)), (&graph, None)] {
+            let node = g
+                .nodes()
+                .values()
+                .find(|n| n.op_type == "Attention")
+                .unwrap();
+            assert!(node.is_default_domain());
+            assert_eq!(g.effective_opset(node), Some(29));
+            let inputs: Vec<_> = g.inputs().iter().copied().map(Some).collect();
+            assert_eq!(node.inputs(), inputs);
+            assert_eq!(node.outputs().len(), 1);
+            assert!(node.outputs()[0].is_some());
+            assert_eq!(node.attr("scale").and_then(Attribute::as_float), Some(0.25));
+            assert_eq!(
+                node.attr("is_causal").and_then(Attribute::as_int),
+                causal_attr
+            );
+            let heads = matches!(layout, SdpaLayout::Packed { .. }).then_some(1);
+            for name in ["q_num_heads", "kv_num_heads"] {
+                assert_eq!(node.attr(name).and_then(Attribute::as_int), heads);
+            }
+        }
+
+        let mut keys = vec![0.0, 2.0, 4.0];
+        let mut values = vec![2.0, 6.0, 100.0, 100.0, 6.0, 2.0];
+        if !enable_gqa {
+            keys.extend_from_within(..);
+            values.extend_from_within(..);
+        }
+        let input_data = [
+            Tensor::from_f32(shapes[0], &[1.0, -1.0]).unwrap(),
+            Tensor::from_f32(shapes[1], &keys).unwrap(),
+            Tensor::from_f32(shapes[2], &values).unwrap(),
+            Tensor::from_f32(shapes[3], &[0.0, f32::NEG_INFINITY, 0.0]).unwrap(),
+        ];
+        let inputs: Vec<_> = names.into_iter().zip(&input_data).collect();
+        let authored = InferenceSession::builder()
+            .model_graph(graph, std::sync::Arc::new(WeightStore::new()))
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        for mut session in [authored, native_cpu_session(imported)] {
+            let outputs = session.run(&inputs).unwrap();
+            let [out] = outputs.as_slice() else {
+                panic!("expected exactly one stateless attention output");
+            };
+            assert_eq!(out.shape, output_shape);
+            assert_eq!(out.dtype, DataType::Float32);
+            // The unmasked logits are [0, 1] and [0, -1]; V rows are [2, 6] and [6, 2].
+            assert_close(
+                &out.to_vec_f32(),
+                &[4.9242344, 3.0757656, 3.0757656, 4.9242344],
+                1e-6,
+            );
+        }
+    }
+}
+
+#[test]
+fn sdpa_scale_outside_positive_f32_uses_torch_math_fallback() {
+    for (scale, operand) in [(1e-46_f64, 1e23_f32), (1e40, 1e-20)] {
+        let fixture = single_node_fixture(
+            "torch.ops.aten.scaled_dot_product_attention.default",
+            &[
+                tensor_arg("query", "q"),
+                tensor_arg("key", "k"),
+                tensor_arg("value", "v"),
+                json!({"name":"scale", "arg":{"as_float":scale}, "kind":2}),
+            ],
+            &[
+                ("q", dense_meta(7, &[1, 1, 1])),
+                ("k", dense_meta(7, &[1, 2, 1])),
+                ("v", dense_meta(7, &[1, 2, 1])),
+            ],
+            dense_meta(7, &[1, 1, 1]),
+        );
+        let imported = import_pt2_bytes(
+            &fixture,
+            &ImportOptions {
+                optimize: false,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !imported
+                .graph
+                .nodes()
+                .values()
+                .any(|n| n.op_type == "Attention"),
+            "scale {scale} must not narrow to zero or infinity in Attention"
+        );
+        let q = Tensor::from_f32(&[1, 1, 1], &[operand]).unwrap();
+        let k = Tensor::from_f32(&[1, 2, 1], &[0.0, operand]).unwrap();
+        let v = Tensor::from_f32(&[1, 2, 1], &[2.0, 6.0]).unwrap();
+        let output = native_cpu_session(imported)
+            .run(&[("q", &q), ("k", &k), ("v", &v)])
+            .unwrap();
+        // The source scale times operand squared is approximately 1.
+        assert_close(&output[0].to_vec_f32(), &[4.9242344], 1e-6);
+    }
+}
+
+#[test]
 fn shared_activations_preserve_raw_onnx_and_native_results() {
     use nxrt_mobius::{
         builder::{GraphBuilder, Limits, Module},
@@ -4887,6 +5066,172 @@ fn sdpa_zero_scale_split_scale_causal_plus_mask_and_efficient_lse_rejection() {
     assert!(
         msg.contains("logsumexp") && msg.contains("32-element"),
         "unexpected error: {msg}"
+    );
+}
+
+#[test]
+fn embedding_shared_opset29_and_native_results() {
+    use nxrt_mobius::{
+        builder::{GraphBuilder, Limits, Module, Parameter},
+        component::TensorBinding,
+        models::embedding::TokenEmbedding,
+    };
+
+    fn gather(graph: &Graph) -> &nxrt_ir::Node {
+        let node = graph
+            .nodes()
+            .values()
+            .find(|node| node.op_type == "Gather")
+            .unwrap();
+        assert!(node.is_default_domain());
+        assert_eq!(graph.effective_opset(node), Some(29));
+        assert_eq!(node.attr("axis").and_then(Attribute::as_int), Some(0));
+        let rows = graph.value(node.outputs()[0].unwrap());
+        assert_eq!(rows.tensor_dtype(), Some(DataType::Float16));
+        assert_eq!(rows.shape(), &[2.into(), 2.into(), 2.into()]);
+        node
+    }
+
+    let table = f16_input(&[3, 2], &[1., -2., 3., 4., -5., 6.]);
+    let expected = [-5., 6., 1., -2., 3., 4., -5., 6.];
+    let expected_half = f16_input(&[2, 2, 2], &expected);
+    let ids = [2, 0, 1, 2];
+    let ids64 = Tensor::from_i64(&[2, 2], &ids.map(i64::from)).unwrap();
+    let ids32 = Tensor::from_raw(
+        DataType::Int32,
+        vec![2, 2],
+        &ids.map(i32::to_ne_bytes).concat(),
+    )
+    .unwrap();
+    let ids16 = Tensor::from_raw(
+        DataType::Int16,
+        vec![2, 2],
+        &ids.map(|i| (i as i16).to_ne_bytes()).concat(),
+    )
+    .unwrap();
+
+    for (source_dtype, indices, gather_dtype) in [
+        (4, &ids32, DataType::Int32),
+        (5, &ids64, DataType::Int64),
+        (3, &ids16, DataType::Int64),
+    ] {
+        let torch = import_pt2_bytes(
+            &single_node_fixture(
+                "torch.ops.aten.embedding.default",
+                &[tensor_arg("weight", "table"), tensor_arg("indices", "ids")],
+                &[
+                    ("table", dense_meta(6, &[3, 2])),
+                    ("ids", dense_meta(source_dtype, &[2, 2])),
+                ],
+                dense_meta(6, &[2, 2, 2]),
+            ),
+            &ImportOptions {
+                optimize: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let node = gather(&torch.graph);
+        assert_eq!(node.inputs()[0], Some(torch.graph.inputs()[0]));
+        let index = node.inputs()[1].unwrap();
+        assert_eq!(torch.graph.value(index).dtype(), gather_dtype);
+        assert_eq!(index == torch.graph.inputs()[1], source_dtype != 3);
+
+        let output = native_cpu_session(torch)
+            .run(&[("table", &table), ("ids", indices)])
+            .unwrap();
+        assert_eq!(output[0].dtype, DataType::Float16);
+        assert_eq!(output[0].shape, [2, 2, 2]);
+        assert_eq!(output[0].as_bytes(), expected_half.as_bytes());
+    }
+
+    let mut mobius = GraphBuilder::new(Limits {
+        max_nodes: 8,
+        max_inline_bytes: 64,
+    });
+    let input = mobius
+        .input("ids", DataType::Int64, vec![2.into(), 2.into()])
+        .unwrap();
+    let parameter = Parameter::new(TensorBinding {
+        name: "table".into(),
+        storage_dtype: DataType::Float16,
+        storage_shape: vec![3, 2],
+        logical_shape: vec![3, 2],
+        packed_format: None,
+    });
+    let rows = TokenEmbedding::new(parameter)
+        .unwrap()
+        .forward(&mut mobius.ops(), input)
+        .unwrap();
+    mobius.output("rows", &rows).unwrap();
+    let mut mobius = mobius.finish().unwrap();
+    let node = gather(&mobius);
+    let &[Some(weight), Some(index)] = node.inputs() else {
+        panic!("expected Gather of the original table and indices");
+    };
+    assert_eq!(mobius.inputs(), &[index]);
+    assert_eq!(mobius.value(weight).name.as_deref(), Some("table"));
+    let cast = mobius
+        .nodes()
+        .values()
+        .find(|node| node.op_type == "Cast")
+        .unwrap();
+    assert_eq!(cast.inputs(), node.outputs());
+    assert_eq!(cast.outputs()[0], Some(mobius.outputs()[0]));
+    mobius.set_initializer(
+        weight,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float16, vec![3, 2], table.as_bytes().to_vec()).into(),
+        ),
+    );
+    let output = InferenceSession::builder()
+        .model_graph(mobius, WeightStore::new().into())
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap()
+        .run(&[("ids", &ids64)])
+        .unwrap();
+    assert_eq!(output[0].dtype, DataType::Float32);
+    assert_eq!(output[0].shape, [2, 2, 2]);
+    assert_eq!(output[0].to_vec_f32(), expected);
+}
+
+#[test]
+fn embedding_shared_geometry_uses_a_row_axis_not_a_matrix_requirement() {
+    use nxrt_mobius::{
+        builder::{GraphBuilder, Limits},
+        functional::embedding,
+    };
+
+    let mut graph = GraphBuilder::new(Limits {
+        max_nodes: 2,
+        max_inline_bytes: 0,
+    });
+    let table = graph
+        .input(
+            "table",
+            DataType::Float32,
+            vec![4.into(), 2.into(), 3.into()],
+        )
+        .unwrap();
+    let scalar = graph.input("scalar", DataType::Float32, vec![]).unwrap();
+    let index = graph.input("index", DataType::Int32, vec![]).unwrap();
+    let mut op = graph.ops();
+    let error = embedding(&mut op, &scalar, &index).unwrap_err();
+    assert!(error.to_string().contains("embedding table has rank 0"));
+    let float_index = op.cast(&index, DataType::Float32).unwrap();
+    let error = embedding(&mut op, &table, &float_index).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("supply Int32 or Int64 row indices")
+    );
+    let row = embedding(&mut op, &table, &index).unwrap();
+    graph.output("row", &row).unwrap();
+    let graph = graph.finish().unwrap();
+    assert_eq!(
+        graph.value(graph.outputs()[0]).shape(),
+        &[2.into(), 3.into()]
     );
 }
 

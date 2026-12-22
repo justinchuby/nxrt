@@ -270,6 +270,27 @@ pub struct RecurrentStateSpec {
 #[derive(Clone, Debug)]
 pub struct RecurrentState(Edge<1>);
 
+impl RecurrentStateSpec {
+    fn port(self, names: StateNames<'_>, layer: Option<usize>) -> Result<Port> {
+        compute_dtype(self.dtype)?;
+        let mut port = fixed_port(
+            names.input,
+            names.output,
+            self.dtype,
+            vec![
+                self.batch,
+                self.heads.get().into(),
+                self.key_width.get().into(),
+                self.value_width.get().into(),
+            ],
+            Some(0),
+            Some(ScalarValue::Float(0.)),
+        );
+        port.layer = layer;
+        Ok(port)
+    }
+}
+
 /// The gate operands are tied to the exact ONNX update equation.
 #[derive(Clone, Copy, Debug)]
 pub enum LinearAttentionUpdate<'a> {
@@ -340,6 +361,24 @@ impl ConvHistorySpec {
     pub fn history_width(self) -> Result<usize> {
         history_width(self.kernel.get(), self.dilation.get())
     }
+
+    fn port(self, names: StateNames<'_>, layer: Option<usize>) -> Result<Port> {
+        compute_dtype(self.dtype)?;
+        let mut port = fixed_port(
+            names.input,
+            names.output,
+            self.dtype,
+            vec![
+                self.batch,
+                self.channels.get().into(),
+                self.history_width()?.into(),
+            ],
+            Some(0),
+            Some(ScalarValue::Float(0.)),
+        );
+        port.layer = layer;
+        Ok(port)
+    }
 }
 
 pub(crate) fn history_width(kernel: usize, dilation: usize) -> Result<usize> {
@@ -354,6 +393,34 @@ pub(crate) fn history_width(kernel: usize, dilation: usize) -> Result<usize> {
 pub struct ConvHistory {
     edge: Edge<1>,
     spec: ConvHistorySpec,
+}
+
+/// Raw convolution history and the grouped matrix of the same gated-delta layer.
+#[derive(Clone, Debug)]
+pub struct GatedDeltaState {
+    pub(crate) convolution: ConvHistory,
+    pub(crate) recurrent: RecurrentState,
+}
+
+impl GatedDeltaState {
+    pub(crate) fn operands(&self) -> (&Value, &Value) {
+        (
+            &self.convolution.edge.values[0],
+            &self.recurrent.0.values[0],
+        )
+    }
+
+    fn tuple(&self) -> Result<Edge<2>> {
+        let conv = &self.convolution.edge;
+        let recurrent = &self.recurrent.0;
+        if conv.anchor != recurrent.anchor || conv.is_input != recurrent.is_input {
+            return Err(invalid(
+                "gated-delta feedback requires convolution and recurrence from the same declaration; supply both inputs or both successors",
+            ));
+        }
+        let (history, matrix) = self.operands();
+        Ok(conv.with_values([history.clone(), matrix.clone()], conv.is_input))
+    }
 }
 
 impl ConvHistory {
@@ -399,22 +466,7 @@ impl GraphBuilder {
         spec: RecurrentStateSpec,
         layer: Option<usize>,
     ) -> Result<RecurrentState> {
-        compute_dtype(spec.dtype)?;
-        let mut port = fixed_port(
-            names.input,
-            names.output,
-            spec.dtype,
-            vec![
-                spec.batch,
-                spec.heads.get().into(),
-                spec.key_width.get().into(),
-                spec.value_width.get().into(),
-            ],
-            Some(0),
-            Some(ScalarValue::Float(0.)),
-        );
-        port.layer = layer;
-        self.declare(replacement(names.group), [port])
+        self.declare(replacement(names.group), [spec.port(names, layer)?])
             .map(RecurrentState)
     }
 
@@ -440,26 +492,60 @@ impl GraphBuilder {
         spec: ConvHistorySpec,
         layer: Option<usize>,
     ) -> Result<ConvHistory> {
-        compute_dtype(spec.dtype)?;
-        let mut port = fixed_port(
-            names.input,
-            names.output,
-            spec.dtype,
-            vec![
-                spec.batch,
-                spec.channels.get().into(),
-                spec.history_width()?.into(),
-            ],
-            Some(0),
-            Some(ScalarValue::Float(0.)),
-        );
-        port.layer = layer;
-        let edge = self.declare(replacement(names.group), [port])?;
+        let edge = self.declare(replacement(names.group), [spec.port(names, layer)?])?;
         Ok(ConvHistory { edge, spec })
     }
 
     pub fn conv_history_output(&mut self, input: &ConvHistory, next: &ConvHistory) -> Result<()> {
         self.bind(&input.edge, &next.edge)
+    }
+
+    pub(crate) fn declare_gated_delta_state(
+        &mut self,
+        group: &str,
+        [(conv_in, conv_out), (rec_in, rec_out)]: [(&str, &str); 2],
+        layer: Option<usize>,
+        convolution: ConvHistorySpec,
+        recurrent: RecurrentStateSpec,
+    ) -> Result<GatedDeltaState> {
+        let edge = self.declare(
+            replacement(group),
+            [
+                convolution.port(
+                    StateNames {
+                        group,
+                        input: conv_in,
+                        output: conv_out,
+                    },
+                    layer,
+                )?,
+                recurrent.port(
+                    StateNames {
+                        group,
+                        input: rec_in,
+                        output: rec_out,
+                    },
+                    layer,
+                )?,
+            ],
+        )?;
+        let [history, matrix] = edge.values.clone();
+        Ok(GatedDeltaState {
+            convolution: ConvHistory {
+                edge: edge.with_values([history], true),
+                spec: convolution,
+            },
+            recurrent: RecurrentState(edge.with_values([matrix], true)),
+        })
+    }
+
+    /// Bind both typed successors as a single replacement.
+    pub fn gated_delta_state_output(
+        &mut self,
+        input: &GatedDeltaState,
+        next: &GatedDeltaState,
+    ) -> Result<()> {
+        self.bind(&input.tuple()?, &next.tuple()?)
     }
 }
 
