@@ -580,21 +580,17 @@ impl Kernel for ActivationKernel {
     }
 }
 
-/// Run an elementwise f32 slice kernel directly between the two tensors.
-///
-/// Returns `false` when that is not possible, leaving the caller to take the
-/// general path: either tensor not dense f32, shapes or strides disagreeing,
-/// or the two overlapping in memory. Overlap has to be refused even though the
-/// kernels are elementwise and would compute the right answer in place --
-/// forming `&[f32]` and `&mut [f32]` over the same bytes is undefined
-/// behaviour in Rust regardless of what the machine code would do.
 /// Run an elementwise f32 slice kernel directly between the two tensors using
 /// L1-resident staging and raw-pointer stores so uninitialized `HostAllocator`
 /// output buffers remain sound without forming `&mut [f32]` over `output`.
 ///
+/// An in-place node (`output` is exactly `input`'s forward-dense span) runs
+/// through [`write_f32_staged_in_place`](crate::kernels::simd_activations::write_f32_staged_in_place),
+/// which never holds overlapping `&` and `&mut` borrows.
+///
 /// Returns `false` when that is not possible, leaving the caller to take the
 /// general path: either tensor not forward dense aligned Host f32, shapes or
-/// strides disagreeing, or the two overlapping in memory.
+/// strides disagreeing, or the two partially overlapping in memory.
 pub(super) fn contiguous_f32(
     input: &TensorView,
     output: &mut TensorMut,
@@ -641,7 +637,15 @@ pub(super) fn contiguous_f32(
             return false;
         };
         if output_start < input_end && input_start < output_end {
-            return false;
+            if input_start != output_start {
+                return false;
+            }
+            // SAFETY: `y = f(y)` over the same validated forward-dense aligned
+            // Host Float32 span; no Rust reference to it is live here.
+            unsafe {
+                crate::kernels::simd_activations::write_f32_staged_in_place(out_ptr, n, kernel);
+            }
+            return true;
         }
 
         // SAFETY: validated forward dense aligned Host Float32 views spanning `n`
@@ -1789,8 +1793,9 @@ mod tests {
             "non-dense strides must decline the fast path"
         );
 
-        // 3. aliasing: input and output over the very same buffer.
-        let mut buf = [1.0f32, 2.0, 3.0, 4.0];
+        // 3. aliasing: an exact in-place span runs through the staged in-place
+        //    path; a partial overlap must decline.
+        let mut buf = [1.0f32, 2.0, 3.0, 4.0, 5.0];
         let ptr = buf.as_mut_ptr();
         let iv = TensorView::new(
             DevicePtr(ptr as *const _),
@@ -1806,10 +1811,23 @@ mod tests {
             &dense,
             DeviceId::cpu(),
         );
-        assert!(
-            !contiguous_f32(&iv, &mut ov, must_not_run),
-            "aliasing input/output must decline the fast path"
+        assert!(contiguous_f32(&iv, &mut ov, |x, y| {
+            for (y, x) in y.iter_mut().zip(x) {
+                *y = 2.0 * x;
+            }
+        }));
+        let mut shifted = TensorMut::new(
+            DevicePtrMut(unsafe { ptr.add(1) } as *mut _),
+            DataType::Float32,
+            &shape,
+            &dense,
+            DeviceId::cpu(),
         );
+        assert!(
+            !contiguous_f32(&iv, &mut shifted, must_not_run),
+            "partially overlapping input/output must decline the fast path"
+        );
+        assert_eq!(buf, [2.0, 4.0, 6.0, 8.0, 5.0]);
 
         // 4. reversed dense strides (negative stride on non-unit axis): origin
         //    points at the end of storage, so forming a forward slice would OOB.
