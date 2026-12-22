@@ -725,6 +725,8 @@ pub use routed::{
     ExpertGateUp, ExpertLinear, GateUpValues, RoutedMlp, Routing, SelectedNormalization,
 };
 
+mod mamba;
+pub(crate) use mamba::{MambaMixer, RawMambaFeedback};
 mod mamba1;
 pub use mamba1::{
     Mamba1Mixer, Mamba1MixerConfig, Mamba1MixerInputs, Mamba1MixerOutputs, Mamba1MixerWeights,
