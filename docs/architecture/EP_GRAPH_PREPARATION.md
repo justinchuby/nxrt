@@ -290,7 +290,9 @@ stateful artifact cannot be reused in another executor or replace a stream
 in an inherited logical inventory. Portable state capture does not yet
 include these private streams.
 Incomplete covers or portable export requests decline before any source
-nodes are replaced. The default CPU provider does not yet opt in.
+nodes are replaced. An operational failure compiling an accepted region is
+reported to the caller, not retried on the next provider. The default CPU
+provider does not yet opt in.
 
 For example, implement this method on a concrete Rust EP to use the same
 pipeline as native CPU under both enabled levels.
