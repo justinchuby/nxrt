@@ -148,7 +148,9 @@ read axes back at invocation. This profile does not admit graph-backed kernels.
 
 Rust source-region discovery checks members and ports against the same source
 graph without reordering them. Offers can overlap; only the selected cover
-must be disjoint, complete, and schedulable.
+must be disjoint, complete, and schedulable. Mixed execution checks its selected
+ports against source dependencies and graph outputs before ordering regions or
+planning transfers.
 
 `ExecutionProvider::optimize_graph` receives a private mutable graph and an
 IR pass context. The host calls it for every candidate at every optimization

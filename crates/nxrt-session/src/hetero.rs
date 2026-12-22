@@ -365,8 +365,122 @@ pub(crate) fn plan_assigned(
     plan_selected_regions(planned_graph, legalized, partitions)
 }
 
+/// Check the exact source edges used to schedule regions and plan transfers.
+/// The executor's extracted boundary includes immutable initializers, even if
+/// a provider does not expose them at invocation time.
+fn validate_partition_ports(
+    graph: &Graph,
+    partitions: &[Partition],
+    value_to_partition: &HashMap<ValueId, usize>,
+) -> Result<()> {
+    let invalid = |index: usize, reason: String| {
+        SessionError::Internal(format!(
+            "selected region #{index} on EpId({}) has an invalid source boundary: {reason}",
+            partitions[index].ep.0,
+        ))
+    };
+    let mut inputs = Vec::with_capacity(partitions.len());
+    let mut outputs = Vec::with_capacity(partitions.len());
+    for (index, part) in partitions.iter().enumerate() {
+        let ports = |values: &[ValueId], external_input| {
+            let kind = if external_input { "input" } else { "output" };
+            let mut ids = HashSet::with_capacity(values.len());
+            for &id in values {
+                if graph.try_value(id).is_none() {
+                    return Err(invalid(
+                        index,
+                        format!("{kind} value #{} is not live", id.0),
+                    ));
+                }
+                if !ids.insert(id) {
+                    return Err(invalid(
+                        index,
+                        format!("{kind} value #{} appears twice", id.0),
+                    ));
+                }
+                let produced_inside = value_to_partition.get(&id) == Some(&index);
+                if produced_inside == external_input {
+                    return Err(invalid(
+                        index,
+                        format!(
+                            "{kind} value #{} must be {}",
+                            id.0,
+                            if external_input {
+                                "supplied by the source graph or another region"
+                            } else {
+                                "produced by this region"
+                            },
+                        ),
+                    ));
+                }
+            }
+            Ok(ids)
+        };
+        inputs.push(ports(&part.inputs, true)?);
+        outputs.push(ports(&part.outputs, false)?);
+    }
+
+    let require_output = |producer: usize, id: ValueId| {
+        if !outputs[producer].contains(&id) {
+            return Err(invalid(
+                producer,
+                format!(
+                    "escaping value #{} is missing from the output ports; expose it to its consumers",
+                    id.0,
+                ),
+            ));
+        }
+        Ok(())
+    };
+    let captures = graph.captured_inputs_by_node();
+    for (index, part) in partitions.iter().enumerate() {
+        let mut read_ports = HashSet::with_capacity(part.inputs.len());
+        for &node in &part.nodes {
+            for id in graph
+                .node(node)
+                .input_values()
+                .chain(captures.get(&node).into_iter().flatten().copied())
+            {
+                let producer = value_to_partition.get(&id).copied();
+                if producer == Some(index) {
+                    continue;
+                }
+                if !inputs[index].contains(&id) {
+                    return Err(invalid(
+                        index,
+                        format!(
+                            "node #{} reads external value #{} that is missing from the input ports",
+                            node.0, id.0,
+                        ),
+                    ));
+                }
+                if read_ports.insert(id)
+                    && let Some(producer) = producer
+                {
+                    require_output(producer, id)?;
+                }
+            }
+        }
+        if let Some(id) = part.inputs.iter().find(|id| !read_ports.contains(id)) {
+            return Err(invalid(
+                index,
+                format!(
+                    "input value #{} is not read by this region; remove the unused input port",
+                    id.0,
+                ),
+            ));
+        }
+    }
+    for &output in graph.outputs() {
+        if let Some(&producer) = value_to_partition.get(&output) {
+            require_output(producer, output)?;
+        }
+    }
+    Ok(())
+}
+
 /// Finalize a cover of regions whose provider and ordered ports have already
-/// been resolved by the caller. Validate ownership and schedulability without
+/// been resolved by the caller. Validate ownership, ports and schedulability without
 /// changing any selected region's membership or ports.
 fn plan_selected_regions(
     planned_graph: Graph,
@@ -413,6 +527,7 @@ fn plan_selected_regions(
         )));
     }
 
+    validate_partition_ports(graph, &partitions, &value_to_partition)?;
     let partitions = order_partitions(graph, partitions, &value_to_partition)?;
 
     // Rebuild the value→partition map against the topological order.
