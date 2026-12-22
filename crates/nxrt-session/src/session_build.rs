@@ -91,15 +91,16 @@ pub(crate) fn try_compile_cpu_program(
     {
         return Ok(None);
     }
+    let allow_strings = graph.subgraphs().is_empty();
     let mut scopes = vec![graph];
     while let Some(scope) = scopes.pop() {
         if scope.nodes().values().any(|node| {
             node.has_runtime_artifact()
                 || nxrt_ep_api::capability::is_container_op(&node.op_type, node.domain())
         }) || scope.values().values().any(|value| {
-            value
-                .tensor_dtype()
-                .is_none_or(|dtype| dtype.byte_size() == 0)
+            value.tensor_dtype().is_none_or(|dtype| {
+                dtype.byte_size() == 0 && !(allow_strings && dtype == nxrt_ir::DataType::String)
+            })
         }) {
             return Ok(None);
         }
