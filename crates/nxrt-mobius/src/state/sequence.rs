@@ -48,9 +48,15 @@ pub(super) fn fixed_port(
     }
 }
 
-/// Model-local replacement without a dedicated typed transition, such as a
-/// strided audio filter overlap.
+/// Model-local replacement not represented by a concrete state operation.
 pub(crate) struct ModelReplacement<const N: usize = 1>(Edge<N>);
+
+pub(crate) struct AudioDownsampleHistory {
+    edge: Edge<1>,
+    width: i64,
+}
+
+pub(crate) struct AudioDownsampleFeedback(Edge<1>);
 
 #[derive(Clone, Debug)]
 pub(crate) struct CoordinateHistory(Edge<1>);
@@ -452,6 +458,46 @@ impl ConvHistory {
 }
 
 impl GraphBuilder {
+    pub(crate) fn audio_downsample_history_input(
+        &mut self,
+        names: StateNames<'_>,
+        layer: usize,
+        channels: usize,
+        frequency: usize,
+        temporal_kernel: usize,
+        stride: usize,
+    ) -> Result<AudioDownsampleHistory> {
+        let history = temporal_kernel.checked_sub(stride).ok_or_else(|| {
+            invalid(format!(
+                "audio downsample layer {layer} stride {stride} exceeds temporal kernel {temporal_kernel}; use a stride no larger than the temporal kernel"
+            ))
+        })?;
+        let width = i64::try_from(history).map_err(|_| {
+            invalid(format!(
+                "audio downsample layer {layer} history {history} exceeds INT64; reduce the temporal kernel"
+            ))
+        })?;
+        let mut port = fixed_port(
+            names.input,
+            names.output,
+            DataType::Float32,
+            vec![1.into(), channels.into(), frequency.into(), history.into()],
+            Some(0),
+            Some(ScalarValue::Float(0.)),
+        );
+        port.layer = Some(layer);
+        let edge = self.declare(replacement(names.group), [port])?;
+        Ok(AudioDownsampleHistory { edge, width })
+    }
+
+    pub(crate) fn audio_downsample_history_output(
+        &mut self,
+        input: &AudioDownsampleHistory,
+        next: &AudioDownsampleFeedback,
+    ) -> Result<()> {
+        self.bind(&input.edge, &next.0)
+    }
+
     pub fn recurrent_state_input(
         &mut self,
         names: StateNames<'_>,
@@ -550,6 +596,35 @@ impl GraphBuilder {
 }
 
 impl OpBuilder<'_> {
+    pub(crate) fn audio_downsample_history(
+        &mut self,
+        history: &AudioDownsampleHistory,
+        input: &Value,
+    ) -> Result<(Value, AudioDownsampleFeedback)> {
+        self.builder.check_write(&history.edge)?;
+        let combined = self.onnx(
+            "Concat",
+            &[(&history.edge.values[0]).into(), input.into()],
+            &[("axis", Attribute::Int(3))],
+        )?;
+        let width = history.width;
+        let end = if width == 0 { 0 } else { i64::MAX };
+        let tail = self.onnx(
+            "Slice",
+            &[
+                (&combined).into(),
+                Input::Ints(&[-width]),
+                Input::Ints(&[end]),
+                Input::Ints(&[3]),
+            ],
+            &[],
+        )?;
+        Ok((
+            combined,
+            AudioDownsampleFeedback(history.edge.successor([tail])),
+        ))
+    }
+
     /// Emit exact opset-29 LinearAttention with immutable input state and one
     /// successor. Graph output precision follows the declared ONNX operands.
     pub fn linear_attention(
