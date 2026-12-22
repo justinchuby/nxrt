@@ -680,6 +680,27 @@ fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
     assert_eq!(region.inputs, [input, offset]);
     assert!(plan.transfers.is_empty());
 
+    let mut session = crate::InferenceSession::from_graph_with_provider(
+        graph.clone(),
+        weights.clone(),
+        Path::new("."),
+        cpu.clone(),
+        None,
+    )
+    .unwrap();
+    assert!(session.heterogeneous_placement_report().is_none());
+    assert_eq!(session.graph().nodes().len(), 1);
+    assert!(
+        session
+            .graph()
+            .nodes()
+            .values()
+            .all(Node::has_runtime_artifact)
+    );
+    let encoded = nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(session.graph()));
+    assert!(matches!(encoded, Err(error) if error.to_string().contains("runtime-only artifact")));
+    assert!(nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(&graph)).is_ok());
+
     let mut executor =
         HeterogeneousExecutor::build(plan, &graph, &weights, &providers, None, &limits).unwrap();
     for (input, expected) in [
@@ -692,6 +713,9 @@ fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
         assert_eq!(actual[0].shape, [1, 4]);
         assert_eq!(actual[0].to_vec_f32(), expected);
         assert_byte_identical(&actual, &reference(&graph, &feeds));
+        let loan = crate::HostTensorRef::new(DataType::Float32, &x.shape, x.as_bytes()).unwrap();
+        let selected = session.run_scoped_host_inputs(&[("input", loan)]).unwrap();
+        assert_byte_identical(&selected, &actual);
     }
     assert_eq!(graph.effective_opset(graph.node(first)), Some(11));
     assert_eq!(
@@ -705,11 +729,16 @@ fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
         .unwrap()
         .pop()
         .unwrap();
-    let mut artifact = cpu
+    let artifact = cpu
         .host_region_compiler()
         .unwrap()
         .compile_selected_host_region(&graph, &claim, &resolver, None, None)
         .unwrap();
+    assert!(cpu.get_kernel(&artifact, &[], 1).is_err());
+    let mut carrier = graph.clone();
+    let retained = carrier.outputs().iter().copied().collect();
+    let ids = carrier.replace_node_groups(vec![(claim.node_ids.clone(), artifact)], &retained);
+    let mut artifact = carrier.node(ids[0]).clone();
     let other = linked_compile_only_cpu(&weights, limits);
     let Err(error) = other.get_kernel(&artifact, &[], 1) else {
         panic!("another CPU instance must not execute this region artifact");
@@ -723,6 +752,129 @@ fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
         panic!("reordering compiled inputs must not reuse the artifact");
     };
     assert!(error.to_string().contains("ordered ports"));
+}
+
+#[test]
+fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing_source() {
+    use nxrt_ep_api::{GraphKernelCompiler, GraphKernelRequest, TensorBodyRequest};
+
+    struct CountedCompiler {
+        native: nxrt_executor::NativeGraphCompiler,
+        attempts: Arc<AtomicUsize>,
+    }
+
+    impl GraphKernelCompiler for CountedCompiler {
+        fn claim_graph(
+            &self,
+            graph: &Graph,
+            leaf: &dyn ExecutionProvider,
+        ) -> EpResult<Vec<NodeId>> {
+            self.native.claim_graph(graph, leaf)
+        }
+
+        fn claim_host_regions(
+            &self,
+            graph: &Graph,
+            leaf: &dyn ExecutionProvider,
+            retained: &[&[NodeId]],
+        ) -> EpResult<Vec<SourceRegionClaim>> {
+            self.native.claim_host_regions(graph, leaf, retained)
+        }
+
+        fn compile(
+            &self,
+            request: GraphKernelRequest<'_>,
+            leaf: Arc<dyn ExecutionProvider>,
+            shapes: &[Vec<usize>],
+            opset: u64,
+        ) -> EpResult<Box<dyn Kernel>> {
+            self.native.compile(request, leaf, shapes, opset)
+        }
+
+        fn compile_tensor_body(
+            &self,
+            request: TensorBodyRequest<'_>,
+            leaf: Arc<dyn ExecutionProvider>,
+        ) -> EpResult<Box<dyn Kernel>> {
+            if self.attempts.fetch_add(1, Ordering::SeqCst) == 1 {
+                return Err(nxrt_ep_api::EpError::KernelFailed(
+                    "second CPU region failed to compile".into(),
+                ));
+            }
+            self.native.compile_tensor_body(request, leaf)
+        }
+    }
+
+    let weights = weights();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let cpu = CpuExecutionProvider::initialized_with_resources(Default::default())
+        .unwrap()
+        .with_host_region_compiler(Arc::new(CountedCompiler {
+            native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), Default::default()),
+            attempts: attempts.clone(),
+        }));
+    let preparation = nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(
+        Arc::new(nxrt_executor::WeightStoreInitializerResolver(weights)),
+    );
+    for (ops, preparation, reason) in [
+        (
+            ["Relu", "RandomUniformLike"],
+            preparation.clone(),
+            "is not covered",
+        ),
+        (
+            ["Relu", "Abs"],
+            preparation.clone().with_serializable_graph(),
+            "not serializable",
+        ),
+    ] {
+        let mut graph = build_chain(&ops);
+        let error = cpu
+            .optimize_graph(&mut graph, &preparation, None)
+            .unwrap_err();
+        let nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
+            reason: message, ..
+        } = error
+        else {
+            panic!("expected an explicit CPU region decline, got {error}");
+        };
+        assert!(message.contains(reason), "{message}");
+        assert_eq!(graph.nodes().len(), 2);
+        assert!(
+            graph
+                .nodes()
+                .values()
+                .all(|node| !node.has_runtime_artifact())
+        );
+    }
+    assert_eq!(attempts.load(Ordering::SeqCst), 0);
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    for (name, op) in [("a", "Abs"), ("b", "Neg")] {
+        let input = graph.create_named_value(name, DataType::Float32, static_shape([2]));
+        let output =
+            graph.create_named_value(format!("{name}_out"), DataType::Float32, static_shape([2]));
+        graph.add_input(input);
+        graph.add_output(output);
+        graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]));
+    }
+    let error = cpu
+        .optimize_graph(&mut graph, &preparation, None)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("second CPU region failed to compile")
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(graph.nodes().len(), 2);
+    assert!(
+        graph
+            .nodes()
+            .values()
+            .all(|node| !node.has_runtime_artifact())
+    );
 }
 
 #[test]
@@ -802,7 +954,7 @@ fn linked_cpu_host_body_uses_the_callers_governed_resource_envelope() {
             ))),
     );
     let domain = cpu.resource_domain().unwrap().clone();
-    let scopes = Arc::new(ExecutionResources::new(domain, Vec::new()).unwrap());
+    let scopes = Arc::new(ExecutionResources::new(domain.clone(), Vec::new()).unwrap());
     let providers = [ProviderPlacement {
         ep: EpId(0),
         provider: cpu,
@@ -837,6 +989,28 @@ fn linked_cpu_host_body_uses_the_callers_governed_resource_envelope() {
         &limits,
     )
     .unwrap();
+    let provider = providers[0].provider.clone();
+    let mut selected = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .execution_provider(provider.clone())
+        .execution_resources(scopes.clone())
+        .build()
+        .unwrap();
+    let wrong_envelope = Arc::new(ExecutionResources::new(domain, Vec::new()).unwrap());
+    let Err(error) = crate::InferenceSession::builder()
+        .model_graph(selected.graph().clone(), weights.clone())
+        .execution_provider(provider)
+        .execution_resources(wrong_envelope)
+        .build()
+    else {
+        panic!("same-domain replacement must not reuse a selected CPU artifact");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("original prepared resource envelope"),
+        "{error}"
+    );
     for (input, expected) in [
         ([-1., 2., -3., 5.], [0., 0., 7., 0.]),
         ([2., 4., 0., 21.], [3., 1., 10., 1.]),
@@ -844,7 +1018,9 @@ fn linked_cpu_host_body_uses_the_callers_governed_resource_envelope() {
         let input = Tensor::from_f32(&[4], &input).unwrap();
         let actual = executor.run(&[("x", &input)]).unwrap();
         assert_eq!(actual[0].to_vec_f32(), expected);
+        assert_byte_identical(&selected.run(&[("x", &input)]).unwrap(), &actual);
     }
+    drop(selected);
     drop(executor);
     drop(providers);
     drop(scopes);

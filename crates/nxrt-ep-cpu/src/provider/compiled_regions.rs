@@ -4,9 +4,14 @@ use super::{CpuExecutionContext, CpuExecutionProvider};
 use nxrt_ep_api::{
     EpError, ExecutionProvider, GraphKernelScope, HostRegionCompiler, Kernel, Result,
     SourceRegionClaim, TensorBodyOutputStorage, TensorBodyRequest, TensorMut, TensorView,
-    abi::OrtGraphView, resources::KernelExecutionContext,
+    abi::OrtGraphView,
+    resources::{ExecutionResources, KernelExecutionContext},
 };
-use nxrt_ir::{Graph, Node, NodeId, RUNTIME_DOMAIN, ValueId, graph_rewrite::InitializerResolver};
+use nxrt_ir::{
+    Graph, Node, NodeId, RUNTIME_DOMAIN, ValueId,
+    graph_rewrite::{InitializerResolver, OptimizerError, PassContext},
+};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -18,6 +23,19 @@ pub(super) struct CompiledRegion {
     inputs: Vec<ValueId>,
     outputs: Vec<ValueId>,
     body: Arc<Mutex<Box<dyn Kernel>>>,
+    execution_resources: Option<Arc<ExecutionResources>>,
+}
+
+impl CompiledRegion {
+    fn check_resources(&self, resources: Option<&ExecutionResources>) -> Result<()> {
+        match (self.execution_resources.as_deref(), resources) {
+            (None, None) => Ok(()),
+            (Some(expected), Some(actual)) if std::ptr::eq(expected, actual) => Ok(()),
+            _ => Err(EpError::KernelFailed(
+                "compiled CPU region no longer uses its original prepared resource envelope; rebuild from the source graph with the current resources".into(),
+            )),
+        }
+    }
 }
 
 impl CpuExecutionProvider {
@@ -69,6 +87,117 @@ impl CpuExecutionProvider {
                 "CPU Host region compilation is not configured; install an in-process graph compiler on the compile-only CPU facade".into(),
             ))
     }
+
+    pub(super) fn prepare_compiled_host_graph(
+        &self,
+        graph: &mut Graph,
+        context: &PassContext,
+        execution_resources: Option<&Arc<ExecutionResources>>,
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        let decline = |reason| OptimizerError::ProviderDeclined {
+            provider: self.name().into(),
+            reason,
+        };
+        let failure = |error| OptimizerError::RequiredRewrite {
+            provider: self.name().into(),
+            requirement: "compiling the selected Host cover".into(),
+            source: Box::new(error),
+        };
+        if context.requires_serializable_graph() {
+            return Err(decline(
+                "in-process CPU region artifacts are not serializable; export with a leaf CPU provider"
+                    .into(),
+            ));
+        }
+        graph.validate()?;
+        if graph
+            .nodes()
+            .values()
+            .any(|node| node.has_runtime_artifact())
+        {
+            for node in graph.nodes().values() {
+                let Some(artifact) = self.compiled_region(node).map_err(failure)? else {
+                    return Err(decline(
+                        "the graph mixes source nodes with compiled artifacts; prepare one closed CPU cover from the original source"
+                            .into(),
+                    ));
+                };
+                artifact
+                    .check_resources(execution_resources.map(Arc::as_ref))
+                    .map_err(|error| decline(error.to_string()))?;
+            }
+            return Ok(());
+        }
+        if graph.nodes().is_empty() {
+            return Ok(());
+        }
+        let initializers = context.initializer_resolver().ok_or_else(|| {
+            decline("no initializer resolver was supplied; prepare the CPU candidate with its original model weights".into())
+        })?;
+        let cache = nxrt_ir::GraphViewCache::build(graph)
+            .map_err(|error| {
+                EpError::KernelFailed(format!(
+                    "cannot prepare compile-only CPU: {error}; provide a valid source graph"
+                ))
+            })
+            .map_err(failure)?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let boundary = OrtGraphView::new(&view);
+        let mut covered = HashSet::new();
+        let mut selected = Vec::new();
+        for offer in self
+            .discover_compiled_regions(graph, &[])
+            .map_err(failure)?
+        {
+            if offer.node_ids.iter().any(|id| covered.contains(id)) {
+                continue;
+            }
+            if !boundary.exact_source_ports(&offer) {
+                return Err(decline(
+                    "CPU compiler did not offer exactly the escaping source boundary; supply all and only the region's external inputs and escaping outputs".into(),
+                ));
+            }
+            covered.extend(offer.node_ids.iter().copied());
+            selected.push(offer);
+        }
+        if let Some((id, node)) = graph.nodes().iter().find(|(id, _)| !covered.contains(id)) {
+            return Err(decline(format!(
+                "source node #{} '{}' ({}) is not covered; use explicit mixed placement or a provider that compiles the complete graph",
+                id.0, node.name, node.op_type,
+            )));
+        }
+        if !boundary
+            .source_regions_are_schedulable(selected.iter().map(|offer| offer.node_ids.as_slice()))
+        {
+            return Err(decline(
+                "the selected CPU regions do not form an acyclic cover; select a schedulable set of source regions".into(),
+            ));
+        }
+        let replacements = selected
+            .into_iter()
+            .map(|offer| {
+                let node = self
+                    .compile_selected_host_region(
+                        graph,
+                        &offer,
+                        initializers,
+                        context.model_path(),
+                        execution_resources,
+                    )
+                    .map_err(failure)?;
+                Ok((offer.node_ids, node))
+            })
+            .collect::<nxrt_ir::graph_rewrite::Result<Vec<_>>>()?;
+        let mut prepared = graph.clone();
+        let outputs = prepared.outputs().iter().copied().collect();
+        prepared.replace_node_groups(replacements, &outputs);
+        if prepared.opset_import(RUNTIME_DOMAIN).is_none() {
+            prepared.set_opset_import(RUNTIME_DOMAIN, 1);
+        }
+        prepared.validate()?;
+        *graph = prepared;
+        Ok(())
+    }
 }
 
 impl HostRegionCompiler for CpuExecutionProvider {
@@ -78,7 +207,7 @@ impl HostRegionCompiler for CpuExecutionProvider {
         claim: &SourceRegionClaim,
         initializers: &dyn InitializerResolver,
         _model_path: Option<&Path>,
-        execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
+        execution_resources: Option<&Arc<ExecutionResources>>,
     ) -> Result<Node> {
         let compiler = self.region_compiler()?;
         let leaf = self.compiler_leaf()?;
@@ -89,7 +218,7 @@ impl HostRegionCompiler for CpuExecutionProvider {
         })?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
         let boundary = OrtGraphView::new(&view);
-        if !boundary.closed_source_ports(claim)
+        if !boundary.exact_source_ports(claim)
             || !boundary.source_regions_are_schedulable([claim.node_ids.as_slice()])
         {
             return Err(EpError::KernelFailed(format!(
@@ -124,11 +253,12 @@ impl HostRegionCompiler for CpuExecutionProvider {
         node.set_domain(RUNTIME_DOMAIN);
         node.version = Some(1);
         node.device = Some(self.device_id());
-        node.set_runtime_artifact(Arc::new(CompiledRegion {
+        node.set_required_runtime_artifact(Arc::new(CompiledRegion {
             owner: Arc::downgrade(&self.context),
             inputs: claim.input_values.clone(),
             outputs: claim.output_values.clone(),
             body: Arc::new(Mutex::new(body)),
+            execution_resources: execution_resources.cloned(),
         }));
         Ok(node)
     }
@@ -149,6 +279,7 @@ impl Kernel for CompiledRegion {
         outputs: &mut [TensorMut],
         context: KernelExecutionContext<'_>,
     ) -> Result<()> {
+        self.check_resources(context.resources())?;
         self.body
             .lock()
             .map_err(|_| EpError::KernelFailed(

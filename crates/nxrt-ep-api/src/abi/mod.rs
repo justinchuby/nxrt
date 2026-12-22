@@ -1589,6 +1589,16 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
     /// ordered ports. The mixed Host executor requires initializer inputs to
     /// remain in the extraction boundary.
     pub fn closed_source_ports(&self, claim: &crate::SourceRegionClaim) -> bool {
+        self.check_source_ports(claim, false)
+    }
+
+    /// Require exactly the ports that escape the region. Used when replacing
+    /// a region's nodes may discard internal values that have no outside use.
+    pub fn exact_source_ports(&self, claim: &crate::SourceRegionClaim) -> bool {
+        self.check_source_ports(claim, true)
+    }
+
+    fn check_source_ports(&self, claim: &crate::SourceRegionClaim, exact_outputs: bool) -> bool {
         if claim.validate_source_ids(self.view.graph()).is_err() {
             return false;
         }
@@ -1607,6 +1617,7 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         let inputs: HashSet<_> = claim.input_values.iter().copied().collect();
         let outputs: HashSet<_> = claim.output_values.iter().copied().collect();
         inputs.len() == required.input_values.len()
+            && (!exact_outputs || outputs.len() == required.output_values.len())
             && required
                 .input_values
                 .iter()
