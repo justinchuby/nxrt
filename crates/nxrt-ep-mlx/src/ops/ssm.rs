@@ -15,8 +15,8 @@
 
 use crate::engine::{MlxError, NodeDesc, Src, TranslationContext, mlx_dtype_from_onnx};
 use crate::registry::{
-    ClaimPredicate, ClaimResult, K_ANY_OPSET, NodeView, OpHandler, OpRegistration, OpRegistry,
-    is_mlx_float, is_movable,
+    ClaimPredicate, ClaimResult, NodeView, OpHandler, OpRegistration, OpRegistry, is_mlx_float,
+    is_movable,
 };
 use crate::sys::mlx;
 use crate::sys::ort;
@@ -413,11 +413,8 @@ fn causal_conv_claim(node: &NodeView) -> ClaimResult {
         "dilation must be a positive int32"
     );
     require!(
-        !standard
-            || (channels_last == 0
-                && (node.since_version() >= 29 || dilation == 1)
-                && state_window == 0),
-        "standard CausalConvWithState requires channels-first/no state window; dilation requires opset 29"
+        !standard || (channels_last == 0 && state_window == 0),
+        "standard CausalConvWithState requires channels-first/no state window"
     );
     let (input, weight) = match (node.input_info(0), node.input_info(1)) {
         (Some(a), Some(b)) => (a, b),
@@ -942,39 +939,31 @@ struct LinearAttentionHeads {
 
 impl LinearAttentionHeads {
     fn state_output_dtype(
-        version: i32,
         query: crate::sys::ort::ONNXTensorElementDataType,
         past: Option<crate::sys::ort::ONNXTensorElementDataType>,
-    ) -> Option<crate::sys::ort::ONNXTensorElementDataType> {
-        past.or_else(|| (version >= 29).then_some(query))
+    ) -> crate::sys::ort::ONNXTensorElementDataType {
+        past.unwrap_or(query)
     }
 
     fn validate_schema(
         standard: bool,
-        version: i32,
         value_present: bool,
         trajectory: bool,
     ) -> Result<(), String> {
         if trajectory {
             return Err("LinearAttention states trajectory output is not supported".into());
         }
-        if standard && version < 29 && value_present {
-            return Err("v_num_heads is not an attribute of LinearAttention 27".into());
+        if !standard && value_present {
+            return Err("v_num_heads requires standard LinearAttention".into());
         }
         Ok(())
     }
 
-    fn resolve(
-        standard: bool,
-        version: i32,
-        query: i64,
-        key: i64,
-        value: i64,
-    ) -> Result<Self, String> {
+    fn resolve(standard: bool, query: i64, key: i64, value: i64) -> Result<Self, String> {
         if query <= 0 || key <= 0 || query > i32::MAX as i64 || key > i32::MAX as i64 {
             return Err("LinearAttention head counts must be positive i32 values".into());
         }
-        if value < 0 || value > i32::MAX as i64 || (value != 0 && (!standard || version < 29)) {
+        if value < 0 || value > i32::MAX as i64 || (value != 0 && !standard) {
             return Err(
                 "v_num_heads requires standard LinearAttention 29 and a nonnegative i32 value"
                     .into(),
@@ -1011,13 +1000,11 @@ fn linear_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
     let uses_beta = rule_uses_beta(&rule);
     LinearAttentionHeads::validate_schema(
         n.domain.is_empty() || n.domain == "ai.onnx",
-        n.since_version,
         n.ints.contains_key("v_num_heads"),
         n.outputs.get(2).is_some_and(|out| !out.name.is_empty()),
     )?;
     let heads = LinearAttentionHeads::resolve(
         n.domain.is_empty() || n.domain == "ai.onnx",
-        n.since_version,
         *n.ints.get("q_num_heads").unwrap_or(&0),
         *n.ints.get("kv_num_heads").unwrap_or(&0),
         *n.ints.get("v_num_heads").unwrap_or(&0),
@@ -1030,11 +1017,11 @@ fn linear_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
     let key = ctx.resolve(&n.inputs[1])?; // (B, T, Hk*d_k)
     let value = ctx.resolve(&n.inputs[2])?; // (B, T, H*d_v)
     let dt = ctx.dtype_of(query);
-    let standard29 = (n.domain.is_empty() || n.domain == "ai.onnx") && n.since_version >= 29;
+    let standard = n.domain.is_empty() || n.domain == "ai.onnx";
     let state_dt = if present(n, 3) {
         let past = ctx.resolve(&n.inputs[3])?;
         ctx.dtype_of(past)
-    } else if standard29 {
+    } else if standard {
         dt
     } else if n.outputs.len() >= 2 && !n.outputs[1].name.is_empty() {
         mlx_dtype_from_onnx(n.outputs[1].otype)
@@ -1151,18 +1138,18 @@ fn linear_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
 
     let wide_bf16 = (257..=512).contains(&d_k)
         && (dt == mlx::mlx_dtype__MLX_BFLOAT16 || state_dt == mlx::mlx_dtype__MLX_BFLOAT16);
-    let working_dt = if standard29 || wide_bf16 {
+    let working_dt = if standard || wide_bf16 {
         mlx::mlx_dtype__MLX_FLOAT32
     } else {
         state_dt
     };
     let stored_initial_state = state;
     // ONNX 29 computes the complete recurrence in FP32, independently of activation and
-    // persistent-state storage. Preserve legacy 27 / com.microsoft precision policy.
-    if standard29 || wide_bf16 {
+    // persistent-state storage. The contrib domain has its own precision policy.
+    if standard || wide_bf16 {
         state = ctx.astype(state, working_dt)?;
     }
-    let initial_state = if standard29 {
+    let initial_state = if standard {
         state
     } else {
         stored_initial_state
@@ -1369,7 +1356,7 @@ fn linear_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
         } else {
             state
         };
-        let ps = if standard29 || wide_bf16 {
+        let ps = if standard || wide_bf16 {
             ctx.astype(ps, state_dt)?
         } else {
             ps
@@ -1398,13 +1385,11 @@ fn linear_attention_common_claim(node: &NodeView, allow_mixed_state: bool) -> Cl
     require!(is_known_rule(&rule), "unsupported update_rule {rule:?}");
     LinearAttentionHeads::validate_schema(
         allow_mixed_state,
-        node.since_version(),
         node.has_attr("v_num_heads"),
         node.output_present(2),
     )?;
     let heads = LinearAttentionHeads::resolve(
         allow_mixed_state,
-        node.since_version(),
         node.int_attr("q_num_heads", 0),
         node.int_attr("kv_num_heads", 0),
         node.int_attr("v_num_heads", 0),
@@ -1556,7 +1541,6 @@ fn linear_attention_standard_claim(node: &NodeView) -> ClaimResult {
     let out = node.output_info(0).unwrap();
     let heads = LinearAttentionHeads::resolve(
         true,
-        node.since_version(),
         node.int_attr("q_num_heads", 0),
         node.int_attr("kv_num_heads", 0),
         node.int_attr("v_num_heads", 0),
@@ -1576,11 +1560,11 @@ fn linear_attention_standard_claim(node: &NodeView) -> ClaimResult {
             is_mlx_float(state_out.dtype),
             "ai.onnx LinearAttention present_state must have an MLX float dtype"
         );
-        if let Some(expected) = LinearAttentionHeads::state_output_dtype(
-            node.since_version(),
-            q.dtype,
-            node.input_info(3).map(|past| past.dtype),
-        ) {
+        {
+            let expected = LinearAttentionHeads::state_output_dtype(
+                q.dtype,
+                node.input_info(3).map(|past| past.dtype),
+            );
             require!(
                 state_out.dtype == expected,
                 "present_state dtype must match past_state, or query when past_state is absent in LinearAttention 29"
@@ -1823,10 +1807,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "TensorScatter",
-            min_opset: 24,
-            max_opset: K_ANY_OPSET,
             handler: tensor_scatter_op as OpHandler,
             claim: tensor_scatter_claim as ClaimPredicate,
         },
@@ -1835,10 +1817,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "com.microsoft",
+            domain: crate::registry::OpDomain::named("com.microsoft"),
             op_type: "CausalConvWithState",
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler: causal_conv_op as OpHandler,
             claim: causal_conv_claim as ClaimPredicate,
         },
@@ -1847,10 +1827,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "CausalConvWithState",
-            min_opset: 27,
-            max_opset: K_ANY_OPSET,
             handler: causal_conv_op as OpHandler,
             claim: causal_conv_claim as ClaimPredicate,
         },
@@ -1859,10 +1837,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "com.microsoft",
+            domain: crate::registry::OpDomain::named("com.microsoft"),
             op_type: "LinearAttention",
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler: linear_attention_op as OpHandler,
             claim: linear_attention_claim as ClaimPredicate,
         },
@@ -1871,10 +1847,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "LinearAttention",
-            min_opset: 27,
-            max_opset: K_ANY_OPSET,
             handler: linear_attention_op as OpHandler,
             claim: linear_attention_standard_claim as ClaimPredicate,
         },
@@ -1883,10 +1857,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "com.microsoft",
+            domain: crate::registry::OpDomain::named("com.microsoft"),
             op_type: "LinearAttentionGate",
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler: linear_attention_gate_op as OpHandler,
             claim: linear_attention_gate_claim as ClaimPredicate,
         },
@@ -1894,20 +1866,16 @@ pub fn register(registry: &mut OpRegistry) {
     );
     registry.register_shapeless(OpRegistration {
         semantic_state: crate::registry::SemanticState::Unknown,
-        domain: "com.microsoft",
+        domain: crate::registry::OpDomain::named("com.microsoft"),
         op_type: "GatedAdd",
-        min_opset: K_ANY_OPSET,
-        max_opset: K_ANY_OPSET,
         handler: gated_add_op,
         claim: gated_add_claim,
     });
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "com.microsoft",
+            domain: crate::registry::OpDomain::named("com.microsoft"),
             op_type: "GatedRMSNorm",
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler: gated_rms_norm_op,
             claim: gated_rms_norm_claim,
         },
@@ -1926,52 +1894,36 @@ mod tests {
 
     #[test]
     fn linear_attention_29_head_layout() {
-        assert_eq!(
-            LinearAttentionHeads::state_output_dtype(29, 1, None),
-            Some(1)
-        );
-        assert_eq!(
-            LinearAttentionHeads::state_output_dtype(29, 16, Some(1)),
-            Some(1)
-        );
-        assert_eq!(
-            LinearAttentionHeads::state_output_dtype(29, 1, Some(16)),
-            Some(16)
-        );
-        assert_eq!(LinearAttentionHeads::state_output_dtype(27, 1, None), None);
-        assert!(LinearAttentionHeads::validate_schema(true, 27, true, false).is_err());
-        assert!(LinearAttentionHeads::validate_schema(true, 29, true, false).is_ok());
-        assert!(LinearAttentionHeads::validate_schema(true, 29, false, true).is_err());
-        assert!(LinearAttentionHeads::validate_schema(true, 29, false, false).is_ok());
-        for version in [27, 29] {
-            let h = LinearAttentionHeads::resolve(true, version, 6, 2, 0).unwrap();
-            assert_eq!((h.state, h.output), (2, 6));
-        }
+        assert_eq!(LinearAttentionHeads::state_output_dtype(1, None), 1);
+        assert_eq!(LinearAttentionHeads::state_output_dtype(16, Some(1)), 1);
+        assert_eq!(LinearAttentionHeads::state_output_dtype(1, Some(16)), 16);
+        assert!(LinearAttentionHeads::validate_schema(true, true, false).is_ok());
+        assert!(LinearAttentionHeads::validate_schema(true, false, true).is_err());
+        let h = LinearAttentionHeads::resolve(true, 6, 2, 0).unwrap();
+        assert_eq!((h.state, h.output), (2, 6));
         for ratio in [1, 2, 3] {
-            let h = LinearAttentionHeads::resolve(true, 29, 2, 2, 2 * ratio).unwrap();
+            let h = LinearAttentionHeads::resolve(true, 2, 2, 2 * ratio).unwrap();
             assert_eq!(
                 (h.query, h.key, h.state, h.output),
                 (2, 2, 2 * ratio, 2 * ratio)
             );
         }
-        for (version, q, k, v) in [
-            (27, 2, 2, 4),
-            (29, 0, 2, 4),
-            (29, 2, -1, 4),
-            (29, 2, 2, -1),
-            (29, 4, 2, 4),
-            (29, 2, 2, 3),
-            (29, i64::MAX, 2, 0),
-            (29, 2, 2, i64::MAX),
+        for (q, k, v) in [
+            (0, 2, 4),
+            (2, -1, 4),
+            (2, 2, -1),
+            (4, 2, 4),
+            (2, 2, 3),
+            (i64::MAX, 2, 0),
+            (2, 2, i64::MAX),
         ] {
-            assert!(LinearAttentionHeads::resolve(true, version, q, k, v).is_err());
+            assert!(LinearAttentionHeads::resolve(true, q, k, v).is_err());
         }
     }
 
     // Runs the actual translator on CPU MLX, independently of GPU availability. Head-tagged
     // inputs distinguish adjacent expansion from cyclic head mapping; continuation checks carry.
     fn run_linear_attention_fixture(
-        version: i32,
         expanded: bool,
         time: i32,
         offset: i32,
@@ -1991,7 +1943,7 @@ mod tests {
         let mut node = NodeDesc::new(
             "LinearAttention".into(),
             String::new(),
-            version,
+            29,
             crate::registry::CompileShapeSafety::Shapeless,
         );
         let (compact, heads, dk, dv) = (2, 6, 3, 2);
@@ -2004,9 +1956,6 @@ mod tests {
                 if expanded { 0 } else { i64::from(heads) },
             ),
         ]);
-        if version < 29 {
-            node.ints.remove("v_num_heads");
-        }
         node.strings
             .insert("update_rule".into(), "gated_delta".into());
         node.floats.insert("scale".into(), 0.5);
@@ -2175,7 +2124,6 @@ mod tests {
             for activation_bf16 in [false, true] {
                 for time in [0, 1, 3] {
                     let compact = run_linear_attention_fixture(
-                        29,
                         false,
                         time,
                         0,
@@ -2184,7 +2132,6 @@ mod tests {
                         activation_bf16,
                     );
                     let expanded = run_linear_attention_fixture(
-                        29,
                         true,
                         time,
                         0,
@@ -2193,11 +2140,6 @@ mod tests {
                         activation_bf16,
                     );
                     assert_eq!(compact, expanded);
-                    if !state_bf16 && !activation_bf16 {
-                        let legacy =
-                            run_linear_attention_fixture(27, true, time, 0, &past, false, false);
-                        assert_eq!(compact, legacy);
-                    }
                     let reference = linear_attention_scalar_reference(
                         time as usize,
                         0,
@@ -2208,7 +2150,6 @@ mod tests {
                     assert_linear_attention_reference(&compact, &reference);
                     if time == 3 {
                         let first = run_linear_attention_fixture(
-                            29,
                             false,
                             2,
                             0,
@@ -2225,7 +2166,6 @@ mod tests {
                         );
                         assert_linear_attention_reference(&first, &reference_first);
                         let last = run_linear_attention_fixture(
-                            29,
                             false,
                             1,
                             2,
@@ -2298,7 +2238,7 @@ mod tests {
                     let mut node = NodeDesc::new(
                         "LinearAttention".into(),
                         String::new(),
-                        27,
+                        29,
                         crate::registry::CompileShapeSafety::Shapeless,
                     );
                     node.ints.extend([
@@ -2437,7 +2377,7 @@ mod schema_contract_tests {
             bind_float(&mut ctx, "x", &[1, 1, 3], &[1., 2., 3.]);
             bind_float(&mut ctx, "w", &[1, 1, 2], &[1., 10.]);
             bind_float(&mut ctx, "past", &[1, 1, 2], &[4., 5.]);
-            let mut causal = node("CausalConvWithState", &["x", "w", "", "past"], 29);
+            let mut causal = node("CausalConvWithState", &["x", "w", "", "past"]);
             causal.inputs[2] = TensorRef::absent();
             causal.ints.insert("dilation".into(), 2);
             causal.outputs.push(output("state"));

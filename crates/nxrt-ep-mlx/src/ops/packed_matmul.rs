@@ -14,8 +14,7 @@ use crate::engine::{MlxError, NodeDesc, TensorRef, TranslationContext};
 use crate::mlx::Array;
 use crate::packed_schema::{DOMAIN, FP16, OP, UINT32};
 use crate::registry::{
-    ClaimResult, CompileShapeSafety, K_ANY_OPSET, NodeView, OpRegistration, OpRegistry,
-    SemanticState,
+    ClaimResult, CompileShapeSafety, NodeView, OpRegistration, OpRegistry, SemanticState,
 };
 use crate::sys::mlx;
 use crate::{deny, require};
@@ -637,10 +636,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: SemanticState::Stateless,
-            domain: DOMAIN,
+            domain: crate::registry::OpDomain::named(DOMAIN),
             op_type: OP,
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler: packed_op,
             claim: packed_claim,
         },

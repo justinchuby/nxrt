@@ -2,8 +2,7 @@
 
 use crate::engine::{MlxError, NodeDesc, Src, TensorRef, TranslationContext, mlx_dtype_from_onnx};
 use crate::registry::{
-    ClaimResult, CompileShapeSafety, K_ANY_OPSET, NodeView, OpRegistration, OpRegistry,
-    is_mlx_cpu_float,
+    ClaimResult, CompileShapeSafety, NodeView, OpRegistration, OpRegistry, is_mlx_cpu_float,
 };
 use crate::sys::{mlx, ort};
 use crate::{deny, require};
@@ -114,9 +113,8 @@ fn dropout_threshold(ratio: f64) -> f32 {
 }
 
 fn dropout_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
-    let legacy_training = n.since_version < 7 && n.ints.get("is_test").copied().unwrap_or(0) == 0;
-    let has_training = n.since_version >= 12 && dropout_present(n, 2);
-    if (legacy_training || has_training) && (ctx.shapeless_compile() || ctx.shape_keyed_compile()) {
+    let has_training = dropout_present(n, 2);
+    if (has_training) && (ctx.shapeless_compile() || ctx.shape_keyed_compile()) {
         return Err(
             "MLX: Dropout training and live training_mode require eager execution".to_string(),
         );
@@ -124,9 +122,9 @@ fn dropout_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError
     let training = if has_training {
         dropout_training(ctx, &n.inputs[2])?
     } else {
-        legacy_training
+        false
     };
-    let ratio = if n.since_version >= 12 && dropout_present(n, 1) {
+    let ratio = if dropout_present(n, 1) {
         dropout_scalar_shape(ctx, &n.inputs[1])?;
         if training {
             dropout_ratio(ctx, &n.inputs[1])?
@@ -134,7 +132,7 @@ fn dropout_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError
             0.5
         }
     } else {
-        n.floats.get("ratio").copied().unwrap_or(0.5) as f64
+        0.5
     };
     if training && (!ratio.is_finite() || !(0.0..1.0).contains(&ratio)) {
         return Err("MLX: Dropout training ratio must be finite and in [0, 1)".to_string());
@@ -202,7 +200,7 @@ fn dropout_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError
 fn dropout_claim(node: &NodeView) -> ClaimResult {
     require!(
         node.num_inputs() >= 1
-            && node.num_inputs() <= (if node.since_version() >= 12 { 3 } else { 1 })
+            && node.num_inputs() <= (3)
             && node.num_outputs() >= 1
             && node.num_outputs() <= 2
             && node.input_present(0)
@@ -220,10 +218,6 @@ fn dropout_claim(node: &NodeView) -> ClaimResult {
         "input/output must share a supported floating dtype, got {} -> {}",
         crate::registry::ort_dtype_name(x.dtype),
         crate::registry::ort_dtype_name(y.dtype)
-    );
-    require!(
-        node.since_version() >= 13 || x.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
-        "bfloat16 data requires Dropout opset 13"
     );
     require!(
         x.shape.iter().all(|&dim| dim <= i32::MAX as i64),
@@ -245,10 +239,8 @@ fn dropout_claim(node: &NodeView) -> ClaimResult {
             None => deny!("missing ratio tensor metadata"),
         };
         require!(
-            is_mlx_cpu_float(ratio.dtype)
-                && (node.since_version() >= 22
-                    || ratio.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16),
-            "ratio must have a version-supported floating dtype"
+            is_mlx_cpu_float(ratio.dtype),
+            "ratio must have a floating dtype"
         );
         require!(
             node.input_rank_known(1) != Some(true) || ratio.shape.is_empty(),
@@ -267,11 +259,7 @@ fn dropout_claim(node: &NodeView) -> ClaimResult {
         );
     }
     if node.output_present(1) {
-        let dtype = if node.since_version() < 10 {
-            x.dtype
-        } else {
-            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
-        };
+        let dtype = { ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL };
         match node.output_info(1) {
             Some(mask)
                 if mask.dtype == dtype
@@ -284,7 +272,7 @@ fn dropout_claim(node: &NodeView) -> ClaimResult {
                                 .zip(&x.shape)
                                 .all(|(&a, &b)| a < 0 || b < 0 || a == b))) => {}
             Some(mask) => deny!(
-                "mask must have version-supported dtype {} and input shape {:?}, got dtype {} shape {:?}",
+                "mask must have dtype {} and input shape {:?}, got dtype {} shape {:?}",
                 crate::registry::ort_dtype_name(dtype),
                 x.shape,
                 crate::registry::ort_dtype_name(mask.dtype),
@@ -297,9 +285,7 @@ fn dropout_claim(node: &NodeView) -> ClaimResult {
 }
 
 fn dropout_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
-    if (node.since_version() < 7 && node.int_attr("is_test", 0) == 0)
-        || (node.since_version() >= 12 && node.input_present(2))
-    {
+    if node.input_present(2) {
         CompileShapeSafety::EagerOnly {
             reason: "Dropout training requires fresh draws and live scalar controls",
         }
@@ -314,10 +300,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "Dropout",
-            min_opset: 1,
-            max_opset: K_ANY_OPSET,
             handler: dropout_op,
             claim: dropout_claim,
         },

@@ -55,7 +55,7 @@ fn dq_signature(
 ) -> bool {
     domain.is_empty()
         && op == "DequantizeLinear"
-        && version >= 10
+        && version == 29
         && (2..=3).contains(&inputs)
         && outputs == 1
         && dtype == FLOAT
@@ -279,13 +279,13 @@ fn parameter_layout(
     let offset = usize::from(weight && rank == 2);
     let mut result = Parameters::scalar();
     if block == 0 {
-        if dq.since_version < 13 || scale.len() != 1 || scale[0] != data[axis] {
+        if scale.len() != 1 || scale[0] != data[axis] {
             return None;
         }
         result.strides[offset + axis] = 1;
     } else {
         let block = i32::try_from(block).ok().filter(|&b| b > 0)?;
-        if dq.since_version < 21 || scale.len() != rank {
+        if scale.len() != rank {
             return None;
         }
         let mut expected = data.to_vec();
@@ -859,7 +859,7 @@ pub(super) fn block_fp8(
     let mut dq = NodeDesc::new(
         "DequantizeLinear".into(),
         String::new(),
-        21,
+        29,
         CompileShapeSafety::EagerOnly {
             reason: EAGER_REASON,
         },
@@ -1121,7 +1121,7 @@ mod tests {
         let mut node = NodeDesc::new(
             "DequantizeLinear".into(),
             String::new(),
-            21,
+            29,
             CompileShapeSafety::Shapeless,
         );
         node.inputs = vec![
@@ -1138,7 +1138,7 @@ mod tests {
         let mut unique = NodeDesc::new(
             "Unique".into(),
             String::new(),
-            18,
+            29,
             CompileShapeSafety::EagerOnly {
                 reason: "data-dependent shape",
             },
@@ -1150,7 +1150,7 @@ mod tests {
         let mut math = NodeDesc::new(
             "MatMul".into(),
             String::new(),
-            18,
+            29,
             CompileShapeSafety::Shapeless,
         );
         let mut w = reference("W");
@@ -1161,7 +1161,7 @@ mod tests {
         let mut hidden = NodeDesc::new(
             "MatMul".into(),
             String::new(),
-            18,
+            29,
             CompileShapeSafety::Shapeless,
         );
         hidden.outputs = vec![output("Z")];
@@ -1174,7 +1174,7 @@ mod tests {
         let mut branch = NodeDesc::new(
             "If".into(),
             String::new(),
-            18,
+            29,
             CompileShapeSafety::EagerOnly {
                 reason: "body is not an internal pure region",
             },
@@ -1544,7 +1544,7 @@ mod tests {
         let mut mm = NodeDesc::new(
             "MatMul".into(),
             String::new(),
-            13,
+            29,
             CompileShapeSafety::Shapeless,
         );
         mm.inputs = vec![reference("af"), reference("wf")];
@@ -1590,7 +1590,7 @@ mod tests {
                         let mut cast = NodeDesc::new(
                             "Cast".into(),
                             String::new(),
-                            21,
+                            29,
                             CompileShapeSafety::Shapeless,
                         );
                         cast.inputs = vec![reference(weight)];
@@ -1602,7 +1602,7 @@ mod tests {
                     let mut transpose = NodeDesc::new(
                         "Transpose".into(),
                         String::new(),
-                        13,
+                        29,
                         CompileShapeSafety::Shapeless,
                     );
                     transpose.inputs = vec![reference(weight)];
@@ -1611,7 +1611,7 @@ mod tests {
                     transpose.int_arrays.insert("perm".into(), vec![1, 0]);
                     nodes.push(transpose);
                     let mut product =
-                        NodeDesc::new(op.into(), String::new(), 13, CompileShapeSafety::Shapeless);
+                        NodeDesc::new(op.into(), String::new(), 29, CompileShapeSafety::Shapeless);
                     product.inputs = vec![reference("x"), reference("wt")];
                     product.outputs = vec![output("y")];
                     product.outputs[0].otype = dtype;
@@ -2097,7 +2097,7 @@ mod tests {
                 let mut node = NodeDesc::new(
                     "MatMul".into(),
                     String::new(),
-                    13,
+                    29,
                     CompileShapeSafety::EagerOnly {
                         reason: EAGER_REASON,
                     },

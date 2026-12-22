@@ -238,10 +238,6 @@ fn unique_claim(node: &NodeView) -> ClaimResult {
         "Unique: complex/string/encoded payload transport is not implemented"
     );
     require!(
-        input.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
-        "Unique: bfloat16 requires schema 28, beyond the supported ORT schema set"
-    );
-    require!(
         matches!(node.int_attr("sorted", 1), 0 | 1),
         "Unique: sorted must be 0 or 1"
     );
@@ -265,10 +261,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_eager(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "Unique",
-            min_opset: 11,
-            max_opset: 28,
             handler: unique_op,
             claim: unique_claim,
         },
@@ -466,7 +460,7 @@ mod tests {
         let node = NodeDesc::new(
             "Unique".into(),
             "".into(),
-            11,
+            29,
             CompileShapeSafety::EagerOnly {
                 reason: "data-dependent cardinality",
             },
@@ -486,7 +480,7 @@ mod tests {
             false,
             &[attention, node.clone()]
         ));
-        let mut parent = NodeDesc::new("If".into(), "".into(), 13, CompileShapeSafety::Shapeless);
+        let mut parent = NodeDesc::new("If".into(), "".into(), 29, CompileShapeSafety::Shapeless);
         parent.subgraphs.push(crate::engine::SubgraphDesc {
             local_initializer_names: Vec::new(),
             attr_name: "then_branch".into(),
