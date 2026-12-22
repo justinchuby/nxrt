@@ -78,6 +78,7 @@ impl HostRegionCompiler for CpuExecutionProvider {
         claim: &SourceRegionClaim,
         initializers: &dyn InitializerResolver,
         _model_path: Option<&Path>,
+        execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
     ) -> Result<Node> {
         let compiler = self.region_compiler()?;
         let leaf = self.compiler_leaf()?;
@@ -99,7 +100,7 @@ impl HostRegionCompiler for CpuExecutionProvider {
         let body = compiler.compile_tensor_body(
             TensorBodyRequest {
                 initializer_resolver: Some(initializers),
-                execution_resources: None,
+                execution_resources,
                 output_storage: TensorBodyOutputStorage::CallerProvided,
                 scope: GraphKernelScope::Unscoped,
                 graph,

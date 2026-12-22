@@ -68,6 +68,10 @@ pub(crate) struct SourceCatalog {
     entries: Vec<SourceEntry>,
 }
 impl SourceCatalog {
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     pub(crate) fn merged_mappings<M: ImmutableSourceMapping + 'static>(
         &self,
         domain: &ResourceDomain,
@@ -430,10 +434,9 @@ mod tests {
         let mappings = store.retained_external_mappings().collect::<Vec<_>>();
         let first = mappings[0].clone();
         let other = mappings[1].clone();
-        let resources = ExecutionResources::new(domain, vec![])
-            .unwrap()
-            .with_initializer_sources([first.clone()])
-            .unwrap();
+        let base = Arc::new(ExecutionResources::new(domain, vec![]).unwrap());
+        let resources = base.bind_initializer_sources([first.clone()]).unwrap();
+        assert!(!Arc::ptr_eq(&base, &resources));
         let used = books.used(Tier::Host);
         let process_used = manager.process_used(Tier::Host);
         let shape = [8usize];
@@ -476,7 +479,7 @@ mod tests {
             (other.clone(), other.clone()),
             (first.clone(), other.clone()),
         ] {
-            let error = match resources.with_initializer_sources([Collision {
+            let error = match resources.bind_initializer_sources([Collision {
                 identity: first.identity(),
                 bytes,
                 receipt,
@@ -502,7 +505,10 @@ mod tests {
             assert_eq!(books.used(Tier::Host), used);
             assert_eq!(manager.process_used(Tier::Host), process_used);
         }
-        let healthy = resources.with_initializer_sources([first.clone()]).unwrap();
+        let healthy = resources.bind_initializer_sources([first.clone()]).unwrap();
+        assert!(Arc::ptr_eq(&resources, &healthy));
+        let extended = resources.bind_initializer_sources([other.clone()]).unwrap();
+        assert!(!Arc::ptr_eq(&resources, &extended));
         assert_eq!(
             healthy
                 .input_source(&view)
@@ -513,6 +519,7 @@ mod tests {
             first.bytes()
         );
         assert_eq!(books.used(Tier::Host), used);
+        drop(extended);
         drop(healthy);
         drop(resources);
         drop(first);

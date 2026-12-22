@@ -69,11 +69,7 @@ pub(super) fn prepare(
     // Bind the loader-owned mappings once for both direct and nested builds.
     let execution_resources = execution_resources
         .as_ref()
-        .map(|resources| {
-            resources
-                .with_initializer_sources(weights.retained_external_mappings())
-                .map(Arc::new)
-        })
+        .map(|resources| resources.bind_initializer_sources(weights.retained_external_mappings()))
         .transpose()?;
 
     let execution_provider_fallback_report = place_graph(

@@ -1447,6 +1447,7 @@ fn extract_compiled_host_region(
     provider: &dyn ExecutionProvider,
     weights: &WeightStore,
     model_path: Option<&Path>,
+    execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
 ) -> Result<SubgraphExtraction> {
     let compiler = provider.host_region_compiler().ok_or_else(|| {
         SessionError::Internal(format!(
@@ -1467,6 +1468,7 @@ fn extract_compiled_host_region(
         claim,
         &nxrt_executor::WeightStoreInitializerResolver(weights),
         model_path,
+        execution_resources,
     )?;
     if !node.has_runtime_artifact()
         || !node
@@ -1657,6 +1659,12 @@ impl HeterogeneousExecutor {
                 "selected Host cover no longer uses the initializer store from discovery; execute with the original store or query new offers".into(),
             ));
         }
+        let execution_resources = execution_resources
+            .as_ref()
+            .map(|resources| {
+                resources.bind_initializer_sources(weights.retained_external_mappings())
+            })
+            .transpose()?;
         let graph = plan
             .legalized_graph
             .clone()
@@ -1815,6 +1823,7 @@ impl HeterogeneousExecutor {
                     provider.as_ref(),
                     weights,
                     plan.host_model_path.as_deref(),
+                    execution_resources.as_ref(),
                 )?,
             };
             let executor = crate::session_build::build_with_policy_and_mode_and_shared_weights(
