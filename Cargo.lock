@@ -2800,6 +2800,8 @@ dependencies = [
  "nxrt-ep-ops",
  "nxrt-ep-plugin",
  "nxrt-ir",
+ "nxrt-memory-api",
+ "nxrt-memory-governor",
  "prost",
  "tracing",
 ]
