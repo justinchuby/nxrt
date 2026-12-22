@@ -186,6 +186,55 @@ fn graph() -> (Graph, NodeId) {
 }
 
 #[test]
+fn source_region_adapter_keeps_adjacent_graph_claims_separate() {
+    let (mut graph, first) = graph();
+    let captured = graph.inputs()[0];
+    let intermediate = graph.outputs()[0];
+    let output = graph.create_named_value("last", DataType::Float32, nxrt_ir::static_shape([3]));
+    let constant =
+        graph.create_named_value("weight", DataType::Float32, nxrt_ir::static_shape([3]));
+    graph.set_initializer(
+        constant,
+        nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+            DataType::Float32,
+            vec![3],
+            vec![0; 12],
+        ))),
+    );
+    let second = graph.insert_node(Node::new(
+        NodeId(0),
+        "FallbackBody",
+        vec![Some(intermediate), None, Some(constant)],
+        vec![output],
+    ));
+    let mut body = Graph::new();
+    let capture = body.create_named_value("x", DataType::Float32, nxrt_ir::static_shape([3]));
+    let nested_output =
+        body.create_named_value("nested", DataType::Float32, nxrt_ir::static_shape([3]));
+    body.insert_node(Node::new(
+        NodeId(0),
+        "Identity",
+        vec![Some(capture)],
+        vec![nested_output],
+    ));
+    body.add_output(nested_output);
+    graph.set_subgraph(second, "body", body);
+    graph.set_outputs(vec![output]);
+
+    let provider = Fallback::new(vec![first, second]);
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(nxrt_loader::WeightStore::new());
+    let claims = provider.claim_source_regions(&graph, &resolver).unwrap();
+    assert_eq!(claims.len(), 2);
+    assert_eq!(claims[0].node_ids, [first]);
+    assert_eq!(claims[0].input_values, graph.inputs());
+    assert_eq!(claims[0].output_values, [intermediate]);
+    assert_eq!(claims[1].node_ids, [second]);
+    assert_eq!(claims[1].input_values, [intermediate, constant, captured]);
+    assert_eq!(claims[1].output_values, [output]);
+    assert!(provider.observed.lock().unwrap().is_none());
+}
+
+#[test]
 fn fallback_graph_claim_preserves_original_boundary_and_executor_scope() {
     let (graph, id) = graph();
     let cpu = Fallback::new(vec![id]);
