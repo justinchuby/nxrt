@@ -163,9 +163,13 @@ pub unsafe fn copy_expanded(input: &TensorView<'_>, output: &mut TensorMut<'_>) 
 unsafe fn replicate_element(src: *const u8, dst: *mut u8, width: usize, count: usize) {
     unsafe fn fill<const N: usize>(src: *const u8, dst: *mut u8, count: usize) {
         // SAFETY: [u8; N] has alignment 1; the caller proves both extents.
+        // Raw writes never read or reference possibly uninitialized output.
         unsafe {
             let value = std::ptr::read(src.cast::<[u8; N]>());
-            std::slice::from_raw_parts_mut(dst.cast::<[u8; N]>(), count).fill(value);
+            let dst = dst.cast::<[u8; N]>();
+            for slot in 0..count {
+                dst.add(slot).write(value);
+            }
         }
     }
     // SAFETY: forwarded caller contract.
@@ -253,6 +257,44 @@ mod tests {
                 assert_eq!(got, expected, "{dtype:?} {in_shape:?} -> {out_shape:?}");
             }
         }
+    }
+
+    #[test]
+    fn trailing_broadcast_writes_uninit_dense_and_strided_outputs() {
+        let source = [1_i32, 2, 3];
+        let input = TensorView::new(
+            DevicePtr(source.as_ptr().cast()),
+            DataType::Int32,
+            &[3, 1],
+            &[1, 1],
+            DeviceId::cpu(),
+        );
+
+        let mut dense = [std::mem::MaybeUninit::<i32>::uninit(); 6];
+        let mut output = TensorMut::new(
+            DevicePtrMut(dense.as_mut_ptr().cast()),
+            DataType::Int32,
+            &[3, 2],
+            &[2, 1],
+            DeviceId::cpu(),
+        );
+        // SAFETY: both views cover live, disjoint arrays; output is writable.
+        unsafe { copy_expanded(&input, &mut output) }.unwrap();
+        // SAFETY: the copy initialized every dense output element.
+        let dense = dense.map(|value| unsafe { value.assume_init() });
+        assert_eq!(dense, [1, 1, 2, 2, 3, 3]);
+
+        let mut strided = [-7_i32; 9];
+        let mut output = TensorMut::new(
+            DevicePtrMut(strided.as_mut_ptr().cast()),
+            DataType::Int32,
+            &[3, 2],
+            &[3, 1],
+            DeviceId::cpu(),
+        );
+        // SAFETY: both views cover live, disjoint arrays.
+        unsafe { copy_expanded(&input, &mut output) }.unwrap();
+        assert_eq!(strided, [1, 1, -7, 2, 2, -7, 3, 3, -7]);
     }
 
     #[test]
