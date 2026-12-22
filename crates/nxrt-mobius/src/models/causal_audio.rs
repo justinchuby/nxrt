@@ -3,13 +3,13 @@
 use super::{causal_stack::BoundLayers, lfm3::Layer};
 use crate::{
     Result,
-    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
+    builder::{GraphBuilder, Limits, Module, OpBuilder, Parameter, Value},
     component::ComponentArtifact,
     functional,
     nn::{self, LayerNorm, Linear, Mlp, RmsNorm},
     state::StateNames,
 };
-use nxrt_ir::{Attribute, DataType};
+use nxrt_ir::DataType;
 
 pub struct SpatialConv {
     pub weight: Parameter,
@@ -100,29 +100,19 @@ impl CausalAudio {
         let mut downsample_states = Vec::new();
         for (i, stage) in self.downsample.iter().enumerate() {
             let spatial = &stage.spatial;
-            let history = spatial.kernel[1]
-                .checked_sub(spatial.stride)
-                .ok_or_else(|| {
-                    crate::MobiusError::InvalidArgument(format!(
-                        "audio downsample layer {i} stride {} exceeds temporal kernel {}",
-                        spatial.stride, spatial.kernel[1]
-                    ))
-                })?;
-            let state = graph.fixed_model_state(
+            let state = graph.audio_downsample_history_input(
                 StateNames {
                     group: &format!("audio.downsample.{i}"),
                     input: &format!("past_state.{i}.downsample"),
                     output: &format!("present_state.{i}.downsample"),
                 },
                 i,
-                vec![
-                    1.into(),
-                    spatial.input_channels.into(),
-                    spatial.frequency.into(),
-                    history.into(),
-                ],
+                spatial.input_channels,
+                spatial.frequency,
+                spatial.kernel[1],
+                spatial.stride,
             )?;
-            downsample_states.push((state, history));
+            downsample_states.push(state);
         }
         let layers = BoundLayers::bind(
             &mut graph,
@@ -134,25 +124,11 @@ impl CausalAudio {
         let mut op = graph.ops();
         let mut x = mel;
         let mut outputs = Vec::new();
-        for (stage, (past, history)) in self.downsample.iter().zip(downsample_states) {
+        for (stage, past) in self.downsample.iter().zip(downsample_states) {
             let spatial = &stage.spatial;
-            x = op.onnx(
-                "Concat",
-                &[past.value().into(), (&x).into()],
-                &[("axis", Attribute::Int(3))],
-            )?;
-            let next = op.onnx(
-                "Slice",
-                &[
-                    (&x).into(),
-                    Input::Ints(&[-(history as i64)]),
-                    Input::Ints(&[if history == 0 { 0 } else { i64::MAX }]),
-                    Input::Ints(&[3]),
-                ],
-                &[],
-            )?;
+            let (combined, next) = op.audio_downsample_history(&past, &x)?;
             outputs.push((past, next));
-            x = spatial.conv(&mut op, x, spatial.stride)?;
+            x = spatial.conv(&mut op, combined, spatial.stride)?;
             if let Some(pointwise) = &stage.pointwise {
                 x = pointwise.conv(&mut op, x, 1)?;
             }
@@ -170,8 +146,8 @@ impl CausalAudio {
         x = self.connector_norm.forward(&mut op, x)?;
         x = self.connector.forward(&mut op, x)?;
         graph.output("inputs_embeds", &x)?;
-        for (past, value) in outputs {
-            graph.replace_model_state(&past, value)?;
+        for (past, next) in outputs {
+            graph.audio_downsample_history_output(&past, &next)?;
         }
         for state in layer_states {
             state.bind(&mut graph)?;

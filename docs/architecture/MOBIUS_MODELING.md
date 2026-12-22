@@ -216,6 +216,11 @@ remain separate correctness requirements.
 
 ## Final model assembly
 
+The streaming audio downsampler feeds a fixed Float32 `[1, C, F, kernel_y -
+stride]` overlap into each spatial convolution. The typed feedback is the raw
+time-axis tail of the same concatenation consumed by that convolution, before
+padding or activation. A zero-width overlap writes an empty slice.
+
 Finish graph rewrites before publication. `ComponentArtifact` retains the local
 state contract and references to its own ports and parameters. A rewrite that
 replaces public values must supply its old-to-new mapping to `rebind_graph`;
