@@ -1,32 +1,44 @@
-//! The plugin EP must not build the persistent SPMD decode pool.
-//!
-//! Its own test binary: [`nxrt_ep_cpu::decode_spmd::pools`] resolves
-//! once per process, so a sibling test that ran a kernel first would fix the
-//! answer before this one could observe it.
+//! A linked ORT CPU factory cannot change Native's worker policy.
 
-/// `CreateEpFactories` opts the process out, and the pool then never builds.
-///
-/// Nothing in the plugin path enters an SPMD decode scope, so a built pool is
-/// pure cost: resident workers competing with ONNX Runtime's intra-op pool, and
-/// a `MatMulNBits` weight pre-split into one MLAS shard per persistent decode
-/// worker, which caps an unscoped decode GEMV at that worker count. Measured
-/// 0.376 ms -> 0.092 ms on int4 block-32 K=N=2048 M=1 (ORT's CPU EP: 0.097 ms).
-///
-/// This covers the library plumbing only. The falsifier for the *call site* in
-/// `CreateEpFactories` is `the_plugin_ep_disables_the_decode_pool_in_ort` in
-/// `plugin_ort_e2e.rs`, which reads the answer back across the cdylib boundary
-/// after ONNX Runtime has loaded and used the library.
+use nxrt_ep_api::abi::host_ort_api_base;
+use nxrt_ep_cpu::decode_spmd::{PERSISTENT_POOL_ENV, build_from_env, counters};
+use nxrt_ep_cpu_plugin::{CreateEpFactories, ReleaseEpFactory};
+use std::ptr;
+
 #[test]
-fn the_plugin_ep_does_not_build_the_persistent_decode_pool() {
+fn linked_factory_does_not_change_native_worker_default() {
     assert!(
-        std::env::var("NXRT_CPU_DECODE_PERSISTENT_POOL").is_err(),
+        std::env::var_os(PERSISTENT_POOL_ENV).is_none(),
         "this test describes the unset default; the environment overrides it"
     );
+    let native_available = build_from_env(Some(2)).is_some();
+    assert!(counters().is_none());
 
-    nxrt_ep_cpu_plugin::disable_persistent_decode_pool();
+    let mut factory = ptr::null_mut();
+    let mut count = 0;
+    // SAFETY: the Native API base is static and the output slots are writable
+    // for the one requested factory. This export ignores registration and logger.
+    let status = unsafe {
+        CreateEpFactories(
+            ptr::null(),
+            host_ort_api_base(),
+            ptr::null(),
+            &mut factory,
+            1,
+            &mut count,
+        )
+    };
+    assert!(status.is_null() && count == 1 && !factory.is_null());
+    // SAFETY: factory is the unique live factory just returned by this export.
+    assert!(unsafe { ReleaseEpFactory(factory) }.is_null());
 
     assert!(
-        nxrt_ep_cpu::decode_spmd::pools().is_none(),
-        "the plugin EP built the persistent SPMD decode pool it never dispatches to"
+        counters().is_none(),
+        "creating a factory started persistent workers"
+    );
+    assert_eq!(
+        build_from_env(Some(2)).is_some(),
+        native_available,
+        "creating a foreign CPU factory must not change the Native worker default"
     );
 }

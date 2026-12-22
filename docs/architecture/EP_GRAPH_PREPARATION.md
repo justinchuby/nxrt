@@ -229,6 +229,11 @@ EP that compiles claimed regions converts a private copy inside `claim_graph`,
 `nxrt_ep_ops::optimize::current_opset`. The optional `onnx-passes` feature in `nxrt-ep-ops` supplies the
 shared native helpers.
 
+CPU plugin factories created for a foreign host leave Native's persistent
+decode-pool default alone. Their unscoped kernels do not use that pool unless
+the caller explicitly enables it; Native kernels keep their existing worker
+policy even when both CPU variants are linked into one process.
+
 For example, implement this method on a concrete Rust EP to use the same
 pipeline as native CPU under both enabled levels.
 

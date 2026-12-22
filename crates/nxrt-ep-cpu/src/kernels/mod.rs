@@ -1441,7 +1441,7 @@ pub(crate) fn build_cpu_registry_with_resources(
         &mut rec,
         nxrt_ep_ops::ops::PrivateOp::PackedGroupedMatMul,
         nxrt_ep_api::WorkspacePlanning::Metadata,
-        Box::new(grouped_matmul::PackedFactory),
+        Box::new(grouped_matmul::PackedFactory::new(standalone)),
     );
     nxrt_ep_ops::ops::register_private_op(
         &mut rec,

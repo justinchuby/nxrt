@@ -27,6 +27,7 @@ const INTEGER_EXPERT_ORDER: bool = cfg!(all(
 pub(super) struct Packed {
     pub(super) skip_minus_one: bool,
     pub(super) metadata: Metadata,
+    pub(super) use_unscoped_pool: bool,
     /// Explicit integer activation arithmetic for selected-bank rows; `None`
     /// is the canonical float32 decode-and-dot path.
     pub(super) integer: Option<IntegerRowDot>,
@@ -38,7 +39,7 @@ impl Packed {
     /// Admit `activation_arithmetic`/`block_layout_version` exactly as
     /// BlockQuantizedMatMul does: absent means float32 (layout 1); integer
     /// arithmetic must implement the bank's weight format.
-    pub(super) fn from_node(node: &nxrt_ir::Node) -> Result<Self> {
+    pub(super) fn from_node(node: &nxrt_ir::Node, use_unscoped_pool: bool) -> Result<Self> {
         let metadata = Metadata::from_node(node).map_err(error)?;
         let arithmetic = ActivationArithmetic::from_node(node).map_err(error)?;
         let integer = IntegerRowDot::new(arithmetic, BlockFormat::Onnx(metadata.format()))
@@ -46,9 +47,19 @@ impl Packed {
         Ok(Self {
             metadata,
             integer,
+            use_unscoped_pool,
             skip_minus_one: nxrt_ir::quantized_grouped::skips_negative_one(node),
         })
     }
+
+    fn decode_pool(&self) -> Option<&'static crate::decode_spmd::SpmdDecodePools> {
+        if self.use_unscoped_pool {
+            crate::decode_spmd::pools()
+        } else {
+            crate::kernels::matmul_nbits::spmd_decode_active()
+        }
+    }
+
     /// Quantize each token once before dispatching all selected banks together.
     fn integer_words(&self, l: GroupLayout, slots: usize) -> Result<usize> {
         self.integer.map_or(Ok(0), |integer| {
@@ -209,7 +220,7 @@ impl Packed {
                             } else {
                                 None
                             };
-                            if let Some(spmd) = crate::decode_spmd::pools() {
+                            if let Some(spmd) = self.decode_pool() {
                                 spmd.dispatch_output_rows_indexed(
                                     output,
                                     8,
@@ -324,7 +335,7 @@ impl Packed {
                             }
                         }
                     } else if !order.is_empty() {
-                        Self::compute_groups(
+                        self.compute_groups(
                             l,
                             &bank,
                             &TileRows::Borrowed {
@@ -427,7 +438,7 @@ impl Packed {
                             } else {
                                 None
                             };
-                            if let Some(spmd) = crate::decode_spmd::pools() {
+                            if let Some(spmd) = self.decode_pool() {
                                 spmd.dispatch_output_rows_indexed(
                                     output,
                                     8,
@@ -550,7 +561,7 @@ impl Packed {
                             }
                             let begin = start * l.selections;
                             let end = (start + count) * l.selections;
-                            Self::compute_groups(
+                            self.compute_groups(
                                 l,
                                 &bank,
                                 &TileRows::Dense {
@@ -564,7 +575,7 @@ impl Packed {
                             )?;
                         }
                     } else if rows.scratch_len() == 0 && !order.is_empty() {
-                        Self::compute_groups(
+                        self.compute_groups(
                             l,
                             &bank,
                             &TileRows::Borrowed {
@@ -780,6 +791,7 @@ impl Packed {
         failure.into_inner().unwrap().map_or(Ok(()), Err)
     }
     fn compute_groups(
+        &self,
         l: GroupLayout,
         bank: &crate::kernels::packed_bank::Bank<'_>,
         rows: &TileRows<'_, '_>,
@@ -836,7 +848,7 @@ impl Packed {
             let spmd = if explicit_rayon {
                 None
             } else {
-                crate::decode_spmd::pools()
+                self.decode_pool()
             };
             if !has_duplicates {
                 if let Some(spmd) = spmd {
