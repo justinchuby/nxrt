@@ -259,19 +259,54 @@ impl OpenedWeightSource {
         {
             // Hash through the same pinned descriptor so identity validation
             // does not fault cold weight pages into the long-lived mapping.
+            // A reader thread overlaps large reads with hashing: SHA-256 is
+            // sequential, but multi-GiB sources should cost max(read, hash),
+            // not their sum. Checkpoints keep the 64 KiB hashing cadence.
+            const READ_BLOCK_BYTES: usize = 8 << 20;
             let length = mapping.bytes().len();
-            let mut buffer = vec![0; length.min(HASH_BLOCK_BYTES)];
-            for offset in (0..length).step_by(HASH_BLOCK_BYTES) {
-                check(&mut checkpoint)?;
-                let block = &mut buffer[..(length - offset).min(HASH_BLOCK_BYTES)];
-                read_source_block(self.file(), block, offset as u64).map_err(|source| {
-                    LoaderError::OpenedSourceValidation {
-                        label: self.logical_label().into(),
-                        source: Box::new(source),
+            let file = self.file();
+            std::thread::scope(|scope| -> Result<(), LoaderError> {
+                let (full_tx, full_rx) =
+                    std::sync::mpsc::sync_channel::<std::io::Result<(Vec<u8>, usize)>>(1);
+                let (empty_tx, empty_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+                let buffer_len = length.min(READ_BLOCK_BYTES);
+                for _ in 0..2 {
+                    let _ = empty_tx.send(vec![0; buffer_len]);
+                }
+                scope.spawn(move || {
+                    for offset in (0..length).step_by(READ_BLOCK_BYTES) {
+                        // A closed channel means the hasher stopped early.
+                        let Ok(mut buffer) = empty_rx.recv() else {
+                            return;
+                        };
+                        let len = (length - offset).min(READ_BLOCK_BYTES);
+                        let read = read_source_block(file, &mut buffer[..len], offset as u64)
+                            .map(|()| (buffer, len));
+                        let failed = read.is_err();
+                        if full_tx.send(read).is_err() || failed {
+                            return;
+                        }
                     }
-                })?;
-                hash.update(block);
-            }
+                });
+                for _ in (0..length).step_by(READ_BLOCK_BYTES) {
+                    let read = full_rx.recv().unwrap_or_else(|_| {
+                        Err(std::io::Error::other(
+                            "weight source reader stopped before end of file; retry the load",
+                        ))
+                    });
+                    let (buffer, len) =
+                        read.map_err(|source| LoaderError::OpenedSourceValidation {
+                            label: self.logical_label().into(),
+                            source: Box::new(source),
+                        })?;
+                    for block in buffer[..len].chunks(HASH_BLOCK_BYTES) {
+                        check(&mut checkpoint)?;
+                        hash.update(block);
+                    }
+                    let _ = empty_tx.send(buffer);
+                }
+                Ok(())
+            })?;
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         for block in mapping.bytes().chunks(HASH_BLOCK_BYTES) {
