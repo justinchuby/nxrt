@@ -196,7 +196,8 @@ The Native segmented executor retains a sealed replay executable when the
 provider supports it. CUDA's in-process handle owns one exact generation,
 so replay does not resolve a mutable slot. The existing token still orders
 binding retirement and revokes that generation, even if a stale handle
-remains live as a Rust object. The external plugin ABI continues using tokens.
+remains live as a Rust object. CUDA's external plugin ABI negotiates an
+optional executable tail, while older hosts and plugins keep token replay.
 CUDA's factory callbacks retain provisional buffer pins until the exact
 recording settles. A rejected finish does not clear the recording, and a
 factory whose work cannot be settled refuses teardown rather than freeing

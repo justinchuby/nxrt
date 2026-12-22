@@ -166,6 +166,10 @@ impl CudaExecutionProvider {
 }
 
 impl ExecutionProvider for CudaExecutionProvider {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn lower_closed_region(&self, source: &Graph) -> nxrt_ir::graph_rewrite::Result<Option<Graph>> {
         let std::borrow::Cow::Owned(mut graph) =
             nxrt_ep_ops::optimize::current_opset(source, self.name())?

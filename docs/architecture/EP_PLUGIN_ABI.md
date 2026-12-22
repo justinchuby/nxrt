@@ -75,6 +75,21 @@ The test checks signed index boundaries, packed row samples across all three
 blocks, retained state after a rejected submission, and actual masked Flash
 against CPU. It is a regional check, not a GPT-2 acceptance test.
 
+### Optional CUDA graph executable tail
+
+The device-graph table keeps its original token callback prefix. A caller
+that supplies space for the complete executable tail can retain a sealed,
+opaque graph executable, query its segment count, replay by segment index,
+and release the handle. Size negotiation never writes a partial tail.
+If the tail is absent or incomplete, use the valid token prefix. If token
+negotiation also fails, execution remains available without graph capture.
+
+The handle belongs to the factory and exact capture generation that sealed
+it. Resetting that token revokes all its handles; a revoked handle reports
+zero segments and cannot replay a later capture in the same slot. Releasing
+the handle does not reset the installation. Keep the factory and loaded
+plugin alive until the release callback returns.
+
 ### Runtime Discovery for First-Party CUDA Plugin (`NXRT_CUDA_EP_LIB`)
 
 `nxrt_session::plugin_interop::cuda::discover_cuda_plugin_library()` locates `libnxrt_ep_cuda.so` / `nxrt_ep_cuda.dll` in deterministic order:

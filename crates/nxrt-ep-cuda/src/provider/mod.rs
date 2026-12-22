@@ -1431,10 +1431,24 @@ impl CudaExecutionProvider {
         token: DeviceGraphToken,
         replay: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        self.replay_graph_with_validation(token, || self.runtime.has_owned_graph(token), replay)
+    }
+
+    pub(crate) fn replay_graph_with_validation(
+        &self,
+        token: DeviceGraphToken,
+        is_live: impl FnOnce() -> Result<bool>,
+        replay: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let Some(validation) = self.owned_replay_validation.as_ref() else {
             return replay();
         };
-        let _section = nxrt_cuda_memory::capture_gate::synchronizing_section();
+        // The plugin calls this while holding its EP lock. Never wait for a
+        // recording thread that may need the same lock to finish capture.
+        let _section = nxrt_cuda_memory::capture_gate::try_synchronizing_outside_capture()
+            .ok_or_else(|| EpError::KernelFailed(
+                "cuda_ep: cannot replay an owned CUDA graph while capture is active or pending; retry after capture settles".into(),
+            ))?;
         let mut state = validation.lock().map_err(|_| {
             EpError::KernelFailed("cuda_ep: owned replay validation lock is poisoned".into())
         })?;
@@ -1454,7 +1468,7 @@ impl CudaExecutionProvider {
                 "cuda_ep: cannot replay an owned CUDA graph while the stream is capturing; end or abort the active capture first".into(),
             ));
         }
-        if !self.runtime.has_owned_graph(token)? {
+        if !is_live()? {
             return Err(EpError::KernelFailed(format!(
                 "cuda_ep: owned CUDA graph {token:?} is not installed; capture it before replaying"
             )));
