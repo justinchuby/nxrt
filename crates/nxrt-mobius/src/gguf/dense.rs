@@ -743,7 +743,22 @@ mod tests {
             4096,
         )?;
         assert_eq!(model.output_vocab, plain.output_vocab);
-        assert_eq!(model.graph.num_nodes(), plain.graph.num_nodes());
+        // Unpacked padded storage gains one storage-to-logical Reshape per tensor.
+        let ops = |graph: &nxrt_ir::Graph| {
+            let mut ops: Vec<_> = graph
+                .nodes()
+                .iter()
+                .map(|(_, node)| node.op_type.clone())
+                .filter(|op| op != "Reshape")
+                .collect();
+            ops.sort();
+            ops
+        };
+        assert_eq!(ops(&model.graph), ops(&plain.graph));
+        assert_eq!(
+            model.graph.num_nodes() - plain.graph.num_nodes(),
+            padded.tensors.len()
+        );
         padded
             .tensors
             .get_mut("token_embd.weight")
