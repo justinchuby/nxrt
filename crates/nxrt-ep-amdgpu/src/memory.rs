@@ -147,7 +147,14 @@ impl GovernedMemory {
 
     fn publication(bytes: usize) -> AllocationPublication {
         let charged = bytes.max(1) as u64;
-        AllocationPublication::exclusive(charged, charged, charged)
+        AllocationPublication {
+            charged_bytes: charged,
+            process_reserved_bytes: charged,
+            physical_bytes: None,
+            mapped_bytes: None,
+            unattributed_bytes: 0,
+            shared_physical: None,
+        }
     }
 
     pub(crate) fn allocate(

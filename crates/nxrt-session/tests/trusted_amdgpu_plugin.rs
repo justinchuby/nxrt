@@ -118,7 +118,7 @@ fn governed_rocm_pointwise_refuses_unfunded_device_io_and_releases_leases()
     let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
     graph.add_input(x);
     graph.add_output(y);
-    graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
+    graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(x)], vec![y]));
 
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 0, 0, 0);
     let governor = Arc::new(LedgerGovernor::new(ledger.clone()));
@@ -169,7 +169,7 @@ fn governed_rocm_pointwise_refuses_unfunded_device_io_and_releases_leases()
     let [PluginDeviceOutput::Host(result)] = outputs.as_slice() else {
         panic!("expected an explicitly read-back HIP output");
     };
-    assert_eq!(result, &[0_f32, 2., 0., 5.].map(f32::to_ne_bytes).concat());
+    assert_eq!(result, &[3_f32, 2., 1., 5.].map(f32::to_ne_bytes).concat());
     drop(input);
     drop(invocation);
     drop(session);
