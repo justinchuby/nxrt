@@ -20,8 +20,8 @@ use crate::{
         read_parameter_rows,
     },
     state::{
-        ConvHistory, ConvHistorySpec, KvCache, KvSpec, LinearAttentionInputs,
-        LinearAttentionOptions, LinearAttentionUpdate, MambaState, ModelReplacement,
+        ConvHistory, ConvHistorySpec, IndexerFeedback, IndexerHistory, KvCache, KvSpec,
+        LinearAttentionInputs, LinearAttentionOptions, LinearAttentionUpdate, MambaState,
         RecurrentState, RecurrentStateSpec, StateNames, coalesce_named_groups,
     },
 };
@@ -475,10 +475,10 @@ impl DsaMhcDecoder {
         spec: &DsaIndexerSpec,
         x_norm: &Value,
         q_a_norm: Option<&Value>,
-        past_idx_k: &Value, // [1, past_len, idx_head_width]
+        past_idx_k: &IndexerHistory,
         positions_2d: &Value,
         causal_mask_3d: &Value, // [1, q_len, kv_len] float32 (0 / -inf)
-    ) -> Result<(Value, Value)> {
+    ) -> Result<(Value, IndexerFeedback)> {
         let q_src = if spec.q_from_q_a {
             q_a_norm.unwrap_or(x_norm)
         } else {
@@ -563,11 +563,7 @@ impl DsaMhcDecoder {
         }
 
         let k_idx_3d = op.onnx("Squeeze", &[(&k_idx_4d).into(), Input::Ints(&[2])], &[])?; // [1, T, D_idx]
-        let present_idx_k = op.onnx(
-            "Concat",
-            &[past_idx_k.into(), (&k_idx_3d).into()],
-            &[("axis", Attribute::Int(1))],
-        )?; // [1, kv_len, D_idx]
+        let present_idx_k = op.append_indexer_keys(past_idx_k, &k_idx_3d)?;
 
         let w_raw = self.make_linear(&spec.proj)?.forward(op, x_norm.clone())?; // [1, T, H_idx]
         let w_scale = 1.0f32 / ((spec.head_width * spec.heads) as f32).sqrt();
@@ -582,7 +578,7 @@ impl DsaMhcDecoder {
             },
             &[
                 (&q_idx).into(),
-                (&present_idx_k).into(),
+                present_idx_k.keys().into(),
                 (&w_idx).into(),
                 causal_mask_3d.into(),
             ],
@@ -869,15 +865,15 @@ impl DsaMhcDecoder {
         enum LayerPast {
             Attn {
                 cache: KvCache,
-                past_idx_k: Option<ModelReplacement>,
+                past_idx_k: Option<IndexerHistory>,
             },
             Kda(Box<KdaState>),
             Mamba2(MambaState),
         }
         enum Feedback<'a> {
             Kv(&'a KvCache, KvCache),
-            Replace(&'a ModelReplacement, Value),
             Kda(&'a KdaState, Box<KdaState>),
+            Indexer(&'a IndexerHistory, IndexerFeedback),
             Mamba2(&'a MambaState, Box<MambaState>),
         }
         let positive = |size, role| {
@@ -1249,11 +1245,11 @@ impl DsaMhcDecoder {
                                         idx_spec,
                                         &normed,
                                         q_a_norm.as_ref(),
-                                        p_idx_k.value(),
+                                        p_idx_k,
                                         &positions,
                                         &causal_3d,
                                     )?;
-                                    outputs_to_bind.push(Feedback::Replace(p_idx_k, pres_idx_k));
+                                    outputs_to_bind.push(Feedback::Indexer(p_idx_k, pres_idx_k));
                                     sparse_4d
                                 } else {
                                     op.onnx(
@@ -1374,11 +1370,11 @@ impl DsaMhcDecoder {
                                         idx_spec,
                                         &normed,
                                         q_a_norm.as_ref(),
-                                        p_idx_k.value(),
+                                        p_idx_k,
                                         &positions,
                                         &causal_3d,
                                     )?;
-                                    outputs_to_bind.push(Feedback::Replace(p_idx_k, pres_idx_k));
+                                    outputs_to_bind.push(Feedback::Indexer(p_idx_k, pres_idx_k));
                                     sparse_4d
                                 } else {
                                     op.onnx(
@@ -1535,8 +1531,8 @@ impl DsaMhcDecoder {
         graph.output("logits", &logits)?;
         for feedback in outputs_to_bind {
             match feedback {
+                Feedback::Indexer(input, next) => graph.indexer_history_output(input, &next)?,
                 Feedback::Kv(input, next) => graph.kv_output(input, &next)?,
-                Feedback::Replace(input, next) => graph.replace_model_state(input, next)?,
                 Feedback::Kda(input, next) => {
                     for (past, present) in input.convolution.iter().zip(&next.convolution) {
                         graph.conv_history_output(past, present)?;
