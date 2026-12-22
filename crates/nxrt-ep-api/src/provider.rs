@@ -3933,6 +3933,33 @@ mod tests {
     }
 
     #[test]
+    fn workspace_capture_retires_view_before_retained_backing() {
+        use std::sync::Arc;
+
+        struct Backing(Option<nxrt_memory_api::OwningAllocation>);
+
+        impl Drop for Backing {
+            fn drop(&mut self) {
+                assert!(self.0.take().unwrap().release_now().unwrap().is_complete());
+            }
+        }
+
+        let backing = Arc::new(Backing(Some(
+            host_binding().allocate_owning(128, 16).unwrap(),
+        )));
+        let observer = Arc::downgrade(&backing);
+        let graph_pin = crate::DeviceGraphResource::for_workspace(backing.0.as_ref().unwrap())
+            .unwrap()
+            .with_backing_owner(Arc::clone(&backing));
+        let last_segment = graph_pin.clone();
+        drop(backing);
+        drop(graph_pin);
+        assert!(observer.upgrade().is_some());
+        drop(last_segment);
+        assert!(observer.upgrade().is_none());
+    }
+
+    #[test]
     fn workspace_capture_pin_requires_bound_ownership_not_arbitrary_tokens() {
         let raw = WorkspaceAllocation::new(host_alloc(64, 16));
         assert!(raw.device_graph_resource().unwrap().is_none());

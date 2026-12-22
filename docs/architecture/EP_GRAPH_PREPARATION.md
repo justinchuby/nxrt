@@ -178,6 +178,11 @@ an abort of an idle slot cannot disturb another owner's active capture.
 The Native executor's owned capture interface also declines providers that
 expose only legacy slots. It does not synthesize an owner or generation
 for a slot-scoped backend.
+Configured CUDA fixed-pair replay owns its native executable with the
+recording, not in a provider slot registry. The host can order and drop
+independent recordings. Releasing one keeps the others and their stream valid.
+The executable keeps both the binding-issued workspace view and its backing
+owner, releasing the view first after stream completion.
 
 `ExecutionProvider::optimize_graph` receives a private mutable graph and an
 IR pass context. The host calls it for every candidate at every optimization
