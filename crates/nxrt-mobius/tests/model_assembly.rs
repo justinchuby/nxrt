@@ -1,21 +1,27 @@
 #[path = "support/stateless_linear.rs"]
 mod stateless_linear;
 
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
 use nxrt_ir::{DataType, Graph, Node, NodeId, WeightRef, static_shape};
 use nxrt_loader::{
-    KeyedWeightFile, Model, WeightStore, bind_graph_keyed_weights,
-    encoder::encode_model_with_external_data,
+    KeyedWeightFile, LoaderError, Model, WeightStore, bind_graph_keyed_weights,
+    encoder::encode_model_with_external_data, load_model_bytes_with_weights, proto::decode_model,
 };
 use nxrt_metadata::{
-    BatchLayout, ComponentPorts, InferenceMetadata, MetadataBuilder, WorkflowBuilder,
-    WorkflowEmitMode, WorkflowInputSource, WorkflowOutputRole,
+    BatchLayout, ComponentPorts, InferenceMetadata, LiteralValue, MetadataBuilder, ScalarValue,
+    StateGroupBuilder, StateManagement, StatePortAccess, StatePortAlias, StateReleaseBoundary,
+    TensorContract, WorkflowBuilder, WorkflowEmitMode, WorkflowInputSource, WorkflowOutputRole,
+    WorkflowStateCell, WorkflowStateScope,
 };
 use nxrt_mobius::{
-    assembly::{ModelArtifact, ModelAssembly, ModelComponent, tensor_contract},
+    assembly::{ModelArtifact, ModelAssembly, ModelComponent, finalize_metadata, tensor_contract},
     builder::{GraphBuilder, Limits},
     component::ComponentArtifact,
+    state::{
+        LinearAttentionInputs, LinearAttentionOptions, LinearAttentionUpdate, RecurrentStateSpec,
+        StateNames,
+    },
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 
@@ -143,6 +149,79 @@ fn classifier_matches_in_memory_and_directory_with_original_safetensors() {
         );
         let actual = evaluate(&mut directory_session(&model_path), &input);
         assert_eq!(actual.to_vec_f32(), stateless_linear::expected(bias));
+    }
+}
+
+#[test]
+fn external_data_export_requires_distinct_destination_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::create_dir(root.join("nested")).unwrap();
+    let mut files = Vec::new();
+    let mut locations = BTreeMap::new();
+    for (parameter, location) in
+        stateless_linear::parameters(true).zip(["weights.bin", "./nested//weights.bin"])
+    {
+        let path = root.join(location);
+        std::fs::write(&path, stateless_linear::safetensors_from([parameter])).unwrap();
+        locations.insert(path.canonicalize().unwrap(), location.to_owned());
+        files.push(KeyedWeightFile::safetensors(path));
+    }
+
+    let limits = Default::default();
+    let (graph, store) =
+        bind_graph_keyed_weights(stateless_linear::graph(true), &files, None, &limits).unwrap();
+    assert_eq!(graph.initializers().len(), locations.len());
+    let model = Model::new(&graph).with_weights(&store);
+    for (first, second) in [
+        ("weights.bin", "./weights.bin"),
+        ("nested/weights.bin", "nested//./weights.bin"),
+        #[cfg(windows)]
+        ("nested/weights.bin", r"nested\weights.bin"),
+    ] {
+        let aliases = locations
+            .keys()
+            .cloned()
+            .zip([first.to_owned(), second.to_owned()])
+            .collect();
+        let error = encode_model_with_external_data(&model, &aliases).unwrap_err();
+        assert!(matches!(
+            error,
+            LoaderError::GraphBuild(message)
+                if message.contains("same package path")
+                    && message.contains(&format!("{first:?}"))
+                    && message.contains(&format!("{second:?}"))
+        ));
+    }
+
+    let encoded = encode_model_with_external_data(&model, &locations).unwrap();
+    let proto = decode_model(&encoded, &limits).unwrap().graph.unwrap();
+    let (reopened, reopened_store) =
+        load_model_bytes_with_weights(&encoded, root, &limits).unwrap();
+    assert_eq!(reopened.initializers().len(), locations.len());
+    for (&id, weight) in graph.initializers() {
+        let name = graph.value(id).name.as_ref().unwrap();
+        let tensor = proto.initializer.iter().find(|t| &t.name == name).unwrap();
+        let (source, offset, length) = store.external_backing_location(weight).unwrap();
+        assert!(tensor.raw_data.is_empty());
+        assert!(
+            tensor
+                .external_data
+                .iter()
+                .any(|entry| entry.key == "location" && entry.value == locations[&source])
+        );
+        let reopened_weight = reopened
+            .initializers()
+            .iter()
+            .find_map(|(&id, weight)| {
+                (reopened.value(id).name.as_ref() == Some(name)).then_some(weight)
+            })
+            .unwrap();
+        assert_eq!(
+            reopened_store.external_backing_location(reopened_weight),
+            Some((source, offset, length))
+        );
+        assert_eq!(reopened_store.bytes(reopened_weight), store.bytes(weight));
     }
 }
 
@@ -551,4 +630,182 @@ fn explicit_random_state_is_not_given_a_legacy_zero_seed() {
     let port = &model.single().unwrap().component().state_groups()[0].ports[0];
     assert!(port.initializer.is_none());
     assert!(model.metadata().is_none());
+}
+
+#[test]
+fn workflow_must_keep_authored_state_reuse_and_capabilities() {
+    let build_component = || {
+        let mut builder = GraphBuilder::new(Limits {
+            max_nodes: 64,
+            max_inline_bytes: 4096,
+        });
+        let x = builder
+            .input("x", DataType::Float32, static_shape([1, 1, 1]))
+            .unwrap();
+        let state = builder
+            .recurrent_state_input(
+                StateNames {
+                    group: "history",
+                    input: "past",
+                    output: "present",
+                },
+                RecurrentStateSpec {
+                    batch: 1.into(),
+                    heads: NonZeroUsize::MIN,
+                    key_width: NonZeroUsize::MIN,
+                    value_width: NonZeroUsize::MIN,
+                    dtype: DataType::Float32,
+                },
+            )
+            .unwrap();
+        let step = builder
+            .ops()
+            .linear_attention(
+                LinearAttentionInputs {
+                    query: &x,
+                    key: &x,
+                    value: &x,
+                    update: LinearAttentionUpdate::Linear,
+                },
+                &state,
+                LinearAttentionOptions {
+                    query_heads: NonZeroUsize::MIN,
+                    key_heads: NonZeroUsize::MIN,
+                    value_heads: None,
+                    scale: 1.0,
+                    trajectory: false,
+                },
+            )
+            .unwrap();
+        builder.output("out", &step.output).unwrap();
+        builder.recurrent_state_output(&state, &step.next).unwrap();
+        builder.finish_component().unwrap()
+    };
+    let component = build_component();
+    let authored = &component.state_groups()[0];
+    let port = &authored.ports[0];
+    let graph = component.graph();
+    let batch = BatchLayout::RequestAligned { axis: 0 };
+    let x = tensor_contract(graph, graph.inputs()[0], batch.clone()).unwrap();
+    let out = tensor_contract(graph, graph.outputs()[0], batch).unwrap();
+    let ports = ComponentPorts {
+        inputs: [
+            ("x".into(), x.clone()),
+            (port.input.clone(), port.contract.clone()),
+        ]
+        .into(),
+        outputs: [
+            ("out".into(), out.clone()),
+            (port.output.clone(), port.contract.clone()),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let mut group = StateGroupBuilder::recurrent(&authored.layout)
+        .port(
+            "recur",
+            "matrix",
+            StatePortAlias {
+                input: port.input.clone(),
+                output: Some(port.output.clone()),
+                access: StatePortAccess::ReadWrite,
+                role: port.role,
+                layer: port.layer,
+            },
+        )
+        .build();
+    group.reuse = authored.reuse;
+    group.capabilities = authored.capabilities.clone();
+    let seed = port.initializer.as_ref().unwrap();
+    let mut workflow = WorkflowBuilder::new()
+        .onnx_component("recur", "recur.onnx", ports)
+        .application_input("x", "x", x)
+        .literal_input("seed", seed.contract.clone(), seed.value.clone())
+        .state(
+            "matrix",
+            WorkflowStateCell {
+                contract: port.contract.clone(),
+                class: Default::default(),
+                scope: WorkflowStateScope::Invocation,
+                initializer: "seed".into(),
+                recurrence: port.recurrence.clone(),
+                management: StateManagement::Runtime,
+                release_boundary: Some(StateReleaseBoundary::Invocation),
+                service_group: Some(authored.name.clone()),
+                session: None,
+            },
+        )
+        .state_group(&authored.name, group.clone())
+        .serving("active", "done", Some("accepted".into()));
+    for (name, dtype, value) in [
+        ("active", "bool", ScalarValue::Bool(true)),
+        ("done", "bool", ScalarValue::Bool(false)),
+        ("accepted", "int64", ScalarValue::Integer(1)),
+    ] {
+        workflow = workflow.literal_input(
+            name,
+            TensorContract {
+                dtype: dtype.into(),
+                ..Default::default()
+            },
+            LiteralValue::Scalar(value),
+        );
+    }
+    let workflow = workflow
+        .output("out", WorkflowOutputRole::Tensor, out)
+        .invoke(
+            "recur",
+            [
+                ("x".into(), "x".into()),
+                (port.input.clone(), "seed".into()),
+            ]
+            .into(),
+            [
+                ("out".into(), "result".into()),
+                (port.output.clone(), "matrix.next".into()),
+            ]
+            .into(),
+        )
+        .emit("out", "result", WorkflowEmitMode::Replace)
+        .build()
+        .unwrap();
+    let metadata = MetadataBuilder::new().workflow(workflow).build().unwrap();
+    let owner = Arc::new(WeightStore::new());
+    let assemble = |metadata| {
+        ModelAssembly::new("recur", build_component(), Arc::clone(&owner))
+            .metadata(metadata)
+            .unwrap()
+            .finish()
+    };
+    assemble(metadata.clone()).unwrap();
+
+    let mut publish_reuse = group.clone();
+    publish_reuse.reuse.prefix_reusable = true;
+    let mut publish_rollback = group.clone();
+    publish_rollback.capabilities.rollback_positions = Some(1);
+    let mut disable_fork = group;
+    disable_fork.capabilities.fork = false;
+    for modified in [publish_reuse, publish_rollback, disable_fork] {
+        let mut candidate = metadata.clone();
+        let groups = &mut candidate
+            .pipeline
+            .as_mut()
+            .unwrap()
+            .workflow
+            .serving
+            .as_mut()
+            .unwrap()
+            .state_service
+            .groups;
+        *groups.get_mut(&authored.name).unwrap() = modified;
+        let candidate = finalize_metadata(candidate, [("recur", graph)], |_| false).unwrap();
+        let err = assemble(candidate)
+            .err()
+            .expect("changed authored contract");
+        assert!(
+            err.to_string()
+                .contains(r#""recur" state group "history" must publish authored reuse"#),
+            "{err}"
+        );
+    }
 }

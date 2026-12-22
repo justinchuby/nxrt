@@ -151,17 +151,8 @@ impl<'a> Matcher<'a> {
     /// Match `Unsqueeze(<body input>, axes)` and return that input's slot, checking the axes match.
     fn unsqueeze_of_input(&self, name: &str, want_axes: &[i64]) -> Option<usize> {
         let n = self.def(name, "Unsqueeze")?;
-        if n.inputs.len() < 2 {
-            // opset<13 keeps axes as an attribute.
-            let axes = n.int_arrays.get("axes")?;
-            if axes.as_slice() != want_axes {
-                return None;
-            }
-        } else {
-            let axes = static_ints(&self.consts, &n.inputs[1])?;
-            if axes.as_slice() != want_axes {
-                return None;
-            }
+        if static_ints(&self.consts, n.inputs.get(1)?)?.as_slice() != want_axes {
+            return None;
         }
         self.input_slot(&n.inputs[0].name)
     }

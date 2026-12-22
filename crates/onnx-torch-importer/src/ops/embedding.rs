@@ -1,9 +1,13 @@
 //! Lowering for ATen embedding ops (ported from `torch-onnx/_torchlib/ops/embedding.py`).
 
-use nxrt_ir::ValueId;
+use nxrt_ir::{DataType, ValueId};
+use nxrt_mobius::{
+    MobiusError,
+    functional::{self, EmbeddingOps},
+};
 
 use super::{DispatchOutcome, LoweringCtx};
-use crate::error::Result;
+use crate::{builder::IrBuilder, error::Result};
 
 pub fn supports(target: &str) -> bool {
     matches!(
@@ -26,7 +30,8 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<ValueId> {
     match target {
         "aten.embedding.default" => {
             let weight = ctx.tensor_arg("weight", 0)?;
-            Ok(ctx.builder.gather(weight, indices, 0))
+            functional::embedding(ctx.builder, &weight, &indices)
+                .map_err(|error| ctx.err(error.to_string()))
         }
         "aten.embedding_renorm.default" => {
             let weight = ctx.tensor_arg("self", 0)?;
@@ -67,5 +72,30 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<ValueId> {
                 .scatter_nd(weight, unsqueezed_idx, renormed, None))
         }
         _ => unreachable!(),
+    }
+}
+
+impl EmbeddingOps for IrBuilder<'_> {
+    type Value = ValueId;
+
+    fn embedding_facts(
+        &self,
+        value: &ValueId,
+    ) -> nxrt_mobius::Result<(Option<usize>, Option<DataType>)> {
+        let value = self.graph.try_value(*value).ok_or_else(|| {
+            MobiusError::InvalidArgument(format!(
+                "embedding value {value:?} is not bound in the current graph; resolve it in the active source scope"
+            ))
+        })?;
+        Ok((value.rank(), value.tensor_dtype()))
+    }
+
+    fn embedding_gather(
+        &mut self,
+        table: &ValueId,
+        indices: &ValueId,
+        axis: i64,
+    ) -> nxrt_mobius::Result<ValueId> {
+        Ok(self.gather(*table, *indices, axis))
     }
 }

@@ -257,14 +257,17 @@ fn assert_outputs(
             assert_eq!(output.shape, vec![1, current, width]);
             &values[values.len() - current * width..]
         };
-        let actual = output.to_vec_f32();
-        assert_eq!(actual.len(), expected.len());
-        for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
-            assert!(
-                a.is_finite() && e.is_finite() && (a - e).abs() <= 0.00015 * (1. + e.abs()),
-                "{name}[{i}] Native={a} scalar={e}"
-            );
-        }
+        assert_dense_f32_close(name, &output.to_vec_f32(), expected);
+    }
+}
+
+fn assert_dense_f32_close(name: &str, actual: &[f32], expected: &[f32]) {
+    assert_eq!(actual.len(), expected.len());
+    for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+        assert!(
+            a.is_finite() && e.is_finite() && (a - e).abs() <= 0.00015 * (1. + e.abs()),
+            "{name}[{i}] Native={a} scalar={e}"
+        );
     }
 }
 #[test]
@@ -365,6 +368,84 @@ fn shared_dense_safetensors_public_roles_match_scalar_prefill_decode_and_complet
 }
 
 #[test]
+fn fixed_dense_native_prefill_and_decode_preserve_unwritten_kv_rows() {
+    let fixture = oracle::Fixture::new(8, vec![4]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("parameters.safetensors");
+    let (bytes, sources, roles) = write_source(&fixture, &path);
+    let spec = dense::resolve(definition(&fixture, &bytes, &sources, &roles), 1, 32).unwrap();
+    let module = dense::DenseDecoder::new(spec, 4096).unwrap();
+    let (model, _) = dense::CausalLMTask {
+        options: nxrt_mobius::models::decoder::TaskOptions {
+            context_limit: std::num::NonZeroUsize::new(5),
+            ..Default::default()
+        },
+    }
+    .build_fixed_with_residuals(
+        &module,
+        nxrt_mobius::builder::Limits {
+            max_nodes: 1024,
+            max_inline_bytes: 4096,
+        },
+        None,
+    )
+    .unwrap();
+    let mut file = KeyedWeightFile::safetensors(&path);
+    for (initializer, source) in &sources {
+        file = file.rename(source, initializer);
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph_with_keyed_weights(model.graph, vec![file])
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let shape = [1, 1, 5, 4];
+    let mut past_key = Tensor::from_f32(&shape, &[29.; 20]).unwrap();
+    let mut past_value = Tensor::from_f32(&shape, &[-37.; 20]).unwrap();
+    let mut history = Vec::new();
+    for (ids, positions) in [(&[1, 3][..], &[0, 1][..]), (&[2][..], &[2][..])] {
+        history.extend(ids.iter().map(|&id| id as usize));
+        let prefilled = fixture.reference(&history, 1., 1);
+        let outputs = session
+            .run(&[
+                (
+                    "input_ids",
+                    &Tensor::from_i64(&[1, ids.len()], ids).unwrap(),
+                ),
+                (
+                    "position_ids",
+                    &Tensor::from_i64(&[1, ids.len()], positions).unwrap(),
+                ),
+                ("past_state.0.key", &past_key),
+                ("past_state.0.value", &past_value),
+            ])
+            .unwrap();
+        let [logits, hidden, key, value]: [Tensor; 4] = outputs
+            .try_into()
+            .ok()
+            .expect("two model outputs and one K/V pair");
+        for (output, name, width) in [
+            (&logits, "logits", fixture.vocab),
+            (&hidden, "last_hidden_state", fixture.hidden),
+        ] {
+            assert_eq!(output.shape, [1, ids.len(), width]);
+            let expected = &prefilled[name][(history.len() - ids.len()) * width..];
+            assert_dense_f32_close(name, &output.to_vec_f32(), expected);
+        }
+        for (output, role, sentinel) in [(&key, "key", 29.), (&value, "value", -37.)] {
+            assert_eq!(output.shape, shape);
+            let actual = output.to_vec_f32();
+            let filled = history.len() * shape[3];
+            let name = format!("present.0.{role}");
+            assert_dense_f32_close(&name, &actual[..filled], &prefilled[&name]);
+            assert!(actual[filled..].iter().all(|&x| x == sentinel), "{role}");
+        }
+        (past_key, past_value) = (key, value);
+    }
+}
+
+#[test]
 fn raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head() {
     for (gain, tied, residual_gain, logits_gain, biased, attention_scale) in [
         (1.0f32, false, 1., 1., false, None),
@@ -458,6 +539,13 @@ fn raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head() {
         );
         assert_eq!(abi.inputs_embeds_input.as_deref(), Some("inputs_embeds"));
         assert!(abi.token_input.is_none());
+        assert_eq!(abi.state_groups[0].update, None);
+        assert!(
+            abi.state_groups[0]
+                .ports
+                .iter()
+                .all(|port| port.initializer.is_none() && port.maximum_extent.is_none())
+        );
         let mut file = KeyedWeightFile::safetensors(&path);
         for (initializer, source) in &sources {
             // InputsEmbeds with an untied head does not consume the token table.

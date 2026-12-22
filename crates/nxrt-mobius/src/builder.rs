@@ -1,6 +1,10 @@
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 //! Value-oriented modeling, with task-only named ports and source parameters.
-use crate::{MobiusError, Result, component::TensorBinding};
+use crate::{
+    MobiusError, Result,
+    component::TensorBinding,
+    functional::{self, SdpaLayout, SdpaOptions, SdpaScale},
+};
 use nxrt_ir::{
     AI_ONNX_DOMAIN, Attribute, DataType, Dim, Graph, Node, NodeId, Shape, SymbolConstraints,
     TARGET_ONNX_OPSET as ONNX_OPSET, TensorData, ValueId, WeightRef,
@@ -452,6 +456,30 @@ impl GraphBuilder {
 pub struct OpBuilder<'a> {
     pub(crate) builder: &'a mut GraphBuilder,
 }
+
+impl crate::functional::EmbeddingOps for OpBuilder<'_> {
+    type Value = Value;
+
+    fn embedding_facts(&self, value: &Value) -> Result<(Option<usize>, Option<DataType>)> {
+        let id = self.builder.check(value)?;
+        let facts = self.builder.facts.get(&id);
+        Ok((
+            facts.and_then(|io| io.type_info.as_ref().map(TypeInfo::rank)),
+            facts
+                .and_then(NodeIo::tensor_dtype)
+                .filter(|&dtype| dtype != DataType::Undefined),
+        ))
+    }
+
+    fn embedding_gather(&mut self, table: &Value, indices: &Value, axis: i64) -> Result<Value> {
+        self.onnx(
+            "Gather",
+            &[table.into(), indices.into()],
+            &[("axis", Attribute::Int(axis))],
+        )
+    }
+}
+
 impl OpBuilder<'_> {
     /// Look up or emit a pure, deterministic pair of graph values anchored on
     /// `input` and keyed by `key` (which must encode every additional parameter
@@ -1362,14 +1390,21 @@ impl OpBuilder<'_> {
         heads: i64,
         scale: Option<f32>,
     ) -> Result<Value> {
-        let mut attrs = vec![
-            ("q_num_heads", Attribute::Int(heads)),
-            ("kv_num_heads", Attribute::Int(heads)),
-        ];
-        if let Some(scale) = scale {
-            attrs.push(("scale", Attribute::Float(scale)));
-        }
-        self.onnx("Attention", &[q.into(), k.into(), v.into()], &attrs)
+        functional::sdpa(
+            self,
+            q,
+            k,
+            v,
+            SdpaOptions {
+                layout: SdpaLayout::Packed {
+                    query_heads: heads,
+                    kv_heads: heads,
+                },
+                mask: None,
+                scale: scale.map(SdpaScale::new).transpose()?,
+                right_aligned_causal: None,
+            },
+        )
     }
     pub fn matmul(&mut self, x: &Value, y: &Value) -> Result<Value> {
         self.op(Operator::onnx("MatMul"), &[x.into(), y.into()], &[])

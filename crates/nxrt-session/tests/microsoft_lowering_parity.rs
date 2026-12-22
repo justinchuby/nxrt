@@ -887,8 +887,8 @@ fn ep_context_export_preserves_single_opset_on_opset17_contrib_silu() {
         .build()
         .expect("build session with ep.context_enable=1");
 
-    // Single-opset EPContext export keeps opset 17 (does not bump to 24 for Swish).
-    assert_eq!(session.graph().opset_imports().get("").copied(), Some(17));
+    // The provider's required conversion yields one opset, so export has no mixed node versions.
+    assert_eq!(session.graph().opset_imports().get("").copied(), Some(29));
     let exported = session
         .export_ep_context(std::path::Path::new("model.onnx"), &[])
         .expect("export_ep_context must succeed without mixed node versions");
