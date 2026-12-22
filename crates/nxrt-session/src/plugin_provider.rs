@@ -454,7 +454,86 @@ impl nxrt_ep_api::Kernel for TensorBodyKernel {
     }
 }
 
+fn compiled_partition_node(
+    claim: &nxrt_ep_api::abi::SubgraphClaim,
+    artifact: Arc<PluginPartitionArtifact>,
+    device: DeviceType,
+    index: usize,
+) -> Node {
+    let mut node = Node::new(
+        NodeId(0),
+        PLUGIN_FUSED_OP,
+        claim.input_values.iter().copied().map(Some).collect(),
+        claim.output_values.clone(),
+    );
+    let ordinal = artifact.kernel().registered_device_ordinal().unwrap_or(0);
+    node.set_runtime_artifact(artifact);
+    node.set_domain(PLUGIN_FUSED_DOMAIN);
+    node.name = format!("native_plugin_fused_{index}");
+    node.attributes
+        .insert(FUSION_ID_ATTR.to_string(), Attribute::Int(index as i64));
+    node.device = Some(DeviceId::new(device, ordinal));
+    node
+}
+
+impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
+    fn compile_selected_host_region(
+        &self,
+        graph: &Graph,
+        claim: &nxrt_ep_api::SourceRegionClaim,
+        initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+    ) -> nxrt_ep_api::Result<Node> {
+        use nxrt_ep_api::Kernel;
+        use nxrt_ep_api::abi::PluginClaimRequirement;
+
+        let members: HashSet<_> = claim.node_ids.iter().copied().collect();
+        let matcher = self.identity.function_matcher();
+        let spec = self.spec();
+        let compilation = PluginExecutionPlan::compile_selected_host_claims(
+            graph,
+            Some(initializers),
+            self.library()?,
+            spec.registration(),
+            spec.device_label(),
+            self.cpu.clone(),
+            PluginClaimRequirement::AllowNoNodes,
+            None,
+            &mut |reported| {
+                reported.node_ids.len() == members.len()
+                    && reported.node_ids.iter().all(|id| {
+                        members.contains(id)
+                            && verified_model_functions(graph, graph, *id, matcher.as_ref())
+                    })
+                    && reported.input_values == claim.input_values
+                    && reported.output_values == claim.output_values
+            },
+        )?;
+        let [reported] = compilation.claims() else {
+            return Err(EpError::KernelFailed(format!(
+                "provider '{}' did not reproduce the selected Host claim for nodes {:?} with its ordered ports; replan placement against the current plugin and graph",
+                self.name(),
+                claim.node_ids,
+            )));
+        };
+        let artifact = compilation.retain_partition(0, self.identity.clone())?;
+        if artifact.kernel().has_kernel_sized_outputs() {
+            return Err(EpError::KernelFailed(format!(
+                "provider '{}' compiled kernel-sized outputs for Host nodes {:?}; mixed execution requires caller-sized outputs",
+                self.name(),
+                claim.node_ids,
+            )));
+        }
+        let mut node = compiled_partition_node(reported, artifact, spec.device_type(), 0);
+        node.version = Some(1);
+        Ok(node)
+    }
+}
+
 impl ExecutionProvider for PluginExecutionProvider {
+    fn host_region_compiler(&self) -> Option<&dyn nxrt_ep_api::HostRegionCompiler> {
+        matches!(self.spec().profile(), NativePluginProfile::Host(_)).then_some(self)
+    }
+
     fn weight_delivery(&self, node: &Node, opset: u64) -> nxrt_ep_api::NodeWeightDelivery {
         if is_plugin_fused(node) {
             nxrt_ep_api::NodeWeightDelivery::Resident
@@ -1211,33 +1290,10 @@ impl OptimizationPass for PluginFusionPass {
                     continue;
                 }
                 let estimate = cost_model.estimate(graph, claim);
-                let mut node = Node::new(
-                    NodeId(0),
-                    PLUGIN_FUSED_OP,
-                    claim.input_values.iter().copied().map(Some).collect(),
-                    claim.output_values.clone(),
-                );
                 let artifact = compilation
                     .retain_partition(index, self.identity.clone())
                     .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
-                let device_index = artifact.kernel().registered_device_ordinal().unwrap_or(0);
-                node.set_runtime_artifact(artifact);
-                node.set_domain(PLUGIN_FUSED_DOMAIN);
-                node.name = format!("native_plugin_fused_{index}");
-                node.attributes
-                    .insert(FUSION_ID_ATTR.to_string(), Attribute::Int(index as i64));
-
-                // Placed on the plugin's device, so a trace attributes this work to
-                // the accelerator that did it. Left unset, the executor records no
-                // device at all and the whole fused subgraph -- which is most of
-                // the model -- shows up unattributed.
-                //
-                // Always set, including for a device label we do not recognise:
-                // that resolves to `Custom(0)`, which says "some device we cannot
-                // name" and is strictly more informative than silence. The kind
-                // comes from package metadata, and the registered ordinal takes
-                // precedence over the Host profile's default trace ordinal.
-                node.device = Some(DeviceId::new(spec.device_type(), device_index));
+                let node = compiled_partition_node(claim, artifact, spec.device_type(), index);
                 groups.push((claim.node_ids.clone(), node));
                 if let Some(ctx_node) = plan.ep_context_nodes().get(index).and_then(Clone::clone) {
                     staged_ep_context.push((claim.clone(), ctx_node));

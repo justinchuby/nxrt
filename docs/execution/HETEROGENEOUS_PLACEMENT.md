@@ -50,6 +50,14 @@ The native priority adapter keeps already selected regions intact when forming
 later leaf-backed offers. It leaves later regions split if grouping them would
 create a cycle in the selected execution graph.
 
+For static Host graphs, `hetero::plan_with_selected_host_regions` accepts
+whole offers from providers exposing a Host region compiler, then uses ordinary
+leaf providers for the remaining nodes. It validates the full source cover
+before execution. The mixed executor confirms each selected offer against
+discovery before compiling it, then runs the artifact through the same
+partition executor and transfer plan. Automatic priority and cost-aware
+discovery do not use this path yet.
+
 ### Supported graph subset
 
 The mixed executor accepts:
