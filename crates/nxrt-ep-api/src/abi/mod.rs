@@ -1980,19 +1980,20 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
             .map(|root| {
                 let mut component = components.remove(&root).expect("root has a component");
                 component.sort_unstable();
-                self.claim_for_component(&component)
+                self.claim_for_component(&component, |member| {
+                    let index = member.as_usize();
+                    membership[index] && partitions.find(index) == root
+                })
             })
             .collect()
     }
 
-    fn claim_for_component(&self, nodes: &[NodeIndex]) -> SubgraphClaim {
-        let mut membership = vec![false; self.view.nodes().len()];
-        for &node in nodes {
-            membership[node.as_usize()] = true;
-        }
-        let region = crate::SourceRegionClaim::from_membership(self.view, nodes, |member| {
-            membership[member.as_usize()]
-        });
+    fn claim_for_component(
+        &self,
+        nodes: &[NodeIndex],
+        contains: impl Fn(NodeIndex) -> bool,
+    ) -> SubgraphClaim {
+        let region = crate::SourceRegionClaim::from_membership(self.view, nodes, contains);
         SubgraphClaim {
             ep_id: EpId(0),
             node_ids: region.node_ids,

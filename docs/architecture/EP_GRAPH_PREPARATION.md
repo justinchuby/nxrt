@@ -281,6 +281,9 @@ publishing results. Caller-buffer bodies still require straight-line computation
 A straight-line kernel-owned body may also use private tensor sequences and
 optionals. The source and compiled ports must still be tensors, including
 ports whose managed result kind is inferred from its producing operator.
+If a whole owned Host offer mixes these temporaries with control flow and
+declines, discovery tries closed flat and control-flow groups before
+singleton offers. It does not split a managed dependency across region ports.
 Incomplete covers or portable export requests decline before any source
 nodes are replaced. The default CPU provider does not yet opt in.
 
