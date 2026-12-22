@@ -452,6 +452,30 @@ impl GraphBuilder {
 pub struct OpBuilder<'a> {
     pub(crate) builder: &'a mut GraphBuilder,
 }
+
+impl crate::functional::EmbeddingOps for OpBuilder<'_> {
+    type Value = Value;
+
+    fn embedding_facts(&self, value: &Value) -> Result<(Option<usize>, Option<DataType>)> {
+        let id = self.builder.check(value)?;
+        let facts = self.builder.facts.get(&id);
+        Ok((
+            facts.and_then(|io| io.type_info.as_ref().map(TypeInfo::rank)),
+            facts
+                .and_then(NodeIo::tensor_dtype)
+                .filter(|&dtype| dtype != DataType::Undefined),
+        ))
+    }
+
+    fn embedding_gather(&mut self, table: &Value, indices: &Value, axis: i64) -> Result<Value> {
+        self.onnx(
+            "Gather",
+            &[table.into(), indices.into()],
+            &[("axis", Attribute::Int(axis))],
+        )
+    }
+}
+
 impl OpBuilder<'_> {
     /// Look up or emit a pure, deterministic pair of graph values anchored on
     /// `input` and keyed by `key` (which must encode every additional parameter

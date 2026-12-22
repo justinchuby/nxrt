@@ -45,6 +45,12 @@ bias shape and emits one standard ONNX `Conv`. Unknown ranks and symbolic
 extents can be refined later. Operand conversion, padding policy and streaming
 state stay with the caller.
 
+Use `functional::embedding` to select rows of an already resolved tensor
+with Int32 or Int64 indices. It preserves the full index shape followed by
+the table's trailing dimensions, in the table's dtype. Parameter-backed
+lookup keeps storage decisions outside this operation: packed tables decode
+before Gather, and plain tables gather before any compute cast.
+
 ```rust
 use nxrt_mobius::{
     Result,
