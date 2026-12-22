@@ -1,6 +1,7 @@
 use super::{
-    PreparedEncoder,
-    absolute::{AbsoluteEncoder, BERT_LAYERS, omit, qualified},
+    EncoderTask, PreparedEncoder,
+    absolute::{AbsoluteEncoder, BERT_LAYERS, hidden_states_head, omit, qualified},
+    masked_lm::MaskedLmRoles,
 };
 use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
@@ -48,11 +49,17 @@ struct BertConfig {
     _transformers_version: Option<IgnoredAny>,
     #[serde(rename = "use_cache")]
     _use_cache: Option<IgnoredAny>,
-    #[serde(rename = "tie_word_embeddings")]
-    _tie_word_embeddings: Option<IgnoredAny>,
+    tie_word_embeddings: Option<bool>,
 }
 
-pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedEncoder> {
+const HEAD: MaskedLmRoles = MaskedLmRoles {
+    transform: "cls.predictions.transform.dense",
+    norm: "cls.predictions.transform.LayerNorm",
+    decoder_weight: "cls.predictions.decoder.weight",
+    decoder_biases: &["cls.predictions.bias", "cls.predictions.decoder.bias"],
+};
+
+pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
     let config: BertConfig = serde_json::from_slice(bytes)
         .context("read BERT config.json; supply the original data-only absolute-position config")?;
     let masked_lm = match config.architectures.as_deref() {
@@ -63,6 +70,7 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedEncoder> {
             "BERT architectures {unsupported:?} are unsupported for feature extraction; supply BertModel or BertForMaskedLM"
         ),
     };
+    task.validate_checkpoint(masked_lm, "BERT")?;
     ensure!(
         !config.is_decoder.unwrap_or(false) && !config.add_cross_attention.unwrap_or(false),
         "BERT feature extraction requires bidirectional self-attention without decoder or cross-attention settings"
@@ -116,7 +124,7 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedEncoder> {
     );
     let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
     Ok(Box::new(move |source| {
-        definition(config, activation, dtype, masked_lm, source)
+        definition(config, activation, dtype, masked_lm, task, source)
             .map(|definition| (definition, EncoderPositions::SequenceOrder))
     }))
 }
@@ -126,10 +134,11 @@ fn definition(
     activation: Activation,
     dtype: Option<DataType>,
     masked_lm: bool,
+    task: EncoderTask,
     set: &AdmittedSafeTensors,
 ) -> Result<EncoderDefinition> {
     let hidden = config.hidden_size;
-    AbsoluteEncoder {
+    let encoder = AbsoluteEncoder {
         namespace: "bert",
         weight_prefix: "bert",
         hidden,
@@ -142,26 +151,20 @@ fn definition(
         token_types: Some(config.type_vocab_size),
         epsilon: config.layer_norm_eps,
         activation,
-    }
-    .definition(set, dtype, &BERT_LAYERS, |roles, prefix| {
+    };
+    encoder.definition(set, dtype, &BERT_LAYERS, |roles, prefix, embedding| {
+        if task == EncoderTask::MaskedLanguage {
+            return HEAD.bind(
+                roles,
+                set,
+                &encoder,
+                embedding,
+                config.tie_word_embeddings.unwrap_or(true),
+                activation,
+            );
+        }
         if masked_lm {
-            for (name, shape) in [
-                (
-                    "cls.predictions.transform.dense.weight",
-                    &[hidden, hidden][..],
-                ),
-                ("cls.predictions.transform.dense.bias", &[hidden][..]),
-                ("cls.predictions.transform.LayerNorm.weight", &[hidden][..]),
-                ("cls.predictions.transform.LayerNorm.bias", &[hidden][..]),
-                (
-                    "cls.predictions.decoder.weight",
-                    &[config.vocab_size, hidden][..],
-                ),
-                ("cls.predictions.decoder.bias", &[config.vocab_size][..]),
-                ("cls.predictions.bias", &[config.vocab_size][..]),
-            ] {
-                omit(roles, name, shape)?;
-            }
+            HEAD.omit(roles, &encoder)?;
         } else {
             omit(
                 roles,
@@ -170,6 +173,6 @@ fn definition(
             )?;
             omit(roles, &qualified(prefix, "pooler.dense.bias"), &[hidden])?;
         }
-        Ok(())
+        Ok(hidden_states_head(hidden))
     })
 }

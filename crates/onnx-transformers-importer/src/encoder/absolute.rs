@@ -59,7 +59,7 @@ impl AbsoluteEncoder {
         set: &AdmittedSafeTensors,
         dtype: Option<DataType>,
         layer: &LayerRoles,
-        omit_task_head: impl FnOnce(&mut Roles<'_>, &str) -> Result<()>,
+        bind_head: impl FnOnce(&mut Roles<'_>, &str, &str) -> Result<EncoderHead>,
     ) -> Result<EncoderDefinition> {
         const WORDS: &str = "embeddings.word_embeddings.weight";
         let prefixed_words = format!("{}.{WORDS}", self.weight_prefix);
@@ -131,7 +131,7 @@ impl AbsoluteEncoder {
                 per_layer_embed: None,
             });
         }
-        omit_task_head(&mut roles, prefix)?;
+        let head = bind_head(&mut roles, prefix, &embedding)?;
         if let Some(name) = roles.source.keys().next() {
             anyhow::bail!(
                 "unexpected {} tensor {name:?}; restore the exact declared encoder and recognized task head",
@@ -153,14 +153,18 @@ impl AbsoluteEncoder {
             per_layer_input: None,
             layers,
             final_norm: None,
-            head: EncoderHead::HiddenStates {
-                projections: Vec::new(),
-                output_dim: hidden,
-            },
+            head,
             pooling: EncoderPooling::None,
             t5_decoder: None,
             tensors: roles.bindings,
         })
+    }
+}
+
+pub(super) fn hidden_states_head(hidden: usize) -> EncoderHead {
+    EncoderHead::HiddenStates {
+        projections: Vec::new(),
+        output_dim: hidden,
     }
 }
 

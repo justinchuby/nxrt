@@ -1,6 +1,7 @@
 use super::{
-    PreparedEncoder,
-    absolute::{AbsoluteEncoder, LayerRoles, omit},
+    EncoderTask, PreparedEncoder,
+    absolute::{AbsoluteEncoder, LayerRoles, hidden_states_head},
+    masked_lm::MaskedLmRoles,
 };
 use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
@@ -40,14 +41,20 @@ struct DistilBertConfig {
     #[serde(rename = "sinusoidal_pos_embds")]
     _sinusoidal_pos_embds: Option<bool>,
     #[serde(rename = "tie_weights_")]
-    _tie_weights_legacy: Option<IgnoredAny>,
-    #[serde(rename = "tie_word_embeddings")]
-    _tie_word_embeddings: Option<IgnoredAny>,
+    tie_weights_legacy: Option<bool>,
+    tie_word_embeddings: Option<bool>,
     #[serde(rename = "transformers_version")]
     _transformers_version: Option<IgnoredAny>,
 }
 
-pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedEncoder> {
+const HEAD: MaskedLmRoles = MaskedLmRoles {
+    transform: "vocab_transform",
+    norm: "vocab_layer_norm",
+    decoder_weight: "vocab_projector.weight",
+    decoder_biases: &["vocab_projector.bias"],
+};
+
+pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
     let config: DistilBertConfig = serde_json::from_slice(bytes)
         .context("read DistilBERT config.json; supply the original data-only encoder config")?;
     let masked_lm = match config.architectures.as_deref() {
@@ -58,6 +65,16 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedEncoder> {
             "DistilBERT architectures {unsupported:?} are unsupported for feature extraction; supply DistilBertModel or DistilBertForMaskedLM"
         ),
     };
+    task.validate_checkpoint(masked_lm, "DistilBERT")?;
+    if task == EncoderTask::MaskedLanguage {
+        ensure!(
+            config
+                .tie_weights_legacy
+                .zip(config.tie_word_embeddings)
+                .is_none_or(|(legacy, current)| legacy == current),
+            "DistilBERT tie_weights_ and tie_word_embeddings disagree; restore the original decoder tying configuration"
+        );
+    }
     let activation = match config.activation.as_str() {
         "gelu" => Activation::GeluErf,
         "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
@@ -94,7 +111,7 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedEncoder> {
     Ok(Box::new(move |source| {
         let hidden = config.dim;
         let vocab = config.vocab_size;
-        AbsoluteEncoder {
+        let encoder = AbsoluteEncoder {
             namespace: "distilbert",
             weight_prefix: "distilbert",
             hidden,
@@ -107,37 +124,36 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedEncoder> {
             token_types: None,
             epsilon: 1e-12,
             activation,
-        }
-        .definition(
-            source,
-            dtype,
-            &LayerRoles {
-                root: "transformer.layer",
-                query: "attention.q_lin",
-                key: "attention.k_lin",
-                value: "attention.v_lin",
-                attention_output: "attention.out_lin",
-                attention_norm: "sa_layer_norm",
-                ffn_up: "ffn.lin1",
-                ffn_down: "ffn.lin2",
-                ffn_norm: "output_layer_norm",
-            },
-            |roles, _| {
-                if masked_lm {
-                    for (name, shape) in [
-                        ("vocab_transform.weight", &[hidden, hidden][..]),
-                        ("vocab_transform.bias", &[hidden][..]),
-                        ("vocab_layer_norm.weight", &[hidden][..]),
-                        ("vocab_layer_norm.bias", &[hidden][..]),
-                        ("vocab_projector.weight", &[vocab, hidden][..]),
-                        ("vocab_projector.bias", &[vocab][..]),
-                    ] {
-                        omit(roles, name, shape)?;
+        };
+        encoder
+            .definition(
+                source,
+                dtype,
+                &LayerRoles {
+                    root: "transformer.layer",
+                    query: "attention.q_lin",
+                    key: "attention.k_lin",
+                    value: "attention.v_lin",
+                    attention_output: "attention.out_lin",
+                    attention_norm: "sa_layer_norm",
+                    ffn_up: "ffn.lin1",
+                    ffn_down: "ffn.lin2",
+                    ffn_norm: "output_layer_norm",
+                },
+                |roles, _, embedding| {
+                    if task == EncoderTask::MaskedLanguage {
+                        let tied = config
+                            .tie_word_embeddings
+                            .or(config.tie_weights_legacy)
+                            .unwrap_or(true);
+                        return HEAD.bind(roles, source, &encoder, embedding, tied, activation);
                     }
-                }
-                Ok(())
-            },
-        )
-        .map(|definition| (definition, EncoderPositions::SequenceOrder))
+                    if masked_lm {
+                        HEAD.omit(roles, &encoder)?;
+                    }
+                    Ok(hidden_states_head(hidden))
+                },
+            )
+            .map(|definition| (definition, EncoderPositions::SequenceOrder))
     }))
 }

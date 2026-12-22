@@ -167,12 +167,23 @@ pub enum EncoderHead {
         projections: Vec<LinearWeights>,
         output_dim: usize,
     },
+    /// Emit per-token vocabulary logits after the checkpoint's masked-language transform.
+    MaskedLanguageModel(Box<MaskedLanguageHead>),
     /// Emit `[1, seq, vocab]` logits for masked diffusion language models
     /// (`dream`, `llada`, `llada-moe`, `rnd1`).
     MaskedDiffusionLm {
         output: LinearWeights,
         output_vocab: usize,
     },
+}
+
+#[derive(Clone, Debug)]
+pub struct MaskedLanguageHead {
+    pub transform: LinearWeights,
+    pub activation: Activation,
+    pub norm: NormSpec,
+    pub decoder: LinearWeights,
+    pub vocab_size: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -1096,6 +1107,19 @@ impl NonCausalEncoder {
                             x = self.make_linear(proj)?.forward(scope, x)?;
                         }
                         Ok((x, "hidden_states".to_string(), *output_dim, false, None))
+                    }
+                    EncoderHead::MaskedLanguageModel(head) => {
+                        let transformed = self.make_linear(&head.transform)?.forward(scope, x)?;
+                        let activated = head.activation.forward(scope, transformed)?;
+                        let normed = self.apply_norm(scope, &head.norm, activated)?;
+                        let logits = self.make_linear(&head.decoder)?.forward(scope, normed)?;
+                        Ok((
+                            logits,
+                            "logits".into(),
+                            head.vocab_size,
+                            false,
+                            Some(head.vocab_size),
+                        ))
                     }
                     EncoderHead::MaskedDiffusionLm {
                         output,

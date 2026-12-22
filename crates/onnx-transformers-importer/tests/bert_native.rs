@@ -5,6 +5,9 @@ use onnx_transformers_importer::{ImportOptions, import_checkpoint, import_encode
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
+#[path = "support/masked_lm_native.rs"]
+mod masked_lm;
+
 const HIDDEN: usize = 4;
 const INTERMEDIATE: usize = 6;
 const HEADS: usize = 2;
@@ -344,20 +347,21 @@ fn distilbert_weight_key(key: &str) -> Option<String> {
     )
 }
 
+fn gelu_exact(value: f32) -> f32 {
+    let z = f64::from(value) * std::f64::consts::FRAC_1_SQRT_2;
+    let step = z / 64.;
+    let interior: f64 = (1..64)
+        .map(|i| {
+            let x = f64::from(i) * step;
+            (if i % 2 == 0 { 2. } else { 4. }) * (-x * x).exp()
+        })
+        .sum();
+    let erf = (2. / std::f64::consts::PI.sqrt()) * step * (1. + interior + (-z * z).exp()) / 3.;
+    (0.5 * f64::from(value) * (1. + erf)) as f32
+}
+
 #[test]
 fn distilbert_extracts_masked_hidden_states_without_segment_inputs() {
-    fn gelu_exact(value: f32) -> f32 {
-        let z = f64::from(value) * std::f64::consts::FRAC_1_SQRT_2;
-        let step = z / 64.;
-        let interior: f64 = (1..64)
-            .map(|i| {
-                let x = f64::from(i) * step;
-                (if i % 2 == 0 { 2. } else { 4. }) * (-x * x).exp()
-            })
-            .sum();
-        let erf = (2. / std::f64::consts::PI.sqrt()) * step * (1. + interior + (-z * z).exp()) / 3.;
-        (0.5 * f64::from(value) * (1. + erf)) as f32
-    }
     let root = tempfile::tempdir().unwrap();
     let weights = weights();
     let config = json!({

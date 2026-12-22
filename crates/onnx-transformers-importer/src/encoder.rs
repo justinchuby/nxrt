@@ -1,6 +1,7 @@
 mod absolute;
 pub(crate) mod bert;
 pub(crate) mod distilbert;
+mod masked_lm;
 pub(crate) mod roberta;
 
 use crate::{
@@ -22,6 +23,22 @@ pub struct ImportedEncoderCheckpoint {
     pub weights: Arc<WeightStore>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EncoderTask {
+    Features,
+    MaskedLanguage,
+}
+
+impl EncoderTask {
+    fn validate_checkpoint(self, has_masked_lm_head: bool, architecture: &str) -> Result<()> {
+        ensure!(
+            self != Self::MaskedLanguage || has_masked_lm_head,
+            "{architecture} is not declared as a masked-language checkpoint; use the ForMaskedLM architecture or request feature extraction instead"
+        );
+        Ok(())
+    }
+}
+
 /// Build a batch-one feature encoder, without a classifier, pooler, or language-model head.
 /// The request supplies `input_ids`, `attention_mask`, and `token_type_ids` when used by the
 /// model. Position IDs follow the source profile. The graph and store retain original SafeTensors mappings.
@@ -29,6 +46,25 @@ pub fn import_encoder_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
+) -> Result<ImportedEncoderCheckpoint> {
+    import_encoder_task(directory, admission, options, EncoderTask::Features)
+}
+
+/// Build a batch-one masked-language model that emits logits for every input token.
+/// The request uses the checkpoint's normal encoder ports; insert mask tokens in `input_ids`.
+pub fn import_masked_lm_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedEncoderCheckpoint> {
+    import_encoder_task(directory, admission, options, EncoderTask::MaskedLanguage)
+}
+
+fn import_encoder_task(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    task: EncoderTask,
 ) -> Result<ImportedEncoderCheckpoint> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let identity = resolver::checkpoint_identity(&bytes)?;
@@ -38,7 +74,7 @@ pub fn import_encoder_checkpoint(
             identity.model_type
         )
     })?;
-    let resolve = (profile.prepare)(&bytes)
+    let resolve = (profile.prepare)(&bytes, task)
         .with_context(|| format!("resolve encoder config in {}", directory.display()))?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     ensure!(
@@ -47,7 +83,7 @@ pub fn import_encoder_checkpoint(
     );
     let (definition, positions) = resolve(&source)?;
     let module = NonCausalEncoder::new(definition, options.graph_limits.max_inline_bytes)
-        .context("construct the Mobius feature encoder; verify source weights and graph limits")?;
+        .context("construct the Mobius encoder; verify source weights and graph limits")?;
     let mut model = module
         .build_with_token_ports(
             EncoderRequestPorts {
@@ -58,14 +94,14 @@ pub fn import_encoder_checkpoint(
             options.context_limit,
             options.graph_limits,
         )
-        .context("build the feature encoder; verify original tensor roles and geometry")?;
+        .context("build the encoder task; verify original tensor roles and geometry")?;
     let (graph, weights) = bind_graph_keyed_weights(
         model.graph,
         &source.keyed_files(),
         Some(admission),
         &Default::default(),
     )
-    .context("bind feature encoder initializers to the original SafeTensors mappings")?;
+    .context("bind encoder initializers to the original SafeTensors mappings")?;
     model.graph = graph;
     Ok(ImportedEncoderCheckpoint { model, weights })
 }

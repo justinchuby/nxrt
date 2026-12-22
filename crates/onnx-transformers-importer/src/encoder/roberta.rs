@@ -1,6 +1,7 @@
 use super::{
-    PreparedEncoder,
-    absolute::{AbsoluteEncoder, BERT_LAYERS, omit, qualified},
+    EncoderTask, PreparedEncoder,
+    absolute::{AbsoluteEncoder, BERT_LAYERS, hidden_states_head, omit, qualified},
+    masked_lm::MaskedLmRoles,
 };
 use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
@@ -46,17 +47,24 @@ struct RobertaConfig {
     _transformers_version: Option<IgnoredAny>,
     #[serde(rename = "use_cache")]
     _use_cache: Option<IgnoredAny>,
-    #[serde(rename = "tie_word_embeddings")]
-    _tie_word_embeddings: Option<IgnoredAny>,
+    tie_word_embeddings: Option<bool>,
 }
 
-pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedEncoder> {
-    prepare_profile(bytes, "roberta", "RobertaModel", "RobertaForMaskedLM")
+const HEAD: MaskedLmRoles = MaskedLmRoles {
+    transform: "lm_head.dense",
+    norm: "lm_head.layer_norm",
+    decoder_weight: "lm_head.decoder.weight",
+    decoder_biases: &["lm_head.bias", "lm_head.decoder.bias"],
+};
+
+pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
+    prepare_profile(bytes, task, "roberta", "RobertaModel", "RobertaForMaskedLM")
 }
 
-pub(crate) fn prepare_xlm(bytes: &[u8]) -> Result<PreparedEncoder> {
+pub(crate) fn prepare_xlm(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
     prepare_profile(
         bytes,
+        task,
         "xlm-roberta",
         "XLMRobertaModel",
         "XLMRobertaForMaskedLM",
@@ -65,6 +73,7 @@ pub(crate) fn prepare_xlm(bytes: &[u8]) -> Result<PreparedEncoder> {
 
 fn prepare_profile(
     bytes: &[u8],
+    task: EncoderTask,
     namespace: &'static str,
     base_class: &str,
     masked_class: &str,
@@ -82,6 +91,7 @@ fn prepare_profile(
             "{namespace} architectures {unsupported:?} are unsupported for feature extraction; supply {base_class} or {masked_class}"
         ),
     };
+    task.validate_checkpoint(masked_lm, namespace)?;
     ensure!(
         !config.is_decoder.unwrap_or(false) && !config.add_cross_attention.unwrap_or(false),
         "{namespace} feature extraction requires bidirectional self-attention without decoder or cross-attention settings"
@@ -150,7 +160,7 @@ fn prepare_profile(
     Ok(Box::new(move |source| {
         let hidden = config.hidden_size;
         let vocab = config.vocab_size;
-        let model = AbsoluteEncoder {
+        let encoder = AbsoluteEncoder {
             namespace,
             weight_prefix: "roberta",
             hidden,
@@ -163,30 +173,31 @@ fn prepare_profile(
             token_types: Some(config.type_vocab_size),
             epsilon: config.layer_norm_eps,
             activation,
-        }
-        .definition(source, dtype, &BERT_LAYERS, |roles, prefix| {
-            if masked_lm {
-                for (name, shape) in [
-                    ("lm_head.dense.weight", &[hidden, hidden][..]),
-                    ("lm_head.dense.bias", &[hidden][..]),
-                    ("lm_head.layer_norm.weight", &[hidden][..]),
-                    ("lm_head.layer_norm.bias", &[hidden][..]),
-                    ("lm_head.decoder.weight", &[vocab, hidden][..]),
-                    ("lm_head.decoder.bias", &[vocab][..]),
-                    ("lm_head.bias", &[vocab][..]),
-                ] {
-                    omit(roles, name, shape)?;
+        };
+        let model =
+            encoder.definition(source, dtype, &BERT_LAYERS, |roles, prefix, embedding| {
+                if task == EncoderTask::MaskedLanguage {
+                    return HEAD.bind(
+                        roles,
+                        source,
+                        &encoder,
+                        embedding,
+                        config.tie_word_embeddings.unwrap_or(true),
+                        Activation::GeluErf,
+                    );
                 }
-            } else {
-                omit(
-                    roles,
-                    &qualified(prefix, "pooler.dense.weight"),
-                    &[hidden, hidden],
-                )?;
-                omit(roles, &qualified(prefix, "pooler.dense.bias"), &[hidden])?;
-            }
-            Ok(())
-        })?;
+                if masked_lm {
+                    HEAD.omit(roles, &encoder)?;
+                } else {
+                    omit(
+                        roles,
+                        &qualified(prefix, "pooler.dense.weight"),
+                        &[hidden, hidden],
+                    )?;
+                    omit(roles, &qualified(prefix, "pooler.dense.bias"), &[hidden])?;
+                }
+                Ok(hidden_states_head(hidden))
+            })?;
         Ok((
             model,
             EncoderPositions::PaddingOffset {

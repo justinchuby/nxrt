@@ -2,7 +2,7 @@ use crate::config::{
     AffineEpsilon, AttentionBias, ExpertPolicy, FeedForwardPolicy, MlpBias, Normalization, QkNorm,
     ResidualPolicy, RopeLayers, RopePolicy, ScorePolicy, WindowPolicy,
 };
-use crate::encoder::{PreparedEncoder, bert, distilbert, roberta};
+use crate::encoder::{EncoderTask, PreparedEncoder, bert, distilbert, roberta};
 use anyhow::Result;
 
 /// Source-side policies for one built-in checkpoint class. Lowering remains in Mobius.
@@ -254,7 +254,7 @@ pub(crate) fn built_in(model_type: &str) -> Option<&'static ModelProfile> {
         .find(|profile| profile.model_type == model_type)
 }
 
-type EncoderPrepare = fn(&[u8]) -> Result<PreparedEncoder>;
+type EncoderPrepare = fn(&[u8], EncoderTask) -> Result<PreparedEncoder>;
 
 pub(crate) struct EncoderProfile {
     model_type: &'static str,

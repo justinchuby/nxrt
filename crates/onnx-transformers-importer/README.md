@@ -113,3 +113,10 @@ count non-padding tokens from `pad_token_id + 1` independently of the mask.
 All profiles return Float32 `hidden_states`. As with the decoder importer, an
 original Float32 checkpoint requires an explicit `dtype` or `torch_dtype`
 declaration.
+
+`import_masked_lm_checkpoint` selects the logits task for the supported
+`ForMaskedLM` architectures. It takes the same encoder inputs and returns
+per-token Float32 `logits`; the caller supplies mask tokens in `input_ids`.
+The original transform, LayerNorm and decoder bias are retained. For tied
+heads, an explicitly stored decoder weight or duplicate bias must match the
+original tensor it aliases.
