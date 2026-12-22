@@ -12,6 +12,7 @@ use anyhow::{Context, ensure};
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::DataType;
 use nxrt_loader::{KeyedWeightFile, OnnxLoadLimits};
+use nxrt_mobius::models::decoder::BuiltModel;
 use nxrt_model_io::{
     ChatMessage, ChatRole, ChatTemplate, TemplateContent, TemplateContentPart, TemplateLimits,
     TokenizationOptions, Tokenizer, Value,
@@ -23,10 +24,7 @@ use nxrt_preprocess::{
     },
 };
 use nxrt_session::Tensor;
-use onnx_gguf_importer::{
-    BuiltModel,
-    clip::{FramePairLabel, ResolvedMediaProjector},
-};
+use onnx_gguf_importer::clip::{FramePairLabel, ResolvedMediaProjector};
 use std::{borrow::Cow, num::NonZeroUsize, sync::Arc};
 
 /// Scores and softmax workspace budget for one projector graph. Dense global
@@ -689,7 +687,7 @@ impl ProjectedMediaTurn<'_> {
             self.worker.width
         );
         cpu_session(
-            built.artifact.graph,
+            built.artifact.into_parts().0,
             self.worker.weights.clone(),
             cpu,
             self.worker.load_limits,
