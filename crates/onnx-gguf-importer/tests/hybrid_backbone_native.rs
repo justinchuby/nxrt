@@ -346,8 +346,10 @@ fn input_edges(
             },
             HybridLayerState {
                 mixer: MixerState::Indexed(IndexedState {
-                    key: values["key"].clone(),
-                    value: values["value"].clone(),
+                    cache: IndexedAttentionCache::Tensors([
+                        values["key"].clone(),
+                        values["value"].clone(),
+                    ]),
                     pooled_keys: values["pooled"].clone(),
                     tail: values["tail"].clone(),
                 }),
@@ -365,9 +367,12 @@ fn output_states(outputs: HybridOutputs) -> Vec<(&'static str, Value)> {
                 values.push(("grecurrent", s.recurrent));
             }
             MixerState::Indexed(s) => {
+                let IndexedAttentionCache::Tensors([key, value]) = s.cache else {
+                    panic!("standalone hybrid lowering must return standalone K/V tensors");
+                };
                 values.extend([
-                    ("key", s.key),
-                    ("value", s.value),
+                    ("key", key),
+                    ("value", value),
                     ("pooled", s.pooled_keys),
                     ("tail", s.tail),
                 ]);
