@@ -265,8 +265,12 @@ Mixed Host placement continues to require caller-sized outputs.
 For explicitly selected CPU graphs, the private Host body inherits the
 caller's rewrite limits. A constant-folded result retains its output slot and
 is copied from its immutable backing into the verified non-overlapping caller
-buffer before any internal consumer runs. Source initializer operands passed as
-region inputs remain runtime-bound.
+buffer before any internal consumer runs. After checking the complete source
+offer, the selected compiler may retain immutable initializer operands that
+are private to the region and borrow the caller's exact admitted bytes.
+The parent omits those runtime slots and removes the now-unreferenced
+declarations. Public or shared weights, overridable defaults and mixed Host
+inputs stay runtime-bound.
 Incomplete covers or portable export requests decline before any source
 nodes are replaced. The default CPU provider does not yet opt in.
 

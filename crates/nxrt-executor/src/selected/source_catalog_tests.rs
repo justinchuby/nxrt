@@ -425,6 +425,61 @@ fn borrowed_host_body_requires_the_prepared_mapping_envelope_before_build() {
         outputs: &outputs,
     };
 
+    let full_inputs = [x, w];
+    let original_resolver = crate::WeightStoreInitializerResolver(store.clone());
+    let full_request = TensorBodyRequest {
+        initializer_resolver: Some(&original_resolver),
+        inputs: &full_inputs,
+        ..request(&prepared)
+    };
+    assert_eq!(
+        compiler
+            .retained_host_initializers(&full_request, inner.as_ref(), &[w])
+            .unwrap(),
+        [w]
+    );
+    struct CopyResolver([u8; 8]);
+    impl nxrt_ir::graph_rewrite::InitializerResolver for CopyResolver {
+        fn bytes<'a>(&'a self, _: &WeightRef) -> Option<&'a [u8]> {
+            Some(&self.0)
+        }
+    }
+    let copied = CopyResolver(
+        [2_f32.to_le_bytes(), 3_f32.to_le_bytes()]
+            .concat()
+            .try_into()
+            .unwrap(),
+    );
+    assert!(
+        compiler
+            .retained_host_initializers(
+                &TensorBodyRequest {
+                    initializer_resolver: Some(&copied),
+                    ..full_request
+                },
+                inner.as_ref(),
+                &[w],
+            )
+            .unwrap()
+            .is_empty()
+    );
+    let mut overridden = graph.clone();
+    overridden.add_input(w);
+    assert!(
+        compiler
+            .retained_host_initializers(
+                &TensorBodyRequest {
+                    graph: &overridden,
+                    ..full_request
+                },
+                inner.as_ref(),
+                &[w],
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(external_grants(), mapping_grants);
+
     let calls = Arc::new(AtomicUsize::new(0));
     let probe = Arc::new(Probe {
         inner: inner.clone(),
@@ -454,8 +509,11 @@ fn borrowed_host_body_requires_the_prepared_mapping_envelope_before_build() {
     );
     let weight_addresses = Arc::new(std::sync::Mutex::new(Vec::new()));
     let body = compiler
-        .compile_tensor_body(
-            request(&prepared),
+        .compile_host_region(
+            TensorBodyRequest {
+                inputs: &inputs,
+                ..full_request
+            },
             Arc::new(Probe {
                 inner,
                 original: prepared.clone(),
@@ -466,6 +524,7 @@ fn borrowed_host_body_requires_the_prepared_mapping_envelope_before_build() {
                 record_preparation: false,
                 weight_addresses: weight_addresses.clone(),
             }),
+            &nxrt_ir::graph_rewrite::PassContext::new().with_required_only(),
         )
         .unwrap();
     let x = [4_f32, 5.];

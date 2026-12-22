@@ -22,6 +22,7 @@ pub(super) struct CompiledRegion {
     owner: Weak<CpuExecutionContext>,
     inputs: Vec<ValueId>,
     outputs: Vec<ValueId>,
+    retained_initializer_names: Vec<String>,
     body: Arc<Mutex<Box<dyn Kernel>>>,
     execution_resources: Option<Arc<ExecutionResources>>,
     output_storage: TensorBodyOutputStorage,
@@ -127,6 +128,11 @@ impl CpuExecutionProvider {
             .values()
             .any(|node| node.has_runtime_artifact())
         {
+            let names: HashSet<_> = graph
+                .values()
+                .values()
+                .filter_map(|value| value.name.as_deref())
+                .collect();
             for node in graph.nodes().values() {
                 let Some(artifact) = self.compiled_region(node).map_err(failure)? else {
                     return Err(decline(
@@ -137,6 +143,15 @@ impl CpuExecutionProvider {
                 artifact
                     .check_resources(execution_resources.map(Arc::as_ref))
                     .map_err(|error| decline(error.to_string()))?;
+                if let Some(name) = artifact
+                    .retained_initializer_names
+                    .iter()
+                    .find(|name| names.contains(name.as_str()))
+                {
+                    return Err(decline(format!(
+                        "compiled CPU region's private initializer '{name}' was reintroduced to the source graph; rebuild from the original source instead of rebinding a compiled weight",
+                    )));
+                }
             }
             return Ok(());
         }
@@ -197,25 +212,49 @@ impl CpuExecutionProvider {
                 "the selected CPU regions do not form an acyclic cover; select a schedulable set of source regions".into(),
             ));
         }
+        let mut retained_initializers = HashSet::new();
         let replacements = selected
             .into_iter()
             .map(|(offer, storage)| {
-                let node = self
+                let (node, retained) = self
                     .compile_host_body(
                         graph,
                         &offer,
                         initializers,
                         execution_resources,
                         storage,
-                        context,
+                        Some(context),
                     )
                     .map_err(failure)?;
+                retained_initializers.extend(retained);
                 Ok((offer.node_ids, node))
             })
             .collect::<nxrt_ir::graph_rewrite::Result<Vec<_>>>()?;
         let mut prepared = graph.clone();
         let outputs = prepared.outputs().iter().copied().collect();
         prepared.replace_node_groups(replacements, &outputs);
+        if !retained_initializers.is_empty() {
+            let captures: HashSet<_> = prepared
+                .captured_inputs_by_node()
+                .into_values()
+                .flatten()
+                .collect();
+            for id in retained_initializers {
+                if prepared.try_value(id).is_some_and(|value| {
+                    value.is_graph_input()
+                        || value.is_graph_output()
+                        || value.producer().is_some()
+                        || !value.consumers().is_empty()
+                }) || captures.contains(&id)
+                {
+                    return Err(decline(format!(
+                        "initializer {id:?} retained inside a compiled CPU region is still in use by the outer graph; compile a cover that keeps shared weights as runtime inputs",
+                    )));
+                }
+                prepared.remove_initializer(id);
+                prepared.gc_value_if_orphan(id);
+            }
+        }
         if prepared.opset_import(RUNTIME_DOMAIN).is_none() {
             prepared.set_opset_import(RUNTIME_DOMAIN, 1);
         }
@@ -231,8 +270,8 @@ impl CpuExecutionProvider {
         initializers: &dyn InitializerResolver,
         execution_resources: Option<&Arc<ExecutionResources>>,
         output_storage: TensorBodyOutputStorage,
-        pass_context: &PassContext,
-    ) -> Result<Node> {
+        pass_context: Option<&PassContext>,
+    ) -> Result<(Node, Vec<ValueId>)> {
         let compiler = self.region_compiler()?;
         let leaf = self.compiler_leaf()?;
         let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
@@ -250,19 +289,58 @@ impl CpuExecutionProvider {
                 claim.node_ids,
             )));
         }
+        let request = TensorBodyRequest {
+            initializer_resolver: Some(initializers),
+            execution_resources,
+            output_storage,
+            scope: GraphKernelScope::Unscoped,
+            graph,
+            nodes: &claim.node_ids,
+            inputs: &claim.input_values,
+            outputs: &claim.output_values,
+        };
+        let candidates = if pass_context.is_some() {
+            Self::private_initializer_candidates(graph, claim)
+        } else {
+            Vec::new()
+        };
+        let retained = if candidates.is_empty() {
+            Vec::new()
+        } else {
+            compiler.retained_host_initializers(&request, leaf.as_ref(), &candidates)?
+        };
+        let mut retained_set = HashSet::with_capacity(retained.len());
+        let mut retained_initializer_names = Vec::with_capacity(retained.len());
+        if !retained.is_empty() {
+            let candidates: HashSet<_> = candidates.into_iter().collect();
+            for &id in &retained {
+                if !candidates.contains(&id) || !retained_set.insert(id) {
+                    return Err(EpError::KernelFailed(format!(
+                        "selected CPU region returned invalid retained initializer {id:?}; retain only distinct private immutable inputs from its original offer",
+                    )));
+                }
+                let name = graph.value(id).name.clone().ok_or_else(|| {
+                    EpError::KernelFailed(format!(
+                        "private CPU initializer {id:?} has no source name; keep anonymous values in the runtime boundary",
+                    ))
+                })?;
+                retained_initializer_names.push(name);
+            }
+        }
+        let runtime_inputs: Vec<_> = claim
+            .input_values
+            .iter()
+            .copied()
+            .filter(|id| !retained_set.contains(id))
+            .collect();
+        let required_only = PassContext::new().with_required_only();
         let body = compiler.compile_host_region(
             TensorBodyRequest {
-                initializer_resolver: Some(initializers),
-                execution_resources,
-                output_storage,
-                scope: GraphKernelScope::Unscoped,
-                graph,
-                nodes: &claim.node_ids,
-                inputs: &claim.input_values,
-                outputs: &claim.output_values,
+                inputs: &runtime_inputs,
+                ..request
             },
             leaf,
-            pass_context,
+            pass_context.unwrap_or(&required_only),
         )?;
         let kernel_owned = output_storage == TensorBodyOutputStorage::KernelOwned;
         if body.has_kernel_sized_outputs() != kernel_owned
@@ -278,7 +356,7 @@ impl CpuExecutionProvider {
         let mut node = Node::new(
             NodeId(0),
             COMPILED_REGION,
-            claim.input_values.iter().copied().map(Some).collect(),
+            runtime_inputs.iter().copied().map(Some).collect(),
             claim.output_values.clone(),
         );
         node.set_domain(RUNTIME_DOMAIN);
@@ -286,13 +364,63 @@ impl CpuExecutionProvider {
         node.device = Some(self.device_id());
         node.set_required_runtime_artifact(Arc::new(CompiledRegion {
             owner: Arc::downgrade(&self.context),
-            inputs: claim.input_values.clone(),
+            inputs: runtime_inputs,
             outputs: claim.output_values.clone(),
+            retained_initializer_names,
             body: Arc::new(Mutex::new(body)),
             execution_resources: execution_resources.cloned(),
             output_storage,
         }));
-        Ok(node)
+        Ok((node, retained))
+    }
+
+    fn private_initializer_candidates(graph: &Graph, claim: &SourceRegionClaim) -> Vec<ValueId> {
+        let candidates: Vec<_> = claim
+            .input_values
+            .iter()
+            .copied()
+            .filter(|&id| {
+                let value = graph.value(id);
+                graph.initializers().contains_key(&id)
+                    && graph.is_constant_initializer(id)
+                    && !value.is_graph_input()
+                    && !value.is_graph_output()
+                    && value.producer().is_none()
+            })
+            .collect();
+        if candidates.is_empty() {
+            return candidates;
+        }
+        let mut seen_names = HashSet::new();
+        let duplicate_names: HashSet<_> = graph
+            .values()
+            .values()
+            .filter_map(|value| value.name.as_deref())
+            .filter(|&name| !seen_names.insert(name))
+            .collect();
+        let members: HashSet<_> = claim.node_ids.iter().copied().collect();
+        let outside_captures: HashSet<_> = graph
+            .captured_inputs_by_node()
+            .into_iter()
+            .filter(|(node, _)| !members.contains(node))
+            .flat_map(|(_, captures)| captures)
+            .collect();
+        candidates
+            .into_iter()
+            .filter(|&id| {
+                let value = graph.value(id);
+                value
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| !name.is_empty() && !duplicate_names.contains(name))
+                    && !outside_captures.contains(&id)
+                    && value
+                        .consumers()
+                        .uses()
+                        .iter()
+                        .all(|(node, _)| members.contains(node))
+            })
+            .collect()
     }
 }
 
@@ -311,8 +439,9 @@ impl HostRegionCompiler for CpuExecutionProvider {
             initializers,
             execution_resources,
             TensorBodyOutputStorage::CallerProvided,
-            &PassContext::new().with_required_only(),
+            None,
         )
+        .map(|(node, _)| node)
     }
 }
 
