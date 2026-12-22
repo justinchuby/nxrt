@@ -102,6 +102,14 @@ impl ModelProfile {
 
 static BUILT_INS: &[ModelProfile] = &[
     ModelProfile {
+        attention_bias: AttentionBias::DeclaredAll,
+        mlp_bias: MlpBias::Declared,
+        feed_forward: FeedForwardPolicy::PlainReluSquared,
+        default_hidden_act: true,
+        rope: RopePolicy::Yarn,
+        ..ModelProfile::dense("arcee", "ArceeForCausalLM")
+    },
+    ModelProfile {
         qk_norm: QkNorm::PerHeadLayer,
         default_rope_base: 500_000.,
         ..ModelProfile::cohere("cohere", "CohereForCausalLM")

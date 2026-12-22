@@ -54,6 +54,9 @@ mod olmo3;
 #[path = "support/mpt_native.rs"]
 mod mpt;
 
+#[path = "support/arcee_native.rs"]
+mod arcee;
+
 mod oracle {
     #![allow(
         dead_code,
@@ -64,6 +67,46 @@ mod oracle {
     include!("../../onnx-gguf-importer/tests/support/gptneox_fixture.rs");
     include!("../../onnx-gguf-importer/tests/support/command_r_source.rs");
     include!("../../onnx-gguf-importer/tests/support/command_r_conditioning.rs");
+    include!("../../onnx-gguf-importer/tests/support/arcee_source.rs");
+
+    pub fn yarn_divisors(
+        width: usize,
+        upper: usize,
+        base: f32,
+        original: usize,
+        factor: f32,
+    ) -> Vec<f32> {
+        let rotations = |turns: f64| {
+            width as f64 * (original as f64 / (turns * std::f64::consts::TAU)).ln()
+                / (2. * f64::from(base).ln())
+        };
+        let low = rotations(32.).floor().max(0.);
+        let high = rotations(1.).ceil().min(upper as f64);
+        let span = if low == high { 0.001 } else { high - low };
+        (0..width / 2)
+            .map(|band| {
+                let blend = ((band as f64 - low) / span).clamp(0., 1.);
+                (1. - blend + blend / f64::from(factor)).recip() as f32
+            })
+            .collect()
+    }
+
+    pub fn arcee(biased: bool, tied: bool) -> Fixture {
+        let mut f = ArceeSource::new(24, 2, 8, 41, biased, tied, None).canonical;
+        f.rotary_split_half = true;
+        if biased {
+            for i in 0..super::LAYERS {
+                for (role, width) in [
+                    ("attn_output", f.hidden),
+                    ("ffn_up", 41),
+                    ("ffn_down", f.hidden),
+                ] {
+                    f.add(format!("blk.{i}.{role}.bias"), &[width], false);
+                }
+            }
+        }
+        f
+    }
 
     pub fn gguf(fixture: &Fixture) -> Vec<u8> {
         let u32_fact = |name: &str, value: usize| {

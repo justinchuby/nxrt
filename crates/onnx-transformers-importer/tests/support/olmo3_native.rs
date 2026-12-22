@@ -11,22 +11,6 @@ const BASE: f32 = 16.;
 const ORIGINAL: usize = 128;
 const FACTOR: f32 = 4.;
 
-fn yarn_divisors(width: usize, upper: usize) -> Vec<f32> {
-    let rotations = |turns: f64| {
-        width as f64 * (ORIGINAL as f64 / (turns * std::f64::consts::TAU)).ln()
-            / (2. * f64::from(BASE).ln())
-    };
-    let low = rotations(32.).floor().max(0.);
-    let high = rotations(1.).ceil().min(upper as f64);
-    let span = if low == high { 0.001 } else { high - low };
-    (0..width / 2)
-        .map(|band| {
-            let blend = ((band as f64 - low) / span).clamp(0., 1.);
-            (1. - blend + blend / f64::from(FACTOR)).recip() as f32
-        })
-        .collect()
-}
-
 #[test]
 fn olmo3_independent_sliding_and_full_yarn_match_scalar_cache() {
     for nested in [false, true] {
@@ -40,10 +24,14 @@ fn olmo3_independent_sliding_and_full_yarn_match_scalar_cache() {
         fixture.rotary_layer_parameters = Some(vec![(local_base, 1.), (BASE, 1.)]);
         fixture.rotary_layer_factors = Some(vec![
             (vec![1.; width / 2], 1.),
-            (yarn_divisors(width, width - 1), amplitude),
+            (
+                oracle::yarn_divisors(width, width - 1, BASE, ORIGINAL, FACTOR),
+                amplitude,
+            ),
         ]);
         let mut wrong = fixture.clone();
-        wrong.rotary_layer_factors.as_mut().unwrap()[1].0 = yarn_divisors(width, width / 2 - 1);
+        wrong.rotary_layer_factors.as_mut().unwrap()[1].0 =
+            oracle::yarn_divisors(width, width / 2 - 1, BASE, ORIGINAL, FACTOR);
         let evaluate = |fixture: &oracle::Fixture| {
             fixture.reference_positions(
                 &[1, 3, 2, 5, 4],

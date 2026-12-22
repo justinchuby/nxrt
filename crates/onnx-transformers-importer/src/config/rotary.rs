@@ -8,6 +8,7 @@ use std::num::NonZeroUsize;
 #[derive(Clone, Copy)]
 pub(crate) enum RopePolicy {
     Default,
+    Yarn,
     WavelengthRamp,
     Partial {
         default: f64,
@@ -32,8 +33,9 @@ pub(crate) enum RopeLayers {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RopeParameters {
-    #[serde(alias = "type")]
-    rope_type: String,
+    rope_type: Option<String>,
+    #[serde(rename = "type")]
+    legacy_type: Option<String>,
     rope_theta: Option<f64>,
     partial_rotary_factor: Option<f64>,
     factor: Option<f64>,
@@ -43,14 +45,30 @@ pub(super) struct RopeParameters {
     attention_factor: Option<f32>,
     beta_fast: Option<f32>,
     beta_slow: Option<f32>,
+    mscale: Option<f64>,
+    mscale_all_dim: Option<f64>,
     truncate: Option<bool>,
 }
 
 impl RopeParameters {
+    fn kind(&self, field: &str) -> Result<&str> {
+        let current = self.rope_type.as_deref();
+        let legacy = self.legacy_type.as_deref();
+        ensure!(
+            current.zip(legacy).is_none_or(|(a, b)| a == b),
+            "{field}.rope_type and legacy type disagree ({current:?} vs {legacy:?}); restore the original rotary declaration"
+        );
+        current
+            .or(legacy)
+            .with_context(|| format!("{field} requires rope_type or its legacy spelling type"))
+    }
+
     fn has_yarn_fields(&self) -> bool {
         self.attention_factor.is_some()
             || self.beta_fast.is_some()
             || self.beta_slow.is_some()
+            || self.mscale.is_some()
+            || self.mscale_all_dim.is_some()
             || self.truncate.is_some()
     }
 }
@@ -136,7 +154,7 @@ impl Config {
             "YaRN fields are unsupported in {field} for {}; restore the original flat rotary config",
             profile.class
         );
-        match params.rope_type.as_str() {
+        match params.kind(field)? {
             "default" if field == "rope_parameters" => {
                 ensure!(
                     params.factor.is_none()
@@ -191,7 +209,6 @@ impl Config {
             profile.class
         );
         let spec = self.flat_rope()?;
-        let factors = self.rotary_factors(profile, spec)?;
         let rotary = spec.map(|(_, params)| params);
         let nested_theta = rotary.and_then(|rope| rope.rope_theta);
         if let Some(theta) = nested_theta {
@@ -239,14 +256,81 @@ impl Config {
             width > 0 && width.is_multiple_of(2),
             "partial_rotary_factor={factor} and head_dim={head_dim} give rotary width {width}; supply an even, nonzero rotating prefix"
         );
+        let (scale, factors, cos_sin_scale) = match spec {
+            Some((field, params))
+                if params.kind(field)? == "yarn" && matches!(profile.rope, RopePolicy::Yarn) =>
+            {
+                self.yarn(field, params, theta)?
+            }
+            _ => (1., self.rotary_factors(profile, spec)?, 1.),
+        };
         Ok(RotaryGeometry {
             base: theta,
-            scale: 1.,
+            scale,
             width,
             factors,
-            cos_sin_scale: 1.,
+            cos_sin_scale,
             local: None,
         })
+    }
+
+    fn yarn(
+        &self,
+        field: &str,
+        params: &RopeParameters,
+        base: f64,
+    ) -> Result<(f32, RotaryFactors, f32)> {
+        let context = params.original_max_position_embeddings.with_context(|| {
+            format!("{field}.original_max_position_embeddings is required for YaRN")
+        })?;
+        ensure!(
+            context.get() <= self.max_position_embeddings
+                && base > 1.
+                && params.low_freq_factor.is_none()
+                && params.high_freq_factor.is_none(),
+            "{field} YaRN requires a base greater than 1, original context no larger than max_position_embeddings, and no wavelength ramp"
+        );
+        let factor = params
+            .factor
+            .with_context(|| format!("{field}.factor is required for YaRN"))?;
+        let beta_fast = params.beta_fast.unwrap_or(32.);
+        let beta_slow = params.beta_slow.unwrap_or(1.);
+        let mscale = params.mscale.unwrap_or(0.);
+        let mscale_all_dim = params.mscale_all_dim.unwrap_or(0.);
+        let gain = |multiplier| 1. + 0.1 * multiplier * factor.ln();
+        let amplitude = params.attention_factor.unwrap_or_else(|| {
+            if mscale != 0. && mscale_all_dim != 0. {
+                (gain(mscale) / gain(mscale_all_dim)) as f32
+            } else {
+                gain(1.) as f32
+            }
+        });
+        ensure!(
+            factor >= 1.
+                && (factor as f32).is_finite()
+                && beta_fast.is_finite()
+                && beta_slow.is_finite()
+                && beta_fast >= beta_slow
+                && beta_slow > 0.
+                && mscale.is_finite()
+                && mscale >= 0.
+                && mscale_all_dim.is_finite()
+                && mscale_all_dim >= 0.
+                && amplitude.is_finite()
+                && amplitude > 0.
+                && params.truncate != Some(false),
+            "{field} YaRN requires finite factor >= 1, beta_fast >= beta_slow > 0, nonnegative mscale values, positive attention_factor, and truncated correction bounds"
+        );
+        Ok((
+            factor as f32,
+            RotaryFactors::Yarn {
+                orig_ctx: context.get(),
+                beta_fast,
+                beta_slow,
+                correction_range: YarnCorrectionRange::RotaryFeatures,
+            },
+            amplitude,
+        ))
     }
 
     fn global_local_rotary(
@@ -296,52 +380,16 @@ impl Config {
                     && params.high_freq_factor.is_none(),
                 "{field} requires full-width rotary and does not use a wavelength ramp"
             );
-            if params.rope_type == "yarn" && allow_yarn {
-                let context = params.original_max_position_embeddings.with_context(|| {
-                    format!("{field}.original_max_position_embeddings is required for YaRN")
-                })?;
-                ensure!(
-                    context.get() <= self.max_position_embeddings && base > 1.,
-                    "{field} YaRN requires a base greater than 1 and original context no larger than max_position_embeddings"
-                );
-                let factor = params
-                    .factor
-                    .with_context(|| format!("{field}.factor is required for YaRN"))?
-                    as f32;
-                let beta_fast = params.beta_fast.unwrap_or(32.);
-                let beta_slow = params.beta_slow.unwrap_or(1.);
-                let amplitude = params
-                    .attention_factor
-                    .unwrap_or_else(|| 1. + 0.1 * factor.ln());
-                ensure!(
-                    factor.is_finite()
-                        && factor >= 1.
-                        && beta_fast.is_finite()
-                        && beta_slow.is_finite()
-                        && beta_fast >= beta_slow
-                        && beta_slow > 0.
-                        && amplitude.is_finite()
-                        && amplitude > 0.
-                        && params.truncate != Some(false),
-                    "{field} YaRN requires finite factor >= 1, beta_fast >= beta_slow > 0, positive attention_factor, and truncated correction bounds"
-                );
-                return Ok((
-                    base,
-                    factor,
-                    RotaryFactors::Yarn {
-                        orig_ctx: context.get(),
-                        beta_fast,
-                        beta_slow,
-                        correction_range: YarnCorrectionRange::RotaryFeatures,
-                    },
-                    amplitude,
-                ));
+            let kind = params.kind(field)?;
+            if kind == "yarn" && allow_yarn {
+                let (factor, factors, amplitude) = self.yarn(field, params, base)?;
+                return Ok((base, factor, factors, amplitude));
             }
             ensure!(
                 !params.has_yarn_fields() && params.original_max_position_embeddings.is_none(),
                 "{field} has YaRN fields without an admitted YaRN rotary policy"
             );
-            match params.rope_type.as_str() {
+            match kind {
                 "default" if params.factor.is_none() => Ok((base, 1., RotaryFactors::None, 1.)),
                 "linear" => {
                     let factor = params

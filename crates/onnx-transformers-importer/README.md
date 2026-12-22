@@ -1,7 +1,7 @@
 # onnx-transformers-importer
 
 Build a portable ONNX opset-29 decoder from a **local** Transformers
-`CohereForCausalLM`, `Cohere2ForCausalLM`,
+`ArceeForCausalLM`, `CohereForCausalLM`, `Cohere2ForCausalLM`,
 `Exaone4ForCausalLM`, `FalconForCausalLM`, `GemmaForCausalLM`, `Gemma2ForCausalLM`, `Gemma3ForCausalLM`,
 `GPT2LMHeadModel`, `GPTBigCodeForCausalLM`, `GPTJForCausalLM`, `GPTNeoForCausalLM`,
 `GPTNeoXForCausalLM` (including Pythia),
@@ -122,6 +122,9 @@ when the head shares embedding weights. Optional Q/K LayerNorm is not admitted.
 Dense Nemotron uses partial split-half RoPE and an ungated ReLU-squared MLP.
 The graph adds one to the original LayerNorm scale in storage precision
 before Float32 normalization, without rewriting the checkpoint.
+Dense Arcee AFM uses RMSNorm and ReLU-squared with default or YaRN RoPE.
+YaRN accepts matching legacy `type` and `rope_type` fields and keeps
+the original configured attention multiplier.
 Cohere Command R uses adjacent-pair RoPE, scale-only centered LayerNorm shared
 by parallel attention and MLP, and a direct `logit_scale` (default `0.0625`).
 `use_qk_norm: true` retains the original `[heads, head_width]` Q/K scales,
