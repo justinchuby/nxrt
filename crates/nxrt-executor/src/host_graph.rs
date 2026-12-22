@@ -2,16 +2,24 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use nxrt_ep_api::{EpError, HostTensorRef, Kernel, KernelSizedOutput, TensorMut, TensorView};
+use nxrt_ep_api::{
+    EpError, HostTensorRef, Kernel, KernelSizedOutput, TensorBodyOutputStorage, TensorMut,
+    TensorView, resources::KernelExecutionContext,
+};
 use nxrt_tensor::Tensor;
 use smallvec::SmallVec;
 
-/// The selected runtime accepts invocation-scoped loans and returns owned tensors.
+/// The selected runtime accepts invocation-scoped loans and completes before returning.
 pub trait ScopedHostGraph: Send + 'static {
     fn execute_host_graph(
         &mut self,
         inputs: &[(&str, HostTensorRef<'_>)],
     ) -> nxrt_ep_api::Result<Vec<Tensor>>;
+    fn execute_host_graph_into(
+        &mut self,
+        inputs: &[(&str, HostTensorRef<'_>)],
+        outputs: &mut [TensorMut<'_>],
+    ) -> nxrt_ep_api::Result<()>;
 }
 
 pub struct NativeGraphKernel<E> {
@@ -20,6 +28,7 @@ pub struct NativeGraphKernel<E> {
     inputs: Vec<(String, usize)>,
     input_slots: usize,
     output_slots: usize,
+    output_storage: TensorBodyOutputStorage,
 }
 impl<E: ScopedHostGraph> NativeGraphKernel<E> {
     pub fn new(
@@ -28,6 +37,7 @@ impl<E: ScopedHostGraph> NativeGraphKernel<E> {
         inputs: Vec<(String, usize)>,
         input_slots: usize,
         output_slots: usize,
+        output_storage: TensorBodyOutputStorage,
     ) -> nxrt_ep_api::Result<Self> {
         if let Some((name, slot)) = inputs.iter().find(|(_, slot)| *slot >= input_slots) {
             return Err(EpError::KernelFailed(format!(
@@ -40,6 +50,7 @@ impl<E: ScopedHostGraph> NativeGraphKernel<E> {
             inputs,
             input_slots,
             output_slots,
+            output_storage,
         })
     }
 
@@ -52,31 +63,18 @@ impl<E: ScopedHostGraph> NativeGraphKernel<E> {
     pub fn inspect_execution(&self) -> nxrt_ep_api::Result<impl std::ops::Deref<Target = E> + '_> {
         self.lock_execution()
     }
-}
-
-impl<E: ScopedHostGraph> Kernel for NativeGraphKernel<E> {
-    fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> nxrt_ep_api::Result<()> {
-        Err(EpError::KernelFailed("native graph requires kernel-sized output dispatch; invoke execute_kernel_sized with actual host input geometry".into()))
-    }
-
-    fn has_kernel_sized_outputs(&self) -> bool {
-        true
-    }
-    fn execute_kernel_sized(
-        &self,
-        values: &[TensorView],
-        requested: &[bool],
-        kernel_execution_context: nxrt_ep_api::resources::KernelExecutionContext<'_>,
-    ) -> nxrt_ep_api::Result<Vec<Option<KernelSizedOutput>>> {
-        let _ = kernel_execution_context.workspace();
-
-        if values.len() != self.input_slots || requested.len() != self.output_slots {
+    fn scoped_inputs<'a>(
+        &'a self,
+        values: &'a [TensorView<'_>],
+        output_slots: usize,
+    ) -> nxrt_ep_api::Result<SmallVec<[(&'a str, HostTensorRef<'a>); 8]>> {
+        if values.len() != self.input_slots || output_slots != self.output_slots {
             return Err(EpError::KernelFailed(format!(
                 "native graph expected {} input and {} output slots, got {} and {}; preserve the compiled ONNX boundary",
                 self.input_slots,
                 self.output_slots,
                 values.len(),
-                requested.len()
+                output_slots
             )));
         }
         let mut inputs: SmallVec<[(&str, HostTensorRef<'_>); 8]> = SmallVec::new();
@@ -114,14 +112,54 @@ impl<E: ScopedHostGraph> Kernel for NativeGraphKernel<E> {
                     })?,
             ));
         }
-        let mut executor = self.lock_execution()?;
-        match (self.caller_resources.as_deref(), kernel_execution_context.resources()) {
-            (None, None) => {},
-            (Some(prepared), Some(actual)) if std::ptr::eq(prepared, actual) => {},
-            _ => return Err(EpError::KernelFailed("native graph resource envelope differs from its compilation configuration; compile the complete nested graph with the enclosing session's prepared resources".into())),
+        Ok(inputs)
+    }
+
+    fn check_resources(&self, context: &KernelExecutionContext<'_>) -> nxrt_ep_api::Result<()> {
+        match (self.caller_resources.as_deref(), context.resources()) {
+            (None, None) => Ok(()),
+            (Some(prepared), Some(actual)) if std::ptr::eq(prepared, actual) => Ok(()),
+            _ => Err(EpError::KernelFailed("native graph resource envelope differs from its compilation configuration; compile the complete nested graph with the enclosing session's prepared resources".into())),
         }
-        let outputs = executor.execute_host_graph(&inputs)?;
-        drop(executor);
+    }
+}
+
+impl<E: ScopedHostGraph> Kernel for NativeGraphKernel<E> {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> nxrt_ep_api::Result<()> {
+        self.execute_in_context(inputs, outputs, KernelExecutionContext::new(None, None))
+    }
+
+    fn execute_in_context(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        context: KernelExecutionContext<'_>,
+    ) -> nxrt_ep_api::Result<()> {
+        if self.has_kernel_sized_outputs() {
+            return Err(EpError::KernelFailed("native graph requires kernel-sized output dispatch; invoke execute_kernel_sized with actual Host input geometry".into()));
+        }
+        self.check_resources(&context)?;
+        let inputs = self.scoped_inputs(inputs, outputs.len())?;
+        self.lock_execution()?
+            .execute_host_graph_into(&inputs, outputs)
+    }
+
+    fn has_kernel_sized_outputs(&self) -> bool {
+        self.output_storage == TensorBodyOutputStorage::KernelOwned
+    }
+
+    fn execute_kernel_sized(
+        &self,
+        values: &[TensorView],
+        requested: &[bool],
+        context: KernelExecutionContext<'_>,
+    ) -> nxrt_ep_api::Result<Vec<Option<KernelSizedOutput>>> {
+        if !self.has_kernel_sized_outputs() {
+            return Err(EpError::KernelFailed("native graph requires caller-provided output storage; bind all compiled Host outputs".into()));
+        }
+        self.check_resources(&context)?;
+        let inputs = self.scoped_inputs(values, requested.len())?;
+        let outputs = self.lock_execution()?.execute_host_graph(&inputs)?;
         if outputs.len() != requested.len() {
             return Err(EpError::KernelFailed(
                 "native graph output arity changed; preserve graph output slots during compilation"
@@ -164,6 +202,14 @@ mod tests {
         ) -> nxrt_ep_api::Result<Vec<Tensor>> {
             Ok(vec![self.0.pop_front().expect("test output")])
         }
+
+        fn execute_host_graph_into(
+            &mut self,
+            _: &[(&str, HostTensorRef<'_>)],
+            _: &mut [TensorMut<'_>],
+        ) -> nxrt_ep_api::Result<()> {
+            unreachable!("the fixture returns only kernel-owned outputs")
+        }
     }
 
     #[test]
@@ -177,6 +223,7 @@ mod tests {
             vec![],
             0,
             1,
+            TensorBodyOutputStorage::KernelOwned,
         )
         .unwrap();
         let execute = |requested| {

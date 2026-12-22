@@ -1930,9 +1930,9 @@ impl ExternalValue {
     }
 
     pub(super) fn writable_buffer(&self) -> Result<DeviceBuffer> {
-        // SAFETY: `prepare_external_bindings` obtains this pointer from a live
-        // `DeviceIoBinding` exclusively borrowed for the run. The binding owns
-        // the allocation, outlives this alias, and is not otherwise accessed
+        // SAFETY: the run keeps an exclusive output loan, either from a
+        // DeviceIoBinding or from a synchronous scoped Host tensor view.
+        // Its allocation outlives this alias and is not otherwise accessed
         // until execution returns.
         unsafe {
             DeviceBuffer::from_borrowed_mut_parts(

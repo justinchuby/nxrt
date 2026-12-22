@@ -963,23 +963,33 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
     }
     let weights = Arc::new(WeightStore::new());
     let ep = provider(weights.clone());
-    let rejection = match ep.get_tensor_body_kernel(TensorBodyRequest {
+    let nodes = [down, first, activation];
+    let input_ports = [down_weight, x, first_weight];
+    let output_ports = [y];
+    let request = |graph, output_storage| TensorBodyRequest {
         initializer_resolver: None,
         execution_resources: None,
-        output_storage: nxrt_ep_api::TensorBodyOutputStorage::CallerProvided,
+        output_storage,
         scope: GraphKernelScope::Unscoped,
-        graph: &graph,
-        nodes: &[down, first, activation],
-        inputs: &[down_weight, x, first_weight],
-        outputs: &[y],
-    }) {
-        Ok(_) => panic!("owned-output Executor must reject borrowed destination requirement"),
-        Err(error) => error.to_string(),
+        graph,
+        nodes: &nodes,
+        inputs: &input_ports,
+        outputs: &output_ports,
     };
-    assert!(
-        rejection.contains("cannot execute into caller-provided storage"),
-        "{rejection}"
-    );
+    let caller_provided = nxrt_ep_api::TensorBodyOutputStorage::CallerProvided;
+    let borrowed = ep
+        .get_tensor_body_kernel(request(&graph, caller_provided))
+        .unwrap();
+    assert!(!borrowed.has_kernel_sized_outputs());
+    let mut dynamic = graph.clone();
+    let symbol = dynamic.intern_symbol("runtime_rows");
+    dynamic
+        .value_mut(y)
+        .set_shape(vec![Dim::Symbolic(symbol), Dim::Static(2)]);
+    let Err(error) = ep.get_tensor_body_kernel(request(&dynamic, caller_provided)) else {
+        panic!("borrowed output compilation must decline an unbound extent");
+    };
+    assert!(error.to_string().contains("has no fixed Host shape"));
     // Reorder runtime slots independently from source node operands.
     let expert = ep
         .get_tensor_body_kernel(TensorBodyRequest {
@@ -1069,7 +1079,48 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
             actual.iter().map(|x| (-x).to_bits()).collect::<Vec<_>>(),
             expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
         );
+        let inputs = [
+            view(&down_tensor, &[2, 1]),
+            view(&input, &[2, 1]),
+            view(&first_tensor, &[3, 1]),
+        ];
+        let mut destination = [f32::NAN; 6];
+        let wrong_shape = TensorMut::new(
+            nxrt_ep_api::DevicePtrMut(destination.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[4],
+            &[1],
+            nxrt_ir::DeviceId::cpu(),
+        );
+        let error = borrowed.execute(&inputs, &mut [wrong_shape]).unwrap_err();
+        assert!(error.to_string().contains("matching declared"));
+        assert!(destination.iter().all(|value| value.is_nan()));
+        let output = TensorMut::new(
+            nxrt_ep_api::DevicePtrMut(destination.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[2, 2],
+            &[2, 1],
+            nxrt_ir::DeviceId::cpu(),
+        )
+        .with_byte_offset(size_of::<f32>());
+        borrowed.execute(&inputs, &mut [output]).unwrap();
+        assert!(destination[0].is_nan() && destination[5].is_nan());
+        assert_eq!(&destination[1..5], &actual);
     }
+    let kernel = borrowed
+        .as_ref()
+        .as_any()
+        .downcast_ref::<NativeGraphKernel<Executor>>()
+        .unwrap();
+    let executor = kernel.inspect_execution().unwrap();
+    assert!(!executor.buffers.contains_key(&y));
+    assert!(
+        executor
+            .scratch_external_bindings
+            .outputs
+            .values()
+            .all(|binding| binding.ptr == 0)
+    );
 }
 
 #[test]
@@ -1141,6 +1192,174 @@ fn tensor_body_compilation_rejects_invalid_regions_and_missing_compilers() {
         unsupported.contains("no compiler") && unsupported.contains("GraphKernelCompiler"),
         "{unsupported}"
     );
+}
+
+#[test]
+fn borrowed_tensor_body_declines_outputs_without_a_direct_write_contract() {
+    let cpu = provider(Arc::new(WeightStore::new()));
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let input = graph.create_named_value("input", DataType::Float32, static_shape([2]));
+    graph.add_input(input);
+    let constant = graph.create_named_value("constant", DataType::Float32, static_shape([2]));
+    graph.set_initializer(
+        constant,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![2],
+            [1f32, 2.].into_iter().flat_map(f32::to_le_bytes).collect(),
+        ))),
+    );
+    let sum = graph.create_named_value("sum", DataType::Float32, static_shape([2]));
+    let add = graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(input), Some(constant)],
+        vec![sum],
+    ));
+    graph.add_output(sum);
+    fn decline(
+        cpu: &CpuExecutionProvider,
+        graph: &Graph,
+        nodes: &[NodeId],
+        inputs: &[ValueId],
+        outputs: &[ValueId],
+    ) -> String {
+        let Err(error) = cpu.get_tensor_body_kernel(TensorBodyRequest {
+            initializer_resolver: None,
+            execution_resources: None,
+            output_storage: nxrt_ep_api::TensorBodyOutputStorage::CallerProvided,
+            scope: GraphKernelScope::Unscoped,
+            graph,
+            nodes,
+            inputs,
+            outputs,
+        }) else {
+            panic!("the body does not prove a direct write to every caller output");
+        };
+        error.to_string()
+    }
+    for forwarded in [input, constant] {
+        let error = decline(&cpu, &graph, &[add], &[input], &[forwarded, sum]);
+        assert!(error.contains("no producing node"), "{error}");
+    }
+
+    let mut empty = Graph::new();
+    empty.set_opset_import("", 29);
+    let x = empty.create_named_value("x", DataType::Float32, static_shape([0]));
+    let y = empty.create_named_value("y", DataType::Float32, static_shape([0]));
+    empty.add_input(x);
+    empty.add_output(y);
+    let neg = empty.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![y]));
+    let error = decline(&cpu, &empty, &[neg], &[x], &[y]);
+    assert!(error.contains("nonempty, addressable"), "{error}");
+
+    let (conditional, node) = if_graph();
+    let error = decline(
+        &cpu,
+        &conditional,
+        &[node],
+        &conditional.inputs()[1..],
+        conditional.outputs(),
+    );
+    assert!(
+        error.contains("not a straight-line tensor program"),
+        "{error}"
+    );
+}
+
+#[test]
+fn borrowed_tensor_body_materializes_views_and_refuses_overlapping_ports() {
+    let cpu = provider(Arc::new(WeightStore::new()));
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 3]));
+    let neg = graph.create_named_value("neg", DataType::Float32, static_shape([2, 3]));
+    let transposed =
+        graph.create_named_value("transposed", DataType::Float32, static_shape([3, 2]));
+    graph.add_input(x);
+    graph.set_outputs(vec![transposed, neg]);
+    let nodes = [
+        graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![neg])),
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Transpose",
+            vec![Some(neg)],
+            vec![transposed],
+        )),
+    ];
+    let kernel = cpu
+        .get_tensor_body_kernel(TensorBodyRequest {
+            initializer_resolver: None,
+            execution_resources: None,
+            output_storage: nxrt_ep_api::TensorBodyOutputStorage::CallerProvided,
+            scope: GraphKernelScope::Unscoped,
+            graph: &graph,
+            nodes: &nodes,
+            inputs: &[x],
+            outputs: &[transposed, neg],
+        })
+        .unwrap();
+    let output = |ptr: *mut f32, transposed| {
+        let (shape, strides) = if transposed {
+            (&[3, 2], &[2, 1])
+        } else {
+            (&[2, 3], &[3, 1])
+        };
+        TensorMut::new(
+            nxrt_ep_api::DevicePtrMut(ptr.cast()),
+            DataType::Float32,
+            shape,
+            strides,
+            nxrt_ir::DeviceId::cpu(),
+        )
+    };
+    let mut source = [1f32, 2., 3., 4., 5., 6., f32::NAN];
+    let input_ptr = source.as_mut_ptr();
+    let input = TensorView::new(
+        DevicePtr(input_ptr.cast()),
+        DataType::Float32,
+        &[2, 3],
+        &[3, 1],
+        nxrt_ir::DeviceId::cpu(),
+    );
+    let mut second = [f32::NAN; 6];
+    let error = kernel
+        .execute(
+            std::slice::from_ref(&input),
+            &mut [
+                output(input_ptr.wrapping_add(1), true),
+                output(second.as_mut_ptr(), false),
+            ],
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("overlaps input 'x'"));
+    assert_eq!(&source[..6], &[1., 2., 3., 4., 5., 6.]);
+    assert!(source[6].is_nan() && second.iter().all(|value| value.is_nan()));
+
+    let mut overlapping = [f32::NAN; 7];
+    let ptr = overlapping.as_mut_ptr();
+    let error = kernel
+        .execute(
+            std::slice::from_ref(&input),
+            &mut [output(ptr, true), output(ptr.wrapping_add(1), false)],
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("overlaps another output"));
+    assert!(overlapping.iter().all(|value| value.is_nan()));
+
+    let mut first = [f32::NAN; 6];
+    kernel
+        .execute(
+            &[input],
+            &mut [
+                output(first.as_mut_ptr(), true),
+                output(second.as_mut_ptr(), false),
+            ],
+        )
+        .unwrap();
+    assert_eq!(first, [-1., -4., -2., -5., -3., -6.]);
+    assert_eq!(second, [-1., -2., -3., -4., -5., -6.]);
 }
 
 #[test]

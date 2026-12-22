@@ -234,6 +234,12 @@ decode-pool default alone. Their unscoped kernels do not use that pool unless
 the caller explicitly enables it; Native kernels keep their existing worker
 policy even when both CPU variants are linked into one process.
 
+The in-process Host compiler can lend nonempty, fixed-width, statically shaped
+output buffers to a straight-line tensor body for one certified synchronous
+invocation. It checks the compiled output ports and rejects overlapping
+destinations before running the body. Empty, dynamic, forwarded, and
+control-flow outputs require kernel-owned storage.
+
 For example, implement this method on a concrete Rust EP to use the same
 pipeline as native CPU under both enabled levels.
 
