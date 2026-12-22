@@ -897,17 +897,31 @@ pub(super) fn plan_residency_with(
     nxrt_ep_api::plan_residency(inputs, policy, None)
 }
 
-fn fixed_host_child_compiler() -> ChildCompiler {
-    ChildCompiler::new(|request| {
-        Executor::build_fixed_host_graph(
+#[derive(Default)]
+pub(super) struct FixedHostGraphPolicy<'a> {
+    pub pass_context: Option<&'a nxrt_ir::graph_rewrite::PassContext>,
+    pub tensor_only_children: bool,
+}
+
+fn fixed_host_child_compiler(tensor_only_children: bool) -> ChildCompiler {
+    ChildCompiler::new(move |request| {
+        let child = Executor::build_fixed_host_graph(
             request.graph,
             request.weights,
             request.ep,
             request.execution_resources,
             Some(request.node_state_scope),
             &request.load_limits,
-            None,
-        )
+            FixedHostGraphPolicy {
+                tensor_only_children,
+                ..Default::default()
+            },
+        )?;
+        if tensor_only_children {
+            NativeGraphCompiler::validate_tensor_program(&child.graph, true)
+                .map_err(|reason| RuntimeError::UnsupportedModel { reason })?;
+        }
+        Ok(child)
     })
 }
 
@@ -1032,11 +1046,12 @@ impl Executor {
         execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
         node_state_scope: Option<Arc<NodeStateScope>>,
         limits: &nxrt_loader::OnnxLoadLimits,
-        pass_context: Option<&nxrt_ir::graph_rewrite::PassContext>,
+        policy: FixedHostGraphPolicy<'_>,
     ) -> Result<Self> {
         // The graph compiler supplies this same host leaf as the fallback context.
         validate_cpu_fallback(ep.as_ref())?;
         prepare_execution(&mut graph)?;
+        let pass_context = policy.pass_context;
         Self::build_selected(
             graph,
             weights,
@@ -1061,7 +1076,7 @@ impl Executor {
                 log_growing_symbols: false,
                 ordered_probe: false,
                 preserve_single_opset: false,
-                child_compiler: fixed_host_child_compiler(),
+                child_compiler: fixed_host_child_compiler(policy.tensor_only_children),
                 default_host_provider: None,
             },
             |request| {
@@ -3548,7 +3563,7 @@ fn fold_constant_weight_subgraphs(
         None,
         None,
         limits,
-        None,
+        FixedHostGraphPolicy::default(),
     ) else {
         return;
     };

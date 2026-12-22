@@ -769,7 +769,7 @@ impl ExecutionProvider for CpuExecutionProvider {
     }
 
     fn supports_overridable_initializer_inputs(&self) -> bool {
-        self.graph_compiler.is_none()
+        self.graph_compiler.is_none() || self.compile_host_regions
     }
 
     fn nested_graph_policy(&self) -> nxrt_ep_api::NestedGraphPolicy {
