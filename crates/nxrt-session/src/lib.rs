@@ -2239,8 +2239,13 @@ fn changed_provider_decline(
             .entry((index, std::ptr::from_ref(scope)))
             .or_insert_with(|| {
                 provider
-                    .claim_source_graph(scope, &initializers)
-                    .map(|nodes| nodes.into_iter().collect::<std::collections::HashSet<_>>())
+                    .claim_source_regions(scope, &initializers)
+                    .map(|regions| {
+                        regions
+                            .into_iter()
+                            .flat_map(|region| region.node_ids)
+                            .collect::<std::collections::HashSet<_>>()
+                    })
                     .map_err(|error| error.to_string())
             });
         match claimed {

@@ -209,6 +209,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
         crate::component::LinearWeights {
             weight: "token_embd.weight".into(),
             bias: None,
+            scale: None,
         }
     };
     let declared_input_vocab = index

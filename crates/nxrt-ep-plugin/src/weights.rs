@@ -154,6 +154,28 @@ impl WeightPlan {
             sealed: None,
         })
     }
+
+    pub(crate) fn bind_governed(self, provider: &EpHandle) -> Result<BoundWeights, String> {
+        if self.tensors.is_empty() {
+            return Ok(BoundWeights::default());
+        }
+        let parts: Vec<_> = self
+            .tensors
+            .iter()
+            .map(|(tensor, offset, _)| (*offset, tensor.data.as_slice()))
+            .collect();
+        let descriptors = self
+            .tensors
+            .iter()
+            .map(|(tensor, offset, strides)| WeightDescriptor {
+                dtype: tensor.dtype,
+                dims: tensor.dims.clone(),
+                strides: strides.clone(),
+                offset: *offset,
+            })
+            .collect();
+        BoundWeights::seal(provider, self.bytes, &parts, descriptors)
+    }
 }
 
 impl BoundWeights {
@@ -212,9 +234,18 @@ impl BoundWeights {
             }
             DeviceInitializerOwnership::Governed => {}
         }
+        Self::seal(provider, size, &parts, descriptors)
+    }
+
+    fn seal(
+        provider: &EpHandle,
+        size: usize,
+        parts: &[(usize, &[u8])],
+        descriptors: Vec<WeightDescriptor>,
+    ) -> Result<Self, String> {
         let (owner, device) = provider
             .with(|ep| {
-                ep.upload_sealed_constant_parts(size, ALIGNMENT, &parts)
+                ep.upload_sealed_constant_parts(size, ALIGNMENT, parts)
                     .map(|owner| (owner, ep.device_id()))
             })
             .map_err(|error| format!("upload {size}-byte governed initializer arena: {error}"))?;

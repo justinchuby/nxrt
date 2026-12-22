@@ -1,7 +1,7 @@
 //! NemoChonk source contract: wide residuals, grouped delta products, sparse MQA,
 //! and latent routed experts. The GGUF header declares per-layer topology.
 use super::BuildOptions;
-use super::dense::{bindings, optional_layer_integer, scalar};
+use super::dense::{bindings, optional_layer_integer, scalar, trim_padded_role_ranks};
 use super::modern_dense::{invalid, opt_bool, opt_f64, opt_usize, validate_common_header};
 use crate::Result;
 use crate::component::{LinearWeights, TensorBinding};
@@ -16,26 +16,6 @@ const P: &str = "nemochonk";
 
 fn field(key: &str) -> String {
     format!("{P}.{key}")
-}
-
-fn role_rank(key: &str) -> usize {
-    // The rank is a property of the tensor role, not the first non-singleton
-    // dimension. A one-row projection or one-expert bank retains that axis.
-    let mut tail = key.rsplit('.');
-    let extension = tail.next();
-    let role = tail.next().unwrap_or("");
-    if extension == Some("bias")
-        || role.ends_with("_norm")
-        || role.ends_with("_read")
-        || role.ends_with("_write")
-        || matches!(role, "ssm_a" | "enorm" | "hnorm")
-    {
-        1
-    } else if matches!(role, "ffn_up_exps" | "ffn_down_exps") {
-        3
-    } else {
-        2
-    }
 }
 
 fn required(t: &BTreeMap<String, TensorBinding>, key: &str) -> Result<String> {
@@ -55,6 +35,7 @@ fn linear(t: &BTreeMap<String, TensorBinding>, stem: &str) -> Result<LinearWeigh
     Ok(LinearWeights {
         weight,
         bias: t.contains_key(&bias).then_some(bias),
+        scale: None,
     })
 }
 
@@ -261,12 +242,7 @@ fn resolve_for_task(
         ));
     }
     let mut tensors = bindings(index);
-    for (name, tensor) in &mut tensors {
-        // GGUF exporters can pad outer dimensions without changing the model role.
-        while tensor.logical_shape.len() > role_rank(name) && tensor.logical_shape[0] == 1 {
-            tensor.logical_shape.remove(0);
-        }
-    }
+    trim_padded_role_ranks(&mut tensors);
     let embedding = required(&tensors, "token_embd.weight")?;
     let output = required(&tensors, "output.weight")?;
     let emb_dims = shape(&tensors, &embedding)?;

@@ -53,6 +53,7 @@ fn projection(roles: &BTreeMap<String, String>, original: &str) -> LinearWeights
             .strip_suffix(".weight")
             .and_then(|stem| roles.get(&format!("{stem}.bias")))
             .cloned(),
+        scale: None,
     }
 }
 fn source_tensors(
@@ -539,12 +540,13 @@ fn raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head() {
         assert_eq!(abi.inputs_embeds_input.as_deref(), Some("inputs_embeds"));
         assert!(abi.token_input.is_none());
         assert_eq!(abi.state_groups[0].update, None);
-        assert!(
-            abi.state_groups[0]
-                .ports
-                .iter()
-                .all(|port| port.initializer.is_none() && port.maximum_extent.is_none())
-        );
+        // Unbounded append KV still starts from an empty sequence-axis history.
+        assert!(abi.state_groups[0].ports.iter().all(|port| {
+            port.maximum_extent.is_none()
+                && port.initializer.as_ref().is_some_and(|init| {
+                    init.contract.shape[2] == nxrt_metadata::TensorDimension::Fixed(0)
+                })
+        }));
         let mut file = KeyedWeightFile::safetensors(&path);
         for (initializer, source) in &sources {
             // InputsEmbeds with an untied head does not consume the token table.

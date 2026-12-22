@@ -94,6 +94,9 @@ struct Port {
     layer: Option<usize>,
     batch_axis: Option<usize>,
     initial: Option<LiteralValue>,
+    /// Axis whose initial extent is zero, e.g. the append axis of a KV cache.
+    /// The literal initializer starts empty there whether or not it is bounded.
+    empty_axis: Option<usize>,
     growth: Option<(usize, NonZeroUsize, &'static str)>,
 }
 
@@ -227,7 +230,7 @@ impl GraphBuilder {
             };
             let initializer = port.initial.clone().map(|value| {
                 let mut initial = contract.clone();
-                if let Some((axis, _, _)) = port.growth {
+                if let Some(axis) = port.growth.map(|(axis, _, _)| axis).or(port.empty_axis) {
                     initial.shape[axis] = TensorDimension::Fixed(0);
                 }
                 DecoderStateInitializer {
@@ -465,12 +468,48 @@ pub struct KvCache {
     capacity: NonZeroUsize,
 }
 
-/// Read-only encoder keys and values. The same bank can be read by several
+/// Read-only attention keys and values. The same bank can be read by several
 /// consumers without declaring a feedback port or inventing an update.
 #[derive(Clone, Debug)]
 pub struct KvBank {
     key: Value,
     value: Value,
+}
+
+impl KvBank {
+    pub(crate) fn operands(&self) -> [&Value; 2] {
+        [&self.key, &self.value]
+    }
+}
+
+/// The real present outputs of a declared cache's causal Attention.
+/// Same-call readers can use the full bank; only local feedback is trimmed.
+pub(crate) struct PendingCausalKv {
+    past: KvCache,
+    present: KvBank,
+    retention: Option<SlidingWindowMask>,
+}
+
+impl PendingCausalKv {
+    pub(crate) fn bank(&self) -> &KvBank {
+        &self.present
+    }
+
+    pub(crate) fn finish(self, op: &mut OpBuilder<'_>) -> Result<KvCache> {
+        op.builder.check_write(&self.past.edge)?;
+        let KvBank { key, value } = self.present;
+        let present = match self.retention {
+            Some(window) => [
+                window.retain_cache(op, &key)?,
+                window.retain_cache(op, &value)?,
+            ],
+            None => [key, value],
+        };
+        Ok(KvCache {
+            edge: self.past.edge.successor(present),
+            ..self.past
+        })
+    }
 }
 
 impl KvCache {
@@ -623,8 +662,10 @@ impl GraphBuilder {
             role: (!matches!(update, KvUpdate::Local { roles: false })).then_some(role),
             layer: Some(layer),
             batch_axis: Some(0),
-            initial: (update != KvUpdate::UnboundedAppend)
-                .then_some(LiteralValue::Scalar(ScalarValue::Float(0.))),
+            // Every append history starts empty along its sequence axis; a
+            // missing bound changes recurrence, not the initial value.
+            initial: Some(LiteralValue::Scalar(ScalarValue::Float(0.))),
+            empty_axis: append.then_some(2),
             growth: bounded.then_some((2, spec.capacity, maximum_name)),
         };
         let mut declaration = group(
@@ -761,6 +802,20 @@ impl OpBuilder<'_> {
         scores: bool,
         window: Option<&SlidingWindowMask>,
     ) -> Result<(Value, KvCache, Option<Value>)> {
+        let (context, pending, scores) =
+            self.kv_causal_attention_pending(past, qkv, mask, attributes, scores, window)?;
+        Ok((context, pending.finish(self)?, scores))
+    }
+
+    pub(crate) fn kv_causal_attention_pending(
+        &mut self,
+        past: &KvCache,
+        qkv: [&Value; 3],
+        mask: Option<&Value>,
+        attributes: &[(&str, Attribute)],
+        scores: bool,
+        window: Option<&SlidingWindowMask>,
+    ) -> Result<(Value, PendingCausalKv, Option<Value>)> {
         self.builder.check_write(&past.edge)?;
         let retention = match past.update {
             KvUpdate::Append | KvUpdate::UnboundedAppend => None,
@@ -782,18 +837,12 @@ impl OpBuilder<'_> {
         let [key, value] = past.operands();
         let (context, [key, value], scores) =
             self.attention_with_past(qkv, [key, value], mask, attributes, scores)?;
-        let present = match retention {
-            Some(window) => [
-                window.retain_cache(self, &key)?,
-                window.retain_cache(self, &value)?,
-            ],
-            None => [key, value],
-        };
         Ok((
             context,
-            KvCache {
-                edge: past.edge.successor(present),
-                ..past.clone()
+            PendingCausalKv {
+                past: past.clone(),
+                present: KvBank { key, value },
+                retention: retention.cloned(),
             },
             scores,
         ))

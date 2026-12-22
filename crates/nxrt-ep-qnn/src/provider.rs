@@ -574,11 +574,11 @@ impl ExecutionProvider for QnnExecutionProvider {
             .map_or_else(|| Ok(Vec::new()), |ep| ep.claim_graph(graph))
     }
 
-    fn claim_source_graph(
+    fn claim_source_regions(
         &self,
         graph: &Graph,
         initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
-    ) -> nxrt_ep_api::Result<Vec<NodeId>> {
+    ) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::SourceRegionClaim>> {
         let shared = self
             .identity
             .get_or_init_context()
@@ -589,7 +589,11 @@ impl ExecutionProvider for QnnExecutionProvider {
             .map_err(|error| EpError::KernelFailed(error.to_string()))?;
         Ok(partitions
             .into_iter()
-            .flat_map(|partition| partition.node_ids)
+            .map(|partition| nxrt_ep_api::SourceRegionClaim {
+                node_ids: partition.node_ids,
+                input_values: partition.input_values,
+                output_values: partition.output_values,
+            })
             .collect())
     }
 

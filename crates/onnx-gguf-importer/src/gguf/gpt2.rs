@@ -184,6 +184,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
         bias: tensors
             .contains_key("output.bias")
             .then(|| "output.bias".into()),
+        scale: None,
     };
     dense::resolve(
         DenseDefinition {
