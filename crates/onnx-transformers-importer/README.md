@@ -7,7 +7,7 @@ Build a portable ONNX opset-29 decoder from a **local** Transformers
 `GPTNeoXForCausalLM` (including Pythia),
 `GraniteForCausalLM`, `LlamaForCausalLM`,
 `MistralForCausalLM`, `MixtralForCausalLM`, `MptForCausalLM`, `NemotronForCausalLM`,
-`OlmoForCausalLM`, `Olmo2ForCausalLM`, `Olmo3ForCausalLM`, `OPTForCausalLM`,
+`OlmoForCausalLM`, `Olmo2ForCausalLM`, `Olmo3ForCausalLM`, `OlmoeForCausalLM`, `OPTForCausalLM`,
 `PhiForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
 `Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`, `SmolLM3ForCausalLM`,
 `StableLmForCausalLM`, or `Starcoder2ForCausalLM`
@@ -93,6 +93,9 @@ these byte ranges intact and exports top-k routing with standard ONNX. The
 legacy per-expert layout and auxiliary router-logit outputs are not admitted.
 Qwen3 MoE can mix routed and dense layers and honor `norm_topk_prob`; its
 attention window is global, as in the pinned Transformers profile.
+OLMoE uses the same grouped expert banks and its declared `norm_topk_prob`.
+It normalizes the full Q/K projections before optional Q/K/V clipping and
+RoPE. Legacy OLMoE per-expert checkpoints are not admitted.
 OLMo 2 normalizes each whole Q/K projection before splitting heads, and applies
 RMSNorm to both branch outputs before adding their residuals.
 OLMo 3 retains those norms and mixes sliding and full attention. Its full

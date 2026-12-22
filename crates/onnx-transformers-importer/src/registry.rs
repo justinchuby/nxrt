@@ -1,6 +1,6 @@
 use crate::config::{
-    AffineEpsilon, AttentionBias, ExpertPolicy, FeedForwardPolicy, MlpBias, Normalization, QkNorm,
-    ResidualPolicy, RopeLayers, RopePolicy, ScorePolicy, WindowPolicy,
+    AffineEpsilon, AttentionBias, ClipQkv, ExpertPolicy, FeedForwardPolicy, MlpBias, Normalization,
+    QkNorm, ResidualPolicy, RopeLayers, RopePolicy, ScorePolicy, WindowPolicy,
 };
 use crate::encoder::{EncoderTask, PreparedEncoder, bert, distilbert, roberta};
 use crate::{
@@ -29,7 +29,7 @@ pub(crate) struct ModelProfile {
     pub default_kv_heads: Option<usize>,
     pub default_head_dim: Option<usize>,
     pub require_head_dim: bool,
-    pub clip_qkv: bool,
+    pub clip_qkv: ClipQkv,
     pub granite_gains: bool,
     pub default_logit_scale: Option<f32>,
     pub storage_embedding_scale: bool,
@@ -68,7 +68,7 @@ impl ModelProfile {
             default_kv_heads: None,
             default_head_dim: None,
             require_head_dim: false,
-            clip_qkv: false,
+            clip_qkv: ClipQkv::Forbidden,
             granite_gains: false,
             default_logit_scale: None,
             storage_embedding_scale: false,
@@ -220,7 +220,7 @@ static BUILT_INS: &[ModelProfile] = &[
     ModelProfile {
         attention_bias: AttentionBias::DeclaredAll,
         normalization: Normalization::PreLayerWithoutAffine,
-        clip_qkv: true,
+        clip_qkv: ClipQkv::BeforeNorm,
         ..ModelProfile::dense("olmo", "OlmoForCausalLM")
     },
     ModelProfile {
@@ -243,6 +243,13 @@ static BUILT_INS: &[ModelProfile] = &[
             full_yarn: true,
         },
         ..ModelProfile::dense("olmo3", "Olmo3ForCausalLM")
+    },
+    ModelProfile {
+        attention_bias: AttentionBias::DeclaredAll,
+        qk_norm: QkNorm::FullProjection,
+        experts: ExpertPolicy::Olmoe,
+        clip_qkv: ClipQkv::AfterNorm,
+        ..ModelProfile::dense("olmoe", "OlmoeForCausalLM")
     },
     ModelProfile {
         attention_bias: AttentionBias::RequiredAll,

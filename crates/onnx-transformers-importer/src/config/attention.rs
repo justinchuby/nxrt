@@ -22,6 +22,12 @@ pub(crate) enum QkNorm {
     FullProjection,
     PerHeadLayer,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClipQkv {
+    Forbidden,
+    BeforeNorm,
+    AfterNorm,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum WindowPolicy {

@@ -67,6 +67,7 @@ pub struct Fixture {
     /// Actual normalization without original affine source roles.
     pub non_affine_norm: bool,
     pub qkv_clip: Option<f32>,
+    pub qkv_clip_after_qk_norm: bool,
     /// Mathematical wrong-order control only; original callers keep false.
     pub qkv_clip_after_rotary_control: bool,
     pub skip_normalization_control: bool,
@@ -126,6 +127,7 @@ impl Fixture {
             layer_norm: false,
             non_affine_norm: false,
             qkv_clip: None,
+            qkv_clip_after_qk_norm: false,
             qkv_clip_after_rotary_control: false,
             skip_normalization_control: false,
             missing_ffn_residual_control: false,
@@ -366,7 +368,7 @@ impl Fixture {
                 let mut v = self.linear(&normalized, &format!("{stem}.attn_v.weight"), kh * d);
                 if let Some(limit) = self
                     .qkv_clip
-                    .filter(|_| !self.qkv_clip_after_rotary_control)
+                    .filter(|_| !self.qkv_clip_after_rotary_control && !self.qkv_clip_after_qk_norm)
                 {
                     for values in [&mut q, &mut k, &mut v] {
                         for value in values {
@@ -437,6 +439,15 @@ impl Fixture {
                             for (x, scale) in head.iter_mut().zip(scale) {
                                 *x = (*x - mean) / (variance + 0.00001).sqrt() * scale;
                             }
+                        }
+                    }
+                }
+                if let Some(limit) = self.qkv_clip.filter(|_| {
+                    self.qkv_clip_after_qk_norm && !self.qkv_clip_after_rotary_control
+                }) {
+                    for values in [&mut q, &mut k, &mut v] {
+                        for value in values {
+                            *value = value.clamp(-limit, limit);
                         }
                     }
                 }

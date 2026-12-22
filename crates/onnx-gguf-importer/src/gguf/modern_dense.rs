@@ -1624,6 +1624,7 @@ pub(super) fn resolve(
             },
         });
         extensions.push(LayerAttentionExtensions {
+            qkv_clip_after_qk_norm: false,
             rotary: layer_rotary,
             temp_tuning: if is_nope { temp_tuning } else { None },
             post_rotary_qk_norm_epsilon: None,

@@ -688,6 +688,8 @@ fn definition(
                     scale,
                     use_model_factors: false,
                 }
+            } else if geometry.qkv_clip_after_qk_norm {
+                LayerRotary::Default
             } else {
                 return None;
             };
@@ -695,6 +697,7 @@ fn definition(
                 i,
                 LayerAttentionExtensions {
                     rotary,
+                    qkv_clip_after_qk_norm: geometry.qkv_clip_after_qk_norm,
                     ..LayerAttentionExtensions::default()
                 },
             ))

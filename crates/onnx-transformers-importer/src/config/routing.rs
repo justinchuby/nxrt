@@ -7,6 +7,7 @@ pub(crate) enum ExpertPolicy {
     None,
     Mixtral,
     Qwen,
+    Olmoe,
 }
 
 #[derive(Clone, Copy)]
@@ -57,6 +58,30 @@ impl Config {
                         self.norm_topk_prob.unwrap_or(false),
                         self.decoder_sparse_step.unwrap_or(1),
                         self.mlp_only_layers.as_deref().unwrap_or(&[]),
+                    )
+                }
+                ExpertPolicy::Olmoe => {
+                    ensure!(
+                        self.moe_intermediate_size.is_none()
+                            && self.decoder_sparse_step.is_none()
+                            && self.mlp_only_layers.is_none()
+                            && self.router_jitter_noise.is_none(),
+                        "OLMoE routes every layer at its intermediate_size; remove fields from other expert layouts"
+                    );
+                    ensure!(
+                        self.num_experts
+                            .zip(self.num_local_experts)
+                            .is_none_or(|(a, b)| a == b),
+                        "OLMoE num_experts disagrees with num_local_experts; restore the original grouped expert count"
+                    );
+                    (
+                        "num_experts",
+                        self.num_experts.or(self.num_local_experts).unwrap_or(64),
+                        self.num_experts_per_tok.unwrap_or(8),
+                        self.intermediate_size,
+                        self.norm_topk_prob.unwrap_or(false),
+                        1,
+                        &[][..],
                     )
                 }
                 ExpertPolicy::None => {

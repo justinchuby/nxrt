@@ -11,7 +11,9 @@ use nxrt_mobius::models::dense::{RotaryFactors, RotaryLayout};
 use rotary::{RopeConfig, RopeParameters};
 use serde::{Deserialize, Deserializer, de::IgnoredAny};
 
-pub(crate) use attention::{AttentionBias, QkNorm, ScoreGeometry, ScorePolicy, WindowPolicy};
+pub(crate) use attention::{
+    AttentionBias, ClipQkv, QkNorm, ScoreGeometry, ScorePolicy, WindowPolicy,
+};
 pub(crate) use normalization::{AffineEpsilon, Gains, Normalization};
 pub(crate) use rotary::{RopeLayers, RopePolicy};
 pub(crate) use routing::{ExpertPolicy, Experts};
@@ -140,6 +142,7 @@ pub(crate) struct Geometry {
     pub normalization: Normalization,
     pub epsilon: f32,
     pub qkv_clip: Option<f32>,
+    pub qkv_clip_after_qk_norm: bool,
     pub parallel_residual: bool,
     pub mlp_bias: bool,
     pub feed_forward: FeedForwardPolicy,
@@ -380,8 +383,8 @@ impl Config {
         );
         if let Some(limit) = self.clip_qkv {
             ensure!(
-                profile.clip_qkv && limit.is_finite() && limit >= 0.,
-                "clip_qkv={limit} is supported only for OLMo with a finite, nonnegative bound; restore the original attention config"
+                profile.clip_qkv != ClipQkv::Forbidden && limit.is_finite() && limit >= 0.,
+                "clip_qkv={limit} requires a supported finite, nonnegative bound for {class}; restore the original attention config"
             );
         }
         for (field, value) in [
@@ -458,6 +461,8 @@ impl Config {
             normalization: profile.normalization,
             epsilon: self.epsilon(profile)?,
             qkv_clip: self.clip_qkv,
+            qkv_clip_after_qk_norm: self.clip_qkv.is_some()
+                && profile.clip_qkv == ClipQkv::AfterNorm,
             parallel_residual,
             mlp_bias,
             feed_forward: profile.feed_forward,

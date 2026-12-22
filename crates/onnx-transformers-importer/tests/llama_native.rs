@@ -57,6 +57,9 @@ mod mpt;
 #[path = "support/arcee_native.rs"]
 mod arcee;
 
+#[path = "support/olmoe_native.rs"]
+mod olmoe;
+
 mod oracle {
     #![allow(
         dead_code,
@@ -494,6 +497,21 @@ mod oracle {
                 .retain(|(name, ..)| *name != gate && *name != up);
         }
         fixture
+    }
+
+    pub fn olmoe(renormalize: bool) -> Fixture {
+        let mut f = super::fixture();
+        f.rotary_split_half = true;
+        f.full_qk_norm = true;
+        f.qkv_clip = Some(0.35);
+        f.qkv_clip_after_qk_norm = true;
+        for layer in 0..super::LAYERS {
+            let q_width = f.hidden;
+            let k_width = f.kv_heads * f.head_dims[layer];
+            f.add(format!("blk.{layer}.attn_q_norm.weight"), &[q_width], true);
+            f.add(format!("blk.{layer}.attn_k_norm.weight"), &[k_width], true);
+        }
+        grouped_experts(f, &[0, 1], 13, renormalize)
     }
 
     pub fn olmo2() -> Fixture {

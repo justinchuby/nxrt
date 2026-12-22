@@ -217,6 +217,8 @@ pub struct AttentionTempTuning {
 }
 #[derive(Clone, Debug, Default)]
 pub struct LayerAttentionExtensions {
+    /// Apply a declared projection clip after Q/K normalization and before rotary.
+    pub qkv_clip_after_qk_norm: bool,
     pub rotary: LayerRotary,
     pub temp_tuning: Option<AttentionTempTuning>,
     pub post_rotary_qk_norm_epsilon: Option<f32>,
@@ -3034,6 +3036,7 @@ enum ResolvedCausalMask {
 #[derive(Clone)]
 struct CausalBlock {
     qkv_clip: Option<f32>,
+    qkv_clip_after_qk_norm: bool,
     mask: ResolvedCausalMask,
     attention_norm: Option<NormalizationModule>,
     attention_sub_norm: Option<NormalizationModule>,
@@ -3075,19 +3078,26 @@ impl CausalBlock {
             })?;
             let (mut query, mut key, mut value) =
                 (projected.query, projected.key, projected.value);
-            if let Some(limit) = self.qkv_clip {
-                for tensor in [&mut query, &mut key, &mut value] {
+            let clip = |op: &mut OpBuilder<'_>, limit: f32, values: [&mut Value; 3]| -> Result<()> {
+                for tensor in values {
                     *tensor = op.onnx(
                         "Clip",
                         &[Input::Value(tensor), Input::F32(-limit), Input::F32(limit)],
                         &[],
                     )?;
                 }
+                Ok(())
+            };
+            if let Some(limit) = self.qkv_clip.filter(|_| !self.qkv_clip_after_qk_norm) {
+                clip(op, limit, [&mut query, &mut key, &mut value])?;
             }
             if let Some(norm) = &self.query_key_normalizer {
                 (query, key) = op.with_scope("qk_norm", |op| {
                     norm.forward(op, query, key, self.query_heads, self.kv_heads, self.width)
                 })?;
+            }
+            if let Some(limit) = self.qkv_clip.filter(|_| self.qkv_clip_after_qk_norm) {
+                clip(op, limit, [&mut query, &mut key, &mut value])?;
             }
             if let Some(rotary) = rotary {
                 (query, key) = op.with_scope("rotary_emb", |op| {
@@ -3797,6 +3807,7 @@ impl DenseDecoder {
                     cache_layers.push(ordinal);
                     AttentionModule::Causal(Box::new(CausalBlock {
                         qkv_clip: weights.qkv_clip,
+                        qkv_clip_after_qk_norm: causal.extensions.qkv_clip_after_qk_norm,
                         mask: match &weights.mask {
                             CausalMaskPolicy::AppendOrder { window } => {
                                 ResolvedCausalMask::AppendOrder {
