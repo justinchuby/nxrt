@@ -37,6 +37,7 @@ use super::*;
 struct AcceleratorEp {
     inner: CpuExecutionProvider,
     allowed: Vec<&'static str>,
+    must_not_probe: Vec<&'static str>,
     claim_only: Vec<&'static str>,
     device_sized: Vec<&'static str>,
     unavailable_kernel: bool,
@@ -50,6 +51,7 @@ impl AcceleratorEp {
         Self {
             inner,
             allowed,
+            must_not_probe: Vec::new(),
             claim_only: Vec::new(),
             device_sized: Vec::new(),
             unavailable_kernel: false,
@@ -96,6 +98,11 @@ impl ExecutionProvider for AcceleratorEp {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
+        assert!(
+            !self.must_not_probe.contains(&op.op_type.as_str()),
+            "lower-priority provider was asked about already selected {}",
+            op.op_type,
+        );
         if self.claim_only.contains(&op.op_type.as_str())
             || self.device_sized.contains(&op.op_type.as_str())
         {
@@ -716,6 +723,61 @@ fn partition_assembly_keeps_assignments_without_leaf_admission() {
     assert_eq!(plan.partitions[1].inputs, [boundary]);
     assert_eq!(plan.transfers.len(), 1);
     assert_eq!(plan.transfers[0].value, boundary);
+}
+
+#[test]
+fn priority_placement_does_not_probe_fallback_for_covered_nodes() {
+    let graph = build_chain(&["Relu", "Abs", "Neg"]);
+    let mut fallback = AcceleratorEp::new(vec!["Relu", "Abs", "Neg"]);
+    fallback.must_not_probe = vec!["Relu", "Abs"];
+    let providers = vec![
+        accel_slot(0, vec!["Relu", "Abs"]),
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: Arc::new(fallback),
+        },
+    ];
+    let PlacementDecision::Heterogeneous(plan) =
+        classify_placement(&graph, &providers, &OnnxLoadLimits::default()).unwrap()
+    else {
+        panic!("expected the uncovered Neg to be assigned to the fallback");
+    };
+    let nodes = graph.topological_order().unwrap();
+    assert_eq!(plan.partitions[0].nodes, nodes[..2]);
+    assert_eq!(plan.partitions[0].ep, EpId(0));
+    assert_eq!(plan.partitions[1].nodes, nodes[2..]);
+    assert_eq!(plan.partitions[1].ep, EpId(1));
+}
+
+#[test]
+fn selected_regions_must_cover_each_source_node_once() {
+    let graph = build_chain(&["Relu", "Abs"]);
+    let nodes = graph.topological_order().unwrap();
+    let first_output = graph.node(nodes[0]).output_values().next().unwrap();
+    let first = Partition {
+        ep: EpId(0),
+        device: DeviceId::cpu(),
+        nodes: vec![nodes[0]],
+        inputs: graph.inputs().to_vec(),
+        outputs: vec![first_output],
+    };
+    let second = Partition {
+        nodes: vec![nodes[1]],
+        inputs: vec![first_output],
+        outputs: graph.outputs().to_vec(),
+        ..first.clone()
+    };
+
+    let plan = plan_selected_regions(graph.clone(), false, vec![first.clone(), second]).unwrap();
+    assert_eq!(plan.partitions.len(), 2, "do not re-group selected regions");
+    let incomplete = plan_selected_regions(graph.clone(), false, vec![first.clone()]).unwrap_err();
+    assert!(incomplete.to_string().contains("no selected region covers"));
+    let conflicting = Partition {
+        ep: EpId(1),
+        ..first.clone()
+    };
+    let overlap = plan_selected_regions(graph, false, vec![first, conflicting]).unwrap_err();
+    assert!(overlap.to_string().contains("more than once"));
 }
 
 #[test]
@@ -2644,23 +2706,34 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
 }
 
 #[test]
-fn extracted_partitions_keep_model_metadata() {
-    let mut graph = Graph::new();
-    let x = graph.create_named_value("x", DataType::Float32, nxrt_ir::static_shape([2]));
-    let y = graph.create_named_value("y", DataType::Float32, nxrt_ir::static_shape([2]));
-    graph.add_input(x);
-    graph.add_output(y);
-    let node = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
+fn extracted_partitions_keep_port_order_and_model_metadata() {
+    let mut graph = build_chain(&["Relu"]);
+    let x = graph.outputs()[0];
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([4]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+    graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(x)], vec![y]));
+    graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(y)], vec![z]));
+    graph.set_outputs(vec![z, y]);
     nxrt_ir::packed_arithmetic::ArithmeticPreference::Q8.stamp_model_metadata(&mut graph);
-    let extraction = extract_subgraph(
-        &graph,
-        &Partition {
-            ep: EpId(0),
-            device: DeviceId::cpu(),
-            nodes: vec![node],
-            inputs: vec![x],
-            outputs: vec![y],
-        },
+    let providers = vec![accel_slot(0, vec!["Abs", "Neg"]), cpu_slot(1)];
+    let placement = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
+    let partition = placement
+        .partitions
+        .iter()
+        .find(|partition| partition.ep == EpId(0))
+        .unwrap();
+    assert_eq!(partition.outputs, [y, z]);
+    let extraction = extract_subgraph(&graph, partition);
+    assert_eq!(extraction.output_values, [y, z]);
+    let extracted = &extraction.graph;
+    let output_names: Vec<_> = extracted
+        .outputs()
+        .iter()
+        .map(|&id| extracted.value(id).name.as_deref().unwrap())
+        .collect();
+    assert_eq!(
+        output_names,
+        [subgraph_value_name(y), subgraph_value_name(z)]
     );
     assert_eq!(
         nxrt_ir::packed_arithmetic::ArithmeticPreference::from_model_metadata(

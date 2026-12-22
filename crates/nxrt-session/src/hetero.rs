@@ -362,16 +362,55 @@ pub(crate) fn plan_assigned(
     for slot in providers {
         partitions.extend(provider_partitions(graph, &cache, slot, &node_placement));
     }
+    plan_selected_regions(planned_graph, legalized, partitions)
+}
 
-    // Map every produced value to its producing partition (pre-ordering ids are
-    // fine; the map is rebuilt against the final order below).
+/// Finalize a cover of regions whose provider and ordered ports have already
+/// been resolved by the caller. Validate ownership and schedulability without
+/// changing any selected region's membership or ports.
+fn plan_selected_regions(
+    planned_graph: Graph,
+    legalized: bool,
+    partitions: Vec<Partition>,
+) -> Result<HeterogeneousPlan> {
+    let graph = &planned_graph;
+    let mut node_placement = HashMap::with_capacity(graph.num_nodes());
     let mut value_to_partition = HashMap::new();
     for (index, part) in partitions.iter().enumerate() {
-        for &node in &part.nodes {
-            for out in graph.node(node).output_values() {
+        if part.nodes.is_empty() {
+            return Err(SessionError::Internal(format!(
+                "selected region #{index} on EpId({}) has no source nodes; select a nonempty region",
+                part.ep.0,
+            )));
+        }
+        for &id in &part.nodes {
+            let node = graph.try_node(id).ok_or_else(|| {
+                SessionError::Internal(format!(
+                    "selected region #{index} on EpId({}) names absent source node #{}; select regions on the current graph",
+                    part.ep.0, id.0,
+                ))
+            })?;
+            if let Some(previous) = node_placement.insert(id, part.ep) {
+                return Err(SessionError::Internal(format!(
+                    "selected regions assign source node #{} '{}' more than once (EpId({}) and EpId({})); select disjoint regions",
+                    id.0, node.name, previous.0, part.ep.0,
+                )));
+            }
+            for out in node.output_values() {
                 value_to_partition.insert(out, index);
             }
         }
+    }
+    if node_placement.len() != graph.num_nodes()
+        && let Some((id, node)) = graph
+            .nodes()
+            .iter()
+            .find(|(id, _)| !node_placement.contains_key(id))
+    {
+        return Err(SessionError::Internal(format!(
+            "no selected region covers source node #{} '{}' ({}); select a complete cover before compiling regions",
+            id.0, node.name, node.op_type,
+        )));
     }
 
     let partitions = order_partitions(graph, partitions, &value_to_partition)?;
@@ -592,16 +631,15 @@ pub fn guard_heterogeneous_fallback(
     }
 }
 
-/// Deterministic per-value name used to feed subgraph inputs by name.
+/// Deterministic per-value name used to bind subgraph ports by name.
 fn subgraph_value_name(value: ValueId) -> String {
     format!("hetero_v{}", value.0)
 }
 
 /// Extract one partition as a standalone runnable subgraph.
 ///
-/// Returns the subgraph, the ordered `(parent value, feed name)` pairs for
-/// runtime inputs (boundary inputs that are not initializers), and the ordered
-/// parent output values matching the subgraph's output order.
+/// The executor uses compact local IDs. The input and output mappings remain
+/// in source port order.
 struct SubgraphExtraction {
     graph: Graph,
     input_feeds: Vec<(ValueId, String)>,
@@ -629,8 +667,6 @@ fn extract_subgraph(parent: &Graph, partition: &Partition) -> SubgraphExtraction
             child
         };
 
-    // Boundary inputs: initializers are re-attached, everything else becomes a
-    // named graph input fed from the host value map.
     let mut input_feeds = Vec::new();
     for &v in &partition.inputs {
         let child = get_or_create(&mut sub, &mut remap, v);
@@ -642,7 +678,6 @@ fn extract_subgraph(parent: &Graph, partition: &Partition) -> SubgraphExtraction
         }
     }
 
-    // Recreate each member node with remapped edges, preserving op identity.
     for &node_id in &partition.nodes {
         let node = parent.node(node_id);
         let inputs = node
@@ -665,10 +700,7 @@ fn extract_subgraph(parent: &Graph, partition: &Partition) -> SubgraphExtraction
         sub.insert_node(new_node);
     }
 
-    // Partition outputs become graph outputs, in a deterministic order.
-    let mut output_values = partition.outputs.clone();
-    output_values.sort_unstable_by_key(|v| v.0);
-    for &v in &output_values {
+    for &v in &partition.outputs {
         let child = get_or_create(&mut sub, &mut remap, v);
         sub.add_output(child);
     }
@@ -676,7 +708,7 @@ fn extract_subgraph(parent: &Graph, partition: &Partition) -> SubgraphExtraction
     SubgraphExtraction {
         graph: sub,
         input_feeds,
-        output_values,
+        output_values: partition.outputs.clone(),
     }
 }
 
