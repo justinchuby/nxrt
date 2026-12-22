@@ -48,6 +48,37 @@ pub struct PairedRecurrentRouteV1 {
     pub history: usize,
 }
 
+/// Fixed optional certificate for the enclosing four-egress grouped recording.
+/// Only the exact recorded paired entry plus the surrounding FFN can issue it.
+#[doc(hidden)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecurrentFfnRouteV1 {
+    pub paired: PairedRecurrentRouteV1,
+    pub ffn_width: usize,
+}
+
+impl RecurrentFfnRouteV1 {
+    pub const ROUTED: usize = 8;
+    pub const PAIRED_ENTRY: usize = 1;
+    pub const LOAN_OFFSET: usize = 2;
+
+    pub fn routed_widths(self) -> Option<[usize; Self::ROUTED]> {
+        let h = self.paired.hidden;
+        let f = self.ffn_width;
+        (self.paired.workspace(1).is_some() && f > 0 && f.is_multiple_of(32))
+            .then_some([h, h, h, h, f, f, f, h])
+    }
+
+    pub fn ordinary_slot(slot: usize) -> usize {
+        if slot < Self::LOAN_OFFSET {
+            slot
+        } else {
+            slot + PairedRecurrentRouteV1::RANGES
+        }
+    }
+}
+
 impl PairedRecurrentRouteV1 {
     pub const RANGES: usize = 8;
     pub const ALIGNMENT: usize = 64;
@@ -224,6 +255,11 @@ pub const OWNED_I64_SHAPE_ELEMENT_LIMIT: usize = 5;
 pub trait DeviceRecordingKernel {
     #[doc(hidden)]
     fn paired_recurrent_route(&self) -> Option<PairedRecurrentRouteV1> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn recurrent_ffn_route(&self) -> Option<RecurrentFfnRouteV1> {
         None
     }
 
