@@ -6,12 +6,10 @@
 //! module lifts that restriction for the *planning* layer: given an ordered set
 //! of providers (front = highest priority), it
 //!
-//! 1. **places** every node on the highest-priority provider whose capability
-//!    oracle ([`ExecutionProvider::supports_op`], the same contract the
-//!    GraphView lens / `query_capabilities` projection landed in #76 uses),
-//! 2. **partitions** the placed nodes into deterministic, **convex** claims by
-//!    reusing [`OrtGraphView::partition_selected_nodes`] without re-probing
-//!    provider capability, and
+//! 1. **offers** deterministic, convex regions for the nodes that each provider
+//!    can execute, using a compatibility adapter for leaf-only providers,
+//! 2. **selects** the offers whole in provider priority order, without
+//!    re-probing covered nodes or regrouping selected offers, and
 //! 3. **plans the cross-provider transfers** (H2D / D2H / D2D) that must be
 //!    inserted at partition boundaries, deduplicated so a value that fans out to
 //!    several consumers on the same destination device is transferred once.
@@ -39,16 +37,17 @@
 //! copies fail closed before execution.
 
 use nxrt_loader::OnnxLoadLimits;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use nxrt_ep_api::abi::OrtGraphView;
+use nxrt_ep_api::abi::{NativeLeafRegionOffers, OrtGraphView};
 use nxrt_ep_api::{
-    DeviceBuffer, DeviceId, DeviceType, EpId, ExecutionProvider,
+    DeviceBuffer, DeviceId, DeviceType, EpId, ExecutionProvider, SourceRegionClaim,
     executor_artifacts::ExecutorKernelScope,
 };
 pub use nxrt_executor::ProviderPlacement;
-use nxrt_executor::{assign_nodes, legalize_for_placement};
+use nxrt_executor::legalize_for_placement;
 #[cfg(test)]
 use nxrt_executor::{contains_model_function_calls, expand_model_function_nodes};
 use nxrt_ir::{
@@ -125,10 +124,6 @@ pub struct HeterogeneousPlan {
     pub legalized_graph: Option<Arc<Graph>>,
 }
 
-fn provider_by_id(providers: &[ProviderPlacement], ep: EpId) -> Option<&ProviderPlacement> {
-    providers.iter().find(|slot| slot.ep == ep)
-}
-
 fn provider_partitions(
     graph: &Graph,
     cache: &GraphViewCache,
@@ -139,18 +134,20 @@ fn provider_partitions(
     OrtGraphView::new(&view)
         .partition_selected_nodes(|node| placement.get(&view.node(node).id()) == Some(&slot.ep))
         .into_iter()
-        .map(|claim| {
-            let mut nodes = claim.node_ids;
-            nodes.sort_unstable_by_key(|n| n.0);
-            Partition {
-                ep: slot.ep,
-                device: slot.provider.device_id(),
-                nodes,
-                inputs: claim.input_values,
-                outputs: claim.output_values,
-            }
-        })
+        .map(|claim| partition_from_offer(slot, claim.into()))
         .collect()
+}
+
+fn partition_from_offer(slot: &ProviderPlacement, claim: SourceRegionClaim) -> Partition {
+    let mut nodes = claim.node_ids;
+    nodes.sort_unstable_by_key(|n| n.0);
+    Partition {
+        ep: slot.ep,
+        device: slot.provider.device_id(),
+        nodes,
+        inputs: claim.input_values,
+        outputs: claim.output_values,
+    }
 }
 
 /// Kahn topological sort of the partition DAG, deterministic by
@@ -344,8 +341,97 @@ pub fn plan(
 ) -> Result<HeterogeneousPlan> {
     let (graph, legalized) = legalize_for_placement(graph, providers, limits, executor_owns_node)?;
     validate_execution_subset(&graph)?;
-    let placement = assign_nodes(&graph, providers, executor_owns_node)?;
-    plan_assigned(graph, legalized, providers, placement)
+    let cache = source_view_cache(&graph)?;
+    let regions = select_priority_regions(&graph, &cache, providers)?.into_cover(&graph, &cache);
+    plan_selected_regions(graph, legalized, regions)
+}
+
+fn source_view_cache(graph: &Graph) -> Result<GraphViewCache> {
+    GraphViewCache::build(graph)
+        .map_err(|error| SessionError::Internal(format!("graph view: {error}")))
+}
+
+enum PriorityRegionSelection<'a> {
+    Whole(&'a ProviderPlacement),
+    Cover(Vec<Partition>),
+}
+
+impl PriorityRegionSelection<'_> {
+    fn into_cover(self, graph: &Graph, cache: &GraphViewCache) -> Vec<Partition> {
+        match self {
+            Self::Cover(regions) => regions,
+            Self::Whole(slot) => OrtGraphView::new(&nxrt_ir::GraphView::new(graph, cache))
+                .partition_selected_nodes(|_| true)
+                .into_iter()
+                .map(|offer| partition_from_offer(slot, offer.into()))
+                .collect(),
+        }
+    }
+}
+
+fn select_priority_regions<'a>(
+    graph: &Graph,
+    cache: &GraphViewCache,
+    providers: &'a [ProviderPlacement],
+) -> Result<PriorityRegionSelection<'a>> {
+    let view = nxrt_ir::GraphView::new(graph, cache);
+    let offer_view = OrtGraphView::new(&view);
+    let mut covered = HashSet::with_capacity(graph.num_nodes());
+    let mut regions = Vec::new();
+    let mut declines: HashMap<NodeId, Vec<(&str, Cow<'static, str>)>> = HashMap::new();
+    for slot in providers {
+        if covered.len() == graph.num_nodes() {
+            break;
+        }
+        let offers = offer_view.offer_native_leaf_regions(
+            slot.provider.as_ref(),
+            |node| !covered.contains(&node.id()),
+            |node| providers.len() == 1 && executor_owns_node(node),
+            |node, reason| {
+                declines
+                    .entry(node)
+                    .or_default()
+                    .push((slot.provider.name(), reason))
+            },
+        )?;
+        let offers = match offers {
+            NativeLeafRegionOffers::Partial(offers) => offers,
+            NativeLeafRegionOffers::WholeGraph => return Ok(PriorityRegionSelection::Whole(slot)),
+        };
+        for offer in offers {
+            for &node in &offer.node_ids {
+                covered.insert(node);
+                declines.remove(&node);
+            }
+            regions.push(partition_from_offer(slot, offer));
+        }
+    }
+    if covered.len() != graph.num_nodes()
+        && let Some((id, node)) = graph.nodes().iter().find(|(id, _)| !covered.contains(id))
+    {
+        let reasons = declines.remove(&id).ok_or_else(|| {
+            SessionError::Internal(format!(
+                "source node #{} has neither a selected native region nor a leaf decline",
+                id.0,
+            ))
+        })?;
+        return Err(SessionError::unsupported_op(
+            node,
+            id,
+            graph.effective_opset(node).unwrap_or(u64::MAX),
+            reasons
+                .iter()
+                .map(|(ep, _)| *ep)
+                .collect::<Vec<_>>()
+                .join(", "),
+            reasons
+                .into_iter()
+                .map(|(ep, reason)| format!("{ep}: {reason}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        ));
+    }
+    Ok(PriorityRegionSelection::Cover(regions))
 }
 
 pub(crate) fn plan_assigned(
@@ -355,8 +441,7 @@ pub(crate) fn plan_assigned(
     node_placement: HashMap<NodeId, EpId>,
 ) -> Result<HeterogeneousPlan> {
     let graph = &planned_graph;
-    let cache = GraphViewCache::build(graph)
-        .map_err(|e| SessionError::Internal(format!("graph view: {e}")))?;
+    let cache = source_view_cache(graph)?;
 
     let mut partitions = Vec::new();
     for slot in providers {
@@ -365,8 +450,122 @@ pub(crate) fn plan_assigned(
     plan_selected_regions(planned_graph, legalized, partitions)
 }
 
+/// Check the exact source edges used to schedule regions and plan transfers.
+/// The executor's extracted boundary includes immutable initializers, even if
+/// a provider does not expose them at invocation time.
+fn validate_partition_ports(
+    graph: &Graph,
+    partitions: &[Partition],
+    value_to_partition: &HashMap<ValueId, usize>,
+) -> Result<()> {
+    let invalid = |index: usize, reason: String| {
+        SessionError::Internal(format!(
+            "selected region #{index} on EpId({}) has an invalid source boundary: {reason}",
+            partitions[index].ep.0,
+        ))
+    };
+    let mut inputs = Vec::with_capacity(partitions.len());
+    let mut outputs = Vec::with_capacity(partitions.len());
+    for (index, part) in partitions.iter().enumerate() {
+        let ports = |values: &[ValueId], external_input| {
+            let kind = if external_input { "input" } else { "output" };
+            let mut ids = HashSet::with_capacity(values.len());
+            for &id in values {
+                if graph.try_value(id).is_none() {
+                    return Err(invalid(
+                        index,
+                        format!("{kind} value #{} is not live", id.0),
+                    ));
+                }
+                if !ids.insert(id) {
+                    return Err(invalid(
+                        index,
+                        format!("{kind} value #{} appears twice", id.0),
+                    ));
+                }
+                let produced_inside = value_to_partition.get(&id) == Some(&index);
+                if produced_inside == external_input {
+                    return Err(invalid(
+                        index,
+                        format!(
+                            "{kind} value #{} must be {}",
+                            id.0,
+                            if external_input {
+                                "supplied by the source graph or another region"
+                            } else {
+                                "produced by this region"
+                            },
+                        ),
+                    ));
+                }
+            }
+            Ok(ids)
+        };
+        inputs.push(ports(&part.inputs, true)?);
+        outputs.push(ports(&part.outputs, false)?);
+    }
+
+    let require_output = |producer: usize, id: ValueId| {
+        if !outputs[producer].contains(&id) {
+            return Err(invalid(
+                producer,
+                format!(
+                    "escaping value #{} is missing from the output ports; expose it to its consumers",
+                    id.0,
+                ),
+            ));
+        }
+        Ok(())
+    };
+    let captures = graph.captured_inputs_by_node();
+    for (index, part) in partitions.iter().enumerate() {
+        let mut read_ports = HashSet::with_capacity(part.inputs.len());
+        for &node in &part.nodes {
+            for id in graph
+                .node(node)
+                .input_values()
+                .chain(captures.get(&node).into_iter().flatten().copied())
+            {
+                let producer = value_to_partition.get(&id).copied();
+                if producer == Some(index) {
+                    continue;
+                }
+                if !inputs[index].contains(&id) {
+                    return Err(invalid(
+                        index,
+                        format!(
+                            "node #{} reads external value #{} that is missing from the input ports",
+                            node.0, id.0,
+                        ),
+                    ));
+                }
+                if read_ports.insert(id)
+                    && let Some(producer) = producer
+                {
+                    require_output(producer, id)?;
+                }
+            }
+        }
+        if let Some(id) = part.inputs.iter().find(|id| !read_ports.contains(id)) {
+            return Err(invalid(
+                index,
+                format!(
+                    "input value #{} is not read by this region; remove the unused input port",
+                    id.0,
+                ),
+            ));
+        }
+    }
+    for &output in graph.outputs() {
+        if let Some(&producer) = value_to_partition.get(&output) {
+            require_output(producer, output)?;
+        }
+    }
+    Ok(())
+}
+
 /// Finalize a cover of regions whose provider and ordered ports have already
-/// been resolved by the caller. Validate ownership and schedulability without
+/// been resolved by the caller. Validate ownership, ports and schedulability without
 /// changing any selected region's membership or ports.
 fn plan_selected_regions(
     planned_graph: Graph,
@@ -413,6 +612,7 @@ fn plan_selected_regions(
         )));
     }
 
+    validate_partition_ports(graph, &partitions, &value_to_partition)?;
     let partitions = order_partitions(graph, partitions, &value_to_partition)?;
 
     // Rebuild the value→partition map against the topological order.
@@ -465,43 +665,41 @@ pub enum PlacementDecision {
 
 /// Classify `graph` against `providers` (priority order, front = highest).
 ///
-/// Classifies node ownership before validating the mixed execution subset: a graph is homogeneous
-/// iff every node landed on the same provider and outputs don't require separate
+/// Selects offers before validating the mixed execution subset: a graph is homogeneous
+/// iff every region landed on the same provider and outputs don't require separate
 /// managed host storage. (A single provider on a non-host
 /// device still needs its inputs staged H2D, so transfer count is not the
 /// signal — a lone provider's input staging is ordinary single-EP behavior, not
 /// a cross-EP split.) Homogeneous graphs return
 /// [`PlacementDecision::SingleProvider`] so the caller keeps its single-EP path
-/// untouched; anything else returns the concrete per-node [`HeterogeneousPlan`].
+/// untouched; anything else returns the concrete region [`HeterogeneousPlan`].
 pub fn classify_placement(
     graph: &Graph,
     providers: &[ProviderPlacement],
     limits: &OnnxLoadLimits,
 ) -> Result<PlacementDecision> {
     let (graph, legalized) = legalize_for_placement(graph, providers, limits, executor_owns_node)?;
-    let placement = assign_nodes(&graph, providers, executor_owns_node)?;
-    let distinct: HashSet<EpId> = placement.values().copied().collect();
-    let keeps_host_outputs =
-        distinct.iter().any(|&ep| {
-            provider_by_id(providers, ep)
-                .is_some_and(|slot| !slot.provider.device_id().is_host_accessible())
-        }) && crate::executor::host_strings::producerless_string_outputs(&graph)
-            .next()
-            .is_some();
-    if distinct.len() <= 1 && !keeps_host_outputs {
-        // Prefer the actually-assigned EP; an empty graph falls back to the
-        // highest-priority provider so the caller always gets a concrete id.
-        let ep = distinct
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| providers[0].ep);
-        Ok(PlacementDecision::SingleProvider(ep))
-    } else {
-        validate_execution_subset(&graph)?;
-        Ok(PlacementDecision::Heterogeneous(Box::new(plan_assigned(
-            graph, legalized, providers, placement,
-        )?)))
+    let cache = source_view_cache(&graph)?;
+    let selection = select_priority_regions(&graph, &cache, providers)?;
+    match &selection {
+        PriorityRegionSelection::Whole(slot)
+            if slot.provider.device_id().is_host_accessible()
+                || crate::executor::host_strings::producerless_string_outputs(&graph)
+                    .next()
+                    .is_none() =>
+        {
+            return Ok(PlacementDecision::SingleProvider(slot.ep));
+        }
+        PriorityRegionSelection::Cover(regions) if regions.is_empty() => {
+            return Ok(PlacementDecision::SingleProvider(providers[0].ep));
+        }
+        _ => {}
     }
+    validate_execution_subset(&graph)?;
+    let regions = selection.into_cover(&graph, &cache);
+    Ok(PlacementDecision::Heterogeneous(Box::new(
+        plan_selected_regions(graph, legalized, regions)?,
+    )))
 }
 
 /// Extracted partitions use per-op kernels, not graph-backed claim artifacts.

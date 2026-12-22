@@ -11,9 +11,9 @@ use crate::{
         ShortConvActivation,
     },
     state::{
-        ConvHistory, ConvHistorySpec, KvCache, KvSpec, LinearAttentionInputs,
-        LinearAttentionUpdate, ModelReplacement, RecurrentState, RecurrentStateSpec, StateNames,
-        coalesce_named_groups,
+        ConvHistory, ConvHistorySpec, IndexerFeedback, IndexerHistory, KvCache, KvSpec,
+        LinearAttentionInputs, LinearAttentionUpdate, RecurrentState, RecurrentStateSpec,
+        StateNames, coalesce_named_groups,
     },
 };
 use nxrt_ir::{Attribute, DataType, ai_ggml};
@@ -178,12 +178,12 @@ enum LayerPast {
 
 struct MqaState {
     cache: KvCache,
-    indexer: Option<ModelReplacement>,
+    indexer: Option<IndexerHistory>,
 }
 
 enum LayerNext {
     Gdp(ConvHistory, RecurrentState),
-    Mqa(KvCache, Option<Value>),
+    Mqa(KvCache, Option<IndexerFeedback>),
 }
 
 impl MqaState {
@@ -191,11 +191,11 @@ impl MqaState {
         &self,
         graph: &mut GraphBuilder,
         cache: &KvCache,
-        indexer: Option<Value>,
+        indexer: Option<IndexerFeedback>,
     ) -> Result<()> {
         graph.kv_output(&self.cache, cache)?;
         match (&self.indexer, indexer) {
-            (Some(past), Some(next)) => graph.replace_model_state(past, next),
+            (Some(past), Some(next)) => graph.indexer_history_output(past, &next),
             (None, None) => Ok(()),
             _ => Err(bad(
                 "sparse MQA returned a different indexer state inventory; preserve the declared TopK context",
@@ -284,9 +284,9 @@ impl NemoChonk {
         op: &mut OpBuilder<'_>,
         m: &Mqa,
         x: &Value,
-        past: &Value,
+        past: &IndexerHistory,
         causal: &Value,
-    ) -> Result<(Value, Value)> {
+    ) -> Result<(Value, IndexerFeedback)> {
         let q = self.norm(op, &m.q_norm, x.clone(), self.def.idx_epsilon)?;
         let q = self.linear(&m.idx_q)?.forward(op, q)?;
         let q = op.reshape_to(
@@ -296,11 +296,7 @@ impl NemoChonk {
         let k = self.linear(&m.idx_k)?.forward(op, x.clone())?;
         let k = self.norm(op, &m.k_norm, k, self.def.idx_epsilon)?;
         let k = op.reshape_to(&k, &[1, -1, self.def.idx_dim as i64])?;
-        let present = op.onnx(
-            "Concat",
-            &[Input::Value(past), Input::Value(&k)],
-            &[("axis", Attribute::Int(1))],
-        )?;
+        let present = op.append_indexer_keys(past, &k)?;
         let w = self.linear(&m.idx_w)?.forward(op, x.clone())?;
         let w = op.onnx(
             "Mul",
@@ -319,7 +315,7 @@ impl NemoChonk {
             },
             &[
                 Input::Value(&q),
-                Input::Value(&present),
+                Input::Value(present.keys()),
                 Input::Value(&w),
                 Input::Value(causal),
             ],
@@ -335,7 +331,7 @@ impl NemoChonk {
         m: &Mqa,
         x: &Value,
         state: &MqaState,
-    ) -> Result<(Value, KvCache, Option<Value>)> {
+    ) -> Result<(Value, KvCache, Option<IndexerFeedback>)> {
         let h = self.def.attn_heads as i64;
         let d = self.def.attn_dim as i64;
         let split = |op: &mut OpBuilder<'_>, w: &LinearWeights, heads: i64| -> Result<Value> {
@@ -351,7 +347,7 @@ impl NemoChonk {
         let [past_k, _] = state.cache.operands();
         let causal = nn::sparse_mask::causal(op, past_k, keys)?;
         let (mask, idx) = if let Some(past_idx) = &state.indexer {
-            let (mask, idx) = self.sparse(op, m, x, past_idx.value(), &causal)?;
+            let (mask, idx) = self.sparse(op, m, x, past_idx, &causal)?;
             (mask, Some(idx))
         } else {
             (

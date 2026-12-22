@@ -1,11 +1,12 @@
 //! Original-projection pooled key scoring, explicit raw and pooled tensor state.
 use super::{
-    CompressionCountLayout, CompressionGroups, CompressionGroupsInputs, GroupedRmsNorm, Linear,
-    ScaleConvention, compute_dtype, invalid,
+    CompressionCountLayout, CompressionGroups, GroupedRmsNorm, Linear, ScaleConvention,
+    compute_dtype, invalid,
 };
 use crate::{
     Result,
     builder::{Input, Module, OpBuilder, Parameter, Value},
+    state::{CompressionTail, PooledKeyTable},
 };
 use nxrt_ir::{Attribute, DataType};
 pub enum IndexProjectionWeights {
@@ -43,28 +44,43 @@ pub struct PooledKeyIndexer {
     q_width: usize,
     raw_width: usize,
 }
-pub struct PooledKeyIndexerInputs {
+pub struct PooledKeyIndexerInputs<P = Value, T = Value> {
     pub hidden: Value,
     /// Actual declared mRoPE producer outputs, not valid-count-derived positions.
     pub cos: Value,
     pub sin: Value,
     pub boundary_counts: Value,
     /// Raw unnormalized key+original cos+sin [B,G,D+2R]. Initially zero.
-    pub tail: Value,
+    pub tail: T,
     /// Actual old pooled key table [B,P,D], P may be0 on first invocation.
-    pub pooled_keys: Value,
+    pub pooled_keys: P,
 }
-pub struct PooledKeyIndexerOutputs {
+pub struct PooledKeyIndexerOutputs<P = Value, T = Value> {
     /// F32 [B,S,Pnew], sum_h ReLU(q_h dot k), divided by sqrt(D).
     pub scores: Value,
-    pub pooled_keys: Value,
-    pub tail: Value,
+    pub pooled_keys: P,
+    pub tail: T,
     /// Real raw candidate groups; caller may retain these for speculation rewind.
     pub raw_groups: Value,
     /// Unnormalized per-token key + cos + sin `[B, S, D+2R]` before grouping.
     pub raw_states: Value,
     pub past_groups: Value,
     pub completed_groups: Value,
+}
+pub(crate) type IndexerStepInputs = PooledKeyIndexerInputs<PooledKeyTable, CompressionTail>;
+pub(super) type IndexerStepOutputs = PooledKeyIndexerOutputs<PooledKeyTable, CompressionTail>;
+
+impl From<PooledKeyIndexerInputs> for IndexerStepInputs {
+    fn from(input: PooledKeyIndexerInputs) -> Self {
+        Self {
+            hidden: input.hidden,
+            cos: input.cos,
+            sin: input.sin,
+            boundary_counts: input.boundary_counts,
+            tail: CompressionTail::external(input.tail),
+            pooled_keys: PooledKeyTable::external(input.pooled_keys),
+        }
+    }
 }
 fn slice(op: &mut OpBuilder<'_>, x: &Value, start: i64, end: i64, axis: i64) -> Result<Value> {
     op.onnx(
@@ -214,7 +230,16 @@ impl Module for PooledKeyIndexer {
     type Inputs = PooledKeyIndexerInputs;
     type Outputs = PooledKeyIndexerOutputs;
     fn forward(&self, op: &mut OpBuilder<'_>, input: Self::Inputs) -> Result<Self::Outputs> {
-        self.forward_with_count_window(op, input, None, false)
+        let next = self.forward_with_count_window(op, input.into(), None, false)?;
+        Ok(PooledKeyIndexerOutputs {
+            scores: next.scores,
+            pooled_keys: next.pooled_keys.value().clone(),
+            tail: next.tail.value().clone(),
+            raw_groups: next.raw_groups,
+            raw_states: next.raw_states,
+            past_groups: next.past_groups,
+            completed_groups: next.completed_groups,
+        })
     }
 }
 impl PooledKeyIndexer {
@@ -223,10 +248,10 @@ impl PooledKeyIndexer {
     pub(super) fn forward_with_count_window(
         &self,
         op: &mut OpBuilder<'_>,
-        input: PooledKeyIndexerInputs,
+        input: IndexerStepInputs,
         logical_length: Option<&Value>,
         fixed_pool: bool,
-    ) -> Result<PooledKeyIndexerOutputs> {
+    ) -> Result<IndexerStepOutputs> {
         let query_window = logical_length.is_some();
         if let Some(length) = logical_length
             && !op
@@ -242,8 +267,8 @@ impl PooledKeyIndexer {
         let cos = op.type_info(&input.cos)?.cloned();
         let sin = op.type_info(&input.sin)?.cloned();
         let counts = op.type_info(&input.boundary_counts)?.cloned();
-        let tail = op.type_info(&input.tail)?.cloned();
-        let old = op.type_info(&input.pooled_keys)?.cloned();
+        let tail = op.type_info(input.tail.value())?.cloned();
+        let old = op.type_info(input.pooled_keys.value())?.cloned();
         let (Some(hidden), Some(cos), Some(sin), Some(counts), Some(tail), Some(old)) =
             (hidden, cos, sin, counts, tail, old)
         else {
@@ -406,11 +431,9 @@ impl PooledKeyIndexer {
         }
         let grouped = self.grouping.forward_with_count_window(
             op,
-            CompressionGroupsInputs {
-                states: raw.clone(),
-                boundary_counts: input.boundary_counts.clone(),
-                past_tail: input.tail,
-            },
+            raw.clone(),
+            input.boundary_counts.clone(),
+            input.tail,
             query_window,
         )?;
         let raw_keys = slice(op, &grouped.groups, 0, self.config.head_width as i64, -1)?;
@@ -450,10 +473,10 @@ impl PooledKeyIndexer {
         let keys = self.rotary(op, &keys, &cos, &sin)?;
         let keys = op.onnx("Squeeze", &[(&keys).into(), Input::Ints(&[2])], &[])?;
         // Original completed prefix stays; replace candidate pools from query START.
-        let old_shape = op.shape(&input.pooled_keys)?;
+        let old_shape = op.shape(input.pooled_keys.value())?;
         let old_len = dim(op, &old_shape, 1)?;
-        let (capacity, pooled) = if fixed_pool {
-            (old_len, input.pooled_keys)
+        let growing = if fixed_pool {
+            None
         } else {
             let full_len = if let Some(length) = logical_length {
                 // Keep capacity derived from the shape scalar, not a value read
@@ -481,12 +504,39 @@ impl PooledKeyIndexer {
             let pad = op.sub(&capacity, &old_len)?;
             let zero = op.onnx("Identity", &[Input::Ints(&[0])], &[])?;
             let pads = cat_shape(op, &[&zero, &zero, &zero, &zero, &pad, &zero])?;
-            let pooled = op.onnx("Pad", &[(&input.pooled_keys).into(), (&pads).into()], &[])?;
-            (capacity, pooled)
+            Some((capacity, input.pooled_keys.pad(op, &pads)?))
         };
         let key_shape = op.shape(&keys)?;
         let n = dim(op, &key_shape, 1)?;
-        let pooled = if fixed_pool {
+        let pooled = if let Some((capacity, pooled)) = growing {
+            let capacity_scalar =
+                op.onnx("Squeeze", &[(&capacity).into(), Input::Ints(&[0])], &[])?;
+            let rows = op.onnx(
+                "Range",
+                &[Input::I64(0), (&capacity_scalar).into(), Input::I64(1)],
+                &[],
+            )?;
+            let local = op.sub(&rows, &grouped.past_groups)?;
+            let lower = op.onnx("GreaterOrEqual", &[(&local).into(), Input::I64(0)], &[])?;
+            let upper = op.onnx("Less", &[(&local).into(), (&n).into()], &[])?;
+            let valid = op.onnx("And", &[(&lower).into(), (&upper).into()], &[])?;
+            let last = op.onnx("Sub", &[(&n).into(), Input::I64(1)], &[])?;
+            let index = op.onnx("Max", &[(&local).into(), Input::I64(0)], &[])?;
+            let index = op.onnx("Min", &[(&index).into(), (&last).into()], &[])?;
+            let index = unsqueeze(op, &index, 2)?;
+            let pool_shape = op.shape(pooled.value())?;
+            let index = op.onnx("Expand", &[(&index).into(), (&pool_shape).into()], &[])?;
+            let replacement = op.onnx(
+                "GatherElements",
+                &[(&keys).into(), (&index).into()],
+                &[("axis", Attribute::Int(1))],
+            )?;
+            let valid = unsqueeze(op, &valid, 2)?;
+            // Exact replacement, not old+(new-old) (which would change half/F32
+            // rounding). Full-capacity traversal omits only unused out-of-table
+            // packed candidates while retaining the actual raw groups/tail.
+            pooled.replace(op, &valid, &replacement)?
+        } else {
             // For contiguous queries, floor(start / G) + ceil(query / G)
             // is at most ceil(end / G), so every candidate row fits the pool.
             let count = op.onnx("Squeeze", &[(&n).into(), Input::Ints(&[0])], &[])?;
@@ -503,46 +553,10 @@ impl PooledKeyIndexer {
             } else {
                 keys
             };
-            op.onnx(
-                "ScatterElements",
-                &[(&pooled).into(), (&indices).into(), (&keys).into()],
-                &[("axis", Attribute::Int(1))],
-            )?
-        } else {
-            let capacity_scalar =
-                op.onnx("Squeeze", &[(&capacity).into(), Input::Ints(&[0])], &[])?;
-            let rows = op.onnx(
-                "Range",
-                &[Input::I64(0), (&capacity_scalar).into(), Input::I64(1)],
-                &[],
-            )?;
-            let local = op.sub(&rows, &grouped.past_groups)?;
-            let lower = op.onnx("GreaterOrEqual", &[(&local).into(), Input::I64(0)], &[])?;
-            let upper = op.onnx("Less", &[(&local).into(), (&n).into()], &[])?;
-            let valid = op.onnx("And", &[(&lower).into(), (&upper).into()], &[])?;
-            let last = op.onnx("Sub", &[(&n).into(), Input::I64(1)], &[])?;
-            let index = op.onnx("Max", &[(&local).into(), Input::I64(0)], &[])?;
-            let index = op.onnx("Min", &[(&index).into(), (&last).into()], &[])?;
-            let index = unsqueeze(op, &index, 2)?;
-            let pool_shape = op.shape(&pooled)?;
-            let index = op.onnx("Expand", &[(&index).into(), (&pool_shape).into()], &[])?;
-            let replacement = op.onnx(
-                "GatherElements",
-                &[(&keys).into(), (&index).into()],
-                &[("axis", Attribute::Int(1))],
-            )?;
-            let valid = unsqueeze(op, &valid, 2)?;
-            // Exact replacement, not old+(new-old) (which would change half/F32
-            // rounding). Full-capacity traversal omits only unused out-of-table
-            // packed candidates while retaining the actual raw groups/tail.
-            op.onnx(
-                "Where",
-                &[(&valid).into(), (&replacement).into(), (&pooled).into()],
-                &[],
-            )?
+            input.pooled_keys.scatter(op, &indices, &keys)?
         };
         let q = op.cast(&q, DataType::Float32)?;
-        let keys32 = op.cast(&pooled, DataType::Float32)?;
+        let keys32 = op.cast(pooled.value(), DataType::Float32)?;
         let keys32 = op.transpose(&keys32, &[0, 2, 1])?;
         let keys32 = unsqueeze(op, &keys32, 1)?;
         let dots = op.matmul(&q, &keys32)?;

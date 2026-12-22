@@ -20,6 +20,8 @@ nxrt-ir = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 nxrt-ep-plugin.workspace = true
 nxrt-ep-ops = { workspace = true, features = ["onnx-passes"] }
+nxrt-memory-api = { workspace = true }
+nxrt-memory-governor = { workspace = true }
 libc = "0.2"
 libloading = { workspace = true }
 prost = { workspace = true }

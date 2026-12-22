@@ -7,8 +7,8 @@ use fixture::{SyntheticQwen4Fixture, TOKENS};
 use nxrt_ir::DataType;
 use nxrt_loader::{KeyedWeightFile, gguf_index};
 use nxrt_metadata::{
-    ComponentImplementation, DecoderAbi, LiteralValue, ScalarValue, SequenceInputKind, StateUpdate,
-    TensorDimension, TokenFacts,
+    ComponentImplementation, DecoderAbi, LiteralValue, ScalarValue, SequenceInputKind,
+    StateAliasing, StateUpdate, TensorDimension, TokenFacts,
 };
 use nxrt_mobius::metadata;
 use nxrt_mobius::models::hybrid_causal::HybridExportExtras;
@@ -234,6 +234,49 @@ fn run_with_qsa_profiles(
         }),
         !fixed_qsa && !fixed_sparse_qsa
     );
+    for (role, producer) in [
+        (
+            "pooled",
+            if fixed_sparse_qsa {
+                "ScatterElements"
+            } else {
+                "Where"
+            },
+        ),
+        ("tail", "Squeeze"),
+    ] {
+        let group = abi
+            .state_groups
+            .iter()
+            .find(|group| group.name.ends_with(&format!(".{role}")));
+        if fixed_qsa {
+            assert!(group.is_none(), "fixed-dense QSA has no {role} feedback");
+            continue;
+        }
+        let group = group.expect("QSA declares a separate replacement group");
+        assert_eq!(group.update, Some(StateUpdate::Replace));
+        assert_eq!(group.aliasing, StateAliasing::Forbidden);
+        let [port] = group.ports.as_slice() else {
+            panic!("QSA {role} group needs exactly one feedback port");
+        };
+        assert_eq!(port.contract.dtype, "float32");
+        let output = built
+            .graph
+            .outputs()
+            .iter()
+            .map(|&id| built.graph.value(id))
+            .find(|value| value.name.as_deref() == Some(port.output.as_str()))
+            .expect("feedback is a graph output");
+        let node = built
+            .graph
+            .node(output.producer().expect("feedback has a producer"));
+        assert_eq!(node.op_type, producer, "QSA {role} feedback producer");
+        if role == "tail" {
+            let selected = built.graph.value(node.inputs()[0].unwrap());
+            let gather = built.graph.node(selected.producer().unwrap());
+            assert_eq!(gather.op_type, "Gather", "tail must select a raw group");
+        }
+    }
     let pairs = abi
         .state_groups
         .iter()
