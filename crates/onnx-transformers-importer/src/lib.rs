@@ -1,6 +1,7 @@
 //! A local, data-only Transformers frontend for supported causal decoders.
 mod config;
 mod encoder;
+mod falcon;
 mod gpt;
 mod gpt_decoder;
 mod gpt_neo;

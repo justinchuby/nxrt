@@ -1,7 +1,7 @@
 # onnx-transformers-importer
 
 Build a portable ONNX opset-29 decoder from a **local** Transformers
-`Exaone4ForCausalLM`, `GemmaForCausalLM`, `Gemma2ForCausalLM`, `Gemma3ForCausalLM`,
+`Exaone4ForCausalLM`, `FalconForCausalLM`, `GemmaForCausalLM`, `Gemma2ForCausalLM`, `Gemma3ForCausalLM`,
 `GPT2LMHeadModel`, `GPTBigCodeForCausalLM`, `GPTJForCausalLM`, `GPTNeoForCausalLM`,
 `GPTNeoXForCausalLM` (including Pythia),
 `GraniteForCausalLM`, `LlamaForCausalLM`,
@@ -53,6 +53,12 @@ The graph reshapes and splits projected activations, not weights. It supports
 sequential or dual-norm parallel residuals and default partial split-half
 RoPE, with matching legacy or nested rotary declarations. Legacy per-layer
 frequency and mask buffers are not needed by the graph.
+
+Falcon's data-only rotary profiles preserve the original fused QKV rows:
+legacy multi-query weights are contiguous, while legacy multi-head and modern
+grouped-query weights are grouped by head. The graph uses the declared
+sequential, shared-norm parallel, or dual-norm parallel layout. ALiBi and
+custom-code discovery (`auto_map`) are not admitted.
 
 The remaining decoder profiles use causal attention (including GQA) and split-half RoPE,
 with a SiLU-gated MLP except where noted. Llama and Mistral

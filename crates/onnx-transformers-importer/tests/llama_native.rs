@@ -33,6 +33,9 @@ mod gptj;
 #[path = "support/gpt_neox_native.rs"]
 mod gpt_neox;
 
+#[path = "support/falcon_native.rs"]
+mod falcon;
+
 mod oracle {
     #![allow(
         dead_code,
@@ -213,6 +216,55 @@ mod oracle {
             }
         }
         fixture
+    }
+
+    pub fn falcon(kv: usize, residual: ResidualLayout, bias: bool, tied: bool) -> Fixture {
+        let hidden = 32;
+        let width = 8;
+        let mut f = Fixture::new(hidden, vec![width; super::LAYERS]);
+        f.kv_heads = kv;
+        f.residual_layout = residual;
+        f.layer_norm = true;
+        f.plain_mlp = true;
+        f.rotary_split_half = true;
+        for i in 0..super::LAYERS {
+            for role in ["attn_k", "attn_v"] {
+                let key = format!("blk.{i}.{role}.weight");
+                f.wire.retain(|(n, ..)| n != &key);
+                f.add(key, &[kv * width, hidden], false);
+            }
+            f.add(format!("blk.{i}.attn_norm.bias"), &[hidden], false);
+            if residual == ResidualLayout::ParallelSharedNorm {
+                let key = format!("blk.{i}.ffn_norm.weight");
+                f.weights.remove(&key);
+                f.wire.retain(|(n, ..)| n != &key);
+            } else {
+                f.add(format!("blk.{i}.ffn_norm.bias"), &[hidden], false);
+            }
+            let gate = format!("blk.{i}.ffn_gate.weight");
+            f.wire.retain(|(n, ..)| n != &gate);
+            if bias {
+                for (role, rows) in [
+                    ("attn_q", hidden),
+                    ("attn_k", kv * width),
+                    ("attn_v", kv * width),
+                    ("attn_output", hidden),
+                    ("ffn_up", 2 * hidden),
+                    ("ffn_down", hidden),
+                ] {
+                    f.add(format!("blk.{i}.{role}.bias"), &[rows], false);
+                }
+            }
+        }
+        f.add("output_norm.bias".into(), &[hidden], false);
+        if tied {
+            f.wire.retain(|(n, ..)| n != "output.weight");
+            f.weights.insert(
+                "output.weight".into(),
+                f.weights["token_embd.weight"].clone(),
+            );
+        }
+        f
     }
 
     pub fn gemma2(explicit: bool) -> Fixture {
