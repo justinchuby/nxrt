@@ -290,7 +290,6 @@ fn projection_region(
 pub(super) fn attach(
     imported: &mut PreparedImport,
     mut decoder: BuiltModel,
-    metadata_document: serde_json::Value,
     group: &AdmittedGgufGroup<'_>,
     configs: &BTreeMap<String, CompanionModelConfig>,
     options: gguf::BuildOptions,
@@ -419,7 +418,7 @@ pub(super) fn attach(
         &encoder,
         &codec,
         &depth,
-        &embedding.graph,
+        embedding.graph(),
         &text_head,
         &semantics,
         super::prepared_audio_workflow::TurnBoundaries {
@@ -430,15 +429,40 @@ pub(super) fn attach(
         },
     )
     .context("assemble the realtime session workflow over the Native audio and decoder graphs")?;
-    let mut facts = metadata_document
-        .as_object()
-        .cloned()
-        .context("staged realtime source metadata must be an object")?;
-    facts.insert(
-        "profiles".into(),
-        serde_json::json!({
-            "realtime": profile(&bos, semantics.mel, semantics.synthesis.sample_rate, decoder.max_sequence_length)?,
-        }),
+    let companion = group.keyed_files();
+    let graphs: BTreeMap<String, NativeComponentGraph> = [
+        (
+            "decoder",
+            decoder.graph.clone(),
+            imported.keyed_files.clone(),
+        ),
+        (
+            "embedding",
+            embedding.into_parts().0,
+            imported.keyed_files.clone(),
+        ),
+        ("text_head", text_head, imported.keyed_files.clone()),
+        (
+            "encoder",
+            encoder.artifact.into_parts().0,
+            companion.clone(),
+        ),
+        ("codec", codec.artifact.into_parts().0, companion.clone()),
+        ("depthformer", depth.pass.into_parts().0, companion.clone()),
+        ("feedback", depth.feedback.into_parts().0, companion),
+    ]
+    .into_iter()
+    .map(|(name, graph, weights)| (name.into(), NativeComponentGraph { graph, weights }))
+    .collect();
+    let mut facts = imported.metadata.clone();
+    facts.profiles.insert(
+        "realtime".into(),
+        profile(
+            &bos,
+            semantics.mel,
+            semantics.synthesis.sample_rate,
+            decoder.max_sequence_length,
+        )?,
     );
     let tokens = imported
         .metadata
@@ -447,17 +471,16 @@ pub(super) fn attach(
         .and_then(|p| p.tokenizer.as_ref())
         .and_then(|t| t.special_tokens.as_ref())
         .context("realtime metadata lost actual tokenizer special-token facts")?;
-    let metadata = nxrt_mobius::metadata::workflow_metadata(
-        workflow,
-        &decoder.graph_info()?,
-        "decoder",
-        facts,
-        tokens,
+    let declaration = nxrt_mobius::metadata::declare_workflow_metadata(workflow, facts, tokens)?;
+    imported.metadata = nxrt_mobius::assembly::finalize_metadata(
+        declaration,
+        graphs
+            .iter()
+            .map(|(name, component)| (name.as_str(), &component.graph)),
+        |_| false,
     )
-    .context("seal the Native realtime workflow and its actual decoder graph ports")?;
-    metadata.check_json_size(metadata_bytes)?;
-    let document = metadata.document().clone();
-    imported.metadata = metadata.into_metadata();
+    .context("seal the Native realtime workflow and its actual component graph ports")?;
+    nxrt_mobius::metadata::check_json_size(&imported.metadata, metadata_bytes)?;
     nxrt_metadata::realtime::realtime_contract(&imported.metadata)
         .map_err(anyhow::Error::msg)?
         .context("sealed realtime product lost its required realtime profile")?;
@@ -487,29 +510,12 @@ pub(super) fn attach(
                 .checked_add(source.source().length())
                 .context("realtime admitted GGUF source lengths overflow")
         })?;
-    let companion = group.keyed_files();
-    let graphs = [
-        (
-            "decoder",
-            decoder.graph.clone(),
-            imported.keyed_files.clone(),
-        ),
-        ("embedding", embedding.graph, imported.keyed_files.clone()),
-        ("text_head", text_head, imported.keyed_files.clone()),
-        ("encoder", encoder.artifact.graph, companion.clone()),
-        ("codec", codec.artifact.graph, companion.clone()),
-        ("depthformer", depth.pass.graph, companion.clone()),
-        ("feedback", depth.feedback.graph, companion),
-    ]
-    .into_iter()
-    .map(|(name, graph, weights)| (name.into(), NativeComponentGraph { graph, weights }))
-    .collect();
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     crate::state_identity::part(&mut hash, b"nxrt.paired-gguf.realtime.v2");
     crate::state_identity::part(&mut hash, &imported.identity);
     super::prepared_import::hash_gguf_components(&mut hash, &graphs)?;
-    crate::state_identity::canonical(&mut hash, &document)?;
+    crate::state_identity::canonical(&mut hash, &serde_json::to_value(&imported.metadata)?)?;
     imported.identity = hash.finalize().into();
     imported.graph = decoder.graph;
     imported.paired_workflow = Some(Arc::new(PreparedWorkflow {

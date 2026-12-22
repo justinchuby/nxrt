@@ -104,7 +104,7 @@ fn cpu_forward(
     let width = built.model.projected_width;
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(
-            built.model.artifact.graph,
+            built.model.artifact.into_parts().0,
             vec![KeyedWeightFile::gguf_source(source.clone())],
         )
         .external_weight_mapping_admission(mapping.clone())
@@ -302,7 +302,7 @@ fn original_qwen2a_encoded_frontend_validates_lengths_and_graph_geometry() -> Te
     assert_eq!(frontend.mel_shape, [1, 128, 30_000]);
     let built = input.build_projector()?;
     assert_eq!(built.projected_frames, 1);
-    let graph = &built.model.artifact.graph;
+    let graph = built.model.artifact.graph();
     let ([mel], [features]) = (graph.inputs(), graph.outputs()) else {
         return Err("expected one projector input and output".into());
     };

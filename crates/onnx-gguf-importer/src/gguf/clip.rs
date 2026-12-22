@@ -138,7 +138,7 @@ impl ResolvedWindowedVision {
             ));
         }
         let mut built = VisionTask::default().build(&module, self.limits)?;
-        package_functions::package_gguf_functions(&mut built.artifact.graph)?;
+        built.artifact = package_functions::package_component(built.artifact)?;
         Ok(built)
     }
 }
@@ -1115,7 +1115,7 @@ pub fn build_with_batch(
                 max_inline_bytes: options.max_inline_bytes,
             },
         )?;
-        package_functions::package_gguf_functions(&mut model.artifact.graph)?;
+        model.artifact = package_functions::package_component(model.artifact)?;
         model
     } else {
         build_task(&resolved.module, options, dynamic_batch)?
@@ -1140,6 +1140,6 @@ fn build_task(
         },
         dynamic_batch,
     )?;
-    package_functions::package_gguf_functions(&mut model.artifact.graph)?;
+    model.artifact = package_functions::package_component(model.artifact)?;
     Ok(model)
 }

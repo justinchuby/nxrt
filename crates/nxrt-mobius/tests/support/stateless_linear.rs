@@ -2,7 +2,7 @@
 use nxrt_ir::{DataType, Graph};
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module, Parameter},
-    component::TensorBinding,
+    component::{ComponentArtifact, TensorBinding},
     nn::Linear,
 };
 
@@ -26,6 +26,10 @@ pub fn parameters(
 }
 
 pub fn graph(with_bias: bool) -> Graph {
+    component(with_bias).into_parts().0
+}
+
+pub fn component(with_bias: bool) -> ComponentArtifact {
     let parameter = |(name, shape, _): (&str, &[usize], &[f32])| {
         Parameter::new(TensorBinding {
             name: name.into(),
@@ -51,7 +55,7 @@ pub fn graph(with_bias: bool) -> Graph {
         .unwrap();
     let out = linear.forward(&mut graph.ops(), x).unwrap();
     graph.output("out", &out).unwrap();
-    graph.finish().unwrap()
+    graph.finish_component().unwrap()
 }
 
 pub fn safetensors(with_bias: bool) -> Vec<u8> {

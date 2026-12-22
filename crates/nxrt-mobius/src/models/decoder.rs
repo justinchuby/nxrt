@@ -40,17 +40,15 @@ impl BuiltModel {
     }
     /// Tokenizer artifacts, actual resolved special tokens and source labels are
     /// supplied separately by the Engine's prepared tokenizer/source product.
-    pub fn metadata_facts(&self) -> serde_json::Map<String, serde_json::Value> {
-        serde_json::Map::from_iter([
-            (
-                "schema_version".into(),
-                serde_json::json!(nxrt_metadata::SUPPORTED_SCHEMA_VERSION.to_string()),
-            ),
-            (
-                "model".into(),
-                serde_json::json!({"max_sequence_length":self.max_sequence_length,"vocab_size":self.output_vocab}),
-            ),
-        ])
+    pub fn metadata_facts(&self) -> nxrt_metadata::InferenceMetadata {
+        let mut metadata = nxrt_metadata::InferenceMetadata::default();
+        metadata.schema_version = Some(nxrt_metadata::SUPPORTED_SCHEMA_VERSION.to_string());
+        metadata.model = Some(nxrt_metadata::ModelCapabilities {
+            max_sequence_length: Some(self.max_sequence_length),
+            vocab_size: Some(self.output_vocab),
+            ..Default::default()
+        });
+        metadata
     }
 }
 

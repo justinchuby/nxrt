@@ -371,6 +371,7 @@ impl GraphBuilder {
         }
         let declarations = std::mem::take(&mut self.states).0;
         let origin = self.origin();
+        let parameters = self.parameter_requirements();
         let graph = self.finish_graph()?;
         let groups = declarations
             .into_iter()
@@ -388,7 +389,7 @@ impl GraphBuilder {
                 Ok(group)
             })
             .collect::<Result<_>>()?;
-        Ok(ComponentArtifact::new(graph, groups, origin))
+        Ok(ComponentArtifact::new(graph, groups, parameters, origin))
     }
 }
 

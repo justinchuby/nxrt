@@ -195,7 +195,7 @@ fn run_with_qsa_profiles(
         eos_token_id: vec![2],
         ..TokenFacts::default()
     };
-    let product = metadata::decoder_metadata(
+    let product = metadata::declare_decoder_metadata(
         abi.clone(),
         0,
         &built.graph_info().unwrap(),
@@ -204,7 +204,7 @@ fn run_with_qsa_profiles(
         &facts,
     )
     .unwrap();
-    assert!(product.document()["pipeline"]["workflow"]["state"].is_object());
+    assert!(!product.pipeline.unwrap().workflow.state.is_empty());
     let mut current = seed(&abi);
     let lexical = abi
         .state_groups

@@ -4,12 +4,11 @@ use super::{causal_stack::BoundLayers, lfm3::Layer};
 use crate::{
     Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
-    component::GraphArtifact,
+    component::ComponentArtifact,
     nn::{self, LayerNorm, Linear, Mlp, RmsNorm},
     state::StateNames,
 };
 use nxrt_ir::{Attribute, DataType};
-use nxrt_metadata::DecoderStateGroup;
 
 pub struct SpatialConv {
     pub weight: Parameter,
@@ -66,13 +65,11 @@ pub struct CausalAudio {
     pub final_norm: RmsNorm,
     pub connector_norm: LayerNorm,
     pub connector: Mlp,
-    pub sources: Vec<crate::component::TensorBinding>,
 }
 
 /// Complete executable component and its session-state ports, not a decoder ABI.
 pub struct BuiltCausalAudio {
-    pub artifact: GraphArtifact,
-    pub state_groups: Vec<DecoderStateGroup>,
+    pub artifact: ComponentArtifact,
     pub mel_bins: usize,
     pub projected_width: usize,
     /// Non-final calls contain a multiple of this many mel frames. The task
@@ -170,17 +167,10 @@ impl CausalAudio {
         for state in layer_states {
             state.bind(&mut graph)?;
         }
-        let (graph, mut groups) = graph.finish_component()?.into_parts();
-        let names: std::collections::BTreeSet<_> = groups.iter().map(|g| g.name.clone()).collect();
-        for g in &mut groups {
-            g.capabilities.cascade = names.iter().filter(|n| **n != g.name).cloned().collect();
-        }
+        let mut artifact = graph.finish_component()?;
+        artifact.cascade_local_state_groups();
         Ok(BuiltCausalAudio {
-            artifact: GraphArtifact {
-                graph,
-                source_bindings: self.sources.clone(),
-            },
-            state_groups: groups,
+            artifact,
             mel_bins: self.mel_bins,
             projected_width: self.projected,
             frame_alignment: self.downsample.iter().map(|s| s.spatial.stride).product(),

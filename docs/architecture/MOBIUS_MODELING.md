@@ -88,6 +88,30 @@ for individual handles, wrappers, module fields or names. Graph/source
 identity, actual backing ownership, cancellation and output commit semantics
 remain separate correctness requirements.
 
+## Final model assembly
+
+Finish graph rewrites before publication. `ComponentArtifact` retains the local
+state contract and references to its own ports and parameters. A rewrite that
+replaces public values must supply its old-to-new mapping to `rebind_graph`;
+the new component rejects handles from the original builder. A frontend that
+starts with existing ONNX may adopt its final IR without changing its opset.
+
+`ModelAssembly::finish` binds the components to one typed
+`InferenceMetadata` declaration, checks port inventories and tensor contracts,
+and retains the original initializer owners supplied by the frontend. Direct
+SSA links cannot connect incompatible fixed graph extents, even when the
+portable declarations leave those axes unconstrained. A plain
+stateless graph needs neither a workflow nor metadata. PT2 continues to declare
+source-specific mutations and defaults; `Never` omits metadata, not the
+mutation signature or original initializer. Engine workflow preparation submits
+its final graph interfaces and typed workflow to the same metadata finalizer.
+
+Assembly does not open files, serialize an ONNX model, or select an execution
+provider. A separate directory writer can use the retained owner to encode
+relative ONNX external-data references without copying initializer payloads
+inline. Package selection, ZIP and compiled-cache policy are separate from
+portable assembly.
+
 ## Implementation and acceptance
 
 [`builder.rs`](../../crates/nxrt-mobius/src/builder.rs) owns Value identity,

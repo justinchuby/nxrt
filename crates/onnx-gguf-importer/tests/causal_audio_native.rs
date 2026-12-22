@@ -144,7 +144,7 @@ fn run(path: &std::path::Path, packed: bool) {
         options(),
     )
     .unwrap();
-    let graph = &built.artifact.graph;
+    let (graph, state_groups) = built.artifact.into_parts();
     assert!(graph.nodes().values().any(|node| {
         node.op_type == "Reshape"
             && node.inputs()[0]
@@ -159,8 +159,7 @@ fn run(path: &std::path::Path, packed: bool) {
         .map(|n| (n as f32 * 0.39).sin() * 0.7)
         .collect();
     let initial = || {
-        built
-            .state_groups
+        state_groups
             .iter()
             .flat_map(|g| &g.ports)
             .map(|p| {
@@ -183,17 +182,13 @@ fn run(path: &std::path::Path, packed: bool) {
             })
             .collect::<BTreeMap<_, _>>()
     };
-    let pairs: Vec<_> = built
-        .state_groups
+    let pairs: Vec<_> = state_groups
         .iter()
         .flat_map(|g| &g.ports)
         .map(|p| (p.input.clone(), p.output.clone(), p.maximum_extent))
         .collect();
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(
-            built.artifact.graph,
-            vec![KeyedWeightFile::gguf_source(original)],
-        )
+        .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::gguf_source(original)])
         .device(DevicePreference::Cpu)
         .option("optimization", "none")
         .build()
@@ -389,7 +384,8 @@ fn run_codec(path: &std::path::Path, packed: bool) {
         options(),
     )
     .unwrap();
-    let pairs: Vec<_> = built.state_groups.iter().flat_map(|g| &g.ports).collect();
+    let (graph, state_groups) = built.artifact.into_parts();
+    let pairs: Vec<_> = state_groups.iter().flat_map(|g| &g.ports).collect();
     let initial = || {
         pairs
             .iter()
@@ -418,10 +414,7 @@ fn run_codec(path: &std::path::Path, packed: bool) {
         .map(|i| (i * 13 % built.vocabulary) as i64)
         .collect();
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(
-            built.artifact.graph,
-            vec![KeyedWeightFile::gguf_source(original)],
-        )
+        .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::gguf_source(original)])
         .device(DevicePreference::Cpu)
         .option("optimization", "none")
         .build()
@@ -762,7 +755,7 @@ fn run_depth(path: &std::path::Path, expected: Option<&BTreeMap<String, Vec<f32>
     let input = Tensor::from_f32(&[1, 1, built.backbone_width], &hidden).unwrap();
     let mut pass = InferenceSession::builder()
         .model_graph_with_keyed_weights(
-            built.pass.graph,
+            built.pass.into_parts().0,
             vec![KeyedWeightFile::gguf_source(original.clone())],
         )
         .device(DevicePreference::Cpu)
@@ -839,7 +832,7 @@ fn run_depth(path: &std::path::Path, expected: Option<&BTreeMap<String, Vec<f32>
     );
     let mut feedback = InferenceSession::builder()
         .model_graph_with_keyed_weights(
-            built.feedback.graph,
+            built.feedback.into_parts().0,
             vec![KeyedWeightFile::gguf_source(original)],
         )
         .device(DevicePreference::Cpu)

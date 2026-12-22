@@ -148,15 +148,30 @@ pub(super) fn build_embedding_workflow(
         }
     });
 
-    let encoded_len = serde_json::to_vec(&document)
-        .context("serialize synthesized GGUF embedding metadata")?
-        .len();
-    ensure!(
-        encoded_len <= metadata_bytes_limit.get(),
-        "synthesized GGUF embedding metadata is {encoded_len} bytes, exceeding limit {metadata_bytes_limit}"
-    );
-    let metadata: InferenceMetadata = serde_json::from_value(document.clone())
+    let mut declaration: InferenceMetadata = serde_json::from_value(document)
         .context("parse synthesized GGUF embedding InferenceMetadata")?;
+    let workflow = &mut declaration
+        .pipeline
+        .as_mut()
+        .context("embedding declaration lost its workflow")?
+        .workflow;
+    let component = workflow
+        .components
+        .get_mut("encoder")
+        .context("embedding declaration lost its encoder component")?;
+    component.ports.inputs.insert(
+        "input_ids".into(),
+        workflow.inputs["prompt.ids"].contract.clone(),
+    );
+    component.ports.outputs.insert(
+        built.output_name.clone(),
+        workflow.outputs["encoder.embeddings"].contract.clone(),
+    );
+    let metadata =
+        nxrt_mobius::assembly::finalize_metadata(declaration, [("encoder", &built.graph)], |_| {
+            false
+        })?;
+    nxrt_mobius::metadata::check_json_size(&metadata, metadata_bytes_limit.get())?;
     ensure!(
         nxrt_metadata::task_profiles::embedding_contract(&metadata)
             .context("validate synthesized GGUF embedding workflow contract")?
@@ -195,7 +210,7 @@ pub(super) fn build_embedding_workflow(
     for digest in base_hash_inputs {
         crate::state_identity::part(&mut hash, digest);
     }
-    crate::state_identity::canonical(&mut hash, &document)?;
+    crate::state_identity::canonical(&mut hash, &serde_json::to_value(&metadata)?)?;
     let identity: [u8; 32] = hash.finalize().into();
 
     let workflow = PreparedWorkflow {

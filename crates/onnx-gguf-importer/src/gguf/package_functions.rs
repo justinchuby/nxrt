@@ -132,6 +132,12 @@ fn catalog_conflicts(graph: &Graph, key: &ModelFunctionKey, func: &FunctionProto
     existing_tag.is_none() || existing_tag != candidate_tag || existing.declaration != *func
 }
 
+pub(super) fn package_component(
+    component: nxrt_mobius::component::ComponentArtifact,
+) -> Result<nxrt_mobius::component::ComponentArtifact> {
+    component.lower_preserving_interface(|graph| package_gguf_functions(graph).map(|_| ()))
+}
+
 /// Package packed (`DequantizePacked`) and half-precision weight linear/lookup
 /// chains inside `graph` into verified `pkg.gguf` model-local function calls
 /// backed by canonical standard ONNX opset-29 `ModelFunction` definitions.

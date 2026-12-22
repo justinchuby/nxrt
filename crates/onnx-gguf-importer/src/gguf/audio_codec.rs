@@ -166,7 +166,6 @@ pub fn build_codec(
         )?,
         final_norm: sources.norm("a.gen.wav.tfm.output_norm", hidden, semantics.epsilon)?,
         output: sources.linear("a.gen.wav.tfm.out_proj", polar_width, hidden, true)?,
-        sources: Vec::new(),
     };
     if let Some(key) = sources.all.keys().find(|k| !sources.used.contains(*k)) {
         return Err(bad(
@@ -174,9 +173,5 @@ pub fn build_codec(
             "original codec tensor has no implemented semantic consumer",
         ));
     }
-    AudioCodec {
-        sources: sources.all.into_values().collect(),
-        ..codec
-    }
-    .build(options.limits)
+    codec.build(options.limits)
 }

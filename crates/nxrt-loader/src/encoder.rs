@@ -59,7 +59,7 @@ use attributes::{ExportAttribute, ExportAttributes};
 use names::{ExportNames, GraphNames};
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use prost::Message;
 
@@ -268,6 +268,29 @@ fn reject_unrepresentable_node_versions(
 
 pub fn encode_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
     Ok(encode_model_proto(model)?.encode_to_vec())
+}
+
+/// Encode without materializing admitted external weights inline. The caller
+/// supplies package-relative locations for the original canonical backing
+/// files and is responsible for making those exact bytes available there.
+/// This function does not open or copy the backing files.
+pub fn encode_model_with_external_data(
+    model: &Model,
+    locations: &std::collections::BTreeMap<PathBuf, String>,
+) -> Result<Vec<u8>, LoaderError> {
+    let unique = locations
+        .values()
+        .collect::<std::collections::BTreeSet<_>>();
+    if unique.len() != locations.len() {
+        return Err(LoaderError::GraphBuild(
+            "multiple original external files share one package location; choose distinct locations to retain each original byte range".into(),
+        ));
+    }
+    let weights = model.weights.ok_or_else(|| LoaderError::GraphBuild(
+        "external-data export requires an admitted WeightStore; attach the original backing owner to the model".into()
+    ))?;
+    let proto = project_model(model, Initializers::ExternalData { weights, locations })?;
+    Ok(proto.encode_to_vec())
 }
 
 /// Serialize a graph with portable GGUF model-local functions for supported
@@ -728,6 +751,10 @@ pub fn keyed_graph_digest(graph: &Graph) -> Result<[u8; 32], LoaderError> {
 #[derive(Clone, Copy)]
 enum Initializers<'a> {
     Export(Option<&'a WeightStore>),
+    ExternalData {
+        weights: &'a WeightStore,
+        locations: &'a std::collections::BTreeMap<PathBuf, String>,
+    },
     KeyedIdentity,
 }
 
@@ -1188,6 +1215,41 @@ fn encode_weight(
                 return Err(LoaderError::GraphBuild(format!(
                     "external initializer {name:?}: STRING external data is unsupported"
                 )));
+            }
+            if let Initializers::ExternalData { weights, locations } = weights {
+                let (backing, offset, length) = weights.external_backing_location(weight)
+                    .filter(|&(_, _, length)| nxrt_ir::checked_expected_bytes(*dtype, dims) == Some(length))
+                    .ok_or_else(|| LoaderError::GraphBuild(format!(
+                        "external initializer {name:?} has no admitted exact byte range for {dtype:?} {dims:?}; bind its original backing before exporting"
+                    )))?;
+                let location = locations.get(&backing).ok_or_else(|| LoaderError::GraphBuild(format!(
+                    "external initializer {name:?} backing {} has no package location; supply a relative member for the original source",
+                    backing.display()
+                )))?;
+                crate::pathsafe::guarded_join(Path::new("."), location).map_err(|reason| {
+                    LoaderError::ExternalDataPath {
+                        path: location.clone(),
+                        reason,
+                    }
+                })?;
+                return Ok(TensorProto {
+                    name,
+                    data_type: dtype.to_onnx(),
+                    dims: dims.iter().map(|&d| d as i64).collect(),
+                    data_location: onnx::tensor_proto::DataLocation::External as i32,
+                    external_data: [
+                        ("location", location.clone()),
+                        ("offset", offset.to_string()),
+                        ("length", length.to_string()),
+                    ]
+                    .into_iter()
+                    .map(|(key, value)| onnx::StringStringEntryProto {
+                        key: key.into(),
+                        value,
+                    })
+                    .collect(),
+                    ..Default::default()
+                });
             }
             let Initializers::Export(store) = weights else {
                 return Err(LoaderError::GraphBuild(format!(

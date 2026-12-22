@@ -393,6 +393,42 @@ fn dense_linear_opset29_preserves_parameters_and_native_results() {
             assert_eq!(output.dtype, DataType::Float32);
             assert_eq!(output.to_vec_f32(), expected);
         }
+        let always = import_pt2_bytes(
+            &pt2,
+            &ImportOptions {
+                metadata_policy: MetadataPolicy::Always,
+                artifact_name: Some("classifier.onnx".into()),
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+        let metadata = always.inference_metadata.as_ref().unwrap();
+        let workflow = &metadata.pipeline.as_ref().unwrap().workflow;
+        assert!(workflow.state.is_empty());
+        assert_eq!(
+            workflow.components["model"].implementation,
+            nxrt_metadata::ComponentImplementation::Onnx {
+                artifact: "classifier.onnx".into(),
+            },
+        );
+        assert!(
+            workflow.components["model"]
+                .ports
+                .outputs
+                .contains_key("output_0_out")
+        );
+        let embedded = always
+            .to_onnx_model()
+            .metadata
+            .metadata_props
+            .into_iter()
+            .find_map(|(name, value)| (name == "nxrt.inference_metadata").then_some(value))
+            .unwrap();
+        let parsed = parse_metadata(&embedded, Some("json")).unwrap();
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap(),
+            serde_json::to_value(metadata).unwrap()
+        );
     }
 }
 
@@ -1402,6 +1438,50 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
         .state_service
         .groups["recurrent_carry"];
     assert_eq!(h_group.aliasing, StateAliasing::Permitted);
+
+    let disabled = import_pt2_bytes(
+        &bytes,
+        &ImportOptions {
+            metadata_policy: MetadataPolicy::Never,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(disabled.inference_metadata.is_none());
+    assert!(disabled.metadata_json.is_none());
+    assert_eq!(disabled.stateful_io[0].output_name, "state_out_acc");
+    assert!(disabled.initial_state_tensors()[0].1.is_some());
+
+    let conflict = import_pt2_bytes(
+        &bytes,
+        &ImportOptions {
+            state_hints: [
+                (
+                    "acc".into(),
+                    StateHint {
+                        aliasing: Some(StateAliasing::Forbidden),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "state_in_acc".into(),
+                    StateHint {
+                        aliasing: Some(StateAliasing::Permitted),
+                        ..Default::default()
+                    },
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        },
+    );
+    assert!(
+        conflict
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("conflicting hints")
+    );
 }
 
 #[test]

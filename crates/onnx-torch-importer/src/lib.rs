@@ -25,9 +25,9 @@
 //! 5. **Shape Inference & Optimization**: Runs `nxrt-shape-inference`
 //!    (`native_runtime_registry`, `MergePolicy::Permissive`) and optional `ConstantFolding` +
 //!    `DeadNodeElimination` via `nxrt-optimizer`.
-//! 6. **Stateful Metadata Synthesis** ([`metadata`]): For stateful models (or whenever requested),
-//!    emits canonical [`nxrt_metadata::InferenceMetadata`] validated through
-//!    [`nxrt_metadata::parse_metadata_json`].
+//! 6. **Model Assembly**: Bind the final signature and the original initializer
+//!    owner. Stateful programs (or programs explicitly requesting metadata)
+//!    supply their canonical workflow declaration to Mobius for finalization.
 
 #![forbid(unsafe_code)]
 
@@ -49,6 +49,7 @@ use nxrt_ir::graph_rewrite::PassContext;
 use nxrt_ir::{Graph, TensorData, WeightRef};
 use nxrt_loader::{Model, ModelMetadata, WeightStore, write_model};
 use nxrt_metadata::InferenceMetadata;
+use nxrt_mobius::{assembly::ModelAssembly, component::ComponentArtifact};
 use nxrt_optimizer::{default_passes, run_passes, standard_fusion_passes};
 use nxrt_shape_inference::{InferenceRegistry, MergePolicy};
 
@@ -301,35 +302,8 @@ fn import_from_archive<R: Read + Seek>(
         }
     }
 
-    if let Err(errors) = graph.validate() {
-        let joined = errors
-            .into_iter()
-            .map(|e| e.to_string())
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(ImportError::GraphValidation(joined));
-    }
-
-    // Refresh final shapes/dtypes on signature descriptors after shape inference.
     let mut sig = prepared.signature;
-    for port in &mut sig.user_inputs {
-        if let Some(v) = graph.try_value(port.value_id) {
-            port.dtype = v.dtype();
-            port.shape = v.shape().to_vec();
-        }
-    }
-    for port in &mut sig.user_outputs {
-        if let Some(v) = graph.try_value(port.value_id) {
-            port.dtype = v.dtype();
-            port.shape = v.shape().to_vec();
-        }
-    }
-    for pair in &mut sig.state_pairs {
-        if let Some(v) = graph.try_value(pair.input_value) {
-            pair.dtype = v.dtype();
-            pair.shape = v.shape().to_vec();
-        }
-    }
+    sig.bind_final_graph(&graph)?;
 
     // Stage 6: Synthesize InferenceMetadata when stateful or explicitly requested.
     let should_emit_metadata = match options.metadata_policy {
@@ -338,28 +312,50 @@ fn import_from_archive<R: Read + Seek>(
         MetadataPolicy::Auto => metadata::has_stateful_io(&sig.state_pairs),
     };
 
-    let (inference_metadata, metadata_json) = if should_emit_metadata {
+    let declaration = if should_emit_metadata {
         let artifact_name = options
             .artifact_name
             .clone()
             .unwrap_or_else(|| format!("{model_name}.onnx"));
-        let (meta, json) = metadata::synthesize_inference_metadata(
+        Some(metadata::declare_inference_metadata(
             &model_name,
             &artifact_name,
             &graph,
             &sig,
             &options.state_hints,
-        )?;
-        (Some(meta), Some(json))
+        )?)
     } else {
-        (None, None)
+        None
     };
+    let assembly_error =
+        |error: nxrt_mobius::MobiusError| ImportError::MetadataSynthesis(error.to_string());
+    let mut assembly = ModelAssembly::new(
+        signature::sanitize_ident(&model_name),
+        ComponentArtifact::from_graph(graph),
+        Arc::new(prepared.weights),
+    );
+    if let Some(declaration) = declaration {
+        assembly = assembly.metadata(declaration).map_err(assembly_error)?;
+    }
+    let (component, inference_metadata) = assembly
+        .finish()
+        .and_then(|model| model.into_single())
+        .map_err(assembly_error)?;
+    let (component, weights) = component.into_parts();
+    let (graph, _) = component.into_parts();
+    let metadata_json = inference_metadata
+        .as_ref()
+        .map(serde_json::to_string_pretty)
+        .transpose()
+        .map_err(|error| {
+            ImportError::MetadataSynthesis(format!("serialize canonical workflow: {error}"))
+        })?;
 
     let stateful_io = sig.state_pairs.clone();
     Ok(ImportedProgram {
         model_name,
         graph,
-        weights: Arc::new(prepared.weights),
+        weights,
         signature: sig,
         stateful_io,
         inference_metadata,

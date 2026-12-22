@@ -141,7 +141,6 @@ pub fn build_depthformer(
                 sandwich: false,
             },
         )?,
-        sources: Vec::new(),
     };
     if let Some(key) = sources.all.keys().find(|k| !sources.used.contains(*k)) {
         return Err(bad(
@@ -149,9 +148,5 @@ pub fn build_depthformer(
             "original depthformer tensor has no implemented semantic consumer",
         ));
     }
-    Depthformer {
-        sources: sources.all.into_values().collect(),
-        ..depth
-    }
-    .build(options.limits)
+    depth.build(options.limits)
 }

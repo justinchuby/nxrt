@@ -8,7 +8,7 @@
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
-    component::{GraphArtifact, LinearWeights, TensorBinding},
+    component::{ComponentArtifact, LinearWeights, TensorBinding},
     models::clip::{AttentionWeights, FfnWeights, NormKind, NormWeights},
     nn::{self, Activation, LayerNorm, Linear, Mlp, RmsNorm},
 };
@@ -125,7 +125,7 @@ pub struct ResolvedAudioMmproj {
 }
 
 pub struct BuiltAudioMmproj {
-    pub artifact: GraphArtifact,
+    pub artifact: ComponentArtifact,
     pub n_mel: usize,
     pub projected_width: usize,
     pub executed_layers: usize,
@@ -1387,10 +1387,7 @@ impl AudioMmprojModel {
         graph.output("audio_features", &flat)?;
 
         Ok(BuiltAudioMmproj {
-            artifact: GraphArtifact {
-                graph: graph.finish()?,
-                source_bindings: d.tensors.values().cloned().collect(),
-            },
+            artifact: graph.finish_component()?,
             n_mel: d.n_mel,
             projected_width: self.projected,
             executed_layers: d.layers.len(),

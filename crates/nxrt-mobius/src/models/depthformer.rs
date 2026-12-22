@@ -3,7 +3,7 @@ use super::lfm3::{Layer, Mixer};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, Parameter},
-    component::{GraphArtifact, TensorBinding},
+    component::ComponentArtifact,
     nn::{self, ExpertLinear, Linear, RmsNorm},
 };
 use nxrt_ir::{Attribute, DataType};
@@ -21,12 +21,11 @@ pub struct Depthformer {
     pub final_norm: RmsNorm,
     pub head_norm: Parameter,
     pub layers: Vec<Layer>,
-    pub sources: Vec<TensorBinding>,
 }
 
 pub struct BuiltDepthformer {
-    pub pass: GraphArtifact,
-    pub feedback: GraphArtifact,
+    pub pass: ComponentArtifact,
+    pub feedback: ComponentArtifact,
     pub codebooks: usize,
     pub vocabulary: usize,
     pub backbone_width: usize,
@@ -106,15 +105,7 @@ impl Depthformer {
         let logits = head.forward(&mut op, (x, routes))?;
         let logits = op.reshape_to(&logits, &[1, self.codebooks as i64, self.vocabulary as i64])?;
         graph.output("logits", &logits)?;
-        let pass = GraphArtifact {
-            graph: graph.finish()?,
-            source_bindings: self
-                .sources
-                .iter()
-                .filter(|s| s.name != self.feedback.binding().name)
-                .cloned()
-                .collect(),
-        };
+        let pass = graph.finish_component()?;
         let mut graph = GraphBuilder::new(limits);
         let codes = graph.input(
             "codes",
@@ -132,10 +123,7 @@ impl Depthformer {
         graph.output("inputs_embeds", &feedback)?;
         Ok(BuiltDepthformer {
             pass,
-            feedback: GraphArtifact {
-                graph: graph.finish()?,
-                source_bindings: vec![self.feedback.binding().clone()],
-            },
+            feedback: graph.finish_component()?,
             codebooks: self.codebooks,
             vocabulary: self.vocabulary,
             backbone_width: self.backbone,

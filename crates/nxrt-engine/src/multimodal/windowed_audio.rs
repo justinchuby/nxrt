@@ -393,7 +393,7 @@ impl AudioTurn<'_> {
         let built = self.input.build_projector()?;
         let features = Tensor::from_f32(&self.input.shape(), self.input.values())?;
         let mut session = cpu_session(
-            built.model.artifact.graph,
+            built.model.artifact.into_parts().0,
             self.worker.weights.clone(),
             cpu,
             self.worker.load_limits,
