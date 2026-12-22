@@ -24,29 +24,37 @@ pub struct SpatialConv {
 
 impl SpatialConv {
     fn conv(&self, op: &mut OpBuilder<'_>, x: Value, stride: usize) -> Result<Value> {
+        let onnx_int = |field, n| {
+            i64::try_from(n).map_err(|_| {
+                crate::MobiusError::InvalidArgument(format!(
+                    "audio downsample {field}={n} exceeds int64; supply geometry within the ONNX int64 range"
+                ))
+            })
+        };
+        let stride = onnx_int("stride", stride)?;
+        let groups = onnx_int("groups", self.groups)?;
+        let channels = onnx_int("channels", self.channels)?;
         let weight = nn::read_parameter(op, &self.weight, DataType::Float32)?;
         let bias = nn::read_parameter(op, &self.bias, DataType::Float32)?;
-        let bias = op.reshape_to(&bias, &[self.channels as i64])?;
-        op.onnx(
-            "Conv",
-            &[(&x).into(), (&weight).into(), (&bias).into()],
-            &[
-                ("group", Attribute::Int(self.groups as i64)),
-                ("strides", Attribute::Ints(vec![stride as i64; 2])),
-                (
-                    "pads",
-                    Attribute::Ints(if stride == 1 {
-                        vec![0; 4]
-                    } else {
-                        vec![
-                            (self.kernel[0] / 2) as i64,
-                            0,
-                            (self.kernel[0] / 2) as i64,
-                            (stride - 1) as i64,
-                        ]
-                    }),
-                ),
-            ],
+        let bias = op.reshape_to(&bias, &[channels])?;
+        let (pads_begin, pads_end) = if stride > 1 {
+            let frequency_pad = onnx_int("frequency padding", self.kernel[0] / 2)?;
+            ([frequency_pad, 0], [frequency_pad, stride - 1])
+        } else {
+            ([0, 0], [0, 0])
+        };
+        functional::conv(
+            op,
+            &x,
+            &weight,
+            Some(&bias),
+            functional::ConvGeometry {
+                strides: &[stride; 2],
+                dilations: &[1; 2],
+                pads_begin: &pads_begin,
+                pads_end: &pads_end,
+                groups,
+            },
         )
     }
 }

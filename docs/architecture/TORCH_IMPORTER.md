@@ -110,6 +110,11 @@ Lowering rules are ported directly from `torch-onnx` (`_ir_builder.py`, `_promot
 
 `aten.rms_norm.default` resolves the normalization axes, epsilon, mixed-precision casts, and shape-derived unit scale in the importer. It uses `nxrt_mobius::functional::rms_norm` for the standard node; Float64 retains an explicit Float64 decomposition rather than using the node's default Float32 stash. LayerNorm retains separate lowering for its live statistics and FX-declared output types.
 
+Forward convolution resolves Torch defaults, symmetric padding, bias casts,
+and unbatched input handling in the importer, then uses
+`nxrt_mobius::functional::conv` to validate the batched geometry and emit
+standard ONNX `Conv`. `ConvTranspose` and its output padding remain separate.
+
 - **Core, Prims, SymOps, Factories, Embedding, Normalization, and Neural Network Ops:**
   - `symops` (`src/ops/symops.rs`): `torch.sym_*`, `aten.sym_size`, Python `operator.*`, `math.*`.
   - `prims` (`src/ops/prims.rs`): `prims.*` elementwise, reductions, casts, `broadcast_in_dim`, `reshape`, `transpose`, `var`, `iota`.

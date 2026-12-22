@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use nxrt_ir::{Attribute, DataType, ValueId};
 use nxrt_mobius::{
     builder::Operator,
-    functional::{self, RmsNormOps},
+    functional::{self, ConvGeometry, ConvOps, RmsNormOps},
 };
 use nxrt_shape_inference::DimExpr;
 
@@ -437,10 +437,23 @@ fn emit_conv(
         .rank(weight)
         .ok_or_else(|| ctx.err("convolution requires known weight rank"))?;
     let spatial = w_rank.saturating_sub(2);
-    let in_rank = ctx.builder.rank(input);
-    let unbatched = in_rank == Some(spatial + 1);
-    let x = if unbatched {
-        ctx.builder.unsqueeze(input, &[0])
+    let unbatched_shape = ctx
+        .builder
+        .known_shape(input)
+        .filter(|shape| shape.len() == spatial + 1);
+    let unbatched = unbatched_shape.is_some();
+    let x = if let Some(shape) = unbatched_shape {
+        let batched_shape = (!transposed).then(|| {
+            std::iter::once(nxrt_ir::Dim::Static(1))
+                .chain(shape.iter().copied())
+                .collect()
+        });
+        let x = ctx.builder.unsqueeze(input, &[0]);
+        if let Some(shape) = batched_shape {
+            ctx.builder
+                .set_value_meta(x, ctx.builder.dtype(input), shape);
+        }
+        x
     } else {
         input
     };
@@ -448,35 +461,80 @@ fn emit_conv(
     let strides = expand_spatial(stride, spatial, 1);
     let dilations = expand_spatial(dilation, spatial, 1);
     let pad_half = expand_spatial(padding, spatial, 0);
-    let mut pads = Vec::with_capacity(spatial * 2);
-    pads.extend_from_slice(&pad_half);
-    pads.extend_from_slice(&pad_half);
-
-    let mut attrs = vec![
-        ("strides", Attribute::Ints(strides)),
-        ("pads", Attribute::Ints(pads)),
-        ("dilations", Attribute::Ints(dilations)),
-        ("group", Attribute::Int(groups)),
-    ];
-    if transposed && !output_padding.is_empty() {
-        attrs.push((
-            "output_padding",
-            Attribute::Ints(expand_spatial(output_padding, spatial, 0)),
-        ));
-    }
-
     let dt = ctx.builder.dtype(x);
-    let mut inputs = vec![Some(x), Some(weight)];
-    if let Some(b) = bias {
-        inputs.push(Some(ctx.builder.cast(b, dt)));
-    }
-    let op_type = if transposed { "ConvTranspose" } else { "Conv" };
-    let mut out = ctx.builder.emit1(op_type, inputs, dt, attrs);
+    let bias = bias.map(|b| ctx.builder.cast(b, dt));
+    let mut out = if transposed {
+        let mut attrs = vec![
+            ("strides", Attribute::Ints(strides)),
+            ("pads", Attribute::Ints([pad_half.as_slice(); 2].concat())),
+            ("dilations", Attribute::Ints(dilations)),
+            ("group", Attribute::Int(groups)),
+        ];
+        if !output_padding.is_empty() {
+            attrs.push((
+                "output_padding",
+                Attribute::Ints(expand_spatial(output_padding, spatial, 0)),
+            ));
+        }
+        let inputs = [x, weight].into_iter().chain(bias).map(Some).collect();
+        ctx.builder.emit1("ConvTranspose", inputs, dt, attrs)
+    } else {
+        functional::conv(
+            ctx.builder,
+            &x,
+            &weight,
+            bias.as_ref(),
+            ConvGeometry {
+                strides: &strides,
+                dilations: &dilations,
+                pads_begin: &pad_half,
+                pads_end: &pad_half,
+                groups,
+            },
+        )
+        .map_err(|error| ctx.err(error.to_string()))?
+    };
     if unbatched {
         let zero = ctx.builder.const_i64_vec(&[0]);
         out = ctx.builder.squeeze(out, Some(zero));
     }
     Ok(out)
+}
+
+impl ConvOps for IrBuilder<'_> {
+    type Value = ValueId;
+
+    fn conv_shape(&self, value: &ValueId) -> nxrt_mobius::Result<Option<Cow<'_, [DimExpr]>>> {
+        self.graph.try_value(*value).ok_or_else(|| {
+            nxrt_mobius::MobiusError::InvalidArgument(format!(
+                "Conv value {value:?} is not bound in the current graph; resolve it in the active source scope"
+            ))
+        })?;
+        Ok(self
+            .known_shape(*value)
+            .map(|shape| Cow::Owned(shape.iter().copied().map(DimExpr::from).collect())))
+    }
+
+    fn emit_conv(
+        &mut self,
+        input: &ValueId,
+        weight: &ValueId,
+        bias: Option<&ValueId>,
+        operator: Operator<'_>,
+        attributes: &[(&str, Attribute)],
+    ) -> nxrt_mobius::Result<ValueId> {
+        let inputs = [*input, *weight]
+            .into_iter()
+            .chain(bias.copied())
+            .map(Some)
+            .collect();
+        Ok(self.emit1(
+            operator.name,
+            inputs,
+            self.dtype(*input),
+            attributes.to_vec(),
+        ))
+    }
 }
 
 fn expand_spatial(vals: &[i64], spatial: usize, default: i64) -> Vec<i64> {
