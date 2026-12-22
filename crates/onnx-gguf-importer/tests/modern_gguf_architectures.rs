@@ -4,10 +4,13 @@
 //! 2. Zero consecutive `Reshape -> Reshape` chains in built graphs
 //! 3. Namescoped node names, `graph.name` model identifier, and `ai.ggml.gguf.*` metadata
 //! 4. Both plain F32 and packed Q4_0 weight execution
-use nxrt_ir::{DataType, Graph};
+use nxrt_ir::{DataType, Dim, Graph};
 use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use nxrt_metadata::SequenceInputKind;
+use nxrt_metadata::{
+    DecoderAbi, LiteralValue, LoopStatePair, ScalarValue, SequenceInputKind, ShapeRecurrence,
+    StateAliasing, StateKind, StateUpdate, TensorDimension,
+};
 use nxrt_mobius::builder::Limits;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_gguf_importer as gguf;
@@ -202,6 +205,98 @@ fn assert_graph_hygiene(graph: &Graph, expected_name: &str, expected_arch: &str)
     );
 }
 
+const SHORTCONV_INPUT: &str = "past_state.0.shortconv";
+const SHORTCONV_OUTPUT: &str = "present_state.0.shortconv";
+const SHORTCONV_SAMPLES: &str = "test_shortconv_samples";
+
+fn expose_lfm2_shortconv_samples(graph: &mut Graph, decoder: &DecoderAbi) {
+    let group = decoder
+        .state_groups
+        .iter()
+        .find(|group| group.name == "sequential.0.shortconv")
+        .unwrap();
+    assert_eq!(group.kind, StateKind::Recurrent);
+    assert_eq!(group.layout, "explicit");
+    assert_eq!(group.update, Some(StateUpdate::Replace));
+    assert_eq!(group.aliasing, StateAliasing::Forbidden);
+    assert_eq!(group.sequence_axis, None);
+    let [port] = group.ports.as_slice() else {
+        panic!("LFM2 shortconv must have exactly one state port");
+    };
+    assert_eq!(port.input, SHORTCONV_INPUT);
+    assert_eq!(port.output, SHORTCONV_OUTPUT);
+    assert_eq!(port.layer, Some(0));
+    assert_eq!(port.role, None);
+    assert_eq!(port.batch_axis, Some(0));
+    assert_eq!(port.recurrence, ShapeRecurrence::Invariant);
+    assert_eq!(port.contract.dtype, "float32");
+    assert_eq!(port.contract.shape, [1, 32, 2].map(TensorDimension::Fixed));
+    assert_eq!(
+        port.initializer.as_ref().unwrap().value,
+        LiteralValue::Scalar(ScalarValue::Float(0.))
+    );
+    assert_eq!(
+        decoder.state_pairs.as_deref().unwrap(),
+        [LoopStatePair {
+            input: SHORTCONV_INPUT.into(),
+            output: SHORTCONV_OUTPUT.into(),
+        }]
+    );
+
+    let conv = graph
+        .nodes()
+        .values()
+        .find(|node| node.op_type == "CausalConvWithState")
+        .unwrap();
+    let raw = conv.inputs()[0].unwrap();
+    let past = conv.inputs()[3].unwrap();
+    let present = conv.outputs()[1].unwrap();
+    assert!(graph.inputs().contains(&past));
+    assert!(graph.outputs().contains(&present));
+    assert_eq!(graph.value(past).name.as_deref(), Some(SHORTCONV_INPUT));
+    assert_eq!(graph.value(present).name.as_deref(), Some(SHORTCONV_OUTPUT));
+    for id in [past, present] {
+        assert_eq!(graph.value(id).shape(), [1, 32, 2].map(Dim::Static));
+        assert_eq!(graph.value(id).tensor_dtype(), Some(DataType::Float32));
+    }
+
+    graph
+        .value_mut(raw)
+        .set_name(Some(SHORTCONV_SAMPLES.into()));
+    graph.add_output(raw);
+}
+
+fn assert_lfm2_shortconv_feedback(outputs: &[String], prefill: &[Tensor], decode: &[Tensor]) {
+    let index = |name| outputs.iter().position(|output| output == name).unwrap();
+    let raw = index(SHORTCONV_SAMPLES);
+    let history = index(SHORTCONV_OUTPUT);
+    assert_eq!(prefill[raw].shape, [1, 32, 3]);
+    assert_eq!(decode[raw].shape, [1, 32, 1]);
+    assert_eq!(prefill[history].shape, [1, 32, 2]);
+    assert_eq!(decode[history].shape, [1, 32, 2]);
+    assert!(prefill[raw].to_vec_f32().iter().any(|&v| v != 0.));
+
+    let word = size_of::<f32>();
+    for channel in 0..32 {
+        let history_start = 2 * channel * word;
+        let prefill_start = 3 * channel * word;
+        let decode_start = channel * word;
+        let retained = &prefill[raw].as_bytes()[prefill_start + 2 * word..prefill_start + 3 * word];
+        assert_eq!(
+            &prefill[history].as_bytes()[history_start..history_start + 2 * word],
+            &prefill[raw].as_bytes()[prefill_start + word..prefill_start + 3 * word]
+        );
+        assert_eq!(
+            &decode[history].as_bytes()[history_start..history_start + word],
+            retained
+        );
+        assert_eq!(
+            &decode[history].as_bytes()[history_start + word..history_start + 2 * word],
+            &decode[raw].as_bytes()[decode_start..decode_start + word]
+        );
+    }
+}
+
 fn build_and_run_prefill_decode(
     gguf_bytes: &[u8],
     expected_name: &str,
@@ -230,7 +325,7 @@ fn build_and_run_prefill_decode(
     };
     let module = gguf::resolve(&group, opts, None)
         .unwrap_or_else(|e| panic!("resolve {expected_arch} failed: {e}"));
-    let built = module
+    let mut built = module
         .build(
             opts.sequence_source,
             Limits {
@@ -251,6 +346,10 @@ fn build_and_run_prefill_decode(
         assert!(!ops.values().any(|node| node.op_type == "Log"));
     }
     assert_graph_hygiene(&built.graph, expected_name, expected_arch);
+    let shortconv_fixture = matches!(expected_arch, "lfm2" | "lfm2moe");
+    if shortconv_fixture {
+        expose_lfm2_shortconv_samples(&mut built.graph, &built.decoder);
+    }
 
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf_source(source)])
@@ -360,6 +459,9 @@ fn build_and_run_prefill_decode(
         decode_logits.iter().all(|v| v.is_finite()),
         "non-finite decode logits in {expected_arch}: {decode_logits:?}"
     );
+    if shortconv_fixture {
+        assert_lfm2_shortconv_feedback(&output_names, &prefill_out, &decode_out);
+    }
 }
 
 #[test]
@@ -784,7 +886,7 @@ fn deepseek2_mla_direct_and_lowrank_split_kv_b_execute() {
 }
 
 #[test]
-fn lfm2_mamba2_nemotron_h_moe_and_falcon_h1_hybrids_execute() {
+fn lfm2_shortconv_contract_and_native_feedback() {
     const D: usize = 32;
     const H: usize = 2;
     const HD: usize = 16;
@@ -888,6 +990,16 @@ fn lfm2_mamba2_nemotron_h_moe_and_falcon_h1_hybrids_execute() {
             V,
         );
     }
+}
+
+#[test]
+fn mamba2_nemotron_h_moe_and_falcon_h1_hybrids_execute() {
+    const D: usize = 32;
+    const H: usize = 2;
+    const HD: usize = 16;
+    const FF: usize = 32;
+    const E: usize = 4;
+    const V: usize = 6;
 
     // 2. Nemotron-H-MoE: 4 single-stage layers (Mamba-2, Attention NoPE, Relu2 MLP, Relu2 MoE + shared)
     {

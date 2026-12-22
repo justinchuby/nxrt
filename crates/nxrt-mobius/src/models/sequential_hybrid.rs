@@ -1,5 +1,7 @@
 //! Standard pre-norm sequential decoder with typed attention/recurrent carries.
 //! No family names, lexical hash inputs, stream mixers or invented parameters.
+//! Decoder short-convolution feedback binds the successor of a graph-local
+//! `ConvHistory`; prefill-only decision graphs do not export that state.
 use super::{
     decoder::{BuiltModel, TaskOptions},
     dense::{
@@ -7,7 +9,7 @@ use super::{
         RotaryLayout,
     },
 };
-use crate::state::{KvCache, KvSpec, ModelReplacement, ModelSlot};
+use crate::state::{ConvHistory, KvCache, KvSpec, ModelReplacement, ModelSlot, StateNames};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -331,10 +333,7 @@ pub enum CarryKind {
         key_width: usize,
         value_width: usize,
     },
-    ShortConv {
-        channels: usize,
-        history: usize,
-    },
+    ShortConv,
     Delta {
         channels: usize,
         history: usize,
@@ -356,7 +355,8 @@ pub enum CarryKind {
 pub enum Carry {
     None,
     Kv(KvValues),
-    ShortConv(Value),
+    /// `None` runs a self-contained prefill from implicit zero history and discards the carry.
+    ShortConv(Option<ConvHistory>),
     Delta {
         convolution: Value,
         recurrent: Value,
@@ -727,8 +727,8 @@ impl ShortConv {
         &self,
         op: &mut OpBuilder<'_>,
         hidden: Value,
-        state: Value,
-    ) -> Result<(Value, Value)> {
+        history: Option<ConvHistory>,
+    ) -> Result<(Value, Option<ConvHistory>)> {
         let proj = self.in_proj.forward(op, hidden)?;
         let c = self.channels as i64;
         let parts = op.onnx_multi(
@@ -742,16 +742,22 @@ impl ShortConv {
             .map_err(|_| bad("ShortConv Split must produce 3 chunks"))?;
         let bx = op.mul(&b_gate, &x_in)?;
         let bx_ct = op.transpose(&bx, &[0, 2, 1])?;
-        let conv = self.conv.forward(
-            op,
-            ShortConvInputs {
-                input: bx_ct,
-                past: Some(state),
-            },
-        )?;
-        let conv_tc = op.transpose(&conv.output, &[0, 2, 1])?;
+        let (conv, next) = if let Some(history) = history {
+            let (output, next) = self.conv.forward_with_history(op, &bx_ct, &history)?;
+            (output, Some(next))
+        } else {
+            let conv = self.conv.forward(
+                op,
+                ShortConvInputs {
+                    input: bx_ct,
+                    past: None,
+                },
+            )?;
+            (conv.output, None)
+        };
+        let conv_tc = op.transpose(&conv, &[0, 2, 1])?;
         let y = op.mul(&c_gate, &conv_tc)?;
-        Ok((self.out_proj.forward(op, y)?, conv.present))
+        Ok((self.out_proj.forward(op, y)?, next))
     }
 }
 #[derive(Clone)]
@@ -1359,6 +1365,14 @@ impl SequentialHybrid {
                         return Err(bad("ShortConv in_proj/out_proj shape mismatch"));
                     }
                     let conv_w = parameter(&s.conv, &mut used)?;
+                    if conv_w.binding().logical_shape.first() != Some(&def.hidden) {
+                        return Err(bad(format!(
+                            "ShortConv weight {:?} has shape {:?}; provide one depthwise kernel per hidden channel ({})",
+                            s.conv,
+                            conv_w.binding().logical_shape,
+                            def.hidden
+                        )));
+                    }
                     let conv_b = s
                         .conv_bias
                         .as_deref()
@@ -1371,7 +1385,6 @@ impl SequentialHybrid {
                         ShortConvActivation::None,
                         1,
                     )?;
-                    let history = conv.history_width();
                     (
                         Some(Mixer::ShortConv(Box::new(ShortConv {
                             in_proj,
@@ -1379,10 +1392,7 @@ impl SequentialHybrid {
                             out_proj,
                             channels: def.hidden,
                         }))),
-                        CarryKind::ShortConv {
-                            channels: def.hidden,
-                            history,
-                        },
+                        CarryKind::ShortConv,
                     )
                 }
                 Some(MixerSources::Mamba1(m)) => {
@@ -1736,13 +1746,14 @@ impl SequentialHybrid {
                         "past value",
                     )?;
                 }
-                (CarryKind::ShortConv { channels, history }, Carry::ShortConv(conv)) => {
-                    check(
-                        conv,
-                        DataType::Float32,
-                        &[Some(1), Some(channels), Some(history)],
-                        "shortconv history",
-                    )?;
+                (CarryKind::ShortConv, Carry::ShortConv(history)) => {
+                    if let Some(history) = history
+                        && history.batch().as_const() != Some(1)
+                    {
+                        return Err(bad(
+                            "shortconv history requires batch one; declare history with batch 1 for the sequential decoder",
+                        ));
+                    }
                 }
                 (
                     CarryKind::Delta {
@@ -2161,7 +2172,7 @@ impl SequentialHybrid {
         enum Binding {
             None,
             Kv(KvCache),
-            ShortConv(ModelReplacement),
+            ShortConv(ConvHistory),
             Delta(ModelReplacement<2>),
             Parallel(KvCache, ModelReplacement<2>),
         }
@@ -2173,7 +2184,7 @@ impl SequentialHybrid {
                         let [key, value] = cache.operands().clone();
                         Carry::Kv(KvValues { key, value })
                     }
-                    Self::ShortConv(history) => Carry::ShortConv(history.value().clone()),
+                    Self::ShortConv(history) => Carry::ShortConv(Some(history.clone())),
                     Self::Delta(state) => {
                         let [convolution, recurrent] = state.values().clone();
                         Carry::Delta {
@@ -2199,8 +2210,8 @@ impl SequentialHybrid {
                     (Self::Kv(cache), Carry::Kv(kv)) => {
                         graph.bind_causal_kv(&cache, kv.key, kv.value)
                     }
-                    (Self::ShortConv(past), Carry::ShortConv(next)) => {
-                        graph.replace_model_state(&past, next)
+                    (Self::ShortConv(past), Carry::ShortConv(Some(next))) => {
+                        graph.conv_history_output(&past, &next)
                     }
                     (
                         Self::Delta(past),
@@ -2276,14 +2287,21 @@ impl SequentialHybrid {
                     key_width,
                     value_width,
                 } => Binding::Kv(kv(&mut graph, heads, key_width, value_width)?),
-                CarryKind::ShortConv { channels, history } => {
-                    Binding::ShortConv(graph.declare_model_tuple(
-                        &format!("sequential.{i}.shortconv"),
-                        [ModelSlot::float(
-                            i,
-                            "shortconv",
-                            vec![1.into(), channels.into(), history.into()],
-                        )],
+                CarryKind::ShortConv => {
+                    let Some(Mixer::ShortConv(mixer)) = &layer.mixer else {
+                        return Err(bad(format!(
+                            "layer {i} declares shortconv history without a shortconv mixer"
+                        )));
+                    };
+                    Binding::ShortConv(mixer.conv.declare_history(
+                        &mut graph,
+                        StateNames {
+                            group: &format!("sequential.{i}.shortconv"),
+                            input: &format!("past_state.{i}.shortconv"),
+                            output: &format!("present_state.{i}.shortconv"),
+                        },
+                        1.into(),
+                        Some(i),
                     )?)
                 }
                 CarryKind::Delta {
@@ -2440,14 +2458,7 @@ impl SequentialHybrid {
                     )?;
                     carries.push(Carry::Kv(KvValues { key, value }));
                 }
-                CarryKind::ShortConv { channels, history } => {
-                    let conv = super::decision::zero_tensor(
-                        &mut op,
-                        &[1, channels as i64, history as i64],
-                        DataType::Float32,
-                    )?;
-                    carries.push(Carry::ShortConv(conv));
-                }
+                CarryKind::ShortConv => carries.push(Carry::ShortConv(None)),
                 CarryKind::Delta {
                     channels,
                     history,
