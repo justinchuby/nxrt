@@ -1,5 +1,6 @@
 use crate::config::{
-    AttentionBias, ExpertPolicy, Normalization, QkNorm, RopeLayers, RopePolicy, WindowPolicy,
+    AffineEpsilon, AttentionBias, ExpertPolicy, FeedForwardPolicy, Normalization, QkNorm,
+    RopeLayers, RopePolicy, WindowPolicy,
 };
 
 /// Source-side policies for one built-in checkpoint class. Lowering remains in Mobius.
@@ -18,6 +19,7 @@ pub(crate) struct ModelProfile {
     pub clip_qkv: bool,
     pub granite_gains: bool,
     pub mlp_bias: bool,
+    pub feed_forward: FeedForwardPolicy,
     pub tied_head_by_default: bool,
     pub pretraining_tp_is_metadata: bool,
 }
@@ -39,6 +41,7 @@ impl ModelProfile {
             clip_qkv: false,
             granite_gains: false,
             mlp_bias: false,
+            feed_forward: FeedForwardPolicy::GatedSilu,
             tied_head_by_default: false,
             pretraining_tp_is_metadata: false,
         }
@@ -125,10 +128,22 @@ static BUILT_INS: &[ModelProfile] = &[
     },
     ModelProfile {
         attention_bias: AttentionBias::ExplicitQkv,
-        normalization: Normalization::PreAffineLayer,
+        normalization: Normalization::PreAffineLayer(AffineEpsilon::LayerNormEps),
         rope: RopePolicy::Partial { default: 0.25 },
         default_kv_heads: Some(32),
         ..ModelProfile::dense("stablelm", "StableLmForCausalLM")
+    },
+    ModelProfile {
+        attention_bias: AttentionBias::Unified,
+        normalization: Normalization::PreAffineLayer(AffineEpsilon::NormEpsilon),
+        windows: WindowPolicy::Uniform { required: false },
+        feed_forward: FeedForwardPolicy::PlainGeluTanh {
+            up: "mlp.c_fc",
+            down: "mlp.c_proj",
+        },
+        default_kv_heads: Some(2),
+        tied_head_by_default: true,
+        ..ModelProfile::dense("starcoder2", "Starcoder2ForCausalLM")
     },
 ];
 

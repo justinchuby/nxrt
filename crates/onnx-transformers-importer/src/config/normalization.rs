@@ -7,7 +7,13 @@ pub(crate) enum Normalization {
     PreRms,
     PostRms,
     PreLayerWithoutAffine,
-    PreAffineLayer,
+    PreAffineLayer(AffineEpsilon),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AffineEpsilon {
+    LayerNormEps,
+    NormEpsilon,
 }
 
 pub(crate) struct Gains {
@@ -28,15 +34,19 @@ impl Config {
                 );
                 Ok(1e-5)
             }
-            Normalization::PreAffineLayer => {
+            Normalization::PreAffineLayer(source) => {
+                let (field, epsilon) = match source {
+                    AffineEpsilon::LayerNormEps => ("layer_norm_eps", self.layer_norm_eps),
+                    AffineEpsilon::NormEpsilon => ("norm_epsilon", self.norm_epsilon),
+                };
                 ensure!(
                     self.rms_norm_eps.is_none(),
-                    "{class} uses affine LayerNorm; declare layer_norm_eps instead of rms_norm_eps"
+                    "{class} uses affine LayerNorm; declare {field} instead of rms_norm_eps"
                 );
-                let epsilon = self.layer_norm_eps.unwrap_or(1e-5);
+                let epsilon = epsilon.unwrap_or(1e-5);
                 ensure!(
                     epsilon.is_finite() && epsilon > 0.,
-                    "layer_norm_eps={epsilon} must be finite and positive; restore the original LayerNorm epsilon"
+                    "{field}={epsilon} must be finite and positive; restore the original LayerNorm epsilon"
                 );
                 Ok(epsilon)
             }

@@ -11,7 +11,7 @@ use rotary::RopeParameters;
 use serde::{Deserialize, Deserializer, de::IgnoredAny};
 
 pub(crate) use attention::{AttentionBias, QkNorm, WindowPolicy};
-pub(crate) use normalization::{Gains, Normalization};
+pub(crate) use normalization::{AffineEpsilon, Gains, Normalization};
 pub(crate) use rotary::{RopeLayers, RopePolicy};
 pub(crate) use routing::{ExpertPolicy, Experts};
 
@@ -34,6 +34,9 @@ pub(crate) struct Config {
     hidden_act: String,
     rms_norm_eps: Option<f32>,
     layer_norm_eps: Option<f32>,
+    norm_epsilon: Option<f32>,
+    norm_type: Option<String>,
+    mlp_type: Option<String>,
     clip_qkv: Option<f32>,
     rope_theta: Option<f64>,
     rope_parameters: Option<RopeParameters>,
@@ -42,6 +45,7 @@ pub(crate) struct Config {
     no_rope_layers: Option<Vec<u8>>,
     no_rope_layer_interval: Option<usize>,
     attention_bias: Option<bool>,
+    use_bias: Option<bool>,
     use_qkv_bias: Option<bool>,
     use_parallel_residual: Option<bool>,
     qk_layernorm: Option<bool>,
@@ -87,6 +91,10 @@ pub(crate) struct Config {
     _attention_dropout: Option<IgnoredAny>,
     #[serde(rename = "hidden_dropout")]
     _hidden_dropout: Option<IgnoredAny>,
+    #[serde(rename = "residual_dropout")]
+    _residual_dropout: Option<IgnoredAny>,
+    #[serde(rename = "embedding_dropout")]
+    _embedding_dropout: Option<IgnoredAny>,
     #[serde(rename = "initializer_range")]
     _initializer_range: Option<IgnoredAny>,
 }
@@ -111,11 +119,37 @@ pub(crate) struct Geometry {
     pub qkv_clip: Option<f32>,
     pub parallel_residual: bool,
     pub mlp_bias: bool,
+    pub feed_forward: FeedForwardPolicy,
     pub tied_head: bool,
     pub layer_windows: Vec<Option<usize>>,
     pub layers_without_rotary: Vec<usize>,
     pub gains: Gains,
     pub layer_experts: Vec<Option<Experts>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum FeedForwardPolicy {
+    GatedSilu,
+    PlainGeluTanh {
+        up: &'static str,
+        down: &'static str,
+    },
+}
+
+impl FeedForwardPolicy {
+    fn activation_name(self) -> &'static str {
+        match self {
+            Self::GatedSilu => "silu",
+            Self::PlainGeluTanh { .. } => "gelu_pytorch_tanh",
+        }
+
+        pub(crate) fn activation(self) -> nxrt_mobius::nn::Activation {
+            match self {
+                Self::GatedSilu => nxrt_mobius::nn::Activation::Silu,
+                Self::PlainGeluTanh { .. } => nxrt_mobius::nn::Activation::GeluTanh,
+            }
+        }
+    }
 }
 
 impl Config {
@@ -128,9 +162,10 @@ impl Config {
             "architectures {:?} do not match model_type; use a {class} checkpoint",
             self.architectures
         );
+        let activation = profile.feed_forward.activation_name();
         ensure!(
-            self.hidden_act == "silu",
-            "hidden_act {:?} is not supported; use a {class} checkpoint declaring 'silu'",
+            self.hidden_act == activation,
+            "hidden_act {:?} is not supported; use a {class} checkpoint declaring {activation:?}",
             self.hidden_act
         );
         ensure!(
@@ -139,6 +174,45 @@ impl Config {
         );
         let (qkv_bias, output_bias) = self.projection_biases(profile)?;
         let stablelm = profile.attention_bias == AttentionBias::ExplicitQkv;
+        let unified_bias = profile.attention_bias == AttentionBias::Unified;
+        ensure!(
+            unified_bias || self.use_bias.is_none(),
+            "use_bias is not supported for {class}; restore its original projection bias configuration"
+        );
+        if matches!(
+            profile.feed_forward,
+            FeedForwardPolicy::PlainGeluTanh { .. }
+        ) {
+            ensure!(
+                self.mlp_type
+                    .as_deref()
+                    .is_none_or(|value| value == "default"),
+                "mlp_type {:?} is unsupported for {class}; use the original default feed-forward sublayer",
+                self.mlp_type
+            );
+        } else {
+            ensure!(
+                self.mlp_type.is_none(),
+                "mlp_type is not part of {class}; restore the original config"
+            );
+        }
+        if matches!(
+            profile.normalization,
+            Normalization::PreAffineLayer(AffineEpsilon::NormEpsilon)
+        ) {
+            ensure!(
+                self.norm_type
+                    .as_deref()
+                    .is_none_or(|value| value == "layer_norm"),
+                "norm_type {:?} is unsupported for {class}; use the original affine layer_norm sublayer",
+                self.norm_type
+            );
+        } else {
+            ensure!(
+                self.norm_type.is_none() && self.norm_epsilon.is_none(),
+                "norm_epsilon and norm_type are not part of {class}; restore the original normalization config"
+            );
+        }
         ensure!(
             stablelm
                 || (self.use_qkv_bias.is_none()
@@ -234,7 +308,12 @@ impl Config {
             epsilon: self.epsilon(profile)?,
             qkv_clip: self.clip_qkv,
             parallel_residual: self.use_parallel_residual.unwrap_or(false),
-            mlp_bias: self.mlp_bias,
+            mlp_bias: if unified_bias {
+                qkv_bias
+            } else {
+                self.mlp_bias
+            },
+            feed_forward: profile.feed_forward,
             tied_head: self
                 .tie_word_embeddings
                 .unwrap_or(profile.tied_head_by_default),

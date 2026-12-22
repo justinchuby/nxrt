@@ -3,7 +3,8 @@
 Build a portable ONNX opset-29 decoder from a **local** Transformers
 `Exaone4ForCausalLM`, `GraniteForCausalLM`, `LlamaForCausalLM`, `MistralForCausalLM`, `MixtralForCausalLM`,
 `OlmoForCausalLM`, `Olmo2ForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
-`Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`, `SmolLM3ForCausalLM`, or `StableLmForCausalLM`
+`Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`, `SmolLM3ForCausalLM`,
+`StableLmForCausalLM`, or `Starcoder2ForCausalLM`
 checkpoint. Supply `config.json` and exactly one of
 `model.safetensors` or `model.safetensors.index.json` with its original shards.
 The loader confines and retains each immutable source file and validates every
@@ -19,8 +20,8 @@ let graph = imported.model.graph;
 let weights = imported.weights; // Keep with the graph; owns the original byte windows.
 ```
 
-These profiles require a SiLU-gated MLP, causal attention
-(including GQA), and split-half RoPE. Llama and Mistral
+These profiles use causal attention (including GQA) and split-half RoPE,
+with a SiLU-gated MLP except where noted. Llama and Mistral
 attention are bias-free. Qwen2 retains its Q/K/V biases; Qwen3 requires an explicit `head_dim`,
 retains the declared attention biases, and normalizes Q and K per head before RoPE.
 Mistral requires an explicit `sliding_window`: a positive width for all layers
@@ -53,6 +54,9 @@ RMSNorms. For hybrid attention, declare `sliding_window` and explicit
 SmolLM3 uses `no_rope_layers` (`0` skips RoPE, `1` enables it) or
 `no_rope_layer_interval`. If no explicit `layer_types` are supplied, an
 enabled sliding window applies only to its NoPE layers.
+StarCoder2 uses affine LayerNorm and original `mlp.c_fc` / `mlp.c_proj` weights
+with tanh-approximated GELU. Its `use_bias` applies to both attention and MLP
+projections, and `sliding_window` controls a uniform local-attention window.
 Projections retain Transformers' `[output, input]` rows even for square matrices;
 GGUF's adjacent-pair Q/K basis is not used. The model uses the same Mobius dense
 decoder as GGUF. It has `input_ids`, `position_ids` and append-only logical K/V

@@ -8,6 +8,7 @@ pub(crate) enum AttentionBias {
     DeclaredAll,
     RequiredQkv,
     ExplicitQkv,
+    Unified,
 }
 
 #[derive(Clone, Copy)]
@@ -44,6 +45,14 @@ impl Config {
                 (false, false)
             }
             AttentionBias::DeclaredAll => (all_attention_bias, all_attention_bias),
+            AttentionBias::Unified => {
+                ensure!(
+                    self.attention_bias.is_none(),
+                    "attention_bias is not used by {class}; declare projection biases with use_bias"
+                );
+                let bias = self.use_bias.unwrap_or(true);
+                (bias, bias)
+            }
             AttentionBias::RequiredQkv => {
                 ensure!(
                     self.attention_bias != Some(false),
