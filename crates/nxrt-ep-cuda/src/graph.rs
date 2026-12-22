@@ -34,6 +34,15 @@ pub(crate) enum CaptureCompletion {
     Finished(Result<()>),
 }
 
+impl CaptureCompletion {
+    pub(crate) fn into_result(self) -> Result<()> {
+        match self {
+            Self::Idle => Ok(()),
+            Self::Finished(result) => result,
+        }
+    }
+}
+
 /// Owns the graph and graph-exec handles created from one runtime stream.
 ///
 /// CUDA graph handles may cross threads only when every access is externally

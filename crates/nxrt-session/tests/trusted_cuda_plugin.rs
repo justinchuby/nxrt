@@ -17,6 +17,57 @@ mod half_tree;
 mod legacy_ml_classifier;
 
 #[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_EP_LIB"]
+fn cuda_factory_rejected_finish_keeps_capture_and_provisional_buffer_pins()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::{DeviceGraphOwner, DeviceGraphSlot};
+    use nxrt_session::plugin_interop::cuda::CudaPluginFactoryHandle;
+
+    let factory = CudaPluginFactoryHandle::open(0, None, None)?;
+    let expected = [1, 3, 5, 7, 9, 11, 13, 15];
+    let mut source = factory.allocate(expected.len(), 16)?;
+    let mut destination = factory.allocate(expected.len(), 16)?;
+    factory.copy_from_host(&expected, &mut source)?;
+
+    let owner = DeviceGraphOwner::new();
+    let token = factory.begin_owned_device_graph_capture(owner, DeviceGraphSlot::Primary, None)?;
+    factory.copy_device_to_device(&source, 0, &mut destination, 0, expected.len())?;
+    let (end, abort) = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                (
+                    factory.end_owned_device_graph_capture(token),
+                    factory.abort_owned_device_graph_capture(token),
+                )
+            })
+            .join()
+            .unwrap()
+    });
+
+    // The initiating thread still owns the recording and its buffer pins.
+    factory.end_owned_device_graph_capture(token)?;
+    for rejected in [end, abort] {
+        assert!(
+            rejected
+                .expect_err("the other thread cannot settle capture")
+                .to_string()
+                .contains("thread that began")
+        );
+    }
+
+    // Deallocation after settlement must defer while the installed graph
+    // can still read this source.
+    drop(source);
+    factory.replay_owned_device_graph_segment(token, 0)?;
+    let mut actual = [0; 8];
+    factory.copy_to_host(&destination, &mut actual)?;
+    assert_eq!(actual, expected);
+    assert!(factory.reset_owned_device_graph(token)?);
+    factory.retire_owned_device_graphs(owner)?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn ml_fp64_legacy_classifier_runs_exact_label_selection_on_cuda()
 -> Result<(), Box<dyn std::error::Error>> {
