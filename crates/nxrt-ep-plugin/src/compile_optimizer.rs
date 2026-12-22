@@ -31,6 +31,17 @@ pub(crate) fn optimize<'a>(
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
 ) -> Result<Cow<'a, Graph>, String> {
+    optimize_with_source_initializers(original, metadata, provider, entries, exclusions, &[])
+}
+
+fn optimize_with_source_initializers<'a>(
+    original: &'a Graph,
+    metadata: &HashMap<String, Arc<nxrt_ir::TensorData>>,
+    provider: &dyn ExecutionProvider,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+    owned: &[ValueId],
+) -> Result<Cow<'a, Graph>, String> {
     let mut graph = seed_metadata(original, metadata);
     let mut admitted = Cow::Borrowed(original);
     let context = PassContext::new();
@@ -52,7 +63,9 @@ pub(crate) fn optimize<'a>(
                 pass.name()
             )
         })?;
-        let admission = admit(original, &candidate, provider, entries, exclusions);
+        let admission = admit_with_source_initializers(
+            original, &candidate, provider, entries, exclusions, owned,
+        );
 
         if let Some(trace) = nxrt_tracer::global_context().filter(|trace| trace.is_enabled()) {
             let mut span = trace.span("plugin.compile_rewrite", "optimize");
@@ -708,17 +721,17 @@ fn excludes_source(
 }
 
 /// Admit a provider-lowered Device region using the ordinary routed runner.
-/// For now these regions have static tensor ports and no source initializers:
-/// only private literals need to be retained by the compiled partition.
+/// Only static regions with exact, unchanged ownership of source initializers.
 pub(super) fn lower_device_region(
     source: &Graph,
+    owned: &[ValueId],
     provider: &dyn ExecutionProvider,
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
 ) -> Option<Graph> {
     if source.nodes().is_empty()
         || !source.subgraphs().is_empty()
-        || !source.initializers().is_empty()
+        || source.initializers().len() != owned.len()
         || !source.sparse_initializers().is_empty()
         || source.nodes().values().any(|node| {
             node.has_runtime_artifact() || excludes_source(node, source, entries, exclusions)
@@ -760,16 +773,24 @@ pub(super) fn lower_device_region(
             candidate
                 .validate()
                 .map_err(|errors| format!("invalid lowered IR: {errors:?}"))?;
-            let candidate = match optimize(&candidate, &HashMap::new(), provider, entries, exclusions)? {
-                Cow::Borrowed(_) => candidate,
-                Cow::Owned(optimized) => optimized,
-            };
+            let candidate =
+                match optimize_with_source_initializers(
+                    &candidate, &HashMap::new(), provider, entries, exclusions, owned,
+                )? {
+                    Cow::Borrowed(_) => candidate,
+                    Cow::Owned(optimized) => optimized,
+                };
             if candidate.initializers().values().any(|weight| {
                 matches!(weight, nxrt_ir::WeightRef::Inline(tensor) if tensor.data.is_empty())
             }) {
                 return Err("the configured Device runner cannot bind empty private literals".into());
             }
-            admit(source, &candidate, provider, entries, exclusions)?;
+            admit_with_source_initializers(source, &candidate, provider, entries, exclusions, owned)?;
+            for node in candidate.nodes().values() {
+                if let Some(Err(reason)) = ep::verified_owned_packed_call(node, &candidate, owned) {
+                    return Err(format!("lowered packed call '{}': {reason}", node.name));
+                }
+            }
             if source
                 .inputs()
                 .iter()
@@ -799,6 +820,17 @@ pub(super) fn admit(
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
 ) -> Result<(), String> {
+    admit_with_source_initializers(original, candidate, provider, entries, exclusions, &[])
+}
+
+fn admit_with_source_initializers(
+    original: &Graph,
+    candidate: &Graph,
+    provider: &dyn ExecutionProvider,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+    owned: &[ValueId],
+) -> Result<(), String> {
     if original.inputs() != candidate.inputs() || original.outputs() != candidate.outputs() {
         return Err("rewrite changes the committed ORT input/output boundary".into());
     }
@@ -814,14 +846,22 @@ pub(super) fn admit(
             ));
         }
     }
-    let weights = crate::weights::WeightPlan::new(original, candidate)?;
-    if !weights.slots.is_empty()
+    let weights = crate::weights::WeightPlan::for_device_region(original, candidate, owned)?;
+    if owned.is_empty()
+        && !weights.slots.is_empty()
         && !provider.device_id().is_host_accessible()
         && provider.host_to_device_copier().is_none()
     {
         return Err("fusion weights require the provider's synchronous host-to-device upload capability; retain the original computation until the provider supplies it".into());
     }
-    admit_routed(candidate, &weights.slots, provider, entries, exclusions).map(|_| ())
+    let graph_kernels = admit_routed(candidate, &weights.slots, provider, entries, exclusions)?;
+    if !owned.is_empty() && !graph_kernels.is_empty() {
+        return Err(
+            "graph kernels with source initializers require the specialized Device recording path"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn admit_routed(

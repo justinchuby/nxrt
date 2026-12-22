@@ -132,10 +132,10 @@ moved basic folding into the same hook.
 | Ordered and heterogeneous placement | Give each ordered probe an independent source candidate. A provider that cannot prepare its candidate reports `OptimizerError::RequiredRewrite` and the probe moves to the next provider. Priority assignment stops probing at the first supporting EP. Group assigned source nodes into convex partitions without rechecking EP eligibility. The selected partitions must cover each source node exactly once; their membership determines node ownership. Prepare each extracted partition with its IR, domain imports and ordered ports intact. |
 
 The configured CUDA Device plugin can privately lower a closed, static tensor
-region with no source initializers before leaf admission. Discovery and compile
-check the same boundary and run the lowered kernels through the existing
-partition runner. Any conversion-introduced literals are sealed in governed
-device storage at compile time, not added to the caller's ports.
+region before leaf admission. Discovery and compile check the same boundary and
+run the lowered kernels through the existing partition runner. The provider
+retains unchanged immutable source initializers and seals them together with
+conversion-introduced literals at compile time. Neither becomes a caller port.
 
 `ExecutionProvider::optimize_graph` receives a private mutable graph and an
 IR pass context. The host calls it for every candidate at every optimization
