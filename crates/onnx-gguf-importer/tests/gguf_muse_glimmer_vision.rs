@@ -374,7 +374,7 @@ fn run(
 ) -> Vec<f32> {
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(
-            built.artifact.graph,
+            built.artifact.into_parts().0,
             vec![KeyedWeightFile::gguf_source(mapped.source.clone())],
         )
         .external_weight_mapping_admission(mapped.policy.clone())

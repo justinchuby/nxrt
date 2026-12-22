@@ -11,11 +11,12 @@ mod opset;
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use nxrt_ep_api::{
-    CaptureSupport, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, Kernel, KernelMatch,
+    CaptureSupport, DeviceBuffer, DeviceGraphOwner, DeviceGraphResource, DeviceGraphSlot,
+    DeviceGraphToken, EpConfig, EpError, ExecutionProvider, Fence, Kernel, KernelMatch,
     Result as EpResult, TensorMetadata, TensorMut, TensorView, ViewOutput,
     executor_artifacts::ExecutorArtifactGeneration, executor_artifacts::ExecutorArtifactPending,
     executor_artifacts::ExecutorArtifactPolicy, executor_artifacts::ExecutorArtifactReadinessEpoch,
@@ -157,6 +158,8 @@ struct HostDownloadCountingEp {
     fake_device_graph: bool,
     graph_capturing: Arc<AtomicBool>,
     graph_installed: Arc<AtomicBool>,
+    graph_token: Mutex<Option<DeviceGraphToken>>,
+    next_graph_generation: AtomicU64,
     graph_segment_replays: Arc<AtomicUsize>,
     graph_fast_replays: Arc<AtomicUsize>,
 }
@@ -182,6 +185,8 @@ impl HostDownloadCountingEp {
             fake_device_graph: false,
             graph_capturing: Arc::new(AtomicBool::new(false)),
             graph_installed: Arc::new(AtomicBool::new(false)),
+            graph_token: Mutex::new(None),
+            next_graph_generation: AtomicU64::new(1),
             graph_segment_replays: Arc::new(AtomicUsize::new(0)),
             graph_fast_replays: Arc::new(AtomicUsize::new(0)),
         }
@@ -634,7 +639,14 @@ impl ExecutionProvider for HostDownloadCountingEp {
         self.cpu.sync()
     }
 
-    fn begin_device_graph_capture(&self, kernels: &[&dyn Kernel]) -> EpResult<()> {
+    fn begin_owned_device_graph_capture(
+        &self,
+        owner: DeviceGraphOwner,
+        slot: DeviceGraphSlot,
+        continuation: Option<DeviceGraphToken>,
+        kernels: &[&dyn Kernel],
+        resources: Vec<DeviceGraphResource>,
+    ) -> EpResult<DeviceGraphToken> {
         if !self.fake_device_graph {
             return Err(EpError::KernelFailed(
                 "test provider device graph capture is disabled".to_string(),
@@ -648,10 +660,20 @@ impl ExecutionProvider for HostDownloadCountingEp {
             !self.graph_capturing.swap(true, Ordering::SeqCst),
             "capture cannot begin twice"
         );
-        Ok(())
+        assert!(continuation.is_none() && resources.is_empty());
+        let mut current = self.graph_token.lock().unwrap();
+        assert!(current.is_none(), "retire the previous installation first");
+        let token = DeviceGraphToken::new(
+            owner,
+            slot,
+            self.next_graph_generation.fetch_add(1, Ordering::Relaxed),
+        );
+        *current = Some(token);
+        Ok(token)
     }
 
-    fn end_device_graph_capture(&self) -> EpResult<()> {
+    fn end_owned_device_graph_capture(&self, token: DeviceGraphToken) -> EpResult<()> {
+        assert_eq!(*self.graph_token.lock().unwrap(), Some(token));
         assert!(
             self.graph_capturing.swap(false, Ordering::SeqCst),
             "capture must be active before it ends"
@@ -660,32 +682,48 @@ impl ExecutionProvider for HostDownloadCountingEp {
         Ok(())
     }
 
-    fn abort_device_graph_capture(&self) -> EpResult<()> {
+    fn abort_owned_device_graph_capture(&self, token: DeviceGraphToken) -> EpResult<()> {
+        assert_eq!(*self.graph_token.lock().unwrap(), Some(token));
         self.graph_capturing.store(false, Ordering::SeqCst);
         Ok(())
     }
 
-    fn replay_device_graph(&self) -> EpResult<()> {
+    fn replay_owned_device_graph(&self, token: DeviceGraphToken) -> EpResult<()> {
         assert!(
-            self.graph_installed.load(Ordering::SeqCst),
+            self.has_owned_device_graph(token)?,
             "fast replay requires an installed graph"
         );
         self.graph_fast_replays.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
-    fn replay_device_graph_segment(&self, index: usize) -> EpResult<()> {
+    fn replay_owned_device_graph_segment(
+        &self,
+        token: DeviceGraphToken,
+        index: usize,
+    ) -> EpResult<()> {
         assert_eq!(index, 0, "single-graph capture installs one segment");
         assert!(
-            self.graph_installed.load(Ordering::SeqCst),
+            self.has_owned_device_graph(token)?,
             "segment replay requires an installed graph"
         );
         self.graph_segment_replays.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
-    fn reset_device_graph(&self) -> EpResult<bool> {
+    fn reset_owned_device_graph(&self, token: DeviceGraphToken) -> EpResult<bool> {
+        let mut current = self.graph_token.lock().unwrap();
+        if *current != Some(token) {
+            return Ok(false);
+        }
+        assert!(!self.graph_capturing.load(Ordering::SeqCst));
+        *current = None;
         Ok(self.graph_installed.swap(false, Ordering::SeqCst))
+    }
+
+    fn has_owned_device_graph(&self, token: DeviceGraphToken) -> EpResult<bool> {
+        Ok(*self.graph_token.lock().unwrap() == Some(token)
+            && self.graph_installed.load(Ordering::SeqCst))
     }
 }
 

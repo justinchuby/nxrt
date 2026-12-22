@@ -299,12 +299,28 @@ fn gdn_input(model: &HybridBackbone, g: &mut GraphBuilder) -> GatedDeltaState {
         .unwrap()
 }
 
+fn ple_input(model: &HybridBackbone, g: &mut GraphBuilder) -> PleState {
+    model
+        .ple_state_input(
+            g,
+            0,
+            "ple",
+            [
+                ("ple_tokens", "next_ple_tokens"),
+                ("ple_conv", "next_ple_conv"),
+            ],
+            1.into(),
+        )
+        .unwrap()
+}
+
 fn input_edges(
     g: &mut GraphBuilder,
     s: usize,
     old: usize,
     state: &BTreeMap<&str, StateValue>,
     gdn: GatedDeltaState,
+    ple: PleState,
 ) -> HybridInputs {
     let ids = g
         .input("ids", DataType::Int64, vec![1usize.into(), s.into()])
@@ -332,7 +348,7 @@ fn input_edges(
         .unwrap();
     let mut values = BTreeMap::new();
     for (&name, value) in state {
-        if matches!(name, "gconv" | "grecurrent") {
+        if matches!(name, "gconv" | "grecurrent" | "ple_tokens" | "ple_conv") {
             continue;
         }
         values.insert(
@@ -353,10 +369,7 @@ fn input_edges(
         states: vec![
             HybridLayerState {
                 mixer: MixerState::GatedDelta(gdn),
-                ple: Some(PleState {
-                    token_history: values["ple_tokens"].clone(),
-                    convolution: values["ple_conv"].clone(),
-                }),
+                ple: Some(ple),
             },
             HybridLayerState {
                 mixer: MixerState::Indexed(IndexedState {
@@ -381,7 +394,8 @@ fn lower(
 ) -> (Graph, Vec<&'static str>) {
     let mut g = graph_builder();
     let gdn = gdn_input(model, &mut g);
-    let inputs = input_edges(&mut g, s, old, state, gdn.clone());
+    let ple = ple_input(model, &mut g);
+    let inputs = input_edges(&mut g, s, old, state, gdn.clone(), ple.clone());
     let outputs = model.forward(&mut g.ops(), inputs).unwrap();
     let logits = Linear::new(parameter(f, "token_embd.weight"), None, DataType::Float32)
         .unwrap()
@@ -411,8 +425,7 @@ fn lower(
             }
         }
         if let Some(s) = state.ple {
-            g.output("next_ple_tokens", &s.token_history).unwrap();
-            g.output("next_ple_conv", &s.convolution).unwrap();
+            g.ple_state_output(&ple, &s).unwrap();
             names.extend(["ple_tokens", "ple_conv"]);
         }
     }
@@ -623,7 +636,8 @@ fn hybrid_backbone_late_foreign_state_refuses_before_any_graph_node_or_parameter
         max_inline_bytes: 0,
     });
     let gdn = gdn_input(&model, &mut g);
-    let mut input = input_edges(&mut g, 1, 0, &state, gdn);
+    let ple = ple_input(&model, &mut g);
+    let mut input = input_edges(&mut g, 1, 0, &state, gdn, ple);
     let ids = input.token_ids.clone();
     let mut foreign = graph_builder();
     let bad = foreign

@@ -231,6 +231,12 @@ remain separate correctness requirements.
 
 ## Final model assembly
 
+Hybrid QSA tasks bind two separate typed replacement edges: the pooled
+table is the indexer's fixed scatter or growing masked overwrite, and the
+compression tail is the unfinished raw key/rotary group selected by the
+completed-group count. Standalone indexer modules use the same lowering with
+caller-owned tensors. All-visible fixed QSA declares neither index edge.
+
 The streaming audio downsampler feeds a fixed Float32 `[1, C, F, kernel_y -
 stride]` overlap into each spatial convolution. The typed feedback is the raw
 time-axis tail of the same concatenation consumed by that convolution, before
@@ -241,6 +247,12 @@ matrix as one `GatedDeltaState`. For padded prefill, the convolution still
 evaluates the full chunk, but its typed history gathers the window ending at
 the valid prefix. The recurrent matrix stops advancing after that prefix.
 Verification trajectories and raw QKV are observations, not feedback ports.
+
+Hybrid PLE layers bind EOS-seeded raw token IDs and zero-seeded raw
+convolution samples as one `PleState`, in that order. The lookup and convolution
+advance their typed histories at the accepted prefix, not at the end of the
+padded chunk. The convolution verification trace still exposes the full
+token-major normalized input, not its activated output.
 
 Finish graph rewrites before publication. `ComponentArtifact` retains the local
 state contract and references to its own ports and parameters. A rewrite that

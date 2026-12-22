@@ -1373,6 +1373,13 @@ impl DeviceGraphResource {
         self.workspace_span
     }
 
+    /// Retain the backing owner alongside a borrowed pin. Field order
+    /// releases the pin before the owner can retire the allocation.
+    pub fn with_backing_owner<T: Any + Send + Sync>(mut self, backing: Arc<T>) -> Self {
+        self.owner = Arc::new((self.owner, backing));
+        self
+    }
+
     pub fn identity(&self) -> usize {
         self.identity
     }

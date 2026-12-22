@@ -433,7 +433,7 @@ fn check_configured_fixed_pair_replay(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use fixed_pair_source::{authored_fixed, authored_transition};
     use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginOutputDisposition, PluginSessionOptions};
-    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
     use std::collections::HashMap;
 
@@ -459,13 +459,9 @@ fn check_configured_fixed_pair_replay(
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
         Default::default(),
     )?);
-    let build = |g, retained| -> SessionResult {
-        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
-            DeviceKey::device(0),
-            64 << 20,
-            0,
-            0,
-        )));
+    let new_ledger = || LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let build = |g, retained, ledger| -> SessionResult {
+        let governor = Arc::new(LedgerGovernor::new(ledger));
         let cfg = if retained {
             PluginSessionOptions::new([(
                 "nxrt.pre_factory.cuda.fixed_pair_replay".into(),
@@ -503,7 +499,8 @@ fn check_configured_fixed_pair_replay(
         }
     };
     let source = authored(0, false);
-    let gpu = build(source.clone(), true)?;
+    let ledger = new_ledger();
+    let gpu = build(source.clone(), true, ledger.clone())?;
     assert!(gpu.execution_provider_fallback_report().is_none());
     assert_eq!(gpu.graph().num_nodes(), 1);
     let artifact = gpu
@@ -766,8 +763,8 @@ fn check_configured_fixed_pair_replay(
         }
         past = live;
     }
+    drop(replay);
     if transition {
-        drop(replay);
         // V1 certifies operand roles, not a caller's requested capacity. Even
         // with a larger ceiling, metadata admission must reject Q=3 before
         // recording or replaying a graph or exposing output.
@@ -796,7 +793,7 @@ fn check_configured_fixed_pair_replay(
             assert_eq!(unsafe { binding_audit.as_ref().unwrap()(&mut ids) }, 0);
         }
     }
-    let error = build(authored(1, false), true)
+    let error = build(authored(1, false), true, new_ledger())
         .err()
         .expect("nonzero Gather must refuse Compile");
     assert!(
@@ -804,7 +801,7 @@ fn check_configured_fixed_pair_replay(
         "{error:#}"
     );
     for (graph, retained) in [(authored(0, true), true), (authored(0, false), false)] {
-        let ordinary = match build(graph, retained) {
+        let ordinary = match build(graph, retained, new_ledger()) {
             Ok(ordinary) => ordinary,
             Err(error) => {
                 let message = format!("{error:#}");
@@ -855,6 +852,13 @@ fn check_configured_fixed_pair_replay(
             "{error}"
         );
     }
+    drop(invocation);
+    drop(gpu);
+    assert_eq!(
+        ledger.used(Tier::Device),
+        0,
+        "fixed-pair replay must retire all governed device backing"
+    );
     Ok(())
 }
 

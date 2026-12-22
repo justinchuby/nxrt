@@ -6,7 +6,7 @@ use crate::{
     component::TensorBinding,
     models::{decoder::BuiltModel, hybrid::*},
     nn::{IndexedAttentionCache, Linear},
-    state::{GatedDeltaState, KvCache, KvSpec, ModelReplacement, ModelSlot},
+    state::{GatedDeltaState, KvCache, KvSpec, ModelSlot, QsaIndexHistory},
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
 use nxrt_metadata::{
@@ -25,7 +25,7 @@ pub(super) enum IndexedCacheProfile {
 
 pub(super) struct IndexedBinding {
     cache: KvCache,
-    index: Option<(ModelReplacement, ModelReplacement)>,
+    index: Option<QsaIndexHistory>,
 }
 
 impl IndexedBinding {
@@ -79,17 +79,15 @@ impl IndexedBinding {
                 .checked_mul(2)
                 .and_then(|n| n.checked_add(g.index_width))
                 .ok_or_else(|| invalid("indexer tail width overflow"))?;
-            Some((
-                graph.declare_model_tuple(&format!("{prefix}.pooled"), [pool])?,
-                graph.declare_model_tuple(
-                    &format!("{prefix}.tail"),
-                    [ModelSlot::float(
-                        layer,
-                        "tail",
-                        vec![1.into(), g.compression.into(), tail_width.into()],
-                    )],
-                )?,
-            ))
+            Some(graph.qsa_index_inputs(
+                prefix,
+                pool,
+                ModelSlot::float(
+                    layer,
+                    "tail",
+                    vec![1.into(), g.compression.into(), tail_width.into()],
+                ),
+            )?)
         };
         Ok(Self { cache, index })
     }
@@ -97,29 +95,28 @@ impl IndexedBinding {
     pub(super) fn state(
         &self,
         unused_index: impl FnOnce() -> Result<(Value, Value)>,
-    ) -> Result<IndexedState> {
-        let (pooled_keys, tail) = if let Some((pool, tail)) = &self.index {
-            (pool.value().clone(), tail.value().clone())
+    ) -> Result<IndexedLayerState> {
+        let index = if let Some(index) = &self.index {
+            index.clone()
         } else {
-            unused_index()?
+            let (pooled, tail) = unused_index()?;
+            QsaIndexHistory::external(pooled, tail)
         };
-        Ok(IndexedState {
+        Ok(IndexedLayerState {
             cache: IndexedAttentionCache::Declared(self.cache.clone()),
-            pooled_keys,
-            tail,
+            index,
         })
     }
 
-    pub(super) fn bind(self, graph: &mut GraphBuilder, state: IndexedState) -> Result<()> {
+    pub(super) fn bind(self, graph: &mut GraphBuilder, state: IndexedLayerState) -> Result<()> {
         let IndexedAttentionCache::Declared(next) = state.cache else {
             return Err(invalid(
                 "indexed attention must return the successor of its declared KV feedback edge",
             ));
         };
         graph.kv_output(&self.cache, &next)?;
-        if let Some((pool, tail)) = self.index {
-            graph.replace_model_state(&pool, state.pooled_keys)?;
-            graph.replace_model_state(&tail, state.tail)?;
+        if let Some(index) = self.index {
+            graph.qsa_index_outputs(&index, &state.index)?;
         }
         Ok(())
     }
@@ -374,34 +371,23 @@ impl HybridCausalLMTask {
                 }
             };
             let (ple, ple_binding) = if let Some(p) = ple {
-                let state = graph.declare_model_tuple(
+                let state = p.declare_state(
+                    &mut graph,
+                    i,
                     &format!("hybrid.{i}.ple"),
                     [
-                        ModelSlot::integer(
-                            i,
-                            "ple_tokens",
-                            vec![1.into(), p.token_history_width().into()],
-                            p.boundary_token_id(),
+                        (
+                            &format!("past_state.{i}.ple_tokens"),
+                            &format!("present_state.{i}.ple_tokens"),
                         ),
-                        ModelSlot::float(
-                            i,
-                            "ple_conv",
-                            vec![
-                                1.into(),
-                                (g.streams * g.hidden).into(),
-                                p.convolution_history_width().into(),
-                            ],
+                        (
+                            &format!("past_state.{i}.ple_conv"),
+                            &format!("present_state.{i}.ple_conv"),
                         ),
                     ],
+                    1.into(),
                 )?;
-                let [token_history, convolution] = state.values().clone();
-                (
-                    Some(PleState {
-                        token_history,
-                        convolution,
-                    }),
-                    Some(state),
-                )
+                (Some(state.clone()), Some(state))
             } else {
                 (None, None)
             };
@@ -706,9 +692,7 @@ impl HybridCausalLMTask {
                 }
             }
             match (ple, state.ple) {
-                (Some(input), Some(next)) => {
-                    graph.replace_model_tuple(&input, [next.token_history, next.convolution])?
-                }
+                (Some(input), Some(next)) => graph.ple_state_output(&input, &next)?,
                 (None, None) => {}
                 _ => {
                     return Err(invalid(format!(

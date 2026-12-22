@@ -1129,6 +1129,7 @@ impl OptimizationPass for PluginFusionPass {
             } else {
                 &*graph
             };
+            let mut declined = Vec::new();
             let compilation = if spec.profile().uses_symbolic_geometry() {
                 // SAFETY: the unsafe strict spec constructor requires this contract.
                 unsafe {
@@ -1143,6 +1144,41 @@ impl OptimizationPass for PluginFusionPass {
                         ctx.model_path(),
                     )
                 }
+            } else if allow_cpu_fallback && !staged_partitions {
+                PluginExecutionPlan::compile_selected_host_claims(
+                    plugin_graph,
+                    ctx.initializer_resolver(),
+                    library,
+                    spec.registration(),
+                    spec.device_label(),
+                    self.cpu.clone(),
+                    requirement,
+                    ctx.model_path(),
+                    &mut |claim| {
+                        if claim.node_ids.is_empty() {
+                            declined.push(ClaimDecisionAudit {
+                                estimate: ClaimCostEstimate::empty(),
+                                reason: "empty plugin claim".to_string(),
+                            });
+                            return false;
+                        }
+                        if claim.node_ids.iter().any(|&id| {
+                            !verified_model_functions(graph, graph, id, self.function_matcher.as_ref())
+                        }) {
+                            return false;
+                        }
+                        let estimate = cost_model.estimate(graph, claim);
+                        if estimate.net_score >= min_net_score {
+                            return true;
+                        }
+                        let reason = format!(
+                            "estimated net score {} is below configured plugin fusion min_net_score={min_net_score}",
+                            estimate.net_score
+                        );
+                        declined.push(ClaimDecisionAudit { estimate, reason });
+                        false
+                    },
+                )
             } else {
                 PluginExecutionPlan::compile_with_device_label_and_model_path(
                     plugin_graph,
@@ -1161,7 +1197,6 @@ impl OptimizationPass for PluginFusionPass {
             let mut groups = Vec::new();
             let mut staged_ep_context = Vec::new();
             let mut accepted = Vec::new();
-            let mut declined = Vec::new();
             for (index, claim) in compilation.claims().iter().enumerate() {
                 if claim.node_ids.is_empty() {
                     declined.push(ClaimDecisionAudit {
@@ -1176,16 +1211,6 @@ impl OptimizationPass for PluginFusionPass {
                     continue;
                 }
                 let estimate = cost_model.estimate(graph, claim);
-                if allow_cpu_fallback && !staged_partitions && estimate.net_score < min_net_score {
-                    declined.push(ClaimDecisionAudit {
-                        estimate: estimate.clone(),
-                        reason: format!(
-                            "estimated net score {} is below configured plugin fusion min_net_score={}",
-                            estimate.net_score, min_net_score
-                        ),
-                    });
-                    continue;
-                }
                 let mut node = Node::new(
                     NodeId(0),
                     PLUGIN_FUSED_OP,

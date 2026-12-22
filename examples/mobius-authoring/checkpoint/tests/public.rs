@@ -98,6 +98,7 @@ fn resolve(config: &[u8], tensors: CheckpointTensors<'_>) -> Result<DenseDefinit
     let linear = |name: &str| LinearWeights {
         weight: name.into(),
         bias: None,
+        scale: None,
     };
     Ok(DenseDefinition {
         attention_softcap: None,

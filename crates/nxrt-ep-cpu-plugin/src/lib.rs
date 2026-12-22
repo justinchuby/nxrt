@@ -4,8 +4,8 @@
 //! equivalent) that upstream ONNX Runtime can load via `dlopen` and use as a
 //! real execution provider.
 //!
-//! The crate is intentionally thin: construct the EP, derive kernel-registry
-//! entries from the real CPU registry, and export via the C ABI.
+//! CPU graph execution uses `GetCapability` and `Compile` exclusively.
+//! Leaf registry entries constrain admission but are not exposed to the host.
 
 use nxrt_ep_cpu::{CpuBackend, CpuExecutionProvider};
 use nxrt_ep_plugin::ep::KernelRegistryEntry;
@@ -27,7 +27,7 @@ static PROBE_ALLOC: nxrt_ep_plugin::dispatch_probe::CountingAllocator<std::alloc
 ///
 /// Each entry's `supported_dtypes` is derived from the kernel's actual dispatch
 /// implementation via `supported_dtypes_for_op` — fail closed (f32-only for
-/// unknown ops). f16/bf16 are advertised only for ops whose kernels genuinely
+/// unknown ops). f16/bf16 are admitted only for ops whose kernels genuinely
 /// handle them (Add, Sub, Mul, MatMul, etc.).
 fn build_kernel_registry_entries(backend: CpuBackend) -> Vec<KernelRegistryEntry> {
     let (_registry, descriptors) =
@@ -36,7 +36,7 @@ fn build_kernel_registry_entries(backend: CpuBackend) -> Vec<KernelRegistryEntry
         .into_iter()
         // The plugin ABI exposes only fixed-width raw tensor buffers. Native
         // managed-string kernels stay available to the in-process executor but
-        // cannot honestly be advertised as ORT plugin kernels.
+        // cannot cross this plugin's tensor ABI.
         .filter(|descriptor| descriptor.supports_raw_tensor_abi)
         .map(|d| {
             // Clamp since_version to i32 range (always fits for ONNX opsets).
@@ -250,16 +250,16 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
 
 const _: nxrt_ep_api::abi::extensions::QueryEpExtensionsV1 = nxrt_ep_query_extensions_v1;
 
-/// ORT plugin-EP entry point: create EP factories with kernel-registry type
-/// constraints for f16/bf16 routing.
+/// ORT plugin-EP entry point: create a compile-only CPU factory with private
+/// type constraints, including f16/bf16.
 ///
 /// # Why hand-written (not `export_ep_factories!`)
 ///
 /// The macro calls `factory::create_ep_factories`, which does not accept a
 /// kernel-registry slice. This shim needs
-/// `factory::create_ep_factories_with_registry` to advertise typed dtype
-/// constraints to ORT. There is no macro variant for that path yet, so the
-/// function is written explicitly here. The signature MUST remain identical
+/// `factory::create_ep_factories_with_registry` to enforce the typed admission
+/// constraints even though the registry is not published. There is no macro
+/// variant for that path. The signature MUST remain identical
 /// to the `CreateEpFactories` arm of `export_ep_factories!` in
 /// `nxrt-ep-plugin/src/lib.rs`; if that macro arm changes, update
 /// this function in lockstep.
@@ -346,7 +346,7 @@ pub unsafe extern "C" fn CreateEpFactories(
             && !out_num_raw.is_null()
             && unsafe { *out_num_raw } > 0
         {
-            // SAFETY: the live factory has its registry and has not been
+            // SAFETY: the live factory has its dtype rules and has not been
             // exposed to ORT. CPU kernels and their host workers join before
             // returning; replacement/release use the same synchronous provider.
             unsafe {
@@ -354,6 +354,7 @@ pub unsafe extern "C" fn CreateEpFactories(
                     *out_factories_raw,
                     nxrt_ep_plugin::ep::SHIPPED_ORT_EXCLUSIONS,
                 );
+                nxrt_ep_plugin::factory::disable_kernel_registry_advertisement(*out_factories_raw);
                 nxrt_ep_plugin::factory::register_workspace_execution(
                     *out_factories_raw,
                     nxrt_ep_plugin::factory::WorkspaceExecution::SynchronousHost,

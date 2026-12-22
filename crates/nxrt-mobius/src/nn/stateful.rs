@@ -130,7 +130,7 @@ impl CausalDepthwiseConv {
         prefix_history_indices: Option<&Value>,
     ) -> Result<(Value, ConvHistory)> {
         self.check_dtype(op, input)?;
-        history.check_consumer(op, self.channels, self.kernel, self.dilation, self.dtype)?;
+        self.check_history(op, history)?;
         let (weight, bias) = self.parameters(op)?;
         op.causal_conv_with_prefix(
             input,
@@ -140,6 +140,10 @@ impl CausalDepthwiseConv {
             self.activation,
             prefix_history_indices,
         )
+    }
+
+    pub(crate) fn check_history(&self, op: &OpBuilder<'_>, history: &ConvHistory) -> Result<()> {
+        history.check_consumer(op, self.channels, self.kernel, self.dilation, self.dtype)
     }
 
     fn check_dtype(&self, op: &OpBuilder<'_>, value: &Value) -> Result<()> {

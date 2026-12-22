@@ -4,6 +4,7 @@ Follow the repository [`RULES.md`](../../RULES.md).
 
 ## Owns
 - The AMD GPU plugin provider.
+- Bind configured pointwise Device I/O and workspace allocations to the host governor.
 
 ## Device graph replay
 - Where the EP and runtime support HIP Graph capture, aim to enable replay by default for eligible steady-state workloads. Warm up kernels and allocate buffers before capture. Require stable shapes and addresses, retain captured resources until graph retirement and in-flight work complete, and keep an eager path for workloads that cannot safely replay or amortize capture.
@@ -14,4 +15,4 @@ Follow the repository [`RULES.md`](../../RULES.md).
 - Dynamic factory/ABI registration, CPU fallback, DirectML, model/container import, session orchestration, or serving policies.
 
 ## Dependency boundary
-- Depends downward on `nxrt-ep-api`, `nxrt-ep-ops`, and `nxrt-ir`. No production dependencies on peer EPs, `nxrt-session`, `nxrt-engine`, or application crates.
+- Depends downward on `nxrt-ep-api`, `nxrt-ep-ops`, `nxrt-ir`, and shared memory contracts. No production dependencies on peer EPs, `nxrt-session`, `nxrt-engine`, or application crates.

@@ -2648,52 +2648,48 @@ pub trait ExecutionProvider: Send + Sync {
     /// same capture and must identify the already-installed generation. Caller
     /// resources must remain owned by their installed segment until retirement;
     /// aborting a continuation must not discard resources of prior segments.
-    /// The default refuses nonempty resources rather than dropping their pins.
+    /// Providers must implement exact ownership explicitly. A legacy slot
+    /// alone does not distinguish executors and is never an owned fallback.
     fn begin_owned_device_graph_capture(
         &self,
-        owner: DeviceGraphOwner,
-        slot: DeviceGraphSlot,
-        continuation: Option<DeviceGraphToken>,
-        kernels: &[&dyn Kernel],
-        resources: Vec<crate::DeviceGraphResource>,
+        _owner: DeviceGraphOwner,
+        _slot: DeviceGraphSlot,
+        _continuation: Option<DeviceGraphToken>,
+        _kernels: &[&dyn Kernel],
+        _resources: Vec<crate::DeviceGraphResource>,
     ) -> Result<DeviceGraphToken> {
-        if !resources.is_empty() {
-            return Err(EpError::KernelFailed(format!(
-                "EP {} does not retain caller-owned workspace resources during capture; implement begin_owned_device_graph_capture before capturing address-bearing workspace",
-                self.name()
-            )));
-        }
-        self.begin_device_graph_capture_in(slot, kernels)?;
-        Ok(continuation.unwrap_or_else(|| DeviceGraphToken::new(owner, slot, 1)))
+        Err(unsupported_owned_graph(self.name()))
     }
 
     /// End the active capture identified by `token`.
-    fn end_owned_device_graph_capture(&self, token: DeviceGraphToken) -> Result<()> {
-        self.end_device_graph_capture_in(token.slot())
+    fn end_owned_device_graph_capture(&self, _token: DeviceGraphToken) -> Result<()> {
+        Err(unsupported_owned_graph(self.name()))
     }
 
     /// Abort the active capture identified by `token`.
-    fn abort_owned_device_graph_capture(&self, token: DeviceGraphToken) -> Result<()> {
-        self.abort_device_graph_capture_in(token.slot())
+    fn abort_owned_device_graph_capture(&self, _token: DeviceGraphToken) -> Result<()> {
+        Err(unsupported_owned_graph(self.name()))
     }
 
     /// Replay the exact installed graph generation identified by `token`.
-    fn replay_owned_device_graph(&self, token: DeviceGraphToken) -> Result<()> {
-        self.replay_device_graph_in(token.slot())
+    fn replay_owned_device_graph(&self, _token: DeviceGraphToken) -> Result<()> {
+        Err(unsupported_owned_graph(self.name()))
     }
 
     /// Replay one segment of the exact installed generation.
     fn replay_owned_device_graph_segment(
         &self,
-        token: DeviceGraphToken,
-        index: usize,
+        _token: DeviceGraphToken,
+        _index: usize,
     ) -> Result<()> {
-        self.replay_device_graph_segment_in(token.slot(), index)
+        Err(unsupported_owned_graph(self.name()))
     }
 
     /// Reset only the exact installed generation identified by `token`.
-    fn reset_owned_device_graph(&self, token: DeviceGraphToken) -> Result<bool> {
-        self.reset_device_graph_in(token.slot())
+    /// A provider that implemented begin but cannot settle the supplied token
+    /// must not report successful retirement and let the caller release pins.
+    fn reset_owned_device_graph(&self, _token: DeviceGraphToken) -> Result<bool> {
+        Err(unsupported_owned_graph(self.name()))
     }
 
     /// Retire empty graph-lifecycle slots for an executor owner at final drop.
@@ -2705,8 +2701,8 @@ pub trait ExecutionProvider: Send + Sync {
     }
 
     /// Whether the exact installed generation identified by `token` is live.
-    fn has_owned_device_graph(&self, token: DeviceGraphToken) -> Result<bool> {
-        self.has_device_graph_in(token.slot())
+    fn has_owned_device_graph(&self, _token: DeviceGraphToken) -> Result<bool> {
+        Ok(false)
     }
 
     /// Register one executor or persistent binding during setup.
@@ -3418,6 +3414,12 @@ pub trait ExecutionProvider: Send + Sync {
     }
 }
 
+fn unsupported_owned_graph(ep: &str) -> EpError {
+    EpError::KernelFailed(format!(
+        "{ep}: executor-owned device graphs are not supported; use eager execution or implement exact owner and generation checks"
+    ))
+}
+
 /// Error for a graph-slot operation on an EP that does not own that slot.
 fn unsupported_graph_slot(ep: &str, slot: DeviceGraphSlot) -> EpError {
     EpError::KernelFailed(format!(
@@ -3928,6 +3930,33 @@ mod tests {
         let (_, owner) = refused.into_parts();
         drop(installed_segment);
         assert!(owner.release_now().unwrap().is_complete());
+    }
+
+    #[test]
+    fn workspace_capture_retires_view_before_retained_backing() {
+        use std::sync::Arc;
+
+        struct Backing(Option<nxrt_memory_api::OwningAllocation>);
+
+        impl Drop for Backing {
+            fn drop(&mut self) {
+                assert!(self.0.take().unwrap().release_now().unwrap().is_complete());
+            }
+        }
+
+        let backing = Arc::new(Backing(Some(
+            host_binding().allocate_owning(128, 16).unwrap(),
+        )));
+        let observer = Arc::downgrade(&backing);
+        let graph_pin = crate::DeviceGraphResource::for_workspace(backing.0.as_ref().unwrap())
+            .unwrap()
+            .with_backing_owner(Arc::clone(&backing));
+        let last_segment = graph_pin.clone();
+        drop(backing);
+        drop(graph_pin);
+        assert!(observer.upgrade().is_some());
+        drop(last_segment);
+        assert!(observer.upgrade().is_none());
     }
 
     #[test]

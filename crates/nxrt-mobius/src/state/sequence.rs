@@ -1,11 +1,15 @@
+mod qsa;
+pub(crate) use qsa::{CompressionTail, PooledKeyTable, QsaIndexHistory};
+
 use super::{Edge, Port, group, invalid};
 use crate::{
     Result,
     builder::{GraphBuilder, Input, OpBuilder, Value},
-    nn::ShortConvActivation,
+    nn::{NGramInputs, NGramLookup, ShortConvActivation},
 };
 use nxrt_ir::{Attribute, DataType, Dim, Shape};
 use nxrt_metadata::{LiteralValue, ScalarValue, StateAliasing, StateKind, StateUpdate};
+use nxrt_shape_inference::DimExpr;
 use std::num::NonZeroUsize;
 
 /// One graph-local feedback pair. Names are chosen by the author, not inferred.
@@ -49,8 +53,15 @@ pub(super) fn fixed_port(
     }
 }
 
-/// Model-local replacement not represented by a concrete state operation.
-pub(crate) struct ModelReplacement<const N: usize = 1>(Edge<N>);
+pub(crate) struct IndexerHistory(Edge<1>);
+
+pub(crate) struct IndexerFeedback(Edge<1>);
+
+impl IndexerFeedback {
+    pub(crate) fn keys(&self) -> &Value {
+        &self.0.values[0]
+    }
+}
 
 pub(crate) struct AudioDownsampleHistory {
     edge: Edge<1>,
@@ -81,16 +92,6 @@ impl ModelSlot {
         )
     }
 
-    pub(crate) fn integer(layer: usize, role: &str, shape: Shape, seed: i64) -> Self {
-        Self::new(
-            layer,
-            role,
-            shape,
-            DataType::Int64,
-            ScalarValue::Integer(seed),
-        )
-    }
-
     pub(crate) fn bounded(mut self, axis: usize, capacity: NonZeroUsize) -> Self {
         self.0.growth = Some((axis, capacity, ""));
         self
@@ -110,42 +111,13 @@ impl ModelSlot {
     }
 }
 
-impl ModelReplacement {
-    pub(crate) fn value(&self) -> &Value {
-        &self.0.values[0]
-    }
-}
-
-impl<const N: usize> ModelReplacement<N> {
-    pub(crate) fn values(&self) -> &[Value; N] {
-        &self.0.values
-    }
-}
-
 impl GraphBuilder {
-    pub(crate) fn declare_model_tuple<const N: usize>(
-        &mut self,
-        name: &str,
-        slots: [ModelSlot; N],
-    ) -> Result<ModelReplacement<N>> {
-        self.declare(replacement(name), slots.map(|slot| slot.0))
-            .map(ModelReplacement)
-    }
-
-    pub(crate) fn replace_model_tuple<const N: usize>(
-        &mut self,
-        input: &ModelReplacement<N>,
-        present: [Value; N],
-    ) -> Result<()> {
-        self.bind(&input.0, &input.0.successor(present))
-    }
-
-    pub(crate) fn fixed_model_state(
+    pub(super) fn declare_fixed_float_replacement(
         &mut self,
         names: StateNames<'_>,
         layer: usize,
         shape: Shape,
-    ) -> Result<ModelReplacement> {
+    ) -> Result<Edge<1>> {
         let mut port = fixed_port(
             names.input,
             names.output,
@@ -156,7 +128,6 @@ impl GraphBuilder {
         );
         port.layer = Some(layer);
         self.declare(replacement(names.group), [port])
-            .map(ModelReplacement)
     }
 
     pub(crate) fn coordinate_history(
@@ -202,7 +173,7 @@ impl GraphBuilder {
         past: Dim,
         width: NonZeroUsize,
         capacity: NonZeroUsize,
-    ) -> Result<ModelReplacement> {
+    ) -> Result<IndexerHistory> {
         let mut port = fixed_port(
             names.input,
             names.output,
@@ -214,15 +185,15 @@ impl GraphBuilder {
         port.layer = Some(layer);
         port.growth = Some((1, capacity, ""));
         self.declare(replacement(names.group), [port])
-            .map(ModelReplacement)
+            .map(IndexerHistory)
     }
 
-    pub(crate) fn replace_model_state(
+    pub(crate) fn indexer_history_output(
         &mut self,
-        input: &ModelReplacement,
-        present: Value,
+        input: &IndexerHistory,
+        next: &IndexerFeedback,
     ) -> Result<()> {
-        self.replace_model_tuple(input, [present])
+        self.bind(&input.0, &next.0)
     }
 }
 
@@ -402,6 +373,94 @@ pub struct ConvHistory {
     spec: ConvHistorySpec,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct NGramHistory {
+    edge: Edge<1>,
+    batch: Dim,
+    width: usize,
+    eos: i64,
+}
+
+/// Chronological token IDs and raw convolution samples from one PLE layer.
+#[derive(Clone, Debug)]
+pub struct PleState {
+    pub(crate) tokens: NGramHistory,
+    pub(crate) convolution: ConvHistory,
+}
+
+impl PleState {
+    fn tuple(&self) -> Result<Edge<2>> {
+        let tokens = &self.tokens.edge;
+        let conv = &self.convolution.edge;
+        if tokens.anchor != conv.anchor || tokens.is_input != conv.is_input {
+            return Err(invalid(
+                "PLE feedback requires token and convolution histories from the same declaration; supply both inputs or both successors",
+            ));
+        }
+        Ok(tokens.with_values(
+            [tokens.values[0].clone(), conv.values[0].clone()],
+            tokens.is_input,
+        ))
+    }
+}
+
+impl NGramHistory {
+    pub(crate) fn check_consumer(
+        &self,
+        op: &OpBuilder<'_>,
+        lookup: &NGramLookup,
+        batch: &DimExpr,
+    ) -> Result<()> {
+        op.builder.check_write(&self.edge)?;
+        if &DimExpr::from(self.batch) != batch
+            || self.width != lookup.history_length()
+            || self.eos != lookup.boundary_token_id()
+        {
+            return Err(invalid(format!(
+                "n-gram history batch/width/EOS {:?}/{}/{} do not match the input batch {:?} and lookup width/EOS {}/{}; declare history from that module",
+                self.batch,
+                self.width,
+                self.eos,
+                batch,
+                lookup.history_length(),
+                lookup.boundary_token_id(),
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl NGramLookup {
+    pub(crate) fn forward_with_history(
+        &self,
+        op: &mut OpBuilder<'_>,
+        token_ids: Value,
+        history: &NGramHistory,
+        valid_tokens: Option<&Value>,
+    ) -> Result<(Value, NGramHistory)> {
+        let batch = op
+            .type_info(&token_ids)?
+            .and_then(|ty| ty.shape.first())
+            .ok_or_else(|| invalid("n-gram history requires token IDs with a known batch axis"))?;
+        history.check_consumer(op, self, batch)?;
+        let result = self.forward_with_prefix(
+            op,
+            NGramInputs {
+                token_ids,
+                past_tokens: history.edge.values[0].clone(),
+            },
+            valid_tokens,
+        )?;
+        Ok((
+            result.embeddings,
+            NGramHistory {
+                edge: history.edge.successor([result.present_tokens]),
+                ..history.clone()
+            },
+        ))
+    }
+}
+
 /// Raw convolution history and the grouped matrix of the same gated-delta layer.
 #[derive(Clone, Debug)]
 pub struct GatedDeltaState {
@@ -409,24 +468,49 @@ pub struct GatedDeltaState {
     pub(crate) recurrent: RecurrentState,
 }
 
+/// Raw convolution history and the gated recurrence matrix of a Mamba mixer.
+#[derive(Clone, Debug)]
+pub struct MambaState {
+    pub(crate) convolution: ConvHistory,
+    pub(crate) recurrent: RecurrentState,
+}
+
+fn feedback_operands<'a>(
+    conv: &'a ConvHistory,
+    recurrent: &'a RecurrentState,
+) -> (&'a Value, &'a Value) {
+    (&conv.edge.values[0], &recurrent.0.values[0])
+}
+
+fn feedback_tuple(conv: &ConvHistory, recurrent: &RecurrentState, mixer: &str) -> Result<Edge<2>> {
+    let (history, matrix) = feedback_operands(conv, recurrent);
+    let conv = &conv.edge;
+    let recurrent = &recurrent.0;
+    if conv.anchor != recurrent.anchor || conv.is_input != recurrent.is_input {
+        return Err(invalid(format!(
+            "{mixer} feedback requires convolution and recurrence from the same declaration; supply both inputs or both successors"
+        )));
+    }
+    Ok(conv.with_values([history.clone(), matrix.clone()], conv.is_input))
+}
+
 impl GatedDeltaState {
     pub(crate) fn operands(&self) -> (&Value, &Value) {
-        (
-            &self.convolution.edge.values[0],
-            &self.recurrent.0.values[0],
-        )
+        feedback_operands(&self.convolution, &self.recurrent)
     }
 
     fn tuple(&self) -> Result<Edge<2>> {
-        let conv = &self.convolution.edge;
-        let recurrent = &self.recurrent.0;
-        if conv.anchor != recurrent.anchor || conv.is_input != recurrent.is_input {
-            return Err(invalid(
-                "gated-delta feedback requires convolution and recurrence from the same declaration; supply both inputs or both successors",
-            ));
-        }
-        let (history, matrix) = self.operands();
-        Ok(conv.with_values([history.clone(), matrix.clone()], conv.is_input))
+        feedback_tuple(&self.convolution, &self.recurrent, "gated-delta")
+    }
+}
+
+impl MambaState {
+    pub(crate) fn operands(&self) -> (&Value, &Value) {
+        feedback_operands(&self.convolution, &self.recurrent)
+    }
+
+    fn tuple(&self) -> Result<Edge<2>> {
+        feedback_tuple(&self.convolution, &self.recurrent, "Mamba")
     }
 }
 
@@ -547,14 +631,108 @@ impl GraphBuilder {
         self.bind(&input.edge, &next.edge)
     }
 
+    pub(crate) fn declare_ple_state(
+        &mut self,
+        group: &str,
+        [(tokens_in, tokens_out), (conv_in, conv_out)]: [(&str, &str); 2],
+        layer: usize,
+        lookup: &NGramLookup,
+        convolution: ConvHistorySpec,
+    ) -> Result<PleState> {
+        let batch = convolution.batch;
+        let width = lookup.history_length();
+        let eos = lookup.boundary_token_id();
+        let mut tokens = fixed_port(
+            tokens_in,
+            tokens_out,
+            DataType::Int64,
+            vec![batch, width.into()],
+            Some(0),
+            Some(ScalarValue::Integer(eos)),
+        );
+        tokens.layer = Some(layer);
+        let edge = self.declare(
+            replacement(group),
+            [
+                tokens,
+                convolution.port(
+                    StateNames {
+                        group,
+                        input: conv_in,
+                        output: conv_out,
+                    },
+                    Some(layer),
+                )?,
+            ],
+        )?;
+        let [tokens, history] = edge.values.clone();
+        Ok(PleState {
+            tokens: NGramHistory {
+                edge: edge.with_values([tokens], true),
+                batch,
+                width,
+                eos,
+            },
+            convolution: ConvHistory {
+                edge: edge.with_values([history], true),
+                spec: convolution,
+            },
+        })
+    }
+
+    /// Bind both histories as one replacement; neither port can be bound alone.
+    pub fn ple_state_output(&mut self, input: &PleState, next: &PleState) -> Result<()> {
+        self.bind(&input.tuple()?, &next.tuple()?)
+    }
+
     pub(crate) fn declare_gated_delta_state(
+        &mut self,
+        group: &str,
+        ports: [(&str, &str); 2],
+        layer: Option<usize>,
+        convolution: ConvHistorySpec,
+        recurrent: RecurrentStateSpec,
+    ) -> Result<GatedDeltaState> {
+        let (convolution, recurrent) =
+            self.declare_conv_recurrent_state(group, ports, layer, convolution, recurrent)?;
+        Ok(GatedDeltaState {
+            convolution,
+            recurrent,
+        })
+    }
+
+    pub(crate) fn declare_mamba_state(
+        &mut self,
+        group: &str,
+        ports: [(&str, &str); 2],
+        layer: Option<usize>,
+        convolution: ConvHistorySpec,
+        recurrent: RecurrentStateSpec,
+    ) -> Result<MambaState> {
+        let (convolution, recurrent) =
+            self.declare_conv_recurrent_state(group, ports, layer, convolution, recurrent)?;
+        Ok(MambaState {
+            convolution,
+            recurrent,
+        })
+    }
+
+    pub(crate) fn mamba_state_output(
+        &mut self,
+        input: &MambaState,
+        next: &MambaState,
+    ) -> Result<()> {
+        self.bind(&input.tuple()?, &next.tuple()?)
+    }
+
+    fn declare_conv_recurrent_state(
         &mut self,
         group: &str,
         [(conv_in, conv_out), (rec_in, rec_out)]: [(&str, &str); 2],
         layer: Option<usize>,
         convolution: ConvHistorySpec,
         recurrent: RecurrentStateSpec,
-    ) -> Result<GatedDeltaState> {
+    ) -> Result<(ConvHistory, RecurrentState)> {
         let edge = self.declare(
             replacement(group),
             [
@@ -577,13 +755,13 @@ impl GraphBuilder {
             ],
         )?;
         let [history, matrix] = edge.values.clone();
-        Ok(GatedDeltaState {
-            convolution: ConvHistory {
+        Ok((
+            ConvHistory {
                 edge: edge.with_values([history], true),
                 spec: convolution,
             },
-            recurrent: RecurrentState(edge.with_values([matrix], true)),
-        })
+            RecurrentState(edge.with_values([matrix], true)),
+        ))
     }
 
     /// Bind both typed successors as a single replacement.
@@ -597,6 +775,20 @@ impl GraphBuilder {
 }
 
 impl OpBuilder<'_> {
+    pub(crate) fn append_indexer_keys(
+        &mut self,
+        past: &IndexerHistory,
+        keys: &Value,
+    ) -> Result<IndexerFeedback> {
+        self.builder.check_write(&past.0)?;
+        let full = self.onnx(
+            "Concat",
+            &[(&past.0.values[0]).into(), keys.into()],
+            &[("axis", Attribute::Int(1))],
+        )?;
+        Ok(IndexerFeedback(past.0.successor([full])))
+    }
+
     pub(crate) fn audio_downsample_history(
         &mut self,
         history: &AudioDownsampleHistory,
