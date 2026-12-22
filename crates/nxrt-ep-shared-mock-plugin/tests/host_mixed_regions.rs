@@ -7,10 +7,11 @@ use nxrt_ir::graph_rewrite::{OptimizerError, PassContext};
 use nxrt_ir::onnx::{FunctionProto, NodeProto, OperatorSetIdProto};
 use nxrt_ir::{DataType, Graph, ModelFunction, Node, NodeId, TensorData, WeightRef, static_shape};
 use nxrt_session::hetero::{
-    ProviderPlacement, execute, plan_with_host_region_discovery, plan_with_selected_host_regions,
+    HostRegionOffers, ProviderPlacement, execute, plan_with_host_region_discovery,
+    plan_with_selected_host_regions,
 };
 use nxrt_session::{
-    ExecutionProviderOrder, InferenceSession, OnnxLoadLimits, PluginExecutionProvider,
+    EpCandidate, ExecutionProviderOrder, InferenceSession, OnnxLoadLimits, PluginExecutionProvider,
     SessionError, Tensor,
 };
 
@@ -231,6 +232,7 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
         &[product, extra],
     )?;
     complete.set_inputs(runtime_inputs.to_vec());
+    let comparison_graph = complete.clone();
     let outputs = build_exclusive(complete.clone())?.run(&inputs)?;
     assert_eq!(unsafe { compiled() } - before, 8);
     assert_eq!(outputs[0].to_vec_f32(), [10., 21.]);
@@ -371,6 +373,38 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
     assert_eq!(outputs[1].to_vec_f32(), [5.; 129]);
     drop(loaded);
     fixture.remove()?;
+
+    let weights = Arc::new(Default::default());
+    let plugin = &providers[0];
+    let offers = HostRegionOffers::query(
+        &comparison_graph,
+        Arc::clone(&weights),
+        None,
+        vec![EpCandidate::from_provider(
+            plugin.ep,
+            plugin.provider.clone(),
+        )],
+        &limits,
+    )?;
+    assert!(
+        offers
+            .offers()
+            .iter()
+            .all(|offer| offer.claim().lowered_work.is_none())
+    );
+    let plan = offers.plan([offers.offers().iter().collect()], Default::default())?;
+    assert_eq!(unsafe { compiled() } - before, 20);
+    let outputs = execute(
+        &plan,
+        &comparison_graph,
+        &weights,
+        std::slice::from_ref(plugin),
+        &inputs,
+        &limits,
+    )?;
+    assert_eq!(unsafe { compiled() } - before, 23);
+    assert_eq!(outputs[0].to_vec_f32(), [10., 21.]);
+    assert_eq!(outputs[1].to_vec_f32(), [3., 5.]);
     Ok(())
 }
 

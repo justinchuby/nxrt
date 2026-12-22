@@ -56,6 +56,14 @@ An unmeasured dispatch or launch cost yields a lower bound, not a point
 estimate for choosing a cover. Legacy leaf ranking is unchanged; finalized
 placement summaries price the physical copies that were actually selected.
 
+`HostRegionOffers::query` binds discovery to a source snapshot, its model
+path and initializer store, and the configured provider instances.
+`HostRegionOffers::plan` compares complete covers of those offers after
+the caller applies placement and resource policy. It neither rediscovers
+nor compiles the offers. A calibrated alternative must be strictly faster
+to displace a priced priority cover; missing work, lower bounds, and ties
+preserve priority. Automatic discovery does not enumerate competing covers.
+
 The highest-priority provider that supports a node owns it. Unsupported-by-all
 errors report the node/domain/opset, provider order, and each provider's decline
 reason. Quantized GEMM prefill is no longer a forced CPU case: implemented CUDA

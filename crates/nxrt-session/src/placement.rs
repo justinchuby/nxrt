@@ -706,7 +706,7 @@ impl PlacementPlanner {
                 ))
             })?;
             let kernels = partition
-                .selected_source_offer(&candidate.provider)?
+                .selected_source_offer(graph, &candidate.provider)?
                 .and_then(|offer| offer.lowered_work.as_deref());
             let price = kernels.and_then(|kernels| {
                 PlacementCostModel::lowered_region_cost_with_profile(
