@@ -719,6 +719,37 @@ fn partition_assembly_keeps_assignments_without_leaf_admission() {
 }
 
 #[test]
+fn selected_regions_must_cover_each_source_node_once() {
+    let graph = build_chain(&["Relu", "Abs"]);
+    let nodes = graph.topological_order().unwrap();
+    let first_output = graph.node(nodes[0]).output_values().next().unwrap();
+    let first = Partition {
+        ep: EpId(0),
+        device: DeviceId::cpu(),
+        nodes: vec![nodes[0]],
+        inputs: graph.inputs().to_vec(),
+        outputs: vec![first_output],
+    };
+    let second = Partition {
+        nodes: vec![nodes[1]],
+        inputs: vec![first_output],
+        outputs: graph.outputs().to_vec(),
+        ..first.clone()
+    };
+
+    let plan = plan_selected_regions(graph.clone(), false, vec![first.clone(), second]).unwrap();
+    assert_eq!(plan.partitions.len(), 2, "do not re-group selected regions");
+    let incomplete = plan_selected_regions(graph.clone(), false, vec![first.clone()]).unwrap_err();
+    assert!(incomplete.to_string().contains("no selected region covers"));
+    let conflicting = Partition {
+        ep: EpId(1),
+        ..first.clone()
+    };
+    let overlap = plan_selected_regions(graph, false, vec![first, conflicting]).unwrap_err();
+    assert!(overlap.to_string().contains("more than once"));
+}
+
+#[test]
 fn pure_cpu_single_partition() {
     // Accelerator supports nothing; every node lands on the CPU EP as one
     // partition, with no cross-device transfers.
