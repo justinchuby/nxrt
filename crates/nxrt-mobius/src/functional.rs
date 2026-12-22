@@ -295,3 +295,65 @@ pub(crate) fn unit_rms_norm(op: &mut OpBuilder<'_>, input: &Value, epsilon: f32)
         rms_norm_node(op.rms_norm_shape(input)?.as_deref(), Some(&[]), -1, epsilon)?;
     op.op(operator, &[input.into(), Input::F32(1.)], &attributes)
 }
+
+/// Emit standard opset-29 LayerNormalization over the axes from `axis` to the end.
+///
+/// The caller binds the scale, optional bias, and any compute casts. The emitter
+/// receives the ordered inputs, explicit attributes, and dtypes of the requested
+/// Mean and InvStdDev outputs after Y. Both statistics use the default Float32 stash.
+pub fn layer_norm<I, O>(
+    input: I,
+    scale: I,
+    bias: Option<I>,
+    axis: i64,
+    epsilon: f32,
+    with_statistics: bool,
+    emit: impl FnOnce(
+        Operator<'static>,
+        [Option<I>; 3],
+        [(&'static str, Attribute); 2],
+        &[DataType],
+    ) -> O,
+) -> O {
+    let statistics: &[DataType] = if with_statistics {
+        &[DataType::Float32, DataType::Float32]
+    } else {
+        &[]
+    };
+    emit(
+        Operator {
+            outputs: 1 + statistics.len(),
+            ..Operator::onnx("LayerNormalization")
+        },
+        [Some(input), Some(scale), bias],
+        [
+            ("axis", Attribute::Int(axis)),
+            ("epsilon", Attribute::Float(epsilon)),
+        ],
+        statistics,
+    )
+}
+
+pub(crate) fn layer_norm_last_axis(
+    op: &mut OpBuilder<'_>,
+    input: &Value,
+    scale: Input<'_>,
+    bias: Option<&Value>,
+    epsilon: f32,
+) -> Result<Value> {
+    layer_norm(
+        input.into(),
+        scale,
+        bias.map(Input::Value),
+        -1,
+        epsilon,
+        false,
+        |operator, inputs, attributes, _| {
+            op.op(
+                operator,
+                &inputs.map(|input| input.unwrap_or(Input::Missing)),
+                &attributes,
+            )
+        },
+    )
+}
