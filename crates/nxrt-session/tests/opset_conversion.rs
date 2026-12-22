@@ -3251,10 +3251,29 @@ fn required_conversion_checks_unselected_bodies_and_keeps_failure_atomic() {
 /// A provider that cannot prepare any candidate.
 struct OptimizingProvider {
     inner: ReluVersionProvider,
+    fail_in_ep_pass: bool,
+}
+
+struct FailedCompile;
+
+impl nxrt_ir::graph_rewrite::OptimizationPass for FailedCompile {
+    fn name(&self) -> &str {
+        "ordered_coverage_probe"
+    }
+
+    fn run(
+        &self,
+        _: &mut Graph,
+        _: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        Err(nxrt_ir::graph_rewrite::OptimizerError::Fusion(
+            "test provider Compile failed".into(),
+        ))
+    }
 }
 
 impl OptimizingProvider {
-    fn new() -> Arc<Self> {
+    fn new(fail_in_ep_pass: bool) -> Arc<Self> {
         Arc::new(Self {
             inner: ReluVersionProvider {
                 cpu: Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
@@ -3263,6 +3282,7 @@ impl OptimizingProvider {
                 max_opset: 29,
                 optimize: false,
             },
+            fail_in_ep_pass,
         })
     }
 }
@@ -3273,11 +3293,21 @@ impl nxrt_ep_api::ExecutionProvider for OptimizingProvider {
         _: &mut Graph,
         _: &nxrt_ir::graph_rewrite::PassContext,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
+        if self.fail_in_ep_pass {
+            return Ok(());
+        }
         Err(nxrt_ir::graph_rewrite::OptimizerError::RequiredRewrite {
             provider: self.name().into(),
             requirement: "a graph this test provider can read".into(),
             source: "test provider declines every graph".into(),
         })
+    }
+    fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
+        if self.fail_in_ep_pass {
+            vec![Box::new(FailedCompile)]
+        } else {
+            Vec::new()
+        }
     }
     fn name(&self) -> &str {
         "optimizing-test"
@@ -3345,7 +3375,7 @@ impl nxrt_ep_api::ExecutionProvider for OptimizingProvider {
 
 #[test]
 fn required_rewrite_failure_declines_only_an_ordered_probe() {
-    let declined = || OptimizingProvider::new();
+    let declined = || OptimizingProvider::new(false);
     let error = InferenceSession::builder()
         .model_graph(relu_graph(), Default::default())
         .execution_provider(declined())
@@ -3367,4 +3397,22 @@ fn required_rewrite_failure_declines_only_an_ordered_probe() {
         session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
         &[0.0, 2.0]
     );
+}
+
+#[test]
+fn ordered_graph_preparation_does_not_retry_compile_failures() {
+    use nxrt_ir::graph_rewrite::OptimizerError;
+    use nxrt_session::SessionError;
+
+    let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
+    let result = InferenceSession::builder()
+        .model_graph(relu_graph(), Default::default())
+        .execution_providers(
+            nxrt_session::ExecutionProviderOrder::new(OptimizingProvider::new(true)).then(cpu),
+        )
+        .build();
+    let Err(SessionError::Optimize(OptimizerError::Fusion(reason))) = result else {
+        panic!("ordered selection must not retry a compilation failure");
+    };
+    assert_eq!(reason, "test provider Compile failed");
 }

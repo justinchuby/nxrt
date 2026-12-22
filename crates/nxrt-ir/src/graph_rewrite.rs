@@ -30,6 +30,10 @@ pub enum OptimizerError {
     #[error("fusion '{0}' could not be applied")]
     Fusion(String),
 
+    /// An execution candidate lacks coverage. This is not a failed rewrite or compile.
+    #[error("provider '{provider}' declined the graph: {reason}")]
+    ProviderDeclined { provider: String, reason: String },
+
     /// A provider could not establish a rewrite it needs to execute the graph.
     /// This is independent of the caller's limits on optional rewrites.
     #[error(
