@@ -175,6 +175,9 @@ ports, control-flow state, and caller-owned resources across the new boundary.
 CUDA releases provisional capture pins and permits another recording only
 after the owning thread settles the active recording. A stale token or
 an abort of an idle slot cannot disturb another owner's active capture.
+The Native executor's owned capture interface also declines providers that
+expose only legacy slots. It does not synthesize an owner or generation
+for a slot-scoped backend.
 
 `ExecutionProvider::optimize_graph` receives a private mutable graph and an
 IR pass context. The host calls it for every candidate at every optimization

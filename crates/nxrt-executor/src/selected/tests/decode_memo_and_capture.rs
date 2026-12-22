@@ -3580,7 +3580,7 @@ fn capacity_kv_output_shapes_seed_only_for_pinned_capacity_attention() {
 fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
     use crate::tensor::DeviceBindingSpec;
     use nxrt_ep_api::{
-        CaptureSupport, Cost, DeviceBuffer, EpConfig, ExecutionProvider,
+        CaptureSupport, Cost, DeviceBuffer, DeviceGraphResource, EpConfig, ExecutionProvider,
         ExecutionProviderCapabilities, Fence, Kernel, KernelMatch, Result as EpResult, TensorMut,
         TensorView, ViewOutput,
     };
@@ -3592,6 +3592,7 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
     struct SegmentedViewMockEp {
         cpu: Arc<dyn ExecutionProvider>,
         capturing: Mutex<bool>,
+        installation: Mutex<(u64, Option<DeviceGraphToken>)>,
         segments: Mutex<Vec<Vec<RecordedOp>>>,
         replay_calls: Mutex<usize>,
     }
@@ -3601,6 +3602,7 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
             Arc::new(Self {
                 cpu: auto_detect_cpu_ep().unwrap(),
                 capturing: Mutex::new(false),
+                installation: Mutex::new((1, None)),
                 segments: Mutex::new(Vec::new()),
                 replay_calls: Mutex::new(0),
             })
@@ -3778,27 +3780,52 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
         fn sync(&self) -> EpResult<()> {
             self.0.cpu.sync()
         }
-        fn begin_device_graph_capture(&self, _kernels: &[&dyn Kernel]) -> EpResult<()> {
+        fn begin_owned_device_graph_capture(
+            &self,
+            owner: DeviceGraphOwner,
+            slot: DeviceGraphSlot,
+            continuation: Option<DeviceGraphToken>,
+            _kernels: &[&dyn Kernel],
+            resources: Vec<DeviceGraphResource>,
+        ) -> EpResult<DeviceGraphToken> {
+            assert!(resources.is_empty());
+            let mut installation = self.0.installation.lock().unwrap();
+            assert_eq!(installation.1, continuation);
+            let token = if let Some(token) = continuation {
+                assert_eq!((token.owner(), token.slot()), (owner, slot));
+                token
+            } else {
+                let token = DeviceGraphToken::new(owner, slot, installation.0);
+                installation.0 += 1;
+                installation.1 = Some(token);
+                token
+            };
             *self.0.capturing.lock().unwrap() = true;
             self.0.segments.lock().unwrap().push(Vec::new());
-            Ok(())
+            Ok(token)
         }
-        fn end_device_graph_capture(&self) -> EpResult<()> {
+        fn end_owned_device_graph_capture(&self, token: DeviceGraphToken) -> EpResult<()> {
+            assert_eq!(self.0.installation.lock().unwrap().1, Some(token));
             *self.0.capturing.lock().unwrap() = false;
             Ok(())
         }
-        fn abort_device_graph_capture(&self) -> EpResult<()> {
-            *self.0.capturing.lock().unwrap() = false;
-            Ok(())
-        }
-        fn replay_device_graph(&self) -> EpResult<()> {
-            let count = self.0.segments.lock().unwrap().len();
-            for i in 0..count {
-                self.replay_device_graph_segment(i)?;
+        fn abort_owned_device_graph_capture(&self, token: DeviceGraphToken) -> EpResult<()> {
+            assert_eq!(self.0.installation.lock().unwrap().1, Some(token));
+            let mut capturing = self.0.capturing.lock().unwrap();
+            if std::mem::take(&mut *capturing) {
+                self.0.segments.lock().unwrap().pop();
             }
             Ok(())
         }
-        fn replay_device_graph_segment(&self, index: usize) -> EpResult<()> {
+        fn replay_owned_device_graph(&self, token: DeviceGraphToken) -> EpResult<()> {
+            let count = self.0.segments.lock().unwrap().len();
+            for i in 0..count {
+                self.replay_owned_device_graph_segment(token, i)?;
+            }
+            Ok(())
+        }
+        fn replay_owned_device_graph_segment(&self, token: DeviceGraphToken, index: usize) -> EpResult<()> {
+            assert_eq!(self.0.installation.lock().unwrap().1, Some(token));
             *self.0.replay_calls.lock().unwrap() += 1;
             let segments = self.0.segments.lock().unwrap();
             for op in &segments[index] {
@@ -3806,13 +3833,20 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
             }
             Ok(())
         }
-        fn has_device_graph_in(&self, _slot: nxrt_ep_api::DeviceGraphSlot) -> EpResult<bool> {
-            Ok(!self.0.segments.lock().unwrap().is_empty())
+        fn has_owned_device_graph(&self, token: DeviceGraphToken) -> EpResult<bool> {
+            Ok(self.0.installation.lock().unwrap().1 == Some(token)
+                && !self.0.segments.lock().unwrap().is_empty())
         }
-        fn reset_device_graph(&self) -> EpResult<bool> {
+        fn reset_owned_device_graph(&self, token: DeviceGraphToken) -> EpResult<bool> {
+            let mut installation = self.0.installation.lock().unwrap();
+            if installation.1 != Some(token) {
+                return Ok(false);
+            }
+            assert!(!*self.0.capturing.lock().unwrap());
             let mut segs = self.0.segments.lock().unwrap();
             let had = !segs.is_empty();
             segs.clear();
+            installation.1 = None;
             Ok(had)
         }
     }
