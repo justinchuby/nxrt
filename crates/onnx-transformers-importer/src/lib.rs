@@ -6,6 +6,7 @@ mod gpt;
 mod gpt_decoder;
 mod gpt_neo;
 mod gpt_neox;
+mod opt;
 mod registry;
 mod resolver;
 mod t5;

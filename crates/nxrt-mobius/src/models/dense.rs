@@ -489,6 +489,8 @@ pub enum PositionEncoding {
     },
     LearnedAbsolute {
         embedding: String,
+        /// Physical rows reserved before the first logical position ID.
+        index_offset: usize,
     },
 }
 /// Input to the validated constructor, not an executable capability.
@@ -1822,11 +1824,18 @@ pub fn resolve_with_model_extensions(
             format!("layer {layer} has attention extensions but is not a declared causal layer"),
         ));
     }
-    if let PositionEncoding::LearnedAbsolute { embedding } = &def.position {
+    if let PositionEncoding::LearnedAbsolute {
+        embedding,
+        index_offset,
+    } = &def.position
+    {
+        let rows = def.max_sequence_length.checked_add(*index_offset).ok_or_else(|| {
+            invalid(embedding, "learned position context plus index offset overflows; restore the original table geometry")
+        })?;
         require(
             embedding,
-            shape(&def.tensors, embedding)? == [def.max_sequence_length, def.hidden],
-            "learned position table must preserve the full original [source_context,hidden] geometry; do not truncate it to the task context cap",
+            shape(&def.tensors, embedding)? == [rows, def.hidden],
+            "learned position table must preserve the full original [source_context + index_offset, hidden] geometry; do not drop reserved rows or truncate to the task context cap",
         )?;
         used.insert(embedding.clone());
     }
@@ -3769,9 +3778,13 @@ impl DenseDecoder {
                 }
             },
             learned_position: match &c.position {
-                PositionEncoding::LearnedAbsolute { embedding } => {
-                    Some(nn::LearnedAbsolutePosition::new(parameter(&c, embedding)?)?)
-                }
+                PositionEncoding::LearnedAbsolute {
+                    embedding,
+                    index_offset,
+                } => Some(nn::LearnedAbsolutePosition::with_index_offset(
+                    parameter(&c, embedding)?,
+                    *index_offset,
+                )?),
                 PositionEncoding::Rotary { .. } | PositionEncoding::None => None,
             },
             output_norm: normalization(&c, &c.weights.output_norm)?,
@@ -5004,7 +5017,10 @@ mod tests {
     fn learned_position_policy_preserves_source_table_and_rejects_rotary_prefix() -> Result<()> {
         let mut def = definition();
         let embedding = tensor(&mut def.tensors, "original absolute table", &[64, 16]);
-        def.position = PositionEncoding::LearnedAbsolute { embedding };
+        def.position = PositionEncoding::LearnedAbsolute {
+            embedding,
+            index_offset: 0,
+        };
         def.embedding_gain = 2.;
         let resolved = resolve(def.clone(), 4, 64)?;
         // No frequency constants and no RotaryEmbedding for absolute positions.

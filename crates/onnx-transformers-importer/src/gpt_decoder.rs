@@ -79,6 +79,7 @@ impl GptDecoder {
                 PositionEncoding::LearnedAbsolute {
                     embedding: roles
                         .take(&format!("{prefix}wpe.weight"), &[self.positions, hidden])?,
+                    index_offset: 0,
                 },
                 None,
             ),

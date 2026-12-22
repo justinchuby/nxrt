@@ -4,7 +4,7 @@ use crate::config::{
 };
 use crate::encoder::{EncoderTask, PreparedEncoder, bert, distilbert, roberta};
 use crate::{
-    falcon, gpt, gpt_neo, gpt_neox,
+    falcon, gpt, gpt_neo, gpt_neox, opt,
     resolver::PreparedDecoder,
     t5::{self, PreparedEncoderDecoder},
 };
@@ -269,6 +269,7 @@ const CAUSAL_PREPARERS: &[(&str, CausalPrepare)] = &[
     ("gpt_bigcode", gpt::prepare_bigcode),
     ("gpt_neox", gpt_neox::prepare),
     ("falcon", falcon::prepare),
+    ("opt", opt::prepare),
 ];
 
 pub(crate) fn causal_prepare(model_type: &str) -> Option<CausalPrepare> {

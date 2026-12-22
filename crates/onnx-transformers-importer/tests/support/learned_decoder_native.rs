@@ -5,16 +5,16 @@ use onnx_transformers_importer::{ImportOptions, ImportedCheckpoint, import_check
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
 
-const HIDDEN: usize = 6;
-const INNER: usize = 7;
-const HEADS: usize = 2;
-const WIDTH: usize = HIDDEN / HEADS;
-const LAYERS: usize = 2;
-const VOCAB: usize = 8;
-const CONTEXT: usize = 10;
+pub(super) const HIDDEN: usize = 6;
+pub(super) const INNER: usize = 7;
+pub(super) const HEADS: usize = 2;
+pub(super) const WIDTH: usize = HIDDEN / HEADS;
+pub(super) const LAYERS: usize = 2;
+pub(super) const VOCAB: usize = 8;
+pub(super) const CONTEXT: usize = 10;
 const EPS: f32 = 1e-5;
-const IDS: [i64; 5] = [2, 5, 1, 2, 6];
-const POSITIONS: [i64; 5] = [1, 3, 4, 5, 6];
+pub(super) const IDS: [i64; 5] = [2, 5, 1, 2, 6];
+pub(super) const POSITIONS: [i64; 5] = [1, 3, 4, 5, 6];
 
 type Weights = BTreeMap<String, Vec<f32>>;
 
@@ -27,7 +27,7 @@ fn config() -> Value {
     })
 }
 
-fn fixture(prefix: &str, tied: bool, kv_heads: usize) -> (Weights, Vec<SourceTensor>) {
+pub(super) fn fixture(prefix: &str, tied: bool, kv_heads: usize) -> (Weights, Vec<SourceTensor>) {
     let mut weights = Weights::new();
     let mut tensors = Vec::new();
     let mut seed = 0xa39e98bdu32;
@@ -126,6 +126,20 @@ fn reference(
     windows: [Option<usize>; LAYERS],
     kv_heads: usize,
 ) -> BTreeMap<String, Vec<f32>> {
+    reference_with_activation(w, ids, positions, tied, scale, (windows, kv_heads), |y| {
+        0.5 * y * (1. + ((2. / std::f32::consts::PI).sqrt() * (y + 0.044715 * y.powi(3))).tanh())
+    })
+}
+
+pub(super) fn reference_with_activation(
+    w: &Weights,
+    ids: &[i64],
+    positions: &[i64],
+    tied: bool,
+    scale: f32,
+    (windows, kv_heads): ([Option<usize>; LAYERS], usize),
+    activate: impl Fn(f32) -> f32,
+) -> BTreeMap<String, Vec<f32>> {
     let kv_width = kv_heads * WIDTH;
     let mut x: Vec<Vec<f32>> = ids
         .iter()
@@ -196,12 +210,7 @@ fn reference(
             x[t].iter_mut().zip(attn).for_each(|(a, b)| *a += b);
             let n = norm(w, &format!("{stem}.ln_2"), &x[t]);
             let mut up = input_major(w, &format!("{stem}.mlp.c_fc"), &n);
-            up.iter_mut().for_each(|y| {
-                *y *= 0.5
-                    * (1.
-                        + ((2. / std::f32::consts::PI).sqrt() * (*y + 0.044715 * y.powi(3)))
-                            .tanh());
-            });
+            up.iter_mut().for_each(|y| *y = activate(*y));
             let down = input_major(w, &format!("{stem}.mlp.c_proj"), &up);
             x[t].iter_mut().zip(down).for_each(|(a, b)| *a += b);
         }
@@ -322,7 +331,7 @@ fn gpt2_rejects_transposed_storage_and_unsupported_attention_modes() {
     reject(root.path(), "scale_attn_by_inverse_layer_idx=true");
 }
 
-fn assert_trace(
+pub(super) fn assert_trace(
     imported: ImportedCheckpoint,
     expected: &BTreeMap<String, Vec<f32>>,
     kv_heads: usize,

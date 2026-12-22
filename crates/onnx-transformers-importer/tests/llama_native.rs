@@ -36,6 +36,9 @@ mod gpt_neox;
 #[path = "support/falcon_native.rs"]
 mod falcon;
 
+#[path = "support/opt_native.rs"]
+mod opt;
+
 mod oracle {
     #![allow(
         dead_code,

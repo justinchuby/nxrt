@@ -6,7 +6,7 @@ Build a portable ONNX opset-29 decoder from a **local** Transformers
 `GPTNeoXForCausalLM` (including Pythia),
 `GraniteForCausalLM`, `LlamaForCausalLM`,
 `MistralForCausalLM`, `MixtralForCausalLM`,
-`OlmoForCausalLM`, `Olmo2ForCausalLM`, `PhiForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
+`OlmoForCausalLM`, `Olmo2ForCausalLM`, `OPTForCausalLM`, `PhiForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
 `Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`, `SmolLM3ForCausalLM`,
 `StableLmForCausalLM`, or `Starcoder2ForCausalLM`
 checkpoint. Supply `config.json` and exactly one of
@@ -59,6 +59,12 @@ legacy multi-query weights are contiguous, while legacy multi-head and modern
 grouped-query weights are grouped by head. The graph uses the declared
 sequential, shared-norm parallel, or dual-norm parallel layout. ALiBi and
 custom-code discovery (`auto_map`) are not admitted.
+
+OPT's pre-LayerNorm profile keeps the complete learned position table,
+including its two reserved leading rows. Pass unpadded logical `position_ids`;
+the graph indexes the original table at `position_ids + 2`. The profile
+requires equal embedding and hidden widths and a retained affine final norm.
+Post-norm and projected-embedding variants are not admitted.
 
 The remaining decoder profiles use causal attention (including GQA) and split-half RoPE,
 with a SiLU-gated MLP except where noted. Llama and Mistral
