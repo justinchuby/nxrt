@@ -778,7 +778,7 @@ impl HybridBackbone {
             }
             match (&layer.ple, &state.ple) {
                 (None, None) => {}
-                (Some(module), Some(state)) => module.check_history(op, state, ids.shape[0])?,
+                (Some(module), Some(state)) => module.check_history(op, state, &ids.shape[0])?,
                 _ => {
                     return Err(invalid(
                         "PLE module needs both actual histories, and non-PLE layer accepts neither",

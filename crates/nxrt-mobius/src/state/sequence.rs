@@ -6,6 +6,7 @@ use crate::{
 };
 use nxrt_ir::{Attribute, DataType, Dim, Shape};
 use nxrt_metadata::{LiteralValue, ScalarValue, StateAliasing, StateKind, StateUpdate};
+use nxrt_shape_inference::DimExpr;
 use std::num::NonZeroUsize;
 
 /// One graph-local feedback pair. Names are chosen by the author, not inferred.
@@ -428,10 +429,10 @@ impl NGramHistory {
         &self,
         op: &OpBuilder<'_>,
         lookup: &NGramLookup,
-        batch: Dim,
+        batch: &DimExpr,
     ) -> Result<()> {
         op.builder.check_write(&self.edge)?;
-        if self.batch != batch
+        if &DimExpr::from(self.batch) != batch
             || self.width != lookup.history_length()
             || self.eos != lookup.boundary_token_id()
         {
@@ -459,7 +460,7 @@ impl NGramLookup {
     ) -> Result<(Value, NGramHistory)> {
         let batch = op
             .type_info(&token_ids)?
-            .and_then(|ty| ty.shape.first().copied())
+            .and_then(|ty| ty.shape.first())
             .ok_or_else(|| invalid("n-gram history requires token IDs with a known batch axis"))?;
         history.check_consumer(op, self, batch)?;
         let result = self.forward_with_prefix(

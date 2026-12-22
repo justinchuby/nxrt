@@ -9,7 +9,7 @@ use crate::{
     state::PleState,
 };
 use nxrt_ir::{Attribute, DataType, Dim};
-use nxrt_shape_inference::TypeInfo;
+use nxrt_shape_inference::{DimExpr, TypeInfo};
 
 pub struct ConditionedNGramWeights {
     pub key: Parameter,
@@ -172,11 +172,11 @@ impl ConditionedNGram {
         &self,
         op: &OpBuilder<'_>,
         state: &PleState,
-        batch: Dim,
+        batch: &DimExpr,
     ) -> Result<()> {
         state.tokens.check_consumer(op, &self.lookup, batch)?;
         self.convolution.check_history(op, &state.convolution)?;
-        if state.convolution.batch() != batch {
+        if &DimExpr::from(state.convolution.batch()) != batch {
             return Err(invalid(
                 "PLE raw convolution history batch must match the token IDs and token history; declare both histories with the layer's input batch",
             ));
@@ -193,7 +193,7 @@ impl ConditionedNGram {
         valid_tokens: Option<&Value>,
     ) -> Result<ConditionedNGramFeedback> {
         let batch = match (op.type_info(&hyper)?, op.type_info(&token_ids)?) {
-            (Some(hyper), Some(ids)) if self.matches_inputs(hyper, ids) => ids.shape[0],
+            (Some(hyper), Some(ids)) if self.matches_inputs(hyper, ids) => &ids.shape[0],
             _ => {
                 return Err(invalid(
                     "conditioned n-gram requires F32 hyper[B,T,streams*hidden] and Int64 ids[B,T] with matching batch and time axes",
