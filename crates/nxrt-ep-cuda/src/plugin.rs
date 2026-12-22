@@ -2249,6 +2249,79 @@ mod cuda_ext_hooks {
         .unwrap_or(-3)
     }
 
+    #[test]
+    #[cfg(feature = "gpu-tests")]
+    fn factory_release_aborts_empty_other_slot() {
+        // SAFETY: this fixture creates every status with the Native host API.
+        let check = |status| unsafe {
+            nxrt_ep_api::abi::check_host_status(
+                std::path::Path::new("CUDA factory fixture"),
+                "release graph factory",
+                status,
+            )
+            .unwrap()
+        };
+        let mut factory = std::ptr::null_mut();
+        let mut source = std::ptr::null_mut();
+        let mut destination = std::ptr::null_mut();
+        let mut generation = 0;
+        let owner = DeviceGraphOwner::new().get();
+        let primary = DeviceGraphSlot::Primary.index() as u32;
+        let verify = DeviceGraphSlot::Verify.index() as u32;
+        let bytes = [7u8; 8];
+        // SAFETY: the Native API is process-static. The fixture owns the
+        // factory, buffers, and both capture calls on this thread.
+        unsafe {
+            check(super::nxrt_ep_create_configured_factory_v1(
+                std::ptr::null(),
+                c"cuda_ep".as_ptr(),
+                nxrt_ep_api::abi::host_ort_api_base(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                &mut factory,
+            ));
+            check(rt_allocate(factory, bytes.len(), 16, &mut source));
+            check(rt_allocate(factory, bytes.len(), 16, &mut destination));
+            check(rt_copy_from_host(
+                factory,
+                bytes.as_ptr(),
+                source,
+                bytes.len(),
+            ));
+            check(graph_begin_capture(
+                factory,
+                owner,
+                primary,
+                0,
+                0,
+                &mut generation,
+            ));
+            check(rt_copy_device_to_device(
+                factory,
+                source,
+                0,
+                destination,
+                0,
+                bytes.len(),
+            ));
+            check(graph_end_capture(factory, owner, primary, generation));
+            check(rt_deallocate(factory, source, bytes.len(), 16));
+            check(rt_deallocate(factory, destination, bytes.len(), 16));
+            check(graph_begin_capture(
+                factory,
+                owner,
+                verify,
+                0,
+                0,
+                &mut generation,
+            ));
+            let key = factory as usize;
+            check(super::ReleaseEpFactory(factory));
+            assert!(!FACTORY_EPS.lock().unwrap().contains_key(&key));
+        }
+    }
+
     unsafe extern "C" fn rt_device_ordinal(factory: *mut ort::OrtEpFactory) -> u32 {
         std::panic::catch_unwind(|| {
             lookup_factory(factory)
