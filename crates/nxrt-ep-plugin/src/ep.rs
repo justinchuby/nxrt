@@ -1265,7 +1265,10 @@ pub(crate) fn node_passes_dtype_filter(
         .iter()
         .filter(|entry| entry.op_type == node.op_type && entry.domain == domain)
         .collect::<Vec<_>>();
-    let entry = match node.version.and_then(|version| i32::try_from(version).ok()) {
+    let entry = match ir_graph
+        .effective_opset(node)
+        .and_then(|version| i32::try_from(version).ok())
+    {
         Some(version) if version > 0 => matching
             .into_iter()
             .filter(|entry| entry.since_version <= version && version <= entry.end_version)
@@ -1709,7 +1712,12 @@ fn ep_compile_inner(
                 .map_or(std::borrow::Cow::Borrowed(source), std::borrow::Cow::Owned))
         } else {
             exported.ep.with(|ep| {
-                crate::compile_optimizer::optimize(
+                let prepare = if exported.host_accessible {
+                    crate::compile_optimizer::prepare_host_region
+                } else {
+                    crate::compile_optimizer::optimize
+                };
+                prepare(
                     source,
                     reader.initializer_metadata(),
                     ep,
@@ -4860,18 +4868,24 @@ mod tests {
                 output_dtype_constraints: &[],
             },
         ];
-        for (version, accepted) in [(21, false), (22, true)] {
+        for (graph_version, node_version, accepted) in [
+            (22, Some(21), false),
+            (21, Some(22), true),
+            (21, None, false),
+            (22, None, true),
+        ] {
             let (mut graph, id) = graph_with_node(
                 "Conv",
                 "",
                 &[DataType::BFloat16, DataType::BFloat16],
                 &[DataType::BFloat16],
             );
-            graph.node_mut(id).set_version(Some(version));
+            graph.set_opset_import("", graph_version);
+            graph.node_mut(id).set_version(node_version);
             assert_eq!(
                 super::node_passes_dtype_filter(graph.node(id), &graph, &entries),
                 accepted,
-                "BF16 Conv schema version {version}"
+                "BF16 Conv graph opset {graph_version}, node version {node_version:?}"
             );
         }
     }
@@ -4906,7 +4920,7 @@ mod tests {
         );
         assert!(
             !super::node_passes_dtype_filter(graph.node(id), &graph, &entries),
-            "multiple versioned contracts require the schema version read from ORT"
+            "multiple versioned contracts require a resolved opset"
         );
     }
 

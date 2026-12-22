@@ -40,6 +40,114 @@ pub(crate) fn optimize<'a>(
     optimize_routed(original, metadata, provider, entries, exclusions, None)
 }
 
+pub(super) fn prepare_host_region<'a>(
+    source: &'a Graph,
+    metadata: &HashMap<String, Arc<nxrt_ir::TensorData>>,
+    provider: &dyn ExecutionProvider,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+) -> Result<Cow<'a, Graph>, String> {
+    match prepare_lowered_host_region(source, metadata, provider, entries, exclusions)? {
+        Some(graph) => Ok(Cow::Owned(graph)),
+        None => optimize(source, metadata, provider, entries, exclusions),
+    }
+}
+
+fn prepare_lowered_host_region(
+    source: &Graph,
+    metadata: &HashMap<String, Arc<nxrt_ir::TensorData>>,
+    provider: &dyn ExecutionProvider,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+) -> Result<Option<Graph>, String> {
+    let Some(lowered) = lower_host_region(source, metadata, provider, entries, exclusions) else {
+        return Ok(None);
+    };
+    let optimized = optimize(&lowered, metadata, provider, entries, exclusions)?;
+    if let Cow::Owned(candidate) = optimized
+        && admit_host_lowering(source, &candidate, provider, entries, exclusions).is_ok()
+    {
+        return Ok(Some(candidate));
+    }
+    Ok(Some(lowered))
+}
+
+fn lower_host_region(
+    source: &Graph,
+    metadata: &HashMap<String, Arc<nxrt_ir::TensorData>>,
+    provider: &dyn ExecutionProvider,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+) -> Option<Graph> {
+    if source.nodes().is_empty()
+        || !source.subgraphs().is_empty()
+        || source.nodes().values().any(|node| {
+            node.has_runtime_artifact()
+                || excludes_source(node, source, entries, exclusions)
+                || !ep::node_passes_dtype_filter(node, source, entries)
+        })
+        || source
+            .outputs()
+            .iter()
+            .any(|&value| source.value(value).producer().is_none())
+    {
+        return None;
+    }
+    let lowered = provider
+        .lower_closed_region(source)
+        .map_err(|error| error.to_string())
+        .and_then(|candidate| {
+            let Some(candidate) = candidate else {
+                return Ok(None);
+            };
+            candidate
+                .validate()
+                .map_err(|errors| format!("invalid lowered IR: {errors:?}"))?;
+            let candidate = match seed_metadata(&candidate, metadata) {
+                Cow::Borrowed(_) => candidate,
+                Cow::Owned(graph) => graph,
+            };
+            admit_host_lowering(source, &candidate, provider, entries, exclusions)?;
+            Ok(Some(candidate))
+        });
+    match lowered {
+        Ok(candidate) => candidate,
+        Err(reason) => {
+            if let Some(trace) = nxrt_tracer::global_context().filter(|trace| trace.is_enabled()) {
+                let mut span = trace.span("plugin.compile_rewrite", "lower_host_region");
+                span.set_args(Args::new().with("accepted", false).with("reason", reason));
+            }
+            None
+        }
+    }
+}
+
+fn admit_host_lowering(
+    source: &Graph,
+    candidate: &Graph,
+    provider: &dyn ExecutionProvider,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+) -> Result<(), String> {
+    admit(source, candidate, provider, entries, exclusions)?;
+    if candidate
+        .outputs()
+        .iter()
+        .any(|&value| candidate.value(value).producer().is_none())
+    {
+        return Err("lowering requires forwarding an input as a region output".into());
+    }
+    if source
+        .inputs()
+        .iter()
+        .chain(source.outputs())
+        .any(|&value| source.value(value).layout != candidate.value(value).layout)
+    {
+        return Err("lowering changes the committed Host boundary layout".into());
+    }
+    Ok(())
+}
+
 fn optimize_routed<'a>(
     original: &'a Graph,
     metadata: &HashMap<String, Arc<nxrt_ir::TensorData>>,
@@ -131,6 +239,10 @@ pub(crate) fn rewritten_whole_graph_claim(
     source.set_inputs(inputs);
     let seeded = seed_metadata(&source, metadata);
     if !provider.admits_whole_partition(seeded.as_ref()) {
+        if prepare_lowered_host_region(&source, metadata, provider, entries, exclusions)?.is_some()
+        {
+            return whole_graph_claim(original);
+        }
         let proposed = optimize(&source, metadata, provider, entries, exclusions)?;
         if proposed.num_nodes() >= original.num_nodes()
             || admit(&source, &proposed, provider, entries, exclusions).is_err()
