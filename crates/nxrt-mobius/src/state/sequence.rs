@@ -51,6 +51,16 @@ pub(super) fn fixed_port(
 /// Model-local replacement not represented by a concrete state operation.
 pub(crate) struct ModelReplacement<const N: usize = 1>(Edge<N>);
 
+pub(crate) struct IndexerHistory(Edge<1>);
+
+pub(crate) struct IndexerFeedback(Edge<1>);
+
+impl IndexerFeedback {
+    pub(crate) fn keys(&self) -> &Value {
+        &self.0.values[0]
+    }
+}
+
 pub(crate) struct AudioDownsampleHistory {
     edge: Edge<1>,
     width: i64,
@@ -184,7 +194,7 @@ impl GraphBuilder {
         past: Dim,
         width: NonZeroUsize,
         capacity: NonZeroUsize,
-    ) -> Result<ModelReplacement> {
+    ) -> Result<IndexerHistory> {
         let mut port = fixed_port(
             names.input,
             names.output,
@@ -196,7 +206,15 @@ impl GraphBuilder {
         port.layer = Some(layer);
         port.growth = Some((1, capacity, ""));
         self.declare(replacement(names.group), [port])
-            .map(ModelReplacement)
+            .map(IndexerHistory)
+    }
+
+    pub(crate) fn indexer_history_output(
+        &mut self,
+        input: &IndexerHistory,
+        next: &IndexerFeedback,
+    ) -> Result<()> {
+        self.bind(&input.0, &next.0)
     }
 
     pub(crate) fn replace_model_state(
@@ -555,6 +573,20 @@ impl GraphBuilder {
 }
 
 impl OpBuilder<'_> {
+    pub(crate) fn append_indexer_keys(
+        &mut self,
+        past: &IndexerHistory,
+        keys: &Value,
+    ) -> Result<IndexerFeedback> {
+        self.builder.check_write(&past.0)?;
+        let full = self.onnx(
+            "Concat",
+            &[(&past.0.values[0]).into(), keys.into()],
+            &[("axis", Attribute::Int(1))],
+        )?;
+        Ok(IndexerFeedback(past.0.successor([full])))
+    }
+
     pub(crate) fn audio_downsample_history(
         &mut self,
         history: &AudioDownsampleHistory,

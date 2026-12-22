@@ -29,6 +29,9 @@ history for kernel width one. LSTM H and C are bound together. No stateful
 component can export the experimental
 `pkg.nxrt.state` wire profile yet.
 
+Sparse indexer history appends new index keys along the sequence axis. The
+same full key tensor feeds scoring and the declared history output.
+
 Audio framing starts at sample zero with fixed positive width and hop
 (`hop <= width`). End-of-stream is explicit, and the final incomplete frame can
 be dropped or zero padded. Observe the graph's `accepted` flag: malformed
