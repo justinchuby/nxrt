@@ -180,6 +180,10 @@ fn run<T: IntElem>(
 
     let operand = |view: &TensorView<'_>, region: WorkspaceView, staged: bool| -> Result<&[T]> {
         let len = view.numel();
+        if len == 0 {
+            // K = 0: an empty operand has no storage to read or stage.
+            return Ok(&[]);
+        }
         if !staged {
             // SAFETY: `can_borrow_dense` proved a validated, contiguous, aligned
             // Host view of `len` elements that outlives this call.
@@ -374,6 +378,50 @@ mod tests {
             values::<u32>(&out),
             reference(&a_data, &b_data, 2, true, false, (m, k, n))
         );
+    }
+
+    #[test]
+    fn integer_matmul_handles_zero_sized_dimensions() {
+        macro_rules! case {
+            ($t:ty) => {{
+                // K = 0: every output element is an empty sum and must be zero.
+                let a = owned::<$t>(&[2, 3, 0], &[]);
+                let b = owned::<$t>(&[0, 4], &[]);
+                let mut out = owned::<$t>(&[2, 3, 4], &[<$t>::MAX; 24]);
+                run_kernel(&a, &b, &mut out).unwrap();
+                assert_eq!(values::<$t>(&out), [0 as $t; 24], stringify!($t));
+
+                // Empty M, N, and batch produce empty outputs.
+                for (a_shape, b_shape, y_shape) in [
+                    (vec![0, 3], vec![3, 4], vec![0, 4]),
+                    (vec![2, 3], vec![3, 0], vec![2, 0]),
+                    (vec![0, 2, 3], vec![3, 4], vec![0, 2, 4]),
+                    (vec![0], vec![0], vec![]),
+                ] {
+                    let a_len = a_shape.iter().product::<usize>();
+                    let b_len = b_shape.iter().product::<usize>();
+                    let a = owned::<$t>(&a_shape, &vec![1 as $t; a_len]);
+                    let b = owned::<$t>(&b_shape, &vec![1 as $t; b_len]);
+                    let y_len = y_shape.iter().product::<usize>();
+                    let mut out = owned::<$t>(&y_shape, &vec![<$t>::MAX; y_len]);
+                    run_kernel(&a, &b, &mut out).unwrap();
+                    assert_eq!(
+                        values::<$t>(&out),
+                        vec![0 as $t; y_len],
+                        "{} {a_shape:?} x {b_shape:?}",
+                        stringify!($t)
+                    );
+                }
+            }};
+        }
+        case!(i8);
+        case!(u8);
+        case!(i16);
+        case!(u16);
+        case!(i32);
+        case!(u32);
+        case!(i64);
+        case!(u64);
     }
 
     #[test]
