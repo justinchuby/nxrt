@@ -183,6 +183,11 @@ recording, not in a provider slot registry. The host can order and drop
 independent recordings. Releasing one keeps the others and their stream valid.
 The executable keeps both the binding-issued workspace view and its backing
 owner, releasing the view first after stream completion.
+The same detached recorder can return an owning set of ordered CUDA
+segments. The caller supplies context-validated pins and replays the
+segments in order around any eager work, outside capture on that stream.
+A failed segment cannot publish a partial set. The ordinary Native
+segmented executor still uses the token interface.
 The host leaves a failed capture attempt armed until the backend confirms
 recording shutdown. It declines to eager execution only after retiring the
 attempt; when cleanup cannot be confirmed it reports an error and keeps the
