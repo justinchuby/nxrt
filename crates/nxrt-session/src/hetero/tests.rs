@@ -13,7 +13,12 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use nxrt_cost_model::{
+    Cost as PlacementCost, DeviceKey, DeviceProfile, EpHardwareProfile, KernelStructure,
+    MemoryBandwidth, PlacementCostModel, TransferProfile,
+};
 use nxrt_ir::ModelFunctionKey;
 use prost::Message;
 
@@ -44,6 +49,8 @@ struct AcceleratorEp {
     probes: Option<ProbeLog>,
     host_model_paths: Option<ModelPathLog>,
     host_buffer_fallback: Option<Arc<dyn ExecutionProvider>>,
+    host_lowered_work: Option<Arc<[KernelStructure]>>,
+    compiled_host_claims: Mutex<Vec<SourceRegionClaim>>,
     claim_only: Vec<&'static str>,
     device_sized: Vec<&'static str>,
     unavailable_kernel: bool,
@@ -61,6 +68,8 @@ impl AcceleratorEp {
             probes: None,
             host_model_paths: None,
             host_buffer_fallback: None,
+            host_lowered_work: None,
+            compiled_host_claims: Mutex::default(),
             claim_only: Vec::new(),
             device_sized: Vec::new(),
             unavailable_kernel: false,
@@ -110,7 +119,10 @@ impl ExecutionProvider for AcceleratorEp {
                 self.allowed.contains(&view.node(index).op_type.as_str())
             })
             .into_iter()
-            .map(Into::into)
+            .map(|claim| SourceRegionClaim {
+                lowered_work: self.host_lowered_work.clone(),
+                ..claim.into()
+            })
             .collect())
     }
 
@@ -214,10 +226,14 @@ impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
     fn compile_selected_host_region(
         &self,
         _: &Graph,
-        _: &SourceRegionClaim,
+        claim: &SourceRegionClaim,
         _: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
         model_path: Option<&Path>,
     ) -> EpResult<Node> {
+        self.compiled_host_claims
+            .lock()
+            .unwrap()
+            .push(claim.clone());
         self.host_model_paths
             .as_ref()
             .unwrap()
@@ -586,6 +602,156 @@ fn primitive_add_relu_graph() -> Graph {
     graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(sum)], vec![y]));
     graph.add_output(y);
     graph
+}
+
+#[test]
+fn selected_host_offers_keep_their_lowered_work_after_topological_ordering() {
+    use crate::placement::{EpCandidate, PlacementPlanner};
+
+    fn slot(id: u32, op: &'static str, work_bytes: Option<u64>) -> ProviderPlacement {
+        let mut provider = AcceleratorEp::new(vec![op]);
+        provider.device = DeviceId::cpu();
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_lowered_work = work_bytes.map(|bytes| {
+            Arc::from([KernelStructure::from_bytes(bytes)
+                .with_flops(0)
+                .with_launch_count(0)])
+        });
+        ProviderPlacement {
+            ep: EpId(id),
+            provider: Arc::new(provider),
+        }
+    }
+
+    let graph = primitive_add_relu_graph();
+    let add = slot(0, "Add", Some(100));
+    let relu = slot(1, "Relu", Some(50));
+    // Discover the consumer first, then order the cover for execution.
+    let providers = [relu, add.clone()];
+    let plan = plan_with_host_region_discovery(&graph, &providers, &weights(), &Default::default())
+        .unwrap();
+    assert_eq!(plan.partitions[0].ep, add.ep);
+    assert_eq!(plan.transfers.len(), 1);
+    let candidates = |providers: &[ProviderPlacement]| {
+        providers
+            .iter()
+            .map(|slot| {
+                let (bandwidth, dispatch) = if slot.ep == EpId(0) {
+                    (2.0e6, 7)
+                } else {
+                    (1.0e6, 9)
+                };
+                let mut profile = DeviceProfile::new(slot.provider.name());
+                profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, bandwidth)]);
+                EpCandidate::new(
+                    slot.ep,
+                    slot.provider.clone(),
+                    EpHardwareProfile::from_device_profile(profile)
+                        .with_dispatch_overhead(Duration::from_micros(dispatch)),
+                )
+            })
+            .collect()
+    };
+    let uncalibrated = PlacementPlanner::new(candidates(&providers));
+    assert_eq!(
+        uncalibrated.estimate_lowered_cover(&graph, &plan).unwrap(),
+        None
+    );
+
+    let mut model = PlacementCostModel::new();
+    model.set_transfer_profile(
+        DeviceKey::cpu(),
+        DeviceKey::cpu(),
+        TransferProfile {
+            latency_base: Some(Duration::from_micros(3)),
+            pageable_bandwidth: Some(1.0e6),
+            ..Default::default()
+        },
+    );
+    let calibrated = PlacementPlanner::new(candidates(&providers)).with_cost_model(model.clone());
+    assert_eq!(
+        calibrated.estimate_lowered_cover(&graph, &plan).unwrap(),
+        Some(PlacementCost::estimate(Duration::from_micros(135), 166)),
+    );
+
+    let unknown = [slot(1, "Relu", None), add];
+    let replaced = PlacementPlanner::new(candidates(&unknown)).with_cost_model(model.clone());
+    let error = replaced.estimate_lowered_cover(&graph, &plan).unwrap_err();
+    assert!(error.to_string().contains("offering provider"));
+    let error = execute(
+        &plan,
+        &graph,
+        &weights(),
+        &unknown,
+        &[],
+        &Default::default(),
+    )
+    .err()
+    .expect("reject the replacement before compiling the first partition");
+    assert!(error.to_string().contains("offering provider"));
+
+    let plan =
+        plan_with_host_region_discovery(&graph, &unknown, &weights(), &Default::default()).unwrap();
+    let calibrated = PlacementPlanner::new(candidates(&unknown)).with_cost_model(model);
+    assert_eq!(
+        calibrated.estimate_lowered_cover(&graph, &plan).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn compiled_host_partition_passes_the_original_offer_to_compile() {
+    let graph = primitive_add_relu_graph();
+    let mut host = AcceleratorEp::new(vec!["Add", "Relu"]);
+    host.host_model_paths = Some(ModelPathLog::default());
+    let host = Arc::new(host);
+    let slot = ProviderPlacement {
+        ep: EpId(0),
+        provider: host.clone(),
+    };
+    let nodes = graph.topological_order().unwrap();
+    let bias = graph.node(nodes[0]).inputs()[1].unwrap();
+    let claim = SourceRegionClaim {
+        node_ids: vec![nodes[1], nodes[0]],
+        input_values: vec![bias, graph.inputs()[0]],
+        output_values: graph.outputs().to_vec(),
+        lowered_work: Some(Arc::from([
+            KernelStructure::from_bytes(48).with_launch_count(0),
+            KernelStructure::from_bytes(32).with_launch_count(0),
+        ])),
+    };
+    let limits = OnnxLoadLimits::default();
+    let plan = plan_with_selected_host_regions(
+        &graph,
+        std::slice::from_ref(&slot),
+        vec![(slot.ep, claim.clone())],
+        &limits,
+    )
+    .unwrap();
+    let mut changed = plan.clone();
+    changed.partitions[0].inputs.swap(0, 1);
+    let error = execute(
+        &changed,
+        &graph,
+        &weights(),
+        std::slice::from_ref(&slot),
+        &[],
+        &limits,
+    )
+    .err()
+    .expect("a modified partition must not reach compilation");
+    assert!(
+        error
+            .to_string()
+            .contains("offered members or ordered ports")
+    );
+    assert!(host.compiled_host_claims.lock().unwrap().is_empty());
+
+    let error = execute(&plan, &graph, &weights(), &[slot], &[], &limits)
+        .err()
+        .expect("the fixture must stop at compilation");
+    assert!(error.to_string().contains("recorded model source path"));
+    assert_eq!(*host.compiled_host_claims.lock().unwrap(), [claim]);
 }
 
 #[test]
@@ -969,26 +1135,31 @@ fn priority_offers_preserve_earlier_regions_without_closing_a_cycle() {
             node_ids: vec![neg, mul],
             input_values: vec![x, a],
             output_values: vec![b, product],
+            lowered_work: None,
         },
         SourceRegionClaim {
             node_ids: vec![neg],
             input_values: Vec::new(),
             output_values: vec![b],
+            lowered_work: None,
         },
         SourceRegionClaim {
             node_ids: vec![neg],
             input_values: vec![x],
             output_values: Vec::new(),
+            lowered_work: None,
         },
         SourceRegionClaim {
             node_ids: vec![neg],
             input_values: vec![x],
             output_values: vec![b],
+            lowered_work: None,
         },
         SourceRegionClaim {
             node_ids: vec![mul],
             input_values: vec![a, b],
             output_values: vec![product],
+            lowered_work: None,
         },
     ];
     let selected = select_host_offers(

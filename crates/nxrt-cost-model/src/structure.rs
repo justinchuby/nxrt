@@ -123,7 +123,7 @@ pub enum WorkloadClass {
 /// dynamic batch dimension the EP could not resolve at match time). An unknown
 /// FLOP count must stay unknown so the model declines a compute-bound estimate
 /// rather than inventing one — the same discipline the rate side follows.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelStructure {
     /// Total memory traffic (bytes) read + written by the kernel. Derived from
     /// the real dtypes and shapes (sub-byte-aware), never assumed `elems * 4`.
