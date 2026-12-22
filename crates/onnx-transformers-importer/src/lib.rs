@@ -1,4 +1,4 @@
-//! A local, data-only Transformers frontend for dense Llama causal decoders.
+//! A local, data-only Transformers frontend for supported dense causal decoders.
 mod config;
 mod resolver;
 
@@ -75,8 +75,8 @@ pub fn import_checkpoint(
     import_checkpoint_impl(directory, admission, options, None)
 }
 
-/// Import with app-supplied, data-only architecture resolvers. The built-in
-/// Llama schema is always resolved by this frontend, never by a registration.
+/// Import with app-supplied, data-only architecture resolvers. Built-in
+/// architectures are always resolved by this frontend, never by a registration.
 pub fn import_checkpoint_with_resolvers(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
@@ -212,12 +212,12 @@ impl Roles<'_> {
     fn take(&mut self, key: &str, shape: &[usize]) -> Result<String> {
         let Some(tensor) = self.source.remove(key) else {
             anyhow::bail!(
-                "missing Llama tensor {key:?}; restore the checkpoint parameter with shape {shape:?}"
+                "missing checkpoint tensor {key:?}; restore the original parameter with shape {shape:?}"
             );
         };
         ensure!(
             tensor.shape == shape && tensor.dtype == self.dtype,
-            "Llama tensor {key:?} has {:?} {:?}, expected {:?} {shape:?} in original Transformers storage order; restore the matching checkpoint and config (no transposing or retyping)",
+            "checkpoint tensor {key:?} has {:?} {:?}, expected {:?} {shape:?} in original Transformers storage order; restore the matching checkpoint and config (no transposing or retyping)",
             tensor.dtype,
             tensor.shape,
             self.dtype
@@ -243,10 +243,18 @@ impl Roles<'_> {
         })
     }
 
-    fn linear(&mut self, key: &str, output: usize, input: usize) -> Result<LinearWeights> {
+    fn linear(
+        &mut self,
+        path: &str,
+        output: usize,
+        input: usize,
+        bias: bool,
+    ) -> Result<LinearWeights> {
         Ok(LinearWeights {
-            weight: self.take(key, &[output, input])?,
-            bias: None,
+            weight: self.take(&format!("{path}.weight"), &[output, input])?,
+            bias: bias
+                .then(|| self.take(&format!("{path}.bias"), &[output]))
+                .transpose()?,
             scale: None,
         })
     }
@@ -262,7 +270,7 @@ fn definition(
     let dtype = source
         .get(EMBEDDING)
         .with_context(|| {
-            format!("missing Llama tensor {EMBEDDING:?}; restore the original token embedding")
+            format!("missing checkpoint tensor {EMBEDDING:?}; restore the original token embedding")
         })?
         .dtype;
     ensure!(
@@ -298,15 +306,25 @@ fn definition(
         }
     } else {
         roles
-            .linear(HEAD, vocab, hidden)
+            .linear("lm_head", vocab, hidden, false)
             .context("tie_word_embeddings=false requires an independent lm_head.weight")?
     };
     let output_norm = roles.norm(NORM, hidden)?;
     let mut layers = Vec::with_capacity(config.num_hidden_layers);
     for i in 0..config.num_hidden_layers {
-        let key = |role: &str| format!("model.layers.{i}.{role}.weight");
+        let path = |role: &str| format!("model.layers.{i}.{role}");
+        let key = |role: &str| format!("{}.weight", path(role));
         let q = geometry.query_width;
         let kv = geometry.kv_width;
+        let query_key_norm = if geometry.qk_norm {
+            QueryKeyNorm::PerHeadRms {
+                query: roles.take(&key("self_attn.q_norm"), &[geometry.head_dim])?,
+                key: roles.take(&key("self_attn.k_norm"), &[geometry.head_dim])?,
+                epsilon: config.rms_norm_eps,
+            }
+        } else {
+            QueryKeyNorm::None
+        };
         layers.push(DenseLayerDefinition {
             residual: ResidualKind::Sequential,
             attention: AttentionDefinition::Causal(Box::new(CausalAttentionDefinition {
@@ -314,12 +332,17 @@ fn definition(
                 norm: Some(roles.norm(&key("input_layernorm"), hidden)?),
                 post_norm: None,
                 qkv: QkvWeights::Separate {
-                    query: roles.linear(&key("self_attn.q_proj"), q, hidden)?,
-                    key: roles.linear(&key("self_attn.k_proj"), kv, hidden)?,
-                    value: roles.linear(&key("self_attn.v_proj"), kv, hidden)?,
+                    query: roles.linear(&path("self_attn.q_proj"), q, hidden, geometry.qkv_bias)?,
+                    key: roles.linear(&path("self_attn.k_proj"), kv, hidden, geometry.qkv_bias)?,
+                    value: roles.linear(
+                        &path("self_attn.v_proj"),
+                        kv,
+                        hidden,
+                        geometry.qkv_bias,
+                    )?,
                 },
-                output: roles.linear(&key("self_attn.o_proj"), hidden, q)?,
-                query_key_norm: QueryKeyNorm::None,
+                output: roles.linear(&path("self_attn.o_proj"), hidden, q, geometry.output_bias)?,
+                query_key_norm,
                 mask: CausalMaskPolicy::AppendOrder { window: None },
                 query_heads: config.num_attention_heads,
                 kv_heads: geometry.kv_heads,
@@ -330,10 +353,10 @@ fn definition(
             finish: FinishDefinition::FeedForward {
                 weights: Box::new(FeedForwardWeights::Gated {
                     gate_up: GateUpWeights::Separate {
-                        gate: roles.linear(&key("mlp.gate_proj"), intermediate, hidden)?,
-                        up: roles.linear(&key("mlp.up_proj"), intermediate, hidden)?,
+                        gate: roles.linear(&path("mlp.gate_proj"), intermediate, hidden, false)?,
+                        up: roles.linear(&path("mlp.up_proj"), intermediate, hidden, false)?,
                     },
-                    down: roles.linear(&key("mlp.down_proj"), hidden, intermediate)?,
+                    down: roles.linear(&path("mlp.down_proj"), hidden, intermediate, false)?,
                 }),
                 norm: Some(roles.norm(&key("post_attention_layernorm"), hidden)?),
                 post_norm: None,
@@ -343,7 +366,7 @@ fn definition(
     }
     if let Some(key) = roles.source.keys().next() {
         anyhow::bail!(
-            "unexpected Llama tensor {key:?}; supply the exact dense bias-free checkpoint, without extra layers, shared-layer aliases, biases, rotary factors, or quantization tensors"
+            "unexpected checkpoint tensor {key:?}; restore the exact declared dense architecture without extra layers, projection biases, aliases, rotary factors, or quantization tensors"
         );
     }
     Ok(DenseDefinition {

@@ -2,12 +2,38 @@ use anyhow::{Result, ensure};
 use nxrt_ir::DataType;
 use serde::{Deserialize, de::IgnoredAny};
 
-/// Geometry matches the built-in bias-free dense `LlamaForCausalLM` schema.
+#[derive(Clone, Copy)]
+pub(crate) enum Architecture {
+    Llama,
+    Qwen2,
+    Qwen3,
+}
+
+impl Architecture {
+    pub fn from_model_type(name: &str) -> Option<Self> {
+        match name {
+            "llama" => Some(Self::Llama),
+            "qwen2" => Some(Self::Qwen2),
+            "qwen3" => Some(Self::Qwen3),
+            _ => None,
+        }
+    }
+
+    pub fn class(self) -> &'static str {
+        match self {
+            Self::Llama => "LlamaForCausalLM",
+            Self::Qwen2 => "Qwen2ForCausalLM",
+            Self::Qwen3 => "Qwen3ForCausalLM",
+        }
+    }
+}
+
 /// Unknown fields fail closed so a config cannot silently opt into another model.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
-    model_type: String,
+    #[serde(rename = "model_type")]
+    _model_type: String,
     architectures: Option<Vec<String>>,
     pub hidden_size: usize,
     pub intermediate_size: usize,
@@ -23,8 +49,11 @@ pub(crate) struct Config {
     rope_parameters: Option<RopeParameters>,
     rope_scaling: Option<IgnoredAny>,
     partial_rotary_factor: Option<f32>,
-    #[serde(default)]
-    attention_bias: bool,
+    attention_bias: Option<bool>,
+    use_sliding_window: Option<bool>,
+    sliding_window: Option<usize>,
+    max_window_layers: Option<usize>,
+    layer_types: Option<Vec<String>>,
     #[serde(default)]
     mlp_bias: bool,
     #[serde(default)]
@@ -63,34 +92,72 @@ pub(crate) struct Geometry {
     pub query_width: usize,
     pub kv_width: usize,
     pub rope_theta: f64,
+    pub qkv_bias: bool,
+    pub output_bias: bool,
+    pub qk_norm: bool,
 }
 
 impl Config {
-    pub fn geometry(&self) -> Result<Geometry> {
-        ensure!(
-            self.model_type == "llama",
-            "model_type {:?} is not supported; use a built-in dense 'llama' checkpoint (no custom code)",
-            self.model_type
-        );
+    pub fn geometry(&self, architecture: Architecture) -> Result<Geometry> {
+        let class = architecture.class();
         ensure!(
             self.architectures
                 .as_ref()
-                .is_none_or(|names| names.as_slice() == ["LlamaForCausalLM"]),
-            "architectures {:?} are not supported; use the built-in LlamaForCausalLM checkpoint",
+                .is_none_or(|names| names.as_slice() == [class]),
+            "architectures {:?} do not match model_type; use a dense {class} checkpoint",
             self.architectures
         );
         ensure!(
             self.hidden_act == "silu",
-            "hidden_act {:?} is not supported; use a SwiGLU Llama checkpoint declaring 'silu'",
+            "hidden_act {:?} is not supported; use a dense {class} checkpoint declaring 'silu'",
             self.hidden_act
         );
         ensure!(
-            !self.attention_bias,
-            "attention_bias=true is unsupported; supply a bias-free Llama attention checkpoint"
+            !self.use_sliding_window.unwrap_or(false),
+            "use_sliding_window=true is unsupported; supply a full-attention {class} checkpoint"
         );
         ensure!(
+            self.layer_types.as_ref().is_none_or(|layers| {
+                layers.len() == self.num_hidden_layers
+                    && layers.iter().all(|layer| layer == "full_attention")
+            }),
+            "layer_types must declare full_attention for all {} layers; supply a full-attention {class} checkpoint",
+            self.num_hidden_layers
+        );
+        let all_attention_bias = self.attention_bias.unwrap_or(false);
+        let (qkv_bias, output_bias, qk_norm) = match architecture {
+            Architecture::Llama => {
+                ensure!(
+                    !all_attention_bias,
+                    "attention_bias=true is unsupported; supply a bias-free Llama attention checkpoint"
+                );
+                ensure!(
+                    self.use_sliding_window.is_none()
+                        && self.sliding_window.is_none()
+                        && self.max_window_layers.is_none()
+                        && self.layer_types.is_none(),
+                    "sliding-window fields and layer_types are unsupported for Llama; supply the original dense Llama configuration"
+                );
+                (false, false, false)
+            }
+            Architecture::Qwen2 => {
+                ensure!(
+                    self.attention_bias != Some(false),
+                    "attention_bias=false conflicts with Qwen2's required Q/K/V biases; supply the original Qwen2 config and bias tensors"
+                );
+                (true, false, false)
+            }
+            Architecture::Qwen3 => {
+                ensure!(
+                    self.head_dim.is_some(),
+                    "head_dim is required for Qwen3; declare the original explicit attention head width"
+                );
+                (all_attention_bias, all_attention_bias, true)
+            }
+        };
+        ensure!(
             !self.mlp_bias,
-            "mlp_bias=true is unsupported; supply a bias-free Llama MLP checkpoint"
+            "mlp_bias=true is unsupported; supply a bias-free {class} MLP checkpoint"
         );
         ensure!(
             self.pretraining_tp.unwrap_or(1) == 1,
@@ -99,7 +166,7 @@ impl Config {
         );
         ensure!(
             self.rope_scaling.is_none(),
-            "rope_scaling is unsupported; supply a Llama checkpoint with unscaled full-head rotary embeddings"
+            "rope_scaling is unsupported; supply a {class} checkpoint with unscaled full-head rotary embeddings"
         );
         ensure!(
             self.partial_rotary_factor.unwrap_or(1.) == 1.,
@@ -183,6 +250,9 @@ impl Config {
             query_width: width(self.num_attention_heads)?,
             kv_width: width(kv_heads)?,
             rope_theta,
+            qkv_bias,
+            output_bias,
+            qk_norm,
         })
     }
 
