@@ -2,7 +2,7 @@
 //! native inference, plus the isolated
 //! host-buffer accessors it and the executor share.
 //!
-//! ## Placement decision (design open question, §20 / plan §2.D)
+//! ## Placement decision (design open question)
 //!
 //! The plan flagged *where* the real tensor type should live as an open
 //! question: keep it in `nxrt-session`, or hoist it into a shared
@@ -384,7 +384,7 @@ pub(crate) unsafe fn host_range(buffer: &DeviceBuffer, range: std::ops::Range<us
     }
 }
 
-/// An owned, host-resident, device-aware tensor (§5, §20.2).
+/// An owned, host-resident, device-aware tensor.
 ///
 /// Owns the [`DeviceBuffer`] that holds its elements and the EP that must free
 /// it. On Phase-1 CPU the buffer is a host allocation, so [`Tensor::as_bytes`]

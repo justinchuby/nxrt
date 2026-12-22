@@ -377,7 +377,7 @@ fn native_worker_routes_complete_image_positions_and_carries_only_rotary_progres
             max_inline_bytes: 4096,
         },
     )?;
-    let mut graph = artifact.graph;
+    let (mut graph, _) = artifact.into_parts();
     let table = *graph
         .initializers()
         .keys()

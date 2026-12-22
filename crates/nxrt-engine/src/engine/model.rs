@@ -131,7 +131,7 @@ pub struct Engine {
     pub(crate) speculative_mode: SpeculativeMode,
     /// Diagnostics from the most recent generation call.
     pub(crate) last_speculative_stats: SpeculativeStats,
-    /// Optional distributed KV connector bridge (DESIGN §38, K3). Inert when
+    /// Optional distributed KV connector bridge. Inert when
     /// configured as `Null` (the default), preserving in-process-only behavior.
     pub(crate) connector: ConnectorBridge,
     pub(crate) external_kv_request: Option<Arc<ExternalKvRequest>>,
@@ -746,8 +746,9 @@ impl Engine {
                 }
             }
             if !verify_k_candidates.is_empty() && native.has_verify_trajectories() {
-                let max_verify_rows = (nxrt_mobius::gguf::MAX_VERIFY_TRAJECTORY_STEPS as usize)
-                    .min(max_ctx.saturating_sub(32));
+                let max_verify_rows =
+                    (nxrt_mobius::models::hybrid_causal::MAX_VERIFY_TRAJECTORY_STEPS as usize)
+                        .min(max_ctx.saturating_sub(32));
                 if max_verify_rows >= 2 {
                     let mut verify_widths = Vec::new();
                     for k in &verify_k_candidates {

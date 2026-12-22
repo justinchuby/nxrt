@@ -14,7 +14,7 @@ use crate::model::Model;
 use crate::schema::{AttributeType, OpSchema};
 
 /// Each node must resolve to an opset-compatible schema and conform to its
-/// input/output and attribute declarations (ONNX_RS §8.2).
+/// input/output and attribute declarations.
 pub struct SchemaNodeConformsRule;
 
 impl ValidationRule for SchemaNodeConformsRule {
@@ -38,7 +38,7 @@ impl ValidationRule for SchemaNodeConformsRule {
 }
 
 /// Node input/output element types must satisfy and consistently bind the type
-/// variables declared by the resolved operator schema (ONNX_RS §8.2).
+/// variables declared by the resolved operator schema.
 pub struct TypeConstraintSatisfiedRule;
 
 impl ValidationRule for TypeConstraintSatisfiedRule {
@@ -231,7 +231,7 @@ fn schema_value_bindings<'a>(
 }
 
 /// Initializer tensor element types must match their graph value declarations
-/// (ONNX_RS §8.2 `InitializerTypeMatchesDeclaredRule`).
+/// (`InitializerTypeMatchesDeclaredRule`).
 pub struct InitializerTypeMatchesDeclaredRule;
 
 impl ValidationRule for InitializerTypeMatchesDeclaredRule {

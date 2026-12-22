@@ -929,7 +929,7 @@ pub fn argmax(logits: &[f32]) -> Option<usize> {
 /// Speculative acceptance rule implemented by the Phase 3 engine path.
 ///
 /// `Greedy` is the rule exercised by the live target-verification loop today.
-/// `RejectionSampling` and `Typical` are declared per DESIGN §3.5 and consumed
+/// `RejectionSampling` and `Typical` are declared and consumed
 /// by the tree-verification core in [`tree`]; the linear path is unaffected.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AcceptanceRule {

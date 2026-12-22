@@ -1,8 +1,7 @@
 //! Compile-once, read-only ONNX graph recognition.
 //!
 //! [`Pattern::parse_ort`] and [`PatternLibrary::parse_ort`] accept the documented
-//! subset of ORT's pattern dialect, **not** ONNX model/function text. See
-//! `docs/architecture/IR_PATTERNS.md` for the interoperability contract.
+//! subset of ORT's pattern dialect, **not** ONNX model/function text.
 //! Prefer compile-once text for fixed declarative graph patterns and
 //! [`Pattern::builder`] for generated/composed patterns. Both use the same
 //! compiler, capture semantics and match executor.

@@ -470,7 +470,7 @@ fn accessors_reject_null_value_handle() {
     unsafe { nxrt_release_status(status) };
 }
 
-// --- session-options / ep.context_* config plumbing (§21.4 / §55.5) --------
+// --- session-options / ep.context_* config plumbing ------------------------
 
 /// Creating a session through `nxrt_create_session_with_options` with the
 /// `ep.context_*` keys set forwards them to the `SessionBuilder` and succeeds —

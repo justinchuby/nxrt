@@ -1,4 +1,4 @@
-//! ONNX protobuf decoding (§19.1).
+//! ONNX protobuf decoding.
 //!
 //! The `onnx` submodule contains the `prost`-generated types compiled from the
 //! vendored `nxrt-ir/proto/onnx.proto3` by that crate's build script.

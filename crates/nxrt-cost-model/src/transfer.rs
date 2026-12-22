@@ -1,11 +1,10 @@
-//! Cross-device transfer rates (`docs/architecture/ORT2.md` §6.2
-//! `TransferCostMatrix` / `TransferProfile`).
+//! Cross-device transfer rates (`TransferCostMatrix` / `TransferProfile`).
 //!
 //! Like [`crate::DeviceProfile`], everything here is a machine-specific rate,
 //! and unknown is representable: a link that has not been probed is absent from
 //! the matrix, and an unmeasured field inside a profile is `None`.
 //!
-//! The one addition over the bare §6.2 sketch is that a `TransferProfile`
+//! The one addition over the bare transfer sketch is that a `TransferProfile`
 //! carries **both** the pinned and pageable host-memory bandwidths. Issue #995
 //! is explicit that the two differ by a large factor (the driver must bounce
 //! pageable host memory through an internal pinned staging buffer) and that the

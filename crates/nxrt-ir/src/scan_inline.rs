@@ -3,7 +3,7 @@
 //! [`inline_single_trip_scan_bodies`] rewrites every structurally
 //! *single-trip-eligible* `Scan` node into one straight-line iteration of its
 //! body spliced directly into the parent graph. It is the graph transform
-//! described in the Inc-1b design (`cohaagen-27b-inc1b-design.md` §1): at decode
+//! described in the Inc-1b design: at decode
 //! a LinearAttention `Scan` runs its body exactly once (scan-axis extent 1), so
 //! the control-flow node degenerates to a straight-line body that — once inlined
 //! into the parent's own [`ValueId`] namespace — can later fold into the parent

@@ -1,0 +1,14 @@
+[package]
+name = "mobius-author-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+nxrt-ir = { version = "=0.1.0-dev.9", registry = "mobius-conformance" }
+nxrt-loader = { version = "=0.1.0-dev.9", registry = "mobius-conformance" }
+nxrt-metadata = { version = "=0.1.0-dev.9", registry = "mobius-conformance" }
+nxrt-mobius = { version = "=0.1.0-dev.9", registry = "mobius-conformance" }
+onnx-torch-importer = { version = "=0.1.0-dev.9", registry = "mobius-conformance" }
+
+[workspace]

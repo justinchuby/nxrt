@@ -1,6 +1,6 @@
-//! Build an [`nxrt_ir::Graph`] from a decoded `ModelProto` (§19.1).
+//! Build an [`nxrt_ir::Graph`] from a decoded `ModelProto`.
 //!
-//! Responsible for the graph-construction invariants of `docs/architecture/ORT2.md` §3.5:
+//! Responsible for the graph-construction invariants:
 //! stable value ids, unique node outputs (SSA), source values for inputs and
 //! initializers, and interning symbolic dims that share a protobuf name.
 
@@ -510,7 +510,7 @@ fn build_graph_proto(
 }
 
 /// After a node is inserted, move any `Graph`/`Graphs` attribute bodies into the
-/// graph's `subgraphs` index so traversal/validation can reach them (§3.3).
+/// graph's `subgraphs` index so traversal/validation can reach them.
 pub(crate) fn register_subgraphs(graph: &mut Graph, nid: NodeId) {
     let attrs: Vec<(String, usize)> = graph
         .node(nid)
@@ -570,7 +570,7 @@ fn mark_unknown_type_info(graph: &mut Graph, value: ValueId, type_known: bool, s
 /// Decode a raw ONNX `TensorProto.DataType` integer into an IR [`DataType`],
 /// failing closed when the runtime does not model the type. This prevents an
 /// unmodeled dtype (e.g. `COMPLEX64` = 14) from being silently mislabeled as
-/// `Float32` at any tensor-type decode site (§19.1).
+/// `Float32` at any tensor-type decode site.
 fn decode_dtype(raw: i32, context: impl FnOnce() -> String) -> Result<DataType, LoaderError> {
     DataType::from_onnx(raw).ok_or_else(|| LoaderError::UnsupportedDataType {
         raw,
@@ -616,7 +616,7 @@ fn type_proto_to_dtype_shape(
 }
 
 /// Convert an ONNX `TensorShapeProto` to an IR [`Shape`], interning dim-params
-/// by name (invariant §3.5.4) and allocating fresh anonymous symbols for
+/// by name (graph invariant) and allocating fresh anonymous symbols for
 /// unknown dims.
 fn tensor_shape_to_shape(graph: &mut Graph, tsp: &TensorShapeProto) -> Shape {
     tsp.dim

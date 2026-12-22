@@ -1,4 +1,4 @@
-//! Loader tests for `com.microsoft::EPContext` nodes — the load path (§55.3).
+//! Loader tests for `com.microsoft::EPContext` nodes — the load path.
 //!
 //! Builds synthetic `ModelProto`s (via the loader's own prost types, matching
 //! the style of `tests/loader.rs`) and exercises:
@@ -170,7 +170,7 @@ fn external_blob_mmaps_and_matches() {
     let g = single_epctx_graph(
         vec![
             int_attr("embed_mode", 0),
-            // Relative path, resolved against the model directory (§55.3).
+            // Relative path, resolved against the model directory.
             str_attr("ep_cache_context", "ctx_blob.bin"),
             str_attr("source", "SomeVendorEP"),
         ],
@@ -201,7 +201,7 @@ fn external_blob_mmaps_and_matches() {
 
 #[test]
 fn attribute_parsing_uses_defaults_when_absent() {
-    // Only `ep_cache_context` present — everything else must default (§55.2).
+    // Only `ep_cache_context` present — everything else must default.
     let g = single_epctx_graph(vec![bytes_attr("ep_cache_context", b"blob")], &[2, 8]);
     let bytes = model_ms(g);
     let (graph, _store) =
@@ -295,7 +295,7 @@ fn external_absolute_path_is_rejected() {
 fn epcontext_output_shape_is_opaque_and_preserved() {
     // EPContext is not a registered shape-inference op. Loading (which runs
     // shape inference) must NOT error and must leave the declared value_info
-    // output shape [2, 8] intact — no op-specific inference (§55.3).
+    // output shape [2, 8] intact — no op-specific inference.
     let g = single_epctx_graph(
         vec![
             int_attr("embed_mode", 1),

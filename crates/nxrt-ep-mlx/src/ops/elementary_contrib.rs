@@ -1,4 +1,4 @@
-//! Exact eager elementary com.microsoft v1 operators; see docs/ELEMENTARY_CONTRIB.md.
+//! Exact eager elementary com.microsoft v1 operators.
 
 use half::{bf16, f16};
 

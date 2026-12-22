@@ -2,7 +2,7 @@ use super::*;
 mod oracle {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/gguf_decoder_oracle.rs"
+        "/../onnx-gguf-importer/tests/support/gguf_decoder_oracle.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -12,7 +12,7 @@ mod oracle {
 mod wire {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/build_gguf_lora.rs"
+        "/../onnx-gguf-importer/tests/support/build_gguf_lora.rs"
     ));
 }
 fn factors() -> (Vec<u8>, Vec<f32>, Vec<f32>) {

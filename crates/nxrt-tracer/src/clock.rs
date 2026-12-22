@@ -1,4 +1,4 @@
-//! The shared monotonic [`TraceClock`] and [`TraceSessionId`] (§48.3).
+//! The shared monotonic [`TraceClock`] and [`TraceSessionId`].
 //!
 //! Both the runtime layer and the genai layer share a single [`TraceClock`] so
 //! that events recorded on different threads (or in different layers) land on
@@ -171,7 +171,7 @@ impl Default for TraceClock {
     }
 }
 
-/// A process-unique identifier for one tracing session (§48.3).
+/// A process-unique identifier for one tracing session.
 ///
 /// Ids are drawn from a monotonic per-process counter, so distinct
 /// [`TraceContext`](crate::TraceContext)s never collide within a process. The

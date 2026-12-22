@@ -1,7 +1,7 @@
 //! Error mapping from cudarc's driver / cuBLASLt errors into the shared
 //! [`nxrt_ep_api::EpError`] vocabulary.
 //!
-//! ## KEY PROJECT RULE — actionable errors (`docs/architecture/ORT2.md` §15.1)
+//! ## KEY PROJECT RULE — actionable errors
 //!
 //! Every failure on the dispatch path is turned into an [`EpError`] that states
 //! **what** failed and **why**, including the concrete op / shape / dtype

@@ -1,6 +1,5 @@
 //! The [`CudaExecutionProvider`]: a GPU execution provider backed by cudarc,
-//! dynamically loaded NVIDIA libraries, and NVRTC kernels. See
-//! `docs/execution/CUDA_COVERAGE.md` for current operator coverage.
+//! dynamically loaded NVIDIA libraries, and NVRTC kernels.
 //!
 //! # Memory & safety model
 //!
@@ -1606,7 +1605,7 @@ impl CudaExecutionProvider {
         use_factory(factory, &versioned)
     }
 
-    /// Borrow the shared CSA observability surface (§8). Every CSA kernel this
+    /// Borrow the shared CSA observability surface. Every CSA kernel this
     /// EP builds records per-layer attention mode, bytes avoided, cursor
     /// lengths, sink mass, and host/device byte counts here; speculative
     /// rollbacks accumulate via the checkpoint journal.

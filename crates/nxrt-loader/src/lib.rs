@@ -1,13 +1,12 @@
 //! # `nxrt-loader`
 //!
-//! Loads ONNX models from disk into the [`nxrt_ir::Graph`] IR
-//! (see `docs/architecture/ORT2.md` §19).
+//! Loads ONNX models from disk into the [`nxrt_ir::Graph`] IR.
 //!
 //! Pipeline ([`load_model`] / [`load_model_with_weights`]):
 //! 1. [`proto`] — decode the ONNX protobuf (`prost` types generated from the
 //!    vendored `onnx.proto3`) into a `ModelProto`.
 //! 2. [`graph_builder`] — build an [`nxrt_ir::Graph`] (nodes, values,
-//!    symbolic dim interning, opset imports), upholding the §3.5 invariants.
+//!    symbolic dim interning, opset imports), upholding the graph invariants.
 //! 3. [`weights`] — resolve inline and external initializer data (external
 //!    files are memory-mapped into a [`WeightStore`]).
 //! 4. Static/symbolic shape inference via
@@ -83,11 +82,12 @@ pub use epcontext::{
 };
 pub use error::LoaderError;
 pub use keyed_weights::{
-    GgufGroupIndex, GgufHeaderSource, GgufIndex, GgufMemberHeader, GgufMetadataArray,
-    GgufMetadataValue, GgufScalarType, GgufSplitInfo, GgufTensorMetadata, GgufViews,
-    KeyedTensorMetadata, KeyedTensorView, KeyedWeightFile, gguf_group_index, gguf_index,
-    gguf_split_filename, gguf_split_info, gguf_views, read_gguf_signature, safetensors_header_end,
-    safetensors_index, safetensors_views, scan_gguf_header,
+    AdmittedSafeTensors, GgufGroupIndex, GgufHeaderSource, GgufIndex, GgufMemberHeader,
+    GgufMetadataArray, GgufMetadataValue, GgufScalarType, GgufSplitInfo, GgufTensorMetadata,
+    GgufViews, KeyedTensorMetadata, KeyedTensorView, KeyedWeightFile, SafeTensorsLayout,
+    gguf_group_index, gguf_index, gguf_split_filename, gguf_split_info, gguf_views,
+    read_gguf_signature, safetensors_header_end, safetensors_index, safetensors_views,
+    scan_gguf_header,
 };
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 pub use weights::{NamedInitializer, RetainedExternalMapping, WeightStore};

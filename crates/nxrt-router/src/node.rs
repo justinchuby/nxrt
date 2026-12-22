@@ -1,5 +1,5 @@
 //! Node identity, live node state, and the `/v1/status` deserialization
-//! contract (see `docs/architecture/DESIGN.md` §34.4 and §34.8).
+//! contract.
 //!
 //! Everything here is pure and unit-testable. The actual async HTTP polling
 //! loop is deferred to R3; this module only defines the [`NodeStatusFetcher`]
@@ -137,8 +137,7 @@ impl NodeState {
     }
 }
 
-/// Deserialization mirror of the inference server's `GET /v1/status` response
-/// (see `docs/architecture/DESIGN.md` §34.8).
+/// Deserialization mirror of the inference server's `GET /v1/status` response.
 ///
 /// This is intentionally a **copy** of the server's contract rather than a
 /// shared type: the router must not depend on the server/engine crates. If the
@@ -258,7 +257,7 @@ mod tests {
 
     #[test]
     fn deserializes_full_status_contract() {
-        // The exact JSON shape from DESIGN.md §34.8.
+        // The exact JSON shape of the node status contract.
         let json = r#"{
             "node_id": "gpu-2",
             "healthy": true,

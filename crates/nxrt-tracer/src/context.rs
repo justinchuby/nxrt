@@ -1,4 +1,4 @@
-//! The shared [`TraceContext`] and its RAII [`SpanGuard`] (§48.3 / §48.5).
+//! The shared [`TraceContext`] and its RAII [`SpanGuard`].
 //!
 //! A [`TraceContext`] is the single instrumentation handle both the runtime and
 //! genai layers hold. It bundles a shared [`TraceClock`], a
@@ -6,7 +6,7 @@
 //! [`TraceFormat`], and a [`TraceVerbosity`]. It is cheap to
 //! [`clone`](Clone) (everything is behind an [`Arc`]) so the *same* context —
 //! and therefore the *same* timeline and sink — can be handed to multiple
-//! layers (§48.5).
+//! layers.
 //!
 //! ## Enabled / disabled cost
 //!
@@ -165,7 +165,7 @@ struct Inner {
     pid: u64,
 }
 
-/// The shared tracing context (§48.3).
+/// The shared tracing context.
 ///
 /// See the [module docs](crate::context) for the clone semantics and the
 /// enabled/disabled cost model.
@@ -195,8 +195,8 @@ impl TraceContext {
         }
     }
 
-    /// A **disabled**, zero-overhead context backed by a [`NoopCollector`]
-    /// (§48.3). Nothing is recorded until [`set_enabled(true)`](TraceContext::set_enabled).
+    /// A **disabled**, zero-overhead context backed by a [`NoopCollector`].
+    /// Nothing is recorded until [`set_enabled(true)`](TraceContext::set_enabled).
     ///
     /// This allocates only the small shared `Inner` once; the hot path is a
     /// single relaxed atomic load.

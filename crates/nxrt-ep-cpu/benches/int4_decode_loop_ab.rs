@@ -33,8 +33,7 @@
 //! shared host `w=16` occupies every physical core and is bimodal, so no
 //! narrow interval is supportable there. Measure at `w=8`, which has headroom
 //! and held a 9.8% spread over six independent launches against `w=16`'s 514%.
-//! See `docs/benchmarks/2026-08-23-acc4-decode-width-remeasurement.md`. The
-//! default width already resolves to 16 on a 32-vCPU host, for both the
+//! The default width already resolves to 16 on a 32-vCPU host, for both the
 //! persistent and the flat pool.
 
 //! # What `tokens_s_total` means (#1712)

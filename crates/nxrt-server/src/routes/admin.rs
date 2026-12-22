@@ -133,7 +133,7 @@ pub(crate) async fn models(
     }))
 }
 
-/// `GET /v1/status` — node-status contract for the cluster router (§34.8).
+/// `GET /v1/status` — node-status contract for the cluster router.
 ///
 /// Real values: `queue_depth` (admission queue), `active_sessions` (session
 /// registry), `healthy`, `node_id`. Everything else is a documented placeholder
@@ -153,7 +153,7 @@ pub(crate) async fn status(State(state): State<AppState>) -> Result<Json<NodeSta
         kv_pages_used: 0,   // not yet tracked
         kv_pages_total: 0,  // not yet tracked
         kv_pages_shared: 0, // not yet tracked
-        // Real: admission/backpressure queue depth (§36).
+        // Real: admission/backpressure queue depth.
         queue_depth: u32::try_from(snapshot.pending_requests).unwrap_or(u32::MAX),
         // Real: aggregate active sessions across the node.
         active_sessions: u32::try_from(snapshot.active_sessions).unwrap_or(u32::MAX),

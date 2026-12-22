@@ -41,7 +41,7 @@ impl std::ops::DerefMut for AppState {
         &mut self.runtime
     }
 }
-/// Resolve a default node identifier for the §34 cluster router's node-status
+/// Resolve a default node identifier for the cluster router's node-status
 /// contract. This is a NODE-level id, independent of any loaded model.
 ///
 /// Resolution order: the host's name (`HOSTNAME`/`COMPUTERNAME`), else a stable
@@ -86,8 +86,8 @@ pub struct ServerConfig {
     pub sse_ping_interval: crate::SsePingInterval,
     pub api_keys: crate::ApiKeys,
     pub cors: crate::CorsPolicy,
-    /// Node-level identifier reported by `GET /v1/status` for the cluster router
-    /// (§34.8). Independent of any model; defaults to the hostname or a generated id.
+    /// Node-level identifier reported by `GET /v1/status` for the cluster router.
+    /// Independent of any model; defaults to the hostname or a generated id.
     pub node_id: String,
     pub max_output_tokens: usize,
     pub max_transcription_input_tokens: std::num::NonZeroUsize,

@@ -1,5 +1,4 @@
-//! `Split`: divide one tensor along `axis` into several outputs
-//! (`docs/architecture/ORT2.md` §4.4).
+//! `Split`: divide one tensor along `axis` into several outputs.
 //!
 //! The split sizes come from one of three sources, checked in ONNX precedence
 //! order: the opset-13+ `split` **input** (an `int64` tensor), the legacy

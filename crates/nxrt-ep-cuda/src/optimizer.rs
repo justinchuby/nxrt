@@ -2884,9 +2884,8 @@ const RMSNORM_FUSION_WARP_HALF4_MULTIPLE: usize = 128;
 /// midpoint. It is a property of the kernel's 128-lane reduction, never of any
 /// model.
 ///
-/// **Regime this anchor was measured in** (per §40.3 of
-/// `docs/benchmarks/2026-08-15-cpu-ep-vs-ort-attention-moe.md`, "a tuning
-/// constant should carry the regime it was calibrated in"):
+/// **Regime this anchor was measured in** ("a tuning constant should carry the
+/// regime it was calibrated in"):
 /// * **What was varied:** hidden width (896 vs 1536).
 /// * **What was held fixed:** **M=1 single-stream** decode, greedy, one following
 ///   GEMV, on an **H200** (`sm_90`, 132 SMs), commit `05e1fd10`.
@@ -2908,9 +2907,6 @@ const RMSNORM_FUSION_WARP_HALF4_MULTIPLE: usize = 128;
 ///   regression, because a small GPU has far less parallel slack to make the
 ///   standalone norm "almost free". The live floor is therefore *derived from SM
 ///   count*, anchored on this H200 point.
-///
-/// See the operator-knob section of
-/// `docs/benchmarks/2026-08-19-batch-decode-mge2-capture-segmentation.md`.
 const RMSNORM_FUSION_MIN_HIDDEN: usize = 10 * RMSNORM_FUSION_WARP_HALF4_MULTIPLE;
 
 /// SM count of the device the [`RMSNORM_FUSION_MIN_HIDDEN`] anchor was calibrated

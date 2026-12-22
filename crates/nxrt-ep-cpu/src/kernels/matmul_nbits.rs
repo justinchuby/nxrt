@@ -3605,7 +3605,7 @@ where
         return;
     }
     // The flat fan-out. Historically a bare `par_chunks_mut` on whichever Rayon
-    // pool happened to be installed, which is the §26 disease: a decode-shaped
+    // pool happened to be installed, which is the parked-worker wake-up disease: a decode-shaped
     // projection is a few tens of microseconds of work, and a parked Rayon
     // worker takes 67-226 us to reach it. The task runtime dispatches to a
     // resident worker in ~5 us, hands the fan-out to ORT's pool when we are
@@ -7554,7 +7554,7 @@ fn quantize_activation(
 /// reuse. That is the right trade exactly while the weight stream dominates,
 /// which is decode and the short prefills that follow it; past that the
 /// expanded-`i8` path's packing amortizes and AMX/VNNI blocking becomes
-/// available. Swept in `docs/benchmarks/2026-08-21-int4-packed-nibble-avx2.md`.
+/// available.
 /// Largest `m` the packed-nibble route serves.
 ///
 /// Every `m` up to and including this one was measured a win against the
@@ -12241,10 +12241,8 @@ mod tests {
     /// rotting into a tautology: if int4 acc4 ever becomes as accurate as the
     /// 8-bit route, this test fails and forces the asymmetry above to be
     /// re-documented rather than quietly closed. (A packed-nibble int16 kernel
-    /// does now serve this fixture on AVX2-without-VNNI x86 -- see
-    /// `docs/benchmarks/2026-08-21-int4-packed-nibble-avx2.md`, which supersedes
-    /// the earlier `2026-08-20-int4-nibble-i16-negative.md` rejection -- and the
-    /// band below is unchanged by it. The asymmetry is an `accuracy_level = 4`
+    /// does now serve this fixture on AVX2-without-VNNI x86, and the band below
+    /// is unchanged by it. The asymmetry is an `accuracy_level = 4`
     /// property, not a property of any one kernel: int8 activation quantization
     /// is what costs the accuracy, and every route here makes it.)
     ///

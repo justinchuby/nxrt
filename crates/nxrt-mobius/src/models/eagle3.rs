@@ -1,4 +1,4 @@
-//! GGUF EAGLE-3 speculative sidecar ONNX graphs (encoder + 1-layer decoder).
+//! EAGLE-3 speculative ONNX graphs (encoder + 1-layer decoder).
 //!
 //! Produces two stateless whole-graph-fusable ONNX graphs:
 //! 1. **Encoder graph**: fuses 3 concatenated target hidden taps
@@ -10,15 +10,137 @@
 //!    `ctx_v [1, kv_heads, C, head_dim]`, emitting `prenorm [1, S, hidden]`,
 //!    `present_k`, `present_v`, and last-row `top1_id` (`ArgMax` in draft vocab).
 
+use std::collections::BTreeMap;
+
 use nxrt_ir::{Attribute, DataType, Graph, TensorData};
 
 use crate::{
     Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::TensorBinding,
-    gguf::eagle3::{Eagle3Facts, Eagle3Metadata},
     nn::{Activation, Linear, RmsNorm, read_parameter_rows},
 };
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Eagle3Metadata {
+    pub hidden_size: usize,
+    pub target_hidden_size: usize,
+    pub ffn_size: usize,
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub rope_dim: usize,
+    pub rope_base: f64,
+    pub rms_epsilon: f32,
+    pub norm_before_residual: bool,
+    pub target_vocab_size: usize,
+    pub draft_vocab_size: usize,
+    pub target_layers: [usize; 3],
+}
+
+#[derive(Clone, Debug)]
+pub struct Eagle3LayerRoles {
+    pub attn_norm: TensorBinding,
+    pub attn_norm_2: TensorBinding,
+    pub attn_q: TensorBinding,
+    pub attn_k: TensorBinding,
+    pub attn_v: TensorBinding,
+    pub attn_output: TensorBinding,
+    pub ffn_norm: TensorBinding,
+    pub ffn_gate: TensorBinding,
+    pub ffn_up: TensorBinding,
+    pub ffn_down: TensorBinding,
+}
+
+#[derive(Clone, Debug)]
+pub struct Eagle3Roles {
+    pub token_embd: TensorBinding,
+    pub output_head: TensorBinding,
+    pub fc: TensorBinding,
+    pub enc_output_norm: Option<TensorBinding>,
+    pub output_norm: TensorBinding,
+    pub layer: Eagle3LayerRoles,
+}
+
+#[derive(Clone, Debug)]
+pub struct Eagle3Facts {
+    metadata: Eagle3Metadata,
+    roles: Eagle3Roles,
+}
+
+impl Eagle3Facts {
+    pub fn new(metadata: Eagle3Metadata, roles: Eagle3Roles) -> Result<Self> {
+        use super::proposal_facts::{head_geometry, weight_shape, width_product};
+        let m = &metadata;
+        let family = "EAGLE-3";
+        let (q, kv) = head_geometry(
+            family,
+            m.num_heads,
+            m.num_kv_heads,
+            m.head_dim,
+            m.rope_dim,
+            m.rope_base,
+            m.rms_epsilon,
+        )?;
+        let h = m.hidden_size;
+        let enc = width_product(family, "encoder width", &[3, m.target_hidden_size])?;
+        let attn = width_product(family, "attention input width", &[2, h])?;
+        let r = &roles;
+        let l = &r.layer;
+        for (binding, shape) in [
+            (&r.token_embd, vec![m.target_vocab_size, h]),
+            (&r.output_head, vec![m.draft_vocab_size, h]),
+            (&r.fc, vec![h, enc]),
+            (&r.output_norm, vec![h]),
+            (&l.attn_norm, vec![h]),
+            (&l.attn_norm_2, vec![h]),
+            (&l.attn_q, vec![q, attn]),
+            (&l.attn_k, vec![kv, attn]),
+            (&l.attn_v, vec![kv, attn]),
+            (&l.attn_output, vec![h, q]),
+            (&l.ffn_norm, vec![h]),
+            (&l.ffn_gate, vec![m.ffn_size, h]),
+            (&l.ffn_up, vec![m.ffn_size, h]),
+            (&l.ffn_down, vec![h, m.ffn_size]),
+        ] {
+            weight_shape(family, binding, &shape)?;
+        }
+        if let Some(norm) = &r.enc_output_norm {
+            weight_shape(family, norm, &[enc])?;
+        }
+        Ok(Self { metadata, roles })
+    }
+
+    fn encoder_bindings(&self) -> Vec<TensorBinding> {
+        let mut out = vec![self.roles.fc.clone()];
+        out.extend(self.roles.enc_output_norm.iter().cloned());
+        out
+    }
+
+    fn decoder_bindings(&self) -> Vec<TensorBinding> {
+        let r = &self.roles;
+        let l = &r.layer;
+        let mut by_name = BTreeMap::new();
+        for b in [
+            &r.token_embd,
+            &r.output_head,
+            &r.output_norm,
+            &l.attn_norm,
+            &l.attn_norm_2,
+            &l.attn_q,
+            &l.attn_k,
+            &l.attn_v,
+            &l.attn_output,
+            &l.ffn_norm,
+            &l.ffn_gate,
+            &l.ffn_up,
+            &l.ffn_down,
+        ] {
+            by_name.entry(&b.name).or_insert(b);
+        }
+        by_name.into_values().cloned().collect()
+    }
+}
 
 pub struct BuiltEagle3Models {
     pub encoder_graph: Graph,
@@ -118,6 +240,7 @@ fn apply_rope(
 
 fn build_encoder_graph(facts: &Eagle3Facts, limits: Limits) -> Result<Graph> {
     let m = &facts.metadata;
+    let facts = &facts.roles;
     let enc_in = 3 * m.target_hidden_size;
     let mut graph = GraphBuilder::new(limits);
     let seq = graph.symbol("enc_tokens")?;
@@ -145,6 +268,7 @@ fn build_encoder_graph(facts: &Eagle3Facts, limits: Limits) -> Result<Graph> {
 
 fn build_decoder_graph(facts: &Eagle3Facts, limits: Limits) -> Result<Graph> {
     let m = &facts.metadata;
+    let facts = &facts.roles;
     let q_width = (m.num_heads * m.head_dim) as i64;
     let kq_scale = 1.0f32 / (m.head_dim as f32).sqrt();
 
@@ -356,7 +480,6 @@ pub fn build_eagle3_models(facts: &Eagle3Facts, limits: Limits) -> Result<BuiltE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gguf::eagle3::Eagle3LayerRoles;
 
     fn b_f32(name: &str, shape: &[usize]) -> TensorBinding {
         TensorBinding {
@@ -371,7 +494,6 @@ mod tests {
     #[test]
     fn builds_eagle3_encoder_and_decoder_graphs() {
         let metadata = Eagle3Metadata {
-            num_layers: 1,
             hidden_size: 32,
             target_hidden_size: 32,
             ffn_size: 64,
@@ -382,29 +504,16 @@ mod tests {
             rope_base: 1_000_000.0,
             rms_epsilon: 1e-6,
             norm_before_residual: true,
-            norm_before_fc: true,
             target_vocab_size: 128,
             draft_vocab_size: 64,
-            target_layers: vec![20, 28, 36],
-            has_d2t: true,
-            shared_token_embd: true,
-            shared_output_head: false,
-            shared_tied_output_head: false,
+            target_layers: [20, 28, 36],
         };
-        let facts = Eagle3Facts {
-            metadata,
+        let roles = Eagle3Roles {
             token_embd: b_f32("token_embd.weight", &[128, 32]),
             output_head: b_f32("output.weight", &[64, 32]),
             fc: b_f32("fc.weight", &[32, 96]),
             enc_output_norm: Some(b_f32("enc.output_norm.weight", &[96])),
             output_norm: b_f32("output_norm.weight", &[32]),
-            d2t: Some(TensorBinding {
-                name: "d2t".into(),
-                storage_dtype: DataType::Int64,
-                storage_shape: vec![64],
-                logical_shape: vec![64],
-                packed_format: None,
-            }),
             layer: Eagle3LayerRoles {
                 attn_norm: b_f32("blk.0.attn_norm.weight", &[32]),
                 attn_norm_2: b_f32("blk.0.attn_norm_2.weight", &[32]),
@@ -418,6 +527,11 @@ mod tests {
                 ffn_down: b_f32("blk.0.ffn_down.weight", &[32, 64]),
             },
         };
+        let mut bad = roles.clone();
+        bad.layer.attn_q = b_f32("bad_query", &[64, 32]);
+        let err = Eagle3Facts::new(metadata.clone(), bad).unwrap_err();
+        assert!(err.to_string().contains("bad_query"));
+        let facts = Eagle3Facts::new(metadata, roles).unwrap();
         let limits = Limits {
             max_nodes: 2048,
             max_inline_bytes: 1 << 20,

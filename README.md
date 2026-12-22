@@ -202,6 +202,7 @@ hard process RSS ceiling.
 | Sessions and execution providers | `crates/nxrt-session`, `nxrt-ep-*` |
 | Memory and resource control | `crates/nxrt-memory`, `nxrt-memory-*` |
 | Model construction | `crates/nxrt-mobius` |
+| GGUF model frontend | `crates/onnx-gguf-importer` |
 | Generation and workflows | `crates/nxrt-engine`, `nxrt-metadata` |
 | KV storage and scheduling | `crates/nxrt-kv`, `nxrt-scheduler` |
 | [Rust serving API](docs/RUST_SERVING.md) | `nxrt-serving`, `nxrt` with feature `serving` |

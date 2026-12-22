@@ -1,6 +1,5 @@
 //! INERT, test-only proof harness for issue #1810 Slice 6 — device-side expert
-//! route telemetry for QMoE/BlockQuantizedMoE residency. See the design at
-//! `docs/memory/EXPERT_ROUTE_TELEMETRY_SLICE6_DESIGN.md`.
+//! route telemetry for QMoE/BlockQuantizedMoE residency.
 //!
 //! ## What this is (and is not)
 //!
@@ -17,7 +16,7 @@
 //!   `PhysicalHandlePool`/`CudaVirtualBacking`, no `coarse_residency` plan, and
 //!   no allocator/cache. The telemetry buffers here are throwaway probe state.
 //! - It issues **no** `cuMemMap`/`cuMemSetAccess` anywhere, and never during
-//!   capture (§3 of the design forbids remap-under-capture).
+//!   capture (the design forbids remap-under-capture).
 //!
 //! ## What it proves (the design's testable claims)
 //!
@@ -101,7 +100,7 @@ fn print_platform_conditions() {
 }
 
 // ---------------------------------------------------------------------------
-// Telemetry record layout (mirrors the design §2.3 header).
+// Telemetry record layout (mirrors the design header).
 // ---------------------------------------------------------------------------
 
 const MODULE: &str = "expert_route_telemetry_probe";
@@ -544,7 +543,7 @@ fn cuda_capture_replay_reaccumulates_real_routes() {
 
     // Pre-warm: compile+load the modules and run once eagerly so the capture
     // below records only launches (a module load synchronizes and would abort a
-    // capture). This is the design's warm-up-before-capture requirement (§1.2).
+    // capture). This is the design's warm-up-before-capture requirement.
     let warm = synth_routes(1, top_k, num_experts, 1);
     htod_i32(runtime, &routes_buf, &warm);
     launch!(
@@ -688,7 +687,7 @@ fn cuda_capture_replay_reaccumulates_real_routes() {
     );
 }
 
-/// Microbenchmark (§7 / cuda-perf-measurement). Reports the telemetry kernel's
+/// Microbenchmark (cuda-perf-measurement). Reports the telemetry kernel's
 /// GPU-event time and the host enqueue time SEPARATELY, at decode and prefill
 /// shapes, on a ramped and idle-verified device. No wall-clock speedup claimed.
 #[test]

@@ -11,7 +11,7 @@ use nxrt_loader::{EpContextNode, ep_context_nodes, resolve_ep_context};
 
 use crate::{PreparationError, Result};
 
-/// Outcome of the EPContext consume pass over a graph (§55.3).
+/// Outcome of the EPContext consume pass over a graph.
 ///
 /// [`handled`](Self::handled) lists the EPContext nodes that bypassed placement
 /// and were restored (or resolved as a reference) through their owning EP. The
@@ -31,10 +31,10 @@ impl EpContextPlacement {
 }
 
 /// Identity of a loaded primary context, used to resolve `main_context=0`
-/// references (§55.3). Owned `String`s so the map outlives the borrowed graph.
+/// references. Owned `String`s so the map outlives the borrowed graph.
 type PrimaryKey = (Option<String>, Option<String>); // (source, partition_name)
 
-/// Consume every `com.microsoft::EPContext` node in `graph` (§55.3).
+/// Consume every `com.microsoft::EPContext` node in `graph`.
 ///
 /// Builds the `source`-keyed [`EpContextRegistry`] from `eps`
 /// ([`build_ep_context_registry`] — propagating
@@ -47,8 +47,8 @@ type PrimaryKey = (Option<String>, Option<String>); // (source, partition_name)
 /// second blob load.
 ///
 /// `model_dir` is the directory of the ONNX model file, needed to resolve
-/// `embed_mode=0` external blob paths (identical policy to external weights,
-/// §19.2). Returns the set of handled node ids so the executor can bypass them.
+/// `embed_mode=0` external blob paths (identical policy to external weights).
+/// Returns the set of handled node ids so the executor can bypass them.
 ///
 /// # Errors
 ///
@@ -69,15 +69,15 @@ pub fn restore_ep_context_nodes(
     }
 
     // Model-agnostic dispatch table: keys come only from each EP's
-    // `context_source_keys()`; no vendor name is ever hardcoded (§55.6).
+    // `context_source_keys()`; no vendor name is ever hardcoded.
     let registry = build_ep_context_registry(eps.iter().copied())?;
     let ep_by_id: HashMap<EpId, &dyn ExecutionProvider> = eps.iter().copied().collect();
 
     let mut handled = Vec::with_capacity(nodes.len());
-    // Primaries loaded so far, for reference resolution (§55.3).
+    // Primaries loaded so far, for reference resolution.
     let mut primaries: HashSet<PrimaryKey> = HashSet::new();
     // Payloads already handed to `load_context`, to avoid loading identical
-    // bytes twice (§55.3 dedup). Keyed by (source, bytes).
+    // bytes twice. Keyed by (source, bytes).
     let mut loaded_payloads: HashSet<(Option<String>, Vec<u8>)> = HashSet::new();
 
     // Phase 1 — primaries (`main_context=1`) load their blobs first.
@@ -131,7 +131,7 @@ pub fn restore_ep_context_nodes(
     Ok(EpContextPlacement { handled })
 }
 
-/// Resolve the EP that owns `node` by its `source` key (§55.6). An unclaimed
+/// Resolve the EP that owns `node` by its `source` key. An unclaimed
 /// node is a clear [`EpError::NoEpForContext`] naming the missing source, never
 /// a guess.
 fn claim_ep<'e>(

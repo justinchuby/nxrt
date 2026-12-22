@@ -443,7 +443,7 @@ mod tests {
     mod opened_wire {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../nxrt-mobius/tests/support/build_gguf_lora.rs"
+            "/../onnx-gguf-importer/tests/support/build_gguf_lora.rs"
         ));
     }
     fn prepared_from_bytes(bytes: &[u8], format: TokenizerArtifactFormat) -> PreparedGgufTokenizer {

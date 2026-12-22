@@ -1,4 +1,4 @@
-//! The compiled-kernel cache (`docs/execution/EAGER.md` §8.2).
+//! The compiled-kernel cache.
 //!
 //! A bounded LRU keyed by the op identity plus the concrete input shapes,
 //! dtypes, and device — so that repeated eager calls with the same op and shapes
@@ -6,7 +6,7 @@
 //!
 //! ## Design-vs-real-API reconciliation
 //!
-//! The design stores `Arc<dyn Kernel>` (`docs/execution/EAGER.md` §8.2). The real
+//! The design stores `Arc<dyn Kernel>`. The real
 //! [`Kernel`](nxrt_ep_api::Kernel) trait is `Send` **but not `Sync`**
 //! (`nxrt-ep-api/src/kernel.rs`), so a bare `Arc<dyn Kernel>` is not
 //! `Send` and could not live inside the process-global, `Sync`
@@ -19,7 +19,7 @@
 //! The eviction policy is a straightforward bounded LRU (a `HashMap` +
 //! recency `VecDeque`) rather than an external `lru` crate, keeping the
 //! dependency set minimal as requested. Correctness of the *key* matters more
-//! than eviction sophistication (§8.2).
+//! than eviction sophistication.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -37,13 +37,13 @@ pub(crate) struct CacheLookup {
     pub(crate) retired: Vec<CachedKernel>,
 }
 
-/// The cache key (`docs/execution/EAGER.md` §8.2 `KernelCacheKey`).
+/// The cache key.
 ///
 /// Two dispatches share a compiled kernel iff they agree on the op identity
 /// (`op_type`, `domain`, `opset`), the input shapes, the input dtypes, and the
 /// device, and the requested leading output count. Shapes and dtypes are part
 /// of the key because kernels are compiled specialised to concrete shapes
-/// (§4.2 / §8.2); output count is part of the ephemeral ONNX node and can
+///; output count is part of the ephemeral ONNX node and can
 /// change a variadic-output kernel's contract. Canonicalized attributes are
 /// included because factories may specialize a kernel on them.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -69,7 +69,7 @@ pub struct CacheStats {
     pub misses: u64,
 }
 
-/// A bounded LRU of compiled kernels (`docs/execution/EAGER.md` §8.2).
+/// A bounded LRU of compiled kernels.
 pub(crate) struct KernelCache {
     capacity: usize,
     map: HashMap<KernelCacheKey, CachedKernel>,
@@ -93,7 +93,7 @@ impl KernelCache {
     }
 
     /// Return the cached kernel for `key`, compiling and inserting it via
-    /// `create` on a miss (`docs/execution/EAGER.md` §8.2 `get_or_create`).
+    /// `create` on a miss.
     pub fn get_or_create<E>(
         &mut self,
         key: KernelCacheKey,

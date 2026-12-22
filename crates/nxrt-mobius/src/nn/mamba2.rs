@@ -5,6 +5,9 @@ use super::{
     CausalDepthwiseConv, Linear, ShortConvActivation, ShortConvInputs, compute_dtype, invalid,
     read_parameter, split_last,
 };
+use crate::state::{
+    LinearAttentionInputs, LinearAttentionOptions, LinearAttentionUpdate, emit_linear_attention,
+};
 use crate::{
     Result,
     builder::{Input, Module, OpBuilder, Parameter, Value},
@@ -289,35 +292,17 @@ impl Module for Mamba2Mixer {
         let x_dt_4d = op.mul(&x_4d, &dt_4d)?;
         let x_dt = op.reshape_to(&x_dt_4d, &[0, 0, cfg.d_inner as i64])?;
 
-        let mut la_outputs = op
-            .onnx_multi(
-                "LinearAttention",
-                2,
-                &[
-                    Input::Value(&c_proj),
-                    Input::Value(&b_proj),
-                    Input::Value(&x_dt),
-                    input
-                        .recurrent_state
-                        .as_ref()
-                        .map_or(Input::Missing, Input::Value),
-                    Input::Value(&decay),
-                ],
-                &[
-                    ("q_num_heads", Attribute::Int(cfg.n_groups as i64)),
-                    ("kv_num_heads", Attribute::Int(cfg.n_groups as i64)),
-                    ("v_num_heads", Attribute::Int(cfg.n_heads as i64)),
-                    ("scale", Attribute::Float(1.0)),
-                    ("update_rule", Attribute::String(b"gated".to_vec())),
-                ],
-            )?
-            .into_iter();
-        let y_ssm = la_outputs
-            .next()
-            .ok_or_else(|| invalid("Mamba-2 LinearAttention missing output"))?;
-        let present_state = la_outputs
-            .next()
-            .ok_or_else(|| invalid("Mamba-2 LinearAttention missing present_state"))?;
+        let (y_ssm, present_state, _) = emit_linear_attention(
+            op,
+            LinearAttentionInputs {
+                query: &c_proj,
+                key: &b_proj,
+                value: &x_dt,
+                update: LinearAttentionUpdate::Gated { log_decay: &decay },
+            },
+            input.recurrent_state.as_ref(),
+            LinearAttentionOptions::grouped(cfg.n_groups, cfg.n_heads)?,
+        )?;
 
         let mut y = if let Some(d_param) = &self.d_skip {
             let mut d_skip = read_parameter(op, d_param, cfg.dtype)?;

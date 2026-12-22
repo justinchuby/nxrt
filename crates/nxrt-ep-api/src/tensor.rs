@@ -1,10 +1,10 @@
-//! Zero-copy device tensor views (§5.4) and their DLPack alignment (§5.3).
+//! Zero-copy device tensor views and their DLPack alignment.
 //!
 //! These are thin, non-owning views over device-resident memory used at the
 //! kernel boundary. They intentionally use raw device pointers; the owning
 //! session/EP guarantees the backing memory outlives the view.
 //!
-//! ## DLPack correspondence (§5.3)
+//! ## DLPack correspondence
 //!
 //! A [`TensorView`] carries exactly the fields a DLPack `DLTensor` needs to be
 //! reconstructed, so import/export is a field-wise mapping rather than a copy:
@@ -168,7 +168,7 @@ pub fn view_in_bounds(
     Ok(())
 }
 
-/// Shared invariant check for both view kinds (§5.3 DLPack import path).
+/// Shared invariant check for both view kinds (DLPack import path).
 ///
 /// Verifies the properties a kernel relies on: matching rank between `shape`
 /// and `strides`, a raw-view-representable dtype, and a `byte_offset` that is

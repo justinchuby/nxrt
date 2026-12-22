@@ -3740,7 +3740,7 @@ impl NativeDecodeSession {
                 // Route this single-token decode step to the decode-specialized
                 // inlined-body sibling exec (eager), binding the identical
                 // persistent KV/state buffers so recurrent-state continuity is
-                // preserved across the prefill→decode boundary (design §3).
+                // preserved across the prefill→decode boundary.
                 nxrt_ep_cpu::with_decode_pool_scope(uses_decode_pool, || {
                     match &scoped_inputs {
                         Some(inputs) => self

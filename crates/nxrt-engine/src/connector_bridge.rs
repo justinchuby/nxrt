@@ -1,4 +1,4 @@
-//! Engine-side bridge to a pluggable [`KvCacheConnector`] (DESIGN §38, K3).
+//! Engine-side bridge to a pluggable [`KvCacheConnector`].
 //!
 //! This module wires the connector abstraction (K1) and its concrete backends
 //! (K2, e.g. [`nxrt_kv::LocalTieredConnector`]) into the engine's existing

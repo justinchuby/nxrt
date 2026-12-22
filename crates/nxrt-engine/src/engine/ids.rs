@@ -1,7 +1,6 @@
 //! Typed allocators for the id namespaces an engine mints into.
 //!
-//! `docs/architecture/SESSION_CONCURRENCY.md` §1.2 records that the engine
-//! already has more than one session id space, that they "agree by convention,
+//! The engine already has more than one session id space, and they "agree by convention,
 //! not by type". The server now pairs these local ids with `WorkerId`; separate
 //! workers may therefore mint the same number without aliasing conversations.
 //! Within one engine, it must still be possible to say which namespace a
