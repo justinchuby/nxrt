@@ -707,6 +707,72 @@ fn excludes_source(
         || !ep::plugin_bitshift_is_admissible(node, graph, entries)
 }
 
+/// Admit a provider-lowered Device region using the ordinary routed runner.
+/// For now these regions have static tensor ports and no source initializers:
+/// only private literals need to be retained by the compiled partition.
+pub(super) fn lower_device_region(
+    source: &Graph,
+    provider: &dyn ExecutionProvider,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+) -> Option<Graph> {
+    if source.nodes().is_empty()
+        || !source.subgraphs().is_empty()
+        || !source.initializers().is_empty()
+        || !source.sparse_initializers().is_empty()
+        || source.nodes().values().any(|node| {
+            node.has_runtime_artifact() || excludes_source(node, source, entries, exclusions)
+        })
+        || source
+            .inputs()
+            .iter()
+            .chain(source.outputs())
+            .any(|&value| {
+                let value = source.value(value);
+                value
+                    .tensor_dtype()
+                    .is_none_or(|dtype| dtype.bit_size() == 0)
+                    || value
+                        .tensor_shape()
+                        .is_none_or(|shape| shape.iter().any(|dim| !dim.is_static()))
+            })
+    {
+        return None;
+    }
+
+    let result = provider
+        .lower_closed_region(source)
+        .map_err(|error| error.to_string())
+        .and_then(|candidate| {
+            let Some(candidate) = candidate else {
+                return Ok(None);
+            };
+            candidate
+                .validate()
+                .map_err(|errors| format!("invalid lowered IR: {errors:?}"))?;
+            admit(source, &candidate, provider, entries, exclusions)?;
+            if source
+                .inputs()
+                .iter()
+                .chain(source.outputs())
+                .any(|&value| source.value(value).layout != candidate.value(value).layout)
+            {
+                return Err("lowering changes the committed Device boundary layout".into());
+            }
+            Ok(Some(candidate))
+        });
+    match result {
+        Ok(candidate) => candidate,
+        Err(reason) => {
+            if let Some(trace) = nxrt_tracer::global_context().filter(|trace| trace.is_enabled()) {
+                let mut span = trace.span("plugin.compile_rewrite", "lower_device_region");
+                span.set_args(Args::new().with("accepted", false).with("reason", reason));
+            }
+            None
+        }
+    }
+}
+
 pub(super) fn admit(
     original: &Graph,
     candidate: &Graph,
